@@ -2,7 +2,7 @@
  * Workspace-global SESSION defaults — the `bd kv` layer between a Bead's own
  * metadata pins and the harness defaults (spec §A).
  *
- * beads-ui is a CONSUMER of this contract: the key name, schema number, the 20
+ * beads-ui is a CONSUMER of this contract: the key name, schema number, the
  * allowed keys, and the `invalid_value: ignore_key_and_warn` / `absent:
  * skip_layer` rules are owned by dotfiles `workflow-state.yaml
  * workspace_kv_defaults`. Nothing here may widen that vocabulary, and no
@@ -12,14 +12,17 @@
  * `write_rule: user_write_only`, so a workspace-global copy of it would pin a
  * dispatch nobody chose for the bead it lands on. A value left behind in an
  * older kv object drops through the ordinary `unknown_key:` warning.
- * The quick_fix profile and `base_sync_accept_local_commits` run the other
- * way: all are kv-only keys with no bead-metadata layer. The latter is typed
- * `type: bool` and judged here by JSON type rather than against an enum.
+ * The quick_fix profile, `base_sync_accept_local_commits`, and `side_agent`
+ * run the other way: all are kv-only keys with no bead-metadata layer.
+ * `base_sync_accept_local_commits` is typed `type: bool` and judged here by
+ * JSON type rather than against an enum; `side_agent` takes its enum from
+ * `KV_ONLY_SESSION_DEFAULT_ENUMS`, outside the per-bead table.
  *
  * @import { ResolvedCatalog } from './worker/runner-catalog.js'
  * @typedef {(value: string) => boolean} SessionDefaultFormat
  */
 import {
+  KV_ONLY_SESSION_DEFAULT_ENUMS,
   WORKSPACE_KV_KEYS,
   sessionDefaultEnums,
   splitAgyWorkflowModels,
@@ -124,7 +127,7 @@ function isValidSessionDefaultValue(key, value, enums) {
 /**
  * Read the durable kv object into the usable session-default layer.
  *
- * A key outside the contract's 20, or one whose value leaves its enum (or its
+ * A key outside the contract's allowed keys, or one whose value leaves its enum (or its
  * format or JSON type, for the keys the contract gives no enum), is DROPPED
  * with a warning rather than failing the whole layer: the workspace default is
  * not an explicit pin, so it fails quiet (spec §A).
@@ -141,7 +144,10 @@ export function normalizeSessionDefaults(raw, options = {}) {
   if (!isRecord(raw)) {
     return { values, warnings };
   }
-  const enums = storedSessionDefaultEnums(options.catalog);
+  const enums = {
+    ...storedSessionDefaultEnums(options.catalog),
+    ...KV_ONLY_SESSION_DEFAULT_ENUMS
+  };
   for (const [key, value] of Object.entries(raw)) {
     if (key === 'schema') {
       continue;
@@ -180,7 +186,10 @@ export function validateSessionDefaultsPatch(raw, options = {}) {
   if (!isRecord(raw)) {
     return { ok: false, reason: 'values must be an object' };
   }
-  const enums = sessionDefaultEnums(options.catalog);
+  const enums = {
+    ...sessionDefaultEnums(options.catalog),
+    ...KV_ONLY_SESSION_DEFAULT_ENUMS
+  };
   const split = splitAgyWorkflowModels(raw, options.current);
   if (!split.ok) {
     return { ok: false, reason: split.reason };

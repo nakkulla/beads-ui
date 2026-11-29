@@ -4,6 +4,7 @@ import {
   QUICK_FIX_KV_KEYS as CLIENT_QUICK_FIX_KV_KEYS,
   QUICK_FIX_LANE_MAP as CLIENT_QUICK_FIX_LANE_MAP,
   QUICK_FIX_ORCHESTRATION_KEYS as CLIENT_QUICK_FIX_ORCHESTRATION_KEYS,
+  SIDE_AGENTS as CLIENT_SIDE_AGENTS,
   isHttpOriginValue as clientIsHttpOriginValue
 } from '../../app/views/settings-dialog/session-model.js';
 import {
@@ -31,6 +32,7 @@ import {
   REVIEW_EFFORTS,
   REVIEW_SPEEDS,
   REVIEW_STEP_MODELS,
+  SIDE_AGENTS,
   WORKSPACE_KV_KEYS,
   execSettingEnums,
   implPresetEnums,
@@ -311,7 +313,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   });
 
   test('drops impl_dispatch from the workspace kv list', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(23);
+    expect(WORKSPACE_KV_KEYS).toHaveLength(24);
 
     expect(WORKSPACE_KV_KEYS).toEqual([
       'workflow_mode',
@@ -336,7 +338,8 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
       'quick_fix_impl_review_model',
       'quick_fix_impl_review_effort',
       'quick_fix_impl_review_speed',
-      'base_sync_accept_local_commits'
+      'base_sync_accept_local_commits',
+      'side_agent'
     ]);
   });
 
@@ -352,8 +355,25 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
     expect(extra).toEqual([
       'workflow_mode',
       ...QUICK_FIX_KV_KEYS,
-      'base_sync_accept_local_commits'
+      'base_sync_accept_local_commits',
+      'side_agent'
     ]);
+  });
+
+  test('keeps side_agent off every per-bead surface', () => {
+    const session_enums = sessionDefaultEnums(
+      resolveCatalog({ warn: () => {} })
+    );
+
+    expect(BEAD_APPLY_KEYS).not.toContain('side_agent');
+    expect(GENERAL_PRESET_KEYS).not.toContain('side_agent');
+    expect(EXEC_SETTING_KEYS).not.toContain('side_agent');
+    expect(GENERAL_PRESET_KV_KEYS).not.toContain('side_agent');
+    expect(Object.keys(session_enums)).not.toContain('side_agent');
+  });
+
+  test('mirrors the side_agent values on the client', () => {
+    expect(CLIENT_SIDE_AGENTS).toEqual(SIDE_AGENTS);
   });
 
   test('keeps base_sync_accept_local_commits off every per-bead surface', () => {

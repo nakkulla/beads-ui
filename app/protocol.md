@@ -1607,6 +1607,12 @@ The workspace-global execution layer lives in `bd kv workflow_session_defaults`
 controller picks the provider per delegated unit at run time and beads-ui
 derives no provider from it — only an exact `impl_model` token names one.
 
+`side_agent` is `claude | codex | agy`: the runtime the herdr side pane opens
+as. Like `base_sync_accept_local_commits` it is kv-only — no Bead pin, no
+preset, and no per-bead edit carries it, and a preset apply preserves it. The
+repository settings tab writes it alone; absence (the `null` deletion) leaves
+the consumer's own rule, a runtime other than the session's.
+
 An agy workflow model (`impl_model`, `quick_fix_impl_model`) is stored as the
 pair (family, effort): a written `gemini-4-<family>-<effort>` id is split into
 `impl_model=<family>` and `impl_effort=<effort>` by `set-session-defaults`,

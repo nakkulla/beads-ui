@@ -4,7 +4,8 @@
  *
  * What a repository owns beyond its execution profile lives here, in this
  * order: the concurrency cap, serial-lane count and declared base; `main 동기화`
- * (the `base_sync_accept_local_commits` session default); the repo-operation
+ * (the `base_sync_accept_local_commits` session default); `옆 창` (the
+ * `side_agent` session default); the repo-operation
  * declaration block the Worker tab draws inline, with the button that opens the
  * same timeline drawer the monitor badge opens; and a stored `workflow_mode`
  * that no screen edits any more,
@@ -22,9 +23,11 @@
  * write sends the one key it changes so it never clobbers another surface's.
  */
 import { html, render } from 'lit-html';
+import { live } from 'lit-html/directives/live.js';
 import { errorText } from '../../utils/error-text.js';
 import { showToast } from '../../utils/toast.js';
 import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
+import { SIDE_AGENTS } from './session-model.js';
 
 /** Lower bound of the concurrency cap, mirroring the server's `MIN_SLOTS`. */
 const MIN_SLOTS = 1;
@@ -34,6 +37,9 @@ const SERIAL_LANE_MAX = 5;
 
 /** The session-default key the `main 동기화` row writes (a contract bool). */
 const BASE_SYNC_KEY = 'base_sync_accept_local_commits';
+
+/** The session-default key the `옆 창` row writes (a contract enum). */
+const SIDE_AGENT_KEY = 'side_agent';
 
 /**
  * Stored session defaults no screen edits any more (UI-32oq §4.5), in display
@@ -135,7 +141,7 @@ export function createRepoPane(host, options) {
    * Write ONE session-default key. `null` is the server's deletion request.
    *
    * @param {string} key
-   * @param {boolean|null} value
+   * @param {string|boolean|null} value
    */
   function writeSessionKey(key, value) {
     session_chain = session_chain.then(async () => {
@@ -399,6 +405,8 @@ export function createRepoPane(host, options) {
    * `main 동기화`: whether a commit made directly on the local base checkout
    * is rebased onto the new base and pushed (`base_sync_accept_local_commits`).
    * A stored `false` and absence are the same fact, so `손대지 않음` deletes.
+   * Every click is queued, never compared with the last read, so a choice made
+   * back while an earlier write is in flight still lands last.
    *
    * @returns {import('lit-html').TemplateResult|string}
    */
@@ -438,17 +446,66 @@ export function createRepoPane(host, options) {
                   data-seam="main-sync-choice"
                   data-value=${String(value)}
                   aria-pressed=${String(on === value)}
-                  @click=${() => {
-                    if (on !== value) {
-                      writeSessionKey(BASE_SYNC_KEY, value ? true : null);
-                    }
-                  }}
+                  @click=${() =>
+                    writeSessionKey(BASE_SYNC_KEY, value ? true : null)}
                 >
                   ${label}
                 </button>`
             )}
           </span>
         </span>
+      </div>
+    </section>`;
+  }
+
+  /**
+   * `옆 창`: which runtime the herdr side pane opens as (`side_agent`). The
+   * empty choice deletes the key, leaving the consumer's own rule. Drawn only
+   * once the session defaults are read; `main 동기화` reports a failed read.
+   *
+   * Every `change` is queued, never compared with the last read: a choice made
+   * back to the stored value while an earlier write is in flight must still
+   * land last. `live` puts a refused choice back to the stored value.
+   *
+   * @returns {import('lit-html').TemplateResult|string}
+   */
+  function sideAgentGroup() {
+    if (session_values === null) {
+      return '';
+    }
+    const stored = session_values[SIDE_AGENT_KEY];
+    const current = typeof stored === 'string' ? stored : '';
+    return html`<section class="settings-dialog__group" data-seam="side-agent">
+      <div class="settings-dialog__group-title">
+        옆 창
+        <span class="settings-dialog__hint"
+          >herdr 옆 창에 열 상대 에이전트</span
+        >
+      </div>
+      <div class="settings-dialog__row">
+        <span class="settings-dialog__row-label">옆 창 상대</span>
+        <div class="settings-dialog__controls">
+          <select
+            class="ui-select ui-select--bare"
+            data-seam="side-agent-select"
+            aria-label="옆 창 상대"
+            .value=${live(current)}
+            @change=${(/** @type {Event} */ ev) => {
+              const value = /** @type {HTMLSelectElement} */ (ev.target).value;
+              writeSessionKey(SIDE_AGENT_KEY, value === '' ? null : value);
+            }}
+          >
+            <option value="" ?selected=${current === ''}>
+              기본 규칙(다른 런타임)
+            </option>
+            ${SIDE_AGENTS.map(
+              (value) =>
+                html`<option value=${value} ?selected=${current === value}>
+                  ${value}
+                </option>`
+            )}
+          </select>
+        </div>
       </div>
     </section>`;
   }
@@ -518,7 +575,7 @@ export function createRepoPane(host, options) {
         <div class="settings-dialog__group-title">동시 실행</div>
         ${concurrencyRows(queue)} ${entry ? baseRow(entry) : ''}
       </section>
-      ${mainSyncGroup()}
+      ${mainSyncGroup()} ${sideAgentGroup()}
       ${entry
         ? html`<section
             class="settings-dialog__group"

@@ -51,20 +51,28 @@ export const QUICK_FIX_KV_KEYS = [
 ];
 
 /**
- * The 23 keys `bd kv workflow_session_defaults` may STORE, in the
+ * The 24 keys `bd kv workflow_session_defaults` may STORE, in the
  * contract's own order. `impl_dispatch` is absent by contract
  * (`write_rule: user_write_only`): a workspace-global dispatch would decide for
  * every later bead, so the session-defaults group offers no such row.
- * The quick_fix profile and `base_sync_accept_local_commits` are
- * kv-only keys — none has a per-bead layer, so no preset and no pin can carry
- * them.
+ * The quick_fix profile, `base_sync_accept_local_commits`, and `side_agent`
+ * are kv-only keys — none has a per-bead layer, so no preset and no pin can
+ * carry them.
  */
 export const WORKSPACE_KV_KEYS = [
   'workflow_mode',
   ...BEAD_APPLY_KEYS.filter((key) => key !== 'impl_dispatch'),
   ...QUICK_FIX_KV_KEYS,
-  'base_sync_accept_local_commits'
+  'base_sync_accept_local_commits',
+  'side_agent'
 ];
+
+/**
+ * `side_agent` values: the runtime the herdr side pane opens as. Absence is
+ * the consumer's own rule (a runtime other than the session's). Mirrors
+ * `server/worker/exec-enums.js SIDE_AGENTS`.
+ */
+export const SIDE_AGENTS = ['claude', 'codex', 'agy'];
 
 /**
  * Workspace kv keys the contract types `type: bool` (`workflow-state.yaml

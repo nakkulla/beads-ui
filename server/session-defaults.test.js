@@ -310,3 +310,70 @@ describe('validateSessionDefaultsPatch quick_fix profile', () => {
     });
   });
 });
+
+describe('side_agent session default', () => {
+  test.each(['claude', 'codex', 'agy'])(
+    'keeps %s on the read path',
+    (value) => {
+      const layer = normalize({ side_agent: value });
+
+      expect(layer).toEqual({ values: { side_agent: value }, warnings: [] });
+    }
+  );
+
+  test('drops an out-of-vocabulary value with an invalid_value warning', () => {
+    const layer = normalize({ side_agent: 'gemini' });
+
+    expect(layer).toEqual({
+      values: {},
+      warnings: ['invalid_value:side_agent']
+    });
+  });
+
+  test('refuses an out-of-vocabulary value on the write path', () => {
+    const result = validate({ side_agent: 'gemini' });
+
+    expect(result).toEqual({
+      ok: false,
+      reason: 'invalid value for side_agent: gemini'
+    });
+  });
+
+  test.each(['claude', 'codex', 'agy'])(
+    'stores %s and reads the same value back',
+    (value) => {
+      const result = validate({ side_agent: value });
+      const stored = mergeSessionDefaults(
+        { schema: 1 },
+        result.ok ? result.patch : {}
+      );
+
+      const layer = normalize(stored);
+
+      expect(layer.values).toEqual({ side_agent: value });
+    }
+  );
+
+  test('removes the side_agent key when the empty choice is saved', () => {
+    const result = validate({ side_agent: '' });
+    const stored = mergeSessionDefaults(
+      { schema: 1, side_agent: 'agy', impl_speed: 'fast' },
+      result.ok ? result.patch : {}
+    );
+
+    expect(stored).toEqual({ schema: 1, impl_speed: 'fast' });
+  });
+
+  test('preserves a stored side_agent while saving another key', () => {
+    const result = validate({ impl_speed: 'fast' });
+    const stored = mergeSessionDefaults(
+      { schema: 1, side_agent: 'codex' },
+      result.ok ? result.patch : {}
+    );
+
+    expect(normalize(stored).values).toEqual({
+      side_agent: 'codex',
+      impl_speed: 'fast'
+    });
+  });
+});

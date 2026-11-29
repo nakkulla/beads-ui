@@ -1086,7 +1086,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     ]).toEqual(['2', '1', 'main', true, true]);
   });
 
-  test('orders the groups as 동시 실행, main 동기화, 저장소 작업, 저장만 된 값', async () => {
+  test('orders the groups as 동시 실행, main 동기화, 옆 창, 저장소 작업, 저장만 된 값', async () => {
     const { root } = await openRepoTab({
       transport: kvTransport({ workflow_mode: 'fast_track' })
     });
@@ -1098,7 +1098,13 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
         ),
         (node) => node.childNodes[0]?.textContent?.trim()
       )
-    ).toEqual(['동시 실행', 'main 동기화', '저장소 작업', '저장만 된 값']);
+    ).toEqual([
+      '동시 실행',
+      'main 동기화',
+      '옆 창',
+      '저장소 작업',
+      '저장만 된 값'
+    ]);
   });
 
   test('shows the declared script paths as text with no dead button', async () => {
@@ -1333,6 +1339,154 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     expect(payloadsOf(transport, 'set-session-defaults')).toEqual([
       { values: { base_sync_accept_local_commits: null }, root_dir: REPO_B }
     ]);
+  });
+
+  test('lands a main 동기화 choice made back to the stored value while a write is pending', async () => {
+    /** @type {Array<() => void>} */
+    const pending = [];
+    const kv = kvTransport({});
+    const transport = vi.fn(
+      async (/** @type {string} */ type, /** @type {any} */ payload) => {
+        if (type === 'set-session-defaults') {
+          await new Promise((resolve) => pending.push(() => resolve(null)));
+        }
+        return kv(type, payload);
+      }
+    );
+    const { root } = await openRepoTab({ transport });
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="main-sync-choice"][data-value="true"]')
+    ).click();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="main-sync-choice"][data-value="false"]')
+    ).click();
+    for (let round = 0; round < 2; round += 1) {
+      await settle();
+      pending.shift()?.();
+      await settle();
+    }
+
+    expect(payloadsOf(transport, 'set-session-defaults')).toEqual([
+      { values: { base_sync_accept_local_commits: true }, root_dir: REPO_B },
+      { values: { base_sync_accept_local_commits: null }, root_dir: REPO_B }
+    ]);
+  });
+
+  test('selects the stored side_agent in the 옆 창 row', async () => {
+    const { root } = await openRepoTab({
+      transport: kvTransport({ side_agent: 'codex' })
+    });
+
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    expect([select.value, Array.from(select.options, (o) => o.value)]).toEqual([
+      'codex',
+      ['', 'claude', 'codex', 'agy']
+    ]);
+  });
+
+  test('shows the default rule while no side_agent is stored', async () => {
+    const { root } = await openRepoTab({ transport: kvTransport({}) });
+
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    expect([
+      select.value,
+      select.selectedOptions[0]?.textContent?.trim()
+    ]).toEqual(['', '기본 규칙(다른 런타임)']);
+  });
+
+  test('sends only the chosen side_agent in the save request', async () => {
+    const transport = kvTransport({ base_sync_accept_local_commits: true });
+    const { root } = await openRepoTab({ transport });
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    select.value = 'agy';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(payloadsOf(transport, 'set-session-defaults')).toEqual([
+      { values: { side_agent: 'agy' }, root_dir: REPO_B }
+    ]);
+  });
+
+  test('sends the default rule choice as the side_agent deletion', async () => {
+    const transport = kvTransport({ side_agent: 'claude' });
+    const { root } = await openRepoTab({ transport });
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    select.value = '';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(payloadsOf(transport, 'set-session-defaults')).toEqual([
+      { values: { side_agent: null }, root_dir: REPO_B }
+    ]);
+  });
+
+  test('lands a side_agent choice made back to the stored value while a write is pending', async () => {
+    /** @type {Array<() => void>} */
+    const pending = [];
+    const kv = kvTransport({ side_agent: 'claude' });
+    const transport = vi.fn(
+      async (/** @type {string} */ type, /** @type {any} */ payload) => {
+        if (type === 'set-session-defaults') {
+          await new Promise((resolve) => pending.push(() => resolve(null)));
+        }
+        return kv(type, payload);
+      }
+    );
+    const { root } = await openRepoTab({ transport });
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    select.value = 'codex';
+    select.dispatchEvent(new Event('change'));
+    select.value = 'claude';
+    select.dispatchEvent(new Event('change'));
+    for (let round = 0; round < 2; round += 1) {
+      await settle();
+      pending.shift()?.();
+      await settle();
+    }
+
+    expect(payloadsOf(transport, 'set-session-defaults')).toEqual([
+      { values: { side_agent: 'codex' }, root_dir: REPO_B },
+      { values: { side_agent: 'claude' }, root_dir: REPO_B }
+    ]);
+  });
+
+  test('puts a refused side_agent choice back to the stored value', async () => {
+    const kv = kvTransport({ side_agent: 'claude' });
+    const transport = vi.fn(
+      async (/** @type {string} */ type, /** @type {any} */ payload) => {
+        if (type === 'set-session-defaults') {
+          throw new Error('refused');
+        }
+        return kv(type, payload);
+      }
+    );
+    const { root } = await openRepoTab({ transport });
+    const select = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="side-agent-select"]')
+    );
+
+    select.value = 'agy';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+    await settle();
+
+    expect(select.value).toBe('claude');
   });
 
   test('draws no stored-only group while nothing is stored', async () => {

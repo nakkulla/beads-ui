@@ -237,21 +237,26 @@ describe('session key lists', () => {
     expect(WORKSPACE_KV_KEYS[0]).toBe('workflow_mode');
   });
 
-  test('drops impl_dispatch from the twenty-three workspace kv keys', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(23);
+  test('drops impl_dispatch from the twenty-four workspace kv keys', () => {
+    expect(WORKSPACE_KV_KEYS).toHaveLength(24);
 
     expect(WORKSPACE_KV_KEYS).not.toContain('impl_dispatch');
   });
 
   test('mirrors the quick_fix kv block after the per-bead keys', () => {
-    expect(WORKSPACE_KV_KEYS.slice(-9)).toEqual([
+    expect(WORKSPACE_KV_KEYS.slice(-10)).toEqual([
       ...QUICK_FIX_KV_KEYS,
-      'base_sync_accept_local_commits'
+      'base_sync_accept_local_commits',
+      'side_agent'
     ]);
   });
 
   test('keeps the kv-only keys out of both preset profiles', () => {
-    for (const key of ['bdui_url', 'base_sync_accept_local_commits']) {
+    for (const key of [
+      'bdui_url',
+      'base_sync_accept_local_commits',
+      'side_agent'
+    ]) {
       expect(GENERAL_PRESET_KEYS).not.toContain(key);
       expect(GENERAL_PRESET_KV_KEYS).not.toContain(key);
       expect(QUICK_FIX_PRESET_KEYS).not.toContain(key);
@@ -682,7 +687,8 @@ describe('buildPresetDiff', () => {
       'plan_review_effort',
       'plan_review_speed',
       ...QUICK_FIX_KV_KEYS,
-      'base_sync_accept_local_commits'
+      'base_sync_accept_local_commits',
+      'side_agent'
     ]);
   });
 
