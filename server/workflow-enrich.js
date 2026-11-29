@@ -1945,7 +1945,8 @@ function mergeStage(md, status) {
  * @property {import('./worker/quick-fix-handoff.js').QuickFixHandoffState} [quick_fix_review]
  * The pinned quick_fix self-review projection's verdict for this issue; its
  * `adr` (present only when the body has an ADR candidate section) is the `ADR`
- * card chip material (UI-yylj). Absent
+ * card chip material (UI-yylj); its `source` (`user`·`auto`) tells a person's
+ * approval from an automatic one (UI-wzmef). Absent
  * (key and all) whenever the judgement does not apply — `metadata.route` is not
  * the `quick_fix` pin — so a missing key never reads as a negative verdict.
  * `missing` holds canonical projection tokens verbatim, never translated:

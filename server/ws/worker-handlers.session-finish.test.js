@@ -510,14 +510,14 @@ describe('session finish block', () => {
       .digest('hex');
 
     expect(digest).toBe(
-      '010bb2ace90414e99a93d0d0961c056fb3b137d2d2ae00adf5bd823a7d4ef067'
+      '85eea16c975fc8965c365da72410c82c79cb5ce1ea2e14403c7a2b888c0256e5'
     );
   });
 
   test('carries no trailing newline', () => {
     const bytes = Buffer.byteLength(SESSION_FINISH_BLOCK, 'utf8');
 
-    expect(bytes).toBe(1251);
+    expect(bytes).toBe(1373);
     expect(SESSION_FINISH_BLOCK.endsWith('\n')).toBe(false);
   });
 

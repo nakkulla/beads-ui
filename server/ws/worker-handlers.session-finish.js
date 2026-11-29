@@ -27,7 +27,7 @@ export const SESSION_FINISH_BLOCK = [
   '3. 이 Bead의 route가 정한 Finish 절차를 남은 데부터 끝까지 진행한다. PR로 전달하는 route는 PR 전달까지다.',
   '4. 대상 Bead 하나만 마감한다. 이 세션이 잡은 다른 Bead는 건드리지 않는다.',
   '',
-  '이 입력이 근거가 되지 않는 것: `impl_entry`·`plan_approval`·`adr_approval`·리뷰어 선택·머지·폐기. 그런 답이 필요하거나 하드 스톱에 걸리면 필요한 것을 한 줄로 묻고 턴을 끝낸다.'
+  '이 입력이 근거가 되지 않는 것: `impl_entry`·`plan_approval`·`adr_approval`의 `user@`·리뷰어 선택·머지·폐기. quick_fix ADR 절의 `auto@`는 이 세션이 도우미로 쓴다(`execution-quick-fix.md` `### ADR actions`). 그런 답이 필요하거나 하드 스톱에 걸리면 필요한 것을 한 줄로 묻고 턴을 끝낸다.'
 ].join('\n');
 
 /** Time the hub gets to read one session state. */

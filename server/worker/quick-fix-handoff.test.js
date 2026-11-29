@@ -112,7 +112,7 @@ describe('loadQuickFixHandoff', () => {
     expect(first).toMatchObject({
       supported: true,
       schema_version: 1,
-      source_commit: '02913b517c58dd9747f565be785dcf50bfebb992'
+      source_commit: '279932417a0f013ad948cba1766f89c0735c0d53'
     });
     expect(first.rules?.quick_fix_handoff.receipt.key).toBe('quick_fix_review');
     expect(second).toBe(first);
@@ -365,6 +365,33 @@ describe('ADR candidate section approval', () => {
     expect(adr?.state).toBe(state);
   });
 
+  test('judges an auto@ value with the current digest as approved by auto', () => {
+    const adr = judgeAdrApproval({
+      description: ADR_BODY('- 승인 기록은 화면 통로에서만 쓴다 → ADR\n'),
+      metadata: { route: 'quick_fix', adr_approval: 'auto@283f1b8707c5' }
+    });
+
+    expect(adr).toMatchObject({ state: 'approved', source: 'auto' });
+  });
+
+  test('judges a user@ value with the current digest as approved by user', () => {
+    const adr = judgeAdrApproval({
+      description: ADR_BODY('- 승인 기록은 화면 통로에서만 쓴다 → ADR\n'),
+      metadata: { route: 'quick_fix', adr_approval: 'user@283f1b8707c5' }
+    });
+
+    expect(adr).toMatchObject({ state: 'approved', source: 'user' });
+  });
+
+  test('judges an auto@ value with another digest as stale by auto', () => {
+    const adr = judgeAdrApproval({
+      description: ADR_BODY('- 승인 기록은 화면 통로에서만 쓴다 → ADR\n'),
+      metadata: { route: 'quick_fix', adr_approval: 'auto@000000000000' }
+    });
+
+    expect(adr).toMatchObject({ state: 'stale', source: 'auto' });
+  });
+
   test('reports two sections as missing with no digest', () => {
     const adr = judgeAdrApproval({
       description: ADR_BODY('- 하나\n\n## 결정 (ADR 후보)\n- 둘\n'),
@@ -397,7 +424,8 @@ describe('ADR candidate section approval', () => {
       state: 'stale',
       count: 1,
       digest: '283f1b8707c5',
-      section: '## 결정 (ADR 후보)\n- 승인 기록은 화면 통로에서만 쓴다 → ADR'
+      section: '## 결정 (ADR 후보)\n- 승인 기록은 화면 통로에서만 쓴다 → ADR',
+      source: 'user'
     });
   });
 });

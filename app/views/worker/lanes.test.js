@@ -5321,6 +5321,56 @@ describe('ADR 승인 칩 (UI-yylj)', () => {
     expect(chip.classList.contains(`worker-card__adr--${state}`)).toBe(true);
   });
 
+  test.each([
+    ['approved', 'auto', 'ADR 자동 승인'],
+    ['approved', 'user', 'ADR 승인됨'],
+    ['stale', 'auto', 'ADR 승인 낡음']
+  ])('draws the %s state from a %s value as %s', (state, source, label) => {
+    const card = renderCandidate({
+      workflow: workflowWith({
+        state,
+        count: 1,
+        digest: '283f1b8707c5',
+        section: SECTION,
+        source
+      })
+    });
+    const chip = /** @type {HTMLElement} */ (
+      card.querySelector('.worker-card__adr')
+    );
+
+    expect(chip.textContent?.trim()).toBe(label);
+    expect(chip.classList.contains(`worker-card__adr--${state}`)).toBe(true);
+  });
+
+  test('titles the auto-approved popup with the chip sentence', () => {
+    const item = /** @type {any} */ ({
+      workflow: workflowWith({
+        state: 'approved',
+        count: 1,
+        digest: '283f1b8707c5',
+        section: SECTION,
+        source: 'auto'
+      })
+    });
+    const mount = document.createElement('div');
+    const chip = /** @type {HTMLElement} */ (
+      renderCandidate({ workflow: item.workflow }).querySelector(
+        '.worker-card__adr'
+      )
+    );
+
+    const popover = judgementPopoverOf(item, (key) => key === 'adr');
+    render(chipPopoverTemplate(/** @type {any} */ (popover?.content)), mount);
+
+    expect(mount.querySelector('.chip-popover__title')?.textContent).toBe(
+      'ADR 후보 절이 자동 승인되었고 지금 본문과 일치합니다'
+    );
+    expect(chip.getAttribute('title')).toBe(
+      'ADR 후보 절이 자동 승인되었고 지금 본문과 일치합니다'
+    );
+  });
+
   test('draws no chip when the body has no ADR candidate section', () => {
     const card = renderCandidate({ workflow: workflowWith(undefined) });
 

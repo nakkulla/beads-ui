@@ -585,6 +585,22 @@ test.each([
   expect(writes).toEqual([]);
 });
 
+test('keeps a valid auto@ approval unrewritten on an on-screen placement', async () => {
+  const writes = fakeApprovalBd({
+    'UI-a': { description: ADR_SECTION, adr_approval: `auto@${ADR_DIGEST}` }
+  });
+
+  await placeBeadInQueue(WS, {
+    bead_id: 'UI-a',
+    expected_revision: 0,
+    ui_placement: true
+  });
+  await settled();
+
+  expect(writes).toEqual([]);
+  expect(fake_bd.metadata['UI-a'].adr_approval).toBe(`auto@${ADR_DIGEST}`);
+});
+
 test('keeps the placement outcome and releases the hold when bd fails', async () => {
   fakeApprovalBd({ 'UI-a': { description: ADR_SECTION } }, { fail: true });
 

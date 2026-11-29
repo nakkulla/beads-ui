@@ -17,16 +17,17 @@ import {
 } from './direction-inquiry.js';
 
 /**
- * Digest of the fenced `text` block under `## Worker 세션 대화` in dotfiles
- * `src/shared/skills/flow/workflow/references/execution-common.md` at commit
- * `b4b89d8d5f727133cff838aa250524b5061958f4` (UI-19sj),
- * taken over the block's inner content WITHOUT a trailing newline (19508
+ * Digest of the fenced `text` block in dotfiles
+ * `src/shared/skills/flow/workflow/references/worker-conversation-entry.md`
+ * (the `## Worker 세션 대화` entry block) at commit
+ * `279932417a0f013ad948cba1766f89c0735c0d53` (UI-wzmef),
+ * taken over the block's inner content WITHOUT a trailing newline (16440
  * bytes). The two repositories are deliberately NOT compared at runtime: the
  * Worker `[verify]` checkout has no dotfiles path, so a cross-repo read would
  * be a test that never runs.
  */
 const ENTRY_BLOCK_DIGEST =
-  '64a401cb976bad5a3d8ddbb96e69fe66533b864dccbba92a1f8fbbbbbcf43c53';
+  '44193edbb30a41bcad2eecd6822dfa781da5f86fa00963679363ed7968702fa8';
 
 const BEAD = 'UI-7uid';
 const AWAITING = 'spec_review_stale:revise';
@@ -391,8 +392,14 @@ describe('direction-inquiry entry block', () => {
   test('carries no trailing newline', () => {
     const bytes = Buffer.byteLength(CONVERSATION_ENTRY_BLOCK, 'utf8');
 
-    expect(bytes).toBe(19508);
+    expect(bytes).toBe(16440);
     expect(CONVERSATION_ENTRY_BLOCK.endsWith('\n')).toBe(false);
+  });
+
+  test('carries no ADR section approval clause', () => {
+    const block = CONVERSATION_ENTRY_BLOCK;
+
+    expect(block).not.toContain('adr_approval');
   });
 
   test('fills the conversation reason in the opening, the reason line, and step 2', () => {

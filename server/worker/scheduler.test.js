@@ -36249,7 +36249,13 @@ describe('quick_fix self-review dispatch block (UI-r7or §6)', () => {
         state: 'reviewed',
         missing: ['adr_approval_missing'],
         digest: '8c1d40ffab52',
-        adr: { state: 'missing', count: 1, digest: 'aaaaaaaaaaaa', section: '' }
+        adr: {
+          state: 'missing',
+          count: 1,
+          digest: 'aaaaaaaaaaaa',
+          section: '',
+          source: null
+        }
       },
       RECEIPT
     );
@@ -36276,7 +36282,8 @@ describe('quick_fix self-review dispatch block (UI-r7or §6)', () => {
             state: 'approved',
             count: 1,
             digest: 'aaaaaaaaaaaa',
-            section: ''
+            section: '',
+            source: 'user'
           }
         },
         RECEIPT
@@ -36411,6 +36418,79 @@ describe('quick_fix self-review dispatch block (UI-r7or §6)', () => {
     expect(prompt).toContain('reviewed quick_fix_review 관측');
     expect(prompt).toContain('누락: adr_approval_missing');
   });
+
+  /**
+   * A body with one ADR candidate section and the `auto@` value of its
+   * current section digest (UI-wzmef).
+   */
+  function autoApprovedInputs() {
+    const description = BODY.replace(
+      '## scope',
+      '## 결정 (ADR 후보)\n- 칩 자리는 슬롯 1이다 → ADR\n\n## scope'
+    );
+    const judged = judgeQuickFixHandoff({
+      description,
+      issue_type: 'task',
+      metadata: { route: 'quick_fix' }
+    });
+    return {
+      description,
+      body_digest: judged?.digest,
+      adr_approval: `auto@${judged?.adr?.digest}`
+    };
+  }
+
+  test('leaves a reviewed quick_fix with a valid auto@ approval on the default prompt', async () => {
+    const inputs = autoApprovedInputs();
+    const env = setup({
+      config: {
+        S1: quickFixBead({
+          description: inputs.description,
+          adr_approval: inputs.adr_approval,
+          quick_fix_review: `self@${inputs.body_digest}`
+        })
+      },
+      slots: 1,
+      admission: { validate: vi.fn(async () => ({ ok: true })) }
+    });
+    seedQueue(env.store, ['S1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnedBead('S1').prompt).toBeUndefined();
+  });
+
+  test.each([
+    ['stale', RECEIPT],
+    ['unreviewed', undefined]
+  ])(
+    'keeps ADR approval tokens off the 누락 line of a %s quick_fix with a valid auto@ approval',
+    async (state, quick_fix_review) => {
+      const inputs = autoApprovedInputs();
+      const env = setup({
+        config: {
+          S1: quickFixBead({
+            description: inputs.description,
+            adr_approval: inputs.adr_approval,
+            quick_fix_review
+          })
+        },
+        slots: 1,
+        admission: { validate: vi.fn(async () => ({ ok: true })) }
+      });
+      seedQueue(env.store, ['S1']);
+
+      await env.scheduler.tick(WS);
+
+      const prompt = String(env.runner.spawnedBead('S1').prompt);
+      const missing_line =
+        prompt.split('\n').find((line) => line.startsWith('누락: ')) ?? '';
+      expect(prompt).toContain(`${state} quick_fix_review 관측`);
+      expect(missing_line).toMatch(/^누락: /);
+      expect(missing_line).not.toContain('adr_approval_missing');
+      expect(missing_line).not.toContain('adr_approval_stale');
+    }
+  );
 
   test('skips a row whose placement approval record is still in flight', async () => {
     const env = setup({

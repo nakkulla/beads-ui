@@ -122,6 +122,8 @@ const FENCE = '```';
  * @property {string|null} digest Current section digest, null unless
  * `count` is 1.
  * @property {string} section Heading and body of every section, as written.
+ * @property {string|null} source Prefix before `@` of a value the pinned
+ * `format_regex` accepts (`user` or `auto`); null when the state is `missing`.
  */
 /**
  * @typedef {Object} QuickFixHandoffState
@@ -756,6 +758,7 @@ function adrApprovalUsable(rule) {
  * no section. A port of `check-quick-fix-handoff.py` `adr_approval_state` over
  * `check-adr-candidates.py` `approval_problem`: a section count other than 1
  * or an absent/malformed value is `missing`, a digest mismatch is `stale`.
+ * `source` carries who wrote an accepted value (`user@` · `auto@`).
  *
  * @param {string} text
  * @param {unknown} value
@@ -775,19 +778,26 @@ function adrApprovalState(text, value, rule) {
     .map((entry) => [entry.heading, ...entry.body].join('\n').trimEnd())
     .join('\n\n');
   if (sections.length !== 1) {
-    return { state: 'missing', count: sections.length, digest: null, section };
+    return {
+      state: 'missing',
+      count: sections.length,
+      digest: null,
+      section,
+      source: null
+    };
   }
   const digest = adrSectionDigest(sections[0].body);
   // Python `$` also matches before one trailing newline.
   const approved = typeof value === 'string' ? value.replace(/\n$/, '') : null;
   if (approved === null || !new RegExp(rule.format_regex).test(approved)) {
-    return { state: 'missing', count: 1, digest, section };
+    return { state: 'missing', count: 1, digest, section, source: null };
   }
   const state =
     approved.slice(approved.lastIndexOf('@') + 1) === digest
       ? 'approved'
       : 'stale';
-  return { state, count: 1, digest, section };
+  const source = approved.slice(0, approved.indexOf('@'));
+  return { state, count: 1, digest, section, source };
 }
 
 /**
