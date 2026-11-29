@@ -1257,8 +1257,8 @@ const ADR_AUTO_APPROVED_TEXT = {
 };
 
 /**
- * The chip label and sentence of one verdict; the chip and its 판정 팝업 both
- * read this so they never disagree (UI-wzmef).
+ * The chip label and hover sentence of one verdict (UI-wzmef); the 판정 팝업
+ * title keeps the per-state sentence.
  *
  * @param {AdrApprovalView} adr
  * @returns {{ label: string, sentence: string }}
@@ -5615,7 +5615,7 @@ export function judgementPopoverContent(item, chip_key, plan_context) {
       return null;
     }
     return {
-      title: adrApprovalTextOf(adr).sentence,
+      title: ADR_APPROVAL_TEXT[adr.state].sentence,
       // The whole section as one block, blank lines and indentation kept.
       lines: [
         {

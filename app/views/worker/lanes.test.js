@@ -5343,7 +5343,7 @@ describe('ADR 승인 칩 (UI-yylj)', () => {
     expect(chip.classList.contains(`worker-card__adr--${state}`)).toBe(true);
   });
 
-  test('titles the auto-approved popup with the chip sentence', () => {
+  test('keeps the approved popup title on an auto-approved verdict', () => {
     const item = /** @type {any} */ ({
       workflow: workflowWith({
         state: 'approved',
@@ -5364,7 +5364,7 @@ describe('ADR 승인 칩 (UI-yylj)', () => {
     render(chipPopoverTemplate(/** @type {any} */ (popover?.content)), mount);
 
     expect(mount.querySelector('.chip-popover__title')?.textContent).toBe(
-      'ADR 후보 절이 자동 승인되었고 지금 본문과 일치합니다'
+      'ADR 후보 절 승인이 지금 본문과 일치합니다'
     );
     expect(chip.getAttribute('title')).toBe(
       'ADR 후보 절이 자동 승인되었고 지금 본문과 일치합니다'
