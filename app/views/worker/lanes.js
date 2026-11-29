@@ -1247,6 +1247,30 @@ const ADR_APPROVAL_TEXT = {
 };
 
 /**
+ * The ADR 승인 칩 text of an `approved` verdict whose value is `auto@` (UI-wzmef).
+ *
+ * @type {Readonly<{ label: string, sentence: string }>}
+ */
+const ADR_AUTO_APPROVED_TEXT = {
+  label: 'ADR 자동 승인',
+  sentence: 'ADR 후보 절이 자동 승인되었고 지금 본문과 일치합니다'
+};
+
+/**
+ * The chip label and hover sentence of one verdict (UI-wzmef); the 판정 팝업
+ * title keeps the per-state sentence.
+ *
+ * @param {AdrApprovalView} adr
+ * @returns {{ label: string, sentence: string }}
+ */
+function adrApprovalTextOf(adr) {
+  if (adr.state === 'approved' && adr.source === 'auto') {
+    return ADR_AUTO_APPROVED_TEXT;
+  }
+  return ADR_APPROVAL_TEXT[adr.state];
+}
+
+/**
  * The `adr` material of a card, or `null` when there is nothing to draw.
  *
  * @param {MiniItem['workflow']} workflow
@@ -1262,8 +1286,9 @@ function adrApprovalOf(workflow) {
 
 /**
  * The `ADR` 속성 칩 (UI-yylj) — a `quick_fix` Bead whose body carries a
- * `## …결정 (ADR 후보)` section shows whether a person approved that section:
- * `ADR 승인됨` · `ADR 승인 필요` · `ADR 승인 낡음`. Material is the server's
+ * `## …결정 (ADR 후보)` section shows whether that section is approved:
+ * `ADR 승인됨` (a person, `user@`) · `ADR 자동 승인` (`auto@`, UI-wzmef) ·
+ * `ADR 승인 필요` · `ADR 승인 낡음`. Material is the server's
  * handoff judgement (`workflow.quick_fix_review.adr`), so the dispatch prompt's
  * `누락:` line and this chip read one judgement. Without a section the server
  * sends no `adr` and nothing is drawn (fail-quiet). Click opens the shared 판정
@@ -1279,7 +1304,7 @@ export function adrApprovalChipTemplate(workflow, open = false) {
   if (!adr) {
     return '';
   }
-  const text = ADR_APPROVAL_TEXT[adr.state];
+  const text = adrApprovalTextOf(adr);
   return html`<button
     type="button"
     class="ui-chip ctl-chip judgement-chip worker-card__adr worker-card__adr--${adr.state}"
@@ -2381,6 +2406,8 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {number} count
  * @property {string|null} digest
  * @property {string} section
+ * @property {string|null} [source] Who wrote an accepted value (`user`·`auto`,
+ * UI-wzmef); null when the state is `missing`.
  */
 
 /**

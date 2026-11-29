@@ -24,11 +24,11 @@ import {
 
 /**
  * The dotfiles entry block digest the failure conversation opens with
- * (`b4b89d8d5f727133cff838aa250524b5061958f4`, 19508 bytes without a trailing
- * newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
+ * (`worker-conversation-entry.md` at `279932417a0f013ad948cba1766f89c0735c0d53`,
+ * 16440 bytes without a trailing newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
  */
 const ENTRY_BLOCK_DIGEST =
-  '64a401cb976bad5a3d8ddbb96e69fe66533b864dccbba92a1f8fbbbbbcf43c53';
+  '44193edbb30a41bcad2eecd6822dfa781da5f86fa00963679363ed7968702fa8';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';

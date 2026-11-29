@@ -287,11 +287,14 @@ Bead의 slot 6에는 `[스펙 작성 세션]`을 두며, B에 살아 있는 대�
 | 7 시각 | 언제 것인가 | `생성` · `수정` |
 
 **정정(UI-yylj).** 슬롯 1 Bead 속성 칩에 `ADR` 승인 칩을 더한다 — `quick_fix`
-self-review 칩 바로 뒤, 모든 변형·두 탭. 상태는 `ADR 승인됨`·`ADR 승인 필요`·
-`ADR 승인 낡음` 셋이고 재료는 서버 인계 판정의 `quick_fix_review.adr`이다.
+self-review 칩 바로 뒤, 모든 변형·두 탭. 상태는 `ADR 승인됨`·`ADR 자동 승인`·
+`ADR 승인 필요`·`ADR 승인 낡음` 넷이고 재료는 서버 인계 판정의 `quick_fix_review.adr`이다.
 본문에 `## …결정 (ADR 후보)` 절이 없으면 그리지 않는다(fail-quiet). 클릭은
 self-review 칩과 같은 판정 팝업으로 상태 한 줄과 절 전문을 보인다. 1번인 이유는
 self-review 칩과 같다: 이 카드의 상태이고 admission을 막지 않는다.
+
+**정정(UI-wzmef).** 승인 값이 `auto@`인 `approved`는 `ADR 자동 승인`으로
+그린다(같은 색, 다른 문구). 출처는 판정 결과의 `source`(`user`·`auto`)다.
 
 **정정(UI-atot).** 내려온 구현 attempt의 `[폐기]`는 후보 카드와 직렬 레인 점유
 ghost 행의 슬롯 6에 둔다. 서버가 보존된 attempt ID 또는 활성 폐기 작업을 제공할
