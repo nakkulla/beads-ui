@@ -73,6 +73,7 @@ afterEach(() => {
  *   baseSync?: { syncBase: (target_base: string, candidate_sha?: string|null) => Promise<any> },
  *   readMetadataThrows?: boolean,
  *   tier?: string,
+ *   hygieneKind?: string,
  *   checkProtectedPaths?: (input: { paths: string[], rig: string }) => Promise<any>,
  *   diffByRange?: Record<string, { code?: number, stdout?: string }>,
  *   foreign?: {
@@ -218,9 +219,18 @@ function makeLanding(options = {}) {
         ...(Object.hasOwn(options, 'closeReason')
           ? { close_reason: options.closeReason }
           : {}),
-        ...(options.tier === undefined
+        ...(options.tier === undefined && options.hygieneKind === undefined
           ? {}
-          : { metadata: { self_improvement_tier: options.tier } })
+          : {
+              metadata: {
+                ...(options.tier === undefined
+                  ? {}
+                  : { self_improvement_tier: options.tier }),
+                ...(options.hygieneKind === undefined
+                  ? {}
+                  : { hygiene_kind: options.hygieneKind })
+              }
+            })
       };
     }),
     setStatus: vi.fn(async (bead_id, status) => {
@@ -539,6 +549,27 @@ test.each([
     repo: REPO,
     bead_id: BEAD,
     close_kind
+  });
+});
+
+test('hands a hygiene close its reason for the notifier to judge', async () => {
+  const quickfixLanded = vi.fn(async () => {});
+  const { landing } = makeLanding({
+    status: 'closed',
+    closeReason: 'no-delta: 자동 마감 — 실행 항목 없음 (관찰 3·수정 실패 0)',
+    hygieneKind: 'inspection',
+    notifier: { quickfixLanded }
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toEqual({ ok: true });
+  expect(quickfixLanded).toHaveBeenCalledWith({
+    repo: REPO,
+    bead_id: BEAD,
+    close_kind: 'no-delta',
+    hygiene: true,
+    close_reason: 'no-delta: 자동 마감 — 실행 항목 없음 (관찰 3·수정 실패 0)'
   });
 });
 

@@ -1018,6 +1018,58 @@ describe('worker/notify argv assembly', () => {
   });
 });
 
+describe('worker/notify hygiene quiet pushes (dotfiles-yn6rw)', () => {
+  test('sends no start push for a hygiene bead', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.attemptStarted({
+      bead_id: 'UI-1',
+      title: '정리',
+      hygiene: true
+    });
+
+    expect(spawn.calls).toHaveLength(0);
+  });
+
+  test('sends the start push for a bead without hygiene', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.attemptStarted({ bead_id: 'UI-1', title: '정리' });
+
+    expect(spawn.calls).toHaveLength(1);
+  });
+
+  test('sends no close push for an idle hygiene close', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.quickfixLanded({
+      bead_id: 'UI-1',
+      close_kind: 'no-delta',
+      hygiene: true,
+      close_reason: 'no-delta: 자동 마감 — 실행 항목 없음 (관찰 3·수정 실패 0)'
+    });
+
+    expect(spawn.calls).toHaveLength(0);
+  });
+
+  test('sends the close push for a hygiene close with another reason', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.quickfixLanded({
+      bead_id: 'UI-1',
+      close_kind: 'no-delta',
+      hygiene: true,
+      close_reason: 'no-delta: dotfiles-x1'
+    });
+
+    expect(spawn.calls).toHaveLength(1);
+  });
+});
+
 describe('worker/notify bead title lookup (UI-vb0t)', () => {
   test('reads the bead title for a launch the caller could not name', async () => {
     const spawn = makeFakeSpawn();

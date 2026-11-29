@@ -881,6 +881,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {'worker'|'session'} [exec_lane] - How this Bead's dispatch runs
  * (UI-lbm5 §4.1), judged by the shared `execLaneOf` from the same issue
  * observation; `session` launches an interactive session-lane window.
+ * @property {boolean} [hygiene] - The issue carries a non-empty `hygiene_kind`
+ * metadata marker; its attempt start is not pushed (dotfiles-yn6rw).
  * @property {string|null} [applied_exec_preset] - The preset id this issue's
  * pins came from, or null. Read by `dispatchPreset` so an attempt is recorded
  * under the preset the ISSUE carried rather than the workspace record.
@@ -17319,6 +17321,7 @@ export function createScheduler(deps) {
         // Only the FIRST dispatch holds a bead snapshot, so only it can name the
         // bead in the start push; a resume/conflict relaunch pushes without one.
         title: snap.title ?? null,
+        hygiene: final_snap.hygiene === true,
         launch_kind: stale_context ? 'stale_work_continue' : 'dispatch',
         // The adapter reads only `id`/`prompt`; the plan-receipt fields the
         // retired runner guard needed are no longer carried (worker-phase1 §4).
@@ -18406,6 +18409,7 @@ export function createScheduler(deps) {
       notifyLifecycle('attemptStarted', {
         bead_id,
         title: input.title ?? null,
+        ...(input.hygiene === true ? { hygiene: true } : {}),
         runner: runner_name,
         model,
         effort,
@@ -18471,6 +18475,7 @@ export function createScheduler(deps) {
    *   wt_path: string,
    *   spawnBead: any,
    *   title?: string|null,
+   *   hygiene?: boolean,
    *   launch_kind?: 'dispatch'|'stale_work_continue'|'resume'|'conversation_return'|'conflict'|'disposition'|'review',
    *   conversation_decision?: string|null,
    *   resume_session_id?: string|null,
@@ -18890,6 +18895,7 @@ export function createScheduler(deps) {
       notifyLifecycle('attemptStarted', {
         bead_id,
         title: input.title ?? null,
+        ...(input.hygiene === true ? { hygiene: true } : {}),
         runner: runner_name,
         model,
         effort,
@@ -20437,6 +20443,7 @@ export function createScheduler(deps) {
       prior_wf,
       stamped_keys,
       wt_path: prepared_worktree.path,
+      hygiene: snap.hygiene === true,
       launch_kind: conversation
         ? /** @type {const} */ ('conversation_return')
         : /** @type {const} */ ('resume'),
@@ -22791,6 +22798,7 @@ export function createScheduler(deps) {
       stamped_keys,
       wt_path: conflict_wt_path,
       attempt_facts: conflict_facts,
+      hygiene: snap.hygiene === true,
       launch_kind: 'conflict',
       // A FORK of the bead's own interactive session when one qualified, else
       // the fresh session this path has always opened. The two values move
@@ -24035,6 +24043,7 @@ export function createScheduler(deps) {
       stamped_keys,
       wt_path,
       attempt_facts: relaunch_facts,
+      hygiene: bead_snapshot.hygiene === true,
       auto_resume_origin: options.auto_resume_origin,
       provider_wait_resume:
         options.auto_resume_kind === 'provider_wait'
@@ -24583,6 +24592,7 @@ export function createScheduler(deps) {
         typeof deps.worktree.pathFor === 'function'
           ? deps.worktree.pathFor(wt_repo, bead_id)
           : wt_repo,
+      hygiene: snap.hygiene === true,
       launch_kind: 'review',
       resume_session_id,
       spawnBead: {

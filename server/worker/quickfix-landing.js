@@ -155,6 +155,24 @@ function isSelfImprovementAuto(issue) {
 }
 
 /**
+ * Whether the bead carries a non-empty `hygiene_kind` metadata marker — the
+ * self-improvement hygiene session's Bead, whose idle close the notifier keeps
+ * quiet (dotfiles-yn6rw).
+ *
+ * @param {Record<string, any>} issue
+ * @returns {boolean}
+ */
+function isHygieneBead(issue) {
+  const metadata = issue.metadata;
+  return (
+    metadata !== null &&
+    typeof metadata === 'object' &&
+    typeof metadata.hygiene_kind === 'string' &&
+    metadata.hygiene_kind.trim().length > 0
+  );
+}
+
+/**
  * The four contract failures named by design §11 are the central cases. The
  * remaining values distinguish an unobservable judgment from the exact lower
  * settlement step that failed, instead of reporting false success.
@@ -294,7 +312,7 @@ export function createQuickfixLanding(deps) {
    * Announce only a newly durable terminal success. The notifier is no-throw by
    * contract; this guard also protects settlement from a broken injected fake.
    *
-   * @param {{ bead_id: string, head_sha?: string|null, close_kind?: string|null, self_improvement?: SelfImprovementFacts }} input
+   * @param {{ bead_id: string, head_sha?: string|null, close_kind?: string|null, close_reason?: string, hygiene?: boolean, self_improvement?: SelfImprovementFacts }} input
    */
   async function announceLanded(input) {
     if (!notifier || typeof notifier.quickfixLanded !== 'function') {
@@ -1156,6 +1174,9 @@ export function createQuickfixLanding(deps) {
    * (a backup receipt restored from an earlier run, UI-w2ou §3.4).
    * @param {boolean} [self_improvement_auto] - The bead's tier is `auto`, so
    * the notice says so.
+   * @param {string|null} [hygiene_close_reason] - The `close_reason` of a
+   * hygiene Bead, handed to the notifier so it can keep an idle close quiet;
+   * `null` for every other bead.
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step: string|null }>}
    */
   async function settleNoChangeClose(
@@ -1164,7 +1185,8 @@ export function createQuickfixLanding(deps) {
     target_base,
     kind,
     extra = null,
-    self_improvement_auto = false
+    self_improvement_auto = false,
+    hygiene_close_reason = null
   ) {
     const fetched = await fetchBase(target_base);
     if (!fetched.ok) {
@@ -1228,11 +1250,16 @@ export function createQuickfixLanding(deps) {
     });
     notifyChanged(workspace);
     const close_kind = kind === 'no_delta' ? 'no-delta' : 'refuted';
-    await announceLanded(
-      self_improvement_auto
-        ? { bead_id, close_kind, self_improvement: { changed: false } }
-        : { bead_id, close_kind }
-    );
+    await announceLanded({
+      bead_id,
+      close_kind,
+      ...(self_improvement_auto
+        ? { self_improvement: { changed: false } }
+        : {}),
+      ...(hygiene_close_reason === null
+        ? {}
+        : { hygiene: true, close_reason: hygiene_close_reason })
+    });
     return { ok: true };
   }
 
@@ -1377,7 +1404,8 @@ export function createQuickfixLanding(deps) {
         target_base,
         no_change_kind,
         landing_extra,
-        self_improvement_auto
+        self_improvement_auto,
+        isHygieneBead(issue) ? issue.close_reason : null
       );
     }
 

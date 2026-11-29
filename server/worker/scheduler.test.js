@@ -2079,6 +2079,7 @@ function makeFakeBd(config) {
             : (c.labels ?? []),
           c.metadata ?? {}
         ),
+        ...(c.hygiene === true ? { hygiene: true } : {}),
         spec_review: c.spec_review,
         plan_path: c.plan_path,
         plan_approval: c.plan_approval,
@@ -30296,6 +30297,21 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
     });
   });
 
+  test('passes the hygiene marker to attemptStarted on a first dispatch', async () => {
+    const notify = makeFakeNotify();
+    const env = setup({
+      config: { S1: { title: '정리', hygiene: true } },
+      slots: 1,
+      notify
+    });
+    seedQueue(env.store, ['S1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(notify.attemptStarted).toHaveBeenCalledTimes(1);
+    expect(notify.attemptStarted.mock.calls[0][0].hygiene).toBe(true);
+  });
+
   test('marks a manual resume launch as a resume', async () => {
     const notify = makeFakeNotify();
     const env = setup({ config: {}, slots: 1, notify });
@@ -30305,6 +30321,26 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
 
     expect(notify.attemptStarted.mock.calls[0][0].kind).toBe('resume');
     expect(notify.attemptStarted.mock.calls[0][0].title).toBe(null);
+  });
+
+  test('passes the hygiene marker to attemptStarted on a manual resume', async () => {
+    const notify = makeFakeNotify();
+    const env = setup({ config: { B1: { hygiene: true } }, slots: 1, notify });
+    seedAttempt(env.store, 'f1', resumablePrior());
+
+    expect((await env.scheduler.resume(WS, 'f1')).ok).toBe(true);
+
+    expect(notify.attemptStarted.mock.calls[0][0].hygiene).toBe(true);
+  });
+
+  test('passes the hygiene marker to attemptStarted on a conflict launch', async () => {
+    const notify = makeFakeNotify();
+    const env = setup({ config: { B1: { hygiene: true } }, slots: 1, notify });
+    seedAttempt(env.store, 'f1', resumablePrior());
+
+    expect((await env.scheduler.resolveConflict(WS, 'B1')).ok).toBe(true);
+
+    expect(notify.attemptStarted.mock.calls[0][0].hygiene).toBe(true);
   });
 
   test('marks a conflict-resolution launch as a conflict', async () => {
@@ -43266,6 +43302,19 @@ describe('session lane (UI-lbm5)', () => {
           tmux_window: 'S1'
         }
       });
+    });
+
+    test('passes the hygiene marker to the session-lane start push', async () => {
+      const env = laneEnv({
+        config: { S1: { labels: ['worker-ineligible'], hygiene: true } }
+      });
+      seedQueue(env.store, ['S1']);
+
+      await env.scheduler.tick(WS);
+
+      const started = env.pushes.filter(([key]) => key === 'attemptStarted');
+      expect(started).toHaveLength(1);
+      expect(started[0][1].hygiene).toBe(true);
     });
 
     test('launches a chosen session-preferred row as a session lane', async () => {

@@ -820,6 +820,9 @@ export function createLiveBd(config) {
         // How the dispatch runs (UI-lbm5 §4.1), judged by the one shared
         // predicate from the same observation as the labels it reads.
         exec_lane: execLaneOf(workerLabels(issue.labels), md),
+        hygiene:
+          typeof md.hygiene_kind === 'string' &&
+          md.hygiene_kind.trim().length > 0,
         ...awaiting_user_entry,
         ...(Object.hasOwn(md, 'external_wait')
           ? { external_wait: md.external_wait }

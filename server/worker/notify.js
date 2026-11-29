@@ -145,6 +145,14 @@ export function conversationReasonText(stop) {
 const TITLE_MAX = 60;
 
 /**
+ * The `close_reason` prefix a self-improvement hygiene Bead closes with when
+ * the session found nothing to do (dotfiles-yn6rw). That close and the start of
+ * any hygiene attempt are not pushed: most such sessions end this way, so the
+ * pushes were noise. Every other hygiene close still is.
+ */
+const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없음';
+
+/**
  * One user-initiated terminal failure, as the four durable-write call sites
  * describe it (UI-jw27 §2). Only `bead_id` and `failure_class` are structural;
  * every other field is dropped from the body when absent.
@@ -502,14 +510,14 @@ function failureConversationLine(conversation) {
  *
  * @param {NotifierDeps} deps
  * @returns {{
- *   attemptStarted: (input: { bead_id: string, title?: string|null, runner?: string|null, model?: string|null, effort?: string|null, speed?: string|null, repo?: string|null, kind?: string|null, decision?: string|null, session_lane?: { tmux_session?: string|null, tmux_window?: string|null }|null }) => Promise<void>,
+ *   attemptStarted: (input: { bead_id: string, title?: string|null, runner?: string|null, model?: string|null, effort?: string|null, speed?: string|null, repo?: string|null, kind?: string|null, decision?: string|null, session_lane?: { tmux_session?: string|null, tmux_window?: string|null }|null, hygiene?: boolean }) => Promise<void>,
  *   conversationConfirm: (input: ConversationConfirmInput) => Promise<boolean>,
  *   conversationTakeover: (input: { bead_id: string }) => Promise<boolean>,
  *   conversationResumed: (input: { bead_id: string, title?: string|null, decision?: string|null, action?: string|null, repo?: string|null, auto_proceed?: boolean }) => Promise<boolean>,
  *   attemptFailed: (input: { bead_id: string, cause: string, repo?: string|null, cause_detail?: { reason: string, command: string|null }|null }) => Promise<void>,
  *   prWaitEntered: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
  *   mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
+ *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }) => Promise<void>,
  *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, repo?: string|null }) => Promise<void>,
  *   conditionWaitEntered: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void>,
@@ -904,6 +912,9 @@ export function createNotifier(deps) {
     },
     async attemptStarted(input) {
       try {
+        if (input.hygiene === true) {
+          return;
+        }
         // Config FIRST, before any lookup: notifications being off has to stay
         // a pure no-op, not a `bd show` whose result is thrown away.
         const cmd = resolveCmd();
@@ -1389,6 +1400,13 @@ export function createNotifier(deps) {
     // transition above never fires for its terminal success.
     async quickfixLanded(input) {
       try {
+        if (
+          input.hygiene === true &&
+          typeof input.close_reason === 'string' &&
+          input.close_reason.startsWith(HYGIENE_IDLE_CLOSE_PREFIX)
+        ) {
+          return;
+        }
         const cmd = resolveCmd();
         if (!cmd) {
           return;
