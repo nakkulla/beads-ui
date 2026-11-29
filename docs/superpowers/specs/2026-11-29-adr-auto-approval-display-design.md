@@ -5,6 +5,7 @@ scope:
   - server/worker/direction-inquiry.js
   - server/workflow-enrich.js
   - app/views/worker/lanes.js
+  - docs/superpowers/specs/2026-08-25-card-header-grammar-unify-design.md
 ---
 
 # quick_fix ADR 절 자동 승인: 계약 사본·진입 블록 재고정과 카드 표시
@@ -27,7 +28,10 @@ dotfiles `dotfiles-vdzdz`는 quick_fix ADR 절 승인을 사람에게 따로 묻
 - 승인 값의 형식은 고정한 계약 사본의 `format_regex`로 판정하고 다이제스트는 마지막 `@` 뒤를 읽는다. 사본의 정규식은 `^user@[0-9a-f]{12}$`다 — `server/worker/quick-fix-handoff.js:783-789`, `generated/contracts/quick-fix-handoff.json:125`
 - 사본은 dotfiles 커밋 `02913b517c58dd9747f565be785dcf50bfebb992`의 바이트로 고정돼 있다 — `generated/contracts/quick-fix-handoff.provenance.json`
 - 카드 칩은 판정 상태 셋을 `ADR 승인됨`·`ADR 승인 필요`·`ADR 승인 낡음`으로 그린다 — `app/views/worker/lanes.js:1236-1244`
-- 디스패치 안내문은 승인이 `approved`가 아닐 때만 `누락:` 블록을 붙인다 — `server/worker/scheduler.js:805-808`
+- 디스패치 안내문은 본문 영수증이 `stale`·`unreviewed`이거나, 영수증이 `reviewed`인데 ADR 승인이 `approved`가 아닐 때 붙는다. `누락:` 줄은 인계 판정의 토큰을 그대로 싣는다 — `server/worker/scheduler.js:799-825`
+- 계약 사본을 쓸 수 없거나 정규식이 유효하지 않으면 ADR 판정은 `null`이고 인계 판정 전체는 `unknown`이다. 화면 배치 쓰기는 예외를 삼키고 키를 쓰지 않는다 — `server/worker/quick-fix-handoff.js:783`, `server/worker/quick-fix-handoff.js:802-815`, `server/worker/quick-fix-handoff.js:932-959`, `server/worker/placement-adr-approval.js:193-233`
+- 카드 문법 정본은 ADR 칩의 문구를 셋으로 적는다 — `docs/superpowers/specs/2026-08-25-card-header-grammar-unify-design.md:290-291`
+- 계약 사본의 출처 커밋은 시험이 고정한다. 진입 블록 다이제스트는 세 시험이 고정한다 — `server/worker/quick-fix-handoff.test.js:107-116`, `server/worker/direction-inquiry.test.js:20-30`, `server/worker/resolve-session.test.js:30-31`, `server/worker/external-wait/session-resume.test.js`
 - 화면 배치의 승인 쓰기는 판정이 `approved`가 아닐 때만 쓴다 — `server/worker/placement-adr-approval.js:193-233`
 - 진입 블록 사본은 ADR 절 승인을 묻고 쓰는 문장을 싣고, 그 바이트는 시험이 다이제스트와 바이트 수로 고정한다 — `server/worker/direction-inquiry.js:151-163`, `server/worker/direction-inquiry.test.js:20-30`
 
@@ -35,30 +39,32 @@ dotfiles `dotfiles-vdzdz`는 quick_fix ADR 절 승인을 사람에게 따로 묻
 
 - 계약 사본 재고정: `generated/contracts/quick-fix-handoff.json`과 provenance를 `dotfiles-vdzdz`가 착지한 dotfiles 커밋의 바이트로 옮긴다. 새 정규식이 두 접두를 받으므로 `auto@` 값은 현재 절 다이제스트와 같으면 `approved`, 다르면 `stale`로 읽힌다. 판정 코드의 분기는 늘지 않는다.
 - 승인 출처: 승인 판정 결과에 값의 접두(`user`·`auto`)를 싣는다. 형식이 맞지 않는 값은 지금처럼 `missing`이다.
-- 카드 표시: 상태가 `approved`이고 출처가 `auto`이면 칩을 `ADR 자동 승인`으로 그린다(예: 기존 승인 칩과 같은 색, 다른 문구). `stale`과 `missing`의 문구는 그대로다. 절 전문 팝업은 그대로다.
+- 카드 표시: 상태가 `approved`이고 출처가 `auto`이면 칩을 `ADR 자동 승인`으로 그린다(예: 기존 승인 칩과 같은 색, 다른 문구). `stale`과 `missing`의 문구는 그대로다. 절 전문 팝업은 그대로다. 카드 문법 정본(`2026-08-25-card-header-grammar-unify-design.md` §5.1)의 ADR 칩 문구 목록에 `ADR 자동 승인`을 같은 변경에서 더한다.
+- 디스패치 안내문의 조건은 바꾸지 않는다. 유효한 `auto@`는 `approved`로 읽히므로, 영수증이 `reviewed`이면 안내문이 붙지 않고, 영수증이 `stale`·`unreviewed`이면 기존 안내문이 붙되 `누락:` 줄에 ADR 승인 토큰이 없다.
 - 진입 블록 재고정: `CONVERSATION_ENTRY_BLOCK`을 dotfiles의 새 블록 바이트로 옮기고 시험의 다이제스트·바이트 수·출처 커밋을 함께 옮긴다. 블록에서 ADR 절 승인 예외, 일시정지 대화의 승인 답 턴 조항, 승인 답 턴 순서, 금지 목록의 ADR 예외가 빠진다.
 - 대화 결과 줄 처리와 알림은 바꾸지 않는다. ADR 승인은 결과 줄에 실리지 않는다.
 
 ## 4. 오류 처리
 
 - 이 Bead가 착지하기 전에는 `auto@` 값이 `missing`으로 읽혀 칩이 "ADR 승인 필요"로 보이고 안내문에 `누락:` 블록이 붙는다. dotfiles 스펙이 그 구간의 동작을 받아들였다.
-- 사본의 정규식이 쓸 수 없는 값이면 지금처럼 ADR 판정을 내지 않는다.
+- 사본을 쓸 수 없거나 정규식이 유효하지 않으면 지금과 같다: 카드와 디스패치의 판정은 `unknown`이고 ADR 칩과 안내문이 나오지 않으며, 화면 배치는 승인 키를 쓰지 않고 배치만 선다.
 
 ## 5. 수락 기준
 
-1. 현재 절 다이제스트와 같은 `auto@` 값을 가진 quick_fix는 판정이 `approved`·출처 `auto`이고, 카드 칩이 `ADR 자동 승인`이며, 디스패치 안내문에 `누락:` 블록이 없다.
+1. 현재 절 다이제스트와 같은 `auto@` 값을 가진 quick_fix는 판정이 `approved`·출처 `auto`이고 카드 칩이 `ADR 자동 승인`이다. 본문 영수증이 `reviewed`이면 디스패치 안내문이 붙지 않고, `stale`·`unreviewed`이면 기존 안내문이 붙되 `누락:` 줄에 `adr_approval_missing`·`adr_approval_stale`가 없다.
 2. 같은 조건의 `user@` 값은 지금처럼 `ADR 승인됨`이다. 다이제스트가 다른 `auto@`는 `ADR 승인 낡음`이다.
 3. 유효한 `auto@`가 있는 Bead를 사람이 화면에서 배치해도 서버는 키를 다시 쓰지 않는다.
-4. 진입 블록 사본의 다이제스트와 바이트 수가 dotfiles의 새 블록과 맞고, 블록에 `adr_approval`이 없다.
+4. 진입 블록 사본의 다이제스트와 바이트 수가 dotfiles의 새 블록과 맞고, 블록에 `adr_approval`이 없다. 계약 사본의 출처 커밋 고정값이 새 사본과 맞는다.
 
 ## 6. 시험
 
 Test scope — 승인 판정, 카드 칩, 화면 배치 쓰기, 진입 블록 고정.
 
-- `server/worker/quick-fix-handoff.test.js`: 수락 기준 1–2의 판정과 출처.
+- `server/worker/quick-fix-handoff.test.js`: 수락 기준 1–2의 판정과 출처, 계약 사본의 출처 커밋 고정값.
+- `server/worker/scheduler.test.js`: 수락 기준 1의 디스패치 안내문 두 경우.
 - `app/views/worker/lanes.test.js`: 수락 기준 1–2의 칩 문구.
 - `server/worker/queue-place.test.js`: 수락 기준 3.
-- `server/worker/direction-inquiry.test.js`, `server/worker/external-wait/session-resume.test.js`: 수락 기준 4.
+- `server/worker/direction-inquiry.test.js`, `server/worker/resolve-session.test.js`, `server/worker/external-wait/session-resume.test.js`: 수락 기준 4. 세 시험의 블록 다이제스트 고정값을 함께 옮긴다.
 - baseline_red: `auto@` 값의 `approved` 판정 시험은 옛 사본에서 실패한다.
 - 이어서 `npm run tsc`, `npm run lint`, `npm test`
 
