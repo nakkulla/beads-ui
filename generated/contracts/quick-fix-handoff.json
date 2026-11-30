@@ -194,6 +194,31 @@
           "full_plan_target_placement"
         ]
       },
+      "entry_split_pair": {
+        "applies_to": "cross_repo_target_rig_quick_fix_split_from_one_request_at_entry_judgment_of_asked_entry_question",
+        "before_entry_question": [
+          "description_complete",
+          "route_pin"
+        ],
+        "handoff_self_review_receipt": "after_answer_event_of_implement_now_or_worker_lane_placement",
+        "placement_follows": "originating_entry_question_answer",
+        "answers": {
+          "hold": {
+            "placement": "none",
+            "receipt": "none",
+            "bead_status": "open",
+            "route": "pinned",
+            "report": "names_originating_and_every_pair"
+          },
+          "implement_now": "automatic_handoff_after_answer_event",
+          "worker_lane_placement": "automatic_handoff_after_answer_event"
+        },
+        "question_skipped": "automatic_handoff_after_pin",
+        "unchanged": [
+          "separated_prerequisite_or_followup_during_approved_work",
+          "prerequisite_ending_handoff"
+        ]
+      },
       "config": {
         "source": "worker_url_resolver",
         "missing_invalid_or_unreachable": "report_failure"

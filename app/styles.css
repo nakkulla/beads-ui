@@ -307,11 +307,13 @@ a {
 }
 
 /* Provider usage meters: active account windows, in source order.
-   미터는 모든 폭에서 provider 그룹 단위로 줄바꿈한다. 한 줄 inline-flex는
-   줄어들 수 없어, 창이 늘면(agy의 5h·7d·Claude·GPT 5h·Claude·GPT 7d) 넓은
-   데스크톱 폭에서도 헤더가 뷰포트를 넘었다. 분기점을 올리는 대신 줄바꿈을 쓰는
-   이유는 창 개수와 무관하게 닫히기 때문이다. 한 줄에 다 들어가는 폭에서는
-   배치가 그대로다. */
+   헤더는 provider마다 5h·7d 창만 그리고, 그 밖의 창(Fable·Sonnet·agy의
+   Claude·GPT 5h·7d)은 경고 수준(60%) 이상일 때만 더한다 — 숨은 창은 그룹
+   툴팁에, 전부는 계정 카드에 있다(UI-zf7tm). 그래도 경고 창이 몰리면 창이
+   늘어나므로 미터는 모든 폭에서 provider 그룹 단위로 줄바꿈한다. 한 줄
+   inline-flex는 줄어들 수 없어 넓은 데스크톱 폭에서도 헤더가 뷰포트를 넘을 수
+   있다. 분기점을 올리는 대신 줄바꿈을 쓰는 이유는 창 개수와 무관하게 닫히기
+   때문이다. 한 줄에 다 들어가는 폭에서는 배치가 그대로다. */
 .usage-meter-mount,
 .usage-meter {
   display: inline-flex;

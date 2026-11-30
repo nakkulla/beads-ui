@@ -7,7 +7,8 @@ import {
   formatResetClock,
   formatResetTime,
   loginFailureText,
-  removeConfirmText
+  removeConfirmText,
+  splitHeaderWindows
 } from './usage-meter.js';
 
 // A pass-through spy: the idle tests count how often the header goes through
@@ -57,6 +58,40 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   document.body.innerHTML = '';
+});
+
+describe('usage meter header window selection', () => {
+  const RESET_AT = '2026-08-06T05:00:00Z';
+
+  test('keeps a scoped window at the warning threshold in the header', () => {
+    const windows = [
+      { key: '5h', pct: 10, resetsAt: RESET_AT },
+      { key: '7d', pct: 20, resetsAt: RESET_AT },
+      { key: 'Claude·GPT 5h', pct: 60, resetsAt: RESET_AT },
+      { key: 'Claude·GPT 7d', pct: 59, resetsAt: RESET_AT }
+    ];
+
+    const { shown, hidden } = splitHeaderWindows(windows);
+
+    expect(shown.map((window) => window.key)).toEqual([
+      '5h',
+      '7d',
+      'Claude·GPT 5h'
+    ]);
+    expect(hidden.map((window) => window.key)).toEqual(['Claude·GPT 7d']);
+  });
+
+  test('draws every window when the provider reports neither 5h nor 7d', () => {
+    const windows = [
+      { key: 'Fable', pct: 10, resetsAt: RESET_AT },
+      { key: 'Sonnet', pct: 20, resetsAt: RESET_AT }
+    ];
+
+    const { shown, hidden } = splitHeaderWindows(windows);
+
+    expect(shown.map((window) => window.key)).toEqual(['Fable', 'Sonnet']);
+    expect(hidden).toEqual([]);
+  });
 });
 
 describe('usage meter reset time', () => {
@@ -159,7 +194,7 @@ describe('usage meter rendering', () => {
     meter.destroy();
   });
 
-  test('renders every base and scoped usage window in source order', async () => {
+  test('draws only the 5h and 7d windows while the scoped windows stay below warning', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -176,14 +211,64 @@ describe('usage meter rendering', () => {
 
     const meter = createUsageMeter(mount);
     await vi.waitFor(() =>
-      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(4)
+      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(2)
     );
 
     const labels = Array.from(
       mount.querySelectorAll('.usage-meter__label'),
       (label) => label.textContent
     );
-    expect(labels).toEqual(['5h', '7d', 'Fable', 'Sonnet']);
+    expect(labels).toEqual(['5h', '7d']);
+    meter.destroy();
+  });
+
+  test('names the hidden windows and their usage in the group tooltip', async () => {
+    document.body.innerHTML = '<div id="usage-meter"></div>';
+    const mount = /** @type {HTMLElement} */ (
+      document.getElementById('usage-meter')
+    );
+    const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
+    stubFetch(
+      usageResponse([
+        { key: '5h', pct: 26, resetsAt: reset_at },
+        { key: '7d', pct: 74, resetsAt: reset_at },
+        { key: 'Fable', pct: 46, resetsAt: reset_at },
+        { key: 'Sonnet', pct: 32, resetsAt: reset_at }
+      ])
+    );
+
+    const meter = createUsageMeter(mount);
+    await vi.waitFor(() =>
+      expect(mount.querySelector('.usage-meter__group')).not.toBeNull()
+    );
+
+    expect(
+      mount.querySelector('.usage-meter__group')?.getAttribute('title')
+    ).toBe('Fable 46% · Sonnet 32%');
+    meter.destroy();
+  });
+
+  test('leaves the group without a tooltip when no window is hidden', async () => {
+    document.body.innerHTML = '<div id="usage-meter"></div>';
+    const mount = /** @type {HTMLElement} */ (
+      document.getElementById('usage-meter')
+    );
+    const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
+    stubFetch(
+      usageResponse([
+        { key: '5h', pct: 26, resetsAt: reset_at },
+        { key: '7d', pct: 74, resetsAt: reset_at }
+      ])
+    );
+
+    const meter = createUsageMeter(mount);
+    await vi.waitFor(() =>
+      expect(mount.querySelector('.usage-meter__group')).not.toBeNull()
+    );
+
+    expect(
+      mount.querySelector('.usage-meter__group')?.hasAttribute('title')
+    ).toBe(false);
     meter.destroy();
   });
 
