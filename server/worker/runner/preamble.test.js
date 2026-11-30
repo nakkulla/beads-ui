@@ -1061,4 +1061,17 @@ describe('runner/preamble session lane (UI-lbm5 §4.3)', () => {
 
     expect(task_prompt).toBe('Bead X 작업');
   });
+
+  test('waits for a human only at the headless stops after attempting first (dotfiles-ha90v)', () => {
+    const { system_prompt } = applyPreamble('작업', {
+      session_lane: true,
+      fast_track: true
+    });
+
+    expect(system_prompt).toContain('먼저 시도하고 실제로 막힌 뒤에만 묻는다');
+    expect(system_prompt).toContain(
+      'headless attempt와 같은 정지 지점·다섯 하드스톱·`plan_approval`뿐'
+    );
+    expect(system_prompt).not.toContain('사람 판단 지점');
+  });
 });
