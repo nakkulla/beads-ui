@@ -104,7 +104,9 @@ function setup(input = {}) {
     settings_root = null;
   });
   const openRepoOps = vi.fn();
+  const notify = vi.fn();
   const deck = createRepoDeck(mount, {
+    notify,
     openSettings,
     closeSettings,
     openRepoOps,
@@ -131,6 +133,7 @@ function setup(input = {}) {
     openSettings,
     closeSettings,
     openRepoOps,
+    notify,
     settingsRoot: () => settings_root,
     setRows: (/** @type {any[]} */ next) => {
       rows = next;
@@ -529,18 +532,101 @@ describe('createRepoDeck totals (§4.1)', () => {
       'τ 1.0k'
     );
   });
+});
 
-  test('draws no master automation toggle', () => {
-    const { mount, deck } = setup({
+describe('createRepoDeck bulk toggles (UI-h67m3)', () => {
+  /** @returns {Record<string, any>[]} */
+  function threeRepos() {
+    return [
+      state({ auto_advance: true, auto_merge: true }),
+      state({ root_dir: WS_B, name: 'repo-b', revision: 4 }),
+      state({
+        root_dir: '/tmp/example/repo-c',
+        name: 'repo-c',
+        auto_merge: true
+      })
+    ];
+  }
+
+  test('prints the on count out of the visible repos on each button', () => {
+    const { mount, deck } = setup({ rows: threeRepos() });
+
+    deck.render();
+
+    const buttons = Array.from(
+      mount.querySelectorAll('.mon2-deck__bar .mon2-deck__all-btn'),
+      (node) => node.textContent?.replace(/\s+/g, ' ').trim()
+    );
+    expect(buttons).toEqual(['전체 자동화 1/3', '전체 자동 머지 2/3']);
+  });
+
+  test('turns on only the repos that are off', async () => {
+    const { mount, deck, calls } = setup({ rows: threeRepos() });
+
+    deck.render();
+    click(mount, '[data-act="all-auto"]');
+    await settle();
+    await settle();
+
+    expect(calls).toEqual([
+      [
+        'worker-automation-toggle',
+        { on: true, root_dir: WS_B, expected_revision: 4 }
+      ],
+      [
+        'worker-automation-toggle',
+        { on: true, root_dir: '/tmp/example/repo-c', expected_revision: 1 }
+      ]
+    ]);
+  });
+
+  test('turns every repo off when all are on', async () => {
+    const { mount, deck, calls } = setup({
       rows: [
-        state({ counts: { running: 1, pr_wait: 0, queue: 0, runnable: 0 } })
+        state({ auto_merge: true }),
+        state({ root_dir: WS_B, name: 'repo-b', auto_merge: true })
       ]
     });
 
     deck.render();
+    click(mount, '[data-act="all-merge"]');
+    await settle();
+    await settle();
 
-    expect(el(mount, '.mon-auto-all')).toBe(null);
-    expect(el(mount, '[data-act="auto-all"]')).toBe(null);
+    expect(
+      calls.map(([type, payload]) => [type, payload.root_dir, payload.on])
+    ).toEqual([
+      ['worker-merge-auto-toggle', WS_A, false],
+      ['worker-merge-auto-toggle', WS_B, false]
+    ]);
+  });
+
+  test('names every failed repo in one toast', async () => {
+    const { mount, deck, notify } = setup({
+      rows: [
+        state(),
+        state({ root_dir: WS_B, name: 'repo-b' }),
+        state({ root_dir: '/tmp/example/repo-c', name: 'repo-c' })
+      ],
+      transport: async (_type, payload) => {
+        if (payload.root_dir === WS_B) {
+          throw new Error('boom');
+        }
+        if (payload.root_dir !== WS_A) {
+          return [];
+        }
+        return { applied: true, queue: { revision: 2, auto_advance: true } };
+      }
+    });
+
+    deck.render();
+    click(mount, '[data-act="all-auto"]');
+    await settle();
+    await settle();
+
+    expect(notify.mock.calls).toEqual([
+      ['전체 자동화 저장 실패: repo-b, repo-c']
+    ]);
   });
 });
 

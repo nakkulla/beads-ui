@@ -8,8 +8,9 @@
  * 파이프라인 유무로 레포를 두 갈래(타일/접힌 줄)로 나누던 분류는 폐기했다
  * (UI-thwe): 지금 조용한 레포도 자동화·머지 스위치는 같은 자리에 있어야 한다.
  *
- * 마스터 `전체 자동화` 토글은 없다(스펙 §4.1) — 자동화는 레포별 스위치가 유일한
- * 제어다.
+ * 합계 줄 앞의 `전체 자동화 n/N`·`전체 자동 머지 n/N`은 레포별 스위치를 한 번에
+ * 맞추는 일괄 토글이다(UI-h67m3, 스펙 §4.1 개정). 서버 op를 새로 두지 않고 레포별
+ * op를 순서대로 보내며, 두 플래그를 한 버튼으로 접지 않는다(ADR UI-ny0h).
  *
  * 타일은 두 줄이다: 첫 줄이 정체(이름 · 부하 `n/m`+슬롯 레일 · Worker 이동),
  * 둘째 줄이 제어(자동화·머지·⚙ 스위치 · 0이 아닌 건수 · 실행 칩)다. 스위치의
@@ -86,6 +87,25 @@ const QUEUE_ORCHESTRATION_KEYS = [
   'quick_fix_orchestration_effort',
   'quick_fix_orchestration_speed'
 ];
+
+/**
+ * The two bulk toggles over the deck (UI-h67m3). 버튼 하나가 플래그 하나다 —
+ * auto_advance와 auto_merge를 한 스위치로 접지 않는다(ADR UI-ny0h).
+ *
+ * @type {Record<'all-auto'|'all-merge', { type: string, field: 'auto_advance'|'auto_merge', label: string }>}
+ */
+const ALL_SWITCHES = {
+  'all-auto': {
+    type: 'worker-automation-toggle',
+    field: 'auto_advance',
+    label: '전체 자동화'
+  },
+  'all-merge': {
+    type: 'worker-merge-auto-toggle',
+    field: 'auto_merge',
+    label: '전체 자동 머지'
+  }
+};
 
 /**
  * One repo's 오케/워커/구현 리뷰/qf exec chips. 재료(투영 3종)가 하나라도 없으면
@@ -232,43 +252,109 @@ export function createRepoDeck(mount_element, options) {
 
   /**
    * One switch op. 그 레포의 revision으로 CAS하고, 충돌하면 응답이 실어 온 최신
-   * revision으로 **한 번** 재시도한다 (스펙 §12).
+   * revision으로 **한 번** 재시도한다 (스펙 §12). Resolves `true` only when the
+   * final reply says `applied`: the app transport turns a rejected request into
+   * `[]` instead of throwing, so the absence of a conflict is not success.
    *
+   * @param {string} type
+   * @param {string} root_dir
+   * @param {Record<string, unknown>} payload
+   * @returns {Promise<boolean>}
+   */
+  async function applySwitch(type, root_dir, payload) {
+    const transport = options.transport;
+    const queue = queueFor(root_dir);
+    if (!transport || !isRecord(queue)) {
+      return false;
+    }
+    let res = await transport(type, {
+      ...payload,
+      root_dir,
+      expected_revision: queue.revision
+    });
+    if (isRecord(res?.queue)) {
+      adopted.set(root_dir, res.queue);
+    }
+    if (res && res.conflict) {
+      const fresh =
+        isRecord(res.queue) && typeof res.queue.revision === 'number'
+          ? res.queue.revision
+          : queueFor(root_dir)?.revision;
+      res = await transport(type, {
+        ...payload,
+        root_dir,
+        expected_revision: fresh
+      });
+      if (isRecord(res?.queue)) {
+        adopted.set(root_dir, res.queue);
+      }
+    }
+    return isRecord(res) && res.applied === true;
+  }
+
+  /**
    * @param {string} type
    * @param {string} root_dir
    * @param {Record<string, unknown>} payload
    */
   async function sendSwitch(type, root_dir, payload) {
-    const transport = options.transport;
-    const queue = queueFor(root_dir);
-    if (!transport || !isRecord(queue)) {
-      return;
-    }
     try {
-      let res = await transport(type, {
-        ...payload,
-        root_dir,
-        expected_revision: queue.revision
-      });
-      if (isRecord(res?.queue)) {
-        adopted.set(root_dir, res.queue);
-      }
-      if (res && res.conflict) {
-        const fresh =
-          isRecord(res.queue) && typeof res.queue.revision === 'number'
-            ? res.queue.revision
-            : queueFor(root_dir)?.revision;
-        res = await transport(type, {
-          ...payload,
-          root_dir,
-          expected_revision: fresh
-        });
-        if (isRecord(res?.queue)) {
-          adopted.set(root_dir, res.queue);
-        }
-      }
+      await applySwitch(type, root_dir, payload);
     } catch (err) {
       notify(`설정 저장 실패: ${errorText(err)}`);
+    }
+    doRender();
+  }
+
+  /** 일괄 토글이 레포 요청을 보내는 동안 true — 두 번 누름이 겹치지 않는다. */
+  let all_busy = false;
+
+  /**
+   * Repos whose `field` is on, out of every visible repo. 판정은 클릭과 같은
+   * `queueFor`(mutation 응답이 앞선 queue)를 읽는다.
+   *
+   * @param {Array<Record<string, any>>} list
+   * @param {'auto_advance'|'auto_merge'} field
+   * @returns {number}
+   */
+  function onCount(list, field) {
+    return list.filter((row) => queueFor(row.root_dir)?.[field] === true)
+      .length;
+  }
+
+  /**
+   * One bulk toggle (UI-h67m3): 하나라도 꺼져 있으면 꺼진 레포만 켜고, 모두
+   * 켜져 있으면 모두 끈다. 레포 요청은 순서대로 보내고, 실패한 레포 이름은
+   * 토스트 하나로 모은다.
+   *
+   * @param {'all-auto'|'all-merge'} kind
+   */
+  async function sendAll(kind) {
+    if (all_busy) {
+      return;
+    }
+    const spec = ALL_SWITCHES[kind];
+    const list = rows();
+    const on = onCount(list, spec.field) < list.length;
+    const targets = list.filter(
+      (row) => (queueFor(row.root_dir)?.[spec.field] === true) !== on
+    );
+    all_busy = true;
+    doRender();
+    /** @type {string[]} */
+    const failed = [];
+    for (const row of targets) {
+      try {
+        if (!(await applySwitch(spec.type, row.root_dir, { on }))) {
+          failed.push(row.name);
+        }
+      } catch {
+        failed.push(row.name);
+      }
+    }
+    all_busy = false;
+    if (failed.length > 0) {
+      notify(`${spec.label} 저장 실패: ${failed.join(', ')}`);
     }
     doRender();
   }
@@ -527,7 +613,43 @@ export function createRepoDeck(mount_element, options) {
   }
 
   /**
-   * The totals bar (§4.1): 전 레포 합계와 provider별 토큰. 마스터 토글은 없다.
+   * The bulk toggles (UI-h67m3): `전체 자동화 n/N`·`전체 자동 머지 n/N`. 모양은
+   * 타일 스위치와 같은 `.mon2-deck__op` 역할 규칙이고, 모두 켜졌을 때만
+   * `is-on`이다.
+   *
+   * @param {Array<Record<string, any>>} list
+   * @returns {import('lit-html').TemplateResult}
+   */
+  function allTemplate(list) {
+    const total = list.length;
+    return html`<div class="mon2-deck__all">
+      ${
+        /** @type {Array<'all-auto'|'all-merge'>} */ ([
+          'all-auto',
+          'all-merge'
+        ]).map((kind) => {
+          const spec = ALL_SWITCHES[kind];
+          const count = onCount(list, spec.field);
+          const all_on = count === total;
+          return html`<button
+            type="button"
+            class=${`op-btn mon2-deck__op mon2-deck__all-btn${all_on ? ' is-on' : ''}`}
+            data-act=${kind}
+            aria-pressed=${all_on ? 'true' : count > 0 ? 'mixed' : 'false'}
+            ?disabled=${all_busy}
+            title=${all_on
+              ? `visible 레포 ${total}곳 모두 켜짐 — 누르면 모두 끕니다`
+              : `visible 레포 ${total}곳 중 ${count}곳 켜짐 — 누르면 꺼진 레포를 켭니다`}
+          >
+            ${spec.label} ${count}/${total}
+          </button>`;
+        })
+      }
+    </div>`;
+  }
+
+  /**
+   * The totals bar (§4.1): 일괄 토글, 전 레포 합계와 provider별 토큰.
    *
    * 데크 위 오른쪽 끝에 한 줄로 선다 — 합계는 조작이 아니라 배경 사실이라
    * 타일 strip의 가로 폭을 가져가면 안 된다.
@@ -545,6 +667,7 @@ export function createRepoDeck(mount_element, options) {
       list.reduce((acc, row) => acc + countOf(row, key), 0);
     const range_short = options.rangeShort ? options.rangeShort() : range_label;
     return html`<div class="mon2-deck__bar">
+      ${allTemplate(list)}
       <div
         class="mon2-deck__total-counts"
         title=${`visible 레포 ${list.length}곳의 합계입니다 — 실행·PR은 지금, 완료는 ${range_label}`}
@@ -635,6 +758,13 @@ export function createRepoDeck(mount_element, options) {
   function onClick(ev) {
     const target = /** @type {HTMLElement|null} */ (ev.target);
     if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    const all_kind = target
+      .closest('[data-act="all-auto"], [data-act="all-merge"]')
+      ?.getAttribute('data-act');
+    if (all_kind === 'all-auto' || all_kind === 'all-merge') {
+      void sendAll(all_kind);
       return;
     }
     const host = /** @type {HTMLElement|null} */ (

@@ -7092,6 +7092,17 @@ summary.repo-ops-log-viewer__attempt-head {
   gap: var(--sp-6);
 }
 
+/* 일괄 토글 (UI-h67m3): 합계 줄의 왼쪽 끝에 선다 — 합계(배경 사실)는 오른쪽
+   끝에 그대로 남고, 조작은 그 앞에서 따로 읽힌다. 모양은 `.op-btn` 부품과
+   `.mon2-deck__op` 역할 규칙이 정한다. */
+.mon2-deck__all {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  margin-right: auto;
+}
+
 .mon2-deck__tok {
   font-family: var(--font-mono);
 }
