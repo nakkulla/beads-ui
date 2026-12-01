@@ -29,6 +29,7 @@ import {
   invalidateAgyModelList
 } from '../worker/agy-model-list.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
+import { hubPane } from '../worker/tmux-launcher.js';
 
 /**
  * @typedef {import('../worker/agy-model-list.js').AgyUsageWindow} AgyUsageWindow
@@ -476,10 +477,7 @@ export async function agyConversationOpen(options = {}) {
     ) ||
     sessions.some(
       (row) =>
-        row?.agent === 'agy' &&
-        row.state !== 'ended' &&
-        typeof row.pane === 'string' &&
-        row.pane.length > 0
+        row?.agent === 'agy' && row.state !== 'ended' && hubPane(row) !== null
     )
   );
 }

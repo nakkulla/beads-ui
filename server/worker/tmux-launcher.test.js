@@ -216,8 +216,8 @@ describe('hub window listing', () => {
     ]);
 
     expect(results).toEqual([
-      { ok: false, error: 'tmux_unavailable' },
-      { ok: false, error: 'tmux_unavailable' }
+      { ok: false, error: 'mux_unavailable' },
+      { ok: false, error: 'mux_unavailable' }
     ]);
   });
 
@@ -254,7 +254,7 @@ describe('hub window listing', () => {
 
     const result = await launcher.listPanes(INQUIRY_PANE_MARKER);
 
-    expect(result).toEqual({ ok: false, error: 'tmux_unavailable' });
+    expect(result).toEqual({ ok: false, error: 'mux_unavailable' });
   });
 
   test('fails the listing on an answer without a windows array', async () => {
@@ -364,7 +364,7 @@ describe('hub window listing', () => {
 
     const result = await launcher.probe();
 
-    expect(result).toEqual({ ok: false, error: 'tmux_unavailable' });
+    expect(result).toEqual({ ok: false, error: 'mux_unavailable' });
   });
 });
 
@@ -558,7 +558,7 @@ describe('hub window close', () => {
 
     const result = await launcher.sendExit('%9', TARGET);
 
-    expect(result).toEqual({ ok: false, error: 'tmux_unavailable' });
+    expect(result).toEqual({ ok: false, error: 'mux_unavailable' });
   });
 
   test.each(['exit', 'kill'])('reports a thrown %s call', async (operation) => {
@@ -652,7 +652,7 @@ describe('hub window screen', () => {
 
     const result = await launcher.capturePaneTail('%9', TARGET);
 
-    expect(result).toEqual({ ok: false, error: 'tmux_unavailable' });
+    expect(result).toEqual({ ok: false, error: 'mux_unavailable' });
   });
 });
 
@@ -750,7 +750,7 @@ describe('hub session location', () => {
 
     const result = await launcher.focusSession('sess-1');
 
-    expect(result).toEqual({ ok: false, error: 'tmux_unavailable' });
+    expect(result).toEqual({ ok: false, error: 'mux_unavailable' });
   });
 });
 

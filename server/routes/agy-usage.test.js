@@ -558,6 +558,16 @@ describe('agy conversation window detection', () => {
     expect(runSessionHub).toHaveBeenCalledWith(['list', '--all']);
   });
 
+  test('finds a live agy row that names its pane as pane_id', async () => {
+    const runSessionHub = hub([
+      { agent: 'agy', state: 'idle', pane_id: 'wR:p2', mux: 'herdr' }
+    ]);
+
+    const open = await agyConversationOpen({ runSessionHub });
+
+    expect(open).toBe(true);
+  });
+
   test('finds a live agy row on a herdr pane', async () => {
     const runSessionHub = hub([
       { agent: 'agy', state: 'idle', pane: 'wR:p2', mux: 'herdr' }

@@ -388,7 +388,7 @@ export function createSpecAuthoring(deps) {
     }
     const panes = await launcher.listPanes(SPEC_AUTHORING_PANE_MARKER);
     if (!panes.ok) {
-      return refused('tmux_unavailable');
+      return refused('mux_unavailable');
     }
     if (panes.rows.some((pane) => pane.key === bead_id && pane.dead === '0')) {
       return refused('live_conversation');

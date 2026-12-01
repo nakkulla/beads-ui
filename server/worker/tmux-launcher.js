@@ -99,6 +99,63 @@ export function muxOf(value) {
 }
 
 /**
+ * The first non-empty string among one hub answer's field names, newest name
+ * first. The hub renamed its answer fields (`pane` → `pane_id`, `tmux_session`
+ * → `workspace`, `window` → `tab`); the old names stay readable so either hub
+ * keeps working.
+ *
+ * @param {Record<string, any>|null|undefined} value
+ * @param {string[]} names
+ * @returns {string|null}
+ */
+function hubField(value, names) {
+  for (const name of names) {
+    const field = value?.[name];
+    if (typeof field === 'string' && field.length > 0) {
+      return field;
+    }
+  }
+  return null;
+}
+
+/**
+ * The pane handle of one hub answer or row: `pane_id`, else `pane`.
+ *
+ * @param {Record<string, any>|null|undefined} value
+ * @returns {string|null}
+ */
+export function hubPane(value) {
+  return hubField(value, ['pane_id', 'pane']);
+}
+
+/**
+ * The workspace of one hub answer or row: `workspace`, else `tmux_session`.
+ *
+ * @param {Record<string, any>|null|undefined} value
+ * @returns {string|null}
+ */
+function hubWorkspace(value) {
+  return hubField(value, ['workspace', 'tmux_session']);
+}
+
+/**
+ * The reason one hub refusal code becomes. `mux_unavailable` and the older
+ * `tmux_unavailable` are one fact — no multiplexer answered — and read as
+ * `mux_unavailable`; every other code passes on as `launch_failed:<code>`.
+ *
+ * @param {string} code
+ * @returns {string}
+ */
+function hubRefusalReason(code) {
+  if (code === 'mux_unavailable' || code === 'tmux_unavailable') {
+    return 'mux_unavailable';
+  }
+  return code === 'start_failed'
+    ? 'launch_failed:exited'
+    : `launch_failed:${code}`;
+}
+
+/**
  * Seconds the hub may wait for a Claude window's `/exit` before it closes the
  * window anyway.
  *
@@ -556,21 +613,18 @@ export function createTmuxLauncher(deps = {}) {
       if (typeof key !== 'string' || key.length === 0) {
         continue;
       }
-      if (
-        typeof row.pane !== 'string' ||
-        row.pane.length === 0 ||
-        typeof row.tmux_session !== 'string' ||
-        row.tmux_session.length === 0
-      ) {
-        return { ok: false, error: `unparsed window row: ${row.pane}` };
+      const pane = hubPane(row);
+      const session = hubWorkspace(row);
+      if (pane === null || session === null) {
+        return { ok: false, error: `unparsed window row: ${pane}` };
       }
       rows.push({
-        session: row.tmux_session,
+        session,
         window:
           typeof row.window_name === 'string' && row.window_name.length > 0
             ? row.window_name
             : key,
-        pane: row.pane,
+        pane,
         dead: row.dead === true ? '1' : '0',
         agent_running: row.running === true ? '1' : '',
         agent_attention: typeof row.attention === 'string' ? row.attention : '',
@@ -804,13 +858,7 @@ export function createTmuxLauncher(deps = {}) {
         };
       }
       if (value.ok === false && typeof value.code === 'string') {
-        const error =
-          value.code === 'tmux_unavailable'
-            ? 'tmux_unavailable'
-            : value.code === 'start_failed'
-              ? 'launch_failed:exited'
-              : `launch_failed:${value.code}`;
-        return { ok: false, error };
+        return { ok: false, error: hubRefusalReason(value.code) };
       }
       if (result.code !== 0 || value.ok !== true) {
         return {
@@ -826,20 +874,17 @@ export function createTmuxLauncher(deps = {}) {
   }
 
   /**
-   * Validate the location shared by the hub's open and found results.
+   * The location shared by the hub's open, found and locate results: its pane
+   * and workspace, or null when either is missing. The tab is not required;
+   * callers keep the window name they gave.
    *
    * @param {Record<string, any>} value
-   * @returns {boolean}
+   * @returns {{ pane: string, workspace: string }|null}
    */
-  function hasHubLocation(value) {
-    return (
-      typeof value.pane === 'string' &&
-      value.pane.length > 0 &&
-      typeof value.tmux_session === 'string' &&
-      value.tmux_session.length > 0 &&
-      typeof value.window === 'string' &&
-      value.window.length > 0
-    );
+  function hubLocation(value) {
+    const pane = hubPane(value);
+    const workspace = hubWorkspace(value);
+    return pane !== null && workspace !== null ? { pane, workspace } : null;
   }
 
   /**
@@ -871,20 +916,15 @@ export function createTmuxLauncher(deps = {}) {
     if (value.found === false) {
       return { ok: true, found: false };
     }
-    if (
-      value.found !== true ||
-      typeof value.pane !== 'string' ||
-      value.pane.length === 0 ||
-      typeof value.tmux_session !== 'string' ||
-      value.tmux_session.length === 0
-    ) {
+    const location = value.found === true ? hubLocation(value) : null;
+    if (location === null) {
       return { ok: false, error: 'launch_failed:session_hub_invalid_response' };
     }
     return {
       ok: true,
       found: true,
-      tmux_session: value.tmux_session,
-      pane: value.pane,
+      tmux_session: location.workspace,
+      pane: location.pane,
       mux: muxOf(value.mux)
     };
   }
@@ -934,22 +974,23 @@ export function createTmuxLauncher(deps = {}) {
     if (value.found === false) {
       return { ok: true, outcome: null };
     }
-    if (value.found !== true || !hasHubLocation(value)) {
+    const location = value.found === true ? hubLocation(value) : null;
+    if (location === null) {
       return { ok: false, error: 'launch_failed:session_hub_invalid_response' };
     }
     if (input.placement === 'user') {
-      await focusPane(value.pane, input.key);
+      await focusPane(location.pane, input.key);
     }
     return {
       ok: true,
       outcome: {
         session: 'already_running',
         placement:
-          value.tmux_session === input.tmux_session ? 'inquiry' : 'user',
-        tmux_session: value.tmux_session,
+          location.workspace === input.tmux_session ? 'inquiry' : 'user',
+        tmux_session: location.workspace,
         // The hub returns an @N window id; callers retain the displayed name.
         tmux_window: input.window_name,
-        pane_id: value.pane,
+        pane_id: location.pane,
         mux: muxOf(value.mux)
       }
     };
@@ -1078,8 +1119,9 @@ export function createTmuxLauncher(deps = {}) {
       return { session: 'not_launched', reason: opened.error };
     }
     const value = opened.value;
+    const location = hubLocation(value);
     if (
-      !hasHubLocation(value) ||
+      location === null ||
       (value.status !== 'launched' && value.status !== 'exists')
     ) {
       return {
@@ -1090,7 +1132,7 @@ export function createTmuxLauncher(deps = {}) {
     const confirmed = await hubChecked([
       'alive',
       '--pane',
-      value.pane,
+      location.pane,
       '--marker-option',
       input.marker,
       '--marker-value',
@@ -1103,22 +1145,22 @@ export function createTmuxLauncher(deps = {}) {
       return { session: 'not_launched', reason: 'launch_failed:exited' };
     }
     if (confirmed.value.alive !== 'alive') {
-      return { session: 'not_launched', reason: 'tmux_unavailable' };
+      return { session: 'not_launched', reason: 'mux_unavailable' };
     }
     /** @type {LaunchPlacement} */
     const placement =
-      value.tmux_session === input.tmux_session ? 'inquiry' : 'user';
+      location.workspace === input.tmux_session ? 'inquiry' : 'user';
     // Where the window opens and whether it is selected are independent
     // (§4.4): only a click selects, and only after the hub confirmed the pane.
     if (input.placement === 'user') {
-      await focusPane(value.pane, input.key);
+      await focusPane(location.pane, input.key);
     }
     return {
       session: value.status === 'exists' ? 'already_running' : 'launched',
       placement,
-      tmux_session: value.tmux_session,
+      tmux_session: location.workspace,
       tmux_window: input.window_name,
-      pane_id: value.pane,
+      pane_id: location.pane,
       mux: muxOf(value.mux),
       ...(runner === 'codex' ? { codex_project_untrusted } : {})
     };
@@ -1198,7 +1240,7 @@ export function createTmuxLauncher(deps = {}) {
       (row) =>
         row &&
         row.agent === 'agy' &&
-        row.pane === pane &&
+        hubPane(row) === pane &&
         typeof row.session_id === 'string' &&
         row.session_id.length > 0
     );

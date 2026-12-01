@@ -167,7 +167,7 @@ test('refuses unavailable tmux without creating a record', async () => {
 
   const result = await click();
 
-  expect(result).toMatchObject({ launched: false, reason: 'tmux_unavailable' });
+  expect(result).toMatchObject({ launched: false, reason: 'mux_unavailable' });
   expect(
     getWorkerRuntime().queueStore.snapshot(ROOT).interactive_sessions
   ).toEqual({});

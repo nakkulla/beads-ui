@@ -67,11 +67,12 @@ const ABSENT = '(없음)';
 
 /**
  * Verbatim dotfiles `## 스펙 작성 대화` text block, without a trailing newline,
- * at aa1c48f01bb8b19ed69ca19ae5fd0dd4dd0959de. Only the six input slots belong
+ * at aa1c48f01bb8b19ed69ca19ae5fd0dd4dd0959de, with "이 tmux 창이나" read as
+ * "이 창이나" (UI-7q3m3, the wording dotfiles-pjmqo lands). Only the six input slots belong
  * to beads-ui; the authoring procedure belongs to dotfiles.
  */
 export const SPEC_AUTHORING_ENTRY_BLOCK = [
-  '이 세션은 Worker 대기열 작업을 막는 스펙 미발행 spec_backed 선행의 스펙을 쓰도록 열린 스펙 작성 대화다. 사용자는 이 tmux 창이나 Discord 스레드에서 답한다.',
+  '이 세션은 Worker 대기열 작업을 막는 스펙 미발행 spec_backed 선행의 스펙을 쓰도록 열린 스펙 작성 대화다. 사용자는 이 창이나 Discord 스레드에서 답한다.',
   '- 대상 Bead: <대상 Bead ID>',
   '- 막힌 원 Bead: <원 Bead ID 목록>',
   '- 선행 조건: <원 Bead마다 `prerequisite:` notes 줄의 조건 | (없음)>',
@@ -123,7 +124,8 @@ export function fillSpecAuthoringEntry(input) {
  * block of dotfiles
  * `src/shared/skills/flow/workflow/references/worker-conversation-entry.md`
  * (the entry block of `execution-common.md` `## Worker 세션 대화`, commit
- * `279932417a0f013ad948cba1766f89c0735c0d53`), with no trailing newline. This is the TEMPLATE: beads-ui fills only the
+ * `279932417a0f013ad948cba1766f89c0735c0d53`, with "이 tmux 창이나" read as
+ * "이 창이나" per UI-7q3m3), with no trailing newline. This is the TEMPLATE: beads-ui fills only the
  * conversation reason, the situation, and the two paths; `<원문>`,
  * `<결정 한 줄>` and `<한 줄>` belong to the session. beads-ui adds no
  * procedure and no prohibition of its own.
@@ -131,7 +133,7 @@ export function fillSpecAuthoringEntry(input) {
  * @type {string}
  */
 export const CONVERSATION_ENTRY_BLOCK = [
-  '이 세션은 Worker 작업이 <대화 사유>에 이르러 지금 사용자와 대화하도록 다시 열렸다. 사용자는 이 tmux 창이나 Discord 스레드에서 답한다.',
+  '이 세션은 Worker 작업이 <대화 사유>에 이르러 지금 사용자와 대화하도록 다시 열렸다. 사용자는 이 창이나 Discord 스레드에서 답한다.',
   '- 대화 사유: <멈춤 awaiting_user=<값> | 멈춤 recovery:<authority|no_progress|credential> | 멈춤 recovery:<옛 사유> (옛 기록) | 멈춤 paused | 실패 <클래스> · <원인 코드> | 외부 작업 완료 <wait_id>>',
   '- 상황: <세션이 남긴 문장 | 일시정지 문장 | 실패 진단 | 외부 작업 완료 블록>',
   '- 구현 워크트리: <path>',
@@ -957,7 +959,7 @@ export function createDirectionInquiry(deps) {
         placement: 'user'
       });
       if (!focused.ok) {
-        return refusal('tmux_unavailable');
+        return refusal('mux_unavailable');
       }
       const live = focused.outcome;
       if (live && live.session === 'already_running') {

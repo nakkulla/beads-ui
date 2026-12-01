@@ -24,11 +24,11 @@ import {
 
 /**
  * The dotfiles entry block digest the failure conversation opens with
- * (`worker-conversation-entry.md` at `279932417a0f013ad948cba1766f89c0735c0d53`,
- * 16440 bytes without a trailing newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
+ * (`worker-conversation-entry.md` at `279932417a0f013ad948cba1766f89c0735c0d53`
+ * with "이 tmux 창이나" read as "이 창이나", 16435 bytes without a trailing newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
  */
 const ENTRY_BLOCK_DIGEST =
-  '44193edbb30a41bcad2eecd6822dfa781da5f86fa00963679363ed7968702fa8';
+  'a30e3370c8a21d154b332ee4304f55eae10e4d49864ea964f3f5b5910ffe3740';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';
@@ -1945,7 +1945,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
 
     expect([outcome.launched, outcome.reason]).toEqual([
       false,
-      'tmux_unavailable'
+      'mux_unavailable'
     ]);
   });
 });

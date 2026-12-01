@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { hubReply } from '../../test/session-hub.js';
+import { hubReply, renamedHubFields } from '../../test/session-hub.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
   INQUIRY_PANE_MARKER,
@@ -290,7 +290,11 @@ describe('session-hub interactive launch', () => {
     ['repo_not_allowed', 'launch_failed:repo_not_allowed', 2],
     ['protected_folder', 'launch_failed:protected_folder', 2],
     ['start_failed', 'launch_failed:exited', 2],
-    ['tmux_unavailable', 'tmux_unavailable', 3],
+    ['tmux_unavailable', 'mux_unavailable', 3],
+    ['mux_unavailable', 'mux_unavailable', 3],
+    ['no_mux_server', 'launch_failed:no_mux_server', 3],
+    ['mux_error', 'launch_failed:mux_error', 3],
+    ['mux_not_found', 'launch_failed:mux_not_found', 3],
     ['bad_config', 'launch_failed:bad_config', 3],
     ['busy', 'launch_failed:busy', 2]
   ])(
@@ -311,7 +315,7 @@ describe('session-hub interactive launch', () => {
 
   test.each([
     ['dead', 'launch_failed:exited'],
-    ['unknown', 'tmux_unavailable']
+    ['unknown', 'mux_unavailable']
   ])('keeps hub liveness %s distinct', async (alive, reason) => {
     const { launcher } = makeHub({ alive });
 
@@ -349,7 +353,7 @@ describe('session-hub interactive launch', () => {
 
     expect(result).toEqual({
       session: 'not_launched',
-      reason: 'tmux_unavailable'
+      reason: 'mux_unavailable'
     });
     expect(runSessionHub).toHaveBeenCalledTimes(1);
   });
@@ -425,5 +429,196 @@ describe('session-hub launch on a non-tmux backend', () => {
     const result = await launcher.launch(INPUT);
 
     expect(result).toMatchObject({ session: 'already_running', mux: 'tmux' });
+  });
+});
+
+/**
+ * One hub answer in the old names, or the same answer as a renamed hub
+ * writes it.
+ */
+const SHAPES = /** @type {const} */ ([
+  ['old', (/** @type {Record<string, unknown>} */ value) => value],
+  ['new', renamedHubFields]
+]);
+
+/**
+ * A hub whose every answer is written in one name shape.
+ *
+ * @param {(value: Record<string, unknown>) => Record<string, unknown>} shape
+ * @param {Record<string, any>} [script]
+ */
+function shapedHub(shape, script = {}) {
+  const runSessionHub = vi.fn(async (/** @type {string[]} */ args) => {
+    if (args[0] === 'find') {
+      return hubReply(shape(script.find ?? { found: false }));
+    }
+    if (args[0] === 'alive') {
+      return hubReply({ alive: 'alive' });
+    }
+    if (args[0] === 'focus') {
+      return hubReply({ focused: true });
+    }
+    if (args[0] === 'locate') {
+      return hubReply(shape({ found: true, ...LOCATION, mux: 'herdr' }));
+    }
+    if (args[0] === 'windows') {
+      return hubReply({
+        windows: [
+          shape({
+            ...LOCATION,
+            markers: { [INPUT.marker]: INPUT.key },
+            dead: false,
+            window_name: INPUT.window_name
+          })
+        ]
+      });
+    }
+    if (args[0] === 'list') {
+      return hubReply({
+        sessions: [shape({ agent: 'agy', session_id: 'agy-1', pane: '%9' })]
+      });
+    }
+    return hubReply(shape({ status: 'launched', ...LOCATION, ...script.open }));
+  });
+  const launcher = createTmuxLauncher({
+    runSessionHub,
+    resolveRunner: () => '/bin/claude',
+    launchFlags: () => [],
+    log: () => {}
+  });
+  return { launcher, runSessionHub };
+}
+
+describe('hub answer field names (UI-7q3m3)', () => {
+  test.each(SHAPES)('opens a window from %s names', async (_name, shape) => {
+    const { launcher, runSessionHub } = shapedHub(shape);
+
+    const result = await launcher.launch(INPUT);
+
+    expect(result).toEqual({
+      session: 'launched',
+      placement: 'inquiry',
+      tmux_session: 'bdui-inquiry',
+      tmux_window: INPUT.window_name,
+      pane_id: '%9',
+      mux: 'tmux'
+    });
+    expect(runSessionHub.mock.calls[2][0].slice(0, 3)).toEqual([
+      'alive',
+      '--pane',
+      '%9'
+    ]);
+  });
+
+  test.each(SHAPES)(
+    'finds a live window from %s names',
+    async (_name, shape) => {
+      const { launcher, runSessionHub } = shapedHub(shape, {
+        find: { found: true, ...LOCATION, tmux_session: 'dev' }
+      });
+
+      const result = await launcher.focusRunning({
+        ...INPUT,
+        placement: 'user'
+      });
+
+      expect(result).toMatchObject({
+        ok: true,
+        outcome: {
+          session: 'already_running',
+          placement: 'user',
+          tmux_session: 'dev',
+          pane_id: '%9'
+        }
+      });
+      expect(runSessionHub.mock.calls.at(-1)?.[0]).toEqual([
+        'focus',
+        '--pane',
+        '%9'
+      ]);
+    }
+  );
+
+  test.each(SHAPES)('locates a session from %s names', async (_name, shape) => {
+    const { launcher } = shapedHub(shape);
+
+    const result = await launcher.locateSession('sess-1');
+
+    expect(result).toEqual({
+      ok: true,
+      found: true,
+      tmux_session: 'bdui-inquiry',
+      pane: '%9',
+      mux: 'herdr'
+    });
+  });
+
+  test.each(SHAPES)(
+    'lists marked windows from %s names',
+    async (_name, shape) => {
+      const { launcher } = shapedHub(shape);
+
+      const result = await launcher.listPanes(INPUT.marker);
+
+      expect(result).toEqual({
+        ok: true,
+        rows: [
+          {
+            session: 'bdui-inquiry',
+            pane: '%9',
+            key: INPUT.key,
+            dead: '0',
+            mux: 'tmux'
+          }
+        ]
+      });
+    }
+  );
+
+  test.each(SHAPES)(
+    'finds the agy conversation of a pane from %s names',
+    async (_name, shape) => {
+      const { launcher } = shapedHub(shape);
+
+      const found = await launcher.agySessionId('%9');
+
+      expect(found).toEqual({ ok: true, session_id: 'agy-1' });
+    }
+  );
+
+  test.each(SHAPES)(
+    'accepts a %s-name location with no tab or window',
+    async (_name, shape) => {
+      const { launcher } = shapedHub(shape, {
+        find: { found: true, pane: '%9', tmux_session: 'bdui-inquiry' }
+      });
+
+      const result = await launcher.launch(INPUT);
+
+      expect(result).toMatchObject({
+        session: 'already_running',
+        pane_id: '%9'
+      });
+    }
+  );
+
+  test('prefers the new name when an answer carries both', async () => {
+    const { launcher } = shapedHub((value) => value, {
+      find: {
+        found: true,
+        ...LOCATION,
+        pane_id: 'wR:p2',
+        workspace: 'hub'
+      }
+    });
+
+    const result = await launcher.launch(INPUT);
+
+    expect(result).toMatchObject({
+      session: 'already_running',
+      placement: 'user',
+      tmux_session: 'hub',
+      pane_id: 'wR:p2'
+    });
   });
 });

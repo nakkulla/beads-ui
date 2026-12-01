@@ -20,14 +20,14 @@ import {
  * Digest of the fenced `text` block in dotfiles
  * `src/shared/skills/flow/workflow/references/worker-conversation-entry.md`
  * (the `## Worker 세션 대화` entry block) at commit
- * `279932417a0f013ad948cba1766f89c0735c0d53` (UI-wzmef),
- * taken over the block's inner content WITHOUT a trailing newline (16440
- * bytes). The two repositories are deliberately NOT compared at runtime: the
+ * `279932417a0f013ad948cba1766f89c0735c0d53` (UI-wzmef) with "이 tmux 창이나"
+ * read as "이 창이나" (UI-7q3m3, the wording dotfiles-pjmqo lands), taken
+ * over the block's inner content WITHOUT a trailing newline (16435 bytes). The two repositories are deliberately NOT compared at runtime: the
  * Worker `[verify]` checkout has no dotfiles path, so a cross-repo read would
  * be a test that never runs.
  */
 const ENTRY_BLOCK_DIGEST =
-  '44193edbb30a41bcad2eecd6822dfa781da5f86fa00963679363ed7968702fa8';
+  'a30e3370c8a21d154b332ee4304f55eae10e4d49864ea964f3f5b5910ffe3740';
 
 const BEAD = 'UI-7uid';
 const AWAITING = 'spec_review_stale:revise';
@@ -344,7 +344,7 @@ describe('direction-inquiry entry block', () => {
       .digest('hex');
 
     expect(digest).toBe(
-      '56db5b1f21e6f738a4f5daca5b7f212e007f0c29a3f658fdb24c7751aee87679'
+      '0ff065280478040c87996673f35a3192a50ee8b0033c2fe7a2155ba7b40278be'
     );
     expect(SPEC_AUTHORING_ENTRY_BLOCK.endsWith('\n')).toBe(false);
   });
@@ -392,7 +392,7 @@ describe('direction-inquiry entry block', () => {
   test('carries no trailing newline', () => {
     const bytes = Buffer.byteLength(CONVERSATION_ENTRY_BLOCK, 'utf8');
 
-    expect(bytes).toBe(16440);
+    expect(bytes).toBe(16435);
     expect(CONVERSATION_ENTRY_BLOCK.endsWith('\n')).toBe(false);
   });
 
@@ -1285,7 +1285,7 @@ describe('direction-inquiry click', () => {
 
     expect(outcome).toMatchObject({
       session: 'not_launched',
-      reason: 'tmux_unavailable'
+      reason: 'mux_unavailable'
     });
   });
 
@@ -1448,7 +1448,7 @@ describe('direction-inquiry liveness', () => {
     const outcome = await inquiry.onParkedAttempt(parkedInput());
 
     expect(tmux.names()).toEqual(['find']);
-    expect(outcome?.reason).toBe('tmux_unavailable');
+    expect(outcome?.reason).toBe('mux_unavailable');
   });
 
   test('refuses to launch when the hub runner throws', async () => {
@@ -1635,7 +1635,7 @@ describe('direction-inquiry probeTmux', () => {
     await inquiry.probeTmux();
 
     expect(warned).toHaveBeenCalledWith(
-      'direction_inquiry: conversation windows unreachable: tmux_unavailable'
+      'direction_inquiry: conversation windows unreachable: mux_unavailable'
     );
     warned.mockRestore();
   });

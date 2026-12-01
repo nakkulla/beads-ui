@@ -366,11 +366,11 @@ describe('automatic prerequisite spec conversations', () => {
     });
   });
 
-  test.each(['tmux_unavailable', 'error'])(
+  test.each(['mux_unavailable', 'error'])(
     'retains a failed %s launch without an automatic retry',
     async (reason) => {
       const h = fixture();
-      if (reason === 'tmux_unavailable') {
+      if (reason === 'mux_unavailable') {
         h.launcher.listPanes.mockResolvedValue(
           /** @type {any} */ ({ ok: false })
         );
