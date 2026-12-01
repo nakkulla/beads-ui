@@ -7,8 +7,7 @@ import {
   formatResetClock,
   formatResetTime,
   loginFailureText,
-  removeConfirmText,
-  splitHeaderWindows
+  removeConfirmText
 } from './usage-meter.js';
 
 // A pass-through spy: the idle tests count how often the header goes through
@@ -58,40 +57,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   document.body.innerHTML = '';
-});
-
-describe('usage meter header window selection', () => {
-  const RESET_AT = '2026-08-06T05:00:00Z';
-
-  test('keeps a scoped window at the warning threshold in the header', () => {
-    const windows = [
-      { key: '5h', pct: 10, resetsAt: RESET_AT },
-      { key: '7d', pct: 20, resetsAt: RESET_AT },
-      { key: 'Claude·GPT 5h', pct: 60, resetsAt: RESET_AT },
-      { key: 'Claude·GPT 7d', pct: 59, resetsAt: RESET_AT }
-    ];
-
-    const { shown, hidden } = splitHeaderWindows(windows);
-
-    expect(shown.map((window) => window.key)).toEqual([
-      '5h',
-      '7d',
-      'Claude·GPT 5h'
-    ]);
-    expect(hidden.map((window) => window.key)).toEqual(['Claude·GPT 7d']);
-  });
-
-  test('draws every window when the provider reports neither 5h nor 7d', () => {
-    const windows = [
-      { key: 'Fable', pct: 10, resetsAt: RESET_AT },
-      { key: 'Sonnet', pct: 20, resetsAt: RESET_AT }
-    ];
-
-    const { shown, hidden } = splitHeaderWindows(windows);
-
-    expect(shown.map((window) => window.key)).toEqual(['Fable', 'Sonnet']);
-    expect(hidden).toEqual([]);
-  });
 });
 
 describe('usage meter reset time', () => {
@@ -194,7 +159,7 @@ describe('usage meter rendering', () => {
     meter.destroy();
   });
 
-  test('draws only the 5h and 7d windows while the scoped windows stay below warning', async () => {
+  test('draws every window including the scoped windows below warning', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -211,18 +176,44 @@ describe('usage meter rendering', () => {
 
     const meter = createUsageMeter(mount);
     await vi.waitFor(() =>
-      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(2)
+      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(4)
     );
 
     const labels = Array.from(
       mount.querySelectorAll('.usage-meter__label'),
       (label) => label.textContent
     );
-    expect(labels).toEqual(['5h', '7d']);
+    expect(labels).toEqual(['5h', '7d', 'Fable', 'Sonnet']);
     meter.destroy();
   });
 
-  test('names the hidden windows and their usage in the group tooltip', async () => {
+  test('draws a window cell as its key over its percentage over an underline bar', async () => {
+    document.body.innerHTML = '<div id="usage-meter"></div>';
+    const mount = /** @type {HTMLElement} */ (
+      document.getElementById('usage-meter')
+    );
+    const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
+    stubFetch(usageResponse([{ key: 'Fable', pct: 83, resetsAt: reset_at }]));
+
+    const meter = createUsageMeter(mount);
+    await vi.waitFor(() =>
+      expect(mount.querySelector('.usage-meter__window')).not.toBeNull()
+    );
+
+    const cell = /** @type {HTMLElement} */ (
+      mount.querySelector('.usage-meter__window')
+    );
+    expect(
+      Array.from(cell.children, (child) => child.className.trim())
+    ).toEqual(['usage-meter__label', 'usage-meter__pct', 'usage-meter__track']);
+    expect(cell.querySelector('.usage-meter__pct')?.textContent).toBe('83%');
+    expect(cell.querySelector('.usage-meter__fill')).not.toBeNull();
+    expect(cell.classList).toContain('usage-meter__window--warn');
+    expect(cell.getAttribute('style')).toBe('--progress: 83%');
+    meter.destroy();
+  });
+
+  test('leaves the group without a tooltip', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -232,32 +223,7 @@ describe('usage meter rendering', () => {
       usageResponse([
         { key: '5h', pct: 26, resetsAt: reset_at },
         { key: '7d', pct: 74, resetsAt: reset_at },
-        { key: 'Fable', pct: 46, resetsAt: reset_at },
-        { key: 'Sonnet', pct: 32, resetsAt: reset_at }
-      ])
-    );
-
-    const meter = createUsageMeter(mount);
-    await vi.waitFor(() =>
-      expect(mount.querySelector('.usage-meter__group')).not.toBeNull()
-    );
-
-    expect(
-      mount.querySelector('.usage-meter__group')?.getAttribute('title')
-    ).toBe('Fable 46% · Sonnet 32%');
-    meter.destroy();
-  });
-
-  test('leaves the group without a tooltip when no window is hidden', async () => {
-    document.body.innerHTML = '<div id="usage-meter"></div>';
-    const mount = /** @type {HTMLElement} */ (
-      document.getElementById('usage-meter')
-    );
-    const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
-    stubFetch(
-      usageResponse([
-        { key: '5h', pct: 26, resetsAt: reset_at },
-        { key: '7d', pct: 74, resetsAt: reset_at }
+        { key: 'Fable', pct: 46, resetsAt: reset_at }
       ])
     );
 
@@ -462,16 +428,21 @@ describe('usage meter rendering', () => {
     expect(mount.querySelector('.usage-meter')).toBeNull();
   });
 
-  test('keeps provider layout and compacts the meter on narrow screens', () => {
+  test('keeps provider layout and the underline bar on narrow screens', () => {
     const styles = fs.readFileSync('app/styles.css', 'utf8');
+    const track_rules = Array.from(
+      styles.matchAll(/\.usage-meter__track\s*{([^}]*)}/g),
+      (match) => match[1]
+    );
 
     expect(styles).toMatch(/\.usage-meter__group\s*{/);
     expect(styles).toMatch(/\.usage-meter__provider\s*{/);
     expect(styles).not.toMatch(
       /@media \(max-width: 900px\)[\s\S]*?\.usage-meter-mount\s*{[^}]*display: none;/
     );
-    expect(styles).toMatch(
-      /@media \(max-width: 900px\)[\s\S]*?\.usage-meter__track\s*{[\s\S]*?display: none;/
+    expect(track_rules.length).toBeGreaterThan(0);
+    expect(track_rules.some((rule) => /display:\s*none/.test(rule))).toBe(
+      false
     );
   });
 });

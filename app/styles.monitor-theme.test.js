@@ -80,12 +80,13 @@ describe('monitor tab styles (UI-eey2)', () => {
     expect(mq).not.toContain('order: 4');
   });
 
-  test('keeps the usage ribbon bars visible on a ≤640px viewport (§11.1)', () => {
+  test('keeps the usage ribbon underline bars visible on a ≤640px viewport (§11.1)', () => {
     const block = monitorBlock();
     const ribbon = block.slice(block.indexOf('.usage-meter-mount'));
 
     expect(ribbon).toContain('flex: 1 1 100%');
-    expect(ribbon).toMatch(/\.usage-meter__track\s*{[^}]*display:\s*block/);
+    expect(ribbon).not.toMatch(/\.usage-meter__track\s*{[^}]*display:\s*none/);
+    expect(CSS).toMatch(/\n\.usage-meter__track\s*{[^}]*width:\s*100%/);
     expect(ribbon).toMatch(/\.usage-meter__group\s*{[^}]*width:\s*100%/);
   });
 

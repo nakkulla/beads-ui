@@ -1,4 +1,4 @@
-import { html, nothing, render } from 'lit-html';
+import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import { repeat } from 'lit-html/directives/repeat.js';
 import {
@@ -430,9 +430,6 @@ export function loginExpiryNotice(login_expires_at, now_ms) {
 
 const WARN_PCT = 60;
 
-/** Windows the collapsed header always draws; the rest wait for `WARN_PCT`. */
-const HEADER_BASE_WINDOW_KEYS = new Set(['5h', '7d']);
-
 /**
  * @param {number} pct
  */
@@ -452,53 +449,6 @@ function colorClass(pct) {
 function clampPct(pct) {
   const raw_pct = typeof pct === 'number' && Number.isFinite(pct) ? pct : 0;
   return Math.min(100, Math.max(0, raw_pct));
-}
-
-/**
- * Split a provider's windows into the ones the collapsed header draws and the
- * ones it leaves to the group tooltip, both in source order. The header keeps
- * the 5h and 7d windows plus any other window at `WARN_PCT` or above; without
- * a 5h or 7d window it draws every window so a renamed window never empties
- * the meter. The card is unaffected and keeps every window.
- *
- * @param {UsageWindow[]} windows
- * @returns {{ shown: UsageWindow[], hidden: UsageWindow[] }}
- */
-export function splitHeaderWindows(windows) {
-  if (!windows.some((window) => HEADER_BASE_WINDOW_KEYS.has(window.key))) {
-    return { shown: windows, hidden: [] };
-  }
-  /** @type {UsageWindow[]} */
-  const shown = [];
-  /** @type {UsageWindow[]} */
-  const hidden = [];
-  for (const window of windows) {
-    if (
-      HEADER_BASE_WINDOW_KEYS.has(window.key) ||
-      clampPct(window.pct) >= WARN_PCT
-    ) {
-      shown.push(window);
-    } else {
-      hidden.push(window);
-    }
-  }
-  return { shown, hidden };
-}
-
-/**
- * The group tooltip naming the windows the header left out, or an empty
- * string (no tooltip) when nothing is hidden.
- *
- * @param {UsageWindow[]} hidden
- * @returns {string}
- */
-function hiddenWindowsTitle(hidden) {
-  if (hidden.length === 0) {
-    return '';
-  }
-  return hidden
-    .map((window) => `${window.key} ${clampPct(window.pct)}%`)
-    .join(' · ');
 }
 
 /** @type {ProviderDescriptor[]} */
@@ -1916,7 +1866,8 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
-   * One usage window of the collapsed header meter.
+   * One usage window of the collapsed header meter: a cell with the window
+   * key over its percentage and a thin underline bar beneath.
    *
    * @param {UsageWindow} window
    * @param {boolean} stale
@@ -1935,10 +1886,10 @@ export function createUsageMeter(mount_element, options = {}) {
       title=${title}
     >
       <span class="usage-meter__label">${window.key}</span>
+      <span class="usage-meter__pct">${pct}%</span>
       <span class="usage-meter__track" aria-hidden="true">
         <span class="usage-meter__fill"></span>
       </span>
-      <span class="usage-meter__pct">${pct}%</span>
     </span>`;
   }
 
@@ -1959,13 +1910,11 @@ export function createUsageMeter(mount_element, options = {}) {
     const group_class = `usage-meter__group${
       stale ? ' usage-meter__group--stale' : ''
     }`;
-    const { shown, hidden } = splitHeaderWindows(snapshot.windows);
-    const group_title = snapshot.available ? hiddenWindowsTitle(hidden) : '';
     const content = html`<span class="usage-meter__provider"
         >${provider.label}</span
       >
       ${snapshot.available
-        ? shown.map((window) =>
+        ? snapshot.windows.map((window) =>
             renderHeaderWindow(window, stale, stale_note, now_ms)
           )
         : html`<span class="usage-meter__empty">사용량 없음</span>`}
@@ -1975,7 +1924,6 @@ export function createUsageMeter(mount_element, options = {}) {
     if (snapshot.accounts.length === 0) {
       return html`<span
         class=${group_class}
-        title=${group_title || nothing}
         aria-label=${`${provider.label} usage`}
         >${content}</span
       >`;
@@ -1984,7 +1932,6 @@ export function createUsageMeter(mount_element, options = {}) {
     return html`<button
       type="button"
       class=${`op-btn usage-meter__toggle ${group_class}`}
-      title=${group_title || nothing}
       aria-label=${`${provider.label} usage`}
       aria-expanded=${is_open ? 'true' : 'false'}
       aria-controls=${CARD_ID}
@@ -2005,23 +1952,18 @@ export function createUsageMeter(mount_element, options = {}) {
   function headerSignature(entries, now_ms) {
     return JSON.stringify({
       open: open_provider,
-      groups: entries.map(({ provider, snapshot }) => {
-        const { shown, hidden } = splitHeaderWindows(snapshot.windows);
-        return {
-          key: provider.key,
-          available: snapshot.available,
-          ...staleOf(snapshot, now_ms),
-          inactive: snapshot.accounts.filter((account) => !account.active)
-            .length,
-          toggle: snapshot.accounts.length > 0,
-          windows: shown.map((window) => [
-            window.key,
-            clampPct(window.pct),
-            formatResetClock(window.resetsAt, now_ms)
-          ]),
-          hidden: hiddenWindowsTitle(hidden)
-        };
-      })
+      groups: entries.map(({ provider, snapshot }) => ({
+        key: provider.key,
+        available: snapshot.available,
+        ...staleOf(snapshot, now_ms),
+        inactive: snapshot.accounts.filter((account) => !account.active).length,
+        toggle: snapshot.accounts.length > 0,
+        windows: snapshot.windows.map((window) => [
+          window.key,
+          clampPct(window.pct),
+          formatResetClock(window.resetsAt, now_ms)
+        ])
+      }))
     });
   }
 
@@ -2040,8 +1982,8 @@ export function createUsageMeter(mount_element, options = {}) {
   /**
    * One usage window of a card row. The color modifier is shared with the
    * header because it only carries `--usage-meter-color`; the bar element
-   * itself is a separate class so the 900px header rule cannot fold it. The
-   * reset is spelled out here because the header only has room for it in a
+   * itself is a separate class so the header cell's underline rules never
+   * reach it. The reset is spelled out here because the header only has room for it in a
    * tooltip, which touch devices cannot open.
    *
    * @param {UsageWindow} window
