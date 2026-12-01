@@ -2,6 +2,11 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { activeLoginReturnStore } from './active-login-return-store.js';
 import { createApp } from './app.js';
+import { createAutomationScheduleStore } from './automation-schedule-store.js';
+import {
+  createAutomationSchedule,
+  createQueueAutoAdvanceApplier
+} from './automation-schedule.js';
 import { createClaudeActiveReturn } from './claude-active-return.js';
 import { printServerUrl } from './cli/daemon.js';
 import { createCodexActiveReturn } from './codex-active-return.js';
@@ -49,11 +54,13 @@ import { publishRuntimeIdentity } from './runtime-startup.js';
 import { onTimingSettingsChanged, timingSeconds } from './timing-settings.js';
 import { watchDb } from './watcher.js';
 import { agyModelList } from './worker/agy-model-list.js';
-import { initWorkerRuntime } from './worker/attach.js';
+import { initWorkerRuntime, tickWorkerQueue } from './worker/attach.js';
 import { codexModelList } from './worker/codex-model-list.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
+import { visibleWorkspaceRoots } from './worker/foreign-blocker-status.js';
 import { activeAccountOf } from './worker/instructions-restart.js';
 import { createNotifier } from './worker/notify.js';
+import { emitQueueChanged } from './worker/queue-events.js';
 import { resolveCatalog } from './worker/runner-catalog.js';
 import { getWorkerRuntime } from './worker/runtime.js';
 import { CODEX_EXHAUSTED_WINDOW_PCT } from './worker/scheduler.js';
@@ -63,6 +70,7 @@ import {
 } from './workspace-discovery.js';
 import { attachWsServer } from './ws.js';
 import { notifyAutoPoolCatalogChanged } from './ws/auto-pool-handlers.js';
+import { bindAutomationSchedule } from './ws/automation-schedule-handlers.js';
 import { broadcastImplPresets } from './ws/exec-preset-handlers.js';
 import {
   bindDepartureBroadcast,
@@ -487,6 +495,26 @@ server.listen(config.port, config.host, async () => {
     void getWorkerRuntime().directionInquiry.probeTmux();
   } catch (err) {
     log('worker runtime init failed: %o', err);
+  }
+  // The one-shot automation schedule (UI-c4ic3) runs only once the worker
+  // runtime is attached: a turn-off already due executes right here, and it
+  // toggles each visible repo through the same queue store the switch uses.
+  try {
+    const automation_schedule = createAutomationSchedule({
+      store: createAutomationScheduleStore(),
+      listWorkspaces: () => visibleWorkspaceRoots(),
+      applyAutoAdvance: createQueueAutoAdvanceApplier({
+        queueStore: () => getWorkerRuntime().queueStore,
+        emitChanged: emitQueueChanged,
+        tick: tickWorkerQueue,
+        log
+      }),
+      log
+    });
+    bindAutomationSchedule(automation_schedule);
+    automation_schedule.start();
+  } catch (err) {
+    log('automation schedule start failed: %o', err);
   }
 });
 

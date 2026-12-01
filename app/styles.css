@@ -7103,6 +7103,31 @@ summary.repo-ops-log-viewer__attempt-head {
   margin-right: auto;
 }
 
+/* 자동화 예약 (UI-c4ic3): `⏰`·입력 줄·예약 칩이 일괄 토글 옆에 이어 선다.
+   모양은 `.op-btn`·`.ui-field`·`.ui-chip` 부품이 정하고, 칩 안 `✕`는 칩의
+   내용이라 글자를 물려받는 리셋만 둔다. */
+.mon2-deck__sched-form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+.mon2-deck__sched-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+.mon2-deck__sched-x {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
 .mon2-deck__tok {
   font-family: var(--font-mono);
 }

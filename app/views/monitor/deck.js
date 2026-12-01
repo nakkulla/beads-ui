@@ -12,6 +12,13 @@
  * 맞추는 일괄 토글이다(UI-h67m3, 스펙 §4.1 개정). 서버 op를 새로 두지 않고 레포별
  * op를 순서대로 보내며, 두 플래그를 한 버튼으로 접지 않는다(ADR UI-ny0h).
  *
+ * 그 옆의 `⏰`는 전체 자동화의 일회성 켜기·끄기 예약이다(UI-c4ic3, 스펙 §4.1
+ * 개정). 사람이 적은 `시:분`을 이 브라우저 시계로 가장 가까운 다가올 시각(끄기는
+ * 켜기 뒤의 가장 가까운 시각)으로 풀어 절대 시각으로 보내고, 실행은 서버 타이머가
+ * 그 시각에 보이는 레포 전부의 auto_advance만 바꾼다. 남은 예약은 칩
+ * `⏰ 02:00 켜짐 · 08:00 꺼짐 ✕`로 보이고 ✕가 취소한다. 사람이 `전체 자동화`를
+ * 누르면 남은 예약을 먼저 취소한다 — 레포 타일 스위치는 예약을 건드리지 않는다.
+ *
  * 타일은 두 줄이다: 첫 줄이 정체(이름 · 부하 `n/m`+슬롯 레일 · Worker 이동),
  * 둘째 줄이 제어(자동화·머지·⚙ 스위치 · 0이 아닌 건수 · 실행 칩)다. 스위치의
  * 라벨은 버렸다 — 아이콘 셋이 고정이라 위치가 곧 뜻이고, 말은 `title`과
@@ -107,6 +114,139 @@ const ALL_SWITCHES = {
   }
 };
 
+/** `시:분` 입력 — 24시간 두 자리씩. */
+const HM_PATTERN = /^(\d{2}):(\d{2})$/;
+
+/**
+ * The first local wall-clock `시:분` strictly after `after_ms`.
+ *
+ * @param {number} hour
+ * @param {number} minute
+ * @param {number} after_ms
+ * @returns {number}
+ */
+function nextLocalTime(hour, minute, after_ms) {
+  const at = new Date(after_ms);
+  at.setHours(hour, minute, 0, 0);
+  if (at.getTime() <= after_ms) {
+    at.setDate(at.getDate() + 1);
+    at.setHours(hour, minute, 0, 0);
+  }
+  return at.getTime();
+}
+
+/**
+ * Parse one `시:분` input; an empty string is "not set" (null), anything
+ * else malformed is `undefined`.
+ *
+ * @param {string} text
+ * @returns {{ hour: number, minute: number }|null|undefined}
+ */
+function parseHm(text) {
+  const trimmed = text.trim();
+  if (trimmed === '') {
+    return null;
+  }
+  const match = HM_PATTERN.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) {
+    return undefined;
+  }
+  return { hour, minute };
+}
+
+/**
+ * Resolve the schedule form's `시:분` inputs to absolute times (UI-c4ic3): the
+ * turn-on is the nearest upcoming time after `now_ms`, the turn-off the
+ * nearest one after the turn-on (or after `now_ms` when only it is set). At
+ * least one is required, and the same `시:분` for both is refused — `false` is
+ * the outcome then, with the reason in Korean.
+ *
+ * @param {string} on_text
+ * @param {string} off_text
+ * @param {number} now_ms
+ * @returns {{ ok: true, on_at: number|null, off_at: number|null } | { ok: false, reason: string }}
+ */
+export function resolveScheduleTimes(on_text, off_text, now_ms) {
+  const on_hm = parseHm(on_text);
+  const off_hm = parseHm(off_text);
+  if (on_hm === undefined || off_hm === undefined) {
+    return { ok: false, reason: '시각은 시:분으로 적어 주세요' };
+  }
+  if (on_hm === null && off_hm === null) {
+    return { ok: false, reason: '켜기나 끄기 시각을 하나 이상 적어 주세요' };
+  }
+  if (
+    on_hm !== null &&
+    off_hm !== null &&
+    on_hm.hour === off_hm.hour &&
+    on_hm.minute === off_hm.minute
+  ) {
+    return { ok: false, reason: '켜기와 끄기 시각이 같습니다' };
+  }
+  const on_at =
+    on_hm === null ? null : nextLocalTime(on_hm.hour, on_hm.minute, now_ms);
+  const off_at =
+    off_hm === null
+      ? null
+      : nextLocalTime(off_hm.hour, off_hm.minute, on_at ?? now_ms);
+  return { ok: true, on_at, off_at };
+}
+
+/**
+ * `HH:MM` of an absolute time in this browser's clock.
+ *
+ * @param {number} ms
+ * @returns {string}
+ */
+function hmOf(ms) {
+  const at = new Date(ms);
+  return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * The schedule chip's text and title (UI-c4ic3), or null when nothing is
+ * pending or missed. 놓친 켜기는 실행되지 않은 사실이므로 먼저 말한다.
+ *
+ * @param {{ on_at: number|null, off_at: number|null, missed_on_at: number|null }|null} schedule
+ * @returns {{ text: string, title: string }|null}
+ */
+export function scheduleChipText(schedule) {
+  if (!schedule) {
+    return null;
+  }
+  /** @type {string[]} */
+  const parts = [];
+  /** @type {string[]} */
+  const titles = [];
+  if (schedule.missed_on_at !== null) {
+    parts.push(`놓친 예약 ${hmOf(schedule.missed_on_at)} 켜짐`);
+    titles.push(
+      `${new Date(schedule.missed_on_at).toLocaleString()} 켜기는 서버가 내려가 있어 실행하지 않았습니다`
+    );
+  }
+  if (schedule.on_at !== null) {
+    parts.push(`${hmOf(schedule.on_at)} 켜짐`);
+    titles.push(
+      `${new Date(schedule.on_at).toLocaleString()}에 보이는 레포 전부의 자동화를 켭니다`
+    );
+  }
+  if (schedule.off_at !== null) {
+    parts.push(`${hmOf(schedule.off_at)} 꺼짐`);
+    titles.push(
+      `${new Date(schedule.off_at).toLocaleString()}에 보이는 레포 전부의 자동화를 끕니다`
+    );
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  return { text: `⏰ ${parts.join(' · ')}`, title: titles.join('\n') };
+}
+
 /**
  * One repo's 오케/워커/구현 리뷰/qf exec chips. 재료(투영 3종)가 하나라도 없으면
  * `null`이다.
@@ -196,6 +336,10 @@ export function deckExecChips(row) {
  * @property {(root_dir: string, inquiry_id: string) => void} [openInquiry] -
  * 막힘 칩의 session-inquiry 항목이 그 저장소 서랍을 그 행에서 여는 경로
  * (UI-gske §3.4).
+ * @property {{ get: () => { on_at: number|null, off_at: number|null, missed_on_at: number|null }|null }} [automationSchedule] -
+ * 서버 전역 일회성 자동화 예약 (UI-c4ic3). 없거나 `get()`이 null이면 ⏰와 칩을
+ * 그리지 않는다.
+ * @property {() => number} [now] - 예약 `시:분`을 풀 때 쓰는 시계 (Date.now).
  */
 
 /**
@@ -308,6 +452,64 @@ export function createRepoDeck(mount_element, options) {
 
   /** 일괄 토글이 레포 요청을 보내는 동안 true — 두 번 누름이 겹치지 않는다. */
   let all_busy = false;
+  /** ⏰ 예약 입력 줄이 열려 있으면 true. */
+  let schedule_open = false;
+
+  /**
+   * @returns {{ on_at: number|null, off_at: number|null, missed_on_at: number|null }|null}
+   */
+  function scheduleState() {
+    return options.automationSchedule ? options.automationSchedule.get() : null;
+  }
+
+  /**
+   * Send the schedule form (UI-c4ic3). The input values are read from the DOM
+   * at submit time — the template never binds them, so a re-render while the
+   * person types keeps what they typed.
+   */
+  async function submitSchedule() {
+    const read = (/** @type {string} */ which) =>
+      /** @type {HTMLInputElement|null} */ (
+        deck_el.querySelector(`input[data-sched="${which}"]`)
+      )?.value ?? '';
+    const now = options.now ? options.now() : Date.now();
+    const resolved = resolveScheduleTimes(read('on'), read('off'), now);
+    if (!resolved.ok) {
+      notify(resolved.reason);
+      return;
+    }
+    if (!options.transport) {
+      return;
+    }
+    try {
+      await options.transport('automation-schedule-set', {
+        on_at: resolved.on_at,
+        off_at: resolved.off_at
+      });
+      schedule_open = false;
+    } catch (err) {
+      notify(`예약 저장 실패: ${errorText(err)}`);
+    }
+    doRender();
+  }
+
+  /**
+   * Cancel the pending schedule and a missed marker.
+   *
+   * @returns {Promise<boolean>} false when the server refused or failed
+   */
+  async function cancelSchedule() {
+    if (!options.transport) {
+      return false;
+    }
+    try {
+      await options.transport('automation-schedule-cancel', {});
+      return true;
+    } catch (err) {
+      notify(`예약 취소 실패: ${errorText(err)}`);
+      return false;
+    }
+  }
 
   /**
    * Repos whose `field` is on, out of every visible repo. 판정은 클릭과 같은
@@ -341,6 +543,19 @@ export function createRepoDeck(mount_element, options) {
     );
     all_busy = true;
     doRender();
+    // 사람이 전체 자동화를 직접 맞추면 남은 예약은 그 뜻과 어긋나므로 먼저
+    // 취소한다 (UI-c4ic3). 다른 탭이 방금 건 예약이 아직 안 보였을 수 있어
+    // 예약을 지원하는 서버면 늘 보내고, 취소가 안 되면 레포를 바꾸지 않는다.
+    // 레포 타일 스위치는 예약을 건드리지 않는다.
+    if (
+      kind === 'all-auto' &&
+      scheduleState() !== null &&
+      !(await cancelSchedule())
+    ) {
+      all_busy = false;
+      doRender();
+      return;
+    }
     /** @type {string[]} */
     const failed = [];
     for (const row of targets) {
@@ -645,7 +860,72 @@ export function createRepoDeck(mount_element, options) {
           </button>`;
         })
       }
+      ${scheduleTemplate()}
     </div>`;
+  }
+
+  /**
+   * The ⏰ schedule button, its input row and the pending-schedule chip
+   * (UI-c4ic3). 예약 값이 아직 없으면(구 서버) 아무것도 그리지 않는다.
+   *
+   * @returns {import('lit-html').TemplateResult|''}
+   */
+  function scheduleTemplate() {
+    const schedule = scheduleState();
+    if (!schedule) {
+      return '';
+    }
+    const chip = scheduleChipText(schedule);
+    return html`<button
+        type="button"
+        class=${`op-btn op-btn--icon mon2-deck__sched-btn${schedule_open ? ' is-on' : ''}`}
+        data-act="schedule"
+        aria-expanded=${schedule_open ? 'true' : 'false'}
+        aria-label="자동화 켜기·끄기 예약"
+        title="보이는 레포 전부의 자동화를 정한 시각에 한 번 켜거나 끕니다"
+      >
+        ⏰
+      </button>
+      ${schedule_open
+        ? html`<span class="mon2-deck__sched-form">
+            <label class="ui-field">
+              켜기
+              <input type="time" data-sched="on" aria-label="켜기 시각" />
+            </label>
+            <label class="ui-field">
+              끄기
+              <input type="time" data-sched="off" aria-label="끄기 시각" />
+            </label>
+            <button
+              type="button"
+              class="op-btn op-btn--primary"
+              data-act="schedule-save"
+            >
+              예약
+            </button>
+            <button
+              type="button"
+              class="op-btn op-btn--ghost"
+              data-act="schedule-close"
+            >
+              닫기
+            </button>
+          </span>`
+        : ''}
+      ${chip
+        ? html`<span class="ui-chip mon2-deck__sched-chip" title=${chip.title}
+            >${chip.text}
+            <button
+              type="button"
+              class="mon2-deck__sched-x"
+              data-act="schedule-cancel"
+              aria-label="예약 취소"
+              title="예약 취소"
+            >
+              ✕
+            </button></span
+          >`
+        : ''}`;
   }
 
   /**
@@ -765,6 +1045,24 @@ export function createRepoDeck(mount_element, options) {
       ?.getAttribute('data-act');
     if (all_kind === 'all-auto' || all_kind === 'all-merge') {
       void sendAll(all_kind);
+      return;
+    }
+    const sched_act = target
+      .closest(
+        '[data-act="schedule"], [data-act="schedule-save"], [data-act="schedule-close"], [data-act="schedule-cancel"]'
+      )
+      ?.getAttribute('data-act');
+    if (sched_act === 'schedule' || sched_act === 'schedule-close') {
+      schedule_open = sched_act === 'schedule' ? !schedule_open : false;
+      doRender();
+      return;
+    }
+    if (sched_act === 'schedule-save') {
+      void submitSchedule();
+      return;
+    }
+    if (sched_act === 'schedule-cancel') {
+      void cancelSchedule();
       return;
     }
     const host = /** @type {HTMLElement|null} */ (

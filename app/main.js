@@ -6,6 +6,10 @@ import {
   createAutoPoolStore,
   isAutoPoolSnapshot
 } from './data/auto-pool-store.js';
+import {
+  createAutomationScheduleStore,
+  isAutomationScheduleSnapshot
+} from './data/automation-schedule-store.js';
 import { closedRangeSince, normalizeDoneRange } from './data/closed-range.js';
 import {
   createCodexCreditStore,
@@ -163,6 +167,9 @@ const EXTERNAL_WAIT_SETTINGS_CLIENT_ID = 'external-wait-settings';
 
 /** Client id for the singleton server-global Codex credit subscription. */
 const CODEX_CREDITS_CLIENT_ID = 'codex-credits';
+
+/** Client id for the singleton server-global automation schedule subscription. */
+const AUTOMATION_SCHEDULE_CLIENT_ID = 'automation-schedule';
 
 /**
  * Publish the sticky header's measured height as `--app-header-h`.
@@ -373,6 +380,8 @@ export function bootstrap(root_element) {
       transport: (type, payload) => tracked_send(type, payload)
     });
     const codex_credit_store = createCodexCreditStore();
+    // 모니터 데크의 일회성 자동화 예약(UI-c4ic3). 서버 전역 한 건이다.
+    const automation_schedule_store = createAutomationScheduleStore();
     // `▶ 바로 실행` 확인 창의 기본 자원 비율은 서버 전역 설정을 따른다
     // (UI-qbgj §3.6); 값이 아직 없으면 창이 80%로 읽는다.
     bindTakeoverRatioSource(() =>
@@ -471,6 +480,18 @@ export function bootstrap(root_element) {
           date: typeof payload.date === 'string' ? payload.date : '',
           default_daily_cap: payload.default_daily_cap,
           accounts: payload.accounts
+        });
+      }
+    });
+
+    // 자동화 예약 채널(UI-c4ic3)의 push. 서버 전역이라 워크스페이스 전환에도
+    // 비우지 않고, 예약·취소·시각 도래·재시작의 놓친 켜기마다 온다.
+    client.on('automation-schedule-snapshot', (payload) => {
+      if (isAutomationScheduleSnapshot(payload)) {
+        automation_schedule_store.set({
+          on_at: payload.on_at,
+          off_at: payload.off_at,
+          missed_on_at: payload.missed_on_at
         });
       }
     });
@@ -1203,6 +1224,25 @@ export function bootstrap(root_element) {
       });
     }
 
+    // --- Automation schedule subscription lifecycle (server-global) ---
+    let automation_schedule_subscribed = false;
+
+    function subscribeAutomationSchedule() {
+      if (automation_schedule_subscribed) {
+        return;
+      }
+      automation_schedule_subscribed = true;
+      void tracked_send('subscribe-automation-schedule', {
+        id: AUTOMATION_SCHEDULE_CLIENT_ID
+      }).catch((err) => {
+        log('subscribe-automation-schedule failed: %o', err);
+        // 구 서버 등으로 구독이 실패하면 값 없음으로 두어 데크가 예약 버튼을
+        // 그리지 않고, 다음 재연결이 다시 구독하도록 플래그를 푼다.
+        automation_schedule_store.clear();
+        automation_schedule_subscribed = false;
+      });
+    }
+
     /**
      * Re-establish the per-workspace push subscriptions on a NEW socket after a
      * reconnect.
@@ -1235,6 +1275,7 @@ export function bootstrap(root_element) {
       limit_policy_settings_subscribed = false;
       external_wait_settings_subscribed = false;
       codex_credits_subscribed = false;
+      automation_schedule_subscribed = false;
       worker_queue_unsub = null;
       worker_queue_recovering = false;
       monitor_pipeline_unsub = null;
@@ -1250,6 +1291,7 @@ export function bootstrap(root_element) {
       subscribeLimitPolicySettings();
       subscribeExternalWaitSettings();
       subscribeCodexCredits();
+      subscribeAutomationSchedule();
       const selected = store.getState().workspace.current?.path;
       if (selected) {
         try {
@@ -1678,7 +1720,10 @@ export function bootstrap(root_element) {
       'apply-impl-preset-global',
       'get-session-defaults',
       'set-session-defaults',
-      'set-worker-url-common'
+      'set-worker-url-common',
+      // 데크의 ⏰ 예약은 서버의 거부 사유(지난 시각 등)를 토스트로 보인다.
+      'automation-schedule-set',
+      'automation-schedule-cancel'
     ]);
 
     /**
@@ -1891,6 +1936,8 @@ export function bootstrap(root_element) {
       execPresetStore: exec_preset_store,
       modelVisibilityStore: model_visibility_store,
       timingSettingsStore: timing_settings_store,
+      // 데크의 ⏰ 예약 버튼·칩(UI-c4ic3)이 읽는 서버 전역 예약.
+      automationScheduleStore: automation_schedule_store,
       // 실행 타일의 `▤ 세션`은 Worker 탭과 같은 드로어·같은 라인 스토어를 쓴다
       // (UI-eey2 §7); `root_dir`만 더 실어 다른 레포의 세션도 연다.
       sessionLogStore: session_log_store,
@@ -2101,6 +2148,7 @@ export function bootstrap(root_element) {
     subscribeLimitPolicySettings();
     subscribeExternalWaitSettings();
     subscribeCodexCredits();
+    subscribeAutomationSchedule();
 
     // Load workspaces after startup subscriptions can safely resubscribe.
     void loadWorkspaces().finally(() => {

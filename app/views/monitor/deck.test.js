@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { createRepoDeck } from './deck.js';
+import {
+  createRepoDeck,
+  resolveScheduleTimes,
+  scheduleChipText
+} from './deck.js';
 
 const WS_A = '/tmp/example/repo-a';
 const WS_B = '/tmp/example/repo-b';
@@ -79,12 +83,13 @@ function state(patch = {}) {
 const active = [];
 
 /**
- * @param {{ rows?: any[], done?: any[], presets?: any, transport?: (type: string, payload: any) => any, repoOps?: Record<string, { operations: any, cleanup_failures: any }> }} [input]
+ * @param {{ rows?: any[], done?: any[], presets?: any, transport?: (type: string, payload: any) => any, repoOps?: Record<string, { operations: any, cleanup_failures: any }>, schedule?: { on_at: number|null, off_at: number|null, missed_on_at: number|null }|null, now?: () => number }} [input]
  */
 function setup(input = {}) {
   document.body.innerHTML = '<div id="d"></div>';
   const mount = /** @type {HTMLElement} */ (document.getElementById('d'));
   let rows = input.rows || [state()];
+  let schedule = input.schedule ?? null;
   /** @type {Array<[string, any]>} */
   const calls = [];
   const transport = vi.fn(
@@ -120,7 +125,11 @@ function setup(input = {}) {
       get: () => input.presets || { revision: 1, presets: [] }
     },
     gotoWorkerTab,
-    onFocusChange
+    onFocusChange,
+    ...(input.schedule !== undefined
+      ? { automationSchedule: { get: () => schedule } }
+      : {}),
+    ...(input.now ? { now: input.now } : {})
   });
   active.push(deck);
   return {
@@ -137,6 +146,9 @@ function setup(input = {}) {
     settingsRoot: () => settings_root,
     setRows: (/** @type {any[]} */ next) => {
       rows = next;
+    },
+    setSchedule: (/** @type {any} */ next) => {
+      schedule = next;
     }
   };
 }
@@ -1082,5 +1094,216 @@ describe('repo deck info row without a health group (UI-yu2o)', () => {
     expect(row_rule.slice(0, row_rule.indexOf('}'))).toContain(
       'flex-wrap: wrap'
     );
+  });
+});
+
+describe('createRepoDeck automation schedule (UI-c4ic3)', () => {
+  const NOW = new Date(2026, 11, 1, 10, 0).getTime();
+  const EMPTY = { on_at: null, off_at: null, missed_on_at: null };
+
+  /**
+   * @param {HTMLElement} mount
+   * @param {string} which
+   * @param {string} value
+   */
+  function fill(mount, which, value) {
+    const input = /** @type {HTMLInputElement} */ (
+      mount.querySelector(`input[data-sched="${which}"]`)
+    );
+    input.value = value;
+  }
+
+  test('draws no schedule button for an older server without a schedule', () => {
+    const { mount, deck } = setup();
+
+    deck.render();
+
+    expect(mount.querySelector('[data-act="schedule"]')).toBeNull();
+  });
+
+  test('sends the resolved absolute times from the schedule form', async () => {
+    const { mount, deck, calls } = setup({ schedule: EMPTY, now: () => NOW });
+    deck.render();
+    click(mount, '[data-act="schedule"]');
+    fill(mount, 'on', '02:00');
+    fill(mount, 'off', '08:00');
+
+    click(mount, '[data-act="schedule-save"]');
+    await settle();
+
+    expect(calls).toEqual([
+      [
+        'automation-schedule-set',
+        {
+          on_at: new Date(2026, 11, 2, 2, 0).getTime(),
+          off_at: new Date(2026, 11, 2, 8, 0).getTime()
+        }
+      ]
+    ]);
+  });
+
+  test('refuses an empty form with a toast and sends nothing', async () => {
+    const { mount, deck, calls, notify } = setup({
+      schedule: EMPTY,
+      now: () => NOW
+    });
+    deck.render();
+    click(mount, '[data-act="schedule"]');
+
+    click(mount, '[data-act="schedule-save"]');
+    await settle();
+
+    expect(calls).toEqual([]);
+    expect(notify.mock.calls).toEqual([
+      ['켜기나 끄기 시각을 하나 이상 적어 주세요']
+    ]);
+  });
+
+  test('shows the pending schedule chip and cancels it from its ✕', async () => {
+    const { mount, deck, calls } = setup({
+      schedule: {
+        on_at: new Date(2026, 11, 2, 2, 0).getTime(),
+        off_at: new Date(2026, 11, 2, 8, 0).getTime(),
+        missed_on_at: null
+      }
+    });
+    deck.render();
+    const chip = el(mount, '.mon2-deck__sched-chip');
+
+    click(mount, '[data-act="schedule-cancel"]');
+    await settle();
+
+    expect(chip.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      '⏰ 02:00 켜짐 · 08:00 꺼짐 ✕'
+    );
+    expect(calls).toEqual([['automation-schedule-cancel', {}]]);
+  });
+
+  test('cancels the remaining schedule before a bulk automation click', async () => {
+    const { mount, deck, calls } = setup({
+      schedule: { ...EMPTY, off_at: new Date(2026, 11, 2, 8, 0).getTime() }
+    });
+    deck.render();
+
+    click(mount, '[data-act="all-auto"]');
+    await settle();
+    await settle();
+
+    expect(calls.map(([type]) => type)).toEqual([
+      'automation-schedule-cancel',
+      'worker-automation-toggle'
+    ]);
+  });
+
+  test('cancels before a bulk automation click even with no schedule shown', async () => {
+    const { mount, deck, calls } = setup({ schedule: EMPTY });
+    deck.render();
+
+    click(mount, '[data-act="all-auto"]');
+    await settle();
+    await settle();
+
+    expect(calls.map(([type]) => type)).toEqual([
+      'automation-schedule-cancel',
+      'worker-automation-toggle'
+    ]);
+  });
+
+  test('leaves every repo alone when the schedule cancel fails', async () => {
+    const { mount, deck, calls, notify } = setup({
+      schedule: { ...EMPTY, off_at: new Date(2026, 11, 2, 8, 0).getTime() },
+      transport: async (/** @type {string} */ type) => {
+        if (type === 'automation-schedule-cancel') {
+          throw new Error('schedule write failed');
+        }
+        return null;
+      }
+    });
+    deck.render();
+
+    click(mount, '[data-act="all-auto"]');
+    await settle();
+    await settle();
+
+    expect(calls.map(([type]) => type)).toEqual(['automation-schedule-cancel']);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps the schedule when only the merge bulk toggle is clicked', async () => {
+    const { mount, deck, calls } = setup({
+      schedule: { ...EMPTY, off_at: new Date(2026, 11, 2, 8, 0).getTime() }
+    });
+    deck.render();
+
+    click(mount, '[data-act="all-merge"]');
+    await settle();
+    await settle();
+
+    expect(calls.map(([type]) => type)).toEqual(['worker-merge-auto-toggle']);
+  });
+});
+
+describe('resolveScheduleTimes (UI-c4ic3)', () => {
+  const NOW = new Date(2026, 11, 1, 10, 0).getTime();
+
+  test('resolves a later time to today', () => {
+    const result = resolveScheduleTimes('11:30', '', NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      on_at: new Date(2026, 11, 1, 11, 30).getTime(),
+      off_at: null
+    });
+  });
+
+  test('places the turn-off after the turn-on across midnight', () => {
+    const result = resolveScheduleTimes('23:00', '01:00', NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      on_at: new Date(2026, 11, 1, 23, 0).getTime(),
+      off_at: new Date(2026, 11, 2, 1, 0).getTime()
+    });
+  });
+
+  test('resolves an off-only schedule from now', () => {
+    const result = resolveScheduleTimes('', '09:00', NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      on_at: null,
+      off_at: new Date(2026, 11, 2, 9, 0).getTime()
+    });
+  });
+
+  test('refuses the same time for both', () => {
+    const result = resolveScheduleTimes('02:00', '02:00', NOW);
+
+    expect(result).toEqual({
+      ok: false,
+      reason: '켜기와 끄기 시각이 같습니다'
+    });
+  });
+});
+
+describe('scheduleChipText (UI-c4ic3)', () => {
+  test('names a missed turn-on before the pending turn-off', () => {
+    const text = scheduleChipText({
+      on_at: null,
+      off_at: new Date(2026, 11, 2, 8, 0).getTime(),
+      missed_on_at: new Date(2026, 11, 2, 2, 0).getTime()
+    })?.text;
+
+    expect(text).toBe('⏰ 놓친 예약 02:00 켜짐 · 08:00 꺼짐');
+  });
+
+  test('returns null when nothing is pending or missed', () => {
+    const chip = scheduleChipText({
+      on_at: null,
+      off_at: null,
+      missed_on_at: null
+    });
+
+    expect(chip).toBeNull();
   });
 });

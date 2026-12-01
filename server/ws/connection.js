@@ -19,6 +19,13 @@ import {
   handleUnsubscribeAutoPool
 } from './auto-pool-handlers.js';
 import {
+  detachAutomationSchedule,
+  handleAutomationScheduleCancel,
+  handleAutomationScheduleSet,
+  handleSubscribeAutomationSchedule,
+  handleUnsubscribeAutomationSchedule
+} from './automation-schedule-handlers.js';
+import {
   detachCodexCredits,
   handleCodexCreditsSet,
   handleSubscribeCodexCredits,
@@ -351,6 +358,7 @@ export function attachWsServer(http_server, options = {}) {
         detachImplPresets(ws);
         detachModelVisibility(ws);
         detachAutoPool(ws);
+        detachAutomationSchedule(ws);
         detachTimingSettings(ws);
         detachLimitPolicySettings(ws);
         detachExternalWaitSettings(ws);
@@ -605,6 +613,18 @@ export async function handleMessage(ws, data) {
       return;
     case 'auto-pool-set':
       handleAutoPoolSet(ws, req);
+      return;
+    case 'subscribe-automation-schedule':
+      handleSubscribeAutomationSchedule(ws, req);
+      return;
+    case 'unsubscribe-automation-schedule':
+      handleUnsubscribeAutomationSchedule(ws, req);
+      return;
+    case 'automation-schedule-set':
+      handleAutomationScheduleSet(ws, req);
+      return;
+    case 'automation-schedule-cancel':
+      handleAutomationScheduleCancel(ws, req);
       return;
     case 'subscribe-timing-settings':
       handleSubscribeTimingSettings(ws, req);

@@ -209,6 +209,17 @@ export function activeLoginReturnFilePath() {
 }
 
 /**
+ * Absolute path to the SERVER-GLOBAL one-shot automation schedule (UI-c4ic3):
+ * when to turn every visible repo's `auto_advance` on and/or off. Kept on disk
+ * so a closed tab or a server restart does not lose it.
+ *
+ * @returns {string} `$XDG_STATE_HOME/bdui/automation-schedule.json`.
+ */
+export function automationScheduleFilePath() {
+  return path.join(stateHome(), 'bdui', 'automation-schedule.json');
+}
+
+/**
  * Absolute path to the SERVER-GLOBAL external-wait settings file: the
  * user-changed `▶ 바로 실행` defaults (UI-qbgj §3.6). Shared across workspaces.
  *
