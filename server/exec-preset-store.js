@@ -440,7 +440,11 @@ export function createExecPresetStore(options = {}) {
      * a preset's profile is not part of this design, so the stored value wins
      * over anything a caller might pass.
      *
-     * @param {{ expected_revision: number, id: string, name: string, settings: Record<string, string> }} input
+     * A `keep_applied_records` save may change settings only, so its name has
+     * to equal the stored one; it is judged after the revision check so a
+     * stale editor still sees a conflict first.
+     *
+     * @param {{ expected_revision: number, id: string, name: string, settings: Record<string, string>, keep_applied_records?: boolean }} input
      */
     update(input) {
       const id = typeof input?.id === 'string' ? input.id : '';
@@ -450,6 +454,12 @@ export function createExecPresetStore(options = {}) {
         }
         const index = next.presets.findIndex((preset) => preset.id === id);
         if (index < 0) {
+          return false;
+        }
+        if (
+          input?.keep_applied_records === true &&
+          input.name !== next.presets[index].name
+        ) {
           return false;
         }
         const applies_to = normalizeAppliesTo(next.presets[index].applies_to);

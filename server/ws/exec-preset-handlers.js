@@ -214,7 +214,8 @@ function handleMutation(ws, req, operation) {
   try {
     const input = /** @type {any} */ (req.payload || {});
     const before =
-      operation === 'update'
+      // A keep_applied_records save leaves every workspace record standing.
+      operation === 'update' && input.keep_applied_records !== true
         ? coordinator()
             .snapshot()
             .presets.find((preset) => preset.id === input.id)
