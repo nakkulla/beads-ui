@@ -5,6 +5,7 @@ scope:
   - server/workflow-enrich.js
   - app/views/compare/
   - app/protocol.md
+  - server/worker/compare-first-review.cross-runtime.test.js
 ---
 
 # 비교 탭: 작업 단위·구현 모델 보기와 첫 리뷰 품질
@@ -40,12 +41,19 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 - 프리셋은 attempt의 `exec_preset` 기록을 쓰고 없으면 `presetMatch`로 추론한다 — server/worker/compare-projection.js:1519-1548
 - 이슈 색인은 스냅샷 metadata에서 `route`와 `impl_review_stats`만 읽는다. 영수증 `impl_review`는 같은 metadata에 있지만 비교 투영은 아직 읽지 않는다 — server/worker/compare-projection.js:1708-1737
 - 리뷰 stats 키 registry는 코드에 있다 — server/workflow-enrich.js:68-81
-- 재개된 Claude 세션은 누적 비용을 보고하지만 attempt 기록은 그 attempt의 증분만 갖는다. 그래서 한 Bead의 세션 비용은 더해도 겹치지 않는다 — server/worker/scheduler.js:4187-4189
+- 재개된 Claude 세션은 누적 비용을 보고하고 attempt 기록은 비용만 그 attempt의 증분으로 바꾼다. `usage_segments`는 그대로 남고 증분 필드가 생기기 전 기록에는 누적값이 있어, 세션별 합계를 그냥 더하면 겹칠 수 있다 — server/worker/scheduler.js:4187-4189, server/worker/session-cost.js:88
+- 한 Bead의 여러 attempt 사용량을 겹치지 않게 합치는 공용 함수가 있다 — app/utils/token-usage.js:949 (`sumAttemptUsage`); 세션 한 건의 요약은 server/worker/compare-projection.js:422 (`attemptUsageSummary`)
+- 관측 기록 준비(`prepareCompareSnapshot`)는 attempt마다 기간·저장소·route 필터를 먼저 건 뒤 통과한 attempt만 준비한다 — server/worker/compare-projection.js:1998-2019
+- 세션의 route는 attempt에 기록된 값이 현재 Bead의 route보다 먼저다 — server/worker/compare-projection.js:372-379
+- 오케스트레이터 사용량만 있어도 `observed`가 참이 되고, 위임 여부는 `receipt_check`에서 따로 읽는다 — server/worker/compare-projection.js:1304, 164-186
+- `parseReceipt`는 토큰 문법만 검사한다(`user@<sha>`도 통과). 리뷰어 이름 목록은 `REVIEW_STEP_MODELS`에 있다 — server/workflow-enrich.js:35, 192; server/worker/exec-enums.js:58
+- 최고 표시 자격과 견줄 단위, 프리셋 저장소 경고, 실패 화면의 `새로고침`, 폐기의 Bead 재설정은 각각 여기에 있다 — server/worker/compare-projection.js:1207 (`comparisonUnit`), 1416 (`markBest`), 1936-1952 (`compareSnapshot`); app/views/compare/index.js:1166-1176 (`bodyTemplate`); server/worker/discard-coordinator.js:2123-2140 (`resetParent`)
+- dotfiles 계약과 beads-ui 사본을 대조하는 테스트는 dotfiles 체크아웃의 `workflow-state.yaml`을 직접 읽는다 — server/worker/spec-authoring.cross-runtime.test.js:19
 - `get-compare` → `compare-snapshot`은 push 없는 요청·응답 쌍이다 — app/protocol.md:2007
 - attempt 기록에는 변경 줄 수가 없다 — `grep -n 'numstat\|diff_stat\|lines_changed' server/worker/queue-store.js server/worker/compare-projection.js` 결과 없음
 - 2026-11-12 이후 완료 세션 416건 중 `exec_preset`이 기록된 것은 159건, 리뷰 레그가 없는 것은 87건이다. 같은 기간 Bead 417개 중 세션이 둘 이상인 것은 62개, 오케스트레이터 모델이 세션마다 다른 것은 1개, 프리셋이 다른 것은 2개다 — `~/.local/state/bdui/*/queue.json`의 `attempts`와 `*/beads/*/attempts/*.json`을 합쳐 센 일회성 집계(2026-12-03)
 - 형제 스펙이 정하는 키 형식: `<reviewer>:b<n>/m<n>[:c<n>/p<n>/x<n>]:<APPROVE|REVISE>@<40hex>`, 구현 게이트 첫 라운드에 한 번만 쓰이고 게이트 입력이 아니다 — dotfiles `docs/superpowers/specs/2026-12-03-impl-review-first-round-record-design.md` §3.3·§3.4
-- 리뷰 라운드 번호는 반려 뒤에만 늘고 통과가 기록되면 다음은 r1부터다 — dotfiles `docs/contracts/workflow-contract.md`:80
+- 리뷰 라운드 번호는 보통 반려 뒤에만 늘고 통과가 기록되면 다음은 r1부터다. 예외로, 같은 소비자 SHA에서 동반 저장소의 핀만 바뀐 후속 리뷰는 앞 라운드 번호에 1을 더한다 — dotfiles `docs/contracts/workflow-contract.md`:78, 80
 - 통과 뒤 수정이 있으면 후속 자체 리뷰가 다시 r1로 적히고 영수증은 `self@<sha>`로 바뀐다. 그래서 stats가 `r1 … APPROVE`인 것만으로는 첫 리뷰가 통과였는지 알 수 없다 — dotfiles `docs/contracts/workflow-contract.md`:76, 80
 - 반려 라운드는 stats만 쓰고 영수증을 쓰지 않는다 — dotfiles `src/shared/skills/flow/workflow/scripts/write-review-round.py`:259-265
 - 영수증 파서(`parseReceipt`)와 stats 파서(`parseReviewStats`)는 이미 있다 — server/workflow-enrich.js:192, 229
@@ -66,8 +74,8 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 없앤다.
 
 - `구현 모델`: 그룹 이름은 `<오케스트레이터 모델> → <구현 모델>`(예: `opus → sol`)이고, 리프
-  없이 오케스트레이터가 구현했으면 `<오케스트레이터 모델> 직접 구현`이다. 강도 조합이 둘
-  이상이면 강도 조합별 하위 줄을 둔다.
+  없이 오케스트레이터가 구현했으면 `<오케스트레이터 모델> 직접 구현`이다. 그룹 안 작업들의
+  강도 조합이 둘 이상이면 강도 조합별 하위 줄을 둔다.
 - `프리셋`: 그룹 이름은 기록된 프리셋 이름이다. 기록이 없는 작업은 `프리셋 기록 없음` 한
   그룹이다. 실제 구현 모델이 둘 이상이면 `구현 모델` 이름별 하위 줄을 둔다.
 
@@ -91,8 +99,10 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 | 평균 시간 | 지금과 같음(작업 합계 기준) | 중앙값 |
 | 평균 비용 | 지금과 같음(작업 합계 기준) | 중앙값, 부분 집계 |
 
-`첫 리뷰`와 `스펙 충족` 열은 보이는 그룹 어디에도 표본이 없으면 열째로 그리지 않는다.
-표본이 있는 그룹만 값을 보이고 없는 그룹은 `—`다. 최고 표시는 두 열에도 붙되, 추정 판정이
+`스펙 충족` 열은 보이는 그룹 어디에도 표본이 없으면 열째로 그리지 않는다. `첫 리뷰` 열은
+판정 표본도 `판정 모름`도 없을 때만 그리지 않는다. 판정 표본이 없고 `판정 모름`만 있는
+그룹은 머리값이 `—`이고 보조 줄에 모름 건수를 보인다. 표본이 있는 그룹만 값을 보이고 없는
+그룹은 `—`다. 최고 표시는 두 열에도 붙되, 추정 판정이
 섞인 그룹의 첫 리뷰 값에는 붙지 않는다(§4.5).
 
 ### 3.5 작업 목록
@@ -121,13 +131,20 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 지금 만드는 세션 행을 `(root_dir, bead_id)`로 접어 작업 행을 만든다. 세션 행의 자격(구현
 종류, 종단 상태)은 그대로다. 기간 필터를 통과한 작업은 기간 밖의 세션도 모두 포함한다.
 
+필터 순서: 저장소 필터 → 작업으로 접기 → 작업의 마지막 종단 세션 종료 시각으로 기간 판정 →
+작업의 종류로 `일반 작업`·`quick fix` 판정. 관측 기록 준비(`prepareCompareSnapshot`)도 같은
+순서로 작업을 고른 뒤 그 작업의 모든 세션을 준비한다. 지금처럼 세션마다 기간·route를 먼저
+걸면 기간 밖 세션의 리뷰어와 비용이 빠진다.
+
 | 값 | 규칙 |
 | --- | --- |
+| 종류 | 작업당 route 하나. 현재 Bead의 route가 있으면 그것, 없으면 가장 늦은 세션에 기록된 route. 세션마다 route가 달라도 작업은 한 종류에만 나온다 |
 | 결과 | 마지막 성공 세션이 있으면 그 결과, 없으면 가장 늦은 세션의 결과 |
 | 시간 | 세션 시간(시작~종료)의 합. 세션 사이 대기는 넣지 않는다. 시간이 없는 세션(시작 시각이 빈 기록)은 합에서 빠지고, 시간이 있는 세션이 없으면 없음 |
-| 비용·토큰 | 세션 값의 합. 한 세션이라도 부분 집계면 부분 집계, 값이 있는 세션이 없으면 없음 |
+| 비용·토큰 | 작업의 세션들을 공용 집계(`sumAttemptUsage`)에 함께 넘겨 겹치지 않게 합친다. 세션별 합계를 따로 구해 더하지 않는다. 한 세션이라도 부분 집계이거나 사용량 기록이 없으면 부분 집계, 값이 있는 세션이 없으면 없음 |
 | 오케스트레이터 | 세션들의 모델이 하나면 그 모델, 둘 이상이면 `여러 오케스트레이터` |
-| 구현 모델 | 모든 세션의 구현 레그를 합쳐 지금의 이름 규칙을 적용한다(하나면 그 모델, 여럿이면 `claude auto`·`codex auto`·`모든 런타임 auto`, 관측은 있는데 없으면 직접 구현, 관측이 없으면 `관측 기록 없음`) |
+| 구현 모델 | 모든 세션의 구현 레그를 합쳐 지금의 이름 규칙을 적용한다(하나면 그 모델, 여럿이면 `claude auto`·`codex auto`·`모든 런타임 auto`, 관측은 있는데 없으면 직접 구현, 관측이 없으면 `관측 기록 없음`). 구현 레그가 없는데 어느 세션의 `receipt_check`가 위임을 말하면 직접 구현이 아니라 `관측 기록 없음`이다 |
+| 강도 조합 | 세션들의 오케스트레이터 강도와 구현 강도 조합이 하나면 그 조합, 둘 이상이면 `여러 강도` |
 | 프리셋 | 프리셋이 기록된 첫 세션의 것. 없으면 없음 |
 | 문제 | 지금의 기준 키를 작업에 적용한다. 세션 단위 판정(재시도, 사람 개입)은 한 세션이라도 해당하면 해당이고, 시간·비용 초과는 작업 합계를 작업들의 중앙값 기준선과 견준다 |
 
@@ -141,7 +158,9 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 
 1. 모든 세션의 구현 리뷰 레그를 합쳐 하나면 그 `모델 · 강도`, 둘 이상이면 `여러 리뷰어`.
 2. 레그가 없고 첫 리뷰 기록이 있으면 그 리뷰어 토큰(`self`는 `자체 리뷰`).
-3. 둘 다 없고 영수증 `impl_review`의 리뷰어가 `self`·`skipped`가 아니면 그 토큰.
+3. 둘 다 없고 영수증 `impl_review`의 리뷰어가 독립 리뷰어 이름이면 그 토큰. 독립 리뷰어
+   이름은 계약의 리뷰어 목록(`REVIEW_STEP_MODELS`)에서 `self`·`skip`을 뺀 것이다. `user`,
+   `resolver-self:…` 같은 그 밖의 토큰은 독립 리뷰의 근거로 쓰지 않는다.
 4. 셋 다 아니고 `impl_review_stats`가 있으면 `리뷰어 미확인`.
 5. 아무것도 없으면 `리뷰 기록 없음`.
 
@@ -157,10 +176,10 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 지적 수와 충족 대조는 추정하지 않는다. 위에서부터 처음 맞는 것이다.
 
 1. stats의 라운드가 2 이상이면 `반려`.
-2. 라운드가 1이고 영수증의 리뷰어가 `self`·`skipped`가 아니면 `통과`. 독립 리뷰어의 영수증은
-   그 리뷰어가 통과시켰을 때만 남는다.
+2. 라운드가 1이고 영수증의 리뷰어가 독립 리뷰어 이름(§4.2 규칙 3)이면 `통과`. 독립 리뷰어의
+   영수증은 그 리뷰어가 통과시켰을 때만 남는다.
 3. 라운드가 1이고 판정이 `REVISE`이고 영수증이 없으면 `반려`.
-4. stats가 있는데 위 어느 것도 아니면 `판정 모름`(라운드 1에 `self`·`skipped` 영수증). 통과 뒤
+4. stats가 있는데 위 어느 것도 아니면 `판정 모름`(라운드 1에 `self`·`skipped`나 그 밖의 토큰). 통과 뒤
    후속 자체 리뷰가 r1로 덮어쓴 경우와 실제 첫 리뷰가 자체 리뷰인 경우를 가릴 수 없다.
 5. stats가 없으면 첫 리뷰 값이 없다.
 
@@ -175,14 +194,17 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 `오퍼스 high`의 추정 21%는 댓글로 세면 12%였다.
 
 통과 뒤 후속 리뷰가 r2로 적히거나 후속 영수증에 앞선 리뷰어 토큰이 남은 작업은 틀리게
-읽힌다. `impl_review_first`가 쓰이기 시작한 뒤의 작업은 추정을 거치지 않는다.
+읽힌다. 추정을 거치지 않는 것은 유효한 `impl_review_first`가 있는 작업뿐이다. 형제 스펙은
+이미 stats나 영수증이 있는 작업과 첫 게이트를 건너뛴 작업에 그 키를 소급해 쓰지 않으므로,
+그런 작업은 키가 도입된 뒤에도 추정으로 남는다.
 
 이 키의 정의자는 dotfiles다. beads-ui는 형식만 코드 registry에 복제하고 키가 없으면 표시를
 생략한다. 영수증은 지금의 `parseReceipt`로 읽는다.
 
 ### 4.4 그룹
 
-- `impl_model`(기본): 키는 §4.1의 오케스트레이터와 구현 모델. 하위 줄은 강도 조합.
+- `impl_model`(기본): 키는 §4.1의 오케스트레이터와 구현 모델. 하위 줄은 §4.1의 강도 조합이고,
+  작업 하나는 하위 줄 하나에만 들어간다. 하위 줄의 작업 수 합은 그룹의 작업 수와 같다.
 - `preset`: 키는 프리셋 id(이름은 지금 이름, 삭제된 프리셋은 `(삭제됨)` 표기 유지). 하위 줄은
   `impl_model` 이름.
 - 오케스트레이터·리뷰어 필터는 그룹을 만들기 전에 작업에 건다.
@@ -240,26 +262,46 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
    `self@<sha>`면 `판정 모름`; stats가 `r1:b1/m0:REVISE@<sha>`이고 영수증이 없으면 `반려`;
    stats가 없으면 값이 없다. `판정 모름`은 판정 표본에 들어가지 않고 건수로만 보인다. 키가
    없는 작업은 지적 수 표본과 충족 표본에 들어가지 않는다.
-8. 어떤 그룹에도 충족 표본이 없으면 `스펙 충족` 열이 없다. `첫 리뷰` 열도 같은 규칙이다.
+8. 어떤 그룹에도 충족 표본이 없으면 `스펙 충족` 열이 없다. `첫 리뷰` 열은 판정 표본도
+   `판정 모름`도 없을 때만 없고, 보이는 작업이 모두 `판정 모름`이면 열이 있고 머리값은 `—`,
+   보조 줄에 모름 건수가 나온다.
 9. 오케스트레이터 필터에서 `opus`만 고르면 다른 오케스트레이터의 작업이 그룹·요약·작업
    목록에서 빠지고, 필터 선택지의 건수는 줄지 않는다.
 10. 기간 필터는 작업의 마지막 세션 종료 시각으로 걸리고, 통과한 작업은 기간 밖 세션의
-    시간·비용도 포함한다.
+    시간·비용도 포함한다. 기간 밖 세션에만 있는 리뷰 레그와 비용이 `prepareCompareSnapshot`을
+    거친 응답에 들어 있다.
 11. 형식이 틀린 `impl_review_first`는 없는 것으로 읽히고 오류를 내지 않는다.
 12. 옛 `group_by` 값을 보낸 요청은 `구현 모델` 보기로 답한다.
-13. 390px 폭에서 표가 가로로 넘치지 않는다.
+13. 유효한 `impl_review_first`로 `첫 리뷰`·`스펙 충족` 두 열이 모두 보이는 상태에서 390px 폭의
+    문서가 가로로 넘치지 않는다(`scrollWidth`가 창 폭 이하).
 14. 판정 표본에 추정 판정이 하나라도 있는 그룹은 첫 리뷰 열에서 최고 표시를 얻지 않고 차이
     문장에 나오지 않으며, 보조 줄에 추정 건수가 나온다. 표본이 모두 `impl_review_first`
     기록이고 5건 이상인 그룹끼리는 견준다.
+15. 세션마다 route가 다른 작업은 `일반 작업`·`quick fix` 중 한쪽에만 나오고 두 탭의 건수
+    합이 전체 작업 수와 같다.
+16. `opus → sol` 작업 하나가 `high` 세션과 `xhigh` 세션을 가지면 `여러 강도` 하위 줄 하나에만
+    들어가고, 하위 줄의 작업 수 합이 그룹의 작업 수와 같다.
+17. 구현 레그가 없고 `receipt_check`가 위임을 말하는 작업은 `직접 구현` 그룹에 들어가지 않는다.
+18. 재개된 세션 둘의 사용량 기록이 같은 구간을 담고 있으면 작업 비용에 한 번만 들어가고,
+    세션 하나에 사용량 기록이 없으면 작업 비용이 부분 집계로 표시된다.
+19. 영수증이 `user@<sha>`인 작업은 리뷰어 이름과 첫 리뷰 추정에서 독립 리뷰어로 읽히지 않는다.
+20. beads-ui의 `impl_review_first` 파서가 받는 키 이름과 두 값 모양이 dotfiles
+    `workflow-state.yaml`의 `consumer_surface`와 일치한다.
 
 ## 8. 테스트 (Test scope)
 
-- `server/worker/compare-projection.test.js`: 수용 기준 1~3, 5~7, 9~11, 14와 §4.1 표의 각 규칙
-  (결과 선택, 부분 집계 전파, `여러 오케스트레이터`, 프리셋이 기록된 첫 세션), §4.5 자격.
+- `server/worker/compare-projection.test.js`: 수용 기준 1~3, 5~7, 9~11, 14~19와 §4.1 표의 각
+  규칙(결과 선택, 부분 집계 전파, `여러 오케스트레이터`, 프리셋이 기록된 첫 세션), §4.5 자격.
+  수용 기준 10은 `prepareCompareSnapshot`을 거쳐 검사한다. 키가 없는 사례와 형식이 틀린
+  사례(7, 11)는 같은 테스트에서 유효한 키가 표시되는 사례와 짝지어, 지금 코드로는 통과하지
+  못하게 한다.
+- 새 cross-runtime 테스트(`server/worker/compare-first-review.cross-runtime.test.js`): 수용 기준
+  20. dotfiles 체크아웃의 계약 파일을 읽어 대조한다.
 - `server/ws/compare-handlers.test.js`: 수용 기준 12와 필터 목록 정규화.
 - `app/views/compare/index.test.js`: 수용 기준 4, 8과 작업 줄 펼침(세션 줄), 차이 문장의
   리뷰어 경고.
-- 화면 확인: 공유 서버 실데이터로 1440px·390px 캡처(수용 기준 13).
+- 폭 넘침 탐침: 유효한 첫 리뷰 기록이 든 고정 응답으로 두 열을 모두 그린 화면을 390px에서
+  열어 `scrollWidth`를 검사한다(수용 기준 13). 실데이터 캡처는 참고용이고 통과 조건이 아니다.
 
 ## 9. 결정 (ADR 후보)
 
@@ -278,8 +320,8 @@ Bead: UI-yl8gc · 형제: dotfiles dotfiles-43f7p(첫 리뷰 기록 키 `impl_re
 | --- | --- | --- | --- | --- | --- |
 | 형제 | dotfiles | user_request | next_owner_requires_prior_acceptance_and_handoff — `impl_review_first`의 정의자는 dotfiles이고 이 Bead는 소비자다 | 없음 | dotfiles-43f7p |
 
-- 선행 간선은 두지 않는다. 키가 없으면 열을 그리지 않으므로 이 Bead는 형제 착지와 무관하게
-  착지할 수 있다.
+- 이 Bead는 dotfiles-43f7p에 막힌다(`blocks` 간선). 키가 없어도 화면은 그려지지만, 파서를
+  정본 형식과 대조하는 검증(수용 기준 20)은 dotfiles 계약에 키가 들어온 뒤에만 할 수 있다.
 - 비목표: 작업 크기(변경 줄 수) 보정. attempt 기록에 변경 줄 수가 없어 Worker 쓰기 쪽 변경이
   따로 필요하다.
 - 비목표: Codex 오케스트레이터 세션의 하위 실행 기록 누락 수리(§2 미확인). 새 기록이 생긴
