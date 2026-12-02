@@ -48620,6 +48620,26 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
     ]);
   });
 
+  test('records and labels an external imports wait on a Claude session-lane window', async () => {
+    const env = windowEnv({ kind: 'session_lane', provider: 'claude' });
+    env.hub.screen = screenReply({
+      startup_kind: 'imports',
+      fingerprint: 'fp-imports',
+      heading: 'Allow external CLAUDE.md file imports?'
+    });
+
+    await env.passAt(1000);
+    await env.passAt(1000 + 5 * MINUTE + 1);
+
+    expect(env.record().startup_wait?.kind).toBe('imports');
+    expect(env.startupLines()).toEqual([
+      '세션 레인 시작 화면 대기 · 외부 파일 불러오기'
+    ]);
+    expect(env.pushesOf('startupWait')).toEqual([
+      ['startupWait', expect.objectContaining({ label: '외부 파일 불러오기' })]
+    ]);
+  });
+
   test('records a hooks wait without a key on a codex inquiry window', async () => {
     const env = windowEnv({ kind: 'inquiry', provider: 'codex' });
     env.hub.screen = screenReply({

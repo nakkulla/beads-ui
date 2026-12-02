@@ -8,7 +8,7 @@
  */
 
 /**
- * @typedef {'hooks'|'update'|'model'|'login'|'trust'|'chrome'|'unknown'} StartupWaitKind
+ * @typedef {'hooks'|'update'|'model'|'login'|'trust'|'chrome'|'imports'|'unknown'} StartupWaitKind
  */
 
 /**
@@ -30,6 +30,7 @@ export const STARTUP_WAIT_LABELS = Object.freeze({
   login: '로그인',
   trust: '폴더 신뢰',
   chrome: 'Chrome 사용 제안',
+  imports: '외부 파일 불러오기',
   unknown: '기타 시작 화면'
 });
 
