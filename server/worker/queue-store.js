@@ -770,7 +770,7 @@
  * account-unresolved `usage_limit` targets (UI-3v1h §5.1); every other target
  * is server-global, and a snapshot leaving the store carries the workspace's
  * EFFECTIVE hold — the global targets bound to its memberships plus these.
- * @property {Record<string, import('./provider-holds.js').ProviderHoldMember>} provider_hold_members -
+ * @property {Record<string, QueueProviderHoldMember>} provider_hold_members -
  * Which held attempt waits on which global target, by attempt_id (UI-3v1h
  * §5.1).
  * @property {Record<string, number>} wait_notified - Current wait notification suppression keys; history lives in the bead timeline.
@@ -1427,6 +1427,7 @@
 import nodeCrypto from 'node:crypto';
 import nodeFs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
@@ -6142,14 +6143,21 @@ function normalizeProviderHolds(value) {
 }
 
 /**
+ * @typedef {import('./provider-holds.js').ProviderHoldMember & { limit_kind?: string }} QueueProviderHoldMember
+ * @typedef {{ limit_kind: string, attempt_ids: string[] }} CrossCandidateGroup
+ * @typedef {{ account: string, group: CrossCandidateGroup }} PassedCrossCandidate
+ * @typedef {NonNullable<ReturnType<ReturnType<typeof createProviderHoldStore>['find']>>} ProviderTargetLocation
+ */
+
+/**
  * Normalize the workspace's global-hold memberships (UI-3v1h §5.1). A record
  * without a runner or target identity is dropped: nothing could ever settle it.
  *
  * @param {unknown} value
- * @returns {Record<string, import('./provider-holds.js').ProviderHoldMember>}
+ * @returns {Record<string, QueueProviderHoldMember>}
  */
 function normalizeProviderHoldMembers(value) {
-  /** @type {Record<string, import('./provider-holds.js').ProviderHoldMember>} */
+  /** @type {Record<string, QueueProviderHoldMember>} */
   const members = {};
   if (!isRecord(value)) {
     return members;
@@ -6179,6 +6187,9 @@ function normalizeProviderHoldMembers(value) {
       target_id: raw.target_id,
       account: raw.account,
       ...(cross_runner ? { cross_runner: /** @type {const} */ (true) } : {}),
+      ...(cross_runner && typeof raw.limit_kind === 'string'
+        ? { limit_kind: raw.limit_kind }
+        : {}),
       auto_switch,
       switch_ready_at:
         auto_switch === 'none' &&
@@ -8060,6 +8071,28 @@ export function createQueueStore(options = {}) {
           discardOperationActive(operation)
       )
     );
+  }
+
+  /**
+   * The limit kind a matching, resumable Codex leaf membership was held on.
+   * Legacy members inherit the target's observation.
+   *
+   * @param {Queue} next
+   * @param {string} attempt_id
+   * @param {import('./provider-holds.js').GlobalProviderTarget} target
+   * @returns {string|null}
+   */
+  function crossCandidateLimitKind(next, attempt_id, target) {
+    const member = next.provider_hold_members[attempt_id];
+    if (
+      member?.cross_runner !== true ||
+      member.runner !== 'codex' ||
+      member.target_id !== target.target_id ||
+      !heldLimitLeaf(next, attempt_id)
+    ) {
+      return null;
+    }
+    return member.limit_kind ?? target.limit_kind ?? 'account';
   }
 
   /**
@@ -11652,6 +11685,7 @@ export function createQueueStore(options = {}) {
               target_id: global.target_id,
               account: target.account,
               cross_runner: true,
+              limit_kind: target.limit_kind ?? 'account',
               auto_switch: null,
               switch_ready_at: null,
               switch_ready_account: null
@@ -12246,6 +12280,47 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Read the repo's reactive switch inputs for the target's resumable Codex
+     * leaf members. Each limit kind has its own candidate eligibility.
+     *
+     * @param {string} workspace
+     * @param {import('./provider-holds.js').GlobalProviderTarget} target
+     * @returns {{ allowed: string[], held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null}
+     */
+    crossCandidateInputs(workspace, target) {
+      const q = ensureLoaded(workspace);
+      const policy = limitPolicyOf(q, 'codex');
+      if (
+        load_failures.has(keyFor(workspace)) ||
+        policy.mode !== 'switch' ||
+        policy.accounts.length === 0
+      ) {
+        return null;
+      }
+      /** @type {Map<string, CrossCandidateGroup>} */
+      const groups = new Map();
+      for (const attempt_id of Object.keys(q.provider_hold_members)) {
+        const limit_kind = crossCandidateLimitKind(q, attempt_id, target);
+        if (limit_kind === null) {
+          continue;
+        }
+        let group = groups.get(limit_kind);
+        if (!group) {
+          group = { limit_kind, attempt_ids: [] };
+          groups.set(limit_kind, group);
+        }
+        group.attempt_ids.push(attempt_id);
+      }
+      return groups.size > 0
+        ? {
+            allowed: policy.accounts,
+            held_accounts: heldAccountsOf(q),
+            groups: [...groups.values()]
+          }
+        : null;
+    },
+
+    /**
      * Membership settlement (UI-3v1h §5.4): every membership of this workspace
      * whose global target no longer exists is a released hold. Each one is
      * judged by the rule a per-repository release used — paused,
@@ -12277,8 +12352,11 @@ export function createQueueStore(options = {}) {
      * released target still loses its records: the global target blocked its
      * rows too.
      *
+     * A passing cross candidate settles only the selected members, with the
+     * target, policy, candidate, and each membership rechecked in this write.
+     *
      * @param {string} workspace
-     * @param {{ listed?: Record<string, string[]|null>, runners?: string[] }} [options]
+     * @param {{ listed?: Record<string, string[]|null>, runners?: string[], cross_candidate?: { source: ProviderTargetLocation, passed: PassedCrossCandidate[] } }} [options]
      * @returns {QueueOpResult & { pending: AutoResumePending[], disarmed_attempt_ids: string[], recovered_attempt_ids: string[] }}
      */
     settleProviderMembers(workspace, options = {}) {
@@ -12292,7 +12370,31 @@ export function createQueueStore(options = {}) {
       /** @type {string[]} */
       const recovered_attempt_ids = [];
       const generation = Math.max(1, provider_holds.generation());
+      const cross_candidate = options.cross_candidate;
       const result = applyUnconditional(workspace, (next) => {
+        /** @type {Map<string, string>} */
+        const passing_members = new Map();
+        if (cross_candidate) {
+          const { source, passed } = cross_candidate;
+          if (
+            source.runner !== 'codex' ||
+            source.target.kind !== 'usage_limit' ||
+            load_failures.has(keyFor(workspace)) ||
+            !isDeepStrictEqual(
+              provider_holds.find(source.target.target_id),
+              source
+            )
+          ) {
+            return false;
+          }
+          for (const { account, group } of passed) {
+            if (switchDecision(next, 'codex', account) === 'switch') {
+              for (const attempt_id of group.attempt_ids) {
+                passing_members.set(attempt_id, group.limit_kind);
+              }
+            }
+          }
+        }
         let changed = false;
         const resumed_ids = new Set(
           Object.values(next.attempts)
@@ -12302,7 +12404,16 @@ export function createQueueStore(options = {}) {
         for (const [attempt_id, member] of Object.entries(
           next.provider_hold_members
         )) {
-          if (provider_holds.has(member.target_id)) {
+          if (
+            cross_candidate
+              ? !passing_members.has(attempt_id) ||
+                crossCandidateLimitKind(
+                  next,
+                  attempt_id,
+                  cross_candidate.source.target
+                ) !== passing_members.get(attempt_id)
+              : provider_holds.has(member.target_id)
+          ) {
             continue;
           }
           delete next.provider_hold_members[attempt_id];
@@ -12384,6 +12495,9 @@ export function createQueueStore(options = {}) {
             next.auto_resume_pending.push(receipt);
           }
           pending.push(receipt);
+        }
+        if (cross_candidate) {
+          return changed;
         }
         const effective = effectiveHoldsOf(next);
         for (const [bead_id, admission] of Object.entries(next.admission)) {

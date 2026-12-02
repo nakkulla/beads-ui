@@ -1,0 +1,550 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import {
+  createProviderHealth,
+  usageResetGraceMs,
+  usageUnknownResetMs
+} from './provider-health.js';
+import { createQueueStore } from './queue-store.js';
+
+const NOW = Date.parse('2026-12-02T00:00:00Z');
+const WS = '/repo/one';
+const OTHER = '/repo/two';
+const HOT = 'failed::team';
+const FIRST = 'first::team';
+const SECOND = 'second::other';
+const PASS = JSON.stringify({ type: 'turn.completed' });
+const FAIL = 'incomplete output';
+const OUTAGE = JSON.stringify({
+  type: 'turn.failed',
+  error: { message: 'unexpected status 503 Service Unavailable' }
+});
+
+/** @type {string} */
+let tmp_state;
+
+beforeEach(() => {
+  tmp_state = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-cross-candidate-'));
+  vi.stubEnv('XDG_STATE_HOME', tmp_state);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp_state, { recursive: true, force: true });
+});
+
+/** @param {number|null} [resets_at] */
+function usageLimit(resets_at = null) {
+  return JSON.stringify({
+    type: 'turn.failed',
+    error: {
+      message: JSON.stringify({
+        type: 'error',
+        status: 429,
+        error: {
+          type: 'usage_limit_reached',
+          message: 'Account usage limit reached',
+          resets_at
+        }
+      })
+    }
+  });
+}
+
+/**
+ * @param {string} key
+ * @param {number} [pct]
+ */
+function row(key, pct = 1) {
+  return {
+    key,
+    email: `${key}@example.test`,
+    status: 'ok',
+    windows: [{ pct, resetsAt: null }],
+    credits: { has_credits: true, unlimited: false, balance: 20 }
+  };
+}
+
+/**
+ * @param {(key: string) => string|Promise<string>} response
+ * @param {ReturnType<typeof row>[]} [rows]
+ */
+function setup(response, rows = [row(FIRST), row(SECOND)]) {
+  let clock = NOW;
+  const now = () => clock;
+  const store = createQueueStore({ now });
+  const listCodexFresh = vi.fn(async () => ({
+    ok: /** @type {const} */ (true),
+    accounts: rows,
+    active_key: HOT
+  }));
+  /** @type {string[]} */
+  const probe_accounts = [];
+  /** @type {Map<{ fn: () => void }, number>} */
+  const timers = new Map();
+  const notify = { providerRecovered: vi.fn() };
+  const timeline = { append: vi.fn() };
+  const onPending = vi.fn(async () => ({}));
+  const codexCredit = {
+    settingsOf: vi.fn(
+      /** @type {import('./codex-switch-candidate.js').CreditLedger['settingsOf']} */ (
+        () => ({ allow_credits: true, daily_cap: 20 })
+      )
+    ),
+    consumedToday: vi.fn(() => 0)
+  };
+  const health = createProviderHealth({
+    store,
+    now,
+    notify,
+    timeline,
+    onPending,
+    codexCredit,
+    listCodexFresh,
+    accountCatalog: {
+      listCodex: async () => ({ ok: true, accounts: [row(HOT)] })
+    },
+    setTimeoutImpl(fn, delay) {
+      const timer = { fn };
+      timers.set(timer, now() + delay);
+      return timer;
+    },
+    clearTimeoutImpl(timer) {
+      timers.delete(timer);
+    },
+    stateDir: () => tmp_state,
+    codexAccountHomeDir: (key) => key,
+    prepareCodexAccountHome: async ({ home_dir }) => ({
+      ok: true,
+      home_dir
+    }),
+    catalog: {
+      model_index: { sol: 'codex' },
+      runners: {
+        codex: { command: 'codex', efforts: [], models: { sol: { id: 'sol' } } }
+      }
+    },
+    spawnImpl(_command, _args, options) {
+      const key = /** @type {string} */ (options.env.CODEX_HOME);
+      probe_accounts.push(key);
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: vi.fn()
+      });
+      void Promise.resolve(response(key)).then((output) => {
+        child.stdout.end(output + '\n');
+        child.stderr.end();
+        child.emit('close', output === PASS ? 0 : 1);
+      });
+      return child;
+    }
+  });
+  return {
+    store,
+    health,
+    listCodexFresh,
+    codexCredit,
+    notify,
+    timeline,
+    onPending,
+    probe_accounts,
+    target: () => store.providerHolds.holds().codex?.targets[0],
+    /** @param {number} ms */
+    advance(ms) {
+      clock += ms;
+    },
+    fireNext() {
+      const [entry] = [...timers].sort(([, left], [, right]) => left - right);
+      const [timer, at] = entry;
+      timers.delete(timer);
+      clock = Math.max(clock, at);
+      timer.fn();
+      return at;
+    }
+  };
+}
+
+/**
+ * @param {ReturnType<typeof setup>} env
+ * @param {string} workspace
+ * @param {string[]} accounts
+ * @param {'wait'|'switch'} [mode]
+ */
+function setPolicy(env, workspace, accounts, mode = 'switch') {
+  env.store.setProviderLimitPolicy(workspace, {
+    expected_revision: env.store.snapshot(workspace).revision,
+    runner: 'codex',
+    patch: { mode, accounts }
+  });
+}
+
+/**
+ * @param {ReturnType<typeof setup>} env
+ * @param {string} workspace
+ * @param {string} id
+ * @param {{ cross?: boolean, account?: string, limit_kind?: string, resets_at?: number|null }} [options]
+ */
+function hold(env, workspace, id, options = {}) {
+  const {
+    cross = true,
+    account = HOT,
+    limit_kind = 'account',
+    resets_at = null
+  } = options;
+  env.store.appendAttempt(workspace, {
+    expected_revision: env.store.snapshot(workspace).revision,
+    attempt: { attempt_id: id, bead_id: id }
+  });
+  env.store.holdProviderAttempt(workspace, {
+    attempt_id: id,
+    runner: 'codex',
+    patch: {
+      runner: cross ? 'claude' : 'codex',
+      status: 'paused',
+      cause: 'provider_outage:usage_limit'
+    },
+    target: {
+      kind: 'usage_limit',
+      model: 'sol',
+      account,
+      detail: 'usage_limit',
+      last_error: 'initial',
+      resets_at,
+      rearm_count: 0,
+      attempt_ids: [],
+      limit_kind
+    },
+    ...(cross ? { cross_runner: true } : {})
+  });
+}
+
+/** Flush the fake child and the probe turn's async continuations. */
+async function flush() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Defer a fake probe response until the test changes the state. */
+function pendingResponse() {
+  /** @type {(output: string) => void} */
+  let respond = () => {};
+  /** @type {Promise<string>} */
+  const promise = new Promise((resolve) => {
+    respond = resolve;
+  });
+  return { promise, respond };
+}
+
+/** @param {ReturnType<typeof setup>} env */
+async function probeNow(env) {
+  env.health.probeNow('codex');
+  await flush();
+}
+
+test('releases only switch-policy cross members on a passing candidate', async () => {
+  const env = setup((key) => (key === HOT ? usageLimit() : PASS));
+  setPolicy(env, WS, [FIRST]);
+  setPolicy(env, OTHER, [FIRST], 'wait');
+  hold(env, WS, 'cross');
+  hold(env, WS, 'own', { cross: false });
+  hold(env, OTHER, 'waiting');
+  await env.health.start(WS);
+  await env.health.start(OTHER);
+
+  await probeNow(env);
+
+  expect(env.probe_accounts).toEqual([HOT, FIRST]);
+  expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty('own');
+  expect(env.store.snapshot(OTHER).provider_hold_members).toHaveProperty(
+    'waiting'
+  );
+  expect(env.store.snapshot(WS).auto_resume_pending).toEqual([
+    expect.objectContaining({
+      attempt_id: 'cross',
+      account: null,
+      kind: 'provider_outage'
+    })
+  ]);
+  expect(env.target()).toMatchObject({ account: HOT, rearm_count: 1 });
+  expect(env.timeline.append).toHaveBeenCalledWith(
+    expect.objectContaining({
+      attempt_id: 'cross',
+      summary: 'codex 보류 해제 · 전환 후보 프로브 통과'
+    })
+  );
+});
+
+test.each([
+  ['passes', PASS],
+  ['fails without a rejection', FAIL],
+  ['reports a provider-wide outage', OUTAGE]
+])(
+  'skips candidate selection when the held-account probe %s',
+  async (_label, output) => {
+    const env = setup(() => output);
+    setPolicy(env, WS, [FIRST]);
+    hold(env, WS, 'cross');
+    await env.health.start(WS);
+
+    await probeNow(env);
+
+    expect(env.probe_accounts).toEqual([HOT]);
+    expect(env.listCodexFresh).not.toHaveBeenCalled();
+    expect(Boolean(env.target())).toBe(output !== PASS);
+  }
+);
+
+test.each([
+  'empty allow-list',
+  'no resumable member',
+  'wait policy',
+  'no candidate'
+])('skips candidate probing with %s', async (reason) => {
+  const env = setup(
+    () => usageLimit(),
+    reason === 'no candidate' ? [] : undefined
+  );
+  setPolicy(
+    env,
+    WS,
+    reason === 'empty allow-list' ? [] : [FIRST],
+    reason === 'wait policy' ? 'wait' : 'switch'
+  );
+  hold(env, WS, 'cross');
+  if (reason === 'no resumable member') {
+    env.store.updateAttempt(WS, {
+      attempt_id: 'cross',
+      patch: { dismissed_at: NOW }
+    });
+  }
+  await env.health.start(WS);
+
+  await probeNow(env);
+
+  expect(env.probe_accounts).toEqual([HOT]);
+  expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty('cross');
+});
+
+test.each([
+  ['usage limit', usageLimit(), [HOT, FIRST, SECOND]],
+  ['general failure', FAIL, [HOT, FIRST]]
+])(
+  'applies the fallback rule after the first candidate returns %s',
+  async (_label, first_result, expected) => {
+    const env = setup((key) =>
+      key === HOT ? usageLimit() : key === FIRST ? first_result : PASS
+    );
+    setPolicy(env, WS, [FIRST, SECOND]);
+    hold(env, WS, 'cross');
+    await env.health.start(WS);
+
+    await probeNow(env);
+
+    expect(env.probe_accounts).toEqual(expected);
+    expect(env.store.providerHolds.holds().codex.targets).toHaveLength(1);
+  }
+);
+
+test.each([FIRST, SECOND])(
+  'shares probe results across repos when the second repo allows %s',
+  async (other_candidate) => {
+    const env = setup((key) => (key === HOT ? usageLimit() : PASS));
+    setPolicy(env, WS, [FIRST]);
+    setPolicy(env, OTHER, [other_candidate]);
+    hold(env, WS, 'one');
+    hold(env, OTHER, 'two');
+    await env.health.start(WS);
+    await env.health.start(OTHER);
+
+    await probeNow(env);
+
+    expect(env.probe_accounts).toEqual([
+      HOT,
+      ...new Set([FIRST, other_candidate])
+    ]);
+    expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
+    expect(env.store.snapshot(OTHER).provider_hold_members).toEqual({});
+    expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        candidate_accounts: [...new Set([FIRST, other_candidate])].map(
+          (key) => row(key).email
+        )
+      })
+    );
+  }
+);
+
+test('applies workspace credit exclusion per member and the global credit ledger', async () => {
+  const env = setup(
+    (key) => (key === HOT ? usageLimit() : PASS),
+    [row(FIRST, 100), row(SECOND, 100)]
+  );
+  env.codexCredit.settingsOf.mockImplementation(
+    (/** @type {string} */ key) => ({
+      allow_credits: key === FIRST,
+      daily_cap: 20
+    })
+  );
+  setPolicy(env, WS, [SECOND, FIRST]);
+  hold(env, WS, 'shared-credit', { limit_kind: 'workspace_credits' });
+  hold(env, WS, 'account-window');
+  await env.health.start(WS);
+
+  await probeNow(env);
+
+  expect(env.probe_accounts).toEqual([HOT, FIRST]);
+  expect(Object.keys(env.store.snapshot(WS).provider_hold_members)).toEqual([
+    'shared-credit'
+  ]);
+});
+
+test('skips a held account and a credit account at its daily cap', async () => {
+  const env = setup(
+    (key) => (key === HOT ? usageLimit() : PASS),
+    [row(FIRST), row(SECOND, 100)]
+  );
+  env.codexCredit.consumedToday.mockReturnValue(20);
+  setPolicy(env, WS, [FIRST, SECOND]);
+  hold(env, WS, 'cross');
+  hold(env, OTHER, 'held', { account: FIRST });
+  await env.health.start(WS);
+
+  env.fireNext();
+  await flush();
+
+  expect(env.probe_accounts).toEqual([HOT]);
+  expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty('cross');
+});
+
+test.each([
+  'policy',
+  'allow-list',
+  'held account',
+  'target',
+  'member',
+  'detached'
+])('revalidates the %s after an in-flight candidate passes', async (change) => {
+  const candidate = pendingResponse();
+  const env = setup((key) => (key === HOT ? usageLimit() : candidate.promise));
+  setPolicy(env, WS, [FIRST]);
+  hold(env, WS, 'cross');
+  await env.health.start(WS);
+  await probeNow(env);
+  expect(env.probe_accounts).toEqual([HOT, FIRST]);
+
+  if (change === 'policy') {
+    setPolicy(env, WS, [FIRST], 'wait');
+  } else if (change === 'allow-list') {
+    setPolicy(env, WS, [SECOND]);
+  } else if (change === 'held account') {
+    hold(env, OTHER, 'held', { account: FIRST });
+  } else if (change === 'target') {
+    env.store.providerHolds.update(env.target().target_id, {
+      last_error: 'new evidence'
+    });
+  } else if (change === 'member') {
+    env.store.updateAttempt(WS, {
+      attempt_id: 'cross',
+      patch: { dismissed_at: NOW }
+    });
+  } else {
+    env.health.stop(WS);
+    await env.health.start(WS);
+  }
+  candidate.respond(PASS);
+  await flush();
+
+  expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty('cross');
+  expect(env.notify.providerRecovered).not.toHaveBeenCalled();
+});
+
+test('caps the next turn after rejection and sees a candidate that becomes available', async () => {
+  const reset = NOW + 7_200_000;
+  const rows = [row(FIRST, 100), row(SECOND)];
+  const pending = pendingResponse();
+  const env = setup(
+    (key) =>
+      key === HOT ? usageLimit(reset) : key === SECOND ? pending.promise : PASS,
+    rows
+  );
+  env.codexCredit.settingsOf.mockReturnValue({
+    allow_credits: false,
+    daily_cap: 20
+  });
+  setPolicy(env, WS, [FIRST, SECOND]);
+  hold(env, WS, 'cross');
+  await env.health.start(WS);
+  await probeNow(env);
+  const deadline = NOW + usageUnknownResetMs();
+  const after_rejection = env.target();
+
+  env.advance(10_000);
+  expect(env.health.probeNow('codex')).toEqual({ armed: 0, eligible: 1 });
+  pending.respond(usageLimit(reset + 100_000));
+  await flush();
+  expect(env.target()).toEqual(after_rejection);
+  rows[0] = row(FIRST);
+  const next_at = env.fireNext();
+  await flush();
+
+  expect(after_rejection).toMatchObject({
+    resets_at: reset,
+    next_probe_at: deadline
+  });
+  expect(next_at).toBe(deadline);
+  expect(env.probe_accounts).toEqual([HOT, SECOND, HOT, FIRST]);
+  expect(env.listCodexFresh).toHaveBeenCalledTimes(2);
+  expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
+});
+
+test('honors the reported reset deadline when no eligible repo is attached', async () => {
+  const reset = NOW + 7_200_000;
+  const env = setup(() => usageLimit(reset));
+  setPolicy(env, WS, [FIRST], 'wait');
+  hold(env, WS, 'cross');
+  await env.health.start(WS);
+
+  await probeNow(env);
+
+  expect(env.target().next_probe_at).toBe(reset + usageResetGraceMs());
+});
+
+test.each([
+  ['switch', NOW + usageUnknownResetMs()],
+  ['wait', NOW + 7_200_000 + usageResetGraceMs()]
+])(
+  'arms the first probe of a far-reset hold by the %s policy',
+  async (mode, expected) => {
+    const env = setup(() => usageLimit());
+    setPolicy(env, WS, [FIRST], /** @type {'switch'|'wait'} */ (mode));
+    hold(env, WS, 'cross', { resets_at: NOW + 7_200_000 });
+
+    await env.health.start(WS);
+
+    expect(env.target().next_probe_at).toBe(expected);
+  }
+);
+
+test('retries a failed partial-release save on the next probe turn', async () => {
+  const env = setup((key) => (key === HOT ? usageLimit() : PASS));
+  setPolicy(env, WS, [FIRST]);
+  hold(env, WS, 'cross');
+  await env.health.start(WS);
+  vi.spyOn(env.store, 'settleProviderMembers').mockImplementationOnce(() => {
+    throw new Error('queue save failed');
+  });
+
+  await probeNow(env);
+  const after_failure = env.store.snapshot(WS);
+  env.fireNext();
+  await flush();
+
+  expect(after_failure.provider_hold_members).toHaveProperty('cross');
+  expect(after_failure.auto_resume_pending).toEqual([]);
+  expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
+  expect(env.notify.providerRecovered).toHaveBeenCalledTimes(1);
+});

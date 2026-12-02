@@ -12,19 +12,25 @@
  * @import { Account } from './account-catalog.js'
  * @import { AgyQuota } from './agy-model-list.js'
  * @import { GlobalProviderTarget } from './provider-holds.js'
+ * @import { CreditLedger } from './codex-switch-candidate.js'
+ * @import { CrossCandidateGroup, PassedCrossCandidate, ProviderTargetLocation } from './queue-store.js'
  */
 import debug from 'debug';
 import { spawn } from 'node:child_process';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { accountDisplayName } from '../../app/utils/account-display-name.js';
+import { codexCreditStore } from '../codex-credit-store.js';
 import { resolveCswapPath as defaultResolveCswapPath } from '../routes/claude-usage.js';
+import { listAccountsFresh } from '../routes/codex-usage.js';
 import { timingLadder, timingSeconds } from '../timing-settings.js';
 import { agyModelList } from './agy-model-list.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome
 } from './codex-account-home.js';
+import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { providerTargetScope } from './provider-holds.js';
 import { acquireClaudeLaunch } from './runner/claude.js';
 import { adapterSpec, runtimeCatalog } from './runner/index.js';
@@ -269,6 +275,8 @@ function decodeCodexProbe(stdout) {
  *   store: any,
  *   holds?: ReturnType<typeof import('./provider-holds.js').createProviderHoldStore>,
  *   accountCatalog: any,
+ *   listCodexFresh?: () => Promise<import('./account-catalog.js').AccountList>,
+ *   codexCredit?: CreditLedger,
  *   notify?: any,
  *   timeline?: any,
  *   onPending?: (workspace: string) => Promise<any>,
@@ -331,8 +339,9 @@ export function createProviderHealth(deps) {
   // `timers` alone cannot answer this (release spec §3.3).
   /** @type {Set<string>} */
   const in_flight = new Set();
-  /** @type {Set<string>} */
-  const active_workspaces = new Set();
+  // A new attachment must not inherit work selected before its detach.
+  /** @type {Map<string, symbol>} */
+  const active_workspaces = new Map();
   /** @type {Map<string, WorkspaceHooks>} */
   const registered = new Map();
   // A release whose settlement failed in one workspace retries it there: the
@@ -430,7 +439,7 @@ export function createProviderHealth(deps) {
    */
   function refreshUsageTargets(accounts, active_key) {
     const changed = loginChanged('claude', active_key);
-    for (const workspace of active_workspaces) {
+    for (const workspace of active_workspaces.keys()) {
       void (changed
         ? reevaluateSwitches(workspace)
         : reevaluateSwitches(workspace, accounts));
@@ -526,7 +535,7 @@ export function createProviderHealth(deps) {
     if (!loginChanged('codex', active_key)) {
       return;
     }
-    for (const workspace of active_workspaces) {
+    for (const workspace of active_workspaces.keys()) {
       void reevaluateSwitches(workspace);
     }
   }
@@ -580,7 +589,7 @@ export function createProviderHealth(deps) {
   function followRunners() {
     /** @type {Set<string>} */
     const runners = new Set();
-    for (const workspace of active_workspaces) {
+    for (const workspace of active_workspaces.keys()) {
       for (const runner of followRunnersOf(workspace)) {
         runners.add(runner);
       }
@@ -638,7 +647,7 @@ export function createProviderHealth(deps) {
         log('periodic %s catalog read failed: %o', runner, err);
       }
     }
-    for (const workspace of [...active_workspaces]) {
+    for (const workspace of [...active_workspaces.keys()]) {
       if (followRunnersOf(workspace).size > 0) {
         void reevaluateSwitches(workspace);
       }
@@ -906,12 +915,24 @@ export function createProviderHealth(deps) {
       return;
     }
     const backoff = outageBackoffMs();
-    const default_delay =
+    let default_delay =
       target.kind === 'usage_limit' && failures === 0
         ? target.resets_at === null
           ? usageUnknownResetMs()
           : Math.max(0, target.resets_at + usageResetGraceMs() - now())
         : backoff[Math.min(failures, backoff.length - 1)];
+    // A far reset must not idle the candidate stage (UI-faddi §4.1): the cap
+    // also covers hold entry and a restart, not only a rejected probe turn.
+    if (
+      deadline === undefined &&
+      runner === 'codex' &&
+      target.kind === 'usage_limit' &&
+      failures === 0 &&
+      default_delay > usageUnknownResetMs() &&
+      crossCandidateWorkspaces(target).size > 0
+    ) {
+      default_delay = usageUnknownResetMs();
+    }
     const next_probe_at =
       deadline === undefined ? now() + default_delay : deadline;
     const delay = Math.max(0, next_probe_at - now());
@@ -1105,7 +1126,7 @@ export function createProviderHealth(deps) {
       sync();
       return;
     }
-    const workspaces = [...active_workspaces];
+    const workspaces = [...active_workspaces.keys()];
     /** @type {Array<{ workspace: string, settled: any }>} */
     const settlements = [];
     for (const workspace of workspaces) {
@@ -1272,8 +1293,216 @@ export function createProviderHealth(deps) {
    * Tick every attached workspace after a gate narrowed.
    */
   async function tickAll() {
-    for (const workspace of [...active_workspaces]) {
+    for (const workspace of [...active_workspaces.keys()]) {
       await hooksFor(workspace).tick?.(workspace);
+    }
+  }
+
+  /**
+   * Capture the eligible attachments at the failed-account rejection.
+   *
+   * @param {GlobalProviderTarget} target
+   * @returns {Map<string, symbol>}
+   */
+  function crossCandidateWorkspaces(target) {
+    /** @type {Map<string, symbol>} */
+    const workspaces = new Map();
+    for (const [workspace, attachment] of active_workspaces) {
+      try {
+        if (deps.store.crossCandidateInputs(workspace, target)) {
+          workspaces.set(workspace, attachment);
+        }
+      } catch (err) {
+        log('cross candidate policy unavailable for %s: %o', workspace, err);
+      }
+    }
+    return workspaces;
+  }
+
+  /**
+   * Probe each selected account once in this turn, across repos and limit
+   * kinds. Each repo's passing groups are settled in one queue write.
+   *
+   * @param {ProviderTargetLocation} source
+   * @param {Map<string, symbol>} workspaces
+   */
+  async function probeCrossCandidates(source, workspaces) {
+    /** @type {Account[]} */
+    let accounts;
+    try {
+      const listed = await (deps.listCodexFresh ?? listAccountsFresh)();
+      if (!listed.ok || !Array.isArray(listed.accounts)) {
+        return;
+      }
+      accounts = listed.accounts;
+    } catch (err) {
+      log('cross candidate account list unavailable: %o', err);
+      return;
+    }
+    const { target, generation, since } = source;
+    const credit = deps.codexCredit ?? codexCreditStore();
+    /** @type {Map<string, 'pass'|'usage_limit'|'failure'>} */
+    const probed = new Map();
+    /** @type {Set<string>} */
+    const rejected = new Set();
+    /** @type {Array<{ workspace: string, attachment: symbol, hooks: WorkspaceHooks, settled: ReturnType<ReturnType<typeof import('./queue-store.js').createQueueStore>['settleProviderMembers']>, passed: PassedCrossCandidate[] }>} */
+    const settlements = [];
+    for (const [workspace, attachment] of workspaces) {
+      if (active_workspaces.get(workspace) !== attachment) {
+        continue;
+      }
+      try {
+        /** @type {{ allowed: string[], held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null} */
+        const inputs = deps.store.crossCandidateInputs(workspace, target);
+        if (!inputs) {
+          continue;
+        }
+        /** @type {PassedCrossCandidate[]} */
+        const passed = [];
+        groups: for (const group of inputs.groups) {
+          while (active_workspaces.get(workspace) === attachment) {
+            const candidate = selectCodexSwitchCandidate({
+              accounts,
+              allowed: inputs.allowed,
+              held_accounts: inputs.held_accounts,
+              current_account: target.account,
+              excluded_accounts: rejected,
+              exclude_same_workspace: group.limit_kind === 'workspace_credits',
+              kind: 'reactive',
+              credit
+            });
+            if (candidate.decision === 'none') {
+              break;
+            }
+            const account = candidate.key;
+            let outcome = probed.get(account);
+            if (outcome === undefined) {
+              try {
+                const result = await probeTarget(probeCwd(target), 'codex', {
+                  model: target.model,
+                  account
+                });
+                outcome = result.ok
+                  ? 'pass'
+                  : result.outage?.detail === 'usage_limit'
+                    ? 'usage_limit'
+                    : 'failure';
+              } catch (err) {
+                log('cross candidate probe failed for %s: %o', account, err);
+                outcome = 'failure';
+              }
+              probed.set(account, outcome);
+            }
+            if (outcome === 'pass') {
+              passed.push({ account, group });
+              break;
+            }
+            if (outcome === 'failure') {
+              break groups;
+            }
+            rejected.add(account);
+          }
+        }
+        if (
+          passed.length > 0 &&
+          active_workspaces.get(workspace) === attachment
+        ) {
+          const settled = deps.store.settleProviderMembers(workspace, {
+            cross_candidate: { source, passed }
+          });
+          if (settled.ok) {
+            settlements.push({
+              workspace,
+              attachment,
+              hooks: hooksFor(workspace),
+              settled,
+              passed
+            });
+          }
+        }
+      } catch (err) {
+        log('cross candidate settlement failed for %s: %o', workspace, err);
+      }
+    }
+
+    /** @type {{ hooks: WorkspaceHooks, bead_id: string }|null} */
+    let first = null;
+    /** @type {Set<string>} */
+    const passing_accounts = new Set();
+    /** @type {string[]} */
+    const resumed_beads = [];
+    /** @type {string[]} */
+    const refusals = [];
+    const summary = 'codex 보류 해제 · 전환 후보 프로브 통과';
+    for (const {
+      workspace,
+      attachment,
+      hooks,
+      settled,
+      passed
+    } of settlements) {
+      const { recovered_attempt_ids, disarmed_attempt_ids, queue } = settled;
+      for (const attempt_id of recovered_attempt_ids) {
+        const { bead_id } = queue.attempts[attempt_id];
+        hooks.timeline?.append({
+          bead_id,
+          attempt_id,
+          kind: 'provider_recovered',
+          seq: generation,
+          summary
+        });
+        first ??= { hooks, bead_id };
+      }
+      for (const { account, group } of passed) {
+        if (
+          group.attempt_ids.some((id) => recovered_attempt_ids.includes(id))
+        ) {
+          passing_accounts.add(account);
+        }
+      }
+      for (const attempt_id of disarmed_attempt_ids) {
+        const { bead_id } = queue.attempts[attempt_id];
+        hooks.timeline?.append({
+          bead_id,
+          attempt_id,
+          kind: 'provider_hold_released',
+          seq: generation,
+          summary: summary + NO_PROGRESS_RELEASE_SUFFIX
+        });
+        void hooks.notify?.providerAutoResumeDisarmed?.({
+          bead_id,
+          runner: 'codex',
+          reason: 'auto_resume_cap',
+          repo: hooks.repo
+        });
+      }
+      if (active_workspaces.get(workspace) === attachment) {
+        try {
+          const outcome = await hooks.onPending?.(workspace);
+          resumed_beads.push(...(outcome?.resumed_beads || []));
+          refusals.push(...(outcome?.refusals || []));
+          await hooks.tick?.(workspace);
+        } catch (err) {
+          log(
+            'cross candidate recovery follow-up failed for %s: %o',
+            workspace,
+            err
+          );
+        }
+      }
+    }
+    if (first) {
+      void first.hooks.notify?.providerRecovered?.({
+        bead_id: first.bead_id,
+        runner: 'codex',
+        duration_ms: Math.max(0, now() - since),
+        resumed_beads,
+        refusal: refusals.join(', ') || null,
+        repo: first.hooks.repo,
+        candidate_accounts: [...passing_accounts].map((key) =>
+          accountDisplayName(accounts, key)
+        )
+      });
     }
   }
 
@@ -1299,6 +1528,8 @@ export function createProviderHealth(deps) {
     const live_target = located.target;
     const probe_key = targetKey(runner, generation, live_target.target_id);
     in_flight.add(probe_key);
+    /** @type {number|null} */
+    let candidate_deadline = null;
     /** @type {Awaited<ReturnType<typeof probeTarget>>} */
     let result;
     try {
@@ -1313,8 +1544,58 @@ export function createProviderHealth(deps) {
         return;
       }
       result = await probeTarget(probeCwd(live_target), runner, live_target);
+      if (
+        runner === 'codex' &&
+        live_target.kind === 'usage_limit' &&
+        result.outage?.detail === 'usage_limit'
+      ) {
+        const rejected_at = now();
+        const workspaces = crossCandidateWorkspaces(live_target);
+        if (workspaces.size > 0) {
+          // Keep the rejection's deadline even while the candidate probes
+          // hold the in-flight key and prevent the timer from being armed.
+          const { resets_at } = result.outage;
+          const unknown_deadline = rejected_at + usageUnknownResetMs();
+          candidate_deadline =
+            resets_at === null
+              ? unknown_deadline
+              : Math.min(
+                  unknown_deadline,
+                  Math.max(rejected_at, resets_at + usageResetGraceMs())
+                );
+          updateTarget(live_target.target_id, {
+            resets_at,
+            rearm_count: live_target.rearm_count + 1,
+            last_error: result.error,
+            next_probe_at: candidate_deadline
+          });
+          const source = holds.find(live_target.target_id);
+          if (source?.target.kind === 'usage_limit') {
+            try {
+              await probeCrossCandidates(source, workspaces);
+            } catch (err) {
+              log('cross candidate stage failed: %o', err);
+            }
+          }
+          return;
+        }
+      }
     } finally {
       in_flight.delete(probe_key);
+      if (candidate_deadline !== null && active_workspaces.size > 0) {
+        const current = holds.find(live_target.target_id);
+        if (current?.target.kind === 'usage_limit') {
+          scheduleTarget(
+            runner,
+            generation,
+            since,
+            current.target,
+            0,
+            candidate_deadline
+          );
+        }
+        sync();
+      }
     }
     if (result.ok) {
       await releaseTarget(runner, generation, since, live_target, 'recovered');
@@ -1523,7 +1804,7 @@ export function createProviderHealth(deps) {
     }
     const targets =
       workspace === undefined
-        ? [...active_workspaces]
+        ? [...active_workspaces.keys()]
         : active_workspaces.has(workspace)
           ? [workspace]
           : [];
@@ -1553,7 +1834,10 @@ export function createProviderHealth(deps) {
      * @param {string} workspace
      */
     async start(workspace) {
-      active_workspaces.add(workspace);
+      active_workspaces.set(
+        workspace,
+        active_workspaces.get(workspace) ?? Symbol()
+      );
       observeCatalog();
       await settleWorkspace(workspace);
       deps.store.discardStaleAutoResumePending(workspace);
@@ -1568,7 +1852,10 @@ export function createProviderHealth(deps) {
      * @param {string} workspace
      */
     sync(workspace) {
-      active_workspaces.add(workspace);
+      active_workspaces.set(
+        workspace,
+        active_workspaces.get(workspace) ?? Symbol()
+      );
       observeCatalog();
       sync(workspace);
     },

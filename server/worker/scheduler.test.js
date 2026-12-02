@@ -12367,15 +12367,19 @@ describe('scheduler provider hold and recovery', () => {
   );
 
   test.each(['live', 'persisted'])(
-    'carries the codex leaf limit kind onto its hold target through %s (UI-3ozw)',
+    'carries the codex leaf limit kind onto its membership through %s (UI-faddi)',
     async (source) => {
       const env = await providerRecoveryFixture(source, { leaf: {} });
 
       await env.finish();
 
-      expect(env.store.snapshot(WS).provider_hold.codex.targets).toMatchObject([
+      const queue = env.store.snapshot(WS);
+      expect(queue.provider_hold.codex.targets).toMatchObject([
         { account: 'codex-two', limit_kind: 'workspace_credits' }
       ]);
+      expect(queue.provider_hold_members[env.attempt_id]).toMatchObject({
+        limit_kind: 'workspace_credits'
+      });
     }
   );
 
@@ -12419,34 +12423,49 @@ describe('scheduler provider hold and recovery', () => {
     );
   });
 
-  test('announces the codex leaf hold without a switch (UI-gggh)', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
-    const env = setup({
-      config: { B1: {} },
-      slots: 1,
-      notify,
-      ...accountDeps()
-    });
-    seedProviderAttempt(env.store, 'leaf-held', 'B1');
-
-    await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, LEAF_LIMIT);
-
-    expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-      expect.objectContaining({
+  test.each([true, false])(
+    'announces candidate probing according to the Codex switch policy (%s)',
+    async (switching) => {
+      const notify = { providerHoldEntered: vi.fn() };
+      const env = setup({
+        config: { B1: {} },
+        slots: 1,
+        notify,
+        ...accountDeps()
+      });
+      seedProviderAttempt(env.store, 'leaf-held', 'B1');
+      env.store.setProviderLimitPolicy(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
         runner: 'codex',
-        account: 'codex-two',
-        cross_runner: true
-      })
-    );
-  });
+        patch: {
+          mode: switching ? 'switch' : 'wait',
+          accounts: ['codex-three']
+        }
+      });
+
+      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, LEAF_LIMIT);
+
+      expect(notify.providerHoldEntered).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runner: 'codex',
+          account: 'codex-two',
+          cross_runner: true
+        })
+      );
+      expect(
+        notify.providerHoldEntered.mock.calls[0][0].cross_candidate_probe
+      ).toBe(switching ? true : undefined);
+    }
+  );
 
   /**
    * Hold one claude session on its Codex leaf's account and release that
    * account's target, as a probe recovery would (UI-gggh §3.3).
    *
    * @param {Partial<import('./queue-store.js').Attempt>} [patch]
+   * @param {boolean} [candidate_passed]
    */
-  async function releasedLeafHold(patch = {}) {
+  async function releasedLeafHold(patch = {}, candidate_passed = false) {
     const env = setup({
       config: { B1: { claude_account: 'current@example.com' } },
       slots: 1,
@@ -12463,17 +12482,29 @@ describe('scheduler provider hold and recovery', () => {
       ...patch
     });
     await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, LEAF_LIMIT);
-    const settled = recoverTarget(
-      env.store,
-      WS,
-      {
-        runner: 'codex',
-        kind: 'usage_limit',
-        model: 'astra',
-        account: 'codex-two'
-      },
-      { codex: ['codex-two'] }
-    );
+    const key = {
+      runner: 'codex',
+      kind: /** @type {const} */ ('usage_limit'),
+      model: 'astra',
+      account: 'codex-two'
+    };
+    const source = env.store.providerHolds.findBy(key);
+    if (candidate_passed && source) {
+      allowSwitchAccounts(env.store, 'codex', ['codex-three']);
+      const settled = env.store.settleProviderMembers(WS, {
+        cross_candidate: {
+          source,
+          passed: [
+            {
+              account: 'codex-three',
+              group: { limit_kind: 'account', attempt_ids: ['leaf-held'] }
+            }
+          ]
+        }
+      });
+      return { ...env, settled };
+    }
+    const settled = recoverTarget(env.store, WS, key, { codex: ['codex-two'] });
     return { ...env, settled };
   }
 
@@ -12489,22 +12520,25 @@ describe('scheduler provider hold and recovery', () => {
     ]);
   });
 
-  test('resumes a released leaf hold in the same session on its own runner account', async () => {
-    const env = await releasedLeafHold();
+  test.each([true, false])(
+    'resumes a released leaf hold in the same session on its own runner account (candidate passed: %s)',
+    async (candidate_passed) => {
+      const env = await releasedLeafHold({}, candidate_passed);
 
-    await env.scheduler.consumeProviderAutoResume(WS);
+      await env.scheduler.consumeProviderAutoResume(WS);
 
-    const child = Object.values(env.store.snapshot(WS).attempts).find(
-      (attempt) => attempt.resumed_from === 'leaf-held'
-    );
-    expect(child).toMatchObject({
-      runner: 'claude',
-      claude_account: 'current@example.com',
-      codex_account: null,
-      auto_resume_kind: 'provider_outage'
-    });
-    expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-leaf');
-  });
+      const child = Object.values(env.store.snapshot(WS).attempts).find(
+        (attempt) => attempt.resumed_from === 'leaf-held'
+      );
+      expect(child).toMatchObject({
+        runner: 'claude',
+        claude_account: 'current@example.com',
+        codex_account: null,
+        auto_resume_kind: 'provider_outage'
+      });
+      expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-leaf');
+    }
+  );
 
   test('resumes a locked leaf hold on its recorded account without refusal', async () => {
     const env = await releasedLeafHold({

@@ -1894,6 +1894,25 @@ describe('worker/notify provider transitions', () => {
     );
   });
 
+  test('announces candidate probing for a switching cross-runner hold', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.providerHoldEntered({
+      bead_id: 'UI-1',
+      runner: 'codex',
+      kind: 'usage_limit',
+      detail: 'usage_limit',
+      summary: 'codex_runner_bridge usage_limit',
+      cross_runner: true,
+      cross_candidate_probe: true
+    });
+
+    expect(messageOf(spawn.last())).toContain(
+      '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
+    );
+  });
+
   // RED 20 (spec §5)
   test('names an empty allowed set as why a limit hold stayed put', async () => {
     const spawn = makeFakeSpawn();
@@ -1947,6 +1966,22 @@ describe('worker/notify provider transitions', () => {
     expect(messageOf(spawn.last())).toContain('자동 재개: UI-1');
     expect(messageOf(spawn.last())).toContain(
       '재개 거부: UI-2:worktree_missing'
+    );
+  });
+
+  test('names the candidate that passed a recovery probe', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.providerRecovered({
+      bead_id: 'UI-1',
+      runner: 'codex',
+      duration_ms: 1000,
+      candidate_accounts: ['candidate@example.test']
+    });
+
+    expect(messageOf(spawn.last())).toContain(
+      '전환 후보 프로브 통과: candidate@example.test'
     );
   });
 
