@@ -36,7 +36,7 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
 - 자동 등록은 세션이 올린 행을 completion 없이 올린다 — server/worker/auto-merge.js:173, server/worker/auto-merge.js:186
 - 저장소 쪽도 세션이 올린 항목의 intent 생성을 건너뛴다 — server/worker/queue-store.js:15974
 - intent의 출처 attempt 검사는 같은 Bead의 attempt를 요구한다 — server/worker/queue-store.js:7073
-- 사람의 `[머지]` 요청은 이미 있는 intent만 갱신하고 새로 만들지 않는다 — server/worker/queue-store.js:14316
+- 사람의 `[머지]` 요청은 이미 있는 intent만 갱신하고 새로 만들지 않는다. 자동 등록은 항목에 `source: 'automatic'` 권한 기록을 남기고 사람의 등록은 남기지 않는다 — server/worker/queue-store.js:14316, server/worker/queue-store.js:7522, server/worker/queue-store.js:14023
 - 머지 실행은 세션이 올린 행의 completion을 거절한다(`external_completion_unsupported`). 그 분기를 지나도 PR 식별은 구현 attempt나 내구 `pr_wait` 행에서만 읽으므로 둘 다 없는 행은 `pr_ref_unknown`이 되고, 이 사유는 대기로 처리된다 — server/worker/pr-actions.js:1872, server/worker/completion-intent.js:2638
 - 레지스트리의 `foreign`은 고정 정보 판정이 `ok`가 아닐 때만 참이다. 고정 정보가 있는 다른 저장소 PR의 Worker 행은 지금도 completion intent로 머지된다 — server/worker/external-pr.js:170, server/worker/pr-actions.test.js:8036
 - 검증 실패는 intent가 있어야 보류가 된다. 판정은 `hold` 동작으로 나오고, 보류 기록·댓글·알림·대화 기동은 `writeHold` 안에서 곧바로 일어난다 — server/worker/completion-intent.js:875, server/worker/completion-intent.js:3121, server/worker/completion-intent.js:2375
@@ -97,7 +97,7 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
 
 - 자동 등록으로 올라와 검증 실패(`verify_blocked`)로 큐 선두에 멈춰 있는 같은 저장소의 세션이 올린 항목에는 배포 뒤 첫 pass에서 intent를 붙이고, 큐 자리를 지킨 채 그 실패를 다시 판정한다. 4.2의 조건이 서면 수리가 뜨고 뒤의 PR이 진행된다.
 - 그 밖의 대기 중 항목은 건드리지 않는다. 다음 자동 등록부터 intent를 갖는다.
-- 사람이 `[머지]`로 올린 항목은 붙이지 않는다.
+- 사람이 `[머지]`로 올린 항목(자동 등록의 권한 기록이 없는 항목)은 붙이지 않는다.
 
 ### 4.2 무인 검증 수리
 
@@ -110,6 +110,7 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
    - 다른 저장소 PR 행이 아니다.
    - 워크트리가 이 실패에 묶여 있다(아래).
    - 그 PR의 수리 횟수가 2 미만이다.
+   - Bead가 세션 레인으로 판정되지 않는다. 세션 레인 Bead(`worker-ineligible` 포함)는 이어받는 실행이 hub 창으로 열리므로 무인 수리를 띄우지 않는다.
 3. 조건이 하나라도 서지 않으면 지금처럼 바로 보류가 된다.
 
 워크트리 확인(실행 직전)
@@ -129,7 +130,7 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
 수리 실행
 
 - 세션: Worker 행은 구현 attempt의 세션을 이어받고, 그 세션이 없거나 세션이 올린 행이면 마지막 `session_ref` 세션을 fork하며, 그것도 없으면 새 세션이다.
-- 실행 방식: 창 없는 무인 실행이다. Bead가 세션 레인으로 판정되면 그 수리 세션은 hub 세션으로 열린다(충돌 해소가 그 Bead에서 열리는 방식과 같다). 세션이 올린 행도 Bead 스냅숏의 레인 판정을 같은 규칙으로 따른다.
+- 실행 방식: 언제나 창 없는 무인 실행이다. 세션 레인 판정은 Worker 행과 세션이 올린 행 모두 Bead 스냅숏으로 하고(`execLaneOfSnapshot`), 세션 레인이면 위 조건에서 걸러져 보류로 간다. 그 보류의 대화가 hub 세션으로 열린다.
 - 화면은 충돌 해소가 도는 행과 같은 표시를 쓴다. 실행 중 레인의 타일 하나와 조용한 PR 대기 행이다.
 - 첫 입력(예): 어떤 PR의 어떤 head에서 머지 전 검증이 실패했는지, 실패 요약과 로그 경로, 그리고 계약 4.1의 규칙 — 원인이 이 PR의 변경에 있을 때만 승인 범위 안에서 고치고, 실패한 검증을 다시 돌려 통과시킨 뒤 새 커밋을 얹어 push하고 Bead 댓글을 남긴다. 원인이 PR 밖이거나 검증을 낮춰야만 통과하면 아무것도 바꾸지 않고 원인을 댓글로 남기고 끝낸다. rebase·force push·머지는 하지 않는다.
 
@@ -173,7 +174,7 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
 6. 다른 저장소 PR 행(고정 정보 유무와 무관)과 자동 머지가 꺼진 저장소의 행에는 새 intent도 수리 실행도 생기지 않는다. 고정 정보가 있는 다른 저장소 PR의 Worker 행은 지금처럼 머지된다.
 7. 워크트리의 브랜치·HEAD가 실패한 PR head와 다르거나 미커밋 변경이 있으면 수리 없이 보류가 되고 워크트리는 그대로다.
 8. 수리가 예약되었거나 도는 동안 머지 큐의 다른 항목이 진행된다. 슬롯이 없어 기다린 예약은 자리가 나면 뜬다.
-9. 세션 레인으로 판정되는 Bead의 수리 세션은 hub 세션으로 열리고, 그 밖의 Bead에서는 창 없이 돈다.
+9. 세션 레인으로 판정되는 Bead의 검증 실패는 수리 없이 바로 보류가 되고, 그 밖의 Bead의 수리 실행은 창 없이 돈다.
 10. 배포 전에 `verify_blocked`로 큐 선두에 멈춰 있던 같은 저장소의 세션이 올린 자동 등록 항목이 배포 뒤 intent를 얻고 수리가 시작되며 뒤의 PR이 진행된다.
 11. 세션이 올린 같은 저장소 행에서 머지 뒤 `[deploy]`가 실패하면 기존 복구 경로(자동 재시도, 결함 인계, 실패 대화)로 넘어가고, 성공 증거가 기록된 뒤 Bead가 닫힌다. 관측형 정리 실패는 자동으로 다시 시도된다.
 12. 보류 진입 때 앞선 대화가 살아 있으면 새 head의 대화가 미뤄졌다가 앞선 대화가 끝난 뒤 한 번 열린다.
@@ -185,8 +186,8 @@ microbiome_bile PR #112(대화 세션이 올린 PR)가 머지 전 검증에서 r
 - merge-candidates: 세션이 올린 행의 씨앗(base ref 있음·없음), 다른 저장소 판정(레지스트리 `foreign` 참, 고정 정보가 있어 `foreign: false`인 다른 저장소 PR), 예약이 있는 Bead의 후보 제외.
 - auto-merge·queue-store: 세션이 올린 행의 intent 생성, 출처 attempt 없는 intent의 저장·재적재, 자동 머지 꺼짐에서 미생성, 수리 예약과 횟수의 기록·보존·삭제, 큐 이탈과 예약의 한 번 저장.
 - merge-queue: `verify_blocked`로 멈춘 세션이 올린 항목의 intent 부착과 재판정(실패 상태를 저장한 뒤 재시작해 수리가 시작되고 뒤 PR이 진행됨), 사람이 올린 항목 미부착.
-- completion-intent: 수리 조건 판정 표(조건 다섯 개 각각이 빠진 경우, 재시도 뒤 `timeout`), 수리 중 알림·댓글·대화 없음, 결과 판정 표의 세 행, 한도 뒤 바로 보류, 기동 미룸, `pr_ref_unknown` 없이 게이트 통과.
-- scheduler·pr-actions: 두 행 종류의 수리 실행 기동(세션 선택, 무인과 hub 세션 분기, 거절 사유), 슬롯 대기 뒤 기동, 예약 직후·기동 직후 재시작, 세션이 올린 같은 저장소 행의 completion 머지 수락, 다른 저장소 PR 행 거절, 고정 정보가 있는 다른 저장소 Worker 행의 기존 머지 회귀, 머지 관측 뒤 승격과 `[deploy]` 실패의 복구 경로 진입, 성공 증거 뒤 Bead 닫기.
+- completion-intent: 수리 조건 판정 표(조건 여섯 개 각각이 빠진 경우, 재시도 뒤 `timeout`), 수리 중 알림·댓글·대화 없음, 결과 판정 표의 세 행, 한도 뒤 바로 보류, 기동 미룸, `pr_ref_unknown` 없이 게이트 통과.
+- scheduler·pr-actions: 두 행 종류의 수리 실행 기동(세션 선택, 창 없는 실행, 세션 레인 Bead 미기동, 거절 사유), 슬롯 대기 뒤 기동, 예약 직후·기동 직후 재시작, 세션이 올린 같은 저장소 행의 completion 머지 수락, 다른 저장소 PR 행 거절, 고정 정보가 있는 다른 저장소 Worker 행의 기존 머지 회귀, 머지 관측 뒤 승격과 `[deploy]` 실패의 복구 경로 진입, 성공 증거 뒤 Bead 닫기.
 - worktree: 브랜치·HEAD·미커밋 변경 확인의 각 불일치, 복원한 워크트리의 같은 확인.
 - 수리 결과 처리: 수정 head의 재검증 뒤 기존 영수증으로 머지되고 리뷰 실행이 새로 생기지 않음.
 - resolve-session: 보류 대화 `상황`의 `무인 수리:` 줄.
