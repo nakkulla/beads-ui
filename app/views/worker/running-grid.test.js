@@ -17,6 +17,35 @@ describe('worker failed running tile template', () => {
     document.body.innerHTML = '<div id="m"></div>';
   });
 
+  test('draws a held badge and failure actions while automatic resume is pending', () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const item = {
+      id: 'UI-1',
+      attempt_id: 'failed-1',
+      run_state: 'failed',
+      discard: { action: 'discard' },
+      failure: {
+        cause: 'session_failed:is_error',
+        attempt_failure_resume_pending: true
+      }
+    };
+
+    render(runningTile(runningTileInput(item), 1000), mount);
+
+    expect(
+      mount.querySelector('.rtile__hd-main .wait-verdict')?.textContent
+    ).toContain('자동 재개 대기');
+    expect(
+      mount.querySelector('.rtile__failure-badge, .rtile__retry-now')
+    ).toBeNull();
+    expect(
+      mount.querySelector('.rtile__hd-actions .rtile__resume')?.textContent
+    ).toContain('이어하기');
+    expect(
+      mount.querySelector('.rtile__hd-actions .rtile__discard')
+    ).not.toBeNull();
+  });
+
   test.each([false, true])(
     'places interactive sessions in the identity slot of held=%s tiles',
     (held) => {

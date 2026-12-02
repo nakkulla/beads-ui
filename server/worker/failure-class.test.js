@@ -6,6 +6,7 @@ import {
 import {
   RETRY_DELAYS_MS,
   RETRY_MAX,
+  attemptFailureFingerprint,
   causeKey,
   classifyFailure,
   claudeSummary,
@@ -29,6 +30,43 @@ import {
 function input(overrides) {
   return { cause: null, cause_detail: null, verdict: null, ...overrides };
 }
+
+describe('attempt failure fingerprint', () => {
+  const failure = {
+    tier: /** @type {const} */ ('env'),
+    cause: 'session_failed:is_error',
+    exit: 1
+  };
+
+  test('folds timestamps, temporary paths and run identifiers into one fingerprint', () => {
+    const first = attemptFailureFingerprint({
+      ...failure,
+      message:
+        '2026-12-02T13:31:41.701Z fetch failed /private/tmp/run-1/log request_id=abc-1 35f7cdf6-0bd4-4bda-8dcb-a703a27542db\ntrace one'
+    });
+
+    const second = attemptFailureFingerprint({
+      ...failure,
+      message:
+        '2026-12-03T14:02:59+09:00 fetch failed /var/folders/aa/bb/T/run-2/log request_id=def-2 b5bfecea-ca5f-4439-ab1e-49527adf4848\ntrace two'
+    });
+
+    expect(second).toBe(first);
+  });
+
+  test.each([
+    { tier: /** @type {const} */ ('individual') },
+    { cause: 'session_failed:reported_failure' },
+    { exit: 2 },
+    { message: 'socket hang up' }
+  ])('distinguishes an error when its identity changes by %o', (difference) => {
+    const baseline = { ...failure, message: 'fetch failed' };
+
+    const changed = attemptFailureFingerprint({ ...baseline, ...difference });
+
+    expect(changed).not.toBe(attemptFailureFingerprint(baseline));
+  });
+});
 
 describe('work recovery classification', () => {
   const recovery = {

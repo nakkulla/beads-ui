@@ -20175,6 +20175,73 @@ describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
   });
 });
 
+describe('attempt failure resume reservation', () => {
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function reserve(store) {
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id: 'failed', bead_id: 'B1', status: 'running' }
+    });
+    return store.updateAttempt(WS, {
+      attempt_id: 'failed',
+      patch: { status: 'failed' },
+      failure_resume: {
+        child_attempt_id: 'reserved',
+        fingerprint: 'fingerprint',
+        tier: 'individual',
+        route: 'spec_backed'
+      }
+    });
+  }
+
+  test('reloads the terminal failure and its reservation together', () => {
+    reserve(createQueueStore());
+
+    const queue = createQueueStore().load(WS);
+
+    expect(queue.attempt_failure_resumes.B1).toEqual({
+      fingerprints: ['fingerprint'],
+      reservation: {
+        failed_attempt_id: 'failed',
+        child_attempt_id: 'reserved',
+        fingerprint: 'fingerprint',
+        tier: 'individual',
+        route: 'spec_backed'
+      }
+    });
+    expect(queue.attempts.failed).toMatchObject({
+      status: 'failed',
+      attempt_failure_resume_pending: true
+    });
+  });
+
+  test('fences prerecording after a human clears the reserved child', () => {
+    const store = createQueueStore();
+    reserve(store);
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    const result = store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id: 'reserved', bead_id: 'B1' },
+      failure_resume_source: 'failed'
+    });
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(WS).attempt_failure_resumes.B1).toBeUndefined();
+  });
+
+  test('clears the reservation and fingerprint on authoritative closure', () => {
+    const store = createQueueStore();
+    reserve(store);
+
+    store.dropClosedRecords(WS, { B1: 'closed' });
+
+    expect(
+      createQueueStore().load(WS).attempt_failure_resumes.B1
+    ).toBeUndefined();
+  });
+});
+
 describe('strict queue snapshot (UI-xm29 §4.4 remove)', () => {
   test('answers an empty queue for a workspace without a queue file', () => {
     const store = createQueueStore();

@@ -105,6 +105,9 @@ export function baseMovedRetryDelayMs() {
 /** Retry rungs available to a single env lineage. */
 export const RETRY_MAX = 3;
 
+/** Automatic continuations allowed between human resumes. */
+export const ATTEMPT_FAILURE_RESUME_MAX = 2;
+
 /** Longest summary line kept on an attempt record (spec §6). */
 export const SUMMARY_MAX_CHARS = 200;
 
@@ -215,6 +218,38 @@ export function extractSummary(text) {
     }
   }
   return null;
+}
+
+/**
+ * Identify a failure by its cause and error head, independent of per-run data.
+ *
+ * @param {{ tier: 'env'|'individual', cause: string, exit?: number|null, message?: string|null }} failure
+ */
+export function attemptFailureFingerprint({ tier, cause, exit, message }) {
+  const head = (message ?? '')
+    .trimStart()
+    .split(/\r?\n/, 1)[0]
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?/gi, '')
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, '')
+    .replace(
+      /(?:\/private)?\/(?:tmp|var\/tmp|var\/folders)\/[^\s"'`<>]+/g,
+      '<tmp>'
+    )
+    .replace(/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, '<id>')
+    .replace(/\b[A-Za-z]+-[a-z0-9]+-\d{13}-\d+\b/g, '<id>')
+    .replace(/\b(?:[a-f0-9]{40}|[a-f0-9]{7})\b/gi, '<id>')
+    .replace(
+      /\b((?:run|request|trace|session|attempt)[_ -]?id|pid)(\s*[:=#]\s*|\s+)[\w-]+/gi,
+      '$1$2<id>'
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return JSON.stringify([
+    tier,
+    cause,
+    exit ?? null,
+    head.slice(0, SUMMARY_MAX_CHARS)
+  ]);
 }
 
 /**
