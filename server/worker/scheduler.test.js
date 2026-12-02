@@ -4150,6 +4150,56 @@ describe('scheduler work recovery waits', () => {
       }
     );
 
+    test.each(['cleared reservation', 'recorded launch'])(
+      'refuses to prerecord a failure resume after a %s',
+      async (race) => {
+        const env = await start();
+        const prior = recordPendingFailure(env);
+        const restarted = recoveryEnv({ store: createQueueStore() });
+        const { store } = restarted;
+        const appendAttempt = store.appendAttempt.bind(store);
+        const append = vi.spyOn(store, 'appendAttempt');
+        append.mockImplementationOnce((workspace, input) => {
+          if (race === 'cleared reservation') {
+            store.clearAttemptFailureResume(workspace, { bead_id: 'S1' });
+          } else {
+            appendAttempt(workspace, {
+              expected_revision: input.expected_revision,
+              attempt: {
+                attempt_id: 'reserved-child',
+                bead_id: 'S1',
+                status: 'running',
+                pid: 7000
+              }
+            });
+          }
+          // Give the write the current revision so it reaches the reservation check.
+          return appendAttempt(workspace, {
+            ...input,
+            expected_revision: store.snapshot(workspace).revision
+          });
+        });
+
+        await restarted.scheduler.tick(WS);
+
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          WS,
+          expect.objectContaining({
+            failure_resume_source: prior.attempt_id,
+            attempt: expect.objectContaining({ attempt_id: 'reserved-child' })
+          })
+        );
+        expect(append.mock.results[0]?.value).toMatchObject({
+          ok: false,
+          conflict: false
+        });
+        expect(store.snapshot(WS).attempts['reserved-child']?.pid).toBe(
+          race === 'recorded launch' ? 7000 : undefined
+        );
+        expect(restarted.runner.spawnOrder).toEqual([]);
+      }
+    );
+
     test('waits for a free worker slot before consuming the reservation', async () => {
       const env = await start();
       const prior = recordPendingFailure(env);
@@ -29284,6 +29334,54 @@ describe('scheduler quick_fix landing settlement', () => {
       'quickfix_landing_unavailable'
     );
   });
+
+  test.each(['quickfix_landing_unavailable', 'workflow_mode_revert_failed'])(
+    'reports %s once without reserving an automatic resume',
+    async (cause) => {
+      const notify = { attemptFailed: vi.fn() };
+      const timeline = { append: vi.fn() };
+      const comment = vi.fn(async () => {});
+      const env = setup({
+        config: { S1: { route: 'quick_fix', status: 'open' } },
+        slots: 1,
+        notify,
+        timeline,
+        ...(cause === 'workflow_mode_revert_failed'
+          ? { quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) } }
+          : {})
+      });
+      /** @type {any} */ (env.bd).comment = comment;
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.runner.eventsFor('S1').emit('session_id', 'landing-session');
+      if (cause === 'workflow_mode_revert_failed') {
+        vi.spyOn(env.bd, 'unsetMetadata').mockRejectedValueOnce(
+          new Error('bd capability probe timed out')
+        );
+      }
+
+      env.runner.finish('S1', { success: true, reason: 'ok', exit: 0 });
+      await flush();
+      await flush();
+      await env.scheduler.commentsIdle();
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.attempts['S1-1000-1']).toMatchObject({
+        status: 'failed',
+        cause,
+        session_id: 'landing-session'
+      });
+      expect(queue.attempt_failure_resumes.S1).toBeUndefined();
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(notify.attemptFailed).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ cause })
+      );
+      expect(comment).toHaveBeenCalledOnce();
+      expect(timeline.append).not.toHaveBeenCalledWith(
+        expect.objectContaining({ seq: 'failure_resume' })
+      );
+    }
+  );
 
   test('ties a failed quick_fix landing line to the incident the landing named', async () => {
     const timeline = { append: vi.fn() };

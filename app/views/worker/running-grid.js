@@ -1754,7 +1754,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     !failed && !held && !paused && typeof tile.started_at === 'number';
   const elapsed =
     failed || held
-      ? held || failure_tile
+      ? held || failure_tile || failure_resume_wait
         ? ''
         : tile.status_label || (tile.status === 'orphaned' ? '중단됨' : '실패')
       : paused

@@ -5782,7 +5782,12 @@ export function createScheduler(deps) {
       prior.completion_failure_key != null;
     return completion_owned
       ? false
-      : prerecordAttempt(workspace, attempt, expected_revision);
+      : prerecordAttempt(
+          workspace,
+          attempt,
+          expected_revision,
+          failure_resume_source
+        );
   }
 
   /**
@@ -7441,7 +7446,7 @@ export function createScheduler(deps) {
   /**
    * @param {any} attempt
    * @param {import('./failure-class.js').FailureClassification} classification
-   * @param {{ moot?: boolean, ended_by_pane_closure?: boolean, condition_wait?: boolean, bead_status?: string|null }} options
+   * @param {{ moot?: boolean, ended_by_pane_closure?: boolean, condition_wait?: boolean, quickfix_landing?: boolean, bead_status?: string|null }} options
    */
   function canReserveFailureResume(attempt, classification, options) {
     const { tier, cause } = classification;
@@ -7455,6 +7460,7 @@ export function createScheduler(deps) {
       options.moot !== true &&
       options.ended_by_pane_closure !== true &&
       options.condition_wait !== true &&
+      options.quickfix_landing !== true &&
       options.bead_status !== 'closed' &&
       options.bead_status !== 'deferred' &&
       !cause.startsWith('quickfix_landing_failed:') &&
@@ -8003,7 +8009,7 @@ export function createScheduler(deps) {
    *   pr_url?: string|null, awaiting_user?: string|null,
    *   tier_hint?: 'waiting', head_oid?: string,
    *   condition_wait?: boolean, needs_human?: boolean, ended_by_pane_closure?: boolean,
-   *   incident?: string }} [options]
+   *   quickfix_landing?: boolean, incident?: string }} [options]
    * `verdict`/`bead_status`/`pr_url`/`awaiting_user` are the classifier's
    * inputs (§3.1): without them a successful-but-undelivered ending cannot be
    * told apart from a park, so only the paths that HAVE them pass them.
@@ -10103,7 +10109,8 @@ export function createScheduler(deps) {
         bead_id,
         prior,
         'workflow_mode_revert_failed',
-        { reason: errorDetail(err) }
+        { reason: errorDetail(err) },
+        { quickfix_landing: true }
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -10121,7 +10128,9 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         prior,
-        'quickfix_landing_failed:repo_unknown'
+        'quickfix_landing_failed:repo_unknown',
+        undefined,
+        { quickfix_landing: true }
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -10133,7 +10142,9 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         prior,
-        'quickfix_landing_unavailable'
+        'quickfix_landing_unavailable',
+        undefined,
+        { quickfix_landing: true }
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -10155,7 +10166,9 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         prior,
-        'quickfix_landing_failed:threw'
+        'quickfix_landing_failed:threw',
+        undefined,
+        { quickfix_landing: true }
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -10190,6 +10203,7 @@ export function createScheduler(deps) {
       `quickfix_landing_failed:${reason}`,
       result.detail,
       {
+        quickfix_landing: true,
         ...(condition_wait === 'wait'
           ? { condition_wait: true }
           : landing_deploy

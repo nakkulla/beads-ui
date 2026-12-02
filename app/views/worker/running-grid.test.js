@@ -36,7 +36,9 @@ describe('worker failed running tile template', () => {
       mount.querySelector('.rtile__hd-main .wait-verdict')?.textContent
     ).toContain('자동 재개 대기');
     expect(
-      mount.querySelector('.rtile__failure-badge, .rtile__retry-now')
+      mount.querySelector(
+        '.rtile__failure-badge, .rtile__retry-now, .rtile__elapsed'
+      )
     ).toBeNull();
     expect(
       mount.querySelector('.rtile__hd-actions .rtile__resume')?.textContent
