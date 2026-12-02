@@ -164,7 +164,21 @@
       "receipt": "after_answer"
     },
     "automatic_queue_handoff": {
-      "applies_to": "separated_prerequisite_or_followup_created_or_adopted_by_originating_session",
+      "applies_to": "separated_prerequisite_or_followup_from_approved_or_in_progress_source_or_question_skipped_session",
+      "source_condition": {
+        "source": "discovered_from_targets",
+        "any_of": [
+          "in_progress",
+          "approval_key_present",
+          "resolved_created_after_started",
+          "closed_created_within_started_closed"
+        ],
+        "question_skipped": [
+          "fast_track",
+          "worker_runner_marker"
+        ],
+        "otherwise": "entry_question"
+      },
       "entry_question": "none",
       "adr_section": {
         "valid_key": "no_question_no_rewrite",
@@ -182,13 +196,15 @@
         "notes": "lane_deferred: <predecessor-id> — 스펙 미발행",
         "predecessor_notes": "lane_deferred_dependent: <followup-id> @ <followup-repo-absolute-root>",
         "recheck_after_notes": "predecessor_spec_review_present_then_place_now",
+        "quick_fix_review": "deferred_until_placement_or_entry_question_worker_answer",
         "placed_by": "predecessor_spec_gate_closing_session_after_spec_review_readback",
         "discovery": "predecessor_notes_lane_deferred_dependent_lines",
+        "source_condition": "quick_fix_handoff.automatic_queue_handoff.source_condition",
         "procedure": "same_worker_lane_placement",
         "unplaced_when_gate_not_closed": "report_only",
         "unchanged": [
-          "separated_prerequisite_handoff",
-          "prerequisite_ending_handoff",
+          "separated_prerequisite_handoff_under_source_condition",
+          "prerequisite_ending_handoff_under_source_condition",
           "prerequisite_spec_authoring_targets",
           "entry_question_worker_answer",
           "full_plan_target_placement"
@@ -216,7 +232,7 @@
         "question_skipped": "automatic_handoff_after_pin",
         "unchanged": [
           "separated_prerequisite_or_followup_during_approved_work",
-          "prerequisite_ending_handoff"
+          "prerequisite_ending_handoff_under_source_condition"
         ]
       },
       "config": {

@@ -13541,8 +13541,14 @@ export function createQueueStore(options = {}) {
               stored.quick_fix_orchestration_model ??
               stored.orchestration_model ??
               ORCHESTRATION_MODEL_FALLBACK,
+            // Under its own model the quick_fix lane checks only its own speed:
+            // dispatch drops an inherited general speed that model does not
+            // support (UI-kjb1r).
             orchestration_speed:
-              stored.quick_fix_orchestration_speed ?? stored.orchestration_speed
+              stored.quick_fix_orchestration_speed ??
+              (stored.quick_fix_orchestration_model
+                ? undefined
+                : stored.orchestration_speed)
           }).ok
         ) {
           return false;

@@ -54,6 +54,52 @@ import {
 import { targetWorkspaceOf } from './workspace-target.js';
 
 /**
+ * The quick_fix lane as a dispatch reads it: its own keys over the general
+ * ones. A general speed under a quick_fix model or runtime was chosen for the
+ * general target, so the lane drops it where its own target does not support
+ * it — a speed applies only where supported (UI-kjb1r).
+ *
+ * @param {Record<string, unknown>} values - Normalized kv values.
+ * @returns {Record<string, unknown>}
+ */
+function quickFixLaneValues(values) {
+  /** @type {Record<string, unknown>} */
+  const lane = { ...values };
+  for (const [key, storage_key] of Object.entries(QUICK_FIX_LANE_MAP)) {
+    if (Object.hasOwn(values, storage_key)) {
+      lane[key] = values[storage_key];
+    }
+  }
+  const lane_map = /** @type {Record<string, string>} */ (QUICK_FIX_LANE_MAP);
+  for (const prefix of ['orchestration', 'impl', 'impl_review']) {
+    const speed_key = `${prefix}_speed`;
+    if (
+      Object.hasOwn(values, lane_map[speed_key]) ||
+      !Object.hasOwn(lane, speed_key)
+    ) {
+      continue;
+    }
+    const targets = [`${prefix}_model`, `${prefix}_runtime`].filter((key) =>
+      Object.hasOwn(lane_map, key)
+    );
+    if (!targets.some((key) => Object.hasOwn(values, lane_map[key]))) {
+      continue;
+    }
+    /** @type {Record<string, unknown>} */
+    const leg = { [speed_key]: lane[speed_key] };
+    for (const key of targets) {
+      if (Object.hasOwn(lane, key)) {
+        leg[key] = lane[key];
+      }
+    }
+    if (!validateExecSpeeds(leg).ok) {
+      delete lane[speed_key];
+    }
+  }
+  return lane;
+}
+
+/**
  * Resolve which workspace's kv this request addresses (UI-eey2 §9.5).
  *
  * `root_dir` is optional and validated against the registry allow list; absent
@@ -240,24 +286,16 @@ export async function handleSetSessionDefaults(ws, req) {
   const next = mergeSessionDefaults(before.raw, against_stored.patch);
   const planned = normalizeSessionDefaults(next);
   const general_speed = validateExecSpeeds(planned.values);
-  const quick_fix_values = { ...planned.values };
-  for (const [key, storage_key] of Object.entries(QUICK_FIX_LANE_MAP)) {
-    if (Object.hasOwn(planned.values, storage_key)) {
-      quick_fix_values[key] = planned.values[storage_key];
-    }
-  }
-  const quick_fix_speed = validateExecSpeeds(quick_fix_values);
+  const quick_fix_speed = validateExecSpeeds(
+    quickFixLaneValues(planned.values)
+  );
   if (!general_speed.ok || !quick_fix_speed.ok) {
-    const invalid = !general_speed.ok ? general_speed : quick_fix_speed;
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bad_request',
-          /** @type {{ reason: string }} */ (invalid).reason
-        )
-      )
-    );
+    // The quick_fix lane names its refusal by the storage key, so the two
+    // lanes' rows stay distinguishable.
+    const reason = !general_speed.ok
+      ? /** @type {{ reason: string }} */ (general_speed).reason
+      : `quick_fix_${/** @type {{ reason: string }} */ (quick_fix_speed).reason}`;
+    ws.send(JSON.stringify(makeError(req, 'bad_request', reason)));
     return;
   }
   try {

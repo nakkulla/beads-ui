@@ -18,6 +18,7 @@
  * (큐에 프리셋 기록이 선다), 그 밖에는 `set-session-defaults`와
  * `worker-queue-set-orchestration-defaults` 두 번이다.
  */
+import { refusalText } from '../../utils/error-text.js';
 
 /**
  * @typedef {Object} BulkTarget
@@ -252,17 +253,17 @@ export function planBulkApply({
  */
 export function messageOf(value) {
   if (value instanceof Error) {
-    return value.message;
+    return refusalText(value.message);
   }
   if (typeof value === 'string' && value.length > 0) {
-    return value;
+    return refusalText(value);
   }
   if (isRecord(value)) {
     if (typeof value.message === 'string' && value.message.length > 0) {
-      return value.message;
+      return refusalText(value.message);
     }
     if (typeof value.error === 'string' && value.error.length > 0) {
-      return value.error;
+      return refusalText(value.error);
     }
     if (isRecord(value.error)) {
       return messageOf(value.error);

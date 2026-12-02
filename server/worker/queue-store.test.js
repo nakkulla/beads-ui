@@ -5963,6 +5963,22 @@ describe('worker/queue-store orchestration defaults (spec §C.5)', () => {
     }
   );
 
+  test('accepts a quick fix Claude model under an inherited general fast speed', () => {
+    const store = createQueueStore();
+    const before = store.setOrchestrationDefaults(WS, {
+      expected_revision: 0,
+      values: { orchestration_model: 'sol', orchestration_speed: 'fast' }
+    }).queue;
+
+    const result = store.setOrchestrationDefaults(WS, {
+      expected_revision: before.revision,
+      values: { quick_fix_orchestration_model: 'opus' }
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.queue.quick_fix_orchestration_model).toBe('opus');
+  });
+
   test('allows clearing the quick fix model when fast inherits a compatible general model', () => {
     const store = createQueueStore();
     const before = store.setOrchestrationDefaults(WS, {

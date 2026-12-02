@@ -1343,6 +1343,30 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
     ).not.toContain('실패');
   });
 
+  test('shows the server refusal of a session review apply as a sentence', async () => {
+    const { host, pane } = setup({
+      transport: (/** @type {string} */ type) =>
+        type === 'set-session-defaults'
+          ? Promise.reject({
+              code: 'bad_request',
+              message: 'quick_fix_impl_review_speed_unsupported'
+            })
+          : { values: {}, warnings: [] }
+    });
+    pane.render('execution');
+    click(host, '[data-execution-subtab="session_review"]');
+    choose(host, '[data-bulk-key="spec_review_effort"]', 'high');
+
+    click(host, '[data-bulk-apply="session_review"]');
+    await settle();
+
+    const text = host.textContent || '';
+    expect(text).not.toContain('[object Object]');
+    expect(text).toContain(
+      'quick fix 구현 리뷰 속도 — 고른 모델이 fast를 지원하지 않습니다'
+    );
+  });
+
   test('keeps unread session review rows out of a bulk apply', async () => {
     const { host, pane, calls } = setup({
       rows: [row({ session_defaults_state: 'unreadable' })]

@@ -766,7 +766,7 @@ export function createBulkPane(host, options) {
             result.detail =
               result.state === 'applied' ? '' : messageOf(response);
           } catch (err) {
-            result.detail = err instanceof Error ? err.message : String(err);
+            result.detail = messageOf(err);
           }
           return { result, stopped: false, cancelled: false };
         },

@@ -27,7 +27,7 @@ import {
 import { resolveExecSettings } from './policy.js';
 import { discoverQueueStates } from './queue-state-discovery.js';
 import { APPLIED_PRESET_FIELDS } from './queue-store.js';
-import { modelRunner } from './runner-catalog.js';
+import { modelRunner, modelSpeedTiers } from './runner-catalog.js';
 import { runtimeCatalog } from './runner/index.js';
 
 /**
@@ -358,6 +358,20 @@ export function createExecPresetCoordinator(options) {
       if (typeof value === 'string') {
         settings[key] = value;
       }
+    }
+    // A general speed under a quick_fix model was chosen for the general model;
+    // it applies only where the quick_fix model supports it (UI-kjb1r).
+    if (
+      quick_fix &&
+      usable(queue_values[QUICK_FIX_LANE_MAP.orchestration_model]) !== null &&
+      typeof queue_values[QUICK_FIX_LANE_MAP.orchestration_speed] !==
+        'string' &&
+      typeof settings.orchestration_speed === 'string' &&
+      !modelSpeedTiers(catalog, settings.orchestration_model).includes(
+        settings.orchestration_speed
+      )
+    ) {
+      delete settings.orchestration_speed;
     }
     const raw_exec = resolveExecSettings({
       bead: bead_snapshot,

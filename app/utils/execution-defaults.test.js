@@ -1011,3 +1011,51 @@ test.each(['codex-native-spawn', 'implement-codex'])(
     });
   }
 );
+
+describe('resolveExecutionSettings inherited speed', () => {
+  test('reads an inherited orchestration speed the pinned model does not support as default', () => {
+    const rows = resolveExecutionSettings({
+      pin: { orchestration_model: 'opus' },
+      global: { quick_fix_orchestration_speed: 'fast' },
+      execution_defaults: PROJECTION,
+      runner_catalog: resolveCatalog({ warn: () => {} }),
+      route: 'quick_fix'
+    });
+
+    expect(rows.orchestration_speed).toMatchObject({
+      value: 'default',
+      source: 'base',
+      display: 'default (fast 해당 없음)'
+    });
+  });
+
+  test('keeps an inherited orchestration speed the pinned model supports', () => {
+    const rows = resolveExecutionSettings({
+      pin: { orchestration_model: 'sol' },
+      global: { quick_fix_orchestration_speed: 'fast' },
+      execution_defaults: PROJECTION,
+      runner_catalog: resolveCatalog({ warn: () => {} }),
+      route: 'quick_fix'
+    });
+
+    expect(rows.orchestration_speed.value).toBe('fast');
+  });
+
+  test('reads a general review speed under a quick_fix reviewer that lacks it as default', () => {
+    const rows = resolveExecutionSettings({
+      global: {
+        impl_review_model: 'codex',
+        impl_review_speed: 'fast',
+        quick_fix_impl_review_model: 'opus'
+      },
+      execution_defaults: PROJECTION,
+      runner_catalog: resolveCatalog({ warn: () => {} }),
+      route: 'quick_fix'
+    });
+
+    expect(rows.impl_review_speed).toMatchObject({
+      value: 'default',
+      display: 'default (fast 해당 없음)'
+    });
+  });
+});

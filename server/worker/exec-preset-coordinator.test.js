@@ -792,6 +792,26 @@ describe('exec-preset-coordinator resolveForDispatch', () => {
     expect(resolved.exec.orchestration_model).toBe('sol');
   });
 
+  test('drops a general speed the quick_fix model does not support', () => {
+    const fixture = createFixture();
+    fixture.queueStore.setOrchestrationDefaults(WORKSPACE, {
+      expected_revision: 0,
+      values: {
+        orchestration_model: 'sol',
+        orchestration_speed: 'fast',
+        quick_fix_orchestration_model: 'opus'
+      }
+    });
+
+    const resolved = /** @type {any} */ (
+      fixture.coordinator.resolveForDispatch(WORKSPACE, { route: 'quick_fix' })
+    );
+
+    expect(resolved.settings).toEqual({ orchestration_model: 'opus' });
+    expect(resolved.exec.orchestration_speed).toBe('default');
+    expect(resolved.exec.invalid_reason).toBeUndefined();
+  });
+
   test('dispatches the default for a stored Codex pinned model the catalog dropped', () => {
     const fixture = createFixture({
       queue: { revision: 1, orchestration_model: 'sol-6' }

@@ -112,7 +112,7 @@ describe('loadQuickFixHandoff', () => {
     expect(first).toMatchObject({
       supported: true,
       schema_version: 1,
-      source_commit: 'fa0c6786fe92e9a02f9fbb8b20fa3f2d3bbd8136'
+      source_commit: '633e6d6a7344787879507a515fe3e38a33e2db8c'
     });
     expect(first.rules?.quick_fix_handoff.receipt.key).toBe('quick_fix_review');
     expect(second).toBe(first);

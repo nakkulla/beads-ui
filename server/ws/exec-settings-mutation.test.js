@@ -789,10 +789,57 @@ describe('handleSetSessionDefaults', () => {
       expect(kvSetJsonInWorkspace).not.toHaveBeenCalled();
       expect(sent[0].error).toMatchObject({
         code: 'bad_request',
-        message: `${prefix.replace(/^quick_fix_/, '')}_speed_unsupported`
+        message: `${prefix}_speed_unsupported`
       });
     }
   );
+
+  test('accepts a patch when the quick_fix reviewer inherits an unsupported general speed', async () => {
+    const { ws, sent } = fakeWs();
+    const stored = {
+      schema: 1,
+      impl_review_model: 'codex',
+      impl_review_speed: 'fast',
+      quick_fix_impl_review_model: 'fable'
+    };
+    kvGetJsonInWorkspace
+      .mockResolvedValueOnce({ ok: true, value: stored })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...stored, spec_review_model: 'codex' }
+      });
+    kvSetJsonInWorkspace.mockResolvedValue({ ok: true });
+
+    await handleSetSessionDefaults(ws, {
+      id: 'inherited-speed',
+      type: 'set-session-defaults',
+      payload: { values: { spec_review_model: 'codex' } }
+    });
+
+    expect(sent[0].ok).toBe(true);
+    expect(kvSetJsonInWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps rejecting an unsupported general speed under the general reviewer', async () => {
+    const { ws, sent } = fakeWs();
+    kvGetJsonInWorkspace.mockResolvedValue({
+      ok: true,
+      value: {
+        schema: 1,
+        impl_review_model: 'fable',
+        quick_fix_impl_review_model: 'codex'
+      }
+    });
+
+    await handleSetSessionDefaults(ws, {
+      id: 'general-speed',
+      type: 'set-session-defaults',
+      payload: { values: { impl_review_speed: 'fast' } }
+    });
+
+    expect(kvSetJsonInWorkspace).not.toHaveBeenCalled();
+    expect(sent[0].error.message).toBe('impl_review_speed_unsupported');
+  });
 
   test('writes a valid patch and replies with the readback values', async () => {
     const { ws, sent } = fakeWs();

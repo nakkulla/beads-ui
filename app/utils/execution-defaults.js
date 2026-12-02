@@ -354,6 +354,59 @@ function deriveModelRuntime(token, session, runner_catalog) {
 }
 
 /**
+ * The speed tiers the catalog declares for one model name; `null` while the
+ * catalog or the model is unknown, so an undecidable case changes nothing.
+ * Legacy entries without `speed_tiers` are Standard-only.
+ *
+ * @param {Record<string, any>|null} runner_catalog
+ * @param {string|null} model
+ * @returns {string[]|null}
+ */
+function modelSpeedTiersOf(runner_catalog, model) {
+  const runners = runner_catalog?.runners;
+  if (!isRecord(runners) || model === null) {
+    return null;
+  }
+  for (const entry of Object.values(runners)) {
+    const models = isRecord(entry?.models) ? entry.models : {};
+    const model_entry = isRecord(models[model])
+      ? models[model]
+      : Object.values(models).find(
+          (candidate) => isRecord(candidate) && candidate.id === model
+        );
+    if (isRecord(model_entry)) {
+      return Array.isArray(model_entry.speed_tiers)
+        ? model_entry.speed_tiers
+        : ['default'];
+    }
+  }
+  return null;
+}
+
+/**
+ * Layer rank of one review key: pin 3, the quick_fix review key on a
+ * quick_fix route 2, the general global key 1, base 0.
+ *
+ * @param {string} key - A canonical review key.
+ * @param {Record<string, any>} pin
+ * @param {Record<string, any>} stored - Global values before the quick_fix overlay.
+ * @param {string|null|undefined} route
+ * @returns {number}
+ */
+function reviewLayerRank(key, pin, stored, route) {
+  if (usableString(pin[key]) !== null) {
+    return 3;
+  }
+  if (
+    route === 'quick_fix' &&
+    usableString(stored[`quick_fix_${key}`]) !== null
+  ) {
+    return 2;
+  }
+  return usableString(stored[key]) !== null ? 1 : 0;
+}
+
+/**
  * Mark a stored token the pinned projection does not recognize. The raw value
  * survives verbatim with a `비호환` marker (spec §9.2) — this consumer never
  * falls back to another reviewer, model, or effort, and never rewrites what the
@@ -403,6 +456,8 @@ function unavailableResult(key, pin, global_values) {
 export function resolveExecutionSettings(input) {
   const pin = isRecord(input.pin) ? input.pin : {};
   const global_values = { ...(isRecord(input.global) ? input.global : {}) };
+  /** The quick_fix review keys stored before the overlay below merges them. */
+  const quick_fix_review = { ...global_values };
   if (input.route === 'quick_fix') {
     for (const suffix of ['model', 'effort', 'speed']) {
       const value = usableString(
@@ -561,6 +616,29 @@ export function resolveExecutionSettings(input) {
         continue;
       }
       const chosen = layeredValue(speed_key, pin, global_values, 'default');
+      const speed_tiers = modelSpeedTiersOf(
+        runner_catalog,
+        model_row.full_value ?? model_row.value
+      );
+      if (
+        chosen.value !== null &&
+        chosen.value !== 'default' &&
+        reviewLayerRank(model_key, pin, quick_fix_review, input.route) >
+          reviewLayerRank(speed_key, pin, quick_fix_review, input.route) &&
+        speed_tiers !== null &&
+        !speed_tiers.includes(chosen.value)
+      ) {
+        // A speed from a lower layer than the reviewer was chosen for another
+        // reviewer; it applies only where this one supports it (UI-kjb1r).
+        rows[speed_key] = result(
+          'default',
+          'base',
+          `default (${chosen.value} 해당 없음)`,
+          'default',
+          'default'
+        );
+        continue;
+      }
       rows[speed_key] =
         chosen.source === 'base'
           ? result('default', 'base', 'default (일반)', 'default', 'default')
@@ -989,6 +1067,13 @@ export function resolveExecutionSettings(input) {
     }
   }
 
+  /**
+   * Layer rank of each orchestration row: pin 3, quick_fix global 2, general
+   * global 1, base 0.
+   *
+   * @type {Record<string, number>}
+   */
+  const orchestration_ranks = {};
   for (const key of GENERAL_ORCHESTRATION_KEYS) {
     if (!orchestration) {
       rows[key] = unavailableResult(key, pin, global_values);
@@ -1012,6 +1097,14 @@ export function resolveExecutionSettings(input) {
             }
           : layeredValue(key, {}, global_values, base_value);
     const from_quick_fix = pinned === null && quick_fix_value !== null;
+    orchestration_ranks[key] =
+      pinned !== null
+        ? 3
+        : from_quick_fix
+          ? 2
+          : chosen.source === 'global'
+            ? 1
+            : 0;
     if (key === 'orchestration_effort' && chosen.source === 'base') {
       rows[key] = result(null, 'base', 'CLI 기본 (미지정)', null, 'default');
       continue;
@@ -1057,6 +1150,30 @@ export function resolveExecutionSettings(input) {
           'explicit'
         )
       : explicitResult(chosen.value, chosen.source);
+  }
+  // A speed from a lower layer than the model was chosen for another model; it
+  // applies only where this model supports it, the same rule the dispatch
+  // resolver follows (UI-kjb1r).
+  const inherited_speed = rows.orchestration_speed?.value ?? null;
+  const speed_tiers = modelSpeedTiersOf(
+    runner_catalog,
+    rows.orchestration_model?.value ?? null
+  );
+  if (
+    inherited_speed !== null &&
+    inherited_speed !== 'default' &&
+    (orchestration_ranks.orchestration_model ?? 0) >
+      (orchestration_ranks.orchestration_speed ?? 0) &&
+    speed_tiers !== null &&
+    !speed_tiers.includes(inherited_speed)
+  ) {
+    rows.orchestration_speed = result(
+      'default',
+      'base',
+      `default (${inherited_speed} 해당 없음)`,
+      'default',
+      'default'
+    );
   }
 
   for (const quick_key of QUICK_FIX_ORCHESTRATION_KEYS) {

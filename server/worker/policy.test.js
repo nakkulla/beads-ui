@@ -451,6 +451,28 @@ describe('worker/policy resolveExecSettings (bead > global > final fallback)', (
     expect(invalid_speed.invalid_reason).toBe('illegal_orchestration_speed');
   });
 
+  test('reads an inherited workspace speed the bead model does not support as default', () => {
+    const resolved = resolveExecSettings({
+      bead: { model: 'opus', effort: 'high' },
+      defaults: { orchestration_model: 'sol', orchestration_speed: 'fast' }
+    });
+
+    expect(resolved).toMatchObject({
+      orchestration_model: 'opus',
+      orchestration_speed: 'default',
+      invalid_reason: undefined
+    });
+  });
+
+  test('keeps an inherited workspace speed the bead model supports', () => {
+    const resolved = resolveExecSettings({
+      bead: { model: 'sol', effort: 'ultra' },
+      defaults: { orchestration_model: 'opus', orchestration_speed: 'fast' }
+    });
+
+    expect(resolved.orchestration_speed).toBe('fast');
+  });
+
   test('accepts model-specific outer capabilities and defaults absent speed to Standard', () => {
     const sol = resolveExecSettings({
       bead: { model: 'sol', effort: 'ultra', orchestration_speed: 'fast' },

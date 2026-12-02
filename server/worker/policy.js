@@ -3,7 +3,8 @@
  *
  * The three ORCHESTRATION keys (orchestration_model / orchestration_effort /
  * orchestration_speed) resolve bead metadata > workspace queue value > final
- * fallback, and invalid values fail closed. Their only consumer is this
+ * fallback, and invalid values fail closed — except a workspace speed under a
+ * bead model that does not support it, which reads as `default`. Their only consumer is this
  * launcher, which passes them as CLI flags.
  *
  * The twelve SESSION keys (the three review model/effort/speed step
@@ -289,14 +290,24 @@ export function resolveExecSettings(input) {
           undefined
         );
   const orchestration_effort = effort_pick.value;
-  const speed_pick = model_pick.invalid
-    ? { value: 'default', invalid: false }
-    : pickOuterFailClosed(
-        modelSpeedTiers(catalog, orchestration_model),
-        bead.orchestration_speed,
-        defaults.orchestration_speed,
-        'default'
-      );
+  const speed_tiers = modelSpeedTiers(catalog, orchestration_model);
+  // A workspace speed was chosen for the workspace model. Under a bead model it
+  // applies only where that model supports it, so an unsupported inherited
+  // speed reads as `default` instead of refusing the dispatch (UI-kjb1r).
+  const inherited_speed_unsupported =
+    bead.model !== undefined &&
+    bead.orchestration_speed === undefined &&
+    defaults.orchestration_speed !== undefined &&
+    !isEnum(speed_tiers, defaults.orchestration_speed);
+  const speed_pick =
+    model_pick.invalid || inherited_speed_unsupported
+      ? { value: 'default', invalid: false }
+      : pickOuterFailClosed(
+          speed_tiers,
+          bead.orchestration_speed,
+          defaults.orchestration_speed,
+          'default'
+        );
   const orchestration_speed = speed_pick.invalid
     ? typeof bead.orchestration_speed === 'string'
       ? bead.orchestration_speed
