@@ -2279,6 +2279,75 @@ describe('worker/worktree dispatch-time dependency install (spec D3)', () => {
     expect(topologyLock).toHaveBeenCalledTimes(1);
   });
 
+  test('removeCompleted removes a leftover directory after git unregisters it', async () => {
+    const real = gitRunner();
+    const wt = createWorktreeManager({
+      locks: createLockManager(),
+      run: async (args, options) => {
+        const result = await real(args, options);
+        if (
+          args[0] === 'worktree' &&
+          args[1] === 'remove' &&
+          result.code === 0
+        ) {
+          const output = path.join(args[3], '.build', 'out');
+          fs.mkdirSync(output, { recursive: true });
+          fs.writeFileSync(path.join(output, '.DS_Store'), 'Finder metadata');
+          return { ...result, code: 1, stderr: 'Directory not empty' };
+        }
+        return result;
+      }
+    });
+    const base = headOf(repo);
+    const created = await wt.add({ repo, bead_id: 'UI-complete', base });
+
+    const result = await wt.removeCompleted({
+      repo,
+      branch: 'UI-complete',
+      expected_path: created.path,
+      expected_head: base,
+      delivered_sha: base
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      worktree_removed: true,
+      branch_removed: true
+    });
+    expect(fs.existsSync(created.path)).toBe(false);
+    expect(() => headOf(repo, 'UI-complete')).toThrow();
+  });
+
+  test('removeCompleted preserves a registered worktree after git remove fails', async () => {
+    const wt = createWorktreeManager({
+      locks: createLockManager(),
+      run: runFailingOnce(
+        (args) => args[0] === 'worktree' && args[1] === 'remove'
+      )
+    });
+    const base = headOf(repo);
+    const created = await wt.add({ repo, bead_id: 'UI-complete', base });
+    const expected_path = fs.realpathSync(created.path);
+
+    const result = await wt.removeCompleted({
+      repo,
+      branch: 'UI-complete',
+      expected_path,
+      expected_head: base,
+      delivered_sha: base
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'remove_failed',
+      worktree_removed: false,
+      branch_removed: false
+    });
+    expect(gitWorktreePaths(repo)).toContain(expected_path);
+    expect(fs.existsSync(expected_path)).toBe(true);
+    expect(headOf(repo, 'UI-complete')).toBe(base);
+  });
+
   test('removeCompleted preserves a branch changed at the final CAS', async () => {
     let branch_head = '';
     let delivered_sha = '';

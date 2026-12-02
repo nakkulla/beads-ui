@@ -1657,7 +1657,28 @@ export function createWorktreeManager(deps) {
             cwd: input.repo
           });
           if (removed.code !== 0) {
-            return result(false, 'remove_failed');
+            const remaining = await run(
+              ['worktree', 'list', '--porcelain', '-z'],
+              {
+                cwd: input.repo
+              }
+            );
+            if (
+              remaining.code !== 0 ||
+              parseWorktreeRecords(remaining.stdout).some(
+                (record) => record.path === wt || record.branch === ref
+              ) ||
+              !fs.existsSync(wt)
+            ) {
+              return result(false, 'remove_failed');
+            }
+            // Git can unregister the worktree despite failing to remove its
+            // directory. The checks above authorized removal in this call.
+            try {
+              fs.rmSync(wt, { recursive: true, force: true });
+            } catch {
+              return result(false, 'remove_failed');
+            }
           }
           worktree_removed = true;
         }
