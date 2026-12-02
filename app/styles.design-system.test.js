@@ -2543,11 +2543,10 @@ describe('repo-ops settings use parts (§3.4 check 3)', () => {
 
 /** One comparison group (preset) with its own landed session row. */
 const COMPARE_GROUP = {
-  key: 'preset:p1',
-  name: '프리셋 A',
-  badge: 'preset',
+  key: 'impl_model:opus → sol',
+  name: 'opus → sol',
   n: 1,
-  issue_count: 1,
+  session_count: 1,
   landed: 1,
   judged: 1,
   in_flight: 0,
@@ -2557,9 +2556,27 @@ const COMPARE_GROUP = {
   problems: { failed: 0, retry: 1, review: 0, human: 0 },
   duration_ms: { mean: 60000, median: 60000, sample: 1, total: 1 },
   cost_usd: { mean: 2, median: 2, sample: 1, total: 1, partial_count: 0 },
-  compositions: [{ composition: 'astra/high → main 직접', count: 1 }],
+  reviewers: [{ name: 'codex', count: 1 }],
+  first_review: {
+    sample: 1,
+    passed: 0,
+    rate: 0,
+    inferred: 0,
+    unknown: 0,
+    findings_sample: 1,
+    blocking_mean: 2
+  },
+  coverage: {
+    sample: 1,
+    met: 14,
+    partial: 1,
+    missing: 1,
+    rate: 14 / 16,
+    partial_mean: 1,
+    missing_mean: 1
+  },
   best: ['landing'],
-  attempt_ids: ['session-1']
+  task_keys: ['task-1']
 };
 
 /** @type {Array<{ destroy: () => void }>} */
@@ -2567,7 +2584,8 @@ const tab_views = [];
 
 /**
  * Open the compare tab the way `main.js` does (`load()` on tab entry) over a
- * reply with a summary, one group card and its session row, and let it land.
+ * reply with a summary, one group card, its task and that task's session row,
+ * and let it land.
  *
  * @returns {Promise<HTMLElement>}
  */
@@ -2577,23 +2595,51 @@ async function renderCompareTab() {
   const snapshot = {
     summary: COMPARE_GROUP,
     groups: [COMPARE_GROUP],
-    rows: [
+    tasks: [
       {
-        attempt_id: 'session-1',
+        key: 'task-1',
         bead_id: 'UI-one',
-        title: '세션',
+        title: '작업',
         outcome: { kind: 'landed', evidence: 'closed' },
+        session_count: 1,
         duration_ms: 60000,
-        finished_at: 1750000000000,
         usage: { total_cost_usd: 2 },
-        problems: {
-          retry: true,
-          evidence: {
-            retry: { origin: 'o-1', kind: 'resume', cause: null, env: false }
+        reviewer: 'codex',
+        first_review: {
+          verdict: 'revise',
+          source: 'record',
+          blocking: 2,
+          minor: 1,
+          coverage: { met: 14, partial: 1, missing: 1 }
+        },
+        sessions: [
+          {
+            attempt_id: 'session-1',
+            bead_id: 'UI-one',
+            title: '세션',
+            outcome: { kind: 'landed', evidence: 'closed' },
+            duration_ms: 60000,
+            finished_at: 1750000000000,
+            usage: { total_cost_usd: 2 },
+            problems: {
+              retry: true,
+              evidence: {
+                retry: {
+                  origin: 'o-1',
+                  kind: 'resume',
+                  cause: null,
+                  env: false
+                }
+              }
+            }
           }
-        }
+        ]
       }
     ],
+    filter_options: {
+      orchestrators: [{ name: 'opus', count: 1 }],
+      reviewers: [{ name: 'codex', count: 1 }]
+    },
     workspaces: [{ root_dir: '/repo', name: '저장소 A' }],
     warnings: [],
     criteria: {
@@ -2649,7 +2695,10 @@ describe('compare tab controls use parts (§3.4 check 3)', () => {
     const mount = await renderCompareTab();
 
     clickOn(mount, '.cmp-expand');
+    clickOn(mount, '.cmp-task__head');
 
+    expect(mount.querySelectorAll('.cmp-session').length).toBe(1);
+    expect(mount.querySelectorAll('.cmp-pick__clear').length).toBe(2);
     expect(mount.querySelectorAll('.cmp-criteria__number').length).toBe(5);
     expect(
       mount.querySelectorAll('button, input, select').length

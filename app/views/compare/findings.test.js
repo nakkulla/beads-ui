@@ -29,7 +29,6 @@ function model(groups, overrides = {}) {
       problems: {},
       duration_ms: { mean: 600000, median: 600000 },
       unobserved_count: 0,
-      inferred_count: 0,
       ...overrides
     }
   };
@@ -48,7 +47,7 @@ describe('comparison findings', () => {
       unit({ n: 10, name: 'C' })
     ]);
 
-    const lines = comparisonFindings(input, 'reviewer');
+    const lines = comparisonFindings(input, 'impl_model');
 
     expect(lines[0]).toContain('A 쪽은 B 쪽보다');
     expect(lines[0]).toContain('$5.00(50%)');
@@ -66,79 +65,111 @@ describe('comparison findings', () => {
       })
     ]);
 
-    const lines = comparisonFindings(input, 'setting');
+    const lines = comparisonFindings(input, 'impl_model');
 
     expect(lines.join(' ')).toContain('10-01~10-10 대 11-01~11-10');
     expect(lines.join(' ')).toContain('시기와 작업 차이가 섞여');
   });
 
-  test('counts a dominant problem kind without treating overlapping kinds as sessions', () => {
+  test('counts a dominant problem kind per task', () => {
     const input = model([], {
       problem_count: 124,
       problems: { review: 109, failed: 20 }
     });
 
-    const lines = comparisonFindings(input, 'setting');
+    const lines = comparisonFindings(input, 'impl_model');
 
-    expect(lines.join(' ')).toContain('문제 세션 124건 중 109건이 리뷰 지적');
+    expect(lines.join(' ')).toContain('문제 작업 124건 중 109건이 리뷰 지적');
   });
 
-  test('warns when long sessions pull the mean beyond twice the median', () => {
+  test('warns when long tasks pull the mean beyond twice the median', () => {
     const input = model([], { duration_ms: { mean: 130000, median: 60000 } });
 
-    expect(comparisonFindings(input, 'setting').join(' ')).toContain(
-      '몇몇 긴 세션'
-    );
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).toContain('몇몇 긴 작업');
   });
 
-  test.each(['setting', 'orchestration', 'impl_actor', 'reviewer'])(
-    'explains the single comparable unit in the %s view',
-    (group_by) => {
-      const input = model([unit()]);
+  test('explains a single comparable group', () => {
+    const input = model([unit()]);
 
-      const lines = comparisonFindings(input, group_by);
+    const text = comparisonFindings(input, 'impl_model').join(' ');
 
-      expect(lines.join(' ')).toContain('하나뿐입니다');
-      expect(lines.join(' ')).toContain(
-        group_by === 'setting' ? '구현 리프 보기' : '기간을 넓혀'
-      );
-    }
-  );
-
-  test('reports inferred settings and missing observation counts', () => {
-    const input = model(
-      [unit({ name: '리프 설정 모름', n: 6, eligible: false })],
-      { inferred_count: 3, unobserved_count: 2 }
-    );
-
-    const text = comparisonFindings(input, 'setting').join(' ');
-
-    expect(text).toContain('리프 설정을 모르는 세션 6건');
-    expect(text).toContain('리프·리뷰어 설정 3건');
-    expect(text).toContain('실행 기록이 없는 세션 2건');
+    expect(text).toContain('견줄 수 있는 그룹이 하나뿐입니다 — 기간을 넓혀');
   });
 
-  test('uses reviewer children as the setting comparison units', () => {
+  test('reports tasks without an execution record', () => {
+    const input = model([], { unobserved_count: 2 });
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).toContain('실행 기록이 없는 작업 2건');
+  });
+
+  test('compares first-review and coverage rates of record-only samples', () => {
+    const quality = {
+      first_review: { sample: 5, rate: 0.6, inferred: 0 },
+      coverage: { sample: 5, rate: 0.875 }
+    };
     const input = model([
+      unit({ name: 'A', ...quality }),
       unit({
-        name: 'parent',
-        children: [unit({ name: 'sol' }), unit({ name: 'astra' })]
+        name: 'B',
+        first_review: { sample: 6, rate: 0.5, inferred: 0 },
+        coverage: { sample: 6, rate: 0.75 }
       })
     ]);
 
-    const lines = comparisonFindings(input, 'setting');
+    const text = comparisonFindings(input, 'impl_model').join(' ');
 
-    expect(lines[0]).toContain('sol 쪽은 astra 쪽보다');
-    expect(lines[0]).not.toContain('parent');
+    expect(text).toContain('첫 리뷰 바로 통과율은 60%와 50%입니다.');
+    expect(text).toContain('스펙 충족률은 88%와 75%입니다.');
+  });
+
+  test('leaves inferred first-review rates out of the comparison', () => {
+    const input = model([
+      unit({ name: 'A', first_review: { sample: 5, rate: 1, inferred: 2 } }),
+      unit({ name: 'B', first_review: { sample: 5, rate: 0.2, inferred: 0 } })
+    ]);
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).toContain('첫 리뷰 값은 추정이 섞여 견주지 않았습니다.');
+    expect(text).not.toContain('바로 통과율');
+  });
+
+  test('warns when the compared quality samples come from different reviewers', () => {
+    const input = model([
+      unit({ name: 'A', quality_reviewers: ['codex'] }),
+      unit({ name: 'B', quality_reviewers: ['opus'] })
+    ]);
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).toContain(
+      '리뷰어가 달라 품질 수치에 리뷰어 차이가 섞여 있습니다.'
+    );
+  });
+
+  test('omits the reviewer warning when both groups share their reviewers', () => {
+    const input = model([
+      unit({ name: 'A', quality_reviewers: ['codex'] }),
+      unit({ name: 'B', quality_reviewers: ['codex'] })
+    ]);
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).not.toContain('리뷰어가 달라');
   });
 
   test.each([
-    ['impl_actor', '작업 크기 차이'],
-    ['setting', '설정마다 맡은 작업'],
-    ['reviewer', '착지 뒤 품질에 주는 효과는 재지 않고']
+    ['impl_model', '구현 모델마다 맡은 작업이 달라'],
+    ['preset', '프리셋마다 맡은 작업이 달라']
   ])('states the limits of comparisons in the %s view', (group_by, warning) => {
     const input = model([]);
 
-    expect(comparisonFindings(input, group_by).join(' ')).toContain(warning);
+    const text = comparisonFindings(input, group_by).join(' ');
+
+    expect(text).toContain(warning);
   });
 });

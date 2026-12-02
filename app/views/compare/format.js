@@ -128,13 +128,70 @@ export function formatCriteriaLegend(effective, baselines) {
   );
   const problem_sentence =
     enabled.length === 0
-      ? '문제 세션 = 기준 없음(문제율 —).'
-      : `문제 세션 = 다음 중 하나라도 해당: ${enabled.join(' · ')}.`;
-  return `착지율 = 착지(PR 머지·quick_fix push·무변경 close 관측) ÷ 판정된 세션(착지·실패·폐기). ${problem_sentence} 평균은 값이 있는 세션만(n 표기), 비용은 API 환산 단가 기준.`;
+      ? '문제 작업 = 기준 없음(문제율 —).'
+      : `문제 작업 = 다음 중 하나라도 해당: ${enabled.join(' · ')}.`;
+  return `착지율 = 착지(PR 머지·quick_fix push·무변경 close 관측) ÷ 판정된 작업(착지·실패·폐기). ${problem_sentence} 시간·비용은 작업의 세션 합계, 평균은 값이 있는 작업만(n 표기), 비용은 API 환산 단가 기준.`;
 }
 
 /**
- * The `n=3/5` suffix a median carries when some rows had nothing to contribute
+ * The first-review cell of a task row (§3.5): the verdict, and the findings
+ * only a recorded `impl_review_first` carries.
+ *
+ * @param {{ verdict?: string, source?: string, blocking?: number|null, minor?: number|null }|null|undefined} first_review
+ * @returns {string}
+ */
+export function formatFirstReview(first_review) {
+  if (!first_review) {
+    return EMPTY_CELL;
+  }
+  const verdict =
+    first_review.verdict === 'pass'
+      ? '통과'
+      : first_review.verdict === 'revise'
+        ? '반려'
+        : '판정 모름';
+  const blocking = num(first_review.blocking);
+  const minor = num(first_review.minor);
+  if (first_review.source !== 'record' || blocking === null || minor === null) {
+    return verdict;
+  }
+  return `${verdict} · 차단 ${blocking} · 경미 ${minor}`;
+}
+
+/**
+ * The spec-coverage cell of a task row (§3.5).
+ *
+ * @param {{ met?: number, partial?: number, missing?: number }|null|undefined} coverage
+ * @returns {string}
+ */
+export function formatCoverage(coverage) {
+  if (!coverage) {
+    return EMPTY_CELL;
+  }
+  return `충족 ${coverage.met ?? 0} · 부분 ${coverage.partial ?? 0} · 누락 ${coverage.missing ?? 0}`;
+}
+
+/**
+ * The `10-01~10-10` span of finish times a group covers, or an empty string
+ * when either end is missing.
+ *
+ * @param {unknown} first
+ * @param {unknown} last
+ * @returns {string}
+ */
+export function formatDateSpan(first, last) {
+  const from = num(first);
+  const to = num(last);
+  if (from === null || to === null) {
+    return '';
+  }
+  /** @param {number} at */
+  const date = (at) => new Date(at).toISOString().slice(5, 10);
+  return `${date(from)}~${date(to)}`;
+}
+
+/**
+ * The `n=3/5` suffix a median carries when some tasks had nothing to contribute
  * (§3.4). A column every row answered needs no suffix.
  *
  * @param {{ sample?: number, total?: number }|null|undefined} stat

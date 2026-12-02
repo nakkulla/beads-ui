@@ -2,9 +2,37 @@ import {
   PROBLEM_KEYS,
   PROBLEM_LABELS
 } from '../../utils/compare-problem-criteria.js';
-import { formatCostMedian, formatDuration, formatRate } from './format.js';
+import {
+  formatCostMedian,
+  formatDateSpan,
+  formatDuration,
+  formatRate
+} from './format.js';
+
+/** Quality columns need this many samples before a group is compared on them. */
+const QUALITY_SAMPLE_MIN = 5;
 
 /**
+ * A group's first-review rate may be compared only when its sample is large
+ * enough and holds no inferred verdict (§4.5).
+ *
+ * @param {any} group
+ */
+function firstReviewComparable(group) {
+  return (
+    (group.first_review?.sample ?? 0) >= QUALITY_SAMPLE_MIN &&
+    group.first_review?.inferred === 0
+  );
+}
+
+/** @param {any} group */
+function coverageComparable(group) {
+  return (group.coverage?.sample ?? 0) >= QUALITY_SAMPLE_MIN;
+}
+
+/**
+ * The "눈여겨볼 차이" sentences, written per task (§3.6).
+ *
  * @param {any} model
  * @param {string} group_by
  */
@@ -13,11 +41,8 @@ export function comparisonFindings(model, group_by) {
   if (!summary) {
     return [];
   }
-  const units = model.groups.flatMap((/** @type {any} */ group) =>
-    group_by === 'setting' && group.children?.length ? group.children : [group]
-  );
-  const eligible = units
-    .filter((/** @type {any} */ unit) => unit.eligible)
+  const eligible = model.groups
+    .filter((/** @type {any} */ group) => group.eligible)
     .sort((/** @type {any} */ a, /** @type {any} */ b) => b.n - a.n);
   /** @type {string[]} */
   const lines = [];
@@ -39,8 +64,36 @@ export function comparisonFindings(model, group_by) {
       );
     }
     lines.push(
-      `${a.name} 쪽은 ${b.name} 쪽보다 ${differences.length ? `${differences.join('. ')}.` : `세션 수가 ${a.n}건 대 ${b.n}건입니다.`} 문제 세션 비율은 ${formatRate(a.problem_rate)}와 ${formatRate(b.problem_rate)}입니다.`
+      `${a.name} 쪽은 ${b.name} 쪽보다 ${differences.length ? `${differences.join('. ')}.` : `작업 수가 ${a.n}건 대 ${b.n}건입니다.`} 문제 작업 비율은 ${formatRate(a.problem_rate)}와 ${formatRate(b.problem_rate)}입니다.`
     );
+    const first_compared = firstReviewComparable(a) && firstReviewComparable(b);
+    const coverage_compared = coverageComparable(a) && coverageComparable(b);
+    if (first_compared) {
+      lines.push(
+        `첫 리뷰 바로 통과율은 ${formatRate(a.first_review.rate)}와 ${formatRate(b.first_review.rate)}입니다.`
+      );
+    } else if (
+      [a, b].some((group) => (group.first_review?.inferred ?? 0) > 0)
+    ) {
+      lines.push('첫 리뷰 값은 추정이 섞여 견주지 않았습니다.');
+    }
+    if (coverage_compared) {
+      lines.push(
+        `스펙 충족률은 ${formatRate(a.coverage.rate)}와 ${formatRate(b.coverage.rate)}입니다.`
+      );
+    }
+    const reviewers_a = a.quality_reviewers || [];
+    const reviewers_b = b.quality_reviewers || [];
+    if (
+      reviewers_a.length > 0 &&
+      reviewers_b.length > 0 &&
+      (reviewers_a.length !== reviewers_b.length ||
+        reviewers_a.some(
+          (/** @type {string} */ name) => !reviewers_b.includes(name)
+        ))
+    ) {
+      lines.push('리뷰어가 달라 품질 수치에 리뷰어 차이가 섞여 있습니다.');
+    }
     const overlap = Math.max(
       0,
       Math.min(a.last_finished_at, b.last_finished_at) -
@@ -51,50 +104,24 @@ export function comparisonFindings(model, group_by) {
       b.last_finished_at - b.first_finished_at
     );
     if (shorter > 0 && overlap < shorter / 2) {
-      /** @param {number} at */
-      const date = (at) => new Date(at).toISOString().slice(5, 10);
       lines.push(
-        `두 줄은 쓰인 기간이 거의 겹치지 않아(${date(a.first_finished_at)}~${date(a.last_finished_at)} 대 ${date(b.first_finished_at)}~${date(b.last_finished_at)}) 시기와 작업 차이가 섞여 있습니다.`
+        `두 줄은 쓰인 기간이 거의 겹치지 않아(${formatDateSpan(a.first_finished_at, a.last_finished_at)} 대 ${formatDateSpan(b.first_finished_at, b.last_finished_at)}) 시기와 작업 차이가 섞여 있습니다.`
       );
     }
   } else if (eligible.length === 1) {
-    const unit =
-      group_by === 'orchestration'
-        ? '오케스트레이터'
-        : group_by === 'impl_actor'
-          ? '구현 리프'
-          : group_by === 'reviewer'
-            ? '리뷰어'
-            : '설정';
-    lines.push(
-      `견줄 수 있는 ${unit}이 하나뿐입니다 — ${group_by === 'setting' ? '구현 리프 보기에서 실제 리프끼리 견줘 보세요.' : '기간을 넓혀 보세요.'}`
-    );
+    lines.push('견줄 수 있는 그룹이 하나뿐입니다 — 기간을 넓혀 보세요.');
   }
   for (const key of PROBLEM_KEYS) {
     const count = summary.problems?.[key] || 0;
     if (summary.problem_count > 0 && count >= summary.problem_count / 2) {
       lines.push(
-        `문제 세션 ${summary.problem_count}건 중 ${count}건이 ${PROBLEM_LABELS[key]}입니다.`
+        `문제 작업 ${summary.problem_count}건 중 ${count}건이 ${PROBLEM_LABELS[key]}입니다.`
       );
     }
   }
-  const unknown = model.groups
-    .filter((/** @type {any} */ group) => group.name.includes('리프 설정 모름'))
-    .reduce(
-      (/** @type {number} */ sum, /** @type {any} */ group) => sum + group.n,
-      0
-    );
-  if (unknown > 0) {
-    lines.push(`리프 설정을 모르는 세션 ${unknown}건은 순위에서 뺐습니다.`);
-  }
   if (summary.unobserved_count > 0) {
     lines.push(
-      `실행 기록이 없는 세션 ${summary.unobserved_count}건은 어떤 모델로 돌았는지 알 수 없어 순위에서 뺐습니다.`
-    );
-  }
-  if (summary.inferred_count > 0) {
-    lines.push(
-      `리프·리뷰어 설정 ${summary.inferred_count}건은 실행 당시 기록이 없어 프리셋의 지금 설정으로 추정했습니다.`
+      `실행 기록이 없는 작업 ${summary.unobserved_count}건은 어떤 모델로 돌았는지 알 수 없어 순위에서 뺐습니다.`
     );
   }
   if (
@@ -102,20 +129,11 @@ export function comparisonFindings(model, group_by) {
     summary.duration_ms?.mean > summary.duration_ms.median * 2
   ) {
     lines.push(
-      '평균 시간이 중앙값의 2배를 넘어 몇몇 긴 세션이 평균을 끌어올리고 있습니다.'
+      '평균 시간이 중앙값의 2배를 넘어 몇몇 긴 작업이 평균을 끌어올리고 있습니다.'
     );
   }
-  if (group_by === 'impl_actor') {
-    lines.push(
-      '자동 선택은 작업에 맞춰 리프를 고르므로 리프 간 차이에 작업 크기 차이가 섞여 있습니다.'
-    );
-  } else if (group_by === 'setting' || group_by === 'reviewer') {
-    lines.push('설정마다 맡은 작업이 달라 차이에 작업 차이가 섞여 있습니다.');
-  }
-  if (group_by === 'reviewer') {
-    lines.push(
-      '리뷰어가 착지 뒤 품질에 주는 효과는 재지 않고 라운드·지적·비용·시간만 견줍니다.'
-    );
-  }
+  lines.push(
+    `${group_by === 'preset' ? '프리셋' : '구현 모델'}마다 맡은 작업이 달라 차이에 작업 차이가 섞여 있습니다.`
+  );
   return lines;
 }

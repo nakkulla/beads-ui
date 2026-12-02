@@ -54,7 +54,7 @@ describe('ws/compare-handlers', () => {
     const passed = /** @type {any} */ (snapshot.mock.calls[0])[0];
     expect(passed.root_dirs).toEqual(['/repo/one']);
     expect(passed).not.toHaveProperty('issue_types');
-    expect(passed.group_by).toBe('setting');
+    expect(passed.group_by).toBe('impl_model');
     expect(passed.problem_criteria).toEqual({ failed: { on: false } });
     expect(typeof passed.since).toBe('number');
     expect(passed.until).toBeNull();
@@ -80,9 +80,10 @@ describe('ws/compare-handlers', () => {
     expect(ws.sent[0].type).toBe('compare-snapshot');
     expect(Object.keys(ws.sent[0].payload).sort()).toEqual([
       'criteria',
+      'filter_options',
       'groups',
-      'rows',
       'summary',
+      'tasks',
       'warnings',
       'workspaces'
     ]);
@@ -154,15 +155,40 @@ describe('ws/compare-handlers', () => {
     ).toBeUndefined();
   });
 
+  test('forwards deduplicated orchestrator and reviewer picks', async () => {
+    const ws = makeSocket();
+    const snapshot = vi.fn(() => ({}));
+
+    await handleGetCompare(
+      /** @type {any} */ (ws),
+      /** @type {any} */ ({
+        id: 'picks',
+        payload: {
+          orchestrators: ['opus', 'opus', 'sol'],
+          reviewers: ['리뷰 기록 없음', 7]
+        }
+      }),
+      { snapshot: /** @type {any} */ (snapshot) }
+    );
+
+    expect(snapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orchestrators: ['opus', 'sol'],
+        reviewers: ['리뷰 기록 없음']
+      })
+    );
+  });
+
   test.each([
-    ['preset', 'setting'],
-    ['setting', 'setting'],
-    ['reviewer', 'reviewer'],
-    ['orchestration', 'orchestration'],
-    ['impl_actor', 'impl_actor'],
-    ['unknown', 'setting'],
-    [null, 'setting'],
-    [undefined, 'setting']
+    ['impl_model', 'impl_model'],
+    ['preset', 'preset'],
+    ['setting', 'impl_model'],
+    ['reviewer', 'impl_model'],
+    ['orchestration', 'impl_model'],
+    ['impl_actor', 'impl_model'],
+    ['unknown', 'impl_model'],
+    [null, 'impl_model'],
+    [undefined, 'impl_model']
   ])('normalizes group_by %s to %s', async (group_by, expected) => {
     const ws = makeSocket();
     const snapshot = vi.fn(() => ({}));

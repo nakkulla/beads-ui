@@ -11,11 +11,10 @@ function settle() {
 /** @param {Record<string, any>} [overrides] */
 function comparisonGroup(overrides = {}) {
   return {
-    key: 'preset:p1',
-    name: '프리셋 A',
-    badge: 'preset',
+    key: 'impl_model:opus → sol',
+    name: 'opus → sol',
     n: 4,
-    issue_count: 3,
+    session_count: 6,
     landed: 2,
     judged: 3,
     in_flight: 1,
@@ -25,53 +24,113 @@ function comparisonGroup(overrides = {}) {
     problems: { failed: 1, retry: 1, review: 0, human: 1 },
     duration_ms: { mean: 120000, median: 60000, sample: 4, total: 4 },
     cost_usd: { mean: 2, median: 1, sample: 3, total: 4, partial_count: 1 },
-    compositions: [{ composition: 'astra/high → main 직접', count: 4 }],
+    first_finished_at: Date.parse('2026-10-01T12:00:00Z'),
+    last_finished_at: Date.parse('2026-10-10T12:00:00Z'),
+    reviewers: [{ name: 'codex · high', count: 4 }],
+    quality_reviewers: [],
+    first_review: {
+      sample: 0,
+      passed: 0,
+      rate: null,
+      inferred: 0,
+      unknown: 0,
+      findings_sample: 0,
+      blocking_mean: null
+    },
+    coverage: {
+      sample: 0,
+      met: 0,
+      partial: 0,
+      missing: 0,
+      rate: null,
+      partial_mean: null,
+      missing_mean: null
+    },
     best: ['landing', 'duration', 'cost'],
-    attempt_ids: ['session-1'],
+    eligible: true,
+    task_keys: ['task-1'],
     ...overrides
   };
 }
 
-/** @param {Record<string, any>} [payload] */
+/** One session row in the existing session-row shape. */
+function sessionRow() {
+  return {
+    attempt_id: 'session-1',
+    bead_id: 'UI-one',
+    title: '긴 제목의 세션',
+    outcome: {
+      kind: 'landed',
+      evidence: 'closed',
+      pr_url: 'https://github.com/a/b/pull/291'
+    },
+    verify: 'pass',
+    duration_ms: 60000,
+    finished_at: 1750000000000,
+    usage: { total_cost_usd: 2 },
+    problems: {
+      failed: false,
+      retry: true,
+      review: true,
+      human: true,
+      evidence: {
+        retry: {
+          origin: 'original-1',
+          kind: 'resume',
+          cause: null,
+          env: false
+        },
+        review: { round: 2, blocking: 1, minor: 3 },
+        human: ['승인 대기', '재개']
+      }
+    },
+    preset: { deviated_keys: ['impl_effort'] }
+  };
+}
+
+/**
+ * One task row; `sessions` holds its session rows.
+ *
+ * @param {Record<string, any>} [overrides]
+ */
+function comparisonTask(overrides = {}) {
+  return {
+    key: 'task-1',
+    bead_id: 'UI-one',
+    root_dir: '/repo',
+    title: '긴 제목의 작업',
+    outcome: {
+      kind: 'landed',
+      evidence: 'closed',
+      pr_url: 'https://github.com/a/b/pull/291'
+    },
+    verify: 'pass',
+    session_count: 1,
+    duration_ms: 60000,
+    usage: { total_cost_usd: 2 },
+    reviewer: 'codex',
+    first_review: null,
+    problems: {},
+    sessions: [sessionRow()],
+    ...overrides
+  };
+}
+
+/**
+ * Mount the view over a fixed snapshot. A `rows` entry becomes the session
+ * list of the one default task.
+ *
+ * @param {Record<string, any>} [payload]
+ */
 function mountComparison(payload = {}) {
   const root = document.createElement('div');
   document.body.appendChild(root);
+  const { rows, ...rest } = payload;
   const snapshot = {
     summary: comparisonGroup(),
     groups: [comparisonGroup()],
-    rows: [
-      {
-        attempt_id: 'session-1',
-        bead_id: 'UI-one',
-        title: '긴 제목의 세션',
-        outcome: {
-          kind: 'landed',
-          evidence: 'closed',
-          pr_url: 'https://github.com/a/b/pull/291'
-        },
-        verify: 'pass',
-        duration_ms: 60000,
-        finished_at: 1750000000000,
-        usage: { total_cost_usd: 2 },
-        problems: {
-          failed: false,
-          retry: true,
-          review: true,
-          human: true,
-          evidence: {
-            retry: {
-              origin: 'original-1',
-              kind: 'resume',
-              cause: null,
-              env: false
-            },
-            review: { round: 2, blocking: 1, minor: 3 },
-            human: ['승인 대기', '재개']
-          }
-        },
-        preset: { deviated_keys: ['impl_effort'] }
-      }
-    ],
+    tasks: [comparisonTask(rows ? { sessions: rows } : {})],
+    filter_options: { orchestrators: [], reviewers: [] },
     workspaces: [{ root_dir: '/repo', name: '저장소 A' }],
     warnings: [],
     criteria: {
@@ -87,12 +146,24 @@ function mountComparison(payload = {}) {
         }
       }
     },
-    ...payload
+    ...rest
   };
   const transport = vi.fn(async () => ({ payload: snapshot }));
   const gotoIssue = vi.fn();
   const view = createCompareView(root, { transport, gotoIssue });
   return { root, view, transport, gotoIssue, snapshot };
+}
+
+/**
+ * Open the first group and then its first task, so its sessions show.
+ *
+ * @param {HTMLElement} root
+ */
+function openSessions(root) {
+  /** @type {HTMLButtonElement} */ (root.querySelector('.cmp-expand')).click();
+  /** @type {HTMLButtonElement} */ (
+    root.querySelector('.cmp-task__head')
+  ).click();
 }
 
 /**
@@ -580,7 +651,7 @@ describe('compare group cards', () => {
 
   test('drops the factor from a chip when the baseline median is zero', async () => {
     const row = {
-      ...mountComparison().snapshot.rows[0],
+      ...sessionRow(),
       problems: {
         failed: false,
         retry: false,
@@ -610,9 +681,7 @@ describe('compare group cards', () => {
     });
     await view.refresh();
 
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
     const chips = Array.from(
       root.querySelectorAll('.cmp-session__chips .cmp-chip')
     );
@@ -654,7 +723,7 @@ describe('compare group cards', () => {
 
   test('renders environmental retry and verify, duration, and cost chips', async () => {
     const row = {
-      ...mountComparison().snapshot.rows[0],
+      ...sessionRow(),
       problems: {
         failed: false,
         retry: true,
@@ -696,9 +765,7 @@ describe('compare group cards', () => {
     });
     await view.refresh();
 
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
     const chips = Array.from(
       root.querySelectorAll('.cmp-session__chips .cmp-chip')
     );
@@ -774,10 +841,10 @@ describe('compare group cards', () => {
       root
         .querySelector('.cmp-head__summary')
         ?.textContent?.replace(/\s+/g, ' ')
-    ).toContain('최근 30일 · 저장소 A · 세션 4건 · 이슈 3건');
+    ).toContain('최근 30일 · 저장소 A · 작업 4건 · 세션 6건');
     expect(
       root.querySelector('.cmp-baseline')?.textContent?.replace(/\s+/gu, ' ')
-    ).toContain('이슈 3건 · 진행 중 1건');
+    ).toContain('작업 4건 · 세션 6건 · 진행 중 1건');
   });
 
   test('keeps expanded group keys across refresh and regrouping', async () => {
@@ -799,7 +866,7 @@ describe('compare group cards', () => {
     expect(
       root.querySelector('.cmp-expand')?.getAttribute('aria-expanded')
     ).toBe('true');
-    expect(root.querySelectorAll('.cmp-session')).toHaveLength(1);
+    expect(root.querySelectorAll('.cmp-task')).toHaveLength(1);
   });
 
   test.each([
@@ -851,41 +918,11 @@ describe('compare group cards', () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  test.each([
-    [1, 'orchestration'],
-    [2, 'impl_actor']
-  ])('requests grouping axis %s as group_by', async (index, group_by) => {
-    const { root, view, transport } = mountComparison();
-
-    await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelectorAll('.cmp-group-by button')[index]
-    ).click();
-    await settle();
-
-    expect(transport).toHaveBeenLastCalledWith(
-      'get-compare',
-      expect.objectContaining({ group_by })
-    );
-    expect(transport.mock.calls[0]).toEqual([
-      'get-compare',
-      {
-        range: '30d',
-        root_dirs: [],
-        routes: ['spec_backed', 'full_plan'],
-        group_by: 'setting'
-      }
-    ]);
-    expect(root.querySelectorAll('.cmp-filters select')).toHaveLength(3);
-  });
-
   test('opens the issue deep link from a session row', async () => {
     const { root, view, gotoIssue } = mountComparison();
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
     const row = /** @type {HTMLAnchorElement} */ (
       root.querySelector('.cmp-session')
     );
@@ -903,9 +940,7 @@ describe('compare group cards', () => {
     const { root, view } = mountComparison();
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     const chips = Array.from(
       root.querySelectorAll('.cmp-session__chips .cmp-chip')
@@ -926,12 +961,10 @@ describe('compare group cards', () => {
 
   test('renders the blocking count when a review has no later round', async () => {
     const { root, view, snapshot } = mountComparison();
-    snapshot.rows[0].problems.evidence.review.round = 1;
+    snapshot.tasks[0].sessions[0].problems.evidence.review.round = 1;
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     expect(root.querySelector('.cmp-session__chips')?.textContent).toContain(
       '리뷰 b1'
@@ -950,9 +983,7 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     expect(root.querySelector('.cmp-session__chips')).toBeNull();
   });
@@ -970,9 +1001,7 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     expect(
       root.querySelector('.cmp-session__composition')?.textContent
@@ -992,9 +1021,7 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     expect(root.querySelector('.cmp-session__composition')).toBeNull();
   });
@@ -1018,59 +1045,11 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('.cmp-expand')
-    ).click();
+    openSessions(root);
 
     expect(
       root.querySelector('.cmp-session__composition')?.getAttribute('title')
     ).toBe('codex: sol · high\nclaude: opus · medium');
-  });
-
-  test('shows preset aliases and actual leaf counts below the setting name', async () => {
-    const { root, view } = mountComparison({
-      groups: [
-        comparisonGroup({
-          badge: 'unmatched',
-          aliases: [
-            { name: '프리셋 A', count: 3 },
-            { name: '프리셋 B', count: 1 }
-          ],
-          actual_leaves: [{ name: 'sol', count: 4 }],
-          attempt_ids: ['x', 'y'],
-          compositions: [
-            { composition: 'A → B', count: 3 },
-            { composition: 'A → C', count: 1 }
-          ]
-        })
-      ],
-      rows: [
-        { attempt_id: 'x', preset_candidates: ['Z', 'A'] },
-        { attempt_id: 'y', preset_candidates: ['A'] }
-      ]
-    });
-
-    await view.refresh();
-
-    expect(root.querySelector('.cmp-badge')).toBeNull();
-    expect(root.querySelector('.cmp-composition')?.textContent?.trim()).toBe(
-      '프리셋 A 3 · 프리셋 B 1'
-    );
-    expect(root.textContent?.replace(/\s+/gu, ' ')).toContain(
-      '실제 리프 sol 4'
-    );
-  });
-
-  test('marks an unknown leaf setting with a dotted chip', async () => {
-    const { root, view } = mountComparison({
-      groups: [comparisonGroup({ name: 'opus → 리프 설정 모름' })]
-    });
-
-    await view.refresh();
-
-    expect(root.querySelector('.cmp-unknown')?.textContent).toContain(
-      '프리셋 기록 없음'
-    );
   });
 
   test('omits a badge for model groups', async () => {
@@ -1091,8 +1070,13 @@ describe('compare group cards', () => {
     await view.refresh();
 
     expect(root.querySelectorAll('.cmp-warning')).toHaveLength(1);
-    expect(root.querySelector('.cmp-warning')?.textContent?.trim()).toBe(
-      '프리셋 저장소를 읽지 못해 프리셋 대조를 건너뛰었습니다'
+    expect(
+      root
+        .querySelector('.cmp-warning')
+        ?.textContent?.replace(/\s+/gu, ' ')
+        .trim()
+    ).toBe(
+      '프리셋 저장소를 읽지 못해 모든 작업을 프리셋 기록 없음으로 묶었습니다'
     );
     expect(
       /** @type {HTMLElement} */ (
@@ -1141,7 +1125,7 @@ describe('compare group cards', () => {
     expect(localStorage.getItem('bdui.compare.work_type')).toBe('quick_fix');
   });
 
-  test('restores the saved work type and limits quick fix views', async () => {
+  test('restores the saved work type and keeps both views', async () => {
     localStorage.setItem('bdui.compare.work_type', 'quick_fix');
     const { root, view, transport } = mountComparison();
 
@@ -1155,7 +1139,7 @@ describe('compare group cards', () => {
       Array.from(root.querySelectorAll('.cmp-group-by button')).map((button) =>
         button.textContent?.trim()
       )
-    ).toEqual(['설정', '리뷰어']);
+    ).toEqual(['구현 모델', '프리셋']);
   });
 
   test('shows both work type counts from the filtered snapshot', async () => {
@@ -1186,7 +1170,7 @@ describe('compare group cards', () => {
     await view.refresh();
 
     /** @type {HTMLButtonElement} */ (
-      root.querySelector('[aria-label="세션 정렬"]')
+      root.querySelector('[aria-label="작업 정렬"]')
     ).click();
 
     expect(
@@ -1214,7 +1198,7 @@ describe('compare group cards', () => {
     expect(root.querySelector('.is-best')).toBeNull();
   });
 
-  test('keeps reviewer subrows visible with signed deltas from their parent', async () => {
+  test('shows child rows of an open group with signed deltas from their parent', async () => {
     const { root, view } = mountComparison({
       groups: [
         comparisonGroup({
@@ -1237,6 +1221,9 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
 
     expect(root.querySelectorAll('.cmp-children .cmp-card')).toHaveLength(2);
     expect(
@@ -1248,7 +1235,7 @@ describe('compare group cards', () => {
     ).toBe('−$1.00');
   });
 
-  test('sorts setting subrows with small samples last', async () => {
+  test('sorts child rows with small samples last', async () => {
     const { root, view } = mountComparison({
       groups: [
         comparisonGroup({
@@ -1263,33 +1250,15 @@ describe('compare group cards', () => {
     });
 
     await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
 
     expect(
       Array.from(root.querySelectorAll('.cmp-children .cmp-card')).map((row) =>
         row.getAttribute('data-group-key')
       )
     ).toEqual(['child-many', 'child-few', 'child-small']);
-  });
-
-  test('explains a missing comparison when only the parent of setting subrows is eligible', async () => {
-    const { root, view } = mountComparison({
-      groups: [
-        comparisonGroup({
-          n: 20,
-          eligible: true,
-          children: [
-            comparisonGroup({ key: 'child-a', eligible: false }),
-            comparisonGroup({ key: 'child-b', eligible: false })
-          ]
-        })
-      ]
-    });
-
-    await view.refresh();
-
-    expect(root.querySelector('p.cmp-empty')?.textContent).toContain(
-      '비교 단위가 없습니다'
-    );
   });
 
   test('names each enabled problem kind with its bar color in the legend', async () => {
@@ -1315,28 +1284,6 @@ describe('compare group cards', () => {
       ['실패·폐기', 'cmp-segment cmp-segment--failed cmp-legend__swatch'],
       ['리뷰 지적', 'cmp-segment cmp-segment--review cmp-legend__swatch']
     ]);
-  });
-
-  test('retains landing rate and adds selection mode counts in the leaf view', async () => {
-    const { root, view } = mountComparison({
-      groups: [
-        comparisonGroup({ leaf_modes: { auto: 3, fixed: 1, unknown: 0 } })
-      ]
-    });
-    await view.refresh();
-
-    /** @type {HTMLButtonElement} */ (
-      root.querySelectorAll('.cmp-group-by button')[2]
-    ).click();
-    await settle();
-
-    expect(root.querySelector('[data-metric="landing"]')).not.toBeNull();
-    expect(
-      root.querySelector('.cmp-extra')?.textContent?.replace(/\s+/gu, ' ')
-    ).toContain('리프를 고른 방식');
-    expect(
-      root.querySelector('.cmp-extra')?.textContent?.replace(/\s+/gu, ' ')
-    ).toContain('자동 3 · 고정 1 · 모름 0');
   });
 
   test('limits the problem bar to its rate while drawing all enabled key slices', async () => {
@@ -1376,14 +1323,310 @@ describe('compare group cards', () => {
       )
     ).toBe(true);
     expect(bar.parentElement?.title).toContain(
-      '한 세션이 여러 종류에 걸릴 수 있음'
+      '한 작업이 여러 종류에 걸릴 수 있음'
     );
+  });
+
+  test('opens on the implementation model view with two view buttons', async () => {
+    const { root, view, transport } = mountComparison({
+      groups: [
+        comparisonGroup(),
+        comparisonGroup({
+          key: 'impl_model:opus 직접 구현',
+          name: 'opus 직접 구현'
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    const buttons = Array.from(root.querySelectorAll('.cmp-group-by button'));
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+      '구현 모델',
+      '프리셋'
+    ]);
+    expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+    expect(transport.mock.calls[0]).toEqual([
+      'get-compare',
+      {
+        range: '30d',
+        root_dirs: [],
+        routes: ['spec_backed', 'full_plan'],
+        group_by: 'impl_model'
+      }
+    ]);
+    expect(
+      Array.from(root.querySelectorAll('.cmp-group-name')).map(
+        (name) => name.textContent
+      )
+    ).toEqual(['opus → sol', 'opus 직접 구현']);
+  });
+
+  test('requests the preset view as group_by preset', async () => {
+    const { root, view, transport } = mountComparison();
+
+    await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelectorAll('.cmp-group-by button')[1]
+    ).click();
+    await settle();
+
+    expect(transport).toHaveBeenLastCalledWith(
+      'get-compare',
+      expect.objectContaining({ group_by: 'preset' })
+    );
+  });
+
+  test('omits both quality columns without verdicts, unknown verdicts or coverage', async () => {
+    const { root, view } = mountComparison();
+
+    await view.refresh();
+
+    const head = root.querySelector('.cmp-table-head')?.textContent || '';
+    expect(head).not.toContain('첫 리뷰');
+    expect(head).not.toContain('스펙 충족');
+    expect(root.querySelector('[data-metric="first_review"]')).toBeNull();
+    expect(root.querySelector('[data-metric="coverage"]')).toBeNull();
+  });
+
+  test('omits the coverage column while drawing first review from verdict samples', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          first_review: {
+            sample: 5,
+            passed: 3,
+            rate: 0.6,
+            inferred: 0,
+            unknown: 0,
+            findings_sample: 0,
+            blocking_mean: null
+          }
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    const head = root.querySelector('.cmp-table-head')?.textContent || '';
+    expect(head).toContain('첫 리뷰');
+    expect(head).not.toContain('스펙 충족');
+    expect(root.querySelector('[data-metric="coverage"]')).toBeNull();
+    expect(
+      root.querySelector('.cmp-grid')?.classList.contains('has-coverage')
+    ).toBe(false);
+  });
+
+  test('draws a dash and the unknown count when every first review is unknown', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          first_review: {
+            sample: 0,
+            passed: 0,
+            rate: null,
+            inferred: 0,
+            unknown: 3,
+            findings_sample: 0,
+            blocking_mean: null
+          }
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    const tile = /** @type {HTMLElement} */ (
+      root.querySelector('.cmp-card [data-metric="first_review"]')
+    );
+    expect(root.querySelector('.cmp-table-head')?.textContent).toContain(
+      '첫 리뷰'
+    );
+    expect(tile.querySelector('.cmp-kpi__value')?.textContent).toBe('—');
+    expect(tile.querySelector('.cmp-kpi__note')?.textContent).toBe(
+      '판정 모름 3'
+    );
+    expect(tile.querySelector('.cmp-bar')).toBeNull();
+  });
+
+  test('draws both quality columns with their notes and best marks', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          best: ['first_review', 'coverage'],
+          first_review: {
+            sample: 5,
+            passed: 3,
+            rate: 0.6,
+            inferred: 1,
+            unknown: 1,
+            findings_sample: 4,
+            blocking_mean: 1.25
+          },
+          coverage: {
+            sample: 4,
+            met: 14,
+            partial: 1,
+            missing: 1,
+            rate: 14 / 16,
+            partial_mean: 0.25,
+            missing_mean: 0.25
+          }
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    const card = /** @type {HTMLElement} */ (root.querySelector('.cmp-card'));
+    expect(
+      card.querySelector('[data-metric="first_review"]')?.textContent
+    ).toContain('60%');
+    expect(
+      card.querySelector('[data-metric="first_review"] .cmp-kpi__note')
+        ?.textContent
+    ).toBe('통과 3/5 · 추정 1 · 판정 모름 1 · 차단 평균 1.3(n=4)');
+    expect(
+      card.querySelector('[data-metric="coverage"] .cmp-kpi__note')?.textContent
+    ).toBe('작업당 부분 0.3 · 누락 0.3 · n=4');
+    expect(
+      Array.from(card.querySelectorAll('.is-best')).map((tile) =>
+        tile.getAttribute('data-metric')
+      )
+    ).toEqual(['first_review', 'coverage']);
+    expect(root.querySelector('.cmp-grid')?.className).toContain(
+      'has-first-review has-coverage'
+    );
+  });
+
+  test('keeps child rows collapsed until their group opens', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          children: [comparisonGroup({ key: 'child', name: 'high · high' })]
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    expect(root.querySelector('.cmp-children')).toBeNull();
+    expect(root.querySelector('.cmp-tasks')).toBeNull();
+  });
+
+  test('lists the tasks of an open group without their sessions', async () => {
+    const { root, view } = mountComparison({
+      tasks: [
+        comparisonTask({
+          session_count: 2,
+          first_review: {
+            verdict: 'revise',
+            source: 'record',
+            reviewer: 'codex',
+            blocking: 2,
+            minor: 1,
+            coverage: { met: 14, partial: 1, missing: 1 }
+          }
+        })
+      ]
+    });
+
+    await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+
+    const task = /** @type {HTMLElement} */ (root.querySelector('.cmp-task'));
+    expect(task.querySelector('.cmp-task__title')?.textContent).toBe(
+      'UI-one긴 제목의 작업'
+    );
+    expect(task.querySelector('.cmp-task__first')?.textContent).toBe(
+      '첫 리뷰 반려 · 차단 2 · 경미 1'
+    );
+    expect(task.querySelector('.cmp-task__coverage')?.textContent).toBe(
+      '충족 14 · 부분 1 · 누락 1'
+    );
+    expect(task.querySelector('.cmp-task__reviewer')?.textContent).toBe(
+      '리뷰어 codex'
+    );
+    expect(root.querySelector('.cmp-session')).toBeNull();
+  });
+
+  test('shows the sessions of a task in session rows when its row is pressed', async () => {
+    const second = { ...sessionRow(), attempt_id: 'session-2' };
+    const { root, view } = mountComparison({
+      tasks: [
+        comparisonTask({
+          session_count: 2,
+          sessions: [sessionRow(), second]
+        })
+      ]
+    });
+
+    await view.refresh();
+    openSessions(root);
+
+    expect(
+      root.querySelector('.cmp-task__head')?.getAttribute('aria-expanded')
+    ).toBe('true');
+    expect(root.querySelectorAll('.cmp-task .cmp-session')).toHaveLength(2);
+    expect(
+      root.querySelector('.cmp-session .cmp-session__outcome')?.textContent
+    ).toBe('착지 · PR #291 · verify 통과');
+  });
+
+  test('warns in the findings when quality reviewers differ', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({ quality_reviewers: ['codex'] }),
+        comparisonGroup({
+          key: 'impl_model:opus 직접 구현',
+          name: 'opus 직접 구현',
+          quality_reviewers: ['opus']
+        })
+      ]
+    });
+
+    await view.refresh();
+
+    expect(root.querySelector('.cmp-findings')?.textContent).toContain(
+      '리뷰어가 달라 품질 수치에 리뷰어 차이가 섞여 있습니다.'
+    );
+  });
+
+  test('sends a picked orchestrator with the next request', async () => {
+    const { root, view, transport } = mountComparison({
+      filter_options: {
+        orchestrators: [
+          { name: 'opus', count: 3 },
+          { name: 'sol', count: 1 }
+        ],
+        reviewers: []
+      }
+    });
+    await view.refresh();
+
+    const box = /** @type {HTMLInputElement} */ (
+      root.querySelector('[data-pick="orchestrators"] input[type="checkbox"]')
+    );
+    box.checked = true;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+
+    expect(transport).toHaveBeenLastCalledWith(
+      'get-compare',
+      expect.objectContaining({ orchestrators: ['opus'] })
+    );
+    expect(
+      root.querySelector('[data-pick="orchestrators"] .cmp-pick__value')
+        ?.textContent
+    ).toBe('opus');
   });
 
   test('explains empty comparison data and retains the glossary', async () => {
     const { root, view } = mountComparison({
       groups: [],
-      rows: [],
+      tasks: [],
       summary: null
     });
 

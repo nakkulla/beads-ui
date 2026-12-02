@@ -1,5 +1,6 @@
 /**
- * Compare terminal implementation attempts by preset, orchestration or executor.
+ * Compare implementation tasks (one Bead = one row, its terminal attempts
+ * folded in) by the models that actually ran or by the recorded preset.
  * buildCompareModel is pure; collection reads workspace-owned evidence on demand.
  *
  * @import { ResolvedCatalog } from './runner-catalog.js'
@@ -12,10 +13,19 @@ import {
   isDefaultProblemCriteria,
   normalizeProblemCriteria
 } from '../../app/utils/compare-problem-criteria.js';
-import { projectAttemptUsage } from '../../app/utils/token-usage.js';
-import { parseExecReceipt, parseReviewStats } from '../workflow-enrich.js';
+import {
+  projectAttemptUsage,
+  sumAttemptUsage
+} from '../../app/utils/token-usage.js';
+import {
+  parseExecReceipt,
+  parseImplReviewFirst,
+  parseReceipt,
+  parseReviewStats
+} from '../workflow-enrich.js';
 import { peekWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { REVIEW_STEP_MODELS } from './exec-enums.js';
 import { visibleWorkspaceRoots } from './foreign-blocker-status.js';
 import { TERMINAL_ATTEMPT_STATUSES } from './queue-store.js';
 import {
@@ -56,12 +66,35 @@ export const VERIFY_UNKNOWN = '미상';
 /**
  * @typedef {Object} CompareFilters
  * @property {string[]} root_dirs - Empty means every workspace.
- * @property {'setting'|'orchestration'|'impl_actor'|'reviewer'} group_by
+ * @property {'impl_model'|'preset'} group_by
  * @property {string[]} routes - Empty means every route.
- * @property {number|null} since - Lower bound on `finished_at`, or null.
- * @property {number|null} until - Exclusive upper bound on `finished_at`, or null.
+ * @property {number|null} since - Lower bound on a task's last `finished_at`, or null.
+ * @property {number|null} until - Exclusive upper bound on a task's last `finished_at`, or null.
+ * @property {string[]} orchestrators - Orchestrator names to keep; empty means every one.
+ * @property {string[]} reviewers - Reviewer names to keep; empty means every one.
  * @property {ReturnType<typeof normalizeProblemCriteria>} problem_criteria
  */
+
+/** Group names that are never compared for a best marker (§4.5). */
+const UNCOMPARABLE_NAMES = ['관측 기록 없음', '여러 오케스트레이터'];
+
+/** The preset group of tasks that recorded no preset (§3.2). */
+export const NO_PRESET = '프리셋 기록 없음';
+
+/** Reviewer names a task can take beyond a leg or token label (§4.2). */
+export const REVIEWER_UNCONFIRMED = '리뷰어 미확인';
+export const REVIEWER_NONE = '리뷰 기록 없음';
+
+/**
+ * Receipt reviewer tokens that stand for an independent review: the contract's
+ * reviewer list without the non-review verbs (§4.2 rule 3). `user`,
+ * `resolver-self:…` and anything else are not evidence of one.
+ *
+ * @type {ReadonlySet<string>}
+ */
+const INDEPENDENT_REVIEWERS = new Set(
+  REVIEW_STEP_MODELS.filter((name) => name !== 'self' && name !== 'skip')
+);
 
 /**
  * @typedef {Object} CompareIssueInput
@@ -73,6 +106,9 @@ export const VERIFY_UNKNOWN = '미상';
  * @property {string|null} [status] - The bead's own status; `closed` marks a
  * landed outcome.
  * @property {{ round: number, blocking: number, minor: number, verdict: string, anchor: string }|null} impl_review_stats
+ * @property {string|null} [impl_review] - The raw `impl_review` receipt.
+ * @property {string|null} [impl_review_first] - The raw first-round record,
+ * parsed only by `parseImplReviewFirst`.
  */
 
 /**
@@ -296,75 +332,6 @@ function modelToken(token, catalog) {
 }
 
 /**
- * Infer a preset using only recorded execution axes. Equal top scores remain
- * ambiguous, while candidates preserve every matching name for the UI.
- *
- * Every preset is read by its CANONICAL keys and no candidate is filtered by
- * profile (design §7).
- *
- * @param {{ route: string|null, orch_model: string|null, orch_effort: string|null, impl_actor: ImplActor }} attempt_facts
- * @param {Array<{ id?: string, name?: string, settings?: Record<string, any> }>} presets
- * @param {ResolvedCatalog|null} catalog
- * @returns {{ preset: { id: string, name: string, basis: 'inferred' }|null, candidates: string[] }}
- */
-export function presetMatch(attempt_facts, presets, catalog) {
-  /** @type {Array<{ id: string, name: string, score: number }>} */
-  const matches = [];
-  const orch_token = modelToken(attempt_facts.orch_model, catalog);
-  const actor_token = modelToken(attempt_facts.impl_actor.model, catalog);
-  for (const preset of presets) {
-    const settings = isRecord(preset.settings) ? preset.settings : {};
-    /** @param {string} key */
-    const effectiveValue = (key) => str(settings[key]);
-    const id = str(preset.id);
-    const name = str(preset.name);
-    if (
-      id === null ||
-      name === null ||
-      orch_token === null ||
-      modelToken(effectiveValue('orchestration_model'), catalog) !== orch_token
-    ) {
-      continue;
-    }
-    let score = 0;
-    if (attempt_facts.orch_effort !== null) {
-      const effort = effectiveValue('orchestration_effort');
-      if (effort !== attempt_facts.orch_effort) {
-        continue;
-      }
-      score += effort === 'auto' ? 0 : 1;
-    }
-    if (attempt_facts.impl_actor.kind === 'delegated') {
-      const runtime = effectiveValue('impl_runtime');
-      const model = effectiveValue('impl_model');
-      const actor_runtime =
-        actor_token !== null && actor_token.includes(':')
-          ? actor_token.split(':')[0]
-          : null;
-      if (
-        (runtime !== 'auto' &&
-          (runtime === null || runtime !== actor_runtime)) ||
-        (model !== 'auto' &&
-          (model === null || modelToken(model, catalog) !== actor_token))
-      ) {
-        continue;
-      }
-      score += (runtime === 'auto' ? 0 : 1) + (model === 'auto' ? 0 : 1);
-    }
-    matches.push({ id, name, score });
-  }
-  const highest = Math.max(...matches.map((match) => match.score));
-  const winners = matches.filter((match) => match.score === highest);
-  return {
-    preset:
-      winners.length === 1
-        ? { id: winners[0].id, name: winners[0].name, basis: 'inferred' }
-        : null,
-    candidates: matches.map((match) => match.name)
-  };
-}
-
-/**
  * @param {Record<string, any>} attempt
  * @param {CompareIssueInput|null|undefined} issue
  * @returns {string|null}
@@ -428,6 +395,59 @@ export function attemptUsageSummary(attempt, catalog) {
   } catch {
     projection = null;
   }
+  return usageSummaryOf(projection);
+}
+
+/**
+ * The usage of one task: every session handed to the shared aggregator TOGETHER
+ * so a segment two resumed sessions both carry counts once (§4.1). A session
+ * with no usage record, or one whose own summary is partial, marks the task
+ * total partial; `null` when no session carries usage at all.
+ *
+ * @param {Array<Record<string, any>>} sessions - Session rows with `attempt` and `usage`.
+ * @param {ResolvedCatalog|null} catalog
+ * @returns {ReturnType<typeof attemptUsageSummary>}
+ */
+function taskUsageSummary(sessions, catalog) {
+  /** @type {Record<string, any>} */
+  const attempts = {};
+  for (const session of sessions) {
+    attempts[session.attempt_id] = { ...session.attempt, bead_id: '__task__' };
+  }
+  /** @type {any} */
+  let projection = null;
+  try {
+    projection = sumAttemptUsage(attempts, '__task__', catalog ?? null);
+  } catch {
+    projection = null;
+  }
+  const summary = usageSummaryOf(projection);
+  if (summary === null || sessions.every((session) => !session.usage)) {
+    return null;
+  }
+  const incomplete = sessions.filter(
+    (session) => !session.usage || session.usage.partial === true
+  );
+  if (incomplete.length === 0) {
+    return summary;
+  }
+  const reasons = new Set(summary.partial_reasons);
+  for (const session of incomplete) {
+    for (const reason of session.usage?.partial_reasons ?? ['usage_missing']) {
+      reasons.add(reason);
+    }
+  }
+  return { ...summary, partial: true, partial_reasons: [...reasons] };
+}
+
+/**
+ * Sum one usage projection's providers into the compact summary every compare
+ * cell reads.
+ *
+ * @param {any} projection
+ * @returns {{ tokens: number, total_cost_usd: number|null, unpriced_leg_count: number, cost_estimated: boolean, partial: boolean, partial_reasons: string[] }|null}
+ */
+function usageSummaryOf(projection) {
   if (!projection || !isRecord(projection.providers)) {
     return null;
   }
@@ -547,7 +567,10 @@ export function passCaret(rows) {
 /**
  * Normalize a client filter payload. Everything is optional and an unreadable
  * value falls back to "no restriction", and an unknown key is ignored so a
- * request from an older open tab still gets its normal answer.
+ * request from an older open tab still gets its normal answer. Only
+ * `impl_model` and `preset` mean a view; every other `group_by`, the retired
+ * `setting`/`orchestration`/`impl_actor`/`reviewer` included, reads as
+ * `impl_model` (§4.4).
  *
  * @param {unknown} raw
  * @returns {CompareFilters}
@@ -556,15 +579,12 @@ export function normalizeCompareFilters(raw) {
   const input = isRecord(raw) ? raw : {};
   return {
     root_dirs: stringList(input.root_dirs).map((value) => path.resolve(value)),
-    group_by:
-      input.group_by === 'orchestration' ||
-      input.group_by === 'impl_actor' ||
-      input.group_by === 'reviewer'
-        ? input.group_by
-        : 'setting',
+    group_by: input.group_by === 'preset' ? 'preset' : 'impl_model',
     routes: stringList(input.routes),
     since: num(input.since),
     until: num(input.until),
+    orchestrators: [...new Set(stringList(input.orchestrators))],
+    reviewers: [...new Set(stringList(input.reviewers))],
     problem_criteria: normalizeProblemCriteria(input.problem_criteria)
   };
 }
@@ -588,22 +608,12 @@ function workspaceRows(workspace, catalog) {
   for (const attempt of Array.isArray(workspace.attempts)
     ? workspace.attempts
     : []) {
-    if (!isRecord(attempt)) {
+    if (!isSessionAttempt(attempt)) {
       continue;
     }
-    const kind = str(attempt.kind) ?? 'implementation';
-    if (kind !== 'implementation') {
-      continue;
-    }
-    const status = str(attempt.status);
-    if (status === null || !COMPARE_TERMINAL_STATUSES.has(status)) {
-      continue;
-    }
-    const bead_id = str(attempt.bead_id);
-    const attempt_id = str(attempt.attempt_id);
-    if (bead_id === null || attempt_id === null) {
-      continue;
-    }
+    const status = /** @type {string} */ (str(attempt.status));
+    const bead_id = /** @type {string} */ (str(attempt.bead_id));
+    const attempt_id = /** @type {string} */ (str(attempt.attempt_id));
     const issue = isRecord(issues[bead_id])
       ? /** @type {CompareIssueInput} */ (issues[bead_id])
       : null;
@@ -709,34 +719,94 @@ function attachBeadLevelFacts(rows, issues, verify_receipts) {
 }
 
 /**
- * @param {Record<string, any>} row
+ * The two facts a task is SELECTED by (§4.1): the finish of its last terminal
+ * session, and one route — the Bead's current route, else the route the latest
+ * session recorded. Shared by the projection and by `prepareCompareSnapshot`
+ * so both pick the same tasks.
+ *
+ * @param {Array<Record<string, any>>} sessions - Rows carrying `attempt_id`,
+ * `finished_at` and `route`.
+ * @param {CompareIssueInput|null|undefined} issue
+ * @returns {{ finished_at: number|null, route: string|null, latest: Record<string, any>|null }}
+ */
+function taskScopeOf(sessions, issue) {
+  /** @type {Record<string, any>|null} */
+  let latest = null;
+  for (const session of sessions) {
+    if (
+      latest === null ||
+      (session.finished_at ?? -Infinity) > (latest.finished_at ?? -Infinity) ||
+      ((session.finished_at ?? -Infinity) ===
+        (latest.finished_at ?? -Infinity) &&
+        session.attempt_id > latest.attempt_id)
+    ) {
+      latest = session;
+    }
+  }
+  return {
+    finished_at: latest?.finished_at ?? null,
+    route: str(issue?.route) ?? latest?.route ?? null,
+    latest
+  };
+}
+
+/**
+ * Repo, period and route — the scope filters, applied to a folded task in
+ * that order (§4.1). The orchestrator and reviewer filters are NOT here: they
+ * read prepared observations and narrow the selection after scope (§4.4).
+ *
+ * @param {string} root_dir
+ * @param {{ finished_at: number|null, route: string|null }} scope
  * @param {CompareFilters} filters
+ * @param {{ ignore_route?: boolean }} [options]
  * @returns {boolean}
  */
-function rowPassesFilters(row, filters) {
+function taskInScope(root_dir, scope, filters, options = {}) {
   if (
     filters.root_dirs.length > 0 &&
-    !filters.root_dirs.includes(path.resolve(String(row.root_dir || '')))
+    !filters.root_dirs.includes(path.resolve(String(root_dir || '')))
   ) {
     return false;
   }
+  const finished_at = scope.finished_at;
   if (filters.since !== null) {
-    if (!Number.isFinite(row.finished_at) || row.finished_at < filters.since) {
+    if (finished_at === null || finished_at < filters.since) {
       return false;
     }
   }
   if (filters.until !== null) {
-    if (!Number.isFinite(row.finished_at) || row.finished_at >= filters.until) {
+    if (finished_at === null || finished_at >= filters.until) {
       return false;
     }
   }
   if (
+    options.ignore_route !== true &&
     filters.routes.length > 0 &&
-    (row.route === null || !filters.routes.includes(row.route))
+    (scope.route === null || !filters.routes.includes(scope.route))
   ) {
     return false;
   }
   return true;
+}
+
+/**
+ * Is this attempt a session row (§4.1): an implementation attempt that ended?
+ *
+ * @param {unknown} attempt
+ * @returns {attempt is Record<string, any>}
+ */
+function isSessionAttempt(attempt) {
+  if (!isRecord(attempt)) {
+    return false;
+  }
+  const status = str(attempt.status);
+  return (
+    (str(attempt.kind) ?? 'implementation') === 'implementation' &&
+    status !== null &&
+    COMPARE_TERMINAL_STATUSES.has(status) &&
+    str(attempt.bead_id) !== null &&
+    str(attempt.attempt_id) !== null
+  );
 }
 
 /**
@@ -1068,118 +1138,178 @@ function meanAndMedian(values) {
 }
 
 /**
- * @param {Array<Record<string, any>>} rows
- * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
+ * The first-review column of a set of tasks (§4.5). Inferred verdicts join the
+ * pass/revise sample and are counted; `unknown` stays out of it; the
+ * blocking-findings mean reads recorded first rounds only (§4.3).
+ *
+ * @param {Array<Record<string, any>>} tasks
  */
-function aggregateRows(rows, criteria) {
-  const landed = rows.filter((row) => row.outcome.kind === 'landed').length;
-  const judged = rows.filter((row) =>
-    ['landed', 'failed', 'aborted'].includes(row.outcome.kind)
-  ).length;
-  const problem_count = rows.filter((row) =>
-    PROBLEM_KEYS.some((key) => row.problems[key])
-  ).length;
-  const has_enabled_criteria = PROBLEM_KEYS.some(
-    (key) => criteria[key].on === true
+function firstReviewAggregate(tasks) {
+  const judged = tasks.filter(
+    (task) =>
+      task.first_review !== null && task.first_review.verdict !== 'unknown'
   );
-  /** @type {Map<string, number>} */
-  const compositions = new Map();
-  const finished_dates = rows
-    .map((row) => row.finished_at)
-    .filter(Number.isFinite);
-  for (const row of rows) {
-    compositions.set(
-      row.composition,
-      (compositions.get(row.composition) || 0) + 1
-    );
+  const passed = judged.filter(
+    (task) => task.first_review.verdict === 'pass'
+  ).length;
+  const recorded = tasks.filter(
+    (task) => task.first_review?.source === 'record'
+  );
+  let blocking = 0;
+  for (const task of recorded) {
+    blocking += task.first_review.blocking;
   }
   return {
-    n: rows.length,
-    review_rounds_mean: meanAndMedian(
-      rows
-        .filter((row) => row.representative)
-        .map((row) => row.review?.round ?? null)
-    ).mean,
-    first_finished_at:
-      finished_dates.length > 0 ? Math.min(...finished_dates) : null,
-    last_finished_at:
-      finished_dates.length > 0 ? Math.max(...finished_dates) : null,
-    actual_leaves: countNames(rows.map((row) => leafLabel(row.executed))),
-    aliases: countNames(
-      rows.map((row) => row.preset?.name || '프리셋 기록 없음')
-    ),
-    unobserved_count: rows.filter((row) => !row.executed.observed).length,
-    inferred_count: rows.filter(
-      (row) =>
-        row.leaf_setting.basis === 'preset_current' ||
-        row.reviewer_setting.basis === 'preset_current'
-    ).length,
-    leaf_modes: {
-      auto: rows.filter((row) => row.leaf_setting.mode === 'auto').length,
-      fixed: rows.filter((row) => row.leaf_setting.mode === 'fixed').length,
-      unknown: rows.filter(
-        (row) => !['auto', 'fixed'].includes(row.leaf_setting.mode)
-      ).length
-    },
-    issue_count: new Set(
-      rows.map((row) => JSON.stringify([row.root_dir, row.bead_id]))
-    ).size,
-    compositions: [...compositions]
-      .map(([composition, count]) => ({ composition, count }))
-      .sort(
-        (left, right) =>
-          right.count - left.count ||
-          left.composition.localeCompare(right.composition, 'en')
-      ),
-    landed,
-    judged,
-    in_flight: rows.filter((row) =>
-      ['in_flight', 'waiting', 'parked'].includes(row.outcome.kind)
-    ).length,
-    landing_rate: judged === 0 ? null : landed / judged,
-    problem_count,
-    problem_rate:
-      rows.length === 0 || !has_enabled_criteria
-        ? null
-        : problem_count / rows.length,
-    problems: Object.fromEntries(
-      PROBLEM_KEYS.map((key) => [
-        key,
-        rows.filter((row) => row.problems[key]).length
-      ])
-    ),
-    duration_ms: meanAndMedian(rows.map((row) => row.duration_ms)),
-    tokens: meanAndMedian(rows.map((row) => row.usage?.tokens ?? null)),
-    cost_usd: {
-      ...meanAndMedian(rows.map((row) => row.usage?.total_cost_usd ?? null)),
-      partial_count: rows.filter((row) => row.usage?.partial === true).length
-    },
-    attempt_ids: rows.map((row) => row.attempt_id)
+    sample: judged.length,
+    passed,
+    rate: judged.length === 0 ? null : passed / judged.length,
+    inferred: judged.filter((task) => task.first_review.source === 'inferred')
+      .length,
+    unknown: tasks.filter((task) => task.first_review?.verdict === 'unknown')
+      .length,
+    findings_sample: recorded.length,
+    blocking_mean: recorded.length === 0 ? null : blocking / recorded.length
   };
 }
 
 /**
- * @typedef {ReturnType<typeof aggregateRows> & { key: string, name: string, small_sample: boolean, eligible: boolean, best: string[], children: CompareGroup[] }} CompareGroup
+ * The spec-coverage column of a set of tasks (§4.5): only tasks whose recorded
+ * first round carries a coverage tally are in the sample.
+ *
+ * @param {Array<Record<string, any>>} tasks
+ */
+function coverageAggregate(tasks) {
+  const covered = tasks.filter((task) => task.first_review?.coverage);
+  let met = 0;
+  let partial = 0;
+  let missing = 0;
+  for (const task of covered) {
+    met += task.first_review.coverage.met;
+    partial += task.first_review.coverage.partial;
+    missing += task.first_review.coverage.missing;
+  }
+  const total = met + partial + missing;
+  return {
+    sample: covered.length,
+    met,
+    partial,
+    missing,
+    rate: total === 0 ? null : met / total,
+    partial_mean: covered.length === 0 ? null : partial / covered.length,
+    missing_mean: covered.length === 0 ? null : missing / covered.length
+  };
+}
+
+/**
+ * Every column of a set of tasks (§4.5).
+ *
+ * @param {Array<Record<string, any>>} tasks
+ * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
+ */
+function aggregateTasks(tasks, criteria) {
+  const landed = tasks.filter((task) => task.outcome.kind === 'landed').length;
+  const judged = tasks.filter((task) =>
+    ['landed', 'failed', 'aborted'].includes(task.outcome.kind)
+  ).length;
+  const problem_count = tasks.filter((task) =>
+    PROBLEM_KEYS.some((key) => task.problems[key])
+  ).length;
+  const has_enabled_criteria = PROBLEM_KEYS.some(
+    (key) => criteria[key].on === true
+  );
+  /** @type {number[]} */
+  const finished_dates = [];
+  let session_count = 0;
+  for (const task of tasks) {
+    session_count += task.sessions.length;
+    for (const session of task.sessions) {
+      if (Number.isFinite(session.finished_at)) {
+        finished_dates.push(session.finished_at);
+      }
+    }
+  }
+  const first_review = firstReviewAggregate(tasks);
+  const coverage = coverageAggregate(tasks);
+  return {
+    n: tasks.length,
+    session_count,
+    first_finished_at:
+      finished_dates.length > 0 ? Math.min(...finished_dates) : null,
+    last_finished_at:
+      finished_dates.length > 0 ? Math.max(...finished_dates) : null,
+    unobserved_count: tasks.filter((task) => !task.observed).length,
+    reviewers: countNames(tasks.map((task) => task.reviewer)),
+    landed,
+    judged,
+    in_flight: tasks.filter((task) =>
+      ['in_flight', 'waiting', 'parked'].includes(task.outcome.kind)
+    ).length,
+    landing_rate: judged === 0 ? null : landed / judged,
+    problem_count,
+    problem_rate:
+      tasks.length === 0 || !has_enabled_criteria
+        ? null
+        : problem_count / tasks.length,
+    problems: Object.fromEntries(
+      PROBLEM_KEYS.map((key) => [
+        key,
+        tasks.filter((task) => task.problems[key]).length
+      ])
+    ),
+    duration_ms: meanAndMedian(tasks.map((task) => task.duration_ms)),
+    tokens: meanAndMedian(tasks.map((task) => task.usage?.tokens ?? null)),
+    cost_usd: {
+      ...meanAndMedian(tasks.map((task) => task.usage?.total_cost_usd ?? null)),
+      partial_count: tasks.filter((task) => task.usage?.partial === true).length
+    },
+    first_review,
+    coverage,
+    // Who produced the quality samples, so a comparison can say when two
+    // groups were judged by different reviewers (§3.6).
+    quality_reviewers: [
+      ...new Set(
+        tasks
+          .filter(
+            (task) =>
+              (task.first_review !== null &&
+                task.first_review.verdict !== 'unknown') ||
+              task.first_review?.coverage
+          )
+          .map((task) => task.reviewer)
+      )
+    ].sort(),
+    task_keys: tasks.map((task) => task.key)
+  };
+}
+
+/**
+ * @typedef {ReturnType<typeof aggregateTasks> & { key: string, name: string, small_sample: boolean, eligible: boolean, best: string[], children: CompareGroup[] }} CompareGroup
  */
 
 /**
- * @param {Record<string, any>} row
+ * The group a task falls in under one view, and the child row inside it
+ * (§4.4): `impl_model` groups by the model pair and splits by effort combo;
+ * `preset` groups by the recorded preset and splits by the model pair.
+ *
+ * @param {Record<string, any>} task
  * @param {CompareFilters['group_by']} group_by
+ * @returns {{ key: string, name: string, child: string }}
  */
-function groupIdentity(row, group_by) {
-  const name =
-    group_by === 'orchestration'
-      ? executionLabel(row.executed.orchestrator)
-      : group_by === 'impl_actor'
-        ? leafLabel(row.executed)
-        : group_by === 'reviewer'
-          ? reviewerLabel(row.executed)
-          : settingLabel(row);
-  const setting_key =
-    group_by === 'setting' && row.route !== 'quick_fix'
-      ? `:${JSON.stringify([row.leaf_setting.mode, row.leaf_setting.runtime, row.leaf_setting.model, row.leaf_setting.effort])}`
-      : '';
-  return { key: `${group_by}:${name}${setting_key}`, name };
+function groupIdentity(task, group_by) {
+  if (group_by === 'preset') {
+    return task.preset
+      ? {
+          key: `preset:${task.preset.id}`,
+          name: task.preset.name,
+          child: task.model_pair
+        }
+      : { key: 'preset:', name: NO_PRESET, child: task.model_pair };
+  }
+  return {
+    key: `impl_model:${task.model_pair}`,
+    name: task.model_pair,
+    child: task.effort_combo
+  };
 }
 
 /** @param {string[]} names */
@@ -1198,23 +1328,25 @@ function countNames(names) {
 }
 
 /**
- * @param {any[]} rows
+ * One group or child row. Groups whose name says the record cannot tell what
+ * ran, or that tasks recorded no preset, are never compared (§4.5).
+ *
+ * @param {Array<Record<string, any>>} tasks
  * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
  * @param {string} name
  * @param {string} key
  * @returns {CompareGroup}
  */
-function comparisonUnit(rows, criteria, name, key) {
-  const unknown =
-    name.includes('리프 설정 모름') ||
-    name.includes('관측 기록 없음') ||
-    rows.some((row) => !row.executed.observed);
+function comparisonUnit(tasks, criteria, name, key) {
+  const uncomparable =
+    name === NO_PRESET ||
+    UNCOMPARABLE_NAMES.some((label) => name.includes(label));
   return {
     key,
     name,
-    ...aggregateRows(rows, criteria),
-    small_sample: rows.length < 5,
-    eligible: rows.length >= 5 && !unknown,
+    ...aggregateTasks(tasks, criteria),
+    small_sample: tasks.length < 5,
+    eligible: tasks.length >= 5 && !uncomparable,
     best: /** @type {string[]} */ ([]),
     children: /** @type {CompareGroup[]} */ ([])
   };
@@ -1327,116 +1459,148 @@ function leafLabel(executed) {
   return `${runtimes.length === 1 ? runtimes[0] : '모든 런타임'} auto`;
 }
 
-/** @param {any} executed */
-function reviewerLabel(executed) {
-  if (!executed.observed) {
-    return '관측 기록 없음';
+/**
+ * The reviewer name of one task (§4.2), first match wins: review legs across
+ * every session, the first-round record token, an independent `impl_review`
+ * receipt, review stats alone, nothing.
+ *
+ * @param {Array<Record<string, any>>} sessions
+ * @param {ReturnType<typeof parseImplReviewFirst>} first
+ * @param {ReturnType<typeof parseReceipt>} receipt
+ * @param {boolean} has_stats
+ * @returns {string}
+ */
+function taskReviewerOf(sessions, first, receipt, has_stats) {
+  const labels = [
+    ...new Set(
+      sessions.flatMap((session) => session.executed.reviewers.map(executionLabel))
+    )
+  ];
+  if (labels.length > 1) {
+    return '여러 리뷰어';
   }
-  const labels = [...new Set(executed.reviewers.map(executionLabel))];
-  return labels.length > 1 ? '여러 리뷰어' : labels[0] || '외부 리뷰 없음';
-}
-
-/** @param {any} row */
-function settingLabel(row) {
-  const orch = executionLabel(row.executed.orchestrator);
-  if (row.route === 'quick_fix') {
-    return orch;
+  if (labels.length === 1) {
+    return labels[0];
   }
-  const leaf = row.leaf_setting;
-  const name =
-    leaf.mode === 'direct'
-      ? '직접 구현'
-      : leaf.mode === 'auto'
-        ? `리프 자동${leaf.runtime && leaf.runtime !== 'auto' ? ` · ${leaf.runtime}` : ''}`
-        : leaf.mode === 'fixed'
-          ? `리프 고정 ${executionLabel(leaf)}`
-          : leaf.mode === 'default'
-            ? '리프 기본값'
-            : '리프 설정 모름';
-  return `${orch} → ${name}`;
+  if (first !== null) {
+    return first.reviewer === 'self' ? '자체 리뷰' : first.reviewer;
+  }
+  if (receipt !== null && INDEPENDENT_REVIEWERS.has(receipt.reviewer)) {
+    return receipt.reviewer;
+  }
+  return has_stats ? REVIEWER_UNCONFIRMED : REVIEWER_NONE;
 }
 
 /**
- * @param {any} attempt
- * @param {any} preset
+ * The first implementation review of one task (§4.3). A well-formed
+ * `impl_review_first` is read as recorded; without it only the verdict is
+ * inferred from the latest stats and the receipt, and `null` means no review
+ * value at all.
+ *
+ * @param {ReturnType<typeof parseImplReviewFirst>} first
+ * @param {ReturnType<typeof parseReceipt>} receipt
+ * @param {Record<string, any>|null} stats
+ * @returns {{ verdict: 'pass'|'revise'|'unknown', source: 'record'|'inferred', reviewer: string|null, blocking: number|null, minor: number|null, coverage: { met: number, partial: number, missing: number }|null }|null}
  */
-export function settingsOf(attempt, preset) {
-  /** @param {string[]} keys */
-  function layer(keys) {
-    if (isRecord(attempt.exec_profile)) {
-      return { values: attempt.exec_profile, basis: 'recorded' };
-    }
-    if (keys.some((key) => str(attempt.exec_values?.[key]) !== null)) {
-      return { values: attempt.exec_values, basis: 'pinned' };
-    }
-    if (keys.some((key) => str(preset?.settings?.[key]) !== null)) {
-      return { values: preset.settings, basis: 'preset_current' };
-    }
-    return { values: {}, basis: 'unknown' };
+function firstReviewOf(first, receipt, stats) {
+  if (first !== null) {
+    return {
+      verdict: first.verdict === 'APPROVE' ? 'pass' : 'revise',
+      source: 'record',
+      reviewer: first.reviewer,
+      blocking: first.blocking,
+      minor: first.minor,
+      coverage: first.coverage
+    };
   }
-  const leaf = layer([
-    'impl_dispatch',
-    'impl_runtime',
-    'impl_model',
-    'impl_effort'
-  ]);
-  const review = layer(['impl_review_model', 'impl_review_effort']);
-  const model = str(leaf.values.impl_model);
-  const runtime = str(leaf.values.impl_runtime);
-  const dispatch = str(leaf.values.impl_dispatch);
-  const mode =
-    leaf.basis === 'unknown'
-      ? 'unknown'
-      : dispatch === 'main'
-        ? 'direct'
-        : model === 'auto' || (model === null && runtime !== null)
-          ? 'auto'
-          : model !== null
-            ? 'fixed'
-            : 'default';
+  if (stats === null) {
+    return null;
+  }
+  const round = num(stats.round);
+  /** @type {'pass'|'revise'|'unknown'} */
+  let verdict = 'unknown';
+  if (round !== null && round >= 2) {
+    verdict = 'revise';
+  } else if (
+    round === 1 &&
+    receipt !== null &&
+    INDEPENDENT_REVIEWERS.has(receipt.reviewer)
+  ) {
+    verdict = 'pass';
+  } else if (round === 1 && stats.verdict === 'REVISE' && receipt === null) {
+    verdict = 'revise';
+  }
   return {
-    leaf_setting: {
-      mode,
-      model,
-      runtime,
-      effort: str(leaf.values.impl_effort),
-      basis: leaf.basis
-    },
-    reviewer_setting: {
-      model: str(review.values.impl_review_model),
-      effort: str(review.values.impl_review_effort),
-      basis: review.basis
-    }
+    verdict,
+    source: 'inferred',
+    reviewer: null,
+    blocking: null,
+    minor: null,
+    coverage: null
   };
 }
 
 /**
+ * Mark the single best eligible group per metric (§4.5). The first-review
+ * rate needs five judged tasks and no inferred verdict among them; coverage
+ * needs five covered tasks.
+ *
  * @param {Array<Record<string, any>>} groups
  */
 function markBest(groups) {
   const eligible = groups.filter((group) => group.eligible);
-  for (const metric of ['landing', 'problem', 'duration', 'cost']) {
-    /** @param {Record<string, any>} group */
-    const metricValue = (group) =>
-      metric === 'landing'
-        ? group.landing_rate
-        : metric === 'problem'
-          ? group.problem_rate
-          : metric === 'duration'
-            ? group.duration_ms.mean
-            : group.cost_usd.mean;
+  /** @type {Array<{ metric: string, value: (group: Record<string, any>) => number|null, higher: boolean, qualifies: (group: Record<string, any>) => boolean }>} */
+  const metrics = [
+    {
+      metric: 'landing',
+      value: (group) => group.landing_rate,
+      higher: true,
+      qualifies: (group) => group.judged >= 3
+    },
+    {
+      metric: 'problem',
+      value: (group) => group.problem_rate,
+      higher: false,
+      qualifies: () => true
+    },
+    {
+      metric: 'duration',
+      value: (group) => group.duration_ms.mean,
+      higher: false,
+      qualifies: () => true
+    },
+    {
+      metric: 'cost',
+      value: (group) => group.cost_usd.mean,
+      higher: false,
+      qualifies: () => true
+    },
+    {
+      metric: 'first_review',
+      value: (group) => group.first_review.rate,
+      higher: true,
+      qualifies: (group) =>
+        group.first_review.sample >= 5 && group.first_review.inferred === 0
+    },
+    {
+      metric: 'coverage',
+      value: (group) => group.coverage.rate,
+      higher: true,
+      qualifies: (group) => group.coverage.sample >= 5
+    }
+  ];
+  for (const { metric, value, higher, qualifies } of metrics) {
     const candidates = eligible.filter(
-      (group) =>
-        metricValue(group) !== null &&
-        (metric !== 'landing' || group.judged >= 3)
+      (group) => value(group) !== null && qualifies(group)
     );
     if (candidates.length < 2) {
       continue;
     }
-    const values = candidates.map(metricValue);
-    const best =
-      metric === 'landing' ? Math.max(...values) : Math.min(...values);
-    const winners = candidates.filter((group) => metricValue(group) === best);
+    const values = candidates.map(
+      (group) => /** @type {number} */ (value(group))
+    );
+    const best = higher ? Math.max(...values) : Math.min(...values);
+    const winners = candidates.filter((group) => value(group) === best);
     if (winners.length === 1) {
       winners[0].best.push(metric);
     }
@@ -1477,28 +1641,261 @@ function compareGroups(left, right) {
 }
 
 /**
- * Strip private evidence and obsolete main-table fields before serialization.
+ * Strip private evidence from session rows before serialization.
  *
- * @param {Array<Record<string, any>>} rows
+ * @param {Array<Record<string, any>>} sessions
  */
-function wireRows(rows) {
-  return rows.map((row) => {
-    const rest = { ...row };
+function wireSessions(sessions) {
+  return sessions.map((session) => {
+    const rest = { ...session };
     delete rest.attempt;
     delete rest.human_summaries;
     delete rest.representative;
     delete rest.verify_source;
     delete rest.impl_actor;
-    delete rest.preset_candidates;
     return rest;
   });
 }
 
 /**
- * The whole comparison model — pure (§3.5).
+ * Strip private evidence from task rows, and from the sessions they carry,
+ * before serialization.
+ *
+ * @param {Array<Record<string, any>>} tasks
+ */
+function wireTasks(tasks) {
+  return tasks.map((task) => {
+    /** @type {Record<string, any>} */
+    const rest = { ...task, sessions: wireSessions(task.sessions) };
+    delete rest.verify_source;
+    return rest;
+  });
+}
+
+/**
+ * The preset a session recorded, or null — never an inferred match (§4.1).
+ *
+ * @param {Record<string, any>} attempt
+ * @param {Array<{ id?: string, name?: string }>} presets
+ */
+function recordedPresetOf(attempt, presets) {
+  const recorded = attempt.exec_preset;
+  if (!isRecord(recorded) || str(recorded.id) === null) {
+    return null;
+  }
+  const current = presets.find((preset) => preset.id === recorded.id);
+  return {
+    id: /** @type {string} */ (str(recorded.id)),
+    name: current
+      ? String(current.name ?? recorded.id)
+      : `${str(recorded.name) ?? recorded.id}(삭제됨)`,
+    basis: 'recorded',
+    deviated_keys: stringList(recorded.deviated_keys)
+  };
+}
+
+/**
+ * The model names a task ran with (§4.1): one orchestrator name, one
+ * implementation-model name over every session's legs, and the effort combo.
+ *
+ * @param {Array<Record<string, any>>} sessions
+ */
+function taskModelsOf(sessions) {
+  const orch_models = [
+    ...new Set(
+      sessions
+        .map((session) => session.executed.orchestrator.model)
+        .filter((model) => model !== null)
+    )
+  ];
+  const orchestrator =
+    orch_models.length === 0
+      ? '관측 기록 없음'
+      : orch_models.length === 1
+        ? orch_models[0]
+        : '여러 오케스트레이터';
+  const leaves = sessions.flatMap((session) => session.executed.leaves);
+  let impl_model = leafLabel({
+    observed: sessions.some((session) => session.executed.observed),
+    leaves
+  });
+  if (
+    impl_model === '직접 구현' &&
+    sessions.some((session) =>
+      ['delegated', 'mixed'].includes(session.impl_actor?.kind)
+    )
+  ) {
+    // The receipt says a leaf ran, the record just did not keep it.
+    impl_model = '관측 기록 없음';
+  }
+  const orch_efforts = [
+    ...new Set(
+      sessions
+        .map((session) => session.executed.orchestrator.effort)
+        .filter((effort) => effort !== null)
+    )
+  ];
+  const leaf_efforts = [
+    ...new Set(
+      leaves
+        .map((/** @type {any} */ leaf) => leaf.effort)
+        .filter((/** @type {any} */ effort) => effort !== null)
+    )
+  ];
+  const effort_combo =
+    orch_efforts.length > 1 || leaf_efforts.length > 1
+      ? '여러 강도'
+      : leaves.length > 0
+        ? `${orch_efforts[0] ?? UNRECORDED} → ${leaf_efforts[0] ?? UNRECORDED}`
+        : (orch_efforts[0] ?? UNRECORDED);
+  return {
+    orchestrator,
+    impl_model,
+    model_pair:
+      impl_model === '직접 구현'
+        ? `${orchestrator} 직접 구현`
+        : `${orchestrator} → ${impl_model}`,
+    effort_combo
+  };
+}
+
+/**
+ * Fold one bead's session rows into a task row (§4.1). Problems are judged
+ * later, once the task baselines are known.
+ *
+ * @param {Array<Record<string, any>>} sessions
+ * @param {CompareIssueInput|null} issue
+ * @param {ResolvedCatalog|null} catalog
+ * @returns {Record<string, any>}
+ */
+function foldTask(sessions, issue, catalog) {
+  const ordered = [...sessions].sort(
+    (left, right) =>
+      (left.started_at ?? left.finished_at ?? 0) -
+        (right.started_at ?? right.finished_at ?? 0) ||
+      left.attempt_id.localeCompare(right.attempt_id)
+  );
+  const scope = taskScopeOf(ordered, issue);
+  const representative =
+    ordered.find((session) => session.representative) ?? scope.latest;
+  const first_row = ordered[0];
+  const stats = isRecord(issue?.impl_review_stats)
+    ? {
+        round: num(issue.impl_review_stats.round),
+        blocking: num(issue.impl_review_stats.blocking),
+        minor: num(issue.impl_review_stats.minor),
+        verdict: str(issue.impl_review_stats.verdict),
+        anchor: str(issue.impl_review_stats.anchor)
+      }
+    : null;
+  const first = parseImplReviewFirst(issue?.impl_review_first);
+  const receipt = parseReceipt(issue?.impl_review);
+  const durations = ordered
+    .map((session) => session.duration_ms)
+    .filter((value) => value !== null);
+  let duration_ms = null;
+  if (durations.length > 0) {
+    duration_ms = 0;
+    for (const value of durations) {
+      duration_ms += value;
+    }
+  }
+  return {
+    key: JSON.stringify([first_row.root_dir, first_row.bead_id]),
+    bead_id: first_row.bead_id,
+    root_dir: first_row.root_dir,
+    workspace_name: first_row.workspace_name,
+    title: first_row.title,
+    issue_type: first_row.issue_type,
+    route: scope.route,
+    started_at: first_row.started_at,
+    finished_at: scope.finished_at,
+    session_count: ordered.length,
+    outcome: representative?.outcome ?? { kind: 'unknown', evidence: null },
+    verify: representative?.verify ?? null,
+    verify_source: representative?.verify_source ?? null,
+    review: stats,
+    duration_ms,
+    usage: taskUsageSummary(ordered, catalog),
+    ...taskModelsOf(ordered),
+    reviewer: taskReviewerOf(ordered, first, receipt, stats !== null),
+    first_review: firstReviewOf(first, receipt, stats),
+    preset: ordered.find((session) => session.preset)?.preset ?? null,
+    observed: ordered.some((session) => session.executed.observed),
+    sessions: ordered
+  };
+}
+
+/**
+ * Judge one task (§4.1): task-level keys read the task's own outcome, review,
+ * verify and totals against the task baselines; session-level keys (retry,
+ * human, pin) hold when any session does.
+ *
+ * @param {Record<string, any>} task
+ * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
+ * @param {ReturnType<typeof problemBaselines>} baselines
+ */
+function taskProblems(task, criteria, baselines) {
+  const problems = judgeProblems(
+    {
+      outcome: task.outcome,
+      review: task.review,
+      verify: task.verify,
+      verify_source: task.verify_source,
+      duration_ms: task.duration_ms,
+      usage: task.usage,
+      is_retry: false,
+      retry_kind: null,
+      human_summaries: { human: [], env: [] },
+      status: null,
+      preset: null
+    },
+    criteria,
+    baselines
+  );
+  /** @type {string[]} */
+  const human = [];
+  for (const session of task.sessions) {
+    for (const key of ['retry', 'human', 'pin']) {
+      if (session.problems[key] && !problems[key]) {
+        problems[key] = true;
+        problems.evidence[key] = session.problems.evidence[key];
+      }
+    }
+    human.push(...session.problems.evidence.human);
+  }
+  problems.evidence.human = human;
+  return problems;
+}
+
+/**
+ * Baselines that never fire: session rows are judged for their own facts
+ * only, the duration and cost comparison belongs to the task total (§4.1).
+ */
+const SESSION_BASELINES = {
+  duration_ms: { median: null, sample: 0, active: false },
+  cost_usd: { median: null, sample: 0, active: false, partial_count: 0 }
+};
+
+/**
+ * @param {Record<string, any>} task
+ * @param {CompareFilters} filters
+ */
+function taskPassesPicks(task, filters) {
+  return (
+    (filters.orchestrators.length === 0 ||
+      filters.orchestrators.includes(task.orchestrator)) &&
+    (filters.reviewers.length === 0 || filters.reviewers.includes(task.reviewer))
+  );
+}
+
+/**
+ * The whole comparison model — pure. Session rows are folded into task rows
+ * and the filters run in the §4.1 order: repo, fold, period, route; then the
+ * orchestrator and reviewer picks narrow the tasks before grouping (§4.4).
  *
  * @param {{ workspaces: CompareWorkspaceInput[], presets?: Array<{ id?: string, name?: string, settings?: Record<string, any> }>, catalog?: ResolvedCatalog|null, filters?: unknown, warnings?: string[] }} input
- * @returns {{ rows: Array<Record<string, any>>, groups: Array<Record<string, any>>, summary: Record<string, any>, warnings: string[], criteria: Record<string, any> }}
+ * @returns {{ tasks: Array<Record<string, any>>, groups: Array<Record<string, any>>, summary: Record<string, any>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, warnings: string[], criteria: Record<string, any> }}
  */
 export function buildCompareModel(input) {
   const filters = normalizeCompareFilters(input?.filters);
@@ -1506,138 +1903,117 @@ export function buildCompareModel(input) {
   const presets = Array.isArray(input?.presets) ? input.presets : [];
   const catalog = input?.catalog ?? null;
   const warnings = input.warnings || [];
-  const work_type_counts = { general: 0, quick_fix: 0 };
+  const presets_readable = !warnings.includes('preset_store_unreadable');
   /** @type {Array<Record<string, any>>} */
-  const rows = [];
+  const scoped = [];
   for (const workspace of Array.isArray(input?.workspaces)
     ? input.workspaces
     : []) {
+    if (
+      filters.root_dirs.length > 0 &&
+      !filters.root_dirs.includes(path.resolve(String(workspace.root_dir || '')))
+    ) {
+      continue;
+    }
+    const issues = isRecord(workspace.issues) ? workspace.issues : {};
+    /** @type {Map<string, Array<Record<string, any>>>} */
+    const by_bead = new Map();
     for (const row of workspaceRows(workspace, catalog)) {
-      row.preset = null;
-      row.preset_candidates = [];
-      if (!warnings.includes('preset_store_unreadable')) {
-        const recorded = row.attempt.exec_preset;
-        if (isRecord(recorded) && str(recorded.id) !== null) {
-          const current = presets.find((preset) => preset.id === recorded.id);
-          row.preset = {
-            id: recorded.id,
-            name: current
-              ? current.name
-              : `${str(recorded.name) ?? recorded.id}(삭제됨)`,
-            basis: 'recorded',
-            deviated_keys: stringList(recorded.deviated_keys)
-          };
-        } else {
-          const match = presetMatch(
-            {
-              route: row.route,
-              orch_model: row.orchestration.model,
-              orch_effort: row.orchestration.effort,
-              impl_actor: row.impl_actor
-            },
-            presets,
-            catalog
-          );
-          row.preset =
-            match.preset === null
-              ? null
-              : { ...match.preset, deviated_keys: [] };
-          row.preset_candidates = match.candidates;
-        }
-      }
-      if (row.preset !== null) {
-        delete row.preset_candidates;
-      }
+      row.preset = presets_readable
+        ? recordedPresetOf(row.attempt, presets)
+        : null;
       row.executed = executedOf(row.attempt, catalog);
-      Object.assign(
-        row,
-        settingsOf(
-          row.attempt,
-          presets.find((preset) => preset.id === row.preset?.id)
-        )
-      );
       const leaf_name = leafLabel(row.executed);
       row.composition = `${executionLabel(row.executed.orchestrator)} → ${leaf_name === '직접 구현' || leaf_name === '관측 기록 없음' || leaf_name.includes('auto') ? leaf_name : [...new Set(row.executed.leaves.map(executionLabel))].join(', ')}`;
-      if (rowPassesFilters(row, { ...filters, routes: [] })) {
-        if (row.route === 'quick_fix') {
-          work_type_counts.quick_fix += 1;
-        } else if (row.route === 'spec_backed' || row.route === 'full_plan') {
-          work_type_counts.general += 1;
-        }
-      }
-      if (rowPassesFilters(row, filters)) {
-        rows.push(row);
+      row.problems = judgeProblems(row, criteria, SESSION_BASELINES);
+      const list = by_bead.get(row.bead_id) || [];
+      list.push(row);
+      by_bead.set(row.bead_id, list);
+    }
+    for (const [bead_id, sessions] of by_bead) {
+      const issue = isRecord(issues[bead_id])
+        ? /** @type {CompareIssueInput} */ (issues[bead_id])
+        : null;
+      const scope = taskScopeOf(sessions, issue);
+      if (
+        taskInScope(workspace.root_dir, scope, filters, { ignore_route: true })
+      ) {
+        scoped.push(foldTask(sessions, issue, catalog));
       }
     }
   }
-  rows.sort(
-    (left, right) =>
-      (right.finished_at ?? 0) - (left.finished_at ?? 0) ||
-      left.attempt_id.localeCompare(right.attempt_id)
+  const in_route = scoped.filter((task) =>
+    taskInScope(
+      task.root_dir,
+      { finished_at: task.finished_at, route: task.route },
+      { ...filters, since: null, until: null }
+    )
   );
-  const baselines = problemBaselines(rows);
-  for (const row of rows) {
-    row.problems = judgeProblems(row, criteria, baselines);
+  const baselines = problemBaselines(in_route);
+  for (const task of scoped) {
+    task.problems = taskProblems(task, criteria, baselines);
   }
+  const filter_options = {
+    orchestrators: countNames(in_route.map((task) => task.orchestrator)),
+    reviewers: countNames(in_route.map((task) => task.reviewer))
+  };
+  const work_type_counts = { general: 0, quick_fix: 0 };
+  for (const task of scoped) {
+    if (!taskPassesPicks(task, filters)) {
+      continue;
+    }
+    if (task.route === 'quick_fix') {
+      work_type_counts.quick_fix += 1;
+    } else if (task.route === 'spec_backed' || task.route === 'full_plan') {
+      work_type_counts.general += 1;
+    }
+  }
+  const tasks = in_route
+    .filter((task) => taskPassesPicks(task, filters))
+    .sort(
+      (left, right) =>
+        (right.finished_at ?? 0) - (left.finished_at ?? 0) ||
+        left.key.localeCompare(right.key)
+    );
   /** @type {Map<string, Array<Record<string, any>>>} */
   const by_group = new Map();
-  for (const row of rows) {
-    const { key } = groupIdentity(row, filters.group_by);
+  for (const task of tasks) {
+    const { key } = groupIdentity(task, filters.group_by);
     const list = by_group.get(key) || [];
-    list.push(row);
+    list.push(task);
     by_group.set(key, list);
   }
-  const groups = [...by_group.values()].map((group_rows) => {
-    const identity = groupIdentity(group_rows[0], filters.group_by);
+  const groups = [...by_group.values()].map((members) => {
+    const identity = groupIdentity(members[0], filters.group_by);
     const group = comparisonUnit(
-      group_rows,
+      members,
       criteria,
       identity.name,
       identity.key
     );
-    /** @type {Map<string, any[]>} */
+    /** @type {Map<string, Array<Record<string, any>>>} */
     const by_child = new Map();
-    for (const row of group_rows) {
-      const name =
-        filters.group_by === 'setting'
-          ? reviewerLabel(row.executed)
-          : filters.group_by === 'impl_actor'
-            ? `${row.executed.leaves.map(executionLabel).sort().join(', ') || leafLabel(row.executed)} · ${row.leaf_setting.mode}`
-            : settingLabel(row);
-      const child_key = ['orchestration', 'reviewer'].includes(filters.group_by)
-        ? groupIdentity(row, 'setting').key
-        : name;
-      const members = by_child.get(child_key) || [];
-      members.push(row);
-      by_child.set(child_key, members);
+    for (const task of members) {
+      const { child } = groupIdentity(task, filters.group_by);
+      const list = by_child.get(child) || [];
+      list.push(task);
+      by_child.set(child, list);
     }
     if (by_child.size > 1) {
-      group.children = [...by_child].map(([key, members]) => {
-        const name = ['orchestration', 'reviewer'].includes(filters.group_by)
-          ? settingLabel(members[0])
-          : key;
+      group.children = [...by_child].map(([name, child_tasks]) => {
         const child = comparisonUnit(
-          members,
+          child_tasks,
           criteria,
           name,
-          `${group.key}/${key}`
+          `${group.key}/${name}`
         );
-        child.eligible =
-          child.eligible &&
-          !group.name.includes('리프 설정 모름') &&
-          child.unobserved_count === 0;
+        child.eligible = child.eligible && group.eligible;
         return child;
       });
     }
     return group;
   });
-  markBest(
-    groups.flatMap((group) =>
-      filters.group_by === 'setting' && group.children.length > 0
-        ? group.children
-        : [group]
-    )
-  );
+  markBest(groups);
   groups.sort(
     (left, right) =>
       Number(left.small_sample) - Number(right.small_sample) ||
@@ -1645,9 +2021,10 @@ export function buildCompareModel(input) {
       compareGroups(left, right)
   );
   return {
-    rows: wireRows(rows),
+    tasks: wireTasks(tasks),
     groups,
-    summary: { ...aggregateRows(rows, criteria), work_type_counts },
+    summary: { ...aggregateTasks(tasks, criteria), work_type_counts },
+    filter_options,
     warnings,
     criteria: {
       effective: criteria,
@@ -1732,7 +2109,9 @@ export function compareIssueIndex(root_dir, seams = {}) {
       labels: stringList(issue.labels),
       status: str(issue.status),
       close_reason: str(issue.close_reason),
-      impl_review_stats: parseReviewStats('impl', metadata.impl_review_stats)
+      impl_review_stats: parseReviewStats('impl', metadata.impl_review_stats),
+      impl_review: str(metadata.impl_review),
+      impl_review_first: str(metadata.impl_review_first)
     };
   }
   return out;
@@ -1981,6 +2360,56 @@ export function compareSnapshot(filters, seams = {}) {
 }
 
 /**
+ * Every session attempt of the tasks one request selects, chosen in the same
+ * order the projection uses (§4.1): repo, fold, period on the task's last
+ * finish, route. A selected task brings ALL its sessions, the ones outside the
+ * period included, so their legs and cost are prepared too.
+ *
+ * @param {CompareWorkspaceInput} workspace
+ * @param {CompareFilters} filters
+ * @returns {Array<Record<string, any>>}
+ */
+function selectedSessions(workspace, filters) {
+  if (
+    filters.root_dirs.length > 0 &&
+    !filters.root_dirs.includes(path.resolve(String(workspace.root_dir || '')))
+  ) {
+    return [];
+  }
+  /** @type {Map<string, Array<Record<string, any>>>} */
+  const by_bead = new Map();
+  for (const attempt of Array.isArray(workspace.attempts)
+    ? workspace.attempts
+    : []) {
+    if (!isSessionAttempt(attempt)) {
+      continue;
+    }
+    const list = by_bead.get(attempt.bead_id) || [];
+    list.push(attempt);
+    by_bead.set(attempt.bead_id, list);
+  }
+  /** @type {Array<Record<string, any>>} */
+  const out = [];
+  for (const [bead_id, attempts] of by_bead) {
+    const issue = isRecord(workspace.issues?.[bead_id])
+      ? workspace.issues?.[bead_id]
+      : null;
+    const scope = taskScopeOf(
+      attempts.map((attempt) => ({
+        attempt_id: String(attempt.attempt_id),
+        finished_at: num(attempt.finished_at),
+        route: attemptRoute(attempt, issue)
+      })),
+      issue
+    );
+    if (taskInScope(workspace.root_dir, scope, filters)) {
+      out.push(...attempts);
+    }
+  }
+  return out;
+}
+
+/**
  * Prepare ended Codex attempts before projecting the comparison response. The
  * observation store single-flights identical attempts across simultaneous
  * detail and compare requests.
@@ -1995,25 +2424,8 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
     seams.observations || getWorkerRuntime().workerSessionObservations;
   await Promise.all(
     workspaces.flatMap((workspace) =>
-      workspace.attempts
-        .filter((attempt) => {
-          const issue = workspace.issues?.[attempt.bead_id];
-          return (
-            attempt.observation_checked !== true &&
-            (normalized.root_dirs.length === 0 ||
-              normalized.root_dirs.includes(
-                path.resolve(workspace.root_dir)
-              )) &&
-            (normalized.since === null ||
-              (Number.isFinite(attempt.finished_at) &&
-                attempt.finished_at >= normalized.since)) &&
-            (normalized.until === null ||
-              (Number.isFinite(attempt.finished_at) &&
-                attempt.finished_at < normalized.until)) &&
-            (normalized.routes.length === 0 ||
-              normalized.routes.includes(attemptRoute(attempt, issue) || ''))
-          );
-        })
+      selectedSessions(workspace, normalized)
+        .filter((attempt) => attempt.observation_checked !== true)
         .map(async (attempt) => {
           await observations.prepareHistorical(workspace.root_dir, attempt);
         })

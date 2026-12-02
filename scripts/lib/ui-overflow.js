@@ -249,15 +249,16 @@ const TAB_TARGETS = {
     toolbar_label: 'deck controls'
   },
   compare: {
-    // The summary row is drawn only after a `get-compare` reply landed.
-    ready: '.cmp-summary',
+    // The group grid is drawn only after a `get-compare` reply with groups landed.
+    ready: '.cmp-grid',
     containers: [
       '.cmp',
       '.cmp-head',
       '.cmp-controls',
       '.cmp-filters',
-      '.cmp-summary',
+      '.cmp-grid',
       '.cmp-card',
+      '.cmp-tasks',
       '.cmp-kpi',
       '.cmp-legend'
     ]

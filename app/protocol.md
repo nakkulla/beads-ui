@@ -2004,83 +2004,107 @@ CheckerError = { kind, file, line: number|null, adr: number|string|null, detail 
 
 ## Execution settings comparison channel
 
+Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`.
+
 - `get-compare` → `compare-snapshot` is a request/response pair, with no push.
   Payload:
-  `{ range?, since?, until?, root_dirs?, routes?, group_by?, problem_criteria? }`.
-  Response: `{ summary, groups, rows, workspaces, warnings, criteria }`.
-- `group_by`: `setting` (default, including invalid values), `orchestration`,
-  `impl_actor`, or `reviewer`. Legacy `preset` aliases `setting`. The client
-  selects general work with `routes: ['spec_backed', 'full_plan']` or quick
-  fixes with `['quick_fix']`; attempts without a route belong to neither.
+  `{ range?, since?, until?, root_dirs?, routes?, group_by?, orchestrators?, reviewers?, problem_criteria? }`.
+  Response:
+  `{ summary, groups, tasks, filter_options, workspaces, warnings, criteria }`.
+- `group_by`: `impl_model` (default) or `preset`. Every other value, the old
+  `setting`, `orchestration`, `impl_actor` and `reviewer` included, reads as
+  `impl_model`. The client selects general work with
+  `routes: ['spec_backed', 'full_plan']` or quick fixes with `['quick_fix']`;
+  tasks without a route belong to neither.
+- `orchestrators` / `reviewers` are lists of names taken from
+  `filter_options`; non-string entries are dropped and duplicates collapse. An
+  empty or absent list means every name. They narrow tasks before grouping.
 - `range` uses `COMPARE_RANGE_OPTIONS` (default `30d`); unknown values mean all
   history. Custom ranges use inclusive epoch-ms `since` and exclusive `until`.
   Missing/non-finite bounds are unrestricted. The client sends local midnight
   after the chosen end date as `until`. Preset ranges ignore explicit bounds.
   `root_dirs` restricts absolute registry paths; legacy `issue_types` is
   ignored.
-- Each row is a terminal implementation attempt, excluding review sessions and
-  retired kinds. Identity, issue, route, status, cause, timestamps, duration,
-  usage, verify, review, retry_kind and problem evidence retain their meanings.
-  `outcome.kind` is
-  `landed|failed|aborted|parked|superseded|waiting|unknown|in_flight`.
-  Failed/orphaned/aborted statuses take precedence. The latest done attempt
-  (finish time, then greatest attempt ID) is representative: no-change evidence,
-  successful quick-fix push or a closed issue proves landing. Review stats and
-  merge verification attach only to that representative.
-- Rows additionally carry:
-  - `executed: { orchestrator: { model, effort, fast }, leaves: [{ runtime, model, effort, cost_usd }], reviewers: [{ model, effort }], observed }`.
-    Model names are catalog-normalized. Leaves and reviewers come from attempt
-    usage legs and Codex children, never receipt prefixes. Transport/general
-    agents and spec/plan reviewers are excluded. Any segments, legs or children
-    constitute observation; an observed run without leaves is direct
-    implementation.
-  - `leaf_setting: { mode, model, effort, runtime, basis }`, with modes
-    `auto|fixed|direct|default|unknown`, and
-    `reviewer_setting: { model, effort, basis }`. Basis priority is recorded
-    `exec_profile`, pinned `exec_values`, `preset_current`, then `unknown`.
-    Recorded null means harness default; absent preset keys supply no evidence.
-  - `preset: { id, name, basis, deviated_keys }|null`, where preset basis is
-    `recorded|inferred`. Recorded IDs use the current name, or the recorded name
-    with `(삭제됨)` if deleted. Ambiguous inference stays null. `composition`
-    describes actual orchestrator → leaves using display names. Rows omit
-    `impl_actor`, `preset_candidates` and private attempt evidence.
-- Groups carry `key`, `name`, `aliases: [{ name, count }]`, `children`, `best`,
-  `small_sample`, `eligible`, `inferred_count` and the shared aggregates: `n`,
-  `issue_count`, `landed`, `judged`, `in_flight`, `landing_rate`,
+- One task is one Bead, keyed `(root_dir, bead_id)`, folding its terminal
+  implementation attempts (sessions; review sessions and retired kinds stay
+  out). Filter order: repository → fold → period on the task's last session
+  finish → work type. A task inside the period keeps every session, including
+  ones that finished before the period; observation preparation selects tasks
+  the same way and then prepares all of their sessions.
+- `tasks[]` rows carry `key`, `bead_id`, `root_dir`, `workspace_name`, `title`,
+  `issue_type`, `route`, `started_at`, `finished_at`, `session_count`,
+  `outcome`, `verify`, `review`, `duration_ms`, `usage`, `orchestrator`,
+  `impl_model`, `model_pair`, `effort_combo`, `reviewer`, `first_review`,
+  `preset`, `observed`, `problems` and `sessions[]`:
+  - `route` is the current Bead route, else the latest session's. `outcome` is
+    the last successful session's, else the latest session's (`outcome.kind`
+    is `landed|failed|aborted|parked|superseded|waiting|unknown|in_flight`).
+    `duration_ms` sums session durations (null when none has one). `usage`
+    passes every session to `sumAttemptUsage` at once, so resumed segments
+    count once; it is `partial` when any session is partial or has no usage.
+  - `orchestrator` is the one session model, `여러 오케스트레이터`, or
+    `관측 기록 없음`. `impl_model` applies the leaf naming rule over every
+    session's implementation legs (one model, `claude auto|codex auto|모든 런타임 auto`,
+    `직접 구현` when observed without leaves, `관측 기록 없음` when unobserved
+    or when a receipt says a leaf ran but no leg was kept). `model_pair` is
+    `<orchestrator> → <impl_model>` or `<orchestrator> 직접 구현`;
+    `effort_combo` is one `orchestrator → leaf` effort pair or `여러 강도`.
+  - `reviewer`, first match wins: the review legs of every session (one
+    `model · effort`, else `여러 리뷰어`); the `impl_review_first` reviewer
+    token (`self` → `자체 리뷰`); an independent `impl_review` receipt token
+    (`REVIEW_STEP_MODELS` minus `self`/`skip`); `리뷰어 미확인` with review
+    stats alone; `리뷰 기록 없음`.
+  - `first_review: { verdict: 'pass'|'revise'|'unknown', source: 'record'|'inferred', reviewer, blocking, minor, coverage: { met, partial, missing }|null }|null`.
+    A well-formed `impl_review_first` is the record; a malformed one is absent.
+    Without it the verdict is inferred from `impl_review_stats` and the
+    receipt (round ≥ 2 → revise; round 1 with an independent receipt → pass;
+    round 1 `REVISE` without a receipt → revise; other stats → unknown; no
+    stats → null), and inferred values carry no counts.
+  - `preset` is the first recorded `exec_preset` (`{ id, name, basis: 'recorded', deviated_keys }`,
+    deleted presets named `<name>(삭제됨)`), never inferred.
+  - `problems`: retry, human and pin hold when any session does; duration and
+    cost compare the task totals against task baselines.
+  - `sessions[]` keep the former session row shape (identity, status, cause,
+    timestamps, usage, `executed`, `composition`, `preset`, own problem
+    evidence) without private attempt evidence.
+- Groups: under `impl_model` the key is `impl_model:<model_pair>` and children
+  split by `effort_combo`; under `preset` the key is `preset:<id>` (`preset:`
+  named `프리셋 기록 없음` for tasks without a record) and children split by
+  `model_pair`. Children exist only when there are two or more; a task sits in
+  exactly one child. Groups and children carry `key`, `name`, `children`,
+  `best`, `small_sample`, `eligible`, `task_keys` and the task aggregates: `n`,
+  `session_count`, `landed`, `judged`, `in_flight`, `landing_rate`,
   `problem_count`, `problem_rate`, `problems`, `duration_ms`, `cost_usd`,
-  `tokens`, `compositions`, `attempt_ids`, `review_rounds_mean`,
-  `first_finished_at`, `last_finished_at`, `actual_leaves: [{ name, count }]`,
-  `unobserved_count`, and `leaf_modes: { auto, fixed, unknown }`. Children carry
-  the same fields. There is no `badge`.
-  `summary.work_type_counts: { general, quick_fix }` counts both work types
-  under the other active filters, before applying `routes`.
-- Setting groups combine actual orchestrator and leaf setting, ignoring reviewer
-  and preset name; quick fixes use only orchestrator. Setting children split by
-  actual reviewer when more than one exists. Orchestration/reviewer children
-  split by setting. Implementation groups use actual leaf model, or
-  `claude auto|codex auto|모든 런타임 auto` for multiple models; children split
-  by effort, mode and model composition. Observed empty leaf/review sets are
-  `직접 구현` / `외부 리뷰 없음`; missing observation is `관측 기록 없음`.
-  Receipt actor names never define these groups.
+  `tokens`, `first_finished_at`, `last_finished_at`, `unobserved_count`,
+  `reviewers: [{ name, count }]`, `quality_reviewers`,
+  `first_review: { sample, passed, rate, inferred, unknown, findings_sample, blocking_mean }`
+  and
+  `coverage: { sample, met, partial, missing, rate, partial_mean, missing_mean }`.
+  The first-review sample counts pass and revise verdicts, inferred ones
+  included; `unknown` stays out. Findings and coverage count only tasks with a
+  recorded `impl_review_first`.
 - Numeric aggregates contain `{ mean, median, sample, total }`; absent values
   are excluded and empty samples have null mean/median. Cost also has
-  `partial_count`. Landing is landed/judged, null without judged rows. Problems
-  count each session once while each enabled problem key counts independently.
-  Problem rate is null when every criterion is off. Review rounds average the
-  representative attempts only. Aliases and actual leaf distributions are sorted
-  by descending count.
-- Comparison units are setting children when present, otherwise groups. Other
-  views compare groups. Eligible units have n ≥ 5, exclude unknown settings and
-  missing observation; landing additionally needs judged ≥ 3.
-  `best: ('landing'|'problem'|'duration'|'cost')[]` marks unique optima among at
-  least two eligible units. Ties earn nothing. n < 5 sets `small_sample`.
-  Default ordering is descending n with small samples last; client sorting
-  retains that rule. `inferred_count` counts rows using current preset settings.
-- `summary` aggregates all filtered rows.
+  `partial_count`. Landing is landed/judged, null without judged rows. Problem
+  rate is null when every criterion is off.
+- Groups are the comparison units in both views. Eligible groups have n ≥ 5
+  and are not named `프리셋 기록 없음` or contain `관측 기록 없음` /
+  `여러 오케스트레이터`.
+  `best: ('landing'|'problem'|'duration'|'cost'|'first_review'|'coverage')[]`
+  marks unique optima among at least two eligible groups; landing needs judged
+  ≥ 3, first review a sample ≥ 5 with no inferred verdict, coverage a sample ≥
+  5. Ties earn nothing. n < 5 sets `small_sample`. Default ordering is
+  descending n with small samples last.
+- `summary` aggregates all returned tasks and adds
+  `work_type_counts: { general, quick_fix }`, counted under the other active
+  filters before applying `routes`. `filter_options: { orchestrators, reviewers }`
+  lists `[{ name, count }]` counted after repository, period and work type
+  only, so a pick never changes them.
   `criteria: { effective, is_default, baselines }` normalizes partial/malformed
   criteria to defaults. Baselines are
   `{ duration_ms: { median, sample, active }, cost_usd: { median, sample, active, partial_count } }`,
-  computed from those same filtered rows and active at five value-bearing rows.
+  computed from the tasks of the selected work type and active at five
+  value-bearing tasks.
 - Unreadable preset storage gives `warnings: ['preset_store_unreadable']`;
   missing catalog, kv or transcript evidence fails quiet with unknown values.
   Projection errors retain the existing error envelope and refresh flow.

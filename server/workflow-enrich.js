@@ -80,6 +80,71 @@ export const REVIEW_STATS_KEYS = Object.freeze({
   })
 });
 
+/**
+ * The first implementation review round record, copied here as a code-level
+ * field registry like {@link REVIEW_STATS_KEYS} (ADR UI-jlov). dotfiles
+ * `docs/contracts/workflow-state.yaml` `consumer_surface.metadata` OWNS the key
+ * and its format; `format` is that contract string verbatim so the
+ * cross-runtime test can compare it, and {@link parseImplReviewFirst} is the
+ * only reader of the value.
+ */
+export const IMPL_REVIEW_FIRST_KEY = Object.freeze({
+  key: 'impl_review_first',
+  format:
+    '<reviewer>:b<blocking>/m<minor>[:c<met>/p<partial>/x<missing>]:<APPROVE|REVISE>@<full-40-hex-sha>'
+});
+
+/**
+ * `<reviewer>:b<n>/m<n>[:c<n>/p<n>/x<n>]:<APPROVE|REVISE>@<40hex>`. The reviewer
+ * token is the receipt token without `:`, so the optional coverage segment
+ * cannot be swallowed into it.
+ */
+const IMPL_REVIEW_FIRST_RE =
+  /^([A-Za-z0-9_.-]+):b([0-9]+)\/m([0-9]+)(?::c([0-9]+)\/p([0-9]+)\/x([0-9]+))?:(APPROVE|REVISE)@([0-9a-fA-F]{40})$/;
+
+/**
+ * @typedef {Object} ImplReviewFirst
+ * @property {string} reviewer - Reviewer token exactly as written (`codex`, `self`, …).
+ * @property {number} blocking - Blocking points the first round raised.
+ * @property {number} minor - Minor points the first round raised.
+ * @property {{ met: number, partial: number, missing: number }|null} coverage -
+ * The spec coverage tally, or `null` when the record carries none.
+ * @property {'APPROVE'|'REVISE'} verdict - The first round's verdict.
+ * @property {string} anchor - The 40hex sha the record binds to.
+ */
+
+/**
+ * Parse an `impl_review_first` value. Display only: a malformed or absent
+ * value yields `null` (fail-quiet) and never throws.
+ *
+ * @param {unknown} value
+ * @returns {ImplReviewFirst | null}
+ */
+export function parseImplReviewFirst(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = IMPL_REVIEW_FIRST_RE.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  return {
+    reviewer: match[1],
+    blocking: Number(match[2]),
+    minor: Number(match[3]),
+    coverage:
+      match[4] === undefined
+        ? null
+        : {
+            met: Number(match[4]),
+            partial: Number(match[5]),
+            missing: Number(match[6])
+          },
+    verdict: /** @type {'APPROVE'|'REVISE'} */ (match[7]),
+    anchor: match[8]
+  };
+}
+
 const IMPL_ENTRY_RE = /^(user)@([0-9a-fA-F]{40})$/;
 
 /**

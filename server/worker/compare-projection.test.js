@@ -22,9 +22,7 @@ import {
   normalizeCompareFilters,
   passCaret,
   prepareCompareSnapshot,
-  presetMatch,
-  retryKindOf,
-  settingsOf
+  retryKindOf
 } from './compare-projection.js';
 import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
 import { TERMINAL_ATTEMPT_STATUSES, createQueueStore } from './queue-store.js';
@@ -146,15 +144,36 @@ function makePreset(settings = {}) {
   };
 }
 
-/** @param {Record<string, any>} [overrides] */
-function makeFacts(overrides = {}) {
-  return {
-    route: 'spec_backed',
-    orch_model: 'claude-opus-5',
-    orch_effort: 'high',
-    impl_actor: implActorOf(makeAttempt().receipt_check),
-    ...overrides
-  };
+/**
+ * Every session row the model carries, newest finish first and then by
+ * attempt id, the order the comparison table lists a task's sessions in.
+ *
+ * @param {{ tasks: Array<Record<string, any>> }} model
+ * @returns {Array<Record<string, any>>}
+ */
+function rowsOf(model) {
+  return model.tasks
+    .flatMap((task) => task.sessions)
+    .sort(
+      (left, right) =>
+        (right.finished_at ?? 0) - (left.finished_at ?? 0) ||
+        left.attempt_id.localeCompare(right.attempt_id)
+    );
+}
+
+/**
+ * The task row of one bead.
+ *
+ * @param {{ tasks: Array<Record<string, any>> }} model
+ * @param {string} bead_id
+ * @returns {Record<string, any>}
+ */
+function taskOf(model, bead_id) {
+  const task = model.tasks.find((entry) => entry.bead_id === bead_id);
+  if (!task) {
+    throw new Error(`no task ${bead_id}`);
+  }
+  return task;
 }
 
 describe('worker/compare-projection executor', () => {
@@ -285,195 +304,7 @@ describe('worker/compare-projection executor', () => {
   });
 });
 
-describe('worker/compare-projection preset inference', () => {
-  test('normalizes model ids and names before matching both axes', () => {
-    const match = presetMatch(makeFacts(), [makePreset()], CATALOG);
-
-    expect(match).toEqual({
-      preset: { id: 'p1', name: '기본', basis: 'inferred' },
-      candidates: ['기본']
-    });
-  });
-
-  test('prefers a catalog name over a colliding model id', () => {
-    const catalog = {
-      ...CATALOG,
-      runners: {
-        ...CATALOG.runners,
-        legacy: { models: { old: { id: 'sol' } } }
-      }
-    };
-
-    const match = presetMatch(makeFacts(), [makePreset()], catalog);
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('compares unknown model values literally without a catalog', () => {
-    const match = presetMatch(
-      makeFacts(),
-      [
-        makePreset({
-          orchestration_model: 'claude-opus-5',
-          impl_runtime: 'auto',
-          impl_model: 'gpt-5.6-sol'
-        })
-      ],
-      null
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('matches a quick fix preset by its canonical keys', () => {
-    const preset = { ...makePreset(), applies_to: 'quick_fix' };
-
-    const match = presetMatch(
-      makeFacts({ route: 'quick_fix' }),
-      [preset],
-      CATALOG
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('matches a general preset an attempt ran under a quick_fix route', () => {
-    const preset = { ...makePreset(), applies_to: 'general' };
-
-    const match = presetMatch(
-      makeFacts({ route: 'quick_fix' }),
-      [preset],
-      CATALOG
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('reads no prefixed key, which no profile stores in a preset', () => {
-    const preset = makePreset({
-      impl_model: 'sol',
-      quick_fix_impl_model: 'terra'
-    });
-
-    const match = presetMatch(
-      makeFacts({ route: 'quick_fix' }),
-      [preset],
-      CATALOG
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('accepts auto wildcards for delegated implementation keys', () => {
-    const match = presetMatch(
-      makeFacts(),
-      [makePreset({ impl_runtime: 'auto', impl_model: 'auto' })],
-      CATALOG
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('rejects a runtime that disagrees with the catalog actor', () => {
-    const match = presetMatch(
-      makeFacts(),
-      [makePreset({ impl_runtime: 'claude' })],
-      CATALOG
-    );
-
-    expect(match).toEqual({ preset: null, candidates: [] });
-  });
-
-  test.each(['main', 'missing'])(
-    'ignores implementation keys for a %s executor',
-    (kind) => {
-      const impl_actor = { kind, model: null, effort: null, label: kind };
-
-      const match = presetMatch(
-        makeFacts({ impl_actor }),
-        [
-          makePreset({
-            impl_runtime: 'wrong',
-            impl_model: 'wrong',
-            impl_review_model: 'unrecorded'
-          })
-        ],
-        CATALOG
-      );
-
-      expect(match.preset?.id).toBe('p1');
-    }
-  );
-
-  test('ignores unrecorded orchestration effort and reviewer settings', () => {
-    const match = presetMatch(
-      makeFacts({ orch_effort: null }),
-      [
-        makePreset({
-          orchestration_effort: 'low',
-          spec_review_model: 'wrong',
-          orchestration_speed: 'fast'
-        })
-      ],
-      CATALOG
-    );
-
-    expect(match.preset?.id).toBe('p1');
-  });
-
-  test('rejects a different recorded orchestration effort', () => {
-    const match = presetMatch(
-      makeFacts(),
-      [makePreset({ orchestration_effort: 'low' })],
-      CATALOG
-    );
-
-    expect(match.preset).toBeNull();
-  });
-
-  test('chooses the unique most specific candidate independent of storage order', () => {
-    const loose = {
-      ...makePreset({ impl_runtime: 'auto', impl_model: 'auto' }),
-      id: 'loose',
-      name: '자동'
-    };
-
-    const match = presetMatch(makeFacts(), [loose, makePreset()], CATALOG);
-
-    expect(match).toEqual({
-      preset: { id: 'p1', name: '기본', basis: 'inferred' },
-      candidates: ['자동', '기본']
-    });
-  });
-
-  test('keeps every matching candidate when top specificity ties', () => {
-    const presets = [
-      makePreset(),
-      {
-        ...makePreset({ impl_review_model: 'other' }),
-        id: 'p2',
-        name: '다른 리뷰어'
-      }
-    ];
-
-    const match = presetMatch(makeFacts(), presets, CATALOG);
-
-    expect(match).toEqual({
-      preset: null,
-      candidates: ['기본', '다른 리뷰어']
-    });
-  });
-
-  test('returns no candidates when orchestration is missing or mismatched', () => {
-    const match = presetMatch(
-      makeFacts({ orch_model: null }),
-      [makePreset()],
-      CATALOG
-    );
-
-    expect(match).toEqual({ preset: null, candidates: [] });
-  });
-
+describe('worker/compare-projection recorded preset', () => {
   test('uses recorded identity and current name despite execution deviations', () => {
     const model = buildCompareModel({
       catalog: CATALOG,
@@ -495,15 +326,11 @@ describe('worker/compare-projection preset inference', () => {
       ]
     });
 
-    expect(model.rows[0].preset).toEqual({
+    expect(model.tasks[0].preset).toEqual({
       id: 'p1',
       name: '기본',
       basis: 'recorded',
       deviated_keys: ['impl_model']
-    });
-    expect(model.groups[0]).toMatchObject({
-      name: 'other · high → 리프 고정 sol',
-      aliases: [{ name: '기본', count: 1 }]
     });
   });
 
@@ -527,7 +354,7 @@ describe('worker/compare-projection preset inference', () => {
       ]
     });
 
-    expect(model.rows[0].preset).toEqual({
+    expect(model.tasks[0].preset).toEqual({
       id: 'deleted',
       name: '삭제된 이름(삭제됨)',
       basis: 'recorded',
@@ -535,32 +362,71 @@ describe('worker/compare-projection preset inference', () => {
     });
   });
 
-  test('carries inferred basis and empty deviation keys on a matched row', () => {
+  test('infers no preset for a session that recorded none', () => {
     const model = buildCompareModel({
       catalog: CATALOG,
       presets: [makePreset()],
       workspaces: [makeWorkspace({ attempts: [makeAttempt()] })]
     });
 
-    expect(model.rows[0].preset).toEqual({
-      id: 'p1',
-      name: '기본',
-      basis: 'inferred',
-      deviated_keys: []
-    });
-    expect(model.rows[0]).not.toHaveProperty('preset_candidates');
+    expect(model.tasks[0].preset).toBeNull();
+    expect(model.tasks[0].sessions[0].preset).toBeNull();
   });
 
-  test('omits ambiguous candidate names from unmatched rows', () => {
+  test('takes the first recorded preset across a task sessions', () => {
     const model = buildCompareModel({
       catalog: CATALOG,
       presets: [makePreset(), { ...makePreset(), id: 'p2', name: '둘째' }],
-      workspaces: [makeWorkspace({ attempts: [makeAttempt()] })]
+      workspaces: [
+        makeWorkspace({
+          attempts: [
+            makeAttempt({ attempt_id: 'a1', started_at: 1, finished_at: 2 }),
+            makeAttempt({
+              attempt_id: 'a2',
+              started_at: 3,
+              finished_at: 4,
+              exec_preset: { id: 'p2', name: '둘째', deviated_keys: [] }
+            }),
+            makeAttempt({
+              attempt_id: 'a3',
+              started_at: 5,
+              finished_at: 6,
+              exec_preset: { id: 'p1', name: '기본', deviated_keys: [] }
+            })
+          ]
+        })
+      ]
     });
 
-    expect(model.rows[0].preset).toBeNull();
-    expect(model.rows[0]).not.toHaveProperty('preset_candidates');
-    expect(model.groups[0]).not.toHaveProperty('badge');
+    expect(model.tasks[0].preset?.id).toBe('p2');
+  });
+
+  test('groups tasks without a recorded preset as 프리셋 기록 없음 in the preset view', () => {
+    const model = buildCompareModel({
+      catalog: CATALOG,
+      presets: [makePreset()],
+      filters: { group_by: 'preset' },
+      workspaces: [
+        makeWorkspace({
+          attempts: [
+            makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1' }),
+            makeAttempt({
+              bead_id: 'UI-2',
+              attempt_id: 'a2',
+              exec_preset: { id: 'p1', name: '기본', deviated_keys: [] }
+            })
+          ]
+        })
+      ]
+    });
+
+    expect(model.groups.map((group) => group.name).sort()).toEqual([
+      '기본',
+      '프리셋 기록 없음'
+    ]);
+    expect(
+      model.groups.find((group) => group.name === '프리셋 기록 없음')?.eligible
+    ).toBe(false);
   });
 
   test('disables even recorded matches when the preset store is unreadable', () => {
@@ -583,8 +449,7 @@ describe('worker/compare-projection preset inference', () => {
       ]
     });
 
-    expect(model.rows[0].preset).toBeNull();
-    expect(model.rows[0]).not.toHaveProperty('preset_candidates');
+    expect(model.tasks[0].preset).toBeNull();
     expect(model.warnings).toEqual(['preset_store_unreadable']);
   });
 });
@@ -673,8 +538,8 @@ describe('worker/compare-projection verify source', () => {
       filters: { since: null }
     });
 
-    expect(model.rows[0].verify).toBe('pass');
-    expect(model.rows[0]).not.toHaveProperty('verify_source');
+    expect(rowsOf(model)[0].verify).toBe('pass');
+    expect(rowsOf(model)[0]).not.toHaveProperty('verify_source');
   });
 
   test('keeps verification evidence separate from landing evidence', () => {
@@ -714,7 +579,7 @@ describe('worker/compare-projection verify source', () => {
       ]
     });
 
-    expect(model.rows).toEqual([]);
+    expect(rowsOf(model)).toEqual([]);
   });
 });
 
@@ -751,8 +616,8 @@ describe('worker/compare-projection retries', () => {
       }
     );
 
-    expect(excluded.rows[0].problems.retry).toBe(false);
-    expect(included.rows[0].problems.evidence.retry).toEqual({
+    expect(excluded.tasks[0].problems.retry).toBe(false);
+    expect(included.tasks[0].problems.evidence.retry).toEqual({
       origin: 'origin',
       kind: 'env_ladder',
       cause: 'capacity',
@@ -770,7 +635,7 @@ describe('worker/compare-projection retries', () => {
     expect(isRetryAttempt(makeAttempt({ retry: { attempts: 3 } }))).toBe(false);
   });
 
-  test('counts retry ROWS rather than summing retry.attempts', () => {
+  test('counts a task with retried sessions once rather than summing retry.attempts', () => {
     const model = buildCompareModel({
       workspaces: [
         makeWorkspace({
@@ -793,7 +658,10 @@ describe('worker/compare-projection retries', () => {
       ]
     });
 
-    expect(model.groups[0].problems.retry).toBe(2);
+    expect(model.groups[0].problems.retry).toBe(1);
+    expect(
+      rowsOf(model).filter((row) => row.problems.retry).map((row) => row.attempt_id)
+    ).toEqual(['at-3', 'at-2']);
   });
 });
 
@@ -812,7 +680,7 @@ describe('worker/compare-projection configurable problems', () => {
       }
     );
 
-    expect(model.rows[0].problems.review).toBe(true);
+    expect(model.tasks[0].problems.review).toBe(true);
   });
 
   test('copies verify source into evidence before wiring rows', () => {
@@ -821,8 +689,9 @@ describe('worker/compare-projection configurable problems', () => {
       verify_receipts: { 'UI-1': { ok: false } }
     });
 
-    expect(model.rows[0]).not.toHaveProperty('verify_source');
-    expect(model.rows[0].problems.evidence.verify).toBe('merge_verify');
+    expect(model.tasks[0]).not.toHaveProperty('verify_source');
+    expect(rowsOf(model)[0]).not.toHaveProperty('verify_source');
+    expect(model.tasks[0].problems.evidence.verify).toBe('merge_verify');
   });
 
   test('activates relative baselines at five samples and keeps strict boundary', () => {
@@ -854,12 +723,8 @@ describe('worker/compare-projection configurable problems', () => {
       sample: 5,
       active: true
     });
-    expect(
-      equal.rows.find((row) => row.attempt_id === 'at-4')?.problems.duration
-    ).toBe(false);
-    expect(
-      above.rows.find((row) => row.attempt_id === 'at-4')?.problems.duration
-    ).toBe(true);
+    expect(taskOf(equal, 'UI-4').problems.duration).toBe(false);
+    expect(taskOf(above, 'UI-4').problems.duration).toBe(true);
   });
 
   test('keeps every problem false and rate null when every criterion is off', () => {
@@ -873,7 +738,7 @@ describe('worker/compare-projection configurable problems', () => {
     );
 
     expect(
-      PROBLEM_KEYS.every((key) => model.rows[0].problems[key] === false)
+      PROBLEM_KEYS.every((key) => model.tasks[0].problems[key] === false)
     ).toBe(true);
     expect(model.summary.problem_rate).toBeNull();
   });
@@ -892,8 +757,9 @@ describe('worker/compare-projection configurable problems', () => {
     expect(model.criteria.baselines.duration_ms.active).toBe(false);
     expect(model.criteria.baselines.cost_usd.active).toBe(false);
     expect(
-      model.rows.every(
-        (row) => row.problems.duration === false && row.problems.cost === false
+      model.tasks.every(
+        (task) =>
+          task.problems.duration === false && task.problems.cost === false
       )
     ).toBe(true);
   });
@@ -913,9 +779,7 @@ describe('worker/compare-projection configurable problems', () => {
       median: 0,
       active: true
     });
-    expect(
-      model.rows.find((row) => row.attempt_id === 'at-4')?.problems.duration
-    ).toBe(true);
+    expect(taskOf(model, 'UI-4').problems.duration).toBe(true);
   });
 
   test('follows the factor a request asks for', () => {
@@ -942,12 +806,8 @@ describe('worker/compare-projection configurable problems', () => {
       }
     );
 
-    expect(
-      tight.rows.find((row) => row.attempt_id === 'at-4')?.problems.duration
-    ).toBe(true);
-    expect(
-      loose.rows.find((row) => row.attempt_id === 'at-4')?.problems.duration
-    ).toBe(false);
+    expect(taskOf(tight, 'UI-4').problems.duration).toBe(true);
+    expect(taskOf(loose, 'UI-4').problems.duration).toBe(false);
   });
 
   test('keeps the cost boundary strict and judges a partial row too', () => {
@@ -993,10 +853,8 @@ describe('worker/compare-projection configurable problems', () => {
     const at_boundary = project(3, false);
     const above = project(4, true);
 
-    expect(
-      at_boundary.rows.find((row) => row.attempt_id === 'at-4')?.problems.cost
-    ).toBe(false);
-    const above_row = above.rows.find((row) => row.attempt_id === 'at-4');
+    expect(taskOf(at_boundary, 'UI-4').problems.cost).toBe(false);
+    const above_row = taskOf(above, 'UI-4');
     expect(above_row?.problems.cost).toBe(true);
     expect(above_row?.problems.evidence.cost.partial).toBe(true);
   });
@@ -1015,8 +873,8 @@ describe('worker/compare-projection configurable problems', () => {
       }
     );
 
-    expect(excluded.rows[0].problems.retry).toBe(false);
-    expect(included.rows[0].problems.evidence.retry).toEqual({
+    expect(excluded.tasks[0].problems.retry).toBe(false);
+    expect(included.tasks[0].problems.evidence.retry).toEqual({
       origin: 'origin',
       kind: 'auto_resume',
       cause: 'provider_outage',
@@ -1033,8 +891,8 @@ describe('worker/compare-projection configurable problems', () => {
       issues: { 'UI-1': makeIssue() }
     });
 
-    expect(passing.rows[0].problems.verify).toBe(false);
-    expect(missing.rows[0].problems.verify).toBe(false);
+    expect(passing.tasks[0].problems.verify).toBe(false);
+    expect(missing.tasks[0].problems.verify).toBe(false);
   });
 
   test('judges pin deviation only when its criterion is on', () => {
@@ -1050,8 +908,8 @@ describe('worker/compare-projection configurable problems', () => {
       }
     );
 
-    expect(off.rows[0].problems.pin).toBe(false);
-    expect(on.rows[0].problems.evidence.pin).toEqual(['impl_model']);
+    expect(off.tasks[0].problems.pin).toBe(false);
+    expect(on.tasks[0].problems.evidence.pin).toEqual(['impl_model']);
   });
 
   test('counts a session once when several criteria hold', () => {
@@ -1172,7 +1030,7 @@ describe('worker/compare-projection aggregates', () => {
       ]
     });
 
-    expect(model.rows[0].usage).toEqual({
+    expect(rowsOf(model)[0].usage).toEqual({
       tokens: 1500,
       total_cost_usd: 1.5,
       unpriced_leg_count: 0,
@@ -1224,7 +1082,7 @@ describe('worker/compare-projection aggregates', () => {
       ]
     });
 
-    expect(model.rows[0].usage).toMatchObject({ partial: true });
+    expect(rowsOf(model)[0].usage).toMatchObject({ partial: true });
     expect(model.groups[0].cost_usd).toMatchObject({
       median: null,
       partial_count: 1
@@ -1263,7 +1121,7 @@ describe('worker/compare-projection aggregates', () => {
       ]
     });
 
-    expect(model.rows[0].usage).toMatchObject({
+    expect(rowsOf(model)[0].usage).toMatchObject({
       total_cost_usd: 1,
       unpriced_leg_count: 1,
       partial: true,
@@ -1335,7 +1193,7 @@ describe('worker/compare-projection review attribution', () => {
     });
 
     const by_id = Object.fromEntries(
-      model.rows.map((row) => [row.attempt_id, row])
+      rowsOf(model).map((row) => [row.attempt_id, row])
     );
     expect(by_id['at-3'].review).toEqual({
       round: 2,
@@ -1348,12 +1206,12 @@ describe('worker/compare-projection review attribution', () => {
     expect(by_id['at-1'].review).toBeNull();
   });
 
-  test('keeps the attribution when a period filter drops the elected row', () => {
+  test('keeps an earlier out-of-period session inside an in-period task', () => {
     const model = buildCompareModel({
       workspaces: [
         makeWorkspace({
           attempts: [
-            makeAttempt({ attempt_id: 'at-1', finished_at: 10 }),
+            makeAttempt({ attempt_id: 'at-1', started_at: 5, finished_at: 10 }),
             makeAttempt({ attempt_id: 'at-2', finished_at: 90_000 })
           ],
           issues: {
@@ -1372,9 +1230,13 @@ describe('worker/compare-projection review attribution', () => {
       filters: { since: 50_000 }
     });
 
-    expect(model.rows).toHaveLength(1);
-    expect(model.rows[0].attempt_id).toBe('at-2');
-    expect(model.rows[0].review?.blocking).toBe(1);
+    expect(model.tasks).toHaveLength(1);
+    expect(rowsOf(model).map((row) => row.attempt_id)).toEqual([
+      'at-2',
+      'at-1'
+    ]);
+    expect(model.tasks[0].session_count).toBe(2);
+    expect(model.tasks[0].review?.blocking).toBe(1);
   });
 });
 
@@ -1403,7 +1265,7 @@ describe('worker/compare-projection filters', () => {
     );
 
     expect(prepareHistorical).not.toHaveBeenCalled();
-    expect(model.rows[0].usage.tokens).toBe(44);
+    expect(rowsOf(model)[0].usage.tokens).toBe(44);
   });
 
   test('prepares ended attempts before projecting comparison rows', async () => {
@@ -1443,7 +1305,7 @@ describe('worker/compare-projection filters', () => {
       }
     );
 
-    expect(model.rows[0].usage.tokens).toBe(44);
+    expect(rowsOf(model)[0].usage.tokens).toBe(44);
     expect(prepareHistorical).toHaveBeenCalledTimes(1);
   });
 
@@ -1471,6 +1333,104 @@ describe('worker/compare-projection filters', () => {
     expect(prepareHistorical).not.toHaveBeenCalled();
   });
 
+  test('prepares and counts an out-of-period session of an in-period task', async () => {
+    /** @type {Record<string, any>} */
+    const prepared = {
+      early: {
+        usage: { input_tokens: 1, total_cost_usd: 3 },
+        usage_legs: [{ role: 'review-consult', model: 'opus', effort: 'high' }]
+      },
+      late: { usage: { input_tokens: 1, total_cost_usd: 1 } }
+    };
+    const prepareHistorical = vi.fn(async () => null);
+
+    const model = await prepareCompareSnapshot(
+      { since: 50 },
+      {
+        workspaces: [
+          makeWorkspace({
+            attempts: [
+              makeAttempt({
+                attempt_id: 'early',
+                started_at: 0,
+                finished_at: 10
+              }),
+              makeAttempt({
+                attempt_id: 'late',
+                started_at: 60,
+                finished_at: 100
+              })
+            ],
+            issues: { 'UI-1': makeIssue() }
+          })
+        ],
+        observations: /** @type {any} */ ({
+          prepareHistorical,
+          get: (/** @type {string} */ _root, /** @type {string} */ id) =>
+            prepared[id] ?? null
+        }),
+        presets: [],
+        catalog: null
+      }
+    );
+
+    expect(prepareHistorical).toHaveBeenCalledTimes(2);
+    expect(model.tasks[0]).toMatchObject({
+      session_count: 2,
+      reviewer: 'opus · high',
+      usage: { total_cost_usd: 4 }
+    });
+  });
+
+  test('narrows tasks by orchestrator while keeping the option counts', () => {
+    const attempts = [
+      makeAttempt({ bead_id: 'UI-opus', attempt_id: 'a1' }),
+      makeAttempt({
+        bead_id: 'UI-sol',
+        attempt_id: 'a2',
+        model: 'gpt-5.6-sol'
+      })
+    ];
+
+    const all = projectAttempts(attempts);
+    const picked = projectAttempts(attempts, {}, { orchestrators: ['opus'] });
+
+    expect(picked.tasks.map((task) => task.bead_id)).toEqual(['UI-opus']);
+    expect(picked.filter_options.orchestrators).toEqual(
+      all.filter_options.orchestrators
+    );
+    expect(
+      picked.filter_options.orchestrators
+        .map((/** @type {any} */ option) => `${option.name}:${option.count}`)
+        .sort()
+    ).toEqual(['opus:1', 'sol:1']);
+  });
+
+  test('narrows tasks by reviewer', () => {
+    const model = projectAttempts(
+      [
+        makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1' }),
+        makeAttempt({ bead_id: 'UI-2', attempt_id: 'a2' })
+      ],
+      { issues: { 'UI-1': makeIssue({ impl_review: `codex@${SHA}` }) } },
+      { reviewers: ['리뷰 기록 없음'] }
+    );
+
+    expect(model.tasks.map((task) => task.bead_id)).toEqual(['UI-2']);
+  });
+
+  test('normalizes orchestrator and reviewer picks into deduplicated lists', () => {
+    const filters = normalizeCompareFilters({
+      orchestrators: ['opus', 'opus', 3, 'sol'],
+      reviewers: 'codex'
+    });
+
+    expect(filters).toMatchObject({
+      orchestrators: ['opus', 'sol'],
+      reviewers: []
+    });
+  });
+
   test('drops an include_bench filter from the normalized filters', () => {
     const filters = normalizeCompareFilters({ include_bench: true });
 
@@ -1483,10 +1443,10 @@ describe('worker/compare-projection filters', () => {
       issues: { 'UI-1': makeIssue({ labels: ['bench'] }) }
     });
 
-    const rows = buildCompareModel({ workspaces: [workspace] }).rows;
+    const tasks = buildCompareModel({ workspaces: [workspace] }).tasks;
 
-    expect(rows).toHaveLength(1);
-    expect(rows[0].bead_id).toBe('UI-1');
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].bead_id).toBe('UI-1');
   });
 
   test('omits the experiment fields from the model', () => {
@@ -1501,8 +1461,8 @@ describe('worker/compare-projection filters', () => {
     });
 
     expect(model).not.toHaveProperty('bench_rows');
-    expect(model.rows[0]).not.toHaveProperty('is_bench');
-    expect(model.rows[0].verify).toBeNull();
+    expect(rowsOf(model)[0]).not.toHaveProperty('is_bench');
+    expect(rowsOf(model)[0].verify).toBeNull();
   });
 
   test('filters by workspace and route while ignoring issue type', () => {
@@ -1523,13 +1483,14 @@ describe('worker/compare-projection filters', () => {
 
     expect(
       buildCompareModel({ workspaces, filters: { root_dirs: ['/repo/two'] } })
-        .rows
+        .tasks
     ).toHaveLength(1);
     expect(
-      buildCompareModel({ workspaces, filters: { issue_types: ['bug'] } }).rows
+      buildCompareModel({ workspaces, filters: { issue_types: ['bug'] } }).tasks
     ).toHaveLength(2);
     expect(
-      buildCompareModel({ workspaces, filters: { routes: ['full_plan'] } }).rows
+      buildCompareModel({ workspaces, filters: { routes: ['full_plan'] } })
+        .tasks
     ).toEqual([]);
   });
 
@@ -1538,15 +1499,23 @@ describe('worker/compare-projection filters', () => {
       workspaces: [
         makeWorkspace({
           attempts: [
-            makeAttempt({ attempt_id: 'at-old', finished_at: 10 }),
-            makeAttempt({ attempt_id: 'at-new', finished_at: 100_000 })
+            makeAttempt({
+              attempt_id: 'at-old',
+              bead_id: 'UI-old',
+              finished_at: 10
+            }),
+            makeAttempt({
+              attempt_id: 'at-new',
+              bead_id: 'UI-new',
+              finished_at: 100_000
+            })
           ]
         })
       ],
       filters: { since: 1_000 }
     });
 
-    expect(model.rows.map((row) => row.attempt_id)).toEqual(['at-new']);
+    expect(model.tasks.map((task) => task.bead_id)).toEqual(['UI-new']);
   });
 
   test('excludes a row exactly at the upper bound', () => {
@@ -1556,7 +1525,7 @@ describe('worker/compare-projection filters', () => {
       { until: 100 }
     );
 
-    expect(model.rows).toEqual([]);
+    expect(rowsOf(model)).toEqual([]);
   });
 
   test('keeps a row immediately before the upper bound', () => {
@@ -1566,20 +1535,24 @@ describe('worker/compare-projection filters', () => {
       { until: 100 }
     );
 
-    expect(model.rows).toHaveLength(1);
+    expect(rowsOf(model)).toHaveLength(1);
   });
 
   test('filters with an upper bound and no lower bound', () => {
     const model = projectAttempts(
       [
-        makeAttempt({ attempt_id: 'inside', finished_at: 99 }),
-        makeAttempt({ attempt_id: 'outside', finished_at: 101 })
+        makeAttempt({ attempt_id: 'inside', bead_id: 'UI-in', finished_at: 99 }),
+        makeAttempt({
+          attempt_id: 'outside',
+          bead_id: 'UI-out',
+          finished_at: 101
+        })
       ],
       {},
       { until: 100 }
     );
 
-    expect(model.rows.map((row) => row.attempt_id)).toEqual(['inside']);
+    expect(model.tasks.map((task) => task.bead_id)).toEqual(['UI-in']);
   });
 
   test('excludes a row without finished_at when only an upper bound is set', () => {
@@ -1589,7 +1562,7 @@ describe('worker/compare-projection filters', () => {
       { until: 100 }
     );
 
-    expect(model.rows).toEqual([]);
+    expect(rowsOf(model)).toEqual([]);
   });
 });
 
@@ -1625,7 +1598,7 @@ describe('worker/compare-projection outcomes', () => {
       const model = projectAttempts([makeAttempt({ status })]);
 
       expect(terminal_outcomes).toHaveProperty(status);
-      expect(model.rows[0].outcome).toEqual(terminal_outcomes[status]);
+      expect(rowsOf(model)[0].outcome).toEqual(terminal_outcomes[status]);
     }
   );
 
@@ -1636,7 +1609,7 @@ describe('worker/compare-projection outcomes', () => {
         makeAttempt({ status, cause: 'timeout' })
       ]);
 
-      expect(model.rows[0].outcome).toEqual({
+      expect(rowsOf(model)[0].outcome).toEqual({
         kind: 'failed',
         evidence: 'timeout'
       });
@@ -1661,7 +1634,7 @@ describe('worker/compare-projection outcomes', () => {
       }
     );
     const rows = Object.fromEntries(
-      model.rows.map((row) => [row.attempt_id, row])
+      rowsOf(model).map((row) => [row.attempt_id, row])
     );
 
     expect(rows.z.outcome).toEqual({ kind: 'landed', evidence: 'closed' });
@@ -1681,7 +1654,7 @@ describe('worker/compare-projection outcomes', () => {
   test('lands a no_delta completion through no-change evidence', () => {
     const model = projectAttempts([makeAttempt({ done_kind: 'no_delta' })]);
 
-    expect(model.rows[0].outcome).toEqual({
+    expect(rowsOf(model)[0].outcome).toEqual({
       kind: 'landed',
       evidence: 'no_change'
     });
@@ -1694,7 +1667,7 @@ describe('worker/compare-projection outcomes', () => {
         issues: { 'UI-1': makeIssue({ close_reason, status: 'closed' }) }
       });
 
-      expect(model.rows[0].outcome).toEqual({
+      expect(rowsOf(model)[0].outcome).toEqual({
         kind: 'landed',
         evidence: 'no_change'
       });
@@ -1706,7 +1679,7 @@ describe('worker/compare-projection outcomes', () => {
       makeAttempt({ quickfix_landing: { reason: null, head_sha: SHA } })
     ]);
 
-    expect(model.rows[0].outcome).toEqual({
+    expect(rowsOf(model)[0].outcome).toEqual({
       kind: 'landed',
       evidence: 'push',
       head_sha: SHA
@@ -1718,7 +1691,7 @@ describe('worker/compare-projection outcomes', () => {
       makeAttempt({ quickfix_landing: { reason: null } })
     ]);
 
-    expect(model.rows[0].outcome).toEqual({
+    expect(rowsOf(model)[0].outcome).toEqual({
       kind: 'landed',
       evidence: 'push',
       head_sha: null
@@ -1732,7 +1705,7 @@ describe('worker/compare-projection outcomes', () => {
         issues: { 'UI-1': makeIssue({ status: 'open' }) }
       });
 
-      expect(model.rows[0].outcome).toEqual({
+      expect(rowsOf(model)[0].outcome).toEqual({
         kind: 'in_flight',
         evidence: null
       });
@@ -1748,7 +1721,7 @@ describe('worker/compare-projection outcomes', () => {
       pr_urls: { 'UI-1': 'https://github.com/example/repo/pull/1' }
     });
 
-    expect(model.rows[0].outcome).toEqual({
+    expect(rowsOf(model)[0].outcome).toEqual({
       ...expected,
       pr_url: 'https://github.com/example/repo/pull/1'
     });
@@ -1759,7 +1732,7 @@ describe('worker/compare-projection outcomes', () => {
       pr_urls: { 'UI-1': 'https://example.com/pr/1' }
     });
 
-    expect(model.rows[0].outcome).toEqual({ kind: 'unknown', evidence: null });
+    expect(rowsOf(model)[0].outcome).toEqual({ kind: 'unknown', evidence: null });
   });
 
   test('counts only judged outcomes in landing and the specified pending set in flight', () => {
@@ -1823,7 +1796,7 @@ describe('worker/compare-projection human attribution', () => {
           }
         }
       );
-      const affected = model.rows.filter((row) => row.problems.human);
+      const affected = rowsOf(model).filter((row) => row.problems.human);
 
       expect(affected.map((row) => row.attempt_id)).toEqual([expected_id]);
       expect(affected[0].problems.evidence.human).toEqual([
@@ -1856,10 +1829,10 @@ describe('worker/compare-projection human attribution', () => {
     );
 
     expect(
-      model.rows.find((row) => row.attempt_id === 'second')?.problems.human
+      rowsOf(model).find((row) => row.attempt_id === 'second')?.problems.human
     ).toBe(true);
     expect(
-      model.rows.find((row) => row.attempt_id === 'first')?.problems.human
+      rowsOf(model).find((row) => row.attempt_id === 'first')?.problems.human
     ).toBe(false);
   });
 
@@ -1894,7 +1867,7 @@ describe('worker/compare-projection human attribution', () => {
     );
 
     expect(
-      model.rows
+      rowsOf(model)
         .filter((row) => row.problems.human)
         .map((row) => row.attempt_id)
     ).toEqual(['park']);
@@ -1920,7 +1893,7 @@ describe('worker/compare-projection human attribution', () => {
       }
     });
 
-    expect(model.rows[0].problems.human).toBe(false);
+    expect(rowsOf(model)[0].problems.human).toBe(false);
   });
 
   test.each([
@@ -1948,8 +1921,8 @@ describe('worker/compare-projection human attribution', () => {
       problem_criteria: { human: { include_env_events: true } }
     });
 
-    expect(excluded.rows[0].problems.human).toBe(false);
-    expect(included.rows[0].problems.evidence.human).toEqual([
+    expect(rowsOf(excluded)[0].problems.human).toBe(false);
+    expect(rowsOf(included)[0].problems.evidence.human).toEqual([
       `환경 이벤트: ${kind}`
     ]);
   });
@@ -1974,8 +1947,8 @@ describe('worker/compare-projection human attribution', () => {
       problem_criteria: { human: { include_env_events: true } }
     });
 
-    expect(excluded.rows[0].problems.human).toBe(false);
-    expect(included.rows[0].problems.evidence.human).toEqual([
+    expect(rowsOf(excluded)[0].problems.human).toBe(false);
+    expect(rowsOf(included)[0].problems.evidence.human).toEqual([
       '환경 보류: spawn_failed'
     ]);
   });
@@ -2000,7 +1973,7 @@ describe('worker/compare-projection human attribution', () => {
       { problem_criteria: { human: { include_env_events: true } } }
     );
 
-    expect(model.rows[0].problems.human).toBe(false);
+    expect(rowsOf(model)[0].problems.human).toBe(false);
   });
 
   test('walks two paused rungs to reach the completed row', () => {
@@ -2035,8 +2008,8 @@ describe('worker/compare-projection human attribution', () => {
       { problem_criteria: { human: { include_env_events: true } } }
     );
 
-    expect(model.rows.map((row) => row.attempt_id)).toEqual(['done']);
-    expect(model.rows[0].problems.evidence.human).toEqual(['공급자 보류']);
+    expect(rowsOf(model).map((row) => row.attempt_id)).toEqual(['done']);
+    expect(rowsOf(model)[0].problems.evidence.human).toEqual(['공급자 보류']);
   });
 
   test('attributes an environment event without an attempt id by time', () => {
@@ -2071,7 +2044,7 @@ describe('worker/compare-projection human attribution', () => {
     );
 
     expect(
-      model.rows
+      rowsOf(model)
         .filter((row) => row.problems.human)
         .map((row) => row.attempt_id)
     ).toEqual(['first']);
@@ -2103,8 +2076,8 @@ describe('worker/compare-projection human attribution', () => {
       }
     );
 
-    expect(model.rows.map((row) => row.attempt_id)).toEqual(['done']);
-    expect(model.rows[0].problems.human).toBe(false);
+    expect(rowsOf(model).map((row) => row.attempt_id)).toEqual(['done']);
+    expect(rowsOf(model)[0].problems.human).toBe(false);
   });
 
   test('drops an environment event whose lineage reaches no row', () => {
@@ -2129,7 +2102,7 @@ describe('worker/compare-projection human attribution', () => {
       { problem_criteria: { human: { include_env_events: true } } }
     );
 
-    expect(model.rows[0].problems.human).toBe(false);
+    expect(rowsOf(model)[0].problems.human).toBe(false);
   });
 
   test('attributes a paused environment event to its completed descendant', () => {
@@ -2163,9 +2136,9 @@ describe('worker/compare-projection human attribution', () => {
       { problem_criteria: { human: { include_env_events: true } } }
     );
 
-    expect(model.rows).toHaveLength(1);
-    expect(model.rows[0].attempt_id).toBe('done');
-    expect(model.rows[0].problems.evidence.human).toEqual(['공급자 보류']);
+    expect(rowsOf(model)).toHaveLength(1);
+    expect(rowsOf(model)[0].attempt_id).toBe('done');
+    expect(rowsOf(model)[0].problems.evidence.human).toEqual(['공급자 보류']);
   });
 
   test.each([
@@ -2175,8 +2148,8 @@ describe('worker/compare-projection human attribution', () => {
   ])('uses local human evidence without a timeline: %j', (fields) => {
     const model = projectAttempts([makeAttempt(fields)]);
 
-    expect(model.rows[0].problems.human).toBe(true);
-    expect(model.rows[0].problems.evidence.human).toEqual([]);
+    expect(rowsOf(model)[0].problems.human).toBe(true);
+    expect(rowsOf(model)[0].problems.evidence.human).toEqual([]);
   });
 
   test('does not reassign an event from a filtered nonterminal attempt', () => {
@@ -2205,8 +2178,8 @@ describe('worker/compare-projection human attribution', () => {
       }
     );
 
-    expect(model.rows).toHaveLength(1);
-    expect(model.rows[0].problems.human).toBe(false);
+    expect(rowsOf(model)).toHaveLength(1);
+    expect(rowsOf(model)[0].problems.human).toBe(false);
   });
 
   test('counts overlapping problem keys once in the problem-session numerator', () => {
@@ -2223,7 +2196,7 @@ describe('worker/compare-projection human attribution', () => {
       problem_rate: 1,
       problems: { failed: 1, retry: 1, review: 0, human: 1 }
     });
-    expect(model.rows[0].problems.evidence).toMatchObject({
+    expect(rowsOf(model)[0].problems.evidence).toMatchObject({
       failed: 'stopped',
       retry: { origin: 'origin', kind: 'resume', env: false }
     });
@@ -2240,8 +2213,8 @@ describe('worker/compare-projection human attribution', () => {
         issues: { 'UI-1': makeIssue({ impl_review_stats }) }
       });
 
-      expect(model.rows[0].problems.review).toBe(expected);
-      expect(model.rows[0].problems.evidence.review).toEqual(impl_review_stats);
+      expect(rowsOf(model)[0].problems.review).toBe(expected);
+      expect(rowsOf(model)[0].problems.evidence.review).toEqual(impl_review_stats);
     }
   );
 });
@@ -2364,253 +2337,500 @@ describe('worker/compare-projection grouping and summary', () => {
     ],
     [[{ agent_type: 'general-purpose' }], '직접 구현'],
     [[], '관측 기록 없음']
-  ])('groups observed leaves as %s', (usage_legs, name) => {
-    const model = projectAttempts(
-      [makeAttempt({ usage_legs, status: 'failed' })],
-      {},
-      { group_by: 'impl_actor' }
-    );
+  ])('names the implementation model of observed leaves %s', (usage_legs, name) => {
+    const model = projectAttempts([
+      makeAttempt({ usage_legs, status: 'failed', receipt_check: null })
+    ]);
 
-    expect(model.groups[0].name).toBe(name);
+    expect(model.tasks[0].impl_model).toBe(name);
     expect(model.groups[0].n).toBe(1);
   });
 
   test.each([
-    [[{ role: 'review-consult', model: 'sol', effort: 'high' }], 'sol · high'],
     [
-      [
-        { role: 'review-consult', model: 'sol', effort: 'high' },
-        { role: 'review-consult', model: 'opus', effort: 'high' }
-      ],
-      '여러 리뷰어'
+      [{ provider: 'codex', role: 'implementation', model: 'gpt-5.6-sol' }],
+      'opus → sol'
     ],
-    [[{ agent_type: 'general-purpose' }], '외부 리뷰 없음'],
-    [[], '관측 기록 없음']
-  ])(
-    'groups actual reviewers as %s without reading self receipts',
-    (usage_legs, name) => {
-      const model = projectAttempts(
-        [
-          makeAttempt({
-            usage_legs,
-            receipt_check: { checks: { impl_review: 'self@abc' } }
-          })
-        ],
-        {},
-        { group_by: 'reviewer' }
-      );
-
-      expect(model.groups[0].name).toBe(name);
-    }
-  );
-
-  test.each([
-    [
-      {
-        exec_profile: { impl_model: 'sol' },
-        exec_values: { impl_model: 'opus' }
-      },
-      { settings: { impl_model: 'sonnet' } },
-      'recorded',
-      'fixed'
-    ],
-    [
-      { exec_values: { impl_model: 'opus' } },
-      { settings: { impl_model: 'sonnet' } },
-      'pinned',
-      'fixed'
-    ],
-    [{}, { settings: { impl_model: 'sonnet' } }, 'preset_current', 'fixed'],
-    [{}, { settings: {} }, 'unknown', 'unknown'],
-    [
-      {
-        exec_profile: {
-          impl_dispatch: null,
-          impl_runtime: null,
-          impl_model: null
-        }
-      },
-      { settings: { impl_model: 'sonnet' } },
-      'recorded',
-      'default'
-    ],
-    [{ exec_profile: { impl_dispatch: 'main' } }, null, 'recorded', 'direct'],
-    [
-      { exec_profile: { impl_runtime: 'claude', impl_model: null } },
-      null,
-      'recorded',
-      'auto'
-    ],
-    [{ exec_profile: { impl_model: 'auto' } }, null, 'recorded', 'auto']
-  ])(
-    'resolves setting evidence %j before lower layers',
-    (attempt, preset, basis, mode) => {
-      const settings = settingsOf(attempt, preset);
-
-      expect(settings.leaf_setting).toMatchObject({ basis, mode });
-    }
-  );
-
-  test('keeps recorded null reviewer settings ahead of pins', () => {
-    const settings = settingsOf(
-      {
-        exec_profile: { impl_review_model: null },
-        exec_values: { impl_review_model: 'sol' }
-      },
-      { settings: { impl_review_model: 'opus' } }
-    );
-
-    expect(settings.reviewer_setting).toEqual({
-      model: null,
-      effort: null,
-      basis: 'recorded'
-    });
-  });
-
-  test('merges preset aliases while splitting actual reviewers below a setting', () => {
-    const attempts = ['sol', 'astra'].map((model, index) =>
-      makeAttempt({
-        attempt_id: `a${index}`,
-        bead_id: `B${index}`,
-        exec_profile: { impl_model: 'auto', impl_runtime: 'claude' },
-        exec_preset: { id: `p${index}`, name: model },
-        usage_legs: [{ role: 'review-consult', model, effort: 'high' }]
-      })
-    );
-    const result = projectAttempts(attempts, {
-      issues: {
-        B0: makeIssue({ route: 'spec_backed' }),
-        B1: makeIssue({ route: 'full_plan' })
-      }
-    });
-
-    expect(result.groups).toHaveLength(1);
-    expect(
-      result.groups[0].children
-        .map((/** @type {any} */ child) => child.name)
-        .sort()
-    ).toEqual(['astra · high', 'sol · high']);
-    expect(result.groups[0].aliases).toHaveLength(2);
-  });
-
-  test('ignores leaf settings in quick fix setting keys', () => {
-    const result = projectAttempts(
-      [
-        makeAttempt({ attempt_id: 'a', exec_profile: { impl_model: 'sol' } }),
-        makeAttempt({ attempt_id: 'b', exec_profile: { impl_model: 'opus' } })
-      ],
-      { issues: { 'UI-1': makeIssue({ route: 'quick_fix' }) } }
-    );
-
-    expect(result.groups).toHaveLength(1);
-    expect(result.groups[0].name).toBe('opus · high');
-  });
-
-  test('splits leaf effort and selection mode into child details', () => {
-    const result = projectAttempts(
-      ['auto', 'sol'].map((impl_model, index) =>
-        makeAttempt({
-          attempt_id: `a${index}`,
-          exec_profile: { impl_model },
-          usage_legs: [
-            {
-              provider: 'codex',
-              role: 'implementation',
-              model: 'sol',
-              effort: index ? 'high' : 'medium'
-            }
-          ]
-        })
-      ),
-      {},
-      { group_by: 'impl_actor' }
-    );
-
-    expect(result.groups[0].name).toBe('sol');
-    expect(result.groups[0].children).toHaveLength(2);
-    expect(result.groups[0].leaf_modes).toEqual({
-      auto: 1,
-      fixed: 1,
-      unknown: 0
-    });
-  });
-
-  test('reports period boundaries and observed leaf distribution', () => {
-    const result = projectAttempts([
-      makeAttempt({
-        attempt_id: 'a',
-        finished_at: 20,
-        usage_legs: [{ role: 'implementation', model: 'sol' }]
-      }),
-      makeAttempt({ attempt_id: 'b', finished_at: 40 })
+    [[{ agent_type: 'general-purpose' }], 'opus 직접 구현']
+  ])('names the default group by the model pair %s', (usage_legs, name) => {
+    const model = projectAttempts([
+      makeAttempt({ usage_legs, receipt_check: null })
     ]);
 
-    expect(result.summary).toMatchObject({
-      first_finished_at: 20,
-      last_finished_at: 40,
-      unobserved_count: 1,
-      actual_leaves: [
-        { name: 'sol', count: 1 },
-        { name: '관측 기록 없음', count: 1 }
-      ]
+    expect(model.groups[0]).toMatchObject({
+      key: `impl_model:${name}`,
+      name
     });
   });
 
-  test('averages review rounds only across representative attempts', () => {
-    const result = projectAttempts(
+  test('keeps a delegated receipt without implementation legs out of 직접 구현', () => {
+    const model = projectAttempts([
+      makeAttempt({ usage_legs: [{ agent_type: 'general-purpose' }] })
+    ]);
+
+    expect(model.tasks[0].impl_model).toBe('관측 기록 없음');
+    expect(model.groups[0].name).toBe('opus → 관측 기록 없음');
+    expect(model.groups[0].eligible).toBe(false);
+  });
+
+  test('takes the reviewer from review legs of an earlier session', () => {
+    const model = projectAttempts([
+      makeAttempt({
+        attempt_id: 'review',
+        started_at: 1_000,
+        finished_at: 2_000,
+        usage_legs: [{ role: 'review-consult', model: 'sol', effort: 'high' }]
+      }),
+      makeAttempt({
+        attempt_id: 'finish',
+        started_at: 3_000,
+        finished_at: 4_000,
+        usage_legs: [{ agent_type: 'general-purpose' }]
+      })
+    ]);
+
+    expect(model.tasks[0].reviewer).toBe('sol · high');
+    expect(model.filter_options.reviewers).toEqual([
+      { name: 'sol · high', count: 1 }
+    ]);
+    expect(JSON.stringify(model)).not.toContain('외부 리뷰 없음');
+  });
+
+  test('names several distinct review legs 여러 리뷰어', () => {
+    const model = projectAttempts([
+      makeAttempt({
+        usage_legs: [
+          { role: 'review-consult', model: 'sol', effort: 'high' },
+          { role: 'review-consult', model: 'opus', effort: 'high' }
+        ]
+      })
+    ]);
+
+    expect(model.tasks[0].reviewer).toBe('여러 리뷰어');
+  });
+
+  test.each([
+    [{ impl_review_first: `opus:b0/m0:APPROVE@${SHA}` }, 'opus'],
+    [{ impl_review_first: `self:b0/m0:APPROVE@${SHA}` }, '자체 리뷰'],
+    [{ impl_review: `opus@${SHA}` }, 'opus'],
+    [
+      {
+        impl_review: `self@${SHA}`,
+        impl_review_stats: { round: 1, blocking: 0, minor: 0 }
+      },
+      '리뷰어 미확인'
+    ],
+    [{}, '리뷰 기록 없음']
+  ])('walks the reviewer ladder without legs for %j', (fields, reviewer) => {
+    const model = projectAttempts([makeAttempt()], {
+      issues: { 'UI-1': makeIssue(fields) }
+    });
+
+    expect(model.tasks[0].reviewer).toBe(reviewer);
+  });
+
+  test('reads a user receipt as no independent reviewer', () => {
+    const stats = { round: 1, blocking: 0, minor: 0, verdict: 'APPROVE' };
+    const model = projectAttempts(
       [
-        makeAttempt({ attempt_id: 'a' }),
-        makeAttempt({ attempt_id: 'b', finished_at: 90_000 })
+        makeAttempt({ bead_id: 'UI-user', attempt_id: 'a1' }),
+        makeAttempt({ bead_id: 'UI-codex', attempt_id: 'a2' })
       ],
       {
         issues: {
-          'UI-1': makeIssue({
-            impl_review_stats: { round: 4, blocking: 1, minor: 0 }
+          'UI-user': makeIssue({
+            impl_review: `user@${SHA}`,
+            impl_review_stats: stats
+          }),
+          'UI-codex': makeIssue({
+            impl_review: `codex@${SHA}`,
+            impl_review_stats: stats
           })
         }
       }
     );
 
-    expect(result.summary.review_rounds_mean).toBe(4);
+    expect(taskOf(model, 'UI-user')).toMatchObject({
+      reviewer: '리뷰어 미확인',
+      first_review: { verdict: 'unknown', source: 'inferred' }
+    });
+    expect(taskOf(model, 'UI-codex')).toMatchObject({
+      reviewer: 'codex',
+      first_review: { verdict: 'pass', source: 'inferred' }
+    });
   });
 
-  test.each([4, 5])('marks sample eligibility at n=%s', (n) => {
+  test('reads a recorded first review with its findings and coverage', () => {
+    const model = projectAttempts(
+      [makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1' })],
+      {
+        issues: {
+          'UI-1': makeIssue({
+            impl_review_first: `codex:b2/m1:c14/p1/x1:REVISE@${SHA}`,
+            impl_review_stats: { round: 2, blocking: 0, minor: 0 }
+          })
+        }
+      }
+    );
+
+    expect(model.tasks[0].first_review).toEqual({
+      verdict: 'revise',
+      source: 'record',
+      reviewer: 'codex',
+      blocking: 2,
+      minor: 1,
+      coverage: { met: 14, partial: 1, missing: 1 }
+    });
+    expect(model.groups[0].coverage).toMatchObject({
+      sample: 1,
+      met: 14,
+      partial: 1,
+      missing: 1,
+      rate: 14 / 16
+    });
+    expect(model.groups[0].first_review).toMatchObject({
+      sample: 1,
+      passed: 0,
+      inferred: 0,
+      findings_sample: 1,
+      blocking_mean: 2
+    });
+  });
+
+  test('infers first-review verdicts in order beside a recorded one', () => {
+    const r1_approve = {
+      round: 1,
+      blocking: 0,
+      minor: 0,
+      verdict: 'APPROVE',
+      anchor: SHA
+    };
+    const issues = {
+      recorded: makeIssue({
+        impl_review_first: `codex:b0/m0:APPROVE@${SHA}`,
+        impl_review_stats: r1_approve
+      }),
+      round2: makeIssue({
+        impl_review_stats: { round: 2, blocking: 0, minor: 0 }
+      }),
+      codex: makeIssue({
+        impl_review: `codex@${SHA}`,
+        impl_review_stats: r1_approve
+      }),
+      self: makeIssue({
+        impl_review: `self@${SHA}`,
+        impl_review_stats: r1_approve
+      }),
+      revise: makeIssue({
+        impl_review_stats: { round: 1, blocking: 1, minor: 0, verdict: 'REVISE' }
+      }),
+      none: makeIssue()
+    };
+    const model = projectAttempts(
+      Object.keys(issues).map((bead_id) =>
+        makeAttempt({ bead_id, attempt_id: `at-${bead_id}` })
+      ),
+      { issues }
+    );
+
+    expect(
+      Object.fromEntries(
+        model.tasks.map((task) => [
+          task.bead_id,
+          task.first_review
+            ? `${task.first_review.verdict}/${task.first_review.source}`
+            : null
+        ])
+      )
+    ).toEqual({
+      recorded: 'pass/record',
+      round2: 'revise/inferred',
+      codex: 'pass/inferred',
+      self: 'unknown/inferred',
+      revise: 'revise/inferred',
+      none: null
+    });
+    expect(model.summary.first_review).toEqual({
+      sample: 4,
+      passed: 2,
+      rate: 0.5,
+      inferred: 3,
+      unknown: 1,
+      findings_sample: 1,
+      blocking_mean: 0
+    });
+    expect(model.summary.coverage.sample).toBe(0);
+  });
+
+  test('reads a malformed first-review key as absent without throwing', () => {
+    const model = projectAttempts(
+      [
+        makeAttempt({ bead_id: 'UI-ok', attempt_id: 'a1' }),
+        makeAttempt({ bead_id: 'UI-bad', attempt_id: 'a2' })
+      ],
+      {
+        issues: {
+          'UI-ok': makeIssue({
+            impl_review_first: `opus:b1/m0:c3/p0/x0:REVISE@${SHA}`
+          }),
+          'UI-bad': makeIssue({
+            impl_review_first: 'opus:b1:REVISE@short'
+          })
+        }
+      }
+    );
+
+    expect(taskOf(model, 'UI-ok').first_review).toMatchObject({
+      verdict: 'revise',
+      source: 'record',
+      blocking: 1
+    });
+    expect(taskOf(model, 'UI-bad').first_review).toBeNull();
+    expect(taskOf(model, 'UI-bad').reviewer).toBe('리뷰 기록 없음');
+  });
+
+  test('folds three sessions of one bead into one task with summed time and cost', () => {
+    const model = projectAttempts(
+      [1, 2, 3].map((index) =>
+        makeAttempt({
+          attempt_id: `at-${index}`,
+          started_at: index * 100_000,
+          finished_at: index * 100_000 + 10_000,
+          usage: { input_tokens: index, total_cost_usd: index }
+        })
+      )
+    );
+
+    expect(model.tasks).toHaveLength(1);
+    expect(model.tasks[0]).toMatchObject({
+      session_count: 3,
+      duration_ms: 30_000,
+      finished_at: 310_000,
+      usage: { total_cost_usd: 6, partial: false }
+    });
+    expect(model.tasks[0].sessions).toHaveLength(3);
+    expect(model.groups[0]).toMatchObject({ n: 1, session_count: 3 });
+  });
+
+  test('counts overlapping resumed usage segments once in the task cost', () => {
+    const segment = {
+      model: 'opus',
+      scope_id: 'scope-1',
+      usage: { input_tokens: 100, total_cost_usd: 2 }
+    };
+    const model = projectAttempts([
+      makeAttempt({ attempt_id: 'at-1', usage_segments: [segment] }),
+      makeAttempt({
+        attempt_id: 'at-2',
+        started_at: 70_000,
+        finished_at: 80_000,
+        resumed_from: 'at-1',
+        usage_segments: [segment]
+      })
+    ]);
+
+    expect(model.tasks[0].usage.total_cost_usd).toBe(2);
+  });
+
+  test('marks the task cost partial when one session has no usage record', () => {
+    const model = projectAttempts([
+      makeAttempt({
+        attempt_id: 'at-1',
+        usage: { input_tokens: 1, total_cost_usd: 1 }
+      }),
+      makeAttempt({
+        attempt_id: 'at-2',
+        started_at: 70_000,
+        finished_at: 80_000
+      })
+    ]);
+
+    expect(model.tasks[0].usage).toMatchObject({
+      total_cost_usd: 1,
+      partial: true
+    });
+    expect(model.tasks[0].usage.partial_reasons).toContain('usage_missing');
+  });
+
+  test('takes the last successful session result ahead of a later failure', () => {
+    const model = projectAttempts(
+      [
+        makeAttempt({ attempt_id: 'ok', finished_at: 61_000 }),
+        makeAttempt({
+          attempt_id: 'late',
+          status: 'failed',
+          started_at: 70_000,
+          finished_at: 80_000
+        })
+      ],
+      { issues: { 'UI-1': makeIssue({ status: 'closed' }) } }
+    );
+
+    expect(model.tasks[0].outcome).toEqual({
+      kind: 'landed',
+      evidence: 'closed'
+    });
+    expect(model.tasks[0].finished_at).toBe(80_000);
+  });
+
+  test('takes the latest session result when no session succeeded', () => {
+    const model = projectAttempts([
+      makeAttempt({ attempt_id: 'first', status: 'failed', cause: 'a' }),
+      makeAttempt({
+        attempt_id: 'second',
+        status: 'stopped',
+        started_at: 70_000,
+        finished_at: 80_000
+      })
+    ]);
+
+    expect(model.tasks[0].outcome).toEqual({
+      kind: 'aborted',
+      evidence: 'stopped'
+    });
+  });
+
+  test('names a task whose sessions ran different orchestrators 여러 오케스트레이터', () => {
+    const model = projectAttempts([
+      makeAttempt({ attempt_id: 'a1', model: 'claude-opus-5' }),
+      makeAttempt({
+        attempt_id: 'a2',
+        model: 'gpt-5.6-sol',
+        started_at: 70_000,
+        finished_at: 80_000
+      })
+    ]);
+
+    expect(model.tasks[0].orchestrator).toBe('여러 오케스트레이터');
+    expect(model.groups[0].eligible).toBe(false);
+  });
+
+  test('puts a task with high and xhigh sessions only in the 여러 강도 child', () => {
+    const leg = { provider: 'codex', role: 'implementation', model: 'sol' };
+    const model = projectAttempts([
+      makeAttempt({
+        bead_id: 'UI-mixed',
+        attempt_id: 'm1',
+        effort: 'high',
+        usage_legs: [{ ...leg, effort: 'high' }]
+      }),
+      makeAttempt({
+        bead_id: 'UI-mixed',
+        attempt_id: 'm2',
+        effort: 'xhigh',
+        started_at: 70_000,
+        finished_at: 80_000,
+        usage_legs: [{ ...leg, effort: 'high' }]
+      }),
+      makeAttempt({
+        bead_id: 'UI-plain',
+        attempt_id: 'p1',
+        usage_legs: [{ ...leg, effort: 'high' }]
+      })
+    ]);
+
+    const group = model.groups[0];
+    expect(group).toMatchObject({ name: 'opus → sol', n: 2 });
+    expect(
+      Object.fromEntries(
+        group.children.map((/** @type {any} */ child) => [
+          child.name,
+          child.task_keys
+        ])
+      )
+    ).toEqual({
+      '여러 강도': [taskOf(model, 'UI-mixed').key],
+      'high → high': [taskOf(model, 'UI-plain').key]
+    });
+    expect(
+      group.children.reduce(
+        (/** @type {number} */ sum, /** @type {any} */ child) => sum + child.n,
+        0
+      )
+    ).toBe(group.n);
+  });
+
+  test('puts a task with several session routes in exactly one work type', () => {
+    const model = projectAttempts(
+      [
+        makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1', route: 'quick_fix' }),
+        makeAttempt({
+          bead_id: 'UI-1',
+          attempt_id: 'a2',
+          route: 'spec_backed',
+          started_at: 70_000,
+          finished_at: 80_000
+        }),
+        makeAttempt({ bead_id: 'UI-2', attempt_id: 'b1', route: 'quick_fix' })
+      ],
+      {
+        issues: {
+          'UI-2': makeIssue({ route: 'quick_fix' })
+        }
+      }
+    );
+    const quick = projectAttempts(
+      [
+        makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1', route: 'quick_fix' }),
+        makeAttempt({
+          bead_id: 'UI-1',
+          attempt_id: 'a2',
+          route: 'spec_backed',
+          started_at: 70_000,
+          finished_at: 80_000
+        })
+      ],
+      {},
+      { routes: ['quick_fix'] }
+    );
+
+    expect(taskOf(model, 'UI-1').route).toBe('spec_backed');
+    expect(model.summary.work_type_counts).toEqual({
+      general: 1,
+      quick_fix: 1
+    });
+    expect(
+      model.summary.work_type_counts.general +
+        model.summary.work_type_counts.quick_fix
+    ).toBe(model.tasks.length);
+    expect(quick.tasks).toEqual([]);
+  });
+
+  test.each([4, 5])('marks sample eligibility at n=%s tasks', (n) => {
     const result = projectAttempts(
       Array.from({ length: n }, (_, index) =>
         makeAttempt({
           attempt_id: `a${index}`,
-          exec_profile: {},
+          bead_id: `B${index}`,
+          receipt_check: null,
           usage_segments: [{ model: 'opus' }]
         })
       )
     );
 
     expect(result.groups[0]).toMatchObject({
+      name: 'opus 직접 구현',
       small_sample: n < 5,
       eligible: n >= 5
     });
   });
 
-  test('excludes unknown leaf settings from eligibility with enough observations', () => {
+  test('counts several sessions of one bead as one task toward eligibility', () => {
     const result = projectAttempts(
       Array.from({ length: 5 }, (_, index) =>
         makeAttempt({
           attempt_id: `a${index}`,
+          receipt_check: null,
           usage_segments: [{ model: 'opus' }]
         })
-      ),
-      { issues: { 'UI-1': makeIssue({ route: 'spec_backed' }) } }
+      )
     );
 
-    expect(result.groups[0].eligible).toBe(false);
-  });
-
-  test('normalizes preset as the setting alias', () => {
-    const attempts = [makeAttempt()];
-
-    expect(
-      projectAttempts(attempts, {}, { group_by: 'preset' }).groups
-    ).toEqual(projectAttempts(attempts, {}, { group_by: 'setting' }).groups);
+    expect(result.groups[0]).toMatchObject({
+      n: 1,
+      session_count: 5,
+      eligible: false
+    });
   });
 
   test('separates work type baselines over the same attempt set', () => {
@@ -2650,124 +2870,85 @@ describe('worker/compare-projection grouping and summary', () => {
       cost_usd: { median: 10 }
     });
   });
+
   test.each([
-    [
-      'preset',
-      'setting:opus · high → 리프 설정 모름:["unknown",null,null,null]'
-    ],
-    ['orchestration', 'orchestration:opus · high'],
-    ['impl_actor', 'impl_actor:관측 기록 없음']
-  ])('keys the %s grouping axis', (group_by, key) => {
+    ['impl_model', 'impl_model:opus → 관측 기록 없음', 'opus → 관측 기록 없음'],
+    ['preset', 'preset:', '프리셋 기록 없음']
+  ])('keys the %s view', (group_by, key, name) => {
     const model = projectAttempts([makeAttempt()], {}, { group_by });
 
-    expect(model.groups[0]).toMatchObject({ key });
-    expect(model.rows[0].composition).toBe('opus · high → 관측 기록 없음');
+    expect(model.groups[0]).toMatchObject({ key, name });
   });
 
   test.each([
-    [null, 'impl_actor:관측 기록 없음'],
-    [
-      { checks: { exec_receipt: { kind: 'main', actor: 'bead' } } },
-      'impl_actor:관측 기록 없음'
-    ]
+    null,
+    { checks: { exec_receipt: { kind: 'main', actor: 'bead' } } }
   ])(
-    'groups an absent or main executor without inventing a model: %j',
-    (receipt_check, key) => {
-      const model = projectAttempts(
-        [makeAttempt({ receipt_check })],
-        {},
-        { group_by: 'impl_actor' }
-      );
+    'names an unobserved task 관측 기록 없음 without inventing a model: %j',
+    (receipt_check) => {
+      const model = projectAttempts([makeAttempt({ receipt_check })]);
 
-      expect(model.groups[0].key).toBe(key);
+      expect(model.tasks[0].impl_model).toBe('관측 기록 없음');
     }
   );
 
-  test('groups multiple leaf models by runtime rather than composition', () => {
-    const model = projectAttempts(
-      [
-        makeAttempt({
-          attempt_id: 'at-1',
-          receipt_check: mixedReceipt(['sol', 'terra']),
-          usage_legs: [
-            { provider: 'codex', role: 'implementation', model: 'sol' },
-            { provider: 'codex', role: 'implementation', model: 'terra' }
-          ]
-        }),
-        makeAttempt({
-          attempt_id: 'at-2',
-          receipt_check: mixedReceipt(['sol', 'opus']),
-          usage_legs: [
-            { provider: 'codex', role: 'implementation', model: 'sol' },
-            { provider: 'claude', agent_type: 'impl-high', model: 'opus' }
-          ]
-        })
-      ],
-      {},
-      { group_by: 'impl_actor' }
-    );
-
-    expect(model.groups.map((group) => group.key).sort()).toEqual([
-      'impl_actor:codex auto',
-      'impl_actor:모든 런타임 auto'
+  test('names several leaf models by their runtime', () => {
+    const model = projectAttempts([
+      makeAttempt({
+        bead_id: 'UI-codex',
+        attempt_id: 'at-1',
+        receipt_check: mixedReceipt(['sol', 'terra']),
+        usage_legs: [
+          { provider: 'codex', role: 'implementation', model: 'sol' },
+          { provider: 'codex', role: 'implementation', model: 'terra' }
+        ]
+      }),
+      makeAttempt({
+        bead_id: 'UI-both',
+        attempt_id: 'at-2',
+        receipt_check: mixedReceipt(['sol', 'opus']),
+        usage_legs: [
+          { provider: 'codex', role: 'implementation', model: 'sol' },
+          { provider: 'claude', agent_type: 'impl-high', model: 'opus' }
+        ]
+      })
     ]);
+
+    expect(taskOf(model, 'UI-codex').impl_model).toBe('codex auto');
+    expect(taskOf(model, 'UI-both').impl_model).toBe('모든 런타임 auto');
   });
 
   test('joins different model orders in the same runtime auto group', () => {
     const model = projectAttempts(
       [
+        ['UI-1', ['sol', 'terra']],
+        ['UI-2', ['terra', 'sol']]
+      ].map(([bead_id, models]) =>
         makeAttempt({
-          attempt_id: 'at-1',
-          receipt_check: mixedReceipt(['sol', 'terra']),
-          usage_legs: [
-            { provider: 'codex', role: 'implementation', model: 'sol' },
-            { provider: 'codex', role: 'implementation', model: 'terra' }
-          ]
-        }),
-        makeAttempt({
-          attempt_id: 'at-2',
-          receipt_check: mixedReceipt(['terra', 'sol']),
-          usage_legs: [
-            { provider: 'codex', role: 'implementation', model: 'terra' },
-            { provider: 'codex', role: 'implementation', model: 'sol' }
-          ]
+          bead_id,
+          attempt_id: `at-${bead_id}`,
+          receipt_check: mixedReceipt(/** @type {string[]} */ (models)),
+          usage_legs: /** @type {string[]} */ (models).map((leaf) => ({
+            provider: 'codex',
+            role: 'implementation',
+            model: leaf
+          }))
         })
-      ],
-      {},
-      { group_by: 'impl_actor' }
+      )
     );
 
     expect(model.groups).toHaveLength(1);
     expect(model.groups[0]).toMatchObject({
-      key: 'impl_actor:codex auto',
-      name: 'codex auto',
+      key: 'impl_model:opus → codex auto',
+      name: 'opus → codex auto',
       n: 2
     });
   });
 
-  test('keeps missing orchestration axes explicit', () => {
-    const model = projectAttempts(
-      [makeAttempt({ model: null, effort: null })],
-      {},
-      { group_by: 'orchestration' }
-    );
+  test('keeps a missing orchestrator explicit', () => {
+    const model = projectAttempts([makeAttempt({ model: null, effort: null })]);
 
-    expect(model.groups[0].key).toBe('orchestration:관측 기록 없음');
-  });
-
-  test('drops reviewer-only differences from composition grouping', () => {
-    const model = projectAttempts([
-      makeAttempt(),
-      makeAttempt({
-        attempt_id: 'two',
-        exec_values: { impl_review_model: 'different' }
-      })
-    ]);
-
-    expect(model.groups).toHaveLength(1);
-    expect(model.groups[0].compositions).toEqual([
-      { composition: model.rows[0].composition, count: 2 }
-    ]);
+    expect(model.tasks[0].orchestrator).toBe('관측 기록 없음');
   });
 
   test('reports means, medians and independent numeric samples', () => {
@@ -2804,22 +2985,22 @@ describe('worker/compare-projection grouping and summary', () => {
       mean: 40,
       median: 20,
       sample: 3,
-      total: 4
+      total: 3
     });
     expect(model.summary.cost_usd).toEqual({
       mean: 5,
       median: 5,
       sample: 2,
-      total: 4,
+      total: 3,
       partial_count: 0
     });
     expect(model.summary.tokens).toEqual({
       mean: 2,
       median: 2,
       sample: 2,
-      total: 4
+      total: 3
     });
-    expect(model.summary.issue_count).toBe(3);
+    expect(model.summary).toMatchObject({ n: 3, session_count: 4 });
     expect(model.summary).not.toHaveProperty('best');
   });
 
@@ -2828,7 +3009,7 @@ describe('worker/compare-projection grouping and summary', () => {
 
     expect(model.summary).toMatchObject({
       n: 0,
-      issue_count: 0,
+      session_count: 0,
       landing_rate: null,
       problem_rate: null,
       duration_ms: { mean: null, median: null, sample: 0, total: 0 },
@@ -2842,32 +3023,46 @@ describe('worker/compare-projection grouping and summary', () => {
     });
   });
 
-  test('splits a recorded preset when its actual orchestrator changes', () => {
+  test('splits a recorded preset group by the model pair', () => {
     const exec_preset = {
       id: 'p1',
       name: '기록',
       revision: 1,
       deviated_keys: []
     };
-    const model = projectAttempts([
-      makeAttempt({ attempt_id: 'first', model: 'z', exec_preset }),
-      makeAttempt({ attempt_id: 'second', model: 'a', exec_preset }),
-      makeAttempt({ attempt_id: 'third', model: 'z', exec_preset })
-    ]);
-
-    expect(model.groups[0].compositions).toEqual([
-      { composition: 'z · high → 관측 기록 없음', count: 2 }
-    ]);
-    expect(model.groups[1].compositions).toEqual([
-      { composition: 'a · high → 관측 기록 없음', count: 1 }
-    ]);
-  });
-
-  test('computes the summary from the filtered rows rather than the whole history', () => {
     const model = projectAttempts(
       [
-        makeAttempt({ attempt_id: 'old', finished_at: 10, status: 'failed' }),
+        makeAttempt({ bead_id: 'UI-1', attempt_id: 'a1', exec_preset }),
         makeAttempt({
+          bead_id: 'UI-2',
+          attempt_id: 'a2',
+          model: 'gpt-5.6-sol',
+          exec_preset
+        })
+      ],
+      {},
+      { group_by: 'preset' }
+    );
+
+    expect(model.groups).toHaveLength(1);
+    expect(
+      model.groups[0].children
+        .map((/** @type {any} */ child) => child.name)
+        .sort()
+    ).toEqual(['opus → 관측 기록 없음', 'sol → 관측 기록 없음']);
+  });
+
+  test('computes the summary from the filtered tasks rather than the whole history', () => {
+    const model = projectAttempts(
+      [
+        makeAttempt({
+          bead_id: 'UI-old',
+          attempt_id: 'old',
+          finished_at: 10,
+          status: 'failed'
+        }),
+        makeAttempt({
+          bead_id: 'UI-new',
           attempt_id: 'new',
           finished_at: 20,
           done_kind: 'no_delta'
@@ -2882,12 +3077,12 @@ describe('worker/compare-projection grouping and summary', () => {
       landed: 1,
       judged: 1,
       landing_rate: 1,
-      problem_count: 0,
-      attempt_ids: ['new']
+      problem_count: 0
     });
+    expect(model.tasks.map((task) => task.bead_id)).toEqual(['UI-new']);
   });
 
-  test('counts the same bead id in separate workspaces as separate issues', () => {
+  test('counts the same bead id in separate workspaces as separate tasks', () => {
     const model = buildCompareModel({
       workspaces: [
         makeWorkspace({ attempts: [makeAttempt()] }),
@@ -2895,7 +3090,8 @@ describe('worker/compare-projection grouping and summary', () => {
       ]
     });
 
-    expect(model.summary.issue_count).toBe(2);
+    expect(model.tasks).toHaveLength(2);
+    expect(new Set(model.tasks.map((task) => task.key)).size).toBe(2);
   });
 
   test('sorts equal landing rates by mean cost with null values last', () => {
@@ -2915,13 +3111,13 @@ describe('worker/compare-projection grouping and summary', () => {
       })
     );
 
-    const model = projectAttempts(attempts, {}, { group_by: 'orchestration' });
+    const model = projectAttempts(attempts);
 
     expect(model.groups.map((group) => group.name)).toEqual([
-      'cheap · high',
-      'expensive · high',
-      'missing · high',
-      'unknown · high'
+      'cheap → 관측 기록 없음',
+      'expensive → 관측 기록 없음',
+      'missing → 관측 기록 없음',
+      'unknown → 관측 기록 없음'
     ]);
   });
 
@@ -2932,13 +3128,14 @@ describe('worker/compare-projection grouping and summary', () => {
           attempt_id: `a${index}`,
           bead_id: `B${index}`,
           done_kind: 'no_delta',
+          receipt_check: null,
           usage_segments: [{ model: 'opus', usage: { input_tokens: 1 } }],
           usage: { input_tokens: 1, total_cost_usd: 1 }
         })
       )
     );
 
-    expect(model.groups[0].best).toEqual([]);
+    expect(model.groups[0]).toMatchObject({ eligible: true, best: [] });
   });
 
   test.each([2, 3])(
@@ -2966,6 +3163,7 @@ describe('worker/compare-projection grouping and summary', () => {
           attempt_id: `${name}${index}`,
           bead_id: `${name}${index}`,
           model: name,
+          receipt_check: null,
           started_at: 0,
           finished_at: name === 'slow' ? 20 : 10,
           usage_segments: [{ model: name, usage: { input_tokens: 1 } }],
@@ -2975,15 +3173,55 @@ describe('worker/compare-projection grouping and summary', () => {
       )
     );
 
-    const model = projectAttempts(attempts, {}, { group_by: 'orchestration' });
+    const model = projectAttempts(attempts);
 
     expect(
-      model.groups.find((group) => group.name === 'fast · high')?.best
+      model.groups.find((group) => group.name === 'fast 직접 구현')?.best
     ).toEqual(['duration']);
     expect(
-      model.groups.find((group) => group.name === 'slow · high')?.best
+      model.groups.find((group) => group.name === 'slow 직접 구현')?.best
     ).toEqual([]);
   });
+
+  test.each([
+    [false, true],
+    [true, false]
+  ])(
+    'compares first reviews only without inferred verdicts: inferred=%s',
+    (with_inferred, compared) => {
+      const attempts = ['fast', 'slow'].flatMap((name) =>
+        Array.from({ length: 5 }, (_, index) =>
+          makeAttempt({
+            attempt_id: `${name}${index}`,
+            bead_id: `${name}${index}`,
+            model: name,
+            receipt_check: null,
+            usage_segments: [{ model: name }]
+          })
+        )
+      );
+      /** @type {Record<string, any>} */
+      const issues = {};
+      for (const attempt of attempts) {
+        const verdict = attempt.model === 'fast' ? 'APPROVE' : 'REVISE';
+        issues[attempt.bead_id] = makeIssue({
+          impl_review_first: `codex:b0/m0:${verdict}@${SHA}`
+        });
+      }
+      if (with_inferred) {
+        issues.fast0 = makeIssue({
+          impl_review_stats: { round: 1, blocking: 0, minor: 0 },
+          impl_review: `codex@${SHA}`
+        });
+      }
+
+      const model = projectAttempts(attempts, { issues });
+
+      const fast = model.groups.find((group) => group.name === 'fast 직접 구현');
+      expect(fast?.first_review.inferred).toBe(with_inferred ? 1 : 0);
+      expect(fast?.best.includes('first_review')).toBe(compared);
+    }
+  );
 
   test('removes obsolete main-table fields from the reply', () => {
     const model = projectAttempts([makeAttempt()]);
@@ -2995,7 +3233,7 @@ describe('worker/compare-projection grouping and summary', () => {
       'attempt',
       'representative'
     ]) {
-      expect(model.rows[0]).not.toHaveProperty(field);
+      expect(rowsOf(model)[0]).not.toHaveProperty(field);
     }
     for (const field of [
       'success_rate',
@@ -3036,7 +3274,7 @@ describe('worker/compare-projection collection', () => {
       { timeline_events: { 'UI-1': timeline.readTimeline('UI-1') } }
     );
     const rows = Object.fromEntries(
-      model.rows.map((row) => [row.attempt_id, row])
+      rowsOf(model).map((row) => [row.attempt_id, row])
     );
 
     expect(rows.first.problems.evidence.human).toEqual(['확인 필요']);
@@ -3141,9 +3379,9 @@ describe('worker/compare-projection collection', () => {
     });
     const model = buildCompareModel({ workspaces });
 
-    expect(model.rows).toHaveLength(1);
-    expect(model.rows[0].problems.human).toBe(true);
-    expect(model.rows[0].problems.evidence.human).toEqual([]);
+    expect(rowsOf(model)).toHaveLength(1);
+    expect(rowsOf(model)[0].problems.human).toBe(true);
+    expect(rowsOf(model)[0].problems.evidence.human).toEqual([]);
   });
 
   test.each(['missing', 'malformed'])(
@@ -3166,8 +3404,8 @@ describe('worker/compare-projection collection', () => {
         timeline_events: { 'UI-1': timeline.readTimeline('UI-1') }
       });
 
-      expect(model.rows[0].problems.human).toBe(true);
-      expect(model.rows[0].problems.evidence.human).toEqual([]);
+      expect(rowsOf(model)[0].problems.human).toBe(true);
+      expect(rowsOf(model)[0].problems.evidence.human).toEqual([]);
     }
   );
 
@@ -3258,14 +3496,14 @@ describe('worker/compare-projection collection', () => {
 
         if (failure === 'missing') {
           expect(model.warnings).toEqual([]);
-          expect(model.rows[0].preset).toMatchObject({
+          expect(rowsOf(model)[0].preset).toMatchObject({
             id: 'recorded',
             name: 'Recorded(삭제됨)'
           });
         } else {
           expect(model.warnings).toEqual(['preset_store_unreadable']);
-          expect(model.rows[0].preset).toBeNull();
-          expect(model.rows[0]).not.toHaveProperty('preset_candidates');
+          expect(rowsOf(model)[0].preset).toBeNull();
+          expect(rowsOf(model)[0]).not.toHaveProperty('preset_candidates');
         }
       } finally {
         runtime_spy.mockRestore();
@@ -3296,8 +3534,8 @@ describe('worker/compare-projection collection', () => {
       );
 
       expect(model.warnings).toEqual(['preset_store_unreadable']);
-      expect(model.rows[0].preset).toBeNull();
-      expect(model.rows[0]).not.toHaveProperty('preset_candidates');
+      expect(rowsOf(model)[0].preset).toBeNull();
+      expect(rowsOf(model)[0]).not.toHaveProperty('preset_candidates');
     } finally {
       runtime_spy.mockRestore();
     }
@@ -3325,14 +3563,14 @@ describe('worker/compare-projection collection', () => {
     );
 
     expect(prepareHistorical).toHaveBeenCalledTimes(1);
-    expect(model.rows).toHaveLength(1);
+    expect(rowsOf(model)).toHaveLength(1);
   });
 
-  test('keeps the recorded route ahead of a newer workspace route', async () => {
+  test('takes the current bead route ahead of session routes for the task', async () => {
     const prepareHistorical = vi.fn(async () => null);
 
     const model = await prepareCompareSnapshot(
-      { routes: ['spec_backed'] },
+      { routes: ['full_plan'] },
       {
         workspaces: [
           makeWorkspace({
@@ -3355,6 +3593,6 @@ describe('worker/compare-projection collection', () => {
     );
 
     expect(prepareHistorical).toHaveBeenCalledTimes(1);
-    expect(model.rows[0].route).toBe('spec_backed');
+    expect(model.tasks[0].route).toBe('full_plan');
   });
 });
