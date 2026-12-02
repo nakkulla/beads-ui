@@ -19323,6 +19323,87 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
   });
 });
 
+describe('worker/queue-store verify repair budget retirement', () => {
+  const BEAD = 'UI-session';
+  const PR_URL = 'https://github.com/o/r/pull/811';
+  const HEAD = 'a'.repeat(40);
+
+  /** @param {boolean} reserved */
+  function budgetStore(reserved) {
+    const file = path.join(tmp_state, 'verify-repair-budget.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        verify_repairs: {
+          [PR_URL]: {
+            bead_id: BEAD,
+            count: reserved ? 1 : 2,
+            reservation: reserved
+              ? {
+                  attempt_id: 'reserved',
+                  head_sha: HEAD,
+                  head_ref: BEAD,
+                  launched: false,
+                  hold: {
+                    head_sha: HEAD,
+                    reason: 'script_failed',
+                    class: 'pre_merge_hold',
+                    cause: 'verify_failure',
+                    at: 1
+                  }
+                }
+              : null
+          }
+        }
+      })
+    );
+    return createQueueStore({ filePathFor: () => file });
+  }
+
+  test('removes an idle session PR budget when its Bead is closed', () => {
+    const store = budgetStore(false);
+
+    const result = store.dropClosedRecords(WS, { [BEAD]: 'closed' });
+
+    expect(result.ok).toBe(true);
+    expect(store.snapshot(WS).verify_repairs[PR_URL]).toBeUndefined();
+  });
+
+  test('preserves an outstanding reservation when its Bead closes', () => {
+    const store = budgetStore(true);
+
+    store.dropClosedRecords(WS, { [BEAD]: 'closed' });
+
+    expect(store.snapshot(WS).verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: { attempt_id: 'reserved', launched: false }
+    });
+  });
+
+  test('keeps the budget when a scan omits the session PR', () => {
+    const store = budgetStore(false);
+
+    store.enqueueMergeAuto(WS, { entries: [], present_ids: [] });
+    store.dropClosedRecords(WS, {});
+
+    expect(store.snapshot(WS).verify_repairs[PR_URL]).toMatchObject({
+      count: 2
+    });
+  });
+
+  test('removes the idle budget for the exact closed PR', () => {
+    const store = budgetStore(false);
+
+    const result = store.dropClosedVerifyRepair(WS, {
+      bead_id: BEAD,
+      pr_url: PR_URL
+    });
+
+    expect(result.ok).toBe(true);
+    expect(store.snapshot(WS).verify_repairs[PR_URL]).toBeUndefined();
+  });
+});
+
 describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
   const HEAD = 'a'.repeat(40);
   const BASE = 'b'.repeat(40);

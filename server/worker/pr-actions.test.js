@@ -33,6 +33,7 @@ import { CLEANUP_STEPS, createPrActions } from './pr-actions.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
+import * as receiptCheck from './receipt-check.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import { queueFilePath } from './state-paths.js';
 
@@ -82,7 +83,7 @@ function prOf(over = {}) {
 /**
  * A queue store seeded with a `pr_wait` bead whose attempt records the PR.
  *
- * @param {{ cleanup_failed?: Record<string, any> }} [options]
+ * @param {{ cleanup_failed?: Record<string, any>, attempt_evidence?: Partial<Pick<import('./queue-store.js').Attempt, 'receipt_baseline'|'exec_values'|'delegation_sessions'>> }} [options]
  */
 function seedStore(options = {}) {
   const store = createQueueStore();
@@ -94,7 +95,8 @@ function seedStore(options = {}) {
       repo: REPO,
       target_base: 'main',
       base_oid: 'b'.repeat(40),
-      runner: 'claude'
+      runner: 'claude',
+      ...options.attempt_evidence
     }
   });
   store.updateAttempt(WS, {
@@ -7290,6 +7292,76 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
     expect(result.evidence.receipt.details[0]).toContain('impl_entry');
     expect(result.evidence.receipt.details[0]).toContain('user@');
     expect(result.evidence.receipt.details[1]).toContain('impl_dispatch');
+  });
+
+  test('checks a repaired head against the original implementation receipt evidence', async () => {
+    const store = seedStore({
+      attempt_evidence: {
+        receipt_baseline: {
+          exec_receipt: null,
+          impl_entry: null,
+          plan_approval: null,
+          workflow_mode_source: null,
+          impl_dispatch: null
+        },
+        exec_values: { impl_runtime: 'codex', impl_model: 'sol' },
+        delegation_sessions: [
+          {
+            launch_id: 'delegated-impl',
+            provider: 'codex',
+            role: 'implementation',
+            model: 'sol',
+            effort: null,
+            session_id: 'impl-session',
+            turn_id: 'impl-turn',
+            status: 'done',
+            started_at: 1,
+            completed_at: '1970-01-01T00:00:00.002Z',
+            last_event_at: 2
+          }
+        ]
+      }
+    });
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'verify-repair',
+        bead_id: BEAD,
+        status: 'done',
+        finished_at: 9_999,
+        conflict_resolution: true,
+        verify_repair: true
+      }
+    });
+    const head_sha = 'a'.repeat(40);
+    const env = makeActions({
+      store,
+      details: [prOf({ head_sha })],
+      bdMetadata: {
+        exec_receipt: `main:takeover@${head_sha}`,
+        impl_entry: `user@${'b'.repeat(40)}`
+      }
+    });
+    const check = vi.spyOn(receiptCheck, 'checkReceipts');
+
+    try {
+      const result = await env.actions.completionGate(BEAD);
+
+      expect(check).toHaveBeenCalledWith(
+        expect.objectContaining({
+          head: head_sha,
+          baseline: expect.objectContaining({ impl_entry: null }),
+          lineage: {
+            supported: true,
+            resolved_impl_model: 'sol',
+            sessions: [expect.objectContaining({ launch_id: 'delegated-impl' })]
+          }
+        })
+      );
+      expect(result.verdict.reason).toBe('receipt_unbacked:approval_forged');
+    } finally {
+      check.mockRestore();
+    }
   });
 
   test('carries no receipt evidence when the receipt backing is clean', async () => {

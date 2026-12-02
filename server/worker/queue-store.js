@@ -1463,6 +1463,7 @@ import {
 } from './exec-enums.js';
 import { failedEventWords } from './failure-class.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
+import { isImplementationSource } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 import {
@@ -2637,7 +2638,7 @@ export function laneHoldFacts(q) {
     if (typeof attempt.resumed_from === 'string' && attempt.resumed_from) {
       resumed_ids.add(attempt.resumed_from);
     }
-    if (isImplementationAttempt(attempt)) {
+    if (isImplementationSource(attempt)) {
       latest_implementation.set(attempt.bead_id, attempt);
     }
   }
@@ -15714,7 +15715,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         if (closed) {
-          repair.reservation = null;
+          delete next.verify_repairs[pr_url];
           return true;
         }
         const intent = next.completion_intents[repair.bead_id];
@@ -15732,6 +15733,21 @@ export function createQueueStore(options = {}) {
             automaticMergeEntry(repair.bead_id, head_sha, base_ref)
           );
         }
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_url: string }} input
+     */
+    dropClosedVerifyRepair(workspace, { bead_id, pr_url }) {
+      return applyUnconditional(workspace, (next) => {
+        const repair = next.verify_repairs[pr_url];
+        if (!repair || repair.bead_id !== bead_id || repair.reservation) {
+          return false;
+        }
+        delete next.verify_repairs[pr_url];
         return true;
       });
     },
@@ -16928,11 +16944,10 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Drop the admission records and the retired merge-click deploy records
-     * (`reconcile`, opaque since repo operations replaced it) of
-     * beads bd reads as `closed` (UI-26du). A closed bead is never dispatched
-     * or deployed again through them. A bead absent from `statuses` is left
-     * alone. No revision bump when nothing matched. Scheduler-owned (no CAS).
+     * Drop idle verify repair records, admission and legacy merge-click deploy
+     * records (`reconcile`) of beads bd reads as `closed` (UI-26du). A bead
+     * absent from `statuses` keeps its records. No revision bump when nothing
+     * matched. Scheduler-owned (no CAS).
      *
      * @param {string} workspace
      * @param {Record<string, string>} statuses - Bead id → bd status, from ONE
@@ -16959,6 +16974,12 @@ export function createQueueStore(options = {}) {
           }
           if (dropped && Object.keys(reconcile).length === 0) {
             delete legacy.reconcile;
+          }
+        }
+        for (const [pr_url, repair] of Object.entries(next.verify_repairs)) {
+          if (statuses[repair.bead_id] === 'closed' && !repair.reservation) {
+            delete next.verify_repairs[pr_url];
+            dropped = true;
           }
         }
         return dropped;

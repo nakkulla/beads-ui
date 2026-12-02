@@ -6384,6 +6384,43 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     });
   });
 
+  test.each([false, true])(
+    'resumes a refused base-only verify with the original hold authority (from_hold %s)',
+    async (from_hold) => {
+      const kick = vi.fn();
+      const refusal = vi.fn(async () => null);
+      const h = waitHarness({
+        store: await baseVerifyingStore({ base_op_id: null, from_hold }),
+        verifyRepair: { headRef: vi.fn(async () => 'UI-root'), refusal, kick }
+      });
+      h.startCompletionBaseVerify.mockResolvedValueOnce({
+        ok: false,
+        operation_id: '',
+        timeout_ms: 0
+      });
+
+      await coordinatorOver(h).reconcile();
+
+      const snapshot = h.store.snapshot(DRIVER_WS);
+      if (from_hold) {
+        expect(rootIntent(h)).toMatchObject({
+          phase: 'holding',
+          hold: {
+            reason: 'script_failed:대기 종료: base_verify_not_script_failed'
+          }
+        });
+        expect(refusal).not.toHaveBeenCalled();
+      } else {
+        expect(snapshot.verify_repairs[PR_URL]).toMatchObject({
+          count: 0,
+          reservation: { launched: false, head_ref: 'UI-root' }
+        });
+        expect(kick).toHaveBeenCalledOnce();
+        expect(h.hold).not.toHaveBeenCalled();
+      }
+    }
+  );
+
   test('leaves a running base-only verify to the operation ledger', async () => {
     const h = waitHarness({
       store: await baseVerifyingStore(

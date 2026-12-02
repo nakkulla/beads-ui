@@ -3804,12 +3804,7 @@ export function createCompletionActionDriver(deps) {
       wait.base_sha
     );
     if (started === null) {
-      endWaitInHold(
-        root_bead_id,
-        wait.from_hold === true
-          ? holdExitTail('base_verify_not_script_failed')
-          : null
-      );
+      await settleBaseVerify(root_bead_id, wait.head_sha, null, null);
       return;
     }
     if (

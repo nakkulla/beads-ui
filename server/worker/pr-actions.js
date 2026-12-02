@@ -1052,9 +1052,8 @@ export function createPrActions(deps) {
         !attempt ||
         attempt.bead_id !== bead_id ||
         attempt.external_conflict === true ||
-        // A review session carries no `receipt_baseline` (UI-hk74 §7), so
-        // letting one win "latest" would answer `null` here and skip every
-        // baseline-dependent forgery check the receipt gate exists to run.
+        // Verify repairs and review sessions do not record a receipt baseline.
+        attempt.verify_repair === true ||
         !isImplementationAttempt(attempt)
       ) {
         continue;

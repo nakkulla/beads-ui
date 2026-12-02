@@ -264,7 +264,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -541,18 +541,46 @@ export function createPrPoller(deps) {
       return { verify: null };
     }
     const pr = detail.data;
+    const repair = queue.verify_repairs?.[pr.url];
+    if (
+      pr.state === 'CLOSED' &&
+      pr.url === ref.url &&
+      repair?.bead_id === bead_id &&
+      !repair.reservation
+    ) {
+      deps.store.dropClosedVerifyRepair?.(workspace, {
+        bead_id,
+        pr_url: pr.url
+      });
+    }
     const session_row =
       external_row !== null ||
       queue.pr_wait.some((row) => row.bead_id === bead_id && row.external);
-    const session_base_sha =
-      session_row && queue.auto_merge
-        ? pr.base_ref &&
+    /** @type {string|null|undefined} */
+    let session_base_sha;
+    if (
+      session_row &&
+      queue.auto_merge &&
+      !queue.completion_intents?.[bead_id]
+    ) {
+      const prior = deps.observations.get(workspace, bead_id);
+      if (
+        prior?.pr?.url === pr.url &&
+        prior.pr.head_sha === pr.head_sha &&
+        prior.pr.base_ref === pr.base_ref &&
+        typeof prior.session_base_sha === 'string'
+      ) {
+        session_base_sha = prior.session_base_sha;
+      } else {
+        session_base_sha =
+          pr.base_ref &&
           pr.url === ref.url &&
           deps.gitRun &&
           (await prMatchesOrigin(deps.gh, repo, pr.url)) === true
-          ? await observedOriginBase(deps.gitRun, repo, pr.base_ref)
-          : null
-        : undefined;
+            ? await observedOriginBase(deps.gitRun, repo, pr.base_ref)
+            : null;
+      }
+    }
 
     const active_discard = Object.values(queue.discard_operations || {}).some(
       (operation) =>

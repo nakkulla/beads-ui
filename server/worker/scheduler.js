@@ -56,7 +56,6 @@ import {
   isUserPausedAttempt,
   isWithdrawnAttempt,
   sessionOwnerRefusal as judgeSessionOwnerRefusal,
-  latestImplementationAttempts,
   sessionGuardedAttempt,
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
@@ -146,6 +145,10 @@ import {
 } from './foreign-blocker-status.js';
 import { bindForeignTarget, readForeignTarget } from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
+import {
+  isImplementationSource,
+  latestImplementationSources
+} from './implementation-attempt.js';
 import {
   activeAccountOf,
   instructionsRestartEligibility,
@@ -4348,13 +4351,16 @@ export function createScheduler(deps) {
       Object.values(deps.store.snapshot(workspace).attempts || {})
     );
     const resumed_from = new Set(
-      attempts.map((attempt) => attempt?.resumed_from).filter(Boolean)
+      attempts
+        .filter((attempt) => attempt?.verify_repair !== true)
+        .map((attempt) => attempt?.resumed_from)
+        .filter(Boolean)
     );
     return attempts.filter((attempt) => {
       return (
         attempt.bead_id === bead_id &&
         attempt.repo === repo &&
-        isImplementationAttempt(attempt) &&
+        isImplementationSource(attempt) &&
         (attempt.status === 'failed' ||
           attempt.status === 'orphaned' ||
           attempt.status === 'paused' ||
@@ -10403,6 +10409,9 @@ export function createScheduler(deps) {
     if (attempt?.exec === 'session') {
       return typeof attempt.interactive?.gone_at === 'number';
     }
+    if (attempt?.verify_repair && attempt.pid == null) {
+      return true;
+    }
     const probePid = deps.probePid;
     if (typeof probePid !== 'function') {
       return false;
@@ -11518,9 +11527,6 @@ export function createScheduler(deps) {
           continue;
         }
         if (a.status !== 'running' || !isSchedulerOwned(a)) {
-          continue;
-        }
-        if (a.verify_repair && !a.pid) {
           continue;
         }
         if (
@@ -14215,7 +14221,7 @@ export function createScheduler(deps) {
     /** @type {Map<string, [string, any]>} */
     const latest = new Map();
     for (const [attempt_id, attempt] of Object.entries(q.attempts || {})) {
-      if (isImplementationAttempt(attempt)) {
+      if (isImplementationSource(attempt)) {
         latest.set(attempt.bead_id, [attempt_id, attempt]);
       }
     }
@@ -14531,7 +14537,7 @@ export function createScheduler(deps) {
       for (const [attempt_id, attempt] of Object.entries(current.attempts)) {
         if (
           attempt.bead_id === target.bead_id &&
-          isImplementationAttempt(attempt)
+          isImplementationSource(attempt)
         ) {
           latest_attempt = { attempt_id, attempt };
         }
@@ -16191,7 +16197,7 @@ export function createScheduler(deps) {
       return;
     }
     const q = deps.store.snapshot(workspace);
-    for (const attempt of latestImplementationAttempts(q.attempts).values()) {
+    for (const attempt of latestImplementationSources(q.attempts).values()) {
       const { attempt_id, bead_id, cause, cause_detail } = attempt;
       if (
         attempt.status !== 'failed' ||
@@ -16374,7 +16380,7 @@ export function createScheduler(deps) {
     ) {
       return;
     }
-    const attempts = latestImplementationAttempts(
+    const attempts = latestImplementationSources(
       deps.store.snapshot(workspace).attempts
     );
     for (const { attempt_id } of attempts.values()) {
@@ -16405,7 +16411,7 @@ export function createScheduler(deps) {
     }
     /** @type {number|null} */
     let earliest = null;
-    for (const attempt of latestImplementationAttempts(q.attempts).values()) {
+    for (const attempt of latestImplementationSources(q.attempts).values()) {
       if (!unheldProviderWaitCandidate(q, attempt)) {
         continue;
       }
@@ -16441,7 +16447,7 @@ export function createScheduler(deps) {
    */
   async function holdWaitingLeafLimits(workspace) {
     const q = deps.store.snapshot(workspace);
-    for (const attempt of latestImplementationAttempts(q.attempts).values()) {
+    for (const attempt of latestImplementationSources(q.attempts).values()) {
       if (!leafLimitSweepCandidate(q, attempt)) {
         continue;
       }
@@ -22243,7 +22249,7 @@ export function createScheduler(deps) {
     let source = null;
     let source_at = -1;
     for (const a of Object.values(q.attempts || {})) {
-      if (!a || a.bead_id !== bead_id || !isImplementationAttempt(a)) {
+      if (!isImplementationSource(a) || a.bead_id !== bead_id) {
         continue;
       }
       if (typeof a.session_id !== 'string' || a.session_id.length === 0) {
@@ -24459,11 +24465,13 @@ export function createScheduler(deps) {
             reason !== 'pr_observation_unavailable' &&
             reason !== 'bd_read_failed'
           ) {
+            settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
             deps.verifyRepair.hold(pr_url, repair, reason || 'PR 확인 실패');
           }
           continue;
         }
         if (pr.state !== 'OPEN' || pr.head_sha !== reservation.head_sha) {
+          settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
           if (
             deps.store.finishVerifyRepair(workspace, {
               pr_url,
@@ -25953,7 +25961,7 @@ export function createScheduler(deps) {
     let latest = null;
     for (const attempt of Object.values(q.attempts || {})) {
       const record = /** @type {any} */ (attempt);
-      if (record.bead_id !== bead_id || !isImplementationAttempt(record)) {
+      if (record.bead_id !== bead_id || !isImplementationSource(record)) {
         continue;
       }
       latest = record;

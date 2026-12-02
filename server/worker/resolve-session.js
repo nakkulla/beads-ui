@@ -29,7 +29,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION } from '../config.js';
 import {
@@ -53,6 +52,7 @@ import {
   foreignHandoffCauseOf,
   foreignHandoffReason
 } from './foreign-handoff.js';
+import { isImplementationSource } from './implementation-attempt.js';
 import { holdsHandoffReservation } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
@@ -215,7 +215,7 @@ export function landingDeployFailure(queue, bead_id) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record?.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record?.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -262,7 +262,7 @@ export function staleResidueFailure(queue, bead_id) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record?.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record?.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -835,7 +835,7 @@ export function failureRowIdentity(queue, bead_id) {
   let latest = null;
   for (const [attempt_id, attempt] of Object.entries(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record.bead_id === bead_id && isImplementationSource(record)) {
       latest = attempt_id;
     }
   }
@@ -1018,7 +1018,7 @@ function baseFailureContext(queue, bead_id, foreign) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -2173,8 +2173,7 @@ export function createFailureConversationLauncher(deps) {
         const record = /** @type {any} */ (value);
         if (
           record.bead_id === input.bead_id &&
-          isImplementationAttempt(record) &&
-          record.verify_repair !== true &&
+          isImplementationSource(record) &&
           queue.completion_intents?.[input.bead_id]?.session_pr !== true
         ) {
           attempt = record;

@@ -155,6 +155,7 @@ function makePoller(input = {}) {
   const store = {
     snapshot: () => queue,
     reconcileExternalPrWait: vi.fn(() => ({ ok: true })),
+    dropClosedVerifyRepair: vi.fn(() => ({ ok: true })),
     promoteMergedExternal: vi.fn((_workspace, values) => {
       if (
         queue.pr_wait.some(
@@ -1068,6 +1069,89 @@ describe('worker/pr-poller — external PR rows (UI-7agi §1)', () => {
       session_base_sha: BASE_SHA
     });
   });
+
+  test('reuses the base tip after polling the same session PR head again', async () => {
+    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: 0,
+      stdout:
+        args[0] === 'ls-remote' ? `${BASE_SHA}\trefs/heads/release\n` : '',
+      stderr: ''
+    }));
+    const { poller, observations } = makePoller({
+      queue: { ...queueOf({ pr_wait: [] }), auto_merge: true },
+      external: externalOf([{ bead_id: 'UI-1' }]),
+      originSlug: 'o/r',
+      gitRun,
+      detail: { state: 'ok', data: detailOf({ base_ref: 'release' }) }
+    });
+    await poller.tick();
+
+    await poller.tick();
+
+    expect(
+      gitRun.mock.calls.filter(([args]) => args[0] === 'ls-remote')
+    ).toHaveLength(1);
+    expect(observations.get('/ws', 'UI-1')?.session_base_sha).toBe(BASE_SHA);
+  });
+
+  test('skips the base-tip lookup for a session PR with a completion intent', async () => {
+    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: 1,
+      stdout: '',
+      stderr: args.join(' ')
+    }));
+    const { poller } = makePoller({
+      queue: {
+        ...queueOf({ pr_wait: [] }),
+        auto_merge: true,
+        completion_intents: { 'UI-1': { session_pr: true } }
+      },
+      external: externalOf([{ bead_id: 'UI-1' }]),
+      originSlug: 'o/r',
+      gitRun
+    });
+
+    await poller.tick();
+
+    expect(gitRun.mock.calls.some(([args]) => args[0] === 'ls-remote')).toBe(
+      false
+    );
+  });
+
+  test.each([
+    { same_pr: true, reserved: false, dropped: true },
+    { same_pr: false, reserved: false, dropped: false },
+    { same_pr: true, reserved: true, dropped: false }
+  ])(
+    'drops only the idle budget for the observed closed PR ($same_pr, $reserved)',
+    async ({ same_pr, reserved, dropped }) => {
+      const observed_url = same_pr ? PR_URL : 'https://github.com/o/r/pull/305';
+      const { poller, store } = makePoller({
+        queue: {
+          ...queueOf({ pr_wait: [] }),
+          verify_repairs: {
+            [observed_url]: {
+              bead_id: 'UI-1',
+              count: 2,
+              reservation: reserved ? { attempt_id: 'repair' } : null
+            }
+          }
+        },
+        external: externalOf([{ bead_id: 'UI-1' }]),
+        detail: {
+          state: 'ok',
+          data: detailOf({ url: observed_url, state: 'CLOSED' })
+        }
+      });
+
+      await poller.tick();
+
+      expect(store.dropClosedVerifyRepair.mock.calls).toEqual(
+        dropped ? [['/ws', { bead_id: 'UI-1', pr_url: PR_URL }]] : []
+      );
+    }
+  );
+
   test('reconciles an external row immediately after an OPEN observation', async () => {
     const { poller, store } = makePoller({
       queue: queueOf({ pr_wait: [] }),

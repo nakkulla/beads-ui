@@ -2,7 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { workerLabels } from '../../app/utils/worker-eligibility.js';
 import { runBdJsonProjected } from '../bd.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION, getConfig } from '../config.js';
@@ -15,6 +14,7 @@ import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { resolveSpecEvidence } from '../spec-id.js';
 import { fillSpecAuthoringEntry } from './direction-inquiry.js';
 import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
+import { latestImplementationSources } from './implementation-attempt.js';
 import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
@@ -60,7 +60,7 @@ function queuedIds(queue) {
  * @returns {SpecEvidence[]}
  */
 export function specAuthoringEvidence(workspace, queue) {
-  const latest = latestImplementationAttempts(queue.attempts || {});
+  const latest = latestImplementationSources(queue.attempts || {});
   /** @type {SpecEvidence[]} */
   const evidence = [];
   for (const bead_id of queuedIds(queue)) {

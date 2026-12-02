@@ -7,7 +7,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { debug } from '../logging.js';
 import { discardOperationActive } from './discard-phase.js';
 import {
@@ -17,6 +16,7 @@ import {
   foreignTargetFromMetadata,
   parsePrUrlStrict
 } from './foreign-target.js';
+import { isImplementationSource } from './implementation-attempt.js';
 import { resolvePrRef } from './pr-poller.js';
 import { archiveDiscardSource } from './recovery-archive.js';
 import { createRevertBuilder } from './revert-builder.js';
@@ -328,9 +328,7 @@ export function createDiscardCoordinator(deps, options = {}) {
     // one take the "last attempt" slot would point the rollback at the
     // reviewer's session instead of the work being discarded.
     const bead_attempts = beadAttempts(queue, bead_id);
-    const attempts = bead_attempts.filter((attempt) =>
-      isImplementationAttempt(attempt)
-    );
+    const attempts = bead_attempts.filter(isImplementationSource);
     const attempt = attempt_id
       ? attempts.find(
           (candidate) =>
