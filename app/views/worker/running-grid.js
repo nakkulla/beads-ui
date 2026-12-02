@@ -222,7 +222,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {import('./activity-label.js').Activity|null} [last_activity] -
  * 이 attempt의 마지막 비-thinking 전사 한 줄 (UI-4tud §4.3). 타일이 직접 싣는다 —
  * 조립이 타일 밖 `Map`으로 같은 재료를 두 번 나르지 않는다.
- * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
+ * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
  * 위임 leg. 끝난 것은 접혀 한 칩이 된다.
  * @property {{ chip_key: string, content: import('../chip-popover.js').ChipPopoverContent }|null} [chip_popover] -
  * 이 타일에서 열려 있는 판정 칩 사유 팝업 (UI-8x90 §4.5). 슬롯 5 줄이 싣는다.
@@ -1238,7 +1238,7 @@ function failureDetailTemplate(failure, material, now) {
  * @property {string} [root_dir] - The badge's tooltip.
  * @property {import('./activity-label.js').Activity|null} [last_activity] -
  * The attempt's last non-thinking transcript line (§9.3).
- * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
+ * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
  * Delegation legs; only the unfinished ones are spelled out.
  * @property {import('./lanes.js').DependencyChips|null} [dependency_chips] -
  * 의존·겹침 칩 (§5.1). 실행중 타일도 `⛓ blocked` · `⧉ 겹침` · `scope 없음`을
@@ -1380,8 +1380,9 @@ function monitorTileBody(monitor, now, paused, session = null) {
 
 /** @param {any} leg - One visible delegation. */
 function legUsageText(leg) {
-  const codex_total =
-    (leg?.native || leg?.runtime === 'codex') && leg?.usage
+  const input_output_total =
+    (leg?.native || leg?.runtime === 'codex' || leg?.runtime === 'agy') &&
+    leg?.usage
       ? Number.isFinite(leg.usage.total_tokens)
         ? leg.usage.total_tokens
         : Number.isFinite(leg.usage.input_tokens) ||
@@ -1395,8 +1396,8 @@ function legUsageText(leg) {
           : null
       : null;
   const tokens =
-    codex_total !== null
-      ? `τ ${codex_total.toLocaleString('en-US')}`
+    input_output_total !== null
+      ? `τ ${input_output_total.toLocaleString('en-US')}`
       : formatUsageTotalWithCost(leg?.usage);
   const price =
     typeof leg?.price_usd === 'number' && Number.isFinite(leg.price_usd)
