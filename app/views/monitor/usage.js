@@ -40,7 +40,7 @@ export function tokenTotalTooltip(range_label) {
  *
  * @param {Array<Pick<LaneItem, 'usage'>>} done_items - period-filtered 완료
  * 아이템 (`buildLanes()`가 이미 각 항목에 `sumAttemptUsage()` 결과를 실어 둔다).
- * @returns {string|Array<{ provider: 'claude'|'codex', label: string, tooltip: string }>|null}
+ * @returns {string|Array<{ provider: 'claude'|'codex'|'agy', label: string, tooltip: string }>|null}
  */
 export function crossRepoTokenTotal(done_items) {
   /** @type {import('../../utils/token-usage.js').UsageProjection[]} */

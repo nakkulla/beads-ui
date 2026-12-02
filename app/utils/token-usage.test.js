@@ -1,9 +1,20 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
 import { describe, expect, test } from 'vitest';
+import agy_fixture from '../../server/worker/__fixtures__/agy-result-usage.json' with { type: 'json' };
 import { resolveCatalog } from '../../server/worker/runner-catalog.js';
+import { liftUsage } from '../../server/worker/runner/agy.js';
 import {
   foldCodexAttemptUsage,
   foldSessionObservation
 } from '../../server/worker/session-observation.js';
+import { usageReceiptInboxDir } from '../../server/worker/state-paths.js';
+import {
+  ensureUsageReceiptInbox,
+  readAttemptUsageReceipts
+} from '../../server/worker/usage-receipts.js';
 import {
   costDetailLines,
   formatCost,
@@ -1716,4 +1727,117 @@ describe('leg pricing and partial-cost display (preset-compare §1.3)', () => {
       'price_basis'
     );
   });
+});
+
+test('projects a real agy result receipt into the agy subtotal', () => {
+  const { receipt, result } = agy_fixture;
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-agy-usage-'));
+  const prior_state_home = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = workspace;
+  try {
+    expect(ensureUsageReceiptInbox(workspace, receipt.attempt_id).ok).toBe(
+      true
+    );
+    const inbox = usageReceiptInboxDir(workspace, receipt.attempt_id);
+    fs.writeFileSync(
+      path.join(inbox, `${receipt.receipt_id}.json`),
+      JSON.stringify(receipt),
+      { mode: 0o600 }
+    );
+    const { legs } = readAttemptUsageReceipts(workspace, receipt.attempt_id);
+    expect(legs).toHaveLength(1);
+
+    const projection = projectAttemptUsage({
+      runner: 'claude',
+      usage_legs: legs
+    });
+
+    expect(projection?.providers.agy?.subtotal).toBe(result.usage.total_tokens);
+    expect(projection?.roles['review-consult']?.agy?.subtotal).toBe(
+      result.usage.total_tokens
+    );
+  } finally {
+    if (prior_state_home === undefined) {
+      delete process.env.XDG_STATE_HOME;
+    } else {
+      process.env.XDG_STATE_HOME = prior_state_home;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test.each(['attempt', 'segment'])(
+  'classifies agy usage from the stream fixture as an agy %s',
+  (source) => {
+    const lines = fs
+      .readFileSync(
+        'server/worker/__fixtures__/agy-stream-subagent.jsonl',
+        'utf8'
+      )
+      .split('\n');
+    const usage = liftUsage(JSON.parse(lines[30]))?.usage;
+    const attempt = {
+      runner: 'agy',
+      model: 'gemini-4-neon-high',
+      ...(source === 'attempt'
+        ? { usage }
+        : { usage_segments: [{ usage, model: 'gemini-4-neon-high' }] })
+    };
+
+    const badges = providerUsageBadges(projectAttemptUsage(attempt));
+
+    expect(badges).toEqual([
+      expect.objectContaining({
+        provider: 'agy',
+        label: 'agy τ 26.6k · 단가 없음'
+      })
+    ]);
+    expect(badges[0].tooltip).toContain('총 26,638');
+    expect(badges[0].tooltip).toContain(
+      '입력 25,672 · 출력 966 · 캐시읽기 50,414 · 추론출력 789'
+    );
+    expect(badges[0].tooltip).not.toMatch(/캐시생성|캐시쓰기|0원|\$0\.00/);
+  }
+);
+
+test('keeps total-only agy usage in the observed subtotal', () => {
+  const attempt = { runner: 'agy', usage: { total_tokens: 123 } };
+
+  const projection = projectAttemptUsage(attempt);
+
+  expect(projection?.providers.agy?.subtotal).toBe(123);
+});
+
+test('merges agy usage in provider order and omits an unobserved agy provider', () => {
+  const claude = projectAttemptUsage({
+    runner: 'claude',
+    usage: { input_tokens: 2 }
+  });
+  const codex = projectAttemptUsage({
+    runner: 'codex',
+    usage: { input_tokens: 3 }
+  });
+  const agy = projectAttemptUsage({
+    runner: 'agy',
+    usage: { input_tokens: 4 }
+  });
+  const unobserved = projectAttemptUsage({ runner: 'agy', usage_legs: [] });
+
+  const badges = providerUsageBadges(
+    mergeUsageProjections([agy, claude, codex, agy])
+  );
+  const without_agy = providerUsageBadges(
+    mergeUsageProjections([claude, codex, unobserved])
+  );
+
+  expect(badges.map(({ provider }) => provider)).toEqual([
+    'claude',
+    'codex',
+    'agy'
+  ]);
+  expect(badges[2].label).toBe('agy τ 8 · 단가 없음');
+  expect(without_agy.map(({ provider }) => provider)).toEqual([
+    'claude',
+    'codex'
+  ]);
 });

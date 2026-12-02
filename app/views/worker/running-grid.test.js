@@ -1204,6 +1204,37 @@ describe('running tile with the monitor overlay (UI-eey2 §7)', () => {
     expect(tile).toContain('완료된 위임: review-consult · codex');
   });
 
+  test('renders the input and output subtotal for a completed agy delegation', () => {
+    const mount = document.createElement('div');
+
+    render(
+      runningTile(tileInput(), 5000, null, {
+        monitor: {
+          ...monitor,
+          legs: [
+            {
+              label: 'review-consult · agy',
+              runtime: 'agy',
+              state: 'done',
+              usage: {
+                input_tokens: 181227,
+                output_tokens: 35392,
+                cache_read_input_tokens: 2303423,
+                reasoning_output_tokens: 31368,
+                cache_creation_input_tokens: 0
+              }
+            }
+          ]
+        }
+      }),
+      mount
+    );
+
+    expect(
+      mount.querySelector('.rtile__delegation-details li')?.textContent
+    ).toBe('review-consult · agy · τ 216,619');
+  });
+
   test('hides the codex-runner forwarder leg behind its codex session', () => {
     const tile = shape(
       runningTile(tileInput(), 5000, null, {
@@ -1467,6 +1498,25 @@ describe('session tile (UI-yrzu §6)', () => {
     );
     expect(tile.querySelectorAll('.rtile__usage-scope')).toHaveLength(0);
     expect(tile.textContent).not.toContain('현재 대화 기준');
+  });
+
+  test('renders agy usage in the shared running tile badge', () => {
+    const tile = renderSession({
+      usage: {
+        providers: {
+          agy: {
+            subtotal: 42,
+            breakdown: { output_tokens: 42 },
+            unpriced_leg_count: 1
+          }
+        },
+        roles: {}
+      }
+    });
+
+    expect(tile.querySelector('.worker-usage')?.textContent?.trim()).toBe(
+      'agy τ 42 · 단가 없음'
+    );
   });
 
   test('keeps the bead id and the detail click contract of every other tile', () => {

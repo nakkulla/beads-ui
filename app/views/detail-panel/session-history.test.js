@@ -1595,3 +1595,42 @@ describe('session-history native Codex children (UI-mn5u §6.4)', () => {
     });
   });
 });
+
+test.each(['implementation', 'review-consult'])(
+  'renders separate Codex and agy delegation rows for %s',
+  (role) => {
+    const attempt = {
+      attempt_id: 'outer',
+      runner: 'claude',
+      usage_legs: [
+        {
+          role,
+          provider: 'codex',
+          receipt_id: 'codex-receipt',
+          usage: { input_tokens: 12 }
+        },
+        {
+          role,
+          provider: 'agy',
+          receipt_id: 'agy-receipt',
+          usage: { input_tokens: 34, cache_read_input_tokens: 900 }
+        }
+      ]
+    };
+
+    const host = mount(sessionHistoryTemplate([attempt]));
+
+    const badgeTexts = (/** @type {string} */ selector) =>
+      Array.from(host.querySelectorAll(selector), (el) =>
+        el.textContent?.trim()
+      );
+    expect(badgeTexts('.detail-session .detail-session__usage')).toEqual([
+      'Codex τ 12 · 단가 없음',
+      'agy τ 34 · 단가 없음'
+    ]);
+    expect(badgeTexts('.detail-session__leg .detail-session__usage')).toEqual([
+      'Codex τ 12',
+      'agy τ 34'
+    ]);
+  }
+);

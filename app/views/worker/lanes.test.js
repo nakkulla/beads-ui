@@ -2518,6 +2518,25 @@ describe('merge progress row', () => {
 });
 
 describe('done lane row', () => {
+  test('renders an agy usage badge on a done row', () => {
+    const row = renderRow({
+      usage: {
+        providers: {
+          agy: {
+            subtotal: 42,
+            breakdown: { output_tokens: 42 },
+            unpriced_leg_count: 1
+          }
+        },
+        roles: {}
+      }
+    });
+
+    expect(row.querySelector('.worker-usage')?.textContent?.trim()).toBe(
+      'agy τ 42 · 단가 없음'
+    );
+  });
+
   test('renders separate Claude and Codex usage badges without a grand total', () => {
     const row = renderRow({
       usage: {

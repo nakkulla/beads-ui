@@ -631,7 +631,7 @@ export function occupantRowInput(occupant, lane, group) {
  * @property {LaneMergeQueue} merge - 순차 머지 큐의 위치·해소·이어하기·권한과
  * 드라이버의 라이브 기억 (UI-5v7d). 두 탭의 PR 대기 줄 공유 투영이 읽는다
  * (UI-f2sy §4).
- * @property {string|Array<{ provider: 'claude'|'codex', label: string, tooltip: string }>|null} token_total
+ * @property {string|Array<{ provider: 'claude'|'codex'|'agy', label: string, tooltip: string }>|null} token_total
  * - 이 레포 완료 레인의 토큰 합계. 아무 행도 보고하지 않았으면 `null`이다.
  * @property {Array<Record<string, any>>} cleanup_failures - durable 정리 실패
  * 기록 (worker-phase2 §6). 각 기록의 `pair`는 타임라인이 그리는 짝의
@@ -2745,7 +2745,7 @@ export function resolvesConflict(attempt, attempt_by_id) {
  * 다른 사실이므로, 아무 행도 보고하지 않았으면 `null`이다.
  *
  * @param {LaneItem[]} rows
- * @returns {string|Array<{ provider: 'claude'|'codex', label: string, tooltip: string }>|null}
+ * @returns {string|Array<{ provider: 'claude'|'codex'|'agy', label: string, tooltip: string }>|null}
  */
 function doneTokenTotal(rows) {
   /** @type {Record<string, number>} */
