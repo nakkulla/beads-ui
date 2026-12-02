@@ -56,7 +56,7 @@ import { getWorkerRuntime } from './runtime.js';
  *   observedAt?: (bead_id: string) => number|null,
  *   candidates?: (workspace: string, queue: Record<string, unknown>, verify_policy: { declaration_state: 'present'|'absent'|'invalid', base_sha: string|null }) => Array<{ bead_id: string, external: boolean, repairable?: boolean }>,
  *   lane?: (workspace: string, queue: Record<string, unknown>) => Array<{ bead_id: string, external: boolean }>,
- *   completionSeed?: (workspace: string, queue: Record<string, unknown>, bead_id: string) => { source_attempt_id: string, target_base: string, subject: any }|null,
+ *   completionSeed?: typeof completionIntentSeed,
  *   foreignCleared?: (bead_id: string) => boolean,
  *   notifyChanged?: (workspace: string) => void,
  *   kick?: () => unknown,
@@ -146,7 +146,11 @@ export function createAutoMerge(deps) {
   function enroll(input = {}) {
     const snapshot = /** @type {any} */ (deps.store.snapshot(workspace));
     const rows = lane(workspace, snapshot);
-    const overlaid = { ...snapshot, pr_wait: rows };
+    const overlaid = {
+      ...snapshot,
+      pr_wait: rows,
+      verify_repairs: snapshot.verify_repairs
+    };
     /** @type {{ declaration_state: 'present'|'absent'|'invalid', base_sha: string|null, error?: string }} */
     let verify_policy = { declaration_state: 'invalid', base_sha: null };
     try {
@@ -160,7 +164,7 @@ export function createAutoMerge(deps) {
         error: err instanceof Error ? err.message : String(err)
       };
     }
-    /** @type {Array<{ bead_id: string, external: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: { source_attempt_id: string, target_base: string, subject: any } }>} */
+    /** @type {Array<{ bead_id: string, external: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: NonNullable<ReturnType<typeof completionIntentSeed>> }>} */
     const entries = [];
     for (const c of candidates(workspace, overlaid, verify_policy)) {
       const head_sha = headSha(c.bead_id);
@@ -170,18 +174,28 @@ export function createAutoMerge(deps) {
         // observation instead of being queued on a guess.
         continue;
       }
-      if (c.external !== true && snapshot.auto_merge === true) {
-        const completion = completionSeed(workspace, snapshot, c.bead_id);
-        if (!completion) {
+      if (snapshot.auto_merge === true) {
+        const completion = completionSeed(
+          workspace,
+          snapshot,
+          c.bead_id,
+          c.external
+        );
+        if (completion) {
+          entries.push({
+            ...c,
+            head_sha,
+            completion,
+            ...(foreignCleared(c.bead_id) ? { foreign_rearm: true } : {})
+          });
           continue;
         }
-        entries.push({
-          ...c,
-          head_sha,
-          completion,
-          ...(foreignCleared(c.bead_id) ? { foreign_rearm: true } : {})
-        });
-        continue;
+        if (
+          !c.external ||
+          !getWorkerRuntime().prObservations.get(workspace, c.bead_id)?.foreign
+        ) {
+          continue;
+        }
       }
       const target_base = baseRef(c.bead_id);
       const observed_at = observedAt(c.bead_id);

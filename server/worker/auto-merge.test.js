@@ -127,6 +127,84 @@ function enroller(store, input = {}) {
 }
 
 describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
+  test.each([
+    {
+      on: true,
+      observed_base: 'b'.repeat(40),
+      foreign: false,
+      queued: 1,
+      intent: true
+    },
+    { on: true, observed_base: null, foreign: false, queued: 0, intent: false },
+    {
+      on: false,
+      observed_base: 'b'.repeat(40),
+      foreign: false,
+      queued: 1,
+      intent: false
+    },
+    { on: true, observed_base: null, foreign: true, queued: 1, intent: false }
+  ])(
+    'enrolls a session PR with base $observed_base, auto merge $on and foreign $foreign',
+    ({ on, observed_base, foreign, queued, intent }) => {
+      const file = path.join(tmp_state, 'queue.json');
+      const store = createQueueStore({ filePathFor: () => file });
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on
+      });
+      const bead_id = 'UI-session-intake';
+      const pr_url = 'https://github.com/o/r/pull/981';
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 981,
+          url: pr_url,
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: bead_id,
+          head_sha: HEAD,
+          base_ref: 'release'
+        },
+        foreign: foreign
+          ? {
+              slug: 'o/r',
+              repo_name: 'r',
+              base: 'release',
+              path: '/foreign',
+              handoff: null,
+              base_sha: null,
+              verify_declared: false
+            }
+          : null,
+        session_base_sha: observed_base
+      });
+      const lane = () => [{ bead_id, external: true }];
+      const auto = createAutoMerge({
+        workspace: WS,
+        store,
+        lane,
+        candidates: lane,
+        verifyState: () => verifyPolicy('absent')
+      });
+
+      const result = auto.enroll();
+      const saved = createQueueStore({ filePathFor: () => file }).snapshot(WS);
+
+      expect(result.queued).toBe(queued);
+      expect(saved.attempts).toEqual({});
+      if (intent) {
+        expect(saved.completion_intents[bead_id]).toMatchObject({
+          session_pr: true,
+          target_base: 'release',
+          subject: { pr_url, base_sha: observed_base, head_sha: HEAD }
+        });
+      } else {
+        expect(saved.completion_intents[bead_id]).toBeUndefined();
+      }
+    }
+  );
+
   test('queues the eligible rows and wakes the driver', () => {
     const store = park(createQueueStore(), ['UI-1']);
     const { auto, notifyChanged, kick } = enroller(store);

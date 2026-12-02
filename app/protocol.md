@@ -484,6 +484,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   no entry means label truth is unknown (not an empty array), including when an
   older server omits the whole key. It is UI projection only and never Worker
   scheduler authority.
+- An unattended pre-merge verification repair attempt carries
+  `verify_repair: true` and uses the existing `conflict_resolution` card. A
+  completion intent for a session-delivered PR carries `session_pr: true`.
 - `interactive_sessions` is a record keyed by `<bead_id>:<kind>`, where `kind`
   is `resolve`, `inquiry` or `external_resume`. Each live session carries its
   `bead_id`, `kind`, `provider`, nullable `session_id`, `mode`, `source`,

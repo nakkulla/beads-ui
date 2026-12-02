@@ -76,6 +76,7 @@ import {
   classifyGithubFailure,
   isTransientGithubFailure
 } from './gh.js';
+import { sessionCompletionSeed } from './merge-candidates.js';
 import {
   createAncestryProbe,
   evaluateMergeGate,
@@ -83,7 +84,11 @@ import {
 } from './merge-gate.js';
 import { endGithubHold, queuedGithubHold } from './merge-queue.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
-import { resolvePrRef } from './pr-poller.js';
+import {
+  observedOriginBase,
+  prMatchesOrigin,
+  resolvePrRef
+} from './pr-poller.js';
 import {
   checkReceipts,
   receiptDefaultsFrom,
@@ -714,10 +719,12 @@ export function createPrActions(deps) {
    *
    * @param {Queue} q
    * @param {string} bead_id
+   * @param {boolean} [closed_cleanup]
    * @returns {Promise<{ ok: true, external: false }|{ ok: true, external: true, pr_url: string, metadata: Record<string, any> }|{ ok: false, reason: string }>}
    */
-  async function laneMembership(q, bead_id) {
-    if (inPrWait(q, bead_id)) {
+  async function laneMembership(q, bead_id, closed_cleanup = false) {
+    const intent = q.completion_intents?.[bead_id];
+    if (inPrWait(q, bead_id) && !intent?.session_pr) {
       return { ok: true, external: false };
     }
     // The registry drops a bead for as long as ANY non-terminal attempt of its
@@ -730,7 +737,7 @@ export function createPrActions(deps) {
     // below exactly as for a registry hit, so nothing is admitted on the
     // queue's word alone.
     const in_registry = !!external && !!external.get(workspace, bead_id);
-    if (!in_registry && !inMergeQueue(q, bead_id)) {
+    if (!in_registry && !inMergeQueue(q, bead_id) && !intent?.session_pr) {
       return { ok: false, reason: 'not_in_pr_wait' };
     }
     if (typeof deps.bd.readIssue !== 'function') {
@@ -744,7 +751,10 @@ export function createPrActions(deps) {
       log('external lane re-read failed for %s: %o', bead_id, err);
       return { ok: false, reason: 'bd_read_failed' };
     }
-    if (issue.status !== 'resolved') {
+    if (
+      issue.status !== 'resolved' &&
+      !(closed_cleanup && issue.status === 'closed')
+    ) {
       return { ok: false, reason: 'not_resolved' };
     }
     const md = issue.metadata;
@@ -761,6 +771,110 @@ export function createPrActions(deps) {
       pr_url,
       metadata: /** @type {Record<string, any>} */ (md)
     };
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @param {Record<string, any>|null} [metadata]
+   */
+  async function sameRepositoryPr(bead_id, pr_url, metadata = null) {
+    const foreign = await foreignTargetFor(bead_id, pr_url, metadata);
+    return (
+      foreign.state === 'none' &&
+      (await prMatchesOrigin(deps.gh, repo, pr_url)) === true
+    );
+  }
+
+  /** @param {string} bead_id */
+  async function legacySessionSeed(bead_id) {
+    const member = await laneMembership(
+      deps.store.snapshot(workspace),
+      bead_id
+    );
+    if (
+      !member.ok ||
+      !member.external ||
+      !(await sameRepositoryPr(bead_id, member.pr_url, member.metadata))
+    ) {
+      return null;
+    }
+    const pr = deps.observations.get(workspace, bead_id)?.pr;
+    if (!pr || pr.url !== member.pr_url || !pr.base_ref) {
+      return null;
+    }
+    return sessionCompletionSeed(
+      bead_id,
+      pr,
+      await observedOriginBase(deps.gitRun, repo, pr.base_ref)
+    );
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   */
+  async function readVerifyRepairPr(bead_id, pr_url) {
+    const member = await laneMembership(
+      deps.store.snapshot(workspace),
+      bead_id
+    );
+    if (!member.ok) {
+      return { pr: null, reason: member.reason };
+    }
+    if (
+      (member.external && member.pr_url !== pr_url) ||
+      (!member.external &&
+        resolvePrRef(deps.store.snapshot(workspace), bead_id)?.url !==
+          pr_url) ||
+      !(await sameRepositoryPr(
+        bead_id,
+        pr_url,
+        member.external ? member.metadata : null
+      ))
+    ) {
+      return { pr: null, reason: 'pr_repo_foreign_or_changed' };
+    }
+    const number = parsePrNumber(pr_url);
+    if (number === null) {
+      return { pr: null, reason: 'pr_ref_unknown' };
+    }
+    const detail = await deps.gh.prDetail(repo, number);
+    return detail.state === 'ok' && detail.data.url === pr_url
+      ? { pr: detail.data, reason: null }
+      : { pr: null, reason: 'pr_observation_unavailable' };
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {PrDetail} pr
+   */
+  function promoteCompletionSessionPr(bead_id, pr) {
+    const sha = authoritativeMergeSha(pr);
+    const q = deps.store.snapshot(workspace);
+    const row = q.pr_wait.find(
+      (
+        /** @type {{ bead_id: string, external?: boolean, pr_url?: string }} */ entry
+      ) => entry.bead_id === bead_id
+    );
+    if (
+      sha &&
+      row?.external &&
+      row.pr_url === pr.url &&
+      q.completion_intents[bead_id]?.subject.merged_sha === sha
+    ) {
+      return true;
+    }
+    return (
+      sha !== null &&
+      deps.store.promoteMergedExternal(workspace, {
+        bead_id,
+        merge_sha: sha,
+        head_ref: pr.head_ref,
+        pr_url: pr.url,
+        link_completion: true
+      }).ok
+    );
   }
 
   /**
@@ -798,7 +912,11 @@ export function createPrActions(deps) {
       if (!a || a.bead_id !== bead_id || typeof a.target_base !== 'string') {
         continue;
       }
-      if (a.external_conflict === true || !isImplementationAttempt(a)) {
+      if (
+        a.external_conflict === true ||
+        a.verify_repair === true ||
+        !isImplementationAttempt(a)
+      ) {
         continue;
       }
       const at = typeof a.finished_at === 'number' ? a.finished_at : 0;
@@ -934,9 +1052,8 @@ export function createPrActions(deps) {
         !attempt ||
         attempt.bead_id !== bead_id ||
         attempt.external_conflict === true ||
-        // A review session carries no `receipt_baseline` (UI-hk74 §7), so
-        // letting one win "latest" would answer `null` here and skip every
-        // baseline-dependent forgery check the receipt gate exists to run.
+        // Verify repairs and review sessions do not record a receipt baseline.
+        attempt.verify_repair === true ||
         !isImplementationAttempt(attempt)
       ) {
         continue;
@@ -1868,29 +1985,55 @@ export function createPrActions(deps) {
     if (!member.ok) {
       return { ok: false, reason: member.reason };
     }
-    if (member.external === true) {
-      return { ok: false, reason: 'external_completion_unsupported' };
-    }
+    const intent = q.completion_intents?.[bead_id];
     // A pinned foreign PR runs the SAME saga with its target as the authority
     // (UI-k467 §3.4): the foreign gate (detection, bound checkout, the three
     // `foreign_handoff` causes, target `[verify]`) replaces the workspace base
     // resolution, so a verify failure lands as the same `pre_merge_hold`.
-    const foreign = await foreignTargetFor(bead_id);
+    const foreign = await foreignTargetFor(
+      bead_id,
+      member.external ? member.pr_url : null,
+      member.external ? member.metadata : null
+    );
     if (foreign.state === 'invalid') {
       return { ok: false, reason: foreign.reason };
     }
-    const ref = resolvePrRef(q, bead_id, null);
+    if (
+      member.external &&
+      (!intent?.session_pr ||
+        intent.subject.pr_url !== member.pr_url ||
+        foreign.state !== 'none' ||
+        (await prMatchesOrigin(deps.gh, repo, member.pr_url)) !== true)
+    ) {
+      return { ok: false, reason: 'external_completion_unsupported' };
+    }
+    const ref = member.external
+      ? { number: parsePrNumber(member.pr_url), url: member.pr_url }
+      : resolvePrRef(q, bead_id, null);
     if (!ref || typeof ref.number !== 'number') {
       return { ok: false, reason: 'pr_ref_unknown' };
     }
     const judged =
       foreign.state === 'ok'
-        ? await foreignCompletionAuthority(bead_id, foreign.target, ref)
+        ? await foreignCompletionAuthority(bead_id, foreign.target, {
+            ...ref,
+            number: ref.number
+          })
         : await workspaceCompletionAuthority(q, bead_id, ref.number);
     if (!judged.ok) {
       return judged;
     }
     const { gated, authority } = judged;
+    if (member.external && gated.pr.url !== ref.url) {
+      return { ok: false, reason: 'completion_pr_changed' };
+    }
+    if (
+      member.external &&
+      gated.pr.state === 'MERGED' &&
+      !promoteCompletionSessionPr(bead_id, gated.pr)
+    ) {
+      return { ok: false, reason: 'external_deployment_promote_failed' };
+    }
     const entry = deps.observations.get(workspace, bead_id);
     const verify = entry?.verify;
     return {
@@ -1900,6 +2043,7 @@ export function createPrActions(deps) {
       authority_unreadable: gated.authority_unreadable === true,
       target_base: authority.target_base,
       base_sha: authority.base_sha,
+      head_ref: gated.pr.head_ref || null,
       subject: {
         role,
         bead_id,
@@ -1924,6 +2068,7 @@ export function createPrActions(deps) {
           ? {
               verify: {
                 head_sha: verify.head_sha,
+                operation_id: verify.operation_id,
                 ok: verify.ok,
                 reason: verify.reason,
                 ...(typeof verify.output_tail === 'string'
@@ -2945,6 +3090,26 @@ export function createPrActions(deps) {
             settled?.state !== 'succeeded' ||
             settled.effective_base_sha !== effective_base_sha.toLowerCase()
           ) {
+            const receipt_operation_id =
+              refs.verify_operation_id ||
+              (q.completion_intents?.[bead_id]?.session_pr
+                ? Object.entries(q.repo_operations).find(
+                    ([, op]) =>
+                      op.kind === 'verify' &&
+                      op.state === 'succeeded' &&
+                      op.repo_id === repo &&
+                      op.target_base === target_base &&
+                      op.effective_base_sha ===
+                        effective_base_sha?.toLowerCase() &&
+                      op.verify_head_shas.includes(
+                        verified_head_sha.toLowerCase()
+                      ) &&
+                      op.subjects.some(
+                        (/** @type {{ bead_id: string }} */ subject) =>
+                          subject.bead_id === bead_id
+                      )
+                  )?.[0]
+                : null);
             const verified = await repo_operations.ensureVerify({
               repo,
               origin: 'origin',
@@ -2955,7 +3120,7 @@ export function createPrActions(deps) {
               bead_id,
               pr_number: parsePrNumber(pr_url || '') || 0,
               script_path: verify_policy.verify_script_path,
-              receipt_operation_id: refs.verify_operation_id || null,
+              receipt_operation_id: receipt_operation_id || null,
               retry_chain: true,
               ...(retry_authorized
                 ? {
@@ -3978,6 +4143,17 @@ export function createPrActions(deps) {
         return refuse(member.reason);
       }
       const is_external = member.external === true;
+      const session_intent = q.completion_intents?.[bead_id]?.session_pr
+        ? q.completion_intents[bead_id]
+        : null;
+      if (
+        session_intent &&
+        (!member.external ||
+          session_intent.subject.pr_url !== member.pr_url ||
+          !(await sameRepositoryPr(bead_id, member.pr_url, member.metadata)))
+      ) {
+        return refuse('external_completion_unsupported');
+      }
       const ref = resolvePrRef(
         q,
         bead_id,
@@ -4028,6 +4204,9 @@ export function createPrActions(deps) {
           ...(first.pr ? { head_sha: first.pr.head_sha } : {})
         };
       }
+      if (session_intent && first.pr.url !== session_intent.subject.pr_url) {
+        return refuse('completion_pr_changed');
+      }
       // Base comparison BEFORE every branch below (§5) — fail-closed, external
       // PRs included, no auto-retarget. A foreign PR's base was compared with
       // `foreign_base` inside its gate.
@@ -4059,6 +4238,16 @@ export function createPrActions(deps) {
       if (first.pr.state === 'MERGED') {
         if (discardActive(deps.store.snapshot(workspace), bead_id)) {
           return refuse('discard_in_progress');
+        }
+        if (session_intent) {
+          return promoteCompletionSessionPr(bead_id, first.pr)
+            ? {
+                ok: true,
+                action: 'already_merged',
+                reason: null,
+                head_sha: first.pr.head_sha
+              }
+            : refuse('external_deployment_promote_failed');
         }
         const prior_failure = q.cleanup_failed?.[bead_id];
         if (prior_failure && options.retry_failed_cleanup === false) {
@@ -4367,6 +4556,13 @@ export function createPrActions(deps) {
       };
     }
 
+    if (
+      deps.store.snapshot(workspace).completion_intents?.[bead_id]?.session_pr
+    ) {
+      return promoteCompletionSessionPr(bead_id, after.data)
+        ? { ok: true, action, reason: null, head_sha }
+        : refuse('external_deployment_promote_failed');
+    }
     const c = await runCleanup(bead_id, {
       ...refs,
       merge_sha: authoritativeMergeSha(after.data),
@@ -5151,10 +5347,58 @@ export function createPrActions(deps) {
     }
     in_flight.add(root_bead_id);
     try {
+      /** @type {import('./queue-store.js').QueueEntry|null} */
+      let closing_row = null;
+      if (intent.session_pr) {
+        closing_row =
+          q.pr_wait.find(
+            (/** @type {import('./queue-store.js').QueueEntry} */ row) =>
+              row.bead_id === root_bead_id &&
+              row.external &&
+              row.cleanup_cursor === 'parent_close' &&
+              row.pr_url === intent.subject.pr_url &&
+              row.merge_sha === intent.subject.merged_sha
+          ) || null;
+        const member = await laneMembership(
+          q,
+          root_bead_id,
+          closing_row !== null
+        );
+        if (
+          !member.ok ||
+          !member.external ||
+          intent.subject.pr_url !== member.pr_url ||
+          !(await sameRepositoryPr(
+            root_bead_id,
+            member.pr_url,
+            member.metadata
+          ))
+        ) {
+          return {
+            ok: false,
+            step: null,
+            reason: 'external_completion_unsupported'
+          };
+        }
+      }
+      if (closing_row) {
+        return await closeAndSettle(root_bead_id, closing_row);
+      }
       if (CLOSURE_STEPS.includes(q.cleanup_failed?.[root_bead_id]?.step)) {
         return await closeCoveredRow(root_bead_id, true);
       }
-      return await runCleanup(root_bead_id);
+      return await runCleanup(
+        root_bead_id,
+        intent.session_pr
+          ? {
+              pr_url: intent.subject.pr_url,
+              target_base: intent.target_base,
+              merge_sha: intent.subject.merged_sha,
+              verified_head_sha:
+                intent.merge_head_sha || intent.subject.head_sha
+            }
+          : {}
+      );
     } finally {
       in_flight.delete(root_bead_id);
       clearStep(root_bead_id);
@@ -5473,6 +5717,9 @@ export function createPrActions(deps) {
     resumeCompletionCleanup,
     prState,
     completionGate,
+    legacySessionSeed,
+    sameRepositoryPr,
+    readVerifyRepairPr,
     startCompletionBaseVerify,
     awaitCompletionBaseVerify
   };

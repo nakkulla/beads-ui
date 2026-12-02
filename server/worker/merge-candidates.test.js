@@ -202,6 +202,42 @@ describe('worker/merge-candidates — overlaidPrWait', () => {
 
 /** @type {Array<[string, 'empty'|'ok', null|'fail', string|null]>} */
 describe('worker/merge-candidates — completion repair intake', () => {
+  test('excludes a session PR while a repair slot is reserved', () => {
+    const bead_id = 'UI-reserved';
+    const url = 'https://github.com/o/r/pull/811';
+    const head_sha = 'a'.repeat(40);
+    getWorkerRuntime().prObservations.record(WS, bead_id, {
+      pr: {
+        number: 811,
+        url,
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: bead_id,
+        head_sha,
+        base_ref: 'main'
+      },
+      review_receipt: { state: 'current', head_sha },
+      session_base_sha: 'b'.repeat(40)
+    });
+    const queue = { pr_wait: [{ bead_id, external: true }] };
+    expect(
+      mergeQueueCandidates(WS, queue, verifyPolicy('absent'))
+    ).toMatchObject([{ bead_id }]);
+
+    const result = mergeQueueCandidates(
+      WS,
+      {
+        ...queue,
+        verify_repairs: {
+          [url]: { bead_id, count: 0, reservation: { attempt_id: 'repair' } }
+        }
+      },
+      verifyPolicy('absent')
+    );
+
+    expect(result).toEqual([]);
+  });
   test.each(['missing', 'sha_stale', 'receipt_stale'])(
     'excludes a verify %s waiting row',
     (kind) => {

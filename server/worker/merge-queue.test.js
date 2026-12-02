@@ -409,6 +409,96 @@ describe('worker/merge-queue — sequencing', () => {
     expect(store.snapshot(WS).auto_merge_skips).toEqual({});
   });
 
+  test.each([true, false])(
+    'migrates only an automatic verify-blocked head (automatic %s)',
+    async (automatic) => {
+      const bead_id = 'UI-session';
+      const head_sha = 'a'.repeat(40);
+      const base_sha = 'b'.repeat(40);
+      const pr_url = 'https://github.com/o/r/pull/741';
+      const file = path.join(tmp_state, 'legacy-session.json');
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          auto_merge: true,
+          merge_queue: [
+            {
+              bead_id,
+              ...(automatic
+                ? {
+                    authority: {
+                      id: 'automatic-turn',
+                      source: 'automatic',
+                      granted_at: 1,
+                      requested_head_sha: head_sha,
+                      target_base: 'main'
+                    }
+                  }
+                : {})
+            },
+            { bead_id: 'UI-next' }
+          ],
+          repo_operations: {
+            legacy: {
+              schema: 1,
+              kind: 'verify',
+              repo_id: WS,
+              state: 'failed',
+              attempt_id: 'verify-legacy',
+              effective_base_sha: base_sha,
+              target_base: 'main',
+              script_mode: '100755',
+              script_blob_sha: head_sha,
+              subjects: [{ bead_id, merged_sha: head_sha }],
+              verify_head_sha: head_sha
+            }
+          }
+        })
+      );
+      const store = createQueueStore({ filePathFor: () => file });
+      const completion = {
+        source_attempt_id: null,
+        target_base: 'main',
+        subject: {
+          role: 'root',
+          bead_id,
+          pr_url,
+          head_sha,
+          base_sha,
+          merged_sha: null
+        }
+      };
+      const legacySessionSeed = vi.fn(async () => completion);
+      const mq = driver(store, {
+        merge: async () => ({
+          ok: false,
+          action: 'verify_blocked',
+          reason: 'verify_cmd_failed',
+          head_sha
+        }),
+        legacySessionSeed
+      });
+
+      await mq.kick();
+
+      const saved = createQueueStore({ filePathFor: () => file }).snapshot(WS);
+      expect(saved.merge_queue.map((entry) => entry.bead_id)).toEqual([
+        bead_id,
+        'UI-next'
+      ]);
+      expect(legacySessionSeed).toHaveBeenCalledTimes(automatic ? 1 : 0);
+      if (automatic) {
+        expect(saved.completion_intents[bead_id]).toMatchObject({
+          session_pr: true,
+          subject: { pr_url }
+        });
+        expect(saved.merge_queue[0].authority?.id).toBe('automatic-turn');
+      } else {
+        expect(saved.completion_intents[bead_id]).toBeUndefined();
+      }
+    }
+  );
+
   test('a merge that throws is a skip, never an unhandled rejection', async () => {
     const store = seed(['UI-1']);
     const mq = driver(store, {

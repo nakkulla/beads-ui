@@ -1,7 +1,6 @@
 import {
   isImplementationAttempt,
-  isUserPausedAttempt,
-  latestImplementationAttempts
+  isUserPausedAttempt
 } from '../../app/utils/active-attempts.js';
 import {
   RECOVERY_WAIT_SENTENCES,
@@ -17,6 +16,7 @@ import {
   TAKEOVER_SETTLE_MS,
   takeoverTarget
 } from './external-wait/takeover.js';
+import { latestImplementationSources } from './implementation-attempt.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   FIX_WAIT_LIMIT_MS,
@@ -145,7 +145,7 @@ export function providerWaitResumeCandidate(q, attempt, runtime = {}) {
     attempt.cause_detail?.recovery?.reason === 'provider' &&
     !attempt.withdrawn &&
     attempt.dismissed_at == null &&
-    latestImplementationAttempts(q.attempts || {}).get(bead_id)?.attempt_id ===
+    latestImplementationSources(q.attempts || {}).get(bead_id)?.attempt_id ===
       attempt_id &&
     !(q.done || []).some(
       (/** @type {any} */ entry) => entry.bead_id === bead_id
@@ -635,7 +635,7 @@ export function judgeWaitReasons(input) {
   const blocked_by = input.bead_blocked_by || {};
   const facts = input.blocker_facts || {};
   const foreign = input.foreign_readback || {};
-  const attempts = latestImplementationAttempts(queue.attempts || {});
+  const attempts = latestImplementationSources(queue.attempts || {});
   const admission = queue.admission || {};
   const entries = [
     ...(queue.queue || []),

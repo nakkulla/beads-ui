@@ -705,9 +705,10 @@ async function observeStatusDigest(run, fs, wt, identity) {
  * @returns {{
  *   pathFor: (repo: string, bead_id: string) => string,
  *   exists: (repo: string, bead_id: string) => boolean,
+ *   checkPrHead: (input: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>,
  *   add: (input: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>,
  *   installDependencies: (input: { path: string }) => Promise<'ok'|'skipped'|string>,
- *   restore: (input: { repo: string, bead_id: string, head_ref: string }) => Promise<{ ok: true, path: string }|{ ok: false, reason: string }>,
+ *   restore: (input: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: true, path: string }|{ ok: false, reason: string }>,
  *   remove: (input: { repo: string, bead_id: string }) => Promise<{ code: number, stderr: string }>,
  *   observeOwnedByBead: (input: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>,
  *   removeByBranch: (input: { repo: string, branch: string, expected_path?: string|null, expected_head?: string|null, expected_base_oid?: string|null, expected_status_digest?: string|null }) => Promise<{ ok: boolean, removed: boolean, reason: string|null }>,
@@ -806,6 +807,47 @@ export function createWorktreeManager(deps) {
         return fs.existsSync(pathFor(repo, bead_id));
       } catch {
         return false;
+      }
+    },
+
+    /**
+     * @param {{ repo: string, bead_id: string, head_ref: string, head_sha: string }} input
+     * @returns {Promise<string|null>}
+     */
+    async checkPrHead({ repo, bead_id, head_ref, head_sha }) {
+      const wt = pathFor(repo, bead_id);
+      try {
+        const cwd = nodeFs.realpathSync(wt);
+        const root = await run(['rev-parse', '--show-toplevel'], { cwd });
+        if (root.code !== 0 || root.stdout.trim() !== cwd) {
+          return 'worktree_path_mismatch';
+        }
+        const branch = await run(
+          ['symbolic-ref', '--quiet', '--short', 'HEAD'],
+          { cwd }
+        );
+        if (branch.code !== 0 || branch.stdout.trim() !== head_ref) {
+          return 'worktree_branch_mismatch';
+        }
+        const head = await run(['rev-parse', '--verify', 'HEAD'], { cwd });
+        if (head.code !== 0 || head.stdout.trim() !== head_sha) {
+          return 'worktree_head_mismatch';
+        }
+        const status = await run(
+          [
+            '--no-optional-locks',
+            'status',
+            '--porcelain',
+            '--untracked-files=all'
+          ],
+          { cwd }
+        );
+        if (status.code !== 0) {
+          return 'worktree_status_unreadable';
+        }
+        return status.stdout.trim().length === 0 ? null : 'worktree_dirty';
+      } catch {
+        return 'worktree_status_unreadable';
       }
     },
 
@@ -912,7 +954,7 @@ export function createWorktreeManager(deps) {
      * `remote` names the remote the head ref lives on — `origin` unless a
      * pinned foreign target bound another one (UI-k467 §3.10).
      *
-     * @param {{ repo: string, bead_id: string, head_ref: string, remote?: string }} input
+     * @param {{ repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }} input
      * @returns {Promise<{ ok: true, path: string }|{ ok: false, reason: string }>}
      */
     async restore(input) {
@@ -969,6 +1011,15 @@ export function createWorktreeManager(deps) {
           return {
             ok: /** @type {const} */ (false),
             reason: 'worktree_restore_branch_missing'
+          };
+        }
+        if (
+          input.expected_head_sha &&
+          remote.stdout.trim() !== input.expected_head_sha
+        ) {
+          return {
+            ok: /** @type {const} */ (false),
+            reason: 'worktree_head_mismatch'
           };
         }
         const local = await run(

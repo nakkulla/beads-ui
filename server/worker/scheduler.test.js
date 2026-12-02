@@ -2391,6 +2391,7 @@ function setup(opts) {
       (() => ({ locality: 'local', file: '/transcript', last_event_at: 1 })),
     notifyQueueChanged: opts.notifyQueueChanged,
     onCompletionAttemptSettled: opts.onCompletionAttemptSettled,
+    verifyRepair: /** @type {any} */ (opts).verifyRepair,
     reviewSession: opts.reviewSession,
     timeline: opts.timeline,
     now: opts.now || (() => 1000),
@@ -2408,6 +2409,425 @@ function setup(opts) {
   });
   return { store, runner, bd, verify, worktree, scheduler, usage };
 }
+
+describe('scheduler verify repair reservations', () => {
+  const BEAD = 'UI-repair';
+  const PR_URL = 'https://github.com/o/r/pull/811';
+  const HEAD = 'a'.repeat(40);
+  const BASE = 'b'.repeat(40);
+  const ATTEMPT = 'repair-reserved';
+
+  /** @param {{ session_pr?: boolean, labels?: string[], session_ref?: string, home_dir?: string }} [options] */
+  function repairHarness(options = {}) {
+    const file = path.join(tmp_state, 'repair-queue.json');
+    const openStore = () => makeQueueStore({ filePathFor: () => file });
+    const store = openStore();
+    const hold = vi.fn();
+    const pr = {
+      number: 811,
+      url: PR_URL,
+      state: 'OPEN',
+      head_sha: HEAD,
+      head_ref: BEAD,
+      base_ref: 'main'
+    };
+    const readPr = vi.fn(
+      /** @returns {Promise<{ pr: typeof pr|null, reason: string|null }>} */
+      async () => ({ pr, reason: null })
+    );
+    const config = {
+      [BEAD]: {
+        status: 'resolved',
+        labels: options.labels ?? [],
+        session_ref: options.session_ref
+      }
+    };
+    const newScheduler = (
+      /** @type {ReturnType<typeof makeQueueStore>} */ state
+    ) =>
+      setup(
+        /** @type {any} */ ({
+          config,
+          homeDir: options.home_dir,
+          store: state,
+          slots: 1,
+          worktree: { checkPrHead: vi.fn(async () => null) },
+          verifyRepair: { readPr, hold }
+        })
+      );
+    if (!options.session_pr) {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'source',
+          bead_id: BEAD,
+          repo: '/repo',
+          target_base: 'main',
+          base_oid: BASE,
+          status: 'done',
+          runner: 'claude',
+          session_id: 'implementation-session'
+        }
+      });
+      store.moveToPrWait(WS, {
+        bead_id: BEAD,
+        attempt_id: 'source',
+        patch: { status: 'done' }
+      });
+    }
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: BEAD,
+          external: options.session_pr === true,
+          head_sha: HEAD,
+          completion: {
+            source_attempt_id: options.session_pr ? null : 'source',
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id: BEAD,
+              pr_url: PR_URL,
+              head_sha: HEAD,
+              base_sha: BASE,
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+    store.reserveVerifyRepair(WS, {
+      bead_id: BEAD,
+      pr_url: PR_URL,
+      attempt_id: ATTEMPT,
+      head_sha: HEAD,
+      head_ref: BEAD,
+      cap: 2,
+      hold: {
+        head_sha: HEAD,
+        base_sha: BASE,
+        class: 'pre_merge_hold',
+        cause: 'verify_failure',
+        reason: 'script_failed',
+        summary: 'build failed',
+        log_path: '/test/verify.log',
+        operation_id: 'verify',
+        at: 1,
+        comment_at: null
+      }
+    });
+    return { store, openStore, newScheduler, hold, pr, readPr };
+  }
+
+  /** @param {ReturnType<typeof makeQueueStore>} store */
+  function prepareWithoutPid(store) {
+    store.prepareVerifyRepairAttempt(WS, {
+      pr_url: PR_URL,
+      attempt: {
+        attempt_id: ATTEMPT,
+        bead_id: BEAD,
+        status: 'running',
+        conflict_resolution: true,
+        verify_repair: true
+      }
+    });
+  }
+
+  test.each([false, true])(
+    'launches the reserved attempt once across restarts (session PR %s)',
+    async (session_pr) => {
+      const h = repairHarness({ session_pr });
+      const first = h.newScheduler(h.openStore());
+
+      await first.scheduler.tick(WS);
+      const restarted = h.newScheduler(h.openStore());
+      await restarted.scheduler.tick(WS);
+
+      expect(first.runner.spawnOrder).toEqual([BEAD]);
+      expect(first.runner.settingsFor(BEAD).resume_session_id ?? null).toBe(
+        session_pr ? null : 'implementation-session'
+      );
+      expect(first.runner.spawnedBead(BEAD).prompt).toContain(
+        '/test/verify.log'
+      );
+      expect(first.runner.spawnedBead(BEAD).prompt).toContain(
+        'rebase와 force push는 금지'
+      );
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      const saved = restarted.store.snapshot(WS);
+      expect(saved.verify_repairs[PR_URL]).toMatchObject({
+        count: 1,
+        reservation: { attempt_id: ATTEMPT, launched: true }
+      });
+      expect(saved.attempts[ATTEMPT]).toMatchObject({
+        conflict_resolution: true,
+        verify_repair: true,
+        pid: 9000
+      });
+      expect(h.hold).not.toHaveBeenCalled();
+    }
+  );
+
+  test('preserves a reservation while auto merge is off and launches after it resumes', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.openStore());
+    const { store, scheduler } = env;
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: false
+    });
+
+    await scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(store.snapshot(WS).verify_repairs[PR_URL]).toMatchObject({
+      count: 0,
+      reservation: { attempt_id: ATTEMPT }
+    });
+
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    await scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('settles a prerecord without a PID on restart while auto merge is off', async () => {
+    const h = repairHarness({ session_pr: true });
+    prepareWithoutPid(h.store);
+    h.store.toggleAutoMerge(WS, {
+      expected_revision: h.store.snapshot(WS).revision,
+      on: false
+    });
+    const env = h.newScheduler(h.openStore());
+
+    await env.scheduler.reconcile(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.store.snapshot(WS).attempts[ATTEMPT].status).toBe('stopped');
+    expect(env.store.snapshot(WS).verify_repairs[PR_URL]).toMatchObject({
+      count: 0,
+      reservation: { attempt_id: ATTEMPT, launched: false }
+    });
+
+    env.store.toggleAutoMerge(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      on: true
+    });
+    await env.scheduler.tick(WS);
+    await env.scheduler.reconcile(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(env.store.snapshot(WS).verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: { attempt_id: ATTEMPT, launched: true }
+    });
+  });
+
+  test('protects a repair prerecord during its in-process launch', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.openStore());
+    /** @type {() => void} */
+    let enter = () => {};
+    const entered = new Promise((resolve) => {
+      enter = () => resolve(undefined);
+    });
+    /** @type {() => void} */
+    let release = () => {};
+    /** @type {Promise<string|null>} */
+    const checking = new Promise((resolve) => {
+      release = () => resolve(null);
+    });
+    vi.spyOn(
+      /** @type {any} */ (env.worktree),
+      'checkPrHead'
+    ).mockImplementation(() => {
+      enter();
+      return checking;
+    });
+    const update = vi.spyOn(env.store, 'updateAttempt');
+
+    const dispatch = env.scheduler.tick(WS);
+    await entered;
+    const reconcile = env.scheduler.reconcile(WS);
+    release();
+    await Promise.all([dispatch, reconcile]);
+
+    expect(update).not.toHaveBeenCalledWith(WS, {
+      attempt_id: ATTEMPT,
+      patch: expect.objectContaining({ status: 'stopped' })
+    });
+    expect(env.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+      status: 'running',
+      pid: 9000
+    });
+  });
+
+  test('settles a prerecord before releasing the reservation for a moved head after restart', async () => {
+    const h = repairHarness({ session_pr: true });
+    prepareWithoutPid(h.store);
+    h.pr.head_sha = 'c'.repeat(40);
+    const env = h.newScheduler(h.openStore());
+
+    await env.scheduler.tick(WS);
+
+    const saved = env.store.snapshot(WS);
+    expect(saved.attempts[ATTEMPT].status).toBe('stopped');
+    expect(saved.verify_repairs[PR_URL]).toMatchObject({
+      count: 0,
+      reservation: null
+    });
+    expect(saved.merge_queue).toMatchObject([
+      { bead_id: BEAD, authority: { requested_head_sha: h.pr.head_sha } }
+    ]);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('drops the budget and settles a prerecord for an observed closed PR', async () => {
+    const h = repairHarness({ session_pr: true });
+    prepareWithoutPid(h.store);
+    h.pr.state = 'CLOSED';
+    const env = h.newScheduler(h.openStore());
+
+    await env.scheduler.tick(WS);
+
+    const saved = env.store.snapshot(WS);
+    expect(saved.attempts[ATTEMPT].status).toBe('stopped');
+    expect(saved.verify_repairs[PR_URL]).toBeUndefined();
+  });
+
+  test('settles a prerecord before writing a hold after a permanent PR refusal', async () => {
+    const h = repairHarness({ session_pr: true });
+    prepareWithoutPid(h.store);
+    h.readPr.mockResolvedValueOnce({ pr: null, reason: 'pr_ref_changed' });
+    const env = h.newScheduler(h.openStore());
+    h.hold.mockImplementation(() => {
+      expect(env.store.snapshot(WS).attempts[ATTEMPT].status).toBe('stopped');
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(h.hold).toHaveBeenCalledExactlyOnceWith(
+      PR_URL,
+      expect.objectContaining({ count: 0 }),
+      'pr_ref_changed'
+    );
+    expect(env.store.snapshot(WS).attempts[ATTEMPT].status).toBe('stopped');
+  });
+
+  test('forks the last session_ref for a session-delivered PR', async () => {
+    const home_dir = path.join(tmp_state, 'repair-home');
+    const project_dir = path.join(home_dir, '.claude', 'projects', '-repo');
+    fs.mkdirSync(project_dir, { recursive: true });
+    for (const session_id of ['repair-original', 'repair-latest']) {
+      fs.writeFileSync(path.join(project_dir, `${session_id}.jsonl`), '{}\n');
+    }
+    const host = os.hostname();
+    const h = repairHarness({
+      session_pr: true,
+      home_dir,
+      session_ref: `claude:repair-original@${host}; claude:repair-latest@${host}`
+    });
+    const env = h.newScheduler(h.openStore());
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor(BEAD)).toMatchObject({
+      resume_session_id: 'repair-latest',
+      fork_session: true
+    });
+  });
+
+  test('clears the reservation and queues the moved head without a review launch', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.openStore());
+    await env.scheduler.tick(WS);
+    h.pr.head_sha = 'c'.repeat(40);
+
+    env.runner.finish(BEAD, {});
+    await vi.waitFor(() =>
+      expect(
+        env.store.snapshot(WS).verify_repairs[PR_URL].reservation
+      ).toBeNull()
+    );
+
+    expect(env.store.snapshot(WS).verify_repairs[PR_URL].count).toBe(1);
+    expect(env.store.snapshot(WS).merge_queue).toMatchObject([
+      { bead_id: BEAD, authority: { requested_head_sha: h.pr.head_sha } }
+    ]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('refuses to spawn a worker-ineligible Bead', async () => {
+    const h = repairHarness({ labels: ['worker-ineligible'] });
+    const env = h.newScheduler(h.openStore());
+
+    await env.scheduler.tick(WS);
+
+    expect(h.hold).toHaveBeenCalledWith(
+      PR_URL,
+      expect.objectContaining({ count: 0 }),
+      '세션 레인'
+    );
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('launches a waiting reservation when a slot frees', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.openStore());
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'occupied',
+        bead_id: 'UI-other',
+        status: 'running',
+        pid: 9010
+      }
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(
+      env.store.snapshot(WS).verify_repairs[PR_URL].reservation?.attempt_id
+    ).toBe(ATTEMPT);
+
+    env.store.updateAttempt(WS, {
+      attempt_id: 'occupied',
+      patch: { status: 'done' }
+    });
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('holds a restarted run that left the head unchanged', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.openStore());
+    await env.scheduler.tick(WS);
+    const restarted = h.newScheduler(h.openStore());
+    restarted.store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: { status: 'failed' }
+    });
+
+    await restarted.scheduler.tick(WS);
+
+    expect(restarted.runner.spawnOrder).toEqual([]);
+    expect(h.hold).toHaveBeenCalledWith(
+      PR_URL,
+      expect.objectContaining({ count: 1 }),
+      null
+    );
+  });
+});
 
 describe('scheduler work recovery waits', () => {
   test('exhausts the same no-progress fix rerun before opening its only inquiry', async () => {

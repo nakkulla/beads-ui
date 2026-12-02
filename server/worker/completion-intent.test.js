@@ -5264,7 +5264,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
   }
 
   /**
-   * @param {{ operations?: Record<string, any>, issues?: Record<string, any>, baseVerdict?: any, store?: ReturnType<typeof createQueueStore>, repo?: string }} [options]
+   * @param {{ operations?: Record<string, any>, issues?: Record<string, any>, baseVerdict?: any, store?: ReturnType<typeof createQueueStore>, repo?: string, verifyRepair?: any }} [options]
    */
   function waitHarness(options = {}) {
     const store =
@@ -5334,6 +5334,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       timeline: { append },
       failureConversation: conversation,
       resolveBase,
+      verifyRepair: options.verifyRepair,
       now: () => clock.now,
       ...(options.repo ? { repo: options.repo } : {})
     });
@@ -5393,6 +5394,153 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     const file = queueFile(h.store.snapshot(DRIVER_WS));
     return createQueueStore({ filePathFor: () => file });
   }
+
+  test.each([false, true])(
+    'reserves a repair and leaves failure effects quiet (session_pr %s)',
+    async (session_pr) => {
+      const { attempts, pr_wait, ...seed } =
+        seededCompletionStore().snapshot(DRIVER_WS);
+      const file = queueFile({
+        ...seed,
+        completion_intents: {
+          'UI-root': { ...seed.completion_intents['UI-root'], session_pr }
+        },
+        attempts: session_pr ? {} : attempts,
+        pr_wait: session_pr ? [] : pr_wait,
+        repo_operations: { 'verify-one': failedVerifyOperation() }
+      });
+      const store = createQueueStore({ filePathFor: () => file });
+      const kick = vi.fn();
+      const h = waitHarness({
+        store,
+        issues: {
+          'UI-root': { id: 'UI-root', status: 'resolved', metadata: {} }
+        },
+        verifyRepair: { refusal: vi.fn(async () => null), kick }
+      });
+      h.completionGate.mockResolvedValue(holdGate({ head_ref: 'UI-root' }));
+      const rev = store.snapshot(DRIVER_WS).revision;
+
+      await driveOnce(store, h.driver);
+      await settle();
+      const saved = createQueueStore({ filePathFor: () => file }).snapshot(
+        DRIVER_WS
+      );
+
+      expect(saved.revision).toBe(rev + 1);
+      expect(saved.merge_queue).toEqual([]);
+      expect(saved.verify_repairs[PR_URL]).toMatchObject({
+        count: 0,
+        reservation: {
+          head_sha: RED_HEAD,
+          head_ref: 'UI-root',
+          launched: false
+        }
+      });
+      expect(kick).toHaveBeenCalledTimes(1);
+      expect(h.comment).not.toHaveBeenCalled();
+      expect(h.hold).not.toHaveBeenCalled();
+      expect(h.conversation.launchForBead).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([
+    {
+      code: 'timeout',
+      refusal: null,
+      count: 0,
+      reason: '띄우지 못함: timeout'
+    },
+    {
+      code: 'script_failed',
+      refusal: 'worktree_dirty',
+      count: 0,
+      reason: '띄우지 못함: worktree_dirty'
+    },
+    {
+      code: 'script_failed',
+      refusal: '세션 레인',
+      count: 0,
+      reason: '띄우지 못함: 세션 레인'
+    },
+    {
+      code: 'script_failed',
+      refusal: '다른 저장소 PR',
+      count: 0,
+      reason: '띄우지 못함: 다른 저장소 PR'
+    },
+    { code: 'script_failed', refusal: null, count: 2, reason: '한도 도달' }
+  ])(
+    'holds immediately for $reason',
+    async ({ code, refusal, count, reason }) => {
+      const operation = failedVerifyOperation();
+      const file = queueFile({
+        ...seededCompletionStore().snapshot(DRIVER_WS),
+        verify_repairs: {
+          [PR_URL]: { bead_id: 'UI-root', count, reservation: null }
+        },
+        repo_operations: {
+          'verify-one': {
+            ...operation,
+            failure: { ...operation.failure, code }
+          }
+        }
+      });
+      const store = createQueueStore({ filePathFor: () => file });
+      const kick = vi.fn();
+      const h = waitHarness({
+        store,
+        issues: {
+          'UI-root': { id: 'UI-root', status: 'resolved', metadata: {} }
+        },
+        verifyRepair: { refusal: vi.fn(async () => refusal), kick }
+      });
+      h.completionGate.mockResolvedValue(holdGate({ head_ref: 'UI-root' }));
+
+      await driveOnce(store, h.driver);
+      await settle();
+
+      expect(rootIntent(h).phase).toBe('holding');
+      expect(h.comment).toHaveBeenCalledWith(
+        'UI-root',
+        expect.stringContaining(`무인 수리: ${count}회 시도 — ${reason}`)
+      );
+      expect(h.hold).toHaveBeenCalledTimes(1);
+      expect(kick).not.toHaveBeenCalled();
+    }
+  );
+
+  test('defers a new hold conversation behind the live conversation without spending its slot', async () => {
+    const h = waitHarness({
+      issues: { 'UI-root': { id: 'UI-root', status: 'resolved', metadata: {} } }
+    });
+    h.store.recordInteractiveSession(DRIVER_WS, {
+      bead_id: 'UI-root',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%1',
+      tmux_session: 'interactive',
+      tmux_window: 'resolve',
+      launched_at: 10,
+      state: 'live'
+    });
+
+    await driveOnce(h.store, h.driver);
+    await settle();
+
+    expect(h.conversation.launchForBead).not.toHaveBeenCalled();
+    expect(rootIntent(h).hold_launches ?? []).toEqual([]);
+
+    h.store.markInteractiveSessionsSettled(DRIVER_WS, 'UI-root', 'done');
+    await coordinatorOver(h).reconcile();
+    await settle();
+    await coordinatorOver(h).reconcile();
+
+    expect(h.conversation.launchForBead).toHaveBeenCalledTimes(1);
+    expect(rootIntent(h).hold_launches).toMatchObject([
+      { pr_url: PR_URL, head_sha: RED_HEAD }
+    ]);
+  });
 
   test('parks a red-base failure in waiting_followup while a linked follow-up is live', async () => {
     const h = waitHarness();
@@ -6235,6 +6383,43 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       base_op_id: 'base-op'
     });
   });
+
+  test.each([false, true])(
+    'resumes a refused base-only verify with the original hold authority (from_hold %s)',
+    async (from_hold) => {
+      const kick = vi.fn();
+      const refusal = vi.fn(async () => null);
+      const h = waitHarness({
+        store: await baseVerifyingStore({ base_op_id: null, from_hold }),
+        verifyRepair: { headRef: vi.fn(async () => 'UI-root'), refusal, kick }
+      });
+      h.startCompletionBaseVerify.mockResolvedValueOnce({
+        ok: false,
+        operation_id: '',
+        timeout_ms: 0
+      });
+
+      await coordinatorOver(h).reconcile();
+
+      const snapshot = h.store.snapshot(DRIVER_WS);
+      if (from_hold) {
+        expect(rootIntent(h)).toMatchObject({
+          phase: 'holding',
+          hold: {
+            reason: 'script_failed:대기 종료: base_verify_not_script_failed'
+          }
+        });
+        expect(refusal).not.toHaveBeenCalled();
+      } else {
+        expect(snapshot.verify_repairs[PR_URL]).toMatchObject({
+          count: 0,
+          reservation: { launched: false, head_ref: 'UI-root' }
+        });
+        expect(kick).toHaveBeenCalledOnce();
+        expect(h.hold).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   test('leaves a running base-only verify to the operation ledger', async () => {
     const h = waitHarness({

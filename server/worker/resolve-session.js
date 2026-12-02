@@ -29,7 +29,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION } from '../config.js';
 import {
@@ -53,6 +52,7 @@ import {
   foreignHandoffCauseOf,
   foreignHandoffReason
 } from './foreign-handoff.js';
+import { isImplementationSource } from './implementation-attempt.js';
 import { holdsHandoffReservation } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
@@ -215,7 +215,7 @@ export function landingDeployFailure(queue, bead_id) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record?.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record?.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -262,7 +262,7 @@ export function staleResidueFailure(queue, bead_id) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record?.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record?.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -661,6 +661,8 @@ function repairFailureContext(queue, row_key, failure, repo = null) {
 
 /**
  * @typedef {Object} ResolveFailureContext
+ * @property {string} [verify_repair] - Unattended repair outcome.
+ * @property {true} [session_pr] - A session-delivered PR has no implementation session to fork.
  * @property {string} [fingerprint]
  * @property {string} [self_repair_exhausted]
  * @property {boolean} [early_diagnosis]
@@ -833,7 +835,7 @@ export function failureRowIdentity(queue, bead_id) {
   let latest = null;
   for (const [attempt_id, attempt] of Object.entries(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record.bead_id === bead_id && isImplementationSource(record)) {
       latest = attempt_id;
     }
   }
@@ -888,6 +890,10 @@ function baseFailureContext(queue, bead_id, foreign) {
       detail: typeof hold.summary === 'string' ? hold.summary || null : null,
       log_path:
         typeof hold.log_path === 'string' ? hold.log_path || null : null,
+      verify_repair: hold.verify_repair,
+      ...(intent.session_pr === true
+        ? { session_pr: /** @type {const} */ (true) }
+        : {}),
       exit: 'fix_commit_push'
     };
   }
@@ -1012,7 +1018,7 @@ function baseFailureContext(queue, bead_id, foreign) {
   let latest = null;
   for (const attempt of Object.values(queue?.attempts || {})) {
     const record = /** @type {any} */ (attempt);
-    if (record.bead_id === bead_id && isImplementationAttempt(record)) {
+    if (record.bead_id === bead_id && isImplementationSource(record)) {
       latest = record;
     }
   }
@@ -1064,6 +1070,7 @@ export function failureSituation(failure) {
     .join(' · ');
   return [
     fields,
+    failure.verify_repair,
     failure.fingerprint ? `지문: ${failure.fingerprint}` : '',
     failure.self_repair_exhausted
       ? `자가 수리: 소진 — ${failure.self_repair_exhausted}`
@@ -1630,7 +1637,7 @@ export function createResolveSession(deps) {
       const target = await forkTarget(
         input.workspace,
         input.bead_id,
-        input.attempt
+        input.failure.session_pr ? null : input.attempt
       );
       const { session_id, source, fallback_reason } = target;
       // A fork keeps the recorded session's runtime; only a fresh session
@@ -2166,7 +2173,8 @@ export function createFailureConversationLauncher(deps) {
         const record = /** @type {any} */ (value);
         if (
           record.bead_id === input.bead_id &&
-          isImplementationAttempt(record)
+          isImplementationSource(record) &&
+          queue.completion_intents?.[input.bead_id]?.session_pr !== true
         ) {
           attempt = record;
         }

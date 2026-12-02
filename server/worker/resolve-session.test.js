@@ -2806,5 +2806,17 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
 
       expect(input.verify_hold).toEqual({ pr_url: PR_URL, head_sha: HEAD });
     });
+
+    test('includes the unattended repair outcome in the hold conversation situation', async () => {
+      const queue = heldQueue();
+      const line = '무인 수리: 1회 시도 — 수정 없음';
+      Object.assign(queue.completion_intents[BEAD].hold, {
+        verify_repair: line
+      });
+
+      const input = await openedFailure(queue);
+
+      expect(failureSituation(input.failure)).toContain(line);
+    });
   });
 });

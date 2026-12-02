@@ -1609,6 +1609,13 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         ? completionIntent.attemptSettled(input)
         : Promise.resolve();
     },
+    verifyRepair: {
+      readPr: (bead_id, pr_url) =>
+        prActions?.readVerifyRepairPr(bead_id, pr_url) ??
+        Promise.resolve({ pr: null, reason: 'pr_observation_unavailable' }),
+      hold: (pr_url, repair, reason) =>
+        completionActionDriver?.holdVerifyRepair(pr_url, repair, reason)
+    },
     probePid,
     ...(processController ? { processController } : {}),
     sessionMonitors,
@@ -2295,6 +2302,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         /** @type {{ base_ref: string, head_ref: string, head_sha: string }} */ input
       ) => prActions.baseContained(bead_id, input),
       observePr: (/** @type {string} */ bead_id) => prActions.prState(bead_id),
+      legacySessionSeed: (bead_id) => prActions.legacySessionSeed(bead_id),
       // The head an auto-merge exclusion is pinned to (UI-yk55 §3.3). A cache
       // read only — `observePr` returns `{state, error}` and cannot serve it.
       headSha: (/** @type {string} */ bead_id) =>
@@ -2428,6 +2436,19 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       bd,
       notifyChanged: (/** @type {string} */ ws_key) => emitQueueChanged(ws_key),
       kickMerge: () => mergeQueue.kick(),
+      verifyRepair: {
+        headRef: async (bead_id, pr_url) =>
+          (await prActions.readVerifyRepairPr(bead_id, pr_url)).pr?.head_ref ??
+          null,
+        refusal: async (bead_id, pr_url, head_ref, head_sha) =>
+          (await prActions.sameRepositoryPr(bead_id, pr_url))
+            ? scheduler.verifyRepairRefusal(bead_id, head_ref, head_sha)
+            : '다른 저장소 PR 또는 저장소 확인 실패',
+        kick: () =>
+          scheduler.tick(keyFor(workspace_root)).catch((err) => {
+            log('verify repair tick failed: %o', err);
+          })
+      },
       repo,
       // The red-base wait re-fetches the base once its follow-ups settled
       // (UI-ty6k §4.2), through the one repo-declaration resolver.

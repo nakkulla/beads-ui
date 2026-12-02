@@ -42,6 +42,7 @@ import {
   judgeForeignPreMerge,
   repositorySlugOf
 } from './foreign-target.js';
+import { GH_CALL_TIMEOUT_MS } from './gh.js';
 import { createAncestryProbe, reviewReceiptState } from './merge-gate.js';
 import { onQueueChanged } from './queue-events.js';
 import {
@@ -221,12 +222,49 @@ export function resolvePrRef(queue, bead_id, external = null) {
 }
 
 /**
+ * @param {{ repoSlug?: (repo: string) => Promise<string|null> }} gh
+ * @param {string} repo
+ * @param {string} pr_url
+ * @returns {Promise<boolean|null>}
+ */
+export async function prMatchesOrigin(gh, repo, pr_url) {
+  const slug = repositorySlugOf(pr_url);
+  try {
+    const origin = await gh.repoSlug?.(repo);
+    return origin && slug ? origin.toLowerCase() === slug.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {(args: string[], options: { cwd: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} gitRun
+ * @param {string} repo
+ * @param {string} base_ref
+ */
+export async function observedOriginBase(gitRun, repo, base_ref) {
+  const ref = `refs/heads/${base_ref}`;
+  try {
+    const result = await gitRun(['ls-remote', '--refs', 'origin', ref], {
+      cwd: repo,
+      timeout_ms: GH_CALL_TIMEOUT_MS
+    });
+    const [sha, name] = result.stdout.trim().split(/\s+/);
+    return result.code === 0 && name === ref && /^[0-9a-f]{40}$/i.test(sha)
+      ? sha
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Create a PR poller for ONE workspace.
  *
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -503,6 +541,46 @@ export function createPrPoller(deps) {
       return { verify: null };
     }
     const pr = detail.data;
+    const repair = queue.verify_repairs?.[pr.url];
+    if (
+      pr.state === 'CLOSED' &&
+      pr.url === ref.url &&
+      repair?.bead_id === bead_id &&
+      !repair.reservation
+    ) {
+      deps.store.dropClosedVerifyRepair?.(workspace, {
+        bead_id,
+        pr_url: pr.url
+      });
+    }
+    const session_row =
+      external_row !== null ||
+      queue.pr_wait.some((row) => row.bead_id === bead_id && row.external);
+    /** @type {string|null|undefined} */
+    let session_base_sha;
+    if (
+      session_row &&
+      queue.auto_merge &&
+      !queue.completion_intents?.[bead_id]
+    ) {
+      const prior = deps.observations.get(workspace, bead_id);
+      if (
+        prior?.pr?.url === pr.url &&
+        prior.pr.head_sha === pr.head_sha &&
+        prior.pr.base_ref === pr.base_ref &&
+        typeof prior.session_base_sha === 'string'
+      ) {
+        session_base_sha = prior.session_base_sha;
+      } else {
+        session_base_sha =
+          pr.base_ref &&
+          pr.url === ref.url &&
+          deps.gitRun &&
+          (await prMatchesOrigin(deps.gh, repo, pr.url)) === true
+            ? await observedOriginBase(deps.gitRun, repo, pr.base_ref)
+            : null;
+      }
+    }
 
     const active_discard = Object.values(queue.discard_operations || {}).some(
       (operation) =>
@@ -510,7 +588,11 @@ export function createPrPoller(deps) {
         discardOperationActive(/** @type {any} */ (operation))
     );
     if (active_discard) {
-      deps.observations.record(workspace, bead_id, { error: null, pr });
+      deps.observations.record(workspace, bead_id, {
+        error: null,
+        pr,
+        session_base_sha
+      });
       return {
         verify:
           typeof deps.onDiscardObservation === 'function'
@@ -524,7 +606,17 @@ export function createPrPoller(deps) {
     // implementation, two triggers); CLOSED-unmerged is NOT a completion, so the
     // bead simply stays where it is awaiting a human decision (§4).
     if (pr.state !== 'OPEN') {
-      deps.observations.record(workspace, bead_id, { error: null, pr });
+      deps.observations.record(workspace, bead_id, {
+        error: null,
+        pr,
+        session_base_sha
+      });
+      if (queue.verify_repairs?.[pr.url]?.reservation) {
+        return { verify: null };
+      }
+      if (session_row && queue.completion_intents?.[bead_id]) {
+        return { verify: null };
+      }
       if (
         pr.state === 'MERGED' &&
         !queue.cleanup_failed?.[bead_id] &&
@@ -590,6 +682,7 @@ export function createPrPoller(deps) {
     deps.observations.record(workspace, bead_id, {
       error: null,
       pr,
+      session_base_sha,
       review_receipt: {
         state: review_receipt_state,
         head_sha: pr.head_sha
@@ -981,7 +1074,11 @@ export function createPrPoller(deps) {
    * @param {string} head_sha
    */
   function verifySuppressed(queue, bead_id, head_sha) {
-    const intent = /** @type {any} */ (queue).completion_intents?.[bead_id];
+    const intent = queue.completion_intents?.[bead_id];
+    const pr_url = intent?.subject?.pr_url;
+    if (pr_url && queue.verify_repairs?.[pr_url]?.reservation) {
+      return true;
+    }
     const phase = intent?.phase;
     if (
       typeof phase !== 'string' ||
