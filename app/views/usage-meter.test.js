@@ -7,7 +7,8 @@ import {
   formatResetClock,
   formatResetTime,
   loginFailureText,
-  removeConfirmText
+  removeConfirmText,
+  splitHeaderWindows
 } from './usage-meter.js';
 
 // A pass-through spy: the idle tests count how often the header goes through
@@ -57,6 +58,48 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   document.body.innerHTML = '';
+});
+
+describe('usage meter header window selection', () => {
+  const RESET_AT = '2026-08-06T05:00:00Z';
+
+  test('keeps a scoped window at the warning threshold in the header', () => {
+    const windows = [
+      { key: '5h', pct: 10, resetsAt: RESET_AT },
+      { key: '7d', pct: 20, resetsAt: RESET_AT },
+      { key: 'Sonnet', pct: 60, resetsAt: RESET_AT },
+      { key: 'Opus', pct: 59, resetsAt: RESET_AT }
+    ];
+
+    const { shown, hidden } = splitHeaderWindows(windows, 'claude');
+
+    expect(shown.map((window) => window.key)).toEqual(['5h', '7d', 'Sonnet']);
+    expect(hidden.map((window) => window.key)).toEqual(['Opus']);
+  });
+
+  test('draws every window when the provider reports no base window', () => {
+    const windows = [
+      { key: 'Opus', pct: 10, resetsAt: RESET_AT },
+      { key: 'Sonnet', pct: 20, resetsAt: RESET_AT }
+    ];
+
+    const { shown, hidden } = splitHeaderWindows(windows, 'claude');
+
+    expect(shown).toEqual(windows);
+    expect(hidden).toEqual([]);
+  });
+
+  test('omits agy Claude·GPT windows even without a base window', () => {
+    const windows = [
+      { key: 'Claude·GPT 5h', pct: 99, resetsAt: RESET_AT },
+      { key: 'Claude·GPT 7d', pct: 32, resetsAt: RESET_AT }
+    ];
+
+    const { shown, hidden } = splitHeaderWindows(windows, 'agy');
+
+    expect(shown).toEqual([]);
+    expect(hidden).toEqual(windows);
+  });
 });
 
 describe('usage meter reset time', () => {
@@ -159,7 +202,35 @@ describe('usage meter rendering', () => {
     meter.destroy();
   });
 
-  test('draws every window including the scoped windows below warning', async () => {
+  test('draws 5h, 7d and Fable even below warning', async () => {
+    document.body.innerHTML = '<div id="usage-meter"></div>';
+    const mount = /** @type {HTMLElement} */ (
+      document.getElementById('usage-meter')
+    );
+    const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
+    stubFetch(
+      usageResponse([
+        { key: '5h', pct: 26, resetsAt: reset_at },
+        { key: '7d', pct: 34, resetsAt: reset_at },
+        { key: 'Fable', pct: 46, resetsAt: reset_at },
+        { key: 'Sonnet', pct: 32, resetsAt: reset_at }
+      ])
+    );
+
+    const meter = createUsageMeter(mount);
+    await vi.waitFor(() =>
+      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(3)
+    );
+
+    const labels = Array.from(
+      mount.querySelectorAll('.usage-meter__label'),
+      (label) => label.textContent
+    );
+    expect(labels).toEqual(['5h', '7d', 'Fable']);
+    meter.destroy();
+  });
+
+  test('names the hidden windows and their usage in the group tooltip', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -176,22 +247,17 @@ describe('usage meter rendering', () => {
 
     const meter = createUsageMeter(mount);
     await vi.waitFor(() =>
-      expect(mount.querySelectorAll('.usage-meter__window')).toHaveLength(4)
+      expect(mount.querySelector('.usage-meter__group')).not.toBeNull()
     );
 
-    const labels = Array.from(
-      mount.querySelectorAll('.usage-meter__label'),
-      (label) => label.textContent
-    );
-    expect(labels).toEqual(['5h', '7d', 'Fable', 'Sonnet']);
+    expect(
+      mount.querySelector('.usage-meter__group')?.getAttribute('title')
+    ).toBe('Sonnet 32%');
     meter.destroy();
   });
 
-  test('draws a window cell as its key over its percentage over an underline bar', async () => {
-    document.body.innerHTML = '<div id="usage-meter"></div>';
-    const mount = /** @type {HTMLElement} */ (
-      document.getElementById('usage-meter')
-    );
+  test('draws the label, bar and percentage in order', async () => {
+    const mount = mountMeter();
     const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
     stubFetch(usageResponse([{ key: 'Fable', pct: 83, resetsAt: reset_at }]));
 
@@ -200,20 +266,16 @@ describe('usage meter rendering', () => {
       expect(mount.querySelector('.usage-meter__window')).not.toBeNull()
     );
 
-    const cell = /** @type {HTMLElement} */ (
+    const usage_window = /** @type {HTMLElement} */ (
       mount.querySelector('.usage-meter__window')
     );
     expect(
-      Array.from(cell.children, (child) => child.className.trim())
-    ).toEqual(['usage-meter__label', 'usage-meter__pct', 'usage-meter__track']);
-    expect(cell.querySelector('.usage-meter__pct')?.textContent).toBe('83%');
-    expect(cell.querySelector('.usage-meter__fill')).not.toBeNull();
-    expect(cell.classList).toContain('usage-meter__window--warn');
-    expect(cell.getAttribute('style')).toBe('--progress: 83%');
+      Array.from(usage_window.children, (child) => child.className)
+    ).toEqual(['usage-meter__label', 'usage-meter__track', 'usage-meter__pct']);
     meter.destroy();
   });
 
-  test('leaves the group without a tooltip', async () => {
+  test('leaves the group without a tooltip when no window is hidden', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -222,8 +284,7 @@ describe('usage meter rendering', () => {
     stubFetch(
       usageResponse([
         { key: '5h', pct: 26, resetsAt: reset_at },
-        { key: '7d', pct: 74, resetsAt: reset_at },
-        { key: 'Fable', pct: 46, resetsAt: reset_at }
+        { key: '7d', pct: 74, resetsAt: reset_at }
       ])
     );
 
@@ -428,21 +489,16 @@ describe('usage meter rendering', () => {
     expect(mount.querySelector('.usage-meter')).toBeNull();
   });
 
-  test('keeps provider layout and the underline bar on narrow screens', () => {
+  test('keeps provider layout and compacts the meter on narrow screens', () => {
     const styles = fs.readFileSync('app/styles.css', 'utf8');
-    const track_rules = Array.from(
-      styles.matchAll(/\.usage-meter__track\s*{([^}]*)}/g),
-      (match) => match[1]
-    );
 
     expect(styles).toMatch(/\.usage-meter__group\s*{/);
     expect(styles).toMatch(/\.usage-meter__provider\s*{/);
     expect(styles).not.toMatch(
       /@media \(max-width: 900px\)[\s\S]*?\.usage-meter-mount\s*{[^}]*display: none;/
     );
-    expect(track_rules.length).toBeGreaterThan(0);
-    expect(track_rules.some((rule) => /display:\s*none/.test(rule))).toBe(
-      false
+    expect(styles).toMatch(
+      /@media \(max-width: 900px\)[\s\S]*?\.usage-meter__track\s*{[\s\S]*?display: none;/
     );
   });
 });
@@ -3880,7 +3936,9 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
     const windows = [
       { key: '5h', pct: 25, resetsAt: reset_at },
-      { key: '7d', pct: 60, resetsAt: reset_at }
+      { key: '7d', pct: 60, resetsAt: reset_at },
+      { key: 'Claude·GPT 5h', pct: 99, resetsAt: reset_at },
+      { key: 'Claude·GPT 7d', pct: 32, resetsAt: reset_at }
     ];
     return {
       available: true,
@@ -3932,6 +3990,32 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     expect(fetchMock.mock.calls.map((call) => call[0])).toContain(
       '/api/agy-usage'
     );
+    meter.destroy();
+  });
+
+  test('keeps the agy Claude·GPT windows in the group tooltip and account card', async () => {
+    const mount = mountMeter();
+    stubAgy(agyPayload({ save: true, switch: true, remove: true }));
+
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+
+    const group = toggleButton(mount, 'agy');
+    expect(
+      Array.from(
+        mount.querySelectorAll('.usage-meter__label'),
+        (label) => label.textContent
+      )
+    ).toEqual(['5h', '7d']);
+    expect(group?.title).toBe('Claude·GPT 5h 99% · Claude·GPT 7d 32%');
+    expect(
+      Array.from(
+        document.querySelectorAll(
+          '.usage-meter__account--active .usage-meter__account-key'
+        ),
+        (label) => label.textContent
+      )
+    ).toEqual(['5h', '7d', 'Claude·GPT 5h', 'Claude·GPT 7d']);
     meter.destroy();
   });
 

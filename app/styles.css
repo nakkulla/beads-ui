@@ -307,9 +307,10 @@ a {
 }
 
 /* Provider usage meters: active account windows, in source order.
-   헤더는 provider가 보낸 창을 모두 작은 칸(위 창 이름·아래 N%·밑줄 막대)으로
-   그린다 — 칸이 좁아 5h·7d 밖의 창(Fable 등)을 숨길 이유가 없다(UI-hszt9).
-   창이 많은 provider도 있으므로 미터는 모든 폭에서 provider 그룹 단위로 줄바꿈한다. 한 줄
+   헤더는 5h·7d·Fable 창과 경고 수준(60%) 이상인 추가 창을 그린다. agy의
+   Claude·GPT 창은 헤더에서 항상 숨긴다. 숨은 창은 그룹 툴팁에, 전부는
+   계정 카드에 있다(UI-ipkm4). 그래도 경고 창이 몰리면 창이
+   늘어나므로 미터는 모든 폭에서 provider 그룹 단위로 줄바꿈한다. 한 줄
    inline-flex는 줄어들 수 없어 넓은 데스크톱 폭에서도 헤더가 뷰포트를 넘을 수
    있다. 분기점을 올리는 대신 줄바꿈을 쓰는 이유는 창 개수와 무관하게 닫히기
    때문이다. 한 줄에 다 들어가는 폭에서는 배치가 그대로다. */
@@ -390,12 +391,10 @@ a {
   font-weight: 700;
 }
 
-/* 창 칸: 창 이름 위, N% 아래, 그 밑에 칸 폭의 2px 밑줄 막대. 경고 수준은 막대
-   색과 (경고·위험일 때) % 숫자 색이 함께 말한다. */
 .usage-meter__window {
-  display: inline-grid;
-  justify-items: start;
-  min-width: var(--sp-20);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-5);
   color: var(--text-primary);
   cursor: default;
   white-space: nowrap;
@@ -417,13 +416,11 @@ a {
   color: var(--text-muted);
   font-size: var(--fs-chip);
   font-weight: 600;
-  line-height: var(--sp-12);
 }
 
 .usage-meter__track {
-  width: 100%;
-  height: var(--sp-2);
-  margin-top: var(--sp-2);
+  width: 52px;
+  height: var(--sp-6);
   overflow: hidden;
   border-radius: var(--r-10);
   background: color-mix(in srgb, var(--text-muted) 22%, transparent);
@@ -439,20 +436,13 @@ a {
 
 .usage-meter__pct {
   color: var(--text-primary);
-  font-size: var(--fs-body-sm);
-  font-weight: 500;
-  line-height: var(--sp-16);
+  font-size: var(--fs-chip-lg);
   font-variant-numeric: tabular-nums;
 }
 
-.usage-meter__window--warn .usage-meter__pct,
-.usage-meter__window--danger .usage-meter__pct {
-  color: var(--usage-meter-color);
-  font-weight: 600;
-}
-
-/* 좁은 화면에서는 간격만 줄이고 칸(창 이름·%·밑줄 막대)은 그대로 둔다. 어느
-   창의 몇 %인지 읽을 수 없게 만드는 축약은 하지 않는다. */
+/* 좁은 화면에서는 막대만 접고 provider·창 라벨·%는 남긴다. 헤더가 감당할 수
+   있는 폭까지 줄이는 것이 목적이므로, 어느 창의 몇 %인지 읽을 수 없게 만드는
+   축약은 하지 않는다. */
 @media (max-width: 900px) {
   /* 좁은 폭에서는 그룹이 자주 줄바꿈하므로 그룹 사이 세로선 없이 간격으로만
      나눈다. 둘째 그룹부터는 토글(`.op-btn`)의 왼쪽 여백도 지운다. */
@@ -468,6 +458,14 @@ a {
   .usage-meter__group + .usage-meter__group {
     padding-left: 0;
     border-left: 0;
+  }
+
+  .usage-meter__window {
+    gap: var(--sp-4);
+  }
+
+  .usage-meter__track {
+    display: none;
   }
 }
 
@@ -7989,13 +7987,10 @@ summary.repo-ops-log-viewer__attempt-head {
 
 /* 헤더 사용량 리본 — 모바일 폭 맞춤 (UI-eey2 §11.1, 전 탭 공통, CSS만).
    ≤900 규칙만으로는 Claude 그룹(5h·7d·모델 창 + 배지)과 Codex 그룹이 한 줄에
-   남아 뷰포트 밖으로 잘린다. ≤640에서는 리본을 헤더 아래 런타임마다 **전폭
-   한 행**으로 내리고, 창 칸이 남은 폭을 나눠 가져 밑줄 막대도 그만큼 길어진다.
-   칸은 창 이름·%보다 좁아지지 않는다 — 한 줄에 다 들어가지 않으면
-   (agy의 5h·7d·Claude·GPT 5h·Claude·GPT 7d) 같은 provider 줄 안에서 다음 줄로
-   넘긴다. 줄어들어 이름과 %가 잘리면 어느 창의 몇 %인지 읽을 수 없다(≤900
-   규칙과 같은 이유로 축약하지 않는다). 토글은 `.op-btn`의 min-height라 넘긴
-   줄만큼 높아진다. */
+   남아 뷰포트 밖으로 잘린다. ≤640에서는 리본을 헤더 아래로 내리고 provider마다
+   전폭 한 행을 쓴다. 남은 폭은 창의 막대가 나눠 갖는다.
+   창은 라벨·막대 최소폭·%보다 좁아지지 않는다. 한 줄에 다 들어가지 않으면
+   같은 provider 안에서 다음 줄로 넘기고, `.op-btn` 토글도 그만큼 높아진다. */
 @media (max-width: 640px) {
   .usage-meter-mount {
     flex: 1 1 100%;
@@ -8025,6 +8020,13 @@ summary.repo-ops-log-viewer__attempt-head {
   .usage-meter__window {
     flex: 1 1 0;
     min-width: max-content;
+  }
+
+  .usage-meter__track {
+    display: block;
+    flex: 1 1 20px;
+    min-width: 16px;
+    width: auto;
   }
 
   .usage-meter__badge {
