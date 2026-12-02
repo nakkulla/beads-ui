@@ -21,17 +21,17 @@ Claude 총괄 세션이 맡긴 Codex 리프가 계정 한도로 끝나면, 그 a
 
 ## 2. 검증된 전제
 
-- 교차 멤버는 전환 재평가의 대상이 아니다. 재평가는 교차 표식이 없는 멤버가 있을 때만 후보를 고른다 — server/worker/scheduler.js:2816
-- 교차 멤버의 보류 진입은 전환 후보를 고르지 않고 교차 표식을 남긴다 — server/worker/scheduler.js:8042, server/worker/scheduler.js:8069, server/worker/scheduler.js:8134
-- 리프 증거의 `limit_kind`는 target에 저장된다 — server/worker/scheduler.js:8130
+- 교차 멤버는 전환 재평가의 대상이 아니다. 재평가는 교차 표식이 없는 멤버가 있을 때만 후보를 고른다 — server/worker/scheduler.js:2828
+- 교차 멤버의 보류 진입은 전환 후보를 고르지 않고 교차 표식을 남긴다 — server/worker/scheduler.js:8238, server/worker/scheduler.js:8265, server/worker/scheduler.js:8330
+- 리프 증거의 `limit_kind`는 target에 저장된다 — server/worker/scheduler.js:8326
 - 리셋 시각을 모르는 `usage_limit` target은 `provider_usage_unknown_reset_seconds` 간격으로 프로브하고 기본값은 900초다 — server/worker/provider-health.js:909, server/timing-settings.js:107
 - target 프로브는 target의 계정으로만 돈다. Codex 프로브는 그 계정의 미러 `CODEX_HOME`을 준비해 쓴다 — server/worker/provider-health.js:1315, server/worker/provider-health.js:680
 - 프로브가 통과하면 target을 지우고 attach된 모든 저장소의 멤버십을 정산한다. `usage_limit`으로 거절되면 리셋 시각, `rearm_count`, 마지막 오류를 갱신하고 다음 차례를 잡는다. target의 계정이 계정 목록에서 사라졌으면 프로브 없이 target을 정리한다 — server/worker/provider-health.js:1319, server/worker/provider-health.js:1096, server/worker/provider-health.js:1367, server/worker/provider-health.js:1305
 - 리셋 시각을 모르는 target의 다음 프로브 시각은 다음 차례를 잡는 시점부터 센다. 거절이 리셋 시각을 실으면 target은 그 시각에 유예를 더한 때까지 다음 프로브를 미룬다. Codex 거절은 응답에 리셋 시각이 있으면 그것을 싣는다 — server/worker/provider-health.js:909, server/worker/provider-health.js:1510, server/worker/runner/codex-outage.js:213
-- 멤버십 정산은 target이 사라진 멤버십만 지운다. 무진전 상한에 걸린 attempt는 재개를 끄고, 그 밖에는 `provider_outage` receipt를 쓴다. 교차 멤버의 receipt 계정은 null이다 — server/worker/queue-store.js:11995, server/worker/queue-store.js:12035, server/worker/queue-store.js:12060
-- 한도 보류 attempt가 전환·재개의 대상인지는 한 판정이 가른다: 일시정지된 `usage_limit` 보류이고, 철회·dismiss·receipt 대기·재개 자식·진행 중 폐기가 없다 — server/worker/queue-store.js:7823
-- 살아 있는 멤버십(가리키는 target이 전역에 있음)이 있는 attempt의 `provider_outage` receipt는 버려진다. attach 때의 정산과 소비가 남은 receipt를 잇는다 — server/worker/queue-store.js:7712, server/worker/queue-store.js:12297, server/worker/provider-health.js:1555
-- 같은 계정·모델의 여러 멤버는 한 target에 묶이고, 새로 들어온 `limit_kind`가 target의 값을 덮어쓴다. 멤버십은 `limit_kind`를 지니지 않는다 — server/worker/provider-holds.js:630, server/worker/queue-store.js:11431
+- 멤버십 정산은 target이 사라진 멤버십만 지운다. 무진전 상한에 걸린 attempt는 재개를 끄고, 그 밖에는 `provider_outage` receipt를 쓴다. 교차 멤버의 receipt 계정은 null이다 — server/worker/queue-store.js:12305, server/worker/queue-store.js:12345, server/worker/queue-store.js:12370
+- 한도 보류 attempt가 전환·재개의 대상인지는 한 판정이 가른다: 일시정지된 `usage_limit` 보류이고, 철회·dismiss·receipt 대기·재개 자식·진행 중 폐기가 없다 — server/worker/queue-store.js:8042
+- 살아 있는 멤버십(가리키는 target이 전역에 있음)이 있는 attempt의 `provider_outage` receipt는 버려진다. attach 때의 정산과 소비가 남은 receipt를 잇는다 — server/worker/queue-store.js:7931, server/worker/queue-store.js:12607, server/worker/provider-health.js:1555
+- 같은 계정·모델의 여러 멤버는 한 target에 묶이고, 새로 들어온 `limit_kind`가 target의 값을 덮어쓴다. 멤버십은 `limit_kind`를 지니지 않는다 — server/worker/provider-holds.js:630, server/worker/queue-store.js:11741
 - `↻ 지금 프로브`는 그 러너의 target 프로브를 지금으로 당긴다 — server/worker/provider-health.js:1405
 - 세션용 후보 조회는 저장소의 Codex 정책 허용 목록, 유효 보류 계정, 서버 전역 크레딧 설정, 새로 읽은 계정 목록으로 반응 전환 후보를 고르고, `limit_kind`가 `workspace_credits`이면 같은 워크스페이스 계정의 크레딧 패스를 뺀다 — server/routes/codex-switch-candidate.js:240
 - 후보 선택 함수는 창 여유 계정을 허용 목록 순서로 먼저 고르고, 반응 전환에서만 크레딧 허용·하루 상한 안의 계정을 고른다 — server/worker/codex-switch-candidate.js:117
