@@ -922,7 +922,17 @@ export function createCompareView(root, options = {}) {
   function groupCardTemplate(group, parent = null) {
     const open = expanded.has(group.key);
     const by_key = new Map(model.tasks.map((task) => [task.key, task]));
+    // A task sits in one child row; while that child is open it lists the
+    // task, so the parent leaves it out to keep one row per task (§3.1).
+    const shown_below = new Set(
+      open
+        ? (group.children || [])
+            .filter((/** @type {any} */ child) => expanded.has(child.key))
+            .flatMap((/** @type {any} */ child) => child.task_keys || [])
+        : []
+    );
     const tasks = (group.task_keys || [])
+      .filter((/** @type {string} */ key) => !shown_below.has(key))
       .map((/** @type {string} */ key) => by_key.get(key))
       .filter(Boolean);
     const unobserved = group.name.includes('관측 기록 없음');
@@ -976,7 +986,7 @@ export function createCompareView(root, options = {}) {
             )}
           </div>`
         : null}
-      ${open
+      ${open && tasks.length > 0
         ? html`<div class="cmp-tasks">
             ${tasks.map((/** @type {any} */ task) =>
               taskRowTemplate(task, group.key)
@@ -1004,7 +1014,7 @@ export function createCompareView(root, options = {}) {
     >
       <button
         type="button"
-        class="op-btn cmp-task__head"
+        class="op-btn op-btn--ghost cmp-task__head"
         aria-expanded=${open}
         @click=${() => toggleGroup(key)}
       >
@@ -1226,7 +1236,15 @@ export function createCompareView(root, options = {}) {
           ...visible_units.map(valueOf).filter((value) => value != null),
           raw || 0
         );
-    const baseline = valueOf(model.summary);
+    // An inferred first-review rate is shown as a value only: no tick or
+    // delta compares it with another unit (§4.3).
+    /** @param {any} item */
+    const comparable = (item) =>
+      metric !== 'first_review' || !(item?.first_review?.inferred > 0);
+    const baseline =
+      comparable(group) && comparable(model.summary)
+        ? valueOf(model.summary)
+        : null;
     const width =
       raw == null || !max
         ? null
@@ -1242,7 +1260,10 @@ export function createCompareView(root, options = {}) {
       (sum, key) => sum + (group?.problems?.[key] || 0),
       0
     );
-    const parent_value = parent ? valueOf(parent) : null;
+    const parent_value =
+      parent && comparable(group) && comparable(parent)
+        ? valueOf(parent)
+        : null;
     const difference =
       raw != null && parent_value != null ? raw - parent_value : null;
     return html`<div

@@ -96,11 +96,12 @@ export const IMPL_REVIEW_FIRST_KEY = Object.freeze({
 
 /**
  * `<reviewer>:b<n>/m<n>[:c<n>/p<n>/x<n>]:<APPROVE|REVISE>@<40hex>`. The reviewer
- * token is the receipt token without `:`, so the optional coverage segment
- * cannot be swallowed into it.
+ * token class is the dotfiles writer guard's (`bd_write_guard.py`
+ * `REVIEW_FIRST_RE`), `:` and `+` included; backtracking still binds the
+ * counts to the last `:b<n>/m<n>` before the verdict, as the guard does.
  */
 const IMPL_REVIEW_FIRST_RE =
-  /^([A-Za-z0-9_.-]+):b([0-9]+)\/m([0-9]+)(?::c([0-9]+)\/p([0-9]+)\/x([0-9]+))?:(APPROVE|REVISE)@([0-9a-fA-F]{40})$/;
+  /^([A-Za-z0-9_.:+-]+):b([0-9]+)\/m([0-9]+)(?::c([0-9]+)\/p([0-9]+)\/x([0-9]+))?:(APPROVE|REVISE)@([0-9a-fA-F]{40})$/;
 
 /**
  * @typedef {Object} ImplReviewFirst

@@ -11597,8 +11597,9 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
   align-self: flex-start;
 }
 
-/* 그룹을 펼친 작업 목록 (§3.5). 줄 전체가 눌리는 행 버튼이라 `.op-btn`이고,
-   이 규칙이 행 배치를 적는다. */
+/* 그룹을 펼친 작업 목록 (§3.5). 줄 전체가 눌리는 상자 없는 행 버튼이라
+   `.op-btn .op-btn--ghost`이고, 이 규칙은 행 배치와 색만 적는다 — 크기·여백·
+   모서리는 부품이 정한다. */
 .cmp-tasks {
   border-top: 1px solid var(--border-card);
 }
@@ -11625,11 +11626,7 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
   align-items: center;
   gap: var(--sp-2) var(--sp-10);
   width: 100%;
-  padding: var(--sp-8) 0;
-  border: 0;
-  border-radius: 0;
   color: var(--text-primary);
-  font-size: var(--fs-small);
   text-align: left;
   white-space: normal;
 }

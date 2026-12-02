@@ -660,7 +660,9 @@ describe('worker/compare-projection retries', () => {
 
     expect(model.groups[0].problems.retry).toBe(1);
     expect(
-      rowsOf(model).filter((row) => row.problems.retry).map((row) => row.attempt_id)
+      rowsOf(model)
+        .filter((row) => row.problems.retry)
+        .map((row) => row.attempt_id)
     ).toEqual(['at-3', 'at-2']);
   });
 });
@@ -1338,7 +1340,26 @@ describe('worker/compare-projection filters', () => {
     const prepared = {
       early: {
         usage: { input_tokens: 1, total_cost_usd: 3 },
-        usage_legs: [{ role: 'review-consult', model: 'opus', effort: 'high' }]
+        // Shape of a real usage leg record (receipt, session, turn, usage).
+        usage_legs: [
+          {
+            receipt_id: 'ui-1-implementation-review-1',
+            provider: 'claude',
+            role: 'review-consult',
+            session_id: 's-early',
+            turn_id: 't-early',
+            model: 'opus',
+            effort: 'high',
+            usage: {
+              input_tokens: 1,
+              output_tokens: 1,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              reasoning_output_tokens: 0
+            },
+            completed_at: '2026-12-01T00:00:00Z'
+          }
+        ]
       },
       late: { usage: { input_tokens: 1, total_cost_usd: 1 } }
     };
@@ -1541,7 +1562,11 @@ describe('worker/compare-projection filters', () => {
   test('filters with an upper bound and no lower bound', () => {
     const model = projectAttempts(
       [
-        makeAttempt({ attempt_id: 'inside', bead_id: 'UI-in', finished_at: 99 }),
+        makeAttempt({
+          attempt_id: 'inside',
+          bead_id: 'UI-in',
+          finished_at: 99
+        }),
         makeAttempt({
           attempt_id: 'outside',
           bead_id: 'UI-out',
@@ -1732,7 +1757,10 @@ describe('worker/compare-projection outcomes', () => {
       pr_urls: { 'UI-1': 'https://example.com/pr/1' }
     });
 
-    expect(rowsOf(model)[0].outcome).toEqual({ kind: 'unknown', evidence: null });
+    expect(rowsOf(model)[0].outcome).toEqual({
+      kind: 'unknown',
+      evidence: null
+    });
   });
 
   test('counts only judged outcomes in landing and the specified pending set in flight', () => {
@@ -2214,7 +2242,9 @@ describe('worker/compare-projection human attribution', () => {
       });
 
       expect(rowsOf(model)[0].problems.review).toBe(expected);
-      expect(rowsOf(model)[0].problems.evidence.review).toEqual(impl_review_stats);
+      expect(rowsOf(model)[0].problems.evidence.review).toEqual(
+        impl_review_stats
+      );
     }
   );
 });
@@ -2337,14 +2367,17 @@ describe('worker/compare-projection grouping and summary', () => {
     ],
     [[{ agent_type: 'general-purpose' }], '직접 구현'],
     [[], '관측 기록 없음']
-  ])('names the implementation model of observed leaves %s', (usage_legs, name) => {
-    const model = projectAttempts([
-      makeAttempt({ usage_legs, status: 'failed', receipt_check: null })
-    ]);
+  ])(
+    'names the implementation model of observed leaves %s',
+    (usage_legs, name) => {
+      const model = projectAttempts([
+        makeAttempt({ usage_legs, status: 'failed', receipt_check: null })
+      ]);
 
-    expect(model.tasks[0].impl_model).toBe(name);
-    expect(model.groups[0].n).toBe(1);
-  });
+      expect(model.tasks[0].impl_model).toBe(name);
+      expect(model.groups[0].n).toBe(1);
+    }
+  );
 
   test.each([
     [
@@ -2522,7 +2555,12 @@ describe('worker/compare-projection grouping and summary', () => {
         impl_review_stats: r1_approve
       }),
       revise: makeIssue({
-        impl_review_stats: { round: 1, blocking: 1, minor: 0, verdict: 'REVISE' }
+        impl_review_stats: {
+          round: 1,
+          blocking: 1,
+          minor: 0,
+          verdict: 'REVISE'
+        }
       }),
       none: makeIssue()
     };
@@ -2553,6 +2591,7 @@ describe('worker/compare-projection grouping and summary', () => {
     expect(model.summary.first_review).toEqual({
       sample: 4,
       passed: 2,
+      reviewers: ['codex'],
       rate: 0.5,
       inferred: 3,
       unknown: 1,
@@ -3217,11 +3256,132 @@ describe('worker/compare-projection grouping and summary', () => {
 
       const model = projectAttempts(attempts, { issues });
 
-      const fast = model.groups.find((group) => group.name === 'fast 직접 구현');
+      const fast = model.groups.find(
+        (group) => group.name === 'fast 직접 구현'
+      );
       expect(fast?.first_review.inferred).toBe(with_inferred ? 1 : 0);
       expect(fast?.best.includes('first_review')).toBe(compared);
     }
   );
+
+  test('marks quality and landing bests only among groups that meet the sample floors', () => {
+    /** @type {Record<string, Array<{ status: string, first: string|null }>>} */
+    const plan = {
+      above: [
+        { status: 'done', first: `codex:b0/m0:c5/p0/x0:APPROVE@${SHA}` },
+        { status: 'done', first: `codex:b0/m0:c5/p0/x0:APPROVE@${SHA}` },
+        { status: 'waiting', first: `codex:b0/m0:c5/p0/x0:APPROVE@${SHA}` },
+        { status: 'waiting', first: `codex:b0/m0:c5/p0/x0:APPROVE@${SHA}` },
+        { status: 'waiting', first: null }
+      ],
+      middle: [
+        { status: 'done', first: `codex:b0/m0:c4/p1/x0:APPROVE@${SHA}` },
+        { status: 'done', first: `codex:b0/m0:c4/p1/x0:APPROVE@${SHA}` },
+        { status: 'failed', first: `codex:b0/m0:c4/p1/x0:APPROVE@${SHA}` },
+        { status: 'waiting', first: `codex:b0/m0:c4/p1/x0:APPROVE@${SHA}` },
+        { status: 'waiting', first: `codex:b1/m0:c4/p1/x0:REVISE@${SHA}` }
+      ],
+      low: [
+        { status: 'done', first: `codex:b0/m0:c1/p1/x0:APPROVE@${SHA}` },
+        { status: 'failed', first: `codex:b0/m0:c1/p1/x0:APPROVE@${SHA}` },
+        { status: 'failed', first: `codex:b1/m0:c1/p1/x0:REVISE@${SHA}` },
+        { status: 'waiting', first: `codex:b1/m0:c1/p1/x0:REVISE@${SHA}` },
+        { status: 'waiting', first: `codex:b1/m0:c1/p1/x0:REVISE@${SHA}` }
+      ]
+    };
+    /** @type {Record<string, any>[]} */
+    const attempts = [];
+    /** @type {Record<string, any>} */
+    const issues = {};
+    for (const [name, rows] of Object.entries(plan)) {
+      rows.forEach(({ status, first }, index) => {
+        const bead_id = `${name}${index}`;
+        attempts.push(
+          makeAttempt({
+            attempt_id: bead_id,
+            bead_id,
+            model: name,
+            status,
+            done_kind: 'no_delta',
+            receipt_check: null,
+            usage_segments: [{ model: name, usage: { input_tokens: 1 } }]
+          })
+        );
+        issues[bead_id] = makeIssue({ impl_review_first: first });
+      });
+    }
+
+    const model = projectAttempts(attempts, { issues });
+
+    /** @param {string} name */
+    const groupOf = (name) =>
+      model.groups.find((group) => group.name === `${name} 직접 구현`);
+    expect(groupOf('above')).toMatchObject({
+      judged: 2,
+      landing_rate: 1,
+      first_review: { sample: 4, rate: 1 },
+      coverage: { sample: 4, rate: 1 }
+    });
+    expect(groupOf('middle')).toMatchObject({
+      judged: 3,
+      first_review: { sample: 5, rate: 0.8 },
+      coverage: { sample: 5, rate: 0.8 }
+    });
+    expect(groupOf('low')).toMatchObject({
+      judged: 3,
+      first_review: { sample: 5, rate: 0.4 },
+      coverage: { sample: 5, rate: 0.5 }
+    });
+    expect(groupOf('middle')?.best).toEqual(
+      expect.arrayContaining(['landing', 'first_review', 'coverage'])
+    );
+    for (const metric of ['landing', 'first_review', 'coverage']) {
+      expect(groupOf('above')?.best).not.toContain(metric);
+      expect(groupOf('low')?.best).not.toContain(metric);
+    }
+  });
+
+  test('projects first review and coverage from raw Bead metadata through the issue index', () => {
+    // Synthetic Bead: the metadata keys and value formats follow the dotfiles
+    // workflow contract (`impl_review_first`, `impl_review_stats`, `impl_review`).
+    const issues = compareIssueIndex('/repo/one', {
+      peek: () => ({
+        id_index: new Map([
+          [
+            'UI-1',
+            {
+              title: 'raw',
+              metadata: {
+                route: 'spec_backed',
+                impl_review_first: `codex:b1/m2:c11/p2/x1:REVISE@${SHA}`,
+                impl_review_stats: `r2:b0/m0:APPROVE@${SHA}`,
+                impl_review: `codex@${SHA}`
+              }
+            }
+          ]
+        ])
+      })
+    });
+
+    const model = projectAttempts([makeAttempt({ receipt_check: null })], {
+      issues
+    });
+
+    expect(model.groups[0].first_review).toMatchObject({
+      sample: 1,
+      passed: 0,
+      inferred: 0,
+      reviewers: ['codex'],
+      blocking_mean: 1
+    });
+    expect(model.groups[0].coverage).toMatchObject({
+      sample: 1,
+      reviewers: ['codex'],
+      met: 11,
+      partial: 2,
+      missing: 1
+    });
+  });
 
   test('removes obsolete main-table fields from the reply', () => {
     const model = projectAttempts([makeAttempt()]);

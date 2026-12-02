@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
-import { IMPL_REVIEW_FIRST_KEY, parseImplReviewFirst } from '../workflow-enrich.js';
+import {
+  IMPL_REVIEW_FIRST_KEY,
+  parseImplReviewFirst
+} from '../workflow-enrich.js';
+import { compareIssueIndex } from './compare-projection.js';
 
 // Waits on a REAL python child, so wall time is process startup under the load
 // the parallel suite creates, not product work.
@@ -81,15 +85,16 @@ function readSurface() {
  *
  * @param {string} format
  * @param {boolean} with_coverage
+ * @param {string} [reviewer]
  * @returns {string}
  */
-function fillFormat(format, with_coverage) {
+function fillFormat(format, with_coverage, reviewer = 'codex') {
   return format
     .replace(
       '[:c<met>/p<partial>/x<missing>]',
       with_coverage ? ':c14/p1/x1' : ''
     )
-    .replace('<reviewer>', 'codex')
+    .replace('<reviewer>', reviewer)
     .replace('<blocking>', '2')
     .replace('<minor>', '1')
     .replace('<APPROVE|REVISE>', 'REVISE')
@@ -127,6 +132,43 @@ describeCrossRuntime('dotfiles impl_review_first contract parity', () => {
 
       expect(parsed).toEqual({
         reviewer: 'codex',
+        blocking: 2,
+        minor: 1,
+        coverage,
+        verdict: 'REVISE',
+        anchor: SHA
+      });
+    }
+  );
+
+  test.each([
+    [true, { met: 14, partial: 1, missing: 1 }],
+    [false, null]
+  ])(
+    'reads a contract-shaped value from snapshot metadata with coverage=%s',
+    (with_coverage, coverage) => {
+      const surface = readSurface();
+      const key = /** @type {string} */ (
+        surface.keys.find((name) => name === IMPL_REVIEW_FIRST_KEY.key)
+      );
+      // The writer guard admits `:` and `+` in the reviewer token.
+      const value = fillFormat(
+        surface.formats[key],
+        with_coverage,
+        'sol:xhigh+fast'
+      );
+      const peek = () => ({
+        id_index: new Map([
+          ['UI-1', { title: 't', metadata: { [key]: value } }]
+        ])
+      });
+
+      const parsed = parseImplReviewFirst(
+        compareIssueIndex('/repo', { peek })['UI-1'].impl_review_first
+      );
+
+      expect(parsed).toEqual({
+        reviewer: 'sol:xhigh+fast',
         blocking: 2,
         minor: 1,
         coverage,

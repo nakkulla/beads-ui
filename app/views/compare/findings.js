@@ -31,6 +31,23 @@ function coverageComparable(group) {
 }
 
 /**
+ * Whether two compared samples were judged by different first reviewers
+ * (false when either side names none).
+ *
+ * @param {string[]|undefined} left
+ * @param {string[]|undefined} right
+ */
+function reviewersDiffer(left, right) {
+  const a = left || [];
+  const b = right || [];
+  return (
+    a.length > 0 &&
+    b.length > 0 &&
+    (a.length !== b.length || a.some((name) => !b.includes(name)))
+  );
+}
+
+/**
  * The "눈여겨볼 차이" sentences, written per task (§3.6).
  *
  * @param {any} model
@@ -66,30 +83,36 @@ export function comparisonFindings(model, group_by) {
     lines.push(
       `${a.name} 쪽은 ${b.name} 쪽보다 ${differences.length ? `${differences.join('. ')}.` : `작업 수가 ${a.n}건 대 ${b.n}건입니다.`} 문제 작업 비율은 ${formatRate(a.problem_rate)}와 ${formatRate(b.problem_rate)}입니다.`
     );
-    const first_compared = firstReviewComparable(a) && firstReviewComparable(b);
-    const coverage_compared = coverageComparable(a) && coverageComparable(b);
-    if (first_compared) {
+    const first_pair = eligible.filter(firstReviewComparable).slice(0, 2);
+    const coverage_pair = eligible.filter(coverageComparable).slice(0, 2);
+    if (first_pair.length === 2) {
+      const [x, y] = first_pair;
       lines.push(
-        `첫 리뷰 바로 통과율은 ${formatRate(a.first_review.rate)}와 ${formatRate(b.first_review.rate)}입니다.`
+        `첫 리뷰 바로 통과율은 ${x.name} ${formatRate(x.first_review.rate)}, ${y.name} ${formatRate(y.first_review.rate)}입니다.`
       );
     } else if (
-      [a, b].some((group) => (group.first_review?.inferred ?? 0) > 0)
+      eligible.some(
+        (/** @type {any} */ group) => group.first_review?.inferred > 0
+      )
     ) {
       lines.push('첫 리뷰 값은 추정이 섞여 견주지 않았습니다.');
     }
-    if (coverage_compared) {
+    if (coverage_pair.length === 2) {
+      const [x, y] = coverage_pair;
       lines.push(
-        `스펙 충족률은 ${formatRate(a.coverage.rate)}와 ${formatRate(b.coverage.rate)}입니다.`
+        `스펙 충족률은 ${x.name} ${formatRate(x.coverage.rate)}, ${y.name} ${formatRate(y.coverage.rate)}입니다.`
       );
     }
-    const reviewers_a = a.quality_reviewers || [];
-    const reviewers_b = b.quality_reviewers || [];
     if (
-      reviewers_a.length > 0 &&
-      reviewers_b.length > 0 &&
-      (reviewers_a.length !== reviewers_b.length ||
-        reviewers_a.some(
-          (/** @type {string} */ name) => !reviewers_b.includes(name)
+      (first_pair.length === 2 &&
+        reviewersDiffer(
+          first_pair[0].first_review.reviewers,
+          first_pair[1].first_review.reviewers
+        )) ||
+      (coverage_pair.length === 2 &&
+        reviewersDiffer(
+          coverage_pair[0].coverage.reviewers,
+          coverage_pair[1].coverage.reviewers
         ))
     ) {
       lines.push('리뷰어가 달라 품질 수치에 리뷰어 차이가 섞여 있습니다.');

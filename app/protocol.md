@@ -2004,7 +2004,8 @@ CheckerError = { kind, file, line: number|null, adr: number|string|null, detail 
 
 ## Execution settings comparison channel
 
-Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`.
+Spec:
+`docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`.
 
 - `get-compare` → `compare-snapshot` is a request/response pair, with no push.
   Payload:
@@ -2016,9 +2017,9 @@ Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-desig
   `impl_model`. The client selects general work with
   `routes: ['spec_backed', 'full_plan']` or quick fixes with `['quick_fix']`;
   tasks without a route belong to neither.
-- `orchestrators` / `reviewers` are lists of names taken from
-  `filter_options`; non-string entries are dropped and duplicates collapse. An
-  empty or absent list means every name. They narrow tasks before grouping.
+- `orchestrators` / `reviewers` are lists of names taken from `filter_options`;
+  non-string entries are dropped and duplicates collapse. An empty or absent
+  list means every name. They narrow tasks before grouping.
 - `range` uses `COMPARE_RANGE_OPTIONS` (default `30d`); unknown values mean all
   history. Custom ranges use inclusive epoch-ms `since` and exclusive `until`.
   Missing/non-finite bounds are unrestricted. The client sends local midnight
@@ -2037,18 +2038,19 @@ Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-desig
   `impl_model`, `model_pair`, `effort_combo`, `reviewer`, `first_review`,
   `preset`, `observed`, `problems` and `sessions[]`:
   - `route` is the current Bead route, else the latest session's. `outcome` is
-    the last successful session's, else the latest session's (`outcome.kind`
-    is `landed|failed|aborted|parked|superseded|waiting|unknown|in_flight`).
+    the last successful session's, else the latest session's (`outcome.kind` is
+    `landed|failed|aborted|parked|superseded|waiting|unknown|in_flight`).
     `duration_ms` sums session durations (null when none has one). `usage`
-    passes every session to `sumAttemptUsage` at once, so resumed segments
-    count once; it is `partial` when any session is partial or has no usage.
+    passes every session to `sumAttemptUsage` at once, so resumed segments count
+    once; it is `partial` when any session is partial or has no usage.
   - `orchestrator` is the one session model, `여러 오케스트레이터`, or
     `관측 기록 없음`. `impl_model` applies the leaf naming rule over every
-    session's implementation legs (one model, `claude auto|codex auto|모든 런타임 auto`,
-    `직접 구현` when observed without leaves, `관측 기록 없음` when unobserved
-    or when a receipt says a leaf ran but no leg was kept). `model_pair` is
-    `<orchestrator> → <impl_model>` or `<orchestrator> 직접 구현`;
-    `effort_combo` is one `orchestrator → leaf` effort pair or `여러 강도`.
+    session's implementation legs (one model,
+    `claude auto|codex auto|모든 런타임 auto`, `직접 구현` when observed without
+    leaves, `관측 기록 없음` when unobserved or when a receipt says a leaf ran
+    but no leg was kept). `model_pair` is `<orchestrator> → <impl_model>` or
+    `<orchestrator> 직접 구현`; `effort_combo` is one `orchestrator → leaf`
+    effort pair or `여러 강도`.
   - `reviewer`, first match wins: the review legs of every session (one
     `model · effort`, else `여러 리뷰어`); the `impl_review_first` reviewer
     token (`self` → `자체 리뷰`); an independent `impl_review` receipt token
@@ -2056,12 +2058,13 @@ Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-desig
     stats alone; `리뷰 기록 없음`.
   - `first_review: { verdict: 'pass'|'revise'|'unknown', source: 'record'|'inferred', reviewer, blocking, minor, coverage: { met, partial, missing }|null }|null`.
     A well-formed `impl_review_first` is the record; a malformed one is absent.
-    Without it the verdict is inferred from `impl_review_stats` and the
-    receipt (round ≥ 2 → revise; round 1 with an independent receipt → pass;
-    round 1 `REVISE` without a receipt → revise; other stats → unknown; no
-    stats → null), and inferred values carry no counts.
-  - `preset` is the first recorded `exec_preset` (`{ id, name, basis: 'recorded', deviated_keys }`,
-    deleted presets named `<name>(삭제됨)`), never inferred.
+    Without it the verdict is inferred from `impl_review_stats` and the receipt
+    (round ≥ 2 → revise; round 1 with an independent receipt → pass; round 1
+    `REVISE` without a receipt → revise; other stats → unknown; no stats →
+    null), and inferred values carry no counts.
+  - `preset` is the first recorded `exec_preset`
+    (`{ id, name, basis: 'recorded', deviated_keys }`, deleted presets named
+    `<name>(삭제됨)`), never inferred.
   - `problems`: retry, human and pin hold when any session does; duration and
     cost compare the task totals against task baselines.
   - `sessions[]` keep the former session row shape (identity, status, cause,
@@ -2076,32 +2079,34 @@ Spec: `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-desig
   `session_count`, `landed`, `judged`, `in_flight`, `landing_rate`,
   `problem_count`, `problem_rate`, `problems`, `duration_ms`, `cost_usd`,
   `tokens`, `first_finished_at`, `last_finished_at`, `unobserved_count`,
-  `reviewers: [{ name, count }]`, `quality_reviewers`,
-  `first_review: { sample, passed, rate, inferred, unknown, findings_sample, blocking_mean }`
+  `reviewers: [{ name, count }]`,
+  `first_review: { sample, passed, rate, inferred, unknown, findings_sample, blocking_mean, reviewers }`
   and
-  `coverage: { sample, met, partial, missing, rate, partial_mean, missing_mean }`.
+  `coverage: { sample, reviewers, met, partial, missing, rate, partial_mean, missing_mean }`.
   The first-review sample counts pass and revise verdicts, inferred ones
   included; `unknown` stays out. Findings and coverage count only tasks with a
-  recorded `impl_review_first`.
+  recorded `impl_review_first`. Each `reviewers` there lists the sorted distinct
+  `impl_review_first` reviewers of that column's recorded sample, so the
+  findings warn only when the pair actually compared on a column differ.
 - Numeric aggregates contain `{ mean, median, sample, total }`; absent values
   are excluded and empty samples have null mean/median. Cost also has
   `partial_count`. Landing is landed/judged, null without judged rows. Problem
   rate is null when every criterion is off.
-- Groups are the comparison units in both views. Eligible groups have n ≥ 5
-  and are not named `프리셋 기록 없음` or contain `관측 기록 없음` /
+- Groups are the comparison units in both views. Eligible groups have n ≥ 5 and
+  are not named `프리셋 기록 없음` or contain `관측 기록 없음` /
   `여러 오케스트레이터`.
   `best: ('landing'|'problem'|'duration'|'cost'|'first_review'|'coverage')[]`
-  marks unique optima among at least two eligible groups; landing needs judged
-  ≥ 3, first review a sample ≥ 5 with no inferred verdict, coverage a sample ≥
-  5. Ties earn nothing. n < 5 sets `small_sample`. Default ordering is
-  descending n with small samples last.
+  marks unique optima among at least two eligible groups; landing needs judged ≥
+  3, first review a sample ≥ 5 with no inferred verdict, coverage a sample ≥ 5.
+  Ties earn nothing. n < 5 sets `small_sample`. Default ordering is descending n
+  with small samples last.
 - `summary` aggregates all returned tasks and adds
   `work_type_counts: { general, quick_fix }`, counted under the other active
-  filters before applying `routes`. `filter_options: { orchestrators, reviewers }`
-  lists `[{ name, count }]` counted after repository, period and work type
-  only, so a pick never changes them.
-  `criteria: { effective, is_default, baselines }` normalizes partial/malformed
-  criteria to defaults. Baselines are
+  filters before applying `routes`.
+  `filter_options: { orchestrators, reviewers }` lists `[{ name, count }]`
+  counted after repository, period and work type only, so a pick never changes
+  them. `criteria: { effective, is_default, baselines }` normalizes
+  partial/malformed criteria to defaults. Baselines are
   `{ duration_ms: { median, sample, active }, cost_usd: { median, sample, active, partial_count } }`,
   computed from the tasks of the selected work type and active at five
   value-bearing tasks.

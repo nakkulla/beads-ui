@@ -107,12 +107,12 @@ describe('comparison findings', () => {
   });
 
   test('compares first-review and coverage rates of record-only samples', () => {
-    const quality = {
-      first_review: { sample: 5, rate: 0.6, inferred: 0 },
-      coverage: { sample: 5, rate: 0.875 }
-    };
     const input = model([
-      unit({ name: 'A', ...quality }),
+      unit({
+        name: 'A',
+        first_review: { sample: 5, rate: 0.6, inferred: 0 },
+        coverage: { sample: 5, rate: 0.875 }
+      }),
       unit({
         name: 'B',
         first_review: { sample: 6, rate: 0.5, inferred: 0 },
@@ -122,8 +122,8 @@ describe('comparison findings', () => {
 
     const text = comparisonFindings(input, 'impl_model').join(' ');
 
-    expect(text).toContain('첫 리뷰 바로 통과율은 60%와 50%입니다.');
-    expect(text).toContain('스펙 충족률은 88%와 75%입니다.');
+    expect(text).toContain('첫 리뷰 바로 통과율은 A 60%, B 50%입니다.');
+    expect(text).toContain('스펙 충족률은 A 88%, B 75%입니다.');
   });
 
   test('leaves inferred first-review rates out of the comparison', () => {
@@ -138,10 +138,46 @@ describe('comparison findings', () => {
     expect(text).not.toContain('바로 통과율');
   });
 
-  test('warns when the compared quality samples come from different reviewers', () => {
+  test('compares first reviews of the two largest record-only groups below an inferred one', () => {
     const input = model([
-      unit({ name: 'A', quality_reviewers: ['codex'] }),
-      unit({ name: 'B', quality_reviewers: ['opus'] })
+      unit({
+        name: 'A',
+        n: 30,
+        first_review: { sample: 20, rate: 1, inferred: 2 }
+      }),
+      unit({
+        name: 'B',
+        n: 20,
+        first_review: { sample: 5, rate: 0.6, inferred: 0 }
+      }),
+      unit({
+        name: 'C',
+        n: 10,
+        first_review: { sample: 5, rate: 0.4, inferred: 0 }
+      })
+    ]);
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).toContain('첫 리뷰 바로 통과율은 B 60%, C 40%입니다.');
+    expect(text).not.toContain('추정이 섞여');
+  });
+
+  test('warns when the compared first reviews come from different reviewers', () => {
+    const input = model([
+      unit({
+        name: 'A',
+        first_review: {
+          sample: 5,
+          rate: 0.6,
+          inferred: 0,
+          reviewers: ['codex']
+        }
+      }),
+      unit({
+        name: 'B',
+        first_review: { sample: 5, rate: 0.4, inferred: 0, reviewers: ['opus'] }
+      })
     ]);
 
     const text = comparisonFindings(input, 'impl_model').join(' ');
@@ -151,10 +187,50 @@ describe('comparison findings', () => {
     );
   });
 
-  test('omits the reviewer warning when both groups share their reviewers', () => {
+  test('omits the reviewer warning when both compared samples share their reviewers', () => {
     const input = model([
-      unit({ name: 'A', quality_reviewers: ['codex'] }),
-      unit({ name: 'B', quality_reviewers: ['codex'] })
+      unit({
+        name: 'A',
+        first_review: {
+          sample: 5,
+          rate: 0.6,
+          inferred: 0,
+          reviewers: ['codex']
+        },
+        coverage: { sample: 5, rate: 0.9, reviewers: ['codex'] }
+      }),
+      unit({
+        name: 'B',
+        first_review: {
+          sample: 5,
+          rate: 0.4,
+          inferred: 0,
+          reviewers: ['codex']
+        },
+        coverage: { sample: 5, rate: 0.8, reviewers: ['codex'] }
+      })
+    ]);
+
+    const text = comparisonFindings(input, 'impl_model').join(' ');
+
+    expect(text).not.toContain('리뷰어가 달라');
+  });
+
+  test('omits the reviewer warning when no quality column was compared', () => {
+    const input = model([
+      unit({
+        name: 'A',
+        first_review: {
+          sample: 4,
+          rate: 0.6,
+          inferred: 0,
+          reviewers: ['codex']
+        }
+      }),
+      unit({
+        name: 'B',
+        first_review: { sample: 4, rate: 0.4, inferred: 0, reviewers: ['opus'] }
+      })
     ]);
 
     const text = comparisonFindings(input, 'impl_model').join(' ');

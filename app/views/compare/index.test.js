@@ -27,7 +27,6 @@ function comparisonGroup(overrides = {}) {
     first_finished_at: Date.parse('2026-10-01T12:00:00Z'),
     last_finished_at: Date.parse('2026-10-10T12:00:00Z'),
     reviewers: [{ name: 'codex · high', count: 4 }],
-    quality_reviewers: [],
     first_review: {
       sample: 0,
       passed: 0,
@@ -35,10 +34,12 @@ function comparisonGroup(overrides = {}) {
       inferred: 0,
       unknown: 0,
       findings_sample: 0,
-      blocking_mean: null
+      blocking_mean: null,
+      reviewers: []
     },
     coverage: {
       sample: 0,
+      reviewers: [],
       met: 0,
       partial: 0,
       missing: 0,
@@ -1575,14 +1576,26 @@ describe('compare group cards', () => {
     ).toBe('착지 · PR #291 · verify 통과');
   });
 
-  test('warns in the findings when quality reviewers differ', async () => {
+  test('warns in the findings when the compared first reviewers differ', async () => {
+    /** @param {string} reviewer */
+    const first = (reviewer) => ({
+      sample: 5,
+      passed: 4,
+      rate: 0.8,
+      inferred: 0,
+      unknown: 0,
+      findings_sample: 5,
+      blocking_mean: 0,
+      reviewers: [reviewer]
+    });
     const { root, view } = mountComparison({
       groups: [
-        comparisonGroup({ quality_reviewers: ['codex'] }),
+        comparisonGroup({ n: 5, first_review: first('codex') }),
         comparisonGroup({
           key: 'impl_model:opus 직접 구현',
           name: 'opus 직접 구현',
-          quality_reviewers: ['opus']
+          n: 5,
+          first_review: first('opus')
         })
       ]
     });
@@ -1592,6 +1605,74 @@ describe('compare group cards', () => {
     expect(root.querySelector('.cmp-findings')?.textContent).toContain(
       '리뷰어가 달라 품질 수치에 리뷰어 차이가 섞여 있습니다.'
     );
+  });
+
+  test('lists a task once when its group and its child row are both open', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          task_keys: ['task-1'],
+          children: [
+            comparisonGroup({
+              key: 'child',
+              name: 'high · high',
+              task_keys: ['task-1']
+            })
+          ]
+        })
+      ]
+    });
+    await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-children .cmp-expand')
+    ).click();
+
+    expect(root.querySelectorAll('.cmp-task')).toHaveLength(1);
+    expect(root.querySelector('.cmp-children .cmp-task')).not.toBeNull();
+  });
+
+  test('draws an inferred first-review rate without a delta or a tick', async () => {
+    const inferred = {
+      sample: 5,
+      passed: 4,
+      rate: 0.8,
+      inferred: 2,
+      unknown: 0,
+      findings_sample: 3,
+      blocking_mean: 0,
+      reviewers: ['codex']
+    };
+    const { root, view } = mountComparison({
+      summary: comparisonGroup({ first_review: inferred }),
+      groups: [
+        comparisonGroup({
+          first_review: { ...inferred, rate: 0.6, passed: 3 },
+          children: [
+            comparisonGroup({
+              key: 'child',
+              name: 'high · high',
+              first_review: inferred
+            })
+          ]
+        })
+      ]
+    });
+
+    await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+
+    const tile = root.querySelector(
+      '.cmp-children [data-metric="first_review"]'
+    );
+    expect(tile?.querySelector('.cmp-kpi__value')?.textContent).toBe('80%');
+    expect(tile?.querySelector('.cmp-delta')).toBeNull();
+    expect(tile?.querySelector('.cmp-bar__tick')).toBeNull();
   });
 
   test('sends a picked orchestrator with the next request', async () => {

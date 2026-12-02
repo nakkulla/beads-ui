@@ -18,6 +18,7 @@ import {
   sumAttemptUsage
 } from '../../app/utils/token-usage.js';
 import {
+  IMPL_REVIEW_FIRST_KEY,
   parseExecReceipt,
   parseImplReviewFirst,
   parseReceipt,
@@ -1138,6 +1139,19 @@ function meanAndMedian(values) {
 }
 
 /**
+ * The distinct first-review reviewer names of tasks with a recorded first
+ * round, sorted.
+ *
+ * @param {Array<Record<string, any>>} tasks
+ * @returns {string[]}
+ */
+function reviewerNames(tasks) {
+  return [
+    ...new Set(tasks.map((task) => String(task.first_review.reviewer)))
+  ].sort();
+}
+
+/**
  * The first-review column of a set of tasks (§4.5). Inferred verdicts join the
  * pass/revise sample and are counted; `unknown` stays out of it; the
  * blocking-findings mean reads recorded first rounds only (§4.3).
@@ -1162,6 +1176,11 @@ function firstReviewAggregate(tasks) {
   return {
     sample: judged.length,
     passed,
+    // Who gave the recorded first verdicts, so a comparison can say when two
+    // compared samples were judged by different reviewers (§3.6).
+    reviewers: reviewerNames(
+      judged.filter((task) => task.first_review.source === 'record')
+    ),
     rate: judged.length === 0 ? null : passed / judged.length,
     inferred: judged.filter((task) => task.first_review.source === 'inferred')
       .length,
@@ -1191,6 +1210,7 @@ function coverageAggregate(tasks) {
   const total = met + partial + missing;
   return {
     sample: covered.length,
+    reviewers: reviewerNames(covered),
     met,
     partial,
     missing,
@@ -1264,20 +1284,6 @@ function aggregateTasks(tasks, criteria) {
     },
     first_review,
     coverage,
-    // Who produced the quality samples, so a comparison can say when two
-    // groups were judged by different reviewers (§3.6).
-    quality_reviewers: [
-      ...new Set(
-        tasks
-          .filter(
-            (task) =>
-              (task.first_review !== null &&
-                task.first_review.verdict !== 'unknown') ||
-              task.first_review?.coverage
-          )
-          .map((task) => task.reviewer)
-      )
-    ].sort(),
     task_keys: tasks.map((task) => task.key)
   };
 }
@@ -1473,7 +1479,9 @@ function leafLabel(executed) {
 function taskReviewerOf(sessions, first, receipt, has_stats) {
   const labels = [
     ...new Set(
-      sessions.flatMap((session) => session.executed.reviewers.map(executionLabel))
+      sessions.flatMap((session) =>
+        session.executed.reviewers.map(executionLabel)
+      )
     )
   ];
   if (labels.length > 1) {
@@ -1885,7 +1893,8 @@ function taskPassesPicks(task, filters) {
   return (
     (filters.orchestrators.length === 0 ||
       filters.orchestrators.includes(task.orchestrator)) &&
-    (filters.reviewers.length === 0 || filters.reviewers.includes(task.reviewer))
+    (filters.reviewers.length === 0 ||
+      filters.reviewers.includes(task.reviewer))
   );
 }
 
@@ -1911,7 +1920,9 @@ export function buildCompareModel(input) {
     : []) {
     if (
       filters.root_dirs.length > 0 &&
-      !filters.root_dirs.includes(path.resolve(String(workspace.root_dir || '')))
+      !filters.root_dirs.includes(
+        path.resolve(String(workspace.root_dir || ''))
+      )
     ) {
       continue;
     }
@@ -2111,7 +2122,7 @@ export function compareIssueIndex(root_dir, seams = {}) {
       close_reason: str(issue.close_reason),
       impl_review_stats: parseReviewStats('impl', metadata.impl_review_stats),
       impl_review: str(metadata.impl_review),
-      impl_review_first: str(metadata.impl_review_first)
+      impl_review_first: str(metadata[IMPL_REVIEW_FIRST_KEY.key])
     };
   }
   return out;
