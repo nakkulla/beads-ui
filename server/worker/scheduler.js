@@ -8206,8 +8206,8 @@ export function createScheduler(deps) {
    * The hold lives on the attempt's own runner, model, and account unless
    * `classified.target` names another runner's — a delegated leaf's limit
    * (UI-gggh §3.2). Such a cross-runner hold takes no switch at entry (the
-   * session already asked the switch-candidate API) and its membership never
-   * switches (§3.3).
+   * session already asked the switch-candidate API). A later probe may release
+   * it to resume on its own runner.
    *
    * `settled` is the retroactive sweep's entry (§3.4): the row already went
    * through its own termination, so the Bead's metadata and claim are not
@@ -8357,6 +8357,16 @@ export function createScheduler(deps) {
               candidate.kind === target_kind &&
               candidate.account === classified.account
           )?.auto_switch;
+      const saved_codex_policy = normalizeProviderLimitPolicyEntry(
+        saved.queue?.provider_limit_policy?.codex
+      );
+      const cross_candidate_probe =
+        cross_runner &&
+        usage_limit &&
+        target_runner === 'codex' &&
+        typeof saved.target_id === 'string' &&
+        saved_codex_policy.mode === 'switch' &&
+        saved_codex_policy.accounts.length > 0;
       const [account_name] = await accountNamesFor(target_runner, [
         classified.account
       ]);
@@ -8370,6 +8380,7 @@ export function createScheduler(deps) {
         resets_at: outage.resets_at,
         ...(stored_switch ? { auto_switch: stored_switch } : {}),
         ...(cross_runner ? { cross_runner: true } : {}),
+        ...(cross_candidate_probe ? { cross_candidate_probe } : {}),
         repo: saved.origin ?? attempt.repo
       });
     }

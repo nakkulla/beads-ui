@@ -19155,8 +19155,9 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
    * @param {ReturnType<typeof createQueueStore>} store
    * @param {string} attempt_id
    * @param {boolean} cross_runner
+   * @param {string} [limit_kind]
    */
-  function holdOnLeafTarget(store, attempt_id, cross_runner) {
+  function holdOnLeafTarget(store, attempt_id, cross_runner, limit_kind) {
     return store.holdProviderAttempt(WS, {
       attempt_id,
       patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
@@ -19169,7 +19170,8 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
         last_error: 'limit',
         resets_at: null,
         rearm_count: 0,
-        attempt_ids: []
+        attempt_ids: [],
+        limit_kind
       },
       ...(cross_runner
         ? { cross_runner: true }
@@ -19216,6 +19218,7 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
       target_id: members.own.target_id,
       account: 'codex-two',
       cross_runner: true,
+      limit_kind: 'account',
       auto_switch: null,
       switch_ready_at: null,
       switch_ready_account: null
@@ -19310,6 +19313,116 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
       account: null,
       kind: 'provider_outage'
     });
+  });
+
+  /**
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string[]} attempt_ids
+   */
+  function settleCrossCandidate(store, attempt_ids) {
+    const source = store.providerHolds.findBy(LEAF_TARGET);
+    if (!source) {
+      throw new Error('missing leaf target');
+    }
+    return store.settleProviderMembers(WS, {
+      cross_candidate: {
+        source,
+        passed: [
+          {
+            account: 'codex-three',
+            group: { limit_kind: 'account', attempt_ids }
+          }
+        ]
+      }
+    });
+  }
+
+  test('writes partial membership removal and an accountless receipt in one queue revision', () => {
+    const store = sharedTarget();
+    seedAttempt(store, 'dismissed', 'claude');
+    holdOnLeafTarget(store, 'dismissed', true);
+    store.updateAttempt(WS, {
+      attempt_id: 'dismissed',
+      patch: { dismissed_at: 123 }
+    });
+    const before = store.snapshot(WS).revision;
+
+    settleCrossCandidate(store, ['cross', 'own', 'dismissed']);
+
+    const disk = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+    expect(disk.revision).toBe(before + 1);
+    expect(Object.keys(disk.provider_hold_members)).toEqual([
+      'own',
+      'dismissed'
+    ]);
+    expect(disk.auto_resume_pending).toEqual([
+      expect.objectContaining({
+        attempt_id: 'cross',
+        account: null,
+        kind: 'provider_outage'
+      })
+    ]);
+    expect(store.providerHolds.findBy(LEAF_TARGET)).not.toBeNull();
+  });
+
+  test('disarms a no-progress cross member when its candidate passes', () => {
+    const store = sharedTarget();
+    seedAttempt(store, 'parent', 'claude');
+    store.updateAttempt(WS, {
+      attempt_id: 'parent',
+      patch: { auto_resume_kind: 'provider_outage' }
+    });
+    store.updateAttempt(WS, {
+      attempt_id: 'cross',
+      patch: { auto_resume_kind: 'provider_outage', resumed_from: 'parent' }
+    });
+
+    const result = settleCrossCandidate(store, ['cross']);
+
+    expect(result.disarmed_attempt_ids).toEqual(['cross']);
+    expect(result.queue.provider_hold_members).not.toHaveProperty('cross');
+    expect(result.queue.auto_resume_pending).toEqual([]);
+    expect(result.queue.attempts.cross.auto_resume_refused).toBe('no_progress');
+  });
+
+  test('keeps a partial release receipt through restart and consumes it once', () => {
+    settleCrossCandidate(sharedTarget(), ['cross']);
+    const restarted = createQueueStore();
+    restarted.settleProviderMembers(WS);
+    restarted.discardStaleAutoResumePending(WS);
+
+    const [receipt] = restarted.snapshot(WS).auto_resume_pending;
+    const first = restarted.consumeAutoResumePending(WS, receipt);
+    const second = restarted.consumeAutoResumePending(WS, receipt);
+
+    expect(restarted.providerHolds.findBy(LEAF_TARGET)).not.toBeNull();
+    expect(receipt).toMatchObject({ attempt_id: 'cross', account: null });
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(false);
+  });
+
+  test('loads explicit and legacy membership limit kinds independently', () => {
+    const store = sharedTarget();
+    seedAttempt(store, 'explicit', 'claude');
+    holdOnLeafTarget(store, 'explicit', true, 'account');
+    seedAttempt(store, 'last', 'claude');
+    holdOnLeafTarget(store, 'last', true, 'workspace_credits');
+    const file = queueFilePath(WS);
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete disk.provider_hold_members.cross.limit_kind;
+    fs.writeFileSync(file, JSON.stringify(disk));
+    const restarted = createQueueStore();
+    const source = restarted.providerHolds.findBy(LEAF_TARGET);
+    if (!source) {
+      throw new Error('missing leaf target');
+    }
+
+    const inputs = restarted.crossCandidateInputs(WS, source.target);
+
+    expect(inputs?.groups).toEqual([
+      { limit_kind: 'workspace_credits', attempt_ids: ['cross', 'last'] },
+      { limit_kind: 'account', attempt_ids: ['explicit'] }
+    ]);
   });
 
   test('keeps the leaf sweep marker through attempt normalization', () => {

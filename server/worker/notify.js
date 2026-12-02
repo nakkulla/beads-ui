@@ -519,10 +519,10 @@ function failureConversationLine(conversation) {
  *   mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
  *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }) => Promise<void>,
- *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, repo?: string|null }) => Promise<void>,
+ *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, cross_candidate_probe?: boolean, repo?: string|null }) => Promise<void>,
  *   conditionWaitEntered: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void>,
  *   githubHold: (input: { bead_id: string, reason: string, since: number, wait_point?: string|null, failure_class?: string|null, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   providerRecovered: (input: { bead_id: string, runner: string, duration_ms: number, resumed_beads?: string[], refusal?: string|null, switched_from?: string|null, switched_to?: string|null, repo?: string|null }) => Promise<void>,
+ *   providerRecovered: (input: { bead_id: string, runner: string, duration_ms: number, resumed_beads?: string[], refusal?: string|null, switched_from?: string|null, switched_to?: string|null, candidate_accounts?: string[], repo?: string|null }) => Promise<void>,
  *   providerAutoResumeDisarmed: (input: { bead_id: string, runner: string, reason: string, repo?: string|null }) => Promise<void>,
  *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
@@ -1104,11 +1104,12 @@ export function createNotifier(deps) {
             lines.push(`리셋: ${new Date(input.resets_at).toISOString()}`);
           }
           // Why the limit stayed on this account (§8.3). `cap` is omitted: the
-          // disarmed notification already owns that sentence. A session held
-          // by its delegated leaf's limit never switches (UI-gggh §3.3).
+          // disarmed notification already owns that sentence.
           if (input.cross_runner === true) {
             lines.push(
-              '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
+              input.cross_candidate_probe === true
+                ? '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
+                : '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
             );
           } else if (input.auto_switch === 'none') {
             lines.push('계정 전환: 안 함 — 허용 계정 중 사용 가능한 계정 없음');
@@ -1240,6 +1241,11 @@ export function createNotifier(deps) {
         if (text(input.switched_from) && text(input.switched_to)) {
           lines.push(
             `계정 전환: ${text(input.switched_from)} → ${text(input.switched_to)}`
+          );
+        }
+        if (input.candidate_accounts?.length) {
+          lines.push(
+            `전환 후보 프로브 통과: ${input.candidate_accounts.join(', ')}`
           );
         }
         const repo = repoLabel(input.repo);

@@ -1,11 +1,12 @@
 ---
 id: UI-d9c1
 title: 한도 대응 저장소 정책·활성 계정 자동 전환과 한도 미만 후보
-status: accepted
+status: superseded
 date: 2026-11-11
 summary: "자동 전환 후보 거름에서 건강 임계(5h 80%·그 밖의 창 90%)를 없앤다 — Claude·Codex 수신 계정은 보고된 모든 창이 100% 미만(선제 전환이면 preempt_pct 미만)이면 되고, 수동 재개 대화상자도 같은 기준이며, 사용자 순서·크레딧 패스 등 나머지 조항은 UI-iopp 그대로다"
 supersedes: ["UI-iopp"]
 bead: UI-d9c1
+superseded_by: 'UI-faddi'
 ---
 
 # 한도 대응 저장소 정책·활성 계정 자동 전환과 한도 미만 후보
