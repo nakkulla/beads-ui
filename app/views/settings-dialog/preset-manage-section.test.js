@@ -30,12 +30,36 @@ const SNAPSHOT = {
   quick_fix_chip_bindings: { complex: null, frontend: null, backend: null }
 };
 
+const CATALOG = {
+  runners: {
+    claude: {
+      models: {
+        opus: { efforts: ['high', 'xhigh'] },
+        sonnet: { efforts: ['medium', 'high'] }
+      }
+    },
+    codex: {
+      models: {
+        sol: { efforts: ['medium', 'high'], speed_tiers: ['default', 'fast'] },
+        astra: { efforts: ['high'], speed_tiers: ['default'] }
+      }
+    },
+    agy: {
+      models: {
+        'gemini-4-neon-low': {},
+        'gemini-4-neon-medium': {},
+        'gemini-4-neon-high': {}
+      }
+    }
+  }
+};
+
 /**
  * @param {any} state
  * @param {any} [response]
  * @returns {{ transport: any, store: any, section: any }}
  */
-function mount(state, response = { applied: true, revision: 6 }) {
+function mount(state, response = { ...SNAPSHOT, applied: true, revision: 6 }) {
   let current = state;
   const store = {
     get: () => current,
@@ -46,7 +70,14 @@ function mount(state, response = { applied: true, revision: 6 }) {
   const transport = vi.fn().mockResolvedValue(response);
   const section = createPresetManageSection(host, {
     transport,
-    implPresetStore: store
+    implPresetStore: store,
+    runnerCatalog: () => CATALOG,
+    modelVisibilityStore: {
+      get: () => ({ disabled_models: ['astra', 'gemini-4-neon-low'] })
+    },
+    executionDefaults: () => ({
+      session: { review: { reviewers: { astra: { model: 'astra' } } } }
+    })
   });
   section.render();
   return { transport, store, section };
@@ -73,6 +104,23 @@ function typeName(id, value) {
   );
   input.value = value;
   input.dispatchEvent(new Event('input'));
+}
+
+/** @param {string} key */
+function select(key) {
+  return /** @type {HTMLSelectElement} */ (
+    host.querySelector(`[data-preset-key="${key}"]`)
+  );
+}
+
+/**
+ * @param {string} key
+ * @param {string} value
+ */
+function choose(key, value) {
+  const field = select(key);
+  field.value = value;
+  field.dispatchEvent(new Event('change'));
 }
 
 /** Let the click's transport promise settle. */
@@ -315,4 +363,160 @@ describe('프리셋 관리 묶음 (UI-u3po)', () => {
 
     expect(host.querySelector('[data-group="preset-manage"]')).toBeNull();
   });
+});
+
+describe('프리셋 값 편집 (UI-c6hsz)', () => {
+  test.each(['general', 'quick_fix'])(
+    'opens the %s editor with its stored values',
+    (applies_to) => {
+      mount({
+        ...SNAPSHOT,
+        presets: [
+          {
+            ...SNAPSHOT.presets[0],
+            applies_to,
+            settings: { impl_model: 'opus', impl_effort: 'high' }
+          }
+        ]
+      });
+
+      control('g1', 'preset-edit-values').click();
+
+      expect([select('impl_model').value, select('impl_effort').value]).toEqual(
+        ['opus', 'high']
+      );
+    }
+  );
+
+  test('saves the edited values through only the preset update', async () => {
+    const { transport } = mount(SNAPSHOT);
+    control('g1', 'preset-edit-values').click();
+    choose('impl_model', 'sonnet');
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls).toEqual([
+      [
+        'impl-preset-update',
+        {
+          expected_revision: 5,
+          id: 'g1',
+          name: '위임',
+          settings: { impl_model: 'sonnet' },
+          keep_applied_records: true
+        }
+      ]
+    ]);
+  });
+
+  test('keeps the edit-start revision when a newer snapshot arrives', async () => {
+    const { transport, store, section } = mount(SNAPSHOT, {
+      ...SNAPSHOT,
+      revision: 6,
+      applied: false,
+      conflict: true
+    });
+    control('g1', 'preset-edit-values').click();
+    choose('impl_model', 'sonnet');
+    store.set({ ...SNAPSHOT, revision: 6 });
+    section.render();
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].expected_revision).toBe(5);
+  });
+
+  test('shows the conflict in the editor when a save races', async () => {
+    mount(SNAPSHOT, { ...SNAPSHOT, applied: false, conflict: true });
+    control('g1', 'preset-edit-values').click();
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      CONFLICT_TEXT
+    );
+  });
+
+  test('shows the invalid response in the editor', async () => {
+    mount(SNAPSHOT, { ...SNAPSHOT, applied: false, reason: 'invalid' });
+    control('g1', 'preset-edit-values').click();
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      INVALID_TEXT
+    );
+  });
+
+  test('drops a model effort the replacement model cannot run', () => {
+    mount({
+      ...SNAPSHOT,
+      presets: [
+        {
+          ...SNAPSHOT.presets[0],
+          settings: { impl_model: 'opus', impl_effort: 'xhigh' }
+        }
+      ]
+    });
+    control('g1', 'preset-edit-values').click();
+
+    choose('impl_model', 'sonnet');
+
+    expect(select('impl_effort').value).toBe('');
+  });
+
+  test.each(['impl_model', 'orchestration_model', 'impl_review_model'])(
+    'filters disabled options out of %s',
+    (key) => {
+      mount(SNAPSHOT);
+
+      control('g1', 'preset-edit-values').click();
+
+      expect(select(key).querySelector('option[value="astra"]')).toBeNull();
+    }
+  );
+
+  test('stores a chosen agy model and its effort in the canonical keys', async () => {
+    const { transport } = mount(SNAPSHOT);
+    control('g1', 'preset-edit-values').click();
+    choose('impl_model', 'gemini-4-neon-high');
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual({
+      impl_model: 'neon',
+      impl_effort: 'high'
+    });
+  });
+
+  test.each([
+    ['high', ['', 'auto', 'high']],
+    [undefined, ['', 'auto', 'medium', 'high']]
+  ])(
+    'offers catalog efforts for an agy family with effort %s',
+    (effort, expected) => {
+      mount({
+        ...SNAPSHOT,
+        presets: [
+          {
+            ...SNAPSHOT.presets[0],
+            settings: effort
+              ? { impl_model: 'neon', impl_effort: effort }
+              : { impl_model: 'neon' }
+          }
+        ]
+      });
+
+      control('g1', 'preset-edit-values').click();
+
+      expect(
+        Array.from(select('impl_effort').options, (option) => option.value)
+      ).toEqual(expected);
+    }
+  );
 });

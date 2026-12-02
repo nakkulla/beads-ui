@@ -329,18 +329,20 @@ export function createSettingsDialog(mount_element, options) {
   }
 
   /**
-   * The runner catalog behind the `프리셋·모델` tab's model-list note: a monitor
-   * row's, else the connected workspace's worker queue snapshot.
+   * The queue snapshot supplying server-wide choices in `프리셋·모델`.
    *
    * @returns {Record<string, any>|null}
    */
+  function globalRunnerQueue() {
+    return (
+      monitorRows().find((entry) => entry.runner_catalog) ??
+      options.queueStore?.get() ??
+      null
+    );
+  }
+
   function globalRunnerCatalog() {
-    const row = monitorRows().find((entry) => entry.runner_catalog);
-    if (row) {
-      return row.runner_catalog;
-    }
-    const queue = options.queueStore?.get() ?? null;
-    return queue && queue.runner_catalog ? queue.runner_catalog : null;
+    return globalRunnerQueue()?.runner_catalog ?? null;
   }
 
   /**
@@ -478,7 +480,13 @@ export function createSettingsDialog(mount_element, options) {
     if (!preset_manage) {
       preset_manage = createPresetManageSection(preset_manage_host, {
         transport,
-        implPresetStore: options.implPresetStore
+        implPresetStore: options.implPresetStore,
+        modelVisibilityStore: options.modelVisibilityStore,
+        runnerCatalog: globalRunnerCatalog,
+        executionDefaults: () =>
+          globalRunnerQueue()?.execution_defaults ??
+          options.queueStore?.get()?.execution_defaults ??
+          null
       });
     }
     preset_manage.render();
@@ -1069,6 +1077,7 @@ export function createSettingsDialog(mount_element, options) {
         if (is_open) {
           execution_pane?.render();
           bulk_pane?.render();
+          preset_manage?.render();
         }
       })
     );
@@ -1076,7 +1085,7 @@ export function createSettingsDialog(mount_element, options) {
   // The monitor rows feed the target picker, a non-connected target's queue,
   // the `저장소` tab and the model-list note, and they may land after the
   // window opened. A push redraws the frame and the target-bound pane; a
-  // server-wide tab keeps its sections and only the model-list note follows.
+  // server-wide tab keeps its sections and redraws the catalog-driven ones.
   if (options.subscribeMonitorRows) {
     unsubscribers.push(
       options.subscribeMonitorRows(() => {
@@ -1085,6 +1094,7 @@ export function createSettingsDialog(mount_element, options) {
         }
         renderShell();
         if (SERVER_TABS.some((tab) => tab.id === active_tab)) {
+          preset_manage?.render();
           model_section?.render();
         } else {
           mountActiveHost();
@@ -1100,6 +1110,7 @@ export function createSettingsDialog(mount_element, options) {
         if (!is_open) {
           return;
         }
+        preset_manage?.render();
         model_section?.render();
         if (targetIsConnected()) {
           execution_pane?.render();

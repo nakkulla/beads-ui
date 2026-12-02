@@ -1,27 +1,89 @@
 /**
  * The settings dialog `프리셋·모델` tab's `프리셋 관리` group: every server-global
- * execution preset, one row each under its profile, with rename, duplicate,
- * and a two-step delete.
+ * execution preset, one row each under its profile, with direct value editing,
+ * rename, duplicate, and a two-step delete.
  *
  * The preset bars of the `워커`·`quick fix` tabs save the screen's run values
- * into a preset; this group never does. A rename sends the preset's STORED
- * settings back unchanged, a duplicate copies them into the same profile, and
- * a delete first shows which judgement chip bindings it would release. The
- * material is the `impl-presets-snapshot` alone, so the `적용 대상` repo
- * selection does not apply here.
+ * into a preset. Here the editor starts with the preset's own settings and
+ * saves under the revision it opened with. The repo selection does not apply.
  *
  * @typedef {import('lit-html').TemplateResult} TemplateResult
  */
 import { html, render } from 'lit-html';
+import { live } from 'lit-html/directives/live.js';
 import { chipDisplayName } from '../../utils/chip-preset-binding.js';
 import { errorText } from '../../utils/error-text.js';
-import { CHIP_BINDING_KEYS, normalizeAppliesTo } from './session-model.js';
+import {
+  IMPL_RUNTIME_OPTION_LABELS,
+  REVIEWER_OPTION_LABELS
+} from '../../utils/execution-defaults.js';
+import {
+  disabledModelsOf,
+  visibleChoicesForKey
+} from '../../utils/model-visibility.js';
+import {
+  AGY_WORKFLOW_FAMILIES,
+  AUTO_LITERAL,
+  CHIP_BINDING_KEYS,
+  IMPL_DISPATCHES,
+  IMPL_RUNTIMES,
+  REVIEW_EFFORTS,
+  REVIEW_STEP_MODELS,
+  agyWorkflowPair,
+  implEffortOptions,
+  implModelOptions,
+  joinAgyWorkflowModels,
+  narrowImplTarget,
+  normalizeAppliesTo,
+  orchestrationEffortOptions,
+  orchestrationModelOptions,
+  presetKeysFor,
+  presetSpeedOptions
+} from './session-model.js';
 
 /** The two profile blocks, in display order. */
 const PROFILES = /** @type {const} */ ([
   { profile: 'general', label: '일반' },
   { profile: 'quick_fix', label: 'quick fix' }
 ]);
+
+const VALUE_GROUPS = [
+  {
+    label: '오케스트레이션',
+    fields: [
+      ['orchestration_model', '모델'],
+      ['orchestration_effort', 'effort'],
+      ['orchestration_speed', '속도']
+    ]
+  },
+  {
+    label: '구현',
+    fields: [
+      ['impl_dispatch', '실행 방식'],
+      ['impl_runtime', '위임 대상'],
+      ['impl_model', '모델'],
+      ['impl_effort', 'effort'],
+      ['impl_speed', '속도']
+    ]
+  },
+  {
+    label: '구현 리뷰',
+    fields: [
+      ['impl_review_model', '모델'],
+      ['impl_review_effort', 'effort'],
+      ['impl_review_speed', '속도']
+    ]
+  }
+];
+
+/**
+ * @typedef {object} ValueEdit
+ * @property {string} id
+ * @property {string} name
+ * @property {'general'|'quick_fix'} profile
+ * @property {number} revision
+ * @property {Record<string, string>} settings
+ */
 
 /** The rejection a revision race answers with. */
 export const CONFLICT_TEXT =
@@ -33,6 +95,68 @@ export const INVALID_TEXT =
 
 /** The client-side duplicate-name refusal; nothing is sent. */
 export const DUPLICATE_NAME_TEXT = '같은 이름의 프리셋이 이미 있습니다';
+
+/**
+ * @param {ValueEdit} edit
+ * @param {Record<string, string>} values
+ * @param {Record<string, any>|null} catalog
+ * @param {Record<string, any>|null} projection
+ * @param {ReadonlyArray<string>|null} disabled_models
+ * @returns {Record<string, ReadonlyArray<string>>}
+ */
+function valueChoices(edit, values, catalog, projection, disabled_models) {
+  const quick_fix = edit.profile === 'quick_fix';
+  const reviewer = values.impl_review_model;
+  const reviewer_model =
+    projection?.session?.review?.reviewers?.[reviewer]?.model ?? reviewer;
+  const impl_models = implModelOptions(catalog, values.impl_runtime).filter(
+    (model) => !quick_fix || model !== AUTO_LITERAL
+  );
+  let impl_efforts = implEffortOptions(
+    catalog,
+    values.impl_runtime,
+    values.impl_model
+  );
+  if (AGY_WORKFLOW_FAMILIES.includes(values.impl_model)) {
+    const { choices: visible_models } = visibleChoicesForKey(
+      'impl_model',
+      impl_models,
+      disabled_models,
+      projection
+    );
+    impl_efforts = [
+      AUTO_LITERAL,
+      ...visible_models.flatMap((model) => {
+        const pair = agyWorkflowPair(model);
+        return pair && pair.family === values.impl_model ? [pair.effort] : [];
+      })
+    ];
+  }
+  return {
+    orchestration_model: orchestrationModelOptions(catalog, null),
+    orchestration_effort: orchestrationEffortOptions(
+      catalog,
+      null,
+      values.orchestration_model
+    ).filter((effort) => effort !== AUTO_LITERAL),
+    orchestration_speed: presetSpeedOptions(catalog, {
+      model: values.orchestration_model
+    }),
+    impl_dispatch: IMPL_DISPATCHES,
+    impl_runtime: quick_fix
+      ? IMPL_RUNTIMES.filter((runtime) => runtime !== AUTO_LITERAL)
+      : IMPL_RUNTIMES,
+    impl_model: impl_models,
+    impl_effort: impl_efforts,
+    impl_speed: presetSpeedOptions(catalog, {
+      runtime: values.impl_runtime,
+      model: values.impl_model
+    }),
+    impl_review_model: REVIEW_STEP_MODELS,
+    impl_review_effort: REVIEW_EFFORTS,
+    impl_review_speed: presetSpeedOptions(catalog, { model: reviewer_model })
+  };
+}
 
 /**
  * Whether `name` already names a preset other than `except_id`, folded the
@@ -76,13 +200,21 @@ export function copyName(presets, name) {
  * Mount the group into `host`.
  *
  * @param {HTMLElement} host - The group's own host element.
- * @param {{ transport: (type: any, payload?: unknown) => Promise<any>, implPresetStore?: { get: () => any, set?: (state: any) => void, subscribe?: (fn: () => void) => () => void } }} options
+ * @param {{
+ *   transport: (type: any, payload?: unknown) => Promise<any>,
+ *   implPresetStore?: { get: () => any, set?: (state: any) => void, subscribe?: (fn: () => void) => () => void },
+ *   modelVisibilityStore?: { get: () => any },
+ *   runnerCatalog?: () => Record<string, any>|null,
+ *   executionDefaults?: () => Record<string, any>|null
+ * }} options
  * @returns {{ render: () => void, destroy: () => void }}
  */
 export function createPresetManageSection(host, options) {
   /** @type {string|null} */
   let editing_id = null;
   let name_draft = '';
+  /** @type {ValueEdit|null} */
+  let value_edit = null;
   /** @type {string|null} */
   let pending_delete_id = null;
   let busy = false;
@@ -153,6 +285,7 @@ export function createPresetManageSection(host, options) {
       if (
         res &&
         typeof res.revision === 'number' &&
+        res.revision >= (snapshot()?.revision ?? state.revision) &&
         options.implPresetStore?.set
       ) {
         options.implPresetStore.set({
@@ -195,6 +328,127 @@ export function createPresetManageSection(host, options) {
     editing_id = null;
     name_draft = '';
     error = '';
+    doRender();
+  }
+
+  /** @param {any} preset */
+  function onStartValues(preset) {
+    const state = snapshot();
+    if (!state) {
+      return;
+    }
+    value_edit = {
+      id: preset.id,
+      name: preset.name,
+      profile: normalizeAppliesTo(preset.applies_to),
+      revision: state.revision,
+      settings: { ...preset.settings }
+    };
+    editing_id = null;
+    pending_delete_id = null;
+    error = '';
+    doRender();
+    const first = /** @type {HTMLSelectElement|null} */ (
+      host.querySelector('select[data-preset-key]')
+    );
+    first?.focus();
+  }
+
+  function onCancelValues() {
+    value_edit = null;
+    error = '';
+    doRender();
+  }
+
+  /**
+   * @param {ValueEdit} edit
+   * @param {string} key
+   * @param {string} value
+   */
+  function onValueChange(edit, key, value) {
+    const { settings } = edit;
+    const catalog = options.runnerCatalog?.() ?? null;
+    const previous_model = joinAgyWorkflowModels(settings).impl_model;
+    if (value === '') {
+      delete settings[key];
+    } else {
+      settings[key] = value;
+    }
+
+    // A stored agy family can omit effort, so it may have no full catalog id.
+    const keeps_family =
+      key === 'impl_runtime' &&
+      AGY_WORKFLOW_FAMILIES.includes(previous_model) &&
+      (!value || value === AUTO_LITERAL || value === 'agy');
+    if (
+      catalog &&
+      !keeps_family &&
+      (key === 'impl_runtime' || key === 'impl_model')
+    ) {
+      const narrowed = narrowImplTarget(
+        {
+          impl_runtime: settings.impl_runtime || AUTO_LITERAL,
+          impl_model:
+            key === 'impl_model' ? settings.impl_model : previous_model,
+          impl_effort: settings.impl_effort
+        },
+        catalog
+      );
+      const pair = agyWorkflowPair(narrowed.impl_model);
+      if (narrowed.impl_model) {
+        settings.impl_model = pair?.family ?? narrowed.impl_model;
+      } else {
+        delete settings.impl_model;
+      }
+      if (narrowed.impl_effort) {
+        settings.impl_effort = narrowed.impl_effort;
+      } else {
+        delete settings.impl_effort;
+      }
+    }
+
+    if (catalog) {
+      const values = joinAgyWorkflowModels(settings);
+      const choices = valueChoices(
+        edit,
+        values,
+        catalog,
+        options.executionDefaults?.() ?? null,
+        disabledModelsOf(options.modelVisibilityStore)
+      );
+      /** @type {Record<string, string[]>} */
+      const dependent_keys = {
+        orchestration_model: ['orchestration_effort', 'orchestration_speed'],
+        impl_runtime: ['impl_speed'],
+        impl_model: ['impl_speed'],
+        impl_review_model: ['impl_review_speed']
+      };
+      for (const dependent_key of dependent_keys[key] || []) {
+        if (!choices[dependent_key].includes(settings[dependent_key])) {
+          delete settings[dependent_key];
+        }
+      }
+    }
+    error = '';
+    doRender();
+  }
+
+  /** @param {ValueEdit} edit */
+  async function onSaveValues(edit) {
+    const applied = await send(
+      'impl-preset-update',
+      {
+        id: edit.id,
+        name: edit.name,
+        settings: { ...edit.settings },
+        expected_revision: edit.revision,
+        keep_applied_records: true
+      },
+      '프리셋 값 저장 실패'
+    );
+    if (applied) {
+      value_edit = null;
+    }
     doRender();
   }
 
@@ -366,7 +620,7 @@ export function createPresetManageSection(host, options) {
   }
 
   /**
-   * One preset's resting row: name, bound chips, and the three actions.
+   * One preset's row: name, bound chips, and its actions.
    *
    * @param {any} preset
    * @param {string[]} chips
@@ -383,8 +637,18 @@ export function createPresetManageSection(host, options) {
         <button
           type="button"
           class="op-btn"
+          data-action="preset-edit-values"
+          aria-expanded=${value_edit?.id === preset.id ? 'true' : 'false'}
+          ?disabled=${busy || value_edit !== null}
+          @click=${() => onStartValues(preset)}
+        >
+          값 편집
+        </button>
+        <button
+          type="button"
+          class="op-btn"
           data-action="preset-rename"
-          ?disabled=${busy}
+          ?disabled=${busy || value_edit !== null}
           @click=${() => onStartRename(preset)}
         >
           이름 바꾸기
@@ -393,7 +657,7 @@ export function createPresetManageSection(host, options) {
           type="button"
           class="op-btn"
           data-action="preset-duplicate"
-          ?disabled=${busy}
+          ?disabled=${busy || value_edit !== null}
           @click=${() => void onDuplicate(preset)}
         >
           복제
@@ -402,12 +666,119 @@ export function createPresetManageSection(host, options) {
           type="button"
           class="op-btn op-btn--danger"
           data-action="preset-delete"
-          ?disabled=${busy}
+          ?disabled=${busy || value_edit !== null}
           @click=${() => onAskDelete(preset)}
         >
           삭제
         </button>
       </span>`;
+  }
+
+  /** @param {ValueEdit} edit */
+  function valueEditor(edit) {
+    const catalog = options.runnerCatalog?.() ?? null;
+    const projection = options.executionDefaults?.() ?? null;
+    const disabled_models = disabledModelsOf(options.modelVisibilityStore);
+    const values = joinAgyWorkflowModels(edit.settings);
+    const choices = valueChoices(
+      edit,
+      values,
+      catalog,
+      projection,
+      disabled_models
+    );
+    const keys = presetKeysFor(edit.profile);
+    return html`<div class="preset-manage__editor">
+      ${VALUE_GROUPS.map(
+        (group) =>
+          html`<fieldset class="preset-manage__fields">
+            <legend>${group.label}</legend>
+            ${group.fields
+              .filter(([key]) => keys.includes(key))
+              .map(([key, label]) => {
+                const selected = values[key] ?? '';
+                const { choices: visible, hidden_choices } =
+                  visibleChoicesForKey(
+                    key,
+                    choices[key],
+                    disabled_models,
+                    projection
+                  );
+                if (selected && !visible.includes(selected)) {
+                  visible.unshift(selected);
+                }
+                return html`<label class="ui-field">
+                  ${label}
+                  <select
+                    class="ui-select"
+                    data-preset-key=${key}
+                    title=${selected}
+                    ?disabled=${busy}
+                    .value=${live(selected)}
+                    @change=${(/** @type {Event} */ ev) =>
+                      onValueChange(
+                        edit,
+                        key,
+                        /** @type {HTMLSelectElement} */ (ev.target).value
+                      )}
+                  >
+                    <option value="" ?selected=${selected === ''}>
+                      미지정
+                    </option>
+                    ${visible.map((choice) => {
+                      const labels =
+                        key === 'impl_review_model'
+                          ? REVIEWER_OPTION_LABELS
+                          : key === 'impl_runtime'
+                            ? IMPL_RUNTIME_OPTION_LABELS
+                            : {};
+                      return html`<option
+                        value=${choice}
+                        ?selected=${choice === selected}
+                      >
+                        ${labels[choice] ?? choice}${hidden_choices.includes(
+                          choice
+                        )
+                          ? ' (비활성)'
+                          : ''}
+                      </option>`;
+                    })}
+                  </select>
+                </label>`;
+              })}
+          </fieldset>`
+      )}
+      ${error
+        ? html`<p
+            class="settings-chips__error"
+            data-role="preset-error"
+            role="alert"
+          >
+            ${error}
+            ${error === CONFLICT_TEXT ? '취소한 뒤 값 편집을 다시 여세요.' : ''}
+          </p>`
+        : ''}
+      <div class="preset-manage__actions">
+        <button
+          type="button"
+          class="op-btn op-btn--primary"
+          data-action="preset-values-save"
+          ?disabled=${busy}
+          @click=${() => void onSaveValues(edit)}
+        >
+          저장
+        </button>
+        <button
+          type="button"
+          class="op-btn"
+          data-action="preset-values-cancel"
+          ?disabled=${busy}
+          @click=${onCancelValues}
+        >
+          취소
+        </button>
+      </div>
+    </div>`;
   }
 
   /**
@@ -425,6 +796,9 @@ export function createPresetManageSection(host, options) {
     }
     return html`<div class="preset-manage__row" data-preset-id=${preset.id}>
       ${body}
+      ${value_edit && value_edit.id === preset.id
+        ? valueEditor(value_edit)
+        : ''}
     </div>`;
   }
 
@@ -447,6 +821,9 @@ export function createPresetManageSection(host, options) {
     if (!presets.some((preset) => preset.id === pending_delete_id)) {
       pending_delete_id = null;
     }
+    if (value_edit && !presets.some((preset) => preset.id === value_edit?.id)) {
+      value_edit = null;
+    }
     const blocks = PROFILES.map(({ profile, label }) => ({
       profile,
       label,
@@ -458,8 +835,8 @@ export function createPresetManageSection(host, options) {
       html`<section class="settings-dialog__group" data-group="preset-manage">
         <div class="settings-dialog__group-title">프리셋 관리</div>
         <p class="settings-dialog__hint-block">
-          이름 바꾸기는 저장된 실행 값을 그대로 둡니다. 새 프리셋은 워커·quick
-          fix 탭의 프리셋 바에서 만듭니다.
+          값 편집은 프리셋에만 저장됩니다. 새 프리셋은 워커·quick fix 탭의
+          프리셋 바에서 만듭니다.
         </p>
         ${blocks.length === 0
           ? html`<p class="settings-dialog__hint-block">
@@ -475,7 +852,7 @@ export function createPresetManageSection(host, options) {
                   ${block.presets.map((preset) => rowTemplate(state, preset))}
                 </div>`
             )}
-        ${error
+        ${error && value_edit === null
           ? html`<p class="settings-chips__error" data-role="preset-error">
               ${error}
             </p>`

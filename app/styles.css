@@ -9672,6 +9672,42 @@ button.detail-session__leg:focus-visible {
   margin-left: auto;
 }
 
+.preset-manage__editor {
+  display: grid;
+  flex-basis: 100%;
+  min-width: 0;
+  gap: var(--sp-8);
+  padding: var(--sp-8);
+  border: 1px solid var(--border-kv-row);
+}
+
+.preset-manage__fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: var(--sp-6);
+}
+
+.preset-manage__fields legend {
+  margin-bottom: var(--sp-4);
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-chip);
+}
+
+.preset-manage__fields label {
+  max-width: 100%;
+}
+
+.preset-manage__fields select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
 .preset-manage__warn {
   flex-basis: 100%;
   color: var(--accent-warn);

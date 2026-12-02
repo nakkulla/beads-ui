@@ -735,6 +735,24 @@ export function speedVisible(catalog, row) {
 }
 
 /**
+ * A preset save validates fast against a named model before the runner.
+ *
+ * @param {any} catalog
+ * @param {{ runtime?: string, model?: string }} row
+ * @returns {ReadonlyArray<string>}
+ */
+export function presetSpeedOptions(catalog, row) {
+  const model_runner = rowRunner(catalog, { model: row.model });
+  if (model_runner !== null) {
+    const entry = Object.entries(catalog.runners[model_runner].models).find(
+      ([name, model]) => name === row.model || model?.id === row.model
+    )?.[1];
+    return entry?.speed_tiers?.includes('fast') ? IMPL_SPEEDS : ['default'];
+  }
+  return speedVisible(catalog, row) ? IMPL_SPEEDS : ['default'];
+}
+
+/**
  * The orchestration runtime choices, in catalog order. There is no `전체`
  * option: the row picks ONE provider and the model list follows it.
  *
