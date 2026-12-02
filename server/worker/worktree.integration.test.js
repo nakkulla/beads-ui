@@ -149,6 +149,57 @@ beforeEach(() => {
   git(['commit', '-q', '-m', 'base'], repo);
 });
 
+test.each([
+  {
+    mismatch: 'worktree_branch_mismatch',
+    head_ref: 'another-branch',
+    head_moved: false,
+    dirty: false
+  },
+  {
+    mismatch: 'worktree_head_mismatch',
+    head_ref: 'UI-repair',
+    head_moved: true,
+    dirty: false
+  },
+  {
+    mismatch: 'worktree_dirty',
+    head_ref: 'UI-repair',
+    head_moved: false,
+    dirty: true
+  }
+])(
+  'refuses $mismatch without touching the worktree',
+  async ({ mismatch, head_ref, head_moved, dirty }) => {
+    const manager = createWorktreeManager({ locks: createLockManager() });
+    const bead_id = 'UI-repair';
+    const head_sha = headOf(repo);
+    const { path: cwd } = await manager.add({ repo, bead_id, base: head_sha });
+    if (head_moved) {
+      commit(cwd, 'committed.txt', 'moved');
+    }
+    const local_head = headOf(cwd);
+    const untracked = path.join(cwd, 'untracked.txt');
+    if (dirty) {
+      fs.writeFileSync(untracked, 'keep local changes');
+    }
+
+    const verdict = await manager.checkPrHead({
+      repo,
+      bead_id,
+      head_ref,
+      head_sha
+    });
+
+    expect(verdict).toBe(mismatch);
+    expect(headOf(cwd)).toBe(local_head);
+    expect(headOf(cwd, bead_id)).toBe(local_head);
+    if (dirty) {
+      expect(fs.readFileSync(untracked, 'utf8')).toBe('keep local changes');
+    }
+  }
+);
+
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   try {
@@ -1945,6 +1996,21 @@ describe('worker/worktree restore (real git)', () => {
       path: path.join(repo, '.worktrees', 'UI-1')
     });
     expect(headOf(path.join(repo, '.worktrees', 'UI-1'))).toBe(published);
+  });
+
+  test('checks a clean worktree restored at the failed PR head', async () => {
+    const wt = createWorktreeManager({ locks: createLockManager() });
+    const head_sha = publishHeadBranch();
+    const subject = { repo, bead_id: 'UI-1', head_ref: 'UI-1' };
+
+    const restored = await wt.restore({
+      ...subject,
+      expected_head_sha: head_sha
+    });
+    const verdict = await wt.checkPrHead({ ...subject, head_sha });
+
+    expect(restored.ok).toBe(true);
+    expect(verdict).toBeNull();
   });
 
   test('restores the tracking branch in prepared nosync', async () => {

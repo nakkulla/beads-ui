@@ -131,6 +131,7 @@ function repoOperations(input = {}) {
  *   activity?: any,
  *   readIssue?: any,
  *   gitRun?: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
+ *   originSlug?: string,
  *   resolveBase?: any,
  *   repoOperations?: any,
  *   onMerged?: any,
@@ -181,7 +182,12 @@ function makePoller(input = {}) {
     workspace: '/ws',
     repo: '/repo',
     store,
-    gh: { prDetail },
+    gh: {
+      prDetail,
+      ...(input.originSlug
+        ? { repoSlug: async () => input.originSlug || null }
+        : {})
+    },
     observations,
     readIssue:
       input.readIssue ?? (async () => ({ metadata: { route: 'quick_fix' } })),
@@ -1036,6 +1042,32 @@ describe('worker/pr-poller — activity reporting (UI-raqh §3)', () => {
 });
 
 describe('worker/pr-poller — external PR rows (UI-7agi §1)', () => {
+  test('pins a same-repository session PR to the observed base ref tip', async () => {
+    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: 0,
+      stdout:
+        args[0] === 'ls-remote' ? `${BASE_SHA}\trefs/heads/release\n` : '',
+      stderr: ''
+    }));
+    const { poller, observations } = makePoller({
+      queue: { ...queueOf({ pr_wait: [] }), auto_merge: true },
+      external: externalOf([{ bead_id: 'UI-1' }]),
+      originSlug: 'o/r',
+      gitRun,
+      detail: { state: 'ok', data: detailOf({ base_ref: 'release' }) }
+    });
+
+    await poller.tick();
+
+    expect(gitRun).toHaveBeenCalledWith(
+      ['ls-remote', '--refs', 'origin', 'refs/heads/release'],
+      expect.objectContaining({ cwd: '/repo' })
+    );
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      pr: { base_ref: 'release' },
+      session_base_sha: BASE_SHA
+    });
+  });
   test('reconciles an external row immediately after an OPEN observation', async () => {
     const { poller, store } = makePoller({
       queue: queueOf({ pr_wait: [] }),

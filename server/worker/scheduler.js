@@ -1002,7 +1002,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * `readyBeadIds` is optional for the same compatibility reason. Without the
  * workspace-wide ready reader, waiting return scans fail quiet and ordinary
  * scheduler behavior stays unchanged.
- * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
+ * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
  * @property {{ verifyPrSubmitted: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
@@ -1112,6 +1112,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * refusals, session done/fail) so ws subscribers get a fresh snapshot without
  * waiting for their next own mutation (worker-autorun-policy §6).
  * @property {(input: { workspace: string, root_bead_id: string, op_id: string, failure_key: any, attempt: any, verdict: RunnerVerdict|null }) => Promise<void>|void} [onCompletionAttemptSettled]
+ * @property {{ readPr: (bead_id: string, pr_url: string) => Promise<{ pr: import('./gh.js').PrDetail|null, reason: string|null }>, hold: (pr_url: string, repair: import('./queue-store.js').VerifyRepair, reason: string|null) => void }} [verifyRepair]
  * Completion coordinator settlement hook. Invoked only after the ordinary
  * attempt termination path has durably updated the record.
  * @property {{
@@ -1842,6 +1843,7 @@ export function interactiveTurnState(running, attention) {
  *   sweepClosedQueue: (workspace: string, statuses: Record<string, string>) => void,
  *   activeBeadIds: (workspace: string) => Set<string>,
  *   externalProtectedBeadIds: (workspace: string) => Set<string>,
+ *   verifyRepairRefusal: (bead_id: string, head_ref: string, head_sha: string) => Promise<string|null>,
  *   runningCount: () => number,
  *   runningBeads: () => string[],
  *   isRunning: (bead_id: string) => boolean
@@ -6223,6 +6225,15 @@ export function createScheduler(deps) {
    */
   function externalProtectedBeadIds(workspace) {
     const out = activeBeadIds(workspace);
+    const queue = deps.store.snapshot(workspace);
+    for (const repair of Object.values(queue.verify_repairs)) {
+      if (
+        repair.reservation &&
+        queue.completion_intents[repair.bead_id]?.session_pr
+      ) {
+        out.delete(repair.bead_id);
+      }
+    }
     for (const bead_id of cleanup_pending) {
       out.add(bead_id);
     }
@@ -8457,6 +8468,12 @@ export function createScheduler(deps) {
       running.delete(attempt_id);
       claimed.delete(bead_id);
 
+      if (deps.store.snapshot(workspace).attempts[attempt_id]?.verify_repair) {
+        settleVerifyRepairAttempt(workspace, attempt_id, verdict);
+        await tick(workspace);
+        return;
+      }
+
       // A REVIEW SESSION takes its own completion path (UI-d7fy §5.4), ahead
       // of EVERY other branch — including the stop/pause settlement and the
       // exit/usage write below. It opens no PR, pushes only the PR head
@@ -9053,6 +9070,33 @@ export function createScheduler(deps) {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {RunnerVerdict|null} verdict
+   */
+  function settleVerifyRepairAttempt(workspace, attempt_id, verdict) {
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (attempt?.status !== 'running') {
+      return;
+    }
+    if (verdict) {
+      recordConfirmedGuardKill(workspace, attempt_id, verdict);
+    }
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        ...usagePatch(workspace, attempt_id),
+        status: attempt.pid ? 'done' : 'stopped',
+        ...(verdict ? { exit: verdict.exit } : {}),
+        finished_at: now()
+      }
+    });
+    stopped.delete(attempt_id);
+    removeGuardHook(workspace, attempt_id);
+    notifyChanged(workspace);
   }
 
   /**
@@ -11476,6 +11520,9 @@ export function createScheduler(deps) {
         if (a.status !== 'running' || !isSchedulerOwned(a)) {
           continue;
         }
+        if (a.verify_repair && !a.pid) {
+          continue;
+        }
         if (
           running.has(attempt_id) ||
           settling.has(attempt_id) ||
@@ -11525,7 +11572,10 @@ export function createScheduler(deps) {
         // DISPOSITION splits (review-session lifecycle spec §3.2). Judging a
         // review session by `disposeDeadAttempt`'s PR observation would fail
         // every one of them as `pr_missing` — a review lineage opens no PR.
-        if (current.kind === 'review_session') {
+        if (current.verify_repair) {
+          deps.sessionMonitors?.stop(workspace, d.attempt_id);
+          settleVerifyRepairAttempt(workspace, d.attempt_id, null);
+        } else if (current.kind === 'review_session') {
           await disposeDeadReviewSession(workspace, d.attempt_id, current);
         } else if (current.exec === 'session') {
           await disposeDeadSessionLane(workspace, d.attempt_id, current);
@@ -11540,6 +11590,11 @@ export function createScheduler(deps) {
       await reconcileInteractiveSessions(workspace);
       await resumeDueProviderWaits(workspace);
       startConditionRechecks(workspace);
+      if (
+        Object.values(q.verify_repairs).some((repair) => repair.reservation)
+      ) {
+        await tickPass(workspace);
+      }
     } finally {
       reconciling.delete(workspace);
     }
@@ -18481,6 +18536,8 @@ export function createScheduler(deps) {
    *   resume_session_id?: string|null,
    *   fork_session?: boolean,
    *   verify_worktree?: boolean,
+   *   before_spawn?: () => Promise<string|null>,
+   *   initial_head_oid?: string,
    *   disposition?: string|null,
    *   quickfix_lane?: boolean,
    *   session_lane?: boolean,
@@ -18689,7 +18746,8 @@ export function createScheduler(deps) {
     // is exactly why a failed read leaves the field ABSENT instead of falling
     // back to `base_oid`: a wrong value dressed as a fact is the class of
     // problem this Bead exists to remove.
-    const start_oid = await branchTip(repo, bead_id);
+    const start_oid =
+      input.initial_head_oid ?? (await branchTip(repo, bead_id));
 
     if (
       input.verify_worktree === true &&
@@ -18793,6 +18851,14 @@ export function createScheduler(deps) {
           )
         : null;
     try {
+      if (input.before_spawn) {
+        const reason = await input.before_spawn();
+        if (reason !== null) {
+          release_launch?.();
+          await finalizeLaunchRefusal(input, reason, false);
+          return { ok: false, reason };
+        }
+      }
       handle = runner.spawn(spawnBead, wt_path, settings);
       if (release_launch) {
         observeClaudeLaunch(handle, release_launch);
@@ -18814,37 +18880,13 @@ export function createScheduler(deps) {
       await finalizeLaunchRefusal(input, spawn_failure, false);
       return { ok: false, reason: spawn_failure };
     }
-
-    const guard_events = monitorGuardEvents({
-      workspace,
-      attempt_id,
-      store: deps.store,
-      sessionLog: deps.sessionLog,
-      timeline: deps.timeline
-    });
-    handle.done.then(
-      () => guard_events.stop(),
-      () => guard_events.stop()
-    );
-
-    // What the spawn actually sent (UI-rxp3 §3), lifted off the handle rather
-    // than rebuilt here — ONE assembly feeds both the argv and this record, so
-    // the two cannot disagree. Every launch shape passes through this single
-    // point (first dispatch, stale dispatch, resume, conflict, disposition), so
-    // there is no per-shape recording to keep in sync either. An adapter that
-    // exposes no prompts writes nothing rather than a placeholder.
-    const prompts = handle.prompts || {};
-    if (
-      typeof prompts.system_prompt === 'string' ||
-      typeof prompts.task_prompt === 'string'
-    ) {
-      writeAttemptPrompts(workspace, {
-        bead_id,
-        attempt_id,
-        started_at,
-        ...prompts
-      });
+    if (input.before_spawn && handle.pid === null) {
+      const verdict = await handle.done.catch(() => null);
+      const reason = verdict?.reason || 'spawn_failed';
+      await finalizeLaunchRefusal(input, reason, false);
+      return { ok: false, reason };
     }
+
     // Fill the runtime snapshot now that the process exists (spec §5.2). The
     // durable fields (repo/base_oid/exec_stamped_keys) were pre-recorded above;
     // here we add the spawn-time facts + resolved exec values.
@@ -18879,6 +18921,33 @@ export function createScheduler(deps) {
           : {})
       }
     });
+    const guard_events = monitorGuardEvents({
+      workspace,
+      attempt_id,
+      store: deps.store,
+      sessionLog: deps.sessionLog,
+      timeline: deps.timeline
+    });
+    handle.done.then(
+      () => guard_events.stop(),
+      () => guard_events.stop()
+    );
+
+    // What the spawn actually sent (UI-rxp3 §3), lifted off the handle rather
+    // than rebuilt here — ONE assembly feeds both the argv and this record, so
+    // the two cannot disagree. An adapter that exposes no prompts writes nothing.
+    const prompts = handle.prompts || {};
+    if (
+      typeof prompts.system_prompt === 'string' ||
+      typeof prompts.task_prompt === 'string'
+    ) {
+      writeAttemptPrompts(workspace, {
+        bead_id,
+        attempt_id,
+        started_at,
+        ...prompts
+      });
+    }
     log(
       'attempt %s started: %s %s / %s / %s',
       attempt_id,
@@ -19259,6 +19328,14 @@ export function createScheduler(deps) {
       input.workspace,
       input.attempt_id
     );
+    if (
+      deps.store.snapshot(input.workspace).attempts[input.attempt_id]
+        ?.verify_repair
+    ) {
+      settleVerifyRepairAttempt(input.workspace, input.attempt_id, null);
+      claimed.delete(input.bead_id);
+      return;
+    }
     await revertExecStamps(
       input.bead_id,
       input.stamped_keys,
@@ -24131,6 +24208,327 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} bead_id
+   * @param {string} head_ref
+   * @param {string} head_sha
+   * @returns {Promise<string|null>}
+   */
+  async function verifyRepairRefusal(bead_id, head_ref, head_sha) {
+    try {
+      const snap = await deps.bd.snapshotBead(bead_id);
+      if (execLaneOfSnapshot(snap) === 'session') {
+        return '세션 레인';
+      }
+      if (!deps.worktree.exists?.(snap.repo, bead_id)) {
+        return branchForBead(bead_id) === head_ref
+          ? null
+          : 'worktree_restore_branch_mismatch';
+      }
+      return deps.worktree.checkPrHead
+        ? await deps.worktree.checkPrHead({
+            repo: snap.repo,
+            bead_id,
+            head_ref,
+            head_sha
+          })
+        : 'worktree_status_unreadable';
+    } catch {
+      return 'bd_snapshot_failed';
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} pr_url
+   * @param {import('./queue-store.js').VerifyRepair} repair
+   * @returns {Promise<{ ok: boolean, reason?: string }>}
+   */
+  async function launchVerifyRepair(workspace, pr_url, repair) {
+    const { bead_id, reservation } = repair;
+    if (!reservation) {
+      return { ok: false, reason: 'repair_reservation_missing' };
+    }
+    const { attempt_id, head_ref, head_sha, hold } = reservation;
+    const q = deps.store.snapshot(workspace);
+    const intent = q.completion_intents[bead_id];
+    if (
+      !intent ||
+      intent.subject.pr_url !== pr_url ||
+      discardActive(q, { bead_id })
+    ) {
+      return { ok: false, reason: 'repair_subject_changed' };
+    }
+    const snap = await deps.bd.snapshotBead(bead_id);
+    if (execLaneOfSnapshot(snap) === 'session') {
+      return { ok: false, reason: '세션 레인' };
+    }
+    const repo = snap.repo;
+    const target_base = intent.target_base;
+    const source = !intent.session_pr
+      ? Object.values(q.attempts)
+          .reverse()
+          .find(
+            (attempt) =>
+              attempt.bead_id === bead_id &&
+              isImplementationAttempt(attempt) &&
+              !attempt.conflict_resolution &&
+              attempt.session_id
+          )
+      : null;
+    const qualified = source
+      ? null
+      : qualifySessionFork({ session_ref: snap.session_ref }, null, {
+          home_dir: deps.homeDir
+        });
+    const resolved = resolveDispatchSettings(
+      workspace,
+      snap,
+      await readWorkspaceAccountsLayer(workspace)
+    );
+    if (!resolved.ok || resolved.exec.invalid_reason) {
+      return {
+        ok: false,
+        reason: resolved.ok ? resolved.exec.invalid_reason : resolved.reason
+      };
+    }
+    const exec = resolved.exec;
+    const fork = qualified?.ok === true ? qualified : null;
+    const runner_name = source?.runner || fork?.provider || exec.runner;
+    const same_runner = runner_name === exec.runner;
+    const { model, effort, speed } = conflictLaunchSettings(
+      runner_name,
+      {
+        model: source
+          ? source.model
+          : same_runner
+            ? (exec.orchestration_model ?? null)
+            : null,
+        effort: source
+          ? source.effort
+          : same_runner
+            ? (exec.orchestration_effort ?? null)
+            : null,
+        speed:
+          source?.speed ??
+          (same_runner ? exec.orchestration_speed : null) ??
+          'default'
+      },
+      getConversationSettings()
+    );
+    const wt_path = deps.worktree.pathFor?.(repo, bead_id);
+    if (!wt_path || !deps.worktree.checkPrHead) {
+      return { ok: false, reason: 'worktree_status_unreadable' };
+    }
+    if (!deps.worktree.exists?.(repo, bead_id)) {
+      const restored = await deps.worktree.restore?.({
+        repo,
+        bead_id,
+        head_ref,
+        expected_head_sha: head_sha
+      });
+      if (!restored?.ok) {
+        return {
+          ok: false,
+          reason: restored?.reason || 'worktree_restore_failed'
+        };
+      }
+    }
+    if (!installGuardHook({ workspace, attempt_id, repo, target_base })) {
+      return { ok: false, reason: 'guard_hook_install_failed' };
+    }
+    try {
+      const prepared = deps.store.prepareVerifyRepairAttempt(workspace, {
+        pr_url,
+        attempt: {
+          attempt_id,
+          bead_id,
+          repo,
+          target_base,
+          base_oid: hold.base_sha,
+          runner: runner_name,
+          model,
+          effort,
+          speed,
+          status: 'running',
+          conflict_resolution: true,
+          verify_repair: true,
+          resumed_from: source?.attempt_id ?? null,
+          forked_from_session_id: fork?.session_id ?? null
+        }
+      });
+      if (!prepared.ok) {
+        return { ok: false, reason: 'attempt_prerecord_failed' };
+      }
+      return await launchSession({
+        workspace,
+        attempt_id,
+        bead_id,
+        repo,
+        target_base,
+        base_oid: hold.base_sha,
+        runner_name,
+        model,
+        effort,
+        speed,
+        accounts: resolved.accounts,
+        account_sources: resolved.account_sources,
+        stamped_keys: [],
+        prior_wf: null,
+        wt_path,
+        launch_kind: 'conflict',
+        resume_session_id: source?.session_id || fork?.session_id || null,
+        fork_session: fork !== null,
+        initial_head_oid: head_sha,
+        verify_worktree: true,
+        spawnBead: {
+          id: bead_id,
+          prompt: verifyRepairPrompt(pr_url, reservation)
+        },
+        before_spawn: async () => {
+          const reason = await verifyRepairRefusal(bead_id, head_ref, head_sha);
+          const latest = deps.store.snapshot(workspace);
+          if (!latest.auto_merge) {
+            return 'auto_merge_off';
+          }
+          if (
+            latest.verify_repairs[pr_url]?.reservation?.attempt_id !==
+            attempt_id
+          ) {
+            return 'repair_subject_changed';
+          }
+          if (!deps.worktree.exists?.(repo, bead_id)) {
+            return 'worktree_missing';
+          }
+          return reason;
+        }
+      });
+    } finally {
+      if (!running.has(attempt_id)) {
+        removeGuardHook(workspace, attempt_id);
+      }
+    }
+  }
+
+  /** @param {string} workspace */
+  async function dispatchVerifyRepairs(workspace) {
+    if (!deps.verifyRepair) {
+      return;
+    }
+    const initial = deps.store.snapshot(workspace);
+    for (const [pr_url, repair] of Object.entries(initial.verify_repairs)) {
+      const q = deps.store.snapshot(workspace);
+      const { bead_id, reservation } = repair;
+      if (
+        !q.auto_merge ||
+        !reservation ||
+        claimed.has(bead_id) ||
+        q.verify_repairs[pr_url]?.reservation?.attempt_id !==
+          reservation.attempt_id
+      ) {
+        continue;
+      }
+      const attempt = q.attempts[reservation.attempt_id];
+      if (
+        reservation.launched &&
+        (attempt?.status === 'running' ||
+          pausing.has(reservation.attempt_id) ||
+          paused_done.has(reservation.attempt_id))
+      ) {
+        continue;
+      }
+      if (
+        !reservation.launched &&
+        (occupiedBeadIds(q).size >= slotsOf(q) ||
+          Object.values(q.attempts).some(
+            (item) =>
+              item.bead_id === bead_id &&
+              item.attempt_id !== reservation.attempt_id &&
+              item.status === 'running'
+          ))
+      ) {
+        continue;
+      }
+      claimed.add(bead_id);
+      try {
+        const { pr, reason } = await deps.verifyRepair.readPr(bead_id, pr_url);
+        if (!deps.store.snapshot(workspace).auto_merge) {
+          continue;
+        }
+        if (!pr) {
+          if (
+            reason !== 'pr_observation_unavailable' &&
+            reason !== 'bd_read_failed'
+          ) {
+            deps.verifyRepair.hold(pr_url, repair, reason || 'PR 확인 실패');
+          }
+          continue;
+        }
+        if (pr.state !== 'OPEN' || pr.head_sha !== reservation.head_sha) {
+          if (
+            deps.store.finishVerifyRepair(workspace, {
+              pr_url,
+              attempt_id: reservation.attempt_id,
+              head_sha: pr.head_sha,
+              base_ref: pr.base_ref,
+              closed: pr.state === 'CLOSED'
+            }).ok
+          ) {
+            notifyChanged(workspace);
+          }
+          continue;
+        }
+        if (reservation.launched) {
+          deps.verifyRepair.hold(pr_url, repair, null);
+          continue;
+        }
+        const result = await launchVerifyRepair(workspace, pr_url, repair);
+        if (!result.ok && deps.store.snapshot(workspace).auto_merge) {
+          settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
+          deps.verifyRepair.hold(
+            pr_url,
+            repair,
+            result.reason || 'spawn_failed'
+          );
+        }
+      } catch (err) {
+        log('verify repair pass failed for %s: %o', bead_id, err);
+        if (
+          !reservation.launched &&
+          deps.store.snapshot(workspace).auto_merge
+        ) {
+          settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
+          deps.verifyRepair.hold(pr_url, repair, 'repair_dispatch_failed');
+        }
+      } finally {
+        if (!running.has(reservation.attempt_id)) {
+          claimed.delete(bead_id);
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {string} pr_url
+   * @param {import('./queue-store.js').VerifyRepairReservation} reservation
+   */
+  function verifyRepairPrompt(pr_url, reservation) {
+    return [
+      '머지 전 검증 무인 수리',
+      `PR: ${pr_url}`,
+      `실패한 head: ${reservation.head_sha} (${reservation.head_ref})`,
+      `실패 요약: ${reservation.hold.summary || reservation.hold.reason}`,
+      `실패 로그: ${reservation.hold.log_path || '(없음)'}`,
+      '실패 로그를 읽고 이 PR이 바꾼 코드에 원인이 있을 때만 원래 Bead의 승인된 스펙과 본문 범위 안에서 고친다.',
+      '워크트리에서 실패한 검증을 다시 돌려 통과시킨 뒤, 이력을 바꾸지 않고 같은 브랜치에 수정 커밋을 얹어 push한다.',
+      'push 뒤 원인과 수정 내용을 Bead 댓글에 기록한다.',
+      '원인이 PR 밖(base, 다른 저장소, 호스트 환경)에 있거나 검증을 끄거나 낮추거나 건너뛰어야 하는 경우, 가드·권한·계약 의미가 바뀌는 경우, 열린 설계 선택이 필요한 경우는 관측한 원인을 댓글에 남기고 변경 없이 끝낸다.',
+      'PR을 머지하거나 base 쪽 수리 Bead를 만들지 않는다. rebase와 force push는 금지한다.',
+      '결과 줄을 쓰지 않는다. Worker가 PR head의 이동으로 결과를 판정한다.',
+      '수정 커밋은 조상 관계로 기존 영수증을 이어받으며 구현 리뷰를 다시 돌리지 않는다.'
+    ].join('\n');
+  }
+
+  /**
    * Return the launcher's physical slot occupants: in-process claims plus
    * durable running attempts whose process cannot be proven dead.
    *
@@ -25827,6 +26225,14 @@ export function createScheduler(deps) {
    */
   async function runPass(workspace) {
     let q = deps.store.snapshot(workspace);
+    if (
+      deps.verifyRepair &&
+      q.auto_merge &&
+      Object.values(q.verify_repairs).some((repair) => repair.reservation)
+    ) {
+      await dispatchVerifyRepairs(workspace);
+      q = deps.store.snapshot(workspace);
+    }
     const at = now();
     const explicit_only = q.auto_advance !== true;
     const explicit_serial = new Set();
@@ -27578,6 +27984,7 @@ export function createScheduler(deps) {
     sweepClosedQueue,
     activeBeadIds,
     externalProtectedBeadIds,
+    verifyRepairRefusal,
     runningCount() {
       return running.size;
     },

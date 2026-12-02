@@ -6,7 +6,7 @@
  * behind injected owners and must prerecord their operation in queue-store
  * before executing.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 // The one shared cause vocabulary (UI-8w4t §4): a dependency-free leaf both
 // this comment and the client card read, so one failure never gets two
@@ -31,6 +31,7 @@ import {
   foreignHandoffReason
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
+import { VERIFY_REPAIR_CAP } from './merge-queue.js';
 import {
   MOVED_CANDIDATE_LIMIT,
   RESOLUTION_ROUND_CAP,
@@ -988,6 +989,9 @@ export function createCompletionIntentCoordinator(deps) {
         : {};
     if (queue.auto_merge !== true) {
       for (const [root_bead_id, intent] of Object.entries(intents)) {
+        if (queue.verify_repairs?.[intent?.subject?.pr_url]?.reservation) {
+          continue;
+        }
         const action = decideCompletionAction({
           auto_merge: false,
           intent,
@@ -1583,6 +1587,7 @@ export function completionHoldComment(intent, queue, hold) {
     ...summaryRow(summary),
     `- 대상: ${hold.head_sha || intent.subject.head_sha} (base ${hold.base_sha || intent.subject.base_sha})`,
     ...(hold.log_path ? [logRow(hold.log_path)] : []),
+    ...(hold.verify_repair ? [hold.verify_repair] : []),
     '- 다음: 수정 커밋을 같은 브랜치에 push → 자동 재검증·머지 · 또는 [세션에서 이어가기]'
   ].join('\n');
 }
@@ -1634,6 +1639,11 @@ function operationIdentity(root_bead_id, kind, failure_key) {
  *   timeline?: { append: (input: any) => unknown },
  *   notifyChanged?: (workspace: string) => void,
  *   kickMerge?: () => Promise<unknown>|unknown,
+ *   verifyRepair?: {
+ *     refusal: (bead_id: string, pr_url: string, head_ref: string, head_sha: string) => Promise<string|null>,
+ *     headRef?: (bead_id: string, pr_url: string) => Promise<string|null>,
+ *     kick: () => unknown
+ *   },
  *   repo?: string,
  *   resolveBase?: (options?: { force?: boolean }) => Promise<any>,
  *   notify?: { needsHuman: (input: any) => Promise<void>, hold?: (input: any) => Promise<void> }|null,
@@ -2360,44 +2370,6 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * Open a verify-failure hold's conversation once per (PR, held head) under
-   * the shared switch (UI-gske §3.5), right after its `⏸️ 머지 보류` push. The
-   * claim is durable on the intent BEFORE the launch and survives the subject
-   * change that clears `hold`, so a head that comes back, a re-observation and
-   * a restart all find it and launch nothing.
-   *
-   * Fire-and-forget and guarded like {@link announceNeedsHuman}.
-   *
-   * @param {string} root_bead_id
-   * @param {string|null} pr_url
-   * @param {string} head_sha
-   */
-  function launchHoldConversation(root_bead_id, pr_url, head_sha) {
-    if (!failure_conversation) {
-      return;
-    }
-    const claimed = deps.store.claimCompletionHoldLaunch(deps.workspace, {
-      root_bead_id,
-      pr_url,
-      head_sha
-    });
-    if (!claimed.ok) {
-      return;
-    }
-    notify();
-    const run = async () => {
-      await failure_conversation.launchForBead({
-        workspace: deps.workspace,
-        repo: deps.repo ?? null,
-        bead_id: root_bead_id
-      });
-    };
-    run().catch((err) => {
-      log('hold conversation launch failed for %s: %o', root_bead_id, err);
-    });
-  }
-
-  /**
    * Whether this exact failure — same operation, same failure identity — was
    * already commented on. Both terminals are read: a `[머지]` re-click moves the
    * previous `terminal_reason` to `resumed_terminal`, and reading only the
@@ -2675,7 +2647,7 @@ export function createCompletionActionDriver(deps) {
           evidence: { output_tail: verify?.output_tail }
         }),
         evidence: verify,
-        op_id: operationIdFromLogPath(verify?.log_path),
+        op_id: verify?.operation_id ?? operationIdFromLogPath(verify?.log_path),
         gated
       };
     }
@@ -3105,7 +3077,7 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null }} HoldInput
+   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string }} HoldInput
    */
 
   /**
@@ -3117,8 +3089,9 @@ export function createCompletionActionDriver(deps) {
    *
    * @param {string} root_bead_id
    * @param {HoldInput} input
+   * @param {string} [repair_attempt_id]
    */
-  function writeHold(root_bead_id, input) {
+  function writeHold(root_bead_id, input, repair_attempt_id) {
     const queue = deps.store.snapshot(deps.workspace);
     const current = queue.completion_intents?.[root_bead_id];
     if (!current) {
@@ -3141,12 +3114,14 @@ export function createCompletionActionDriver(deps) {
       log_path: input.log_path,
       head_sha,
       base_sha: input.base_sha,
+      ...(input.verify_repair ? { verify_repair: input.verify_repair } : {}),
       at,
       comment_at: first_hold ? at : current.hold.comment_at
     };
     const written = deps.store.holdCompletionIntent(deps.workspace, {
       root_bead_id,
-      hold
+      hold,
+      repair_attempt_id
     });
     if (!written.ok) {
       return;
@@ -3190,11 +3165,9 @@ export function createCompletionActionDriver(deps) {
       }
     }
     if (hold.cause === 'verify_failure') {
-      launchHoldConversation(
-        root_bead_id,
-        current.subject.pr_url ?? null,
-        head_sha
-      );
+      launchHoldReturn(root_bead_id).catch((err) => {
+        log('hold conversation launch failed for %s: %o', root_bead_id, err);
+      });
     }
   }
 
@@ -3286,6 +3259,7 @@ export function createCompletionActionDriver(deps) {
       }
       const spent =
         outcome?.session === 'launched' ||
+        outcome?.launched === true ||
         (outcome?.session === 'not_launched' &&
           (outcome.reason === 'disabled' ||
             outcome.reason === 'no_terminal_failure'));
@@ -3301,6 +3275,111 @@ export function createCompletionActionDriver(deps) {
     ) {
       notify();
     }
+  }
+
+  /**
+   * @param {string} root_bead_id
+   * @param {HoldInput} plain
+   * @param {string|null} head_ref
+   */
+  async function repairOrHold(root_bead_id, plain, head_ref) {
+    const queue = deps.store.snapshot(deps.workspace);
+    const intent = queue.completion_intents?.[root_bead_id];
+    if (!intent || intent.subject.head_sha !== plain.head_sha) {
+      return;
+    }
+    const pr_url = intent.subject.pr_url;
+    const repair = queue.verify_repairs?.[pr_url];
+    if (repair?.reservation) {
+      return;
+    }
+    if (!deps.verifyRepair || intent.hold?.head_sha === plain.head_sha) {
+      writeHold(root_bead_id, plain);
+      return;
+    }
+    const operation =
+      plain.operation_id === null
+        ? null
+        : queue.repo_operations?.[plain.operation_id];
+    const failed_candidate =
+      operation?.effective_base_sha === plain.base_sha &&
+      operation.verify_head_shas.includes(plain.head_sha);
+    const count = repair?.count ?? 0;
+    let reason =
+      count >= VERIFY_REPAIR_CAP
+        ? '한도 도달'
+        : queue.auto_merge !== true
+          ? '띄우지 못함: 자동 머지 꺼짐'
+          : !failed_candidate || !retriedScriptFailure(operation)
+            ? `띄우지 못함: ${operation?.failure?.code || plain.reason}`
+            : !head_ref || !pr_url
+              ? '띄우지 못함: PR 브랜치 확인 실패'
+              : null;
+    if (reason === null && head_ref) {
+      const refusal = await deps.verifyRepair.refusal(
+        root_bead_id,
+        pr_url,
+        head_ref,
+        plain.head_sha
+      );
+      if (refusal === null) {
+        const reserved = deps.store.reserveVerifyRepair(deps.workspace, {
+          pr_url,
+          bead_id: root_bead_id,
+          attempt_id: `${root_bead_id}-verify-${randomUUID()}`,
+          head_sha: plain.head_sha,
+          head_ref,
+          hold: {
+            ...plain,
+            summary: operation?.failure?.summary || plain.summary,
+            log_path: plain.log_path || operation?.log_path || null,
+            class: 'pre_merge_hold',
+            cause: 'verify_failure',
+            at: now(),
+            comment_at: null
+          },
+          cap: VERIFY_REPAIR_CAP
+        });
+        if (reserved.ok) {
+          notify();
+          deps.verifyRepair.kick();
+          return;
+        }
+      }
+      reason = `띄우지 못함: ${refusal || '예약 상태 변경'}`;
+    }
+    writeHold(root_bead_id, {
+      ...plain,
+      verify_repair: `무인 수리: ${count}회 시도 — ${reason}`
+    });
+  }
+
+  /**
+   * @param {string} pr_url
+   * @param {import('./queue-store.js').VerifyRepair} repair
+   * @param {string|null} refusal
+   */
+  function holdVerifyRepair(pr_url, repair, refusal) {
+    const reservation = repair.reservation;
+    if (!reservation || !reservation.hold.head_sha) {
+      return;
+    }
+    const current = deps.store.snapshot(deps.workspace).verify_repairs?.[
+      pr_url
+    ];
+    if (current?.reservation?.attempt_id !== reservation.attempt_id) {
+      return;
+    }
+    const reason = refusal === null ? '수정 없음' : `띄우지 못함: ${refusal}`;
+    writeHold(
+      repair.bead_id,
+      {
+        ...reservation.hold,
+        head_sha: reservation.head_sha,
+        verify_repair: `무인 수리: ${current.count}회 시도 — ${reason}`
+      },
+      reservation.attempt_id
+    );
   }
 
   /**
@@ -3517,7 +3596,7 @@ export function createCompletionActionDriver(deps) {
    * @param {{ state?: string, reason?: string }|null} verdict
    * @param {HoldInput|null} plain - The fact's own hold, when the caller has it.
    */
-  function settleBaseVerify(root_bead_id, head_sha, verdict, plain) {
+  async function settleBaseVerify(root_bead_id, head_sha, verdict, plain) {
     const queue = deps.store.snapshot(deps.workspace);
     const intent = queue.completion_intents?.[root_bead_id];
     const wait = intent?.followup_wait;
@@ -3553,17 +3632,24 @@ export function createCompletionActionDriver(deps) {
       }
       return;
     }
-    writeHold(
-      root_bead_id,
+    const hold =
       plain ??
-        holdFromWait(
-          queue,
-          intent,
-          wait.from_hold === true
-            ? holdExitTail('base_verify_not_script_failed')
-            : null
-        )
+      holdFromWait(
+        queue,
+        intent,
+        wait.from_hold === true
+          ? holdExitTail('base_verify_not_script_failed')
+          : null
+      );
+    if (wait.from_hold === true || !deps.verifyRepair) {
+      writeHold(root_bead_id, hold);
+      return;
+    }
+    const head_ref = await deps.verifyRepair.headRef?.(
+      root_bead_id,
+      intent.subject.pr_url
     );
+    await repairOrHold(root_bead_id, hold, head_ref ?? null);
   }
 
   /**
@@ -3599,12 +3685,12 @@ export function createCompletionActionDriver(deps) {
       typeof base_sha !== 'string' ||
       head_sha !== intent.subject.head_sha
     ) {
-      writeHold(root_bead_id, plain);
+      await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
     }
     const links = await liveFollowupLinks(root_bead_id, operation);
     if (links.length === 0) {
-      writeHold(root_bead_id, plain);
+      await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
     }
     const begun = deps.store.beginCompletionFollowupWait(deps.workspace, {
@@ -3634,7 +3720,7 @@ export function createCompletionActionDriver(deps) {
       }
     });
     if (!begun.ok) {
-      writeHold(root_bead_id, plain);
+      await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
     }
     followup_pass_checked.delete(root_bead_id);
@@ -3647,7 +3733,7 @@ export function createCompletionActionDriver(deps) {
     );
     if (started === null) {
       // §4.4: a base checkout that cannot run is the hold.
-      writeHold(root_bead_id, plain);
+      await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
     }
     // Durable before the wait: a restart adopts this operation instead of
@@ -3674,7 +3760,7 @@ export function createCompletionActionDriver(deps) {
         log('base-only verify read failed for %s: %o', root_bead_id, err);
       }
     }
-    settleBaseVerify(root_bead_id, head_sha, verdict, plain);
+    await settleBaseVerify(root_bead_id, head_sha, verdict, plain);
   }
 
   /**
@@ -3695,7 +3781,7 @@ export function createCompletionActionDriver(deps) {
         ? queue.repo_operations?.[wait.base_op_id]
         : null;
     if (operation?.state === 'succeeded' || operation?.state === 'failed') {
-      settleBaseVerify(
+      await settleBaseVerify(
         root_bead_id,
         wait.head_sha,
         {
@@ -4018,7 +4104,7 @@ export function createCompletionActionDriver(deps) {
         log('base-only verify read failed for %s: %o', root_bead_id, err);
       }
     }
-    settleBaseVerify(root_bead_id, hold.head_sha, verdict, null);
+    await settleBaseVerify(root_bead_id, hold.head_sha, verdict, null);
     if (read.live.length === 0) {
       await checkFollowupWait(root_bead_id, 'event');
     }
@@ -4099,17 +4185,6 @@ export function createCompletionActionDriver(deps) {
     }
     if (action.kind === 'hold') {
       if (followup_checks.has(root_bead_id)) {
-        // Another judgment of this root is mid-flight; the hold is the
-        // conservative answer and never spends the wait.
-        writeHold(
-          root_bead_id,
-          holdFromFact(
-            deps.store.snapshot(deps.workspace).completion_intents?.[
-              root_bead_id
-            ],
-            fact
-          )
-        );
         return;
       }
       await guardFollowup(root_bead_id, () =>
@@ -4676,6 +4751,7 @@ export function createCompletionActionDriver(deps) {
 
   return {
     observe,
+    holdVerifyRepair,
     onAction,
     adoptLegacyTimeout,
     onAttemptSettled,

@@ -76,6 +76,7 @@ import path from 'node:path';
  * @property {VerifyObservation|null} verify - Last local verification result.
  * @property {ForeignObservation|null} [foreign] - The pinned foreign target
  * this bead's PR was observed through (UI-k467), or absent.
+ * @property {string|null} [session_base_sha] - Observed base tip for a same-repo session PR.
  */
 
 /**
@@ -175,7 +176,7 @@ export function createPrObservationStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
-     * @param {{ error?: string|null, pr?: PrDetail|null, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null }} input
+     * @param {{ error?: string|null, pr?: PrDetail|null, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null }} input
      * @returns {PrObservationEntry}
      */
     record(workspace, bead_id, input) {
@@ -193,7 +194,15 @@ export function createPrObservationStore(options = {}) {
         pr: input.pr ?? null,
         review_receipt: input.review_receipt ?? null,
         verify: prior ? prior.verify : null,
-        ...(input.foreign ? { foreign: input.foreign } : {})
+        ...(input.foreign ? { foreign: input.foreign } : {}),
+        ...(input.session_base_sha !== undefined
+          ? { session_base_sha: input.session_base_sha }
+          : prior?.pr?.url === input.pr?.url &&
+              prior?.pr?.head_sha === input.pr?.head_sha &&
+              prior?.pr?.base_ref === input.pr?.base_ref &&
+              prior?.session_base_sha !== undefined
+            ? { session_base_sha: prior.session_base_sha }
+            : {})
       };
       lane.set(bead_id, next);
       return next;
@@ -219,7 +228,10 @@ export function createPrObservationStore(options = {}) {
         pr: prior ? prior.pr : null,
         review_receipt: prior ? prior.review_receipt : null,
         verify,
-        ...(prior?.foreign ? { foreign: prior.foreign } : {})
+        ...(prior?.foreign ? { foreign: prior.foreign } : {}),
+        ...(prior?.session_base_sha !== undefined
+          ? { session_base_sha: prior.session_base_sha }
+          : {})
       });
     },
 

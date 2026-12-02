@@ -42,6 +42,7 @@
  * fills the runtime fields at dispatch time. Runtime fields default to null.
  *
  * @typedef {Object} Attempt
+ * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
  * @property {string} attempt_id - Stable id for this launch attempt.
  * @property {string} bead_id - Bead this attempt runs.
  * @property {string|null} base_oid - Git base OID snapshotted at dispatch.
@@ -849,6 +850,7 @@
  * @property {Record<string, CompletionIntent>} completion_intents - Durable
  * root-scoped completion sagas. Missing on legacy queue files and normalized
  * to an empty map; execution lives in `completion-intent.js`.
+ * @property {Record<string, VerifyRepair>} verify_repairs - Pre-merge repair budget and reservation by PR URL.
  * @property {Record<string, DiscardOperation>} discard_operations - Durable
  * discard sagas keyed by operation id. A missing legacy field normalizes to an
  * empty map; every non-done operation fences its bead from other drivers.
@@ -1332,6 +1334,7 @@
  * @property {string|null} base_sha
  * @property {number} at
  * @property {number|null} comment_at
+ * @property {string} [verify_repair] - Unattended repair outcome shown with the hold.
  */
 /**
  * One pre-merge verify wait on a red base (UI-ty6k §4, contract
@@ -1371,6 +1374,7 @@
  * @property {string|null} pr_url
  * @property {string} head_sha
  * @property {number} requested_at
+ * @property {true} [entry] - First conversation for this held PR/head.
  */
 /**
  * @typedef {Object} CompletionIntent
@@ -1396,6 +1400,7 @@
  * the hold (UI-nqbx §4.3); counted apart from the hold entry itself.
  * @property {CompletionHoldReturn} [hold_return] - The return conversation
  * still owed; absent when none is pending.
+ * @property {true} [session_pr] - Root delivered by a session without a source attempt.
  * @property {CompletionTerminal|null} terminal_reason
  * @property {CompletionAutoResolution|null} auto_resolution
  * @property {CompletionAutoResolution|null} paused_resolution - The resolution
@@ -2064,6 +2069,9 @@ function normalizeCompletionIntent(root_bead_id, value) {
     ...(followup_waits.length > 0 ? { followup_waits } : {}),
     ...(hold_exit_notices.length > 0 ? { hold_exit_notices } : {}),
     ...(hold_return ? { hold_return } : {}),
+    ...(value.session_pr === true
+      ? { session_pr: /** @type {const} */ (true) }
+      : {}),
     terminal_reason
   };
   return resumed_terminal ? { ...normalized, resumed_terminal } : normalized;
@@ -2188,7 +2196,8 @@ function normalizeCompletionHoldReturn(value) {
   return {
     pr_url: typeof value.pr_url === 'string' ? value.pr_url : null,
     head_sha: value.head_sha,
-    requested_at: value.requested_at
+    requested_at: value.requested_at,
+    ...(value.entry === true ? { entry: /** @type {const} */ (true) } : {})
   };
 }
 
@@ -2208,6 +2217,9 @@ function normalizeCompletionHold(value) {
     operation_id:
       typeof value.operation_id === 'string' ? value.operation_id : null,
     log_path: typeof value.log_path === 'string' ? value.log_path : null,
+    ...(typeof value.verify_repair === 'string'
+      ? { verify_repair: value.verify_repair }
+      : {}),
     head_sha: typeof value.head_sha === 'string' ? value.head_sha : null,
     base_sha: typeof value.base_sha === 'string' ? value.base_sha : null,
     at:
@@ -2996,6 +3008,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'merge_queue',
   'auto_merge',
   'auto_merge_skips',
+  'verify_repairs',
   'merge_shelved',
   'completion_intents',
   'discard_operations',
@@ -3069,6 +3082,7 @@ function emptyQueue() {
     merge_queue: [],
     auto_merge: false,
     auto_merge_skips: {},
+    verify_repairs: {},
     merge_shelved: {},
     completion_intents: {},
     discard_operations: {},
@@ -3118,6 +3132,67 @@ function normalizeMergeSkips(raw) {
     };
   }
   return out;
+}
+
+/**
+ * @typedef {{ attempt_id: string, head_sha: string, head_ref: string, hold: CompletionHold, launched: boolean }} VerifyRepairReservation
+ * @typedef {{ bead_id: string, count: number, reservation: VerifyRepairReservation|null }} VerifyRepair
+ */
+
+/** @param {unknown} raw */
+function normalizeVerifyRepairs(raw) {
+  /** @type {Queue['verify_repairs']} */
+  const repairs = {};
+  if (!isRecord(raw)) {
+    return repairs;
+  }
+  for (const [pr_url, record] of Object.entries(raw)) {
+    if (
+      !isRecord(record) ||
+      typeof record.bead_id !== 'string' ||
+      !pr_url.startsWith('https://')
+    ) {
+      continue;
+    }
+    const saved = record.reservation;
+    const hold = isRecord(saved) ? normalizeCompletionHold(saved.hold) : null;
+    repairs[pr_url] = {
+      bead_id: record.bead_id,
+      count:
+        typeof record.count === 'number' &&
+        Number.isSafeInteger(record.count) &&
+        record.count >= 0
+          ? record.count
+          : 0,
+      reservation:
+        isRecord(saved) &&
+        hold &&
+        isSha(saved.head_sha) &&
+        typeof saved.attempt_id === 'string' &&
+        typeof saved.head_ref === 'string'
+          ? {
+              attempt_id: saved.attempt_id,
+              head_sha: saved.head_sha,
+              head_ref: saved.head_ref,
+              hold,
+              launched: saved.launched === true
+            }
+          : null
+    };
+  }
+  return repairs;
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ */
+function removeVerifyRepairs(queue, bead_id) {
+  for (const [pr_url, repair] of Object.entries(queue.verify_repairs)) {
+    if (repair.bead_id === bead_id) {
+      delete queue.verify_repairs[pr_url];
+    }
+  }
 }
 
 /**
@@ -4891,6 +4966,9 @@ export function makeAttempt(fields) {
       ? { bead_session_ref: fields.bead_session_ref }
       : {}),
     conflict_resolution: fields.conflict_resolution === true,
+    ...(fields.verify_repair === true
+      ? { verify_repair: /** @type {const} */ (true) }
+      : {}),
     quickfix_lane: fields.quickfix_lane === true,
     worker_claim:
       fields.worker_claim === 'pending' ||
@@ -6448,6 +6526,7 @@ function normalizeQueue(raw) {
   // `auto_advance` the stored value IS honoured on load — see the field doc.
   q.auto_merge = raw.auto_merge === true;
   q.auto_merge_skips = normalizeMergeSkips(raw.auto_merge_skips);
+  q.verify_repairs = normalizeVerifyRepairs(raw.verify_repairs);
   // A queue.json written before UI-sd12 has no key → nothing shelved.
   q.merge_shelved = normalizeMergeShelved(raw.merge_shelved);
   q.completion_intents = normalizeCompletionIntents(raw.completion_intents);
@@ -7065,7 +7144,7 @@ function recoverLegacyCompletionAnchors(queue) {
  *
  * @param {Queue} queue
  * @param {string} root_bead_id
- * @param {string|undefined} source_attempt_id
+ * @param {string|null|undefined} source_attempt_id
  * @param {string} target_base
  * @param {CompletionSubject} subject
  * @returns {Attempt|null}
@@ -7524,6 +7603,22 @@ export function createQueueStore(options = {}) {
         requested_head_sha: head_sha.toLowerCase(),
         target_base
       }
+    };
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} head_sha
+   * @param {string|undefined} target_base
+   * @returns {MergeQueueEntry}
+   */
+  function automaticMergeEntry(bead_id, head_sha, target_base) {
+    return {
+      bead_id,
+      resolution_rounds: 0,
+      rebase_rounds: 0,
+      resolution: null,
+      ...automaticAuthorityFields(head_sha, target_base)
     };
   }
 
@@ -8010,7 +8105,10 @@ export function createQueueStore(options = {}) {
     if (prior && prior.holds_key === holds_key) {
       return prior.queue;
     }
-    const out = Object.freeze({ ...q, provider_hold: deepFreeze(holds) });
+    const out = { ...q, provider_hold: deepFreeze(holds) };
+    // The repair journal carries launch and log context only the server reads.
+    Object.defineProperty(out, 'verify_repairs', { enumerable: false });
+    Object.freeze(out);
     exports.set(q, { holds_key, queue: out });
     return out;
   }
@@ -11255,6 +11353,15 @@ export function createQueueStore(options = {}) {
             bead_id: prepared.patch.bead_id ?? cur.bead_id
           })
         );
+        if (cur.verify_repair && typeof patch.pid === 'number') {
+          for (const repair of Object.values(next.verify_repairs)) {
+            const reserved = repair.reservation;
+            if (reserved?.attempt_id === attempt_id && !reserved.launched) {
+              reserved.launched = true;
+              repair.count += 1;
+            }
+          }
+        }
         return true;
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
@@ -13137,6 +13244,7 @@ export function createQueueStore(options = {}) {
           );
         }
         removeFromLanes(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
         // The lane move alone does not free the lane: occupancy lives on the
         // attempt record, so a lineage that landed with a `failed` leaf would
         // hold its serial lane forever (UI-4jcn).
@@ -13247,17 +13355,35 @@ export function createQueueStore(options = {}) {
      * Promote a directly merged external PR into the durable observation lane.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, merge_sha: string, head_ref?: string|null, pr_url?: string|null }} input
+     * @param {{ bead_id: string, merge_sha: string, head_ref?: string|null, pr_url?: string|null, link_completion?: boolean }} input
      * @returns {QueueOpResult}
      */
     promoteMergedExternal(workspace, input) {
       return applyUnconditional(workspace, (next) => {
-        if (
-          typeof input?.bead_id !== 'string' ||
-          !isSha(input.merge_sha) ||
-          next.pr_wait.some((row) => row.bead_id === input.bead_id)
-        ) {
+        if (typeof input?.bead_id !== 'string' || !isSha(input.merge_sha)) {
           return false;
+        }
+        const intent = next.completion_intents[input.bead_id];
+        if (input.link_completion) {
+          if (!intent?.session_pr || intent.subject.pr_url !== input.pr_url) {
+            return false;
+          }
+          intent.subject.merged_sha = input.merge_sha.toLowerCase();
+        }
+        const existing = next.pr_wait.find(
+          (row) => row.bead_id === input.bead_id
+        );
+        if (existing) {
+          if (
+            !input.link_completion ||
+            !existing.external ||
+            existing.pr_url !== input.pr_url
+          ) {
+            return false;
+          }
+          existing.merge_sha = input.merge_sha.toLowerCase();
+          existing.head_ref = input.head_ref || null;
+          return true;
         }
         const entry = makeQueueEntry(input.bead_id, now());
         entry.merge_sha = input.merge_sha.toLowerCase();
@@ -13299,6 +13425,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
         delete next.admission[bead_id];
         delete next.cleanup_failed[bead_id];
         return true;
@@ -14120,8 +14247,12 @@ export function createQueueStore(options = {}) {
       );
       /** @type {Set<string>} */
       const guarded = new Set(
-        [...requested_ids].filter((bead_id) =>
-          hasInFlightReviewSession(loaded, bead_id)
+        [...requested_ids].filter(
+          (bead_id) =>
+            hasInFlightReviewSession(loaded, bead_id) ||
+            Object.values(loaded.verify_repairs).some(
+              (repair) => repair.bead_id === bead_id && repair.reservation
+            )
         )
       );
       // The guard is per BEAD, so a lane enrolment carrying one guarded bead
@@ -15417,7 +15548,7 @@ export function createQueueStore(options = {}) {
      * Release the queue position while preserving a per-head hold claim.
      *
      * @param {string} workspace
-     * @param {{ root_bead_id: string, hold: CompletionHold }} input
+     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string }} input
      * @returns {QueueOpResult}
      */
     holdCompletionIntent(workspace, input) {
@@ -15426,9 +15557,14 @@ export function createQueueStore(options = {}) {
       const result = applyUnconditional(workspace, (next) => {
         const intent = next.completion_intents[root_bead_id];
         const normalized = normalizeCompletionHold(hold);
+        const repair = intent?.subject.pr_url
+          ? next.verify_repairs[intent.subject.pr_url]
+          : null;
         if (
           !intent ||
           !normalized ||
+          (repair?.reservation?.attempt_id ?? undefined) !==
+            input.repair_attempt_id ||
           intent.active_op !== null ||
           (intent.phase !== 'gating' &&
             intent.phase !== 'holding' &&
@@ -15437,12 +15573,17 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        if (repair?.reservation) {
+          repair.reservation = null;
+        }
         intent.auto_resolution = null;
         if (!applyCompletionPhase(intent, 'holding')) {
           return false;
         }
-        if (intent.hold && intent.hold.head_sha === normalized.head_sha) {
+        const first_hold = intent.hold?.head_sha !== normalized.head_sha;
+        if (!first_hold && intent.hold) {
           normalized.comment_at = intent.hold.comment_at;
+          normalized.verify_repair ??= intent.hold.verify_repair;
         }
         intent.hold = normalized;
         // A wait entered from a hold announces its return to the hold once per
@@ -15468,6 +15609,20 @@ export function createQueueStore(options = {}) {
             requested_at: normalized.at
           };
           noticed = true;
+        } else if (
+          first_hold &&
+          normalized.head_sha &&
+          !intent.hold_launches?.some(
+            (item) =>
+              item.pr_url === pr_url && item.head_sha === normalized.head_sha
+          )
+        ) {
+          intent.hold_return = {
+            pr_url,
+            head_sha: normalized.head_sha,
+            requested_at: normalized.at,
+            entry: true
+          };
         }
         // A hold is where a red-base wait ends (UI-ty6k §4.2).
         delete intent.followup_wait;
@@ -15477,6 +15632,108 @@ export function createQueueStore(options = {}) {
         return true;
       });
       return result.ok ? { ...result, noticed } : result;
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{ pr_url: string, bead_id: string, attempt_id: string, head_sha: string, head_ref: string, hold: CompletionHold, cap: number }} input
+     */
+    reserveVerifyRepair(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const { pr_url, bead_id, attempt_id, head_sha, head_ref, cap } = input;
+        const intent = next.completion_intents[bead_id];
+        const repair = next.verify_repairs[pr_url] || {
+          bead_id,
+          count: 0,
+          reservation: null
+        };
+        const hold = normalizeCompletionHold(input.hold);
+        if (
+          !next.auto_merge ||
+          !intent ||
+          !hold ||
+          intent.active_op ||
+          !['gating', 'holding', 'waiting_followup'].includes(intent.phase) ||
+          intent.subject.pr_url !== pr_url ||
+          intent.subject.head_sha !== head_sha ||
+          intent.hold?.head_sha === head_sha ||
+          repair.reservation ||
+          repair.count >= cap ||
+          isMergeShelved(next, bead_id)
+        ) {
+          return false;
+        }
+        next.verify_repairs[pr_url] = {
+          bead_id,
+          count: repair.count,
+          reservation: { attempt_id, head_sha, head_ref, hold, launched: false }
+        };
+        delete intent.followup_wait;
+        intent.auto_resolution = null;
+        intent.phase = 'gating';
+        next.merge_queue = next.merge_queue.filter(
+          (row) => row.bead_id !== bead_id
+        );
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{ pr_url: string, attempt: Parameters<typeof makeAttempt>[0] }} input
+     */
+    prepareVerifyRepairAttempt(workspace, { pr_url, attempt }) {
+      return applyUnconditional(workspace, (next) => {
+        const reserved = next.verify_repairs[pr_url]?.reservation;
+        if (
+          !next.auto_merge ||
+          !reserved ||
+          reserved.launched ||
+          reserved.attempt_id !== attempt.attempt_id ||
+          isMergeShelved(next, attempt.bead_id)
+        ) {
+          return false;
+        }
+        next.attempts[attempt.attempt_id] = makeAttempt(attempt);
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{ pr_url: string, attempt_id: string, head_sha: string, base_ref: string, closed?: boolean }} input
+     */
+    finishVerifyRepair(
+      workspace,
+      { pr_url, attempt_id, head_sha, base_ref, closed }
+    ) {
+      return applyUnconditional(workspace, (next) => {
+        const repair = next.verify_repairs[pr_url];
+        const reserved = repair?.reservation;
+        if (!reserved || reserved.attempt_id !== attempt_id) {
+          return false;
+        }
+        if (closed) {
+          repair.reservation = null;
+          return true;
+        }
+        const intent = next.completion_intents[repair.bead_id];
+        if (!intent || intent.subject.pr_url !== pr_url || !isSha(head_sha)) {
+          return false;
+        }
+        repair.reservation = null;
+        if (
+          next.auto_merge &&
+          !isMergeShelved(next, repair.bead_id) &&
+          !next.merge_queue.some((row) => row.bead_id === repair.bead_id)
+        ) {
+          insertRunnableMergeEntry(
+            next,
+            automaticMergeEntry(repair.bead_id, head_sha, base_ref)
+          );
+        }
+        return true;
+      });
     },
 
     /**
@@ -15759,6 +16016,17 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        if (intent.hold_return.entry) {
+          const { pr_url, head_sha } = intent.hold_return;
+          const launches = intent.hold_launches || [];
+          if (
+            !launches.some(
+              (item) => item.pr_url === pr_url && item.head_sha === head_sha
+            )
+          ) {
+            intent.hold_launches = [...launches, { pr_url, head_sha }];
+          }
+        }
         delete intent.hold_return;
         return true;
       });
@@ -15936,7 +16204,7 @@ export function createQueueStore(options = {}) {
      * no later than an exclusion was recorded does not clear it (UI-aui8 §3.4).
      *
      * @param {string} workspace
-     * @param {{ expected_revision?: number|null, entries: Array<{ bead_id: string, external?: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: { source_attempt_id: string, target_base: string, subject: CompletionSubject } }>, present_ids?: string[] }} input
+     * @param {{ expected_revision?: number|null, entries: Array<{ bead_id: string, external?: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: { source_attempt_id: string|null, target_base: string, subject: CompletionSubject } }>, present_ids?: string[], verify_blocked_head?: string }} input
      * @returns {QueueOpResult}
      */
     enqueueMergeAuto(workspace, input) {
@@ -15967,16 +16235,25 @@ export function createQueueStore(options = {}) {
           // The candidate list already leaves shelved rows out; this is the
           // write-time recheck against the state the decision lands on
           // (UI-sd12 §3.3).
-          if (isMergeShelved(next, bead_id)) {
+          if (
+            isMergeShelved(next, bead_id) ||
+            Object.values(next.verify_repairs).some(
+              (repair) => repair.bead_id === bead_id && repair.reservation
+            )
+          ) {
             continue;
           }
           if (entry.completion) {
-            if (next.auto_merge !== true || entry.external === true) {
+            const session_pr = entry.external === true;
+            if (
+              next.auto_merge !== true ||
+              session_pr !== (entry.completion.source_attempt_id === null)
+            ) {
               continue;
             }
             const existing_intent = next.completion_intents[bead_id];
             if (existing_intent) {
-              if (!enqueueMember(next, bead_id, false)) {
+              if (!enqueueMember(next, bead_id, session_pr)) {
                 continue;
               }
               // A foreign handoff the latest observation no longer carries is
@@ -16003,6 +16280,7 @@ export function createQueueStore(options = {}) {
                 existing_intent.phase === 'needs_human' ||
                 existing_intent.phase === 'completed' ||
                 (existing_intent.phase === 'holding' &&
+                  entry.completion.subject.merged_sha === null &&
                   existing_intent.hold?.head_sha ===
                     entry.completion.subject.head_sha) ||
                 followupWaitStands(
@@ -16037,7 +16315,7 @@ export function createQueueStore(options = {}) {
                   resolution_rounds: 0,
                   rebase_rounds: 0,
                   resolution: null,
-                  ...(revived
+                  ...(revived || session_pr
                     ? automaticAuthorityFields(
                         entry.head_sha,
                         entry.completion.target_base
@@ -16048,10 +16326,23 @@ export function createQueueStore(options = {}) {
               }
               continue;
             }
+            const queued = next.merge_queue.find(
+              (item) => item.bead_id === bead_id
+            );
+            if (
+              session_pr &&
+              queued &&
+              (input.verify_blocked_head !== bead_id ||
+                next.merge_queue[0] !== queued ||
+                queued.authority?.source !== 'automatic')
+            ) {
+              continue;
+            }
             const normalized = normalizeCompletionIntent(bead_id, {
               target_base: entry.completion.target_base,
               phase: 'gating',
               subject: entry.completion.subject,
+              session_pr,
               active_op: null,
               terminal_reason: null
             });
@@ -16065,11 +16356,16 @@ export function createQueueStore(options = {}) {
               entry.completion.target_base,
               normalized.subject
             );
-            if (!source || !enqueueMember(next, bead_id, false)) {
+            if (
+              (!session_pr && !source) ||
+              !enqueueMember(next, bead_id, session_pr)
+            ) {
               continue;
             }
-            source.completion_root_id = bead_id;
-            source.completion_op_id = null;
+            if (source) {
+              source.completion_root_id = bead_id;
+              source.completion_op_id = null;
+            }
             next.completion_intents[bead_id] = normalized;
             if (!next.merge_queue.some((item) => item.bead_id === bead_id)) {
               insertRunnableMergeEntry(next, {
@@ -16115,13 +16411,10 @@ export function createQueueStore(options = {}) {
           if (next.merge_queue.some((e) => e.bead_id === bead_id)) {
             continue;
           }
-          insertRunnableMergeEntry(next, {
-            bead_id,
-            resolution_rounds: 0,
-            rebase_rounds: 0,
-            resolution: null,
-            ...automaticAuthorityFields(entry.head_sha, entry.target_base)
-          });
+          insertRunnableMergeEntry(
+            next,
+            automaticMergeEntry(bead_id, entry.head_sha, entry.target_base)
+          );
           changed += 1;
         }
         return changed > 0;
@@ -16629,6 +16922,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
         return true;
       });
     },

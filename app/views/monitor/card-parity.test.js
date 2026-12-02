@@ -991,6 +991,81 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('renders a verify repair with the same running tile and quiet PR row as a conflict session', async () => {
+    const raw_queue = rawQueue();
+    const pr_wait = [
+      ...raw_queue.pr_wait,
+      { bead_id: 'S-1', added_at: NOW - HOUR }
+    ];
+    const conflict = await drawBothTabs(undefined, { pr_wait });
+
+    const repair = await drawBothTabs(undefined, {
+      pr_wait,
+      attempts: {
+        ...raw_queue.attempts,
+        'att-s1': { ...raw_queue.attempts['att-s1'], verify_repair: true }
+      }
+    });
+
+    for (const selector of [
+      '.rtile[data-bead-id="S-1"]',
+      '.worker-mini:not(.worker-mini--ghost)[data-bead-id="S-1"]'
+    ]) {
+      const cards = [
+        conflict.worker,
+        conflict.monitor,
+        repair.worker,
+        repair.monitor
+      ].map((mount) =>
+        Array.from(mount.querySelectorAll(/** @type {string} */ (selector)))
+      );
+      for (const matches of cards) {
+        expect(matches).toHaveLength(1);
+        expect(partsOf(/** @type {HTMLElement} */ (matches[0]))).toEqual(
+          partsOf(/** @type {HTMLElement} */ (cards[0][0]))
+        );
+      }
+    }
+  });
+
+  test('draws the same hold badge and continuation controls for a session PR on both tabs', async () => {
+    const raw_queue = rawQueue();
+    const bead_id = 'W-3';
+    const sha = 'a'.repeat(40);
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      pr_wait: raw_queue.pr_wait.map(
+        (/** @type {{ bead_id: string }} */ entry) =>
+          entry.bead_id === bead_id ? { ...entry, external: true } : entry
+      ),
+      completion_intents: {
+        [bead_id]: {
+          session_pr: true,
+          target_base: 'main',
+          phase: 'holding',
+          active_op: null,
+          subject: { role: 'root', bead_id, head_sha: sha, merged_sha: null },
+          hold: {
+            class: 'pre_merge_hold',
+            cause: 'verify_failure',
+            reason: 'script_failed',
+            head_sha: sha
+          },
+          terminal_reason: null,
+          auto_resolution: null
+        }
+      }
+    });
+
+    const worker_card = /** @type {HTMLElement} */ (
+      cardsByBead(worker).get(bead_id)
+    );
+    const monitor_card = /** @type {HTMLElement} */ (
+      cardsByBead(monitor).get(bead_id)
+    );
+    expect(partsOf(monitor_card)).toEqual(partsOf(worker_card));
+    expect(worker_card.textContent).toContain('세션에서 이어가기');
+  });
+
   test.each(['admission', 'waiting'])(
     'renders spec_needed from %s on the blocker and original identically in both tabs',
     async (evidence) => {

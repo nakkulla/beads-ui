@@ -232,6 +232,9 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
   const merge_shelved = /** @type {Record<string, unknown>} */ (
     queue.merge_shelved || {}
   );
+  const completion_intents = /** @type {Queue['completion_intents']} */ (
+    queue.completion_intents || {}
+  );
   /** @type {Array<{ bead_id: string, external: boolean, repairable?: boolean }>} */
   const out = [];
   for (const entry of lane) {
@@ -244,7 +247,12 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
     if (Object.hasOwn(merge_shelved, bead_id)) {
       continue;
     }
-    if (hasConflictSession(queue, bead_id)) {
+    if (
+      hasConflictSession(queue, bead_id) ||
+      Object.values(
+        /** @type {Queue['verify_repairs']} */ (queue.verify_repairs || {})
+      ).some((repair) => repair.bead_id === bead_id && repair.reservation)
+    ) {
       continue;
     }
     const external = entry.external === true;
@@ -266,8 +274,8 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
     // A pinned foreign PR has no completion repair lane (UI-k467): its
     // handoff and verify failures go to a person, never to a repair intake.
     const repairable =
-      !external &&
       !record?.foreign &&
+      (!external || typeof record?.session_base_sha === 'string') &&
       ((gate.tier === 'verify' && gate.gate_badge === '검증 실패') ||
         (merged_tier && isCleanupResolutionFailure(cleanup_failed[bead_id])));
     // An EXTERNAL conflict vetoes even a green gate, exactly as the row does
@@ -282,6 +290,11 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
         !external &&
         verify_policy.declaration_state !== 'invalid') ||
       (!!cleanup_failed[bead_id] && merged_tier) ||
+      (merged_tier &&
+        external &&
+        !record?.foreign &&
+        typeof record?.session_base_sha === 'string' &&
+        completion_intents[bead_id]?.session_pr === true) ||
       repairable;
     if (!eligible) {
       continue;
@@ -304,9 +317,15 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
  * @param {string} workspace_key
  * @param {Record<string, unknown>} queue
  * @param {string} bead_id
- * @returns {{ source_attempt_id: string, target_base: string, subject: any }|null}
+ * @param {boolean} [external]
+ * @returns {{ source_attempt_id: string|null, target_base: string, subject: any }|null}
  */
-export function completionIntentSeed(workspace_key, queue, bead_id) {
+export function completionIntentSeed(
+  workspace_key,
+  queue,
+  bead_id,
+  external = false
+) {
   let observed = null;
   try {
     observed = getWorkerRuntime().prObservations.get(workspace_key, bead_id);
@@ -330,6 +349,11 @@ export function completionIntentSeed(workspace_key, queue, bead_id) {
   if (pr.state === 'MERGED' && merged_sha === null) {
     return null;
   }
+  if (external) {
+    return observed?.foreign
+      ? null
+      : sessionCompletionSeed(bead_id, pr, observed?.session_base_sha);
+  }
   /** @type {any} */
   let source = null;
   for (const [attempt_id, attempt] of Object.entries(
@@ -341,6 +365,7 @@ export function completionIntentSeed(workspace_key, queue, bead_id) {
       // The completion subject is seeded from the bead's own implementation
       // dispatch (UI-hk74 §7) — a review attempt observes a PR it did not open.
       isImplementationAttempt(attempt) &&
+      attempt.verify_repair !== true &&
       typeof attempt.target_base === 'string' &&
       attempt.target_base.length > 0 &&
       typeof attempt.base_oid === 'string' &&
@@ -369,6 +394,36 @@ export function completionIntentSeed(workspace_key, queue, bead_id) {
       head_sha: pr.head_sha,
       base_sha: source.attempt.base_oid,
       merged_sha: pr.state === 'MERGED' ? merged_sha : null
+    }
+  };
+}
+
+/**
+ * @param {string} bead_id
+ * @param {import('./gh.js').PrDetail} pr
+ * @param {string|null|undefined} base_sha
+ */
+export function sessionCompletionSeed(bead_id, pr, base_sha) {
+  if (
+    !pr.base_ref ||
+    !pr.url ||
+    !/^[0-9a-f]{40}$/i.test(pr.head_sha) ||
+    typeof base_sha !== 'string' ||
+    !/^[0-9a-f]{40}$/i.test(base_sha) ||
+    (pr.state === 'MERGED' && !/^[0-9a-f]{40}$/i.test(pr.merged_sha || ''))
+  ) {
+    return null;
+  }
+  return {
+    source_attempt_id: null,
+    target_base: pr.base_ref,
+    subject: {
+      role: /** @type {const} */ ('root'),
+      bead_id,
+      pr_url: pr.url,
+      head_sha: pr.head_sha,
+      base_sha,
+      merged_sha: pr.state === 'MERGED' ? (pr.merged_sha ?? null) : null
     }
   };
 }

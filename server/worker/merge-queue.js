@@ -64,6 +64,8 @@ import { cleanupRetryParked } from './resolution-ladder.js';
  */
 export const RESOLUTION_ROUND_CAP = 2;
 
+export const VERIFY_REPAIR_CAP = 2;
+
 /**
  * How many QUEUE-CAUSED re-conflicts ONE queue item may absorb (UI-p49g §2).
  *
@@ -535,6 +537,7 @@ export function endGithubHold(ctx, bead_id, started) {
  *   observePr: (bead_id: string) => Promise<{ state?: string|null, error?: string|null, failure_class?: string }>,
  *   headSha?: (bead_id: string) => string|null,
  *   verifiedOperation?: (bead_id: string) => string|null,
+ *   legacySessionSeed?: (bead_id: string) => Promise<ReturnType<typeof import('./merge-candidates.js').sessionCompletionSeed>>,
  *   isExternalRow?: (bead_id: string) => boolean,
  *   conflictDispatchBlocked?: (queue_bead_id: string, subject_bead_id: string) => boolean,
  *   reviewDispatchBlocked?: (bead_id: string) => boolean,
@@ -630,6 +633,8 @@ export function createMergeQueue(deps) {
   /** @type {{ bead_id: string, operation_id: string|null }|null} */
   let halted_on_verify = null;
   let prepared = false;
+  /** @type {{ bead_id: string, head_sha: string }|null|undefined} */
+  let legacy_verify_head;
   /** @type {string|null} */
   let active = null;
   /**
@@ -3221,6 +3226,31 @@ export function createMergeQueue(deps) {
         if (!settleGithub()) {
           return;
         }
+        if (
+          legacy_verify_head?.bead_id === bead_id &&
+          legacy_verify_head.head_sha === result.head_sha &&
+          typeof deps.legacySessionSeed === 'function'
+        ) {
+          const completion = await deps.legacySessionSeed(bead_id);
+          if (
+            completion?.subject.head_sha === result.head_sha &&
+            deps.store.enqueueMergeAuto(workspace, {
+              verify_blocked_head: bead_id,
+              entries: [
+                {
+                  bead_id,
+                  external: true,
+                  head_sha: result.head_sha,
+                  completion
+                }
+              ]
+            }).ok
+          ) {
+            legacy_verify_head = null;
+            notify();
+            return;
+          }
+        }
         fail(bead_id, result.reason || 'verify_failed');
         halted = true;
         halted_on_verify = { bead_id, operation_id: verified_operation };
@@ -3582,6 +3612,34 @@ export function createMergeQueue(deps) {
         halted_on_completion = null;
         halted_on_snapshot = null;
         halted_on_verify = null;
+        if (legacy_verify_head === undefined && deps.legacySessionSeed) {
+          legacy_verify_head = null;
+          const q = snapshot();
+          const head = q?.merge_queue?.[0];
+          const authority = head?.authority;
+          if (
+            q?.auto_merge &&
+            head &&
+            authority?.source === 'automatic' &&
+            !q.completion_intents[head.bead_id] &&
+            Object.values(q.repo_operations).some(
+              (op) =>
+                op.kind === 'verify' &&
+                op.state === 'failed' &&
+                op.target_base === authority.target_base &&
+                op.subjects.some(
+                  (/** @type {{ bead_id: string }} */ subject) =>
+                    subject.bead_id === head.bead_id
+                ) &&
+                op.verify_head_shas?.includes(authority.requested_head_sha)
+            )
+          ) {
+            legacy_verify_head = {
+              bead_id: head.bead_id,
+              head_sha: authority.requested_head_sha
+            };
+          }
+        }
         // A queue resumed after a restart can hold EXTERNAL rows, and those
         // exist only in the in-memory registry the ws overlay reads — empty
         // until something scans bd. Without this, a restored external head

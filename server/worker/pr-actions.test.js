@@ -165,6 +165,7 @@ function seedStore(options = {}) {
  *   bdStatus?: Record<string, string>,
  *   bdPrUrl?: string|null,
  *   bdMetadata?: Record<string, unknown>,
+ *   originSlug?: string,
  *   bdSpecId?: string|null,
  *   implReviewAncestry?: 'ancestor'|'non_ancestor'|'probe_error',
  *   declaredBase?: string,
@@ -219,6 +220,9 @@ function makeActions(options = {}) {
         data: prOf({ state: 'MERGED', merged_sha: 'c'.repeat(40) })
       };
   const gh = {
+    ...(options.originSlug
+      ? { repoSlug: async () => options.originSlug || null }
+      : {}),
     prDetail: vi.fn(async () => {
       calls.push(`gh:prDetail`);
       if (merge_issued) {
@@ -5020,6 +5024,157 @@ describe('worker/pr-actions completion base-only verify (UI-ty6k §3 결정 2)',
 });
 
 describe('worker/pr-actions completion gate evidence', () => {
+  /** @param {string} [origin_slug] */
+  function sessionGate(origin_slug = 'o/r') {
+    const pr = prOf({ head_sha: 'a'.repeat(40) });
+    const store = createQueueStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: BEAD,
+          external: true,
+          head_sha: pr.head_sha,
+          completion: {
+            source_attempt_id: null,
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id: BEAD,
+              pr_url: pr.url,
+              head_sha: pr.head_sha,
+              base_sha: 'a'.repeat(40),
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+    return {
+      pr,
+      store,
+      options: {
+        store,
+        originSlug: origin_slug,
+        bdStatus: { [BEAD]: 'resolved' },
+        bdPrUrl: pr.url
+      }
+    };
+  }
+
+  test('gates a session PR from the re-read Bead URL without a source attempt', async () => {
+    const { pr, options } = sessionGate();
+    const repoOperations = failedVerifyOperations();
+    const env = makeActions({ ...options, details: [pr], repoOperations });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      subject: { pr_url: pr.url, head_sha: pr.head_sha },
+      verdict: { reason: 'verify_cmd_failed' }
+    });
+    expect(repoOperations.ensureVerify).toHaveBeenCalled();
+  });
+
+  test('rejects a session PR whose repository differs from origin', async () => {
+    const { pr, options } = sessionGate('o/another');
+    const env = makeActions({ ...options, details: [pr] });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result.ok).toBe(false);
+    expect(env.gh.prDetail).not.toHaveBeenCalled();
+  });
+
+  test('links a merged session intent to its durable external row before cleanup', async () => {
+    const { pr, options, store } = sessionGate();
+    const merged_sha = 'c'.repeat(40);
+    const env = makeActions({
+      ...options,
+      details: [{ ...pr, state: 'MERGED', merged_sha }]
+    });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result.ok).toBe(true);
+    expect(store.snapshot(WS).pr_wait).toMatchObject([
+      { bead_id: BEAD, external: true, pr_url: pr.url, merge_sha: merged_sha }
+    ]);
+    expect(store.snapshot(WS).completion_intents[BEAD].subject.merged_sha).toBe(
+      merged_sha
+    );
+    expect(env.worktree.remove).not.toHaveBeenCalled();
+  });
+
+  test('closes the promoted session PR only after deployment succeeds', async () => {
+    const { pr, options, store } = sessionGate();
+    const merged_sha = 'c'.repeat(40);
+    const waitForDeployTerminal = vi
+      .fn()
+      .mockResolvedValueOnce({ state: 'running' })
+      .mockResolvedValueOnce({ state: 'succeeded' });
+    const repoOperations = {
+      hasConfig: async () => ({
+        ok: true,
+        present: true,
+        verify_script_path: null
+      }),
+      ensureDeploy: vi.fn(async () => ({
+        ok: true,
+        operation_id: 'deploy-session'
+      })),
+      waitForDeployTerminal
+    };
+    const env = makeActions({
+      ...options,
+      details: [{ ...pr, state: 'MERGED', merged_sha }],
+      repoOperations
+    });
+    const gate = await env.actions.completionGate(BEAD);
+    store.setCompletionSubject(WS, {
+      root_bead_id: BEAD,
+      phase: 'cleaning',
+      subject: gate.subject
+    });
+    store.prepareCompletionOp(WS, {
+      root_bead_id: BEAD,
+      phase: 'cleaning',
+      op: {
+        op_id: 'cleanup-session',
+        kind: 'retry_cleanup',
+        status: 'prepared',
+        attempt_id: null,
+        failure_key: {
+          stage: 'post_merge_cleanup',
+          reason: 'cleanup_pending',
+          subject_sha: merged_sha,
+          base_sha: gate.base_sha,
+          result_digest: 'd'.repeat(64)
+        }
+      }
+    });
+
+    const waiting = await env.actions.resumeCompletionCleanup(BEAD);
+
+    expect(waiting).toMatchObject({ ok: true, pending: true });
+    expect(store.snapshot(WS).pr_wait[0]).toMatchObject({
+      external: true,
+      cleanup_cursor: 'repo_operations'
+    });
+    expect(env.bd.setStatus).not.toHaveBeenCalled();
+
+    const succeeded = await env.actions.resumeCompletionCleanup(BEAD);
+
+    expect(succeeded.ok).toBe(true);
+    expect(env.bd.setStatus).toHaveBeenCalledWith(BEAD, 'closed');
+    expect(store.snapshot(WS).completion_intents[BEAD].phase).toBe('completed');
+    expect(store.snapshot(WS).attempts).toEqual({});
+  });
+
   test('binds an open completion gate to one exact base pin', async () => {
     const first_base = '1'.repeat(40);
     const second_base = '2'.repeat(40);
