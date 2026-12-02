@@ -7666,6 +7666,95 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(harness.start).toHaveBeenCalledTimes(1);
   });
 
+  /**
+   * Fail one pre-merge gate verify (no `final_sha`) and return its id and
+   * settle time.
+   *
+   * @param {ReturnType<typeof retryHarness>} harness
+   * @returns {Promise<{ failed_id: string, finished_at: number }>}
+   */
+  async function seedFailedPreMergeVerify(harness) {
+    harness.start.mockReturnValueOnce(
+      /** @type {any} */ ({ ok: false, code: 'repo_operation_spawn_failed' })
+    );
+    const failed = await harness.coordinator.ensureVerify(verifyCandidate());
+    const failed_id = String(failed.operation_id);
+    const record = harness.store.snapshot(root).repo_operations[failed_id];
+    return {
+      failed_id,
+      finished_at: Number(record.finished_at ?? record.requested_at)
+    };
+  }
+
+  test('records one pre-merge verify successor for a merge authority granted after the failure', async () => {
+    const harness = retryHarness();
+    const { failed_id, finished_at } = await seedFailedPreMergeVerify(harness);
+
+    const retried = await harness.coordinator.ensureVerify(
+      verifyCandidate({ retry_requested_at: finished_at + 1 })
+    );
+
+    const operations = harness.store.snapshot(root).repo_operations;
+    expect(operations[String(retried.operation_id)]).toMatchObject({
+      retry_of: failed_id,
+      verify_head_sha: HEAD,
+      state: 'running'
+    });
+    expect(harness.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('adopts a pre-merge verify that failed after the merge authority', async () => {
+    const harness = retryHarness();
+    const { failed_id, finished_at } = await seedFailedPreMergeVerify(harness);
+
+    const adopted = await harness.coordinator.ensureVerify(
+      verifyCandidate({ retry_requested_at: finished_at - 1 })
+    );
+
+    expect(adopted).toMatchObject({ operation_id: failed_id, adopted: true });
+    expect(harness.start).toHaveBeenCalledTimes(1);
+  });
+
+  test('adopts the pre-merge verify chain tip without authority', async () => {
+    const harness = retryHarness();
+    const { finished_at } = await seedFailedPreMergeVerify(harness);
+    const retried = await harness.coordinator.ensureVerify(
+      verifyCandidate({ retry_requested_at: finished_at + 1 })
+    );
+
+    const adopted = await harness.coordinator.ensureVerify(verifyCandidate());
+
+    expect(adopted).toMatchObject({
+      operation_id: retried.operation_id,
+      adopted: true
+    });
+    expect(harness.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('returns the succeeded pre-merge verify successor without authority', async () => {
+    const harness = retryHarness();
+    const { finished_at } = await seedFailedPreMergeVerify(harness);
+    const retried = await harness.coordinator.ensureVerify(
+      verifyCandidate({ retry_requested_at: finished_at + 1 })
+    );
+    const retried_id = String(retried.operation_id);
+    harness.store.settleRepoOperation(root, {
+      operation_id: retried_id,
+      attempt_id:
+        harness.store.snapshot(root).repo_operations[retried_id].attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+
+    const adopted = await harness.coordinator.ensureVerify(verifyCandidate());
+
+    expect([
+      adopted.operation_id,
+      harness.store.snapshot(root).repo_operations[retried_id].state,
+      harness.start.mock.calls.length
+    ]).toEqual([retried_id, 'succeeded', 2]);
+  });
+
   test('finds the cleanup verify chain tip with its stored PR head', async () => {
     const harness = retryHarness();
     await seedFailedVerify(harness);

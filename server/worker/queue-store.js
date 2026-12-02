@@ -1134,6 +1134,10 @@
  * @property {string} id
  * @property {'manual'|'automatic'} source
  * @property {number} granted_at
+ * @property {number} [clicked_at] - When the `[머지]` click that last asked for
+ * this authority ARRIVED, before its identity probe ran (UI-6i6ws). A failed
+ * pre-merge verify that ended before it is the one the person could see, so
+ * it alone is re-run; a re-click on the same authority moves it.
  * @property {string} requested_head_sha
  * @property {string} target_base
  * @property {'lane'} [via] - PROVENANCE only (UI-jaua §5.4): which non-click
@@ -3301,6 +3305,12 @@ function normalizeMergeAuthority(value) {
   // `null`, so a legacy authority round-trips byte-identical.
   if (value.via === 'lane') {
     authority.via = 'lane';
+  }
+  if (
+    typeof value.clicked_at === 'number' &&
+    Number.isFinite(value.clicked_at)
+  ) {
+    authority.clicked_at = value.clicked_at;
   }
   return authority;
 }
@@ -14092,7 +14102,7 @@ export function createQueueStore(options = {}) {
      * lock is a convenience above this; the server no-op is the canonical rule.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane' }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
+     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane', clicked_at?: number }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
      * @returns {QueueOpResult & { review_session_registered?: boolean }}
      */
     enqueueMergeManual(workspace, input) {
@@ -14286,6 +14296,11 @@ export function createQueueStore(options = {}) {
             continue;
           }
           const via = entry.via === 'lane' ? entry.via : null;
+          const clicked_at =
+            typeof entry.clicked_at === 'number' &&
+            Number.isFinite(entry.clicked_at)
+              ? entry.clicked_at
+              : null;
           if (!enqueueMember(next, bead_id, entry.external === true)) {
             const lane_occupied =
               next.queue.some((item) => item.bead_id === bead_id) ||
@@ -14346,6 +14361,14 @@ export function createQueueStore(options = {}) {
               existing.authority.source === 'manual' &&
               !lastReviewSessionFailed(next, bead_id)
             ) {
+              // A re-click that ended an automatic resolution wait above is a new
+              // request on the same authority: a verify that failed since the
+              // first click is one the person has now seen, so the click time
+              // moves and it runs once more (UI-6i6ws). A duplicate click that
+              // changes nothing else stays the no-op it was.
+              if (clicked_at !== null && changed > 0) {
+                existing.authority.clicked_at = clicked_at;
+              }
               granted.set(bead_id, {
                 authority_id: existing.authority.id,
                 head_sha
@@ -14358,7 +14381,8 @@ export function createQueueStore(options = {}) {
               granted_at: now(),
               requested_head_sha: head_sha,
               target_base,
-              ...(via === null ? {} : { via })
+              ...(via === null ? {} : { via }),
+              ...(clicked_at === null ? {} : { clicked_at })
             };
             granted.set(bead_id, {
               authority_id: existing.authority.id,
@@ -14387,7 +14411,8 @@ export function createQueueStore(options = {}) {
               granted_at: now(),
               requested_head_sha: head_sha,
               target_base,
-              ...(via === null ? {} : { via })
+              ...(via === null ? {} : { via }),
+              ...(clicked_at === null ? {} : { clicked_at })
             }
           });
           granted.set(bead_id, { authority_id, head_sha });

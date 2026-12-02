@@ -96,6 +96,29 @@ export function failureFingerprint(input) {
 }
 
 /**
+ * Whether a failed verify record settled before a person's `[머지]` authority
+ * was granted (UI-6i6ws). Only such a failure is one the person could have
+ * seen, so only it is re-run; the failure of that very re-run settles after
+ * the grant and is adopted. A record with no settle time is never re-run.
+ *
+ * @param {{ finished_at?: unknown, requested_at?: unknown }} operation
+ * @param {unknown} requested_at - The authority's click arrival (`clicked_at`,
+ * else `granted_at`), in ms.
+ * @returns {boolean}
+ */
+export function failedBeforeRequest(operation, requested_at) {
+  if (typeof requested_at !== 'number' || !Number.isFinite(requested_at)) {
+    return false;
+  }
+  const settled = Number.isFinite(operation.finished_at)
+    ? Number(operation.finished_at)
+    : Number.isFinite(operation.requested_at)
+      ? Number(operation.requested_at)
+      : null;
+  return settled !== null && settled < requested_at;
+}
+
+/**
  * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, autoAdvanceRestore?: { beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
@@ -1859,21 +1882,27 @@ export function createRepoOperationCoordinator(deps) {
       base_only: candidate.base_only === true
     };
     let operation_id = verifyOperationId(verify_identity);
-    // The post-merge cleanup's own verify (UI-btsr §3.2): its identity is
-    // pinned by the merge SHA, so a failed record would be adopted forever.
-    // Its current state is the end of the retry chain, and only a person's
-    // retry records a successor for a failed tip. The pre-merge gate and a
-    // foreign target keep adopting exactly as before.
+    // A verify identity is pinned by base, tree and script, so a failed record
+    // would be adopted forever. Its current state is the end of the retry
+    // chain, and only a person's authority records a successor for a failed
+    // tip: the post-merge cleanup's retry (UI-btsr §3.2), or a pre-merge
+    // `[머지]` authority granted after that tip failed (UI-6i6ws). Every other
+    // read adopts the tip. A foreign target keeps adopting exactly as before.
     /** @type {string|null} */
     let retry_of = null;
-    if (!foreign && candidate.retry_chain === true) {
+    if (!foreign) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
       if (operations[operation_id]?.state === 'failed') {
         const tip_id = retryTipOf(operations, operation_id);
         if (
           operations[tip_id].state === 'failed' &&
-          candidate.retry_authorized === true
+          ((candidate.retry_chain === true &&
+            candidate.retry_authorized === true) ||
+            failedBeforeRequest(
+              operations[tip_id],
+              candidate.retry_requested_at
+            ))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({

@@ -10544,6 +10544,63 @@ describe('worker/queue-store — manual merge continuation authority', () => {
     });
   });
 
+  test('records the click arrival time on a manual authority', () => {
+    const store = manualStore();
+
+    const queued = store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: 'UI-1',
+          head_sha: 'a'.repeat(40),
+          target_base: 'main',
+          clicked_at: 100
+        }
+      ]
+    });
+
+    expect(queued.queue.merge_queue[0].authority?.clicked_at).toBe(100);
+  });
+
+  test('leaves the click arrival time on a duplicate click that changes nothing', () => {
+    const store = manualStore();
+    const entry = {
+      bead_id: 'UI-1',
+      head_sha: 'a'.repeat(40),
+      target_base: 'main'
+    };
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ ...entry, clicked_at: 100 }]
+    });
+
+    const again = store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ ...entry, clicked_at: 200 }]
+    });
+
+    expect(again.queue.merge_queue[0].authority?.clicked_at).toBe(100);
+  });
+
+  test('keeps the click arrival time across a reload', () => {
+    const store = manualStore();
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: 'UI-1',
+          head_sha: 'a'.repeat(40),
+          target_base: 'main',
+          clicked_at: 100
+        }
+      ]
+    });
+
+    const reloaded = createQueueStore().snapshot(WS);
+
+    expect(reloaded.merge_queue[0].authority?.clicked_at).toBe(100);
+  });
+
   test('keeps lane provenance across a reload', () => {
     const store = manualStore();
     store.enqueueMergeManual(WS, {
@@ -13798,6 +13855,35 @@ describe('worker/queue-store completion auto-resolution (UI-hk74)', () => {
     const intent = store.snapshot(WS).completion_intents['UI-root'];
 
     expect(intent.phase).toBe('needs_human');
+  });
+
+  test('moves the click arrival time when a re-click ends a resolution wait on the same authority', () => {
+    const store = writeIntent();
+    const entry = {
+      bead_id: 'UI-root',
+      head_sha: HEAD_SHA,
+      target_base: 'main',
+      external: true
+    };
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ ...entry, clicked_at: 100 }]
+    });
+    const first_id = store.snapshot(WS).merge_queue[0].authority?.id;
+    store.startCompletionAutoResolution(WS, {
+      root_bead_id: 'UI-root',
+      resolution: resolutionOf({ attempts: 0, next_at: 1_000 })
+    });
+
+    const again = store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ ...entry, clicked_at: 200 }]
+    });
+
+    expect(again.queue.merge_queue[0].authority).toMatchObject({
+      id: first_id,
+      clicked_at: 200
+    });
   });
 
   test('enters a resolution phase from the class alone', () => {

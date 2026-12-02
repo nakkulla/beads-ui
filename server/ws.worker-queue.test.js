@@ -2291,7 +2291,8 @@ describe('ws worker merge queue (UI-5v7d §3)', () => {
           source: 'manual',
           granted_at: expect.any(Number),
           requested_head_sha: 'f'.repeat(40),
-          target_base: 'main'
+          target_base: 'main',
+          clicked_at: expect.any(Number)
         }
       }
     ]);

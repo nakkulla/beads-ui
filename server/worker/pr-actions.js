@@ -1479,11 +1479,14 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    * @param {number} number
    * @param {import('./target-base.js').TargetBaseResult} [base_pin]
+   * @param {{ granted_at: number, head_sha: string }|null} [verify_retry] - The
+   * queue item's `[머지]` authority (UI-6i6ws): when it was granted on the head
+   * observed here, a verify that failed before the grant runs once more.
    * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
    * A PR or ancestry fetch that could not reach GitHub is the connection wait
    * with the PR it read (UI-aui8 §3.1).
    */
-  async function gateNow(bead_id, number, base_pin) {
+  async function gateNow(bead_id, number, base_pin, verify_retry = null) {
     const observed = await observeNow(bead_id, number);
     if ('error' in observed) {
       return observed;
@@ -1562,7 +1565,12 @@ export function createPrActions(deps) {
         head_sha: pr.head_sha,
         bead_id,
         pr_number: number,
-        script_path: config.verify_script_path
+        script_path: config.verify_script_path,
+        ...(verify_retry !== null &&
+        typeof pr.head_sha === 'string' &&
+        verify_retry.head_sha.toLowerCase() === pr.head_sha.toLowerCase()
+          ? { retry_requested_at: verify_retry.granted_at }
+          : {})
       });
       if (ensured.inert) {
         return {
@@ -1679,6 +1687,42 @@ export function createPrActions(deps) {
   }
 
   /**
+   * The queue item's `[머지]` authority as a verify re-run request (UI-6i6ws).
+   * Only a `manual` source counts: an automatic enrolment is no person's
+   * click, so it adopts a failed verify like every other read.
+   *
+   * @param {any} q
+   * @param {string} bead_id
+   * @returns {{ granted_at: number, head_sha: string }|null}
+   */
+  function manualVerifyRetry(q, bead_id) {
+    const entry = Array.isArray(q?.merge_queue)
+      ? q.merge_queue.find(
+          (/** @type {any} */ item) => item && item.bead_id === bead_id
+        )
+      : null;
+    const authority = entry?.authority;
+    if (
+      !authority ||
+      authority.source !== 'manual' ||
+      typeof authority.granted_at !== 'number' ||
+      typeof authority.requested_head_sha !== 'string'
+    ) {
+      return null;
+    }
+    // The click's arrival, taken before its probe, when the click recorded
+    // one: a failure the probe itself produced ends after it and is adopted.
+    return {
+      granted_at:
+        typeof authority.clicked_at === 'number' &&
+        Number.isFinite(authority.clicked_at)
+          ? authority.clicked_at
+          : authority.granted_at,
+      head_sha: authority.requested_head_sha
+    };
+  }
+
+  /**
    * The completion gate's authority for a workspace PR: the declared base,
    * resolved and pinned, and the ordinary gate.
    *
@@ -1688,6 +1732,7 @@ export function createPrActions(deps) {
    * @returns {Promise<{ ok: true, gated: any, authority: { target_base: string, base_sha: string } }|CompletionGateRefusal>}
    */
   async function workspaceCompletionAuthority(q, bead_id, number) {
+    const verify_retry = manualVerifyRetry(q, bead_id);
     if (typeof deps.resolveBase !== 'function') {
       return { ok: false, reason: 'base_unresolved:no_resolver' };
     }
@@ -1721,7 +1766,7 @@ export function createPrActions(deps) {
     if (typeof pinned.base_oid !== 'string' || pinned.base_oid.length === 0) {
       return { ok: false, reason: 'base_sha_unobserved' };
     }
-    const gated = await gateNow(bead_id, number, pinned);
+    const gated = await gateNow(bead_id, number, pinned, verify_retry);
     if ('error' in gated) {
       return { ok: false, ...gateFailure(gated) };
     }
@@ -3969,7 +4014,12 @@ export function createPrActions(deps) {
       /** @type {any} */
       const first = target
         ? await foreignGateNow(bead_id, pinned.number, target)
-        : await gateNow(bead_id, pinned.number);
+        : await gateNow(
+            bead_id,
+            pinned.number,
+            undefined,
+            manualVerifyRetry(q, bead_id)
+          );
       if ('error' in first) {
         return {
           ok: false,

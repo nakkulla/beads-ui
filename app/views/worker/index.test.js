@@ -5831,12 +5831,6 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       reason: 'verify_missing'
     },
     {
-      tier: 'verify',
-      gate_badge: '검증 실패',
-      enabled: false,
-      reason: 'verify_cmd_failed'
-    },
-    {
       tier: 'undecidable',
       gate_badge: '관측 오류',
       enabled: false,
@@ -6364,12 +6358,33 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
   });
 
   test('disables 머지 when the gate refuses, and says why', () => {
-    const { mount } = mountWith(queueWithGate(RED));
+    const { mount } = mountWith(
+      queueWithGate({
+        enabled: false,
+        tier: 'undecidable',
+        gate_badge: '관측 오류',
+        base_badge: '최신',
+        reason: 'gh_failed'
+      })
+    );
 
     const btn = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
     expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute('title')).toContain('gh_failed');
+  });
+
+  test('enables 검증 후 머지 on a failed verify and says why it failed (UI-6i6ws)', () => {
+    const { mount } = mountWith(queueWithGate(RED));
+
+    const btn = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.worker-mini__merge')
+    );
+    expect([btn.textContent?.trim(), btn.disabled]).toEqual([
+      '검증 후 머지',
+      false
+    ]);
     expect(btn.getAttribute('title')).toContain('verify_cmd_failed');
   });
 
@@ -7082,29 +7097,21 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(button?.textContent?.trim()).toBe('세션에서 이어가기');
   });
 
-  test('preserves the verify gate merge action while holding', () => {
-    const { mount, queueStore } = mountWith(
-      queueWithGate(RED, {
-        completion_status: { 'RD-1': holdingCompletion({ phase: 'gating' }) }
-      })
-    );
-    const gating_button = /** @type {HTMLButtonElement} */ (
-      mount.querySelector('.worker-mini__merge')
-    );
-    const gating_state = [gating_button.textContent, gating_button.disabled];
-
-    queueStore.set(
+  test('leaves the verify gate merge action clickable while holding (UI-6i6ws)', () => {
+    const { mount } = mountWith(
       queueWithGate(RED, {
         completion_status: { 'RD-1': holdingCompletion() }
       })
     );
-    const holding_button = /** @type {HTMLButtonElement} */ (
+
+    const button = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
 
-    expect([holding_button.textContent, holding_button.disabled]).toEqual(
-      gating_state
-    );
+    expect([button.textContent?.trim(), button.disabled]).toEqual([
+      '검증 후 머지',
+      false
+    ]);
   });
 
   test('leaves an otherwise enabled merge unlocked while holding', () => {

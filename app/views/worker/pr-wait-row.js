@@ -1233,12 +1233,23 @@ function prWaitRow(
     !!cleanup_failed &&
     !!gate &&
     gate.tier === 'merged';
+  // A failed pre-merge verify (UI-6i6ws): the click's manual authority re-runs
+  // the verify once on the same head before merging, so it is a continuation
+  // like the review holds below, not a refused merge. A pinned foreign PR is
+  // excluded: its verify is never re-run by a click, so the button would only
+  // re-read the same failure and halt the queue.
+  const verify_failed =
+    !pinned_foreign &&
+    !!gate &&
+    gate.tier === 'verify' &&
+    gate.gate_badge === '검증 실패';
   // A re-click restores the action surface, but it cannot turn an otherwise
   // terminal/unknown gate into a server continuation (UI-vkk8 §2).
   const reclick_continuable =
     needs_reclick &&
     (enabled ||
       conflicting ||
+      verify_failed ||
       gate?.reason === 'base_behind' ||
       // 리뷰 보류 넷 전부 (UI-qksl §4 1번). 버튼이 나오는 사유와 재클릭이
       // 살아나는 사유가 갈리면, 넓힌 둘(`invalid`·`undetermined`)에서만 재클릭이
@@ -1487,6 +1498,7 @@ function prWaitRow(
       // phases are usually waiting on.
       (enabled ||
         conflicting ||
+        verify_failed ||
         gate?.reason === 'base_behind' ||
         // 리뷰 보류 넷 (UI-qksl §4 1번): probe를 완료하지 못한 행도 여기 있다 —
         // 리뷰 세션이 최종 head에 정확히 쓴 새 영수증은 probe 없이 `equal`로
@@ -1515,9 +1527,11 @@ function prWaitRow(
             ? 'base 갱신 후 머지'
             : review_after_merge || followup_waiting
               ? '리뷰 후 머지'
-              : needs_reclick
-                ? '다시 머지'
-                : undefined,
+              : verify_failed
+                ? '검증 후 머지'
+                : needs_reclick
+                  ? '다시 머지'
+                  : undefined,
     merge_title: discard_blocks_merge
       ? discard.error
         ? `폐기 실패: ${discard.error} — [워커로 이어가기]로 다시 시도하거나 상태를 확인하세요`
@@ -1561,13 +1575,15 @@ function prWaitRow(
                                         ? 'native spec_id 미기록 — bd update --spec-id로 기록한 뒤 다시 머지하세요'
                                         : followup_waiting
                                           ? '후속 착지 대기를 끝내고 지금 다시 판정합니다 — 이 head는 다시 대기하지 않습니다'
-                                          : enabled
-                                            ? `머지 (${gate.gate_badge}) — 큐에 넣어 순서대로 머지합니다 (차례가 되면 다시 확인)`
-                                            : gate && gate.tier === 'merged'
-                                              ? // Already merged with no cleanup failure recorded: the cleanup
-                                                // is running, so "머지 불가: 관측 대기" would be a lie about why.
-                                                '머지됨 — 머지 후 정리 진행 중'
-                                              : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
+                                          : verify_failed
+                                            ? `머지 전 검증 실패 (${gate.reason || '원인 미상'}) — 클릭하면 같은 head에서 검증을 새로 한 번 돌리고, 통과하면 큐가 머지합니다`
+                                            : enabled
+                                              ? `머지 (${gate.gate_badge}) — 큐에 넣어 순서대로 머지합니다 (차례가 되면 다시 확인)`
+                                              : gate && gate.tier === 'merged'
+                                                ? // Already merged with no cleanup failure recorded: the cleanup
+                                                  // is running, so "머지 불가: 관측 대기" would be a lie about why.
+                                                  '머지됨 — 머지 후 정리 진행 중'
+                                                : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
   };
   return pinned_foreign
     ? foreignPrRow(row, pinned_foreign, foreign_handoff)

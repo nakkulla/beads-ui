@@ -1089,6 +1089,11 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `completion_status[bead_id].hold.reason` preserves verification failures:
   `verify_cmd_spawn_error` and `verify_cmd_timeout` display 검증 명령 실패 —
   환경 확인; ordinary verification failures display 검증 실패 — 수정 push 대기.
+  A failed pre-merge verify keeps `[머지]` enabled as `검증 후 머지` (UI-6i6ws):
+  the click's manual authority, bound to the observed head, re-runs a verify
+  that failed before the click arrived (`authority.clicked_at`, else
+  `granted_at`) once as a `retry_of` successor; any other read adopts the chain
+  tip. A pinned foreign PR row is excluded.
 - `worker-repo-operation-deploy-run` payload: `{ repo_id }` — the 배포 실행
   click (UI-s582 §3): run the DECLARED deploy script once, now. There is no
   target SHA input and no `expected_revision`: the server pins remote, base and

@@ -3,10 +3,11 @@ id: 'UI-3xxa0'
 title: '대화 세션 창 조작의 session hub 단일화'
 date: '2026-11-28'
 summary: '실패 대화의 결과 줄 자동 진행은 서버가 형식·실패 종류·대화를 열 때의 실패 대상·대상 커밋을 검사한 뒤에만 받아 같은 실패 지문에 한 번 실패 기록의 커밋 그대로 실패 단계를 다시 돌리고, 쓴 지문으로 다시 열리는 대화에 소진 표지를 싣는다 — 대화 세션의 기동·도달성 확인·생존 관측·알림의 창 위치는 tmux가 아니라 session hub를 거치고 창은 hub 설정이 고른 tmux 또는 herdr에 열리며, 나머지 조항은 UI-19sj 그대로다'
-status: 'accepted'
+status: superseded
 spec: 'docs/superpowers/specs/2026-11-27-launcher-session-hub-only-design.md'
 bead: 'UI-3xxa0'
 supersedes: ['UI-19sj']
+superseded_by: 'UI-6i6ws'
 ---
 
 # 대화 세션 창 조작의 session hub 단일화

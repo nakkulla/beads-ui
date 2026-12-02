@@ -4290,6 +4290,10 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   // again inside the write, so applying at the post-probe revision loses no
   // safety.
   const at_click = store.snapshot(key);
+  // Taken before the probe too (UI-6i6ws): a verify the probe itself runs and
+  // fails ends AFTER this, so the click does not run that failure a second
+  // time — only a failure the person could already see is re-run.
+  const clicked_at = Date.now();
   if (input.expected_revision !== at_click.revision) {
     return { ok: false, conflict: true, queue: at_click };
   }
@@ -4345,7 +4349,8 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
         bead_id: input.bead_id,
         head_sha,
         target_base,
-        external: probe.external === true
+        external: probe.external === true,
+        clicked_at
       }
     ]
   });

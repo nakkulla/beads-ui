@@ -336,6 +336,96 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   });
 });
 
+describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', () => {
+  const VERIFY_FAILED = {
+    pr: { number: 7, url: 'https://github.com/o/r/pull/7' },
+    gate: {
+      enabled: false,
+      tier: 'verify',
+      gate_badge: '검증 실패',
+      base_badge: '최신',
+      reason: 'script_failed'
+    }
+  };
+
+  /** @param {boolean} external */
+  function failedRow(external) {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1, external }],
+        pr_observations: { 'A-1': VERIFY_FAILED }
+      })
+    );
+    return row;
+  }
+
+  test.each([false, true])(
+    'enables 검증 후 머지 on a failed verify row (external %s)',
+    (external) => {
+      const row = failedRow(external);
+
+      expect([row.merge_enabled, row.merge_label]).toEqual([
+        true,
+        '검증 후 머지'
+      ]);
+    }
+  );
+
+  test('says the click re-runs the verify on the same head', () => {
+    const row = failedRow(false);
+
+    expect(row.merge_title).toContain('같은 head에서 검증을 새로 한 번');
+  });
+
+  test('leaves a failed verify on a pinned foreign PR disabled', () => {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: {
+          'A-1': {
+            ...VERIFY_FAILED,
+            foreign: {
+              slug: 'acme/research-repo-template',
+              repo_name: 'research-repo-template',
+              base: 'main',
+              path: '/targets/research-repo-template',
+              handoff: null
+            }
+          }
+        }
+      })
+    );
+
+    expect([row.merge_enabled, row.merge_label]).toEqual([
+      false,
+      '머지 ↗ research-repo-template'
+    ]);
+  });
+
+  test('keeps a queued failed verify row on its cancel button', () => {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': VERIFY_FAILED },
+        merge_queue: [
+          {
+            bead_id: 'A-1',
+            authority: {
+              id: 'm1',
+              source: 'manual',
+              granted_at: 2,
+              requested_head_sha: 'a'.repeat(40),
+              target_base: 'main'
+            }
+          }
+        ]
+      })
+    );
+
+    expect([row.merge_action, row.cancel_action]).toEqual([false, true]);
+  });
+});
+
 describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4.3)', () => {
   const VERIFY_FAILED_GATE = {
     pr: { number: 7, url: 'https://github.com/o/r/pull/7' },

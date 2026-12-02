@@ -3222,6 +3222,118 @@ describe('worker/pr-actions — RepoOperation cleanup lane', () => {
     );
   });
 
+  test('passes the manual authority grant time to the pre-merge verify for its head', async () => {
+    const head_sha = 'a'.repeat(40);
+    const store = seedStore();
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        { bead_id: BEAD, head_sha, target_base: 'main', external: false }
+      ]
+    });
+    const granted_at = /** @type {any} */ (store.snapshot(WS).merge_queue[0])
+      .authority.granted_at;
+    const operations = repoOperations();
+    const env = makeActions({
+      store,
+      repoOperations: operations,
+      details: [prOf({ head_sha })]
+    });
+
+    await env.actions.merge(BEAD);
+
+    expect(operations.ensureVerify).toHaveBeenCalledWith(
+      expect.objectContaining({ head_sha, retry_requested_at: granted_at })
+    );
+  });
+
+  test('passes the click arrival time instead of the grant time when the click recorded one', async () => {
+    const head_sha = 'a'.repeat(40);
+    const store = seedStore();
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: BEAD,
+          head_sha,
+          target_base: 'main',
+          external: false,
+          clicked_at: 5
+        }
+      ]
+    });
+    const operations = repoOperations();
+    const env = makeActions({
+      store,
+      repoOperations: operations,
+      details: [prOf({ head_sha })]
+    });
+
+    await env.actions.merge(BEAD);
+
+    expect(operations.ensureVerify).toHaveBeenCalledWith(
+      expect.objectContaining({ head_sha, retry_requested_at: 5 })
+    );
+  });
+
+  test('passes no grant time for an automatic authority', async () => {
+    const head_sha = 'a'.repeat(40);
+    const store = seedStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        { bead_id: BEAD, external: true, head_sha, target_base: 'main' }
+      ]
+    });
+    const source = /** @type {any} */ (store.snapshot(WS).merge_queue[0])
+      ?.authority?.source;
+    const operations = repoOperations();
+    const env = makeActions({
+      store,
+      repoOperations: operations,
+      details: [prOf({ head_sha })]
+    });
+
+    await env.actions.merge(BEAD);
+
+    expect([
+      source,
+      operations.ensureVerify.mock.calls.some(
+        (/** @type {any[]} */ call) => 'retry_requested_at' in call[0]
+      )
+    ]).toEqual(['automatic', false]);
+  });
+
+  test('passes no grant time when the manual authority binds another head', async () => {
+    const store = seedStore();
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: BEAD,
+          head_sha: 'b'.repeat(40),
+          target_base: 'main',
+          external: false
+        }
+      ]
+    });
+    const operations = repoOperations();
+    const env = makeActions({
+      store,
+      repoOperations: operations,
+      details: [prOf({ head_sha: 'a'.repeat(40) })]
+    });
+
+    await env.actions.merge(BEAD);
+
+    expect(operations.ensureVerify).toHaveBeenCalledWith(
+      expect.not.objectContaining({ retry_requested_at: expect.anything() })
+    );
+  });
+
   test('returns a durable continuation outcome for pre-merge verify failure', async () => {
     const operations = repoOperations({
       ensureVerify: vi.fn(async () => ({
