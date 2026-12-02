@@ -30,6 +30,7 @@ vi.mock('../bd-effect-gate.js', async (importOriginal) => {
 
 vi.mock('../workspace-snapshot-runtime.js', () => ({
   requestWorkspaceSnapshot: async () => ({ ok: false }),
+  peekWorkspaceSnapshot: () => null,
   signalWorkspaceSnapshotMutation: () => {},
   __resetWorkspaceSnapshotRuntimeForTest: () => {},
   __setWorkspaceSnapshotCoordinatorFactoryForTest: () => {}

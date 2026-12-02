@@ -1441,6 +1441,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
 
   const scheduler = createScheduler({
     store: runtime.queueStore,
+    workspace: workspace_root,
+    resolveForeignSessionAccounts: async (root, bead_id, runner) =>
+      runtime.session_account_resolvers.get(root)?.(root, bead_id, runner) ??
+      null,
     interactiveLauncher: runtime.interactiveLauncher,
     interactiveTmuxSession: () => interactiveTmuxSessionName(getConfig, log),
     externalWait: {

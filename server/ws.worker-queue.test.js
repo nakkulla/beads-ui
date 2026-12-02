@@ -42,6 +42,7 @@ const snapshot_seam = vi.hoisted(() => ({
 }));
 vi.mock('./workspace-snapshot-runtime.js', () => ({
   requestWorkspaceSnapshot: async () => snapshot_seam.response,
+  peekWorkspaceSnapshot: () => null,
   signalWorkspaceSnapshotMutation: () => {},
   __resetWorkspaceSnapshotRuntimeForTest: () => {},
   __setWorkspaceSnapshotCoordinatorFactoryForTest: () => {}

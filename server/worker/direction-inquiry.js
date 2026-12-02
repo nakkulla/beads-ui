@@ -119,6 +119,45 @@ export function fillSpecAuthoringEntry(input) {
 }
 
 /**
+ * Verbatim dotfiles `## 후속 스펙 작성 대화` block at
+ * c6136f9834383b2d7b422ef3f9492c860f42e0f5, without a trailing newline.
+ */
+export const FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK = [
+  '이 세션은 스펙 미발행 spec_backed 후속의 스펙을 쓰도록 열린 후속 스펙 작성 대화다. 사용자는 이 창이나 Discord 스레드에서 답한다.',
+  '- 대상 Bead: <대상 Bead ID | (없음)>',
+  '- 출처 Bead 목록: <출처 Bead ID 목록 | (없음)>',
+  '- 출처 attempt: <출처 attempt ID | (없음)>',
+  '- 출처 보존 워크트리: <경로 | (없음)>',
+  '',
+  '절차',
+  '1. 대상 Bead로 workflow 라우터에 들어간다. route는 이미 `spec_backed`로 고정돼 있다.',
+  '2. 질문하기 전에 증거부터 읽어 스펙을 채운다. 증거는 대상 Bead 본문, 출처 Bead의 본문·notes·완료 보고서, 출처 보존 워크트리의 diff와 로그다. 값이 `(없음)`이면 대상·출처 Bead 본문과 `discovered-from` 간선을 근거로 작성을 계속한다. 증거로 답할 수 있는 사실은 묻지 않는다.',
+  '3. 설계 선택만 묻는다(brainstorming 순서 그대로).',
+  '4. 스펙 게이트는 보통의 대화형 세션 규칙을 따른다.',
+  '5. 구현 진입 질문은 보통의 대화형 세션 규칙을 따른다. 자동으로 열렸어도 `Worker 레인에 배치` 답을 받은 뒤에만 배치한다. 이 보기를 보일 때는 첫 보기로 두고 그 보기 설명에 추천이라고 적는다. 보기 라벨과 입구 태그 줄의 보기 순서는 바꾸지 않는다. 대상이 `bd ready`에 없으면 질문 없이 영수증 되읽기에서 끝낸다.',
+  '6. `Worker 레인에 배치` 답이면 배치와 되읽기 뒤, `보류` 답이면 아무것도 쓰지 않은 채, 같은 턴에서 `python3 <workflow 스킬 디렉터리>/../../../hooks/agent_handoff.py request-close --bead <대상 Bead ID>`로 이 창의 닫기를 요청하고 턴을 끝낸다. 창은 입력 없이 10분이 지나면 닫히고, 그 사이 입력이 오거나 질문을 기다리면 닫히지 않는다. `지금 세션에서 처리` 답이면 닫기를 요청하지 않는다.',
+  '',
+  '금지: 출처 Bead의 상태·클레임·Worker 대기열 자리·보존 워크트리를 바꾸지 않는다.'
+].join('\n');
+
+/**
+ * @param {{ bead_id: string, sources: string[], attempt?: string, worktree?: string|null }} input
+ */
+export function fillFollowupSpecAuthoringEntry(input) {
+  /** @type {Record<string, string>} */
+  const slots = {
+    '<대상 Bead ID | (없음)>': input.bead_id || ABSENT,
+    '<출처 Bead ID 목록 | (없음)>': input.sources.join(', ') || ABSENT,
+    '<출처 attempt ID | (없음)>': input.attempt || ABSENT,
+    '<경로 | (없음)>': input.worktree || ABSENT
+  };
+  return FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK.replace(
+    /<[^>]+>/g,
+    (slot) => slots[slot] ?? slot
+  );
+}
+
+/**
  * The first input of every Worker session conversation — 멈춤, 실패 and
  * 외부 작업 완료 alike (UI-18a5 §3.3) — quoted verbatim from the fenced `text`
  * block of dotfiles

@@ -713,6 +713,7 @@
  * @typedef {Object} Queue
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
+ * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
  * @property {Record<string, FixWait>} fix_waits - Durable self-repair attempts, including exhausted identities.
  * @property {Record<string, AutoProceedUse>} auto_proceed_used - Failure
  * fingerprints a `자동 진행` line already used, keyed by fingerprint
@@ -3027,6 +3028,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'conversation_refusals',
   'external_wait_feedback',
   'spec_authoring_launches',
+  'followup_spec_authoring_launches',
   'session_inquiries',
   'merge_policy',
   'drift_policy',
@@ -3102,6 +3104,7 @@ function emptyQueue() {
     conversation_refusals: {},
     external_wait_feedback: {},
     spec_authoring_launches: {},
+    followup_spec_authoring_launches: {},
     session_inquiries: {},
     repo_ops_opt_out: { verify: false, deploy: false },
     repo_operations: {},
@@ -6700,16 +6703,21 @@ function normalizeQueue(raw) {
       }
     }
   }
-  if (isRecord(raw.spec_authoring_launches)) {
-    for (const [bead_id, value] of Object.entries(
-      raw.spec_authoring_launches
-    )) {
+  for (const key of /** @type {const} */ ([
+    'spec_authoring_launches',
+    'followup_spec_authoring_launches'
+  ])) {
+    const records = raw[key];
+    if (!isRecord(records)) {
+      continue;
+    }
+    for (const [bead_id, value] of Object.entries(records)) {
       if (
         isRecord(value) &&
         finiteOrNull(value.at) !== null &&
         typeof value.session === 'string'
       ) {
-        q.spec_authoring_launches[bead_id] = {
+        q[key][bead_id] = {
           at: Number(value.at),
           session: value.session,
           reason: stringOrNullValue(value.reason)
@@ -7710,6 +7718,8 @@ export function createQueueStore(options = {}) {
    * @type {Map<string, ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>>}
    */
   const timelines = new Map();
+  /** @type {Map<string, (attempt: Attempt) => Promise<void>>} */
+  const attempt_settlement_observers = new Map();
 
   /**
    * Provenance fields for a row the automatic enroller queues. An automatic
@@ -8673,12 +8683,7 @@ export function createQueueStore(options = {}) {
     if (!mutate(next)) {
       return { ok: false, conflict: false, queue: exportQueue(workspace, cur) };
     }
-    next.revision = cur.revision + 1;
-    transferProcessedAttempts(workspace, next);
-    persist(workspace, next);
-    cache.set(keyFor(workspace), deepFreeze(next));
-    rememberPlacementFingerprint(workspace, next);
-    return { ok: true, conflict: false, queue: exportQueue(workspace, next) };
+    return persistMutation(workspace, cur, next);
   }
 
   /**
@@ -8707,11 +8712,40 @@ export function createQueueStore(options = {}) {
     if (!mutate(next)) {
       return { ok: false, conflict: false, queue: exportQueue(workspace, cur) };
     }
+    return persistMutation(workspace, cur, next);
+  }
+
+  /**
+   * Capture first settlements before history transfer can remove the attempt.
+   * Notify only after the mutation is durable, outside its caller's stack.
+   *
+   * @param {string} workspace
+   * @param {Queue} cur
+   * @param {Queue} next
+   * @returns {QueueOpResult}
+   */
+  function persistMutation(workspace, cur, next) {
+    const observe = attempt_settlement_observers.get(keyFor(workspace));
+    const settled = observe
+      ? Object.values(next.attempts).filter(
+          (attempt) =>
+            isImplementationAttempt(attempt) &&
+            typeof attempt.finished_at === 'number' &&
+            cur.attempts[attempt.attempt_id]?.finished_at == null
+        )
+      : [];
     next.revision = cur.revision + 1;
     transferProcessedAttempts(workspace, next);
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    if (observe) {
+      for (const attempt of settled) {
+        Promise.resolve()
+          .then(() => observe(attempt))
+          .catch((err) => log('attempt settlement observer failed: %o', err));
+      }
+    }
     return { ok: true, conflict: false, queue: exportQueue(workspace, next) };
   }
 
@@ -8914,6 +8948,14 @@ export function createQueueStore(options = {}) {
 
   return {
     placementRevisionMatches,
+
+    /**
+     * @param {string} workspace
+     * @param {(attempt: Attempt) => Promise<void>} observe
+     */
+    useAttemptSettlementObserver(workspace, observe) {
+      attempt_settlement_observers.set(keyFor(workspace), observe);
+    },
 
     /**
      * The server-global provider-hold source this store projects from (UI-3v1h
@@ -9155,14 +9197,18 @@ export function createQueueStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
+     * @param {boolean} [followup]
      * @returns {QueueOpResult}
      */
-    claimSpecAuthoring(workspace, bead_id) {
+    claimSpecAuthoring(workspace, bead_id, followup = false) {
       return applyUnconditional(workspace, (next) => {
-        if (Object.hasOwn(next.spec_authoring_launches, bead_id)) {
+        const launches = followup
+          ? next.followup_spec_authoring_launches
+          : next.spec_authoring_launches;
+        if (Object.hasOwn(launches, bead_id)) {
           return false;
         }
-        next.spec_authoring_launches[bead_id] = {
+        launches[bead_id] = {
           at: now(),
           session: 'pending',
           reason: null
@@ -9177,15 +9223,19 @@ export function createQueueStore(options = {}) {
      * @param {string} workspace
      * @param {string} bead_id
      * @param {{ session: string, reason: string|null }} outcome
+     * @param {boolean} [followup]
      * @returns {QueueOpResult}
      */
-    finishSpecAuthoring(workspace, bead_id, outcome) {
+    finishSpecAuthoring(workspace, bead_id, outcome, followup = false) {
       return applyUnconditional(workspace, (next) => {
-        const record = next.spec_authoring_launches[bead_id];
+        const launches = followup
+          ? next.followup_spec_authoring_launches
+          : next.spec_authoring_launches;
+        const record = launches[bead_id];
         if (!record) {
           return false;
         }
-        next.spec_authoring_launches[bead_id] = { ...record, ...outcome };
+        launches[bead_id] = { ...record, ...outcome };
         return true;
       });
     },

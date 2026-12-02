@@ -937,6 +937,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @typedef {Object} SchedulerDeps
  * @property {Pick<typeof default_work_recovery_policy, 'workRecoveryReady'|'workRecoveryClassification'|'workRecoveryReadinessEnv'|'recoveryResultLineReasons'>} [workRecoveryPolicy]
  * @property {any} store - Queue store (queue-store.js).
+ * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
+ * @property {import('./session-launch-accounts.js').ResolveSessionAccounts} [resolveForeignSessionAccounts]
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
  * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
  * The Worker exits a failure conversation's `인계` runs (UI-18a5 §3.4): the
@@ -1914,21 +1916,21 @@ export function createScheduler(deps) {
    * Bind the local rig reader; foreign prerequisites use their owning rig.
    *
    * @param {string} workspace
-   * @param {Array<{ id: string, rig: string|null, status: string }>} blockers
+   * @param {boolean} [followup]
    */
-  async function observePrerequisiteSpecs(workspace, blockers) {
-    const authoring = createSpecAuthoring({
+  function specAuthoringFor(workspace, followup = false) {
+    return createSpecAuthoring({
       store: deps.store,
       launcher: deps.interactiveLauncher,
       ...(deps.notify?.conversationConfirm
         ? { notifier: { conversationConfirm: deps.notify.conversationConfirm } }
         : {}),
       readIssue: (root, bead_id) =>
-        root === workspace
+        root === workspace && !followup
           ? deps.bd.readIssue?.(bead_id) || Promise.resolve(null)
           : readSpecAuthoringIssue(root, bead_id),
       readReady: async (root, bead_id) =>
-        root === workspace
+        root === workspace && !followup
           ? ((await deps.bd.readyBeadIds?.())?.has(bead_id) ?? null)
           : readSpecAuthoringReady(root, bead_id),
       currentRunner: (root, issue) => {
@@ -1938,14 +1940,35 @@ export function createScheduler(deps) {
         );
         return resolved.ok ? resolved.exec.runner : null;
       },
-      resolveSessionAccounts,
+      resolveSessionAccounts: (root, bead_id, runner) =>
+        followup && root !== workspace
+          ? (deps.resolveForeignSessionAccounts?.(root, bead_id, runner) ??
+            Promise.resolve(null))
+          : resolveSessionAccounts(root, bead_id, runner),
       now,
       onDraftDeferred: armSpecDraftWake,
       onDraftSettled: ({ root, bead_id }) => {
         clearSpecDraftWake(`${root}\0${bead_id}`);
       }
     });
-    await authoring.observe({ workspace, blockers });
+  }
+
+  if (deps.workspace) {
+    const workspace = deps.workspace;
+    const authoring = specAuthoringFor(workspace, true);
+    deps.store.useAttemptSettlementObserver(
+      workspace,
+      (/** @type {Attempt} */ attempt) =>
+        authoring.observeFollowups(workspace, attempt)
+    );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Array<{ id: string, rig: string|null, status: string }>} blockers
+   */
+  async function observePrerequisiteSpecs(workspace, blockers) {
+    await specAuthoringFor(workspace).observe({ workspace, blockers });
   }
 
   /**

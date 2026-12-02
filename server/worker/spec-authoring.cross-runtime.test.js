@@ -1,8 +1,10 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK } from './direction-inquiry.js';
 import { SPEC_DRAFT_IDLE_LIMIT_HOURS } from './spec-authoring.js';
 
 // Waits on a REAL python child, so wall time is process startup under the load
@@ -67,3 +69,30 @@ describeCrossRuntime('dotfiles draft_in_progress contract parity', () => {
     expect(Number(run.stdout.trim())).toBe(SPEC_DRAFT_IDLE_LIMIT_HOURS);
   });
 });
+
+const FOLLOWUP_DIGEST =
+  '486fd815681b646de3897b7bee6e7e8dbf085bbe8fe497497db24141cbcb63e4';
+
+test('pins the follow-up entry block bytes from the landed dotfiles contract', () => {
+  const digest = createHash('sha256')
+    .update(FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK)
+    .digest('hex');
+
+  expect(digest).toBe(FOLLOWUP_DIGEST);
+});
+
+const CONVERSATION_CONTRACT = path.join(
+  DOTFILES_ROOT,
+  'src/shared/skills/flow/workflow/references/spec-authoring-conversation.md'
+);
+
+test.skipIf(!fs.existsSync(CONVERSATION_CONTRACT))(
+  'matches the follow-up entry block in the dotfiles checkout',
+  () => {
+    const source = fs.readFileSync(CONVERSATION_CONTRACT, 'utf8');
+    const section = source.split('## 후속 스펙 작성 대화\n')[1];
+    const block = section?.split('```text\n')[1]?.split('\n```')[0];
+
+    expect(block).toBe(FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK);
+  }
+);

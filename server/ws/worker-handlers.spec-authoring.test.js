@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const ROOT = '/tmp/spec-authoring-ws';
 const B = 'UI-spec';
@@ -181,4 +181,65 @@ test('rejects a stale revision before launching a target', async () => {
   expect(
     getWorkerRuntime().queueStore.snapshot(ROOT).interactive_sessions
   ).toEqual({});
+});
+
+describe('non-blocking follow-up click', () => {
+  /** @param {any} patch */
+  function makeFollowup(patch = {}) {
+    const store = getWorkerRuntime().queueStore;
+    store.clearAdmission(ROOT, 'UI-original');
+    Object.assign(target, patch);
+    vi.mocked(runBdJsonProjected).mockImplementation(
+      /** @type {any} */ (
+        async (/** @type {string} */ projection) => {
+          if (projection === 'show') {
+            return { ok: true, data: target };
+          }
+          return {
+            ok: true,
+            data: [
+              { id: 'UI-source', dependency_type: 'discovered-from' },
+              { id: 'UI-blocker', dependency_type: 'blocks' }
+            ]
+          };
+        }
+      )
+    );
+    return store;
+  }
+
+  test('opens an old follow-up draft with no source attempt and the switch off', async () => {
+    const store = makeFollowup({ spec_id: 'draft.md' });
+    store.claimSpecAuthoring(ROOT, B, true);
+
+    const result = await click();
+
+    expect(result.launched).toBe(true);
+    const prompt = launch.mock.calls[0][0].commandArgs.at(-1);
+    expect(prompt.split('\n')[0]).toContain('후속의 스펙을 쓰도록 열린');
+    expect(prompt.split('\n')[0]).not.toContain('Worker');
+    expect(prompt).toContain('- 출처 Bead 목록: UI-source');
+    expect(prompt).not.toContain('UI-blocker');
+    expect(prompt).toContain('- 출처 attempt: (없음)');
+    expect(prompt).not.toContain('열린 경로');
+  });
+
+  test('refuses a follow-up whose row now has a live conversation', async () => {
+    const store = makeFollowup();
+    store.recordInteractiveSession(ROOT, {
+      bead_id: B,
+      kind: 'inquiry',
+      provider: 'claude',
+      pane_id: '%2',
+      tmux_session: 'old',
+      tmux_window: B,
+      state: 'live',
+      launched_at: 1
+    });
+
+    const result = await click();
+
+    expect(result.reason).toBe('live_conversation');
+    expect(launch).not.toHaveBeenCalled();
+  });
 });

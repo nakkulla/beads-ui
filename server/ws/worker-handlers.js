@@ -2266,6 +2266,29 @@ function beadDependentsFor(workspace_key, queue) {
   return out;
 }
 
+/** @param {string} workspace_key */
+function specAuthoringFollowupsFor(workspace_key) {
+  try {
+    const snapshot = peekWorkspaceSnapshot(workspace_key);
+    if (!snapshot) {
+      return [];
+    }
+    /** @type {Set<string>} */
+    const ids = new Set();
+    for (const edges of snapshot.edges_in.values()) {
+      for (const edge of edges) {
+        if (edge.type === 'discovered-from') {
+          ids.add(edge.issue_id);
+        }
+      }
+    }
+    return snapshot.all.filter((issue) => ids.has(issue.id));
+  } catch (err) {
+    log('follow-up spec projection failed for %s: %o', workspace_key, err);
+    return [];
+  }
+}
+
 /**
  * The plan 묶음 of the beads {@link beadDependentsFor} answers for plus the
  * `done` lane (UI-ruwu §1), projected from this workspace's last snapshot —
@@ -3945,6 +3968,7 @@ export function decorateQueue(workspace_key, raw_queue) {
     snapshot: (root) =>
       root === workspace_key ? queue : queueStore().snapshot(root),
     issue: (root, id) => peekWorkspaceSnapshot(root)?.id_index.get(id),
+    followups: specAuthoringFollowupsFor(workspace_key),
     ready: (root, id) => {
       const snapshot = peekWorkspaceSnapshot(root);
       return snapshot
@@ -8687,7 +8711,7 @@ const CONVERSATION_PANE_MARKERS = Object.freeze({
 });
 
 /**
- * Open a fresh prerequisite spec conversation, independent of attempt history.
+ * Open a fresh spec conversation, independent of attempt history.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req

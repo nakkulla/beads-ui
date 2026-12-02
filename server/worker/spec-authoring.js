@@ -1,4 +1,4 @@
-/** Prerequisite spec conversations consume dotfiles' blocker-Bead once rule. */
+/** Fresh spec conversations for prerequisites and Worker follow-ups. */
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +12,10 @@ import {
 } from '../conversation-settings.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { resolveSpecEvidence } from '../spec-id.js';
-import { fillSpecAuthoringEntry } from './direction-inquiry.js';
+import {
+  fillFollowupSpecAuthoringEntry,
+  fillSpecAuthoringEntry
+} from './direction-inquiry.js';
 import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
 import { latestImplementationSources } from './implementation-attempt.js';
 import { createNotifier } from './notify.js';
@@ -27,6 +30,8 @@ import {
 
 /** @typedef {{ workspace: string, bead_id: string, blockers: any[], attempt: any|null }} SpecEvidence */
 /** @typedef {'spec_needed'} SpecAuthoringState */
+/** @typedef {Pick<import('./queue-store.js').Attempt, 'attempt_id'|'bead_id'|'repo'|'started_at'|'finished_at'>} SourceAttempt */
+/** @typedef {{ issue: any, originals: SpecEvidence[], followup?: { sources: string[], attempt?: SourceAttempt } }} AuthoringTarget */
 /** @type {Set<string>} Reservations shared by auto triggers and clicks. */
 const in_flight = new Set();
 
@@ -96,8 +101,15 @@ export function specAuthoringEvidence(workspace, queue) {
  * @returns {SpecAuthoringState|null}
  */
 export function specAuthoringState({ issue, queue, ready, root, blocks }) {
+  return blocks ? unpublishedSpecTarget({ issue, queue, ready, root }) : null;
+}
+
+/**
+ * @param {{ issue: any, queue: any, ready: boolean|null, root: string|null }} input
+ * @returns {SpecAuthoringState|null}
+ */
+function unpublishedSpecTarget({ issue, queue, ready, root }) {
   if (
-    !blocks ||
     !root ||
     !issue ||
     issue.status !== 'open' ||
@@ -130,6 +142,30 @@ export function specAuthoringState({ issue, queue, ready, root, blocks }) {
     return null;
   }
   return 'spec_needed';
+}
+
+/**
+ * Read outgoing provenance from embedded edges or the single-id `bd dep list`
+ * payload, which names the dependency type on the source issue itself.
+ *
+ * @param {unknown} edges
+ * @returns {string[]}
+ */
+function discoveredFromSources(edges) {
+  /** @type {Set<string>} */
+  const sources = new Set();
+  for (const edge of Array.isArray(edges) ? edges : []) {
+    const id =
+      edge?.type === 'discovered-from'
+        ? edge.depends_on_id
+        : edge?.dependency_type === 'discovered-from'
+          ? edge.id
+          : null;
+    if (typeof id === 'string' && id.length > 0) {
+      sources.add(id);
+    }
+  }
+  return [...sources];
 }
 
 /**
@@ -178,7 +214,7 @@ export function specDraftInProgress(issue, now_ms) {
  * Live projections are derived from observed issue rows and dependency proofs;
  * absence of a row or its owner yields no badge or button.
  *
- * @param {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, ready: (root: string, id: string) => boolean|null, owner: (workspace: string, blocker: any) => string|null }} input
+ * @param {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, ready: (root: string, id: string) => boolean|null, owner: (workspace: string, blocker: any) => string|null, followups?: Iterable<any> }} input
  * @returns {Record<string, any[]>}
  */
 export function projectSpecAuthoring(input) {
@@ -204,13 +240,8 @@ export function projectSpecAuthoring(input) {
           continue;
         }
         const target = {
-          bead_id: blocker.id,
-          root_dir: owner,
-          state,
-          expected_revision: target_queue.revision,
-          interactive_sessions: Object.values(
-            target_queue.interactive_sessions || {}
-          ).filter((session) => session.bead_id === blocker.id)
+          ...projectTarget(owner, blocker.id, target_queue),
+          state
         };
         const add = (/** @type {string} */ id) => {
           const entries = (out[id] ||= []);
@@ -232,7 +263,42 @@ export function projectSpecAuthoring(input) {
       }
     }
   }
+  const queue = input.snapshot(input.workspace);
+  for (const issue of input.followups || []) {
+    if (
+      !out[issue.id]?.some(
+        (entry) =>
+          entry.bead_id === issue.id && entry.root_dir === input.workspace
+      ) &&
+      unpublishedSpecTarget({
+        issue,
+        queue,
+        ready: input.ready(input.workspace, issue.id),
+        root: input.workspace
+      })
+    ) {
+      (out[issue.id] ||= []).push(
+        projectTarget(input.workspace, issue.id, queue)
+      );
+    }
+  }
   return out;
+}
+
+/**
+ * @param {string} root
+ * @param {string} bead_id
+ * @param {import('./queue-store.js').Queue} queue
+ */
+function projectTarget(root, bead_id, queue) {
+  return {
+    bead_id,
+    root_dir: root,
+    expected_revision: queue.revision,
+    interactive_sessions: Object.values(
+      queue.interactive_sessions || {}
+    ).filter((session) => session.bead_id === bead_id)
+  };
 }
 
 /**
@@ -265,6 +331,44 @@ export async function readSpecAuthoringReady(root, bead_id) {
 }
 
 /**
+ * @param {string} root
+ * @param {string} bead_id
+ */
+async function readFollowupSources(root, bead_id) {
+  const result = await runBdJsonProjected(
+    'dep',
+    ['dep', 'list', bead_id, '--json'],
+    { cwd: root }
+  );
+  return result.ok ? discoveredFromSources(result.data) : null;
+}
+
+/**
+ * @param {string} root
+ * @param {number} started_at
+ */
+async function readFollowupCandidates(root, started_at) {
+  // Use the same timezone slack as the cross-rig discovered-from reader.
+  // The exact inclusive interval is checked on the returned timestamps.
+  const after = new Date(started_at - 86_400_000).toISOString();
+  const result = await runBdJsonProjected(
+    'list',
+    [
+      'list',
+      '--status',
+      'open',
+      '--limit',
+      '0',
+      '--created-after',
+      after,
+      '--json'
+    ],
+    { cwd: root }
+  );
+  return result.ok ? result.data : null;
+}
+
+/**
  * Fresh sessions never acquire an attempt or change an original's queue state.
  * The durable reservation is written before the first launch or notification.
  *
@@ -273,6 +377,8 @@ export async function readSpecAuthoringReady(root, bead_id) {
  *   launcher?: Pick<ReturnType<typeof createTmuxLauncher>, 'launch'|'listPanes'>,
  *   notifier?: Pick<ReturnType<typeof createNotifier>, 'conversationConfirm'>,
  *   readIssue?: typeof readSpecAuthoringIssue, readReady?: typeof readSpecAuthoringReady,
+ *   readCandidates?: typeof readFollowupCandidates, readSources?: typeof readFollowupSources,
+ *   listFollowupRoots?: () => string[],
  *   resolveForeign?: typeof queryForeignBlockerStatus,
  *   listRoots?: () => string[], getConfig?: () => any,
  *   autoLaunchEnabled?: (config_enabled: boolean) => boolean,
@@ -289,6 +395,8 @@ export function createSpecAuthoring(deps) {
   const notifier = deps.notifier || createNotifier({ getConfig });
   const issueOf = deps.readIssue || readSpecAuthoringIssue;
   const readyOf = deps.readReady || readSpecAuthoringReady;
+  const candidatesOf = deps.readCandidates || readFollowupCandidates;
+  const sourcesOf = deps.readSources || readFollowupSources;
   const foreignOf = deps.resolveForeign || queryForeignBlockerStatus;
   const now = deps.now || Date.now;
 
@@ -310,14 +418,6 @@ export function createSpecAuthoring(deps) {
     }
     const resolved = await foreignOf(blocker.id, evidence.workspace);
     return resolved.ok ? resolved.owner_root : null;
-  }
-
-  /**
-   * @param {string} root
-   * @param {string} bead_id
-   */
-  async function targetOf(root, bead_id) {
-    return (await judgeTarget(root, bead_id)).target;
   }
 
   /**
@@ -373,6 +473,24 @@ export function createSpecAuthoring(deps) {
     return { launched: false, session: 'not_launched', reason };
   }
 
+  function autoLaunchEnabled() {
+    return (deps.autoLaunchEnabled || conversationAutoLaunchEnabled)(
+      (deps.getConfig || getConfig)()?.worker_direction_inquiry?.enabled ===
+        true
+    );
+  }
+
+  /**
+   * @param {string|null} repo
+   * @param {string} bead_id
+   */
+  function preservedWorktree(repo, bead_id) {
+    const worktree = repo ? path.join(repo, '.worktrees', bead_id) : null;
+    return worktree && (deps.existsSync || fs.existsSync)(worktree)
+      ? worktree
+      : null;
+  }
+
   /**
    * @param {string} root
    * @param {string} bead_id
@@ -399,7 +517,7 @@ export function createSpecAuthoring(deps) {
   /**
    * @param {string} root
    * @param {string} bead_id
-   * @param {NonNullable<Awaited<ReturnType<typeof targetOf>>>} target
+   * @param {AuthoringTarget} target
    * @param {boolean} automatic
    */
   async function launch(root, bead_id, target, automatic) {
@@ -423,44 +541,19 @@ export function createSpecAuthoring(deps) {
       bead_id,
       runner
     );
-    /** @type {string[]} */
-    const prerequisites = [];
-    /** @type {string[]} */
-    const worktrees = [];
-    for (const original of target.originals) {
-      const issue = await issueOf(original.workspace, original.bead_id);
-      const lines =
-        typeof issue?.notes === 'string'
-          ? issue.notes
-              .split('\n')
-              .filter((/** @type {string} */ line) =>
-                line.trim().startsWith('prerequisite:')
+    const block = target.followup
+      ? fillFollowupSpecAuthoringEntry({
+          bead_id,
+          sources: target.followup.sources,
+          attempt: target.followup.attempt?.attempt_id,
+          worktree: target.followup.attempt
+            ? preservedWorktree(
+                target.followup.attempt.repo,
+                target.followup.attempt.bead_id
               )
-          : [];
-      prerequisites.push(
-        `${original.bead_id}: ${lines.join('\n') || '(없음)'}`
-      );
-      const repo = original.attempt?.repo;
-      const worktree = repo
-        ? path.join(repo, '.worktrees', original.bead_id)
-        : null;
-      worktrees.push(
-        `${original.bead_id}: ${worktree && (deps.existsSync || fs.existsSync)(worktree) ? worktree : '(없음)'}`
-      );
-    }
-    const block = fillSpecAuthoringEntry({
-      bead_id,
-      originals: target.originals.map((entry) => entry.bead_id).join(', '),
-      prerequisites: prerequisites.join('\n'),
-      attempts: target.originals
-        .map(
-          (entry) =>
-            `${entry.bead_id}: ${entry.attempt?.attempt_id || '(없음)'}`
-        )
-        .join('\n'),
-      worktrees: worktrees.join('\n'),
-      automatic
-    });
+            : null
+        })
+      : await prerequisiteEntry(bead_id, target.originals, automatic);
     const session_id = runner === 'claude' ? randomUUID() : null;
     const tmux_session =
       (deps.getConfig || getConfig)()?.worker_direction_inquiry?.tmux_session ||
@@ -529,7 +622,268 @@ export function createSpecAuthoring(deps) {
     };
   }
 
+  /**
+   * @param {string} bead_id
+   * @param {SpecEvidence[]} originals
+   * @param {boolean} automatic
+   */
+  async function prerequisiteEntry(bead_id, originals, automatic) {
+    /** @type {string[]} */
+    const prerequisites = [];
+    /** @type {string[]} */
+    const worktrees = [];
+    for (const original of originals) {
+      const issue = await issueOf(original.workspace, original.bead_id);
+      const lines =
+        typeof issue?.notes === 'string'
+          ? issue.notes
+              .split('\n')
+              .filter((/** @type {string} */ line) =>
+                line.trim().startsWith('prerequisite:')
+              )
+          : [];
+      prerequisites.push(
+        `${original.bead_id}: ${lines.join('\n') || '(없음)'}`
+      );
+      const worktree = preservedWorktree(
+        original.attempt?.repo ?? null,
+        original.bead_id
+      );
+      worktrees.push(`${original.bead_id}: ${worktree || '(없음)'}`);
+    }
+    return fillSpecAuthoringEntry({
+      bead_id,
+      originals: originals.map((entry) => entry.bead_id).join(', '),
+      prerequisites: prerequisites.join('\n'),
+      attempts: originals
+        .map(
+          (entry) =>
+            `${entry.bead_id}: ${entry.attempt?.attempt_id || '(없음)'}`
+        )
+        .join('\n'),
+      worktrees: worktrees.join('\n'),
+      automatic
+    });
+  }
+
+  /**
+   * @param {string} root
+   * @param {any} issue
+   * @param {boolean} automatic
+   */
+  async function judgeFollowup(root, issue, automatic) {
+    if (
+      !issue ||
+      (automatic && resolveSpecEvidence(issue).evidence !== 'none')
+    ) {
+      return { state: null, unread: false };
+    }
+    const needs_ready = workerLabels(issue.labels).includes(
+      'spec-after-blocker'
+    );
+    const ready = needs_ready ? await readyOf(root, issue.id) : null;
+    return {
+      state: unpublishedSpecTarget({
+        issue,
+        queue: deps.store.snapshot(root),
+        ready,
+        root
+      }),
+      unread: needs_ready && ready === null
+    };
+  }
+
+  /**
+   * @param {string} root
+   * @param {string} bead_id
+   * @param {AuthoringTarget & { followup: NonNullable<AuthoringTarget['followup']> }} target
+   * @param {string} source_id
+   */
+  async function openFollowupAutomatically(root, bead_id, target, source_id) {
+    let gate;
+    try {
+      gate = await conversationGate(root, bead_id);
+    } catch {
+      gate = refused('error');
+    }
+    if (
+      gate?.reason === 'live_conversation' ||
+      !deps.store.claimSpecAuthoring(root, bead_id, true).ok
+    ) {
+      return;
+    }
+    let outcome;
+    try {
+      outcome = autoLaunchEnabled()
+        ? (gate ?? (await launch(root, bead_id, target, true)))
+        : refused('disabled');
+    } catch {
+      outcome = refused('error');
+    }
+    deps.store.finishSpecAuthoring(
+      root,
+      bead_id,
+      {
+        session: outcome.session,
+        reason: 'reason' in outcome ? outcome.reason : null
+      },
+      true
+    );
+    await notifier.conversationConfirm({
+      bead_id,
+      repo: root,
+      ...outcome,
+      followup_spec_authoring: { source_id }
+    });
+  }
+
+  /**
+   * @param {string} root
+   * @param {string} bead_id
+   * @param {SourceAttempt} source
+   * @returns {Promise<boolean>} False when a required lookup failed.
+   */
+  async function observeFollowup(root, bead_id, source) {
+    const key = `${root}\0${bead_id}`;
+    let sources, issue;
+    try {
+      if (
+        Object.hasOwn(
+          deps.store.snapshot(root).followup_spec_authoring_launches,
+          bead_id
+        )
+      ) {
+        return true;
+      }
+      sources = await sourcesOf(root, bead_id);
+      if (!sources?.includes(source.bead_id)) {
+        return sources !== null;
+      }
+      issue = await issueOf(root, bead_id);
+      if (issue?.id !== bead_id) {
+        return false;
+      }
+      const { state, unread } = await judgeFollowup(root, issue, true);
+      if (unread || !state) {
+        return !unread;
+      }
+      const prerequisite = await judgeTarget(root, bead_id);
+      if (prerequisite.target || prerequisite.unread) {
+        return !prerequisite.unread;
+      }
+    } catch {
+      return false;
+    }
+    if (in_flight.has(key)) {
+      return true;
+    }
+    in_flight.add(key);
+    try {
+      await openFollowupAutomatically(
+        root,
+        bead_id,
+        {
+          issue,
+          originals: [],
+          followup: { sources, attempt: source }
+        },
+        source.bead_id
+      );
+      return true;
+    } finally {
+      in_flight.delete(key);
+    }
+  }
+
   return {
+    /**
+     * Observe only this settlement's interval. One unread rig or Bead cannot
+     * hide targets in the other rigs, and all lookup failures share one push.
+     *
+     * @param {string} workspace
+     * @param {SourceAttempt} source
+     */
+    async observeFollowups(workspace, source) {
+      const { started_at, finished_at } = source;
+      if (
+        started_at === null ||
+        finished_at === null ||
+        !Number.isFinite(started_at) ||
+        !Number.isFinite(finished_at) ||
+        finished_at < started_at
+      ) {
+        return;
+      }
+      /** @type {Set<string>} */
+      const unread = new Set();
+      /** @type {unknown[]} */
+      const launch_errors = [];
+      /** @type {string[]} */
+      let roots = [];
+      try {
+        roots = (
+          deps.listFollowupRoots ||
+          (() =>
+            getAvailableWorkspaces({ strict: true }).map((entry) =>
+              path.resolve(entry.path)
+            ))
+        )();
+      } catch {
+        unread.add('등록 작업 공간 목록');
+      }
+      await Promise.all(
+        [...new Set([workspace, ...roots])].map(async (root) => {
+          const candidates = await candidatesOf(root, started_at).catch(
+            () => null
+          );
+          if (!Array.isArray(candidates)) {
+            unread.add(root);
+            return;
+          }
+          for (const issue of candidates) {
+            if (
+              issue.status !== 'open' ||
+              issue.metadata?.route !== 'spec_backed' ||
+              resolveSpecEvidence(issue).evidence !== 'none'
+            ) {
+              continue;
+            }
+            const created_at = Date.parse(issue.created_at);
+            if (!Number.isFinite(created_at)) {
+              unread.add(`${root} · ${issue.id}`);
+              continue;
+            }
+            if (created_at < started_at || created_at > finished_at) {
+              continue;
+            }
+            try {
+              if (!(await observeFollowup(root, issue.id, source))) {
+                unread.add(`${root} · ${issue.id}`);
+              }
+            } catch (err) {
+              launch_errors.push(err);
+            }
+          }
+        })
+      );
+      if (unread.size > 0) {
+        await notifier.conversationConfirm({
+          bead_id: source.bead_id,
+          repo: workspace,
+          followup_spec_authoring: {
+            source_id: source.bead_id,
+            unread: [...unread].sort()
+          }
+        });
+      }
+      if (launch_errors.length > 0) {
+        throw new AggregateError(
+          launch_errors,
+          'Follow-up spec authoring failed'
+        );
+      }
+    },
+
     /**
      * Observe after either durable prerequisite proof. A failed lookup consumes
      * nothing; a failed launch consumes the one automatic opening for this B.
@@ -602,13 +956,7 @@ export function createSpecAuthoring(deps) {
             }
             let outcome;
             try {
-              const enabled = (
-                deps.autoLaunchEnabled || conversationAutoLaunchEnabled
-              )(
-                (deps.getConfig || getConfig)()?.worker_direction_inquiry
-                  ?.enabled === true
-              );
-              outcome = enabled
+              outcome = autoLaunchEnabled()
                 ? (gate ?? (await launch(root, blocker.id, target, true)))
                 : refused('disabled');
             } catch {
@@ -656,7 +1004,26 @@ export function createSpecAuthoring(deps) {
       }
       in_flight.add(key);
       try {
-        const target = await targetOf(input.workspace, input.bead_id);
+        const { workspace, bead_id } = input;
+        const prerequisite = await judgeTarget(workspace, bead_id);
+        /** @type {AuthoringTarget|null} */
+        let target = prerequisite.target;
+        if (!target && !prerequisite.unread) {
+          const issue = await issueOf(workspace, bead_id);
+          if (
+            issue?.id === bead_id &&
+            issue.status === 'open' &&
+            issue.metadata?.route === 'spec_backed'
+          ) {
+            const sources = await sourcesOf(workspace, bead_id);
+            if (
+              sources?.length &&
+              (await judgeFollowup(workspace, issue, false)).state
+            ) {
+              target = { issue, originals: [], followup: { sources } };
+            }
+          }
+        }
         if (!target) {
           return refused('not_target');
         }

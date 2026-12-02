@@ -45,6 +45,7 @@ vi.mock('./bd.js', async (importOriginal) => {
 // 프로세스가 뜨지 않도록 읽을 수 없는 응답으로 고정해 negative-cache로 끝낸다.
 vi.mock('./workspace-snapshot-runtime.js', () => ({
   requestWorkspaceSnapshot: async () => ({ ok: false }),
+  peekWorkspaceSnapshot: () => null,
   signalWorkspaceSnapshotMutation: () => {},
   __resetWorkspaceSnapshotRuntimeForTest: () => {},
   __setWorkspaceSnapshotCoordinatorFactoryForTest: () => {}

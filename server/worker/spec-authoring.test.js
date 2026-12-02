@@ -183,6 +183,191 @@ describe('prerequisite spec target judgment', () => {
   });
 });
 
+describe('follow-up spec authoring', () => {
+  const other = `${ROOT}-other`;
+  const start = Date.parse('2026-12-02T00:00:00Z');
+  const source = {
+    attempt_id: 'UI-origin-attempt',
+    bead_id: 'UI-origin',
+    started_at: start,
+    finished_at: start + 5_000,
+    repo: ROOT
+  };
+
+  /** @param {Record<string, any>} [patch] */
+  function followup(patch = {}) {
+    const target = issue({
+      created_at: new Date(start).toISOString(),
+      ...patch
+    });
+    const readCandidates = vi.fn(async (/** @type {string} */ root) =>
+      root === other ? [target] : []
+    );
+    const h = fixture({
+      listFollowupRoots: () => [ROOT, other],
+      readCandidates,
+      readSources: vi.fn(async () => ['UI-other-source', source.bead_id])
+    });
+    h.issues[B] = target;
+    return { ...h, readCandidates };
+  }
+
+  test.each([start, source.finished_at])(
+    'opens at the inclusive interval edge %i in another rig',
+    async (created_at) => {
+      const h = followup({ created_at: new Date(created_at).toISOString() });
+
+      await h.authoring.observeFollowups(ROOT, source);
+
+      const launch = h.launcher.launch.mock.calls[0][0];
+      expect(launch).toMatchObject({
+        cwd: other,
+        key: B,
+        placement: 'inquiry'
+      });
+      expect(launch.commandArgs[0]).toContain(
+        '- 출처 Bead 목록: UI-other-source, UI-origin'
+      );
+      expect(launch.commandArgs[0]).toContain(
+        '- 출처 attempt: UI-origin-attempt'
+      );
+      expect(launch.commandArgs[0]).toContain(
+        `- 출처 보존 워크트리: ${ROOT}/.worktrees/UI-origin`
+      );
+    }
+  );
+
+  test.each([
+    ['before the window', { created_at: new Date(start - 1).toISOString() }],
+    [
+      'after the window',
+      { created_at: new Date(source.finished_at + 1).toISOString() }
+    ],
+    ['draft', { spec_id: 'spec.md' }],
+    ['deferred', { defer: 'later' }]
+  ])('skips a candidate %s', async (_reason, patch) => {
+    const h = followup(patch);
+
+    await h.authoring.observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+  });
+
+  test('refuses auto and click after the target is queued', async () => {
+    const h = followup();
+    h.store.place(other, {
+      bead_id: B,
+      expected_revision: h.store.snapshot(other).revision
+    });
+
+    await h.authoring.observeFollowups(ROOT, source);
+    const clicked = await h.authoring.launchForClick({
+      workspace: other,
+      bead_id: B
+    });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(clicked).toMatchObject({ launched: false, reason: 'not_target' });
+  });
+
+  test('keeps the separate follow-up reservation across a cold load', async () => {
+    const h = followup();
+    h.store.claimSpecAuthoring(other, B);
+    await h.authoring.observeFollowups(ROOT, source);
+    const restarted = createQueueStore();
+
+    await h.create({ store: restarted }).observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+    expect(restarted.snapshot(other).spec_authoring_launches[B].session).toBe(
+      'pending'
+    );
+    expect(
+      restarted.snapshot(other).followup_spec_authoring_launches[B].session
+    ).toBe('launched');
+  });
+
+  test('lets the prerequisite rule handle a qualifying blocker', async () => {
+    const h = followup();
+    h.readCandidates.mockResolvedValue([h.issues[B]]);
+    const authoring = h.create({ listFollowupRoots: () => [] });
+
+    await authoring.observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.store.snapshot(ROOT).followup_spec_authoring_launches).toEqual({});
+  });
+
+  test('notifies without launching when the shared switch is off', async () => {
+    const h = followup();
+
+    await h
+      .create({ autoLaunchEnabled: () => false })
+      .observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        bead_id: B,
+        reason: 'disabled',
+        followup_spec_authoring: { source_id: source.bead_id }
+      })
+    );
+  });
+
+  test('reports unread rigs and Beads in one notification for the settlement', async () => {
+    const h = followup();
+    h.readCandidates.mockImplementation(async (root) =>
+      root === ROOT ? [h.issues[B]] : /** @type {any} */ (null)
+    );
+
+    await h
+      .create({ readSources: async () => null })
+      .observeFollowups(ROOT, source);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith({
+      bead_id: source.bead_id,
+      repo: ROOT,
+      followup_spec_authoring: {
+        source_id: source.bead_id,
+        unread: [`${ROOT} · ${B}`, other].sort()
+      }
+    });
+  });
+
+  test('continues settlement observation after one reservation write fails', async () => {
+    const h = followup();
+    const failed_id = 'UI-failed-reservation';
+    const failure = new Error('reservation write failed');
+    h.issues[failed_id] = { ...h.issues[B], id: failed_id };
+    h.readCandidates.mockImplementation(async (root) =>
+      root === other
+        ? [h.issues[failed_id], h.issues[B]]
+        : /** @type {any} */ (null)
+    );
+    vi.spyOn(h.store, 'claimSpecAuthoring').mockImplementationOnce(() => {
+      throw failure;
+    });
+
+    await expect(
+      h.authoring.observeFollowups(ROOT, source)
+    ).rejects.toMatchObject({ errors: [failure] });
+
+    expect(h.launcher.launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ key: B })
+    );
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledTimes(2);
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledWith({
+      bead_id: source.bead_id,
+      repo: ROOT,
+      followup_spec_authoring: {
+        source_id: source.bead_id,
+        unread: [ROOT]
+      }
+    });
+  });
+});
+
 /** @param {Record<string, any>} [patch] */
 function draft(patch = {}) {
   return issue({ spec_id: 'docs/spec.md', updated_at: UPDATED_AT, ...patch });

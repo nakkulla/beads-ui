@@ -1093,6 +1093,34 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(worker_card.textContent).toContain('세션에서 이어가기');
   });
 
+  test('shows the spec authoring action on a non-blocking follow-up candidate in both tabs', async () => {
+    const source = 'P-source';
+    const followup = 'P-followup';
+    extra_rows = [
+      row(source),
+      row(followup, {
+        metadata: { route: 'spec_backed' },
+        dependencies: [
+          { issue_id: followup, depends_on_id: source, type: 'discovered-from' }
+        ]
+      })
+    ];
+
+    const { worker, monitor } = await drawBothTabs();
+
+    for (const mount of [worker, monitor]) {
+      const cards = cardsByBead(mount);
+      const button = cards
+        .get(followup)
+        ?.querySelector('.worker-card__foot .worker-spec-authoring');
+      expect(button?.textContent?.trim()).toBe('스펙 작성 세션');
+      expect(button?.getAttribute('data-bead-id')).toBe(followup);
+      expect(
+        cards.get(source)?.querySelector('.worker-spec-authoring')
+      ).toBeNull();
+    }
+  });
+
   test.each(['admission', 'waiting'])(
     'renders spec_needed from %s on the blocker and original identically in both tabs',
     async (evidence) => {

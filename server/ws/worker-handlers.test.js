@@ -97,7 +97,8 @@ function snapshotOf(issues) {
     command_count: 1,
     dependency_edges: [],
     blocks_out: new Map(),
-    blocks_in
+    blocks_in,
+    edges_in: new Map()
   };
 }
 

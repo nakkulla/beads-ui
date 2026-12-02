@@ -252,6 +252,7 @@ export function followupLines(rows, bead_id) {
  *
  * @typedef {Object} ConversationConfirmInput
  * @property {{ originals: string[] }} [spec_authoring]
+ * @property {{ source_id: string, unread?: string[] }} [followup_spec_authoring]
  * @property {string} bead_id
  * @property {string|null} [title]
  * @property {string|null} [stop] - The stop label the entry block printed.
@@ -807,6 +808,23 @@ export function createNotifier(deps) {
   return {
     conversationConfirm(input) {
       return sendConversation('conversationConfirm', async () => {
+        if (input.followup_spec_authoring) {
+          const { source_id, unread } = input.followup_spec_authoring;
+          if (unread) {
+            return [
+              `후속 스펙 작성 대상 조회 실패 — 출처 ${source_id}`,
+              ...unread
+            ];
+          }
+          return [
+            `🙋 후속 스펙 작성 필요 — ${input.bead_id} (출처: ${source_id})`,
+            input.session === 'launched'
+              ? `대화: Discord 스레드 · ${input.tmux_session}:${input.tmux_window}`
+              : input.reason === 'disabled'
+                ? '자동 기동 꺼짐 · Worker 탭 [스펙 작성 세션]'
+                : `대화를 열지 못함 · ${input.reason || 'unknown'} — Worker 탭 [스펙 작성 세션]`
+          ];
+        }
         if (input.spec_authoring) {
           return [
             `🙋 스펙 확정 필요 — ${input.bead_id} (막힌: ${input.spec_authoring.originals.join(', ')})`,

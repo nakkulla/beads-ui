@@ -166,6 +166,9 @@ function seedCollections() {
     spec_authoring_launches: {
       SPEC: { at: 1, session: 'not_launched', reason: 'disabled' }
     },
+    followup_spec_authoring_launches: {
+      FOLLOWUP: { at: 2, session: 'not_launched', reason: 'disabled' }
+    },
     session_inquiries: {
       'si-012345abcdef': {
         repo: WS,

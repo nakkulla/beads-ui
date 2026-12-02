@@ -2310,6 +2310,7 @@ function setup(opts) {
     });
   const scheduler = createScheduler({
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
+    workspace: /** @type {any} */ (opts).workspace,
     store,
     makeRunner: opts.makeRunner || runner.factory,
     interactiveLauncher: /** @type {any} */ (opts).interactiveLauncher,
@@ -45300,6 +45301,66 @@ describe('session lane (UI-lbm5)', () => {
       await env.scheduler.reconcileInteractiveSessions(WS);
       return env;
     }
+
+    test('observes cross-rig follow-ups once when a session lane attempt settles', async () => {
+      const target_root = `${WS}-followups`;
+      const target = {
+        id: 'S-followup',
+        status: 'open',
+        metadata: { route: 'spec_backed' },
+        created_at: new Date(1500).toISOString()
+      };
+      fix_query_seam.roots = [WS, target_root];
+      const read = vi.fn(async (family, _args, options) => {
+        switch (family) {
+          case 'list':
+            return {
+              ok: true,
+              data: options.cwd === target_root ? [target] : []
+            };
+          case 'dep':
+            return {
+              ok: true,
+              data: [{ id: 'S1', dependency_type: 'discovered-from' }]
+            };
+          case 'show':
+            return { ok: true, data: target };
+          default:
+            return { ok: false };
+        }
+      });
+      fix_query_seam.run = read;
+
+      const env = await observed(
+        { text: '성공 · PR #1' },
+        { extra: { workspace: WS } }
+      );
+      const attempt = env.laneAttempt('S1');
+      await vi.waitFor(() =>
+        expect(env.pushes).toContainEqual([
+          'conversationConfirm',
+          expect.objectContaining({
+            bead_id: target.id,
+            repo: target_root,
+            followup_spec_authoring: { source_id: 'S1' }
+          })
+        ])
+      );
+      env.store.updateAttempt(WS, {
+        attempt_id: attempt.attempt_id,
+        patch: { finished_at: 2001 }
+      });
+      await flush();
+
+      expect(attempt).toMatchObject({
+        exec: 'session',
+        started_at: 1000,
+        finished_at: 2000
+      });
+      expect(
+        read.mock.calls.filter(([family]) => family === 'list')
+      ).toHaveLength(2);
+    });
 
     test('marks an idle turn with a non-result message as an answer wait', async () => {
       const env = await observed({ text: '어느 쪽으로 갈까요?' });

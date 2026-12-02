@@ -27,6 +27,7 @@ vi.mock('../worker/bd-metadata.js', async (importOriginal) => ({
 // real `bd`; the same seam ws.worker-queue.test.js uses keeps it inert.
 vi.mock('../workspace-snapshot-runtime.js', () => ({
   requestWorkspaceSnapshot: async () => ({ ok: false }),
+  peekWorkspaceSnapshot: () => null,
   signalWorkspaceSnapshotMutation: () => {},
   __resetWorkspaceSnapshotRuntimeForTest: () => {},
   __setWorkspaceSnapshotCoordinatorFactoryForTest: () => {}
