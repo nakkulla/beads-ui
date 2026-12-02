@@ -312,7 +312,7 @@ export function createProviderHealth(deps) {
   const clearTimeoutImpl = deps.clearTimeoutImpl || clearTimeout;
   const holds = deps.holds || deps.store.providerHolds;
   const stateDir = deps.stateDir || stateRootDir;
-  /** @type {Map<string, { timer: any, failures: number, next_probe_at: number }> } */
+  /** @type {Map<string, { timer: any, failures: number, next_probe_at: number, explicit_deadline: boolean }> } */
   const timers = new Map();
   // Switch timers stay per workspace: the switch state is that workspace's
   // policy verdict on its own memberships (UI-3v1h §5.1).
@@ -911,30 +911,48 @@ export function createProviderHealth(deps) {
       return;
     }
     const key = targetKey(runner, generation, target.target_id);
-    if (timers.has(key) || in_flight.has(key)) {
+    if (in_flight.has(key)) {
       return;
     }
-    const backoff = outageBackoffMs();
-    let default_delay =
-      target.kind === 'usage_limit' && failures === 0
-        ? target.resets_at === null
-          ? usageUnknownResetMs()
-          : Math.max(0, target.resets_at + usageResetGraceMs() - now())
-        : backoff[Math.min(failures, backoff.length - 1)];
-    // A far reset must not idle the candidate stage (UI-faddi §4.1): the cap
-    // also covers hold entry and a restart, not only a rejected probe turn.
-    if (
+    const existing = timers.get(key);
+    const can_cap =
       deadline === undefined &&
       runner === 'codex' &&
       target.kind === 'usage_limit' &&
-      failures === 0 &&
-      default_delay > usageUnknownResetMs() &&
-      crossCandidateWorkspaces(target).size > 0
+      failures === 0;
+    if (
+      existing &&
+      (!can_cap || existing.failures !== 0 || existing.explicit_deadline)
     ) {
-      default_delay = usageUnknownResetMs();
+      return;
     }
-    const next_probe_at =
-      deadline === undefined ? now() + default_delay : deadline;
+    const scheduled_at = now();
+    let next_probe_at = deadline ?? existing?.next_probe_at;
+    if (next_probe_at === undefined) {
+      const backoff = outageBackoffMs();
+      const default_delay =
+        target.kind === 'usage_limit' && failures === 0
+          ? target.resets_at === null
+            ? usageUnknownResetMs()
+            : Math.max(0, target.resets_at + usageResetGraceMs() - scheduled_at)
+          : backoff[Math.min(failures, backoff.length - 1)];
+      next_probe_at = scheduled_at + default_delay;
+    }
+    // A repo can become eligible after another repo armed the shared timer.
+    // Shorten that timer only when the cap would advance its deadline.
+    if (can_cap) {
+      const cap_at = scheduled_at + usageUnknownResetMs();
+      if (next_probe_at > cap_at && crossCandidateWorkspaces(target).size > 0) {
+        next_probe_at = cap_at;
+      }
+    }
+    if (existing) {
+      if (next_probe_at >= existing.next_probe_at) {
+        return;
+      }
+      clearTimeoutImpl(existing.timer);
+      timers.delete(key);
+    }
     const delay = Math.max(0, next_probe_at - now());
     // The held tile names the next probe clock, so the deadline is written
     // before the timer is armed: a timer alone dies with the process and the
@@ -945,7 +963,12 @@ export function createProviderHealth(deps) {
       void runTarget(runner, generation, since, target, failures);
     }, delay);
     timer?.unref?.();
-    timers.set(key, { timer, failures, next_probe_at });
+    timers.set(key, {
+      timer,
+      failures,
+      next_probe_at,
+      explicit_deadline: deadline !== undefined
+    });
   }
 
   /**

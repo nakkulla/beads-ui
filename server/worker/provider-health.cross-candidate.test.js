@@ -5,6 +5,10 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import {
+  __resetTimingSettingsForTest,
+  __setTimingOverridesForTest
+} from '../timing-settings.js';
+import {
   createProviderHealth,
   usageResetGraceMs,
   usageUnknownResetMs
@@ -33,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetTimingSettingsForTest();
   vi.unstubAllEnvs();
   fs.rmSync(tmp_state, { recursive: true, force: true });
 });
@@ -526,6 +531,90 @@ test.each([
     await env.health.start(WS);
 
     expect(env.target().next_probe_at).toBe(expected);
+  }
+);
+
+test.each(['late attach', 'new cross member', 'policy change'])(
+  'advances an existing far-reset probe after a %s',
+  async (change) => {
+    const reset = NOW + 7_200_000;
+    const env = setup((key) => (key === HOT ? usageLimit(reset) : PASS));
+    const switching_workspace = change === 'policy change' ? WS : OTHER;
+    setPolicy(
+      env,
+      switching_workspace,
+      [FIRST],
+      change === 'policy change' ? 'wait' : 'switch'
+    );
+    hold(env, WS, 'initial', { cross: false, resets_at: reset });
+    if (change !== 'new cross member') {
+      hold(env, switching_workspace, 'cross', { resets_at: reset });
+    }
+    await env.health.start(WS);
+    const original_deadline = env.target().next_probe_at;
+    const elapsed = 30_000;
+    env.advance(elapsed);
+
+    if (change === 'late attach') {
+      await env.health.start(OTHER);
+    } else if (change === 'new cross member') {
+      hold(env, OTHER, 'cross', { resets_at: reset });
+      env.health.sync(OTHER);
+    } else {
+      setPolicy(env, WS, [FIRST]);
+      env.health.sync(WS);
+    }
+    const shortened_deadline = env.target().next_probe_at;
+    const fired_at = env.fireNext();
+    await flush();
+
+    expect(original_deadline).toBe(reset + usageResetGraceMs());
+    expect(shortened_deadline).toBe(NOW + elapsed + usageUnknownResetMs());
+    expect(fired_at).toBe(shortened_deadline);
+    expect(env.probe_accounts).toEqual([HOT, FIRST]);
+  }
+);
+
+test('keeps a capped timer at its deadline during repeated sync', async () => {
+  const reset = NOW + 7_200_000;
+  const env = setup(() => usageLimit(reset));
+  hold(env, WS, 'initial', { cross: false, resets_at: reset });
+  await env.health.start(WS);
+  setPolicy(env, OTHER, [FIRST]);
+  hold(env, OTHER, 'cross', { resets_at: reset });
+  env.health.sync(OTHER);
+  const deadline = env.target().next_probe_at;
+  env.advance(30_000);
+  const read_candidates = vi.spyOn(env.store, 'crossCandidateInputs');
+
+  env.health.sync(WS);
+  env.health.sync(OTHER);
+
+  expect(deadline).toBe(NOW + usageUnknownResetMs());
+  expect(env.target().next_probe_at).toBe(deadline);
+  expect(read_candidates).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['explicit', usageLimit(NOW + 7_200_000)],
+  ['failure backoff', FAIL]
+])(
+  'preserves a queued %s deadline when the cap shrinks',
+  async (_label, output) => {
+    const env = setup(() => output, []);
+    setPolicy(env, WS, [FIRST]);
+    hold(env, WS, 'cross');
+    await env.health.start(WS);
+    await probeNow(env);
+    const deadline = env.target().next_probe_at;
+    __setTimingOverridesForTest({ provider_usage_unknown_reset_seconds: 60 });
+    const read_candidates = vi.spyOn(env.store, 'crossCandidateInputs');
+
+    env.health.sync(WS);
+
+    expect(deadline).toBeGreaterThan(NOW + usageUnknownResetMs());
+    expect(env.target().next_probe_at).toBe(deadline);
+    expect(read_candidates).not.toHaveBeenCalled();
   }
 );
 
