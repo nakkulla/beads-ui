@@ -13,11 +13,12 @@ import {
 
 /**
  * The dotfiles entry block digest the 외부 작업 완료 conversation opens with
- * (`worker-conversation-entry.md` at `279932417a0f013ad948cba1766f89c0735c0d53`
- * with "이 tmux 창이나" read as "이 창이나", 16435 bytes without a trailing newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
+ * (`worker-conversation-entry.md` at `3e9bc48b18222f90fdb33e72cd1c9f40dda668d5`,
+ * 17591 bytes without a trailing newline) — the same pin
+ * `direction-inquiry.test.js` holds (UI-18a5 §3.3).
  */
 const ENTRY_BLOCK_DIGEST =
-  'a30e3370c8a21d154b332ee4304f55eae10e4d49864ea964f3f5b5910ffe3740';
+  '54ff15fe0832f33f851d145eab3084931b177d5e599e930148541cbf12ff0c21';
 
 const WS = '/repo';
 const WAIT = 'w-0123456789ab';

@@ -24,11 +24,12 @@ import {
 
 /**
  * The dotfiles entry block digest the failure conversation opens with
- * (`worker-conversation-entry.md` at `279932417a0f013ad948cba1766f89c0735c0d53`
- * with "이 tmux 창이나" read as "이 창이나", 16435 bytes without a trailing newline) — the same pin `direction-inquiry.test.js` holds (UI-18a5 §3.3).
+ * (`worker-conversation-entry.md` at `3e9bc48b18222f90fdb33e72cd1c9f40dda668d5`,
+ * 17591 bytes without a trailing newline) — the same pin
+ * `direction-inquiry.test.js` holds (UI-18a5 §3.3).
  */
 const ENTRY_BLOCK_DIGEST =
-  'a30e3370c8a21d154b332ee4304f55eae10e4d49864ea964f3f5b5910ffe3740';
+  '54ff15fe0832f33f851d145eab3084931b177d5e599e930148541cbf12ff0c21';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';
@@ -697,9 +698,11 @@ describe('failure conversation entry block (UI-18a5 §3.3)', () => {
       checkout: REPO
     });
 
-    expect(
-      entry.endsWith(CONVERSATION_ENTRY_BLOCK.split('\n').at(-1) || '')
-    ).toBe(true);
+    expect(entry.split('\n').at(-1)).toBe(
+      CONVERSATION_ENTRY_BLOCK.split('\n')
+        .at(-1)
+        ?.replaceAll('<대화 사유>', '실패 배포 실패 · deploy_script_failure')
+    );
   });
 
   test('states the three takeover dispositions for an unresolved takeover', () => {
@@ -950,9 +953,11 @@ describe('failureHandoffTarget (UI-18a5 §3.4)', () => {
     expect(entry).toContain(
       '진단 restart failed · 워커가 이어감이면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행한다'
     );
-    expect(
-      entry.endsWith(CONVERSATION_ENTRY_BLOCK.split('\n').at(-1) || '')
-    ).toBe(true);
+    expect(entry.split('\n').at(-1)).toBe(
+      CONVERSATION_ENTRY_BLOCK.split('\n')
+        .at(-1)
+        ?.replaceAll('<대화 사유>', '실패 착지 실패 · script_failed')
+    );
   });
 });
 
