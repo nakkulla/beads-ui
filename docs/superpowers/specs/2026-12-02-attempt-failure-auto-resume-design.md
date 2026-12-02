@@ -33,7 +33,7 @@ Bead: UI-d5brx · 계약: dotfiles-fuov2 (선행) · 형제: UI-mpuol (선행)
 - 선행 미충족으로 끝난 attempt는 `waiting`이 되고 선행이 닫히면 작업이 이어진다. 보존할 고유 변경이 있고 워크트리가 그대로면 같은 세션을 잇고, 깨끗한 워크트리면 새 실행으로 간다 — server/worker/scheduler.js:7922, server/worker/scheduler.js:16878, docs/adr/UI-6i6ws-pre-merge-verify-click-rerun.md:1936
 - 같은 진행 키가 두 번 되풀이되면 `no_progress`로 승격해 사람 대화로 간다 — server/worker/scheduler.js:7330
 - 세션 레인 attempt는 창이 닫혀 끝나면 결과 줄이 없을 때 `session_exited`, 실패 결과 줄을 남겼을 때 `session_failed:reported_failure`로 정산된다 — server/worker/scheduler.js:10533, server/worker/scheduler.js:10941, app/views/worker/tile-resolve.js:627
-- 환경 사다리의 재시도 대기 타일은 `[지금 재시도]`를 그리고, 그 버튼은 사다리의 단을 당긴다 — app/views/worker/running-grid.js:2139, server/worker/scheduler.js:27051
+- 환경 사다리의 재시도 대기 타일은 `[지금 재시도]`를 그리고, 그 버튼은 사다리의 단을 당긴다. 대기 종류 라벨은 슬롯 1의 대기 판정 배지 하나에 실린다 — app/views/worker/running-grid.js:2139, server/worker/scheduler.js:27051, docs/superpowers/specs/2026-08-25-card-header-grammar-unify-design.md:550
 - 무인 Worker 세션의 실패한 검증 처리와 세션 손 밖 원인의 수리 Bead·선행 대기 절차 — dotfiles docs/contracts/workflow-contract.md:219, dotfiles docs/contracts/workflow-contract.md:199
 - 미확인: 실패한 attempt 가운데 세션 ID가 없어 재개할 수 없는 비율 — 측정하지 않았다. 그런 attempt는 지금처럼 실패 타일로 남긴다(4.1).
 
@@ -96,7 +96,7 @@ Bead: UI-d5brx · 계약: dotfiles-fuov2 (선행) · 형제: UI-mpuol (선행)
 
 - 자동 재개가 예약된 실패는 실패 알림(푸시)과 Bead 실패 댓글을 내지 않는다. 타임라인에는 실패 줄과 `자동 재개 <n>/2` 줄을 남긴다.
 - 예약을 끝내 띄우지 못해 지우면(위의 "그 밖의 거절") 그때 기존 종결 알림과 실패 댓글을 한 번 낸다.
-- 예약부터 재개까지 그 Bead의 타일은 재시도 대기 타일의 배지 슬롯을 쓰고 글자는 `자동 재개 대기`다. 환경 사다리의 `[지금 재시도]`는 이 타일에 그리지 않는다(그 버튼은 사다리의 단을 당기는 조작이다). 슬롯 1의 `↻ 이어하기`와 폐기는 실패 타일과 같게 둔다. 카드 문법 스펙의 슬롯 표에 이 배지 글자를 더한다.
+- 예약부터 재개까지 그 Bead의 타일은 슬롯 1의 대기 판정 배지를 쓰고 종류 라벨은 `자동 재개 대기`다. 환경 사다리의 `[지금 재시도]`는 이 타일에 그리지 않는다(그 버튼은 사다리의 단을 당기는 조작이다). 슬롯 1의 `↻ 이어하기`와 폐기는 실패 타일과 같게 둔다. 카드 문법 스펙 §5.1의 대기 종류 라벨 목록(`재시도 대기`가 있는 목록)에 이 라벨을 더한다.
 
 ### 4.3 한도
 
