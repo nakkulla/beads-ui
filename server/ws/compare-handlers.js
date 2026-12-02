@@ -54,9 +54,12 @@ export async function handleGetCompare(ws, req, seams = {}) {
   /** @type {any} */
   let model;
   try {
+    const normalized = normalizeCompareFilters(payload);
     model = await build({
       root_dirs: payload.root_dirs,
-      group_by: normalizeCompareFilters(payload).group_by,
+      group_by: normalized.group_by,
+      orchestrators: normalized.orchestrators,
+      reviewers: normalized.reviewers,
       routes: payload.routes,
       problem_criteria: payload.problem_criteria,
       since: bounds.since,

@@ -1,5 +1,6 @@
 /**
- * 비교 탭 (compare-redesign §3) — 프리셋·모델별 실작업 결과를 카드로 비교한다.
+ * 비교 탭 (compare-redesign §3) — 작업(Bead) 단위로 구현 모델·프리셋별 결과를
+ * 카드로 비교한다(2026-12-03 compare-task-unit-impl-model-view §3).
  *
  * 프리셋 저장소가 서버 전역이라 이 탭은 Monitor와 같은 global 마운트 쪽이며,
  * 보이는 저장소 전부를 한 표에 놓고 저장소 필터로 좁힌다(§3.1). 데이터는
@@ -28,9 +29,12 @@ import { comparisonFindings } from './findings.js';
 import {
   EMPTY_CELL,
   formatCostMedian,
+  formatCoverage,
   formatCriteriaLegend,
+  formatDateSpan,
   formatDuration,
   formatFactorChip,
+  formatFirstReview,
   formatOutcomeText,
   formatPrice,
   formatRate,
@@ -48,6 +52,112 @@ const DEFAULT_RANGE = '30d';
 const RANGE_STORAGE_KEY = 'bdui.compare.range';
 const PROBLEM_CRITERIA_STORAGE_KEY = 'bdui.compare.problem_criteria';
 const WORK_TYPE_STORAGE_KEY = 'bdui.compare.work_type';
+
+/**
+ * Metric columns in table order (§3.4). `first_review` and `coverage` are drawn
+ * only when some group carries their material.
+ */
+const METRIC_COLUMNS = [
+  { key: 'landing', label: '착지율', sort_label: '착지율' },
+  { key: 'first_review', label: '첫 리뷰', sort_label: '첫 리뷰 통과율' },
+  { key: 'coverage', label: '스펙 충족', sort_label: '스펙 충족률' },
+  { key: 'problem', label: '문제 작업', sort_label: '문제율' },
+  { key: 'duration', label: '평균 시간', sort_label: '평균 시간' },
+  { key: 'cost', label: '평균 비용', sort_label: '평균 비용' }
+];
+
+/** Sort keys whose first click orders from the highest value. */
+const DESCENDING_FIRST = ['tasks', 'landing', 'first_review', 'coverage'];
+
+/** Rate metrics share a 0..1 bar scale. */
+const RATE_METRICS = ['landing', 'problem', 'first_review', 'coverage'];
+
+/** Metrics where a larger value is better. */
+const HIGHER_BETTER = ['landing', 'first_review', 'coverage'];
+
+/**
+ * The value one metric column reads off a group, child row or summary.
+ *
+ * @param {any} item
+ * @param {string} metric
+ * @returns {number|null|undefined}
+ */
+function metricValue(item, metric) {
+  if (metric === 'landing') {
+    return item?.landing_rate;
+  }
+  if (metric === 'problem') {
+    return item?.problem_rate;
+  }
+  if (metric === 'first_review') {
+    return item?.first_review?.rate;
+  }
+  if (metric === 'coverage') {
+    return item?.coverage?.rate;
+  }
+  if (metric === 'duration') {
+    return item?.duration_ms?.mean;
+  }
+  return item?.cost_usd?.mean;
+}
+
+/**
+ * Which quality columns the table draws (§3.4): spec coverage when some group
+ * has a coverage sample, first review when some group has a verdict sample or
+ * an unknown verdict (false hides the column).
+ *
+ * @param {any[]} groups
+ * @returns {{ first_review: boolean, coverage: boolean }}
+ */
+function qualityColumns(groups) {
+  return {
+    first_review: groups.some(
+      (group) =>
+        (group.first_review?.sample ?? 0) > 0 ||
+        (group.first_review?.unknown ?? 0) > 0
+    ),
+    coverage: groups.some((group) => (group.coverage?.sample ?? 0) > 0)
+  };
+}
+
+/**
+ * The supporting line of the first-review tile (§3.4).
+ *
+ * @param {any} stat
+ * @returns {string}
+ */
+function firstReviewNote(stat) {
+  /** @type {string[]} */
+  const parts = [];
+  if ((stat?.sample ?? 0) > 0) {
+    parts.push(`통과 ${stat.passed}/${stat.sample}`);
+  }
+  if ((stat?.inferred ?? 0) > 0) {
+    parts.push(`추정 ${stat.inferred}`);
+  }
+  if ((stat?.unknown ?? 0) > 0) {
+    parts.push(`판정 모름 ${stat.unknown}`);
+  }
+  if ((stat?.findings_sample ?? 0) > 0 && stat.blocking_mean !== null) {
+    parts.push(
+      `차단 평균 ${stat.blocking_mean.toFixed(1)}(n=${stat.findings_sample})`
+    );
+  }
+  return parts.join(' · ');
+}
+
+/**
+ * The supporting line of the spec-coverage tile (§3.4).
+ *
+ * @param {any} stat
+ * @returns {string}
+ */
+function coverageNote(stat) {
+  if ((stat?.sample ?? 0) === 0) {
+    return '';
+  }
+  return `작업당 부분 ${(stat.partial_mean ?? 0).toFixed(1)} · 누락 ${(stat.missing_mean ?? 0).toFixed(1)} · n=${stat.sample}`;
+}
 
 /** Load the optional work_type preference. */
 function loadWorkType() {
@@ -165,21 +275,24 @@ export function createCompareView(root, options = {}) {
   const transport = options.transport;
   const gotoIssue = options.gotoIssue;
 
-  /** @type {{ range: string, start_date: string, end_date: string, root_dir: string, route: string }} */
+  /** @type {{ range: string, start_date: string, end_date: string, root_dir: string, route: string, orchestrators: string[], reviewers: string[] }} */
   const filters = {
     range: loadCompareRange(),
     start_date: '',
     end_date: '',
     root_dir: '',
-    route: ''
+    route: '',
+    orchestrators: [],
+    reviewers: []
   };
-  /** @type {{ rows: any[], groups: any[], summary: any, warnings: string[], workspaces: Array<{ root_dir: string, name: string }>, criteria: any }} */
+  /** @type {{ tasks: any[], groups: any[], summary: any, warnings: string[], workspaces: Array<{ root_dir: string, name: string }>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, criteria: any }} */
   let model = {
-    rows: [],
+    tasks: [],
     groups: [],
     summary: null,
     warnings: [],
     workspaces: [],
+    filter_options: { orchestrators: [], reviewers: [] },
     criteria: {
       effective: DEFAULT_PROBLEM_CRITERIA,
       is_default: true,
@@ -194,11 +307,11 @@ export function createCompareView(root, options = {}) {
   // edit; a reset chooses the defaults even before the reply lands.
   let criteria_touched = false;
   let criteria_open = false;
-  let group_by = 'setting';
+  let group_by = 'impl_model';
   let work_type = loadWorkType();
   /** @type {Record<string, number|null>} */
   const work_counts = { general: null, quick_fix: null };
-  let sort = 'sessions';
+  let sort = 'tasks';
   let descending = true;
   /** @type {Set<string>} */
   const expanded = new Set();
@@ -265,6 +378,12 @@ export function createCompareView(root, options = {}) {
             ? ['quick_fix']
             : ['spec_backed', 'full_plan'],
         group_by,
+        ...(filters.orchestrators.length > 0
+          ? { orchestrators: [...filters.orchestrators] }
+          : {}),
+        ...(filters.reviewers.length > 0
+          ? { reviewers: [...filters.reviewers] }
+          : {}),
         ...(saved_criteria === null
           ? {}
           : { problem_criteria: saved_criteria }),
@@ -278,14 +397,26 @@ export function createCompareView(root, options = {}) {
       model = {
         summary: payload?.summary ?? null,
         warnings: Array.isArray(payload?.warnings) ? payload.warnings : [],
-        rows: Array.isArray(payload?.rows) ? payload.rows : [],
+        tasks: Array.isArray(payload?.tasks) ? payload.tasks : [],
         groups: Array.isArray(payload?.groups) ? payload.groups : [],
+        filter_options: {
+          orchestrators: Array.isArray(payload?.filter_options?.orchestrators)
+            ? payload.filter_options.orchestrators
+            : [],
+          reviewers: Array.isArray(payload?.filter_options?.reviewers)
+            ? payload.filter_options.reviewers
+            : []
+        },
         criteria: payload?.criteria ?? model.criteria,
         workspaces: Array.isArray(payload?.workspaces)
           ? payload.workspaces
           : model.workspaces
       };
       loaded_once = true;
+      if (!sortColumns().some((column) => column.key === sort)) {
+        sort = 'tasks';
+        descending = true;
+      }
       work_counts[work_type] = model.summary?.n ?? 0;
       if (model.summary?.work_type_counts) {
         Object.assign(work_counts, model.summary.work_type_counts);
@@ -333,6 +464,25 @@ export function createCompareView(root, options = {}) {
     void fetchSnapshot();
   }
 
+  /**
+   * The columns the table head and sort select offer, quality columns only
+   * when drawn (§3.4).
+   *
+   * @returns {Array<{ key: string, label: string, sort_label: string }>}
+   */
+  function sortColumns() {
+    const quality = qualityColumns(model.groups);
+    return [
+      { key: 'name', label: '이름', sort_label: '이름' },
+      { key: 'tasks', label: '작업', sort_label: '작업 수' },
+      ...METRIC_COLUMNS.filter(
+        (column) =>
+          (column.key !== 'first_review' || quality.first_review) &&
+          (column.key !== 'coverage' || quality.coverage)
+      )
+    ];
+  }
+
   /** @param {string} key */
   function toggleGroup(key) {
     if (expanded.has(key)) {
@@ -371,6 +521,83 @@ export function createCompareView(root, options = {}) {
         </select>
       </label>
     `;
+  }
+
+  /**
+   * Toggle one name of a multi-select filter and re-read; an empty list means
+   * every name (§3.3).
+   *
+   * @param {'orchestrators'|'reviewers'} key
+   * @param {string} name
+   * @param {boolean} checked
+   */
+  function togglePick(key, name, checked) {
+    const rest = filters[key].filter((item) => item !== name);
+    filters[key] = checked ? [...rest, name] : rest;
+    void fetchSnapshot();
+  }
+
+  /**
+   * A multi-select filter drawn as a disclosure of checkboxes. The server
+   * supplies the names and counts; a picked name that left the options stays
+   * listed (count 0) so it can still be cleared.
+   *
+   * @param {'orchestrators'|'reviewers'} key
+   * @param {string} label
+   */
+  function pickTemplate(key, label) {
+    const picked = filters[key];
+    const options = [...model.filter_options[key]];
+    for (const name of picked) {
+      if (!options.some((option) => option.name === name)) {
+        options.push({ name, count: 0 });
+      }
+    }
+    const value =
+      picked.length === 0
+        ? '전체'
+        : picked.length === 1
+          ? picked[0]
+          : `${picked.length}개`;
+    return html`<details class="cmp-pick" data-pick=${key}>
+      <summary class="op-btn cmp-pick__summary">
+        <span class="cmp-pick__label">${label}</span>
+        <span class="cmp-pick__value">${value}</span>
+      </summary>
+      <div class="cmp-pick__panel">
+        ${options.length === 0
+          ? html`<span class="cmp-pick__empty">선택지 없음</span>`
+          : options.map(
+              (option) =>
+                html`<label class="cmp-pick__option">
+                  <input
+                    type="checkbox"
+                    .checked=${live(picked.includes(option.name))}
+                    @change=${(/** @type {Event} */ ev) =>
+                      togglePick(
+                        key,
+                        option.name,
+                        /** @type {HTMLInputElement} */ (ev.currentTarget)
+                          .checked
+                      )}
+                  />
+                  <span class="cmp-pick__name">${option.name}</span>
+                  <span class="cmp-pick__count">${option.count}</span>
+                </label>`
+            )}
+        <button
+          type="button"
+          class="op-btn cmp-pick__clear"
+          ?disabled=${picked.length === 0}
+          @click=${() => {
+            filters[key] = [];
+            void fetchSnapshot();
+          }}
+        >
+          전체
+        </button>
+      </div>
+    </details>`;
   }
 
   /**
@@ -578,30 +805,22 @@ export function createCompareView(root, options = {}) {
     return html`
       <div class="cmp-group-by" role="group" aria-label="묶기 축">
         ${[
-          { value: 'setting', label: '설정' },
-          { value: 'orchestration', label: '오케스트레이터' },
-          { value: 'impl_actor', label: '구현 리프' },
-          { value: 'reviewer', label: '리뷰어' }
-        ]
-          .filter(
-            (choice) =>
-              work_type !== 'quick_fix' ||
-              ['setting', 'reviewer'].includes(choice.value)
-          )
-          .map(
-            (choice) =>
-              html`<button
-                type="button"
-                class=${`op-btn${group_by === choice.value ? ' is-active' : ''}`}
-                aria-pressed=${group_by === choice.value}
-                @click=${() => {
-                  group_by = choice.value;
-                  void fetchSnapshot();
-                }}
-              >
-                ${choice.label}
-              </button>`
-          )}
+          { value: 'impl_model', label: '구현 모델' },
+          { value: 'preset', label: '프리셋' }
+        ].map(
+          (choice) =>
+            html`<button
+              type="button"
+              class=${`op-btn${group_by === choice.value ? ' is-active' : ''}`}
+              aria-pressed=${group_by === choice.value}
+              @click=${() => {
+                group_by = choice.value;
+                void fetchSnapshot();
+              }}
+            >
+              ${choice.label}
+            </button>`
+        )}
       </div>
     `;
   }
@@ -664,19 +883,20 @@ export function createCompareView(root, options = {}) {
             workspace_choices,
             (next) => onFilterChange('root_dir', next)
           )}
+          ${pickTemplate('orchestrators', '오케스트레이터')}
+          ${pickTemplate('reviewers', '리뷰어')}
           ${selectTemplate(
             '정렬',
             sort,
-            [
-              { value: 'sessions', label: '세션 수' },
-              { value: 'landing', label: '착지율' },
-              { value: 'problem', label: '문제율' },
-              { value: 'duration', label: '평균 시간' },
-              { value: 'cost', label: '평균 비용' }
-            ],
+            sortColumns()
+              .filter((column) => column.key !== 'name')
+              .map((column) => ({
+                value: column.key,
+                label: column.sort_label
+              })),
             (next) => {
               sort = next;
-              descending = next === 'sessions' || next === 'landing';
+              descending = DESCENDING_FIRST.includes(next);
               doRender();
             }
           )}
@@ -701,15 +921,25 @@ export function createCompareView(root, options = {}) {
    */
   function groupCardTemplate(group, parent = null) {
     const open = expanded.has(group.key);
-    const ids = new Set(group.attempt_ids || []);
-    const rows = model.rows.filter((row) => ids.has(row.attempt_id));
-    const compositions = group.compositions || [];
-    let composition = compositions[0]?.composition || '';
-    if (compositions.length > 1) {
-      composition += ` 외 ${compositions.length - 1}`;
-    }
-    const unknown = group.name.includes('리프 설정 모름');
+    const by_key = new Map(model.tasks.map((task) => [task.key, task]));
+    // A task sits in one child row; while that child is open it lists the
+    // task, so the parent leaves it out to keep one row per task (§3.1).
+    const shown_below = new Set(
+      open
+        ? (group.children || [])
+            .filter((/** @type {any} */ child) => expanded.has(child.key))
+            .flatMap((/** @type {any} */ child) => child.task_keys || [])
+        : []
+    );
+    const tasks = (group.task_keys || [])
+      .filter((/** @type {string} */ key) => !shown_below.has(key))
+      .map((/** @type {string} */ key) => by_key.get(key))
+      .filter(Boolean);
     const unobserved = group.name.includes('관측 기록 없음');
+    const span = formatDateSpan(
+      group.first_finished_at,
+      group.last_finished_at
+    );
     return html`<article
       class="cmp-card cmp-table-row ${open
         ? 'is-open'
@@ -723,78 +953,112 @@ export function createCompareView(root, options = {}) {
         ${group.small_sample
           ? html`<span class="ui-chip">표본 적음</span>`
           : null}
-        ${unknown || unobserved
-          ? html`<span class="ui-chip cmp-unknown"
-              >${unknown ? '프리셋 기록 없음' : '실행 기록 없음'}</span
-            >`
+        ${unobserved
+          ? html`<span class="ui-chip cmp-unknown">실행 기록 없음</span>`
           : null}
-        ${group.aliases?.length
+        ${group.reviewers?.length
           ? html`<div class="cmp-composition">
-              ${group.aliases
-                .map((/** @type {any} */ item) => `${item.name} ${item.count}`)
-                .join(' · ')}
-            </div>`
-          : null}
-        ${group.actual_leaves?.length
-          ? html`<div class="cmp-composition">
-              실제 리프
-              ${group.actual_leaves
+              리뷰어
+              ${group.reviewers
                 .map((/** @type {any} */ item) => `${item.name} ${item.count}`)
                 .join(' · ')}
             </div>`
           : null}
       </header>
-      ${composition && !group.actual_leaves
-        ? html`<div
-            class="cmp-composition"
-            title=${compositions
-              .map(
-                (/** @type {any} */ item) =>
-                  `${item.composition} ${item.count}건`
-              )
-              .join('\n')}
-          >
-            ${composition}
-          </div>`
-        : null}
       <div class="cmp-card__count">
-        세션 ${group.n}<small>이슈 ${group.issue_count}</small>
+        작업 ${group.n}<small
+          >세션 ${group.session_count ?? 0}${span ? ` · ${span}` : ''}</small
+        >
       </div>
-      <div class="cmp-kpis">${metricsTemplate(group, false, parent)}</div>
-      ${group_by === 'impl_actor'
-        ? html`<div class="cmp-extra">
-            리프를 고른 방식<br />자동 ${group.leaf_modes?.auto ?? 0} · 고정
-            ${group.leaf_modes?.fixed ?? 0} · 모름
-            ${group.leaf_modes?.unknown ?? 0}
-          </div>`
-        : null}
-      ${group_by === 'reviewer'
-        ? html`<div class="cmp-extra">
-            리뷰 라운드<br />${group.review_rounds_mean?.toFixed(1) ??
-            EMPTY_CELL}
-          </div>`
-        : null}
+      <div class="cmp-kpis">${metricsTemplate(group, parent)}</div>
       <button
         type="button"
         class="op-btn cmp-expand"
         aria-expanded=${open}
         @click=${() => toggleGroup(group.key)}
       >
-        세션 ${group.n}건 ${open ? '접기 ▴' : '보기 ▾'}
+        작업 ${group.n}건 ${open ? '접기 ▴' : '보기 ▾'}
       </button>
-      ${open
-        ? html`<div class="cmp-sessions">
-            ${rows.map((row) => attemptRowTemplate(row))}
-          </div>`
-        : null}
-      ${(group_by === 'setting' || open) && group.children?.length
+      ${open && group.children?.length
         ? html`<div class="cmp-children">
             ${sortedUnits(group.children).map((/** @type {any} */ child) =>
               groupCardTemplate(child, group)
             )}
           </div>`
         : null}
+      ${open && tasks.length > 0
+        ? html`<div class="cmp-tasks">
+            ${tasks.map((/** @type {any} */ task) =>
+              taskRowTemplate(task, group.key)
+            )}
+          </div>`
+        : null}
     </article>`;
+  }
+
+  /**
+   * One task (Bead) of an open group (§3.5). Pressing the row lists the
+   * task's sessions in the session row shape; the expansion is kept per unit
+   * because a task sits under both its group and its child row.
+   *
+   * @param {any} task
+   * @param {string} unit_key
+   */
+  function taskRowTemplate(task, unit_key) {
+    const key = `task:${unit_key}:${task.key}`;
+    const open = expanded.has(key);
+    const coverage = task.first_review?.coverage ?? null;
+    return html`<div
+      class="cmp-task ${open ? 'is-open' : ''}"
+      data-task-key=${task.key}
+    >
+      <button
+        type="button"
+        class="op-btn op-btn--ghost cmp-task__head"
+        aria-expanded=${open}
+        @click=${() => toggleGroup(key)}
+      >
+        <span
+          class="cmp-dot cmp-dot--${outcomeDotKind(task)}"
+          aria-hidden="true"
+        ></span>
+        <span
+          class="cmp-task__title"
+          title=${`${task.bead_id} ${task.title || ''}`}
+          ><span class="cmp-issue-id">${task.bead_id}</span>${task.title ||
+          ''}</span
+        >
+        <span class="cmp-task__outcome">${formatOutcomeText(task)}</span>
+        <span class="cmp-task__sessions"
+          >세션 ${task.session_count ?? task.sessions?.length ?? 0}
+          ${open ? '▴' : '▾'}</span
+        >
+        <span class="cmp-task__reviewer"
+          >리뷰어 ${task.reviewer || EMPTY_CELL}</span
+        >
+        <span class="cmp-task__first"
+          >첫 리뷰 ${formatFirstReview(task.first_review)}</span
+        >
+        ${coverage
+          ? html`<span class="cmp-task__coverage"
+              >${formatCoverage(coverage)}</span
+            >`
+          : null}
+        <span class="cmp-task__time">${formatDuration(task.duration_ms)}</span>
+        <span
+          class="cmp-task__cost"
+          title=${costTooltipLines(task.usage || null).join('\n')}
+          >${formatPrice(task.usage)}</span
+        >
+      </button>
+      ${open
+        ? html`<div class="cmp-sessions">
+            ${(task.sessions || []).map((/** @type {any} */ row) =>
+              attemptRowTemplate(row)
+            )}
+          </div>`
+        : null}
+    </div>`;
   }
 
   /** @param {any} row */
@@ -952,34 +1216,35 @@ export function createCompareView(root, options = {}) {
   ) {
     const best_label = /** @type {Record<string, string>} */ ({
       landing: '최고',
+      first_review: '최고',
+      coverage: '최고',
       problem: '최소',
       duration: '최단',
       cost: '최저'
     })[metric];
     const is_best = Boolean(best_label && best.includes(metric));
     /** @param {any} item */
-    const metricValue = (item) =>
-      metric === 'landing'
-        ? item?.landing_rate
-        : metric === 'problem'
-          ? item?.problem_rate
-          : metric === 'duration'
-            ? item?.duration_ms?.mean
-            : item?.cost_usd?.mean;
-    const raw = metricValue(group);
+    const valueOf = (item) => metricValue(item, metric);
+    const raw = valueOf(group);
     const visible_units = model.groups.flatMap((item) => [
       item,
-      ...(group_by === 'setting' || expanded.has(item.key)
-        ? item.children || []
-        : [])
+      ...(expanded.has(item.key) ? item.children || [] : [])
     ]);
-    const max = ['landing', 'problem'].includes(metric)
+    const max = RATE_METRICS.includes(metric)
       ? 1
       : Math.max(
-          ...visible_units.map(metricValue).filter((value) => value != null),
+          ...visible_units.map(valueOf).filter((value) => value != null),
           raw || 0
         );
-    const baseline = metricValue(model.summary);
+    // An inferred first-review rate is shown as a value only: no tick or
+    // delta compares it with another unit (§4.3).
+    /** @param {any} item */
+    const comparable = (item) =>
+      metric !== 'first_review' || !(item?.first_review?.inferred > 0);
+    const baseline =
+      comparable(group) && comparable(model.summary)
+        ? valueOf(model.summary)
+        : null;
     const width =
       raw == null || !max
         ? null
@@ -995,10 +1260,12 @@ export function createCompareView(root, options = {}) {
       (sum, key) => sum + (group?.problems?.[key] || 0),
       0
     );
-    const difference =
-      parent && raw != null && metricValue(parent) != null
-        ? raw - metricValue(parent)
+    const parent_value =
+      parent && comparable(group) && comparable(parent)
+        ? valueOf(parent)
         : null;
+    const difference =
+      raw != null && parent_value != null ? raw - parent_value : null;
     return html`<div
       class="cmp-kpi ${is_best ? 'is-best' : ''}"
       data-metric=${metric}
@@ -1012,7 +1279,7 @@ export function createCompareView(root, options = {}) {
       <div class="cmp-kpi__note">${note}</div>
       ${difference !== null
         ? html`<small
-            class=${`cmp-delta ${(metric === 'landing' ? difference > 0 : difference < 0) ? 'is-better' : difference === 0 ? '' : 'is-worse'}`}
+            class=${`cmp-delta ${(HIGHER_BETTER.includes(metric) ? difference > 0 : difference < 0) ? 'is-better' : difference === 0 ? '' : 'is-worse'}`}
             >${difference < 0 ? '−' : difference > 0 ? '+' : ''}${metric ===
             'cost'
               ? formatCostMedian(Math.abs(difference))
@@ -1025,7 +1292,7 @@ export function createCompareView(root, options = {}) {
         ? html`<div
             class="cmp-bar"
             title=${metric === 'problem'
-              ? `${problem_keys.map((key) => `${PROBLEM_LABELS[key]} ${group?.problems?.[key] || 0}건`).join(' · ')} · 한 세션이 여러 종류에 걸릴 수 있음`
+              ? `${problem_keys.map((key) => `${PROBLEM_LABELS[key]} ${group?.problems?.[key] || 0}건`).join(' · ')} · 한 작업이 여러 종류에 걸릴 수 있음`
               : '세로 눈금: 선택한 작업 종류의 평균'}
           >
             <span
@@ -1052,33 +1319,66 @@ export function createCompareView(root, options = {}) {
   }
 
   /**
+   * The KPI tiles of one group or child row; the quality tiles follow the
+   * table's column visibility (§3.4).
+   *
    * @param {any} group
-   * @param {boolean} [summary]
    * @param {any} [parent]
    */
-  function metricsTemplate(group, summary = false, parent = null) {
-    const best = summary ? [] : group.best || [];
+  function metricsTemplate(group, parent = null) {
+    const best = group.best || [];
     const cost = group.cost_usd;
+    const quality = qualityColumns(model.groups);
+    const first_review = group.first_review;
+    const coverage = group.coverage;
     return html`
       ${metricTemplate(
         'landing',
         '착지율',
         formatRate(group.landing_rate),
-        `${group.landed}/${group.judged}${summary ? '' : ` · 진행 중 ${group.in_flight}`}`,
+        `${group.landed}/${group.judged} · 진행 중 ${group.in_flight}`,
         best,
-        summary ? null : group.landing_rate,
+        group.landing_rate,
         group,
         parent
       )}
+      ${quality.first_review
+        ? metricTemplate(
+            'first_review',
+            '첫 리뷰',
+            (first_review?.sample ?? 0) > 0
+              ? formatRate(first_review.rate)
+              : EMPTY_CELL,
+            firstReviewNote(first_review),
+            best,
+            (first_review?.sample ?? 0) > 0 ? first_review.rate : null,
+            group,
+            parent
+          )
+        : nothing}
+      ${quality.coverage
+        ? metricTemplate(
+            'coverage',
+            '스펙 충족',
+            (coverage?.sample ?? 0) > 0
+              ? formatRate(coverage.rate)
+              : EMPTY_CELL,
+            coverageNote(coverage),
+            best,
+            (coverage?.sample ?? 0) > 0 ? coverage.rate : null,
+            group,
+            parent
+          )
+        : nothing}
       ${metricTemplate(
         'problem',
-        '문제 세션',
+        '문제 작업',
         formatRate(group.problem_rate),
         html`${group.problem_count}/${group.n}${!model.criteria.is_default
           ? html`<span class="cmp-note">· 기준 조정됨</span>`
           : null}`,
         best,
-        summary ? null : group.problem_rate,
+        group.problem_rate,
         group,
         parent
       )}
@@ -1096,7 +1396,7 @@ export function createCompareView(root, options = {}) {
         'cost',
         '평균 비용',
         formatCostMedian(cost?.mean),
-        `중앙값 ${formatCostMedian(cost?.median)} · ${costSampleNote(cost)}${!summary && cost?.partial_count > 0 ? ` · 부분 ${cost.partial_count}` : ''}`,
+        `중앙값 ${formatCostMedian(cost?.median)} · ${costSampleNote(cost)}${cost?.partial_count > 0 ? ` · 부분 ${cost.partial_count}` : ''}`,
         best,
         null,
         group,
@@ -1131,7 +1431,7 @@ export function createCompareView(root, options = {}) {
       if (Boolean(left.small_sample) !== Boolean(right.small_sample)) {
         return left.small_sample ? 1 : -1;
       }
-      if (sort === 'sessions') {
+      if (sort === 'tasks') {
         return compareMetric(left.n, right.n, descending);
       }
       if (sort === 'name') {
@@ -1139,20 +1439,10 @@ export function createCompareView(root, options = {}) {
           ? right.name.localeCompare(left.name)
           : left.name.localeCompare(right.name);
       }
-      if (sort === 'problem') {
-        return compareMetric(left.problem_rate, right.problem_rate, descending);
-      }
-      if (sort === 'duration') {
+      if (sort !== 'landing') {
         return compareMetric(
-          left.duration_ms?.mean,
-          right.duration_ms?.mean,
-          descending
-        );
-      }
-      if (sort === 'cost') {
-        return compareMetric(
-          left.cost_usd?.mean,
-          right.cost_usd?.mean,
+          metricValue(left, sort),
+          metricValue(right, sort),
           descending
         );
       }
@@ -1187,35 +1477,23 @@ export function createCompareView(root, options = {}) {
         종류를 바꿔 보세요.
       </div>`;
     }
+    const quality = qualityColumns(model.groups);
     return html`
-      ${model.groups
-        .flatMap((group) =>
-          group_by === 'setting' && group.children?.length
-            ? group.children
-            : [group]
-        )
-        .some((/** @type {any} */ unit) => unit.eligible)
+      ${model.groups.some((/** @type {any} */ unit) => unit.eligible)
         ? null
         : html`<p class="cmp-empty">
-            표본이 5건 이상이고 설정·실행 기록이 있는 비교 단위가 없습니다. 아래
-            기록은 순위에서 제외했습니다.
+            표본이 5건 이상이고 실행 기록이 있는 그룹이 없습니다. 아래 기록은
+            순위에서 제외했습니다.
           </p>`}
       <section
-        class="cmp-grid ${['impl_actor', 'reviewer'].includes(group_by)
-          ? 'has-extra'
-          : ''}"
+        class="cmp-grid${quality.first_review
+          ? ' has-first-review'
+          : ''}${quality.coverage ? ' has-coverage' : ''}"
         role="table"
         aria-label="그룹별 비교"
       >
         <div class="cmp-table-head">
-          ${[
-            { key: 'name', label: '이름' },
-            { key: 'sessions', label: '세션' },
-            { key: 'landing', label: '착지율' },
-            { key: 'problem', label: '문제 세션' },
-            { key: 'duration', label: '평균 시간' },
-            { key: 'cost', label: '평균 비용' }
-          ].map(
+          ${sortColumns().map(
             (column) =>
               html`<button
                 class="op-btn op-btn--ghost"
@@ -1225,7 +1503,7 @@ export function createCompareView(root, options = {}) {
                   descending =
                     sort === column.key
                       ? !descending
-                      : column.key === 'sessions' || column.key === 'landing';
+                      : DESCENDING_FIRST.includes(column.key);
                   sort = column.key;
                   doRender();
                 }}
@@ -1237,11 +1515,6 @@ export function createCompareView(root, options = {}) {
                   : ''}
               </button>`
           )}
-          ${group_by === 'impl_actor'
-            ? html`<span>리프를 고른 방식</span>`
-            : group_by === 'reviewer'
-              ? html`<span>리뷰 라운드</span>`
-              : null}
         </div>
         ${sortedUnits(model.groups).map((group) => groupCardTemplate(group))}
       </section>
@@ -1271,8 +1544,8 @@ export function createCompareView(root, options = {}) {
         <header class="cmp-head">
           <h2 class="cmp-title">실행 설정 비교</h2>
           <span class="cmp-head__summary"
-            >${range_label} · ${workspace_label} · 세션 ${summary?.n ?? 0}건 ·
-            이슈 ${summary?.issue_count ?? 0}건</span
+            >${range_label} · ${workspace_label} · 작업 ${summary?.n ?? 0}건 ·
+            세션 ${summary?.session_count ?? 0}건</span
           >
         </header>
         ${filtersTemplate()}
@@ -1287,12 +1560,6 @@ export function createCompareView(root, options = {}) {
                 aria-pressed=${work_type === choice.key}
                 @click=${() => {
                   work_type = choice.key;
-                  if (
-                    work_type === 'quick_fix' &&
-                    !['setting', 'reviewer'].includes(group_by)
-                  ) {
-                    group_by = 'setting';
-                  }
                   try {
                     localStorage.setItem(WORK_TYPE_STORAGE_KEY, work_type);
                   } catch {
@@ -1307,10 +1574,10 @@ export function createCompareView(root, options = {}) {
         </div>
         ${summary
           ? html`<p class="cmp-baseline">
-              ${work_type === 'quick_fix' ? 'quick fix' : '일반 작업'} 세션
-              ${summary.n}건 · 이슈 ${summary.issue_count}건 · 진행 중
+              ${work_type === 'quick_fix' ? 'quick fix' : '일반 작업'} 작업
+              ${summary.n}건 · 세션 ${summary.session_count ?? 0}건 · 진행 중
               ${summary.in_flight}건. 착지율
-              ${formatRate(summary.landing_rate)}, 문제 세션
+              ${formatRate(summary.landing_rate)}, 문제 작업
               ${formatRate(summary.problem_rate)}, 평균 시간
               ${formatDuration(summary.duration_ms?.mean)}(중앙값
               ${formatDuration(summary.duration_ms?.median)}), 평균 비용
@@ -1321,13 +1588,9 @@ export function createCompareView(root, options = {}) {
           : null}
         ${groupByTemplate()}
         <p class="cmp-view-description">
-          ${group_by === 'setting'
-            ? '오케스트레이터와 구현 리프 설정이 같은 세션을 묶고, 리뷰어 차이를 아래에 표시합니다.'
-            : group_by === 'orchestration'
-              ? '전체 작업을 조율한 모델과 강도로 묶습니다.'
-              : group_by === 'impl_actor'
-                ? '실제로 구현을 맡은 리프 모델로 묶습니다.'
-                : '실제로 구현 리뷰를 맡은 모델과 강도로 묶습니다.'}
+          ${group_by === 'preset'
+            ? '작업에 기록된 프리셋으로 묶고, 구현 모델이 둘 이상이면 펼쳐서 모델별로 봅니다.'
+            : '오케스트레이터와 실제 구현 모델로 작업을 묶고, 강도 조합이 둘 이상이면 펼쳐서 조합별로 봅니다.'}
         </p>
         ${summary
           ? html`<section class="cmp-findings" aria-label="눈여겨볼 차이">
@@ -1341,12 +1604,13 @@ export function createCompareView(root, options = {}) {
           : null}
         ${model.warnings.includes('preset_store_unreadable')
           ? html`<div class="cmp-warning">
-              프리셋 저장소를 읽지 못해 프리셋 대조를 건너뛰었습니다
+              프리셋 저장소를 읽지 못해 모든 작업을 프리셋 기록 없음으로
+              묶었습니다
             </div>`
           : null}
         ${bodyTemplate()}
         <p class="cmp-legend">
-          초록 칸은 표본이 충분한 비교 단위 중 유일한 최고 값입니다.
+          초록 칸은 표본이 충분한 그룹 중 유일한 최고 값입니다.
           ${PROBLEM_KEYS.filter((key) => model.criteria.effective[key]?.on).map(
             (key) =>
               html`<span class="cmp-legend__item"
@@ -1364,40 +1628,55 @@ export function createCompareView(root, options = {}) {
         <details class="cmp-glossary">
           <summary>용어 설명</summary>
           <dl>
+            <dt>작업</dt>
+            <dd>Bead 하나입니다. 세션이 여럿이어도 한 줄로 셉니다.</dd>
+            <dt>세션</dt>
+            <dd>작업을 위해 한 번 실행한 Worker 시도입니다.</dd>
             <dt>오케스트레이터</dt>
-            <dd>전체 작업을 조율한 모델입니다(이전 이름: 오케스트레이션).</dd>
-            <dt>구현 리프</dt>
-            <dd>구현을 위임받은 모델입니다(이전 이름: 구현 실행자).</dd>
-            <dt>리프 자동 / 고정</dt>
-            <dd>
-              자동은 작업에 맞춰 모델을 고르고, 고정은 설정한 모델을 씁니다.
-            </dd>
+            <dd>전체 작업을 조율한 모델입니다.</dd>
+            <dt>구현 모델</dt>
+            <dd>구현을 위임받아 실제로 구현한 모델입니다.</dd>
             <dt>직접 구현</dt>
-            <dd>리프 없이 오케스트레이터가 구현했습니다(이전 이름: main).</dd>
+            <dd>구현 위임 없이 오케스트레이터가 직접 구현했습니다.</dd>
             <dt>auto 묶음</dt>
             <dd>
-              여러 리프 모델을 쓴 세션은 claude auto·codex auto·모든 런타임
+              여러 구현 모델을 쓴 작업은 claude auto·codex auto·모든 런타임
               auto로 묶습니다.
             </dd>
             <dt>관측 기록 없음</dt>
             <dd>
-              실행 레그가 남지 않아 실제 모델을 알 수 없습니다. 실행자가
+              실행 레그가 남지 않아 실제 모델을 알 수 없습니다. 구현자가
               없었다는 뜻은 아닙니다.
             </dd>
-            <dt>추정 / 설정 모름</dt>
+            <dt>첫 리뷰</dt>
             <dd>
-              추정은 프리셋의 지금 설정을 참고한 값입니다. 당시 설정과 다를 수
-              있습니다. 설정 모름은 참고할 기록도 없는 경우입니다.
+              구현 리뷰 첫 라운드의 판정입니다. 바로 통과율은 첫 리뷰에서 통과한
+              작업 ÷ 판정 표본입니다. 첫 리뷰 기록이 없는 작업의 판정은 최신
+              라운드 기록과 영수증으로 추정한 값이며 추정 건수로 따로 보입니다.
             </dd>
+            <dt>판정 모름</dt>
+            <dd>
+              리뷰 기록은 있지만 첫 리뷰 판정을 알 수 없는 작업입니다. 판정
+              표본에 넣지 않고 건수로만 보입니다.
+            </dd>
+            <dt>스펙 충족</dt>
+            <dd>
+              첫 리뷰가 스펙 항목을 대조한 결과입니다. 충족률은 충족 ÷ 전체
+              항목이고, 첫 리뷰 기록이 있는 작업만 표본입니다.
+            </dd>
+            <dt>리뷰어 미확인</dt>
+            <dd>리뷰 통계는 남았지만 리뷰한 모델을 알 수 없습니다.</dd>
+            <dt>리뷰 기록 없음</dt>
+            <dd>리뷰 레그·첫 리뷰 기록·영수증·리뷰 통계가 모두 없습니다.</dd>
             <dt>착지</dt>
             <dd>작업이 머지·push 또는 변경 없는 종결로 끝났습니다.</dd>
-            <dt>문제 세션</dt>
+            <dt>문제 작업</dt>
             <dd>
-              켜 둔 문제 기준에 하나라도 걸린 세션입니다. 한 세션이 여러 종류에
+              켜 둔 문제 기준에 하나라도 걸린 작업입니다. 한 작업이 여러 종류에
               걸릴 수 있습니다.
             </dd>
             <dt>표본 적음</dt>
-            <dd>세션이 5건 미만이라 순위에서 뺍니다.</dd>
+            <dd>작업이 5건 미만이라 순위에서 뺍니다.</dd>
           </dl>
         </details>
       </div>

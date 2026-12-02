@@ -2,9 +2,12 @@ import { describe, expect, test } from 'vitest';
 import {
   EMPTY_CELL,
   formatCostMedian,
+  formatCoverage,
   formatCriteriaLegend,
+  formatDateSpan,
   formatDuration,
   formatFactorChip,
+  formatFirstReview,
   formatOutcomeText,
   formatPrice,
   formatRate,
@@ -156,5 +159,52 @@ describe('views/compare/format', () => {
     expect(formatRate(null)).toBe(EMPTY_CELL);
     expect(formatCostMedian(1.5)).toBe('$1.50');
     expect(formatCostMedian(null)).toBe(EMPTY_CELL);
+  });
+
+  test('writes the findings beside a recorded first-review verdict', () => {
+    const first_review = {
+      verdict: 'revise',
+      source: 'record',
+      blocking: 2,
+      minor: 1
+    };
+
+    const text = formatFirstReview(first_review);
+
+    expect(text).toBe('반려 · 차단 2 · 경미 1');
+  });
+
+  test.each([
+    [{ verdict: 'pass', source: 'inferred' }, '통과'],
+    [{ verdict: 'unknown', source: 'inferred' }, '판정 모름'],
+    [null, EMPTY_CELL]
+  ])(
+    'writes an inferred or missing first review %o as %s',
+    (value, expected) => {
+      const text = formatFirstReview(value);
+
+      expect(text).toBe(expected);
+    }
+  );
+
+  test('writes the spec coverage counts of a task', () => {
+    const text = formatCoverage({ met: 14, partial: 1, missing: 1 });
+
+    expect(text).toBe('충족 14 · 부분 1 · 누락 1');
+  });
+
+  test('draws an empty coverage cell without a comparison', () => {
+    const text = formatCoverage(null);
+
+    expect(text).toBe(EMPTY_CELL);
+  });
+
+  test('writes the finish span of a group as month-day', () => {
+    const text = formatDateSpan(
+      Date.parse('2026-10-01T12:00:00Z'),
+      Date.parse('2026-10-10T12:00:00Z')
+    );
+
+    expect(text).toBe('10-01~10-10');
   });
 });
