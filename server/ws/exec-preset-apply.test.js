@@ -9,6 +9,7 @@ import {
   QUICK_FIX_PRESET_KEYS
 } from '../worker/exec-enums.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
+import { execPresetsFilePath } from '../worker/state-paths.js';
 
 /** The two chip keys every editor apply unsets in the same argv (design 4.4). */
 const CHIP_KEY_UNSETS = [
@@ -571,6 +572,181 @@ describe('global preset identity recording', () => {
       );
     }
   );
+});
+
+describe('preset updates with keep_applied_records', () => {
+  const workspaces = ['/workspace', '/other-repo'];
+
+  /** @param {'general'|'quick_fix'} [applies_to] */
+  function appliedUpdateFixture(applies_to = 'general') {
+    const { ws, sent } = fakeWs();
+    const preset_id = seedPreset(
+      ws,
+      sent,
+      { impl_runtime: 'codex' },
+      applies_to
+    );
+    const current = getWorkerRuntime().execPresetCoordinator.snapshot();
+    const store = getWorkerRuntime().queueStore;
+    const field =
+      applies_to === 'general'
+        ? 'applied_exec_preset'
+        : 'applied_quick_fix_preset';
+    const record = {
+      id: preset_id,
+      name: '프리셋',
+      revision: current.revision,
+      applied_at: 10
+    };
+    for (const workspace of workspaces) {
+      const result = store.setOrchestrationDefaults(workspace, {
+        expected_revision: 0,
+        values: { orchestration_model: 'sol' },
+        [field]: record
+      });
+      expect(result.ok).toBe(true);
+    }
+    const queues = workspaces.map((workspace) => store.snapshot(workspace));
+    const req = {
+      id: 'update',
+      type: /** @type {const} */ ('impl-preset-update'),
+      payload: {
+        id: preset_id,
+        expected_revision: current.revision,
+        name: '프리셋',
+        settings: { impl_runtime: 'claude' },
+        keep_applied_records: true
+      }
+    };
+    return { ws, sent, current, store, queues, req };
+  }
+
+  test.each(/** @type {const} */ (['general', 'quick_fix']))(
+    'preserves applied records in both workspaces when saving %s preset settings',
+    (applies_to) => {
+      const { ws, sent, current, store, queues, req } =
+        appliedUpdateFixture(applies_to);
+      handleSubscribeImplPresets(ws, {
+        id: 'sub',
+        type: 'subscribe-impl-presets',
+        payload: { id: 'client-1' }
+      });
+      const clearAppliedExecPreset = vi.spyOn(store, 'clearAppliedExecPreset');
+      const snapshot = vi.spyOn(store, 'snapshot');
+
+      handleImplPresetUpdate(ws, req);
+
+      const updated = {
+        ...current,
+        revision: current.revision + 1,
+        presets: [{ ...current.presets[0], settings: req.payload.settings }]
+      };
+      expect(sent.at(-2)).toMatchObject({
+        id: req.id,
+        ok: true,
+        payload: { applied: true, conflict: false, ...updated }
+      });
+      expect(sent.at(-1)).toMatchObject({
+        type: 'impl-presets-snapshot',
+        payload: updated
+      });
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(clearAppliedExecPreset).not.toHaveBeenCalled();
+      expect(fanoutWorkerQueue).not.toHaveBeenCalled();
+      expect(workspaces.map((workspace) => store.snapshot(workspace))).toEqual(
+        queues
+      );
+    }
+  );
+
+  test('rejects a different name even when trimming would match', () => {
+    const { ws, sent, current, store, queues, req } = appliedUpdateFixture();
+    req.payload.name = ` ${req.payload.name} `;
+
+    handleImplPresetUpdate(ws, req);
+
+    expect(sent.at(-1).payload).toEqual({
+      applied: false,
+      conflict: false,
+      reason: 'invalid',
+      ...current
+    });
+    expect(getWorkerRuntime().execPresetCoordinator.snapshot()).toEqual(
+      current
+    );
+    expect(workspaces.map((workspace) => store.snapshot(workspace))).toEqual(
+      queues
+    );
+    expect(fanoutWorkerQueue).not.toHaveBeenCalled();
+  });
+
+  test('clears applied records in both workspaces when the flag is false', () => {
+    const { ws, sent, store, queues, req } = appliedUpdateFixture();
+    req.payload.keep_applied_records = false;
+
+    handleImplPresetUpdate(ws, req);
+
+    expect(sent.at(-1).payload.applied).toBe(true);
+    for (const [index, workspace] of workspaces.entries()) {
+      const queue = store.snapshot(workspace);
+      expect(queue).toMatchObject({
+        revision: queues[index].revision + 1,
+        applied_exec_preset: null
+      });
+      expect(fanoutWorkerQueue).toHaveBeenCalledWith(workspace, queue);
+    }
+  });
+
+  test.each(['true', 1, null])(
+    'rejects a %j flag before judging a stale revision',
+    (flag) => {
+      const { ws, sent, current, store, queues, req } = appliedUpdateFixture();
+      const file_path = execPresetsFilePath();
+      const saved = fs.readFileSync(file_path, 'utf8');
+
+      handleImplPresetUpdate(ws, {
+        ...req,
+        payload: {
+          ...req.payload,
+          expected_revision: current.revision - 1,
+          keep_applied_records: flag
+        }
+      });
+
+      expect(sent.at(-1).payload).toEqual({
+        applied: false,
+        conflict: false,
+        reason: 'invalid',
+        ...current
+      });
+      expect(fs.readFileSync(file_path, 'utf8')).toBe(saved);
+      expect(workspaces.map((workspace) => store.snapshot(workspace))).toEqual(
+        queues
+      );
+      expect(fanoutWorkerQueue).not.toHaveBeenCalled();
+    }
+  );
+
+  test('reports a stale revision before rejecting a different name', () => {
+    const { ws, sent, current, store, queues, req } = appliedUpdateFixture();
+    const file_path = execPresetsFilePath();
+    const saved = fs.readFileSync(file_path, 'utf8');
+    req.payload.expected_revision = current.revision - 1;
+    req.payload.name = 'Renamed';
+
+    handleImplPresetUpdate(ws, req);
+
+    expect(sent.at(-1).payload).toEqual({
+      applied: false,
+      conflict: true,
+      ...current
+    });
+    expect(fs.readFileSync(file_path, 'utf8')).toBe(saved);
+    expect(workspaces.map((workspace) => store.snapshot(workspace))).toEqual(
+      queues
+    );
+    expect(fanoutWorkerQueue).not.toHaveBeenCalled();
+  });
 });
 
 describe('retired 12-key preset protocol', () => {

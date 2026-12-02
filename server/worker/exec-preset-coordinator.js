@@ -844,12 +844,15 @@ export function createExecPresetCoordinator(options) {
     create(input) {
       return annotated(presetStore.create(input));
     },
-    /** @param {{ expected_revision: number, id: string, name: string, settings: Record<string, string> }} input */
+    /** @param {{ expected_revision: number, id: string, name: string, settings: Record<string, string>, keep_applied_records?: boolean }} input */
     update(input) {
+      const flag_invalid =
+        Object.hasOwn(input, 'keep_applied_records') &&
+        typeof input.keep_applied_records !== 'boolean';
       const visible = snapshot().presets.some(
         (preset) => preset.id === input.id
       );
-      if (!visible) {
+      if (flag_invalid || !visible) {
         return {
           applied: false,
           conflict: false,
