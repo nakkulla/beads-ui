@@ -23,17 +23,17 @@ Bead: UI-d5brx · 계약: dotfiles-fuov2 (선행) · 형제: UI-mpuol (선행)
 
 ## 2. 검증된 전제
 
-- 구현 attempt 실패의 정산은 한 함수가 범주별로 가른다 — server/worker/scheduler.js:7418 (`settleFailureTier`)
+- 구현 attempt 실패의 정산은 한 함수가 범주별로 가른다 — server/worker/scheduler.js:7435 (`settleFailureTier`)
 - 환경성 실패의 재시도 횟수는 3이다 — server/worker/failure-class.js:106
-- 개별 실패는 알림·타임라인·Bead 댓글을 남기고 실패로 끝난다. 예외가 둘 있다: 배포 조건 대기는 기한 전에 알리지 않고, 대상이 이미 사라진 실패에는 댓글을 남기지 않는다 — server/worker/scheduler.js:7748, server/worker/scheduler.js:7768, server/worker/scheduler.js:7795
-- quick_fix 착지·배포 실패와 배포 조건 대기도 같은 실패 정산으로 넘어간다 — server/worker/scheduler.js:9942
-- 실패 타일의 조작은 슬롯 1의 `↻ 이어하기`·폐기다 — docs/adr/UI-6i6ws-pre-merge-verify-click-rerun.md:740, docs/adr/UI-6i6ws-pre-merge-verify-click-rerun.md:1877
-- 재개는 기록된 attempt에서 자식 attempt를 만든다. 기본 방식(`auto`)은 현재 설정을 읽고, 기록된 대화가 없으면 새 세션으로 대체한다. `prior_attempt` 방식은 기록된 세션을 잇지 못하면 실패를 기록하고 멈춘다 — server/worker/scheduler.js:23493, server/worker/scheduler.js:23118, server/worker/scheduler.js:8623
-- 재개의 자식 attempt는 먼저 기록되고 프로세스 정보는 실제 기동 뒤에 채워진다 — server/worker/scheduler.js:23862, server/worker/scheduler.js:18796, server/worker/scheduler.js:18851
-- 선행 미충족으로 끝난 attempt는 `waiting`이 되고 선행이 닫히면 작업이 이어진다. 보존할 고유 변경이 있고 워크트리가 그대로면 같은 세션을 잇고, 깨끗한 워크트리면 새 실행으로 간다 — server/worker/scheduler.js:7922, server/worker/scheduler.js:16878, docs/adr/UI-6i6ws-pre-merge-verify-click-rerun.md:1936
-- 같은 진행 키가 두 번 되풀이되면 `no_progress`로 승격해 사람 대화로 간다 — server/worker/scheduler.js:7330
-- 세션 레인 attempt는 창이 닫혀 끝나면 결과 줄이 없을 때 `session_exited`, 실패 결과 줄을 남겼을 때 `session_failed:reported_failure`로 정산된다 — server/worker/scheduler.js:10533, server/worker/scheduler.js:10941, app/views/worker/tile-resolve.js:627
-- 환경 사다리의 재시도 대기 타일은 `[지금 재시도]`를 그리고, 그 버튼은 사다리의 단을 당긴다. 대기 종류 라벨은 슬롯 1의 대기 판정 배지 하나에 실린다 — app/views/worker/running-grid.js:2139, server/worker/scheduler.js:27051, docs/superpowers/specs/2026-08-25-card-header-grammar-unify-design.md:550
+- 개별 실패는 알림·타임라인·Bead 댓글을 남기고 실패로 끝난다. 예외가 둘 있다: 배포 조건 대기는 기한 전에 알리지 않고, 대상이 이미 사라진 실패에는 댓글을 남기지 않는다 — server/worker/scheduler.js:7765, server/worker/scheduler.js:7785, server/worker/scheduler.js:7812
+- quick_fix 착지·배포 실패와 배포 조건 대기도 같은 실패 정산으로 넘어간다 — server/worker/scheduler.js:9992
+- 실패 타일의 조작은 슬롯 1의 `↻ 이어하기`·폐기다 — docs/adr/UI-mpuol-session-pr-intent-and-verify-repair.md:771, docs/adr/UI-mpuol-session-pr-intent-and-verify-repair.md:1908
+- 재개는 기록된 attempt에서 자식 attempt를 만든다. 기본 방식(`auto`)은 현재 설정을 읽고, 기록된 대화가 없으면 새 세션으로 대체한다. `prior_attempt` 방식은 기록된 세션을 잇지 못하면 실패를 기록하고 멈춘다 — server/worker/scheduler.js:23576, server/worker/scheduler.js:23189, server/worker/scheduler.js:8646
+- 재개의 자식 attempt는 먼저 기록되고 프로세스 정보는 실제 기동 뒤에 채워진다 — server/worker/scheduler.js:23945, server/worker/scheduler.js:18868, server/worker/scheduler.js:18899
+- 선행 미충족으로 끝난 attempt는 `waiting`이 되고 선행이 닫히면 작업이 이어진다. 보존할 고유 변경이 있고 워크트리가 그대로면 같은 세션을 잇고, 깨끗한 워크트리면 새 실행으로 간다 — server/worker/scheduler.js:7939, server/worker/scheduler.js:16939, docs/adr/UI-mpuol-session-pr-intent-and-verify-repair.md:1967
+- 같은 진행 키가 두 번 되풀이되면 `no_progress`로 승격해 사람 대화로 간다 — server/worker/scheduler.js:7347
+- 세션 레인 attempt는 창이 닫혀 끝나면 결과 줄이 없을 때 `session_exited`, 실패 결과 줄을 남겼을 때 `session_failed:reported_failure`로 정산된다 — server/worker/scheduler.js:10586, server/worker/scheduler.js:10994, app/views/worker/tile-resolve.js:627
+- 환경 사다리의 재시도 대기 타일은 `[지금 재시도]`를 그리고, 그 버튼은 사다리의 단을 당긴다. 대기 종류 라벨은 슬롯 1의 대기 판정 배지 하나에 실린다 — app/views/worker/running-grid.js:2139, server/worker/scheduler.js:27465, docs/superpowers/specs/2026-08-25-card-header-grammar-unify-design.md:550
 - 무인 Worker 세션의 실패한 검증 처리와 세션 손 밖 원인의 수리 Bead·선행 대기 절차 — dotfiles docs/contracts/workflow-contract.md:219, dotfiles docs/contracts/workflow-contract.md:199
 - 미확인: 실패한 attempt 가운데 세션 ID가 없어 재개할 수 없는 비율 — 측정하지 않았다. 그런 attempt는 지금처럼 실패 타일로 남긴다(4.1).
 
@@ -137,13 +137,13 @@ Bead: UI-d5brx · 계약: dotfiles-fuov2 (선행) · 형제: UI-mpuol (선행)
 | 형제 | dotfiles | user_request | next_owner_requires_prior_acceptance_and_handoff — 자동 재개의 계약 정의 | 없음 | dotfiles-fuov2 |
 | 형제 | beads-ui | user_request | independently_approvable_failable_resumable_external_effect — 세션이 올린 PR 행의 completion intent와 무인 검증 수리 | dotfiles-fuov2 | UI-mpuol |
 
-이 Bead는 UI-mpuol 뒤에 구현한다(`blocks` 간선). 둘 다 현행 ADR UI-6i6ws를 승계하고 `scheduler.js`의 attempt 기동부를 함께 건드리기 때문이다. UI-mpuol의 ADR이 착지하면 아래 승계 지명은 구현 진입 재검토에서 그 ADR로 옮긴다.
+이 Bead는 UI-mpuol 뒤에 구현한다(`blocks` 간선). 둘 다 ADR UI-6i6ws의 조항을 승계하고 `scheduler.js`의 attempt 기동부를 함께 건드리기 때문이다. UI-mpuol의 ADR이 UI-6i6ws를 대체하며 착지했으므로, 아래 승계 지명은 구현 진입 재검토에서 UI-mpuol로 옮겼다.
 
 ## 결정 (ADR 후보)
 
-- 전제: ADR UI-6i6ws — 실패 타일, 환경 재시도 사다리, 선행 대기 재개, 재개 조작 조항을 그대로 따르고 실패 뒤 한 단계를 더한다.
+- 전제: ADR UI-mpuol — 실패 타일, 환경 재시도 사다리, 선행 대기 재개, 재개 조작 조항을 그대로 따르고 실패 뒤 한 단계를 더한다.
 - 전제: ADR UI-jlov — 자동 재개의 조건과 한도는 dotfiles 계약이 정의한다.
-- 구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(실패 지문당 한 번, 사람 조작 사이 Bead당 두 번), 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며, 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 사람에게 간다. 세 조건: 되돌리기 어려움(scheduler의 실패 정산·재개 예약·알림 시점, failure-class의 지문, queue.json의 예약·횟수 기록, 타일의 대기 표시가 함께 움직인다), 맥락 없이 놀라움(실패 타일이 사람 클릭 없이 다시 실행되고 첫 실패에는 알림이 오지 않는다), 실제 트레이드오프(대안: 실패 대화 세션을 열어 진단한다 — 대화 자동 기동 스위치와 hub 서버 상태에 기대고 창과 알림이 먼저 생겨서 버렸다). `summary`: "구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(지문당 한 번, 사람 조작 사이 Bead당 두 번) 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 남는다 — 나머지 조항은 UI-6i6ws 그대로다" → ADR, supersede UI-6i6ws
+- 구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(실패 지문당 한 번, 사람 조작 사이 Bead당 두 번), 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며, 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 사람에게 간다. 세 조건: 되돌리기 어려움(scheduler의 실패 정산·재개 예약·알림 시점, failure-class의 지문, queue.json의 예약·횟수 기록, 타일의 대기 표시가 함께 움직인다), 맥락 없이 놀라움(실패 타일이 사람 클릭 없이 다시 실행되고 첫 실패에는 알림이 오지 않는다), 실제 트레이드오프(대안: 실패 대화 세션을 열어 진단한다 — 대화 자동 기동 스위치와 hub 서버 상태에 기대고 창과 알림이 먼저 생겨서 버렸다). `summary`: "구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(지문당 한 번, 사람 조작 사이 Bead당 두 번) 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 남는다 — 나머지 조항은 UI-mpuol 그대로다" → ADR, supersede UI-mpuol
 - 한도 값(지문당 1회, Bead당 2회) — 되돌리기 쉽다(설정 값) → ADR 아님
 - 실패 지문의 정규화 규칙 — 되돌리기 쉽다(내부 함수) → ADR 아님
 - 재개 대기 배지의 글자 — 되돌리기 쉽다(표시 문자열) → ADR 아님
