@@ -5797,33 +5797,36 @@ describe('lane model worker group values (UI-4tud §4.3)', () => {
     expect(lanes.queue_groups[0].merge.auto_excluded).toEqual(['A-1']);
   });
 
-  test('sums the completed lane usage into the group token total', () => {
-    const lanes = buildLanes(
-      [
-        workspace({
-          done: [{ bead_id: 'A-1', added_at: 5 }],
-          attempts: {
-            t1: {
-              attempt_id: 't1',
-              bead_id: 'A-1',
-              status: 'succeeded',
-              runner: 'claude',
-              usage: { input_tokens: 10, output_tokens: 20 }
+  test.each(['claude', 'agy'])(
+    'sums the completed %s lane usage into the group token total',
+    (runner) => {
+      const lanes = buildLanes(
+        [
+          workspace({
+            done: [{ bead_id: 'A-1', added_at: 5 }],
+            attempts: {
+              t1: {
+                attempt_id: 't1',
+                bead_id: 'A-1',
+                status: 'succeeded',
+                runner,
+                usage: { input_tokens: 10, output_tokens: 20 }
+              }
             }
-          }
-        })
-      ],
-      [state()],
-      { groups: 'all' }
-    );
+          })
+        ],
+        [state()],
+        { groups: 'all' }
+      );
 
-    expect(lanes.queue_groups[0].token_total).toEqual([
-      expect.objectContaining({
-        provider: 'claude',
-        label: 'Claude τ 30 · 단가 없음'
-      })
-    ]);
-  });
+      expect(lanes.queue_groups[0].token_total).toEqual([
+        expect.objectContaining({
+          provider: runner,
+          label: `${runner === 'claude' ? 'Claude' : 'agy'} τ 30 · 단가 없음`
+        })
+      ]);
+    }
+  );
 
   test('reports no token total when no completed row reported usage', () => {
     const lanes = buildLanes([workspace()], [state()], { groups: 'all' });

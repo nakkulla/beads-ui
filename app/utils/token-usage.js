@@ -33,7 +33,7 @@ import { priceUsage } from '../../server/worker/usage-pricing.js';
  */
 
 /**
- * @typedef {'claude'|'codex'} UsageProvider
+ * @typedef {'claude'|'codex'|'agy'} UsageProvider
  */
 
 /**
@@ -276,6 +276,9 @@ export const SUM_FIELDS = [
  */
 const USAGE_FIELDS = [...SUM_FIELDS, 'reasoning_output_tokens'];
 
+/** @type {readonly UsageProvider[]} */
+const USAGE_PROVIDERS = ['claude', 'codex', 'agy'];
+
 /**
  * The nested (delegated) roles each provider is allowed to report, keyed by the
  * provider that reports them (UI-2mpn §5.5). A leg whose provider/role pair is
@@ -286,6 +289,7 @@ const USAGE_FIELDS = [...SUM_FIELDS, 'reasoning_output_tokens'];
  */
 const NESTED_ROLES = {
   codex: ['implementation', 'review-consult'],
+  agy: ['implementation', 'review-consult'],
   claude: ['subagent']
 };
 
@@ -421,7 +425,7 @@ function providerSubtotal(provider, usage) {
   if (isTotalOnly(usage)) {
     return numeric(usage.total_tokens);
   }
-  if (provider === 'codex') {
+  if (provider !== 'claude') {
     return numeric(usage.input_tokens) + numeric(usage.output_tokens);
   }
   return sumTokens(usage);
@@ -432,7 +436,7 @@ function providerSubtotal(provider, usage) {
  * @returns {string}
  */
 function providerName(provider) {
-  return provider === 'claude' ? 'Claude' : 'Codex';
+  return { claude: 'Claude', codex: 'Codex', agy: 'agy' }[provider];
 }
 
 /**
@@ -481,9 +485,13 @@ export function providerUsageTooltip(provider, summary, options = {}) {
     );
   } else {
     details.push(
-      `캐시읽기 ${numeric(usage.cache_read_input_tokens).toLocaleString('en-US')}`,
-      `캐시쓰기 ${numeric(usage.cache_creation_input_tokens).toLocaleString('en-US')}`
+      `캐시읽기 ${numeric(usage.cache_read_input_tokens).toLocaleString('en-US')}`
     );
+    if (provider === 'codex') {
+      details.push(
+        `캐시쓰기 ${numeric(usage.cache_creation_input_tokens).toLocaleString('en-US')}`
+      );
+    }
     if (Number.isFinite(usage.reasoning_output_tokens)) {
       details.push(
         `추론출력 ${numeric(usage.reasoning_output_tokens).toLocaleString('en-US')}`
@@ -499,12 +507,14 @@ export function providerUsageTooltip(provider, summary, options = {}) {
     provider === 'claude' ? '입력 + 출력 + 캐시읽기 + 캐시생성' : '입력 + 출력';
   const formula_terms =
     total_only > 0 ? `${summed_terms} + ${TOTAL_ONLY_TERM}` : summed_terms;
-  const formula =
-    provider === 'claude'
-      ? `Claude subtotal = ${formula_terms}`
-      : `Codex subtotal = ${formula_terms}; 캐시읽기·캐시쓰기·추론출력은 subtotal에 포함되지 않는 subset`;
+  const formula = `${providerName(provider)} subtotal = ${formula_terms}`;
+  const subset_notes = {
+    claude: '',
+    codex: '; 캐시읽기·캐시쓰기·추론출력은 subtotal에 포함되지 않는 subset',
+    agy: '; 캐시읽기·추론출력은 subtotal에서 제외'
+  };
   const lines = [
-    formula,
+    formula + subset_notes[provider],
     `총 ${summary.subtotal.toLocaleString('en-US')}`,
     details.join(' · ')
   ];
@@ -530,7 +540,7 @@ export function providerUsageBadges(projection, options = {}) {
   ) {
     return badges;
   }
-  for (const provider of /** @type {UsageProvider[]} */ (['claude', 'codex'])) {
+  for (const provider of USAGE_PROVIDERS) {
     const summary = projection.providers[provider];
     if (!summary) {
       continue;
@@ -565,17 +575,14 @@ export function mergeUsageProjections(projections) {
   /** @type {Partial<Record<UsageProvider, ProviderUsageSummary>>} */
   const providers = {};
   /** @type {Record<UsageProvider, number>} */
-  const costs = { claude: 0, codex: 0 };
+  const costs = { claude: 0, codex: 0, agy: 0 };
   /** @type {Record<UsageProvider, boolean>} */
-  const priced = { claude: false, codex: false };
+  const priced = { claude: false, codex: false, agy: false };
   for (const projection of projections) {
     if (!projection || !projection.providers) {
       continue;
     }
-    for (const provider of /** @type {UsageProvider[]} */ ([
-      'claude',
-      'codex'
-    ])) {
+    for (const provider of USAGE_PROVIDERS) {
       const summary = projection.providers[provider];
       if (!summary) {
         continue;
@@ -610,8 +617,6 @@ export function mergeUsageProjections(projections) {
           ])
         ];
       }
-      // Both providers price now, and an incomplete sum no longer suppresses
-      // the figure: the unpriced legs travel with it as their own count.
       if (
         typeof summary.total_cost_usd === 'number' &&
         Number.isFinite(summary.total_cost_usd)
@@ -629,7 +634,7 @@ export function mergeUsageProjections(projections) {
       }
     }
   }
-  for (const provider of /** @type {UsageProvider[]} */ (['claude', 'codex'])) {
+  for (const provider of USAGE_PROVIDERS) {
     const merged = providers[provider];
     if (merged && priced[provider]) {
       merged.total_cost_usd = costs[provider];
@@ -702,8 +707,8 @@ function stripUnpricedMarkers(legs) {
  * @param {unknown} runner
  * @returns {UsageProvider}
  */
-function providerForRunner(runner) {
-  return runner === 'codex' ? 'codex' : 'claude';
+export function providerForRunner(runner) {
+  return runner === 'codex' || runner === 'agy' ? runner : 'claude';
 }
 
 /**
@@ -945,25 +950,30 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
   /** @type {Record<UsageProvider, ReturnType<typeof createAccumulator>>} */
   const providers = {
     claude: createAccumulator(),
-    codex: createAccumulator()
+    codex: createAccumulator(),
+    agy: createAccumulator()
   };
   /** @type {Record<UsageRole, Record<UsageProvider, ReturnType<typeof createAccumulator>>>} */
   const roles = {
     orchestrator: {
       claude: createAccumulator(),
-      codex: createAccumulator()
+      codex: createAccumulator(),
+      agy: createAccumulator()
     },
     implementation: {
       claude: createAccumulator(),
-      codex: createAccumulator()
+      codex: createAccumulator(),
+      agy: createAccumulator()
     },
     'review-consult': {
       claude: createAccumulator(),
-      codex: createAccumulator()
+      codex: createAccumulator(),
+      agy: createAccumulator()
     },
     subagent: {
       claude: createAccumulator(),
-      codex: createAccumulator()
+      codex: createAccumulator(),
+      agy: createAccumulator()
     }
   };
   /** @type {Set<string>} */
@@ -1054,6 +1064,10 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
         continue;
       }
       const provider = providerForRunner(attempt.runner);
+      const usage = reportedUsage(segment.usage || {});
+      if (provider === 'agy' && !hasReportedUsage(usage)) {
+        continue;
+      }
       const scope_id =
         typeof segment.scope_id === 'string' ? segment.scope_id : null;
       const scope_key = scope_id ? `${provider}:${scope_id}` : null;
@@ -1063,7 +1077,6 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
       if (scope_key) {
         contribution_scopes.add(scope_key);
       }
-      const usage = reportedUsage(segment.usage || {});
       /** @type {UsageLeg} */
       const leg = {
         provider,
@@ -1228,15 +1241,12 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
       ? attempt.usage_legs
       : [];
     for (const candidate of usage_legs) {
-      // Provider-keyed, not codex-only (UI-2mpn §5.5): a Claude subagent
-      // receipt lands in the CLAUDE headline under the Claude formula, and the
-      // Codex subtotal is untouched by it. Everything else about the loop —
-      // receipt-id dedupe, first record wins — is unchanged.
-      const leg_provider =
-        candidate && candidate.provider === 'claude' ? 'claude' : 'codex';
+      if (!candidate) {
+        continue;
+      }
+      const leg_provider = /** @type {UsageProvider} */ (candidate.provider);
       if (
-        !candidate ||
-        (candidate.provider !== 'codex' && candidate.provider !== 'claude') ||
+        !USAGE_PROVIDERS.includes(leg_provider) ||
         !NESTED_ROLES[leg_provider].includes(candidate.role) ||
         !hasReportedUsage(candidate.usage)
       ) {
@@ -1256,7 +1266,11 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
           : typeof candidate.thread_id === 'string'
             ? candidate.thread_id
             : null;
-      if (candidate_session && native_sessions.has(candidate_session)) {
+      if (
+        leg_provider !== 'agy' &&
+        candidate_session &&
+        native_sessions.has(candidate_session)
+      ) {
         const candidate_scope =
           typeof candidate.scope_id === 'string' ? candidate.scope_id : null;
         const same_turn =
@@ -1342,7 +1356,7 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
   stripUnpricedMarkers(priced_legs);
   /** @type {Partial<Record<UsageProvider, ProviderUsageSummary>>} */
   const projected_providers = {};
-  for (const provider of /** @type {UsageProvider[]} */ (['claude', 'codex'])) {
+  for (const provider of USAGE_PROVIDERS) {
     const accumulator = providers[provider];
     if (
       accumulator.legs.length === 0 &&
@@ -1365,10 +1379,7 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
   ])) {
     /** @type {Partial<Record<UsageProvider, RoleUsageSummary>>} */
     const projected_role = {};
-    for (const provider of /** @type {UsageProvider[]} */ ([
-      'claude',
-      'codex'
-    ])) {
+    for (const provider of USAGE_PROVIDERS) {
       const accumulator = roles[role][provider];
       if (accumulator.legs.length > 0) {
         projected_role[provider] = {

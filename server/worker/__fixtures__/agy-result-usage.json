@@ -1,0 +1,34 @@
+{
+  "result": {
+    "mode": "review",
+    "actual_model": "gemini-4-neon-high",
+    "error_code": null,
+    "conversation_id": "a900eaef-89c7-4e74-bc55-9b267fc03dc5",
+    "usage": {
+      "cache_read_tokens": 2303423,
+      "input_tokens": 181227,
+      "model": "gemini-4-neon-high",
+      "output_tokens": 35392,
+      "thinking_tokens": 31368,
+      "total_tokens": 216619
+    }
+  },
+  "receipt": {
+    "schema": "codex-usage-receipt-v1",
+    "receipt_id": "launch-agy",
+    "attempt_id": "UI-orfj-agy",
+    "provider": "agy",
+    "role": "review-consult",
+    "thread_id": "a900eaef-89c7-4e74-bc55-9b267fc03dc5",
+    "turn_id": "a900eaef-89c7-4e74-bc55-9b267fc03dc5",
+    "model": "gemini-4-neon-high",
+    "usage": {
+      "input_tokens": 181227,
+      "output_tokens": 35392,
+      "cache_read_input_tokens": 2303423,
+      "reasoning_output_tokens": 31368,
+      "cache_creation_input_tokens": 0
+    },
+    "completed_at": "2026-12-02T14:40:00Z"
+  }
+}

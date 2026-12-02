@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import agy_fixture from './__fixtures__/agy-result-usage.json' with { type: 'json' };
 import { usageReceiptInboxDir } from './state-paths.js';
 import {
   consumeUsageReceiptFiles,
@@ -25,6 +26,27 @@ afterEach(() => {
     process.env.XDG_STATE_HOME = ORIGINAL_XDG_STATE_HOME;
   }
 });
+
+function agyLeg() {
+  const { receipt, result } = agy_fixture;
+  return {
+    receipt_id: receipt.receipt_id,
+    provider: 'agy',
+    role: 'review-consult',
+    session_id: result.conversation_id,
+    turn_id: result.conversation_id,
+    model: result.actual_model,
+    effort: null,
+    usage: {
+      input_tokens: result.usage.input_tokens,
+      output_tokens: result.usage.output_tokens,
+      cache_read_input_tokens: result.usage.cache_read_tokens,
+      cache_creation_input_tokens: 0,
+      reasoning_output_tokens: result.usage.thinking_tokens
+    },
+    completed_at: receipt.completed_at
+  };
+}
 
 describe('attempt usage receipts', () => {
   test('reads a valid v1 receipt from its private attempt inbox', () => {
@@ -92,50 +114,44 @@ describe('attempt usage receipts', () => {
     }
   });
 
-  // Synthetic: no agy producer writes a receipt yet. Replace this fixture with
-  // real producer output once one exists (follow-up Bead UI-4clyv).
-  test('reads an agy receipt from the attempt inbox', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-receipt-'));
-    temp_roots.push(root);
-    process.env.XDG_STATE_HOME = root;
-    const workspace = '/tmp/example-workspace/project-a';
-    const attempt_id = 'UI-orfj-agy';
-    const inbox = usageReceiptInboxDir(workspace, attempt_id);
-    ensureUsageReceiptInbox(workspace, attempt_id);
-    fs.writeFileSync(
-      path.join(inbox, 'launch-agy.json'),
-      JSON.stringify({
-        schema: 'codex-usage-receipt-v1',
-        receipt_id: 'launch-agy',
-        attempt_id,
-        provider: 'agy',
-        role: 'implementation',
-        thread_id: 'conv-1',
-        turn_id: 'conv-1',
-        model: 'gemini-4-neon-high',
-        usage: {
-          input_tokens: 10,
-          output_tokens: 2,
-          cache_read_input_tokens: 1,
-          cache_creation_input_tokens: 0,
-          reasoning_output_tokens: 3
-        },
-        completed_at: '2026-11-28T00:12:00Z'
-      })
-    );
-    fs.chmodSync(path.join(inbox, 'launch-agy.json'), 0o600);
+  test.each([
+    undefined,
+    'total_tokens',
+    'cache_read_tokens',
+    'thinking_tokens'
+  ])(
+    'validates the mapped agy receipt with extra usage key %s',
+    (extra_key) => {
+      const { receipt, result } = agy_fixture;
+      const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-receipt-'));
+      temp_roots.push(workspace);
+      process.env.XDG_STATE_HOME = workspace;
+      const inbox = usageReceiptInboxDir(workspace, receipt.attempt_id);
+      expect(ensureUsageReceiptInbox(workspace, receipt.attempt_id).ok).toBe(
+        true
+      );
+      const file = path.join(inbox, `${receipt.receipt_id}.json`);
+      const usage = extra_key
+        ? {
+            ...receipt.usage,
+            [extra_key]:
+              result.usage[/** @type {keyof typeof result.usage} */ (extra_key)]
+          }
+        : receipt.usage;
+      fs.writeFileSync(file, JSON.stringify({ ...receipt, usage }), {
+        mode: 0o600
+      });
 
-    const result = readAttemptUsageReceipts(workspace, attempt_id);
+      const read = readAttemptUsageReceipts(workspace, receipt.attempt_id);
 
-    expect(result.legs).toEqual([
-      expect.objectContaining({
-        receipt_id: 'launch-agy',
-        provider: 'agy',
-        session_id: 'conv-1',
-        model: 'gemini-4-neon-high'
-      })
-    ]);
-  });
+      if (extra_key) {
+        expect(read).toEqual({ legs: [], files: [], warnings: ['schema'] });
+      } else {
+        expect(read.legs).toEqual([agyLeg()]);
+        expect(read.warnings).toEqual([]);
+      }
+    }
+  );
 
   test('accepts a receipt without effort and normalizes it to null', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-receipt-'));
@@ -513,14 +529,8 @@ describe('nested usage legs across providers (UI-2mpn §5.3)', () => {
     expect(result).toEqual([codex_leg]);
   });
 
-  // A synthetic receipt, like the inbox one above (follow-up UI-4clyv).
   test('accepts an agy delegation receipt unchanged', () => {
-    const agy_leg = {
-      ...codex_leg,
-      receipt_id: 'r-agy',
-      provider: 'agy',
-      model: 'gemini-4-neon-high'
-    };
+    const agy_leg = agyLeg();
 
     const result = normalizeUsageLegs([agy_leg]);
 

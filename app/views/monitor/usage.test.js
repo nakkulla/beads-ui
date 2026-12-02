@@ -78,6 +78,30 @@ describe('cross-repo token total (UI-qrfo §7)', () => {
     ]);
   });
 
+  test('combines agy subtotals across workspaces', () => {
+    const items = [12, 34].map((subtotal) =>
+      doneItem({
+        providers: {
+          agy: {
+            subtotal,
+            breakdown: { input_tokens: subtotal },
+            unpriced_leg_count: 1
+          }
+        },
+        roles: {}
+      })
+    );
+
+    const total = crossRepoTokenTotal(items);
+
+    expect(total).toEqual([
+      expect.objectContaining({
+        provider: 'agy',
+        label: 'agy τ 46 · 단가 없음'
+      })
+    ]);
+  });
+
   test('sums usage across every repo done row into one total', () => {
     const total = crossRepoTokenTotal([
       doneItem({ input_tokens: 1000, output_tokens: 200 }),

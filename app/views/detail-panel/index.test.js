@@ -2057,6 +2057,109 @@ describe('views/detail-panel', () => {
     panel.destroy();
   });
 
+  test('names agy in the delegated transcript drawer', () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const queueStore = createWorkerQueueStore();
+    queueStore.set(
+      /** @type {any} */ ({
+        revision: 1,
+        auto_advance: false,
+        queue: [],
+        done: [],
+        attempts: {
+          outer: {
+            attempt_id: 'outer',
+            bead_id: 'UI-1',
+            status: 'done',
+            delegation_sessions: [
+              {
+                launch_id: 'launch-1',
+                provider: 'agy',
+                role: 'implementation',
+                model: 'gemini-4-neon-high',
+                session_id: 'thread-1',
+                turn_id: 'turn-1',
+                status: 'done',
+                started_at: 100,
+                completed_at: '2026-08-18T04:27:00.000Z',
+                last_event_at: 200
+              }
+            ]
+          }
+        }
+      })
+    );
+    const panel = createDetailPanel(mount, { queueStore, onClose: vi.fn() });
+    panel.load('UI-1');
+
+    /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.detail-session__leg')
+    ).click();
+
+    expect(
+      document.querySelector('.session-log-root .sv__head')?.textContent
+    ).toContain('agy · implementation');
+    panel.destroy();
+  });
+
+  test('shows stored agy usage segments in expanded attempt history', () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const queueStore = createWorkerQueueStore();
+    queueStore.set(
+      /** @type {any} */ ({
+        revision: 1,
+        auto_advance: false,
+        queue: [],
+        done: [],
+        attempts: {
+          outer: {
+            attempt_id: 'outer',
+            bead_id: 'UI-1',
+            status: 'done',
+            runner: 'agy',
+            model: 'gemini-4-neon-high',
+            usage_segments: [
+              {
+                provider: 'agy',
+                model: 'gemini-4-neon-high',
+                usage: {
+                  input_tokens: 20,
+                  output_tokens: 2,
+                  reasoning_output_tokens: 7
+                }
+              }
+            ]
+          }
+        }
+      })
+    );
+    const panel = createDetailPanel(mount, { queueStore, onClose: vi.fn() });
+    panel.load('UI-1');
+
+    /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.detail-session__usage-toggle')
+    ).click();
+
+    expect(
+      mount.querySelector('.detail-session .detail-session__usage')?.textContent
+    ).toContain('agy τ 22');
+    const breakdown = mount.querySelector('.detail-session__usage-detail');
+    expect(
+      breakdown?.querySelector('.detail-session__usage-label')?.textContent
+    ).toBe('agy');
+    const reasoning = Array.from(
+      breakdown?.querySelectorAll('.detail-session__usage-field') || []
+    ).find(
+      (row) =>
+        row.querySelector('.detail-session__usage-label')?.textContent ===
+        '추론 출력'
+    );
+    expect(
+      reasoning?.querySelector('.detail-session__usage-value')?.textContent
+    ).toBe('7');
+    panel.destroy();
+  });
+
   test('shows provider usage badges in the issue heading', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const queueStore = createWorkerQueueStore();

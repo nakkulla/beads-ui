@@ -10,6 +10,7 @@ import {
   costTooltipLines,
   formatUsageTotal,
   projectAttemptUsage,
+  providerForRunner,
   providerUsageBadges
 } from '../../utils/token-usage.js';
 
@@ -87,11 +88,13 @@ const REPLAYED_NOTE = '서버 재시작 복구 — 부분 집계';
  * it (UI-2mpn §6.1). Claude subagents reuse the exact row shape Codex units
  * have: same status glyph, same short-id, time, and token columns.
  *
- * @type {ReadonlyArray<{ role: 'implementation'|'review-consult'|'subagent', provider: 'codex'|'claude' }>}
+ * @type {ReadonlyArray<{ role: 'implementation'|'review-consult'|'subagent', provider: 'codex'|'claude'|'agy' }>}
  */
 const DELEGATION_ROLES = [
   { role: 'implementation', provider: 'codex' },
   { role: 'review-consult', provider: 'codex' },
+  { role: 'implementation', provider: 'agy' },
+  { role: 'review-consult', provider: 'agy' },
   { role: 'subagent', provider: 'claude' }
 ];
 
@@ -216,7 +219,7 @@ function shortModel(model) {
  * so a running row falls back to the tail of its launch id — the head is the
  * constant `toolu_01` prefix and would identify nothing.
  *
- * @param {{ provider: 'codex'|'claude', launch_id: string, session_id?: string|null }} session
+ * @param {{ provider: 'codex'|'claude'|'agy', launch_id: string, session_id?: string|null }} session
  * @param {Record<string, any>|null} leg
  * @param {boolean} continued
  * @returns {{ text: string, title: string, thread: { text: string, title: string }|null }}
@@ -268,7 +271,7 @@ function threadChipTemplate(thread) {
 /**
  * @typedef {Object} DelegationSession
  * @property {string} launch_id
- * @property {'codex'|'claude'} provider
+ * @property {'codex'|'claude'|'agy'} provider
  * @property {'implementation'|'review-consult'|'subagent'} role
  * @property {string|null} [agent_type]
  * @property {string|null} model
@@ -368,7 +371,7 @@ function validDelegation(candidate) {
  * keep this exact non-interactive projection.
  *
  * @param {'implementation'|'review-consult'|'subagent'} role
- * @param {'codex'|'claude'} provider
+ * @param {'codex'|'claude'|'agy'} provider
  * @param {Record<string, any>} leg
  * @param {boolean} continued
  * @returns {TemplateResult}
@@ -464,7 +467,7 @@ function monitoredLegTemplate(session, leg, attempt_id, handlers, continued) {
           shortModel(session.model),
           session.effort
         ]
-      : ['codex', session.model, session.effort]
+      : [session.provider, session.model, session.effort]
   )
     .filter(Boolean)
     .join(' · ');
@@ -512,6 +515,7 @@ function monitoredLegTemplate(session, leg, attempt_id, handlers, continued) {
  */
 function sameDelegationIdentity(session, leg) {
   return (
+    session.provider === leg.provider &&
     session.role === leg.role &&
     // A subagent's model is only known once its result reported one, so a
     // running row with a null model must still join the receipt that named it.
@@ -799,16 +803,18 @@ function delegationLegs(attempt, projection, handlers) {
   );
 
   /** @type {Record<string, Record<string, any>[]>} */
-  const usage_by_role = {};
+  const usage_by_provider_role = {};
   for (const { role, provider } of DELEGATION_ROLES) {
     const summary = projection ? projection.roles[role]?.[provider] : null;
-    usage_by_role[role] = summary ? [...summary.legs] : [];
+    usage_by_provider_role[`${provider}:${role}`] = summary
+      ? [...summary.legs]
+      : [];
   }
-  const all_usage = DELEGATION_ROLES.flatMap(({ role }) => usage_by_role[role]);
+  const all_usage = Object.values(usage_by_provider_role).flat();
   /** @type {Set<string>} */
   const joined_receipts = new Set();
   /** @type {Set<string>} */
-  const codex_session_ids = new Set();
+  const seen_session_ids = new Set();
   /** @type {TemplateResult[]} */
   const rows = [];
 
@@ -826,7 +832,8 @@ function delegationLegs(attempt, projection, handlers) {
         joined_receipts.add(leg.receipt_id);
       }
       const continued =
-        provider === 'codex' && codex_session_ids.has(session.session_id);
+        provider !== 'claude' &&
+        seen_session_ids.has(`${provider}:${session.session_id}`);
       rows.push(
         monitoredLegTemplate(
           session,
@@ -836,11 +843,11 @@ function delegationLegs(attempt, projection, handlers) {
           continued
         )
       );
-      if (provider === 'codex') {
-        codex_session_ids.add(session.session_id);
+      if (provider !== 'claude') {
+        seen_session_ids.add(`${provider}:${session.session_id}`);
       }
     }
-    for (const leg of usage_by_role[role]) {
+    for (const leg of usage_by_provider_role[`${provider}:${role}`]) {
       if (
         !joined_receipts.has(leg.receipt_id) &&
         !isToolAgentType(leg.agent_type)
@@ -850,12 +857,12 @@ function delegationLegs(attempt, projection, handlers) {
             ? leg.session_id
             : null;
         const continued =
-          provider === 'codex' &&
+          provider !== 'claude' &&
           session_id !== null &&
-          codex_session_ids.has(session_id);
+          seen_session_ids.has(`${provider}:${session_id}`);
         rows.push(staticLegTemplate(role, provider, leg, continued));
-        if (provider === 'codex' && session_id !== null) {
-          codex_session_ids.add(session_id);
+        if (provider !== 'claude' && session_id !== null) {
+          seen_session_ids.add(`${provider}:${session_id}`);
         }
       }
     }
@@ -869,7 +876,7 @@ function delegationLegs(attempt, projection, handlers) {
  * row-click=open-transcript convention stays intact.
  *
  * @param {UsageRecord} usage
- * @param {'claude'|'codex'} provider
+ * @param {'claude'|'codex'|'agy'} provider
  * @returns {TemplateResult}
  */
 function usageDetail(usage, provider) {
@@ -880,13 +887,15 @@ function usageDetail(usage, provider) {
       : null;
   const provider_rows = [
     ...USAGE_BREAKDOWN,
-    {
-      key: /** @type {'cache_creation_input_tokens'} */ (
-        'cache_creation_input_tokens'
-      ),
-      label: provider === 'codex' ? '캐시 쓰기' : '캐시 생성'
-    },
-    ...(provider === 'codex' &&
+    ...(provider === 'agy'
+      ? []
+      : [
+          {
+            key: /** @type {const} */ ('cache_creation_input_tokens'),
+            label: provider === 'codex' ? '캐시 쓰기' : '캐시 생성'
+          }
+        ]),
+    ...(provider !== 'claude' &&
     typeof usage.reasoning_output_tokens === 'number' &&
     Number.isFinite(usage.reasoning_output_tokens)
       ? [
@@ -900,6 +909,9 @@ function usageDetail(usage, provider) {
       : [])
   ];
   return html`<div class="detail-session__usage-detail">
+    ${provider === 'agy'
+      ? html`<span class="detail-session__usage-label">agy</span>`
+      : ''}
     ${provider_rows.map(
       (row) =>
         html`<span class="detail-session__usage-field"
@@ -944,11 +956,12 @@ function usageDetail(usage, provider) {
  * a guard can trip without one.
  * @property {UsageRecord|null} [usage] - This attempt's token usage (UI-d7pw
  * §2.2); absent/null renders no badge and no [τ 자세히] button.
+ * @property {Array<Record<string, any>>} [usage_segments] - Stored usage by scope.
  * @property {Array<Record<string, any>>} [usage_legs] - Durable completed
  * nested receipts, Codex units and Claude subagents alike. Missing/invalid rows
  * stay absent.
  * @property {Array<Record<string, any>>} [delegation_sessions] - Durable/live
- * normalized delegation summaries, same two providers.
+ * normalized delegation summaries.
  * @property {Array<Record<string, any>>} [codex_children] - Codex NATIVE
  * subagent observations (UI-mn5u §6.4). Verified direct child segments join
  * this attempt's total; an absent field means the observation was never made,
@@ -1256,6 +1269,11 @@ export function sessionHistoryTemplate(
       ${session_rows}${list.map((a) => {
         const projection = projectAttemptUsage(a, catalog);
         const total_badges = providerUsageBadges(projection);
+        const provider = providerForRunner(a.runner);
+        const detail_usage =
+          provider === 'agy' && a.usage_segments?.length
+            ? projection?.roles.orchestrator?.agy?.breakdown
+            : a.usage;
         const parent_badges = providerUsageBadges(
           projectAttemptUsage(
             { ...a, codex_children: [], usage_legs: [] },
@@ -1307,8 +1325,8 @@ export function sessionHistoryTemplate(
             <span class="detail-session__time">${shortTime(a.started_at)}</span>
           </button>
           ${usageButton(a)} ${resumeButton(a)} ${causeLine(a)} ${presetAudit(a)}
-          ${expanded.has(a.attempt_id) && a.usage
-            ? usageDetail(a.usage, a.runner === 'codex' ? 'codex' : 'claude')
+          ${expanded.has(a.attempt_id) && detail_usage
+            ? usageDetail(detail_usage, provider)
             : ''}
           ${expanded.has(a.attempt_id) && parent_badges.length > 0
             ? html`<div class="detail-session__usage-detail">

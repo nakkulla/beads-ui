@@ -852,6 +852,10 @@ export function createDetailPanel(mount_element, options) {
             ? a.exec_values
             : null,
         usage: a.usage || null,
+        usage_segments:
+          a.runner === 'agy' && Array.isArray(a.usage_segments)
+            ? a.usage_segments
+            : [],
         usage_legs: Array.isArray(a.usage_legs) ? a.usage_legs : [],
         delegation_sessions: Array.isArray(a.delegation_sessions)
           ? a.delegation_sessions
@@ -947,9 +951,10 @@ export function createDetailPanel(mount_element, options) {
       attempt_id,
       launch_id,
       meta: {
-        // Two providers share this drawer (UI-2mpn §6.1); the row's own record
-        // says which, and `agent_type` is the subagent's only name.
-        runner: session.provider === 'claude' ? 'claude' : 'codex',
+        runner: session.provider,
+        ...(session.provider === 'agy'
+          ? { label: `agy · ${session.role}` }
+          : {}),
         role: session.role,
         ...(typeof session.agent_type === 'string'
           ? { agent_type: session.agent_type }

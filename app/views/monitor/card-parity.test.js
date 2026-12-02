@@ -991,6 +991,33 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('renders the same agy usage badge in both running cards', async () => {
+    const raw_queue = rawQueue();
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw_queue.attempts,
+        'att-r1': {
+          ...raw_queue.attempts['att-r1'],
+          runner: 'agy',
+          model: 'gemini-4-neon-high',
+          usage: {
+            input_tokens: 42,
+            output_tokens: 3,
+            cache_read_input_tokens: 100
+          }
+        }
+      }
+    });
+
+    const badges = [worker, monitor].map((mount) =>
+      mount.querySelector('.rtile[data-bead-id="R-1"] .worker-usage')
+    );
+    for (const badge of badges) {
+      expect(badge?.textContent?.trim()).toBe('agy τ 45 · 단가 없음');
+    }
+    expect(badges[1]?.outerHTML).toBe(badges[0]?.outerHTML);
+  });
+
   test('renders a verify repair with the same running tile and quiet PR row as a conflict session', async () => {
     const raw_queue = rawQueue();
     const pr_wait = [

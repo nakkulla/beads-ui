@@ -1469,6 +1469,25 @@ describe('session tile (UI-yrzu §6)', () => {
     expect(tile.textContent).not.toContain('현재 대화 기준');
   });
 
+  test('renders agy usage in the shared running tile badge', () => {
+    const tile = renderSession({
+      usage: {
+        providers: {
+          agy: {
+            subtotal: 42,
+            breakdown: { output_tokens: 42 },
+            unpriced_leg_count: 1
+          }
+        },
+        roles: {}
+      }
+    });
+
+    expect(tile.querySelector('.worker-usage')?.textContent?.trim()).toBe(
+      'agy τ 42 · 단가 없음'
+    );
+  });
+
   test('keeps the bead id and the detail click contract of every other tile', () => {
     const tile = renderSession();
 
