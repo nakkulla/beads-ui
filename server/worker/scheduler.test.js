@@ -3881,7 +3881,7 @@ describe('scheduler work recovery waits', () => {
     expect(env.store.snapshot(WS).attempts.past).toEqual(before);
   });
 
-  test('keeps the exhausted env budget when a failed attempt resumes', async () => {
+  test('keeps the exhausted env budget through automatic resume of the recorded session', async () => {
     const env = recoveryEnv();
     seedQueue(env.store, ['S1']);
     await env.scheduler.tick(WS);
@@ -3900,16 +3900,23 @@ describe('scheduler work recovery waits', () => {
         now: 1000
       });
     }
-    const prior = await endSession(env, {
+    const resumed = await endSession(env, {
       success: false,
       reason: 'is_error',
       summary: 'fetch failed'
     });
-    const resumed = await env.scheduler.resume(WS, prior.attempt_id);
-    expect(resumed.ok).toBe(true);
-    expect(
-      env.store.snapshot(WS).attempts[String(resumed.attempt_id)].retry
-    ).toEqual(prior.retry);
+    const prior = env.store.snapshot(WS).attempts[attempt_id];
+    expect(resumed).toMatchObject({
+      resumed_from: attempt_id,
+      status: 'running',
+      continuation_choice: 'prior_attempt'
+    });
+    expect(resumed.retry).toEqual(prior.retry);
+    expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+      'session-original'
+    );
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+    expect(env.comment).not.toHaveBeenCalled();
 
     const next = await endSession(env, {
       success: false,
@@ -3926,12 +3933,427 @@ describe('scheduler work recovery waits', () => {
         next_at: null
       }
     });
-    expect(next.retry.attempts).toBeGreaterThanOrEqual(prior.retry.attempts);
+    expect(next.retry.attempts).toBeGreaterThanOrEqual(
+      prior.retry?.attempts ?? 0
+    );
     expect(env.store.snapshot(WS).lineages[0].next_at).toBeNull();
     expect(next.cause_detail).not.toHaveProperty('recovery');
+    expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
+    expect(env.comment).toHaveBeenCalledOnce();
     expect(
       createQueueStore().snapshot(WS).attempts[next.attempt_id].retry
     ).toEqual(next.retry);
+  });
+
+  describe('automatic resume after a terminal attempt failure', () => {
+    const failure = /** @type {const} */ ({
+      success: false,
+      reason: 'is_error',
+      exit: 23,
+      summary: 'implementation error A'
+    });
+
+    /** @param {Record<string, any>} [options] */
+    async function start(options = {}) {
+      const env = recoveryEnv({
+        workRecoveryPolicy: {
+          ...work_recovery_policy,
+          workRecoveryReady: () => false
+        },
+        sessionLog: { attach: vi.fn(), pathFor: () => '/tmp/attempt.jsonl' },
+        ...options
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.runner.eventsFor('S1').emit('session_id', 'session-original');
+      return env;
+    }
+
+    /** @param {ReturnType<typeof recoveryEnv>} env */
+    function recordPendingFailure(env) {
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: {
+          status: 'failed',
+          cause: 'session_failed:is_error',
+          exit: 23,
+          finished_at: 1000
+        },
+        failure_resume: {
+          child_attempt_id: 'reserved-child',
+          fingerprint: 'first-error',
+          tier: 'individual',
+          route: prior.dispatch_route ?? null
+        }
+      });
+      return prior;
+    }
+
+    test('opens the recorded individual failure with ordered instructions and keeps it on the timeline', async () => {
+      const config = { S1: { status: 'open', model: 'opus', effort: 'high' } };
+      const env = await start({ config });
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      config.S1.model = 'sol';
+
+      const child = await endSession(env, failure);
+      await env.scheduler.commentsIdle();
+
+      expect(child).toMatchObject({
+        resumed_from: prior.attempt_id,
+        status: 'running',
+        continuation_choice: 'prior_attempt',
+        runner: 'claude',
+        model: 'opus',
+        effort: 'high'
+      });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+      expect(env.runner.spawnedBead('S1').prompt).toMatch(
+        /^직전 실행이 실패로 끝났다[\s\S]*실패 범주: individual[\s\S]*원인 코드: session_failed:is_error[\s\S]*종료 코드: 23[\s\S]*로그 경로: \/tmp\/attempt.jsonl[\s\S]*1\. .*원인을 진단[\s\S]*2\. 자기 작업[\s\S]*3\. 손 밖의 원인[\s\S]*대기 · blocks:<id>[\s\S]*4\. 원인이나 소유자/
+      );
+      expect(env.timeline.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'attempt_failed',
+          attempt_id: prior.attempt_id
+        })
+      );
+      expect(env.timeline.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          summary: '자동 재개 1/2',
+          attempt_id: prior.attempt_id
+        })
+      );
+      expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+      expect(env.comment).not.toHaveBeenCalled();
+    });
+
+    test('publishes the repeated individual failure without another launch', async () => {
+      const env = await start();
+      await endSession(env, failure);
+
+      const repeated = await endSession(env, failure);
+      await env.scheduler.commentsIdle();
+
+      expect(repeated.status).toBe('failed');
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
+      expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
+      expect(env.comment).toHaveBeenCalledOnce();
+    });
+
+    test('limits distinct failures to two resumes and resets the budget on a human resume', async () => {
+      const env = await start();
+      await endSession(env, failure);
+      await endSession(env, { ...failure, summary: 'implementation error B' });
+
+      const third = await endSession(env, {
+        ...failure,
+        summary: 'implementation error C'
+      });
+
+      expect(third.status).toBe('failed');
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1', 'S1']);
+      expect(
+        env.store.snapshot(WS).attempt_failure_resumes.S1?.fingerprints
+      ).toHaveLength(2);
+      const human = await env.scheduler.resume(WS, third.attempt_id, {
+        job_retry_authorized: true
+      });
+      expect(human.ok).toBe(true);
+      expect(env.store.snapshot(WS).attempt_failure_resumes.S1).toBeUndefined();
+      env.runner.eventsFor('S1').emit('session_id', 'session-original');
+      const renewed = await endSession(env, failure);
+      expect(renewed).toMatchObject({
+        status: 'running',
+        resumed_from: human.attempt_id
+      });
+    });
+
+    test.each(['missing transcript', 'changed route'])(
+      'publishes one terminal failure for a %s',
+      async (reason) => {
+        const config = { S1: { status: 'open', route: 'spec_backed' } };
+        const env = await start({
+          config,
+          ...(reason === 'missing transcript'
+            ? {
+                resolveSessionFile: () => ({
+                  locality: 'missing',
+                  file: null,
+                  last_event_at: null
+                })
+              }
+            : {})
+        });
+        if (reason === 'changed route') {
+          config.S1.route = 'full_plan';
+        }
+
+        const attempt = await endSession(env, failure);
+        await env.scheduler.tick(WS);
+        await env.scheduler.commentsIdle();
+
+        expect(attempt.status).toBe('failed');
+        expect(env.runner.spawnOrder).toEqual(['S1']);
+        expect(
+          env.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+        ).toBeNull();
+        expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
+        expect(env.comment).toHaveBeenCalledOnce();
+      }
+    );
+
+    test.each(['reservation', 'draft', 'process', 'pane'])(
+      'restores a cold resume from the %s checkpoint',
+      async (stage) => {
+        const env = await start();
+        const prior = recordPendingFailure(env);
+        if (stage !== 'reservation') {
+          const result = env.store.appendAttempt(WS, {
+            expected_revision: env.store.snapshot(WS).revision,
+            attempt: {
+              attempt_id: 'reserved-child',
+              bead_id: 'S1',
+              status: null,
+              ...(stage === 'process' ? { pid: 7000, status: 'running' } : {}),
+              ...(stage === 'pane'
+                ? {
+                    exec: 'session',
+                    interactive: {
+                      pane_id: '%123',
+                      tmux_session: 'hub',
+                      tmux_window: '@12',
+                      gone_at: null
+                    }
+                  }
+                : {})
+            },
+            failure_resume_source: prior.attempt_id
+          });
+          expect(result.ok).toBe(true);
+        }
+        const restarted = recoveryEnv({ store: createQueueStore() });
+
+        await restarted.scheduler.tick(WS);
+        await restarted.scheduler.tick(WS);
+
+        const queue = restarted.store.snapshot(WS);
+        expect(queue.attempts['reserved-child']).toMatchObject({
+          status: 'running',
+          resumed_from: prior.attempt_id
+        });
+        expect(queue.attempt_failure_resumes.S1?.reservation).toBeNull();
+        expect(restarted.runner.spawnOrder).toEqual(
+          stage === 'process' || stage === 'pane' ? [] : ['S1']
+        );
+      }
+    );
+
+    test.each(['cleared reservation', 'recorded launch'])(
+      'refuses to prerecord a failure resume after a %s',
+      async (race) => {
+        const env = await start();
+        const prior = recordPendingFailure(env);
+        const restarted = recoveryEnv({ store: createQueueStore() });
+        const { store } = restarted;
+        const appendAttempt = store.appendAttempt.bind(store);
+        const append = vi.spyOn(store, 'appendAttempt');
+        append.mockImplementationOnce((workspace, input) => {
+          if (race === 'cleared reservation') {
+            store.clearAttemptFailureResume(workspace, { bead_id: 'S1' });
+          } else {
+            appendAttempt(workspace, {
+              expected_revision: input.expected_revision,
+              attempt: {
+                attempt_id: 'reserved-child',
+                bead_id: 'S1',
+                status: 'running',
+                pid: 7000
+              }
+            });
+          }
+          // Give the write the current revision so it reaches the reservation check.
+          return appendAttempt(workspace, {
+            ...input,
+            expected_revision: store.snapshot(workspace).revision
+          });
+        });
+
+        await restarted.scheduler.tick(WS);
+
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          WS,
+          expect.objectContaining({
+            failure_resume_source: prior.attempt_id,
+            attempt: expect.objectContaining({ attempt_id: 'reserved-child' })
+          })
+        );
+        expect(append.mock.results[0]?.value).toMatchObject({
+          ok: false,
+          conflict: false
+        });
+        expect(store.snapshot(WS).attempts['reserved-child']?.pid).toBe(
+          race === 'recorded launch' ? 7000 : undefined
+        );
+        expect(restarted.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('waits for a free worker slot before consuming the reservation', async () => {
+      const env = await start();
+      const prior = recordPendingFailure(env);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+      restarted.store.appendAttempt(WS, {
+        expected_revision: restarted.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'occupant',
+          bead_id: 'other',
+          status: 'running',
+          pid: 7000
+        }
+      });
+
+      await restarted.scheduler.tick(WS);
+
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      expect(
+        restarted.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+          ?.child_attempt_id
+      ).toBe('reserved-child');
+      restarted.store.updateAttempt(WS, {
+        attempt_id: 'occupant',
+        patch: { status: 'done' }
+      });
+      await restarted.scheduler.tick(WS);
+      expect(restarted.runner.spawnOrder).toEqual(['S1']);
+      expect(
+        restarted.store.snapshot(WS).attempts['reserved-child']?.resumed_from
+      ).toBe(prior.attempt_id);
+    });
+
+    test('leaves a reserved resume in place behind the serial lane head', async () => {
+      const env = await start();
+      recordPendingFailure(env);
+      seedLanes(env.store, { s1: ['Head', 'S1'] });
+      env.store.setAutoAdvance(WS, false);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+
+      await restarted.scheduler.tick(WS);
+
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      expect(
+        restarted.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+      ).not.toBeNull();
+      restarted.store.remove(WS, {
+        expected_revision: restarted.store.snapshot(WS).revision,
+        bead_id: 'Head'
+      });
+      await restarted.scheduler.tick(WS);
+      expect(restarted.runner.spawnOrder).toEqual(['S1']);
+      expect(
+        restarted.store.snapshot(WS).attempts['reserved-child']?.serial_lane_id
+      ).toBe('s1');
+    });
+
+    test('falls back once when a newer session owns the failed Bead', async () => {
+      /** @type {Array<{ bead_id: string, stage: string, registered_at: number, owner: { kind: string, session_ref: string } }>} */
+      const waits = [];
+      const env = await start();
+      recordPendingFailure(env);
+      const restarted = recoveryEnv({
+        store: createQueueStore(),
+        externalWait: { list: () => waits }
+      });
+      waits.push({
+        bead_id: 'S1',
+        stage: 'hold',
+        registered_at: 2000,
+        owner: { kind: 'session', session_ref: 'claude:successor-session@host' }
+      });
+
+      await restarted.scheduler.tick(WS);
+      await restarted.scheduler.tick(WS);
+      await restarted.scheduler.commentsIdle();
+
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      expect(
+        restarted.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+      ).toBeNull();
+      expect(restarted.notify.attemptFailed).toHaveBeenCalledOnce();
+      expect(restarted.comment).toHaveBeenCalledOnce();
+    });
+
+    test('lets a human resume preempt an in-flight reservation check', async () => {
+      const env = await start();
+      const prior = recordPendingFailure(env);
+      let entered = () => {};
+      let release = () => {};
+      const checking = new Promise((resolve) => {
+        entered = () => resolve(undefined);
+      });
+      const released = new Promise((resolve) => {
+        release = () => resolve(undefined);
+      });
+      const snapshot = env.bd.snapshotBead.bind(env.bd);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+      vi.spyOn(restarted.bd, 'snapshotBead').mockImplementationOnce(
+        async (bead_id) => {
+          entered();
+          await released;
+          return snapshot(bead_id);
+        }
+      );
+      const tick = restarted.scheduler.tick(WS);
+      await checking;
+
+      const human = restarted.scheduler.resume(WS, prior.attempt_id, {
+        job_retry_authorized: true
+      });
+      release();
+      await tick;
+
+      expect(await human).toMatchObject({ ok: true });
+      expect(restarted.runner.spawnOrder).toEqual(['S1']);
+      expect(
+        restarted.store.snapshot(WS).attempts['reserved-child']
+      ).toBeUndefined();
+      expect(
+        restarted.store.snapshot(WS).attempt_failure_resumes.S1
+      ).toBeUndefined();
+    });
+
+    test('launches nothing after a discard claims the reserved failure', async () => {
+      const env = await start();
+      const prior = recordPendingFailure(env);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+      seedActiveDiscard(restarted.store, 'S1', prior.attempt_id);
+
+      await restarted.scheduler.tick(WS);
+
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      expect(
+        restarted.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+      ).toBeNull();
+      expect(restarted.notify.attemptFailed).not.toHaveBeenCalled();
+    });
+
+    test('leaves an individual failure without a recorded session terminal', async () => {
+      const env = recoveryEnv({
+        workRecoveryPolicy: {
+          ...work_recovery_policy,
+          workRecoveryReady: () => false
+        }
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+
+      await endSession(env, failure);
+
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(env.store.snapshot(WS).attempt_failure_resumes.S1).toBeUndefined();
+      expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
+    });
   });
 
   test.each([
@@ -28913,6 +29335,54 @@ describe('scheduler quick_fix landing settlement', () => {
     );
   });
 
+  test.each(['quickfix_landing_unavailable', 'workflow_mode_revert_failed'])(
+    'reports %s once without reserving an automatic resume',
+    async (cause) => {
+      const notify = { attemptFailed: vi.fn() };
+      const timeline = { append: vi.fn() };
+      const comment = vi.fn(async () => {});
+      const env = setup({
+        config: { S1: { route: 'quick_fix', status: 'open' } },
+        slots: 1,
+        notify,
+        timeline,
+        ...(cause === 'workflow_mode_revert_failed'
+          ? { quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) } }
+          : {})
+      });
+      /** @type {any} */ (env.bd).comment = comment;
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.runner.eventsFor('S1').emit('session_id', 'landing-session');
+      if (cause === 'workflow_mode_revert_failed') {
+        vi.spyOn(env.bd, 'unsetMetadata').mockRejectedValueOnce(
+          new Error('bd capability probe timed out')
+        );
+      }
+
+      env.runner.finish('S1', { success: true, reason: 'ok', exit: 0 });
+      await flush();
+      await flush();
+      await env.scheduler.commentsIdle();
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.attempts['S1-1000-1']).toMatchObject({
+        status: 'failed',
+        cause,
+        session_id: 'landing-session'
+      });
+      expect(queue.attempt_failure_resumes.S1).toBeUndefined();
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(notify.attemptFailed).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ cause })
+      );
+      expect(comment).toHaveBeenCalledOnce();
+      expect(timeline.append).not.toHaveBeenCalledWith(
+        expect.objectContaining({ seq: 'failure_resume' })
+      );
+    }
+  );
+
   test('ties a failed quick_fix landing line to the incident the landing named', async () => {
     const timeline = { append: vi.fn() };
     const settle = vi.fn(async () => ({
@@ -41777,6 +42247,50 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(latestAttempt(env)?.resumed_from).toBeNull();
     expect(env.runner.settingsFor('S1').resume_session_id).toBeUndefined();
   });
+
+  test.each([true, false])(
+    'keeps the failure resume budget across a prerequisite return with unique changes=%s',
+    async (unique) => {
+      const env = returnEnv();
+      seedPrior(env, {
+        ...waitingPrior(),
+        attempt_id: 'failed-parent',
+        status: 'running'
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: 'failed-parent',
+        patch: { status: 'failed' },
+        failure_resume: {
+          child_attempt_id: 'prior',
+          fingerprint: 'spent',
+          tier: 'individual',
+          route: 'quick_fix'
+        }
+      });
+      seedPrior(env, {
+        ...waitingPrior({ pid: 1234 }),
+        resumed_from: 'failed-parent'
+      });
+      env.store.clearAttemptFailureResume(WS, {
+        bead_id: 'S1',
+        child_attempt_id: 'prior'
+      });
+      if (unique) {
+        env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      }
+
+      await env.scheduler.tick(WS);
+
+      expect(latestAttempt(env)?.status).toBe('running');
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        unique ? 'session-1' : undefined
+      );
+      expect(env.store.snapshot(WS).attempt_failure_resumes.S1).toEqual({
+        fingerprints: ['spent'],
+        reservation: null
+      });
+    }
+  );
 });
 
 describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
@@ -43804,6 +44318,45 @@ describe('session lane (UI-lbm5)', () => {
       });
     });
 
+    test('reopens a reserved session-lane failure in the hub with its recorded session', async () => {
+      const env = laneEnv({
+        config: { S1: { status: 'open', labels: ['worker-ineligible'] } }
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      const prior = env.laneAttempt('S1');
+      env.panes.rows = [];
+      env.store.removeInteractiveSession(WS, 'S1:session_lane');
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { status: 'failed', exit: 1, cause: 'verify_failed:pr_missing' },
+        failure_resume: {
+          child_attempt_id: 'reserved-hub-child',
+          fingerprint: 'hub-failure',
+          tier: 'individual',
+          route: null
+        }
+      });
+
+      await env.scheduler.tick(WS);
+
+      const launch = /** @type {any} */ (
+        env.launcher.launch.mock.calls[1]?.[0]
+      );
+      expect(launch).toMatchObject({
+        tmux_session: 'bdui-inquiry',
+        marker: SESSION_LANE_PANE_MARKER
+      });
+      expect(launch.commandArgs).toContain('--resume');
+      expect(launch.commandArgs).toContain(prior.session_id);
+      expect(launch.commandArgs.join(' ')).toContain('로그 경로: /transcript');
+      expect(env.laneRecord('S1')).toMatchObject({
+        attempt_id: 'reserved-hub-child',
+        session_id: prior.session_id
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
     test('passes the hygiene marker to the session-lane start push', async () => {
       const env = laneEnv({
         config: { S1: { labels: ['worker-ineligible'], hygiene: true } }
@@ -44970,6 +45523,9 @@ describe('session lane (UI-lbm5)', () => {
         expect(env.laneAttempt('S1').cause).toBe(
           'session_failed:reported_failure'
         );
+        expect(
+          env.store.snapshot(WS).attempt_failure_resumes.S1
+        ).toBeUndefined();
       });
 
       test('settles a closed window as session_exited when a non-result message follows the hold line', async () => {
@@ -44990,6 +45546,9 @@ describe('session lane (UI-lbm5)', () => {
           status: 'failed',
           cause: 'session_exited'
         });
+        expect(
+          env.store.snapshot(WS).attempt_failure_resumes.S1
+        ).toBeUndefined();
       });
 
       test('notes a hold line on the timeline once for the same message', async () => {

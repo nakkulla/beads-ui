@@ -1520,6 +1520,44 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
+  test('draws the same automatic-resume hold on a failed tile', async () => {
+    const attempts = Object.fromEntries(
+      ['O-1', 'K-1'].map((bead_id) => [
+        `failure-${bead_id}`,
+        {
+          ...makeAttempt({
+            attempt_id: `failure-${bead_id}`,
+            bead_id,
+            status: 'failed',
+            started_at: NOW - 2 * HOUR,
+            finished_at: NOW - HOUR,
+            cause: 'session_failed:is_error',
+            session_id: `session-${bead_id}`
+          }),
+          ...(bead_id === 'O-1' ? { attempt_failure_resume_pending: true } : {})
+        }
+      ])
+    );
+    const { worker, monitor } = await drawBothTabs(undefined, { attempts });
+
+    const worker_cards = cardsByBead(worker);
+    const monitor_cards = cardsByBead(monitor);
+    const worker_tile = /** @type {HTMLElement} */ (worker_cards.get('O-1'));
+    const monitor_tile = /** @type {HTMLElement} */ (monitor_cards.get('O-1'));
+    expect(partsOf(monitor_tile)).toEqual(partsOf(worker_tile));
+    for (const tile of [worker_tile, monitor_tile]) {
+      expect(
+        tile.querySelector('.rtile__hd-main .wait-verdict')?.textContent
+      ).toContain('자동 재개 대기');
+      expect(tile.textContent).toContain('이어하기');
+      expect(tile.textContent).not.toContain('지금 재시도');
+    }
+    for (const cards of [worker_cards, monitor_cards]) {
+      expect(cards.get('K-1')?.textContent).toContain('실패');
+      expect(cards.get('K-1')?.textContent).not.toContain('자동 재개 대기');
+    }
+  });
+
   test('draws the same log-view control on a PR 대기 row whose completion failed', async () => {
     const log_path = path.join(tmp_root, 'state', 'deploy.log');
     const { worker, monitor } = await drawBothTabs(undefined, {

@@ -5,7 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
-| UI-mpuol | [세션 PR 행 완료 의도와 머지 전 검증 무인 수리](UI-mpuol-session-pr-intent-and-verify-repair.md) | 2026-12-02 | 자동 머지가 켜진 저장소에서 자동 등록된 같은 저장소의 세션이 올린 PR 행도 PR 관측으로 씨앗을 만든 completion intent를 갖고 머지 전 검증의 스크립트 실패는 보류 알림·대화에 앞서 수리 실행이 PR 브랜치에 수정 커밋을 얹어 PR당 2회까지 고친다 — 다른 저장소 PR 행과 자동 머지가 꺼진 저장소, 나머지 조항은 UI-6i6ws 그대로다 |
+| UI-d5brx | [구현 실패의 자동 재개](UI-d5brx-attempt-failure-auto-resume.md) | 2026-12-02 | 구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(지문당 한 번, 사람 조작 사이 Bead당 두 번) 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 남는다 — 나머지 조항은 UI-mpuol 그대로다 |
 | UI-qlxsw | [화면 계정 로그인의 격리와 agy 전역 자격](UI-qlxsw-account-login-isolation-and-agy-global-credential.md) | 2026-11-28 | 화면 로그인·계정 추가는 Claude·Codex에서 활성 계정을 바꾸지 않는 격리 로그인이고, Claude 계정 추가는 cswap login 뒤 같은 창에서 cswap session login까지 이어 세션 전용 로그인을 만들며 그 성공은 종료 코드와 계정 목록의 sessionLoginOwn으로 확인한다 — agy만 자격이 머신에 한 자리라 화면 로그인이 활성 계정을 바꾸고 그 성공은 로그인 창 머리말의 계정 줄로 확인하며, 자격을 바꾸는 동작은 agy 실행이 없을 때 하나씩만 돈다; 나머지 조항은 UI-xm29 그대로다 |
 | UI-h0hwo | [Codex·agy 모델 카탈로그의 원천은 CLI 목록이다](UI-h0hwo-model-catalog-from-cli-lists.md) | 2026-11-28 | beads-ui의 Codex 모델 선택지는 서버가 Codex CLI 목록(codex debug models)을 비동기로 읽어 dotfiles와 같은 규칙(계열별 최신 list·v2 → 별칭, 모든 적격 버전 → <계열>-<버전> 고정 이름)으로 만들고, 규칙은 JS로 복제해 dotfiles 해석기와 교차 테스트로 묶는다; 마지막 성공 목록을 영속해 읽기 실패가 카탈로그를 줄이지 않으며, effort·speed는 계열 템플릿을, 단가는 별칭이 해석된 고정 이름의 것을 상속하며, 목록에서 빠진 고정 이름의 저장값은 원문을 보존하고 실행은 기본값으로 대신한다 — agy 모델 선택지도 서버가 agy models 목록을 읽어 보관한 것이고 보관값은 읽을 때의 활성 계정에 묶여 계정이 바뀌면 버리며, 세션 모델은 id 그대로, 워크플로우 모델은 계열과 노력으로 나눠 저장한다 |
 | UI-y7h1 | [auto 구현 리프 후보는 beads-ui 서버 전역 설정이다](UI-y7h1-auto-pool-server-global-setting.md) | 2026-11-11 | auto 구현 리프의 후보 모델과 effort 범위는 beads-ui 서버 전역 설정이 정본이고 저장소별 값 없이 dotfiles가 GET /api/auto-pool로만 읽으며, 빠진 런타임은 dotfiles 출하 기본값을 따른다 |
@@ -189,4 +189,5 @@
 | UI-8ufc | [막힌 실패 행의 관찰 재개](history/UI-8ufc-blocked-failure-row-observed-resume.md) | superseded | [UI-19sj](history/UI-19sj-conversation-automatic-proceed.md) |
 | UI-19sj | [실패 대화 결과 줄 자동 진행](history/UI-19sj-conversation-automatic-proceed.md) | superseded | [UI-3xxa0](history/UI-3xxa0-conversation-window-session-hub.md) |
 | UI-3xxa0 | [대화 세션 창 조작의 session hub 단일화](history/UI-3xxa0-conversation-window-session-hub.md) | superseded | [UI-6i6ws](history/UI-6i6ws-pre-merge-verify-click-rerun.md) |
-| UI-6i6ws | [머지 전 검증 실패의 [검증 후 머지] 재실행](history/UI-6i6ws-pre-merge-verify-click-rerun.md) | superseded | [UI-mpuol](UI-mpuol-session-pr-intent-and-verify-repair.md) |
+| UI-6i6ws | [머지 전 검증 실패의 [검증 후 머지] 재실행](history/UI-6i6ws-pre-merge-verify-click-rerun.md) | superseded | [UI-mpuol](history/UI-mpuol-session-pr-intent-and-verify-repair.md) |
+| UI-mpuol | [세션 PR 행 완료 의도와 머지 전 검증 무인 수리](history/UI-mpuol-session-pr-intent-and-verify-repair.md) | superseded | [UI-d5brx](UI-d5brx-attempt-failure-auto-resume.md) |

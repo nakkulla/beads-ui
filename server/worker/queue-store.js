@@ -44,6 +44,8 @@
  * @typedef {Object} Attempt
  * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
  * @property {string} attempt_id - Stable id for this launch attempt.
+ * @property {true} [attempt_failure_resume_pending] - Snapshot projection of a live failure resume reservation.
+ * @property {string|null} [dispatch_route] - Bead route when this implementation was dispatched.
  * @property {string} bead_id - Bead this attempt runs.
  * @property {string|null} base_oid - Git base OID snapshotted at dispatch.
  * @property {string|null} head_oid - Git head OID at dispatch.
@@ -851,6 +853,7 @@
  * root-scoped completion sagas. Missing on legacy queue files and normalized
  * to an empty map; execution lives in `completion-intent.js`.
  * @property {Record<string, VerifyRepair>} verify_repairs - Pre-merge repair budget and reservation by PR URL.
+ * @property {Record<string, AttemptFailureResume>} attempt_failure_resumes - Failure resume budget and reservation by Bead.
  * @property {Record<string, DiscardOperation>} discard_operations - Durable
  * discard sagas keyed by operation id. A missing legacy field normalizes to an
  * empty map; every non-done operation fences its bead from other drivers.
@@ -1461,7 +1464,10 @@ import {
   normalizeAppliesTo,
   validateExecSpeeds
 } from './exec-enums.js';
-import { failedEventWords } from './failure-class.js';
+import {
+  ATTEMPT_FAILURE_RESUME_MAX,
+  failedEventWords
+} from './failure-class.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
@@ -3010,6 +3016,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'auto_merge',
   'auto_merge_skips',
   'verify_repairs',
+  'attempt_failure_resumes',
   'merge_shelved',
   'completion_intents',
   'discard_operations',
@@ -3084,6 +3091,7 @@ function emptyQueue() {
     auto_merge: false,
     auto_merge_skips: {},
     verify_repairs: {},
+    attempt_failure_resumes: {},
     merge_shelved: {},
     completion_intents: {},
     discard_operations: {},
@@ -3194,6 +3202,109 @@ function removeVerifyRepairs(queue, bead_id) {
       delete queue.verify_repairs[pr_url];
     }
   }
+}
+
+/**
+ * @typedef {{ failed_attempt_id: string, child_attempt_id: string, fingerprint: string, tier: 'env'|'individual', route: string|null }} AttemptFailureResumeReservation
+ * @typedef {{ fingerprints: string[], reservation: AttemptFailureResumeReservation|null }} AttemptFailureResume
+ */
+
+/** @param {unknown} raw */
+function normalizeAttemptFailureResumes(raw) {
+  /** @type {Queue['attempt_failure_resumes']} */
+  const resumes = {};
+  if (!isRecord(raw)) {
+    return resumes;
+  }
+  for (const [bead_id, record] of Object.entries(raw)) {
+    if (!isRecord(record) || !Array.isArray(record.fingerprints)) {
+      continue;
+    }
+    const fingerprints = [
+      ...new Set(
+        record.fingerprints.filter(
+          (value) => typeof value === 'string' && value.length > 0
+        )
+      )
+    ].slice(0, ATTEMPT_FAILURE_RESUME_MAX);
+    if (fingerprints.length === 0) {
+      continue;
+    }
+    const saved = record.reservation;
+    resumes[bead_id] = {
+      fingerprints,
+      reservation:
+        isRecord(saved) &&
+        typeof saved.failed_attempt_id === 'string' &&
+        typeof saved.child_attempt_id === 'string' &&
+        typeof saved.fingerprint === 'string' &&
+        fingerprints.includes(saved.fingerprint) &&
+        (saved.tier === 'env' || saved.tier === 'individual')
+          ? {
+              failed_attempt_id: saved.failed_attempt_id,
+              child_attempt_id: saved.child_attempt_id,
+              fingerprint: saved.fingerprint,
+              tier: saved.tier,
+              route: typeof saved.route === 'string' ? saved.route : null
+            }
+          : null
+    };
+  }
+  return resumes;
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} child_attempt_id
+ */
+export function hasFailureResumeLaunchEvidence(queue, child_attempt_id) {
+  const child = queue.attempts[child_attempt_id];
+  return (
+    typeof child?.pid === 'number' ||
+    child?.process_identity != null ||
+    typeof child?.interactive?.pane_id === 'string' ||
+    Object.values(queue.interactive_sessions).some(
+      (record) => record.attempt_id === child_attempt_id && !!record.pane_id
+    )
+  );
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {boolean} reset
+ */
+function clearFailureResume(queue, bead_id, reset) {
+  const record = queue.attempt_failure_resumes[bead_id];
+  if (!record) {
+    return false;
+  }
+  const child = record.reservation?.child_attempt_id;
+  if (child) {
+    if (!hasFailureResumeLaunchEvidence(queue, child)) {
+      delete queue.attempts[child];
+    } else if (queue.attempts[child] && record.reservation) {
+      const attempt = queue.attempts[child];
+      attempt.resumed_from = record.reservation.failed_attempt_id;
+      if (attempt.status === null) {
+        attempt.status = 'running';
+      }
+      const pane = queue.interactive_sessions[`${bead_id}:session_lane`];
+      if (!attempt.interactive && pane?.attempt_id === child && pane.pane_id) {
+        attempt.interactive = normalizeSessionLaneWindow(pane) ?? undefined;
+        attempt.started_at ??= pane.launched_at;
+        attempt.session_id ??= pane.session_id;
+      }
+    }
+  }
+  if (reset) {
+    delete queue.attempt_failure_resumes[bead_id];
+  } else if (record.reservation) {
+    record.reservation = null;
+  } else {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -4766,6 +4877,10 @@ export function makeAttempt(fields) {
   return {
     attempt_id: fields.attempt_id,
     bead_id: fields.bead_id,
+    ...(typeof fields.dispatch_route === 'string' ||
+    fields.dispatch_route === null
+      ? { dispatch_route: fields.dispatch_route }
+      : {}),
     ...(session_lane ? { exec: /** @type {const} */ ('session') } : {}),
     ...(interactive ? { interactive } : {}),
     base_oid: fields.base_oid ?? null,
@@ -6528,6 +6643,9 @@ function normalizeQueue(raw) {
   q.auto_merge = raw.auto_merge === true;
   q.auto_merge_skips = normalizeMergeSkips(raw.auto_merge_skips);
   q.verify_repairs = normalizeVerifyRepairs(raw.verify_repairs);
+  q.attempt_failure_resumes = normalizeAttemptFailureResumes(
+    raw.attempt_failure_resumes
+  );
   // A queue.json written before UI-sd12 has no key → nothing shelved.
   q.merge_shelved = normalizeMergeShelved(raw.merge_shelved);
   q.completion_intents = normalizeCompletionIntents(raw.completion_intents);
@@ -6863,6 +6981,7 @@ function applyWithdrawal(q, cur, withdrawal, patch = {}) {
     withdrawn: withdrawal
   });
   removeFromLanes(q, cur.bead_id);
+  clearFailureResume(q, cur.bead_id, true);
   rebindLineageLane(q, cur.bead_id, null);
   delete q.admission[cur.bead_id];
   q.lineages = q.lineages.filter((lineage) => lineage.bead_id !== cur.bead_id);
@@ -7393,7 +7512,11 @@ export function transferableAttempts(q) {
   /** @type {Attempt[]} */
   const candidates = [];
   for (const attempt of Object.values(q.attempts)) {
-    if (held.has(attempt.bead_id) || stopped.has(attempt.bead_id)) {
+    if (
+      held.has(attempt.bead_id) ||
+      stopped.has(attempt.bead_id) ||
+      q.attempt_failure_resumes?.[attempt.bead_id]?.reservation
+    ) {
       continue;
     }
     if (!isTransferableRecord(attempt, facts)) {
@@ -8109,6 +8232,22 @@ export function createQueueStore(options = {}) {
     const out = { ...q, provider_hold: deepFreeze(holds) };
     // The repair journal carries launch and log context only the server reads.
     Object.defineProperty(out, 'verify_repairs', { enumerable: false });
+    Object.defineProperty(out, 'attempt_failure_resumes', {
+      enumerable: false
+    });
+    for (const { reservation } of Object.values(q.attempt_failure_resumes)) {
+      const failed = reservation && q.attempts[reservation.failed_attempt_id];
+      if (failed && failed.status === 'failed') {
+        if (out.attempts === q.attempts) {
+          out.attempts = { ...q.attempts };
+        }
+        out.attempts[failed.attempt_id] = Object.freeze({
+          ...failed,
+          attempt_failure_resume_pending: /** @type {const} */ (true)
+        });
+      }
+    }
+    Object.freeze(out.attempts);
     Object.freeze(out);
     exports.set(q, { holds_key, queue: out });
     return out;
@@ -11111,6 +11250,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        clearFailureResume(next, bead_id, true);
         rebindLineageLane(next, bead_id, null);
         delete next.admission[bead_id];
         // A bead the user pulled out of every lane carries no pending cleanup
@@ -11125,7 +11265,7 @@ export function createQueueStore(options = {}) {
      * Persist an attempt record (spec §5.2). CAS-guarded. Keyed by attempt_id.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string } }} input
+     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string }, failure_resume_source?: string }} input
      * @returns {QueueOpResult}
      */
     appendAttempt(workspace, input) {
@@ -11137,6 +11277,17 @@ export function createQueueStore(options = {}) {
           typeof attempt.bead_id !== 'string'
         ) {
           return false;
+        }
+        if (input.failure_resume_source) {
+          const reservation =
+            next.attempt_failure_resumes[attempt.bead_id]?.reservation;
+          if (
+            reservation?.failed_attempt_id !== input.failure_resume_source ||
+            reservation.child_attempt_id !== attempt.attempt_id ||
+            hasFailureResumeLaunchEvidence(next, attempt.attempt_id)
+          ) {
+            return false;
+          }
         }
         next.attempts[attempt.attempt_id] = makeAttempt(attempt);
         return true;
@@ -11287,6 +11438,7 @@ export function createQueueStore(options = {}) {
           ...cur,
           dismissed_at: now()
         });
+        clearFailureResume(next, cur.bead_id, false);
         return true;
       });
       return reason === null ? result : { ...result, reason };
@@ -11321,7 +11473,7 @@ export function createQueueStore(options = {}) {
      * Fills runtime fields at dispatch / termination (spec §5.2).
      *
      * @param {string} workspace
-     * @param {{ attempt_id: string, patch: Partial<Attempt>, observation_cause?: string|null }} input
+     * @param {{ attempt_id: string, patch: Partial<Attempt>, observation_cause?: string|null, failure_resume?: Omit<AttemptFailureResumeReservation, 'failed_attempt_id'> }} input
      * @returns {QueueOpResult}
      */
     updateAttempt(workspace, input) {
@@ -11354,6 +11506,33 @@ export function createQueueStore(options = {}) {
             bead_id: prepared.patch.bead_id ?? cur.bead_id
           })
         );
+        const record = next.attempt_failure_resumes[cur.bead_id];
+        const reservation = record?.reservation;
+        if (
+          reservation?.child_attempt_id === attempt_id &&
+          hasFailureResumeLaunchEvidence(next, attempt_id)
+        ) {
+          next.attempts[attempt_id].resumed_from =
+            reservation.failed_attempt_id;
+          record.reservation = null;
+        }
+        const request = input.failure_resume;
+        if (
+          request &&
+          patch.status === 'failed' &&
+          !reservation &&
+          !hasActiveDiscardOperation(next, cur.bead_id) &&
+          (record?.fingerprints.length ?? 0) < ATTEMPT_FAILURE_RESUME_MAX &&
+          !record?.fingerprints.includes(request.fingerprint)
+        ) {
+          next.attempt_failure_resumes[cur.bead_id] = {
+            fingerprints: [
+              ...(record?.fingerprints ?? []),
+              request.fingerprint
+            ],
+            reservation: { ...request, failed_attempt_id: attempt_id }
+          };
+        }
         if (cur.verify_repair && typeof patch.pid === 'number') {
           for (const repair of Object.values(next.verify_repairs)) {
             const reserved = repair.reservation;
@@ -11367,6 +11546,29 @@ export function createQueueStore(options = {}) {
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
       return result;
+    },
+
+    /**
+     * Close one matched reservation, or reset the whole Bead budget for a human resume.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, child_attempt_id?: string }} input
+     */
+    clearAttemptFailureResume(workspace, { bead_id, child_attempt_id }) {
+      return applyUnconditional(workspace, (next) => {
+        const reservation = next.attempt_failure_resumes[bead_id]?.reservation;
+        if (
+          child_attempt_id &&
+          reservation?.child_attempt_id !== child_attempt_id
+        ) {
+          return false;
+        }
+        return clearFailureResume(
+          next,
+          bead_id,
+          child_attempt_id === undefined
+        );
+      });
     },
 
     /**
@@ -12757,6 +12959,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         next.discard_operations[normalized.operation_id] = normalized;
+        clearFailureResume(next, normalized.bead_id, false);
         next.merge_queue = next.merge_queue.filter(
           (item) => item.bead_id !== normalized.bead_id
         );
@@ -12930,6 +13133,7 @@ export function createQueueStore(options = {}) {
         }
         if (current.kind !== 'stale_work_backup_fresh') {
           removeFromLanes(next, current.bead_id);
+          clearFailureResume(next, current.bead_id, true);
         }
         delete next.admission[current.bead_id];
         delete next.cleanup_failed[current.bead_id];
@@ -12997,6 +13201,7 @@ export function createQueueStore(options = {}) {
         // Automatic retirement re-reads bd after disposal before releasing the seat.
         if (!input.preserve_waiting) {
           removeFromLanes(next, bead_id);
+          clearFailureResume(next, bead_id, true);
           delete next.admission[bead_id];
         }
         return true;
@@ -13250,6 +13455,7 @@ export function createQueueStore(options = {}) {
         // attempt record, so a lineage that landed with a `failed` leaf would
         // hold its serial lane forever (UI-4jcn).
         releaseLandedLineageLanes(next, new Set([bead_id]));
+        clearFailureResume(next, bead_id, true);
         delete next.cleanup_failed[bead_id];
         const done_entry = source_entry
           ? normalizeEntry({ ...source_entry, added_at: now() })
@@ -13854,6 +14060,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        clearFailureResume(next, bead_id, true);
         delete next.admission[bead_id];
         return true;
       });
@@ -16979,6 +17186,12 @@ export function createQueueStore(options = {}) {
         for (const [pr_url, repair] of Object.entries(next.verify_repairs)) {
           if (statuses[repair.bead_id] === 'closed' && !repair.reservation) {
             delete next.verify_repairs[pr_url];
+            dropped = true;
+          }
+        }
+        for (const bead_id of Object.keys(next.attempt_failure_resumes)) {
+          if (statuses[bead_id] === 'closed') {
+            clearFailureResume(next, bead_id, true);
             dropped = true;
           }
         }

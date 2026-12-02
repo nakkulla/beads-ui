@@ -1289,6 +1289,9 @@ function failureProjection(a, ctx) {
       ? a.cause_detail
       : null;
   return {
+    ...(a.attempt_failure_resume_pending === true
+      ? { attempt_failure_resume_pending: true }
+      : {}),
     cause: typeof a.cause === 'string' ? a.cause : null,
     cause_detail,
     summary:

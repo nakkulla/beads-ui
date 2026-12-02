@@ -289,6 +289,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} FailureTile
+ * @property {boolean} [attempt_failure_resume_pending] - The Worker reserved a recorded-session continuation.
  * @property {string|null} cause
  * @property {{ reason?: string|null, command?: string|null, summary?: string|null, message?: string|null, resets_at?: number|null }|null} cause_detail
  * @property {string|null} [summary] - 세션의 마지막 오류/보고 한 줄 (UI-5ym8
@@ -1681,12 +1682,14 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       : null;
   const failed = tile.failed === true;
   const failure = failed ? tile.failure || null : null;
+  const failure_resume_wait = failure?.attempt_failure_resume_pending === true;
   // A `[deploy]` condition wait (dotfiles-rnyd9) keeps the failure slot and
   // popover — its exits are the failure's — but is not drawn as a failure.
   const condition_wait = failure !== null && isConditionWait(failure.cause);
   // 실패 타일은 상태를 배지 하나, 원인을 문장 하나로 말한다 (UI-lx9o §4.1):
   // 대기 배지·대기 본문·경과 낱말은 같은 사실의 두 번째 표기라 그리지 않는다.
-  const failure_tile = failure !== null && !condition_wait;
+  const failure_tile =
+    failure !== null && !condition_wait && !failure_resume_wait;
   // 파킹·backoff 대기는 실패가 아니다 (UI-5ym8 §2): 같은 투영을 읽지만 실패
   // 뱃지도 팝오버도 얻지 않고, 큐가 계속 간다는 사실이 색으로도 보여야 한다.
   const parked = tile.parked === true && !failed;
@@ -1751,7 +1754,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     !failed && !held && !paused && typeof tile.started_at === 'number';
   const elapsed =
     failed || held
-      ? held || failure_tile
+      ? held || failure_tile || failure_resume_wait
         ? ''
         : tile.status_label || (tile.status === 'orphaned' ? '중단됨' : '실패')
       : paused
@@ -1932,59 +1935,62 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 상태 뱃지는 슬롯 1이다 (UI-251y §3.1): 다른 카드가 이미 정체성 줄에서
   // 말하는 종류의 사실이라 타일만 제목 아래에 두면 같은 사실이 두 자리에서
   // 읽힌다. 둘 다 드물게만 서므로 헤더 폭에 상시 부담을 주지 않는다.
-  const failure_badges = failure
-    ? html`<button
-          type="button"
-          class="ui-chip rtile__failure-badge${condition_wait
-            ? ' rtile__held-badge'
-            : ''}"
-          data-attempt-id=${failure.attempt_id}
-          aria-expanded=${failure.open === true ? 'true' : 'false'}
-          aria-label=${condition_wait ? '대기 상세' : '실패 상세'}
-        >
-          ${condition_wait
-            ? `⏳ ${failureCategory(failure.cause) || '실패'}`
-            : failureBadgeText(failure, tile.status)}
-        </button>
-        ${failure.halted_auto_advance
-          ? html`<span class="rtile__auto-halted">자동 진행 꺼짐</span>`
-          : ''}`
-    : '';
+  const failure_badges =
+    failure && !failure_resume_wait
+      ? html`<button
+            type="button"
+            class="ui-chip rtile__failure-badge${condition_wait
+              ? ' rtile__held-badge'
+              : ''}"
+            data-attempt-id=${failure.attempt_id}
+            aria-expanded=${failure.open === true ? 'true' : 'false'}
+            aria-label=${condition_wait ? '대기 상세' : '실패 상세'}
+          >
+            ${condition_wait
+              ? `⏳ ${failureCategory(failure.cause) || '실패'}`
+              : failureBadgeText(failure, tile.status)}
+          </button>
+          ${failure.halted_auto_advance
+            ? html`<span class="rtile__auto-halted">자동 진행 꺼짐</span>`
+            : ''}`
+      : '';
   // 보류 기록이 사라진 공급자 보류 타일은 같은 배지 자리에서 자동 재개의 거절을
   // 말한다 (2026-10-01 stall-reconcile D5). 재료가 없으면 null이라 지금 그대로다.
   const refusal_badge = provider_hold ? autoResumeRefusalBadge(hold) : null;
   // 판정 칩 슬롯은 하나다 (카드 문법 §5.1): 실패 뱃지가 서는 그 자리에 파킹과
   // backoff·선행·공급자 대기가 선다. 다섯은 배타적이라 폭이 늘지 않는다.
-  const wait_status_badge = failure_tile
-    ? ''
-    : external.badge ||
-      waitStatusBadge({
-        held_kind: parked
-          ? 'parked'
-          : retry_wait
-            ? 'retry_wait'
-            : waiting
-              ? 'waiting'
-              : provider_hold
-                ? 'provider_hold'
-                : null,
-        held: wait,
-        hold,
-        wait_reasons,
-        interactive_sessions: tile.interactive_sessions,
-        now,
-        // 재시도 대기 라벨은 회차와 예약 시각까지 말한다 (§5.2 "기존 문구").
-        ...(retry_wait
-          ? { label: retryWaitBadgeText(tile.retry).replace('↻ ', '') }
-          : {}),
-        ...(refusal_badge
-          ? {
-              text: refusal_badge.text,
-              verdict: refusal_badge.verdict,
-              release: refusal_badge.release
-            }
-          : {})
-      });
+  const wait_status_badge = failure_resume_wait
+    ? waitStatusBadge({ held_kind: 'retry_wait', label: '자동 재개 대기', now })
+    : failure_tile
+      ? ''
+      : external.badge ||
+        waitStatusBadge({
+          held_kind: parked
+            ? 'parked'
+            : retry_wait
+              ? 'retry_wait'
+              : waiting
+                ? 'waiting'
+                : provider_hold
+                  ? 'provider_hold'
+                  : null,
+          held: wait,
+          hold,
+          wait_reasons,
+          interactive_sessions: tile.interactive_sessions,
+          now,
+          // 재시도 대기 라벨은 회차와 예약 시각까지 말한다 (§5.2 "기존 문구").
+          ...(retry_wait
+            ? { label: retryWaitBadgeText(tile.retry).replace('↻ ', '') }
+            : {}),
+          ...(refusal_badge
+            ? {
+                text: refusal_badge.text,
+                verdict: refusal_badge.verdict,
+                release: refusal_badge.release
+              }
+            : {})
+        });
   // 재시도 중인 거절은 슬롯 7에 다음 시도 시각을 둔다 (D5). 시각 줄은 카드당
   // 하나이고, 이 배지가 카드를 대표하므로 다른 사유의 시각보다 앞선다.
   const refusal_times =
@@ -2157,7 +2163,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     class="rtile${sel ? ' rtile--sel' : ''}${paused
       ? ' rtile--paused'
       : ''}${failed
-      ? condition_wait
+      ? condition_wait || failure_resume_wait
         ? ' rtile--held rtile--compact'
         : ' rtile--failed rtile--compact'
       : ''}${held ? ' rtile--held rtile--compact' : ''}${parked
@@ -2272,7 +2278,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     <div class="rtile__title">${tile.title}</div>
     ${failure_tile
       ? failureCauseTemplate(failure, tile.status)
-      : wait_body_lines.body}${parked || waiting || paused
+      : failure_resume_wait
+        ? ''
+        : wait_body_lines.body}${parked || waiting || paused
       ? interactiveProgressLineTemplate(tile.interactive_sessions, now)
       : ''}${external_wait
       ? // 세션 소유 외부 대기 타일 (UI-l48z §4.1): 활동 줄 없이 4a·4b·5 재료와
