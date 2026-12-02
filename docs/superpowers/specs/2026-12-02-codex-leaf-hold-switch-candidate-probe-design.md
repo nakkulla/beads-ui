@@ -27,7 +27,7 @@ Claude 총괄 세션이 맡긴 Codex 리프가 계정 한도로 끝나면, 그 a
 - 리셋 시각을 모르는 `usage_limit` target은 `provider_usage_unknown_reset_seconds` 간격으로 프로브하고 기본값은 900초다 — server/worker/provider-health.js:909, server/timing-settings.js:107
 - target 프로브는 target의 계정으로만 돈다. Codex 프로브는 그 계정의 미러 `CODEX_HOME`을 준비해 쓴다 — server/worker/provider-health.js:1315, server/worker/provider-health.js:680
 - 프로브가 통과하면 target을 지우고 attach된 모든 저장소의 멤버십을 정산한다. `usage_limit`으로 거절되면 리셋 시각, `rearm_count`, 마지막 오류를 갱신하고 다음 차례를 잡는다. target의 계정이 계정 목록에서 사라졌으면 프로브 없이 target을 정리한다 — server/worker/provider-health.js:1319, server/worker/provider-health.js:1096, server/worker/provider-health.js:1367, server/worker/provider-health.js:1305
-- 리셋 시각을 모르는 target의 다음 프로브 시각은 다음 차례를 잡는 시점부터 센다 — server/worker/provider-health.js:909
+- 리셋 시각을 모르는 target의 다음 프로브 시각은 다음 차례를 잡는 시점부터 센다. 거절이 리셋 시각을 실으면 target은 그 시각에 유예를 더한 때까지 다음 프로브를 미룬다. Codex 거절은 응답에 리셋 시각이 있으면 그것을 싣는다 — server/worker/provider-health.js:909, server/worker/provider-health.js:1510, server/worker/runner/codex-outage.js:213
 - 멤버십 정산은 target이 사라진 멤버십만 지운다. 무진전 상한에 걸린 attempt는 재개를 끄고, 그 밖에는 `provider_outage` receipt를 쓴다. 교차 멤버의 receipt 계정은 null이다 — server/worker/queue-store.js:11995, server/worker/queue-store.js:12035, server/worker/queue-store.js:12060
 - 한도 보류 attempt가 전환·재개의 대상인지는 한 판정이 가른다: 일시정지된 `usage_limit` 보류이고, 철회·dismiss·receipt 대기·재개 자식·진행 중 폐기가 없다 — server/worker/queue-store.js:7823
 - 살아 있는 멤버십(가리키는 target이 전역에 있음)이 있는 attempt의 `provider_outage` receipt는 버려진다. attach 때의 정산과 소비가 남은 receipt를 잇는다 — server/worker/queue-store.js:7712, server/worker/queue-store.js:12297, server/worker/provider-health.js:1555
@@ -62,6 +62,8 @@ Claude 총괄 세션이 맡긴 Codex 리프가 계정 한도로 끝나면, 그 a
 
 Codex `usage_limit` target의 프로브 차례(정기 차례와 `↻ 지금 프로브` 모두)에서 실패 계정 프로브가 `usage_limit`으로 거절되면, 같은 차례에 후보 프로브 단계가 이어진다. 새 타이머나 새 트리거는 없다(사용자 결정 2026-12-02).
 
+차례의 간격은 다음과 같다. 아래 조건을 만족하는 저장소가 있는 동안, 이 target의 다음 프로브 차례는 실패 계정 프로브가 거절된 시점부터 리셋 미상 간격(기본 900초)을 넘기지 않는다. 실패 계정의 거절이 더 먼 리셋 시각을 알려 줘도 같다. 그러지 않으면 target이 그 리셋 시각까지 쉬어, 그사이 다른 계정이 풀려도 후보 프로브가 돌지 않는다. 조건을 만족하는 저장소가 없으면 차례는 기존 규칙 그대로다.
+
 단계가 도는 조건은 다음을 모두 만족하는 저장소가 하나 이상 있는 것이다.
 
 - attach된 저장소다.
@@ -91,7 +93,7 @@ Codex `usage_limit` target의 프로브 차례(정기 차례와 `↻ 지금 프�
 - `usage_limit` 거절: 그 계정을 이번 차례의 후보에서 빼고 다음 후보를 고른다. 후보가 없어질 때까지 되풀이한다. 저장소마다 탐색은 자기 허용 목록 안에서 끝나고, 차례 전체의 프로브 수는 관련 저장소 허용 목록의 합집합 크기를 넘지 않는다.
 - 그 밖의 실패: 그 저장소의 이번 차례를 끝낸다.
 
-후보 프로브의 결과는 target을 바꾸지 않는다. target의 종류, 사유, 리셋 시각, `rearm_count`, 마지막 오류, 다음 프로브 시각은 실패 계정 프로브의 결과만 따른다. 다음 프로브 시각은 실패 계정 프로브가 거절된 시점에 기존 규칙으로 정하고, 후보 단계가 오래 걸리거나 오류로 끝나도 그 시각이 밀리지 않는다.
+후보 프로브의 결과는 target을 바꾸지 않는다. target의 종류, 사유, 리셋 시각, `rearm_count`, 마지막 오류, 다음 프로브 시각은 실패 계정 프로브의 결과만 따른다. 다음 프로브 시각은 실패 계정 프로브가 거절된 시점에 4.1의 간격 규칙으로 정하고, 후보 단계가 오래 걸리거나 오류로 끝나도 그 시각이 밀리지 않는다.
 
 - 결정: 후보 프로브가 거절돼도 그 후보 계정의 보류 target을 만들지 않는다 — 멤버 없는 target이 생기고 다음 차례가 어차피 다시 고른다.
 
@@ -145,10 +147,11 @@ receipt가 하나라도 쓰이면 기존 회복 알림을 차례당 한 번 보�
 11. 후보 프로브 도중 저장소 정책이 기다림으로 바뀌거나 후보가 허용 목록에서 빠지거나 보류 계정이 되면, 프로브가 통과해도 그 저장소의 교차 멤버는 풀리지 않는다.
 12. 교차 멤버를 푼 직후 서버를 재시작해도, target이 남아 있는 상태에서 그 receipt가 버려지지 않고 한 번 소비된다.
 13. 교차 멤버가 없는 target과 Claude target의 기존 프로브·해제·전환 시험이 그대로 통과한다.
+14. 실패 계정의 거절이 리셋 미상 간격보다 먼 리셋 시각을 실어도, 전환 정책 저장소의 재개 가능한 교차 멤버가 있는 동안 다음 차례는 리셋 미상 간격 뒤에 돌고, 그 차례에 새로 생긴 후보의 프로브가 통과하면 교차 멤버가 풀린다. 그런 멤버가 없으면 다음 차례는 지금처럼 리셋 시각을 따른다.
 
 ## 7. 시험 범위
 
-- provider-health: 후보 단계의 진입 조건(실패 계정 통과·거절·그 밖의 실패), 후보 통과 때 부분 해제와 target 유지, 거절 뒤 다음 후보, 같은 후보의 프로브 한 번, target 불변과 다음 프로브 시각, `↻ 지금 프로브` 겹침, 저장 직전 재확인(프로브 도중 정책·허용 목록·보류 변화), 서로 다른 후보를 고르는 두 저장소.
+- provider-health: 후보 단계의 진입 조건(실패 계정 통과·거절·그 밖의 실패), 후보 통과 때 부분 해제와 target 유지, 거절 뒤 다음 후보, 같은 후보의 프로브 한 번, target 불변과 다음 프로브 시각(리셋 시각을 실은 거절에서의 간격 상한 포함), `↻ 지금 프로브` 겹침, 저장 직전 재확인(프로브 도중 정책·허용 목록·보류 변화), 서로 다른 후보를 고르는 두 저장소.
 - queue-store: target이 남은 채 교차 멤버십만 지우는 정산(receipt 계정 null, 무진전 상한, 재개 불가 멤버 유지, 같은 러너 멤버 유지), 저장 한 번에 삭제와 receipt가 함께 남는지, 부분 해제 뒤 재시작에서 receipt가 살아남아 한 번 소비되는지, 멤버십의 한도 종류 저장과 값 없는 기존 멤버십의 읽기.
 - scheduler: 저장소별·멤버 한도 종류별 후보 선택 입력(정책·유효 보류·크레딧, 한 target에 한도 종류가 다른 두 교차 멤버), 진입 알림의 전환 줄 분기, 풀린 교차 멤버의 같은 세션 재개.
 - notify: 교차 멤버 진입 알림의 두 문구, 회복 알림의 후보 계정.
