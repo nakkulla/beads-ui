@@ -77,7 +77,7 @@ export function sessionLaneEnv(input) {
  * the effort, so no effort flag is added. Neither codex nor agy can pick its
  * session id up front; the scheduler reads it after the window opens.
  *
- * @param {{ runner: 'claude'|'codex'|'agy', model?: string|null, effort?: string|null, session_id?: string|null, resume_session_id?: string|null, system_prompt: string, task_prompt: string, catalog?: any }} input
+ * @param {{ runner: 'claude'|'codex'|'agy', model?: string|null, effort?: string|null, speed?: string|null, session_id?: string|null, resume_session_id?: string|null, system_prompt: string, task_prompt: string, catalog?: any }} input
  * @returns {string[]}
  */
 export function sessionLaneCommandArgs(input) {
@@ -106,6 +106,9 @@ export function sessionLaneCommandArgs(input) {
       ? input.resume_session_id
       : null;
   if (input.runner === 'codex') {
+    if (input.speed === 'fast') {
+      flags.push('-c', 'service_tier="fast"');
+    }
     const first_input = `${input.system_prompt}\n\n${input.task_prompt}`;
     return resume
       ? ['resume', ...flags, resume, first_input]

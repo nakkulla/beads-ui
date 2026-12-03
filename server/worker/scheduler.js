@@ -18583,6 +18583,7 @@ export function createScheduler(deps) {
       runner: runner_name,
       model: model ?? null,
       effort: effort ?? null,
+      speed,
       session_id,
       resume_session_id,
       system_prompt,

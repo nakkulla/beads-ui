@@ -15,6 +15,7 @@ describe('sessionLaneCommandArgs (UI-lbm5 §4.3)', () => {
       runner: 'claude',
       model: 'opus',
       effort: 'high',
+      speed: 'fast',
       session_id: 'sid-1',
       system_prompt: '세션 레인: ...',
       task_prompt: 'Bead X 작업을 계약 네이티브 흐름으로 완료하라.'
@@ -51,6 +52,7 @@ describe('sessionLaneCommandArgs (UI-lbm5 §4.3)', () => {
       runner: 'codex',
       model: 'sol',
       effort: 'high',
+      speed: 'default',
       system_prompt: 'S',
       task_prompt: 'T'
     });
@@ -64,16 +66,36 @@ describe('sessionLaneCommandArgs (UI-lbm5 §4.3)', () => {
     ]);
   });
 
+  test('starts codex with the fast service tier', () => {
+    const args = sessionLaneCommandArgs({
+      runner: 'codex',
+      speed: 'fast',
+      system_prompt: 'S',
+      task_prompt: 'T'
+    });
+
+    expect(args).toEqual(['-c', 'service_tier="fast"', 'S\n\nT']);
+  });
+
   test('resumes a codex thread with its flags after the subcommand', () => {
     const args = sessionLaneCommandArgs({
       runner: 'codex',
       model: 'sol',
+      speed: 'fast',
       resume_session_id: 'th-1',
       system_prompt: 'S',
       task_prompt: 'T'
     });
 
-    expect(args).toEqual(['resume', '-m', 'sol', 'th-1', 'S\n\nT']);
+    expect(args).toEqual([
+      'resume',
+      '-m',
+      'sol',
+      '-c',
+      'service_tier="fast"',
+      'th-1',
+      'S\n\nT'
+    ]);
   });
 
   test('starts agy on its model with the contract prefixed to the first input', () => {
@@ -81,6 +103,7 @@ describe('sessionLaneCommandArgs (UI-lbm5 §4.3)', () => {
       runner: 'agy',
       model: 'gemini-4-neon-high',
       effort: 'high',
+      speed: 'fast',
       system_prompt: 'S',
       task_prompt: 'T'
     });
