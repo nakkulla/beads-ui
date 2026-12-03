@@ -110,7 +110,7 @@ describe('loadQuickFixHandoff', () => {
     expect(first).toMatchObject({
       supported: true,
       schema_version: 1,
-      source_commit: '633e6d6a7344787879507a515fe3e38a33e2db8c'
+      source_commit: 'f0c63ce24c7cdbbccf7e68447484d12f78eb64ec'
     });
     expect(first.rules?.quick_fix_handoff.receipt.key).toBe('quick_fix_review');
     expect(second).toBe(first);
@@ -221,6 +221,7 @@ describe('loadQuickFixHandoff', () => {
   test('rejects the excepting scan when neither rule names a heading suffix', () => {
     const artifact = structuredClone(ARTIFACT);
     delete artifact.quick_fix_handoff.checks.adr_approval;
+    delete artifact.quick_fix_handoff.checks.adr_section;
     const loaded = loadQuickFixHandoff({ fs: fixtureFs(artifact) });
 
     expect(loaded.supported).toBe(false);
@@ -249,9 +250,11 @@ describe('loadQuickFixHandoff', () => {
     (shape) => {
       const artifact = structuredClone(ARTIFACT);
       const checks = artifact.quick_fix_handoff.checks;
-      if (shape === 'new') {
-        checks.adr_section = { heading_suffix: '결정 (ADR 후보)' };
-        delete checks.adr_approval;
+      if (shape === 'old') {
+        checks.adr_approval = {
+          section_heading_suffix: checks.adr_section.heading_suffix
+        };
+        delete checks.adr_section;
       }
       const description = [
         '## 출처/배경',

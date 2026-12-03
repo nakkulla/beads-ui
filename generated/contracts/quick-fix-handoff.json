@@ -119,20 +119,8 @@
         },
         "absent_match": "skip_fail_quiet"
       },
-      "adr_approval": {
-        "section_heading_suffix": "결정 (ADR 후보)",
-        "key": "adr_approval",
-        "format_regex": "^(user|auto)@[0-9a-f]{12}$",
-        "digest_of": "adr_candidate_section_body_rstrip_space_tab_outer_blanks_dropped_lf_joined_utf8_sha256_12_hex",
-        "digest_writer": "check-adr-candidates.py --bead <id> --approval-digest",
-        "missing_tokens": {
-          "adr_approval_missing": "adr_approval_missing",
-          "adr_approval_stale": "adr_approval_stale"
-        },
-        "enforcement_points": [
-          "bd_write_guard_key_forgery",
-          "quick_fix_tail_check_adr_candidates_bead"
-        ]
+      "adr_section": {
+        "heading_suffix": "결정 (ADR 후보)"
       }
     },
     "receipt": {
@@ -180,15 +168,6 @@
         "otherwise": "entry_question"
       },
       "entry_question": "none",
-      "adr_section": {
-        "valid_key": "no_question_no_rewrite",
-        "absent_or_stale_key": {
-          "ask": "none",
-          "helper": "after_body_complete_before_handoff_checker",
-          "then": "continue_handoff"
-        },
-        "no_human_answer_session": "same_as_interactive"
-      },
       "starts_after": "reviewed_body_and_existing_route_pin_order",
       "unpublished_spec_predecessor": {
         "applies_to": "separated_followup_blocked_by_spec_backed_predecessor_without_read_back_spec_review",
