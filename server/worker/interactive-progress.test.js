@@ -127,6 +127,30 @@ function codexAgentMessage(message, phase = 'final_answer') {
 }
 
 describe('readLastAssistantMessage', () => {
+  test('reads the last agy assistant message time from its own record', () => {
+    const created_at = '2026-11-26T00:00:01Z';
+    const file = transcriptFile(
+      [
+        { type: 'PLANNER_RESPONSE', content: '이전 메시지' },
+        { type: 'PLANNER_RESPONSE', content: '마지막 메시지', created_at },
+        {
+          type: 'USER_INPUT',
+          content: '확인',
+          created_at: '2026-11-26T00:00:02Z'
+        }
+      ]
+        .map((record) => JSON.stringify(record))
+        .join('\n')
+    );
+
+    const message = readLastAssistantMessage({ provider: 'agy', file });
+
+    expect(message).toMatchObject({
+      text: '마지막 메시지',
+      at: Date.parse(created_at)
+    });
+  });
+
   test('returns the first line of the last Claude assistant text', () => {
     const file = transcriptFile(
       [

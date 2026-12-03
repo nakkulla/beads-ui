@@ -339,7 +339,7 @@ describe('worker/agy-model-list credential fingerprint', () => {
     expect(fs.existsSync(state_file)).toBe(false);
   });
 
-  test('refuses runs until the new list arrives', async () => {
+  test('withholds launch readiness until the new credential list arrives', async () => {
     const pending = deferred();
     const execFile = vi
       .fn()
@@ -347,13 +347,15 @@ describe('worker/agy-model-list credential fingerprint', () => {
       .mockReturnValueOnce(pending.promise);
     const list = makeList({ execFile });
     await list.refresh();
+    expect(list.ready()).toBe(true);
     moveCredential(0, 'token-b');
+
     list.checkCredentials();
-    const reading = list.refresh();
 
     expect(list.ready()).toBe(false);
+    expect(execFile).toHaveBeenCalledTimes(2);
     pending.resolve({ stdout: MODELS_TEXT });
-    await reading;
+    await list.settle();
 
     expect(list.ready()).toBe(true);
   });

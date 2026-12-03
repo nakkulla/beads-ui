@@ -27,6 +27,7 @@
  * inventing `pending` there would drop every row out of every apply forever
  * (§8).
  */
+import { joinAgyWorkflowModels } from './session-model.js';
 
 /** The layers a key can be observed from. */
 export const OBSERVATION_LAYERS = /** @type {const} */ ([
@@ -128,6 +129,9 @@ export function layerReady(row, layer) {
 function valueOf(row, key, layer) {
   if (layer === 'session_defaults') {
     const values = isRecord(row.session_defaults) ? row.session_defaults : {};
+    if (key === 'impl_model' || key === 'quick_fix_impl_model') {
+      return observedValue(joinAgyWorkflowModels(values)[key]);
+    }
     return observedValue(values[key]);
   }
   if (layer === 'workspace_accounts') {

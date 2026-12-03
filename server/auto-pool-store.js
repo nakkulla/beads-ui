@@ -42,14 +42,8 @@ export const AUTO_POOL_RUNTIMES = /** @type {const} */ ([
   'agy'
 ]);
 
-/**
- * The runtimes the settings channel offers choices for. agy is accepted in a
- * document but offered nowhere until the Phase 4 UI opens it (UI-h0hwo).
- */
-export const AUTO_POOL_SELECTABLE_RUNTIMES = /** @type {const} */ ([
-  'claude',
-  'codex'
-]);
+/** The runtimes the settings channel offers choices for. */
+export const AUTO_POOL_SELECTABLE_RUNTIMES = AUTO_POOL_RUNTIMES;
 
 /** Most candidate models one runtime may hold. */
 export const AUTO_POOL_MAX_MODELS = 2;

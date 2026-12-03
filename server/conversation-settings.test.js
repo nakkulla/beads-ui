@@ -486,6 +486,15 @@ describe('agy conversations (UI-ufgo Phase 4)', () => {
     expect(runtime).toBe('agy');
   });
 
+  test('keeps agy for a fresh conversation that inherits its source runtime', () => {
+    const runtime = freshConversationRuntime(
+      { fresh_runtime: 'inherit' },
+      'agy'
+    );
+
+    expect(runtime).toBe('agy');
+  });
+
   test('keeps the base launch settings for agy despite codex conflict overrides', () => {
     const base = {
       model: 'gemini-4-neon-high',

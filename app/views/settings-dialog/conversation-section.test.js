@@ -274,7 +274,7 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
 
     const lead = host.querySelector('[data-lead="claude_model"]');
     expect(lead?.textContent?.trim()).toBe(
-      '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex 값을 모두 둡니다.'
+      '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex·agy 값을 모두 둡니다.'
     );
     expect(lead?.nextElementSibling?.getAttribute('data-key')).toBe(
       'claude_model'

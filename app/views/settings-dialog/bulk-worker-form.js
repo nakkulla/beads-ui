@@ -47,6 +47,7 @@ import {
   REVIEW_SPEEDS,
   REVIEW_STEP_MODELS,
   SESSION_REVIEW_KEYS,
+  agyWorkflowPair,
   buildExecutionOptionView,
   implEffortOptions,
   implModelOptions,
@@ -845,7 +846,22 @@ export function createBulkWorkerForm({
       >`;
     }
     const observation = observationOf(key);
-    const badge = observation ? observationBadge(observation) : null;
+    const disabled = disabledModels ? disabledModels() : null;
+    const badge = observation
+      ? observationBadge(observation, (value) => {
+          if (value === null) {
+            return '없음';
+          }
+          if (
+            agyWorkflowPair(value) &&
+            visibleChoicesForKey(key, [value], disabled, defaultsOf())
+              .hidden_choices.length > 0
+          ) {
+            return `${value} (비활성)`;
+          }
+          return value;
+        })
+      : null;
     if (!badge) {
       return '';
     }

@@ -77,8 +77,8 @@ import {
   resumeLimitPolicyRebind
 } from './ws/limit-policy-settings-handlers.js';
 import {
-  observeAgyModelList,
-  observeCodexModelList
+  observeCodexModelList,
+  startAgyModelList
 } from './ws/model-visibility-handlers.js';
 import {
   notifyMonitorCatalogChanged,
@@ -210,20 +210,9 @@ codex_model_list.start();
 // read under the current credentials is adopted before the first dispatch,
 // then the CLI is read now and hourly. A change hides the new ids outside the
 // default-visible five and pushes the choices like a Codex list change.
-const agy_model_list = agyModelList();
-agy_model_list.loadPersisted();
-/**
- * @returns {ReadonlyArray<string>|null}
- */
-function agyListedNames() {
-  return agy_model_list.ready() ? agy_model_list.names() : null;
-}
-observeAgyModelList({ names: agyListedNames() });
-agy_model_list.onChange(() => {
-  observeAgyModelList({ names: agyListedNames() });
+startAgyModelList(agyModelList(), () => {
   notifyModelListChanged('agy');
 });
-agy_model_list.start();
 
 // Worker queue placement judgment (UI-izba §4.2): the jev pair cache is read
 // from the state directory here, so a restart asks no pair again. Installed

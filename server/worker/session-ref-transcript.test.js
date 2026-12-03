@@ -512,9 +512,11 @@ describe('agy transcript projection (UI-6o70)', () => {
       content: 'fix the failing test'
     };
 
-    const lines = parseTranscript(adapter.project(JSON.stringify(record)));
+    const events = adapter.project(JSON.stringify(record));
+    const lines = parseTranscript(events);
 
     expect(lines).toEqual([{ kind: 'user', text: 'fix the failing test' }]);
+    expect(events[0]).toMatchObject({ timestamp: record.created_at });
   });
 
   test('projects a PLANNER_RESPONSE record onto an assistant response event', () => {
@@ -528,11 +530,13 @@ describe('agy transcript projection (UI-6o70)', () => {
       content: 'The test now passes.'
     };
 
-    const lines = parseTranscript(adapter.project(JSON.stringify(record)));
+    const events = adapter.project(JSON.stringify(record));
+    const lines = parseTranscript(events);
 
     expect(lines).toMatchObject([
       { kind: 'assistant', text: 'The test now passes.' }
     ]);
+    expect(events[0]).toMatchObject({ timestamp: record.created_at });
   });
 
   test.each([

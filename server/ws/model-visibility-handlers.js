@@ -12,6 +12,7 @@
  * @import { WebSocket } from 'ws'
  * @import { RequestEnvelope } from '../../app/protocol.js'
  * @import { ResolvedCatalog } from '../worker/runner-catalog.js'
+ * @import { AgyModelList } from '../worker/agy-model-list.js'
  * @import { ModelVisibilityState } from '../model-visibility-store.js'
  */
 import { makeError, makeOk } from '../../app/protocol.js';
@@ -138,6 +139,25 @@ export function observeAgyModelList(input) {
     }
   }
   fanout(wireSnapshot(store().snapshot(catalog), catalog));
+}
+
+/**
+ * Adopt the cached agy list before the first refresh and publish later changes.
+ *
+ * @param {AgyModelList} list
+ * @param {() => void} notifyCatalogChanged
+ */
+export function startAgyModelList(list, notifyCatalogChanged) {
+  const observe = () =>
+    observeAgyModelList({ names: list.ready() ? list.names() : null });
+
+  list.loadPersisted();
+  observe();
+  list.onChange(() => {
+    observe();
+    notifyCatalogChanged();
+  });
+  list.start();
 }
 
 /**

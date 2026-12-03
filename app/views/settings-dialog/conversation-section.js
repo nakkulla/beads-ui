@@ -61,7 +61,7 @@ export const CONVERSATION_ROWS = [
   {
     key: 'claude_model',
     label: 'Claude 모델',
-    lead: '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex 값을 모두 둡니다.'
+    lead: '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex·agy 값을 모두 둡니다.'
   },
   { key: 'claude_effort', label: 'Claude effort' },
   { key: 'codex_model', label: 'Codex 모델' },

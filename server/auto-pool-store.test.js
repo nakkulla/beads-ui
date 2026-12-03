@@ -307,8 +307,12 @@ describe('auto pool store agy runtime (UI-h0hwo Phase 2)', () => {
     expect([...AUTO_POOL_RUNTIMES]).toEqual(['claude', 'codex', 'agy']);
   });
 
-  test('keeps agy out of the offered runtimes', () => {
-    expect([...AUTO_POOL_SELECTABLE_RUNTIMES]).toEqual(['claude', 'codex']);
+  test('offers agy after Claude and Codex in the settings channel', () => {
+    expect([...AUTO_POOL_SELECTABLE_RUNTIMES]).toEqual([
+      'claude',
+      'codex',
+      'agy'
+    ]);
   });
 
   test('accepts an agy entry of projection families', () => {

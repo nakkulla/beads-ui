@@ -149,8 +149,9 @@ function mount(rows = [row()]) {
  * screen values.
  *
  * @param {Array<Record<string, any>>} [rows]
+ * @param {string[]|null} [disabled_models]
  */
-function mountPair(rows = [row()]) {
+function mountPair(rows = [row()], disabled_models = null) {
   const host = document.createElement('div');
   const quick_fix_host = document.createElement('div');
   document.body.appendChild(host);
@@ -163,6 +164,7 @@ function mountPair(rows = [row()]) {
   const quick_fix_form = createBulkWorkerForm({
     rows: () => rows,
     profile: 'quick_fix',
+    disabledModels: () => disabled_models,
     resolutionValues: () => form.values(),
     onChange: () => draw()
   });
@@ -172,7 +174,7 @@ function mountPair(rows = [row()]) {
     render(quick_fix_form.template(), quick_fix_host);
   }
   draw();
-  return { host, quick_fix_host, form, quick_fix_form };
+  return { host, quick_fix_host, form, quick_fix_form, draw };
 }
 
 /**
@@ -515,6 +517,34 @@ describe('createBulkWorkerForm quick_fix observation (UI-uohc §6.2)', () => {
     quick_fix_form.observe();
 
     expect(quick_fix_form.holdStateOf('quick_fix_impl_model')).toBe('mixed');
+  });
+
+  test('labels hidden agy model ids in a held quick_fix row', () => {
+    const rows = [
+      readRow('repo-a', {
+        quick_fix_impl_dispatch: 'delegated',
+        quick_fix_impl_model: 'neon',
+        quick_fix_impl_effort: 'high'
+      }),
+      readRow('repo-b', {
+        quick_fix_impl_dispatch: 'delegated',
+        quick_fix_impl_model: 'carbon',
+        quick_fix_impl_effort: 'medium'
+      })
+    ];
+    const { quick_fix_host, quick_fix_form, draw } = mountPair(rows, [
+      'gemini-4-neon-high'
+    ]);
+
+    quick_fix_form.observe();
+    draw();
+
+    const badge = quick_fix_host.querySelector(
+      '[data-bulk-badge="quick_fix_impl_model"]'
+    );
+    expect(badge?.getAttribute('title')).toBe(
+      'repo-a: gemini-4-neon-high (비활성)\nrepo-b: gemini-4-carbon-medium'
+    );
   });
 
   test('holds a row whose layer one repo has not read at 미확인', () => {

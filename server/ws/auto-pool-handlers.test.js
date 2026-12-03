@@ -149,7 +149,12 @@ describe('auto pool channel', () => {
     });
   });
 
-  test('offers no agy choices before the Phase 4 UI', () => {
+  test('offers agy families and efforts from the projection', () => {
+    const defaults = {
+      models: ['carbon', 'neon'],
+      effort: { min: 'medium', max: 'high' }
+    };
+    resetWith({ ...IMPLEMENTATION, auto_pool_defaults: { agy: defaults } });
     const sock = fakeSocket();
 
     handleSubscribeAutoPool(
@@ -158,7 +163,12 @@ describe('auto pool channel', () => {
     );
 
     const [snapshot] = snapshots(sock);
-    expect(Object.keys(snapshot.choices)).toEqual(['claude', 'codex']);
+    expect(snapshot.choices.agy).toEqual({
+      models: ['neon', 'carbon', 'argon', 'hydrogen'],
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaults,
+      catalog_models: null
+    });
   });
 
   test('offers the Codex families and the catalog pinned names up to xhigh', () => {

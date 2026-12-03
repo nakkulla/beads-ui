@@ -322,12 +322,18 @@ function projectAgyStep(raw) {
   if (text === null) {
     return [];
   }
+  const time =
+    typeof raw.created_at === 'string' ? { timestamp: raw.created_at } : {};
   if (raw.type === 'USER_INPUT') {
-    return [{ type: 'user', message: { content: text } }];
+    return [{ type: 'user', ...time, message: { content: text } }];
   }
   if (raw.type === 'PLANNER_RESPONSE') {
     return [
-      { type: 'assistant', message: { content: [{ type: 'text', text }] } }
+      {
+        type: 'assistant',
+        ...time,
+        message: { content: [{ type: 'text', text }] }
+      }
     ];
   }
   return [];

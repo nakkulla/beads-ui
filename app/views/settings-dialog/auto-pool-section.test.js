@@ -21,6 +21,15 @@ const CHOICES = {
     efforts: ['low', 'medium', 'high', 'xhigh'],
     defaults: null,
     catalog_models: ['astra', 'sol', 'terra', 'luna', 'sol-6.1', 'terra-6.1']
+  },
+  agy: {
+    models: ['neon', 'carbon'],
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaults: {
+      models: ['carbon', 'neon'],
+      effort: { min: 'medium', max: 'high' }
+    },
+    catalog_models: null
   }
 };
 
@@ -242,6 +251,45 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
           effort: { min: 'high', max: 'xhigh' }
         }
       }
+    });
+  });
+
+  test('saves agy candidates by family with their effort range', async () => {
+    const { host, send } = mountSection(async () => ({}));
+
+    toggleFollow(host, 'agy');
+    pick(host, 'agy', 'low', 'carbon');
+    pick(host, 'agy', 'high', 'neon');
+    pick(host, 'agy', 'min', 'medium');
+    pick(host, 'agy', 'max', 'high');
+    save(host);
+    await settle();
+
+    expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      expected_revision: 3,
+      runtimes: {
+        ...SNAPSHOT.runtimes,
+        agy: {
+          models: ['carbon', 'neon'],
+          effort: { min: 'medium', max: 'high' }
+        }
+      }
+    });
+  });
+
+  test('preserves an existing agy entry when resetting another runtime', async () => {
+    const agy = CHOICES.agy.defaults;
+    const { host, send } = mountSection(async () => ({}), {
+      snapshot: { ...SNAPSHOT, runtimes: { ...SNAPSHOT.runtimes, agy } }
+    });
+
+    toggleFollow(host, 'codex');
+    save(host);
+    await settle();
+
+    expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      expected_revision: 3,
+      runtimes: { agy }
     });
   });
 

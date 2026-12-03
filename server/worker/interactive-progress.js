@@ -168,16 +168,21 @@ function cut(value, max) {
 }
 
 /**
- * Epoch ms of a raw JSONL record's `timestamp`, or null.
+ * Epoch ms of the projected event's timestamp, falling back to the raw record
+ * when the adapter leaves the timestamp there.
  *
  * @param {string} line
+ * @param {unknown} event
  * @returns {number|null}
  */
-function lineTimestamp(line) {
+function lineTimestamp(line, event) {
   try {
-    const raw = JSON.parse(line);
-    if (isObject(raw) && typeof raw.timestamp === 'string') {
-      const at = Date.parse(raw.timestamp);
+    const record =
+      isObject(event) && typeof event.timestamp === 'string'
+        ? event
+        : JSON.parse(line);
+    if (isObject(record) && typeof record.timestamp === 'string') {
+      const at = Date.parse(record.timestamp);
       return Number.isFinite(at) ? at : null;
     }
   } catch {
@@ -227,7 +232,7 @@ export function readLastAssistantMessage(input) {
       if (text !== null && head !== null) {
         last = {
           text: cut(head, PROGRESS_MESSAGE_MAX_CHARS),
-          at: lineTimestamp(line),
+          at: lineTimestamp(line, event),
           first_line: head,
           excerpt: cut(
             text.replace(/\s+/g, ' ').trim(),

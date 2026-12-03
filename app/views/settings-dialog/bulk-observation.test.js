@@ -62,6 +62,28 @@ describe('observeKey over the session defaults layer (UI-e1ta §3)', () => {
     ]);
   });
 
+  test.each(['', 'quick_fix_'])(
+    'distinguishes agy %sworkflow model ids that share a family',
+    (prefix) => {
+      const model = `${prefix}impl_model`;
+      const effort = `${prefix}impl_effort`;
+      const rows = [
+        row('a', { [model]: 'neon', [effort]: 'high' }),
+        row('b', { [model]: 'neon', [effort]: 'medium' })
+      ];
+
+      const observation = observeKey(rows, model, 'session_defaults');
+
+      expect(observation).toMatchObject({
+        state: 'mixed',
+        per_repo: [
+          { value: 'gemini-4-neon-high' },
+          { value: 'gemini-4-neon-medium' }
+        ]
+      });
+    }
+  );
+
   test('never reads a split from a single repository', () => {
     const observation = observeKey(
       [row('a', { impl_effort: 'high' })],

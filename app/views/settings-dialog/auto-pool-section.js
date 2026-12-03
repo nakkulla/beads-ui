@@ -27,12 +27,13 @@ import {
 } from '../../utils/model-visibility.js';
 
 /** The runtimes in display order. */
-const RUNTIMES = ['claude', 'codex'];
+const RUNTIMES = ['claude', 'codex', 'agy'];
 
 /** Subheading per runtime key. */
 const RUNTIME_LABELS = /** @type {Record<string, string>} */ ({
   claude: 'Claude',
-  codex: 'Codex'
+  codex: 'Codex',
+  agy: 'agy'
 });
 
 /** The info line under the group title. */

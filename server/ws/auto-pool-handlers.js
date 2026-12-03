@@ -20,6 +20,7 @@
 import { makeError, makeOk } from '../../app/protocol.js';
 import {
   AUTO_POOL_SELECTABLE_RUNTIMES,
+  autoPoolAgyFamilies,
   autoPoolClaudeModels,
   autoPoolCodexFamilies,
   autoPoolDefaults,
@@ -42,7 +43,7 @@ const DEFAULT_CLIENT_ID = 'auto-pool';
  * defaults, or null while the pin has no `auto_pool_defaults`.
  * @property {string[]|null} catalog_models - Codex: every name of the
  * server's Codex catalog (marks a stored name the account list lacks); null
- * for Claude.
+ * for Claude and agy.
  */
 
 /**
@@ -89,14 +90,16 @@ export function autoPoolChoices(implementation, catalog) {
   const pinned = codex_names.filter(
     (name) => families.length > 0 && isCodexPinnedName(name, families)
   );
+  const models = {
+    claude: autoPoolClaudeModels(implementation),
+    codex: [...new Set([...families, ...pinned])],
+    agy: autoPoolAgyFamilies(implementation)
+  };
   /** @type {Record<string, AutoPoolChoice>} */
   const choices = {};
   for (const runtime of AUTO_POOL_SELECTABLE_RUNTIMES) {
     choices[runtime] = {
-      models:
-        runtime === 'claude'
-          ? autoPoolClaudeModels(implementation)
-          : [...new Set([...families, ...pinned])],
+      models: models[runtime],
       efforts: autoPoolEfforts(implementation, runtime),
       defaults: autoPoolDefaults(implementation, runtime),
       catalog_models: runtime === 'codex' ? codex_names : null
