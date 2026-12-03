@@ -7548,7 +7548,7 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
    * A harness whose bd carries the three pins, whose gh answers ONLY through
    * the pinned slug, and whose git models the bound target checkout.
    *
-   * @param {{ pr?: Partial<import('./gh.js').PrDetail>, after?: Partial<import('./gh.js').PrDetail>, policy?: (sha: string) => any, containment?: number, post_merge_jobs?: boolean, remote_head?: string|null, verify_receipt?: any, tips?: string[], metadata?: Record<string, string>, fetch_stderr?: string, head_fetch_stderr?: string }} [opts]
+   * @param {{ pr?: Partial<import('./gh.js').PrDetail>, after?: Partial<import('./gh.js').PrDetail>, policy?: (sha: string) => any, containment?: number, post_merge_jobs?: boolean, remote_head?: string|null, repo_ops_receipt?: any, tips?: string[], metadata?: Record<string, string>, fetch_stderr?: string, head_fetch_stderr?: string }} [opts]
    * - `fetch_stderr` fails every `git fetch` in the target with that output.
    * - `head_fetch_stderr` leaves the PR head absent from the target and fails
    *   every fetch of it with that output; the base fetch still succeeds.
@@ -7710,8 +7710,8 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
         operation_id: 'verify-op',
         timeout_ms: 1000
       })),
-      waitForTerminal: vi.fn(async () => opts.verify_receipt ?? null),
-      verifyReceipt: vi.fn(() => opts.verify_receipt ?? null),
+      waitForTerminal: vi.fn(async () => opts.repo_ops_receipt ?? null),
+      verifyReceipt: vi.fn(() => opts.repo_ops_receipt ?? null),
       hasConfig: vi.fn(async () => ({ ok: true, present: false })),
       ensureDeploy: vi.fn(async () => ({ ok: true, inert: true })),
       waitForDeployTerminal: vi.fn(),
@@ -8003,7 +8003,7 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
         deploy: null,
         config_blob_sha: 'c'.repeat(40)
       }),
-      verify_receipt: { state: 'succeeded', ok: true, head_sha: HEAD }
+      repo_ops_receipt: { state: 'succeeded', ok: true, head_sha: HEAD }
     });
     h.observations.record(WS, BEAD, {
       error: null,
@@ -8090,7 +8090,7 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
         deploy: null,
         config_blob_sha: 'c'.repeat(40)
       }),
-      verify_receipt: receipt
+      repo_ops_receipt: receipt
     });
 
     const r = await h.actions.merge(BEAD);
@@ -8116,7 +8116,7 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
         deploy: null,
         config_blob_sha: 'c'.repeat(40)
       }),
-      verify_receipt: {
+      repo_ops_receipt: {
         state: 'succeeded',
         ok: true,
         reason: 'ok',
@@ -8300,7 +8300,7 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
         deploy: null,
         config_blob_sha: 'c'.repeat(40)
       }),
-      verify_receipt: {
+      repo_ops_receipt: {
         state: 'failed',
         ok: false,
         reason: 'verify_cmd_failed',

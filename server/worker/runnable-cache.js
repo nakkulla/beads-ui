@@ -375,11 +375,9 @@ function planState(meta, route) {
     return plan_record.kind === 'review' ? 'authored' : 'review_incomplete';
   }
 
-  const review = legacy_approval
-    ? parsePlanReviewReceipt(meta.plan_check)
-    : Object.hasOwn(meta, 'plan_review')
-      ? parsePlanReviewReceipt(meta.plan_review)
-      : parsePlanReviewReceipt(meta.plan_check);
+  const review = Object.hasOwn(meta, 'plan_review')
+    ? parsePlanReviewReceipt(meta.plan_review)
+    : null;
   return review ? 'authored' : 'none';
 }
 

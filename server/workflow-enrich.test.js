@@ -1549,11 +1549,10 @@ describe('planStage (full_plan)', () => {
     });
   });
 
-  test('legacy plan_check and plan_review=user map to review and approval', () => {
+  test('shows a legacy user approval without a draft review', () => {
     const dir = makeRepo();
     writeFile(dir, 'docs/plan.md', '# plan\n');
     const approval_sha = commitAll(dir, 'add plan');
-    const review = 'fable@' + 'c'.repeat(12);
     const approval = 'user@' + approval_sha;
 
     const wf = enrichIssueWorkflow(
@@ -1562,7 +1561,6 @@ describe('planStage (full_plan)', () => {
         metadata: {
           route: 'full_plan',
           plan_path: 'docs/plan.md',
-          plan_check: review,
           plan_review: approval
         }
       },
@@ -1571,8 +1569,8 @@ describe('planStage (full_plan)', () => {
 
     expect(wf.stages.plan).toMatchObject({
       fill: 'full',
-      glyph: 'review',
-      receipt: review,
+      glyph: null,
+      receipt: null,
       approval_receipt: approval,
       approval_state: 'fresh'
     });
@@ -1614,7 +1612,6 @@ describe('planStage (full_plan)', () => {
         metadata: {
           route: 'full_plan',
           plan_path: 'docs/plan.md',
-          plan_check: 'codex@' + 'e'.repeat(12),
           plan_review: 'user@' + approval_sha,
           plan_approval: 'user@not-a-sha'
         }
@@ -2560,14 +2557,11 @@ const PLAN_REVIEW_FIXTURES = [
     approved: false
   },
   {
-    name: 'legacy plan_check fallback beside a legacy approval',
-    metadata: {
-      plan_check: `fable@${'c'.repeat(12)}`,
-      plan_review: `codex@${'a'.repeat(40)}`
-    },
-    plan_state: 'approved',
+    name: 'plan with no receipts',
+    metadata: {},
+    plan_state: 'none',
     review_state: null,
-    approved: true
+    approved: false
   },
   {
     name: 'legacy 12hex review with 12hex stats',

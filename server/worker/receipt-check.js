@@ -12,12 +12,9 @@
  * same-write predicates into an observation an unattended Worker can make, and
  * says nothing about keys the contract does not define.
  *
- * Two postures live here on purpose:
- *   - Receipt violations are FAIL-CLOSED at the merge gate only (spec §4). They
- *     never fail an attempt, and only the contract's `hold` grade
- *     ({@link EXEC_RECEIPT_MERGE_GATE}) holds a merge at all.
- *   - `verify_receipt` findings are DISPLAY-ONLY: {@link RECEIPT_DISPLAY_ONLY_CODES}
- *     names them, and they belong to neither grade.
+ * Receipt violations in the contract's `hold` grade block the merge gate
+ * (spec §4, {@link EXEC_RECEIPT_MERGE_GATE}). The Worker records observations
+ * during the attempt.
  *
  * @import { DelegationSession } from './queue-store.js'
  */
@@ -41,9 +38,6 @@ const MAIN_TOKENS = new Set([
   'takeover'
 ]);
 
-/** `<bundle>@<40hex>:<exit>` — the optional, display-only verify receipt. */
-const VERIFY_RECEIPT_RE = /^([^@\s]+)@([0-9a-fA-F]{40}):(-?\d+)$/;
-
 /**
  * One `<unit>:<kind>@<40hex>` item of a multi-unit receipt
  * (`workflow-state.yaml metadata.parent_keys.exec_receipt` format, items joined
@@ -53,17 +47,6 @@ const VERIFY_RECEIPT_RE = /^([^@\s]+)@([0-9a-fA-F]{40}):(-?\d+)$/;
  */
 const UNIT_ITEM_RE =
   /^([^:@;\s]+):((?:delegated|main):[^@\s]+@[0-9a-fA-F]{40})$/;
-
-/**
- * The two codes the merge gate must NOT hold on (spec §4): `verify_receipt` is
- * an optional key, so its shape can never be the reason a PR is refused.
- *
- * @type {ReadonlySet<string>}
- */
-export const RECEIPT_DISPLAY_ONLY_CODES = new Set([
-  'verify_receipt_malformed',
-  'verify_receipt_unbound'
-]);
 
 /**
  * The contract's two grades for an `exec_receipt` finding, copied here as a
@@ -158,8 +141,7 @@ export const RECEIPT_METADATA_KEYS = [
   'unit_plan',
   'impl_entry',
   'plan_approval',
-  'workflow_mode_source',
-  'verify_receipt'
+  'workflow_mode_source'
 ];
 
 /**
@@ -255,7 +237,7 @@ function receiptCodesIn(result, grade) {
 /**
  * The violation codes that may hold a merge — the contract's `hold` grade and
  * nothing else. A `badge` finding is accounting residue the contract says must
- * not change behaviour, and `verify_receipt_*` is in neither grade.
+ * not change behaviour.
  *
  * @param {ReceiptCheckResult|null|undefined} result
  * @returns {string[]}
@@ -684,78 +666,6 @@ async function receiptAncestry(sha, heads, probeAncestry, label) {
 }
 
 /**
- * Judge the optional `verify_receipt`. Display-only by contract: the bundle
- * name has no canonical source here, so only the shape, the head binding, and
- * the exit's integer parse are observed.
- *
- * @param {unknown} value
- * @param {string[]} heads
- * @param {((receipt_sha: string, head_sha: string) => Promise<string>)|undefined} probeAncestry
- * @returns {Promise<{ violations: ReceiptViolation[], notes: Record<string, unknown>|null }>}
- */
-async function checkVerifyReceipt(value, heads, probeAncestry) {
-  if (value === undefined || value === null) {
-    return { violations: [], notes: null };
-  }
-  const raw = str(value);
-  const match = raw === null ? null : VERIFY_RECEIPT_RE.exec(raw);
-  if (!match) {
-    return {
-      violations: [
-        {
-          code: 'verify_receipt_malformed',
-          detail: raw ?? String(value)
-        }
-      ],
-      notes: { binding: 'malformed' }
-    };
-  }
-  const sha = match[2].toLowerCase();
-  const exit = Number.parseInt(match[3], 10);
-  /** @type {Record<string, unknown>} */
-  const notes = {
-    bundle: match[1],
-    sha,
-    exit,
-    exit_ok: exit === 0,
-    binding: 'unproven'
-  };
-  if (heads.length === 0) {
-    return { violations: [], notes };
-  }
-  if (heads.includes(sha)) {
-    notes.binding = 'equal';
-    return { violations: [], notes };
-  }
-  if (typeof probeAncestry !== 'function') {
-    return { violations: [], notes };
-  }
-  for (const head of heads) {
-    /** @type {string} */
-    let ancestry;
-    try {
-      ancestry = await probeAncestry(sha, head);
-    } catch {
-      return { violations: [], notes };
-    }
-    if (ancestry === 'probe_error') {
-      return { violations: [], notes };
-    }
-    if (ancestry === 'equal' || ancestry === 'ancestor') {
-      notes.binding = 'ancestor';
-      return { violations: [], notes };
-    }
-  }
-  notes.binding = 'unbound';
-  return {
-    violations: [
-      { code: 'verify_receipt_unbound', detail: `${sha} not in ${heads[0]}` }
-    ],
-    notes
-  };
-}
-
-/**
  * Observe whether a Bead's execution receipt is backed by the state around it.
  *
  * @param {ReceiptCheckInput} input
@@ -931,14 +841,6 @@ export async function checkReceipts(input) {
       });
     }
   }
-
-  const verify = await checkVerifyReceipt(
-    metadata.verify_receipt,
-    heads,
-    input.probeAncestry
-  );
-  violations.push(...verify.violations);
-  checks.verify_receipt = verify.notes;
 
   return {
     ok: violations.length === 0,

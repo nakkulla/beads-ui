@@ -80,9 +80,7 @@ const GATE_STAGES = [
   {
     id: 'plan',
     label: '계획 리뷰',
-    // The plan receipt's own metadata key forks across the contract's legacy
-    // shapes (`plan_review` vs `plan_check`). The server already resolved which
-    // one applies, so read its answer instead of re-deriving the fork here.
+    // The server separates the plan review from legacy approval receipts.
     receipt: null,
     receipt_stage: 'plan',
     fill_stage: 'plan',

@@ -5573,9 +5573,8 @@ export function createScheduler(deps) {
           lineage: receiptLineageForAttempt(attempt),
           defaults: receiptDefaultsFrom(loadExecutionDefaults()),
           // No head is passed on purpose. `head_oid` is the branch SHA read
-          // BEFORE the session ran, not the head it delivered, so binding a
-          // `verify_receipt` to it would assert a relationship nobody observed.
-          // The gate does that binding against the PR head it just fetched.
+          // BEFORE the session ran, so the gate binds receipts against the PR
+          // head it just fetched.
           head: null
         });
       } catch (err) {
@@ -9767,12 +9766,10 @@ export function createScheduler(deps) {
       return null;
     }
     let receipt;
-    let verify_receipt;
     let bead_status;
     try {
-      [receipt, verify_receipt, bead_status] = await Promise.all([
+      [receipt, bead_status] = await Promise.all([
         deps.bd.readMetadata(bead_id, 'impl_review'),
-        deps.bd.readMetadata(bead_id, 'verify_receipt'),
         deps.bd.readStatus(bead_id)
       ]);
     } catch {
@@ -9792,11 +9789,6 @@ export function createScheduler(deps) {
       ) ||
       reviewer === 'skipped' ||
       receipt_sha.toLowerCase() !== terminal.candidate_sha ||
-      (typeof verify_receipt === 'string' &&
-        verify_receipt.trim().length > 0 &&
-        !new RegExp(`^[^@\\s]+@${terminal.candidate_sha}:0$`, 'i').test(
-          verify_receipt.trim()
-        )) ||
       bead_status === 'resolved' ||
       bead_status === 'closed'
     ) {

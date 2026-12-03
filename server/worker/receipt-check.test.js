@@ -519,85 +519,6 @@ describe('receipt-check baseline deltas', () => {
   });
 });
 
-describe('receipt-check verify_receipt binding', () => {
-  test('binds a verify receipt on the attempt head', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: `beads-ui@${SHA}:0` },
-      { head: SHA }
-    );
-
-    expect(result.ok).toBe(true);
-    expect(result.checks.verify_receipt).toMatchObject({
-      bundle: 'beads-ui',
-      exit: 0,
-      exit_ok: true,
-      binding: 'equal'
-    });
-  });
-
-  test('records a non-zero exit without calling the receipt unbound', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: `beads-ui@${SHA}:2` },
-      { head: SHA }
-    );
-
-    expect(result.ok).toBe(true);
-    expect(result.checks.verify_receipt).toMatchObject({
-      exit: 2,
-      exit_ok: false
-    });
-  });
-
-  test('binds a verify receipt that is an ancestor of the head', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: `beads-ui@${OTHER_SHA}:0` },
-      { head: SHA, probeAncestry: async () => 'ancestor' }
-    );
-
-    expect(result.ok).toBe(true);
-    expect(result.checks.verify_receipt).toMatchObject({ binding: 'ancestor' });
-  });
-
-  test('reports a verify receipt the head does not descend from', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: `beads-ui@${OTHER_SHA}:0` },
-      { head: SHA, probeAncestry: async () => 'non_ancestor' }
-    );
-
-    expect(codesOf(result)).toEqual(['verify_receipt_unbound']);
-  });
-
-  test('stays quiet when the ancestry probe cannot answer', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: `beads-ui@${OTHER_SHA}:0` },
-      { head: SHA, probeAncestry: async () => 'probe_error' }
-    );
-
-    expect(result.ok).toBe(true);
-    expect(result.checks.verify_receipt).toMatchObject({
-      binding: 'unproven'
-    });
-  });
-
-  test('reports a verify receipt that does not parse', async () => {
-    const result = await run(
-      { exec_receipt: DELEGATED_OK, verify_receipt: 'beads-ui@nope' },
-      { head: SHA }
-    );
-
-    expect(codesOf(result)).toEqual(['verify_receipt_malformed']);
-  });
-
-  test('keeps verify_receipt findings out of the blocking set', async () => {
-    const result = await run(
-      { verify_receipt: `beads-ui@${OTHER_SHA}:0` },
-      { head: SHA, probeAncestry: async () => 'non_ancestor' }
-    );
-
-    expect(blockingReceiptCodes(result)).toEqual([]);
-  });
-});
-
 /**
  * Metadata that produces exactly one violation with the given code.
  *
@@ -840,33 +761,16 @@ describe('receipt-check projections', () => {
     });
   });
 
-  test('clears the gate when only a verify_receipt finding remains', async () => {
-    const result = await run(
-      { verify_receipt: `beads-ui@${OTHER_SHA}:0` },
-      { head: SHA, probeAncestry: async () => 'non_ancestor' }
-    );
-
-    expect(receiptGateState(result).state).toBe('ok');
-  });
-
   test('summarizes the full, blocking and badge code lists', async () => {
-    const result = await run(
-      {
-        unit_plan: '한 유닛 | core:server/core.js',
-        exec_receipt: `main:bead@${SHA}`,
-        verify_receipt: `beads-ui@${OTHER_SHA}:0`
-      },
-      { head: SHA, probeAncestry: async () => 'non_ancestor' }
-    );
+    const result = await run({
+      unit_plan: '한 유닛 | core:server/core.js',
+      exec_receipt: `main:bead@${SHA}`
+    });
 
     expect(summarizeReceiptCheck(result)).toEqual({
       ok: false,
       probe_error: false,
-      codes: [
-        'main_receipt_unbacked',
-        'unit_plan_mismatch',
-        'verify_receipt_unbound'
-      ],
+      codes: ['main_receipt_unbacked', 'unit_plan_mismatch'],
       blocking_codes: ['unit_plan_mismatch'],
       badge_codes: ['main_receipt_unbacked']
     });

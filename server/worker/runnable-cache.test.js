@@ -1032,26 +1032,6 @@ describe('runnable cache 판정 조건 (UI-qrfo §4)', () => {
     expect(out[0].plan_state).toBe('approved');
   });
 
-  test('projects an authored plan from the legacy draft review receipt', async () => {
-    const cache = createRunnableCache({
-      requestSnapshot: fakeSnapshot({
-        [WS_A]: [
-          row({
-            metadata: {
-              route: 'full_plan',
-              plan_path: 'docs/superpowers/plans/thing.md',
-              plan_check: `codex@${'f'.repeat(12)}`
-            }
-          })
-        ]
-      })
-    });
-
-    const out = await warm(cache, WS_A);
-
-    expect(out[0].plan_state).toBe('authored');
-  });
-
   test('projects no plan state without a plan path', async () => {
     const cache = createRunnableCache({
       requestSnapshot: fakeSnapshot({
@@ -1080,8 +1060,7 @@ describe('runnable cache 판정 조건 (UI-qrfo §4)', () => {
               route: 'full_plan',
               plan_path: 'docs/superpowers/plans/thing.md',
               plan_approval: `codex@${'c'.repeat(40)}`,
-              plan_review: `user@${'d'.repeat(12)}`,
-              plan_check: `codex@${'e'.repeat(12)}`
+              plan_review: `user@${'d'.repeat(12)}`
             }
           })
         ]
@@ -2256,14 +2235,11 @@ const PLAN_REVIEW_FIXTURES = [
     approved: false
   },
   {
-    name: 'legacy plan_check fallback beside a legacy approval',
-    metadata: {
-      plan_check: `fable@${'c'.repeat(12)}`,
-      plan_review: `codex@${'a'.repeat(40)}`
-    },
-    plan_state: 'approved',
+    name: 'plan with no receipts',
+    metadata: {},
+    plan_state: 'none',
     review_state: null,
-    approved: true
+    approved: false
   },
   {
     name: 'legacy 12hex review with 12hex stats',

@@ -617,9 +617,8 @@ const PLAN_REVIEW_COMMIT_RECEIPT_RE =
  * approval, so a fast_track `codex@40hex` pair can no longer be read as the
  * legacy user-approval form. `incomplete` means the 40hex review and the 40hex
  * stats disagree about the anchor: that record is shown as unfinished rather
- * than falling back to the legacy approval reading. `none` leaves every legacy
- * path — `user|triage|codex@40hex` approval, reviewer@12hex review, `plan_check`
- * fallback — exactly as it was.
+ * than falling back to the legacy approval reading. `none` leaves the legacy
+ * `user|triage|codex@40hex` approval and reviewer@12hex review paths available.
  *
  * @param {Record<string, any>} md
  * @returns {{ kind: 'none'|'review'|'incomplete', receipt: ParsedReceipt|null }}
@@ -1819,8 +1818,8 @@ function docArtifactExists(workspace_root, doc_path) {
 /**
  * Compute the PLAN stage (full_plan only). The glyph comes from draft review;
  * fill/freshness come from native approval. New keys win without malformed-key
- * fallback. Legacy `plan_check` + `plan_review=user@40sha` maps onto the same
- * two axes without rewriting stored metadata. A deterministic `plan_path`
+ * fallback. Legacy `plan_review=user@40sha` still supplies approval.
+ * A deterministic `plan_path`
  * reserved before authoring does not fill the stepper until the document
  * exists. Existing authoring receipts remain visible when their document is
  * broken or missing so that corrupt durable state does not disappear quietly.
@@ -1842,9 +1841,7 @@ function planStage(md, status, workspace_root, head, probes = null) {
   }
 
   const has_authoring_history =
-    Object.hasOwn(md, 'plan_check') ||
-    Object.hasOwn(md, 'plan_review') ||
-    Object.hasOwn(md, 'plan_approval');
+    Object.hasOwn(md, 'plan_review') || Object.hasOwn(md, 'plan_approval');
   // A reserved path is openable before the document exists — the viewer says
   // "계획 작성 전" instead of the cell staying silently inert (spec §2).
   const plan_path = typeof md.plan_path === 'string' ? md.plan_path.trim() : '';
@@ -1885,15 +1882,9 @@ function planStage(md, status, workspace_root, head, probes = null) {
   if (plan_record.kind !== 'none') {
     review_raw = typeof md.plan_review === 'string' ? md.plan_review : null;
     review_receipt = plan_record.kind === 'review' ? plan_record.receipt : null;
-  } else if (legacy_approval) {
-    review_raw = typeof md.plan_check === 'string' ? md.plan_check : null;
-    review_receipt = parsePlanReviewReceipt(md.plan_check);
-  } else if (Object.hasOwn(md, 'plan_review')) {
+  } else if (!legacy_approval && Object.hasOwn(md, 'plan_review')) {
     review_raw = typeof md.plan_review === 'string' ? md.plan_review : null;
     review_receipt = parsePlanReviewReceipt(md.plan_review);
-  } else {
-    review_raw = typeof md.plan_check === 'string' ? md.plan_check : null;
-    review_receipt = parsePlanReviewReceipt(md.plan_check);
   }
 
   const approval_raw = has_new_approval
