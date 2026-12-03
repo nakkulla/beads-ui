@@ -33,6 +33,19 @@ const ADAPTER = path.join(
   'deploy'
 );
 const STUB_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
+/** @type {NodeJS.ProcessEnv} */
+const FIXTURE_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null'
+};
+// Git's command-line overrides could send a fixture install to an attempt hook directory.
+delete FIXTURE_ENV.GIT_CONFIG_COUNT;
+delete FIXTURE_ENV.GIT_CONFIG_PARAMETERS;
+delete FIXTURE_ENV.GIT_DIR;
+delete FIXTURE_ENV.GIT_COMMON_DIR;
+delete FIXTURE_ENV.GIT_WORK_TREE;
+
 // Reuse executable launchers while keeping command bodies and logs per fixture.
 // Executing a newly created script for every case is slow on macOS.
 const TOOL_BIN = fs.mkdtempSync(
@@ -67,7 +80,8 @@ afterEach(() => {
  */
 function git(repo, ...args) {
   const result = spawnSync('git', ['-C', repo, ...args], {
-    encoding: 'utf8'
+    encoding: 'utf8',
+    env: FIXTURE_ENV
   });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(' ')}: ${result.stderr}`);
@@ -80,10 +94,12 @@ function git(repo, ...args) {
  * `bdui-shared` and `node` stand in for the real ones. `node` is only shadowed
  * for the health probe, so the fake forwards everything else to the real one.
  *
- * @param {{ health?: string, npm_body?: string, restart_body?: string, discord_body?: string }} [options]
+ * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string }} [options]
  */
 function fixture(options = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-deploy-'));
+  const root = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-deploy-'))
+  );
   created_roots.push(root);
   const repo = path.join(root, 'worktree');
   fs.mkdirSync(repo);
@@ -102,6 +118,27 @@ function fixture(options = {}) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(
+    path.join(root, 'bd'),
+    options.bd_body ??
+      `#!/bin/sh
+set -eu
+case "$*" in
+  'hooks install')
+    hooks_dir="$(git config --path --get core.hooksPath)"
+    case "$hooks_dir" in "$BDUI_TEST_TOOL_ROOT"/*) ;; *) exit 2 ;; esac
+    mkdir -p "$hooks_dir"
+    for hook in pre-commit pre-push; do
+      printf '#!/bin/sh\nbd hooks run %s "$@"\n' "$hook" > "$hooks_dir/$hook"
+      chmod +x "$hooks_dir/$hook"
+    done
+    ;;
+  'hooks run '*) ;;
+  *) exit 2 ;;
+esac
+`,
+    'utf8'
+  );
+  fs.writeFileSync(
     path.join(root, 'npm'),
     `#!/bin/sh\nprintf 'npm %s\\n' "$*" >> "$CALL_LOG"\n${options.npm_body || ''}\n`,
     'utf8'
@@ -119,7 +156,7 @@ function fixture(options = {}) {
     `#!/bin/sh\nprintf 'node health\\n' >> "$CALL_LOG"\nprintf '%s' '${health}'\n`,
     'utf8'
   );
-  for (const name of ['npm', 'bdui-shared', 'node']) {
+  for (const name of ['bd', 'npm', 'bdui-shared', 'node']) {
     fs.symlinkSync(TOOL_LAUNCHER, path.join(bin, name));
   }
   // `HOME/bin/discord` is the installed notification tool the script calls; the
@@ -145,7 +182,7 @@ function run(env, overrides = {}) {
     cwd: overrides.cwd || env.repo,
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...FIXTURE_ENV,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
       CALL_LOG: env.log,
@@ -169,7 +206,7 @@ function runAsync(env, extra_env = {}) {
   return spawn(ADAPTER, [], {
     cwd: env.repo,
     env: {
-      ...process.env,
+      ...FIXTURE_ENV,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
       CALL_LOG: env.log,
@@ -244,6 +281,47 @@ describe('repo-ops/script/deploy', () => {
     expect(first.status).toBe(0);
     expect(second.status).toBe(0);
     expect(git(env.repo, 'status', '--porcelain')).toBe('');
+    expect(
+      git(env.repo, 'config', '--local', '--get-all', 'core.hooksPath')
+    ).toBe(path.join(fs.realpathSync(env.repo), '.git', 'beads-hooks'));
+  });
+
+  test('connects the main checkout and a linked worktree to the same bd hooks', () => {
+    const env = fixture();
+    const linked = path.join(env.root, 'deploy worktree');
+    git(env.repo, 'worktree', 'add', '--detach', linked);
+    const hooks_dir = path.join(
+      fs.realpathSync(env.repo),
+      '.git',
+      'beads-hooks'
+    );
+
+    const result = run(env, { root: linked, cwd: linked });
+
+    expect(result.status, result.stderr).toBe(0);
+    for (const repo of [env.repo, linked]) {
+      expect(git(repo, 'config', '--get', 'core.hooksPath')).toBe(hooks_dir);
+    }
+    for (const name of ['pre-commit', 'pre-push']) {
+      const shim = path.join(hooks_dir, name);
+      expect(fs.statSync(shim).mode & 0o111).toBeTruthy();
+      expect(fs.readFileSync(shim, 'utf8')).toContain(`bd hooks run ${name}`);
+    }
+  });
+
+  test('keeps the prior hook setting when bd installs no shims', () => {
+    const env = fixture({ bd_body: '#!/bin/sh\nexit 0\n' });
+    const config = path.join(env.repo, '.git', 'config');
+    fs.appendFileSync(config, '\n[core]\n\thooksPath = .git/hooks\n');
+
+    const result = run(env);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('missing or invalid bd hook:');
+    expect(git(env.repo, 'config', '--get', 'core.hooksPath')).toBe(
+      '.git/hooks'
+    );
+    expect(calls(env)).not.toContain('bdui-shared restart');
   });
 
   test('holds the shared flock for the whole deploy execution', async () => {

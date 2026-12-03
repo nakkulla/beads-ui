@@ -7,6 +7,7 @@ fail() {
 }
 
 # Step classes follow the repo-onboarding skill's `references/repo-ops-steps.md`.
+# Git hook installation and its readback are blocking deployment steps.
 # Every step blocks except the health readback's bd workspace probe
 # (`bd_workspace_probe_red`): it reports an external workspace this deploy did
 # not change, so it is a warning. The remaining bd diagnostics prove the newly
@@ -162,6 +163,77 @@ start_head="$(read_head)" || fail "cannot read start HEAD"
 
 npm ci || fail "npm ci failed"
 npm run build || fail "npm run build failed"
+
+# Write the shared setting only after bd has installed both required shims.
+# A relative hooksPath would be resolved separately in each worktree.
+python3 -I - "$marker_common_dir" "$repo_root" <<'PY'
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+common = Path(sys.argv[1]).resolve()
+repo = Path(sys.argv[2])
+hooks_path = common / "beads-hooks"
+main_checkout = common.parent
+
+
+def read_hooks_path(checkout):
+    result = subprocess.run(
+        ["git", "-C", checkout, "config", "--path", "--get", "core.hooksPath"],
+        text=True, stdout=subprocess.PIPE, timeout=10,
+    )
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return result.stdout.rstrip("\n")
+
+
+def install_hooks():
+    quoted = str(hooks_path).replace("\\", "\\\\").replace('"', '\\"')
+    if "\n" in quoted or "\r" in quoted:
+        raise ValueError("Git hooks path contains a newline")
+    setting = f'\n[core]\n\thooksPath = "{quoted}"\n'.encode()
+    with TemporaryDirectory(prefix="beads-ui-bd-hooks-") as staging:
+        subprocess.run(["git", "init", "--quiet", "--template=", staging], check=True, timeout=10)
+        with (Path(staging) / ".git/config").open("ab") as config:
+            config.write(setting)
+        subprocess.run(
+            ["bd", "hooks", "install"], cwd=staging, check=True,
+            stdin=subprocess.DEVNULL, timeout=30,
+        )
+
+    for name in ("pre-commit", "pre-push"):
+        shim = hooks_path / name
+        if not shim.is_file() or not os.access(shim, os.X_OK) or "bd hooks run" not in shim.read_text():
+            raise ValueError(f"missing or invalid bd hook: {shim}")
+
+    if read_hooks_path(main_checkout) != str(hooks_path):
+        config = common / "config"
+        lock = common / "config.lock"
+        staged = lock.open("xb")
+        try:
+            with staged:
+                staged.write(config.read_bytes())
+                staged.write(setting)
+                os.fchmod(staged.fileno(), stat.S_IMODE(config.stat().st_mode))
+            lock.replace(config)
+        except BaseException:
+            lock.unlink(missing_ok=True)
+            raise
+
+    for checkout in (main_checkout, repo):
+        if read_hooks_path(checkout) != str(hooks_path):
+            raise ValueError(f"Git hooks path in {checkout} differs from {hooks_path}")
+
+
+try:
+    install_hooks()
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    sys.exit(f"repo-ops deploy: Git hook installation failed: {error}")
+PY
 
 # POSIX sh has no millisecond clock, and these timestamps are diagnostic only:
 # the consumer judges on instance identity, never on time.
