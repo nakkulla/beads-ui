@@ -96,7 +96,7 @@ describeCrossRuntime('dotfiles check-quick-fix-handoff parity', () => {
     (_name, entry, index) => {
       const typed_entry = /** @type {HandoffCase} */ (entry);
       const issue = typed_entry.issue;
-      const issue_json = path.join(tmp_dir, 'issue.json');
+      const issue_json = path.join(tmp_dir, `issue-${index}.json`);
       fs.writeFileSync(issue_json, JSON.stringify(issue), 'utf8');
 
       const args = [
@@ -125,9 +125,13 @@ describeCrossRuntime('dotfiles check-quick-fix-handoff parity', () => {
 
       expect(run.status, run.stderr).toBe(0);
       const report = JSON.parse(run.stdout);
-      expect({ state: report.state, missing: report.missing }).toEqual(
-        /** @type {HandoffCase} */ (entry).expect
+      // The upstream checker can still emit ADR approval tokens until
+      // dotfiles-2phhc lands. Compare the checks beads-ui still consumes.
+      const missing = report.missing.filter(
+        (/** @type {string} */ token) =>
+          token !== 'adr_approval_missing' && token !== 'adr_approval_stale'
       );
+      expect({ state: report.state, missing }).toEqual(typed_entry.expect);
     }
   );
 });

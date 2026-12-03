@@ -11,9 +11,8 @@ import {
 import { sessionExcludedBeadIds } from './lane-membership.js';
 
 /**
- * Verbatim dotfiles `## 직접 세션 마무리` text block, without a trailing
- * newline. Only the `<Bead ID>` slot belongs to beads-ui; the procedure belongs
- * to dotfiles. The sha256 of these bytes is pinned by the handler test.
+ * Copy of the dotfiles `## 직접 세션 마무리` block, with the ADR approval
+ * instructions removed ahead of dotfiles-2phhc. Fill only the `<Bead ID>` slot.
  *
  * @type {string}
  */
@@ -27,7 +26,7 @@ export const SESSION_FINISH_BLOCK = [
   '3. 이 Bead의 route가 정한 Finish 절차를 남은 데부터 끝까지 진행한다. PR로 전달하는 route는 PR 전달까지다.',
   '4. 대상 Bead 하나만 마감한다. 이 세션이 잡은 다른 Bead는 건드리지 않는다.',
   '',
-  '이 입력이 근거가 되지 않는 것: `impl_entry`·`plan_approval`·`adr_approval`의 `user@`·리뷰어 선택·머지·폐기. quick_fix ADR 절의 `auto@`는 이 세션이 도우미로 쓴다(`execution-quick-fix.md` `### ADR actions`). 그런 답이 필요하거나 하드 스톱에 걸리면 필요한 것을 한 줄로 묻고 턴을 끝낸다.'
+  '[마무리] 클릭이 대신하는 사용자 답은 완료 확인에 한정된다. `impl_entry`·`plan_approval`·리뷰어 선택·머지·폐기의 근거는 각각의 절차에서 확인한다. 사용자 답이 필요하거나 하드 스톱에 걸리면 필요한 것을 한 줄로 묻고 턴을 끝낸다.'
 ].join('\n');
 
 /** Time the hub gets to read one session state. */

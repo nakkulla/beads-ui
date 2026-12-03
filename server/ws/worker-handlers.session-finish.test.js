@@ -504,20 +504,20 @@ describe('session finish reply mapping', () => {
 });
 
 describe('session finish block', () => {
-  test('pins the dotfiles block digest', () => {
+  test('pins the session finish block digest', () => {
     const digest = createHash('sha256')
       .update(SESSION_FINISH_BLOCK)
       .digest('hex');
 
     expect(digest).toBe(
-      '85eea16c975fc8965c365da72410c82c79cb5ce1ea2e14403c7a2b888c0256e5'
+      '2a325fa4af7503e6df38cb71af98cd838a81c601d3f0f9c112d9c1852a622741'
     );
   });
 
   test('carries no trailing newline', () => {
     const bytes = Buffer.byteLength(SESSION_FINISH_BLOCK, 'utf8');
 
-    expect(bytes).toBe(1373);
+    expect(bytes).toBe(1327);
     expect(SESSION_FINISH_BLOCK.endsWith('\n')).toBe(false);
   });
 
