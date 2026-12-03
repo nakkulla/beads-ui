@@ -89,8 +89,12 @@ vi.mock('../worker/runtime.js', () => ({
 }));
 
 const { setConnWorkspace } = await import('./context.js');
-const { detachSessionLog, handleGetAttemptPrompt, handleSubscribeSessionLog } =
-  await import('./worker-handlers.js');
+const {
+  attemptsWithUsage,
+  detachSessionLog,
+  handleGetAttemptPrompt,
+  handleSubscribeSessionLog
+} = await import('./worker-handlers.js');
 
 /**
  * @returns {any}
@@ -158,6 +162,89 @@ afterEach(() => {
     status: 'ok',
     path: '/tmp/example.jsonl',
     gzipped: false
+  });
+});
+
+describe('worker attempt delegation labels', () => {
+  test.each([
+    {
+      agent_type: 'codex-runner',
+      forwarded: {
+        launch_id: 'leaf-codex',
+        runtime: 'codex',
+        model: 'gpt-5.6-sol',
+        effort: 'high'
+      },
+      label: 'codex-runner · codex · gpt-5.6-sol · high'
+    },
+    {
+      agent_type: 'agy-runner',
+      forwarded: {
+        launch_id: 'leaf-agy',
+        runtime: 'agy',
+        model: 'gemini-4-pro-xhigh'
+      },
+      label: 'agy-runner · agy · gemini-4-pro-xhigh'
+    }
+  ])('labels a worker forwarder as $label', (row) => {
+    const running = attempt('running');
+    running.delegation_sessions = [
+      {
+        ...running.delegation_sessions[0],
+        provider: 'claude',
+        role: 'subagent',
+        agent_type: row.agent_type,
+        forwarded: row.forwarded,
+        model: 'sonnet',
+        effort: 'low',
+        status: 'running',
+        completed_at: null
+      }
+    ];
+
+    const out = attemptsWithUsage({ attempts: { 'att-1': running } }, WS);
+
+    expect(out['att-1']).toMatchObject({
+      legs: [
+        {
+          label: row.label,
+          runtime: 'claude',
+          model: 'sonnet',
+          show_forwarder: true
+        }
+      ]
+    });
+  });
+
+  test('replaces the matching forwarder chip with the Codex monitor label and effort', () => {
+    const running = attempt('running');
+    const monitored = running.delegation_sessions[0];
+    monitored.effort = 'high';
+    running.delegation_sessions.push({
+      ...monitored,
+      launch_id: 'toolu_forwarder',
+      session_id: 'toolu_forwarder',
+      turn_id: 'toolu_forwarder',
+      provider: 'claude',
+      role: 'subagent',
+      agent_type: 'codex-runner',
+      model: 'sonnet',
+      effort: 'low',
+      status: 'running',
+      completed_at: null,
+      forwarded: {
+        launch_id: monitored.launch_id,
+        runtime: 'codex',
+        model: monitored.model,
+        effort: monitored.effort
+      }
+    });
+
+    const out = attemptsWithUsage({ attempts: { 'att-1': running } }, WS);
+
+    expect(out['att-1']).toMatchObject({
+      legs: [{ label: '구현 unit 1 · codex · gpt-5.6-sol · high' }]
+    });
   });
 });
 

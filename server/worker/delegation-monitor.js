@@ -65,6 +65,15 @@ const CLAUDE_SESSION_KEYS = new Set([
   'effort',
   'agent_type'
 ]);
+const CLAUDE_SESSION_KEYS_WITH_FORWARD = new Set([
+  ...CLAUDE_SESSION_KEYS,
+  'forwarded'
+]);
+const FORWARDED_LAUNCH_KEYS = new Set(['launch_id', 'runtime', 'model']);
+const CODEX_FORWARDED_LAUNCH_KEYS = new Set([
+  ...FORWARDED_LAUNCH_KEYS,
+  'effort'
+]);
 const SESSION_EVENT_KEYS = new Set(['type']);
 const TERMINAL_EVENT_KEYS = new Set(['type', 'status']);
 const FAILED_EVENT_KEYS = new Set(['type', 'status', 'error_code']);
@@ -427,6 +436,32 @@ function isEpochMillisecondOrNull(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @param {unknown} agent_type
+ */
+function isForwardedLaunch(value, agent_type) {
+  if (
+    !isRecord(value) ||
+    !nonEmptyString(value.launch_id) ||
+    !nonEmptyString(value.model)
+  ) {
+    return false;
+  }
+  if (agent_type === 'codex-runner') {
+    return (
+      value.runtime === 'codex' &&
+      hasExactKeys(value, CODEX_FORWARDED_LAUNCH_KEYS) &&
+      nonEmptyString(value.effort)
+    );
+  }
+  return (
+    agent_type === 'agy-runner' &&
+    value.runtime === 'agy' &&
+    hasExactKeys(value, FORWARDED_LAUNCH_KEYS)
+  );
+}
+
+/**
  * Whether a value is a valid Claude subagent summary (UI-2mpn §5.3).
  *
  * A subagent's times come from its lines' own `timestamp`, and a stream line
@@ -439,7 +474,11 @@ function isEpochMillisecondOrNull(value) {
  */
 function isClaudeSession(value) {
   if (
-    !hasExactKeys(value, CLAUDE_SESSION_KEYS) ||
+    (!hasExactKeys(value, CLAUDE_SESSION_KEYS) &&
+      !(
+        hasExactKeys(value, CLAUDE_SESSION_KEYS_WITH_FORWARD) &&
+        isForwardedLaunch(value.forwarded, value.agent_type)
+      )) ||
     value.role !== 'subagent' ||
     !(value.agent_type === null || nonEmptyString(value.agent_type)) ||
     !(value.model === null || nonEmptyString(value.model)) ||
@@ -534,6 +573,7 @@ export function normalizeDelegationSessions(raw) {
       ...(value.provider === 'claude'
         ? { agent_type: /** @type {string|null} */ (value.agent_type) }
         : {}),
+      ...(value.forwarded ? { forwarded: value.forwarded } : {}),
       model: value.model,
       effort:
         'effort' in value && typeof value.effort === 'string'

@@ -458,6 +458,12 @@
  * @property {string|number|null} completed_at
  */
 /**
+ * Display facts from the transport forwarder's Launch line.
+ *
+ * @typedef {{ launch_id: string, runtime: 'codex', model: string, effort: string }
+ *   | { launch_id: string, runtime: 'agy', model: string }} ForwardedLaunch
+ */
+/**
  * One delegated session summary, on the same two-provider split as
  * {@link UsageLeg}. For `provider:'claude'`, `session_id` and `turn_id` are
  * both the launch id and every time field is `number|null`.
@@ -467,6 +473,7 @@
  * @property {'codex'|'claude'} provider
  * @property {'implementation'|'review-consult'|'subagent'} role
  * @property {string|null} [agent_type] - Claude only.
+ * @property {ForwardedLaunch} [forwarded] - Claude transport forwarders only.
  * @property {string|null} model
  * @property {string|null} effort
  * @property {string} session_id

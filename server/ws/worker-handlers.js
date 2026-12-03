@@ -2515,7 +2515,7 @@ function legLabelOf(role, runtime, ordinal, agent_type = null) {
  * @returns {Array<{ role: string|null, runtime: string|null, model: string|null, agent_type?: string, usage?: Record<string, number>, state: 'live'|'done'|'failed'|'interrupted', ordinal: number, label: string }>}
  */
 function attemptLegs(attempt, delegation_sessions) {
-  /** @type {Array<{ role: string|null, runtime: string|null, model: string|null, agent_type: string|null, usage?: Record<string, number>, state: 'live'|'done'|'failed'|'interrupted' }>} */
+  /** @type {Array<{ role: string|null, runtime: string|null, model: string|null, agent_type: string|null, effort?: string|null, forwarded?: import('../worker/queue-store.js').ForwardedLaunch, usage?: Record<string, number>, state: 'live'|'done'|'failed'|'interrupted' }>} */
   const rows = [];
   /** @type {Set<string>} */
   const seen = new Set();
@@ -2524,12 +2524,20 @@ function attemptLegs(attempt, delegation_sessions) {
     : [];
   /** @type {Map<string, any>} */
   const usage_by_session = new Map();
+  const codex_launch_ids = new Set(
+    delegation_sessions
+      .filter((session) => session.provider === 'codex')
+      .map((session) => session.launch_id)
+  );
   for (const leg of usage_legs) {
     if (leg && typeof leg === 'object') {
       usage_by_session.set(
         `${leg.session_id || ''}\u0000${leg.turn_id || ''}`,
         leg
       );
+      if (leg.provider === 'codex' && leg.receipt_id) {
+        codex_launch_ids.add(leg.receipt_id);
+      }
     }
   }
   const launches = [...delegation_sessions].sort(
@@ -2542,6 +2550,12 @@ function attemptLegs(attempt, delegation_sessions) {
     const session_key = `${session.session_id || ''}\u0000${session.turn_id || ''}`;
     const usage_leg = usage_by_session.get(session_key);
     seen.add(session_key);
+    if (
+      session.forwarded?.runtime === 'codex' &&
+      codex_launch_ids.has(session.forwarded.launch_id)
+    ) {
+      continue;
+    }
     rows.push({
       role: typeof session.role === 'string' ? session.role : null,
       runtime: typeof session.provider === 'string' ? session.provider : null,
@@ -2551,6 +2565,11 @@ function attemptLegs(attempt, delegation_sessions) {
           : typeof session.model === 'string'
             ? session.model
             : null,
+      effort:
+        session.provider === 'codex'
+          ? (session.effort ?? usage_leg?.effort)
+          : null,
+      forwarded: session.forwarded,
       ...(usage_leg?.usage && typeof usage_leg.usage === 'object'
         ? { usage: usage_leg.usage }
         : {}),
@@ -2579,6 +2598,7 @@ function attemptLegs(attempt, delegation_sessions) {
       role: typeof leg.role === 'string' ? leg.role : null,
       runtime: typeof leg.provider === 'string' ? leg.provider : null,
       model: typeof leg.model === 'string' ? leg.model : null,
+      effort: leg.provider === 'codex' ? leg.effort : null,
       ...(leg.usage && typeof leg.usage === 'object'
         ? { usage: leg.usage }
         : {}),
@@ -2592,16 +2612,24 @@ function attemptLegs(attempt, delegation_sessions) {
     const role_key = row.role || '';
     const ordinal = (ordinals.get(role_key) || 0) + 1;
     ordinals.set(role_key, ordinal);
-    const { agent_type, ...rest } = row;
-    // Only a Claude subagent has one, and a Codex row's projection must stay
-    // byte-identical to what it was before subagents existed.
+    const { agent_type, effort, forwarded, ...rest } = row;
     return {
       ...rest,
       ...(agent_type === null ? {} : { agent_type }),
+      ...(forwarded ? { show_forwarder: true } : {}),
       ordinal,
-      label: `${legLabelOf(row.role, row.runtime, ordinal, agent_type)}${
-        row.model ? ` · ${row.model}` : ''
-      }`
+      label: [
+        legLabelOf(
+          row.role,
+          forwarded?.runtime ?? row.runtime,
+          ordinal,
+          agent_type
+        ),
+        forwarded?.model ?? row.model,
+        forwarded?.runtime === 'codex' ? forwarded.effort : effort
+      ]
+        .filter(Boolean)
+        .join(' · ')
     };
   });
 }

@@ -222,7 +222,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {import('./activity-label.js').Activity|null} [last_activity] -
  * 이 attempt의 마지막 비-thinking 전사 한 줄 (UI-4tud §4.3). 타일이 직접 싣는다 —
  * 조립이 타일 밖 `Map`으로 같은 재료를 두 번 나르지 않는다.
- * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
+ * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, show_forwarder?: boolean, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
  * 위임 leg. 끝난 것은 접혀 한 칩이 된다.
  * @property {{ chip_key: string, content: import('../chip-popover.js').ChipPopoverContent }|null} [chip_popover] -
  * 이 타일에서 열려 있는 판정 칩 사유 팝업 (UI-8x90 §4.5). 슬롯 5 줄이 싣는다.
@@ -1238,7 +1238,7 @@ function failureDetailTemplate(failure, material, now) {
  * @property {string} [root_dir] - The badge's tooltip.
  * @property {import('./activity-label.js').Activity|null} [last_activity] -
  * The attempt's last non-thinking transcript line (§9.3).
- * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
+ * @property {RunningTile['legs']} [legs] -
  * Delegation legs; only the unfinished ones are spelled out.
  * @property {import('./lanes.js').DependencyChips|null} [dependency_chips] -
  * 의존·겹침 칩 (§5.1). 실행중 타일도 `⛓ blocked` · `⧉ 겹침` · `scope 없음`을
@@ -1265,9 +1265,8 @@ function monitorTileHead(monitor) {
 
 /**
  * Claude 서브에이전트 중 Codex 세션을 띄우기만 하는 전달자의 `agent_type`
- * (dotfiles `codex-runner`). 그 세션의 실제 작업은 따로 `codex` runtime leg로
- * 잡히므로, 타일에서는 전달자 leg를 숨겨 같은 위임이 두 칩·두 건으로 보이지
- * 않게 한다. 이름이 바뀌어 안 잡히면 그냥 두 칩이 보인다 (fail-quiet).
+ * (dotfiles `codex-runner`). 실행 정보가 없는 전달자 행은 기존대로 숨긴다.
+ * 서버는 실행 정보를 읽은 행을 대응하는 Codex 행이 생길 때까지 표시한다.
  */
 const FORWARDER_AGENT_TYPES = new Set(['codex-runner']);
 
@@ -1311,6 +1310,7 @@ function monitorTileBody(monitor, now, paused, session = null) {
     (leg) =>
       leg &&
       !(
+        !leg.show_forwarder &&
         typeof leg.agent_type === 'string' &&
         FORWARDER_AGENT_TYPES.has(leg.agent_type)
       )

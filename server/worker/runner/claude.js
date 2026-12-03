@@ -12,6 +12,7 @@
  *
  * @import { AdapterSpec, RunnerEvent, RunnerHandle, EngineDeps } from './session.js'
  * @import { RunnerCatalogEntry } from '../runner-catalog.js'
+ * @import { ForwardedLaunch } from '../queue-store.js'
  */
 import { resolveCswapPath } from '../../routes/claude-usage.js';
 import { preToolHookGroup } from '../guard-hook.js';
@@ -298,7 +299,7 @@ const SUBAGENT_USAGE_FIELDS = [
  * it came from, because the two carry different accuracy (four fields versus a
  * total) and the store settles that with a source-aware upgrade rule (§5.2).
  *
- * @typedef {{ kind: 'start', launch_id: string, agent_type: string|null, model_alias: string|null, at: number|null }
+ * @typedef {{ kind: 'start', launch_id: string, agent_type: string|null, model_alias: string|null, forwarded?: ForwardedLaunch, at: number|null }
  *   | { kind: 'progress', launch_id: string, model: string|null, proves_session: boolean, at: number|null }
  *   | { kind: 'launch_ack', launch_id: string, at: number|null }
  *   | { kind: 'end', source: 'tool_result'|'notification', launch_id: string, is_error: boolean, result_status: string|null, agent_id: string|null, agent_type: string|null, model: string|null, usage: { input_tokens: number, output_tokens: number, cache_read_input_tokens: number, cache_creation_input_tokens: number }|null, total_tokens: number|null, at: number|null }} DelegationSignal
@@ -310,6 +311,48 @@ const SUBAGENT_USAGE_FIELDS = [
  */
 function nonEmpty(value) {
   return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Read display facts from the first line described by codex-runner.md and
+ * agy-runner.md. The bridge owns launch validation.
+ *
+ * @param {string|null} agent_type
+ * @param {unknown} prompt
+ * @returns {ForwardedLaunch|null}
+ */
+function forwardedLaunch(agent_type, prompt) {
+  if (
+    (agent_type !== 'codex-runner' && agent_type !== 'agy-runner') ||
+    typeof prompt !== 'string'
+  ) {
+    return null;
+  }
+  const line = prompt.split('\n', 1)[0].trimEnd();
+  const header =
+    /^Launch: --launch-id ([A-Za-z0-9][\w.:-]*) --cwd (?:"\/[^"\r]*"|'\/[^'\r]*'|\/[^\r]*?) --mode ([a-z-]+) --model ([A-Za-z0-9][\w.-]*) (.+)$/.exec(
+      line
+    );
+  if (!header) {
+    return null;
+  }
+  const [, launch_id, mode, model, options] = header;
+  if (agent_type === 'codex-runner') {
+    const effort =
+      /^--effort (low|medium|high|xhigh|max) --speed (?:default|fast)(?: |$)/.exec(
+        options
+      )?.[1];
+    return effort && /^(?:review|implement|computer-use)$/.test(mode)
+      ? { launch_id, runtime: 'codex', model, effort }
+      : null;
+  }
+  return /^(?:review|advise|implement)$/.test(mode) &&
+    /^gemini-4-[a-z0-9-]+-(?:low|medium|high|xhigh)$/.test(model) &&
+    /^--timeout-seconds \d+ --packet-file .+ --packet-sha256 [a-f0-9]{64}(?: |$)/.test(
+      options
+    )
+    ? { launch_id, runtime: 'agy', model }
+    : null;
 }
 
 /**
@@ -508,11 +551,14 @@ export function liftDelegation(raw) {
       }
       const input =
         block.input && typeof block.input === 'object' ? block.input : {};
+      const agent_type = nonEmpty(input.subagent_type);
+      const forwarded = forwardedLaunch(agent_type, input.prompt);
       return {
         kind: 'start',
         launch_id,
-        agent_type: nonEmpty(input.subagent_type),
+        agent_type,
         model_alias: nonEmpty(input.model),
+        ...(forwarded ? { forwarded } : {}),
         at
       };
     }

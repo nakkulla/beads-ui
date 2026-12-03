@@ -4176,6 +4176,51 @@ describe('monitor 세션 진행 이슈 (UI-yrzu §5)', () => {
     ]);
   });
 
+  test.each([
+    {
+      agent_type: 'codex-runner',
+      forwarded: { runtime: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+      label: 'codex-runner · codex · gpt-5.6-sol · high'
+    },
+    {
+      agent_type: 'agy-runner',
+      forwarded: { runtime: 'agy', model: 'gemini-4-pro-xhigh' },
+      label: 'agy-runner · agy · gemini-4-pro-xhigh'
+    },
+    {
+      agent_type: 'codex-runner',
+      forwarded: undefined,
+      label: 'codex-runner · claude · sonnet'
+    }
+  ])('labels a direct session delegation as $label', (row) => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          session_active: [
+            sessionActive('A-1', {
+              session_observation: {
+                provider: 'claude',
+                delegations: [
+                  {
+                    agent_type: row.agent_type,
+                    forwarded: row.forwarded,
+                    model: 'sonnet',
+                    status: 'running'
+                  }
+                ]
+              }
+            })
+          ]
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.running[0].legs).toMatchObject([
+      { label: row.label, state: 'live', runtime: 'claude', model: 'sonnet' }
+    ]);
+  });
+
   test('adds later live and external costs after a reported Claude scope', () => {
     const lanes = buildLanes(
       [

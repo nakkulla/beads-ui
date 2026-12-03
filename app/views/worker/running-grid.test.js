@@ -1263,6 +1263,28 @@ describe('running tile with the monitor overlay (UI-eey2 §7)', () => {
     expect(tile).toContain('위임 완료 1');
   });
 
+  test('shows the labelled forwarder while the Codex monitor row is absent', () => {
+    const tile = shape(
+      runningTile(tileInput(), 5000, null, {
+        monitor: {
+          ...monitor,
+          legs: [
+            {
+              label: 'codex-runner · codex · gpt-5.6-sol · high',
+              agent_type: 'codex-runner',
+              show_forwarder: true,
+              state: 'live'
+            }
+          ]
+        }
+      })
+    );
+
+    expect(tile).toContain(
+      '위임 중 · codex-runner · codex · gpt-5.6-sol · high'
+    );
+  });
+
   test('adds the overlap chip', () => {
     const tile = shape(
       runningTile(tileInput(), 5000, null, {

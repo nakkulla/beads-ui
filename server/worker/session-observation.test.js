@@ -1182,6 +1182,59 @@ describe('worker/session-observation', () => {
     ).toBe(10);
   });
 
+  test('keeps forwarder launch facts through live Claude usage projection', () => {
+    const rows = [
+      {
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'Agent',
+              id: 'toolu_forwarder',
+              input: {
+                subagent_type: 'codex-runner',
+                model: 'sonnet',
+                prompt:
+                  'Launch: --launch-id leaf --cwd /tmp/repo --mode implement --model gpt-5.6-sol --effort high --speed default'
+              }
+            }
+          ]
+        }
+      },
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'toolu_forwarder',
+        message: {
+          id: 'child',
+          model: 'claude-sonnet-4-6',
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: []
+        }
+      }
+    ];
+
+    const observed = foldSessionObservation(
+      'claude',
+      `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`,
+      { session_id: 'root' }
+    );
+
+    expect(observed.delegations).toMatchObject([
+      {
+        provider: 'claude',
+        model: 'claude-sonnet-4-6',
+        usage: { input_tokens: 10 },
+        forwarded: {
+          launch_id: 'leaf',
+          runtime: 'codex',
+          model: 'gpt-5.6-sol',
+          effort: 'high'
+        }
+      }
+    ]);
+  });
+
   test('closes a backgrounded Agent on its transcript task-notification attachment', () => {
     const rows = [
       backgroundAgentLaunch('toolu_bg'),

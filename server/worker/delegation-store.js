@@ -18,7 +18,7 @@
  * are byte-identical because every value comes from the line's own `timestamp`
  * rather than the clock, so there is no partial state to disclose (§7).
  *
- * @import { DelegationSession, UsageLeg } from './queue-store.js'
+ * @import { DelegationSession, ForwardedLaunch, UsageLeg } from './queue-store.js'
  * @import { DelegationSignal } from './runner/claude.js'
  */
 import path from 'node:path';
@@ -52,14 +52,16 @@ const log = debug('worker:delegation-store');
  * @param {string|null} agent_type
  * @param {string|null} model
  * @param {number|null} at
+ * @param {ForwardedLaunch} [forwarded]
  * @returns {DelegationSession}
  */
-function startedSession(launch_id, agent_type, model, at) {
+function startedSession(launch_id, agent_type, model, at, forwarded) {
   return {
     launch_id,
     provider: 'claude',
     role: 'subagent',
     agent_type,
+    ...(forwarded ? { forwarded } : {}),
     model,
     effort: null,
     session_id: launch_id,
@@ -266,7 +268,8 @@ export function createDelegationStore() {
             lifted.launch_id,
             lifted.agent_type,
             lifted.model_alias,
-            lifted.at
+            lifted.at,
+            lifted.forwarded
           )
         );
         return true;

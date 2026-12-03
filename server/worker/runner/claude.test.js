@@ -1407,6 +1407,82 @@ describe('runner/claude 능력 축소 플래그 부재 가드 (UI-ucq6 §변경 
 });
 
 describe('runner/claude liftDelegation (UI-2mpn §5.1)', () => {
+  test.each([
+    {
+      agent_type: 'codex-runner',
+      prompt:
+        'Launch: --launch-id leaf-codex --cwd "/tmp/my repo" --mode implement --model gpt-5.6-sol --effort high --speed fast\nCodex-Packet: mode=implement launch-id=leaf-codex',
+      forwarded: {
+        launch_id: 'leaf-codex',
+        runtime: 'codex',
+        model: 'gpt-5.6-sol',
+        effort: 'high'
+      }
+    },
+    {
+      agent_type: 'agy-runner',
+      prompt: `Launch: --launch-id leaf-agy --cwd /tmp/repo --mode review --model gemini-4-pro-xhigh --timeout-seconds 1800 --packet-file /tmp/packet --packet-sha256 ${'a'.repeat(64)}`,
+      forwarded: {
+        launch_id: 'leaf-agy',
+        runtime: 'agy',
+        model: 'gemini-4-pro-xhigh'
+      }
+    },
+    { agent_type: 'codex-runner', prompt: undefined, forwarded: undefined },
+    { agent_type: 'agy-runner', prompt: undefined, forwarded: undefined },
+    {
+      agent_type: 'codex-runner',
+      prompt:
+        'Launch: --launch-id leaf-codex --cwd /tmp/repo --mode review --model gpt-5.6-sol --effort --speed fast',
+      forwarded: undefined
+    },
+    {
+      agent_type: 'agy-runner',
+      prompt:
+        'Launch: --launch-id leaf-agy --cwd /tmp/repo --mode review --model --timeout-seconds 1800',
+      forwarded: undefined
+    },
+    {
+      agent_type: 'codex-runner',
+      prompt:
+        'Notes\nLaunch: --launch-id example --cwd /tmp/repo --mode review --model gpt-5.6-sol --effort high --speed fast',
+      forwarded: undefined
+    },
+    {
+      agent_type: 'general-purpose',
+      prompt:
+        'Launch: --launch-id example --cwd /tmp/repo --mode review --model gpt-5.6-sol --effort high --speed fast',
+      forwarded: undefined
+    }
+  ])('reads only a recognized first Launch line for $agent_type', (row) => {
+    const lifted = liftDelegation({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            name: 'Agent',
+            id: 'forwarder',
+            input: {
+              subagent_type: row.agent_type,
+              model: 'sonnet',
+              prompt: row.prompt
+            }
+          }
+        ]
+      }
+    });
+
+    expect(lifted).toEqual({
+      kind: 'start',
+      launch_id: 'forwarder',
+      agent_type: row.agent_type,
+      model_alias: 'sonnet',
+      ...(row.forwarded ? { forwarded: row.forwarded } : {}),
+      at: null
+    });
+  });
+
   test('lifts a start off an Agent tool_use', () => {
     const raw = subagentFixtureLines().find(
       (line) =>

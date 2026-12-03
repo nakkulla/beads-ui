@@ -4249,8 +4249,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
                           .filter(Boolean)
                           .pop() ||
                         '위임',
-                      entry.session_observation.provider,
-                      delegation.model
+                      delegation.forwarded?.runtime ??
+                        entry.session_observation.provider,
+                      delegation.forwarded?.model ?? delegation.model,
+                      delegation.forwarded?.effort
                     ]
                       .filter(Boolean)
                       .join(' · '),
