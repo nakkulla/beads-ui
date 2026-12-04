@@ -159,7 +159,8 @@
           "in_progress",
           "approval_key_present",
           "resolved_created_after_started",
-          "closed_created_within_started_closed"
+          "closed_created_within_started_closed",
+          "worker_created_from_source_satisfies_direct_condition"
         ],
         "question_skipped": [
           "fast_track",

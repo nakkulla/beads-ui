@@ -104,13 +104,17 @@ function fixtureFs(artifact, provenance_patch = {}) {
 
 describe('loadQuickFixHandoff', () => {
   test('loads the pinned projection and caches the process value', () => {
+    const provenance = JSON.parse(
+      fs.readFileSync(QUICK_FIX_HANDOFF_PROVENANCE_PATH, 'utf8')
+    );
+
     const first = loadQuickFixHandoff();
     const second = loadQuickFixHandoff();
 
     expect(first).toMatchObject({
       supported: true,
       schema_version: 1,
-      source_commit: 'f0c63ce24c7cdbbccf7e68447484d12f78eb64ec'
+      source_commit: provenance.source_commit
     });
     expect(first.rules?.quick_fix_handoff.receipt.key).toBe('quick_fix_review');
     expect(second).toBe(first);
