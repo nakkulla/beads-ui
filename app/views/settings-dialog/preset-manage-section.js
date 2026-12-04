@@ -15,7 +15,8 @@ import { chipDisplayName } from '../../utils/chip-preset-binding.js';
 import { errorText } from '../../utils/error-text.js';
 import {
   IMPL_RUNTIME_OPTION_LABELS,
-  REVIEWER_OPTION_LABELS
+  REVIEWER_OPTION_LABELS,
+  resolveExecutionSettings
 } from '../../utils/execution-defaults.js';
 import {
   disabledModelsOf,
@@ -32,13 +33,15 @@ import {
   agyWorkflowPair,
   implEffortOptions,
   implModelOptions,
+  isDelegationDisabled,
   joinAgyWorkflowModels,
   narrowImplTarget,
   normalizeAppliesTo,
   orchestrationEffortOptions,
   orchestrationModelOptions,
   presetKeysFor,
-  presetSpeedOptions
+  presetSpeedOptions,
+  speedVisible
 } from './session-model.js';
 
 /** The two profile blocks, in display order. */
@@ -49,6 +52,7 @@ const PROFILES = /** @type {const} */ ([
 
 const VALUE_GROUPS = [
   {
+    key: 'orchestration',
     label: '오케스트레이션',
     fields: [
       ['orchestration_model', '모델'],
@@ -57,6 +61,7 @@ const VALUE_GROUPS = [
     ]
   },
   {
+    key: 'impl',
     label: '구현',
     fields: [
       ['impl_dispatch', '실행 방식'],
@@ -67,6 +72,7 @@ const VALUE_GROUPS = [
     ]
   },
   {
+    key: 'review',
     label: '구현 리뷰',
     fields: [
       ['impl_review_model', '모델'],
@@ -75,6 +81,70 @@ const VALUE_GROUPS = [
     ]
   }
 ];
+
+const DELEGATION_KEYS = [
+  'impl_runtime',
+  'impl_model',
+  'impl_effort',
+  'impl_speed'
+];
+
+/**
+ * @param {ValueEdit} edit
+ * @param {Record<string, string>} values
+ * @param {Record<string, any>|null} catalog
+ * @param {Record<string, any>|null} projection
+ */
+function isMainPreset(edit, values, catalog, projection) {
+  if (edit.profile !== 'quick_fix' || values.impl_dispatch) {
+    return isDelegationDisabled(values);
+  }
+  const rows = resolveExecutionSettings({
+    pin: null,
+    global: {
+      quick_fix_impl_model: values.impl_model,
+      quick_fix_impl_runtime: values.impl_runtime
+    },
+    execution_defaults: projection,
+    runner_catalog: catalog,
+    route: 'quick_fix'
+  });
+  // Keep an existing model until the execution defaults can resolve its dispatch.
+  const dispatch =
+    rows.impl_dispatch.value ?? (values.impl_model ? 'delegated' : 'main');
+  return dispatch === 'main';
+}
+
+/**
+ * @param {Record<string, string>} values
+ * @param {Record<string, any>|null} projection
+ */
+function speedTargets(values, projection) {
+  const reviewer = values.impl_review_model;
+  return {
+    orchestration_speed: { model: values.orchestration_model },
+    impl_speed: { runtime: values.impl_runtime, model: values.impl_model },
+    impl_review_speed: {
+      model:
+        projection?.session?.review?.reviewers?.[reviewer]?.model ?? reviewer
+    }
+  };
+}
+
+/**
+ * @param {boolean} main
+ * @param {Record<string, any>|null} catalog
+ * @param {ReturnType<typeof speedTargets>} targets
+ */
+function hiddenValueKeys(main, catalog, targets) {
+  const hidden = main ? [...DELEGATION_KEYS] : [];
+  for (const [key, target] of Object.entries(targets)) {
+    if (!speedVisible(catalog, target)) {
+      hidden.push(key);
+    }
+  }
+  return hidden;
+}
 
 /**
  * @typedef {object} ValueEdit
@@ -106,9 +176,7 @@ export const DUPLICATE_NAME_TEXT = '같은 이름의 프리셋이 이미 있습�
  */
 function valueChoices(edit, values, catalog, projection, disabled_models) {
   const quick_fix = edit.profile === 'quick_fix';
-  const reviewer = values.impl_review_model;
-  const reviewer_model =
-    projection?.session?.review?.reviewers?.[reviewer]?.model ?? reviewer;
+  const speed_targets = speedTargets(values, projection);
   const impl_models = implModelOptions(catalog, values.impl_runtime).filter(
     (model) => !quick_fix || model !== AUTO_LITERAL
   );
@@ -139,22 +207,23 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
       null,
       values.orchestration_model
     ).filter((effort) => effort !== AUTO_LITERAL),
-    orchestration_speed: presetSpeedOptions(catalog, {
-      model: values.orchestration_model
-    }),
+    orchestration_speed: presetSpeedOptions(
+      catalog,
+      speed_targets.orchestration_speed
+    ),
     impl_dispatch: IMPL_DISPATCHES,
     impl_runtime: quick_fix
       ? IMPL_RUNTIMES.filter((runtime) => runtime !== AUTO_LITERAL)
       : IMPL_RUNTIMES,
     impl_model: impl_models,
     impl_effort: impl_efforts,
-    impl_speed: presetSpeedOptions(catalog, {
-      runtime: values.impl_runtime,
-      model: values.impl_model
-    }),
+    impl_speed: presetSpeedOptions(catalog, speed_targets.impl_speed),
     impl_review_model: REVIEW_STEP_MODELS,
     impl_review_effort: REVIEW_EFFORTS,
-    impl_review_speed: presetSpeedOptions(catalog, { model: reviewer_model })
+    impl_review_speed: presetSpeedOptions(
+      catalog,
+      speed_targets.impl_review_speed
+    )
   };
 }
 
@@ -435,12 +504,24 @@ export function createPresetManageSection(host, options) {
 
   /** @param {ValueEdit} edit */
   async function onSaveValues(edit) {
+    const settings = { ...edit.settings };
+    const values = joinAgyWorkflowModels(settings);
+    const catalog = options.runnerCatalog?.() ?? null;
+    const projection = options.executionDefaults?.() ?? null;
+    const hidden_keys = hiddenValueKeys(
+      isMainPreset(edit, values, catalog, projection),
+      catalog,
+      speedTargets(values, projection)
+    );
+    for (const key of hidden_keys) {
+      delete settings[key];
+    }
     const applied = await send(
       'impl-preset-update',
       {
         id: edit.id,
         name: edit.name,
-        settings: { ...edit.settings },
+        settings,
         expected_revision: edit.revision,
         keep_applied_records: true
       },
@@ -688,13 +769,21 @@ export function createPresetManageSection(host, options) {
       disabled_models
     );
     const keys = presetKeysFor(edit.profile);
+    const main = isMainPreset(edit, values, catalog, projection);
+    const hidden_keys = hiddenValueKeys(
+      main,
+      catalog,
+      speedTargets(values, projection)
+    );
     return html`<div class="preset-manage__editor">
       ${VALUE_GROUPS.map(
         (group) =>
-          html`<fieldset class="preset-manage__fields">
-            <legend>${group.label}</legend>
+          html`<div class="settings-dialog__group">
+            <div class="settings-dialog__group-title">${group.label}</div>
             ${group.fields
-              .filter(([key]) => keys.includes(key))
+              .filter(
+                ([key]) => keys.includes(key) && !hidden_keys.includes(key)
+              )
               .map(([key, label]) => {
                 const selected = values[key] ?? '';
                 const { choices: visible, hidden_choices } =
@@ -707,46 +796,58 @@ export function createPresetManageSection(host, options) {
                 if (selected && !visible.includes(selected)) {
                   visible.unshift(selected);
                 }
-                return html`<label class="ui-field">
-                  ${label}
-                  <select
-                    class="ui-select"
-                    data-preset-key=${key}
-                    title=${selected}
-                    ?disabled=${busy}
-                    .value=${live(selected)}
-                    @change=${(/** @type {Event} */ ev) =>
-                      onValueChange(
-                        edit,
-                        key,
-                        /** @type {HTMLSelectElement} */ (ev.target).value
-                      )}
-                  >
-                    <option value="" ?selected=${selected === ''}>
-                      미지정
-                    </option>
-                    ${visible.map((choice) => {
-                      const labels =
-                        key === 'impl_review_model'
-                          ? REVIEWER_OPTION_LABELS
-                          : key === 'impl_runtime'
-                            ? IMPL_RUNTIME_OPTION_LABELS
-                            : {};
-                      return html`<option
-                        value=${choice}
-                        ?selected=${choice === selected}
-                      >
-                        ${labels[choice] ?? choice}${hidden_choices.includes(
-                          choice
-                        )
-                          ? ' (비활성)'
-                          : ''}
-                      </option>`;
-                    })}
-                  </select>
+                return html`<label class="settings-dialog__row">
+                  <span class="settings-dialog__row-label">${label}</span>
+                  <span class="settings-dialog__controls">
+                    <select
+                      class="ui-select ui-select--bare"
+                      data-preset-key=${key}
+                      title=${selected}
+                      ?disabled=${busy}
+                      .value=${live(selected)}
+                      @change=${(/** @type {Event} */ ev) =>
+                        onValueChange(
+                          edit,
+                          key,
+                          /** @type {HTMLSelectElement} */ (ev.target).value
+                        )}
+                    >
+                      <option value="" ?selected=${selected === ''}>
+                        미지정
+                      </option>
+                      ${visible.map((choice) => {
+                        const labels =
+                          key === 'impl_review_model'
+                            ? REVIEWER_OPTION_LABELS
+                            : key === 'impl_runtime'
+                              ? IMPL_RUNTIME_OPTION_LABELS
+                              : {};
+                        return html`<option
+                          value=${choice}
+                          ?selected=${choice === selected}
+                        >
+                          ${labels[choice] ?? choice}${hidden_choices.includes(
+                            choice
+                          )
+                            ? ' (비활성)'
+                            : ''}
+                        </option>`;
+                      })}
+                    </select>
+                  </span>
                 </label>`;
               })}
-          </fieldset>`
+            ${main && group.key === 'impl'
+              ? html`<div class="settings-dialog__row">
+                  <span class="settings-dialog__row-label"></span>
+                  <span class="settings-dialog__controls">
+                    <span class="settings-dialog__hint"
+                      >메인 세션이 직접 구현합니다</span
+                    >
+                  </span>
+                </div>`
+              : ''}
+          </div>`
       )}
       ${error
         ? html`<p

@@ -412,10 +412,6 @@ function runnerModels(catalog) {
  * `메인` means the controller implements the unit itself, so the delegation
  * target and its model/effort/speed rows carry no meaning and are disabled.
  *
- * A PER-BEAD predicate only: the workspace kv layer stores no `impl_dispatch`,
- * so no workspace draft can ever answer true and the session-defaults group
- * leaves its delegation rows enabled.
- *
  * @param {Record<string, string>} draft
  * @returns {boolean}
  */

@@ -76,7 +76,11 @@ function mount(state, response = { ...SNAPSHOT, applied: true, revision: 6 }) {
       get: () => ({ disabled_models: ['astra', 'gemini-4-neon-low'] })
     },
     executionDefaults: () => ({
-      session: { review: { reviewers: { astra: { model: 'astra' } } } }
+      supported: true,
+      session: {
+        implementation: { route_defaults: { quick_fix: { dispatch: 'main' } } },
+        review: { reviewers: { astra: { model: 'astra' } } }
+      }
     })
   });
   section.render();
@@ -366,6 +370,120 @@ describe('프리셋 관리 묶음 (UI-u3po)', () => {
 });
 
 describe('프리셋 값 편집 (UI-c6hsz)', () => {
+  test.each([
+    [
+      'general',
+      { impl_dispatch: 'main', impl_runtime: 'codex', impl_model: 'sol' }
+    ],
+    ['quick_fix', {}]
+  ])('hides delegation fields for a %s main preset', (applies_to, settings) => {
+    mount({
+      ...SNAPSHOT,
+      presets: [
+        {
+          ...SNAPSHOT.presets[0],
+          applies_to,
+          settings
+        }
+      ]
+    });
+
+    control('g1', 'preset-edit-values').click();
+
+    expect(
+      host.querySelectorAll(
+        '[data-preset-key="impl_runtime"], [data-preset-key="impl_model"], [data-preset-key="impl_effort"], [data-preset-key="impl_speed"]'
+      )
+    ).toHaveLength(0);
+  });
+
+  test.each([
+    ['opus', 'opus', false],
+    ['sol', 'astra', true]
+  ])(
+    'shows speed fields according to the %s runner',
+    (model, reviewer, visible) => {
+      mount({
+        ...SNAPSHOT,
+        presets: [
+          {
+            ...SNAPSHOT.presets[0],
+            settings: {
+              orchestration_model: model,
+              impl_model: model,
+              impl_review_model: reviewer
+            }
+          }
+        ]
+      });
+
+      control('g1', 'preset-edit-values').click();
+
+      expect(host.querySelectorAll('[data-preset-key$="_speed"]')).toHaveLength(
+        visible ? 3 : 0
+      );
+    }
+  );
+
+  test('omits delegation values when saving a switch to main', async () => {
+    const { transport } = mount({
+      ...SNAPSHOT,
+      presets: [
+        {
+          ...SNAPSHOT.presets[0],
+          settings: {
+            impl_runtime: 'codex',
+            impl_model: 'sol',
+            impl_effort: 'high',
+            impl_speed: 'fast',
+            orchestration_model: 'sol',
+            orchestration_speed: 'fast'
+          }
+        }
+      ]
+    });
+    control('g1', 'preset-edit-values').click();
+    choose('impl_dispatch', 'main');
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual({
+      impl_dispatch: 'main',
+      orchestration_model: 'sol',
+      orchestration_speed: 'fast'
+    });
+  });
+
+  test('omits stored speeds for hidden rows on save', async () => {
+    const { transport } = mount({
+      ...SNAPSHOT,
+      presets: [
+        {
+          ...SNAPSHOT.presets[0],
+          settings: {
+            orchestration_model: 'opus',
+            orchestration_speed: 'default',
+            impl_model: 'opus',
+            impl_speed: 'default',
+            impl_review_model: 'opus',
+            impl_review_speed: 'default'
+          }
+        }
+      ]
+    });
+    control('g1', 'preset-edit-values').click();
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual({
+      orchestration_model: 'opus',
+      impl_model: 'opus',
+      impl_review_model: 'opus'
+    });
+  });
+
   test.each(['general', 'quick_fix'])(
     'opens the %s editor with its stored values',
     (applies_to) => {
@@ -387,6 +505,20 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
       );
     }
   );
+
+  test('keeps the quick fix model and speed when the model implies delegation', async () => {
+    const settings = { impl_model: 'sol', impl_speed: 'fast' };
+    const { transport } = mount({
+      ...SNAPSHOT,
+      presets: [{ ...SNAPSHOT.presets[0], applies_to: 'quick_fix', settings }]
+    });
+    control('g1', 'preset-edit-values').click();
+
+    control('g1', 'preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual(settings);
+  });
 
   test('saves the edited values through only the preset update', async () => {
     const { transport } = mount(SNAPSHOT);
