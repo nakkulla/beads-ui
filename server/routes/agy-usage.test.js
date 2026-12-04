@@ -178,6 +178,18 @@ afterEach(() => {
 });
 
 describe('GET /api/agy-usage', () => {
+  test('includes restore among the agy account capabilities', async () => {
+    const h = usageHarness({
+      list: parseAgyAuthList(
+        JSON.stringify(authList({ capabilities: { restore: true } }))
+      )
+    });
+
+    const res = await h.get();
+
+    expect(res.body.capabilities.restore).toBe(true);
+  });
+
   test('answers the shared usage frame without HTTP caching', async () => {
     const h = usageHarness();
 
@@ -282,7 +294,8 @@ describe('GET /api/agy-usage', () => {
     expect(res.body.capabilities).toEqual({
       save: false,
       switch: false,
-      remove: false
+      remove: false,
+      restore: false
     });
     expect(res.body.accounts).toEqual([
       expect.objectContaining({
@@ -304,7 +317,8 @@ describe('GET /api/agy-usage', () => {
     expect(res.body.capabilities).toEqual({
       save: false,
       switch: false,
-      remove: false
+      remove: false,
+      restore: false
     });
   });
 
@@ -424,8 +438,49 @@ describe('agy-auth list parsing', () => {
     expect(parsed.ok && parsed.capabilities).toEqual({
       save: true,
       switch: false,
-      remove: false
+      remove: false,
+      restore: false
     });
+  });
+
+  test('reads the four checkpoint fields', () => {
+    const checkpoint = {
+      slot: 'main',
+      account: 'main@gmail.test',
+      owner: 'bdui:111:login-1',
+      created_at: '2026-12-05T00:00:00Z'
+    };
+
+    const parsed = parseAgyAuthList(
+      JSON.stringify(authList({ checkpoint: { ...checkpoint, extra: true } }))
+    );
+
+    expect(parsed.ok && parsed.checkpoint).toEqual(checkpoint);
+  });
+
+  test('leaves restore off when the capability is not a boolean true', () => {
+    const parsed = parseAgyAuthList(
+      JSON.stringify(authList({ capabilities: { restore: 'true' } }))
+    );
+
+    expect(parsed.ok && parsed.capabilities.restore).toBe(false);
+  });
+
+  test.each([
+    undefined,
+    null,
+    'main',
+    { slot: 'main', account: 'main@gmail.test', owner: 'bdui:111:login-1' },
+    {
+      slot: 'main',
+      account: 'main@gmail.test',
+      owner: 111,
+      created_at: '2026-12-05T00:00:00Z'
+    }
+  ])('reads checkpoint %j as null', (checkpoint) => {
+    const parsed = parseAgyAuthList(JSON.stringify(authList({ checkpoint })));
+
+    expect(parsed.ok && parsed.checkpoint).toBeNull();
   });
 
   test('refuses output that is not a list answer', () => {

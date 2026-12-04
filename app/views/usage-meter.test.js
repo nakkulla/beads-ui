@@ -3960,17 +3960,20 @@ describe('usage meter agy row (UI-qlxsw)', () => {
   }
 
   /**
-   * Serve the agy payload on its endpoint and nothing on the others.
+   * Serve the agy usage and any scripted account action replies.
    *
    * @param {unknown} agy_payload
+   * @param {Record<string, unknown>} [actions]
    */
-  function stubAgy(agy_payload) {
+  function stubAgy(agy_payload, actions = {}) {
     const fetchMock = vi.fn((/** @type {string} */ url) =>
       Promise.resolve({
         ok: true,
         json: () =>
           Promise.resolve(
-            url === '/api/agy-usage' ? agy_payload : { available: false }
+            url === '/api/agy-usage'
+              ? agy_payload
+              : (actions[url] ?? { available: false })
           )
       })
     );
@@ -4080,6 +4083,43 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     );
     meter.destroy();
   });
+
+  test.each([
+    ['switch', 'restore_pending', 'agy-auth restore --owner <표지>'],
+    ['remove', 'restore_pending', 'agy-auth restore --owner <표지>'],
+    ['switch', 'switch_failed', '전환 실패 — switch_failed'],
+    ['remove', 'busy', '삭제 실패 — busy']
+  ])(
+    'shows the agy %s refusal for %s on the account row',
+    async (action, error, expected) => {
+      const mount = mountMeter();
+      stubAgy(agyPayload({ save: true, switch: true, remove: true }), {
+        [`/api/agy-account/${action}`]: { ok: false, error }
+      });
+      const meter = createUsageMeter(mount);
+
+      try {
+        await openCard(mount, 'agy');
+        if (action === 'remove') {
+          /** @type {HTMLButtonElement} */ (
+            document.querySelector('.usage-meter__manage')
+          ).click();
+        }
+        /** @type {HTMLButtonElement} */ (
+          document.querySelector(`.usage-meter__${action}`)
+        ).click();
+
+        await vi.waitFor(() =>
+          expect(
+            document.querySelector('.usage-meter__account-message--error')
+              ?.textContent
+          ).toContain(expected)
+        );
+      } finally {
+        meter.destroy();
+      }
+    }
+  );
 
   test('keeps 재로그인 on the active agy row', async () => {
     const mount = mountMeter();

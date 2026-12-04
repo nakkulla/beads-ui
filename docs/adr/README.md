@@ -5,6 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
 | UI-faddi | [한도 대응 저장소 정책·계정 자동 전환과 교차 멤버 후보 프로브](UI-faddi-limit-policy-cross-member-candidate-probe.md) | 2026-12-02 | 전환 정책 저장소에서 다른 러너 리프의 계정 한도로 묶인 교차 멤버는 실패 계정 프로브가 한도로 거절된 차례에 세션용 조회와 같은 규칙으로 고른 후보 계정의 프로브가 통과하면 target을 남긴 채 풀려 같은 세션을 재개한다 — 해제는 프로브만 판정하고 나머지 조항은 UI-d9c1 그대로다 |
 | UI-d5brx | [구현 실패의 자동 재개](UI-d5brx-attempt-failure-auto-resume.md) | 2026-12-02 | 구현 attempt 실패는 Worker가 실패 내용을 실어 기록된 세션으로 자동 재개하고(지문당 한 번, 사람 조작 사이 Bead당 두 번) 재개된 세션이 직접 고치거나 수리 Bead의 선행 대기로 끝내며 재개하지 않거나 띄우지 못한 실패는 기존 실패 타일과 알림으로 남는다 — 나머지 조항은 UI-mpuol 그대로다 |
 | UI-qlxsw | [화면 계정 로그인의 격리와 agy 전역 자격](UI-qlxsw-account-login-isolation-and-agy-global-credential.md) | 2026-11-28 | 화면 로그인·계정 추가는 Claude·Codex에서 활성 계정을 바꾸지 않는 격리 로그인이고, Claude 계정 추가는 cswap login 뒤 같은 창에서 cswap session login까지 이어 세션 전용 로그인을 만들며 그 성공은 종료 코드와 계정 목록의 sessionLoginOwn으로 확인한다 — agy만 자격이 머신에 한 자리라 화면 로그인이 활성 계정을 바꾸고 그 성공은 로그인 창 머리말의 계정 줄로 확인하며, 자격을 바꾸는 동작은 agy 실행이 없을 때 하나씩만 돈다; 나머지 조항은 UI-xm29 그대로다 |

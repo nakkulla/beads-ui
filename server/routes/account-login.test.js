@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
+  agyCredentialChangeActive,
+  beginAgyCredentialChange,
+  endAgyCredentialChange
+} from '../worker/agy-model-list.js';
+import {
+  LOCK_RETRY_LIMIT,
+  LOCK_RETRY_MS,
   claudeLoginArgv,
   codexIdentityOf,
   createAccountLoginHandlers,
@@ -20,6 +27,7 @@ import {
   isSwitchInFlight,
   releaseSwitchLock
 } from './account-switch.js';
+import { parseAgyAuthList } from './agy-usage.js';
 
 /**
  * @import { CommandResult, LoginFiles } from './account-login.js'
@@ -1742,7 +1750,7 @@ describe('claude stop procedure', () => {
  * Leftovers of three owners: 111 is a dead server, 222 a live one, 777 this
  * process; plus records and names whose owner cannot be read.
  *
- * @param {{ sessions?: CommandResult }} [options]
+ * @param {{ sessions?: CommandResult, checkpoint_owner?: string }} [options]
  */
 function sweepHarness(options = {}) {
   const { files, state } = fakeFiles();
@@ -1787,6 +1795,40 @@ function sweepHarness(options = {}) {
         )
       : commandResult(0)
   );
+  const checkpoint = options.checkpoint_owner
+    ? {
+        owner: options.checkpoint_owner,
+        slot: 'main',
+        account: 'main@gmail.test',
+        created_at: '2026-12-05T00:00:00Z'
+      }
+    : null;
+  const agy = {
+    begin: vi.fn(beginAgyCredentialChange),
+    end: vi.fn(endAgyCredentialChange),
+    busy: vi.fn(async () => false),
+    settle: vi.fn(async () => {}),
+    capabilities: vi.fn(async () => ({
+      save: false,
+      switch: false,
+      remove: false,
+      restore: false
+    })),
+    slots: vi.fn(async () => null),
+    list: vi.fn(async () =>
+      parseAgyAuthList(JSON.stringify({ ok: true, slots: [], checkpoint }))
+    ),
+    restore: vi.fn(async () =>
+      commandResult(
+        0,
+        '{"ok":true,"restored":{"slot":"main","account":"main@gmail.test"}}'
+      )
+    ),
+    invalidate: vi.fn(),
+    reread: vi.fn(async () => {})
+  };
+  const sleep = vi.fn(async () => {});
+  const log = vi.fn();
   const manager = createAccountLoginManager({
     files,
     runCommand,
@@ -1794,6 +1836,9 @@ function sweepHarness(options = {}) {
     groupAlive: (pgid) => groups.has(pgid),
     processAlive: (pid) => alive.has(pid),
     runTmux,
+    agy,
+    sleep,
+    log,
     owner_pid: 777
   });
   return {
@@ -1804,7 +1849,10 @@ function sweepHarness(options = {}) {
     groups,
     killGroup,
     runCommand,
-    runTmux
+    runTmux,
+    agy,
+    sleep,
+    log
   };
 }
 
@@ -1818,6 +1866,10 @@ function killedSessions(h) {
 }
 
 describe('startup cleanup', () => {
+  afterEach(() => {
+    endAgyCredentialChange();
+  });
+
   test('closes the login tmux sessions of dead owners and the legacy name only', async () => {
     const h = sweepHarness();
 
@@ -1927,6 +1979,166 @@ describe('startup cleanup', () => {
       '/state/account-login/codex-tmp/home-111-a'
     ]);
     expect(summary.removed_homes).toBe(1);
+  });
+
+  test('restores the checkpoint of a dead server with its full owner marker', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+
+    const summary = await h.manager.cleanupStale();
+
+    expect(h.agy.restore.mock.calls).toEqual([['bdui:111:login-1']]);
+    expect(summary.restored_agy).toBe(1);
+  });
+
+  test.each([
+    ['a live server', 'bdui:222:login-1'],
+    ['this process', 'bdui:777:login-1'],
+    ['another tool', 'manual:111:login-1'],
+    ['a non-decimal pid', 'bdui:0x6f:login-1'],
+    ['no record', undefined]
+  ])('skips agy restore for %s', async (_label, checkpoint_owner) => {
+    const h = sweepHarness({ checkpoint_owner });
+
+    await h.manager.cleanupStale();
+
+    expect(h.agy.list).toHaveBeenCalledOnce();
+    expect(h.agy.restore).not.toHaveBeenCalled();
+    expect(h.agy.invalidate).not.toHaveBeenCalled();
+  });
+
+  test('holds the agy flag before the first tmux await', async () => {
+    const h = sweepHarness();
+    let active_at_list = false;
+    h.runTmux.mockImplementationOnce(async () => {
+      active_at_list = agyCredentialChangeActive();
+      return commandResult(1);
+    });
+
+    const pending = h.manager.cleanupStale();
+    const active_at_return = agyCredentialChangeActive();
+    await pending;
+
+    expect([
+      active_at_list,
+      active_at_return,
+      agyCredentialChangeActive()
+    ]).toEqual([true, true, false]);
+  });
+
+  test('leaves a credential change held by another caller alone', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    beginAgyCredentialChange();
+
+    await h.manager.cleanupStale();
+
+    expect(h.agy.begin).toHaveReturnedWith(false);
+    expect(h.agy.settle).not.toHaveBeenCalled();
+    expect(h.agy.list).not.toHaveBeenCalled();
+    expect(h.agy.restore).not.toHaveBeenCalled();
+    expect(h.agy.end).not.toHaveBeenCalled();
+    expect(agyCredentialChangeActive()).toBe(true);
+  });
+
+  test('closes stale tmux sessions and waits for agy reads before restoring', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    let release = () => {};
+    const settled = new Promise((resolve) => {
+      release = () => resolve(undefined);
+    });
+    h.agy.settle.mockImplementationOnce(async () => {
+      await settled;
+    });
+
+    const pending = h.manager.cleanupStale();
+    await drain();
+    const sessions_before_settled = killedSessions(h);
+    const settle_before_release = h.agy.settle.mock.calls.length;
+    const list_before_release = h.agy.list.mock.calls.length;
+    release();
+    await pending;
+
+    expect(sessions_before_settled).toContainEqual([
+      'kill-session',
+      '-t',
+      '=bdui-login-111'
+    ]);
+    expect(settle_before_release).toBe(1);
+    expect(list_before_release).toBe(0);
+    expect(h.agy.list).toHaveBeenCalledBefore(h.agy.restore);
+  });
+
+  test('releases the agy flag before invalidating caches after a restore', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    /** @type {boolean[]} */
+    const active_at_invalidate = [];
+    h.agy.invalidate.mockImplementation(() => {
+      active_at_invalidate.push(agyCredentialChangeActive());
+    });
+
+    await h.manager.cleanupStale();
+
+    expect(h.agy.restore).toHaveBeenCalledBefore(h.agy.end);
+    expect(h.agy.end).toHaveBeenCalledBefore(h.agy.invalidate);
+    expect(active_at_invalidate).toEqual([false]);
+  });
+
+  test('leaves recovery pending after exhausting busy retries', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    h.agy.restore.mockResolvedValue(
+      commandResult(75, '{"ok":false,"error":"busy"}')
+    );
+
+    const summary = await h.manager.cleanupStale();
+
+    expect(h.agy.restore).toHaveBeenCalledTimes(LOCK_RETRY_LIMIT + 1);
+    expect(h.sleep.mock.calls).toEqual(
+      Array.from({ length: LOCK_RETRY_LIMIT }, () => [LOCK_RETRY_MS])
+    );
+    expect(summary.restored_agy).toBe(0);
+    expect(h.agy.end).toHaveBeenCalledOnce();
+    expect(h.agy.invalidate).not.toHaveBeenCalled();
+    expect(h.log).toHaveBeenCalledOnce();
+  });
+
+  test('continues stale file cleanup when agy restore throws', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    h.agy.restore.mockRejectedValue(new Error('fake restore failure'));
+
+    const summary = await h.manager.cleanupStale();
+
+    expect(h.agy.restore).toHaveBeenCalledOnce();
+    expect(summary).toMatchObject({
+      removed_records: 2,
+      removed_homes: 1,
+      restored_agy: 0
+    });
+    expect(h.agy.end).toHaveBeenCalledOnce();
+    expect(h.agy.invalidate).not.toHaveBeenCalled();
+  });
+
+  test('keeps the caches when the checkpoint has already been restored', async () => {
+    const h = sweepHarness({ checkpoint_owner: 'bdui:111:login-1' });
+    h.agy.restore.mockResolvedValue(
+      commandResult(0, '{"ok":true,"restored":null}')
+    );
+
+    const summary = await h.manager.cleanupStale();
+
+    expect(h.agy.restore).toHaveBeenCalledOnce();
+    expect(summary.restored_agy).toBe(0);
+    expect(h.agy.invalidate).not.toHaveBeenCalled();
+  });
+
+  test('skips recovery quietly when the agy list cannot be read', async () => {
+    const h = sweepHarness();
+    h.agy.list.mockRejectedValue(new Error('fake list failure'));
+
+    const summary = await h.manager.cleanupStale();
+
+    expect(h.agy.list).toHaveBeenCalledOnce();
+    expect(h.agy.restore).not.toHaveBeenCalled();
+    expect(h.log).not.toHaveBeenCalled();
+    expect(summary.restored_agy).toBe(0);
   });
 
   test('makes a start wait for the sweep', async () => {
@@ -2285,13 +2497,15 @@ function agyHarness(options = {}) {
     }),
     busy: vi.fn(async () => options.busy === true),
     settle: vi.fn(async () => {}),
-    capabilities: vi.fn(
-      async () =>
-        options.capabilities || { save: true, switch: true, remove: true }
-    ),
+    capabilities: vi.fn(async () => ({
+      restore: false,
+      ...(options.capabilities || { save: true, switch: true, remove: true })
+    })),
     slots: vi.fn(async () =>
       options.slots === undefined ? [] : options.slots
     ),
+    list: vi.fn(async () => ({ ok: /** @type {const} */ (false) })),
+    restore: vi.fn(async () => commandResult(127)),
     invalidate: vi.fn(() => {
       order.push('invalidate');
     }),
