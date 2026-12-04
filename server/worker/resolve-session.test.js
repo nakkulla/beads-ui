@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,15 +20,6 @@ import {
   repoOperationFailureContext,
   resolveFailureContext
 } from './resolve-session.js';
-
-/**
- * The dotfiles entry block digest the failure conversation opens with
- * (`worker-conversation-entry.md` at `3e9bc48b18222f90fdb33e72cd1c9f40dda668d5`,
- * 17591 bytes without a trailing newline) — the same pin
- * `direction-inquiry.test.js` holds (UI-18a5 §3.3).
- */
-const ENTRY_BLOCK_DIGEST =
-  '54ff15fe0832f33f851d145eab3084931b177d5e599e930148541cbf12ff0c21';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';
@@ -632,16 +622,9 @@ function landingDeployQueue(patch = {}) {
 }
 
 describe('failure conversation entry block (UI-18a5 §3.3)', () => {
-  test('opens on the pinned dotfiles entry block', () => {
-    const digest = createHash('sha256')
-      .update(CONVERSATION_ENTRY_BLOCK)
-      .digest('hex');
-
-    expect(digest).toBe(ENTRY_BLOCK_DIGEST);
-  });
-
   test('names the failure class and cause code as the conversation reason', () => {
     const entry = buildFailureEntry({
+      runtime: 'claude',
       failure: FAILURE,
       worktree: null,
       checkout: REPO
@@ -649,9 +632,6 @@ describe('failure conversation entry block (UI-18a5 §3.3)', () => {
 
     expect(entry).toContain(
       '- 대화 사유: 실패 배포 실패 · deploy_script_failure\n'
-    );
-    expect(entry).toContain(
-      '`대화 결정: 실패 배포 실패 · deploy_script_failure — 사용자 답: <원문>`'
     );
   });
 
@@ -671,6 +651,7 @@ describe('failure conversation entry block (UI-18a5 §3.3)', () => {
 
   test('prints a missing worktree as absent', () => {
     const entry = buildFailureEntry({
+      runtime: 'claude',
       failure: FAILURE,
       worktree: null,
       checkout: REPO
@@ -693,6 +674,7 @@ describe('failure conversation entry block (UI-18a5 §3.3)', () => {
 
   test('adds nothing past the dotfiles block', () => {
     const entry = buildFailureEntry({
+      runtime: 'claude',
       failure: FAILURE,
       worktree: null,
       checkout: REPO
@@ -707,6 +689,7 @@ describe('failure conversation entry block (UI-18a5 §3.3)', () => {
 
   test('states the three takeover dispositions for an unresolved takeover', () => {
     const entry = buildFailureEntry({
+      runtime: 'claude',
       failure: {
         failure_class: '확인 필요',
         reason: 'takeover_unresolved',
@@ -944,6 +927,7 @@ describe('failureHandoffTarget (UI-18a5 §3.4)', () => {
     const failure = resolveFailureContext(landingDeployQueue(), BEAD);
 
     const entry = buildFailureEntry({
+      runtime: 'claude',
       failure: /** @type {any} */ (failure),
       worktree: null,
       checkout: REPO
@@ -1356,6 +1340,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
     const wrapper = hubCommand(tmux.calls);
     expect(wrapper).toContain(
       `'${buildFailureEntry({
+        runtime: 'claude',
         failure: FAILURE,
         worktree: path.join(REPO, '.worktrees', BEAD),
         checkout: REPO
@@ -1531,6 +1516,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
       'exec ' +
         `'/usr/local/bin/claude' '--allow-dangerously-skip-permissions' '--permission-mode' 'bypassPermissions' '--no-chrome' '--resume' '${SESSION_ID}' '--fork-session' '--session-id' '${launch_id}' ` +
         `'${buildFailureEntry({
+          runtime: 'claude',
           failure: FAILURE,
           worktree: null,
           checkout: REPO

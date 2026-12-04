@@ -245,7 +245,7 @@ describe('runner/preamble channel split (UI-rxp3 §1)', () => {
     expect(applyPreamble(/** @type {any} */ (undefined)).task_prompt).toBe('');
   });
 
-  test('orders 무인 모드 → 시도 사실 → fast_track → 종점 → PR base → 가드 계약 → fix-now → 수명', () => {
+  test('orders 무인 모드 → 시도 사실 → fast_track → PR base → 종점 → 가드 계약 → fix-now → 수명', () => {
     const out = applyPreamble('작업하라', {
       fast_track: true,
       target_base: 'ilsun/dev',
@@ -255,11 +255,23 @@ describe('runner/preamble channel split (UI-rxp3 §1)', () => {
 
     expect(idx(UNATTENDED_PREAMBLE)).toBeLessThan(idx('## 시도 사실'));
     expect(idx('## 시도 사실')).toBeLessThan(idx(FAST_TRACK_DIRECTIVE));
-    expect(idx(FAST_TRACK_DIRECTIVE)).toBeLessThan(idx(PR_SUBMIT_DIRECTIVE));
-    expect(idx(PR_SUBMIT_DIRECTIVE)).toBeLessThan(idx('## PR base'));
-    expect(idx('## PR base')).toBeLessThan(idx('## 가드 계약'));
+    expect(idx(FAST_TRACK_DIRECTIVE)).toBeLessThan(idx('## PR base'));
+    expect(idx('## PR base')).toBeLessThan(idx(PR_SUBMIT_DIRECTIVE));
+    expect(idx(PR_SUBMIT_DIRECTIVE)).toBeLessThan(idx('## 가드 계약'));
     expect(idx('## 가드 계약')).toBeLessThan(idx(FIX_NOW_DIRECTIVE));
     expect(idx(FIX_NOW_DIRECTIVE)).toBeLessThan(idx(CLAUDE_LIFETIME_DIRECTIVE));
+  });
+
+  test.each([
+    { name: 'PR work', options: { target_base: 'main' }, limit: 5600 },
+    { name: 'quick_fix', options: { quickfix_lane: true }, limit: 5900 }
+  ])('keeps the $name prompt within its byte budget', ({ options, limit }) => {
+    const { system_prompt } = applyPreamble('작업하라', {
+      ...options,
+      fast_track: true
+    });
+
+    expect(Buffer.byteLength(system_prompt)).toBeLessThanOrEqual(limit);
   });
 
   test.each(COMBINATIONS)(
@@ -273,10 +285,9 @@ describe('runner/preamble channel split (UI-rxp3 §1)', () => {
 });
 
 describe('runner/preamble fix-now directive', () => {
-  test('states the in-session adjacent-fix contract', () => {
-    expect(FIX_NOW_DIRECTIVE).toContain('금지 목록이 아니다');
-    expect(FIX_NOW_DIRECTIVE).toContain('결함·드리프트 클래스');
-    expect(FIX_NOW_DIRECTIVE).toContain('세션 중 흡수한 발견 항목');
+  test('points adjacent repair decisions to the workflow contract', () => {
+    expect(FIX_NOW_DIRECTIVE).toContain('설계 범위');
+    expect(FIX_NOW_DIRECTIVE).toContain('Follow-ups (a)');
   });
 
   test.each([
@@ -309,18 +320,13 @@ describe('runner/preamble unattended framing (UI-rxp3 §1)', () => {
     expect(UNATTENDED_PREAMBLE).toContain('환경 사실');
   });
 
-  test('continues authorized correction after a protected action is blocked', () => {
-    expect(UNATTENDED_PREAMBLE).toContain('`blocker`');
+  test('reports external blockers and points to the hard-stop rules', () => {
+    expect(UNATTENDED_PREAMBLE).toContain('`blocker` 줄과 결과 줄');
     expect(UNATTENDED_PREAMBLE).toContain('단계마다 요약 메시지를 쓰지 않는다');
     expect(UNATTENDED_PREAMBLE).toContain(
-      '보호 대상 동작의 차단이지 세션 종료 지시가 아니다'
+      '고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정'
     );
-    expect(UNATTENDED_PREAMBLE).toContain(
-      '같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라'
-    );
-    expect(UNATTENDED_PREAMBLE).toContain(
-      '고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만'
-    );
+    expect(UNATTENDED_PREAMBLE).toContain('Workflow Entry');
   });
 
   test('names the one tool that holds the claude process', () => {
@@ -501,31 +507,26 @@ describe('runner/preamble Worker-dispatched quick_fix lane', () => {
     expect(QUICKFIX_LANE_DIRECTIVE).toContain(
       'implementation review 게이트 1회'
     );
-    expect(QUICKFIX_LANE_DIRECTIVE).toContain('실제로 push한 head SHA');
     expect(QUICKFIX_LANE_DIRECTIVE).toContain(
-      '진행 권한이며 실제 리뷰 증거가 아니다'
+      '`impl_review` 영수증은 실제로 push한 head'
     );
-    expect(QUICKFIX_LANE_DIRECTIVE).not.toContain('skip`으로 선택하지 마라');
     expect(QUICKFIX_LANE_DIRECTIVE).toContain('bead `resolved`');
     expect(QUICKFIX_LANE_DIRECTIVE).toContain(
       '배포 실행·배포 증거·bead `closed`·worktree/브랜치 정리는 Worker가 소유한다'
     );
     expect(QUICKFIX_LANE_DIRECTIVE).toContain(
-      'dotfiles `docs/contracts/workflow-contract.md`'
+      'references/finishing-quick-fix.md'
     );
   });
 
   test('carves the contract no-change close out of the Worker-owned close', () => {
     const directive = QUICKFIX_LANE_DIRECTIVE;
 
-    expect(directive).toContain('예외 — 계약의 no-change close');
+    expect(directive).toContain('`refuted`, `no-delta`');
     expect(directive).toContain(
-      '`bd close <id> --reason "<refuted|no-delta>: <한 줄>"`'
+      '`resolved`에서 멈추지 않고 세션이 직접 닫는다'
     );
-    expect(directive).toContain('push·`resolved` 없이');
-    expect(directive).toContain(
-      '구현 게이트 1회는 돌려 completion report에만 기록하고 `impl_review` metadata는 쓰지 않음'
-    );
+    expect(directive).toContain('### No-change close (refuted or no-delta)');
   });
 
   test('permits base push while keeping hook bypass and gh merge kills', () => {

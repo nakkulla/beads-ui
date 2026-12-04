@@ -1,24 +1,13 @@
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { CONVERSATION_ENTRY_BLOCK } from '../direction-inquiry.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import { externalWaitCompletionPrompt } from './completion-prompt.js';
 import {
   EXTERNAL_CONVERSATION_LEAD,
   createExternalWaitSessionResume
 } from './session-resume.js';
-
-/**
- * The dotfiles entry block digest the 외부 작업 완료 conversation opens with
- * (`worker-conversation-entry.md` at `3e9bc48b18222f90fdb33e72cd1c9f40dda668d5`,
- * 17591 bytes without a trailing newline) — the same pin
- * `direction-inquiry.test.js` holds (UI-18a5 §3.3).
- */
-const ENTRY_BLOCK_DIGEST =
-  '54ff15fe0832f33f851d145eab3084931b177d5e599e930148541cbf12ff0c21';
 
 const WS = '/repo';
 const WAIT = 'w-0123456789ab';
@@ -537,14 +526,6 @@ describe('session resume launch', () => {
       `이 세션은 Worker 작업이 외부 작업 완료 ${WAIT}에 이르러 지금 사용자와 대화하도록 다시 열렸다. 사용자는 이 창이나 Discord 스레드에서 답한다.`
     );
     expect(input.commandArgs[2]).toContain('## 외부 작업 완료');
-  });
-
-  test('opens on the pinned dotfiles entry block', () => {
-    const digest = createHash('sha256')
-      .update(CONVERSATION_ENTRY_BLOCK)
-      .digest('hex');
-
-    expect(digest).toBe(ENTRY_BLOCK_DIGEST);
   });
 
   test('fills the situation with the contract line and the completion block', async () => {

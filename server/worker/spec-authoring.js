@@ -543,6 +543,7 @@ export function createSpecAuthoring(deps) {
     );
     const block = target.followup
       ? fillFollowupSpecAuthoringEntry({
+          runtime: runner,
           bead_id,
           sources: target.followup.sources,
           attempt: target.followup.attempt?.attempt_id,
@@ -553,7 +554,7 @@ export function createSpecAuthoring(deps) {
               )
             : null
         })
-      : await prerequisiteEntry(bead_id, target.originals, automatic);
+      : await prerequisiteEntry(bead_id, target.originals, automatic, runner);
     const session_id = runner === 'claude' ? randomUUID() : null;
     const tmux_session =
       (deps.getConfig || getConfig)()?.worker_direction_inquiry?.tmux_session ||
@@ -626,8 +627,9 @@ export function createSpecAuthoring(deps) {
    * @param {string} bead_id
    * @param {SpecEvidence[]} originals
    * @param {boolean} automatic
+   * @param {import('./attempt-facts.js').ConversationRuntime} runtime
    */
-  async function prerequisiteEntry(bead_id, originals, automatic) {
+  async function prerequisiteEntry(bead_id, originals, automatic, runtime) {
     /** @type {string[]} */
     const prerequisites = [];
     /** @type {string[]} */
@@ -652,6 +654,7 @@ export function createSpecAuthoring(deps) {
       worktrees.push(`${original.bead_id}: ${worktree || '(없음)'}`);
     }
     return fillSpecAuthoringEntry({
+      runtime,
       bead_id,
       originals: originals.map((entry) => entry.bead_id).join(', '),
       prerequisites: prerequisites.join('\n'),

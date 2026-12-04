@@ -130,6 +130,14 @@ describe('runner/agy argv', () => {
     );
   });
 
+  test('omits other runtimes’ delegation tools from the system prompt', () => {
+    const spec = agySpec(undefined, { launcher: LAUNCHER });
+
+    const built = spec.buildArgv(BEAD, WS, { model: 'gemini-4-neon-high' });
+
+    expect(built.system_prompt).not.toMatch(/Agent|SendMessage|spawn_agent/);
+  });
+
   test('refuses a fork request', () => {
     const spec = agySpec(undefined, { launcher: LAUNCHER });
 

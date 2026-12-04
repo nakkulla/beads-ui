@@ -18,6 +18,7 @@
  * is worse than an absent one, because the session would act on it.
  */
 import nodeFs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { catalogModelId } from '../../app/utils/execution-defaults.js';
 
@@ -102,6 +103,35 @@ export const ABSENT_VALUE = '없음';
 export function workflowSkillRoot(home_dir, runner) {
   const runtime_dir = runner === 'codex' ? '.codex' : '.claude';
   return path.join(home_dir, runtime_dir, 'skills', 'workflow');
+}
+
+/** @typedef {'claude'|'codex'|'agy'} ConversationRuntime */
+
+/**
+ * Find an installed workflow reference, preferring the opening runtime.
+ *
+ * @param {ConversationRuntime} runtime
+ * @param {string} file_name
+ * @param {string} [home_dir]
+ */
+export function workflowReferencePath(
+  runtime,
+  file_name,
+  home_dir = os.homedir()
+) {
+  const roots = {
+    claude: workflowSkillRoot(home_dir, 'claude'),
+    codex: workflowSkillRoot(home_dir, 'codex'),
+    agy: path.join(home_dir, '.gemini', 'config', 'skills', 'workflow')
+  };
+  const reference = path.join('references', file_name);
+  for (const root of new Set([roots[runtime], ...Object.values(roots)])) {
+    const candidate = path.resolve(root, reference);
+    if (nodeFs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return `workflow 스킬의 \`references/${file_name}\``;
 }
 
 /**

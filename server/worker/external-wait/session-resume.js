@@ -61,10 +61,12 @@ export const EXTERNAL_CONVERSATION_LEAD =
  * workspace checkout.
  *
  * @param {WaitRecord} record
+ * @param {'claude'|'codex'} provider
  * @returns {string}
  */
-export function externalConversationEntry(record) {
+export function externalConversationEntry(record, provider) {
   return fillConversationEntry({
+    runtime: provider,
     reason: externalConversationReason(record.wait_id),
     situation: `${EXTERNAL_CONVERSATION_LEAD}\n${externalWaitCompletionPrompt(record)}`,
     worktree: record.worktree || null,
@@ -516,7 +518,7 @@ export function createExternalWaitSessionResume(deps) {
       recordFailure(workspace, record, 'worktree_missing', session_id);
       return notLaunched('worktree_missing');
     }
-    const prompt = externalConversationEntry(record);
+    const prompt = externalConversationEntry(record, provider);
     deps.externalWait.update(workspace, record.wait_id, (current) => {
       current.resume = {
         mode: 'session',
