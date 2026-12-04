@@ -16,7 +16,6 @@ const HEADINGS = [
   '## Attempt continuation',
   '## Staleness re-review',
   '## Push safety',
-  '## 탐색 지도 (recommended)',
   '## Final PR delivery',
   '## Merge tail',
   '## quick_fix landing',

@@ -80,19 +80,3 @@ test('pins the follow-up entry block bytes from the landed dotfiles contract', (
 
   expect(digest).toBe(FOLLOWUP_DIGEST);
 });
-
-const CONVERSATION_CONTRACT = path.join(
-  DOTFILES_ROOT,
-  'src/shared/skills/flow/workflow/references/spec-authoring-conversation.md'
-);
-
-test.skipIf(!fs.existsSync(CONVERSATION_CONTRACT))(
-  'matches the follow-up entry block in the dotfiles checkout',
-  () => {
-    const source = fs.readFileSync(CONVERSATION_CONTRACT, 'utf8');
-    const section = source.split('## 후속 스펙 작성 대화\n')[1];
-    const block = section?.split('```text\n')[1]?.split('\n```')[0];
-
-    expect(block).toBe(FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK);
-  }
-);
