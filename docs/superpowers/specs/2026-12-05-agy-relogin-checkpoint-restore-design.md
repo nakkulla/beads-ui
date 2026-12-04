@@ -54,11 +54,16 @@ beads-ui:
 - agy 로그인은 `agy-auth exec-locked`로 연 창에서 하고, 성공하면 창을 닫은 뒤 추가 모드에서만 `save`를 부른다 — `server/routes/account-login.js:2146-2160`
 - 로그인 세션은 시작부터 끝까지 agy 자격 변경 표지를 쥐고, 표지가 서 있는 동안 Worker와 대화 창은 agy를 새로 띄우지 않는다 — `server/routes/account-login.js:2229-2258`, `server/worker/scheduler.js:5108-5110`, `server/worker/tmux-launcher.js:1203-1205`
 - 표지는 프로세스 메모리의 값 하나다 — `server/worker/agy-model-list.js:340-359`
-- 시작 정리는 소유 서버 프로세스가 죽은 잔재만 지우고, 이 프로세스와 살아 있는 서버의 것은 남긴다 — `server/routes/account-login.js:2617-2634`
+- 시작 정리는 소유 서버 프로세스가 죽은 잔재(그 서버의 tmux 세션 포함)만 지우고, 이 프로세스와 살아 있는 서버의 것은 남긴다 — `server/routes/account-login.js:2617-2656`
 - 시작 정리는 `listen` 콜백에서 기다리지 않고 부르며, 그 뒤 같은 콜백이 Worker 기동으로 이어진다 — `server/index.js:395`, `:429`
 - `agy-auth list --json`의 해석은 알려진 `capabilities` 키 셋만 고른다 — `server/routes/agy-usage.js:105-151`
 - 서버는 `PATH` 다음 `~/.local/bin`에서 `agy-auth`를 찾는다 — `server/routes/account-login.js:525-548`
-- `agy-auth`가 낸 오류 코드는 그대로 응답의 `error`가 되고(`server/routes/agy-usage.js:580-601`), 화면은 모르는 코드를 `전환 실패 — <코드>`로만 보인다 — `app/views/usage-meter.js:1120-1127`
+- `agy-auth`가 낸 오류 코드는 그대로 응답의 `error`가 되고(`server/routes/agy-usage.js:580-601`), 화면은 모르는 코드를 전환이면 `전환 실패 — <코드>`, 삭제면 `삭제 실패 — <코드>`로만 보인다 — `app/views/usage-meter.js:1120-1127`, `:218-250`
+- 목록 해석이 실패하면 `NO_CAPABILITIES`(셋 다 거짓)를 쓴다 — `server/routes/agy-usage.js:58-62`, `:273`
+- 잠금 `busy` 재시도는 `LOCK_RETRY_MS`·`LOCK_RETRY_LIMIT` 간격·횟수로 한다 — `server/routes/account-login.js:175-176`, `:2207-2218`
+- 자격 변경 표지가 서 있으면 모델 목록 재조회는 바로 거짓으로 끝나고, `invalidate()`는 목록을 지운 뒤 그 재조회를 부른다. 그래서 기존 자격 변경은 모두 표지를 놓은 뒤 보관값을 버린다 — `server/worker/agy-model-list.js:660-663`, `:840-843`, `server/routes/account-login.js:2158-2159`, `server/routes/agy-usage.js:567-572`
+- 서버는 `listen` 전에 agy 모델 목록 읽기(`agy models`)를 이미 시작한다 — `server/index.js:213`
+- `switch`는 대상이 이미 활성 계정의 자리면 교체하지 않고, 되돌리기 실패에는 `restore_failed`와 `_backup-` 항목을 쓴다 — `src/shell/bin/agy-auth:445-447`, `:398-415`
 - 한도 자동 전환은 `switch` 실패를 로그만 남기고 전환 없음으로 끝낸다 — `server/worker/scheduler.js:5250-5253`
 - 자격 변경 표지를 잡으면 세대 값이 오르고, 스케줄러는 실행을 띄우기 전에 잡은 세대와 지금 세대를 비교한다. 서버 시작 때는 그 전에 잡은 세대가 없다 — `server/worker/agy-model-list.js:340-346`, `server/worker/scheduler.js:18598-18603`
 
@@ -108,14 +113,15 @@ beads-ui:
   - `checkpoint`는 네 값이 모두 문자열일 때만 `{slot, account, owner, created_at}`이고, 그 밖에는 `null`이다.
   - 화면 응답의 `capabilities`에도 `restore`가 함께 실린다.
 - 시작 정리(`cleanupStale`의 sweep)에 agy 복귀 단계를 더한다.
-  - 불변식: sweep은 첫 `await` 전에 agy 자격 변경 표지를 잡고, agy 단계가 끝나면 놓는다. 그래서 정리와 같은 콜백에서 이어지는 Worker 기동이 복귀 판정 전에 agy를 띄우지 않는다. 표지를 잡지 못하면 agy 단계를 건너뛴다.
+  - 불변식: sweep은 첫 `await` 전에 agy 자격 변경 표지를 잡는다. 그래서 정리와 같은 콜백에서 이어지는 Worker 기동이 복귀 판정 전에 agy를 띄우지 않는다. 표지를 잡지 못하면 agy 단계를 건너뛴다.
+  - 순서: 표지를 잡은 뒤 `agy.settle()`로 이미 시작된 agy 읽기(시작 때의 `agy models`)가 끝나기를 기다리고, 목록을 읽어 복귀한다. 표지는 예외 경로를 포함해 `finally`로 먼저 놓고, 복귀에 성공했을 때만 그 뒤에 보관값을 버린다(`agy.invalidate()`). 표지를 쥔 채 버리면 재조회가 막혀 모델 목록이 다음 주기까지 비기 때문이다(기존 자격 변경과 같은 순서).
   - `agy-auth list --json`의 `checkpoint`를 읽는다. 다음 세 조건이 모두 맞을 때만 `agy-auth restore --owner <그 표지> --json`을 부른다.
     - 표지가 `bdui:<pid>:` 모양이다.
     - 그 pid가 이 프로세스가 아니다.
     - 그 pid가 기존 `ownerGone` 판정으로 죽었다.
   - 이 조건 때문에 살아 있는 다른 서버(공유 서버 옆 개발 서버)의 진행 중 로그인과, `bdui:`가 아닌 표지의 기록은 건드리지 않는다.
   - `busy`면 기존 잠금 재시도 간격으로 잠깐 다시 시도한다. 그래도 실패하면 기록을 남긴 채 로그만 쓴다. 다음 시작이 다시 시도한다.
-  - 복귀에 성공하면 agy 모델 목록과 사용량 보관값을 버린다(ADR UI-qlxsw의 성공 뒤 보관값 폐기).
+  - 보관값 폐기는 ADR UI-qlxsw의 "성공 뒤 보관값을 버린다"를 따른다.
   - 요약에 `restored_agy`(0 또는 1)를 더한다.
   - 표지를 잡으며 세대 값이 하나 오르지만, 시작 때는 그 전에 잡은 실행 세대가 없어 막히는 실행이 없다.
 - 목록을 읽지 못하거나 `agy-auth`가 없으면 아무것도 하지 않는다(fail-quiet).
@@ -181,20 +187,17 @@ beads-ui:
 
   - `busy`가 이어지면 기록을 남기고 요약 `restored_agy`가 0인 사례.
   - sweep이 동기 구간에서 자격 변경 표지를 잡아 첫 `await` 시점에 `agyCredentialChangeActive()`가 참이고, 끝나면 거짓인 사례.
-  - 성공 뒤 보관값을 버리는 사례.
+  - 복귀 전에 `settle`을 기다리고, 성공하면 `end` 다음에 `invalidate`가 불리며, 실패·복귀 없음이면 `invalidate`가 불리지 않는 사례(호출 순서 기록).
   - base sweep에는 agy 단계가 없어 실패한다.
-- `app/views/usage-meter.test.js`: agy 전환과 삭제가 `restore_pending`으로 실패하면 행 문구에 `agy-auth restore`가 들어가는 사례. base는 `전환 실패 — restore_pending`만 보여 실패한다. 다른 코드의 기존 문구 사례는 보존 확인이다.
+- `app/views/usage-meter.test.js`: agy 전환과 삭제가 `restore_pending`으로 실패하면 행 문구에 `agy-auth restore`가 들어가는 사례. base는 전환에 `전환 실패 — restore_pending`, 삭제에 `삭제 실패 — restore_pending`만 보여 실패한다. 다른 코드의 기존 문구 사례는 보존 확인이다.
 - `npm run tsc`, `npm run lint`, 변경 파일 `npx prettier --write`, `npx vitest run --reporter=dot` 통과.
 
 ## 5. 착지 뒤 확인
 
-1. dotfiles 단위가 착지하면 dotfiles `[deploy]`(`repo-ops/script/deploy`의 `install.sh shell`)가 `~/bin/agy-auth`를 설치한다. 그 단위를 착지시킨 쪽(세션 또는 Worker)은 다음 두 가지를 확인한다.
-   - `cmp src/shell/bin/agy-auth ~/bin/agy-auth`가 같다.
-   - 공유 서버 프로세스의 `PATH`(`ps -wwE -p <bdui pid>`)로 찾은 `agy-auth list --json`에 `capabilities.restore: true`와 `checkpoint` 키가 있다.
-
-   이 확인이 dotfiles 단위의 배포 증거다. 이 증거와 이 Bead의 배포가 모두 끝나야 UI-0nk1k가 진입할 수 있다(§6).
-2. 이 Bead가 머지되면 beads-ui `[deploy]`가 공유 서버를 재시작한다. 재시작 뒤 서버 로그의 `account login startup sweep` 요약에 `restored_agy`가 있는지 Worker 배포 단계가 확인한다. 기록이 없으므로 값은 0이다.
-3. 중단되면 `agy-auth list --json`의 `capabilities.restore`(1단계)와 서버 로그 요약(2단계) 중 아직 안 된 쪽부터 다시 한다.
+1. dotfiles-3rejv 착지: dotfiles `[deploy]`(`repo-ops/script/deploy`)가 `install.sh shell --services`로 `~/bin/agy-auth`를 설치하고, `install.sh --check`가 설치본이 원본과 바이트로 같은지와 `~/.local/bin/agy-auth` 링크를 확인한다(`scripts/verify-shell-runtime.py:202-207`). 이 deploy 통과가 dotfiles 단위의 배포 증거이고, 그 Bead가 닫히면 UI-0nk1k의 선행 하나가 풀린다.
+2. 이 Bead 머지: beads-ui `[deploy]`가 공유 서버를 재시작하고 `/healthz`의 `source_sha`·`source_repo`로 새 코드가 떴는지 확인한다. 이 deploy 통과가 이 Bead의 배포 증거다.
+3. 비차단 운영자 확인(완료 보고서의 `- 다음:` 줄): 1·2가 모두 끝난 뒤 `GET /api/agy-usage` 응답의 `capabilities.restore`가 참인지 본다. 서버가 실제로 찾는 `agy-auth`가 새 명령을 갖는지 보는 확인이다. 거짓이면 `ps -wwE -p <bdui pid>`의 `PATH`로 찾은 `agy-auth`를 확인하고 결함 Bead를 연다.
+4. 중단되면 각 저장소의 deploy를 다시 실행한다. 두 deploy는 서로 독립이고, 기록이 없으면 시작 정리의 agy 단계는 아무것도 하지 않는다.
 
 ## 6. 경계·후속
 
