@@ -598,7 +598,8 @@ async function runObservation({
   /** @type {import('../store.js').Run} */
   const run = async (argv) => {
     const result = await execFileAsync('/bin/sh', ['-c', argv[6]], {
-      timeout: 10000,
+      // Allow the 15 s completion read plus the surrounding shell work.
+      timeout: 30000,
       maxBuffer: 16 * 1024 * 1024,
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, EWM_DIR: dir }
     });
