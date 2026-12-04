@@ -21,6 +21,7 @@
  * it; the route handlers sit on top.
  *
  * @import { Request, RequestHandler, Response } from 'express'
+ * @import { AgyAuthListWithCheckpoint, AgyCapabilities, RunAgyAuth } from './agy-usage.js'
  */
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -134,9 +135,12 @@ import {
  * @property {() => Promise<boolean>} busy - An agy run or agy conversation
  * window is live.
  * @property {() => Promise<void>} settle - Let agy reads in flight finish.
- * @property {() => Promise<{ save: boolean, switch: boolean, remove: boolean }>} capabilities
+ * @property {() => Promise<AgyCapabilities>} capabilities
  * @property {() => Promise<AgySlotRef[]|null>} slots - The saved `agy-auth`
  * slots, or null when the list cannot be read.
+ * @property {() => Promise<AgyAuthListWithCheckpoint>} list - Read the startup checkpoint.
+ * @property {(owner: string) => ReturnType<RunAgyAuth>} restore - Restore the
+ * checkpoint belonging to `owner`.
  * @property {() => void} invalidate - Drop the agy model list and usage cache.
  * @property {() => Promise<void>} reread - Read agy usage again.
  */
@@ -158,6 +162,7 @@ import {
  * @property {(provider: CswapProvider) => boolean} [acquireLock]
  * @property {(provider: CswapProvider) => void} [releaseLock]
  * @property {AgyLoginDeps} [agy]
+ * @property {(ms: number) => Promise<void>} [sleep]
  * @property {() => string} [randomId]
  * @property {number} [owner_pid] - The pid of the server process that owns
  * this manager's logins (default `process.pid`).
@@ -844,7 +849,7 @@ function defaultProcessAlive(pid) {
  * @param {number} ms
  * @returns {Promise<void>}
  */
-function sleep(ms) {
+function defaultSleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
@@ -928,6 +933,7 @@ export function createAccountLoginManager(options = {}) {
   const resolveCswap = options.resolveCswap || (() => resolveCswapPath());
   const spawnLogin = /** @type {SpawnLogin} */ (options.spawnLogin || spawn);
   const run = options.runCommand || runCommand;
+  const sleep = options.sleep || defaultSleep;
   const runTmux =
     options.runTmux ||
     ((/** @type {string[]} */ args) => {
@@ -967,7 +973,7 @@ export function createAccountLoginManager(options = {}) {
       const list = await listAgyAccounts();
       return list.ok
         ? list.capabilities
-        : { save: false, switch: false, remove: false };
+        : { save: false, switch: false, remove: false, restore: false };
     },
     slots: async () => {
       const list = await listAgyAccounts();
@@ -975,6 +981,9 @@ export function createAccountLoginManager(options = {}) {
         ? list.slots.map((slot) => ({ name: slot.name, account: slot.account }))
         : null;
     },
+    list: () => listAgyAccounts({ run: runLoginAgyAuth }),
+    restore: (owner) =>
+      runLoginAgyAuth(['restore', '--owner', owner, '--json']),
     invalidate: () => {
       DEFAULT_AGY_CHANGE_DEPS.invalidateModels();
       DEFAULT_AGY_CHANGE_DEPS.invalidateUsage();
@@ -996,6 +1005,15 @@ export function createAccountLoginManager(options = {}) {
   const in_progress = new Map();
   /** @type {Promise<unknown>|null} */
   let startup_cleanup = null;
+
+  /** @type {RunAgyAuth} */
+  async function runLoginAgyAuth(args, options) {
+    const agy_auth = resolveBin('agy-auth');
+    if (agy_auth === null) {
+      return { code: 127, stdout: '', stderr: '' };
+    }
+    return run(agy_auth, args, options);
+  }
 
   /**
    * Run `fn` after `ms` unless the session's timers are cleared first.
@@ -2607,12 +2625,12 @@ export function createAccountLoginManager(options = {}) {
    * The startup sweep (§4.1), owner-scoped: it touches only what a server
    * process that is no longer alive left behind — its `bdui-login-<pid>`
    * tmux session (and the legacy `bdui-login`), its recorded process groups
-   * whose command line is still `codex login`, and its temp homes. A live
-   * server's logins, this process's own, and anything whose owner cannot be
-   * read stay. A pid record goes only once its group is gone. Runs once; a
-   * start waits for it.
+   * whose command line is still `codex login`, its temp homes, and its agy
+   * checkpoint. A live server's logins, this process's own, and anything
+   * whose owner cannot be read stay. A pid record goes only once its group
+   * is gone. Runs once; a start waits for it.
    *
-   * @returns {Promise<{ closed_sessions: number, stopped_groups: number, removed_records: number, removed_homes: number }>}
+   * @returns {Promise<{ closed_sessions: number, stopped_groups: number, removed_records: number, removed_homes: number, restored_agy: number }>}
    */
   function cleanupStale() {
     if (!startup_cleanup) {
@@ -2631,13 +2649,69 @@ export function createAccountLoginManager(options = {}) {
     return owner !== null && owner !== owner_pid && !processAlive(owner);
   }
 
+  /** @returns {Promise<0|1>} */
+  async function restoreStaleAgyCheckpoint() {
+    await agy.settle();
+    /** @type {AgyAuthListWithCheckpoint} */
+    let list;
+    try {
+      list = await agy.list();
+    } catch {
+      return 0;
+    }
+    if (!list.ok || list.checkpoint === null) {
+      return 0;
+    }
+    const { owner } = list.checkpoint;
+    const match = /^bdui:([0-9]+):/.exec(owner);
+    const pid = match ? pidOf(Number(match[1])) : null;
+    if (pid === null || pid > 0x7fffffff || !ownerGone(pid)) {
+      return 0;
+    }
+
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await agy.restore(owner);
+      if (response.code === 0) {
+        const result = lastJsonObjectOf(response.stdout);
+        if (result?.ok === true) {
+          const { restored } = result;
+          if (restored === null) {
+            return 0;
+          }
+          if (
+            isRecord(restored) &&
+            typeof restored.slot === 'string' &&
+            typeof restored.account === 'string'
+          ) {
+            return 1;
+          }
+        }
+      }
+      if (response.code !== AGY_BUSY_STATUS || attempt >= LOCK_RETRY_LIMIT) {
+        if (response.code !== 127) {
+          log('startup agy restore failed (exit %d)', response.code);
+        }
+        return 0;
+      }
+      await sleep(LOCK_RETRY_MS);
+    }
+  }
+
   async function sweep() {
     const summary = {
       closed_sessions: 0,
       stopped_groups: 0,
       removed_records: 0,
-      removed_homes: 0
+      removed_homes: 0,
+      restored_agy: 0
     };
+    // Worker startup can continue as soon as this sweep reaches its first await.
+    let holds_agy_change = false;
+    try {
+      holds_agy_change = agy.begin();
+    } catch {
+      log('startup agy credential change could not begin');
+    }
     try {
       const listed = await runTmux(['list-sessions', '-F', '#{session_name}']);
       // A failed listing (no tmux, no server) leaves nothing to close.
@@ -2653,6 +2727,20 @@ export function createAccountLoginManager(options = {}) {
       }
     } catch {
       // No tmux: nothing to close.
+    }
+    if (holds_agy_change) {
+      try {
+        try {
+          summary.restored_agy = await restoreStaleAgyCheckpoint();
+        } finally {
+          agy.end();
+        }
+        if (summary.restored_agy === 1) {
+          agy.invalidate();
+        }
+      } catch {
+        log('startup agy recovery could not finish');
+      }
     }
     /** @type {Array<{ login_id: string, owner: number|null, pid: number|null }>} */
     let records = [];

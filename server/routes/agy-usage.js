@@ -34,9 +34,12 @@ import { hubPane } from '../worker/tmux-launcher.js';
 /**
  * @typedef {import('../worker/agy-model-list.js').AgyUsageWindow} AgyUsageWindow
  * @typedef {import('../worker/agy-model-list.js').AgyQuota} AgyQuota
- * @typedef {{ save: boolean, switch: boolean, remove: boolean }} AgyCapabilities
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean }} AgyCapabilities
  * @typedef {{ name: string, account: string|null, active: boolean, saved_at: string|null, usage: unknown[]|null, usage_at: string|null }} AgyAuthSlot
- * @typedef {{ ok: true, capabilities: AgyCapabilities, active: string|null, slots: AgyAuthSlot[] } | { ok: false }} AgyAuthList
+ * @typedef {{ slot: string, account: string, owner: string, created_at: string }} AgyAuthCheckpoint
+ * @typedef {{ ok: true, capabilities: AgyCapabilities, active: string|null, slots: AgyAuthSlot[] }} AgyAuthSlots
+ * @typedef {AgyAuthSlots | { ok: false }} AgyAuthList
+ * @typedef {(AgyAuthSlots & { checkpoint: AgyAuthCheckpoint|null }) | { ok: false }} AgyAuthListWithCheckpoint
  * @typedef {{ quota: AgyQuota, groups: unknown, read_at: number }} AgyUsageRead
  * @typedef {{ key: string, number: number, email: string, alias: string|null, plan: null, active: boolean, status: string, windows: AgyUsageWindow[], fetchedAt: string|null, ageSeconds: number|null }} AgyUsageAccount
  * @typedef {{ available: false, capabilities?: AgyCapabilities, accounts?: AgyUsageAccount[] }
@@ -58,7 +61,8 @@ const SIGNED_IN_LABEL = '현재 로그인';
 const NO_CAPABILITIES = Object.freeze({
   save: false,
   switch: false,
-  remove: false
+  remove: false,
+  restore: false
 });
 
 /** @type {AgyUsagePayload|null} */
@@ -96,11 +100,32 @@ function stringOrNull(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {AgyAuthCheckpoint|null}
+ */
+function parseCheckpoint(value) {
+  if (value === null || typeof value !== 'object') {
+    return null;
+  }
+  const { slot, account, owner, created_at } =
+    /** @type {Record<string, unknown>} */ (value);
+  if (
+    typeof slot !== 'string' ||
+    typeof account !== 'string' ||
+    typeof owner !== 'string' ||
+    typeof created_at !== 'string'
+  ) {
+    return null;
+  }
+  return { slot, account, owner, created_at };
+}
+
+/**
  * Parse one `agy-auth list --json` answer. A capability it does not name is
  * off; anything that is not a list answer is `{ ok: false }`.
  *
  * @param {string} text
- * @returns {AgyAuthList}
+ * @returns {AgyAuthListWithCheckpoint}
  */
 export function parseAgyAuthList(text) {
   /** @type {any} */
@@ -143,10 +168,12 @@ export function parseAgyAuthList(text) {
     capabilities: {
       save: raw_capabilities.save === true,
       switch: raw_capabilities.switch === true,
-      remove: raw_capabilities.remove === true
+      remove: raw_capabilities.remove === true,
+      restore: raw_capabilities.restore === true
     },
     active: stringOrNull(root.active),
-    slots
+    slots,
+    checkpoint: parseCheckpoint(root.checkpoint)
   };
 }
 
@@ -154,7 +181,7 @@ export function parseAgyAuthList(text) {
  * Read the saved agy slots. Any failure is `{ ok: false }`.
  *
  * @param {{ run?: RunAgyAuth }} [options]
- * @returns {Promise<AgyAuthList>}
+ * @returns {Promise<AgyAuthListWithCheckpoint>}
  */
 export async function listAgyAccounts(options = {}) {
   const run = options.run || runAgyAuth;

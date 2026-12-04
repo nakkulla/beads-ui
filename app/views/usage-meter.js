@@ -75,6 +75,8 @@ const UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const LOGIN_POLL_MS = 2_000;
 const LOGIN_END_STATES = ['done', 'failed', 'cancelled', 'expired'];
 const ERROR_CODE_RE = /^[a-z][a-z0-9_]*$/;
+const AGY_RESTORE_PENDING_TEXT =
+  '재로그인 복귀가 필요합니다. agy-auth list --json에서 checkpoint.owner를 확인하고 agy-auth restore --owner <표지>를 실행하세요.';
 
 /**
  * Why a login session failed, keyed by the server's `error` code
@@ -1124,7 +1126,10 @@ export function createUsageMeter(mount_element, options = {}) {
           : 'network_error';
       row_messages.set(row_key, {
         kind: 'error',
-        text: `전환 실패 — ${error_text}`
+        text:
+          provider.key === 'agy' && error_text === 'restore_pending'
+            ? `전환 실패 — ${AGY_RESTORE_PENDING_TEXT}`
+            : `전환 실패 — ${error_text}`
       });
       renderProviders();
       return;
@@ -1917,7 +1922,13 @@ export function createUsageMeter(mount_element, options = {}) {
       await refresh();
       return;
     }
-    row_messages.set(row_key, { kind: 'error', text: removeRefusalText(body) });
+    row_messages.set(row_key, {
+      kind: 'error',
+      text:
+        provider.key === 'agy' && errorCodeOf(body) === 'restore_pending'
+          ? `삭제 실패 — ${AGY_RESTORE_PENDING_TEXT}`
+          : removeRefusalText(body)
+    });
     renderProviders();
   }
 

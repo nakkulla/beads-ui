@@ -506,10 +506,13 @@ describe('agy account removal', () => {
   function agyRemoveHarness(options = {}) {
     const listAccounts = vi.fn(async () => ({
       ok: /** @type {const} */ (true),
-      capabilities: options.capabilities || {
-        save: true,
-        switch: true,
-        remove: true
+      capabilities: {
+        restore: false,
+        ...(options.capabilities || {
+          save: true,
+          switch: true,
+          remove: true
+        })
       },
       active: 'main',
       slots: [
