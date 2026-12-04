@@ -639,7 +639,7 @@ export function occupantRowInput(occupant, lane, group) {
  * @property {string|null} declared_base - 워크스페이스가 선언한 base (UI-j6wa
  * §3). 선언을 읽지 못했거나 구서버면 `null`이다 (fail-quiet).
  * @property {Array<Record<string, any>>} repo_operations - 서버가 이미 투영한
- * 저장소 작업 카드 (master spec §10). 그대로 지나간다.
+ * 저장소 작업 카드 (master spec §10). 스냅샷에 제목이 있으면 subjects에 붙인다.
  * @property {Array<Record<string, any>>} session_inquiries - 세션 소유 사람
  * 필요 행 (UI-gske §3.4). 서버 투영을 그대로 나르고, 「저장소 작업」 서랍과 띠
  * 건수가 읽는다. 키가 없는 구서버 스냅샷은 빈 배열이다 (fail-quiet).
@@ -3587,7 +3587,29 @@ export function buildLanes(workspaces, workspaces_state, options) {
     const repo_operations = Array.isArray(workspace.repo_operations)
       ? workspace.repo_operations
       : [];
-    repo_operations_by_root.set(root_dir, repo_operations);
+    repo_operations_by_root.set(
+      root_dir,
+      repo_operations.map((operation) => {
+        const operation_subjects = operation?.subjects;
+        if (
+          !Array.isArray(operation_subjects) ||
+          operation_subjects.length === 0
+        ) {
+          return operation;
+        }
+        const subjects = operation_subjects.map((subject) => {
+          const bead_id = subject?.bead_id;
+          const title =
+            typeof bead_id === 'string' && Object.hasOwn(titles, bead_id)
+              ? titles[bead_id]
+              : undefined;
+          return typeof title === 'string' && title.trim()
+            ? { ...subject, title }
+            : subject;
+        });
+        return { ...operation, subjects };
+      })
+    );
     session_inquiries_by_root.set(
       root_dir,
       Object.values(objectOf(/** @type {any} */ (workspace).session_inquiries))

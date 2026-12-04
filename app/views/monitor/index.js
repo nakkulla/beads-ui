@@ -766,11 +766,12 @@ export function createMonitorView(mount_element, options) {
 
   /**
    * @param {string} root_dir
-   * @returns {{ operations: any, cleanup_failures: any, session_inquiries: any, repo: string, repo_ops: any }}
+   * @returns {import('../worker/repo-ops-timeline.js').RepoOpsDrawerInput}
    */
   function repoOpsDrawerInput(root_dir) {
     const material = repoOpsMaterial(root_dir);
-    const info = queueOf(root_dir).workspace_info;
+    const queue = queueOf(root_dir);
+    const info = queue.workspace_info;
     const repo_ops =
       info && typeof info === 'object' && info.repo_ops ? info.repo_ops : null;
     return {
@@ -778,7 +779,8 @@ export function createMonitorView(mount_element, options) {
       cleanup_failures: material ? material.cleanup_failures : [],
       session_inquiries: material ? material.session_inquiries : [],
       repo: root_dir,
-      repo_ops
+      repo_ops,
+      verify_opted_out: queue.repo_ops_opt_out?.verify === true
     };
   }
 

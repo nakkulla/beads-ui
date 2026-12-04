@@ -575,6 +575,15 @@ function operationEventTemplate(event, repo_ops, repo = '') {
   const operation = event.operation;
   const failed = operation.state === 'failed';
   const code = operation.failure ? operation.failure.code : '';
+  const operation_subjects = operation.subjects;
+  const subjects = Array.isArray(operation_subjects)
+    ? operation_subjects.filter(
+        (subject) =>
+          typeof subject?.bead_id === 'string' &&
+          subject.bead_id.length > 0 &&
+          subject.bead_id !== 'manual'
+      )
+    : [];
   return html`<li
     class="worker-ev"
     data-operation-id=${operation.operation_id}
@@ -615,6 +624,16 @@ function operationEventTemplate(event, repo_ops, repo = '') {
             >`
           : ''}
       </div>
+      ${subjects.length > 0
+        ? html`<ul class="worker-ev__subjects worker-ev__meta" role="list">
+            ${subjects.map(
+              (subject) =>
+                html`<li>
+                  ${subject.bead_id}${subject.title ? ` ${subject.title}` : ''}
+                </li>`
+            )}
+          </ul>`
+        : ''}
       ${failed
         ? explainTemplate(operationFailureText(operation.failure_kind, code))
         : ''}
@@ -873,7 +892,7 @@ function sessionInquiryEventTemplate(event) {
 /**
  * The drawer body.
  *
- * @param {{ events: any[], repo: string, hidden?: number, expanded?: boolean, repo_ops?: any }} model
+ * @param {{ events: any[], repo: string, hidden?: number, expanded?: boolean, repo_ops?: any, verify_opted_out?: boolean }} model
  * @returns {TemplateResult}
  */
 export function repoOpsTimelineTemplate(model) {
@@ -882,7 +901,15 @@ export function repoOpsTimelineTemplate(model) {
   return html`<section class="worker-repo-drawer" data-seam="repo-ops-timeline">
     <div class="worker-repo-drawer__hd">
       <h3>저장소 작업 타임라인</h3>
-      <span class="worker-repo-drawer__hint">${model.repo}</span>
+      <div class="worker-repo-drawer__context">
+        <span class="worker-repo-drawer__hint">${model.repo}</span>
+        ${model.verify_opted_out === true
+          ? html`<span
+              class="worker-repo-drawer__hint worker-repo-drawer__verify-off"
+              >머지 전 검증 꺼짐</span
+            >`
+          : ''}
+      </div>
       <span class="worker-repo-drawer__spacer"></span>
       <button
         type="button"
@@ -919,6 +946,16 @@ export function repoOpsTimelineTemplate(model) {
 }
 
 /**
+ * @typedef {object} RepoOpsDrawerInput
+ * @property {any} operations
+ * @property {any} cleanup_failures
+ * @property {any} [session_inquiries]
+ * @property {string} [repo]
+ * @property {any} [repo_ops]
+ * @property {boolean} [verify_opted_out]
+ */
+
+/**
  * Create the timeline drawer. It owns its own lit-html root inside the console's
  * drawer overlay — the same chrome the transcript drawer uses — so a console
  * re-render never clobbers it and an open drawer never pushes the lanes down.
@@ -927,7 +964,7 @@ export function repoOpsTimelineTemplate(model) {
  * @param {{ onClose?: () => void }} [options]
  */
 export function createRepoOpsDrawer(mount_element, options = {}) {
-  /** @type {{ operations: any, cleanup_failures: any, session_inquiries: any, repo: string, repo_ops: any, expanded: boolean }|null} */
+  /** @type {(Required<RepoOpsDrawerInput> & { expanded: boolean })|null} */
   let model = null;
 
   function doRender() {
@@ -945,7 +982,8 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
         hidden: view.hidden,
         expanded: model.expanded,
         repo: model.repo,
-        repo_ops: model.repo_ops
+        repo_ops: model.repo_ops,
+        verify_opted_out: model.verify_opted_out
       }),
       mount_element
     );
@@ -964,7 +1002,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
   });
 
   /**
-   * @param {{ operations: any, cleanup_failures: any, session_inquiries?: any, repo?: string, repo_ops?: any }} input
+   * @param {RepoOpsDrawerInput} input
    */
   function open(input) {
     model = {
@@ -973,6 +1011,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
       session_inquiries: input.session_inquiries || [],
       repo: input.repo || '',
       repo_ops: input.repo_ops || null,
+      verify_opted_out: input.verify_opted_out === true,
       expanded: false
     };
     doRender();
@@ -1025,7 +1064,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
      * state is the READER's, not the snapshot's: a queue push must never
      * collapse a timeline someone just opened.
      *
-     * @param {{ operations: any, cleanup_failures: any, session_inquiries?: any, repo?: string, repo_ops?: any }} input
+     * @param {RepoOpsDrawerInput} input
      */
     refresh(input) {
       if (!model) {
@@ -1037,6 +1076,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
         session_inquiries: input.session_inquiries || [],
         repo: input.repo || '',
         repo_ops: input.repo_ops || null,
+        verify_opted_out: input.verify_opted_out === true,
         expanded: model.expanded
       };
       doRender();

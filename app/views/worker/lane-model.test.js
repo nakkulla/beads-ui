@@ -5959,6 +5959,29 @@ describe('lane model worker group values (UI-4tud §4.3)', () => {
       lanes.queue_groups[0].repo_operations
     ]).toEqual(['main', [{ operation_id: 'op-1', kind: 'deploy' }]]);
   });
+
+  test('adds snapshot titles to the operation subjects that have them', () => {
+    const subjects = [
+      { bead_id: 'A-1', merged_sha: 'a'.repeat(40) },
+      { bead_id: 'A-2', merged_sha: 'b'.repeat(40) }
+    ];
+
+    const lanes = buildLanes(
+      [
+        workspace({
+          bead_titles: { 'A-1': '배포 설정 정리' },
+          repo_operations: [{ operation_id: 'op-1', kind: 'deploy', subjects }]
+        })
+      ],
+      [state()],
+      { groups: 'all' }
+    );
+
+    expect(lanes.queue_groups[0].repo_operations[0].subjects).toEqual([
+      { bead_id: 'A-1', merged_sha: 'a'.repeat(40), title: '배포 설정 정리' },
+      { bead_id: 'A-2', merged_sha: 'b'.repeat(40) }
+    ]);
+  });
 });
 
 describe('lane model group retention (UI-4tud §4.3)', () => {

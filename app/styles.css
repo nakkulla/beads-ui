@@ -3089,6 +3089,11 @@ summary.repo-ops-log-viewer__attempt-head {
   font-size: var(--fs-caption);
 }
 
+.worker-repo-drawer__verify-off {
+  display: block;
+  color: var(--text-muted);
+}
+
 .worker-repo-drawer__spacer {
   flex: 1;
 }
@@ -3186,6 +3191,12 @@ summary.repo-ops-log-viewer__attempt-head {
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--fs-body-sm);
+}
+
+.worker-ev__subjects {
+  margin: var(--sp-3) 0 0;
+  padding: 0;
+  list-style: none;
 }
 
 .worker-ev__st {
@@ -8917,7 +8928,7 @@ button.detail-session__leg:focus-visible {
     margin-bottom: var(--sp-10);
   }
 
-  .worker-repo-drawer__hint {
+  .worker-repo-drawer__context {
     order: 3;
     flex: 1 0 100%;
   }

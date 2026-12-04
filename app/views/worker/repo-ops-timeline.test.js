@@ -267,6 +267,54 @@ describe('timelineView (UI-lsti §5)', () => {
   });
 });
 
+describe('timeline operation subjects', () => {
+  test.each(['verify', 'deploy', 'job'])(
+    'shows the Beads for a %s row',
+    (kind) => {
+      const mount = document.createElement('div');
+      const events = timelineEvents(
+        [
+          operation({
+            kind,
+            subjects: [
+              { bead_id: 'UI-a', title: '배포 <설정> 정리' },
+              { bead_id: 'UI-b' },
+              { bead_id: 'manual' }
+            ]
+          })
+        ],
+        []
+      );
+
+      render(repoOpsTimelineTemplate({ events, repo: '/repo' }), mount);
+
+      expect(
+        Array.from(
+          mount.querySelectorAll('[data-operation-id="op-1"] li'),
+          (row) => row.textContent?.trim()
+        )
+      ).toEqual(['UI-a 배포 <설정> 정리', 'UI-b']);
+    }
+  );
+});
+
+describe('timeline verify opt-out', () => {
+  test('explains in the drawer header when pre-merge verification is off', () => {
+    const mount = document.createElement('div');
+    const drawer = createRepoOpsDrawer(mount);
+
+    drawer.open({
+      operations: [],
+      cleanup_failures: [],
+      verify_opted_out: true
+    });
+
+    expect(
+      mount.querySelector('.worker-repo-drawer__hd')?.textContent
+    ).toContain('머지 전 검증 꺼짐');
+  });
+});
+
 describe('timeline more-button (UI-lsti §5)', () => {
   test('offers the fold-out with the hidden count', () => {
     const mount = document.createElement('div');

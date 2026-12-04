@@ -3483,11 +3483,12 @@ export function createWorkerView(mount_element, options = {}) {
    * never of an operation card, so the 타임아웃 line can only name a number if
    * the drawer receives it (UI-s582 §2).
    *
-   * @returns {{ operations: any, cleanup_failures: any, session_inquiries: any, repo: string, repo_ops: any }}
+   * @returns {import('./repo-ops-timeline.js').RepoOpsDrawerInput}
    */
   function repoOpsDrawerInput() {
     const group = groupOf(laneModel());
-    const info = currentQueue().workspace_info;
+    const queue = currentQueue();
+    const info = queue.workspace_info;
     const repo_ops =
       info &&
       typeof info === 'object' &&
@@ -3500,7 +3501,8 @@ export function createWorkerView(mount_element, options = {}) {
       cleanup_failures: group.cleanup_failures,
       session_inquiries: group.session_inquiries,
       repo: (getWorkspacePath && getWorkspacePath()) || '',
-      repo_ops
+      repo_ops,
+      verify_opted_out: queue.repo_ops_opt_out?.verify === true
     };
   }
 
