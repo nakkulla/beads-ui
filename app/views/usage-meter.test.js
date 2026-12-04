@@ -2601,6 +2601,70 @@ describe('usage meter account login and removal (UI-xm29 §4.5)', () => {
     needs_code: true
   };
 
+  test('shows the held login beside usage and starts only the Claude session step', async () => {
+    vi.useFakeTimers();
+    const mount = mountMeter();
+    const fetchMock = stubAccountApi({
+      claude: {
+        ...TWO_CLAUDE,
+        accounts: [
+          { ...accountRow({ number: 1, active: true }), loginHeld: true }
+        ]
+      }
+    });
+    const meter = createUsageMeter(mount);
+    await openFakeCard(mount);
+
+    const row = el('.usage-meter__account');
+    el('.usage-meter__relogin').click();
+
+    expect(row.textContent).toContain('로그인 풀림');
+    expect(row.querySelector('.usage-meter__account-windows')).not.toBeNull();
+    expect(postedBody(fetchMock, '/api/account-login')).toEqual({
+      provider: 'claude',
+      mode: 'relogin',
+      number: 1,
+      steps: 'session'
+    });
+    meter.destroy();
+  });
+
+  test.each(['claude', 'codex'])(
+    'offers one managed %s relogin per row including expired and held accounts',
+    async (provider) => {
+      vi.useFakeTimers();
+      const mount = mountMeter();
+      const fetchMock = stubAccountApi({
+        [provider]: {
+          ...EXPIRED_CLAUDE,
+          accounts: [
+            EXPIRED_CLAUDE.accounts[0],
+            { ...EXPIRED_CLAUDE.accounts[1], loginHeld: true }
+          ]
+        }
+      });
+      const meter = createUsageMeter(mount);
+      await openFakeCard(mount, provider === 'claude' ? 'Claude' : 'Codex');
+
+      el('.usage-meter__manage').click();
+      const rows = Array.from(
+        document.querySelectorAll('.usage-meter__account')
+      );
+      expect(
+        rows.map((row) => row.querySelectorAll('.usage-meter__relogin').length)
+      ).toEqual([1, 1]);
+      el('.usage-meter__relogin').click();
+
+      expect(postedBody(fetchMock, '/api/account-login')).toEqual({
+        provider,
+        mode: 'relogin',
+        number: 1,
+        ...(provider === 'claude' ? { steps: 'both' } : {})
+      });
+      meter.destroy();
+    }
+  );
+
   test('offers 재로그인 only on an expired row when no login expiry is near', async () => {
     vi.useFakeTimers();
     const mount = mountMeter();
@@ -3930,7 +3994,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
   /**
    * An agy usage payload with an active slot and a stored spare slot.
    *
-   * @param {{ save: boolean, switch: boolean, remove: boolean }} capabilities
+   * @param {{ save: boolean, switch: boolean, remove: boolean, restore?: boolean }} capabilities
    */
   function agyPayload(capabilities) {
     const reset_at = new Date(Date.now() + 60 * 60_000).toISOString();
@@ -4135,6 +4199,49 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     );
     meter.destroy();
   });
+
+  test('identifies an active agy relogin in the start request', async () => {
+    const mount = mountMeter();
+    const payload = agyPayload({ save: true, switch: true, remove: true });
+    const fetchMock = stubAgy(payload);
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__relogin')
+    ).click();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/account-login',
+      expect.objectContaining({
+        body: expect.stringContaining('"active":true')
+      })
+    );
+    meter.destroy();
+  });
+
+  test.each([true, false])(
+    'offers a managed inactive agy relogin with restore=%s',
+    async (restore) => {
+      const mount = mountMeter();
+      stubAgy(agyPayload({ save: true, switch: true, remove: true, restore }));
+      const meter = createUsageMeter(mount);
+      await openCard(mount, 'agy');
+
+      const manage = /** @type {HTMLButtonElement} */ (
+        document.querySelector('.usage-meter__manage')
+      );
+      manage.click();
+
+      const rows = Array.from(
+        document.querySelectorAll('.usage-meter__account')
+      );
+      expect(
+        rows.map((row) => row.querySelectorAll('.usage-meter__relogin').length)
+      ).toEqual([1, Number(restore)]);
+      meter.destroy();
+    }
+  );
 
   test('says why an agy credential change was refused', () => {
     const body = { error: 'busy' };

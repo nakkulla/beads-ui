@@ -11,6 +11,8 @@ import {
 import {
   LOCK_RETRY_LIMIT,
   LOCK_RETRY_MS,
+  LOGIN_TIMEOUT_MS,
+  POLL_MS,
   claudeLoginArgv,
   codexIdentityOf,
   createAccountLoginHandlers,
@@ -1157,6 +1159,7 @@ function claudeHarness(options = {}) {
     lock_seen.push(['invalidate', isSwitchInFlight('claude')]);
   });
   const log = vi.fn();
+  const onLoginDone = vi.fn();
   const { files } = fakeFiles();
   const manager = createAccountLoginManager({
     resolveBin: (/** @type {string} */ name) => `/fake/${name}`,
@@ -1176,12 +1179,21 @@ function claudeHarness(options = {}) {
       }))
     },
     invalidateUsageCache: { claude: invalidateClaude, codex: vi.fn() },
+    onLoginDone,
     randomId: () => 'abcdef12-3456-7890-abcd-ef1234567890',
     owner_pid: 777,
     env: { PATH: '/usr/bin:/bin' },
     log
   });
-  return { manager, tmux, listClaude, invalidateClaude, log, lock_seen };
+  return {
+    manager,
+    tmux,
+    listClaude,
+    invalidateClaude,
+    log,
+    lock_seen,
+    onLoginDone
+  };
 }
 
 /**
@@ -1457,7 +1469,55 @@ describe('claude login result', () => {
       },
       url: null
     });
+    expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith('claude');
   });
+
+  test.each(['session', 'both'])(
+    'completes a Claude relogin with steps %s only after its own-login marker',
+    async (steps) => {
+      const h = claudeHarness();
+      const login_id = await startClaudeToUrl(h, {
+        mode: 'relogin',
+        number: 2,
+        steps
+      });
+      if (steps === 'both') {
+        await h.manager.submitCode(login_id, CLAUDE_CODE);
+        await endClaudePane(h, CSWAP_LOGIN_UPDATED);
+      }
+      const commands = h.tmux.calls.filter(
+        (args) => args[0] === 'respawn-pane'
+      );
+      const first = commands[0].slice(
+        commands[0].findIndex((arg) => arg.endsWith('/cswap')) + 1
+      );
+      expect(first).toEqual(
+        steps === 'both' ? ['login', '2', '--json'] : ['session', 'login', '2']
+      );
+      if (steps === 'both') {
+        expect(commands[1].slice(0, 4)).toEqual(commands[0].slice(0, 4));
+        expect(commands[1].slice(-3)).toEqual(['session', 'login', '2']);
+        expect(h.onLoginDone).not.toHaveBeenCalled();
+      }
+      const listed = await h.listClaude();
+      h.listClaude.mockResolvedValueOnce({
+        ...listed,
+        accounts: listed.accounts.map((row) => ({
+          ...row,
+          sessionLoginOwn: row.number === 2
+        }))
+      });
+
+      await endClaudePane(h, '');
+
+      expect(h.manager.status(login_id)).toMatchObject({
+        state: 'done',
+        phase: 'session',
+        result: { outcome: 'updated', number: 2 }
+      });
+      expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith('claude');
+    }
+  );
 
   test('keeps the added slot while starting session login in the same window', async () => {
     const h = claudeHarness();
@@ -1533,6 +1593,24 @@ describe('claude login result', () => {
       error: 'login_incomplete',
       message: 'Cancelled.'
     });
+  });
+
+  test('skips the provider probe when Claude relogin fails', async () => {
+    const h = claudeHarness();
+    await startClaudeToUrl(h);
+
+    await endClaudePane(h, CSWAP_LOGIN_CANCELLED);
+
+    expect(h.onLoginDone).not.toHaveBeenCalled();
+  });
+
+  test('skips the provider probe when someone cancels Claude relogin', async () => {
+    const h = claudeHarness();
+    const login_id = await startClaudeToUrl(h);
+
+    await h.manager.cancel(login_id);
+
+    expect(h.onLoginDone).not.toHaveBeenCalled();
   });
 
   test('fails login_incomplete when the pane left no JSON line', async () => {
@@ -2504,7 +2582,22 @@ function agyHarness(options = {}) {
     slots: vi.fn(async () =>
       options.slots === undefined ? [] : options.slots
     ),
-    list: vi.fn(async () => ({ ok: /** @type {const} */ (false) })),
+    list: vi.fn(
+      /** @type {() => Promise<import('./agy-usage.js').AgyAuthListWithCheckpoint>} */ (
+        async () => ({
+          ok: true,
+          active: null,
+          slots: [],
+          checkpoint: null,
+          capabilities: {
+            save: true,
+            switch: true,
+            remove: true,
+            restore: false
+          }
+        })
+      )
+    ),
     restore: vi.fn(async () => commandResult(127)),
     invalidate: vi.fn(() => {
       order.push('invalidate');
@@ -2577,15 +2670,186 @@ async function startAgyToUrl(h, input = { mode: 'add' }) {
  *
  * @param {ReturnType<typeof agyHarness>} h
  * @param {string} login_id
+ * @param {string} [screen]
  */
-async function completeAgyLogin(h, login_id) {
+async function completeAgyLogin(h, login_id, screen = AGY_HEADER_SCREEN) {
   await h.manager.submitCode(login_id, AGY_CODE);
-  h.tmux.state.screen = AGY_HEADER_SCREEN;
+  h.tmux.state.screen = screen;
   await vi.advanceTimersByTimeAsync(1_000);
   await drain();
 }
 
+function inactiveAgyHarness() {
+  const h = agyHarness();
+  const owner = 'bdui:777:abcdef12-3456-7890-abcd-ef1234567890';
+  const active = { slot: 'main', account: 'main@gmail.test' };
+  const checkpoint = { ...active, owner, created_at: '2026-12-05T00:00:00Z' };
+  h.agy.list.mockResolvedValue({
+    ok: true,
+    active: 'main',
+    checkpoint: null,
+    capabilities: { save: true, switch: true, remove: true, restore: true },
+    slots: [
+      {
+        name: 'main',
+        account: active.account,
+        active: true,
+        saved_at: null,
+        usage: null,
+        usage_at: null
+      },
+      {
+        name: 'standby',
+        account: 'new@gmail.test',
+        active: false,
+        saved_at: null,
+        usage: null,
+        usage_at: null
+      }
+    ]
+  });
+  h.runCommand.mockImplementation(async (_bin, args) => {
+    h.order.push(`run ${args[0]}`);
+    if (args[0] === 'checkpoint') {
+      return commandResult(0, JSON.stringify({ ok: true, checkpoint }));
+    }
+    return commandResult(0, JSON.stringify({ ok: true, slot: args[1] }));
+  });
+  h.agy.restore.mockImplementation(async () => {
+    h.order.push('restore');
+    return commandResult(0, JSON.stringify({ ok: true, restored: active }));
+  });
+  return { ...h, owner, input: { mode: 'relogin', number: 2 } };
+}
+
+describe('agy inactive account relogin', () => {
+  test('saves the selected slot and restores the active account before reporting success', async () => {
+    const h = inactiveAgyHarness();
+    const login_id = await startAgyToUrl(h, h.input);
+
+    await completeAgyLogin(h, login_id);
+
+    expect(h.runCommand.mock.calls.map(([, args]) => args)).toEqual([
+      ['checkpoint', '--owner', h.owner, '--json'],
+      ['save', 'standby', '--account', 'new@gmail.test', '--json']
+    ]);
+    expect(h.agy.restore).toHaveBeenCalledExactlyOnceWith(h.owner);
+    expect(h.order).toEqual([
+      'run checkpoint',
+      'kill',
+      'run save',
+      'restore',
+      'end',
+      'invalidate',
+      'reread'
+    ]);
+    expect(h.manager.status(login_id)).toMatchObject({ state: 'done' });
+  });
+
+  test('refuses to open the window when the active account has no saved slot', async () => {
+    const h = inactiveAgyHarness();
+    h.runCommand.mockResolvedValueOnce(
+      commandResult(1, '{"ok":false,"error":"active_unsaved"}')
+    );
+
+    const started = await h.manager.start({ provider: 'agy', ...h.input });
+
+    expect(started).toMatchObject({ ok: false, error: 'active_unsaved' });
+    expect(h.tmux.calls).toEqual([]);
+    expect(h.isActive()).toBe(false);
+  });
+
+  test('restores the original credentials after a different account signs in', async () => {
+    const h = inactiveAgyHarness();
+    const login_id = await startAgyToUrl(h, h.input);
+
+    await completeAgyLogin(
+      h,
+      login_id,
+      AGY_HEADER_SCREEN.replace('new@gmail.test', 'other@gmail.test')
+    );
+
+    expect(h.runCommand.mock.calls.map(([, args]) => args[0])).toEqual([
+      'checkpoint'
+    ]);
+    expect(h.agy.restore).toHaveBeenCalledExactlyOnceWith(h.owner);
+    expect(h.manager.status(login_id)).toMatchObject({
+      state: 'failed',
+      error: 'identity_mismatch'
+    });
+  });
+
+  test.each(['cancelled', 'expired', 'failed'])(
+    'restores the original credentials when the login ends as %s',
+    async (state) => {
+      const h = inactiveAgyHarness();
+      const login_id = await startAgyToUrl(h, h.input);
+
+      if (state === 'cancelled') {
+        await h.manager.cancel(login_id);
+      } else if (state === 'expired') {
+        await vi.advanceTimersByTimeAsync(LOGIN_TIMEOUT_MS);
+      } else {
+        h.tmux.state.dead = true;
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+      }
+
+      expect(h.agy.restore).toHaveBeenCalledExactlyOnceWith(h.owner);
+      expect(h.manager.status(login_id)).toMatchObject({ state });
+    }
+  );
+
+  test('reports the recovery command when restore fails', async () => {
+    const h = inactiveAgyHarness();
+    const login_id = await startAgyToUrl(h, h.input);
+    h.agy.restore.mockResolvedValueOnce(
+      commandResult(
+        1,
+        '{"ok":false,"error":"checkpoint_restore_failed","stage":"swap"}'
+      )
+    );
+
+    await completeAgyLogin(h, login_id);
+
+    expect(h.manager.status(login_id)).toMatchObject({
+      state: 'failed',
+      error: 'restore_failed',
+      message: expect.stringContaining(`agy-auth restore --owner ${h.owner}`)
+    });
+    expect(h.isActive()).toBe(false);
+  });
+});
+
 describe('agy login window', () => {
+  test('starts the active agy relogin when the slot list is unavailable', async () => {
+    const h = agyHarness();
+    h.agy.list.mockResolvedValue({ ok: false });
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+
+    expect(started.ok).toBe(true);
+  });
+
+  test('refuses a saved agy slot named active when the slot list is unavailable', async () => {
+    const h = agyHarness();
+    h.agy.list.mockResolvedValue({ ok: false });
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active'
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_list_unavailable' });
+  });
+
   test('runs the launcher under agy-auth exec-locked in the login window', async () => {
     const h = agyHarness();
 

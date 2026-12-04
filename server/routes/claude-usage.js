@@ -12,6 +12,8 @@ import path from 'node:path';
  * @typedef {{ available: false }} UsageUnavailable
  * @typedef {{ available: true, email: string, windows: UsageWindow[], fetchedAt: string, ageSeconds: number }} ClaudeUsageActive
  * @typedef {(UsageUnavailable | ClaudeUsageActive) & { accounts?: UsageAccount[] }} ClaudeUsagePayload
+ * @typedef {Record<string, { targets: { account: string|null, detail: string }[] }>} ProviderHolds
+ * @typedef {() => ProviderHolds | Promise<ProviderHolds>} ReadProviderHolds
  */
 
 const CSWAP_TIMEOUT_MS = 10_000;
@@ -569,7 +571,7 @@ export async function listAccountsFresh(options = {}) {
  * Create an Express handler. Tests inject only the external process/time
  * boundaries; production uses the cswap runner above.
  *
- * @param {{ runCswap?: () => Promise<{ code: number, stdout: string, stderr: string }>, now?: () => number }} [options]
+ * @param {{ runCswap?: () => Promise<{ code: number, stdout: string, stderr: string }>, now?: () => number, readProviderHolds?: ReadProviderHolds }} [options]
  * @returns {RequestHandler}
  */
 export function createClaudeUsageHandler(options = {}) {
@@ -584,13 +586,59 @@ export function createClaudeUsageHandler(options = {}) {
     const payload = await getClaudeUsage(runCswap, now);
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
-    res.status(200).send(payload);
+    res
+      .status(200)
+      .send(await withLoginHolds(payload, 'claude', options.readProviderHolds));
   }
 
   return handler;
 }
 
 export const claudeUsageHandler = createClaudeUsageHandler();
+
+/**
+ * Overlay live hold state without putting it in the provider's usage cache.
+ *
+ * @template {{ accounts?: { key: string, email: string }[] }} T
+ * @param {T} payload
+ * @param {'claude'|'codex'} runner
+ * @param {ReadProviderHolds} [readProviderHolds]
+ */
+export async function withLoginHolds(
+  payload,
+  runner,
+  readProviderHolds = async () => {
+    // Worker bootstrap itself imports the usage readers for account probes.
+    const { getWorkerRuntime } = await import('../worker/runtime.js');
+    return getWorkerRuntime().queueStore.providerHolds.holds();
+  }
+) {
+  if (!payload.accounts?.length) {
+    return payload;
+  }
+  /** @type {Set<string>} */
+  const accounts = new Set();
+  try {
+    for (const target of (await readProviderHolds())[runner]?.targets ?? []) {
+      if (target.detail === 'credential' && target.account !== null) {
+        accounts.add(target.account);
+      }
+    }
+  } catch {
+    return payload;
+  }
+  if (accounts.size === 0) {
+    return payload;
+  }
+  return {
+    ...payload,
+    accounts: payload.accounts.map((row) =>
+      accounts.has(row.key) || accounts.has(row.email)
+        ? { ...row, loginHeld: true }
+        : row
+    )
+  };
+}
 
 /** Reset module state between cache tests. */
 export function __resetCacheForTest() {

@@ -1433,6 +1433,10 @@ describe('provider health probe', () => {
     seedHold(store, 'usage_limit', 'held@example.com', {
       resets_at: NOW - 60_000
     });
+    const original = store.snapshot(WS).provider_hold.claude.targets[0];
+    store.providerHolds.update(String(original.target_id), {
+      detail: 'credential'
+    });
     await env.health.start(WS);
 
     expect(timers.fireNext()).toBe(0);
@@ -1440,8 +1444,34 @@ describe('provider health probe', () => {
 
     const target = store.snapshot(WS).provider_hold.claude.targets[0];
     expect(target.kind).toBe('usage_limit');
+    expect(target.detail).toBe('usage_limit');
     expect(target.rearm_count).toBe(1);
     expect(target.resets_at).toBe(Date.parse('2026-09-03T09:00:00Z'));
+  });
+
+  test('marks a usage target as credential held after a session login rejection', async () => {
+    const store = createQueueStore({ now: () => NOW });
+    const timers = makeTimers();
+    const env = setup(
+      store,
+      timers,
+      makeSpawn(
+        { is_error: true, result: 'Account-3 session login is not valid' },
+        1
+      )
+    );
+    seedHold(store, 'usage_limit', 'held@example.com', { resets_at: NOW });
+    await env.health.start(WS);
+
+    timers.fireNext();
+    await flush();
+
+    expect(store.snapshot(WS).provider_hold.claude.targets[0]).toMatchObject({
+      kind: 'usage_limit',
+      detail: 'credential',
+      account: 'held@example.com',
+      rearm_count: 1
+    });
   });
 
   test('waits fifteen minutes when a usage limit has no reset time', async () => {

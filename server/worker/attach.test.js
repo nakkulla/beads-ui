@@ -76,6 +76,30 @@ const merge_queue_capture = vi.hoisted(() => ({
   deps: null
 }));
 
+test('probes the runner once through an attachment that sees its hold', () => {
+  const probeNever = vi.fn();
+  const probeNow = vi.fn();
+  for (const [root_dir, probe, provider_hold] of [
+    ['/no-claude-hold', probeNever, { codex: { since: 1 } }],
+    ['/claude-hold', probeNow, { claude: { since: 1 } }],
+    ['/same-claude-hold', probeNever, { claude: { since: 1 } }]
+  ]) {
+    __registerWorkerAttachmentForTest(
+      String(root_dir),
+      /** @type {any} */ ({
+        runtime: { queueStore: { snapshot: () => ({ provider_hold }) } },
+        providerHealth: { probeNow: probe, stop: vi.fn() }
+      })
+    );
+  }
+
+  attachModule.probeProviderAfterLogin('agy');
+  attachModule.probeProviderAfterLogin('claude');
+
+  expect(probeNow).toHaveBeenCalledExactlyOnceWith('claude');
+  expect(probeNever).not.toHaveBeenCalled();
+});
+
 describe('external wait hook wiring', () => {
   test('refreshes only the workspace whose record changed', async () => {
     const env = hooksFixture();

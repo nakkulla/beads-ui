@@ -54,12 +54,17 @@ function expiredRow(overrides = {}) {
 /**
  * @param {() => Promise<{ code: number, stdout: string, stderr: string }>} runCswap
  * @param {() => number} [now]
+ * @param {() => Record<string, { targets: { account: string, detail: string }[] }>} [readProviderHolds]
  */
-async function requestUsage(runCswap, now) {
+async function requestUsage(runCswap, now, readProviderHolds) {
   const app = express();
   app.get(
     '/api/claude-usage',
-    createClaudeUsageHandler({ runCswap, now: now || (() => Date.now()) })
+    createClaudeUsageHandler({
+      runCswap,
+      now: now || (() => Date.now()),
+      readProviderHolds
+    })
   );
   const server = createServer(app);
   await new Promise((resolve) => {
@@ -82,6 +87,53 @@ async function requestUsage(runCswap, now) {
     await new Promise((resolve) => server.close(() => resolve(undefined)));
   }
 }
+
+test('overlays current Claude credential holds on a cached usage response', async () => {
+  const accounts = [
+    accountRow(),
+    accountRow({ number: 2, active: false, email: 'second@example.com' })
+  ];
+  const run = vi.fn(async () => ({
+    code: 0,
+    stdout: JSON.stringify({ schemaVersion: 1, accounts }),
+    stderr: ''
+  }));
+  const targets = [
+    { account: 'user@example.com', detail: 'credential' },
+    { account: 'second@example.com', detail: 'usage_limit' }
+  ];
+  const readProviderHolds = () => ({ claude: { targets } });
+
+  const held = await requestUsage(run, undefined, readProviderHolds);
+  targets.shift();
+  const cleared = await requestUsage(run, undefined, readProviderHolds);
+
+  expect(
+    held.body.accounts.map((/** @type {any} */ row) => row.loginHeld)
+  ).toEqual([true, undefined]);
+  expect(
+    cleared.body.accounts.map((/** @type {any} */ row) => row.loginHeld)
+  ).toEqual([undefined, undefined]);
+  expect(held.body.accounts[0].windows).toEqual(
+    cleared.body.accounts[0].windows
+  );
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('serves Claude usage when the credential hold store cannot be read', async () => {
+  const accounts = [accountRow()];
+  const run = async () => ({
+    code: 0,
+    stdout: JSON.stringify({ schemaVersion: 1, accounts }),
+    stderr: ''
+  });
+
+  const response = await requestUsage(run, undefined, () => {
+    throw new Error('hold store unavailable');
+  });
+
+  expect(response.body.accounts[0]).not.toHaveProperty('loginHeld');
+});
 
 afterEach(() => {
   __resetCacheForTest();

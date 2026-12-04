@@ -29,6 +29,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { debug } from '../logging.js';
+import { probeProviderAfterLogin } from '../worker/attach.js';
 import { stateRootDir } from '../worker/state-paths.js';
 import { acquireSwitchLock, releaseSwitchLock } from './account-switch.js';
 import {
@@ -50,6 +51,7 @@ import {
  * @typedef {'claude'|'codex'|'agy'} LoginProvider
  * @typedef {'claude'|'codex'} CswapProvider
  * @typedef {'relogin'|'add'} LoginMode
+ * @typedef {'account'|'session'|'both'} ClaudeLoginSteps
  * @typedef {'starting'|'awaiting_user'|'verifying'|'done'|'failed'|'cancelled'|'expired'} LoginState
  * @typedef {{ outcome: 'updated'|'added', key: string, email: string, number: number|null }} LoginResult
  * @typedef {{ code: number, stdout: string, stderr: string, not_found: boolean, timed_out: boolean }} CommandResult
@@ -89,6 +91,7 @@ import {
  * @property {string} id
  * @property {LoginProvider} provider
  * @property {LoginMode} mode
+ * @property {ClaudeLoginSteps} steps
  * @property {'account'|'session'} phase
  * @property {number|null} number
  * @property {string|null} pinned_key
@@ -114,6 +117,7 @@ import {
  * @property {string|null} pane_id
  * @property {boolean} agy_held - This agy login holds the credential-change
  * flag; the end that releases it clears this first, so it is released once.
+ * @property {{ owner: string, slot: string, email: string } | null} agy_relogin
  * @property {number} trust_enters - Enter presses sent to the agy workspace
  * trust screen.
  * @property {boolean} logout_sent - The agy `/logout` command went to a pane
@@ -162,6 +166,7 @@ import {
  * @property {(provider: CswapProvider) => boolean} [acquireLock]
  * @property {(provider: CswapProvider) => void} [releaseLock]
  * @property {AgyLoginDeps} [agy]
+ * @property {(provider: LoginProvider) => void} [onLoginDone]
  * @property {(ms: number) => Promise<void>} [sleep]
  * @property {() => string} [randomId]
  * @property {number} [owner_pid] - The pid of the server process that owns
@@ -998,6 +1003,7 @@ export function createAccountLoginManager(options = {}) {
   const owner_pid = options.owner_pid ?? process.pid;
   const tmux_session = loginTmuxSessionName(owner_pid);
   const log = options.log || default_log;
+  const onLoginDone = options.onLoginDone || probeProviderAfterLogin;
 
   /** @type {Map<string, LoginSession>} */
   const sessions = new Map();
@@ -1111,6 +1117,13 @@ export function createAccountLoginManager(options = {}) {
       }
     }, LOGIN_RETAIN_MS);
     drop.unref?.();
+    if (end.state === 'done') {
+      try {
+        onLoginDone(session.provider);
+      } catch {
+        log('could not start provider probe after %s login', session.provider);
+      }
+    }
     return true;
   }
 
@@ -1662,7 +1675,7 @@ export function createAccountLoginManager(options = {}) {
       'remain-on-exit',
       'on'
     ]);
-    if (kept.code !== 0) {
+    if (kept.code !== 0 || !stillRunning(session)) {
       return false;
     }
     const started = await runTmux([
@@ -1767,32 +1780,47 @@ export function createAccountLoginManager(options = {}) {
   async function collectClaudeLogin(session) {
     session.finishing = true;
     clearTimers(session);
-    const captured = await runTmux([
-      'capture-pane',
-      '-p',
-      '-J',
-      '-S',
-      '-',
-      '-t',
-      /** @type {string} */ (session.pane_id)
-    ]);
-    const line = captured.code === 0 ? lastJsonObjectOf(captured.stdout) : null;
-    // An add reuses this window for the second authentication.
-    const closed =
-      session.mode === 'relogin' ? await closeWindow(session) : true;
     /** @type {LoginEnd} */
     let end;
     try {
-      end =
-        session.phase === 'session'
-          ? await settleClaudeSessionLogin(session)
-          : await settleClaudeLogin(line);
+      if (session.phase === 'session') {
+        end = await settleClaudeSessionLogin(session);
+      } else {
+        const captured = await runTmux([
+          'capture-pane',
+          '-p',
+          '-J',
+          '-S',
+          '-',
+          '-t',
+          /** @type {string} */ (session.pane_id)
+        ]);
+        end = await settleClaudeLogin(
+          captured.code === 0 ? lastJsonObjectOf(captured.stdout) : null
+        );
+      }
+      const add_session =
+        session.mode === 'add' && end.result?.outcome === 'added';
+      const relogin_session =
+        session.mode === 'relogin' && session.steps === 'both';
       if (
         session.phase === 'account' &&
-        session.mode === 'add' &&
         end.state === 'done' &&
-        end.result?.outcome === 'added'
+        end.result &&
+        (add_session || relogin_session)
       ) {
+        if (
+          relogin_session &&
+          (end.result.number !== session.number ||
+            end.result.key !== session.pinned_key)
+        ) {
+          await stop(session, {
+            state: 'failed',
+            error: 'identity_mismatch',
+            logged_in_email: end.result.email
+          });
+          return;
+        }
         session.result = end.result;
         session.number = end.result.number;
         session.phase = 'session';
@@ -1817,8 +1845,7 @@ export function createAccountLoginManager(options = {}) {
     } catch {
       end = { state: 'failed', error: 'login_failed' };
     }
-    const cleaned =
-      session.mode === 'add' ? await closeWindow(session) : closed;
+    const cleaned = await closeWindow(session);
     finish(
       session,
       cleaned ? end : { state: 'failed', error: 'cleanup_incomplete' }
@@ -1853,11 +1880,19 @@ export function createAccountLoginManager(options = {}) {
         ? listed.accounts.find(
             (account) =>
               account.number === session.number &&
-              account.key === session.result?.key
+              account.key === (session.result?.key ?? session.pinned_key)
           )
         : undefined;
       return row?.sessionLoginOwn === true
-        ? { state: 'done', result: session.result }
+        ? {
+            state: 'done',
+            result: session.result ?? {
+              outcome: 'updated',
+              key: row.key,
+              email: row.email,
+              number: row.number
+            }
+          }
         : { state: 'failed', error: 'login_incomplete' };
     } finally {
       releaseLock('claude');
@@ -1921,14 +1956,14 @@ export function createAccountLoginManager(options = {}) {
   async function runAgyLogin(session) {
     const agy_auth = resolveBin('agy-auth');
     if (!agy_auth) {
-      finish(session, { state: 'failed', error: 'not_found' });
+      await stop(session, { state: 'failed', error: 'not_found' });
       return;
     }
     const opened = await openLoginWindow(
       `login-agy-${session.id.replace(/[^A-Za-z0-9]/g, '').slice(0, 8)}`
     );
     if (!opened.ok) {
-      finish(session, { state: 'failed', error: opened.error });
+      await stop(session, { state: 'failed', error: opened.error });
       return;
     }
     session.window_id = opened.window_id;
@@ -1945,7 +1980,16 @@ export function createAccountLoginManager(options = {}) {
       return;
     }
     armAgyUrlDeadline(session);
-    later(session, POLL_MS, () => void pollAgy(session));
+    scheduleAgyPoll(session);
+  }
+
+  /** @param {LoginSession} session */
+  function scheduleAgyPoll(session) {
+    later(session, POLL_MS, () => {
+      void pollAgy(session).catch(() =>
+        stop(session, { state: 'failed', error: 'login_failed' })
+      );
+    });
   }
 
   /**
@@ -2024,7 +2068,7 @@ export function createAccountLoginManager(options = {}) {
     }
     if (pane === 'gone') {
       session.window_id = null;
-      finish(session, { state: 'failed', error: 'login_incomplete' });
+      await stop(session, { state: 'failed', error: 'login_incomplete' });
       return;
     }
     if (pane === 'dead') {
@@ -2041,7 +2085,7 @@ export function createAccountLoginManager(options = {}) {
       }
     }
     if (stillRunning(session) && !session.finishing) {
-      later(session, POLL_MS, () => void pollAgy(session));
+      scheduleAgyPoll(session);
     }
   }
 
@@ -2132,6 +2176,9 @@ export function createAccountLoginManager(options = {}) {
    */
   async function collectDeadAgyPane(session) {
     const screen = (await captureLoginPane(session)) ?? '';
+    if (!stillRunning(session)) {
+      return;
+    }
     const header = session.code_sent ? agySignedInOf(screen) : null;
     if (header) {
       await settleAgyLogin(session, header.email);
@@ -2165,35 +2212,170 @@ export function createAccountLoginManager(options = {}) {
     session.finishing = true;
     clearTimers(session);
     if (!(await closeWindow(session))) {
-      finish(session, { state: 'failed', error: 'cleanup_incomplete' });
+      await finishAgy(session, {
+        state: 'failed',
+        error: 'cleanup_incomplete'
+      });
       return;
     }
+    const relogin = session.agy_relogin;
     /** @type {string|null} */
     let error = null;
-    if (session.mode === 'add') {
-      error = await saveAgySlot(email);
-    }
-    releaseAgy(session);
-    agy.invalidate();
     try {
-      await agy.reread();
+      if (relogin && relogin.email.toLowerCase() !== email.toLowerCase()) {
+        error = 'identity_mismatch';
+      } else if (relogin || session.mode === 'add') {
+        error = await saveAgySlot(email, relogin?.slot);
+      }
     } catch {
-      // The next usage read retries; the login itself is complete.
+      error = 'save_failed';
     }
     if (error) {
-      finish(session, { state: 'failed', error, logged_in_email: email });
+      await finishAgy(
+        session,
+        { state: 'failed', error, logged_in_email: email },
+        true
+      );
       return;
     }
-    finish(session, {
-      state: 'done',
-      result: {
-        outcome: session.mode === 'add' ? 'added' : 'updated',
-        key: email,
-        email,
-        number: session.number
+    await finishAgy(
+      session,
+      {
+        state: 'done',
+        result: {
+          outcome: session.mode === 'add' ? 'added' : 'updated',
+          key: relogin?.slot ?? email,
+          email,
+          number: session.number
+        },
+        logged_in_email: email
       },
-      logged_in_email: email
-    });
+      true
+    );
+  }
+
+  /**
+   * @param {LoginSession} session
+   * @param {LoginEnd} end
+   * @param {boolean} [refresh]
+   */
+  async function finishAgy(session, end, refresh = false) {
+    if (session.agy_relogin) {
+      const { owner } = session.agy_relogin;
+      const restored = await restoreAgyCheckpoint(owner);
+      if (!restored.ok) {
+        finish(session, agyRestoreFailure(owner, restored.detail));
+        return;
+      }
+      refresh = true;
+    }
+    releaseAgy(session);
+    if (refresh) {
+      try {
+        agy.invalidate();
+        await agy.reread();
+      } catch {
+        // The next usage read retries; the login itself is complete.
+      }
+    }
+    finish(session, end);
+  }
+
+  /**
+   * @param {LoginSession} session
+   * @param {string|null} expected_key
+   * @param {boolean} active_row
+   * @returns {Promise<LoginEnd|null>}
+   */
+  async function prepareAgyRelogin(session, expected_key, active_row) {
+    /** @type {AgyAuthListWithCheckpoint} */
+    let list;
+    try {
+      list = await agy.list();
+    } catch {
+      list = { ok: false };
+    }
+    if (!list.ok) {
+      // A saved slot may also be named `active`; only the active row can fall back.
+      return active_row
+        ? null
+        : { state: 'failed', error: 'account_list_unavailable' };
+    }
+    const number = /** @type {number} */ (session.number);
+    const target = list.slots[number - 1];
+    if (!target) {
+      // Usage appends a synthetic active row when there is no saved active slot.
+      const has_active = list.slots.some(
+        (slot) => slot.active || slot.name === list.active
+      );
+      if (
+        number === list.slots.length + 1 &&
+        !has_active &&
+        (expected_key === null || expected_key === 'active')
+      ) {
+        return null;
+      }
+      return { state: 'failed', error: 'account_not_found' };
+    }
+    if (expected_key !== null && expected_key !== target.name) {
+      return { state: 'failed', error: 'account_not_found' };
+    }
+    if (target.active || target.name === list.active) {
+      return null;
+    }
+    if (!list.capabilities.restore || target.account === null) {
+      return { state: 'failed', error: 'not_supported' };
+    }
+    const owner = `bdui:${owner_pid}:${session.id}`;
+    try {
+      const result = await runLoginAgyAuth([
+        'checkpoint',
+        '--owner',
+        owner,
+        '--json'
+      ]);
+      const answer = lastJsonObjectOf(result.stdout);
+      if (
+        result.code === 0 &&
+        answer?.ok === true &&
+        answer.checkpoint?.owner === owner
+      ) {
+        session.agy_relogin = {
+          owner,
+          slot: target.name,
+          email: target.account
+        };
+        return null;
+      }
+      if (
+        result.code === 127 ||
+        (answer?.ok === false && typeof answer.error === 'string')
+      ) {
+        return {
+          state: 'failed',
+          error: result.code === 127 ? 'not_found' : answer?.error
+        };
+      }
+    } catch {
+      // A command that stopped without a result can have written its checkpoint.
+    }
+    const restored = await restoreAgyCheckpoint(owner);
+    return restored.ok
+      ? { state: 'failed', error: 'checkpoint_failed' }
+      : agyRestoreFailure(owner, restored.detail);
+  }
+
+  /**
+   * @param {string} owner
+   * @param {string} detail
+   * @returns {LoginEnd}
+   */
+  function agyRestoreFailure(owner, detail) {
+    return {
+      state: 'failed',
+      error: 'restore_failed',
+      message: `agy-auth restore --owner ${owner} · ${detail}`
+    };
   }
 
   /**
@@ -2203,25 +2385,22 @@ export function createAccountLoginManager(options = {}) {
    * lock not yet released) is retried briefly.
    *
    * @param {string} email
+   * @param {string} [slot]
    * @returns {Promise<string|null>} The error, or null once saved.
    */
-  async function saveAgySlot(email) {
+  async function saveAgySlot(email, slot) {
     const agy_auth = resolveBin('agy-auth');
     if (!agy_auth) {
       return 'not_found';
     }
-    /** @type {AgySlotRef[]|null} */
-    let slots = null;
-    try {
-      slots = await agy.slots();
-    } catch {
-      slots = null;
+    if (slot === undefined) {
+      const slots = await agy.slots();
+      if (slots === null) {
+        return 'save_failed';
+      }
+      slot = agySlotNameFor(email, slots);
     }
-    if (slots === null) {
-      return 'save_failed';
-    }
-    const name = agySlotNameFor(email, slots);
-    const args = ['save', name, '--account', email, '--json'];
+    const args = ['save', slot, '--account', email, '--json'];
     for (let attempt = 0; ; attempt += 1) {
       const saved = await run(agy_auth, args, {
         timeout_ms: AGY_SAVE_TIMEOUT_MS
@@ -2312,10 +2491,17 @@ export function createAccountLoginManager(options = {}) {
       } catch {
         clean = false;
       }
-      finish(
-        session,
-        clean ? end : { state: 'failed', error: 'cleanup_incomplete' }
-      );
+      const outcome = clean
+        ? end
+        : /** @type {const} */ ({
+            state: 'failed',
+            error: 'cleanup_incomplete'
+          });
+      if (session.provider === 'agy') {
+        await finishAgy(session, outcome);
+      } else {
+        finish(session, outcome);
+      }
       stopped();
     })();
     return session.stopping;
@@ -2332,7 +2518,7 @@ export function createAccountLoginManager(options = {}) {
   }
 
   /**
-   * @param {{ provider: LoginProvider, mode: LoginMode, number: number|null }} input
+   * @param {{ provider: LoginProvider, mode: LoginMode, number: number|null, steps: ClaudeLoginSteps }} input
    * @returns {LoginSession}
    */
   function newSession(input) {
@@ -2341,7 +2527,8 @@ export function createAccountLoginManager(options = {}) {
       id: randomId(),
       provider: input.provider,
       mode: input.mode,
-      phase: 'account',
+      steps: input.steps,
+      phase: input.steps === 'session' ? 'session' : 'account',
       number: input.number,
       pinned_key: null,
       state: 'starting',
@@ -2364,6 +2551,7 @@ export function createAccountLoginManager(options = {}) {
       window_id: null,
       pane_id: null,
       agy_held: false,
+      agy_relogin: null,
       trust_enters: 0,
       logout_sent: false
     };
@@ -2388,8 +2576,8 @@ export function createAccountLoginManager(options = {}) {
    * the agy credential-change flag (`busy` otherwise) and an agy add needs
    * the `save` capability.
    *
-   * @param {unknown} input - `{ provider, mode, number? }`.
-   * @returns {Promise<{ ok: true, login_id: string } | { ok: false, error: string, login_id?: string }>}
+   * @param {unknown} input - `{ provider, mode, number?, steps?, key? }`.
+   * @returns {Promise<{ ok: true, login_id: string } | { ok: false, error: string, login_id?: string, message?: string }>}
    */
   async function start(input) {
     const body = isRecord(input) ? input : {};
@@ -2407,6 +2595,22 @@ export function createAccountLoginManager(options = {}) {
     }
     /** @type {LoginMode} */
     const mode = body.mode;
+    /** @type {ClaudeLoginSteps} */
+    let steps = 'account';
+    if (
+      provider === 'claude' &&
+      mode === 'relogin' &&
+      body.steps !== undefined
+    ) {
+      if (
+        body.steps !== 'account' &&
+        body.steps !== 'session' &&
+        body.steps !== 'both'
+      ) {
+        return { ok: false, error: 'invalid_steps' };
+      }
+      steps = body.steps;
+    }
     /** @type {number|null} */
     let number = null;
     if (mode === 'relogin') {
@@ -2431,11 +2635,28 @@ export function createAccountLoginManager(options = {}) {
       }
     }
     // Reserved before the first await, so two starts cannot both pass.
-    const session = newSession({ provider, mode, number });
+    const session = newSession({ provider, mode, number, steps });
     session.agy_held = provider === 'agy';
     sessions.set(session.id, session);
     in_progress.set(provider, session);
 
+    if (mode === 'relogin' && provider === 'agy') {
+      session.finishing = true;
+      const failure = await prepareAgyRelogin(
+        session,
+        nonEmptyString(body.key),
+        body.active === true
+      );
+      session.finishing = false;
+      if (failure) {
+        discard(session);
+        return {
+          ok: false,
+          error: failure.error ?? 'checkpoint_failed',
+          ...(failure.message ? { message: failure.message } : {})
+        };
+      }
+    }
     if (mode === 'relogin' && provider !== 'agy') {
       /** @type {AccountListRead} */
       let listed;
@@ -2617,7 +2838,9 @@ export function createAccountLoginManager(options = {}) {
             result: session.result,
             message: session.message
           }
-        : {})
+        : session.error === 'restore_failed'
+          ? { message: session.message }
+          : {})
     };
   }
 
@@ -2669,31 +2892,45 @@ export function createAccountLoginManager(options = {}) {
       return 0;
     }
 
+    const result = await restoreAgyCheckpoint(owner);
+    if (!result.ok && result.detail !== 'not_found') {
+      log('startup agy restore failed (%s)', result.detail);
+    }
+    return result.ok && result.restored ? 1 : 0;
+  }
+
+  /**
+   * @param {string} owner
+   * @returns {Promise<{ ok: true, restored: boolean } | { ok: false, detail: string }>}
+   */
+  async function restoreAgyCheckpoint(owner) {
     for (let attempt = 0; ; attempt += 1) {
-      const response = await agy.restore(owner);
-      if (response.code === 0) {
+      try {
+        const response = await agy.restore(owner);
         const result = lastJsonObjectOf(response.stdout);
-        if (result?.ok === true) {
+        if (response.code === 0 && result?.ok === true) {
           const { restored } = result;
-          if (restored === null) {
-            return 0;
-          }
           if (
-            isRecord(restored) &&
-            typeof restored.slot === 'string' &&
-            typeof restored.account === 'string'
+            restored === null ||
+            (isRecord(restored) &&
+              typeof restored.slot === 'string' &&
+              typeof restored.account === 'string')
           ) {
-            return 1;
+            return { ok: true, restored: restored !== null };
           }
         }
-      }
-      if (response.code !== AGY_BUSY_STATUS || attempt >= LOCK_RETRY_LIMIT) {
-        if (response.code !== 127) {
-          log('startup agy restore failed (exit %d)', response.code);
+        if (response.code !== AGY_BUSY_STATUS || attempt >= LOCK_RETRY_LIMIT) {
+          const error = nonEmptyString(result?.error);
+          const stage = nonEmptyString(result?.stage);
+          const detail =
+            error ??
+            (response.code === 127 ? 'not_found' : `exit ${response.code}`);
+          return { ok: false, detail: stage ? `${detail} (${stage})` : detail };
         }
-        return 0;
+        await sleep(LOCK_RETRY_MS);
+      } catch {
+        return { ok: false, detail: 'restore_unavailable' };
       }
-      await sleep(LOCK_RETRY_MS);
     }
   }
 
@@ -2853,6 +3090,7 @@ const ERROR_STATUS = {
   invalid_provider: 400,
   invalid_mode: 400,
   invalid_number: 400,
+  invalid_steps: 400,
   invalid_code: 400,
   code_not_supported: 400,
   login_not_found: 404,
@@ -2860,6 +3098,9 @@ const ERROR_STATUS = {
   login_in_flight: 409,
   busy: 409,
   not_supported: 409,
+  active_unsaved: 409,
+  not_signed_in: 409,
+  restore_pending: 409,
   code_already_sent: 409,
   not_awaiting_code: 409,
   login_finishing: 409,

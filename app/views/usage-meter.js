@@ -14,8 +14,9 @@ import { showToast } from '../utils/toast.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
- * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null }} UsageAccount
- * @typedef {{ save: boolean, switch: boolean, remove: boolean }} AccountCapabilities
+ * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean }} UsageAccount
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean }} AccountCapabilities
+ * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ available: boolean, windows: UsageWindow[], ageSeconds: number | null, accounts: UsageAccount[], receivedAtMs: number, held: boolean, capabilities: AccountCapabilities | null }} ProviderSnapshot
  * @typedef {{ key: string, label: string, endpoint: string, switch_endpoint: string, remove_endpoint: string, login_tools: string }} ProviderDescriptor
  * @typedef {{ number: number, key: string, name: string }} RemoveTarget
@@ -100,6 +101,9 @@ const LOGIN_FAILURE_TEXT = {
   invalid_output: '로그인 도구의 출력을 읽지 못함',
   login_not_found: '로그인 세션이 이미 끝남',
   busy: 'agy 실행·대화 창이 있거나 계정 변경 중 — 끝난 뒤 다시 시도',
+  active_unsaved: '먼저 현재 활성 agy 계정을 저장하세요',
+  not_signed_in: '먼저 현재 활성 agy 계정에 로그인하세요',
+  checkpoint_failed: '현재 활성 agy 계정의 복귀 기록을 만들지 못함',
   save_failed: '로그인한 계정을 슬롯으로 저장하지 못함',
   not_supported: '이 도구는 아직 계정 추가를 지원하지 않음'
 };
@@ -159,6 +163,12 @@ export function loginFailureText(provider, body) {
   if (code === 'not_found') {
     return `로그인 실패 — 도구를 찾지 못함 (${provider.login_tools})`;
   }
+  if (code === 'restore_failed') {
+    return `원래 agy 계정으로 복귀하지 못함${message === null ? '' : ` — ${message}`}`;
+  }
+  if (code === 'restore_pending') {
+    return AGY_RESTORE_PENDING_TEXT;
+  }
   if (code === 'login_failed') {
     const hint =
       provider.key === 'codex'
@@ -197,6 +207,13 @@ function loginEndMessage(provider, status, name) {
   if (status.state === 'done') {
     const added = status.result?.outcome === 'added';
     return { kind: 'ok', text: `${added ? '추가됨' : '로그인됨'} — ${name}` };
+  }
+  if (
+    status.phase === 'session' &&
+    status.result?.outcome === 'updated' &&
+    status.message
+  ) {
+    return { kind: 'warn', text: status.message };
   }
   if (status.state === 'cancelled') {
     return { kind: 'warn', text: '로그인 취소됨' };
@@ -552,7 +569,8 @@ function normalizeCapabilities(input) {
   return {
     save: capabilities.save === true,
     switch: capabilities.switch === true,
-    remove: capabilities.remove === true
+    remove: capabilities.remove === true,
+    restore: capabilities.restore === true
   };
 }
 
@@ -636,7 +654,8 @@ function normalizeAccountRow(input) {
       typeof row.ageSeconds === 'number' && Number.isFinite(row.ageSeconds)
         ? row.ageSeconds
         : null,
-    loginExpiresAt: loginExpiresAtOf(row.loginExpiresAt)
+    loginExpiresAt: loginExpiresAtOf(row.loginExpiresAt),
+    loginHeld: row.loginHeld === true
   };
 }
 
@@ -1650,8 +1669,9 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {ProviderDescriptor} provider
    * @param {'relogin' | 'add'} mode
    * @param {number | null} account_number
+   * @param {{ steps?: ClaudeReloginSteps, key?: string, active?: true }} [options]
    */
-  async function startLogin(provider, mode, account_number) {
+  async function startLogin(provider, mode, account_number, options = {}) {
     if (login_panels.has(provider.key)) {
       return;
     }
@@ -1681,7 +1701,8 @@ export function createUsageMeter(mount_element, options = {}) {
     const body = await postJson('/api/account-login', {
       provider: provider.key,
       mode,
-      ...(account_number === null ? {} : { number: account_number })
+      ...(account_number === null ? {} : { number: account_number }),
+      ...options
     });
     if (destroyed || login_panels.get(provider.key) !== panel) {
       return;
@@ -2202,13 +2223,20 @@ export function createUsageMeter(mount_element, options = {}) {
    *
    * @param {ProviderDescriptor} provider
    * @param {UsageAccount} account
+   * @param {ClaudeReloginSteps} [steps]
    */
-  function reloginButtonTemplate(provider, account) {
+  function reloginButtonTemplate(provider, account, steps) {
     return html`<button
       type="button"
       class="op-btn op-btn--primary usage-meter__relogin"
       ?disabled=${login_panels.has(provider.key)}
-      @click=${() => void startLogin(provider, 'relogin', account.number)}
+      @click=${() =>
+        void startLogin(provider, 'relogin', account.number, {
+          ...(steps === undefined ? {} : { steps }),
+          ...(provider.key === 'agy'
+            ? { key: account.key, ...(account.active ? { active: true } : {}) }
+            : {})
+        })}
     >
       재로그인
     </button>`;
@@ -2235,15 +2263,22 @@ export function createUsageMeter(mount_element, options = {}) {
     const provider_switching = switching_number !== undefined;
     const row_switching = switching_number === account.number;
     const needs_relogin = RELOGIN_STATUSES.includes(account.status);
+    const managing = manage_providers.has(provider.key);
+    const agy = provider.key === 'agy';
+    const managed_relogin =
+      managing &&
+      (!agy || account.active || snapshot.capabilities?.restore === true);
+    const remove = managing && canDo(snapshot, 'remove');
+    const login_held = !agy && account.loginHeld;
+    const standing_relogin = agy && account.active && !managed_relogin;
+    const status_relogin =
+      !managed_relogin &&
+      !login_held &&
+      !standing_relogin &&
+      (!agy || account.active);
     const expiry_notice = is_ok
       ? loginExpiryNotice(account.loginExpiresAt, now_ms)
       : null;
-    // agy has one live login, so its active row always offers a re-login.
-    const standing_relogin =
-      provider.key === 'agy' &&
-      account.active &&
-      !needs_relogin &&
-      expiry_notice === null;
     /** @type {string[]} */
     const classes = ['usage-meter__account'];
     if (account.active) {
@@ -2291,9 +2326,31 @@ export function createUsageMeter(mount_element, options = {}) {
               ${row_switching ? '전환 중…' : '전환'}
             </button>`}
       </div>
-      ${manage_providers.has(provider.key) && canDo(snapshot, 'remove')
+      ${managed_relogin || remove
         ? html`<div class="usage-meter__account-ops">
-            ${removeControlTemplate(provider, account, message)}
+            ${managed_relogin
+              ? reloginButtonTemplate(
+                  provider,
+                  account,
+                  provider.key === 'claude' ? 'both' : undefined
+                )
+              : ''}
+            ${remove ? removeControlTemplate(provider, account, message) : ''}
+          </div>`
+        : ''}
+      ${login_held
+        ? html`<div class="usage-meter__account-state">
+            <span
+              class="usage-meter__account-status usage-meter__account-status--login-held"
+              >로그인 풀림</span
+            >
+            ${managed_relogin
+              ? ''
+              : reloginButtonTemplate(
+                  provider,
+                  account,
+                  provider.key === 'claude' ? 'session' : undefined
+                )}
           </div>`
         : ''}
       ${is_ok
@@ -2306,7 +2363,9 @@ export function createUsageMeter(mount_element, options = {}) {
             <span class="usage-meter__account-status"
               >${statusText(account.status)}</span
             >
-            ${needs_relogin ? reloginButtonTemplate(provider, account) : ''}
+            ${needs_relogin && status_relogin
+              ? reloginButtonTemplate(provider, account)
+              : ''}
           </div>`}
       ${expiry_notice === null
         ? ''
@@ -2314,7 +2373,7 @@ export function createUsageMeter(mount_element, options = {}) {
             class="usage-meter__account-state usage-meter__login-expiry"
           >
             <span class="usage-meter__account-status">${expiry_notice}</span>
-            ${reloginButtonTemplate(provider, account)}
+            ${status_relogin ? reloginButtonTemplate(provider, account) : ''}
           </div>`}
       ${message === undefined
         ? ''
@@ -2360,7 +2419,7 @@ export function createUsageMeter(mount_element, options = {}) {
                 ? provider.label
                 : `#${panel.number}`
               : accountDisplayName(accounts, target_row.key, target_row.email)
-          }`;
+          }${panel.phase === 'session' ? ' · 세션 로그인' : ''}`;
     const awaiting = panel.state === 'awaiting_user' && panel.url !== null;
     const link = awaiting
       ? html`<a
@@ -2486,7 +2545,7 @@ export function createUsageMeter(mount_element, options = {}) {
                 + 계정 추가
               </button>`
             : ''}
-          ${canDo(snapshot, 'remove')
+          ${canDo(snapshot, 'remove') || snapshot.capabilities?.restore === true
             ? html`<button
                 type="button"
                 class=${`op-btn usage-meter__manage${managing ? ' is-active' : ''}`}

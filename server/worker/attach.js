@@ -4124,6 +4124,19 @@ export async function probeProviderNow(workspace_root, input) {
   return { ok: true, armed: fired.armed };
 }
 
+/** @param {string} runner */
+export function probeProviderAfterLogin(runner) {
+  for (const [workspace, attachment] of ATTACHMENTS) {
+    if (
+      attachment.providerHealth &&
+      attachment.runtime.queueStore.snapshot(workspace).provider_hold[runner]
+    ) {
+      attachment.providerHealth.probeNow(runner);
+      return;
+    }
+  }
+}
+
 /**
  * Acknowledge one FAILED RepoOperation row (UI-q0uy §4.6-2). The row stays
  * failed and auditable; only the 해결 필요 tally and its action buttons drop it.

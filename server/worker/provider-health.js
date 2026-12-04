@@ -1587,6 +1587,7 @@ export function createProviderHealth(deps) {
                   Math.max(rejected_at, resets_at + usageResetGraceMs())
                 );
           updateTarget(live_target.target_id, {
+            detail: 'usage_limit',
             resets_at,
             rearm_count: live_target.rearm_count + 1,
             last_error: result.error,
@@ -1671,12 +1672,16 @@ export function createProviderHealth(deps) {
     if (live_target.kind === 'usage_limit') {
       if (result.outage?.detail === 'usage_limit') {
         updateTarget(live_target.target_id, {
+          detail: 'usage_limit',
           resets_at: result.outage.resets_at,
           rearm_count: live_target.rearm_count + 1,
           last_error: result.error
         });
       } else {
         updateTarget(live_target.target_id, {
+          ...(result.outage?.detail === 'credential'
+            ? { detail: 'credential' }
+            : {}),
           last_error: result.error,
           rearm_count: live_target.rearm_count + 1
         });

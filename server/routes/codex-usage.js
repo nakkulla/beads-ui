@@ -1,9 +1,11 @@
 /**
  * @import { Request, RequestHandler, Response } from 'express'
+ * @import { ReadProviderHolds } from './claude-usage.js'
  */
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { withLoginHolds } from './claude-usage.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
@@ -746,7 +748,7 @@ export async function listAccountsFresh(options = {}) {
 /**
  * Create the fail-quiet Codex usage route handler.
  *
- * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number }} [options]
+ * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number, readProviderHolds?: ReadProviderHolds }} [options]
  * @returns {RequestHandler}
  */
 export function createCodexUsageHandler(options = {}) {
@@ -762,7 +764,9 @@ export function createCodexUsageHandler(options = {}) {
     const payload = withCurrentAge(cached_or_fresh, now);
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
-    res.status(200).send(payload);
+    res
+      .status(200)
+      .send(await withLoginHolds(payload, 'codex', options.readProviderHolds));
   }
 
   return handler;

@@ -1934,6 +1934,27 @@ describe('wait judgment prerequisites', () => {
 });
 
 describe('wait judgment holds and manual waits', () => {
+  test.each(['usage_limit', 'outage'])(
+    'asks for relogin on a credential hold of kind %s',
+    (kind) => {
+      const queue = provider({
+        kind,
+        detail: 'credential',
+        resets_at: NOW - 10 * MINUTE
+      });
+
+      const [hold] = run({ queue }).wait_reasons;
+
+      expect(hold).toMatchObject({
+        headline: 'codex abcdefgh 로그인 풀림 · 재로그인 필요',
+        release: '사용량 [관리]에서 재로그인 뒤 자동 프로브',
+        verdict: 'normal',
+        actions: [expect.objectContaining({ op: 'probe_now' })]
+      });
+      expect(hold).not.toHaveProperty('resets_at');
+    }
+  );
+
   test('offers a probe for a paused provider outage attempt', () => {
     const result = run({ queue: provider() });
 
@@ -1950,6 +1971,21 @@ describe('wait judgment holds and manual waits', () => {
         ]
       }
     ]);
+  });
+
+  test('flags a stalled probe on a credential outage', () => {
+    const queue = provider({
+      kind: 'outage',
+      detail: 'credential',
+      next_probe_at: NOW - 5 * MINUTE
+    });
+
+    const [hold] = run({ queue }).wait_reasons;
+
+    expect(hold).toMatchObject({
+      verdict: 'overdue',
+      verdict_reason: { code: 'probe_stalled' }
+    });
   });
 
   test.each([

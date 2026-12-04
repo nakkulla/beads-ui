@@ -1226,7 +1226,9 @@ export function judgeWaitReasons(input) {
         ) {
           continue;
         }
+        const credential = target.detail === 'credential';
         const outage = target.kind === 'outage';
+        const limited = !credential && !outage;
         const account = input.account_catalog?.[target.account];
         const alias =
           line(account?.alias || account?.email) ||
@@ -1243,18 +1245,29 @@ export function judgeWaitReasons(input) {
         // A delegated leaf's bridge names a spent workspace credit pool
         // (UI-3ozw); a usage window does not apply to it.
         const credits = target.limit_kind === 'workspace_credits';
-        const headline = outage
-          ? `${runner} 공급자 장애${target.detail ? ` · ${line(target.detail)}` : ''}`
-          : [
-              runner,
-              `${alias}${plan ? `(${plan})` : ''}`,
-              ...(credits ? ['크레딧 소진'] : [window, '한도 초과'])
-            ]
-              .filter(Boolean)
-              .join(' ');
-        const release = outage
-          ? `${next_at === undefined ? '' : `${localClock(next_at)}에 `}자동 프로브 (상한 없음, ADR UI-o5ll)`
-          : `리셋 ${resets_at === undefined ? '미상' : localClock(resets_at)} 뒤 자동 프로브 (상한 없음)`;
+        const account_label = `${alias}${plan ? `(${plan})` : ''}`;
+        /** @type {string} */
+        let headline;
+        /** @type {string} */
+        let release;
+        if (credential) {
+          headline = [runner, account_label, '로그인 풀림 · 재로그인 필요']
+            .filter(Boolean)
+            .join(' ');
+          release = '사용량 [관리]에서 재로그인 뒤 자동 프로브';
+        } else if (outage) {
+          headline = `${runner} 공급자 장애${target.detail ? ` · ${line(target.detail)}` : ''}`;
+          release = `${next_at === undefined ? '' : `${localClock(next_at)}에 `}자동 프로브 (상한 없음, ADR UI-o5ll)`;
+        } else {
+          headline = [
+            runner,
+            account_label,
+            ...(credits ? ['크레딧 소진'] : [window, '한도 초과'])
+          ]
+            .filter(Boolean)
+            .join(' ');
+          release = `리셋 ${resets_at === undefined ? '미상' : localClock(resets_at)} 뒤 자동 프로브 (상한 없음)`;
+        }
         const result = reason(
           'provider_hold',
           bead_id,
@@ -1265,7 +1278,7 @@ export function judgeWaitReasons(input) {
         addClocks(result, {
           since: hold.since,
           next_check_at: next_at,
-          ...(!outage ? { resets_at } : {})
+          ...(limited ? { resets_at } : {})
         });
         result.actions.push({
           op: 'probe_now',
@@ -1275,7 +1288,7 @@ export function judgeWaitReasons(input) {
         if (outage && elapsed(next_at, WAIT_THRESHOLDS.grace_ms, now)) {
           judge(result, 'overdue', 'probe_stalled');
         }
-        if (!outage && elapsed(resets_at, WAIT_THRESHOLDS.grace_ms, now)) {
+        if (limited && elapsed(resets_at, WAIT_THRESHOLDS.grace_ms, now)) {
           judge(result, 'overdue', 'reset_passed');
         }
         wait_reasons.push(result);

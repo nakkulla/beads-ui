@@ -97,14 +97,16 @@ function listSnapshot(accounts, active_account_key = 'account-1') {
 /**
  * @param {() => Promise<{ code: number, stdout: string, stderr: string }>} runCodexAuth
  * @param {() => number} [now]
+ * @param {() => Record<string, { targets: { account: string, detail: string }[] }>} [readProviderHolds]
  */
-async function requestUsage(runCodexAuth, now) {
+async function requestUsage(runCodexAuth, now, readProviderHolds) {
   const app = express();
   app.get(
     '/api/codex-usage',
     createCodexUsageHandler({
       runCodexAuth,
-      now: now || (() => 1_786_334_400_000)
+      now: now || (() => 1_786_334_400_000),
+      readProviderHolds
     })
   );
   const server = createServer(app);
@@ -128,6 +130,58 @@ async function requestUsage(runCodexAuth, now) {
     await new Promise((resolve) => server.close(() => resolve(undefined)));
   }
 }
+
+test('overlays current Codex credential holds on a cached usage response', async () => {
+  const accounts = [
+    accountRow(),
+    accountRow({
+      number: 2,
+      active: false,
+      account_key: 'account-2',
+      email: 'second@example.com'
+    })
+  ];
+  const run = vi.fn(async () => ({
+    code: 0,
+    stdout: JSON.stringify(listSnapshot(accounts)),
+    stderr: ''
+  }));
+  const targets = [
+    { account: 'account-1', detail: 'credential' },
+    { account: 'second@example.com', detail: 'usage_limit' }
+  ];
+  const readProviderHolds = () => ({ codex: { targets } });
+
+  const held = await requestUsage(run, undefined, readProviderHolds);
+  targets.shift();
+  const cleared = await requestUsage(run, undefined, readProviderHolds);
+
+  expect(
+    held.body.accounts.map((/** @type {any} */ row) => row.loginHeld)
+  ).toEqual([true, undefined]);
+  expect(
+    cleared.body.accounts.map((/** @type {any} */ row) => row.loginHeld)
+  ).toEqual([undefined, undefined]);
+  expect(held.body.accounts[0].windows).toEqual(
+    cleared.body.accounts[0].windows
+  );
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('serves Codex usage when the credential hold store cannot be read', async () => {
+  const accounts = [accountRow()];
+  const run = async () => ({
+    code: 0,
+    stdout: JSON.stringify(listSnapshot(accounts)),
+    stderr: ''
+  });
+
+  const response = await requestUsage(run, undefined, () => {
+    throw new Error('hold store unavailable');
+  });
+
+  expect(response.body.accounts[0]).not.toHaveProperty('loginHeld');
+});
 
 /**
  * @param {(child: TestChild) => void} finish

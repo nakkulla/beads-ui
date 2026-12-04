@@ -810,7 +810,12 @@ a {
   font-size: var(--fs-chip);
 }
 
-/* [관리]가 켜진 동안의 줄 조작: [삭제] 또는 활성 줄의 흐린 안내. */
+.usage-meter__account-status--login-held {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* [관리]를 켠 동안 각 계정의 재로그인과 삭제 조작을 모은다. */
 .usage-meter__account-ops {
   display: flex;
   flex-wrap: wrap;
