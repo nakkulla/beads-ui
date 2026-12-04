@@ -59,6 +59,8 @@ Worker가 에이전트 세션에 넣는 글을 dotfiles가 정한 공통 틀(dot
 - beads-ui는 dotfiles 계약을 실행 때 읽지 않고 필요한 부분을 복제한다. 설치된 스킬의 참고 문서가 있는지 보는 일은 시도 사실 카드가 이미 한다 — docs/adr/UI-jlov-dotfiles-contract-and-checker-consumption.md:27, server/worker/attempt-facts.js:363
 - 머지 뒤 배포 스크립트가 서비스를 재시작하고 상태 주소를 확인한다 — repo-ops/script/deploy:249, repo-ops/script/deploy:261
 - dotfiles가 정한 새 블록의 모양: Worker 대화 블록은 첫 줄, 사실 네 줄, 절차 문서 줄, 마무리 전 금지 문단, 결과 줄 다섯 종류의 형태다. 스펙 작성 대화 블록은 첫 줄, 사실 칸, 절차 문서 줄, `금지:` 한 줄이다. 경로 칸은 셋 모두 `<이 파일의 설치 경로>`다 — dotfiles `docs/superpowers/specs/2026-12-04-agent-handoff-text-common-frame-design.md` 5절, dotfiles `docs/superpowers/specs/2026-12-04-spec-authoring-entry-block-split-design.md` 3절
+- dotfiles 선행 둘이 착지했다(`dotfiles-m3fc4` PR 766, `dotfiles-wfr32` PR 768). dotfiles `main`의 세 블록은 Worker 대화 2,278바이트, 선행 스펙 작성 대화 710바이트, 후속 611바이트다. 스펙 작성 대화 블록의 절차 문서 줄은 소절 머리 이름(`### 선행 스펙 작성 대화 절차`, `### 후속 스펙 작성 대화 절차`)을 글자 그대로 담아 채울 칸이 경로 하나뿐이고, 첫 줄과 사실 칸의 이름·순서, `금지:` 줄은 옛 블록과 같다. 세 블록의 첫 줄은 이미 "이 창이나"로 적혀 있다 — dotfiles `src/shared/skills/flow/workflow/references/worker-conversation-entry.md`, dotfiles `src/shared/skills/flow/workflow/references/spec-authoring-conversation.md`(dotfiles `2d71ef11`)
+- `server/worker/spec-authoring.cross-runtime.test.js`에서 dotfiles 체크아웃의 글과 사본을 직접 대조하던 테스트는 없어졌고(UI-3cyl4), 그 파일에 남은 사본 단언은 후속 블록의 해시 고정 하나다 — server/worker/spec-authoring.cross-runtime.test.js:73, server/worker/spec-authoring.cross-runtime.test.js:76
 - 세션 레인 실행은 무인 모드 절 대신 세션 레인 블록을 받고 가드 계약과 수명 문단을 받지 않는다. 리뷰 실행은 무인 모드 절, 수명 문단, 리뷰 블록만 받는다. route와 스펙 금지 항목은 무인 모드 절의 한 항목이라 세션 레인 실행에는 없고 리뷰 실행에는 있다 — server/worker/runner/preamble.js:50, server/worker/runner/preamble.js:540, server/worker/runner/preamble.js:550, server/worker/runner/preamble.js:577
 - 스펙 작성 대화 사본의 크기는 선행 3,617바이트, 후속 2,014바이트다 — `node -e`로 `SPEC_AUTHORING_ENTRY_BLOCK`과 `FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK`을 불러 잰 값(2026-12-04)
 - 작업 프롬프트는 한 줄이다. 스테일 재검토, 재개, 충돌 해소, 검증 수리, 실패 재개 프롬프트는 함수마다 관찰한 값과 할 일을 적는다 — server/worker/runner/preamble.js:482, server/worker/scheduler.js:744, server/worker/scheduler.js:778, server/worker/scheduler.js:19675, server/worker/scheduler.js:22156, server/worker/scheduler.js:24876, server/worker/scheduler.js:25394
@@ -125,7 +127,7 @@ Worker가 에이전트 세션에 넣는 글을 dotfiles가 정한 공통 틀(dot
 - 여는 런타임의 설치본에 그 파일이 없으면 다른 런타임의 설치본을 차례로 본다(같은 dotfiles 원본에서 설치된다). 어느 곳에도 없으면 경로 대신 "workflow 스킬의 `references/<파일 이름>`"이라고 채운다. 세션이 자기 스킬 폴더에서 찾을 수 있는 이름이다.
 - Worker 대화 블록의 채우기는 정한 칸만 바꾸므로 새 칸을 그 목록에 더한다. 스펙 작성 대화 둘의 채우기는 칸 표에 새 칸을 더한다. 세 채우기 함수가 런타임을 받는다.
 
-착지 순서: 이 스펙은 `dotfiles-m3fc4`와 `dotfiles-wfr32`가 착지한 뒤에 구현한다(`blocks`). 사본은 그때 dotfiles `main`의 세 블록을 글자 그대로 옮긴다. 다만 "이 tmux 창이나"를 "이 창이나"로 읽는 지금의 고침(UI-7q3m3)이 새 블록에도 필요한지는 옮길 때 대조해 그대로 따른다.
+착지 순서: 이 스펙은 `dotfiles-m3fc4`와 `dotfiles-wfr32`가 착지한 뒤에 구현한다(`blocks`). 사본은 그때 dotfiles `main`의 세 블록을 글자 그대로 옮긴다. "이 tmux 창이나"를 "이 창이나"로 읽는 지금의 고침(UI-7q3m3)은 새 블록이 이미 담고 있어 따로 옮길 것이 없다(2절).
 
 수용 기준:
 
