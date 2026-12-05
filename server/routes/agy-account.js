@@ -13,6 +13,8 @@
  * @import { Request, RequestHandler, Response } from 'express'
  * @import { AgyAuthList } from './agy-usage.js'
  */
+import { activeLoginReturnStore } from '../active-login-return-store.js';
+import { probeProviderAfterLogin } from '../worker/attach.js';
 import {
   listAgyAccounts,
   runAgyCredentialChange,
@@ -59,11 +61,13 @@ function answer(res, result) {
 /**
  * Switch the live agy login to the slot the row number and key name.
  *
- * @param {{ listAccounts?: () => Promise<AgyAuthList>, runSwitch?: (name: string) => Promise<AgyChangeResult>, change?: AgyChange }} [options]
+ * @param {{ listAccounts?: () => Promise<AgyAuthList>, runSwitch?: (name: string) => Promise<AgyChangeResult>, clearDeparture?:()=>void,change?: AgyChange }} [options]
  * @returns {RequestHandler}
  */
 export function createAgySwitchHandler(options = {}) {
   const listAccounts = options.listAccounts || (() => listAgyAccounts());
+  const clearDeparture =
+    options.clearDeparture ?? (() => activeLoginReturnStore().clear('agy'));
   const runSwitch =
     options.runSwitch || ((/** @type {string} */ name) => runAgySwitch(name));
   const change = options.change || ((action) => runAgyCredentialChange(action));
@@ -96,7 +100,17 @@ export function createAgySwitchHandler(options = {}) {
       answer(res, { ok: false, error: 'account_changed' });
       return;
     }
-    answer(res, await change(() => runSwitch(slot.name)));
+    const result = await change(async () => {
+      const switched = await runSwitch(slot.name);
+      if (switched.ok) {
+        clearDeparture();
+      }
+      return switched;
+    });
+    if (result.ok) {
+      probeProviderAfterLogin('agy');
+    }
+    answer(res, result);
   }
 
   return handler;

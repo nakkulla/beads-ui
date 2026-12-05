@@ -1,0 +1,495 @@
+/**
+ * A saved slot's model observations authorize only that slot generation.
+ *
+ * @import { AgyAuthListWithCheckpoint, AgyAuthSlot } from '../routes/agy-usage.js'
+ * @import { ActiveSwitchSettings } from '../limit-policy-settings.js'
+ * @import { DepartureStore } from '../active-login-return-store.js'
+ * @import { AgyUsageWindow } from './agy-model-list.js'
+ * @typedef {'switched'|'deferred'|'none'} SwitchVerdict
+ * @typedef {{ok:boolean,error?:string,active?:unknown,account?:unknown,usage?:unknown}} SwitchResult
+ */
+import { activeLoginReturnStore } from '../active-login-return-store.js';
+import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
+import {
+  listAgyAccounts,
+  runAgyCredentialChange,
+  runAgySwitch
+} from '../routes/agy-usage.js';
+import {
+  activeAgySlot,
+  agyEmail,
+  agyModelList,
+  agySlotKey,
+  agyUsageBuckets
+} from './agy-model-list.js';
+
+/**
+ * @param {unknown} buckets
+ * @returns {AgyUsageWindow[]}
+ */
+export function agyPolicyWindows(buckets) {
+  if (!Array.isArray(buckets)) {
+    return [];
+  }
+  /** @type {AgyUsageWindow[]} */
+  const windows = [];
+  for (const bucket of buckets) {
+    if (!bucket || !['5h', 'weekly'].includes(bucket.window)) {
+      continue;
+    }
+    const gemini = bucket.group === 'Gemini Models';
+    if (!gemini && !/claude|gpt/i.test(bucket.group)) {
+      continue;
+    }
+    const reset = Date.parse(bucket.reset_time);
+    const resetsAt = reset > 0 ? new Date(reset).toISOString() : null;
+    const fraction =
+      bucket.remaining_fraction ?? (resetsAt ? 0 : reset === 0 ? 1 : null);
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction)) {
+      return [];
+    }
+    const key = bucket.window === 'weekly' ? '7d' : '5h';
+    windows.push({
+      key: gemini ? key : 'Claude·GPT ' + key,
+      pct: 100 - fraction * 100,
+      resetsAt
+    });
+  }
+  return windows;
+}
+
+/**
+ * @param {AgyUsageWindow[]} windows
+ * @param {number|null} threshold
+ */
+function hasRoom(windows, threshold) {
+  return (
+    windows.some((w) => w.key === '5h' || w.key === '7d') &&
+    windows.every((w) => w.pct < (threshold ?? 100))
+  );
+}
+
+/**
+ * Choose a standby account from the user's order without changing credentials.
+ *
+ * @param {{settings:ActiveSwitchSettings,from:string,model:string,triggered:AgyUsageWindow[],slots:AgyAuthSlot[],reserved_default:string|null, supports:(slot:AgyAuthSlot,id:string)=>boolean}} input
+ */
+export function selectAgyCandidate({
+  settings,
+  from,
+  model,
+  triggered,
+  slots,
+  reserved_default,
+  supports
+}) {
+  if (
+    !settings.auto_switch ||
+    !triggered.length ||
+    (settings.default_account !== from && !settings.accounts.includes(from))
+  ) {
+    return undefined;
+  }
+  for (const email of settings.accounts) {
+    if (email === from || email === reserved_default) {
+      continue;
+    }
+    const slot = slots.find((row) => agyEmail(row.account) === email);
+    if (
+      slot &&
+      slot.usage_at &&
+      agySlotKey(slot) &&
+      supports(slot, model) &&
+      hasRoom(agyPolicyWindows(slot.usage), settings.preempt_pct)
+    ) {
+      return slot;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * @param {{
+ * settings: () => ActiveSwitchSettings, departures: Pick<DepartureStore,'get'|'set'|'clear'>,
+ * list: () => Promise<AgyAuthListWithCheckpoint>,
+ * switchTo: (name:string) => Promise<SwitchResult>,
+ * change: (action:()=>Promise<SwitchResult>) => Promise<SwitchResult>,
+ * supports: (slot:AgyAuthSlot,id:string)=>boolean,
+ * observedAt?: (slot:AgyAuthSlot)=>number|null,
+ * identified?:()=>boolean,
+ * isSource?: (slot:AgyAuthSlot)=>boolean,
+ * verify: (slot:AgyAuthSlot, ids:string[], threshold:number|null)=>Promise<boolean>,
+ * now: ()=>number, log?: (message:string)=>void
+ * }} deps
+ */
+export function createAgyActiveAccount(deps) {
+  const { departures } = deps;
+  /** @type {Map<string,string>} */
+  const rejected = new Map();
+  /** @type {{slot:string,ids:string[]}|null} */
+  let pending = null;
+
+  /**
+   * @param {AgyAuthSlot} slot
+   * @param {string} model
+   */
+  function observation(slot, model) {
+    return {
+      key: JSON.stringify([agySlotKey(slot), model]),
+      stamp: JSON.stringify([slot.usage_at, deps.observedAt?.(slot)])
+    };
+  }
+
+  /**
+   * @param {string|null} model
+   * @param {AgyUsageWindow[]} windows
+   * @param {()=>boolean} [busy]
+   * @param {string|null} [source_key]
+   * @returns {Promise<SwitchVerdict>}
+   */
+  async function decide(model, windows, busy = () => false, source_key) {
+    const settings = deps.settings();
+    let record = departures.get('agy');
+    if (
+      record &&
+      (!settings.auto_switch ||
+        settings.default_account !== record.default_account)
+    ) {
+      departures.clear('agy');
+      record = null;
+    }
+    if (!settings.auto_switch) {
+      pending = null;
+      return 'none';
+    }
+    if (!record && !pending && (!model || !settings.accounts.length)) {
+      return 'none';
+    }
+    const list = await deps.list();
+    if (!list.ok) {
+      return record || pending || deps.identified?.() ? 'deferred' : 'none';
+    }
+    if (!list.capabilities.switch) {
+      return 'none';
+    }
+    if (list.checkpoint) {
+      return 'deferred';
+    }
+    const from = activeAgySlot(list);
+    const from_key = agySlotKey(from);
+    if (source_key !== undefined && source_key !== from_key) {
+      return 'deferred';
+    }
+    const email = agyEmail(from?.account);
+    const home = list.slots.find(
+      (slot) => agyEmail(slot.account) === settings.default_account
+    );
+    if (
+      record &&
+      (record.to_account !== email ||
+        record.to_slot !== from?.name ||
+        record.to_saved_at !== from?.saved_at ||
+        !home ||
+        home.name !== record.default_slot ||
+        home.saved_at !== record.default_saved_at)
+    ) {
+      departures.clear('agy');
+      record = null;
+    }
+    if (!from || !from_key || !email) {
+      pending = null;
+      return 'none';
+    }
+    let waiting = false;
+    if (pending) {
+      waiting =
+        pending.slot === from_key &&
+        !(await deps.verify(
+          from,
+          model ? [model] : pending.ids,
+          settings.preempt_pct
+        ));
+      if (!waiting) {
+        pending = null;
+      }
+    }
+    if (deps.isSource && model && !deps.isSource(from)) {
+      return 'deferred';
+    }
+    const threshold = settings.preempt_pct;
+    const triggered = windows.filter(
+      (w) => (w.key === '5h' || w.key === '7d') && w.pct >= (threshold ?? 100)
+    );
+    /** @type {AgyAuthSlot|undefined} */
+    let target;
+    const ids = model ? [model] : [];
+    let returning = false;
+    if (
+      record &&
+      home &&
+      record.model &&
+      (!record.until || Date.parse(record.until) <= deps.now())
+    ) {
+      const prior = home.usage_at ? agyPolicyWindows(home.usage) : [];
+      const fresh_reset =
+        record.until !== null ||
+        (home.usage_at &&
+          record.departed_at &&
+          Date.parse(home.usage_at) >= Date.parse(record.departed_at)) ||
+        (record.depleted_windows?.length &&
+          record.windows?.every((key) =>
+            record.depleted_windows?.includes(key)
+          ));
+      if (
+        fresh_reset &&
+        hasRoom(prior, threshold) &&
+        record.windows?.every((key) => prior.some((w) => w.key === key)) &&
+        deps.supports(home, record.model) &&
+        (!model || deps.supports(home, model))
+      ) {
+        target = home;
+        returning = true;
+        if (!ids.includes(record.model)) {
+          ids.push(record.model);
+        }
+      }
+    }
+    /** @param {AgyAuthSlot[]} slots */
+    function pickStandby(slots) {
+      if (!model) {
+        return undefined;
+      }
+      return selectAgyCandidate({
+        settings,
+        from: /** @type {string} */ (email),
+        model,
+        triggered,
+        slots,
+        reserved_default: record?.default_account ?? null,
+        supports: (slot, id) => {
+          const { key, stamp } = observation(slot, id);
+          return rejected.get(key) !== stamp && deps.supports(slot, id);
+        }
+      });
+    }
+    target ??= pickStandby(list.slots);
+    if (!target) {
+      if (triggered.some((w) => w.pct >= 100)) {
+        pending = null;
+        return 'none';
+      }
+      return waiting ? 'deferred' : 'none';
+    }
+    if (busy()) {
+      return 'deferred';
+    }
+    const chosen = target;
+    const key = agySlotKey(chosen);
+    if (!key) {
+      return 'none';
+    }
+    const to_account = /** @type {string} */ (agyEmail(chosen.account));
+    let matched = false;
+    const result = await deps.change(async () => {
+      const fresh = await deps.list();
+      if (
+        !fresh.ok ||
+        fresh.checkpoint ||
+        busy() ||
+        agySlotKey(activeAgySlot(fresh)) !== from_key ||
+        JSON.stringify(deps.settings()) !== JSON.stringify(settings) ||
+        JSON.stringify(departures.get('agy')) !== JSON.stringify(record)
+      ) {
+        return { ok: false, error: 'busy' };
+      }
+      const slot = returning
+        ? fresh.slots.find((s) => agySlotKey(s) === key)
+        : pickStandby(fresh.slots);
+      if (
+        !slot ||
+        agySlotKey(slot) !== key ||
+        !slot.usage_at ||
+        (returning &&
+          !record?.windows?.every((key) =>
+            agyPolicyWindows(slot.usage).some((w) => w.key === key)
+          )) ||
+        !ids.every((id) => deps.supports(slot, id)) ||
+        !hasRoom(agyPolicyWindows(slot.usage), threshold)
+      ) {
+        return { ok: false, error: 'busy' };
+      }
+      const answer = await deps.switchTo(slot.name);
+      if (!answer.ok) {
+        return answer;
+      }
+      const after = await deps.list();
+      if (
+        answer.active !== slot.name ||
+        agyEmail(answer.account) !== to_account ||
+        agySlotKey(activeAgySlot(after)) !== key
+      ) {
+        return answer;
+      }
+      matched = true;
+      if (returning) {
+        departures.clear('agy');
+      } else if (record || (email === settings.default_account && model)) {
+        const resets = triggered.map((w) => w.resetsAt);
+        const until =
+          resets.length && resets.every(Boolean)
+            ? new Date(
+                Math.max(...resets.map((r) => Date.parse(String(r))))
+              ).toISOString()
+            : null;
+        departures.set('agy', {
+          ...(record ?? {
+            departed_at: new Date(deps.now()).toISOString(),
+            depleted_windows: agyPolicyWindows(from.usage)
+              .filter((w) => w.pct >= (threshold ?? 100))
+              .map((w) => w.key),
+            default_account: email,
+            default_slot: from.name,
+            default_saved_at: from.saved_at ?? undefined,
+            until,
+            model: model ?? undefined,
+            windows: [...new Set(triggered.map((w) => w.key))]
+          }),
+          to_account,
+          to_slot: slot.name,
+          to_saved_at: slot.saved_at ?? undefined
+        });
+      }
+      return answer;
+    });
+    if (!result.ok) {
+      deps.log?.('agy switch ' + chosen.name + ': ' + result.error);
+      if (['busy', 'restore_pending'].includes(result.error ?? '')) {
+        return 'deferred';
+      }
+      return agySlotKey(activeAgySlot(await deps.list())) === from_key
+        ? 'none'
+        : 'deferred';
+    }
+    if (!matched) {
+      return 'deferred';
+    }
+    pending = { slot: key, ids };
+    const confirmed = await deps.verify(chosen, ids, threshold);
+    if (!confirmed || !hasRoom(agyPolicyWindows(result.usage), threshold)) {
+      const updated = activeAgySlot(await deps.list());
+      if (updated && agySlotKey(updated) === key) {
+        for (const id of ids) {
+          const { key: rejection, stamp } = observation(updated, id);
+          rejected.set(rejection, stamp);
+        }
+      }
+      return 'deferred';
+    }
+    pending = null;
+    return 'switched';
+  }
+  let evaluating = false;
+  /**
+   * @param {string|null} model
+   * @param {AgyUsageWindow[]} windows
+   * @param {()=>boolean} [busy]
+   * @param {string|null} [source_key]
+   * @returns {Promise<SwitchVerdict>}
+   */
+  async function evaluate(model, windows, busy, source_key) {
+    if (evaluating) {
+      return 'deferred';
+    }
+    evaluating = true;
+    try {
+      return await decide(model, windows, busy, source_key);
+    } finally {
+      evaluating = false;
+    }
+  }
+  return { evaluate };
+}
+
+/**
+ * @param {string[]} ids
+ * @param {number|null} threshold
+ * @param {AgyAuthSlot} [slot]
+ * @param {Pick<import('./agy-model-list.js').AgyModelList,'refresh'|'confirmIdentity'|'names'|'quota'|'usage'|'isActive'>} [models]
+ */
+export async function verifyAgyModels(
+  ids,
+  threshold,
+  slot,
+  models = agyModelList()
+) {
+  if (
+    !(await models.refresh()) ||
+    !(await models.confirmIdentity()) ||
+    !ids.every((id) => models.names().includes(id))
+  ) {
+    return false;
+  }
+  const quota = await models.quota(true);
+  const windows = agyPolicyWindows(agyUsageBuckets(models.usage()?.groups));
+  const relevant = slot
+    ? windows
+    : windows.filter((w) => w.key === '5h' || w.key === '7d');
+  return (
+    quota.state === 'ok' &&
+    (!slot || models.isActive(slot)) &&
+    ids.every((id) => models.names().includes(id)) &&
+    hasRoom(relevant, threshold)
+  );
+}
+
+export const agyActiveAccount = createAgyActiveAccount({
+  settings: () => activeSwitchSettingsOf('agy'),
+  departures: {
+    get: (runner) => activeLoginReturnStore().get(runner),
+    set: (runner, record) => activeLoginReturnStore().set(runner, record),
+    clear: (runner) => activeLoginReturnStore().clear(runner)
+  },
+  list: listAgyAccounts,
+  switchTo: runAgySwitch,
+  change: runAgyCredentialChange,
+  supports: (slot, id) => agyModelList().supports(slot, id),
+  observedAt: (slot) => agyModelList().observedAt(slot),
+  isSource: (slot) => agyModelList().isActive(slot),
+  identified: () => agyModelList().identified(),
+  verify: (slot, ids, threshold) => verifyAgyModels(ids, threshold, slot),
+  now: Date.now,
+  log: console.warn
+});
+
+/**
+ * @param {string} id
+ */
+export async function confirmAgyModel(id) {
+  const models = agyModelList();
+  const quota = await models.quota(true);
+  if (quota.state === 'exhausted') {
+    const read = models.usage();
+    const windows = agyPolicyWindows(agyUsageBuckets(read?.groups));
+    return (
+      (await agyActiveAccount.evaluate(
+        id,
+        windows,
+        undefined,
+        read?.identity
+      )) === 'switched'
+    );
+  }
+  if (quota.state !== 'ok') {
+    return false;
+  }
+  const verdict = await agyActiveAccount.evaluate(
+    id,
+    [],
+    undefined,
+    models.usage()?.identity
+  );
+  return (
+    verdict === 'switched' ||
+    (verdict === 'none' && (await verifyAgyModels([id], null)))
+  );
+}

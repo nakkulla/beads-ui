@@ -7,10 +7,8 @@
  * - `계정` tab: the same facts on one line with a link to the `활성 계정` tab,
  *   and per runner the warning a waiting repo needs when its empty pin follows
  *   the active-login auto switch.
- * - agy: a read-only line naming its current login on both tabs. agy keeps no
- *   default pin, departure record, or auto-switch setting, so it gets no
- *   return hint and no empty-pin warning, and no line at all when the catalog
- *   carries no agy entry.
+ * - The agy line shows the usage catalog's active row, including an unsaved
+ *   login. The settings editor separately selects verified saved emails.
  *
  * Every account name goes through `accountDisplayName`, and the return wording
  * is the one the server notices use (`app/utils/active-login-return.js`).

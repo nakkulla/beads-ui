@@ -28,6 +28,15 @@ import {
   resumeLimitPolicyRebind
 } from './ws/limit-policy-settings-handlers.js';
 
+vi.mock('./routes/agy-usage.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  listAgyAccounts: async () => ({
+    ok: true,
+    capabilities: { switch: true },
+    slots: [{ account: 'agy@example.test' }]
+  })
+}));
+
 const WS_A = '/tmp/limit-policy-ws-a';
 const WS_B = '/tmp/limit-policy-ws-b';
 
@@ -190,6 +199,12 @@ describe('ws limit-policy settings channel', () => {
         id: 'lp',
         revision: 0,
         runners: {
+          agy: {
+            auto_switch: false,
+            default_account: null,
+            accounts: [],
+            preempt_pct: null
+          },
           claude: {
             auto_switch: false,
             default_account: null,
@@ -228,6 +243,21 @@ describe('ws limit-policy settings channel', () => {
       }
     });
     expect(activeSwitchSettingsOf('claude').auto_switch).toBe(true);
+  });
+
+  test('broadcasts the verified agy email at the new settings revision', async () => {
+    const editor = fakeSocket();
+    const watcher = fakeSocket();
+    await send(watcher, 's', 'subscribe-limit-policy-settings', { id: 'agy' });
+    await send(editor, 'w', 'limit-policy-settings-set', {
+      expected_revision: 0,
+      runners: { agy: { accounts: ['AGY@example.test'], preempt_pct: 81 } }
+    });
+    await vi.waitFor(() => expect(replyTo(editor, 'w')?.payload.ok).toBe(true));
+    expect(snapshots(watcher).at(-1)).toMatchObject({
+      revision: 1,
+      runners: { agy: { accounts: ['agy@example.test'], preempt_pct: 81 } }
+    });
   });
 
   test('runs no workspace switch pass after a set', async () => {

@@ -10,7 +10,7 @@
  * every merge redeploys the server.
  *
  * The file is `$XDG_STATE_HOME/bdui/active-login-return.json`
- * (`{ runners: { claude?: record, codex?: record } }`). Reads are fail-quiet:
+ * (`{ runners: { claude?: record, codex?: record, agy?: record } }`). Reads are fail-quiet:
  * a missing or corrupt file, or a malformed entry, reads as no record — and
  * no record means no return. A write goes through tmp + rename; when it
  * fails the change still holds in memory for this process (one log line), so
@@ -20,17 +20,20 @@
  * how the limit-policy settings channel pushes a record to the clients
  * (UI-32oq §4.4 status lines). A throwing listener is ignored.
  *
- * @typedef {'claude'|'codex'} ReturnRunner
+ * @typedef {'claude'|'codex'|'agy'} ReturnRunner
  * @typedef {import('../app/utils/active-login-return.js').DepartureRecord} DepartureRecord
  * @typedef {{ get: (runner: ReturnRunner) => DepartureRecord|null, set: (runner: ReturnRunner, record: DepartureRecord) => void, clear: (runner: ReturnRunner) => void, onChange: (listener: () => void) => () => void }} DepartureStore
  */
 import nodeFs from 'node:fs';
 import path from 'node:path';
-import { parseDepartureRecord } from '../app/utils/active-login-return.js';
+import {
+  parseAgyDeparture,
+  parseDepartureRecord
+} from '../app/utils/active-login-return.js';
 import { activeLoginReturnFilePath } from './worker/state-paths.js';
 
 /** @type {ReadonlyArray<ReturnRunner>} */
-const RUNNERS = Object.freeze(['claude', 'codex']);
+const RUNNERS = Object.freeze(['claude', 'codex', 'agy']);
 
 /**
  * @param {unknown} value
@@ -108,7 +111,10 @@ export function createDepartureStore(options = {}) {
       if (entry === undefined) {
         continue;
       }
-      const record = parseDepartureRecord(entry);
+      const record =
+        runner === 'agy'
+          ? parseAgyDeparture(entry)
+          : parseDepartureRecord(entry);
       if (record === null) {
         warn(
           `active-login-return: ${runner} 무시: 형식이 잘못되어 떠남 기록 없음으로 읽습니다.`
@@ -143,10 +149,10 @@ export function createDepartureStore(options = {}) {
   return {
     get(runner) {
       const record = ensureLoaded()[runner];
-      return record ? { ...record } : null;
+      return record ? structuredClone(record) : null;
     },
     set(runner, record) {
-      const next = { ...ensureLoaded(), [runner]: { ...record } };
+      const next = { ...ensureLoaded(), [runner]: structuredClone(record) };
       cache = next;
       persist(next);
       emit();

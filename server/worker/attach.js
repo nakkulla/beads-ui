@@ -44,7 +44,6 @@ import {
   recentClaudeSwitch,
   subscribeAccountSwitched
 } from '../routes/account-switch.js';
-import { listAgyAccounts, switchAgyAccount } from '../routes/agy-usage.js';
 import {
   listAccounts as listClaudeAccounts,
   resolveCswapPath
@@ -61,6 +60,7 @@ import {
 import { overlayExternalPrWait } from '../ws/external-pr-overlay.js';
 import { createAccountCatalog } from './account-catalog.js';
 import { validateAdmission } from './admission.js';
+import { agyActiveAccount, confirmAgyModel } from './agy-active-account.js';
 import { resolveDotfilesRoot, resolveWorkflowPython } from './attempt-facts.js';
 import { createAutoAdvanceRestoreController } from './auto-advance-restore.js';
 import { createAutoMerge } from './auto-merge.js';
@@ -1470,10 +1470,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     accountCatalog,
     // The agy-auth slots an exhausted Gemini quota may switch to between runs
     // (agy-runtime §3.5); the switch takes the credential-change flag.
-    agyAccounts: {
-      list: () => listAgyAccounts(),
-      switchTo: (/** @type {string} */ name) => switchAgyAccount(name)
-    },
+    agyPolicy: agyActiveAccount,
     // The last Claude switch, so an accountless attempt's error settled right
     // after it lands on the account it ran on (UI-btp3 §4.1).
     recentClaudeSwitch,
@@ -2861,6 +2858,7 @@ function sharedProviderHealth(runtime, seed) {
   let health = SHARED_PROVIDER_HEALTH.get(runtime);
   if (!health) {
     health = createProviderHealth({
+      confirmAgyModel,
       store: runtime.queueStore,
       accountCatalog: seed.accountCatalog,
       resolveCswapPath,

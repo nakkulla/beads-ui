@@ -18,7 +18,7 @@
  * save, and keeps the threshold box's in-progress text across redraws.
  *
  * @typedef {import('lit-html').TemplateResult} TemplateResult
- * @typedef {'claude'|'codex'} LimitRunner
+ * @typedef {'claude'|'codex'|'agy'} LimitRunner
  * @typedef {{ mode: 'wait'|'switch', accounts: string[], preempt_pct: number|null }} LimitPolicyView
  * @typedef {Object} LimitRowsOptions
  * @property {string|null} mode_label - The mode row's label, or null to leave
@@ -74,10 +74,11 @@ export function normalizeLimitPolicy(raw) {
 /**
  * Create one screen's limit-policy editor.
  *
+ * @template {LimitRunner} [R='claude'|'codex']
  * @param {{
- *   policyOf: (runner: LimitRunner) => unknown,
- *   save: (runner: LimitRunner, patch: Record<string, unknown>) => Promise<void>,
- *   catalogOf: (runner: LimitRunner) => { accounts: any[] }|null,
+ *   policyOf: (runner: R) => unknown,
+ *   save: (runner: R, patch: Record<string, unknown>) => Promise<void>,
+ *   catalogOf: (runner: R) => { accounts: any[] }|null,
  *   render: () => void
  * }} deps
  */
@@ -90,33 +91,34 @@ export function createLimitPolicyEditor(deps) {
    * second click extend the first, and rendering it keeps the box on the
    * user's newest choice.
    *
-   * @type {{ claude: string[]|null, codex: string[]|null }}
+   * @type {{ claude: string[]|null, codex: string[]|null, agy: string[]|null }}
    */
-  const accounts_pending = { claude: null, codex: null };
+  const accounts_pending = { claude: null, codex: null, agy: null };
   /**
    * Raw text of a runner's preemptive-threshold box the user is still typing.
    * Written on every keystroke: a screen may redraw every second, and `live()`
    * would reset the box to the stored value before `change` fires.
    *
-   * @type {{ claude: string|null, codex: string|null }}
+   * @type {{ claude: string|null, codex: string|null, agy:string|null }}
    */
-  const preempt_draft = { claude: null, codex: null };
+  const preempt_draft = { claude: null, codex: null, agy: null };
   /**
    * One save chain per runner, so a mode/threshold write cannot overtake the
    * allow-list write it was clicked after.
    *
-   * @type {{ claude: Promise<void>, codex: Promise<void> }}
+   * @type {{ claude: Promise<void>, codex: Promise<void>, agy: Promise<void> }}
    */
   const save_chain = {
     claude: Promise.resolve(),
-    codex: Promise.resolve()
+    codex: Promise.resolve(),
+    agy: Promise.resolve()
   };
 
   /**
    * The policy the rows show: the stored one, with an unanswered allow-list
    * save laid over it.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @returns {LimitPolicyView}
    */
   function policyOf(runner) {
@@ -131,7 +133,7 @@ export function createLimitPolicyEditor(deps) {
    * Queue one runner's save behind the ones already in flight, so the server
    * sees the clicks in the order the user made them.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {Record<string, unknown>} patch
    * @param {(() => void)|null} [settled] - Runs after the save, false-free.
    */
@@ -145,7 +147,7 @@ export function createLimitPolicyEditor(deps) {
   }
 
   /**
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {'wait'|'switch'} mode
    */
   function onModeChange(runner, mode) {
@@ -159,7 +161,7 @@ export function createLimitPolicyEditor(deps) {
    * Send the WHOLE allow list, not a delta: the stored value is a set and the
    * server merges shallowly, so a partial array would drop the other picks.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {string} account_key
    * @param {boolean} on
    */
@@ -189,7 +191,7 @@ export function createLimitPolicyEditor(deps) {
    * order (UI-9y1k §4.2, UI-iopp), so the whole reordered list is saved at once
    * through the same overlay and chain as a toggle.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {string} account_key
    * @param {-1|1} delta
    */
@@ -214,7 +216,7 @@ export function createLimitPolicyEditor(deps) {
   }
 
   /**
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {boolean} on
    */
   function onPreemptToggle(runner, on) {
@@ -231,7 +233,7 @@ export function createLimitPolicyEditor(deps) {
    * A value outside 1-99 is not stored; the row re-renders so the input snaps
    * back to what the server holds rather than showing a rejected number.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {string} raw
    */
   function onPreemptPctChange(runner, raw) {
@@ -261,7 +263,7 @@ export function createLimitPolicyEditor(deps) {
    * Claude): allowed accounts in the stored order, each with ▲/▼, then the
    * accounts not allowed in catalog order. Moving saves at once, like a toggle.
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {LimitPolicyView} policy
    * @param {any[]} rows
    * @returns {TemplateResult}
@@ -272,7 +274,11 @@ export function createLimitPolicyEditor(deps) {
     const last = policy.accounts.length - 1;
     return html`${policy.accounts.map((key, index) => {
       const row = by_key.get(key);
-      const label = row ? accountRowLabel(runner, row) : `${key} (목록에 없음)`;
+      const suffix =
+        runner === 'agy' && !deps.catalogOf(runner)
+          ? '목록 확인 불가'
+          : '목록에 없음';
+      const label = row ? accountRowLabel(runner, row) : `${key} (${suffix})`;
       return html`<span
         class="settings-dialog__limit-order"
         data-limit-order-item=${key}
@@ -343,7 +349,7 @@ export function createLimitPolicyEditor(deps) {
   /**
    * The repo tab's wait/switch choice for one runner (`켬 / 끔`).
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {string} label - The runner's display name (`Claude`, `Codex`).
    * @param {string} mode_label
    * @param {LimitPolicyView} policy
@@ -392,7 +398,7 @@ export function createLimitPolicyEditor(deps) {
    * stay editable because the mode gates the decision, not the setting.
    * `dim` dims every drawn row (still editable).
    *
-   * @param {LimitRunner} runner
+   * @param {R} runner
    * @param {string} label - The runner's display name (`Claude`, `Codex`).
    * @param {LimitRowsOptions} options
    * @returns {TemplateResult}
@@ -462,8 +468,11 @@ export function createLimitPolicyEditor(deps) {
               )}
           />
           <span class="settings-dialog__hint"
-            >% 이상이면 미리 전환 · 실행 중인 세션도 이 값에서 전환합니다 ·
-            사용량 반영은 최대 몇 분 지연될 수 있습니다</span
+            >% 이상이면 미리 전환
+            ${runner === 'agy'
+              ? '· 다음 실행 전에 확인합니다'
+              : '· 실행 중인 세션도 이 값에서 전환합니다'}
+            · 사용량 반영은 최대 몇 분 지연될 수 있습니다</span
           >
         </span>
       </div>`;

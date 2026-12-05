@@ -292,6 +292,7 @@ function decodeCodexProbe(stdout) {
  *   codexRoot?: string,
  *   homeDir?: string,
  *   catalog?: ReturnType<typeof runtimeCatalog>,
+ *   confirmAgyModel?: (model:string)=>Promise<boolean>,
  *   agyQuota?: () => Promise<AgyQuota>,
  *   now?: () => number,
  *   setTimeoutImpl?: (fn: () => void, delay: number) => any,
@@ -753,7 +754,14 @@ export function createProviderHealth(deps) {
    */
   async function probeTarget(cwd, runner, target) {
     if (runner === 'agy') {
-      return probeAgyQuota();
+      if (target.kind === 'usage_limit' && target.model !== 'agy') {
+        const ok = (await deps.confirmAgyModel?.(target.model)) === true;
+        if (ok) {
+          return { ok: true, outage: null, error: '' };
+        }
+        return probeAgyQuota(true);
+      }
+      return probeAgyQuota(false);
     }
     const argv = await probeArgv(runner, target);
     if (!argv) {
@@ -833,16 +841,14 @@ export function createProviderHealth(deps) {
   }
 
   /**
-   * The agy probe is the pre-run quota read itself (agy-runtime §3.2): no
-   * process is started here. An exhausted `Gemini Models` bucket keeps the
-   * hold until its reset; any other answer, a failed read included, releases
-   * it, because a read failure never blocks an agy launch. A reset time that
-   * already passed is dropped so the next probe waits the unknown-reset delay
-   * instead of firing at once.
+   * A legacy agy target follows the quota verdict alone. A concrete target
+   * that failed model or usage confirmation stays held. An exhausted quota
+   * carries its next reset into the next probe.
    *
    * @returns {Promise<{ ok: boolean, outage: { detail: string, message: string, scope: 'provider'|'account', resets_at: number|null }|null, error: string }>}
+   * @param {boolean} strict
    */
-  async function probeAgyQuota() {
+  async function probeAgyQuota(strict) {
     /** @type {AgyQuota} */
     let quota;
     try {
@@ -851,7 +857,11 @@ export function createProviderHealth(deps) {
       quota = { state: 'unknown', reason: String(err) };
     }
     if (quota.state !== 'exhausted') {
-      return { ok: true, outage: null, error: '' };
+      return {
+        ok: !strict,
+        outage: null,
+        error: strict ? 'agy_model_or_usage_unconfirmed' : ''
+      };
     }
     const message = `agy Gemini quota exhausted (${quota.buckets.join(', ')})`;
     return {

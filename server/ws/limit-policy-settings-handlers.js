@@ -35,6 +35,8 @@ import { makeError, makeOk } from '../../app/protocol.js';
 import { activeLoginReturnStore } from '../active-login-return-store.js';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
+import { listAgyAccounts } from '../routes/agy-usage.js';
+import { agyEmail } from '../worker/agy-model-list.js';
 import { reevaluateWorkerProviderSwitches } from '../worker/attach.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import { log } from './context.js';
@@ -301,12 +303,51 @@ export function handleUnsubscribeLimitPolicySettings(ws, req) {
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
-export function handleLimitPolicySettingsSet(ws, req) {
+export async function handleLimitPolicySettingsSet(ws, req) {
   const payload = /** @type {any} */ (req.payload ?? {});
   const store = limitPolicySettingsStore();
   /** @type {import('../limit-policy-settings.js').LimitPolicySetResult} */
   let result;
   try {
+    const patch = payload.runners?.agy;
+    if (patch && payload.expected_revision === store.snapshot().revision) {
+      const stored = store.runner('agy');
+      const selected = [
+        patch.default_account,
+        ...(Array.isArray(patch.accounts) ? patch.accounts : [])
+      ]
+        .map(agyEmail)
+        .filter((email) => email !== null);
+      const added = selected.filter(
+        (email) =>
+          email !== stored.default_account && !stored.accounts.includes(email)
+      );
+      if (added.length) {
+        const list = await listAgyAccounts();
+        const valid = new Set(
+          list.ok && list.capabilities.switch
+            ? list.slots.map((slot) => agyEmail(slot.account))
+            : []
+        );
+        if (
+          !added.every((email) => valid.has(email)) &&
+          payload.expected_revision === store.snapshot().revision
+        ) {
+          ws.send(
+            JSON.stringify(
+              makeOk(req, {
+                ok: false,
+                code: 'invalid_value',
+                runner: 'agy',
+                message: '저장된 agy 계정 이메일을 확인할 수 없습니다',
+                snapshot: channelSnapshot(store.snapshot())
+              })
+            )
+          );
+          return;
+        }
+      }
+    }
     result = store.set({
       expected_revision: payload.expected_revision,
       runners: payload.runners

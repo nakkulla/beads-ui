@@ -101,6 +101,7 @@ const LOGIN_FAILURE_TEXT = {
   invalid_output: '로그인 도구의 출력을 읽지 못함',
   login_not_found: '로그인 세션이 이미 끝남',
   busy: 'agy 실행·대화 창이 있거나 계정 변경 중 — 끝난 뒤 다시 시도',
+  active_account_mismatch: '로그인 창의 이메일과 활성 슬롯의 이메일이 다릅니다',
   active_unsaved: '먼저 현재 활성 agy 계정을 저장하세요',
   not_signed_in: '먼저 현재 활성 agy 계정에 로그인하세요',
   checkpoint_failed: '현재 활성 agy 계정의 복귀 기록을 만들지 못함',

@@ -57,6 +57,21 @@ describe('departure record store (UI-32oq §4.2)', () => {
     expect(record).toEqual(RECORD);
   });
 
+  test('restores both agy slot generations and the triggering model', () => {
+    const record = {
+      ...RECORD,
+      model: 'gemini-4-neon-high',
+      default_slot: 'main',
+      default_saved_at: '2026-10-01T00:00:00Z',
+      to_slot: 'spare',
+      to_saved_at: '2026-10-02T00:00:00Z',
+      windows: ['5h']
+    };
+    makeStore().set('agy', record);
+
+    expect(makeStore().get('agy')).toEqual(record);
+  });
+
   test('ends a record across a restart', () => {
     const store = makeStore();
     store.set('codex', RECORD);

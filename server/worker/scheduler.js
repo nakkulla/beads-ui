@@ -80,12 +80,13 @@ import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
 } from '../workspace-accounts.js';
+import { agyPolicyWindows } from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
   agyCredentialChangeActive,
   agyCredentialGeneration,
   agyModelList,
-  agyUsageWindows
+  agyUsageBuckets
 } from './agy-model-list.js';
 import { buildAttemptFacts } from './attempt-facts.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
@@ -1163,10 +1164,10 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {{ cover_ms: number, max_wait_ms: number }} [waitingRescan]
  * @property {{ sync: (workspace: string) => void }} [providerHealth]
  * Waiting-return throttle timings. Production uses the constants above.
- * @property {{ ready: () => boolean, names: () => string[], checkCredentials: () => boolean, quota: () => Promise<import('./agy-model-list.js').AgyQuota> }} [agyModels]
+ * @property {{ confirmIdentity?:()=>Promise<boolean>, refresh?:()=>Promise<boolean>, usage?:()=>{groups:unknown,identity?:string|null}|null,ready: () => boolean, names: () => string[], checkCredentials: () => boolean, quota: () => Promise<import('./agy-model-list.js').AgyQuota> }} [agyModels]
  * The agy model list and pre-run quota read (agy-runtime §3.2-§3.3); the
  * process-wide reader when absent.
- * @property {{ list: () => Promise<import('../routes/agy-usage.js').AgyAuthList>, switchTo: (name: string) => Promise<{ ok: boolean, error?: string }> }} [agyAccounts]
+ * @property {ReturnType<typeof import('./agy-active-account.js').createAgyActiveAccount>} [agyPolicy]
  * The agy-auth slots and the switch an exhausted Gemini quota tries before it
  * holds (agy-runtime §3.5). No auto-switch when absent.
  */
@@ -4977,7 +4978,7 @@ export function createScheduler(deps) {
    * (agy-runtime §3.3), so every site that gates a claude or codex launch on
    * the holds gates an agy launch on the quota too.
    *
-   * @typedef {{ held: false } | { held: true, runner: string, kind: 'outage'|'usage_limit', account: string|null, unresolved: boolean }} ProviderGateVerdict
+   * @typedef {{ held: false, agy_generation?:number } | { held: true, runner: string, kind: 'outage'|'usage_limit', account: string|null, unresolved: boolean }} ProviderGateVerdict
    * @param {string} workspace
    * @param {string} runner
    * @param {{ claude: string|null, codex: string|null }} accounts
@@ -5102,17 +5103,38 @@ export function createScheduler(deps) {
    * sites call this before and after the quota read, which can drop the list.
    *
    * @param {string|null|undefined} model
-   * @returns {string|null}
+   * @param {number} [expected_generation]
+   * @returns {Promise<string|null>}
    */
-  function agyListRefusal(model) {
+  async function agyListRefusal(model, expected_generation) {
     if (agyCredentialChangeActive()) {
       return AGY_CREDENTIAL_CHANGE;
     }
     const models = deps.agyModels || agyModelList();
+    if (models.confirmIdentity && !(await models.confirmIdentity())) {
+      return AGY_CREDENTIAL_CHANGE;
+    }
     models.checkCredentials();
     if (!models.ready()) {
-      return AGY_MODEL_LIST_UNAVAILABLE;
+      if (!models.refresh || !(await models.refresh())) {
+        return AGY_MODEL_LIST_UNAVAILABLE;
+      }
     }
+    if (
+      agyCredentialChangeActive() ||
+      (expected_generation !== undefined &&
+        agyCredentialGeneration() !== expected_generation)
+    ) {
+      return AGY_CREDENTIAL_CHANGE;
+    }
+    const id = agyLaunchModel(model);
+    return id !== null && models.names().includes(id)
+      ? null
+      : AGY_MODEL_UNLISTED;
+  }
+
+  /** @param {string|null|undefined} model */
+  function agyLaunchModel(model) {
     /** @type {import('./runner-catalog.js').RunnerCatalogEntry|null} */
     let entry = null;
     try {
@@ -5131,15 +5153,12 @@ export function createScheduler(deps) {
     } else {
       id = requested;
     }
-    if (id === null || !models.names().includes(id)) {
-      return AGY_MODEL_UNLISTED;
-    }
-    return null;
+    return id;
   }
 
   /**
    * The agy pre-run quota gate (agy-runtime §3.3). An exhausted `Gemini
-   * Models` bucket first tries {@link agyAutoSwitch}: a switch lets the list
+   * Models` bucket first tries the active account policy: a switch lets the list
    * re-check judge the launch (`held: false`), and a switch deferred behind a
    * live agy run holds only this pass, with no hold target, so the next pass
    * after the run ends switches. Otherwise it enters a global usage-limit
@@ -5155,20 +5174,37 @@ export function createScheduler(deps) {
     const models = deps.agyModels || agyModelList();
     /** @type {import('./agy-model-list.js').AgyQuota} */
     let quota;
+    const before_read = agyCredentialGeneration();
     try {
       quota = await models.quota();
     } catch (err) {
       quota = { state: 'unknown', reason: String(err) };
     }
-    if (quota.state !== 'exhausted') {
-      return { held: false };
+    const id = agyLaunchModel(model);
+    if (
+      quota.state === 'unknown' &&
+      (quota.reason === 'credentials_changed' ||
+        quota.reason === 'credential_change')
+    ) {
+      return { held: false, agy_generation: before_read };
     }
-    // A switched account is judged by the list re-check after this gate: the
-    // switch invalidates the list, so this launch waits for the new one.
-    const switched = await agyAutoSwitch();
-    if (switched === 'switched') {
-      return { held: false };
-    }
+    const quota_generation = agyCredentialGeneration();
+    const usage = models.usage?.();
+    const windows =
+      quota.state === 'unknown'
+        ? []
+        : agyPolicyWindows(agyUsageBuckets(usage?.groups));
+    const busy = () =>
+      Array.from(running.values()).some((entry) => entry.runner === 'agy');
+    const switched =
+      id && deps.agyPolicy
+        ? await deps.agyPolicy
+            .evaluate(id, windows, busy, usage?.identity)
+            .catch((err) => {
+              log('agy switch judgment failed: %o', err);
+              return 'deferred';
+            })
+        : 'none';
     if (switched === 'deferred') {
       return {
         held: true,
@@ -5178,6 +5214,13 @@ export function createScheduler(deps) {
         unresolved: false
       };
     }
+    if (switched === 'switched' || quota.state !== 'exhausted') {
+      return {
+        held: false,
+        agy_generation:
+          switched === 'switched' ? agyCredentialGeneration() : quota_generation
+      };
+    }
     const message = `agy Gemini quota exhausted (${quota.buckets.join(', ')})`;
     try {
       deps.store.providerHolds.enter({
@@ -5185,7 +5228,7 @@ export function createScheduler(deps) {
         origin: path.resolve(workspace),
         target: {
           kind: 'usage_limit',
-          model: model ?? 'agy',
+          model: id ?? 'agy',
           account: AGY_HOLD_ACCOUNT,
           detail: 'usage_limit',
           last_error: message,
@@ -5207,57 +5250,6 @@ export function createScheduler(deps) {
       account: AGY_HOLD_ACCOUNT,
       unresolved: false
     };
-  }
-
-  /**
-   * Switch the agy account to another saved slot when the active one is
-   * exhausted (agy-runtime §3.5). Only when `agy-auth` reports `switch` and a
-   * candidate has room in every window the slot's stored observation names
-   * (ADR UI-d9c1), and only between runs: while an agy run is live the switch
-   * is `deferred` to a pass after that run ends.
-   *
-   * @returns {Promise<'switched'|'deferred'|'none'>} `none` when no switch
-   * can happen (no accounts, no capability, no candidate, a failed switch).
-   */
-  async function agyAutoSwitch() {
-    const accounts = deps.agyAccounts;
-    if (!accounts) {
-      return 'none';
-    }
-    try {
-      const list = await accounts.list();
-      if (!list.ok || list.capabilities.switch !== true) {
-        return 'none';
-      }
-      const candidate = list.slots.find(
-        (slot) =>
-          !slot.active &&
-          slot.name !== list.active &&
-          windowsHaveRoom(
-            /** @type {any} */ ({ windows: agyUsageWindows(slot.usage ?? []) }),
-            null
-          )
-      );
-      if (!candidate) {
-        return 'none';
-      }
-      // Read after the list await, right before the switch.
-      for (const entry of running.values()) {
-        if (entry.runner === 'agy') {
-          return 'deferred';
-        }
-      }
-      const result = await accounts.switchTo(candidate.name);
-      if (!result.ok) {
-        log('agy auto-switch to %s failed: %s', candidate.name, result.error);
-        return 'none';
-      }
-      log('agy auto-switch to %s', candidate.name);
-      return 'switched';
-    } catch (err) {
-      log('agy auto-switch failed: %o', err);
-      return 'none';
-    }
   }
 
   /**
@@ -16982,7 +16974,7 @@ export function createScheduler(deps) {
       // append one unexecuted switch per scheduling pass.
       const agy_model = exec.orchestration_model ?? null;
       const agy_before =
-        runner_name === 'agy' ? agyListRefusal(agy_model) : null;
+        runner_name === 'agy' ? await agyListRefusal(agy_model) : null;
       if (agy_before !== null) {
         reservation.release();
         refuseDispatch(workspace, bead_id, agy_before);
@@ -17013,7 +17005,9 @@ export function createScheduler(deps) {
       // The quota read can drop or replace the list (credentials moved, a
       // refresh landed), so the list is judged again on the far side of it.
       const agy_after =
-        runner_name === 'agy' ? agyListRefusal(agy_model) : null;
+        runner_name === 'agy'
+          ? await agyListRefusal(agy_model, provider_gate.agy_generation)
+          : null;
       if (agy_after !== null) {
         reservation.release();
         refuseDispatch(workspace, bead_id, agy_after);
@@ -18596,9 +18590,13 @@ export function createScheduler(deps) {
     // began and ended, since the dispatch gate refuses this window as the
     // same transient refusal.
     const gate_generation = input.agy_credential_generation;
+    const identity_ok =
+      runner_name !== 'agy' ||
+      (await (deps.agyModels || agyModelList()).confirmIdentity?.()) !== false;
     if (
       runner_name === 'agy' &&
-      (agyCredentialChangeActive() ||
+      (!identity_ok ||
+        agyCredentialChangeActive() ||
         (typeof gate_generation === 'number' &&
           gate_generation !== agyCredentialGeneration()))
     ) {
@@ -19087,9 +19085,13 @@ export function createScheduler(deps) {
     // sees this run or this run sees the change; a change that began and ended
     // since the gate shows as a moved generation.
     const gate_generation = input.agy_credential_generation;
+    const identity_ok =
+      runner_name !== 'agy' ||
+      (await (deps.agyModels || agyModelList()).confirmIdentity?.()) !== false;
     if (
       runner_name === 'agy' &&
-      (agyCredentialChangeActive() ||
+      (!identity_ok ||
+        agyCredentialChangeActive() ||
         (typeof gate_generation === 'number' &&
           gate_generation !== agyCredentialGeneration()))
     ) {
@@ -20568,7 +20570,8 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'provider_mismatch' };
     }
     const agy_model = resolved.exec.orchestration_model ?? null;
-    const agy_before = runner_name === 'agy' ? agyListRefusal(agy_model) : null;
+    const agy_before =
+      runner_name === 'agy' ? await agyListRefusal(agy_model) : null;
     if (agy_before !== null) {
       return { ok: false, reason: agy_before };
     }
@@ -20582,7 +20585,10 @@ export function createScheduler(deps) {
     if (provider.held) {
       return { ok: false, reason: 'provider_held' };
     }
-    const agy_after = runner_name === 'agy' ? agyListRefusal(agy_model) : null;
+    const agy_after =
+      runner_name === 'agy'
+        ? await agyListRefusal(agy_model, provider.agy_generation)
+        : null;
     if (agy_after !== null) {
       return { ok: false, reason: agy_after };
     }
@@ -21214,7 +21220,9 @@ export function createScheduler(deps) {
         };
       }
       const agy_before =
-        prior.runner === 'agy' ? agyListRefusal(prior.model ?? null) : null;
+        prior.runner === 'agy'
+          ? await agyListRefusal(prior.model ?? null)
+          : null;
       if (agy_before !== null) {
         recordSkipReason(workspace, bead_id, agy_before);
         return { ok: false, reason: agy_before };
@@ -21233,7 +21241,12 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'provider_gate' };
       }
       const agy_after =
-        prior.runner === 'agy' ? agyListRefusal(prior.model ?? null) : null;
+        prior.runner === 'agy'
+          ? await agyListRefusal(
+              prior.model ?? null,
+              provider_gate.agy_generation
+            )
+          : null;
       if (agy_after !== null) {
         recordSkipReason(workspace, bead_id, agy_after);
         return { ok: false, reason: agy_after };
@@ -23884,7 +23897,7 @@ export function createScheduler(deps) {
     if (continuation.runner_name === 'agy' || external_wait_resume) {
       const agy = continuation.runner_name === 'agy';
       const agy_model = continuation.launch_model ?? null;
-      const agy_before = agy ? agyListRefusal(agy_model) : null;
+      const agy_before = agy ? await agyListRefusal(agy_model) : null;
       if (agy_before !== null) {
         return { ok: false, reason: agy_before };
       }
@@ -23905,7 +23918,9 @@ export function createScheduler(deps) {
           reason: external_wait_resume ? 'provider_held' : 'provider_gate'
         };
       }
-      const agy_after = agy ? agyListRefusal(agy_model) : null;
+      const agy_after = agy
+        ? await agyListRefusal(agy_model, provider.agy_generation)
+        : null;
       if (agy_after !== null) {
         return { ok: false, reason: agy_after };
       }

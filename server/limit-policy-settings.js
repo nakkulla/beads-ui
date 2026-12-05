@@ -1,7 +1,7 @@
 /**
  * Server-global active-login auto-switch settings, per runner (UI-32oq §4.1).
  *
- * Each runner (`claude`, `codex`) carries `{ auto_switch, default_account,
+ * Each runner (`claude`, `codex`, `agy`) carries `{ auto_switch, default_account,
  * accounts, preempt_pct }`: whether bdui moves that runner's global active
  * login on its own, the default account it leaves from and returns to (it
  * need not be in `accounts`), the accounts it may move TO (for Codex the
@@ -11,7 +11,7 @@
  * `normalizeProviderLimitPolicyEntry` — there is no global override.
  *
  * The file is `$XDG_STATE_HOME/bdui/limit-policy-settings.json`
- * (`{ revision, runners: { claude, codex }, rebind_pending }`). Reads are
+ * (`{ revision, runners: { claude, codex, agy }, rebind_pending }`). Reads are
  * fail-quiet and read-only: a missing or corrupt file reads as both runners
  * off, one bad runner falls back alone with one log line, and a file still in
  * the UI-giog shape (an entry with `scope`) reads converted in memory. Only
@@ -28,6 +28,7 @@
  * share one rule set.
  *
  * @typedef {'claude'|'codex'} LimitPolicyRunner
+ * @typedef {LimitPolicyRunner|'agy'} ActiveRunner
  * @typedef {Object} ProviderLimitPolicy
  * @property {'wait'|'switch'} mode - What a usage limit does on this runner.
  * @property {string[]} accounts - Catalog keys the user allows a switch TO.
@@ -41,11 +42,11 @@
  * @property {number|null} preempt_pct - The trigger, or null for exhausted.
  * @typedef {Object} LimitPolicySnapshot
  * @property {number} revision
- * @property {Record<LimitPolicyRunner, ActiveSwitchSettings>} runners
+ * @property {Record<ActiveRunner, ActiveSwitchSettings>} runners
  * @typedef {'conflict'|'invalid_value'} LimitPolicyErrorCode
  * @typedef {{ ok: true, snapshot: LimitPolicySnapshot }
  *   | { ok: false, code: LimitPolicyErrorCode, runner?: string, message: string, snapshot: LimitPolicySnapshot }} LimitPolicySetResult
- * @typedef {{ revision: number, runners: Record<LimitPolicyRunner, ActiveSwitchSettings>, rebind_pending: LimitPolicyRunner[], legacy: boolean }} LimitPolicyState
+ * @typedef {{ revision: number, runners: Record<ActiveRunner, ActiveSwitchSettings>, rebind_pending: LimitPolicyRunner[], legacy: boolean }} LimitPolicyState
  */
 import nodeFs from 'node:fs';
 import path from 'node:path';
@@ -53,6 +54,8 @@ import { limitPolicySettingsFilePath } from './worker/state-paths.js';
 
 /** @type {ReadonlyArray<LimitPolicyRunner>} */
 export const LIMIT_POLICY_RUNNERS = Object.freeze(['claude', 'codex']);
+/** @type {ReadonlyArray<ActiveRunner>} */
+const ACTIVE_RUNNERS = [...LIMIT_POLICY_RUNNERS, 'agy'];
 
 /** The only fields a stored entry or a write patch may carry. */
 const SWITCH_SETTINGS_FIELDS = Object.freeze([
@@ -190,9 +193,10 @@ export function providerLimitPolicyPatchError(patch) {
  * refused so the writer learns the shape changed.
  *
  * @param {unknown} patch
+ * @param {boolean} [agy]
  * @returns {string|null} Why the patch is refused, or null when it is legal.
  */
-function switchSettingsPatchError(patch) {
+function switchSettingsPatchError(patch, agy = false) {
   if (!isRecord(patch)) {
     return 'runner patch must be an object';
   }
@@ -210,6 +214,15 @@ function switchSettingsPatchError(patch) {
     !isAccountKey(patch.default_account)
   ) {
     return 'default_account must be null or an account key';
+  }
+  if (agy) {
+    const keys = [
+      ...(Array.isArray(patch.accounts) ? patch.accounts : []),
+      ...(patch.default_account ? [patch.default_account] : [])
+    ];
+    if (!keys.every((key) => isAccountKey(key) && /^[^@]+@[^@]+$/.test(key))) {
+      return 'agy accounts must be email addresses';
+    }
   }
   return providerLimitPolicyPatchError({
     ...('accounts' in patch ? { accounts: patch.accounts } : {}),
@@ -233,12 +246,13 @@ export function defaultActiveSwitchSettings() {
 }
 
 /**
- * @returns {Record<LimitPolicyRunner, ActiveSwitchSettings>}
+ * @returns {Record<ActiveRunner, ActiveSwitchSettings>}
  */
 function defaultRunners() {
   return {
     claude: defaultActiveSwitchSettings(),
-    codex: defaultActiveSwitchSettings()
+    codex: defaultActiveSwitchSettings(),
+    agy: defaultActiveSwitchSettings()
   };
 }
 
@@ -251,13 +265,14 @@ function cloneEntry(entry) {
 }
 
 /**
- * @param {Record<LimitPolicyRunner, ActiveSwitchSettings>} runners
- * @returns {Record<LimitPolicyRunner, ActiveSwitchSettings>}
+ * @param {Record<ActiveRunner, ActiveSwitchSettings>} runners
+ * @returns {Record<ActiveRunner, ActiveSwitchSettings>}
  */
 function cloneRunners(runners) {
   return {
     claude: cloneEntry(runners.claude),
-    codex: cloneEntry(runners.codex)
+    codex: cloneEntry(runners.codex),
+    agy: cloneEntry(runners.agy)
   };
 }
 
@@ -265,15 +280,19 @@ function cloneRunners(runners) {
  * Normalize one legal settings record (stored entry or merged patch).
  *
  * @param {Record<string, unknown>} value
+ * @param {boolean} [agy]
  * @returns {ActiveSwitchSettings}
  */
-function normalizeSwitchSettings(value) {
+function normalizeSwitchSettings(value, agy = false) {
+  const keys = normalizeAccountKeys(value.accounts);
   return {
     auto_switch: value.auto_switch === true,
     default_account: isAccountKey(value.default_account)
-      ? value.default_account
+      ? agy
+        ? value.default_account.toLowerCase()
+        : value.default_account
       : null,
-    accounts: normalizeAccountKeys(value.accounts),
+    accounts: agy ? [...new Set(keys.map((key) => key.toLowerCase()))] : keys,
     preempt_pct: isPreemptPct(value.preempt_pct) ? value.preempt_pct : null
   };
 }
@@ -282,9 +301,10 @@ function normalizeSwitchSettings(value) {
  * Why one persisted entry in the current shape is not usable, or null.
  *
  * @param {unknown} raw
+ * @param {boolean} agy
  * @returns {string|null}
  */
-function storedEntryError(raw) {
+function storedEntryError(raw, agy) {
   if (!isRecord(raw)) {
     return '객체가 아닙니다';
   }
@@ -295,7 +315,7 @@ function storedEntryError(raw) {
       return `${field} 필드가 없습니다`;
     }
   }
-  return switchSettingsPatchError(raw);
+  return switchSettingsPatchError(raw, agy);
 }
 
 /**
@@ -442,12 +462,12 @@ export function createLimitPolicySettingsStore(options = {}) {
     let legacy = false;
     /** @type {LimitPolicyRunner[]} */
     const legacy_global = [];
-    for (const runner of LIMIT_POLICY_RUNNERS) {
+    for (const runner of ACTIVE_RUNNERS) {
       const entry = raw.runners[runner];
       if (entry === undefined) {
         continue;
       }
-      if (isRecord(entry) && 'scope' in entry) {
+      if (runner !== 'agy' && isRecord(entry) && 'scope' in entry) {
         legacy = true;
         const converted = convertLegacyEntry(entry);
         if (converted.error !== null) {
@@ -461,7 +481,7 @@ export function createLimitPolicySettingsStore(options = {}) {
         }
         continue;
       }
-      const reason = storedEntryError(entry);
+      const reason = storedEntryError(entry, runner === 'agy');
       if (reason) {
         warn(
           `limit-policy-settings: ${runner} 무시(${reason}): 자동 전환 끔으로 읽습니다.`
@@ -469,7 +489,8 @@ export function createLimitPolicySettingsStore(options = {}) {
         continue;
       }
       runners[runner] = normalizeSwitchSettings(
-        /** @type {Record<string, unknown>} */ (entry)
+        /** @type {Record<string, unknown>} */ (entry),
+        runner === 'agy'
       );
     }
     cache = {
@@ -536,7 +557,7 @@ export function createLimitPolicySettingsStore(options = {}) {
     /**
      * One runner's current settings (a copy).
      *
-     * @param {LimitPolicyRunner} runner
+     * @param {ActiveRunner} runner
      * @returns {ActiveSwitchSettings}
      */
     runner(runner) {
@@ -637,7 +658,7 @@ export function createLimitPolicySettingsStore(options = {}) {
       }
       const next = cloneRunners(state.runners);
       for (const [runner, patch] of Object.entries(input.runners)) {
-        if (!isRunner(runner)) {
+        if (!isRunner(runner) && runner !== 'agy') {
           return {
             ok: false,
             code: 'invalid_value',
@@ -646,7 +667,7 @@ export function createLimitPolicySettingsStore(options = {}) {
             snapshot: snapshot()
           };
         }
-        const reason = switchSettingsPatchError(patch);
+        const reason = switchSettingsPatchError(patch, runner === 'agy');
         if (reason) {
           return {
             ok: false,
@@ -656,10 +677,13 @@ export function createLimitPolicySettingsStore(options = {}) {
             snapshot: snapshot()
           };
         }
-        next[runner] = normalizeSwitchSettings({
-          ...next[runner],
-          .../** @type {Record<string, unknown>} */ (patch)
-        });
+        next[runner] = normalizeSwitchSettings(
+          {
+            ...next[runner],
+            .../** @type {Record<string, unknown>} */ (patch)
+          },
+          runner === 'agy'
+        );
       }
       const previous = snapshot();
       const revision = state.revision + 1;
@@ -695,16 +719,19 @@ export function createLimitPolicySettingsStore(options = {}) {
     /**
      * Test hook: replace runner entries in memory (no disk) and notify.
      *
-     * @param {Partial<Record<LimitPolicyRunner, Partial<ActiveSwitchSettings>>>} runners
+     * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings>>>} runners
      */
     __setRunnersForTest(runners) {
       const state = ensureLoaded();
       const previous = snapshot();
       const next = cloneRunners(state.runners);
-      for (const runner of LIMIT_POLICY_RUNNERS) {
+      for (const runner of ACTIVE_RUNNERS) {
         const patch = runners[runner];
         if (patch) {
-          next[runner] = normalizeSwitchSettings({ ...next[runner], ...patch });
+          next[runner] = normalizeSwitchSettings(
+            { ...next[runner], ...patch },
+            runner === 'agy'
+          );
         }
       }
       cache = { ...state, revision: state.revision + 1, runners: next };
@@ -737,7 +764,7 @@ export function limitPolicySettingsStore() {
  * One runner's active-switch settings at this moment. Read at decision time;
  * never cache across judgments.
  *
- * @param {LimitPolicyRunner} runner
+ * @param {ActiveRunner} runner
  * @returns {ActiveSwitchSettings}
  */
 export function activeSwitchSettingsOf(runner) {
@@ -764,7 +791,7 @@ export function __resetLimitPolicySettingsForTest() {
 /**
  * Test-only: pin runner entries of the shared store in memory and notify.
  *
- * @param {Partial<Record<LimitPolicyRunner, Partial<ActiveSwitchSettings>>>} runners
+ * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings>>>} runners
  */
 export function __setLimitPolicySettingsForTest(runners) {
   limitPolicySettingsStore().__setRunnersForTest(runners);

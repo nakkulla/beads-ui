@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -629,4 +631,251 @@ describe('worker/agy-model-list pre-run quota', () => {
     expect(answer).toEqual({ state: 'unknown', reason: 'credentials_changed' });
     expect(next).toEqual({ state: 'ok' });
   });
+});
+
+test('restores observed model support for a standby slot after restart', async () => {
+  const slot = {
+    name: 'main',
+    account: 'main@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const list = {
+    ok: true,
+    active: slot.name,
+    slots: [slot],
+    capabilities: { save: true, switch: true, remove: true, restore: true }
+  };
+  const reader = makeList({
+    listAccounts: async () => list,
+    lockedModels: async () => ({
+      before: list,
+      after: list,
+      stdout: MODELS_TEXT
+    })
+  });
+  await reader.refresh();
+
+  const restarted = makeList();
+  const supported = restarted.supports(
+    { ...slot, active: false },
+    AGY_DEFAULT_MODEL
+  );
+
+  expect(supported).toBe(true);
+});
+
+test('binds model evidence to the slot generation across external switches', async () => {
+  const main = {
+    name: 'main',
+    account: 'a@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    usage: null,
+    usage_at: null,
+    active: true
+  };
+  const spare = {
+    ...main,
+    name: 'spare',
+    account: 'b@example.test',
+    active: false
+  };
+  const list = {
+    ok: true,
+    active: 'main',
+    capabilities: { switch: true, save: true, remove: true, restore: true },
+    slots: [main, spare]
+  };
+  const locked = vi.fn(async () => ({
+    before: structuredClone(list),
+    after: structuredClone(list),
+    stdout: 'neon\tNeon'
+  }));
+  const reader = makeList({
+    listAccounts: async () => list,
+    lockedModels: locked,
+    execFile: execReturning('{}')
+  });
+
+  await reader.refresh();
+  list.active = 'spare';
+  main.active = false;
+  spare.active = true;
+  locked.mockImplementation(async () => ({
+    before: structuredClone(list),
+    after: structuredClone(list),
+    stdout: 'starter\tStarter'
+  }));
+  await reader.refresh();
+
+  expect(reader.names()).toEqual(['starter']);
+  expect(reader.supports(main, 'neon')).toBe(true);
+  expect(
+    reader.supports({ ...main, saved_at: '2026-12-02T00:00:00Z' }, 'neon')
+  ).toBe(false);
+  expect(reader.supports(spare, 'neon')).toBe(false);
+});
+
+test('holds a nonblocking shared lock across both lists and the model command', async () => {
+  const lock = path.join(tmp_dir, 'fake.lock');
+  const main = {
+    name: 'main',
+    account: 'a@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const slots = {
+    ok: true,
+    active: 'main',
+    capabilities: { save: true, switch: true, remove: true, restore: true },
+    slots: [main]
+  };
+  const trace = path.join(tmp_dir, 'trace');
+  const fake = path.join(tmp_dir, 'command');
+  fs.writeFileSync(
+    fake,
+    [
+      '#!/usr/bin/env python3',
+      'import fcntl,os,sys',
+      'with open(os.environ["FAKE_LOCK"], "rb") as handle:',
+      '    try: fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)',
+      '    except BlockingIOError: pass',
+      '    else: sys.exit(9)',
+      'with open(os.environ["FAKE_TRACE"],"a") as log: print(sys.argv[1],file=log)',
+      'print(os.environ["FAKE_LIST"] if sys.argv[1]=="list" else "neon\\tNeon")'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const reader = makeList({
+    lockPath: () => lock,
+    command: () => fake,
+    authCommand: () => fake,
+    listAccounts: async () => slots,
+    env: () => ({
+      ...process.env,
+      FAKE_LOCK: lock,
+      FAKE_LIST: JSON.stringify(slots),
+      FAKE_TRACE: trace
+    })
+  });
+
+  expect(await reader.refresh()).toBe(true);
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual([
+    'list',
+    'models',
+    'list'
+  ]);
+  const holder = spawn(
+    'python3',
+    [
+      '-c',
+      'import fcntl,sys; f=open(sys.argv[1],"rb");fcntl.flock(f,fcntl.LOCK_EX);print("held",flush=True);sys.stdin.read()',
+      lock
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] }
+  );
+  const ended = once(holder, 'close');
+  try {
+    await once(holder.stdout, 'data');
+    expect(await reader.refresh()).toBe(false);
+    expect(reader.ready()).toBe(false);
+  } finally {
+    holder.stdin.end();
+    await ended;
+  }
+});
+
+test('finds agy-auth on PATH before the home fallback', async () => {
+  const bin = path.join(tmp_dir, 'bin');
+  fs.mkdirSync(bin);
+  const slot = {
+    name: 'main',
+    account: 'a@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const slots = {
+    ok: true,
+    active: 'main',
+    capabilities: { save: true, switch: true, remove: true, restore: true },
+    slots: [slot]
+  };
+  const trace = path.join(tmp_dir, 'trace');
+  const fake = path.join(bin, 'agy-auth');
+  fs.writeFileSync(
+    fake,
+    [
+      '#!/usr/bin/env python3',
+      'import os,sys',
+      'with open(os.environ["FAKE_TRACE"],"a") as log: print(sys.argv[1],file=log)',
+      'print(os.environ["FAKE_LIST"] if sys.argv[1]=="list" else "neon\\tNeon")'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const reader = makeList({
+    lockPath: () => path.join(tmp_dir, 'fake.lock'),
+    command: () => fake,
+    listAccounts: async () => slots,
+    env: () => ({
+      ...process.env,
+      HOME: tmp_dir,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      FAKE_LIST: JSON.stringify(slots),
+      FAKE_TRACE: trace
+    })
+  });
+
+  const refreshed = await reader.refresh();
+
+  expect(refreshed).toBe(true);
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual([
+    'list',
+    'models',
+    'list'
+  ]);
+  expect(reader.supports(slot, 'neon')).toBe(true);
+});
+
+test('disowns a late locked response when the active identity changes', async () => {
+  const slot = {
+    name: 'main',
+    account: 'a@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const slots = {
+    ok: true,
+    active: 'main',
+    capabilities: { save: true, switch: true, remove: true, restore: true },
+    slots: [slot]
+  };
+  const before = structuredClone(slots);
+  const gate = deferred();
+  const locked = vi.fn(async () => ({
+    ...(await gate.promise),
+    before,
+    after: before
+  }));
+  const reader = makeList({
+    listAccounts: async () => slots,
+    lockedModels: locked
+  });
+  const read = reader.refresh();
+  await vi.waitFor(() => expect(locked).toHaveBeenCalledOnce());
+
+  slot.account = 'replacement@example.test';
+  await reader.confirmIdentity();
+  gate.resolve({ stdout: 'neon\tNeon' });
+
+  expect(await read).toBe(false);
+  expect(reader.names()).toEqual([]);
+  expect(reader.supports(slot, 'neon')).toBe(false);
 });

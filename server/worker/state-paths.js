@@ -656,3 +656,8 @@ export function codexSessionsRoot(input = {}) {
   }
   return path.join(input.home_dir || os.homedir(), '.codex', 'sessions');
 }
+
+/** The shared lock used by the agy launcher and agy-auth. */
+export function agyMachineLockPath() {
+  return path.join(os.homedir(), '.local', 'state', 'dotfiles', 'agy.lock');
+}

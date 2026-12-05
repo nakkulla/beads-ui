@@ -23,7 +23,7 @@
  * @typedef {Record<LimitPolicyRunner, DepartureRecord|null>} DepartureRecords
  * @typedef {Object} LimitPolicySettingsState
  * @property {number} revision
- * @property {Record<LimitPolicyRunner, LimitPolicyEntry>} runners
+ * @property {Record<LimitPolicyRunner, LimitPolicyEntry> & {agy?: LimitPolicyEntry}} runners
  * @property {DepartureRecords} [departures]
  */
 import { parseDepartureRecord } from '../utils/active-login-return.js';
@@ -116,7 +116,15 @@ export function departuresOf(payload) {
 export function limitPolicyStateOf(payload) {
   return {
     revision: payload.revision,
-    runners: payload.runners,
+    runners: {
+      ...payload.runners,
+      agy: payload.runners.agy ?? {
+        auto_switch: false,
+        default_account: null,
+        accounts: [],
+        preempt_pct: null
+      }
+    },
     departures: departuresOf(payload)
   };
 }

@@ -2110,6 +2110,12 @@ export function createAccountLoginManager(options = {}) {
     }
     if (signed_in) {
       if (!session.logout_sent) {
+        if (
+          session.mode === 'add' &&
+          !(await mayLogOutForAdd(session, signed_in.email))
+        ) {
+          return !stillRunning(session);
+        }
         await logOutAgy(session);
       }
       return false;
@@ -2135,6 +2141,53 @@ export function createAccountLoginManager(options = {}) {
       ]);
     }
     return false;
+  }
+
+  /**
+   * The login window owns the exclusive agy lock while this read runs.
+   *
+   * @param {LoginSession} session
+   * @param {string} email
+   */
+  async function mayLogOutForAdd(session, email) {
+    const pane_id = session.pane_id;
+    const current = () =>
+      stillRunning(session) &&
+      !session.finishing &&
+      session.state === 'starting' &&
+      session.pane_id === pane_id;
+    const list = await agy
+      .list()
+      .catch(() => /** @type {const} */ ({ ok: false }));
+    if (!current()) {
+      return false;
+    }
+    const active = list.ok
+      ? list.slots.find((slot) => slot.active && slot.name === list.active)
+      : undefined;
+    let error = null;
+    if (!list.ok) {
+      error = 'account_list_unavailable';
+    } else if (list.checkpoint) {
+      error = 'restore_pending';
+    } else if (!active) {
+      error = 'active_unsaved';
+    } else if (active.account?.toLowerCase() !== email.toLowerCase()) {
+      error = 'active_account_mismatch';
+    }
+    if (error) {
+      await stop(session, { state: 'failed', error });
+      return false;
+    }
+    if (!pane_id || (await paneState(pane_id)) !== 'alive' || !current()) {
+      return false;
+    }
+    const screen = await captureLoginPane(session);
+    return (
+      current() &&
+      screen !== null &&
+      agySignedInOf(screen)?.email.toLowerCase() === email.toLowerCase()
+    );
   }
 
   /**

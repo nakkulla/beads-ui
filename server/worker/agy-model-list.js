@@ -7,14 +7,10 @@
  * is persisted, so a failed read keeps it. With no list ever read the agy
  * runner has no model and no agy run is launched.
  *
- * Neither `agy models` nor `/usage` names the account, so a list is bound to a
- * CREDENTIAL FINGERPRINT instead: the mtime and size of the two credential
- * files, read with `stat` only — their contents are never opened. When the
- * fingerprint moves, the list, the quota cache, and every read still in flight
- * (including a late answer started under the old fingerprint) are dropped,
- * and agy runs stay refused until a new list arrives. A token refresh moves the
- * fingerprint too; that costs one extra read and is accepted. Phase 3 calls
- * {@link AgyModelList.invalidate} directly after a login or switch succeeds.
+ * The active execution list is bound to credential-file stats and, when
+ * available, the saved account's email, slot name and save timestamp.
+ * Account evidence comes from a list/models/list read under a shared lock.
+ * Standby observations survive invalidation but never enter the execution list.
  *
  * The quota read is `agy -p "/usage" --output-format json` (10s bound, 180s
  * cache). Any `Gemini Models` bucket at `remaining_fraction <= 0` is exhausted
@@ -28,7 +24,49 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agyLauncherPath } from './runner/agy.js';
-import { stateHome } from './state-paths.js';
+import { agyMachineLockPath, stateHome } from './state-paths.js';
+
+/** @typedef {import('../routes/agy-usage.js').AgyAuthList} AgyAuthList */
+/** @typedef {import('../routes/agy-usage.js').AgyAuthSlot} AgyAuthSlot */
+/** @param {unknown} account */
+export function agyEmail(account) {
+  return typeof account === 'string' && /^[^@\s]+@[^@\s]+$/.test(account)
+    ? account.toLowerCase()
+    : null;
+}
+/** @param {AgyAuthSlot|undefined} slot */
+export function agySlotKey(slot) {
+  const email = agyEmail(slot?.account);
+  return slot && slot.saved_at && email
+    ? JSON.stringify([slot.name, email, slot.saved_at])
+    : null;
+}
+/** @param {AgyAuthList} list */
+export function activeAgySlot(list) {
+  return list.ok && list.capabilities.switch
+    ? list.slots.find((s) => s.active && s.name === list.active)
+    : undefined;
+}
+
+// Both identity reads and the launcher's own shared lock overlap this lock.
+const LOCKED_MODELS = `import fcntl, json, os, shutil, subprocess, sys
+lock, auth, launcher = sys.argv[1:]
+auth = auth or shutil.which('agy-auth') or os.path.expanduser('~/.local/bin/agy-auth')
+os.makedirs(os.path.dirname(lock), mode=0o700, exist_ok=True)
+with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600), 'rb') as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(75)
+    def slots():
+        try:
+            read = subprocess.run([auth, 'list', '--json'], capture_output=True, text=True, timeout=10, check=True)
+            return read.stdout
+        except (OSError, subprocess.SubprocessError):
+            return '{}'
+    before = slots()
+    models = subprocess.run([launcher, 'models'], capture_output=True, text=True, timeout=60, check=True)
+    print(json.dumps(dict(before=before, after=slots(), stdout=models.stdout)))`;
 
 /** Bounds a hung `agy models`. */
 export const AGY_MODEL_LIST_TIMEOUT_MS = 60_000;
@@ -194,6 +232,9 @@ export function judgeAgyQuota(payload) {
   /** @type {number|null} */
   let resets_at = null;
   for (const bucket of group.buckets) {
+    if (bucket?.window !== '5h' && bucket?.window !== 'weekly') {
+      continue;
+    }
     const reset = Date.parse(String(bucket?.reset_time ?? ''));
     // `/usage` drops a zero `remaining_fraction` (omitempty; dotfiles
     // `agy-statusline.py` reads the omitted field as 0), so a bucket with no
@@ -393,7 +434,7 @@ export function agyCredentialPaths(home = os.homedir()) {
 
 /**
  * @typedef {(file: string, args: string[], options: { timeout: number, env: NodeJS.ProcessEnv, maxBuffer: number }) => Promise<{ stdout: string }>} AgyExecFile
- * @typedef {{ read_at: number, fingerprint: string, models: Array<{ id: string, name: string }> }} AgyListRecord
+ * @typedef {{ read_at: number, fingerprint: string, identity?: string|null, models: Array<{ id: string, name: string }> }} AgyListRecord
  * @typedef {{ source: 'list'|'none', read_at: number|null }} AgyListStatus
  */
 
@@ -439,7 +480,12 @@ function parseRecord(raw) {
   if (models.length === 0) {
     return null;
   }
-  return { read_at: value.read_at, fingerprint: value.fingerprint, models };
+  return {
+    read_at: value.read_at,
+    fingerprint: value.fingerprint,
+    identity: typeof value.identity === 'string' ? value.identity : null,
+    models
+  };
 }
 
 /**
@@ -451,6 +497,10 @@ function parseRecord(raw) {
  *   credentialPaths?: () => string[],
  *   fs?: typeof import('node:fs'),
  *   execFile?: AgyExecFile,
+ *   listAccounts?: () => Promise<AgyAuthList>,
+ *   lockPath?: () => string,
+ *   authCommand?: () => string,
+ *   lockedModels?: () => Promise<{before:AgyAuthList,after:AgyAuthList,stdout:string}>,
  *   command?: () => string,
  *   env?: () => NodeJS.ProcessEnv,
  *   now?: () => number,
@@ -475,6 +525,131 @@ export function createAgyModelList(options = {}) {
   /** @type {AgyListRecord|null} */
   let record = null;
   let revision = 0;
+  /** @type {string|null|undefined} */
+  let identity;
+  /** @type {AgyListRecord|null} */
+  let persisted = null;
+  let identity_unavailable = false;
+  let identity_serial = 0;
+  /** @type {Record<string, {models:string[],read_at:number}>} */
+  let evidence = {};
+  let evidence_loaded = false;
+
+  function evidencePath() {
+    return path.join(path.dirname(filePath()), 'agy-account-models.json');
+  }
+
+  function loadEvidence() {
+    if (evidence_loaded) {
+      return;
+    }
+    evidence_loaded = true;
+    try {
+      const raw = JSON.parse(fs.readFileSync(evidencePath(), 'utf8'));
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        evidence = raw;
+      }
+    } catch {
+      /* A missing observation never establishes support. */
+    }
+  }
+  function persistEvidence() {
+    const file = evidencePath();
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file + '.tmp', JSON.stringify(evidence));
+      fs.renameSync(file + '.tmp', file);
+    } catch (err) {
+      warn('agy account models: ' + String(err));
+    }
+  }
+  /** @param {AgyAuthList} list */
+  function observe(list) {
+    if (!list.ok) {
+      if (identity || identity_unavailable) {
+        if (!identity_unavailable) {
+          drop(fingerprint(), true);
+          credential_generation++;
+        }
+        identity_unavailable = true;
+        return false;
+      }
+      return true;
+    }
+    loadEvidence();
+    const keys = new Set(list.slots.map(agySlotKey));
+    let removed = false;
+    for (const key of Object.keys(evidence)) {
+      if (!keys.has(key)) {
+        delete evidence[key];
+        removed = true;
+      }
+    }
+    if (removed) {
+      persistEvidence();
+    }
+    const next = agySlotKey(activeAgySlot(list));
+    if (
+      (identity !== undefined && next !== identity) ||
+      identity_unavailable ||
+      (record && (record.identity ?? null) !== next)
+    ) {
+      drop(fingerprint());
+      credential_generation++;
+    }
+    identity = next;
+    identity_unavailable = false;
+    if (persisted) {
+      if (
+        (persisted.identity ?? null) === next &&
+        persisted.fingerprint === fingerprint()
+      ) {
+        record = persisted;
+        revision++;
+        emit();
+      }
+      persisted = null;
+    }
+    return true;
+  }
+  async function confirmIdentity() {
+    if (!options.listAccounts) {
+      return true;
+    }
+    const serial = ++identity_serial;
+    const started = credential_generation;
+    const list = await options
+      .listAccounts()
+      .catch(() => /** @type {const} */ ({ ok: false }));
+    return (
+      started === credential_generation &&
+      serial === identity_serial &&
+      observe(list)
+    );
+  }
+  async function lockedModels() {
+    if (options.lockedModels) {
+      return options.lockedModels();
+    }
+    const { parseAgyAuthList } = await import('../routes/agy-usage.js');
+    const { stdout } = await execFile(
+      'python3',
+      [
+        '-c',
+        LOCKED_MODELS,
+        (options.lockPath ?? agyMachineLockPath)(),
+        options.authCommand?.() ?? '',
+        command()
+      ],
+      { timeout: 85_000, env: env(), maxBuffer: 4 * 1024 * 1024 }
+    );
+    const raw = JSON.parse(stdout);
+    return {
+      before: parseAgyAuthList(raw.before),
+      after: parseAgyAuthList(raw.after),
+      stdout: String(raw.stdout)
+    };
+  }
   // Bumped by every invalidation: a read started under an older generation
   // never lands, so a pre-switch answer cannot outlive the switch.
   let generation = 0;
@@ -489,7 +664,7 @@ export function createAgyModelList(options = {}) {
   /** @type {Promise<AgyQuota>|null} */
   let quota_in_flight = null;
   /** The buckets behind the last judged `/usage` answer, for the usage route. */
-  /** @type {{ quota: AgyQuota, groups: unknown, read_at: number }|null} */
+  /** @type {{ quota: AgyQuota, groups: unknown, read_at: number, identity:string|null }|null} */
   let last_usage = null;
   /** @type {Set<() => void>} */
   const listeners = new Set();
@@ -526,9 +701,11 @@ export function createAgyModelList(options = {}) {
    * Drop the list, the quota cache and every read in flight.
    *
    * @param {string|null} next_observed
+   * @param {boolean} [keep_file] - Retain the last known owner across a failed identity read.
    */
-  function drop(next_observed) {
+  function drop(next_observed, keep_file = false) {
     generation++;
+    persisted = null;
     observed = next_observed;
     quota_cache = null;
     quota_in_flight = null;
@@ -538,7 +715,9 @@ export function createAgyModelList(options = {}) {
     const had_list = record !== null;
     record = null;
     try {
-      fs.rmSync(filePath(), { force: true });
+      if (!keep_file) {
+        fs.rmSync(filePath(), { force: true });
+      }
     } catch (err) {
       warn(`agy-model-list: ${filePath()} 삭제 실패(${String(err)})`);
     }
@@ -584,27 +763,64 @@ export function createAgyModelList(options = {}) {
    * @returns {Promise<boolean>}
    */
   async function readOnce() {
+    if (options.listAccounts && !(await confirmIdentity())) {
+      return false;
+    }
     const started_generation = generation;
+    const started_change = credential_generation;
     const started_fingerprint = fingerprint();
     /** @type {Array<{ id: string, name: string }>|null} */
     let models = null;
     try {
-      const { stdout } = await execFile(command(), ['models'], {
-        timeout: AGY_MODEL_LIST_TIMEOUT_MS,
-        env: env(),
-        maxBuffer: 4 * 1024 * 1024
-      });
-      models = parseAgyModels(stdout);
+      const result = options.listAccounts
+        ? await lockedModels()
+        : await execFile(command(), ['models'], {
+            timeout: AGY_MODEL_LIST_TIMEOUT_MS,
+            env: env(),
+            maxBuffer: 4 * 1024 * 1024
+          });
+      if ('before' in result && 'after' in result) {
+        const { before, after } =
+          /** @type {{before:AgyAuthList,after:AgyAuthList}} */ (result);
+        const key = agySlotKey(activeAgySlot(before));
+        if (
+          started_change !== credential_generation ||
+          started_generation !== generation
+        ) {
+          return false;
+        }
+        if (
+          before.ok !== after.ok ||
+          key !== agySlotKey(activeAgySlot(after)) ||
+          (identity ?? null) !== key
+        ) {
+          observe(after);
+          return false;
+        }
+        if (!observe(after)) {
+          return false;
+        }
+      }
+      models = parseAgyModels(result.stdout);
       if (models.length === 0) {
         warn('agy-model-list: agy models 출력에 모델이 없습니다.');
         models = null;
       }
     } catch (err) {
+      if (options.listAccounts && /** @type {any} */ (err)?.code === 75) {
+        drop(fingerprint());
+        credential_generation++;
+        return false;
+      }
       warn(
         `agy-model-list: agy models 실패(${String(err)}) — 마지막 목록을 계속 씁니다.`
       );
     }
-    if (generation !== started_generation) {
+    if (
+      generation !== started_generation ||
+      credential_generation !== started_change ||
+      credential_change_active
+    ) {
       return false;
     }
     const finished_fingerprint = fingerprint();
@@ -624,7 +840,19 @@ export function createAgyModelList(options = {}) {
       record === null ||
       JSON.stringify(record.models.map((m) => m.id)) !==
         JSON.stringify(models.map((m) => m.id));
-    record = { read_at: now(), fingerprint: finished_fingerprint, models };
+    record = {
+      read_at: now(),
+      fingerprint: finished_fingerprint,
+      identity: identity ?? null,
+      models
+    };
+    if (identity) {
+      evidence[identity] = {
+        read_at: record.read_at,
+        models: models.map((model) => model.id)
+      };
+      persistEvidence();
+    }
     try {
       persist(record);
     } catch (err) {
@@ -647,8 +875,9 @@ export function createAgyModelList(options = {}) {
    */
   async function refreshOnce() {
     const before = generation;
+    const change = credential_generation;
     const landed = await readOnce();
-    if (landed || generation === before) {
+    if (landed || generation === before || change !== credential_generation) {
       return landed;
     }
     return readOnce();
@@ -700,6 +929,7 @@ export function createAgyModelList(options = {}) {
    */
   async function readQuotaOnce() {
     const started_generation = generation;
+    const started_change = credential_generation;
     const started_fingerprint = fingerprint();
     /** @type {AgyQuota} */
     let value;
@@ -717,7 +947,11 @@ export function createAgyModelList(options = {}) {
     } catch (err) {
       value = { state: 'unknown', reason: String(err) };
     }
-    if (generation !== started_generation) {
+    if (
+      (options.listAccounts && !(await confirmIdentity())) ||
+      generation !== started_generation ||
+      started_change !== credential_generation
+    ) {
       return { state: 'unknown', reason: 'credentials_changed' };
     }
     // The credentials moved while `/usage` ran: the answer may belong to
@@ -734,7 +968,12 @@ export function createAgyModelList(options = {}) {
     }
     if (value.state !== 'unknown') {
       quota_cache = { value, expires_at: now() + AGY_QUOTA_CACHE_MS };
-      last_usage = { quota: value, groups, read_at: now() };
+      last_usage = {
+        quota: value,
+        groups,
+        read_at: now(),
+        identity: identity ?? null
+      };
     } else {
       last_usage = null;
     }
@@ -742,6 +981,33 @@ export function createAgyModelList(options = {}) {
   }
 
   return {
+    confirmIdentity,
+    identified() {
+      return Boolean(identity);
+    },
+    /**
+     * @param {AgyAuthSlot} slot
+     * @param {string} id
+     */
+    supports(slot, id) {
+      loadEvidence();
+      const key = agySlotKey(slot);
+      const observed = key ? evidence[key] : null;
+      return (
+        Number.isFinite(observed?.read_at) &&
+        Array.isArray(observed?.models) &&
+        observed.models.includes(id)
+      );
+    },
+    /** @param {AgyAuthSlot} slot */
+    observedAt(slot) {
+      loadEvidence();
+      return evidence[agySlotKey(slot) ?? '']?.read_at ?? null;
+    },
+    /** @param {AgyAuthSlot} slot */
+    isActive(slot) {
+      return !identity_unavailable && identity === agySlotKey(slot);
+    },
     /**
      * The listed ids, or none while no list is held.
      *
@@ -813,6 +1079,12 @@ export function createAgyModelList(options = {}) {
       if (parsed.fingerprint !== current) {
         return false;
       }
+      if (options.listAccounts) {
+        identity = parsed.identity;
+        persisted = parsed;
+        // Startup must identify the active slot before offering persisted IDs.
+        return false;
+      }
       record = parsed;
       revision++;
       emit();
@@ -853,8 +1125,12 @@ export function createAgyModelList(options = {}) {
      * Concurrent calls share one read; a failure is never cached.
      *
      * @returns {Promise<AgyQuota>}
+     * @param {boolean} [fresh]
      */
-    quota() {
+    async quota(fresh = false) {
+      if (options.listAccounts && !(await confirmIdentity())) {
+        return { state: 'unknown', reason: 'credentials_changed' };
+      }
       if (credential_change_active) {
         return Promise.resolve(
           /** @type {AgyQuota} */ ({
@@ -868,7 +1144,7 @@ export function createAgyModelList(options = {}) {
       if (credentialsMoved()) {
         void refresh();
       }
-      if (quota_cache && quotaCacheFresh(quota_cache)) {
+      if (!fresh && quota_cache && quotaCacheFresh(quota_cache)) {
         return Promise.resolve(quota_cache.value);
       }
       if (!quota_in_flight) {
@@ -886,7 +1162,7 @@ export function createAgyModelList(options = {}) {
      * The last judged `/usage` answer with its groups, or null when the last
      * read failed or the credentials moved since.
      *
-     * @returns {{ quota: AgyQuota, groups: unknown, read_at: number }|null}
+     * @returns {{ quota: AgyQuota, groups: unknown, read_at: number, identity:string|null }|null}
      */
     usage() {
       return last_usage;
@@ -954,7 +1230,10 @@ let shared = null;
  */
 export function agyModelList() {
   if (!shared) {
-    shared = createAgyModelList();
+    shared = createAgyModelList({
+      listAccounts: async () =>
+        (await import('../routes/agy-usage.js')).listAgyAccounts()
+    });
   }
   return shared;
 }
