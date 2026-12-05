@@ -1088,11 +1088,12 @@ export function failureSituation(failure) {
  * row's worktree (`(없음)` when there is none) and the checkout. The retired
  * beads-ui prompt (`buildResolvePrompt`) said no more than the block does.
  *
- * @param {{ failure: ResolveFailureContext, worktree: string|null, checkout: string }} input
+ * @param {{ runtime: import('./attempt-facts.js').ConversationRuntime, failure: ResolveFailureContext, worktree: string|null, checkout: string }} input
  * @returns {string}
  */
 export function buildFailureEntry(input) {
   const entry = fillConversationEntry({
+    runtime: input.runtime,
     reason: failureConversationReason(input.failure),
     situation: failureSituation(input.failure),
     worktree: input.worktree,
@@ -1659,6 +1660,7 @@ export function createResolveSession(deps) {
           : checkout;
       const row_worktree = path.join(checkout, '.worktrees', input.bead_id);
       const prompt = buildFailureEntry({
+        runtime: runner,
         failure: input.failure,
         worktree: Object.hasOwn(input.failure, 'worktree')
           ? (input.failure.worktree ?? null)
@@ -1815,6 +1817,7 @@ export function createResolveSession(deps) {
         });
       }
       const prompt = buildFailureEntry({
+        runtime: runner,
         failure: input.failure,
         worktree: null,
         checkout

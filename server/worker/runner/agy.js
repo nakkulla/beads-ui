@@ -497,6 +497,7 @@ export function agySpec(catalog_entry, options = {}) {
           : (requested ?? entry.default_model ?? null);
       const recovery_env = workRecoveryReadinessEnv();
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
+        runtime: 'agy',
         work_recovery_ready: Object.entries(recovery_env).some(
           ([name, value]) => s.env?.[name] === value
         ),

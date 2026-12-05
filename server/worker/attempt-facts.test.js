@@ -11,6 +11,7 @@ import {
   resolveReviewerPreset,
   resolveSelectorInputs,
   shellQuote,
+  workflowReferencePath,
   workflowScriptDir
 } from './attempt-facts.js';
 import { resolveCatalog } from './runner-catalog.js';
@@ -18,6 +19,80 @@ import { applyPreamble } from './runner/preamble.js';
 
 const HOME = '/home/tester';
 const SCRIPTS = workflowScriptDir(HOME);
+
+describe('workflow reference lookup', () => {
+  test.for([
+    {
+      runtime: /** @type {const} */ ('claude'),
+      directory: '.claude/skills/workflow'
+    },
+    {
+      runtime: /** @type {const} */ ('codex'),
+      directory: '.codex/skills/workflow'
+    },
+    {
+      runtime: /** @type {const} */ ('agy'),
+      directory: '.gemini/config/skills/workflow'
+    }
+  ])(
+    'prefers the $runtime install',
+    ({ runtime, directory }, { onTestFinished }) => {
+      const home_dir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'workflow-reference-')
+      );
+      onTestFinished(() =>
+        fs.rmSync(home_dir, { recursive: true, force: true })
+      );
+      const file = 'worker-conversation-entry.md';
+      for (const install of [
+        '.claude/skills/workflow',
+        '.codex/skills/workflow',
+        '.gemini/config/skills/workflow'
+      ]) {
+        const references = path.join(home_dir, install, 'references');
+        fs.mkdirSync(references, { recursive: true });
+        fs.writeFileSync(path.join(references, file), '');
+      }
+
+      const result = workflowReferencePath(runtime, file, home_dir);
+
+      expect(result).toBe(path.join(home_dir, directory, 'references', file));
+    }
+  );
+
+  test('uses another install when the opening runtime has no reference', ({
+    onTestFinished
+  }) => {
+    const home_dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'workflow-reference-')
+    );
+    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    const file = 'spec-authoring-conversation.md';
+    const references = path.join(home_dir, '.codex/skills/workflow/references');
+    fs.mkdirSync(references, { recursive: true });
+    fs.writeFileSync(path.join(references, file), '');
+
+    const result = workflowReferencePath('agy', file, home_dir);
+
+    expect(result).toBe(path.join(references, file));
+  });
+
+  test('returns the workflow reference name when no install has the file', ({
+    onTestFinished
+  }) => {
+    const home_dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'workflow-reference-')
+    );
+    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    const file = 'spec-authoring-conversation.md';
+
+    const result = workflowReferencePath('claude', file, home_dir);
+
+    expect(result).toBe(
+      'workflow 스킬의 `references/spec-authoring-conversation.md`'
+    );
+  });
+});
 
 const REFERENCES = {
   [path.join(SCRIPTS, '../references/execution-spec-backed.md')]: [

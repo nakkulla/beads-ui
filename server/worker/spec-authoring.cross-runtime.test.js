@@ -71,7 +71,7 @@ describeCrossRuntime('dotfiles draft_in_progress contract parity', () => {
 });
 
 const FOLLOWUP_DIGEST =
-  '486fd815681b646de3897b7bee6e7e8dbf085bbe8fe497497db24141cbcb63e4';
+  '7a022d4f250da84e59715e5e2a7963f2d12f2539db79cbc5431a2485e527a803';
 
 test('pins the follow-up entry block bytes from the landed dotfiles contract', () => {
   const digest = createHash('sha256')

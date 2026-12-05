@@ -28,8 +28,7 @@ import {
  *
  * What is NOT here since codex-orchestration-parity §3.2 is how a session waits
  * for delegated work: that paragraph names TOOLS, and the tools differ by
- * runtime. It lives in {@link CLAUDE_LIFETIME_DIRECTIVE} and
- * {@link CODEX_LIFETIME_DIRECTIVE}, and exactly one of them is composed in.
+ * runtime. Each runtime has its own lifetime directive.
  *
  * The closing paragraph is the Fable 5.1 guide's unattended completion rules
  * (harness-reduction spec D1), translated verbatim. A narration-suppression
@@ -44,7 +43,7 @@ export const UNATTENDED_PREAMBLE = [
   '이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.',
   '',
   '- 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.',
-  '- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 `blocker` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.',
+  '- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 `blocker` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.',
   '- 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(`blocker`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.',
   '- 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — `impl_dispatch`, `impl_entry`, `plan_approval`, `workflow_mode_source=user` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.',
   '- 이 세션은 실행 중인 Bead의 `route`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 `대기 · blocks:<ID>`로 끝낸다.',
@@ -108,6 +107,12 @@ export const CODEX_LIFETIME_DIRECTIVE = [
   '- 위임을 던져 놓고 결과를 확인하지 않은 채 구현 완료를 보고할 수 없다.'
 ].join('\n');
 
+const AGY_LIFETIME_DIRECTIVE = [
+  '## 프로세스 수명과 위임 대기',
+  '',
+  '- 턴이 끝나면 이 프로세스도 끝난다. 위임하거나 백그라운드로 돌린 작업은 같은 턴 안에서 끝까지 기다려 결과를 확인한 뒤에 끝낸다.'
+].join('\n');
+
 /**
  * The fix-now directive (dotfiles fix-now-over-scope-fence §8.1): an approved
  * spec's `scope:` and 경계/비목표 sections bound the DESIGN, not what the
@@ -122,7 +127,7 @@ export const CODEX_LIFETIME_DIRECTIVE = [
 export const FIX_NOW_DIRECTIVE = [
   '## fix-now',
   '',
-  '승인 스펙의 front-matter `scope:`와 `경계`/`비목표` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 `세션 중 흡수한 발견 항목`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.'
+  '스펙의 `scope:`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.'
 ].join('\n');
 
 /**
@@ -313,10 +318,8 @@ export const QUICKFIX_LANE_DIRECTIVE = [
   '이 세션은 Worker가 dispatch한 quick_fix 레인이다. PR을 열지 않는다.',
   '',
   '- 종점은 구현 → 계약에 따른 implementation review 게이트 1회 → base ref 직접 push → push containment 확인 → completion report → bead `resolved` 기록 후 종료다.',
-  '- 리뷰 선택은 정본 계약을 따른다. `skipped@`는 진행 권한이며 실제 리뷰 증거가 아니다. `impl_review` 영수증은 실제로 push한 head SHA에 결속되어야 한다. push 후 head가 바뀌었으면 계약의 follow-up 규칙대로 영수증을 새 SHA로 갱신하라.',
   '- 배포 실행·배포 증거·bead `closed`·worktree/브랜치 정리는 Worker가 소유한다. 수행하지 마라. worktree와 브랜치를 보존한 채 `resolved`에서 멈춰라.',
-  '- 예외 — 계약의 no-change close(`workflow-state.yaml no_change_close`): 실행한 재현이 근본 원인 가설을 반박했거나(`refuted`, 구현 게이트 없음), 승인된 검증 bundle이 추적 트리를 pinned base 그대로 둔 채 통과했으면(`no-delta`, 구현 게이트 1회는 돌려 completion report에만 기록하고 `impl_review` metadata는 쓰지 않음) push·`resolved` 없이 세션이 직접 `bd close <id> --reason "<refuted|no-delta>: <한 줄>"`로 닫고 `bd show <id> --json`으로 `closed`와 그 `close_reason`을 확인하라. 이때도 worktree와 브랜치는 보존한다 — Worker는 잔여물만 정리한다. 이 경우 `resolved`에서 멈추면 영수증이 없어 착지가 실패한다.',
-  '- 이 레인의 canonical 문구는 dotfiles `docs/contracts/workflow-contract.md`가 소유한다. 여기서 복제하지 말고 그 계약을 따르라.',
+  '- `impl_review` 영수증은 실제로 push한 head에 묶는다. 변경 없이 닫을 때(`refuted`, `no-delta`)는 `resolved`에서 멈추지 않고 세션이 직접 닫는다. 절차는 dotfiles workflow 스킬 `references/finishing-quick-fix.md`의 `### Worker-dispatched quick_fix`와 `### No-change close (refuted or no-delta)`가 정한다.',
   '',
   RESULT_LINE_GRAMMAR
 ].join('\n');
@@ -502,17 +505,14 @@ export function defaultTaskPrompt(bead_id) {
  * must open a PR is exactly the session that must know which base to open it
  * against, so a shape that opens none is told no base either.
  *
- * `runtime` selects the process-lifetime paragraph (§3.2): the two runtimes
- * wait for delegated children through different tools, so each is told only its
- * own. An absent value keeps claude's, which is what every pre-existing caller
- * meant.
+ * `runtime` selects the process-lifetime paragraph. Omitted values use Claude.
  *
  * `attempt_facts` is the dispatch-time facts card (harness-reduction spec D1).
  * It is OPTIONAL: a caller with no facts to hand over — every relaunch path
  * that carries no dispatch snapshot, and every test — emits no `## 시도 사실`
  * block at all rather than an empty one full of `없음`.
  *
- * BLOCK ORDER (spec D1): 무인 모드 → 시도 사실 → fast_track → 종점 → PR base →
+ * BLOCK ORDER: 무인 모드 → 시도 사실 → fast_track → PR base → 종점 →
  * 가드 계약 → fix-now → 프로세스 수명. The facts sit second because everything
  * after them is a rule about how to act on them, and the lifetime paragraph is
  * last because it is the one thing that matters only at the very end of a turn.
@@ -523,14 +523,16 @@ export function defaultTaskPrompt(bead_id) {
  * block keeps its place.
  *
  * @param {string} base_prompt - The task prompt for the session.
- * @param {{ runtime?: 'claude'|'codex', fast_track?: boolean, pr_submit?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean }} [options]
+ * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean }} [options]
  * @returns {{ system_prompt: string, task_prompt: string }}
  */
 export function applyPreamble(base_prompt, options = {}) {
   const lifetime =
     options.runtime === 'codex'
       ? CODEX_LIFETIME_DIRECTIVE
-      : CLAUDE_LIFETIME_DIRECTIVE;
+      : options.runtime === 'agy'
+        ? AGY_LIFETIME_DIRECTIVE
+        : CLAUDE_LIFETIME_DIRECTIVE;
   if (options.review === true) {
     // Review mode is not a variation of the writable contract — it IS its own
     // contract (UI-58w8 §3), so none of the writable directives apply. The
@@ -562,17 +564,17 @@ export function applyPreamble(base_prompt, options = {}) {
       )
     );
   } else if (pr_submit) {
+    const target_base =
+      typeof options.target_base === 'string' ? options.target_base.trim() : '';
+    if (target_base.length > 0) {
+      parts.push(prBaseDirective(target_base));
+    }
     parts.push(
       recoveryDirective(
         PR_SUBMIT_DIRECTIVE,
         options.work_recovery_ready === true
       )
     );
-    const target_base =
-      typeof options.target_base === 'string' ? options.target_base.trim() : '';
-    if (target_base.length > 0) {
-      parts.push(prBaseDirective(target_base));
-    }
   }
   if (!session_lane) {
     parts.push(guardContractDirective({ disposition, quickfix_lane }));

@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import {
   CONVERSATION_ENTRY_BLOCK,
+  FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK,
   SPEC_AUTHORING_ENTRY_BLOCK,
   createDirectionInquiry,
   fillConversationEntry,
+  fillFollowupSpecAuthoringEntry,
   fillSpecAuthoringEntry,
   parkSentence,
   recoverySentence,
@@ -19,15 +21,13 @@ import {
 /**
  * Digest of the fenced `text` block in dotfiles
  * `src/shared/skills/flow/workflow/references/worker-conversation-entry.md`
- * (the `## Worker 세션 대화` entry block) at commit
- * `3e9bc48b18222f90fdb33e72cd1c9f40dda668d5` (dotfiles-qxjl0), taken over the
- * block's inner content WITHOUT a trailing newline (17591 bytes).
+ * at dotfiles `2d71ef11`, without a trailing newline.
  * The two repositories are deliberately NOT compared at runtime: the
  * Worker `[verify]` checkout has no dotfiles path, so a cross-repo read would
  * be a test that never runs.
  */
 const ENTRY_BLOCK_DIGEST =
-  '54ff15fe0832f33f851d145eab3084931b177d5e599e930148541cbf12ff0c21';
+  'dbaf1598a3fcb63058dbe9f93ca99b56135ae96a2e234b1615f4fd06615f4638';
 
 const BEAD = 'UI-7uid';
 const AWAITING = 'spec_review_stale:revise';
@@ -338,19 +338,98 @@ function recoveryInput(over = {}) {
 }
 
 describe('direction-inquiry entry block', () => {
+  test.for([
+    {
+      runtime: /** @type {const} */ ('codex'),
+      reference:
+        '.codex/skills/workflow/references/worker-conversation-entry.md'
+    },
+    {
+      runtime: /** @type {const} */ ('agy'),
+      reference:
+        '.gemini/config/skills/workflow/references/spec-authoring-conversation.md'
+    }
+  ])(
+    'fills the installed procedure path for $runtime',
+    ({ runtime, reference }, { onTestFinished }) => {
+      const home_dir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'entry-reference-')
+      );
+      onTestFinished(() =>
+        fs.rmSync(home_dir, { recursive: true, force: true })
+      );
+      const installed = path.join(home_dir, reference);
+      fs.mkdirSync(path.dirname(installed), { recursive: true });
+      fs.writeFileSync(installed, '');
+
+      const block =
+        runtime === 'codex'
+          ? fillConversationEntry(
+              {
+                runtime,
+                reason: '멈춤 paused',
+                situation: null,
+                worktree: null,
+                checkout: null
+              },
+              home_dir
+            )
+          : fillSpecAuthoringEntry({ runtime, bead_id: 'UI-x1' }, home_dir);
+
+      expect(block).toContain(installed);
+      expect(block).not.toContain('<이 파일의 설치 경로>');
+    }
+  );
+
+  test('fills the workflow reference name when no runtime has installed it', ({
+    onTestFinished
+  }) => {
+    const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'entry-reference-'));
+    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+
+    const block = fillFollowupSpecAuthoringEntry(
+      { runtime: 'agy', bead_id: 'UI-x1', sources: [] },
+      home_dir
+    );
+
+    expect(block).toContain(
+      'workflow 스킬의 `references/spec-authoring-conversation.md`'
+    );
+    expect(block).not.toContain('<이 파일의 설치 경로>');
+  });
+
+  test.each([
+    {
+      name: 'Worker conversation',
+      block: CONVERSATION_ENTRY_BLOCK,
+      limit: 2500
+    },
+    { name: 'prerequisite', block: SPEC_AUTHORING_ENTRY_BLOCK, limit: 1000 },
+    {
+      name: 'follow-up',
+      block: FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK,
+      limit: 800
+    }
+  ])('keeps the $name block below its byte limit', ({ block, limit }) => {
+    expect(Buffer.byteLength(block)).toBeLessThan(limit);
+  });
+
   test('pins the exact dotfiles spec authoring block without a trailing newline', () => {
     const digest = createHash('sha256')
       .update(SPEC_AUTHORING_ENTRY_BLOCK)
       .digest('hex');
 
     expect(digest).toBe(
-      '0ff065280478040c87996673f35a3192a50ee8b0033c2fe7a2155ba7b40278be'
+      '9749384888e4a2c5b4078280feef9411a65bfd0d9b1813e37afe5aaaec0eea7c'
     );
     expect(SPEC_AUTHORING_ENTRY_BLOCK.endsWith('\n')).toBe(false);
   });
 
   test('fills absent spec authoring input slots without rescanning values', () => {
-    const block = fillSpecAuthoringEntry({ bead_id: '<원 Bead ID 목록>' });
+    const block = fillSpecAuthoringEntry({
+      runtime: 'claude',
+      bead_id: '<원 Bead ID 목록>'
+    });
 
     expect(block).toContain('- 대상 Bead: <원 Bead ID 목록>');
     expect(block).toContain('- 막힌 원 Bead: (없음)');
@@ -362,10 +441,12 @@ describe('direction-inquiry entry block', () => {
 
   test('fills the opened path slot as automatic only for an automatic launch', () => {
     const automatic = fillSpecAuthoringEntry({
+      runtime: 'claude',
       bead_id: 'UI-x1',
       automatic: true
     });
     const clicked = fillSpecAuthoringEntry({
+      runtime: 'claude',
       bead_id: 'UI-x1',
       automatic: false
     });
@@ -375,12 +456,6 @@ describe('direction-inquiry entry block', () => {
     expect(automatic).not.toContain('<자동 | 클릭>');
   });
 
-  test('fills the target Bead into the close request step', () => {
-    const block = fillSpecAuthoringEntry({ bead_id: 'UI-x1' });
-
-    expect(block).toContain('request-close --bead UI-x1`');
-    expect(block).toContain('<workflow 스킬 디렉터리>');
-  });
   test('pins the dotfiles entry block digest', () => {
     const digest = createHash('sha256')
       .update(CONVERSATION_ENTRY_BLOCK)
@@ -390,9 +465,6 @@ describe('direction-inquiry entry block', () => {
   });
 
   test('carries no trailing newline', () => {
-    const bytes = Buffer.byteLength(CONVERSATION_ENTRY_BLOCK, 'utf8');
-
-    expect(bytes).toBe(17591);
     expect(CONVERSATION_ENTRY_BLOCK.endsWith('\n')).toBe(false);
   });
 
@@ -402,8 +474,9 @@ describe('direction-inquiry entry block', () => {
     expect(block).not.toContain('adr_approval');
   });
 
-  test('fills the conversation reason in the opening, the reason line, and step 2', () => {
+  test('fills the conversation reason in the opening and the reason line', () => {
     const block = fillConversationEntry({
+      runtime: 'codex',
       reason: '멈춤 recovery:authority',
       situation: '범위 밖',
       worktree: WORKTREE,
@@ -414,14 +487,12 @@ describe('direction-inquiry entry block', () => {
       'Worker 작업이 멈춤 recovery:authority에 이르러'
     );
     expect(block).toContain('- 대화 사유: 멈춤 recovery:authority\n');
-    expect(block).toContain(
-      '`대화 결정: 멈춤 recovery:authority — 사용자 답: <원문>`'
-    );
     expect(block).not.toContain('<대화 사유>');
   });
 
   test('fills the situation and the two paths positionally', () => {
     const block = fillConversationEntry({
+      runtime: 'codex',
       reason: '멈춤 awaiting_user=x',
       situation: '세션 문장',
       worktree: WORKTREE,
@@ -441,20 +512,21 @@ describe('direction-inquiry entry block', () => {
 
   test('leaves the session-owned slots untouched', () => {
     const block = fillConversationEntry({
+      runtime: 'codex',
       reason: 's',
       situation: 'x',
       worktree: '/w',
       checkout: '/c'
     });
 
-    expect(block).toContain('<원문>');
-    expect(block).toContain('`워커가 이어감 · <결정 한 줄>`');
-    expect(block).toContain('`이 대화에서 마무리 · <한 줄>`');
-    expect(block).toContain('`나중에 · <한 줄>`');
+    expect(block).toContain('워커가 이어감 · <결정 한 줄>');
+    expect(block).toContain('이 대화에서 마무리 · <한 줄>');
+    expect(block).toContain('나중에 · <한 줄>');
   });
 
   test('prints absent values explicitly', () => {
     const block = fillConversationEntry({
+      runtime: 'codex',
       reason: 's',
       situation: null,
       worktree: null,
@@ -467,6 +539,7 @@ describe('direction-inquiry entry block', () => {
 
   test('never rescans a value that quotes a slot', () => {
     const block = fillConversationEntry({
+      runtime: 'codex',
       reason: 's',
       situation: '- target_base 체크아웃: <path>',
       worktree: '/w',
@@ -615,6 +688,7 @@ describe('direction-inquiry same-session launch', () => {
     await inquiry.onParkedAttempt(recoveryInput());
 
     const expected = fillConversationEntry({
+      runtime: 'codex',
       reason: '멈춤 recovery:authority',
       situation: null,
       worktree: WORKTREE,
@@ -1693,6 +1767,7 @@ describe('direction-inquiry paused conversation (UI-6kj0)', () => {
     await inquiry.launchForClick(pausedInput());
 
     const expected = fillConversationEntry({
+      runtime: 'codex',
       reason: '멈춤 paused',
       situation:
         '사용자가 Worker 실행을 일시정지했다 — 세션이 묻던 질문은 없다',

@@ -6,12 +6,16 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
 
 이 세션은 자율 실행이다. 원 요청에서 따라오는 되돌릴 수 있는 행동은 묻지 않고 진행한다. 파괴적 행동이나 사용자만 결정할 범위 변경에서만 멈춘다. 턴을 끝내기 전 마지막 문단이 계획·질문·다음 단계·약속이면 지금 툴콜로 한다. 진행 보고는 이 세션의 tool result에 결속된 것만 적고 검증되지 않은 것은 그렇게 말한다. 다음 턴에 필요한 독립 호출은 한 응답에 모두 낸다.
+
+## PR base
+
+이 저장소의 target_base 는 \`ilsun/dev\` 다. PR 은 반드시 \`gh pr create --base ilsun/dev\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 종점
 
@@ -29,10 +33,6 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 \`\`\`
 
 이 문법의 정본은 dotfiles workflow 참조의 \`## Terminal result line\` 절이고 위는 사본이다.
-
-## PR base
-
-이 저장소의 target_base 는 \`ilsun/dev\` 다. PR 은 반드시 \`gh pr create --base ilsun/dev\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 가드 계약
 
@@ -59,7 +59,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -72,7 +72,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -82,6 +82,10 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 ## fast_track
 
 게이트는 기본값으로 자동 디스패치하고 영수증만 남긴다. 질문 없이 기본값으로 진행하라.
+
+## PR base
+
+이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 종점
 
@@ -99,10 +103,6 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 \`\`\`
 
 이 문법의 정본은 dotfiles workflow 참조의 \`## Terminal result line\` 절이고 위는 사본이다.
-
-## PR base
-
-이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 가드 계약
 
@@ -129,7 +129,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -144,7 +144,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -176,7 +176,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -189,7 +189,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -222,7 +222,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -235,7 +235,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -268,7 +268,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -281,7 +281,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -310,7 +310,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -323,7 +323,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -352,7 +352,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -365,7 +365,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -412,6 +412,10 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 게이트는 기본값으로 자동 디스패치하고 영수증만 남긴다. 질문 없이 기본값으로 진행하라.
 
+## PR base
+
+이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
+
 ## 종점
 
 저장소가 요구하는 검증과 리뷰를 마친 뒤 PR을 생성하고 bead \`resolved\`와 \`pr_url\`을 기록한 후 종료하라. 세션에서 머지하지 마라. 머지는 큐가 소유한다.
@@ -428,10 +432,6 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 \`\`\`
 
 이 문법의 정본은 dotfiles workflow 참조의 \`## Terminal result line\` 절이고 위는 사본이다.
-
-## PR base
-
-이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 가드 계약
 
@@ -458,7 +458,7 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -473,7 +473,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -543,7 +543,7 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -556,7 +556,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -604,6 +604,10 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 게이트는 기본값으로 자동 디스패치하고 영수증만 남긴다. 질문 없이 기본값으로 진행하라.
 
+## PR base
+
+이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
+
 ## 종점
 
 저장소가 요구하는 검증과 리뷰를 마친 뒤 PR을 생성하고 bead \`resolved\`와 \`pr_url\`을 기록한 후 종료하라. 세션에서 머지하지 마라. 머지는 큐가 소유한다.
@@ -620,10 +624,6 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 \`\`\`
 
 이 문법의 정본은 dotfiles workflow 참조의 \`## Terminal result line\` 절이고 위는 사본이다.
-
-## PR base
-
-이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 가드 계약
 
@@ -650,7 +650,7 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -663,7 +663,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -716,10 +716,8 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 이 세션은 Worker가 dispatch한 quick_fix 레인이다. PR을 열지 않는다.
 
 - 종점은 구현 → 계약에 따른 implementation review 게이트 1회 → base ref 직접 push → push containment 확인 → completion report → bead \`resolved\` 기록 후 종료다.
-- 리뷰 선택은 정본 계약을 따른다. \`skipped@\`는 진행 권한이며 실제 리뷰 증거가 아니다. \`impl_review\` 영수증은 실제로 push한 head SHA에 결속되어야 한다. push 후 head가 바뀌었으면 계약의 follow-up 규칙대로 영수증을 새 SHA로 갱신하라.
 - 배포 실행·배포 증거·bead \`closed\`·worktree/브랜치 정리는 Worker가 소유한다. 수행하지 마라. worktree와 브랜치를 보존한 채 \`resolved\`에서 멈춰라.
-- 예외 — 계약의 no-change close(\`workflow-state.yaml no_change_close\`): 실행한 재현이 근본 원인 가설을 반박했거나(\`refuted\`, 구현 게이트 없음), 승인된 검증 bundle이 추적 트리를 pinned base 그대로 둔 채 통과했으면(\`no-delta\`, 구현 게이트 1회는 돌려 completion report에만 기록하고 \`impl_review\` metadata는 쓰지 않음) push·\`resolved\` 없이 세션이 직접 \`bd close <id> --reason "<refuted|no-delta>: <한 줄>"\`로 닫고 \`bd show <id> --json\`으로 \`closed\`와 그 \`close_reason\`을 확인하라. 이때도 worktree와 브랜치는 보존한다 — Worker는 잔여물만 정리한다. 이 경우 \`resolved\`에서 멈추면 영수증이 없어 착지가 실패한다.
-- 이 레인의 canonical 문구는 dotfiles \`docs/contracts/workflow-contract.md\`가 소유한다. 여기서 복제하지 말고 그 계약을 따르라.
+- \`impl_review\` 영수증은 실제로 push한 head에 묶는다. 변경 없이 닫을 때(\`refuted\`, \`no-delta\`)는 \`resolved\`에서 멈추지 않고 세션이 직접 닫는다. 절차는 dotfiles workflow 스킬 \`references/finishing-quick-fix.md\`의 \`### Worker-dispatched quick_fix\`와 \`### No-change close (refuted or no-delta)\`가 정한다.
 
 종료 메시지의 첫 줄은 결과 줄 하나다.
 
@@ -758,7 +756,7 @@ Bead 본문 \`## scope\`가 표면을 열거한 attempt는 수집 위임(subagen
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -771,7 +769,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -795,7 +793,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -805,6 +803,10 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 ## fast_track
 
 게이트는 기본값으로 자동 디스패치하고 영수증만 남긴다. 질문 없이 기본값으로 진행하라.
+
+## PR base
+
+이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 종점
 
@@ -822,10 +824,6 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 \`\`\`
 
 이 문법의 정본은 dotfiles workflow 참조의 \`## Terminal result line\` 절이고 위는 사본이다.
-
-## PR base
-
-이 저장소의 target_base 는 \`main\` 다. PR 은 반드시 \`gh pr create --base main\` 로 열어라. \`--base\` 를 빼면 GitHub 기본 브랜치로 열리고, 머지 클릭이 그대로 그 브랜치에 랜딩한다. 머지 직전 게이트가 PR 의 baseRefName 을 이 값과 대조해 불일치면 fail-closed 로 멈춘다(자동 재타겟 없음).
 
 ## 가드 계약
 
@@ -852,7 +850,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -865,7 +863,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -918,7 +916,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -931,7 +929,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -980,7 +978,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -993,7 +991,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -1005,10 +1003,8 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 Worker가 dispatch한 quick_fix 레인이다. PR을 열지 않는다.
 
 - 종점은 구현 → 계약에 따른 implementation review 게이트 1회 → base ref 직접 push → push containment 확인 → completion report → bead \`resolved\` 기록 후 종료다.
-- 리뷰 선택은 정본 계약을 따른다. \`skipped@\`는 진행 권한이며 실제 리뷰 증거가 아니다. \`impl_review\` 영수증은 실제로 push한 head SHA에 결속되어야 한다. push 후 head가 바뀌었으면 계약의 follow-up 규칙대로 영수증을 새 SHA로 갱신하라.
 - 배포 실행·배포 증거·bead \`closed\`·worktree/브랜치 정리는 Worker가 소유한다. 수행하지 마라. worktree와 브랜치를 보존한 채 \`resolved\`에서 멈춰라.
-- 예외 — 계약의 no-change close(\`workflow-state.yaml no_change_close\`): 실행한 재현이 근본 원인 가설을 반박했거나(\`refuted\`, 구현 게이트 없음), 승인된 검증 bundle이 추적 트리를 pinned base 그대로 둔 채 통과했으면(\`no-delta\`, 구현 게이트 1회는 돌려 completion report에만 기록하고 \`impl_review\` metadata는 쓰지 않음) push·\`resolved\` 없이 세션이 직접 \`bd close <id> --reason "<refuted|no-delta>: <한 줄>"\`로 닫고 \`bd show <id> --json\`으로 \`closed\`와 그 \`close_reason\`을 확인하라. 이때도 worktree와 브랜치는 보존한다 — Worker는 잔여물만 정리한다. 이 경우 \`resolved\`에서 멈추면 영수증이 없어 착지가 실패한다.
-- 이 레인의 canonical 문구는 dotfiles \`docs/contracts/workflow-contract.md\`가 소유한다. 여기서 복제하지 말고 그 계약을 따르라.
+- \`impl_review\` 영수증은 실제로 push한 head에 묶는다. 변경 없이 닫을 때(\`refuted\`, \`no-delta\`)는 \`resolved\`에서 멈추지 않고 세션이 직접 닫는다. 절차는 dotfiles workflow 스킬 \`references/finishing-quick-fix.md\`의 \`### Worker-dispatched quick_fix\`와 \`### No-change close (refuted or no-delta)\`가 정한다.
 
 종료 메시지의 첫 줄은 결과 줄 하나다.
 
@@ -1047,7 +1043,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
@@ -1060,7 +1056,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 이 세션은 사람 없이 실행된다. 다음은 규칙이 아니라 환경 사실이다.
 
 - 사용자는 이 세션과 통신할 수 없다. 질문 도구는 응답자가 없어 영원히 대기한다.
-- 다섯 hard-stop(파괴·비가역 동작, 자격증명, 필수 검증 실패, 안전하지 않은 머지, 정본·소유권 충돌)은 보호 대상 동작의 차단이지 세션 종료 지시가 아니다. 승인 범위 안의 자체 결함(형식·인자·코드·테스트)은 같은 세션에서 원인을 고치고 관련 검증을 다시 돌린 뒤 계속하라. 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정만 \`blocker\` 줄과 결과 줄로 보고하고 종료하라. 그것이 이 환경에서 사람에게 도달하는 유일한 경로다.
+- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 \`blocker\` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.
 - 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(\`blocker\`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.
 - 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — \`impl_dispatch\`, \`impl_entry\`, \`plan_approval\`, \`workflow_mode_source=user\` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.
 - 이 세션은 실행 중인 Bead의 \`route\`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 \`대기 · blocks:<ID>\`로 끝낸다.
@@ -1110,7 +1106,7 @@ exports[`runner/preamble channel split (UI-rxp3 §1) > freezes the assembled sys
 
 ## fix-now
 
-승인 스펙의 front-matter \`scope:\`와 \`경계\`/\`비목표\` 절은 설계 범위이지 fix-now 흡수의 금지 목록이 아니다. scope 안 변경과 같은 결함·드리프트 클래스의 닫힌 인접 항목은 dotfiles workflow 계약 Follow-ups (a)의 세 조건으로 이 세션에서 같이 고치고, 완료 보고서 \`세션 중 흡수한 발견 항목\`에 앵커와 함께 적어라. 후속 Bead로 넘기는 것은 gate가 거부한 항목뿐이다.
+스펙의 \`scope:\`와 경계 절은 설계 범위를 정하고, 함께 고칠 수 있는 범위는 dotfiles workflow 계약 Follow-ups (a)가 정한다.
 
 ## 프로세스 수명과 위임 대기
 
