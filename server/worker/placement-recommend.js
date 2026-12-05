@@ -1,0 +1,207 @@
+/**
+ * @import { PlacementStatus, PlacementWire } from '../placement/wire.js'
+ * @import { PlacementWarning } from '../../app/utils/placement/compute.js'
+ */
+import {
+  bundlePayload,
+  placePayload
+} from '../../app/utils/placement/apply.js';
+import {
+  computePlacement,
+  isLonePlace,
+  serialLaneNumber
+} from '../../app/utils/placement/compute.js';
+import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
+import { log } from '../ws/context.js';
+import {
+  ensureRunnableCacheWired,
+  stopDriverIfIdle
+} from '../ws/monitor-handlers.js';
+import { decorateQueue, laneMemberIds } from '../ws/worker-handlers.js';
+import { getWorkerRuntime } from './runtime.js';
+
+const DEMAND_MS = 120_000;
+
+/**
+ * @param {() => void} onExpire
+ * @param {{ now?: () => number, schedule?: (fn: () => void, delay: number) => NodeJS.Timeout, cancel?: (timer: NodeJS.Timeout) => void }} [clock]
+ */
+export function createRecommendDemand(
+  onExpire,
+  {
+    now = () => Date.now(),
+    schedule = (fn, delay) => setTimeout(fn, delay),
+    cancel = (timer) => clearTimeout(timer)
+  } = {}
+) {
+  /** @type {Map<string, {started_at: number, timer: ReturnType<typeof setTimeout>}>} */
+  const demands = new Map();
+  return {
+    /** @param {string} workspace */
+    renew(workspace) {
+      const existing = demands.get(workspace);
+      if (existing) {
+        cancel(existing.timer);
+      }
+      const started_at = existing ? existing.started_at : now();
+      const timer = schedule(() => {
+        demands.delete(workspace);
+        onExpire();
+      }, DEMAND_MS);
+      timer.unref();
+      demands.set(workspace, { started_at, timer });
+      return { started_at, created: !existing };
+    },
+    /** @param {string} workspace */
+    has(workspace) {
+      return demands.has(workspace);
+    },
+    count() {
+      return demands.size;
+    }
+  };
+}
+
+export const recommendDemand = createRecommendDemand(() => {
+  stopDriverIfIdle();
+  getWorkerRuntime().runnableCache.releaseObservationsIfIdle();
+});
+
+/** @typedef {PlacementStatus | {state: 'not_candidate'}} TargetStatus */
+
+/**
+ * @param {TargetStatus[]} statuses
+ * @returns {TargetStatus}
+ */
+export function mergeTargetStatuses(statuses) {
+  const blocking =
+    statuses.find((status) => status.state === 'unavailable') ||
+    statuses.find((status) => status.state === 'pending') ||
+    statuses.find((status) => status.state === 'not_candidate');
+  if (blocking) {
+    return blocking;
+  }
+  if (statuses.every((status) => status.state === 'no_counterpart')) {
+    return { state: 'no_counterpart' };
+  }
+  if (statuses.every((status) => status.state !== 'ready')) {
+    return { state: 'fixed_only' };
+  }
+  return { state: 'ready' };
+}
+
+/**
+ * @param {string} workspace
+ * @param {string[]} bead_ids
+ */
+export function recommendPlacement(workspace, bead_ids) {
+  /** @type {number|null} */
+  let revision = null;
+  try {
+    const { queueStore, runnableCache } = getWorkerRuntime();
+    const raw_queue = queueStore.snapshot(workspace);
+    revision = raw_queue.revision;
+    const demand = recommendDemand.renew(workspace);
+    ensureRunnableCacheWired();
+    if (demand.created || runnableCache.needsRefresh(workspace)) {
+      void requestWorkspaceSnapshot(workspace, 'recommend').catch((err) => {
+        log('recommend snapshot failed for %s: %o', workspace, err);
+      });
+      runnableCache.refresh(workspace);
+    }
+    const queue =
+      /** @type {Record<string, unknown> & Partial<PlacementWire> & {revision: number}} */ (
+        decorateQueue(workspace, raw_queue, true)
+      );
+    revision = queue.revision;
+    const reply = { ok: true, revision };
+    const statuses = queue.placement_status;
+    if (!statuses) {
+      return {
+        ...reply,
+        state: 'unavailable',
+        reason: 'placement_service_missing'
+      };
+    }
+
+    const placed = new Set(laneMemberIds(queue, true));
+    const chosen = bead_ids.filter((id) => !placed.has(id));
+    if (chosen.length === 0) {
+      return { ...reply, state: 'already_placed' };
+    }
+
+    const { filled_at, in_flight } = runnableCache.fillState(workspace);
+    /** @type {TargetStatus} */
+    const missing =
+      in_flight || filled_at === null || filled_at < demand.started_at
+        ? { state: 'pending', reason: 'candidates_loading' }
+        : { state: 'not_candidate' };
+    const status = mergeTargetStatuses(
+      chosen.map((id) => (Object.hasOwn(statuses, id) ? statuses[id] : missing))
+    );
+    if (status.state === 'not_candidate') {
+      return { ...reply, state: status.state };
+    }
+    const { state, reason } = status;
+    if (state === 'pending' || state === 'unavailable') {
+      return { ...reply, state, ...(reason === undefined ? {} : { reason }) };
+    }
+
+    const candidates = Object.keys(statuses).sort();
+    /** @type {Record<string, number>} */
+    const priority = {};
+    for (const row of runnableCache.runnablePeek(workspace)) {
+      if (typeof row.priority === 'number') {
+        priority[row.bead_id] = row.priority;
+      }
+    }
+    const plan = computePlacement({
+      queue,
+      relations: queue.placement_relations,
+      display_order: candidates,
+      priority,
+      chosen,
+      candidates
+    });
+    const [first] = plan.order;
+    if (!first) {
+      throw new Error('Placement plan has no target bundle');
+    }
+    if (serialLaneNumber(first.lane) > plan.configured_lane_count) {
+      return { ...reply, state: 'unavailable', reason: 'lane_growth_needed' };
+    }
+
+    /** @type {Map<string|undefined, PlacementWarning>} */
+    const warnings = new Map();
+    for (const placement of plan.order) {
+      if (placement.bundle !== first.bundle) {
+        break;
+      }
+      for (const warning of placement.warnings) {
+        if (warning.code === 'uncovered' && !warnings.has(warning.other)) {
+          warnings.set(warning.other, warning);
+        }
+      }
+    }
+    const request = isLonePlace(first)
+      ? { endpoint: '/place', body: placePayload(first, revision, workspace) }
+      : {
+          endpoint: '/place-bundle',
+          body: bundlePayload(first, revision, workspace)
+        };
+    return {
+      ...reply,
+      state,
+      request,
+      ...(warnings.size === 0 ? {} : { warnings: [...warnings.values()] })
+    };
+  } catch (err) {
+    log('placement recommendation failed for %s: %o', workspace, err);
+    return {
+      ok: true,
+      revision,
+      state: 'unavailable',
+      reason: 'recommend_failed'
+    };
+  }
+}

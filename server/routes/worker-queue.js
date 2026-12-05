@@ -1,11 +1,7 @@
 /**
- * The session-facing HTTP entry points onto the Worker queue (UI-1gpj §3).
- *
- * Lane placement used to be browser-WS only, so a session that had just written
- * a spec could not put the bead anywhere. These two routes expose exactly what
- * the WS channel already exposed — read the waiting lanes, run the existing
- * `place` — and nothing else: which lane suits a bead stays a session judgement
- * (ADR 0009), never a server one.
+ * Session-facing HTTP entry points onto the Worker queue. A session can read
+ * the waiting lanes or the UI's recommendation before sending a separate
+ * placement request.
  *
  * @import { NextFunction, Request, Response } from 'express'
  * @import { Queue } from '../worker/queue-store.js'
@@ -18,6 +14,7 @@ import {
   workerAttached
 } from '../worker/attach.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
+import { recommendPlacement } from '../worker/placement-recommend.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
 import {
   placeBundleInQueue,
@@ -201,6 +198,31 @@ export function workerQueueGetHandler(req, res) {
     pr_wait: projectPrWait(queue),
     attempts: projectAttempts(queue)
   });
+}
+
+/**
+ * Read a placement recommendation for POST /api/worker/queue/recommend.
+ *
+ * @param {Request} req
+ * @param {Response} res
+ */
+export function workerQueueRecommendHandler(req, res) {
+  const body = req.body || {};
+  const workspace_key = workspaceKeyOf(body.root_dir);
+  const bead_ids = body.bead_ids;
+  if (
+    workspace_key === null ||
+    !Array.isArray(bead_ids) ||
+    bead_ids.length === 0 ||
+    bead_ids.some((id) => typeof id !== 'string' || id.trim().length === 0)
+  ) {
+    res.status(400).json({ ok: false, error: 'bad_request' });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  res
+    .status(200)
+    .json(recommendPlacement(workspace_key, [...new Set(bead_ids)]));
 }
 
 /**

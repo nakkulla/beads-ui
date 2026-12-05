@@ -10,7 +10,20 @@ import fs from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi
+} from 'vitest';
+import {
+  bundlePayload,
+  placePayload
+} from '../../app/utils/placement/apply.js';
+import { __setPlacementServiceForTest } from '../placement/service.js';
 import { createKeyedFrameNormalizer } from '../ws/keyed-frames-fixture.js';
 
 const external_wait_metadata = vi.hoisted(() => ({
@@ -947,4 +960,233 @@ test('pushes a fresh snapshot to ws subscribers after an http place-bundle', asy
       (/** @type {any} */ e) => e.bead_id
     )
   ).toEqual(['UI-a']);
+});
+
+/**
+ * @param {Record<string, unknown>} body
+ */
+async function postRecommend(body) {
+  const response = await fetch(`${base_url}/api/worker/queue/recommend`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  return {
+    status: response.status,
+    body: await response.json().catch(() => null)
+  };
+}
+
+test.each([[[]], [[42]], [['']]])(
+  'rejects malformed recommendation targets %j',
+  async (bead_ids) => {
+    const result = await postRecommend({ root_dir: workspace, bead_ids });
+
+    expect(result).toEqual({
+      status: 400,
+      body: { ok: false, error: 'bad_request' }
+    });
+  }
+);
+
+describe('queue recommendation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(async () => {
+    if (vi.isFakeTimers()) {
+      await vi.advanceTimersByTimeAsync(120_000);
+      vi.useRealTimers();
+    }
+    __setPlacementServiceForTest(null);
+  });
+
+  /**
+   * @param {import('../placement/wire.js').PlacementWire['placement_status']} placement_status
+   * @param {import('../placement/wire.js').PlacementWire['placement_relations']} [placement_relations]
+   */
+  function projectRecommendation(placement_status, placement_relations = {}) {
+    __setPlacementServiceForTest(
+      /** @type {any} */ ({
+        onFilled: vi.fn(),
+        project: () => ({
+          placement_status,
+          placement_relations,
+          placement_progress: { done: 0, total: 0 }
+        })
+      })
+    );
+  }
+
+  test('returns the UI payload for one parallel placement at the snapshot revision', async () => {
+    projectRecommendation({ 'UI-a': { state: 'ready' } });
+    seedQueueFile({ revision: 7 });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a', 'UI-a']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        revision: 7,
+        state: 'ready',
+        request: {
+          endpoint: '/place',
+          body: placePayload(
+            /** @type {any} */ ({ id: 'UI-a', lane: 'parallel', index: 0 }),
+            7,
+            workspace
+          )
+        }
+      }
+    });
+  });
+
+  test('returns the UI bundle payload for moving a waiting counterpart', async () => {
+    projectRecommendation(
+      { 'UI-a': { state: 'fixed_only' } },
+      {
+        'UI-a|UI-p': {
+          a: 'UI-a',
+          b: 'UI-p',
+          relation: 'conflict',
+          source: 'fixed',
+          basis: 'file',
+          confidence: null,
+          jev_choice: null,
+          judged_at: null
+        }
+      }
+    );
+    seedQueueFile({ revision: 7, queue: [{ bead_id: 'UI-p', added_at: 1 }] });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        revision: 7,
+        state: 'fixed_only',
+        request: {
+          endpoint: '/place-bundle',
+          body: bundlePayload(
+            /** @type {any} */ ({
+              lane: 's1',
+              bundle_steps: [
+                { kind: 'move', id: 'UI-p', index: 0 },
+                { kind: 'place', id: 'UI-a', index: 1 }
+              ]
+            }),
+            7,
+            workspace
+          )
+        }
+      }
+    });
+  });
+
+  test.each([
+    /** @type {const} */ ({ state: 'pending', reason: 'judging' }),
+    /** @type {const} */ ({ state: 'unavailable', reason: 'key_missing' })
+  ])('omits the write request for $state', async (status) => {
+    projectRecommendation({ 'UI-a': status });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: { ok: true, revision: 0, ...status }
+    });
+  });
+
+  test('returns not_candidate after a fresh fill that omits the target', async () => {
+    projectRecommendation({});
+    vi.spyOn(getWorkerRuntime().runnableCache, 'fillState').mockImplementation(
+      () => ({
+        filled_at: Date.now(),
+        in_flight: false
+      })
+    );
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: { ok: true, revision: 0, state: 'not_candidate' }
+    });
+  });
+
+  test('returns already_placed for a waiting target', async () => {
+    projectRecommendation({});
+    seedQueueFile({ revision: 7, queue: [{ bead_id: 'UI-a', added_at: 1 }] });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: { ok: true, revision: 7, state: 'already_placed' }
+    });
+  });
+
+  test('omits the write request when the first bundle requires a new lane', async () => {
+    projectRecommendation(
+      { 'UI-a': { state: 'fixed_only' }, 'UI-b': { state: 'fixed_only' } },
+      {
+        'UI-a|UI-b': {
+          a: 'UI-a',
+          b: 'UI-b',
+          relation: 'conflict',
+          source: 'fixed',
+          basis: 'file',
+          confidence: null,
+          jev_choice: null,
+          judged_at: null
+        }
+      }
+    );
+    seedQueueFile({
+      revision: 7,
+      serial_lane_count: 1,
+      attempts: {
+        'attempt-running': {
+          attempt_id: 'attempt-running',
+          bead_id: 'UI-r',
+          status: 'running',
+          serial_lane_id: 's1'
+        }
+      }
+    });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['UI-a', 'UI-b']
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        revision: 7,
+        state: 'unavailable',
+        reason: 'lane_growth_needed'
+      }
+    });
+  });
 });

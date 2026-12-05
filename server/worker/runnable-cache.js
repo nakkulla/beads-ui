@@ -1106,6 +1106,14 @@ export function createRunnableCache(options = {}) {
   }
 
   /**
+   * @param {string} key
+   */
+  function recordExpired(key) {
+    const hit = records.get(key);
+    return !hit || now() - hit.at >= positive_ttl_ms;
+  }
+
+  /**
    * The shared read path of both buckets: one TTL check, one refill trigger,
    * one exclusion filter. Written once so `runnableFor` and `sessionActiveFor`
    * cannot drift apart in freshness or in what "already in a lane" means.
@@ -1117,8 +1125,7 @@ export function createRunnableCache(options = {}) {
    * @returns {B extends 'items' ? RunnableItem[] : SessionActiveItem[]}
    */
   function readBucket(workspace, bucket, exclude_ids) {
-    const hit = records.get(keyOf(workspace));
-    if (!hit || now() - hit.at >= positive_ttl_ms) {
+    if (recordExpired(keyOf(workspace))) {
       queueFill(workspace);
     }
     return peekBucket(workspace, bucket, exclude_ids);
@@ -1238,6 +1245,30 @@ export function createRunnableCache(options = {}) {
       return selectRunnable(
         peekBucket(workspace, 'items', exclude_ids),
         include_unadmitted
+      );
+    },
+
+    /**
+     * @param {string} workspace
+     */
+    fillState(workspace) {
+      const key = keyOf(workspace);
+      return {
+        filled_at: records.get(key)?.at ?? null,
+        in_flight: in_flight.has(key)
+      };
+    },
+
+    /**
+     * @param {string} workspace
+     */
+    needsRefresh(workspace) {
+      const key = keyOf(workspace);
+      const retry_at = failed.get(key);
+      return (
+        !in_flight.has(key) &&
+        (retry_at === undefined || retry_at <= now()) &&
+        recordExpired(key)
       );
     },
 

@@ -132,6 +132,7 @@ import {
   observedReviewReceiptState
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
+import { recommendDemand } from '../worker/placement-recommend.js';
 import {
   outageBackoffMs,
   usageResetGraceMs,
@@ -1983,8 +1984,8 @@ function placementServiceHandle() {
  * A workspace schedules jev calls (`observe`) when a Worker tab is subscribed
  * to it, or when a monitor-pipeline subscriber is live and the workspace is
  * visible on the monitor (UI-hf8v §3.1: the monitor's 전체 배치안 needs the
- * same judgments). A hidden workspace is never observed because of the
- * monitor; with neither demand the projection only reads the cache.
+ * same judgments). A REST recommendation request also enables observation for
+ * its workspace for the lifetime of the demand.
  *
  * Fail-quiet: null (both keys omitted) when no service is installed or the
  * projection throws.
@@ -1993,9 +1994,16 @@ function placementServiceHandle() {
  * @param {Record<string, unknown>} queue
  * @param {Record<string, { scope: string[], artifacts: string[] }|null>} bead_scope
  * @param {Record<string, string[]>} bead_blocked_by
+ * @param {boolean} throw_on_error
  * @returns {import('../placement/wire.js').PlacementWire|null}
  */
-function placementFor(workspace_key, queue, bead_scope, bead_blocked_by) {
+function placementFor(
+  workspace_key,
+  queue,
+  bead_scope,
+  bead_blocked_by,
+  throw_on_error
+) {
   const service = placementServiceHandle();
   if (!service) {
     return null;
@@ -2071,10 +2079,14 @@ function placementFor(workspace_key, queue, bead_scope, bead_blocked_by) {
       {
         observe:
           (SUBSCRIBERS.get(workspace_key)?.size || 0) > 0 ||
-          monitorObservesPlacement(workspace_key)
+          monitorObservesPlacement(workspace_key) ||
+          recommendDemand.has(workspace_key)
       }
     );
   } catch (err) {
+    if (throw_on_error) {
+      throw err;
+    }
     log('placement projection failed for %s: %o', workspace_key, err);
     return null;
   }
@@ -3770,9 +3782,14 @@ function landingDeployFailuresOf(raw_queue) {
  *
  * @param {string} workspace_key
  * @param {Record<string, unknown>} raw_queue
+ * @param {boolean} [throw_placement_errors]
  * @returns {Record<string, unknown>}
  */
-export function decorateQueue(workspace_key, raw_queue) {
+export function decorateQueue(
+  workspace_key,
+  raw_queue,
+  throw_placement_errors = false
+) {
   const wait_state = workerWaitState(workspace_key);
   // Overlaid FIRST so every decoration below — observations, activity, titles —
   // sees the external rows without knowing they exist (UI-7agi §2).
@@ -3985,7 +4002,8 @@ export function decorateQueue(workspace_key, raw_queue) {
     workspace_key,
     queue,
     bead_scope,
-    bead_blocked_by
+    bead_blocked_by,
+    throw_placement_errors
   );
   const bead_dependents = beadDependentsFor(workspace_key, queue);
   const bead_plan_groups = beadPlanGroupsFor(workspace_key, queue);

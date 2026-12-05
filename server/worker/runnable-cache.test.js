@@ -2390,3 +2390,25 @@ describe('runnable cache priority and issue type (UI-f2sy §6.1)', () => {
     ).toBe(false);
   });
 });
+
+test('reports workspace fill state across a scan and expiry', async () => {
+  const cache = createRunnableCache({
+    now: () => 100,
+    requestSnapshot: fakeSnapshot({ [WS_A]: [] })
+  });
+
+  const cold = cache.fillState(WS_A);
+  cache.refresh(WS_A);
+  const scanning = cache.fillState(WS_A);
+  await settle(cache);
+  const filled = cache.fillState(WS_A);
+  cache.invalidate(WS_A);
+  const expired = cache.fillState(WS_A);
+
+  expect([cold, scanning, filled, expired]).toEqual([
+    { filled_at: null, in_flight: false },
+    { filled_at: null, in_flight: true },
+    { filled_at: 100, in_flight: false },
+    { filled_at: -Infinity, in_flight: false }
+  ]);
+});
