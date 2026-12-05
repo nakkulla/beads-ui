@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse as parseToml } from 'smol-toml';
 import { runShell } from '../bd.js';
 import { conversationSettingsStore } from '../conversation-settings.js';
@@ -18,6 +19,7 @@ import {
   agyCredentialChangeActive,
   agyModelList
 } from './agy-model-list.js';
+import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
 import { runtimeCatalog } from './runner/index.js';
@@ -85,6 +87,7 @@ export const BRIDGE_MAX_AGE_MS = 15_000;
  * @property {string} key - Value of the marker this listing asked for.
  * @property {string|null} session_id - The agent session the window reports.
  * @property {string} mux - The hub's multiplexer name for this window.
+ * @property {string|null} [attempt_id]
  */
 
 /**
@@ -224,6 +227,13 @@ const EXIT_WAIT_S = 10;
  * @property {string} cwd
  * @property {string[]} commandArgs - The arguments AFTER the resolved
  * executable.
+ * @property {string} [attempt_id]
+ * @property {string} [attempt_dir]
+ * @property {boolean} [automatic]
+ * @property {boolean} [stream_job]
+ * @property {Record<string, any>} [runner_settings]
+ * @property {string} [log_path]
+ * @property {string} [stderr_path]
  * @property {string} [runner] - Which executable (default `claude`).
  * @property {LaunchPlacement} [placement] - Default `inquiry`.
  * @property {boolean} [conversation_flags] - Default true; `false` launches
@@ -599,10 +609,16 @@ export function createTmuxLauncher(deps = {}) {
    * whole listing.
    *
    * @param {string} marker
+   * @param {boolean} [include_owner]
    * @returns {Promise<{ ok: true, rows: PaneRow[] }|{ ok: false, error: string }>}
    */
-  async function listPanesExtended(marker) {
-    const listed = await batchedWindows(marker);
+  async function listPanesExtended(marker, include_owner = false) {
+    const pending = batchedWindows(marker);
+    if (include_owner) {
+      void batchedWindows(ATTEMPT_PANE_MARKER);
+      void batchedWindows('@agent_session');
+    }
+    const listed = await pending;
     if (!listed.ok) {
       return listed;
     }
@@ -610,7 +626,8 @@ export function createTmuxLauncher(deps = {}) {
     const rows = [];
     for (const row of listed.windows) {
       const key = row?.markers?.[marker];
-      if (typeof key !== 'string' || key.length === 0) {
+      const attempt_id = row?.markers?.[ATTEMPT_PANE_MARKER];
+      if (!key && !(include_owner && (attempt_id || row?.session_id))) {
         continue;
       }
       const pane = hubPane(row);
@@ -630,7 +647,8 @@ export function createTmuxLauncher(deps = {}) {
         agent_attention: typeof row.attention === 'string' ? row.attention : '',
         cwd: typeof row.cwd === 'string' ? row.cwd : '',
         agent_runtime: typeof row.runtime === 'string' ? row.runtime : '',
-        key,
+        key: key || '',
+        ...(include_owner ? { attempt_id: attempt_id || null } : {}),
         session_id:
           typeof row.session_id === 'string' && row.session_id.length > 0
             ? row.session_id
@@ -676,15 +694,15 @@ export function createTmuxLauncher(deps = {}) {
    *
    * @param {string|null|undefined} pane_id
    * @param {{ marker: string, key: string }|null|undefined} target
+   * @param {boolean} [unmarked]
    * @returns {Promise<'alive'|'dead'|'unknown'>}
    */
-  async function paneAlive(pane_id, target) {
+  async function paneAlive(pane_id, target, unmarked = false) {
     if (
       typeof pane_id !== 'string' ||
       pane_id.length === 0 ||
-      !target ||
-      typeof target.marker !== 'string' ||
-      typeof target.key !== 'string'
+      (!target && !unmarked) ||
+      (target && (!target.marker || !target.key))
     ) {
       return 'unknown';
     }
@@ -692,10 +710,9 @@ export function createTmuxLauncher(deps = {}) {
       'alive',
       '--pane',
       pane_id,
-      '--marker-option',
-      target.marker,
-      '--marker-value',
-      target.key
+      ...(target
+        ? ['--marker-option', target.marker, '--marker-value', target.key]
+        : [])
     ]);
     if (!read.ok) {
       return 'unknown';
@@ -1030,7 +1047,10 @@ export function createTmuxLauncher(deps = {}) {
   async function launchLocked(input) {
     const found = await focusRunning(input);
     if (!found.ok) {
-      return { session: 'not_launched', reason: found.error };
+      return {
+        session: 'not_launched',
+        reason: input.attempt_id ? 'open_unconfirmed' : found.error
+      };
     }
     if (found.outcome !== null) {
       return found.outcome;
@@ -1081,6 +1101,52 @@ export function createTmuxLauncher(deps = {}) {
         };
       }
     }
+    const command = input.wrapper?.executable || executable;
+    const args = [
+      ...(input.wrapper?.args || []),
+      ...(runner === 'claude' && !input.automatic
+        ? [
+            '--allow-dangerously-skip-permissions',
+            '--permission-mode',
+            'bypassPermissions',
+            '--no-chrome'
+          ]
+        : []),
+      ...runner_args
+    ];
+    let argv = [command, ...args];
+    if (input.attempt_id && input.attempt_dir) {
+      try {
+        reserveHubCommand(input.attempt_dir, {
+          attempt_id: input.attempt_id,
+          bead_id: input.key,
+          cwd: input.cwd,
+          command,
+          args,
+          env: extra_env,
+          automatic: input.automatic,
+          runner,
+          stream_job: input.stream_job,
+          log_path: input.log_path,
+          stderr_path: input.stderr_path,
+          settings: input.runner_settings
+        });
+      } catch (err) {
+        return /** @type {LaunchOutcome} */ ({
+          session: 'not_launched',
+          reason:
+            /** @type {NodeJS.ErrnoException} */ (err).code === 'EEXIST'
+              ? 'open_unconfirmed'
+              : 'reservation_failed'
+        });
+      }
+      argv = [
+        process.execPath,
+        fileURLToPath(new URL('./hub-attempt-start.js', import.meta.url)),
+        input.attempt_dir,
+        input.attempt_id
+      ];
+    }
     const opened = await hubChecked([
       'open',
       '--cwd',
@@ -1093,30 +1159,28 @@ export function createTmuxLauncher(deps = {}) {
       input.key,
       '--session',
       input.tmux_session,
-      ...Object.entries(extra_env)
+      ...Object.entries(input.attempt_id ? {} : extra_env)
         .filter(([name]) => name !== 'CODEX_HOME' || codex_home === null)
         .flatMap(([name, value]) => ['--env', `${name}=${value}`]),
       ...(codex_home === null ? [] : ['--env', `CODEX_HOME=${codex_home}`]),
       '--',
-      ...(input.wrapper
-        ? [input.wrapper.executable, ...input.wrapper.args]
-        : [executable]),
-      // `--no-chrome` keeps the Chrome auto-enable dialog from holding the
-      // window before its first turn on an account that never answered it.
-      // `--permission-mode bypassPermissions` matches the headless runner so
-      // no permission or auto-mode prompt waits for a human in the window.
-      ...(runner === 'claude'
-        ? [
-            '--allow-dangerously-skip-permissions',
-            '--permission-mode',
-            'bypassPermissions',
-            '--no-chrome'
-          ]
-        : []),
-      ...runner_args
+      ...argv
     ]);
     if (!opened.ok) {
-      return { session: 'not_launched', reason: opened.error };
+      const uncertain =
+        input.attempt_id &&
+        /timeout|timed_out|session_hub_(unavailable|invalid_response)/.test(
+          opened.error
+        );
+      if (input.attempt_dir && input.attempt_id && !uncertain) {
+        fs.rmSync(path.join(input.attempt_dir, 'command.json'), {
+          force: true
+        });
+      }
+      return {
+        session: 'not_launched',
+        reason: uncertain ? 'open_unconfirmed' : opened.error
+      };
     }
     const value = opened.value;
     const location = hubLocation(value);
@@ -1126,7 +1190,9 @@ export function createTmuxLauncher(deps = {}) {
     ) {
       return {
         session: 'not_launched',
-        reason: 'launch_failed:session_hub_invalid_response'
+        reason: input.attempt_id
+          ? 'open_unconfirmed'
+          : 'launch_failed:session_hub_invalid_response'
       };
     }
     const confirmed = await hubChecked([
@@ -1139,13 +1205,22 @@ export function createTmuxLauncher(deps = {}) {
       input.key
     ]);
     if (!confirmed.ok) {
-      return { session: 'not_launched', reason: confirmed.error };
+      return {
+        session: 'not_launched',
+        reason: input.attempt_id ? 'open_unconfirmed' : confirmed.error
+      };
     }
     if (confirmed.value.alive === 'dead') {
-      return { session: 'not_launched', reason: 'launch_failed:exited' };
+      return {
+        session: 'not_launched',
+        reason: input.attempt_id ? 'open_unconfirmed' : 'launch_failed:exited'
+      };
     }
     if (confirmed.value.alive !== 'alive') {
-      return { session: 'not_launched', reason: 'mux_unavailable' };
+      return {
+        session: 'not_launched',
+        reason: input.attempt_id ? 'open_unconfirmed' : 'mux_unavailable'
+      };
     }
     /** @type {LaunchPlacement} */
     const placement =

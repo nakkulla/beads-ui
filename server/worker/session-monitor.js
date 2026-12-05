@@ -1065,7 +1065,7 @@ export function createSessionMonitors(deps) {
       if (monitors.has(key)) {
         return false;
       }
-      if (!pidStillOurs(attempt)) {
+      if (attempt.transport !== 'hub' && !pidStillOurs(attempt)) {
         settleDeadGuard(workspace, attempt);
         settleDeadPending(workspace, attempt, options);
         return false;

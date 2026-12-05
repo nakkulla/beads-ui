@@ -83,6 +83,66 @@ function transcriptTaskNotification(launch_id, status) {
 }
 
 describe('terminal transcript folding', () => {
+  test('counts each agy planner step once inside the attempt interval', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-attempt-'));
+    const file = path.join(root, 'transcript_full.jsonl');
+    const at = '2026-12-05T16:15:23Z';
+    const step = {
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      step_index: 131,
+      created_at: at,
+      model: 'sample-model',
+      input_tokens: 3593,
+      cache_read_tokens: 140717,
+      output_tokens: 160
+    };
+    fs.writeFileSync(
+      file,
+      [
+        { ...step, step_index: 129, created_at: '2026-12-05T16:15:16Z' },
+        step,
+        step
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n')
+    );
+    try {
+      const result = readTerminalObservation(
+        {
+          runner: 'agy',
+          session_id: 'conversation',
+          started_at: Date.parse(at)
+        },
+        { file }
+      );
+
+      expect(result.patch.usage).toEqual({
+        input_tokens: 3593,
+        cache_read_input_tokens: 140717,
+        output_tokens: 160
+      });
+      expect(result.patch.usage_segments).toHaveLength(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('leaves agy usage partial when only Claude records are available', () => {
+    const file = new URL(
+      './__fixtures__/claude-subagent.jsonl',
+      import.meta.url
+    );
+
+    const result = readTerminalObservation(
+      { runner: 'agy', session_id: 'agy-session' },
+      { file: file.pathname }
+    );
+
+    expect(result).toEqual({ patch: {}, cause: 'usage_missing' });
+  });
+
   test('reuses the Claude fold for root segments and child legs', () => {
     const file = new URL(
       './__fixtures__/claude-subagent.jsonl',

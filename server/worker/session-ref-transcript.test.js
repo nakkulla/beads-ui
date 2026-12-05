@@ -2,6 +2,28 @@ import { describe, expect, test } from 'vitest';
 import { parseTranscript } from '../../app/utils/transcript-lines.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
+test('passes the requested Codex command to the Worker guard before its output arrives', () => {
+  const adapter = createSessionRefTranscript('codex', { command_starts: true });
+  const input = JSON.stringify({
+    type: 'response_item',
+    payload: {
+      type: 'function_call',
+      name: 'exec_command',
+      call_id: 'call-1',
+      arguments: '{"cmd":"pwd"}'
+    }
+  });
+
+  const events = adapter.project(input);
+
+  expect(events).toEqual([
+    {
+      type: 'item.started',
+      item: { type: 'command_execution', id: 'call-1', command: 'pwd' }
+    }
+  ]);
+});
+
 describe('Hermes message projection', () => {
   test('projects user text and assistant tool calls with their paired output', () => {
     const adapter = createSessionRefTranscript('hermes');

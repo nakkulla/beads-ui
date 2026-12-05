@@ -898,7 +898,12 @@ export function claudeSpec(options = {}) {
       if (speed !== 'default') {
         throw new Error(`unknown orchestration speed: ${String(speed)}`);
       }
-      const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+      const args = s.hub
+        ? ['--no-chrome']
+        : ['-p', '--output-format', 'stream-json', '--verbose'];
+      if (s.session_id && !s.resume_session_id) {
+        args.push('--session-id', s.session_id);
+      }
       // Resume branch (spec §1.4): continue the PRIOR claude session id so the
       // resumed run inherits the interrupted session's context.
       if (s.resume_session_id) {
@@ -957,6 +962,7 @@ export function claudeSpec(options = {}) {
           ([name, value]) => s.env?.[name] === value
         ),
         runtime: 'claude',
+        hub: s.hub === true,
         // Review mode swaps in the read-only review contract; claude has no
         // native read-only sandbox for a Bash-capable session, so the
         // contract plus the Worker's post-verdict drift checks are the

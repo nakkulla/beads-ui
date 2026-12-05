@@ -1,21 +1,30 @@
 ---
-id: 'UI-fjfeu'
-title: '배치 추천 REST 읽기 주소와 일시 수요'
-date: '2026-12-05'
-summary: '배치 추천 자리 계산은 화면과 서버 REST 읽기 주소가 같은 순수 함수로 하고, 그 주소의 요청은 탭 없이 일시 수요로 후보 스캔·jev observe를 켜며, 추천 자리를 레인에 쓰는 것은 사람의 [적용]과 사용자가 Telegram으로 직접 지시한 dotfiles worker-place 배치뿐이다 — 나머지 조항은 UI-d5brx 그대로'
+id: 'UI-usoq5'
+title: '로컬 Worker herdr 허브 전송과 시도 귀속'
+date: '2026-12-06'
+summary: '새 로컬 Worker는 herdr 허브에서 열며 실행 자격·승인·복구는 창 종류와 별도로 시도에 귀속한다'
 status: 'accepted'
-spec: 'docs/superpowers/specs/2026-12-05-worker-queue-recommend-rest-design.md'
-bead: 'UI-fjfeu'
-supersedes: ['UI-d5brx']
+spec: 'docs/superpowers/specs/2026-12-05-local-worker-herdr-design.md'
+bead: 'UI-usoq5'
+supersedes: ['UI-fjfeu']
 ---
 
-# 배치 추천 REST 읽기 주소와 일시 수요
-
-## Status
-
-Accepted (spec `docs/superpowers/specs/2026-12-05-worker-queue-recommend-rest-design.md`)
+# 로컬 Worker herdr 허브 전송과 시도 귀속
 
 ## Context
+
+2026-12-05 사용자는 새 로컬 Worker가 무엇을 하는지 Worker 폴더에서 보고 같은 대화에 들어갈 수 있기를 요청했다. 그때까지 일반 로컬 실행과 로컬 수리는 창 없는 headless spawn이었고, herdr 허브 창은 사람 참여 세션 레인만 썼다. 창 종류를 바꾸면서도 큐에서 실행을 허용한 이유, 실행 계정, 사용량, 복구 이력은 창을 열기 전과 같은 의미를 가져야 한다.
+
+- 전제: `ADR UI-fjfeu` — 일반 로컬 실행과 로컬 수리의 창 없는 전송 조항만 교체한다. 세션 레인의 권한·전용 창과 나머지 조항은 승계한다.
+- 전제: `ADR UI-jlov` — 실행 자격과 승인 표시는 dotfiles 계약을 소비한다.
+- 전제: `ADR UI-u6ud-9` — 검증된 직접 사용량만 중복 없이 합산한다.
+- 전제: `ADR UI-4ki7g` — 공급자 보류 해제는 기존 계정 프로브 판정을 따른다.
+
+session-hub는 창에 상속하는 무인 환경변수를 지운다. 그래서 자동 실행은 창의 로그인 환경에 가드를 맡길 수 없고, 창 안에서 beads-ui가 그 attempt의 환경을 다시 조립해야 한다. 기존 창 조회는 Bead 표지로 이어져 같은 Bead의 다른 창을 자기 것으로 오인할 수 있었다. herdr는 서버 재시작 뒤 창 표지를 잃는 결함이 있었고(herdr-46e) 그 복원은 herdr의 소유다.
+
+대안과 기각 사유: 모든 작업을 세션 레인으로 취급(`exec=session`으로 덮기) — 승인 출처와 사용량의 의미가 바뀌고, 사람 참여와 자동 실행의 권한 차이가 사라진다. 이 이유는 어느 한 창 실행 함수에도 담기지 않는다.
+
+아래는 `ADR UI-fjfeu`의 Context 승계분이다. 원본 파일은 이 변경에서 지웠고 git 이력에 남아 있다.
 
 배치 추천 자리는 브라우저의 순수 함수만 계산했다. 그래서 탭을 열지 않은 소비자는 Bead를 어느 레인 어느 자리에 넣을지 알 수 없었고, 후보 스캔과 jev 쌍 판정도 Worker 탭이나 모니터 구독자가 있을 때만 돌았다. 사용자가 Telegram으로 「이 Bead를 대기에 넣어 줘」라고 지시하면 dotfiles `worker-place`가 그 배치를 수행하는데, 화면의 `[추천 배치]`와 같은 자리를 얻을 길이 없었다.
 
@@ -701,6 +710,16 @@ UI-jbl1(2026-10-06): oliveyoung 수동 배포(`[배포 실행]`) 실패를 진�
 
 ## Decision
 
+**새 로컬 Worker는 herdr 허브에서 열며 실행 자격·승인·복구는 창 종류와 별도로 시도에 귀속한다.** 이 결정이 바꾼 승계 조항은 `(변경, UI-usoq5)` 줄로 표시했다. 그 밖의 조항은 `ADR UI-fjfeu`에서 그대로 승계한다.
+
+- (신설, UI-usoq5) 큐가 소유한 최상위 로컬 실행(자동 구현, 세션 레인, 재시도·리뷰 수정 등 재진입, 로컬 수리, 리뷰 세션)은 허브 전송에서 attempt 하나당 herdr 창 하나로 연다. 기존 전용 문의·해소·스펙 창은 각자의 표지를 유지하고, Worker 안의 도구나 위임 리뷰는 최상위 창을 더하지 않는다. SSH·Slurm 실행은 이 결정 밖이다.
+- (신설, UI-usoq5) attempt는 전송 방식(`transport`)과 실행 정책(`exec`)을 따로 기록한다. 실행 정책은 기존 의미(자동 또는 사람 참여) 그대로이고, 창을 열기 전에 예약을 남기며, 실제 mux·pane ID와 대화 ID를 attempt에 보존한다. 폴더 표지는 Bead 단위, 창 소유는 attempt 단위(`@bdui_worker_attempt`)다. 조회 시간 초과·서버 재시작·`already_running`은 이 대응을 확인한 뒤 같은 attempt에만 다시 연결하고, 앞선 attempt의 창과 자식 실행이 끝난 증거가 생길 때까지 같은 Bead의 다음 시작을 직렬화한다.
+- (신설, UI-usoq5) 자동 창은 beads-ui 소유의 창 안 시작 절차로 그 attempt의 무인 표지·가드·계정·영수증 환경을 조립한다. 허브 전체의 환경변수 제거 규칙은 유지한다. 자동 attempt의 일시정지는 요청 영속화 → 대화 ID 확인 → 소유한 실행 중단과 창 종료 확인 → `paused` 기록·슬롯 반납 순이고, 재시작은 기록된 단계부터 잇는다. 소유를 확인할 수 없는 창은 종료하거나 새 attempt에 잇지 않고 복구 대기로 둔다. agy 전역 계정 전환·복귀의 실행 중 판정은 허브 attempt와 시작 예약을 함께 센다.
+- (신설, UI-usoq5) 허브 전송은 `BDUI_LOCAL_WORKER_TRANSPORT=hub`로 켜고, 없으면 기존 headless 조항이 그대로 유효하다. 운영 기본값으로 켜는 것은 배포할 herdr 버전이 격리 재시작 검사(대화 재연결·폴더 수·중계 제외·중복 창 0개)를 통과했다는 기록이 선행 조건이고, 그 설정은 dotfiles 서비스 정의가 소유한다. 배포 당시 실행 중이던 attempt는 기록된 전송 방식으로 끝까지 관찰한다.
+- (신설, UI-usoq5) 규칙의 소유자는 `server/worker/hub-attempt.js`(예약·소유 기록), `server/worker/hub-attempt-start.js`(창 안 시작 절차), `server/worker/scheduler.js`(전송 선택·정산·일시정지), `server/worker/session-lane.js`·`server/worker/tmux-launcher.js`(창 열기·관측)다.
+
+아래는 `ADR UI-fjfeu`의 Decision 승계분이다. 위 결정과 어긋나는 조항 뒤에 `(변경, UI-usoq5)` 줄을 달았다.
+
 **배치 추천 자리 계산은 화면과 서버 REST 읽기 주소가 같은 순수 함수로 하고, 그 주소의 요청은 탭 없이 일시 수요로 후보 스캔과 jev observe를 켜며, 추천 자리를 레인에 쓰는 것은 사람의 `[적용]`과 사용자가 Telegram으로 직접 지시한 dotfiles `worker-place` 배치뿐이다.** 이 결정이 바꾼 승계 조항은 `(변경, UI-fjfeu)` 줄로 표시했다. 그 밖의 조항은 `ADR UI-d5brx`에서 그대로 승계한다.
 
 - (신설, UI-fjfeu) `POST /api/worker/queue/recommend`는 읽기 주소다. 대상 Bead의 추천 상태와, `ready`·`fixed_only`·`no_counterpart`일 때 대상이 든 첫 묶음 하나를 넣는 `/place`·`/place-bundle` 요청 본문을 돌려준다. 본문은 화면의 `placePayload`·`bundlePayload`가 만드는 것과 같고 계산한 스냅샷의 revision을 `expected_revision`으로 싣는다. 레인 증설이 필요한 자리는 요청 본문 없이 `unavailable`로 답한다. 응답 모양과 상태 판정의 소유자는 `server/worker/placement-recommend.js`와 `server/routes/worker-queue.js`다.
@@ -728,6 +747,7 @@ UI-jbl1(2026-10-06): oliveyoung 수동 배포(`[배포 실행]`) 실패를 진�
 
 - (신설, UI-mpuol) 자동 머지가 켜진 저장소에서 자동 등록(`automatic` authority)된 같은 저장소의 세션이 올린 PR 행은 PR 관측으로 씨앗을 만든 completion intent(`session_pr: true`, 원 attempt 없음)를 갖는다. 다른 저장소 여부는 레지스트리 `foreign` 플래그가 아니라 `foreignTargetFor`와 PR URL·origin 대조로 정한다. 다른 저장소 PR 행, 사람 `[머지]` 권한만 있는 항목, 자동 머지가 꺼진 저장소의 행은 intent를 받지 않는다. 이미 큐에 있던 자동 등록 항목은 `verify_blocked`로 멈춘 것만 intent를 받는다. 원 attempt가 없는 intent는 attempt 정산 표시를 쓰지 않는다.
 - (신설, UI-mpuol) 머지 전 검증의 스크립트 실패(`script_failed`)는 Worker 행과 같은 저장소의 세션이 올린 행 모두 보류 기록 전에 무인 수리 실행을 예약한다. 예약과 횟수는 intent 밖의 PR 단위 기록(`verify_repairs[pr_url]`)이고, 머지 큐에서 항목을 빼는 같은 저장에 쓴다. 수리는 충돌 해소와 같은 무인 실행이 PR 브랜치에 수정 커밋을 얹는 것이다. 횟수는 실행 증거(프로세스 기동)로만 세고, PR당 한도는 dotfiles 계약 값을 담은 `VERIFY_REPAIR_CAP`(현재 기본 2)이 소유한다. 재시작은 같은 예약을 다시 쓰고, 자동 머지가 꺼진 동안은 띄우지 않는다.
+  (변경, UI-usoq5) `BDUI_LOCAL_WORKER_TRANSPORT=hub`이면 로컬 수리 실행도 창 없는 spawn이 아니라 그 attempt 소유의 herdr 허브 창 하나에서 무인 실행 정책 그대로 연다. 판정은 여전히 PR head 이동이다.
 - (신설, UI-mpuol) 예약·실행 중에는 알림·Bead 댓글·대화를 내지 않는다. 결과는 PR head 이동으로 판정한다. head가 움직이면 예약을 비우고 자동 등록 항목을 다시 넣어 새 head에서 검증이 돈다. head가 그대로이거나, 한도를 다 썼거나, 기동이 거절되면 기존 `verify_hold`로 가고 상황과 댓글에 `무인 수리:` 줄을 더한다.
 - (신설, UI-mpuol) 수리 attempt는 영수증 기준값·위임 계보가 없으므로, 원래 구현 attempt를 고르는 판정(영수증 게이트·세션 포크·실패·대기 판정)의 출처가 되지 않는다. PR이 머지 없이 닫히거나 Bead가 닫히면 예약 없는 수리 기록을 지운다. 일시적인 조회 누락으로는 지우지 않는다.
 - (신설, UI-mpuol) 세션이 올린 행이 MERGED로 관측되면 내구 `pr_wait` 행으로 승격·연결한 뒤 정리·배포를 intent 아래에서 돈다.
@@ -1328,6 +1348,7 @@ jev 요청의 선호 질문(`placement_prefer`, 채택 확신도 이상) → 우
 ############################ ADR UI-lbm5에서 승계하는 조항
 
 (변경, UI-57us) **`worker-ineligible` 이슈와 `exec_lane=worker`가 아닌 유효한 `session-preferred` 이슈는 Worker 대기열에서 세션 레인으로 실행된다. 같은 admission·공유 슬롯·직렬 레인을 거쳐 Worker attempt로 기록되고(fast_track·worker 출처), headless와 같은 계정·가드 훅 env로 Worker 표지 없이 session-hub 대화형 창으로 열린다. 생존은 `isDeadAttempt`가 마커 pane 관측으로 판정하고(관측 실패는 생존), 결과는 종단 결과 줄로 판정하되 성공과 Worker 자동 대기(blocks·external·base_moved)만 headless와 같은 판정을 타고 창을 닫으며, 사람 답이 필요한 줄(파킹·실패·환경·recovery 대기)은 정산 없이 창·claim·슬롯을 유지한 답 대기로 남고 그 상태에서 창이 사라지면 그 줄로 정산한다(변경, UI-mcth). 결과 줄 없는 창 소멸은 클릭 전용 `session_exited` 실패이고, 재개는 세션 레인 attempt의 `↻ 이어하기`이며, 일시정지는 없다.**
+(변경, UI-usoq5) `BDUI_LOCAL_WORKER_TRANSPORT=hub`이면 세션 레인도 전송 방식(`transport=hub`)과 실행 정책(`exec=session`)을 따로 기록하고, 창 소유는 Bead 표지가 아니라 attempt ID로 대조한다. 세션 레인의 권한·대화형 환경·전용 창 의미는 그대로다.
 
 실행 방식과 진입
 
@@ -1338,6 +1359,7 @@ jev 요청의 선호 질문(`placement_prefer`, 채택 확신도 이상) → 우
 디스패치
 
 - 스캔·슬롯·직렬 레인 머리·`auto_advance`·공급자 보류 가드·base 재해석·가드 훅·워크트리·claim·`workflow_mode` 스탬프까지는 Worker 디스패치와 같은 경로다. 실행 방식이 `session`이면 headless spawn 대신 세션 레인 마커 창을 연다.
+  (변경, UI-usoq5) `BDUI_LOCAL_WORKER_TRANSPORT=hub`이면 `exec=worker`인 자동 실행도 headless spawn 대신 허브 창을 연다. 실행 방식(`exec`)은 바뀌지 않고, 창 안 시작 절차(`server/worker/hub-attempt-start.js`)가 무인 표지·가드·계정·영수증 환경을 조립한다.
 - 창은 프리셋 runner·model·effort와 headless와 같은 계정 적용(claude는 `cswap run <account>` 래퍼, codex는 계정 `CODEX_HOME`)으로 연다. env에는 headless가 더하는 가드 훅 키·work recovery 준비 env·계정 env를 싣고, Worker 표지(`BDUI_ATTEMPT_ID`·`CLAUDE_HOOK_SUPPRESS`·`CODEX_SILENT`)와 print 모드 전용 키는 싣지 않는다. 그래서 attempt 가드 훅과 quick_fix 착지 증명이 headless와 같이 성립한다.
 - 디스패치 맥락은 headless preamble 중 시도 사실·fast_track·종점·PR base·fix-now만 싣고, 무인 전제·가드 계약·프로세스 수명 대신 세션 레인 블록을 넣는다. 첫 입력은 headless와 같은 과제 문장이고 Worker 세션 대화 진입 블록 접두로 시작하지 않는다.
 - attempt는 기존 모양에 `exec: 'session'`과 창 위치를 더한다. 상태 어휘는 늘리지 않는다. 기동 실패는 `session_launch_failed:<reason>` 실패다.
@@ -1346,6 +1368,7 @@ jev 요청의 선호 질문(`placement_prefer`, 채택 확신도 이상) → 우
 
 - (변경, UI-gske 생존 소유) 세션 레인 attempt의 생존은 pid가 아니라 마커 pane이다. 죽음은 tmux 관측이 성공한 pass에서 그 pane이 없을 때만이고, 관측 실패나 관측 전은 생존이다. 관측은 목록 조회를 시작하기 전에 판정 대상을 고정하고 그 사이 기동되거나 pane이 바뀐 attempt는 다음 관측에 맡긴다. `reconcile`·`occupiedBeadIds`·재개 자격이 같은 `isDeadAttempt`로 판정한다.
   (변경, UI-3xxa0) 창 목록과 생존 판정은 tmux가 아니라 session hub에 묻는다. 목록에서 빠진 pane은 그 pane의 백엔드가 `alive`에 `dead`로 답할 때만 끝이고, `unknown`·`alive`면 그 pass는 판정하지 않는다.
+  (변경, UI-usoq5) 허브 전송 attempt는 표지가 아니라 기록된 창·대화·attempt ID로 소유를 확인한다. 소유를 확인할 수 없으면 죽음도 생존도 아닌 복구 대기이고, 같은 Bead의 다른 창으로 대체하지 않는다.
 - (변경, UI-mcth) 대화 정산 틱이 세션 레인 마커 pane의 `turn_state`·발췌를 attempt에 갱신한다. 답 대기는 `question`, 또는 마지막 메시지가 결과 줄이 아니거나 보류 갈래 결과 줄(파킹·실패·환경·recovery 대기)인 `idle`이고, beads-ui는 그것을 Discord로 보내지 않는다(UI-5chz 조항). 살아 있는 세션 레인 attempt는 방향 문의·실패 대화 자동 기동의 대상이 아니다.
 - (변경, UI-mcth) 종단 결과 줄은 두 갈래다. 판정 함수는 `session-lane.js`의 `sessionLaneHoldsWindow` 하나다. 정산 갈래(`success`·`waiting_blocks`·`waiting_external`·`base_moved`)는 그 verdict를 headless와 같은 `onSessionDone` 분기에 넣는다. 정산 갈래 결과 줄의 처리 기록은 정산이 끝날 때 함께 남겨 재시작이 미완료 정산을 이어가고, 한 메시지는 한 번만 정산한다. 보류 갈래(`parked`·`failure`·`environment`·`recovery_wait`)는 결과 줄이 아닌 메시지처럼 처리 표지와 발췌만 남기고 attempt 상태를 바꾸지 않으며, 기록을 닫지 않으므로 창도 닫지 않는다. 타임라인에는 메시지마다 `세션 레인 결과 · <결과 줄> — 창 유지` 한 줄을 남기고 Discord로는 보내지 않는다. 사람이 답한 뒤의 새 메시지는 처음처럼 다시 판정한다.
 - (변경, UI-mcth) 창이 사라질 때는 transcript의 새 결과 줄을 먼저 읽는다. 새 메시지가 없고 마지막으로 처리한 메시지가 보류 갈래 결과 줄이면 그 줄로 `onSessionDone` 정산을 탄다. 기존 정산 우선순위(base 착지 감지 → `base_landing_detected`, 공급자 장애 → 보류)는 그대로다.
@@ -2149,6 +2172,7 @@ UI-l48z에서 승계한 대안:
 - `isSchedulerOwned`는 lifecycle 소유 predicate다. `kind ∈ {implementation, review_session}`이면 참이고 `retired_kind`와 미지의 kind는 거짓이다.
 - 살아 있는가(pid probe), 슬롯을 점유하는가, 죽었을 때 정산을 시작하는가는 scheduler(`reconcile`·`occupiedBeadIds`)가 소유한다. 죽은 세션의 결과(영수증이 current인가, claim이 어느 head에 exhausted인가)는 큐(`review-session.js complete()` → `settleReviewSession`)가 소유한다. (변경, UI-lbm5) 세션 레인 attempt(`exec: 'session'`)의 생존은 pid가 아니라 마커 pane 관측이고, 그 attempt는 슬롯을 점유한다.
 - `reconcile`의 후보 선별(`running`/`settling`/`claimed` fence와 pid + start time 기반 `isDeadAttempt`)은 두 kind에 같고 처분만 kind로 가른다. 죽은 `review_session`은 로그를 EOF까지 drain해 usage·guard 증거를 확정한 뒤 `exit: null` verdict로 `complete()`를 호출한다. (변경, UI-lbm5) `isDeadAttempt`는 세션 레인 attempt를 마커 pane 관측으로 판정한다(관측 성공 pass에서 pane 없음만 죽음).
+  (변경, UI-usoq5) 허브 전송 attempt는 pid 부재나 메모리의 running 목록만으로 죽었다고 판정하지 않는다. 종료·결과·영수증을 attempt별로 먼저 기록하고 정산한 뒤 창을 닫는다.
 - 자동 리뷰 전용 동시성 한도는 없다. 부팅 복구(`recoverReviewSessions`)는 살아 있거나 probe가 `unknown`인 기록을 그대로 두고 reconcile에 맡긴다.
 - beads-ui가 띄운 대화형 세션(문의·해결·외부 재개, claude·codex)은 큐 스냅샷의 durable 레코드 `interactive_sessions[<bead_id>:<kind>]`로 투영되고 슬롯을 점유하지 않는다. (변경, UI-jbl1) Bead 없는 저장소 작업 행(수동 배포 실패)의 해결 레코드 키는 `repo-op:<operation_id>:resolve`이고, 그 레코드는 Bead 상태를 읽지 않고 결과 줄과 세션 종료로 정산한다. 기동 직후 런처가 레코드를 쓰고 클라이언트 CAS op는 없다. (변경, UI-lbm5) 세션 레인 창은 이 레코드 kind로도 투영되지만 Worker attempt라 슬롯을 점유한다.
 - 대화형 세션의 생존·복구·종료는 scheduler reconcile이 소유한다. pane 마커·pane id로 생존을 판정하고, 레코드 없는 마커 pane은 복구 레코드로 재구성하며, tmux에 닿지 못하면 그 pass는 아무것도 판정하지 않는다.
@@ -2245,6 +2269,13 @@ verify 보류
   - (변경, UI-7gv4) Worker 주소의 적용값은 dotfiles resolver가 공통 설정 하나로 정한다. 저장소별 kv 예외는 읽지 않는다.
 
 ## Consequences
+
+- 되돌리기 어렵다: 스케줄러의 전송 선택과 정산, 창 관찰(`session-lane.js`·`session-observation.js`·`session-monitor.js`), 재개 경로, 러너 시작 절차(`runner/*.js`)가 함께 움직인다. dotfiles 서비스 정의의 전송 설정도 같이 되돌려야 한다.
+- 맥락 없이는 놀랍다: 자동 실행이 사람이 들어갈 수 있는 창에서 돌아도 그 실행은 세션 레인이 아니고, 창 표지가 없어도 attempt ID로 소유가 확인되면 정상이다.
+- 얻는 것: 사용자가 자동 실행을 Worker 폴더에서 보고 들어갈 수 있고, 창을 잃거나 서버가 재시작해도 같은 attempt에만 다시 연결된다.
+- 감수하는 것: herdr 재시작 시 표지 복원이 herdr 버전에 달려 있어 운영 기본 전환이 별도 검증을 기다린다. 창 하나당 메모리·목록 조회 비용이 늘어난다.
+
+아래는 `ADR UI-fjfeu`의 Consequences 승계분이다.
 
 - 되돌리기 어렵다: 이 주소(`server/routes/worker-queue.js`·`server/worker/placement-recommend.js`), 수요 배선(`server/ws/worker-handlers.js`의 observe 조건·`server/ws/monitor-handlers.js`의 스캔 구독자 수), 그리고 dotfiles `worker-place`가 함께 움직인다.
 - 맥락 없이는 놀랍다: 읽기 주소가 백그라운드 후보 스캔과 jev 호출을 켜고, 사람의 `[적용]` 밖에서 레인이 쓰인다.

@@ -188,7 +188,12 @@ function isStepStart(step) {
  */
 export function liftUsage(raw) {
   const result = resultOf(raw);
-  const usage = result?.usage;
+  const usage = agyUsage(result?.usage);
+  return usage ? { kind: 'result', usage } : null;
+}
+
+/** @param {any} usage */
+export function agyUsage(usage) {
   if (!usage || typeof usage !== 'object') {
     return null;
   }
@@ -200,7 +205,35 @@ export function liftUsage(raw) {
       out[target] = value;
     }
   }
-  return Object.keys(out).length > 0 ? { kind: 'result', usage: out } : null;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * The interactive planner records tool calls in its completed step. Adapt
+ * each observed call for the same command and question guards as stream mode.
+ *
+ * @param {any} row
+ */
+export function agyTranscriptEvents(row) {
+  if (row.event) {
+    return [row];
+  }
+  if (
+    row.type !== 'PLANNER_RESPONSE' ||
+    row.source !== 'MODEL' ||
+    !Array.isArray(row.tool_calls)
+  ) {
+    return [];
+  }
+  return row.tool_calls.map((/** @type {any} */ call) => ({
+    event: 'step_update',
+    step_update: {
+      state: 'ACTIVE',
+      step_index: row.step_index,
+      tool_name: call.name,
+      tool_info: { parameters: call.args }
+    }
+  }));
 }
 
 /**
@@ -499,6 +532,7 @@ export function agySpec(catalog_entry, options = {}) {
       const recovery_env = workRecoveryReadinessEnv();
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
         runtime: 'agy',
+        hub: s.hub === true,
         work_recovery_ready: Object.entries(recovery_env).some(
           ([name, value]) => s.env?.[name] === value
         ),
@@ -512,10 +546,9 @@ export function agySpec(catalog_entry, options = {}) {
       });
       /** @type {string[]} */
       const args = [
-        '-p',
+        s.hub ? '-i' : '-p',
         `${system_prompt}\n\n${task_prompt}`,
-        '--output-format',
-        'stream-json'
+        ...(s.hub ? [] : ['--output-format', 'stream-json'])
       ];
       if (model_id) {
         args.push('--model', model_id);

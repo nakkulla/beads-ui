@@ -3131,7 +3131,7 @@ function recoverReviewSessions(att, key) {
     const q = store.snapshot(key);
     for (const [attempt_id, attempt] of Object.entries(q.attempts || {})) {
       const a = /** @type {any} */ (attempt);
-      if (!a || a.kind !== 'review_session') {
+      if (!a || a.kind !== 'review_session' || a.transport === 'hub') {
         continue;
       }
       if (a.status !== 'pending' && a.status !== 'running') {
