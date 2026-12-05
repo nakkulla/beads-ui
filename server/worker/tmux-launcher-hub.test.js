@@ -1,5 +1,16 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import { hubReply, renamedHubFields } from '../../test/session-hub.js';
+import {
+  readHubRecord,
+  reserveHubCommand,
+  writeHubRecord
+} from './hub-attempt.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
   INQUIRY_PANE_MARKER,
@@ -68,6 +79,104 @@ function openedCommand(runSessionHub) {
 }
 
 describe('conversation model/effort flags', () => {
+  test('runs a finite child with its reserved environment and waits for settlement before exiting', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-bootstrap-'));
+    const dir = path.join(root, 'attempt');
+    const attempt_id = 'reserved-worker';
+    const launcher = fileURLToPath(
+      new URL('./hub-attempt-start.js', import.meta.url)
+    );
+    fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o700
+    });
+    reserveHubCommand(dir, {
+      attempt_id,
+      bead_id: 'S1',
+      cwd: root,
+      runner: 'claude',
+      automatic: true,
+      stream_job: true,
+      command: process.execPath,
+      args: [
+        '-e',
+        'process.exit(process.env.BDUI_ATTEMPT_ID === "reserved-worker" ? 0 : 1)'
+      ],
+      env: { BDUI_ATTEMPT_ID: attempt_id },
+      settings: {}
+    });
+    const child = spawn(process.execPath, [launcher, dir, attempt_id], {
+      cwd: root,
+      env: {
+        ...process.env,
+        HERDR_PANE_ID: 'mock-pane',
+        PATH: root + path.delimiter + process.env.PATH
+      },
+      stdio: 'ignore'
+    });
+    const closed = once(child, 'close');
+    try {
+      await vi.waitFor(
+        () =>
+          expect(readHubRecord(dir, 'exit.json', attempt_id)).toMatchObject({
+            code: 0,
+            verdict: { success: false, raw: [] }
+          }),
+        { timeout: 5000 }
+      );
+
+      expect(child.exitCode).toBeNull();
+      expect(readHubRecord(dir, 'owner.json', attempt_id)).toMatchObject({
+        pane_id: 'mock-pane',
+        bead_id: 'S1'
+      });
+      writeHubRecord(dir, 'release.json', { attempt_id });
+      expect((await closed)[0]).toBe(0);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await closed;
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('passes the attempt identity through the hub and reserves the runner environment privately', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-command-'));
+    const dir = path.join(root, 'attempt');
+    const { launcher, runSessionHub } = makeHub();
+    const env = { BDUI_ATTEMPT_ID: 'a1', WORKFLOW_BEAD_ID: 'S1' };
+    try {
+      await launcher.launch({
+        ...INPUT,
+        key: 'S1',
+        attempt_dir: dir,
+        attempt_id: 'a1',
+        automatic: true,
+        env
+      });
+
+      expect(openedCommand(runSessionHub)).toEqual([
+        process.execPath,
+        expect.stringMatching(/hub-attempt-start\.js$/),
+        dir,
+        'a1'
+      ]);
+      expect(
+        JSON.parse(fs.readFileSync(path.join(dir, 'command.json'), 'utf8'))
+      ).toMatchObject({
+        bead_id: 'S1',
+        attempt_id: 'a1',
+        command: '/bin/claude',
+        env
+      });
+      expect(runSessionHub.mock.calls.flat(2)).not.toContain(
+        'BDUI_ATTEMPT_ID=a1'
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('puts the conversation flags before the resume arguments', async () => {
     const { launcher, runSessionHub } = makeHub({}, ['--model', 'opus']);
 

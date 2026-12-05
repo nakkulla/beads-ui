@@ -208,16 +208,34 @@ export function sessionLaneAwaitsAnswer(turn_state, last_message) {
  * (UI-3xxa0 §3.2) and is returned for the caller to relocate the record.
  * Null means no live window of this Bead at all.
  *
- * @template {{ pane: string, key: string, dead: string, mux?: string }} Row
+ * @template {{ pane: string, key: string, dead: string, mux?: string, attempt_id?: string|null, session_id?: string|null }} Row
  * @param {Row[]} rows
- * @param {{ bead_id: string, interactive?: { pane_id?: string|null, mux?: string|null }|null }} attempt
+ * @param {{ bead_id: string, attempt_id?: string, transport?: string, session_id?: string|null, interactive?: { pane_id?: string|null, mux?: string|null }|null }} attempt
  * @returns {Row|null}
  */
 export function sessionLaneWindowRow(rows, attempt) {
   const pane_id = attempt.interactive?.pane_id ?? null;
   const mux = attempt.interactive?.mux ?? 'tmux';
+  if (attempt.transport === 'hub') {
+    if (!attempt.attempt_id) {
+      return null;
+    }
+    const owned = rows.filter(
+      (row) =>
+        row.dead === '0' &&
+        row.mux === 'herdr' &&
+        (!row.key || row.key === attempt.bead_id) &&
+        (row.attempt_id
+          ? row.attempt_id === attempt.attempt_id
+          : !!attempt.session_id &&
+            row.session_id === attempt.session_id &&
+            row.pane === pane_id &&
+            row.mux === mux)
+    );
+    return owned.length === 1 ? owned[0] : null;
+  }
   const live = rows.filter(
-    (row) => row.key === attempt.bead_id && row.dead === '0'
+    (row) => !row.attempt_id && row.key === attempt.bead_id && row.dead === '0'
   );
   if (pane_id === null) {
     return live[0] ?? null;

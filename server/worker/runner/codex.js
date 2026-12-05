@@ -475,12 +475,14 @@ export function codexSpec(catalog_entry, options = {}) {
       /** @type {string[]} */
       const args = s.resume_session_id
         ? [
-            'exec',
+            ...(s.hub ? [] : ['exec']),
             s.fork_session ? 'fork' : 'resume',
             String(s.resume_session_id),
-            '--json'
+            ...(s.hub ? [] : ['--json'])
           ]
-        : ['exec', '--json'];
+        : s.hub
+          ? []
+          : ['exec', '--json'];
       if (model_id) {
         args.push('-m', model_id);
       }
@@ -510,6 +512,7 @@ export function codexSpec(catalog_entry, options = {}) {
           ([name, value]) => s.env?.[name] === value
         ),
         runtime: 'codex',
+        hub: s.hub === true,
         review: s.mode === 'review',
         fast_track: !!s.fast_track,
         pr_submit: !s.disposition && !s.quickfix_lane,

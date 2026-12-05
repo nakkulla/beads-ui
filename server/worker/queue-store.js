@@ -225,6 +225,10 @@
  * @property {'session'} [exec] - Present only on a SESSION-LANE attempt
  * (UI-lbm5 §4.3): the queue row ran as an interactive session-hub window
  * instead of a headless spawn. Absent means the ordinary Worker run.
+ * @property {'hub'|'headless'} [transport] - Stored independently from participation policy.
+ * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
+ * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
+ * @property {'stop'|'withdraw'} [hub_close_intent]
  * @property {SessionLaneWindow} [interactive] - The session-lane window and its
  * liveness observation; present only with `exec: 'session'`.
  * @property {string|null} resumed_from - Prior attempt_id this attempt resumes
@@ -1478,6 +1482,7 @@ import {
   failedEventWords
 } from './failure-class.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
+import { hubWindowPending } from './hub-attempt.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
@@ -3292,10 +3297,22 @@ function clearFailureResume(queue, bead_id, reset) {
   }
   const child = record.reservation?.child_attempt_id;
   if (child) {
-    if (!hasFailureResumeLaunchEvidence(queue, child)) {
-      delete queue.attempts[child];
+    if (
+      !hasFailureResumeLaunchEvidence(queue, child) &&
+      !hubWindowPending(queue.attempts[child])
+    ) {
+      if (queue.attempts[child]?.hub_phase !== 'refused') {
+        delete queue.attempts[child];
+      }
     } else if (queue.attempts[child] && record.reservation) {
       const attempt = queue.attempts[child];
+      if (
+        hubWindowPending(attempt) &&
+        !hasFailureResumeLaunchEvidence(queue, child)
+      ) {
+        attempt.hub_phase = 'closing';
+        attempt.cause = 'failure_resume_cancelled';
+      }
       attempt.resumed_from = record.reservation.failed_attempt_id;
       if (attempt.status === null) {
         attempt.status = 'running';
@@ -4882,9 +4899,10 @@ export function makeAttempt(fields) {
   );
   const withdrawn = normalizeWithdrawal(fields.withdrawn);
   const session_lane = fields.exec === 'session';
-  const interactive = session_lane
-    ? normalizeSessionLaneWindow(fields.interactive)
-    : null;
+  const interactive =
+    session_lane || fields.transport === 'hub'
+      ? normalizeSessionLaneWindow(fields.interactive)
+      : null;
   return {
     attempt_id: fields.attempt_id,
     bead_id: fields.bead_id,
@@ -4893,6 +4911,22 @@ export function makeAttempt(fields) {
       ? { dispatch_route: fields.dispatch_route }
       : {}),
     ...(session_lane ? { exec: /** @type {const} */ ('session') } : {}),
+    ...(fields.transport === 'hub' || fields.transport === 'headless'
+      ? { transport: fields.transport }
+      : {}),
+    ...(fields.transport === 'hub' && fields.hub_phase
+      ? { hub_phase: fields.hub_phase }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    (fields.hub_close_intent === 'stop' ||
+      fields.hub_close_intent === 'withdraw')
+      ? { hub_close_intent: fields.hub_close_intent }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    fields.hub_phase === 'recovery_wait' &&
+    fields.hub_recovery_reason
+      ? { hub_recovery_reason: fields.hub_recovery_reason }
+      : {}),
     ...(interactive ? { interactive } : {}),
     base_oid: fields.base_oid ?? null,
     head_oid: fields.head_oid ?? null,
@@ -7496,6 +7530,9 @@ function heldBeads(q) {
  * @returns {boolean}
  */
 function isTransferableRecord(attempt, facts) {
+  if (hubWindowPending(attempt)) {
+    return false;
+  }
   if (!isProcessedTerminalAttempt(attempt)) {
     return false;
   }
@@ -8821,7 +8858,15 @@ export function createQueueStore(options = {}) {
     /** @type {string|null} */
     let observation_cause = given_cause;
     if (observation_pass) {
-      if (current.interactive && patch.observation_checked !== true) {
+      if (
+        current.interactive &&
+        patch.observation_checked !== true &&
+        !(
+          current.transport === 'hub' &&
+          current.exec !== 'session' &&
+          patch.usage_segments?.length
+        )
+      ) {
         const observed = readTerminalObservation({ ...current, ...patch });
         patch = { ...patch, ...observed.patch };
         observation_cause = observed.cause;
@@ -9491,7 +9536,14 @@ export function createQueueStore(options = {}) {
     markInteractiveSessionsSettled(workspace, bead_id, settled_by) {
       return applyUnconditional(workspace, (next) => {
         const records = Object.values(next.interactive_sessions).filter(
-          (record) => record.bead_id === bead_id && record.settled_at === null
+          (record) =>
+            record.bead_id === bead_id &&
+            record.settled_at === null &&
+            !(
+              record.kind === 'session_lane' &&
+              record.attempt_id &&
+              hubWindowPending(next.attempts[record.attempt_id])
+            )
         );
         if (records.length === 0) {
           return false;
@@ -11623,7 +11675,12 @@ export function createQueueStore(options = {}) {
             reservation: { ...request, failed_attempt_id: attempt_id }
           };
         }
-        if (cur.verify_repair && typeof patch.pid === 'number') {
+        if (
+          cur.verify_repair &&
+          (typeof patch.pid === 'number' ||
+            (cur.transport === 'hub' &&
+              (patch.hub_phase === 'live' || typeof patch.exit === 'number')))
+        ) {
           for (const repair of Object.values(next.verify_repairs)) {
             const reserved = repair.reservation;
             if (reserved?.attempt_id === attempt_id && !reserved.launched) {

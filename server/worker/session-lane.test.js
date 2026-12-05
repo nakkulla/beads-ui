@@ -264,6 +264,77 @@ describe('sessionLanePaneAlive (UI-lbm5 §4.4)', () => {
 });
 
 describe('sessionLaneWindowRow (UI-3xxa0 AC9)', () => {
+  test('rejects a previous attempt in the same Bead and pane', () => {
+    const attempt = {
+      bead_id: 'UI-1',
+      attempt_id: 'child',
+      transport: 'hub',
+      interactive: { mux: 'herdr', pane_id: 'w1:p2' }
+    };
+    const rows = [
+      {
+        key: 'UI-1',
+        pane: 'w1:p2',
+        dead: '0',
+        mux: 'herdr',
+        attempt_id: 'parent'
+      }
+    ];
+
+    const found = sessionLaneWindowRow(rows, attempt);
+
+    expect(found).toBeNull();
+  });
+
+  test('reconnects only the reserved attempt after a window move', () => {
+    const attempt = { bead_id: 'UI-1', attempt_id: 'child', transport: 'hub' };
+    const rows = [
+      {
+        key: 'UI-1',
+        pane: 'w1:p2',
+        dead: '0',
+        mux: 'herdr',
+        attempt_id: 'parent'
+      },
+      {
+        key: 'UI-1',
+        pane: 'w2:p3',
+        dead: '0',
+        mux: 'herdr',
+        attempt_id: 'child'
+      }
+    ];
+
+    const found = sessionLaneWindowRow(rows, attempt);
+
+    expect(found).toBe(rows[1]);
+  });
+
+  test('matches a missing marker only with the recorded pane and conversation', () => {
+    const attempt = {
+      bead_id: 'S1',
+      attempt_id: 'a1',
+      transport: 'hub',
+      session_id: 'c1',
+      interactive: { pane_id: 'w2:p3', mux: 'herdr' }
+    };
+    const pane = {
+      key: '',
+      dead: '0',
+      pane: 'w2:p3',
+      mux: 'herdr',
+      session_id: 'c1'
+    };
+
+    expect(sessionLaneWindowRow([pane], attempt)).toBe(pane);
+    expect(
+      sessionLaneWindowRow([{ ...pane, session_id: 'c2' }], attempt)
+    ).toBeNull();
+    expect(
+      sessionLaneWindowRow([{ ...pane, pane: 'w1:p3' }], attempt)
+    ).toBeNull();
+  });
+
   test('prefers the row matching the recorded mux and pane id', () => {
     const rows = [
       { key: 'UI-1', pane: 'wR:p9', dead: '0', mux: 'herdr' },

@@ -529,16 +529,18 @@ export function defaultTaskPrompt(bead_id) {
  * block keeps its place.
  *
  * @param {string} base_prompt - The task prompt for the session.
- * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean }} [options]
+ * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean, hub?: boolean }} [options]
  * @returns {{ system_prompt: string, task_prompt: string }}
  */
 export function applyPreamble(base_prompt, options = {}) {
   const lifetime =
-    options.runtime === 'codex'
-      ? CODEX_LIFETIME_DIRECTIVE
-      : options.runtime === 'agy'
-        ? AGY_LIFETIME_DIRECTIVE
-        : CLAUDE_LIFETIME_DIRECTIVE;
+    options.hub && options.runtime !== 'codex'
+      ? '위임한 작업과 백그라운드 작업의 결과를 같은 턴에서 확인한 뒤 작업 결과를 보고한다. 보고 후 창 정리는 Worker가 맡는다.'
+      : options.runtime === 'codex'
+        ? CODEX_LIFETIME_DIRECTIVE
+        : options.runtime === 'agy'
+          ? AGY_LIFETIME_DIRECTIVE
+          : CLAUDE_LIFETIME_DIRECTIVE;
   if (options.review === true) {
     // Review mode is not a variation of the writable contract — it IS its own
     // contract (UI-58w8 §3), so none of the writable directives apply. The

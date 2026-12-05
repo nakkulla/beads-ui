@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createIncrementalCodexChildObserver } from './codex-children/reader.js';
+import { createQueueStore } from './queue-store.js';
 import { createTailReader } from './runner/tail-reader.js';
 import { createSessionMonitors } from './session-monitor.js';
 import {
@@ -13,6 +14,7 @@ import {
   readTerminalObservation
 } from './session-observation.js';
 import { readSessionSnapshot } from './session-ref.js';
+import { codexSessionsRoot } from './state-paths.js';
 
 const FIXTURE = new URL(
   './__fixtures__/codex-native-child-rollout.jsonl',
@@ -83,6 +85,281 @@ function transcriptTaskNotification(launch_id, status) {
 }
 
 describe('terminal transcript folding', () => {
+  /**
+   * Replay the terminal collector on the same persisted attempt.
+   *
+   * @param {string} root
+   * @param {Record<string, any>} fields
+   * @param {number} finished_at
+   */
+  function collectHubTwice(root, fields, finished_at) {
+    const workspace = path.join(root, 'workspace');
+    const store = createQueueStore();
+    const attempt_id = 'attempt-usage';
+    store.appendAttempt(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      attempt: {
+        attempt_id,
+        bead_id: 'B1',
+        transport: 'hub',
+        status: 'running',
+        interactive: {
+          mux: 'herdr',
+          pane_id: 'w1:p1',
+          tmux_session: 'worker',
+          tmux_window: 'B1',
+          gone_at: null
+        },
+        ...fields
+      }
+    });
+    store.updateAttempt(workspace, {
+      attempt_id,
+      patch: { status: 'done', finished_at }
+    });
+    const first = store.snapshot(workspace).attempts[attempt_id];
+    const replay = readTerminalObservation(first);
+    expect(replay.cause).toBeNull();
+    store.updateAttempt(workspace, { attempt_id, patch: replay.patch });
+    const second = store.snapshot(workspace).attempts[attempt_id];
+    expect(second.usage).toEqual(first.usage);
+    expect(second.usage_legs).toEqual(first.usage_legs);
+    expect(second.codex_children).toEqual(first.codex_children);
+    return second;
+  }
+
+  test('attributes the Claude hub transcript and nested tool receipt once to the originating attempt', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-hub-usage-'));
+    const home = vi.spyOn(os, 'homedir').mockReturnValue(root);
+    vi.stubEnv('XDG_STATE_HOME', root);
+    try {
+      const session_id = '7c1f0b52-1c8f-4a55-9c1e-1a2b3c4d5e6f';
+      const project = path.join(root, '.claude', 'projects', '-repo');
+      fs.mkdirSync(project, { recursive: true });
+      fs.copyFileSync(
+        new URL('./__fixtures__/claude-subagent.jsonl', import.meta.url),
+        path.join(project, session_id + '.jsonl')
+      );
+      const model = 'claude-opus-4-5-20251101';
+
+      const saved = collectHubTwice(
+        root,
+        {
+          runner: 'claude',
+          claude_account: 'parent@example.com',
+          session_id,
+          model,
+          effort: 'high',
+          started_at: Date.parse('2026-08-24T01:00:00Z')
+        },
+        Date.parse('2026-08-24T01:01:00Z')
+      );
+
+      expect(saved).toMatchObject({
+        transport: 'hub',
+        attempt_id: 'attempt-usage',
+        claude_account: 'parent@example.com',
+        model,
+        effort: 'high',
+        session_id,
+        usage: { input_tokens: 54, output_tokens: 184 }
+      });
+      const children = saved.usage_legs.filter(
+        (leg) =>
+          leg.role === 'subagent' &&
+          leg.usage &&
+          'input_tokens' in leg.usage &&
+          leg.usage.input_tokens > 0
+      );
+      expect(children).toMatchObject([
+        {
+          model: 'claude-sonnet-4-5-20250929',
+          usage: { input_tokens: 30, output_tokens: 200 }
+        }
+      ]);
+      const child_usage = children[0].usage;
+      expect(
+        (saved.usage?.output_tokens ?? 0) +
+          (child_usage && 'output_tokens' in child_usage
+            ? child_usage.output_tokens
+            : 0)
+      ).toBe(384);
+    } finally {
+      home.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('attributes Codex hub responses once across the account rollout and its delegated child', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hub-usage-'));
+    vi.stubEnv('XDG_STATE_HOME', root);
+    try {
+      const codex_account = 'account-slot';
+      const day = '2026-09-15';
+      const dir = path.join(
+        codexSessionsRoot({ codex_account }),
+        '2026',
+        '09',
+        '15'
+      );
+      fs.mkdirSync(dir, { recursive: true });
+      for (const child of [false, true]) {
+        const thread_id = child ? 'child-thread' : 'root-thread';
+        const model = child ? 'sol' : 'astra';
+        const effort = child ? 'medium' : 'high';
+        const timestamp = day + 'T00:00:03.000Z';
+        const turn_id = thread_id + '-turn';
+        const shared = {
+          timestamp,
+          type: 'token_usage_record',
+          payload: {
+            thread_id,
+            turn_id,
+            response_id: 'both-claim',
+            usage: { input_tokens: 100, output_tokens: 100 }
+          }
+        };
+        const owned = {
+          ...shared,
+          payload: {
+            ...shared.payload,
+            response_id: thread_id + '-response',
+            usage: { input_tokens: child ? 3 : 5, output_tokens: child ? 2 : 1 }
+          }
+        };
+        const rows = [
+          {
+            timestamp: day + 'T00:00:00.000Z',
+            type: 'session_meta',
+            payload: {
+              id: thread_id,
+              ...(child
+                ? {
+                    parent_thread_id: 'root-thread',
+                    thread_source: 'subagent',
+                    agent_path: '/root/child'
+                  }
+                : {})
+            }
+          },
+          {
+            timestamp: day + 'T00:00:01.000Z',
+            type: 'turn_context',
+            payload: { turn_id, model, effort }
+          },
+          shared,
+          owned,
+          owned
+        ];
+        const file = path.join(dir, 'rollout-' + thread_id + '.jsonl');
+        fs.writeFileSync(
+          file,
+          rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
+        );
+        fs.utimesSync(file, new Date(timestamp), new Date(timestamp));
+      }
+
+      const saved = collectHubTwice(
+        root,
+        {
+          runner: 'codex',
+          codex_account,
+          model: 'astra',
+          effort: 'high',
+          session_id: 'root-thread',
+          started_at: Date.parse(day + 'T00:00:00Z')
+        },
+        Date.parse(day + 'T00:01:00Z')
+      );
+
+      expect(saved).toMatchObject({
+        transport: 'hub',
+        attempt_id: 'attempt-usage',
+        codex_account,
+        model: 'astra',
+        effort: 'high',
+        usage: { input_tokens: 5, output_tokens: 1 },
+        codex_children: [
+          {
+            thread_id: 'child-thread',
+            model: 'sol',
+            effort: 'medium',
+            usage: { input_tokens: 3, output_tokens: 2 },
+            usage_partial_reasons: expect.arrayContaining(['response_conflict'])
+          }
+        ]
+      });
+      expect(
+        (saved.usage?.output_tokens ?? 0) +
+          (saved.codex_children?.[0].usage?.output_tokens ?? 0)
+      ).toBe(3);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('counts each agy planner step once inside the attempt interval', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-attempt-'));
+    const file = path.join(root, 'transcript_full.jsonl');
+    const at = '2026-12-05T16:15:23Z';
+    const step = {
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      step_index: 131,
+      created_at: at,
+      model: 'sample-model',
+      input_tokens: 3593,
+      cache_read_tokens: 140717,
+      output_tokens: 160
+    };
+    fs.writeFileSync(
+      file,
+      [
+        { ...step, step_index: 129, created_at: '2026-12-05T16:15:16Z' },
+        step,
+        step
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n')
+    );
+    try {
+      const result = readTerminalObservation(
+        {
+          runner: 'agy',
+          session_id: 'conversation',
+          started_at: Date.parse(at)
+        },
+        { file }
+      );
+
+      expect(result.patch.usage).toEqual({
+        input_tokens: 3593,
+        cache_read_input_tokens: 140717,
+        output_tokens: 160
+      });
+      expect(result.patch.usage_segments).toHaveLength(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('leaves agy usage partial when only Claude records are available', () => {
+    const file = new URL(
+      './__fixtures__/claude-subagent.jsonl',
+      import.meta.url
+    );
+
+    const result = readTerminalObservation(
+      { runner: 'agy', session_id: 'agy-session' },
+      { file: file.pathname }
+    );
+
+    expect(result).toEqual({ patch: {}, cause: 'usage_missing' });
+  });
+
   test('reuses the Claude fold for root segments and child legs', () => {
     const file = new URL(
       './__fixtures__/claude-subagent.jsonl',

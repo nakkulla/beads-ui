@@ -22,12 +22,17 @@ import {
 import { normalizeCodexChildUsage } from './codex-children/rollout.js';
 import { codexRolloutFilePath } from './codex-effort-observer.js';
 import { createDelegationStore } from './delegation-store.js';
+import { agyUsage, liftUsage as liftAgyUsage } from './runner/agy.js';
 import {
   liftUsage as liftClaudeUsage,
   liftDelegation
 } from './runner/claude.js';
 import { createTailReader } from './runner/tail-reader.js';
-import { readSessionSnapshot, uuidV7StartedAt } from './session-ref.js';
+import {
+  readSessionSnapshot,
+  resolveSessionFile,
+  uuidV7StartedAt
+} from './session-ref.js';
 import { createUsageStore } from './usage-store.js';
 
 /**
@@ -61,7 +66,18 @@ export function readTerminalObservation(attempt, options = {}) {
       return { patch: value || {}, cause: value ? null : 'file_missing' };
     }
     const file =
-      options.file || findClaudeSessionFile(attempt.session_id, options);
+      options.file ||
+      (attempt.runner === 'agy'
+        ? resolveSessionFile(
+            {
+              provider: 'agy',
+              session_id: attempt.session_id,
+              host: os.hostname(),
+              index: 0
+            },
+            options
+          ).file
+        : findClaudeSessionFile(attempt.session_id, options));
     if (!file) {
       return { patch: {}, cause: 'file_missing' };
     }
@@ -71,7 +87,14 @@ export function readTerminalObservation(attempt, options = {}) {
       .filter((line) => {
         try {
           const record = JSON.parse(line);
-          const at = Date.parse(record.timestamp);
+          const at = Date.parse(record.timestamp ?? record.created_at);
+          if (
+            attempt.runner === 'agy' &&
+            !Number.isFinite(at) &&
+            attempt.resumed_from
+          ) {
+            return false;
+          }
           return (
             !Number.isFinite(at) ||
             ((!Number.isFinite(attempt.started_at) ||
@@ -83,6 +106,9 @@ export function readTerminalObservation(attempt, options = {}) {
           return false;
         }
       });
+    if (attempt.runner === 'agy') {
+      return foldAgyTranscript(attempt, lines);
+    }
     const value = foldSessionObservation('claude', lines.join('\n'), {
       session_id: attempt.session_id
     });
@@ -101,6 +127,53 @@ export function readTerminalObservation(attempt, options = {}) {
   } catch {
     return { patch: {}, cause: 'read_failure' };
   }
+}
+
+/**
+ * Fold the usage agy records on each planner step. Re-reading an updated step
+ * replaces its observation. A stream result, when available, covers the run.
+ *
+ * @param {any} attempt
+ * @param {string[]} lines
+ */
+function foldAgyTranscript(attempt, lines) {
+  /** @type {Map<number,Record<string,any>>} */
+  const steps = new Map();
+  let total = null;
+  for (const line of lines) {
+    const row = JSON.parse(line);
+    if (row.conversation_id && row.conversation_id !== attempt.session_id) {
+      continue;
+    }
+    total = liftAgyUsage(row)?.usage ?? total;
+    if (
+      row.type !== 'PLANNER_RESPONSE' ||
+      row.source !== 'MODEL' ||
+      row.status !== 'DONE' ||
+      !Number.isInteger(row.step_index)
+    ) {
+      continue;
+    }
+    const usage = agyUsage(row);
+    if (usage) {
+      steps.set(row.step_index, {
+        provider: 'agy',
+        role: 'orchestrator',
+        turn_id: attempt.session_id + ':' + row.step_index,
+        model: typeof row.model === 'string' ? row.model : null,
+        usage,
+        partial: true
+      });
+    }
+  }
+  if (total) {
+    return { patch: { usage: total }, cause: null };
+  }
+  const usage_segments = Array.from(steps.values());
+  const usage = sumUsage(usage_segments.map((segment) => segment.usage));
+  return usage
+    ? { patch: { usage_segments, usage }, cause: null }
+    : { patch: {}, cause: 'usage_missing' };
 }
 
 /** @param {any} attempt */

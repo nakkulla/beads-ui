@@ -19,6 +19,7 @@ import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
+import { validateAdmission } from './admission.js';
 import {
   createAgyActiveAccount,
   verifyAgyModels
@@ -35,11 +36,18 @@ import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
 import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
+import { observeSlurmJob } from './external-wait/adapters/slurm.js';
+import { createExternalWaitSessionResume } from './external-wait/session-resume.js';
 import {
   install as guardHookInstall,
   pushLogPath,
   readPushLog
 } from './guard-hook.js';
+import {
+  hubAttemptDirectory,
+  readHubRecord,
+  writeHubRecord
+} from './hub-attempt.js';
 import { resolveExecSettings } from './policy.js';
 import { createProviderHealth } from './provider-health.js';
 import { RETRY_DELAYS_MS } from './queue-hold.js';
@@ -2413,6 +2421,49 @@ function setup(opts) {
   return { store, runner, bd, verify, worktree, scheduler, usage };
 }
 
+/** A finite runner that records the exit independently from its pane. */
+function finiteHubLauncher() {
+  /** @type {any[]} */
+  const rows = [];
+  return {
+    rows,
+    launch: vi.fn(async (/** @type {any} */ input) => {
+      const pane = 'w1:p1';
+      const { attempt_dir: dir, attempt_id, key } = input;
+      fs.mkdirSync(dir, { recursive: true });
+      writeHubRecord(dir, 'owner.json', {
+        attempt_id,
+        bead_id: key,
+        pane_id: pane,
+        mux: 'herdr'
+      });
+      rows.push({
+        attempt_id,
+        key,
+        pane,
+        mux: 'herdr',
+        session: 'worker',
+        window: key,
+        dead: '0',
+        cwd: input.cwd
+      });
+      return {
+        session: 'launched',
+        mux: 'herdr',
+        pane_id: pane,
+        tmux_session: 'worker',
+        tmux_window: key,
+        placement: 'inquiry'
+      };
+    }),
+    listPanesExtended: async (/** @type {string} */ marker) => ({
+      ok: true,
+      rows: marker === SESSION_LANE_PANE_MARKER ? rows : []
+    }),
+    paneAlive: async () => (rows.length ? 'alive' : 'dead')
+  };
+}
+
 describe('scheduler verify repair reservations', () => {
   const BEAD = 'UI-repair';
   const PR_URL = 'https://github.com/o/r/pull/811';
@@ -2420,7 +2471,7 @@ describe('scheduler verify repair reservations', () => {
   const BASE = 'b'.repeat(40);
   const ATTEMPT = 'repair-reserved';
 
-  /** @param {{ session_pr?: boolean, labels?: string[], session_ref?: string, home_dir?: string }} [options] */
+  /** @param {{ session_pr?: boolean, labels?: string[], session_ref?: string, home_dir?: string, launcher?:any }} [options] */
   function repairHarness(options = {}) {
     const file = path.join(tmp_state, 'repair-queue.json');
     const openStore = () => makeQueueStore({ filePathFor: () => file });
@@ -2455,7 +2506,8 @@ describe('scheduler verify repair reservations', () => {
           store: state,
           slots: 1,
           worktree: { checkPrHead: vi.fn(async () => null) },
-          verifyRepair: { readPr, hold }
+          verifyRepair: { readPr, hold },
+          interactiveLauncher: options.launcher
         })
       );
     if (!options.session_pr) {
@@ -2539,6 +2591,38 @@ describe('scheduler verify repair reservations', () => {
       }
     });
   }
+
+  test('consumes one hub repair reservation and observes its moved head after release', async () => {
+    vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    try {
+      const launcher = finiteHubLauncher();
+      const h = repairHarness({ launcher });
+      const first = h.newScheduler(h.store);
+      await first.scheduler.tick(WS);
+      const restarted = h.newScheduler(h.openStore());
+      const dir = hubAttemptDirectory(WS, ATTEMPT);
+      writeHubRecord(dir, 'exit.json', { attempt_id: ATTEMPT, code: 0 });
+      h.pr.head_sha = 'c'.repeat(40);
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(launcher.launch).toHaveBeenCalledOnce();
+      expect(launcher.launch.mock.calls[0][0].stream_job).toBe(true);
+      expect(restarted.store.snapshot(WS).attempts[ATTEMPT].status).toBe(
+        'done'
+      );
+      expect(fs.existsSync(path.join(dir, 'release.json'))).toBe(true);
+      writeHubRecord(dir, 'released.json', { attempt_id: ATTEMPT });
+      launcher.rows.length = 0;
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        restarted.store.snapshot(WS).verify_repairs[PR_URL]?.reservation ?? null
+      ).toBeNull();
+      expect(launcher.launch).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   test.each([false, true])(
     'launches the reserved attempt once across restarts (session PR %s)',
@@ -12298,6 +12382,179 @@ describe('scheduler provider hold and recovery', () => {
     };
   }
 
+  test.each(['parent limit', 'delegated agy 429', 'ordinary error'])(
+    'preserves provider attribution and resume policy for a %s on a hub exit',
+    async (scenario) => {
+      const account = 'worker@example.com';
+      const delegated = scenario === 'delegated agy 429';
+      const limited = scenario === 'parent limit';
+      const summary = delegated
+        ? '대기 · recovery:provider'
+        : limited
+          ? "You've hit your session limit"
+          : 'file lookup failed';
+      const raw = [
+        ...(delegated
+          ? [
+              {
+                type: 'user',
+                parent_tool_use_id: 'review-1',
+                message: {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'tool_result',
+                      tool_use_id: 'wait-review',
+                      content: JSON.stringify({
+                        live: false,
+                        terminal: true,
+                        bridge_result: {
+                          transport: 'agy_runner',
+                          mode: 'review',
+                          launch_id: 'review-1',
+                          requested_model: 'gemini-3.1-pro-high',
+                          error_code: 'usage_limit',
+                          diagnostics: '429',
+                          account_key: null,
+                          reset_time: '2026-12-06T01:00:00Z'
+                        }
+                      })
+                    }
+                  ]
+                }
+              }
+            ]
+          : []),
+        ...(limited
+          ? [
+              {
+                type: 'rate_limit_event',
+                rate_limit_info: { status: 'rejected', resetsAt: 1790874000 }
+              }
+            ]
+          : []),
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: !delegated,
+          result: summary,
+          ...(limited ? { api_error_status: 429 } : {})
+        }
+      ];
+      const verdict = {
+        success: delegated,
+        reason: delegated ? 'ok' : 'is_error',
+        summary,
+        terminal_result: terminalResultOf(summary),
+        raw,
+        events: [],
+        blocked: false,
+        exit: delegated ? 0 : 1
+      };
+      /** @type {any[]} */
+      const outcomes = [];
+      try {
+        for (const transport of ['headless', 'hub']) {
+          vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', transport);
+          vi.stubEnv('XDG_STATE_HOME', path.join(tmp_state, transport));
+          const launcher = finiteHubLauncher();
+          const accounts = accountDeps();
+          const env = setup({
+            config: { B1: { claude_account: account } },
+            slots: 1,
+            sessionLog: createSessionLog(),
+            ...accounts,
+            accountCatalog: {
+              ...accounts.accountCatalog,
+              readClaude: accounts.accountCatalog.resolveClaude
+            },
+            ...{ interactiveLauncher: launcher }
+          });
+          seedQueue(env.store, ['B1']);
+          await env.scheduler.tick(WS);
+          const [attempt] = Object.values(env.store.snapshot(WS).attempts);
+          const id = attempt.attempt_id;
+
+          if (transport === 'hub') {
+            const dir = hubAttemptDirectory(WS, id);
+            const log = String(attempt.log_path);
+            fs.mkdirSync(path.dirname(log), { recursive: true });
+            fs.writeFileSync(
+              log,
+              raw.map((row) => JSON.stringify(row)).join('\n') + '\n'
+            );
+            writeHubRecord(dir, 'exit.json', {
+              attempt_id: id,
+              code: verdict.exit,
+              verdict: { ...verdict, raw: [] }
+            });
+            await env.scheduler.reconcileInteractiveSessions(WS);
+          } else {
+            env.runner.eventsFor('B1').emit('session_id', 'headless-session');
+            env.runner.finish('B1', verdict);
+            await flush();
+          }
+
+          const q = env.store.snapshot(WS);
+          const settled = q.attempts[id];
+          const target = q.provider_hold.claude?.targets[0];
+          expect(settled.claude_account).toBe(account);
+          expect(q.auto_resume_pending).toEqual([]);
+          if (limited) {
+            expect(target).toMatchObject({
+              account,
+              kind: 'usage_limit',
+              attempt_ids: [id],
+              resets_at: 1790874000000
+            });
+            expect(settled.status).toBe('paused');
+            recoverTarget(
+              env.store,
+              WS,
+              {
+                runner: 'claude',
+                kind: 'usage_limit',
+                model: target.model,
+                account
+              },
+              { claude: [account] }
+            );
+            expect(env.store.snapshot(WS).auto_resume_pending).toMatchObject([
+              { attempt_id: id, kind: 'provider_outage' }
+            ]);
+          } else {
+            expect(target).toBeUndefined();
+            expect(settled.cause).toBe(
+              delegated ? 'session_recovery_wait' : 'session_failed:is_error'
+            );
+          }
+          outcomes.push({
+            status: settled.status,
+            cause: settled.cause,
+            account: settled.claude_account,
+            hold: target && {
+              account: target.account,
+              resets_at: target.resets_at,
+              auto_switch: target.auto_switch
+            },
+            agy_targets:
+              q.provider_hold.agy?.targets.map(({ account, model, kind }) => ({
+                account,
+                model,
+                kind
+              })) ?? [],
+            after_probe: env.store
+              .snapshot(WS)
+              .auto_resume_pending.map((item) => item.attempt_id)
+          });
+        }
+        expect(outcomes[1]).toEqual(outcomes[0]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
+
   test.each(['live', 'persisted'])(
     'holds a provider recovery wait on its recorded account through %s',
     async (source) => {
@@ -18891,6 +19148,32 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       expect(env.store.providerHolds.holds().agy).toBeUndefined();
     });
 
+    test.each(/** @type {const} */ (['opening', 'live']))(
+      'keeps the agy account while a hub attempt is %s',
+      async (phase) => {
+        const models = agyModels({ quota: async () => EXHAUSTED });
+        const accounts = agyAccounts();
+        const env = switchSetup(models, accounts, 2);
+        env.store.appendAttempt(WS, {
+          expected_revision: env.store.snapshot(WS).revision,
+          attempt: {
+            attempt_id: 'other-agy',
+            bead_id: 'A0',
+            runner: 'agy',
+            transport: 'hub',
+            hub_phase: phase,
+            status: 'running'
+          }
+        });
+        seedQueue(env.store, ['A1']);
+
+        await env.scheduler.tick(WS);
+
+        expect(accounts.switchTo).not.toHaveBeenCalled();
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
     test('switches and launches the waiting run once the agy run ends', async () => {
       const models = agyModels();
       const accounts = agyAccounts();
@@ -24373,6 +24656,46 @@ describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
       }
     });
   }
+
+  test('checks the review receipt after a clean hub exit without a result line', async () => {
+    vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    try {
+      const launcher = finiteHubLauncher();
+      const complete = vi.fn(async () => ({
+        ok: false,
+        reason: 'binding_gone'
+      }));
+      const env = setup({
+        config: { B1: {} },
+        reviewSession: { complete },
+        ...{ interactiveLauncher: launcher }
+      });
+      const attempt_id = 'review:1';
+      seedPendingReviewSession(env.store);
+      await env.scheduler.dispatchReviewSession(WS, {
+        bead_id: 'B1',
+        attempt_id,
+        prompt: '리뷰 프롬프트',
+        head_ref: 'B1',
+        resume_session_id: null
+      });
+      writeHubRecord(hubAttemptDirectory(WS, attempt_id), 'exit.json', {
+        attempt_id,
+        code: 0,
+        verdict: { success: false, reason: 'no_result', raw: [], events: [] }
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(complete).toHaveBeenCalledWith(
+        expect.objectContaining({ attempt_id, session_ok: true })
+      );
+      expect(launcher.launch).toHaveBeenCalledOnce();
+      expect(launcher.launch.mock.calls[0][0].stream_job).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   test('omits recovery readiness from review-mode settings', async () => {
     const env = setup({ config: { B1: {} }, slots: 1 });
@@ -30118,6 +30441,185 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
     }
   );
+
+  test('preserves the SSH Slurm observation and original conversation attach arguments under hub opt-in', async () => {
+    const sid = 'user-session';
+    const at = '2026-09-23T00:00:00.000Z';
+    const project = path.join(tmp_state, '.claude', 'projects', '-repo');
+    const sessions = path.join(tmp_state, '.claude', 'sessions');
+    fs.mkdirSync(project, { recursive: true });
+    fs.mkdirSync(sessions, { recursive: true });
+    fs.writeFileSync(path.join(project, sid + '.jsonl'), '{}\n');
+    const job = {
+      adapter: /** @type {const} */ ('slurm'),
+      job_id: '123',
+      ssh_host: 'cluster',
+      log_path: '/work/job.log',
+      expected: [],
+      submitted_at: at
+    };
+    /** @type {any[]} */
+    const calls = [];
+    try {
+      for (const transport of ['headless', 'hub']) {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', transport);
+        const run = vi.fn(async () => ({
+          code: 0,
+          stdout:
+            '\n__EWM_SQUEUE_RC__=0\nJobId=123 JobState=COMPLETED ExitCode=0:0\n__EWM_SCONTROL_RC__=0\n\n__EWM_LOG_RC__=0\n',
+          stderr: ''
+        }));
+        const observed = await observeSlurmJob(job, {
+          run,
+          now: () => Date.parse(at)
+        });
+        /** @type {any} */
+        const record = {
+          wait_id: 'w-0123456789ab',
+          root_dir: WS,
+          bead_id: 'B1',
+          owner: {
+            kind: 'session',
+            session_ref: 'claude:' + sid + '@host',
+            session_pid: 3333,
+            session_start: at
+          },
+          worktree: tmp_state,
+          execution_sha: 'a'.repeat(40),
+          stage: 'completing',
+          jobs: [
+            {
+              ...job,
+              state: observed.state,
+              terminal: { ...observed, completed_at: at }
+            }
+          ],
+          completion: {
+            digest: 'c'.repeat(64),
+            completed_at: at,
+            recovery_needed: false
+          },
+          resume: null
+        };
+        const launch = vi.fn(async (/** @type {any} */ input) => ({
+          session: 'launched',
+          placement: 'user',
+          tmux_session: 'dev',
+          tmux_window: input.window_name,
+          pane_id: '%7'
+        }));
+        const resumer = createExternalWaitSessionResume({
+          launcher: /** @type {any} */ ({
+            launch,
+            bridgeActive: () => true,
+            listPanesExtended: async () => ({ ok: true, rows: [] }),
+            locateSession: async () => ({ ok: true, found: false })
+          }),
+          externalWait: {
+            get: () => record,
+            update: (_ws, _id, mutate) => {
+              mutate(record);
+            }
+          },
+          recordInteractiveSession: vi.fn(),
+          unsetExternalWait: async () => {},
+          notifyChanged: vi.fn(),
+          tmuxSession: () => 'bdui-inquiry',
+          run: async () => ({ code: 1, stdout: '', stderr: '' }),
+          sessionsDir: sessions,
+          sessionRefOptions: { home_dir: tmp_state },
+          now: () => Date.parse(at)
+        });
+
+        await resumer.resume({
+          workspace: WS,
+          record,
+          bead_metadata: { session_ref: record.owner.session_ref }
+        });
+
+        expect(observed).toMatchObject({
+          terminal: true,
+          state: 'COMPLETED',
+          evidence: 'scontrol'
+        });
+        expect(run).toHaveBeenCalledWith(
+          [
+            'ssh',
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ConnectTimeout=10',
+            'cluster',
+            expect.stringContaining('scontrol')
+          ],
+          { timeout_ms: 60000 }
+        );
+        expect(launch).toHaveBeenCalledOnce();
+        const input = launch.mock.calls[0][0];
+        expect(input).toMatchObject({
+          marker: EXTERNAL_RESUME_PANE_MARKER,
+          runner: 'claude',
+          placement: 'user',
+          commandArgs: [
+            '--resume',
+            sid,
+            expect.stringContaining(record.wait_id)
+          ]
+        });
+        expect(input.attempt_id).toBeUndefined();
+        calls.push({ ssh: run.mock.calls, attach: input.commandArgs });
+      }
+      expect(calls[1]).toEqual(calls[0]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test('uses the PID and durable stream of a pre-hub attempt after hub opt-in', async () => {
+    vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    try {
+      const probePid = vi.fn(() => ({ alive: false, started_at: null }));
+      const launcher = finiteHubLauncher();
+      const env = reconcileEnv(
+        { alive: false, started_at: null },
+        { 'UI-1': {} },
+        {
+          sessionLog: createSessionLog(),
+          probePid,
+          interactiveLauncher: launcher
+        }
+      );
+      const log_path = beadSessionLogPath(WS, 'UI-1', 'att-1');
+      fs.mkdirSync(path.dirname(log_path), { recursive: true });
+      fs.writeFileSync(
+        log_path,
+        JSON.stringify({
+          type: 'turn.failed',
+          error: { message: 'process failed' }
+        }) + '\n'
+      );
+      seedDetachedAttempt(env.store, { runner: 'codex', log_path });
+      const dir = hubAttemptDirectory(WS, 'att-1');
+      fs.mkdirSync(dir, { recursive: true });
+      writeHubRecord(dir, 'exit.json', {
+        attempt_id: 'att-1',
+        code: 0,
+        verdict: { success: true }
+      });
+
+      await env.scheduler.reconcile(WS);
+
+      expect(probePid).toHaveBeenCalledWith(4242);
+      const legacy = env.store.snapshot(WS).attempts['att-1'];
+      expect(legacy.transport).toBeUndefined();
+      expect(legacy.cause).toBe('session_failed:turn_failed');
+      expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
+      expect(launcher.launch).not.toHaveBeenCalled();
+      expect(readHubRecord(dir, 'release.json', 'att-1')).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   test('keeps a recovered turn.failed ahead of its marked summary', async () => {
     const sessionLog = createSessionLog();
@@ -44184,11 +44686,18 @@ describe('session lane (UI-lbm5)', () => {
     const message = { value: null };
     /** @type {Array<[string, any]>} */
     const pushes = [];
+    let next_hub_pane = 7;
     const launcher = {
       launch: vi.fn(async (/** @type {any} */ launch_input) => {
+        const pane_id = launch_input.attempt_id
+          ? 'w1:p' + next_hub_pane++
+          : '%7';
         panes.rows.push({
           key: launch_input.key,
-          pane: '%7',
+          ...(launch_input.attempt_id
+            ? { attempt_id: launch_input.attempt_id, mux: 'herdr' }
+            : {}),
+          pane: pane_id,
           dead: '0',
           session: 'bdui-inquiry',
           window: launch_input.window_name,
@@ -44202,7 +44711,8 @@ describe('session lane (UI-lbm5)', () => {
           placement: 'inquiry',
           tmux_session: 'bdui-inquiry',
           tmux_window: launch_input.window_name,
-          pane_id: '%7'
+          ...(launch_input.attempt_id ? { mux: 'herdr' } : {}),
+          pane_id
         };
       }),
       paneAlive: vi.fn(async () => 'dead'),
@@ -44311,44 +44821,492 @@ describe('session lane (UI-lbm5)', () => {
       });
     });
 
-    test('reopens a reserved session-lane failure in the hub with its recorded session', async () => {
-      const env = laneEnv({
-        config: { S1: { status: 'open', labels: ['worker-ineligible'] } }
-      });
-      seedQueue(env.store, ['S1']);
-      await env.scheduler.tick(WS);
-      const prior = env.laneAttempt('S1');
-      env.panes.rows = [];
-      env.store.removeInteractiveSession(WS, 'S1:session_lane');
-      env.store.updateAttempt(WS, {
-        attempt_id: prior.attempt_id,
-        patch: { status: 'failed', exit: 1, cause: 'verify_failed:pr_missing' },
-        failure_resume: {
-          child_attempt_id: 'reserved-hub-child',
-          fingerprint: 'hub-failure',
-          tier: 'individual',
-          route: null
+    test.each(['headless', 'hub'])(
+      'measures one local start using the %s transport',
+      async (transport) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', transport);
+        try {
+          const env = laneEnv({ config: { S1: {} } });
+          seedQueue(env.store, ['S1']);
+          const rss = process.memoryUsage().rss;
+          const start = performance.now();
+
+          await env.scheduler.tick(WS);
+
+          const sample = {
+            transport,
+            elapsed_ms: Math.round((performance.now() - start) * 10) / 10,
+            rss_delta_bytes: process.memoryUsage().rss - rss,
+            window_list_calls: env.launcher.listPanesExtended.mock.calls.length
+          };
+          process.stdout.write(
+            'worker-launch-sample ' + JSON.stringify(sample) + '\n'
+          );
+          expect(
+            env.runner.spawnOrder.length + env.launcher.launch.mock.calls.length
+          ).toBe(1);
+          expect(sample.window_list_calls > 0).toBe(transport === 'hub');
+        } finally {
+          vi.unstubAllEnvs();
         }
-      });
+      }
+    );
 
-      await env.scheduler.tick(WS);
+    test.each(['ordinary', 'worker-ineligible', 'session-preferred'])(
+      'reserves one hub window for the %s eligibility policy',
+      async (label) => {
+        const human = label !== 'ordinary';
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const env = laneEnv({
+            config: {
+              S1: {
+                labels: human ? [label] : [],
+                ...(label === 'session-preferred'
+                  ? {
+                      metadata: {
+                        session_preferred_reason: 'external_roundtrip'
+                      }
+                    }
+                  : {})
+              },
+              S2: {}
+            }
+          });
+          seedQueue(env.store, ['S1', 'S2']);
+          const launch = env.launcher.launch.getMockImplementation();
+          const reserved = vi.fn();
+          env.launcher.launch.mockImplementationOnce(async (input) => {
+            reserved(env.laneAttempt('S1'), input.attempt_id);
+            return /** @type {any} */ (launch)(input);
+          });
 
-      const launch = /** @type {any} */ (
-        env.launcher.launch.mock.calls[1]?.[0]
-      );
-      expect(launch).toMatchObject({
-        tmux_session: 'bdui-inquiry',
-        marker: SESSION_LANE_PANE_MARKER
-      });
-      expect(launch.commandArgs).toContain('--resume');
-      expect(launch.commandArgs).toContain(prior.session_id);
-      expect(launch.commandArgs.join(' ')).toContain('로그 경로: /transcript');
-      expect(env.laneRecord('S1')).toMatchObject({
-        attempt_id: 'reserved-hub-child',
-        session_id: prior.session_id
-      });
-      expect(env.runner.spawnOrder).toEqual([]);
+          await env.scheduler.tick(WS);
+          await env.scheduler.tick(WS);
+
+          const owner = env.laneAttempt('S1');
+          expect(reserved).toHaveBeenCalledWith(
+            expect.objectContaining({
+              transport: 'hub',
+              bead_id: 'S1',
+              attempt_id: owner.attempt_id
+            }),
+            owner.attempt_id
+          );
+          expect(owner.status).toBe('running');
+          expect(owner.exec === 'session').toBe(human);
+          if (human) {
+            expect(env.launchInput().env.BDUI_ATTEMPT_ID).toBeUndefined();
+          } else {
+            expect(env.launchInput().env.BDUI_ATTEMPT_ID).toBe(
+              owner.attempt_id
+            );
+            expect(env.launchInput().env.WORKFLOW_BEAD_ID).toBe('S1');
+          }
+          expect(owner.interactive?.pane_id).toBe('w1:p7');
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+          expect(env.runner.spawnOrder).toEqual([]);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each(['user answer', 'unanswered', 'one-time permission'])(
+      'preserves admission and the attempt hook for a %s across local transports',
+      async (answer) => {
+        const approved = answer === 'user answer';
+        const receipt = 'user@' + 'a'.repeat(40);
+        const gitRun = async () => ({ code: 0, stdout: '', stderr: '' });
+        try {
+          for (const transport of ['headless', 'hub']) {
+            vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', transport);
+            vi.stubEnv('XDG_STATE_HOME', path.join(tmp_state, transport));
+            const validate = vi.fn(
+              (/** @type {any} */ bead, /** @type {string} */ base) =>
+                validateAdmission({
+                  bead: { ...bead, spec_id: 'docs/spec.md' },
+                  repo: bead.repo,
+                  base,
+                  gitRun
+                })
+            );
+            const guardHook = {
+              install: vi.fn(() => ({ ok: true })),
+              envFor: vi.fn(() => ({ TEST_GUARD: 'bound' })),
+              remove: vi.fn()
+            };
+            const config = {
+              S1: {
+                route: 'spec_backed',
+                spec_review: 'reviewer@' + 'a'.repeat(40),
+                metadata: approved ? { impl_entry: receipt } : {},
+                ...(approved ? {} : { awaiting_user: 'impl_entry' })
+              }
+            };
+            const env = laneEnv({
+              config,
+              extra: { admission: { validate }, guardHook }
+            });
+            seedQueue(env.store, ['S1']);
+            // Permission for a single tool call has no approval receipt in Beads.
+            if (answer === 'one-time permission') {
+              env.message.value = { text: 'Allow once', at: 1500 };
+              await env.scheduler.reconcileInteractiveSessions(WS);
+            }
+
+            await env.scheduler.tick(WS);
+            await env.scheduler.tick(WS);
+
+            expect(validate).toHaveBeenCalled();
+            expect(
+              env.runner.spawnOrder.length +
+                env.launcher.launch.mock.calls.length
+            ).toBe(approved ? 1 : 0);
+            if (approved) {
+              const attempt = env.laneAttempt('S1');
+              expect(attempt.receipt_baseline.impl_entry).toBe(receipt);
+              expect(guardHook.envFor).toHaveBeenCalledWith({
+                workspace: WS,
+                attempt_id: attempt.attempt_id
+              });
+              const settings =
+                transport === 'hub'
+                  ? env.launchInput()
+                  : env.runner.settingsFor('S1');
+              expect(settings.env).toMatchObject({
+                TEST_GUARD: 'bound',
+                WORKFLOW_BEAD_ID: 'S1',
+                BDUI_ATTEMPT_ID: attempt.attempt_id
+              });
+            } else {
+              expect(env.store.snapshot(WS).admission.S1?.reason).toBe(
+                'awaiting_user'
+              );
+              expect(guardHook.install).not.toHaveBeenCalled();
+              expect(guardHook.envFor).not.toHaveBeenCalled();
+            }
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each([false, true])(
+      'keeps follow-up provenance separate from its queue placement after a parent interruption (placed %s)',
+      async (placed) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const config = {
+            S1: {},
+            S2: {
+              dependencies: [{ id: 'S1', dependency_type: 'discovered-from' }]
+            }
+          };
+          const env = laneEnv({ config });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          if (placed) {
+            env.store.place(WS, {
+              expected_revision: env.store.snapshot(WS).revision,
+              bead_id: 'S2'
+            });
+          }
+          const restarted = laneEnv({
+            config,
+            extra: { store: createQueueStore() }
+          });
+
+          await restarted.scheduler.reconcile(WS);
+          await restarted.scheduler.tick(WS);
+          const followup = await restarted.bd.readIssue('S2');
+
+          expect(followup.dependencies).toContainEqual({
+            id: 'S1',
+            dependency_type: 'discovered-from'
+          });
+          expect(
+            restarted.store
+              .snapshot(WS)
+              .queue.filter((row) => row.bead_id === 'S2')
+          ).toHaveLength(placed ? 1 : 0);
+          expect(restarted.launcher.launch).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test('retains a slot when the open reply and the attempt window are missing', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      try {
+        const env = laneEnv({ config: { S1: {}, S2: {} } });
+        seedQueue(env.store, ['S1', 'S2']);
+        env.launcher.launch.mockResolvedValueOnce(
+          /** @type {any} */ ({ session: 'already_running' })
+        );
+        env.panes.rows = [
+          {
+            key: 'S1',
+            attempt_id: 'other',
+            pane: '%7',
+            dead: '0',
+            mux: 'herdr'
+          }
+        ];
+
+        await env.scheduler.tick(WS);
+        await env.scheduler.reconcile(WS);
+        await env.scheduler.tick(WS);
+
+        expect(env.laneAttempt('S1')).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait',
+          cause: null
+        });
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+        expect(env.store.providerHolds.holds().claude).toBeUndefined();
+        expect(env.launcher.killWindow).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
+
+    test('keeps a closed hub pane in recovery until its runner supplies an exit', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      try {
+        const env = laneEnv({ config: { S1: {}, S2: {} } });
+        seedQueue(env.store, ['S1', 'S2']);
+        await env.scheduler.tick(WS);
+        env.panes.rows = [];
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await env.scheduler.tick(WS);
+
+        expect(env.laneAttempt('S1')).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait',
+          hub_recovery_reason: 'pane_gone'
+        });
+        expect(env.laneAttempt('S2')).toBeUndefined();
+        expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
+        expect(env.store.providerHolds.holds().claude).toBeUndefined();
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('admits only the third worker after a confirmed pane exit frees one of two slots', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      try {
+        const beads = ['S1', 'S2', 'S3'];
+        const config = Object.fromEntries(
+          beads.map((id) => [id, { claude_account: id + '@example.com' }])
+        );
+        const env = laneEnv({
+          config,
+          slots: 2,
+          extra: {
+            ...accountDeps(),
+            resolveSessionFile: (/** @type {{session_id:string}} */ entry) => ({
+              locality: 'local',
+              file: entry.session_id,
+              last_event_at: 1500
+            }),
+            readLastAssistantMessage: (/** @type {{file:string}} */ entry) => ({
+              text: '진행 중 ' + entry.file,
+              at: 1500
+            })
+          }
+        });
+        seedQueue(env.store, ['S1', 'S2', 'S3']);
+        const launch = env.launcher.launch.getMockImplementation();
+        env.launcher.launch.mockImplementationOnce(async (input) => {
+          requestStartNow(WS, input.key, env.clock.at);
+          return /** @type {NonNullable<typeof launch>} */ (launch)(input);
+        });
+        await Promise.all([env.scheduler.tick(WS), env.scheduler.tick(WS)]);
+        const starts = env.launcher.launch.mock.calls.map(([input]) => input);
+        env.clock.at = 2000;
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(starts.map((input) => input.key)).toEqual(['S1', 'S2']);
+        for (const [index, input] of starts.entries()) {
+          const pane = env.panes.rows.find(
+            (row) => row.attempt_id === input.attempt_id
+          );
+          env.usage?.record(WS, input.attempt_id, {
+            message_id: 'local-message',
+            output_tokens: index + 1
+          });
+          expect(
+            env.store.snapshot(WS).attempts[input.attempt_id]
+          ).toMatchObject({
+            bead_id: input.key,
+            claude_account: config[input.key].claude_account,
+            interactive: {
+              pane_id: pane.pane,
+              last_message_excerpt:
+                '진행 중 ' + input.runner_settings.session_id
+            },
+            session_id: input.runner_settings.session_id
+          });
+        }
+        expect(
+          new Set(starts.map((input) => input.runner_settings.session_id)).size
+        ).toBe(2);
+        const { attempt_id, session_id } = env.laneAttempt('S1');
+        const dir = hubAttemptDirectory(WS, attempt_id);
+        fs.mkdirSync(dir, { recursive: true });
+        writeHubRecord(dir, 'owner.json', {
+          attempt_id,
+          bead_id: 'S1',
+          pane_id: 'w1:p7'
+        });
+        writeHubRecord(dir, 'conversation.json', { attempt_id, session_id });
+        writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
+
+        await env.scheduler.pause(WS, attempt_id);
+        await env.scheduler.tick(WS);
+
+        expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+        expect(fs.existsSync(path.join(dir, 'release.json'))).toBe(true);
+        writeHubRecord(dir, 'released.json', { attempt_id });
+        env.panes.rows = env.panes.rows.filter(
+          (row) => row.attempt_id !== attempt_id
+        );
+
+        await env.scheduler.recoverControls(WS);
+
+        expect(
+          env.launcher.launch.mock.calls.map(([input]) => input.key)
+        ).toEqual(['S1', 'S2', 'S3']);
+        expect(env.laneAttempt('S1')).toMatchObject({
+          status: 'paused',
+          usage: { output_tokens: 1 }
+        });
+        expect(env.usage?.get(WS, starts[1].attempt_id)?.output_tokens).toBe(2);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('recovers a requested pause and resumes the confirmed conversation once', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      try {
+        const config = { S1: {} };
+        const env = laneEnv({ config });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const { attempt_id, session_id } = env.laneAttempt('S1');
+        const dir = hubAttemptDirectory(WS, attempt_id);
+        fs.mkdirSync(dir, { recursive: true });
+        writeHubRecord(dir, 'owner.json', {
+          attempt_id,
+          bead_id: 'S1',
+          pane_id: 'w1:p7',
+          mux: 'herdr'
+        });
+
+        await env.scheduler.pause(WS, attempt_id);
+
+        expect(env.laneAttempt('S1').control.phase).toBe('requested');
+        expect(fs.existsSync(path.join(dir, 'stop.json'))).toBe(false);
+        writeHubRecord(dir, 'conversation.json', { attempt_id, session_id });
+        const restarted = laneEnv({
+          config,
+          extra: { store: createQueueStore() }
+        });
+
+        await restarted.scheduler.recoverControls(WS);
+
+        expect(restarted.laneAttempt('S1')).toMatchObject({
+          status: 'running',
+          control: { phase: 'signaled' }
+        });
+        expect(fs.existsSync(path.join(dir, 'stop.json'))).toBe(true);
+        writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
+
+        await restarted.scheduler.recoverControls(WS);
+
+        expect(restarted.laneAttempt('S1').status).toBe('running');
+        expect(fs.existsSync(path.join(dir, 'release.json'))).toBe(true);
+        writeHubRecord(dir, 'released.json', { attempt_id });
+        await restarted.scheduler.recoverControls(WS);
+
+        expect(restarted.laneAttempt('S1')).toMatchObject({
+          status: 'paused',
+          hub_phase: 'closed'
+        });
+        await Promise.all([
+          restarted.scheduler.resume(WS, attempt_id),
+          restarted.scheduler.resume(WS, attempt_id)
+        ]);
+        expect(restarted.launcher.launch).toHaveBeenCalledOnce();
+        expect(restarted.launchInput().commandArgs).toContain(session_id);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test.each([false, true])(
+      'reopens a reserved session-lane failure with its recorded session (attempt owned %s)',
+      async (owned) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', owned ? 'hub' : 'headless');
+        try {
+          const env = laneEnv({
+            config: { S1: { status: 'open', labels: ['worker-ineligible'] } }
+          });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const prior = env.laneAttempt('S1');
+          env.panes.rows = [];
+          env.store.removeInteractiveSession(WS, 'S1:session_lane');
+          env.store.updateAttempt(WS, {
+            attempt_id: prior.attempt_id,
+            patch: {
+              status: 'failed',
+              exit: 1,
+              cause: 'verify_failed:pr_missing',
+              ...(owned ? { hub_phase: 'closed' } : {})
+            },
+            failure_resume: {
+              child_attempt_id: 'reserved-hub-child',
+              fingerprint: 'hub-failure',
+              tier: 'individual',
+              route: null
+            }
+          });
+
+          await env.scheduler.tick(WS);
+
+          const launch = /** @type {any} */ (
+            env.launcher.launch.mock.calls[1]?.[0]
+          );
+          expect(launch).toMatchObject({
+            tmux_session: 'bdui-inquiry',
+            marker: SESSION_LANE_PANE_MARKER
+          });
+          expect(launch.commandArgs).toContain('--resume');
+          expect(launch.commandArgs).toContain(prior.session_id);
+          expect(launch.commandArgs.join(' ')).toContain(
+            '로그 경로: /transcript'
+          );
+          expect(env.laneRecord('S1')).toMatchObject({
+            attempt_id: 'reserved-hub-child',
+            session_id: prior.session_id
+          });
+          expect(env.runner.spawnOrder).toEqual([]);
+          if (owned) {
+            expect(launch.attempt_id).toBe('reserved-hub-child');
+            expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
 
     test('passes the hygiene marker to the session-lane start push', async () => {
       const env = laneEnv({
@@ -45235,6 +46193,120 @@ describe('session lane (UI-lbm5)', () => {
   });
 
   describe('answer wait and result', () => {
+    test.each(['before', 'after'])(
+      'settles the saved turn once after restarting %s the result write',
+      async (boundary) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const config = { S1: {} };
+          const env = laneEnv({ config });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const { attempt_id } = env.laneAttempt('S1');
+          const dir = hubAttemptDirectory(WS, attempt_id);
+          fs.mkdirSync(dir, { recursive: true });
+          writeHubRecord(dir, 'owner.json', {
+            attempt_id,
+            bead_id: 'S1',
+            pane_id: env.panes.rows[0].pane,
+            mux: 'herdr'
+          });
+          env.panes.rows[0].agent_running = '';
+          env.clock.at = 2000;
+          const message = {
+            text: '성공 · PR #1',
+            first_line: '성공 · PR #1',
+            at: 1500
+          };
+          if (boundary === 'after') {
+            env.message.value = message;
+            await env.scheduler.reconcileInteractiveSessions(WS);
+            expect(
+              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
+            ).toBe(true);
+            fs.unlinkSync(path.join(dir, 'stop.json'));
+          }
+          const restarted = laneEnv({
+            config,
+            extra: { store: createQueueStore() }
+          });
+          restarted.panes.rows = env.panes.rows;
+          restarted.clock.at = 2100;
+          restarted.message.value = boundary === 'before' ? message : null;
+
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toMatchObject({
+            attempt_id
+          });
+          expect(restarted.laneAttempt('S1').status).toBe('running');
+          expect(restarted.verify.verifyPrSubmitted).not.toHaveBeenCalled();
+          writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+          expect(restarted.laneAttempt('S1').status).toBe('done');
+          expect(restarted.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
+          expect(restarted.launcher.launch).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test('stops an automatic hub turn without a result once and settles its runner exit', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      try {
+        const env = laneEnv({ config: { S1: {} } });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const { attempt_id } = env.laneAttempt('S1');
+        const dir = hubAttemptDirectory(WS, attempt_id);
+        fs.mkdirSync(dir, { recursive: true });
+        writeHubRecord(dir, 'owner.json', {
+          attempt_id,
+          bead_id: 'S1',
+          pane_id: env.panes.rows[0].pane
+        });
+        env.panes.rows[0].agent_running = '';
+        env.clock.at = 2000;
+        env.message.value = { text: '작업 설명만 남김', at: 1500 };
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(readHubRecord(dir, 'stop.json', attempt_id)).toMatchObject({
+          attempt_id
+        });
+        expect(env.laneRecord('S1').conversation?.processed_message_at).toBe(
+          1500
+        );
+        const stop_file = path.join(dir, 'stop.json');
+        fs.utimesSync(stop_file, 1, 1);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(fs.statSync(stop_file).mtimeMs).toBe(1000);
+        expect(env.laneAttempt('S1').status).toBe('running');
+        writeHubRecord(dir, 'exit.json', {
+          attempt_id,
+          code: 0,
+          verdict: {
+            success: true,
+            reason: 'ok',
+            terminal_result: null,
+            events: [],
+            raw: []
+          }
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(env.laneAttempt('S1')).toMatchObject({
+          status: 'retry_wait',
+          cause: 'session_failed:no_result'
+        });
+        expect(readHubRecord(dir, 'release.json', attempt_id)).toMatchObject({
+          attempt_id
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
     /**
      * Dispatch S1 and settle its window into one observed message.
      *

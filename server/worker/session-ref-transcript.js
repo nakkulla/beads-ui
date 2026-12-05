@@ -167,25 +167,33 @@ function projectCodexEvent(payload) {
  *
  * @param {Record<string, unknown>} payload
  * @param {Map<string, string>} pending_commands
+ * @param {boolean} command_starts
  * @returns {unknown[]}
  */
-function projectCodexResponseItem(payload, pending_commands) {
+function projectCodexResponseItem(payload, pending_commands, command_starts) {
   const call_id = typeof payload.call_id === 'string' ? payload.call_id : '';
   if (call_id.length === 0) {
     return [];
   }
-  if (payload.type === 'custom_tool_call') {
-    if (payload.name === 'exec' && typeof payload.input === 'string') {
-      pending_commands.set(call_id, payload.input);
+  if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+    const command =
+      payload.type === 'function_call'
+        ? functionCallCommand(payload.arguments)
+        : payload.name === 'exec' && typeof payload.input === 'string'
+          ? payload.input
+          : null;
+    if (command === null) {
+      return [];
     }
-    return [];
-  }
-  if (payload.type === 'function_call') {
-    const command = functionCallCommand(payload.arguments);
-    if (command !== null) {
-      pending_commands.set(call_id, command);
-    }
-    return [];
+    pending_commands.set(call_id, command);
+    return command_starts
+      ? [
+          {
+            type: 'item.started',
+            item: { type: 'command_execution', id: call_id, command }
+          }
+        ]
+      : [];
   }
   if (
     payload.type === 'custom_tool_call_output' ||
@@ -343,9 +351,10 @@ function projectAgyStep(raw) {
  * Create one subscription's transcript adapter.
  *
  * @param {'claude'|'codex'|'hermes'|'agy'} provider
+ * @param {{command_starts?:boolean}} [options]
  * @returns {{ project: (line: string) => unknown[] }}
  */
-export function createSessionRefTranscript(provider) {
+export function createSessionRefTranscript(provider, options = {}) {
   /** @type {Map<string, string>} */
   const pending_commands = new Map();
   /** @type {Set<string>} */
@@ -409,7 +418,11 @@ export function createSessionRefTranscript(provider) {
       return projectCodexEvent(raw.payload);
     }
     if (raw.type === 'response_item') {
-      return projectCodexResponseItem(raw.payload, pending_commands);
+      return projectCodexResponseItem(
+        raw.payload,
+        pending_commands,
+        options.command_starts === true
+      );
     }
     return [];
   }

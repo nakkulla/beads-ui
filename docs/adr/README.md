@@ -5,8 +5,8 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-usoq5 | [로컬 Worker herdr 허브 전송과 시도 귀속](UI-usoq5-local-worker-herdr-hub.md) | 2026-12-06 | 새 로컬 Worker는 herdr 허브에서 열며 실행 자격·승인·복구는 창 종류와 별도로 시도에 귀속한다 |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
-| UI-fjfeu | [배치 추천 REST 읽기 주소와 일시 수요](UI-fjfeu-placement-recommend-rest-and-demand.md) | 2026-12-05 | 배치 추천 자리 계산은 화면과 서버 REST 읽기 주소가 같은 순수 함수로 하고, 그 주소의 요청은 탭 없이 일시 수요로 후보 스캔·jev observe를 켜며, 추천 자리를 레인에 쓰는 것은 사람의 [적용]과 사용자가 Telegram으로 직접 지시한 dotfiles worker-place 배치뿐이다 — 나머지 조항은 UI-d5brx 그대로 |
 | UI-4ki7g | [활성 계정 자동 전환의 agy 허용 순서·모델 근거와 복귀](UI-4ki7g-agy-active-account-allowlist-model-evidence.md) | 2026-12-05 | agy 자동 전환은 서버 전체에서 허용한 순서와 계정별 CLI의 모델 관측을 함께 적용하며, 계정을 바꾼 뒤 같은 모델과 사용량을 확인한다. 기본 계정 복귀는 기록된 자동 이동에서만 일어난다 |
 | UI-h0hwo | [Codex·agy 모델 카탈로그의 원천은 CLI 목록이다](UI-h0hwo-model-catalog-from-cli-lists.md) | 2026-11-28 | beads-ui의 Codex 모델 선택지는 서버가 Codex CLI 목록(codex debug models)을 비동기로 읽어 dotfiles와 같은 규칙(계열별 최신 list·v2 → 별칭, 모든 적격 버전 → <계열>-<버전> 고정 이름)으로 만들고, 규칙은 JS로 복제해 dotfiles 해석기와 교차 테스트로 묶는다; 마지막 성공 목록을 영속해 읽기 실패가 카탈로그를 줄이지 않으며, effort·speed는 계열 템플릿을, 단가는 별칭이 해석된 고정 이름의 것을 상속하며, 목록에서 빠진 고정 이름의 저장값은 원문을 보존하고 실행은 기본값으로 대신한다 — agy 모델 선택지도 서버가 agy models 목록을 읽어 보관한 것이고 보관값은 읽을 때의 활성 계정에 묶여 계정이 바뀌면 버리며, 세션 모델은 id 그대로, 워크플로우 모델은 계열과 노력으로 나눠 저장한다 |
 | UI-y7h1 | [auto 구현 리프 후보는 beads-ui 서버 전역 설정이다](UI-y7h1-auto-pool-server-global-setting.md) | 2026-11-11 | auto 구현 리프의 후보 모델과 effort 범위는 beads-ui 서버 전역 설정이 정본이고 저장소별 값 없이 dotfiles가 GET /api/auto-pool로만 읽으며, 빠진 런타임은 dotfiles 출하 기본값을 따른다 |

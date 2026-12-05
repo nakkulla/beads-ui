@@ -22,6 +22,32 @@ function attemptsOf(rows) {
 }
 
 describe('activeAttemptStates', () => {
+  test('counts a hub worker by Bead while its pane is being recovered', () => {
+    const rows = attemptsOf([
+      {
+        attempt_id: 'parent',
+        bead_id: 'S1',
+        status: 'paused',
+        started_at: 100
+      },
+      {
+        attempt_id: 'child',
+        bead_id: 'S1',
+        status: 'running',
+        started_at: 200,
+        resumed_from: 'parent',
+        transport: 'hub',
+        hub_phase: 'recovery_wait',
+        interactive: { pane_id: 'p1', mux: 'herdr' }
+      }
+    ]);
+
+    const { winners } = activeAttemptStates(rows, new Map());
+
+    expect(winners.size).toBe(1);
+    expect(winners.get('S1')?.attempt.attempt_id).toBe('child');
+  });
+
   test('lets a later pre-spawn failure supersede a started attempt', () => {
     const attempts = attemptsOf([
       {
