@@ -15054,10 +15054,15 @@ export function createScheduler(deps) {
       if (attempt.exec === 'session' && !verdict.terminal_result) {
         await disposeDeadSessionLane(workspace, attempt_id, attempt);
       } else {
+        const missing_result =
+          verdict.success &&
+          !verdict.terminal_result &&
+          readHubRecord(dir, 'stop.json', attempt_id)?.reason === 'no_result';
         await settleSessionLaneVerdict(workspace, attempt_id, attempt, {
           ...verdict,
+          reason: missing_result ? 'no_result' : verdict.reason,
           success:
-            verdict.success ||
+            (verdict.success && !missing_result) ||
             (attempt.kind === 'review_session' &&
               !verdict.blocked &&
               exit.code === 0 &&
@@ -16213,16 +16218,10 @@ export function createScheduler(deps) {
       });
     }
     /**
-     * Process the newest assistant message of a live SESSION-LANE window
-     * exactly once (UI-lbm5 §4.4-§4.5, UI-mcth §4.2). The turn facts are
-     * mirrored onto the attempt; a message whose first line is a settling
-     * terminal result line (success, blocks, external, base_moved) feeds the
-     * SAME `onSessionDone` branch a headless verdict takes, after which the
-     * record is settled so the ordinary idle → `/exit` → kill ladder closes
-     * the window. Any other message is an answer wait, including a result line
-     * that needs a person (parked, failure, environment, recovery_wait): the
-     * attempt, window, claim and slot stay, the card shows it, and nothing is
-     * pushed to Discord — the session's own thread speaks for it (UI-5chz).
+     * Mirror the newest assistant turn onto its attempt. A human session
+     * retains its window and slot for an answer (UI-lbm5, UI-mcth). An
+     * automatic interactive runner needs a stop request when its turn ends.
+     * The exit receipt then drives the ordinary unattended settlement.
      *
      * @param {string} key
      * @param {import('./queue-store.js').InteractiveSession} record
@@ -16247,6 +16246,16 @@ export function createScheduler(deps) {
         return;
       }
       mirrorSessionLaneTurn(workspace, attempt_id, record);
+      const automatic =
+        attempt.transport === 'hub' && attempt.exec !== 'session';
+      // Review and repair run finite commands. Their runner exit and receipts
+      // own settlement, even if a progress message looks like a finished turn.
+      if (
+        automatic &&
+        (attempt.kind === 'review_session' || attempt.verify_repair)
+      ) {
+        return;
+      }
       const conversation = record.conversation;
       if (
         !conversation ||
@@ -16286,11 +16295,24 @@ export function createScheduler(deps) {
         return;
       }
       if (verdict === null || sessionLaneHoldsWindow(verdict.terminal_result)) {
-        // An answer wait acts on nothing: its identity lands at once. A result
-        // line that needs a person's answer is the same wait, and only the
-        // timeline notes that the window stays (UI-mcth §4.2); the seq carries
-        // the message time, so the same message is noted once and a later hold
-        // line is a new line.
+        if (automatic) {
+          if (
+            message.text === INTERACTIVE_UNREADABLE_MESSAGE ||
+            message.text === LEGACY_INTERACTIVE_UNREADABLE_MESSAGE
+          ) {
+            return;
+          }
+          const dir = hubAttemptDirectory(workspace, attempt_id);
+          // Record the stop first so a restart can still finish consuming
+          // this message after either write.
+          if (!readHubRecord(dir, 'stop.json', attempt_id)) {
+            writeHubRecord(dir, 'stop.json', {
+              attempt_id,
+              reason: 'no_result'
+            });
+          }
+        }
+        // A human lane retains its window while waiting for an answer.
         if (patchInteractiveRecord(workspace, key, record, processed)) {
           mirrorSessionLaneTurn(workspace, attempt_id, record);
           if (verdict !== null) {
