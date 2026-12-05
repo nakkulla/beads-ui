@@ -1536,11 +1536,8 @@ function sessionFinishButton(tile, now) {
  * the header, because the header's right end already carries 상태 (카드 문법
  * §5.1) and two more buttons there push it onto a second line at narrow widths.
  *
- * A `waiting` tile says the same one line, then the slot-4a 의존 칩, then `폐기`
- * ONLY. That order is the card grammar's line order (제목 → 진행 → 의존 칩 4a →
- * 액션 foot). The chips have to be drawn HERE because the non-held branch below
- * is the only other place that emits them, so a held tile would otherwise lose
- * the one fact this ending is about — which bead it is waiting on (§2·§5.1·§6).
+ * A waiting tile puts its dependency chips after the summary. Prerequisite
+ * and provider holds place their route after dependencies and before actions.
  *
  * No `재시도`, because the blocker closing re-dispatches the bead by itself
  * (§3 D3) and a button that races that would spend a session on a bead that is
@@ -1556,8 +1553,8 @@ function sessionFinishButton(tile, now) {
  * `.rtile__discard`와, 그 작업이 아카이브 단계에서 실패했을 때 뒤따르는
  * `.rtile__discard-abandon` 그대로. 같은 정리이므로 두 번째 조작을 만들지 않는다.
  * 폐기 버튼이 없으면 `''`이라 foot 자체가 재료 없는 줄이 된다.
- * @param {import('lit-html').TemplateResult|''} [dependency_chips] - 슬롯 4a 칩,
- * 이미 계산된 것 그대로. 재료가 없으면 `''`이라 줄이 통째로 빠진다 (fail-quiet).
+ * @param {import('lit-html').TemplateResult|''} [detail_rows] - Dependency
+ * and route rows in card order.
  * @param {import('lit-html').TemplateResult|''} [resolve_action] - 폐기 무리에
  * 붙지 않은 짝(`[세션에서 이어가기]`, 확인 필요의 대화 인계). 짝은 어느 held
  * 타일에서나 슬롯 6 foot이다 (UI-18a5 §3.2).
@@ -1570,12 +1567,12 @@ function heldBodyTemplate(
   kind,
   held,
   discard_actions,
-  dependency_chips = '',
+  detail_rows = '',
   resolve_action = '',
   discard_failed = false
 ) {
   if (kind === 'provider_hold') {
-    return html`${dependency_chips}
+    return html`${detail_rows}
       <div class="rtile__foot">
         <button
           type="button"
@@ -1597,7 +1594,7 @@ function heldBodyTemplate(
       </div>`;
   }
   if (kind === 'retry_wait') {
-    return html`${dependency_chips}
+    return html`${detail_rows}
     ${discard_actions || resolve_action
       ? html`<div class="rtile__foot">${resolve_action}${discard_actions}</div>`
       : ''}`;
@@ -1609,7 +1606,7 @@ function heldBodyTemplate(
   if (kind === 'waiting') {
     return html`${summary
       ? html`<p class="rtile__held-summary">${summary}</p>`
-      : ''}${dependency_chips}
+      : ''}${detail_rows}
     ${discard_actions || resolve_action
       ? html`<div class="rtile__foot">${resolve_action}${discard_actions}</div>`
       : ''}`;
@@ -1619,7 +1616,7 @@ function heldBodyTemplate(
   const history = historyBlockTemplate(/** @type {FailureTile|null} */ (held));
   return html`${summary
       ? html`<p class="rtile__held-summary">${summary}</p>`
-      : ''}${history}${dependency_chips}
+      : ''}${history}${detail_rows}
     <div class="rtile__foot">
       ${discard_failed
         ? html`${discard_actions}${resolve_action}`
@@ -1837,6 +1834,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // route 칩은 헤더가 아니라 meta 줄이 싣는다: 분류 사실은 슬롯 5고, 헤더에
   // 끼면 좁은 타일에서 조작 버튼이 통째로 다음 줄로 밀린다 (UI-251y §2).
   const route_chip = routeChipTemplate(tile.workflow);
+  const held_route_row =
+    (provider_hold || (waiting && !wait?.recovery && !external.badge)) &&
+    (tile.workflow?.chips?.route || tile.workflow?.route)
+      ? html`<div class="rtile__meta">
+          <div class="worker-chips worker-chips--coords">${route_chip}</div>
+        </div>`
+      : '';
   const source_chips = creationSourceChipsTemplate(tile);
   // Bead 속성 칩은 다른 레인과 같은 슬롯 1, `P n` 뒤다 (UI-refs §3.2) — 같은
   // 공유 템플릿이 같은 칩·같은 클릭을 낸다. 그 칩의 사유 팝업은 머리줄 아래에
@@ -2316,7 +2320,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               : retry_now_button
                 ? html`${retry_now_button}${discard_actions}`
                 : discard_actions,
-            waiting ? monitor_relations : '',
+            html`${waiting ? monitor_relations : ''}${held_route_row}`,
             resolve_button,
             parked && !!tile.discard?.error
           )

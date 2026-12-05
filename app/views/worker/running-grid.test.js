@@ -3208,6 +3208,36 @@ describe('worker 대기 타일 (UI-5ym8 §8)', () => {
   });
 });
 
+describe.each([
+  ['prerequisite', { waiting: true }],
+  ['provider', { provider_hold: true }]
+])('held route on %s tiles', (_kind, state) => {
+  test.each([
+    [{ route: 'quick_fix' }, ['quick_fix']],
+    [{ chips: { route: 'spec_backed' } }, ['spec_backed']],
+    [null, []],
+    [{ route: '' }, []]
+  ])(
+    'renders only the available route in the coordinate row (%j)',
+    (workflow, expected) => {
+      const mount = document.createElement('div');
+
+      render(
+        runningTile(
+          tileInput({ ...state, workflow: /** @type {any} */ (workflow) }),
+          5000
+        ),
+        mount
+      );
+
+      const chips = mount.querySelectorAll(
+        '.rtile__meta .worker-chips--coords .ctl-chip--route'
+      );
+      expect(Array.from(chips, (chip) => chip.textContent)).toEqual(expected);
+    }
+  );
+});
+
 describe('worker 공급자 보류 타일', () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="m"></div>';
