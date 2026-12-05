@@ -633,6 +633,40 @@ describe('worker/agy-model-list pre-run quota', () => {
   });
 });
 
+test('restores observed model support for a standby slot after restart', async () => {
+  const slot = {
+    name: 'main',
+    account: 'main@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const list = {
+    ok: true,
+    active: slot.name,
+    slots: [slot],
+    capabilities: { save: true, switch: true, remove: true, restore: true }
+  };
+  const reader = makeList({
+    listAccounts: async () => list,
+    lockedModels: async () => ({
+      before: list,
+      after: list,
+      stdout: MODELS_TEXT
+    })
+  });
+  await reader.refresh();
+
+  const restarted = makeList();
+  const supported = restarted.supports(
+    { ...slot, active: false },
+    AGY_DEFAULT_MODEL
+  );
+
+  expect(supported).toBe(true);
+});
+
 test('binds model evidence to the slot generation across external switches', async () => {
   const main = {
     name: 'main',

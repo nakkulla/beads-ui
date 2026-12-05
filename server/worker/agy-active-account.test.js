@@ -179,6 +179,39 @@ describe('agy active account policy', () => {
       until: new Date(windows[0].resetsAt).toISOString()
     });
   });
+  test('hands an exhausted destination back to the quota hold when no candidate remains', async () => {
+    const h = setup();
+    h.settings.accounts = [h.slots[2].account];
+    h.deps.verify = async () => false;
+    const windows = [{ key: '5h', pct: 100, resetsAt: null }];
+
+    const moved = await h.policy.evaluate('neon', windows);
+    const exhausted = await h.policy.evaluate('neon', windows);
+    const next = await h.policy.evaluate('neon', []);
+
+    expect(h.switchTo).toHaveBeenCalledExactlyOnceWith('limited');
+    expect(moved).toBe('deferred');
+    expect(exhausted).toBe('none');
+    expect(next).toBe('none');
+  });
+  test('clears pending verification when automatic switching is disabled', async () => {
+    const h = setup();
+    const verify = vi.fn(async () => false);
+    h.deps.verify = verify;
+    const moved = await h.policy.evaluate('neon', [
+      { key: '7d', pct: 85, resetsAt: null }
+    ]);
+
+    h.settings.auto_switch = false;
+    const result = await h.policy.evaluate('neon', []);
+    h.settings.auto_switch = true;
+    const next = await h.policy.evaluate('neon', []);
+
+    expect(moved).toBe('deferred');
+    expect(result).toBe('none');
+    expect(next).toBe('none');
+    expect(verify).toHaveBeenCalledTimes(1);
+  });
   test('rejects a different account returned by a successful switch', async () => {
     const h = setup();
     const policy = createAgyActiveAccount(

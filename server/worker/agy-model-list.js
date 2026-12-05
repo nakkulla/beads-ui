@@ -534,18 +534,17 @@ export function createAgyModelList(options = {}) {
   let evidence = {};
   let evidence_loaded = false;
 
+  function evidencePath() {
+    return path.join(path.dirname(filePath()), 'agy-account-models.json');
+  }
+
   function loadEvidence() {
     if (evidence_loaded) {
       return;
     }
     evidence_loaded = true;
     try {
-      const raw = JSON.parse(
-        fs.readFileSync(
-          path.join(path.dirname(filePath()), 'agy-account-models.json'),
-          'utf8'
-        )
-      );
+      const raw = JSON.parse(fs.readFileSync(evidencePath(), 'utf8'));
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         evidence = raw;
       }
@@ -554,7 +553,7 @@ export function createAgyModelList(options = {}) {
     }
   }
   function persistEvidence() {
-    const file = filePath() + '.accounts';
+    const file = evidencePath();
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file + '.tmp', JSON.stringify(evidence));

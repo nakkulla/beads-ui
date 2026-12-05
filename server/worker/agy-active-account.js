@@ -158,11 +158,11 @@ export function createAgyActiveAccount(deps) {
       departures.clear('agy');
       record = null;
     }
-    if (
-      !record &&
-      !pending &&
-      (!settings.auto_switch || !model || !settings.accounts.length)
-    ) {
+    if (!settings.auto_switch) {
+      pending = null;
+      return 'none';
+    }
+    if (!record && !pending && (!model || !settings.accounts.length)) {
       return 'none';
     }
     const list = await deps.list();
@@ -212,9 +212,6 @@ export function createAgyActiveAccount(deps) {
       if (!waiting) {
         pending = null;
       }
-    }
-    if (!settings.auto_switch) {
-      return waiting ? 'deferred' : 'none';
     }
     if (deps.isSource && model && !deps.isSource(from)) {
       return 'deferred';
@@ -277,6 +274,10 @@ export function createAgyActiveAccount(deps) {
     }
     target ??= pickStandby(list.slots);
     if (!target) {
+      if (triggered.some((w) => w.pct >= 100)) {
+        pending = null;
+        return 'none';
+      }
       return waiting ? 'deferred' : 'none';
     }
     if (busy()) {
