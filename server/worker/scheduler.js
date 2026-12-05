@@ -8061,6 +8061,18 @@ export function createScheduler(deps) {
           });
     if (
       classification.recovery?.reason === 'prerequisite' &&
+      options.verdict?.prerequisite_blocker
+    ) {
+      // An unrelated blocks edge cannot confirm the registration that failed.
+      cause_detail = {
+        ...cause_detail,
+        prerequisite_blocker: options.verdict.prerequisite_blocker
+      };
+      classification.summary = extractSummary(
+        options.verdict.prerequisite_blocker
+      );
+    } else if (
+      classification.recovery?.reason === 'prerequisite' &&
       !Array.isArray(cause_detail?.blockers)
     ) {
       try {

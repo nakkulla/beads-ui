@@ -74,6 +74,7 @@ const DIRECT_CHILD_KILL_GRACE_MS = 1_000;
  * classifier reads to tell an environment outage from a bead-specific error,
  * and what the attempt tile shows; null when the stream carried none.
  * @property {number|null} exit - Process exit code.
+ * @property {string} [prerequisite_blocker] - The session's explanation of a failed prerequisite registration.
  * @property {string[]} [background_shell_at_result] - Unfinished local shell
  * task descriptions at the final turn boundary, when the adapter observes them.
  * @property {{ kind: 'success'|'parked'|'failure'|'environment'|'waiting_blocks'|'waiting_external'|'base_moved'|'recovery_wait', candidate_sha?: string, base_sha?: string, reason?: string, wait_id?: string }|null} terminal_result -
@@ -137,6 +138,24 @@ export function terminalResultOf(summary) {
         base_sha: moved[2].toLowerCase()
       }
     : null;
+}
+
+/**
+ * Keep the diagnostic from the same final message as the recovery result,
+ * before the adapter reduces that message to its first line.
+ *
+ * @param {unknown} message
+ * @returns {{ prerequisite_blocker?: string }}
+ */
+export function prerequisiteBlockerDetail(message) {
+  if (
+    typeof message !== 'string' ||
+    !/^\s*대기 · recovery:prerequisite[^\S\r\n]*\r?\n/.test(message)
+  ) {
+    return {};
+  }
+  const detail = /^blocker:[ \t]*(\S+ · .+? · \S.*)$/m.exec(message);
+  return detail ? { prerequisite_blocker: detail[1].trimEnd() } : {};
 }
 
 /**
@@ -204,7 +223,7 @@ export function terminalResultOf(summary) {
  * @property {(raw: any) => (string|null)} [extractSessionId] - Return the runner's session identifier from a raw line, else null. The engine emits the FIRST non-null result once on the `session_id` event so the attempt record can persist it for `--resume`/transcript tracking (spec §2).
  * @property {(ctx: { raw: any[], stderr_tail: string|null, finished_at?: number|null, account_row?: { status: string, windows: Array<{ pct: number, resetsAt: string|null }> }|null }) => ({ detail: string, message: string, scope: 'provider'|'account', resets_at: number|null }|null)} [classifyProviderOutage] - Classify runner-specific provider failures without changing the terminal verdict. Optional so existing adapters remain valid.
  * @property {(ctx: { raw: any[] }) => (import('./provider-outage.js').ProviderRecoveryOutage|null)} [classifyProviderRecoveryOutage] - Classify stream evidence only after an explicit provider recovery wait. Adapters without this member keep recovery waits unchanged. A `leaf` names a delegated leaf of another runner whose account hit the limit (UI-gggh §3.1).
- * @property {(ctx: { raw: any[], exit: number|null, blocked: boolean }) => { success: boolean, reason: string, summary: string|null, background_shell_at_result?: string[] }} verdict -
+ * @property {(ctx: { raw: any[], exit: number|null, blocked: boolean }) => { success: boolean, reason: string, summary: string|null, background_shell_at_result?: string[], prerequisite_blocker?: string }} verdict -
  * Judge the closed stream. `summary` is the session's own last sentence
  * (worker-failure-tiers §6) — the runner owns the extraction because only it
  * knows which event carries the report, and the classifier downstream reads one
@@ -830,22 +849,23 @@ export function runSession(spec, bead, workspace, settings, deps) {
         );
       }
       guard_pending = [];
-      const { success, reason, summary, background_shell_at_result } =
-        spec.verdict({
-          raw: raw_events,
-          exit,
-          blocked
-        });
+      const judged = spec.verdict({
+        raw: raw_events,
+        exit,
+        blocked
+      });
       /** @type {RunnerVerdict} */
       const verdict = {
-        success: blocked ? false : success,
-        reason: blocked ? 'blocker' : reason,
+        ...judged,
+        success: blocked ? false : judged.success,
+        reason: blocked ? 'blocker' : judged.reason,
         // Carried through even for a blocked session: the kill replaces the
         // REASON, not what the session had last reported about itself.
         summary:
-          typeof summary === 'string' && summary.length > 0 ? summary : null,
-        terminal_result: terminalResultOf(summary),
-        ...(background_shell_at_result ? { background_shell_at_result } : {}),
+          typeof judged.summary === 'string' && judged.summary.length > 0
+            ? judged.summary
+            : null,
+        terminal_result: terminalResultOf(judged.summary),
         exit,
         blocked,
         blocked_detail: blocked ? blocked_detail : null,

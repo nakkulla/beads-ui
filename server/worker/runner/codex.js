@@ -29,7 +29,7 @@ import { builtinCatalog } from '../runner-catalog.js';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
 import { classifyProviderOutage } from './codex-outage.js';
 import { applyPreamble, defaultTaskPrompt } from './preamble.js';
-import { runSession } from './session.js';
+import { prerequisiteBlockerDetail, runSession } from './session.js';
 
 /**
  * Approval-shaped event/item types must fail closed in unattended mode. No
@@ -383,7 +383,7 @@ function summaryOf(value) {
  * @param {any[]} raw
  * @returns {string}
  */
-function extractSummary(raw) {
+function lastReportedText(raw) {
   /** @type {string|null} */
   let agent_message = null;
   /** @type {string|null} */
@@ -404,9 +404,8 @@ function extractSummary(raw) {
     if (event.type === 'item.completed') {
       const item = itemOf(event);
       if (item && item.type === 'agent_message') {
-        const text = summaryOf(item.text);
-        if (text) {
-          agent_message = text;
+        if (typeof item.text === 'string' && item.text.trim().length > 0) {
+          agent_message = item.text;
         }
       }
     }
@@ -419,10 +418,11 @@ function extractSummary(raw) {
  * the same stream (worker-failure-tiers §6).
  *
  * @param {{ raw: any[], exit: number|null, blocked: boolean }} ctx
- * @returns {{ success: boolean, reason: string, summary: string|null }}
+ * @returns {ReturnType<AdapterSpec['verdict']>}
  */
 function verdict(ctx) {
-  const summary = extractSummary(ctx.raw);
+  const final_message = lastReportedText(ctx.raw);
+  const summary = summaryOf(final_message);
   const terminals = ctx.raw.filter(
     (e) => e && typeof e === 'object' && TERMINAL_TYPES.has(e.type)
   );
@@ -433,7 +433,12 @@ function verdict(ctx) {
   if (last.type === 'turn.failed') {
     return { success: false, reason: 'turn_failed', summary };
   }
-  return { success: true, reason: 'ok', summary };
+  return {
+    success: true,
+    reason: 'ok',
+    summary,
+    ...prerequisiteBlockerDetail(final_message)
+  };
 }
 
 /**

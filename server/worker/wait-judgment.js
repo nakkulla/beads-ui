@@ -920,7 +920,8 @@ export function judgeWaitReasons(input) {
         'recovery',
         bead_id,
         root_dir,
-        recoveryHeadline(attempt.cause_detail.summary, token),
+        line(attempt.cause_detail.prerequisite_blocker) ||
+          recoveryHeadline(attempt.cause_detail.summary, token),
         Object.hasOwn(RECOVERY_WAIT_SENTENCES, token)
           ? RECOVERY_WAIT_SENTENCES[token]
           : token

@@ -100,6 +100,7 @@ import { createUsageStore } from './usage-store.js';
 import { createVerifier } from './verify.js';
 import {
   conversationVerdict,
+  judgeWaitReasons,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as work_recovery_policy from './work-recovery-policy.js';
@@ -2832,6 +2833,51 @@ describe('scheduler verify repair reservations', () => {
 });
 
 describe('scheduler work recovery waits', () => {
+  test('preserves prerequisite registration conflict in the confirmation card', async () => {
+    const detail = `dotfiles-abc · bd dep add S1 dotfiles-abc --type blocks · dependencies 테이블에서 S1과 dotfiles-abc를 연결하는 기존 discovered-from 관계 때문에 요청한 blocks 관계를 추가할 수 없습니다. 기존 관계의 유형과 방향을 보존한 채 등록 실패를 보고합니다. UNIQUE constraint failed: dependencies.issue_id, dependencies.depends_on_id`;
+    const message = `대기 · recovery:prerequisite\n\nblocker: ${detail}`;
+    const spawn_impl = makeFixtureSpawn({
+      lines: [
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: message
+        })
+      ]
+    });
+    const env = recoveryEnv({
+      makeRunner: (/** @type {string} */ name) =>
+        createRunner(name, { spawn_impl }),
+      config: {
+        S1: {
+          ready: true,
+          dependencies: [
+            { id: 'dotfiles-abc', dependency_type: 'discovered-from' },
+            { id: 'S2', dependency_type: 'blocks' }
+          ]
+        },
+        S2: { status: 'open' }
+      }
+    });
+    seedQueue(env.store, ['S1']);
+
+    await env.scheduler.tick(WS);
+    await flush();
+    await flush();
+    const card = judgeWaitReasons({
+      root_dir: WS,
+      queue: env.store.snapshot(WS),
+      now: 1000
+    }).wait_reasons[0];
+
+    expect(card).toMatchObject({
+      kind: 'recovery',
+      verdict: 'action_required',
+      headline: detail
+    });
+  });
+
   test('exhausts the same no-progress fix rerun before opening its only inquiry', async () => {
     const onParkedAttempt = vi.fn(async () => ({
       session: 'not_launched',
@@ -30237,6 +30283,18 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       });
       expect(settle).not.toHaveBeenCalled();
       expect(env.bd.statuses['UI-1']).toBe('open');
+      expect(
+        judgeWaitReasons({
+          root_dir: WS,
+          queue: env.store.snapshot(WS),
+          now: 1000
+        }).wait_reasons
+      ).toContainEqual(
+        expect.objectContaining({
+          verdict: 'normal',
+          targets: [expect.objectContaining({ id: 'S9' })]
+        })
+      );
     }
   );
 

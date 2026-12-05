@@ -24,7 +24,7 @@ import {
   classifyProviderOutage,
   classifyProviderRecoveryOutage
 } from './provider-outage.js';
-import { runSession } from './session.js';
+import { prerequisiteBlockerDetail, runSession } from './session.js';
 
 const LAUNCH_SPACING_MS = 3_000;
 const LAUNCH_WAIT_CAP_MS = 30_000;
@@ -851,7 +851,7 @@ function backgroundShellAtResult(raw) {
  * a session that ended unresolved is judged on what it said, not on its exit.
  *
  * @param {{ raw: any[], exit: number|null, blocked: boolean }} ctx
- * @returns {{ success: boolean, reason: string, summary: string|null, background_shell_at_result?: string[] }}
+ * @returns {ReturnType<AdapterSpec['verdict']>}
  */
 function verdict(ctx) {
   const results = ctx.raw.filter((e) => e && e.type === 'result');
@@ -874,6 +874,7 @@ function verdict(ctx) {
     success: true,
     reason: 'ok',
     summary,
+    ...prerequisiteBlockerDetail(r.result),
     ...(background_shell_at_result.length > 0
       ? { background_shell_at_result }
       : {})

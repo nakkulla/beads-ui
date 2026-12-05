@@ -46,7 +46,8 @@ export const UNATTENDED_PREAMBLE = [
   '- 고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정은 `blocker` 줄과 결과 줄로 보고하고 끝낸다. 이 환경에서 사람에게 닿는 유일한 경로다. 하드스톱이 무엇을 막는지는 항상 읽는 지침의 Workflow Entry 절이 정한다.',
   '- 중간 진행 메시지를 읽는 사람도 없다. 보고는 계약이 정한 경계(`blocker`, 리뷰 판정, 완료 보고)에서만 내고, 단계마다 요약 메시지를 쓰지 않는다.',
   '- 현재 사용자가 없으므로 사용자만 쓰는 Bead metadata 키 — `impl_dispatch`, `impl_entry`, `plan_approval`, `workflow_mode_source=user` — 는 이 세션이 쓸 수 없다. Worker는 시도 시작 시 이 키들을 스냅샷하고, 시도 중 값이 바뀌면(부재→기록 포함) 머지 게이트가 영수증 위조로 fail-closed한다. 위임 기본 모델이 이 세션의 모델과 같다는 사실은 main 실행 근거가 아니다 — 실행 형태는 dotfiles workflow 계약의 selector가 정한다.',
-  '- 이 세션은 실행 중인 Bead의 `route`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외). 먼저 착지해야 할 일이 드러나면 선행 Bead를 만들고 `대기 · blocks:<ID>`로 끝낸다.',
+  '- 이 세션은 실행 중인 Bead의 `route`를 바꾸거나 spec·plan을 새로 쓰거나 게시하지 않는다(스테일 재검토 레인의 bounded correction 재게시는 예외).',
+  '- 선행 등록 뒤 `bd dep list <현재 ID> --json`에 대상별 blocks가 있고 `bd ready --limit 0 --json`에 현재 ID가 없을 때만 `대기 · blocks:<ID>`로 끝낸다. 충돌한 discovered-from은 보존하고 종료 메시지에 `blocker: <대상 ID> · <실패한 조작> · <이유>`를 적는다.',
   '',
   '이 세션은 자율 실행이다. 원 요청에서 따라오는 되돌릴 수 있는 행동은 묻지 않고 진행한다. 파괴적 행동이나 사용자만 결정할 범위 변경에서만 멈춘다. 턴을 끝내기 전 마지막 문단이 계획·질문·다음 단계·약속이면 지금 툴콜로 한다. 진행 보고는 이 세션의 tool result에 결속된 것만 적고 검증되지 않은 것은 그렇게 말한다. 다음 턴에 필요한 독립 호출은 한 응답에 모두 낸다.'
 ].join('\n');
@@ -329,15 +330,20 @@ export const QUICKFIX_LANE_DIRECTIVE = [
  *
  * @param {string} directive
  * @param {boolean} ready
+ * @param {boolean} session_lane
  */
-function recoveryDirective(directive, ready) {
+function recoveryDirective(directive, ready, session_lane) {
   const reasons = ready ? recoveryResultLineReasons() : [];
-  return reasons.length > 0
-    ? directive.replace(
-        `${RESULT_LINE_PREFIX}<wait_id>\n`,
-        `${RESULT_LINE_PREFIX}<wait_id>\n${WORK_RECOVERY_RESULT_LINE_PREFIX}<${reasons.join('|')}>\n`
-      )
-    : directive;
+  if (reasons.length === 0) {
+    return directive;
+  }
+  const grammar = directive.replace(
+    `${RESULT_LINE_PREFIX}<wait_id>\n`,
+    `${RESULT_LINE_PREFIX}<wait_id>\n${WORK_RECOVERY_RESULT_LINE_PREFIX}<${reasons.join('|')}>\n`
+  );
+  return !session_lane && reasons.includes('prerequisite')
+    ? `${grammar}\n선행 등록이나 재확인에 실패하면 첫 줄은 \`대기 · recovery:prerequisite\`로 쓰고, 같은 메시지에 blocker 줄을 남긴다.`
+    : grammar;
 }
 
 /**
@@ -560,7 +566,8 @@ export function applyPreamble(base_prompt, options = {}) {
     parts.push(
       recoveryDirective(
         QUICKFIX_LANE_DIRECTIVE,
-        options.work_recovery_ready === true
+        options.work_recovery_ready === true,
+        session_lane
       )
     );
   } else if (pr_submit) {
@@ -572,7 +579,8 @@ export function applyPreamble(base_prompt, options = {}) {
     parts.push(
       recoveryDirective(
         PR_SUBMIT_DIRECTIVE,
-        options.work_recovery_ready === true
+        options.work_recovery_ready === true,
+        session_lane
       )
     );
   }

@@ -37,7 +37,7 @@ import { preToolHookEnv } from '../guard-hook.js';
 import { builtinCatalog } from '../runner-catalog.js';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
 import { applyPreamble, defaultTaskPrompt } from './preamble.js';
-import { runSession } from './session.js';
+import { prerequisiteBlockerDetail, runSession } from './session.js';
 
 /**
  * Tools that ask the operator something. An unattended run cannot answer, so
@@ -336,7 +336,7 @@ function resultFailureText(result) {
  * same stream (worker-failure-tiers §6). The exit code is deliberately unread.
  *
  * @param {{ raw: any[], exit: number|null, blocked: boolean }} ctx
- * @returns {{ success: boolean, reason: string, summary: string|null }}
+ * @returns {ReturnType<AdapterSpec['verdict']>}
  */
 export function verdict(ctx) {
   /** @type {any} */
@@ -347,8 +347,8 @@ export function verdict(ctx) {
       last = result;
     }
   }
-  const response =
-    summaryOf(lastResponseText(ctx.raw)) ?? summaryOf(last?.response);
+  const final_message = lastResponseText(ctx.raw) ?? last?.response;
+  const response = summaryOf(final_message);
   if (!last) {
     return {
       success: false,
@@ -371,7 +371,8 @@ export function verdict(ctx) {
   return {
     success: true,
     reason: 'ok',
-    summary: response ?? NO_RESULT_SUMMARY
+    summary: response ?? NO_RESULT_SUMMARY,
+    ...prerequisiteBlockerDetail(final_message)
   };
 }
 
