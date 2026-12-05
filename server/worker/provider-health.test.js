@@ -944,6 +944,31 @@ describe('catalog-driven usage probes', () => {
 });
 
 describe('provider health probe', () => {
+  test('retains the exact agy target until its model and quota pass', async () => {
+    const store = createQueueStore({ now: () => NOW });
+    const timers = makeTimers();
+    const confirm = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const env = setup(store, timers, makeHangingSpawn(), {
+      agyQuota: async () => ({ state: 'unknown', reason: 'unavailable' }),
+      confirmAgyModel: confirm
+    });
+    const target = {
+      model: 'gemini-4-neon-high',
+      account: 'agy:active',
+      kind: 'usage_limit'
+    };
+
+    const pending = await env.health.probeTarget(WS, 'agy', target);
+    const recovered = await env.health.probeTarget(WS, 'agy', target);
+
+    expect(pending.ok).toBe(false);
+    expect(recovered.ok).toBe(true);
+    expect(confirm).toHaveBeenCalledWith(target.model);
+  });
+
   test.each(['claude', 'codex'])(
     'releases an absent %s account without spawning a probe or notifying',
     async (runner) => {

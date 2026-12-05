@@ -14,6 +14,14 @@ const ENTRY = {
 };
 
 describe('limit-policy settings store (UI-giog §4.2, UI-32oq §4.1)', () => {
+  test('reads an absent agy entry as off', () => {
+    const snapshot = limitPolicyStateOf({
+      revision: 2,
+      runners: { claude: ENTRY, codex: ENTRY }
+    });
+    expect(snapshot.runners.agy).toEqual(ENTRY);
+  });
+
   test('holds no snapshot before one arrives', () => {
     const store = createLimitPolicySettingsStore();
 
@@ -82,7 +90,7 @@ describe('departure records on a snapshot (UI-32oq §4.4)', () => {
 
     expect(store.get()).toEqual({
       revision: 2,
-      runners: { claude: ENTRY, codex: ENTRY },
+      runners: { claude: ENTRY, codex: ENTRY, agy: ENTRY },
       departures: { claude: RECORD, codex: null }
     });
   });

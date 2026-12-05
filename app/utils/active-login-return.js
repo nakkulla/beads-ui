@@ -7,6 +7,14 @@
  * the same return two ways.
  *
  * @typedef {Object} DepartureRecord
+ * @property {string} [model]
+ * @property {string} [default_slot]
+ * @property {string} [default_saved_at]
+ * @property {string} [to_slot]
+ * @property {string} [to_saved_at]
+ * @property {string[]} [windows]
+ * @property {string} [departed_at]
+ * @property {string[]} [depleted_windows]
  * @property {string} default_account - The default account the switch left.
  * @property {string} to_account - The account the active login moved to.
  * @property {string|null} until - ISO time after which the default may
@@ -59,6 +67,42 @@ export function parseDepartureRecord(raw) {
     default_account: raw.default_account,
     to_account: raw.to_account,
     until: raw.until
+  };
+}
+
+/** @param {unknown} raw */
+export function parseAgyDeparture(raw) {
+  const base = parseDepartureRecord(raw);
+  if (
+    !base ||
+    !isRecord(raw) ||
+    !isAccountKey(raw.model) ||
+    !isAccountKey(raw.default_slot) ||
+    !isAccountKey(raw.to_slot) ||
+    !isAccountKey(raw.default_saved_at) ||
+    !isAccountKey(raw.to_saved_at) ||
+    !Array.isArray(raw.windows) ||
+    !raw.windows.length ||
+    !raw.windows.every((key) => key === '5h' || key === '7d')
+  ) {
+    return null;
+  }
+  return {
+    ...base,
+    ...(typeof raw.departed_at === 'string' &&
+    Number.isFinite(Date.parse(raw.departed_at))
+      ? { departed_at: raw.departed_at }
+      : {}),
+    ...(Array.isArray(raw.depleted_windows) &&
+    raw.depleted_windows.every((key) => key === '5h' || key === '7d')
+      ? { depleted_windows: [...raw.depleted_windows] }
+      : {}),
+    model: raw.model,
+    default_slot: raw.default_slot,
+    default_saved_at: raw.default_saved_at,
+    to_slot: raw.to_slot,
+    to_saved_at: raw.to_saved_at,
+    windows: [...raw.windows]
   };
 }
 

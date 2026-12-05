@@ -97,7 +97,11 @@ describe('reading the settings file', () => {
 
     expect(snapshot).toEqual({
       revision: 0,
-      runners: { claude: DEFAULT_ENTRY, codex: DEFAULT_ENTRY }
+      runners: {
+        claude: DEFAULT_ENTRY,
+        agy: DEFAULT_ENTRY,
+        codex: DEFAULT_ENTRY
+      }
     });
   });
 
@@ -109,6 +113,7 @@ describe('reading the settings file', () => {
 
     expect(snapshot.runners).toEqual({
       claude: DEFAULT_ENTRY,
+      agy: DEFAULT_ENTRY,
       codex: DEFAULT_ENTRY
     });
     expect(warnings).toHaveLength(1);
@@ -140,11 +145,33 @@ describe('reading the settings file', () => {
           accounts: ['b@example.test'],
           preempt_pct: 80
         },
+        agy: DEFAULT_ENTRY,
         codex: DEFAULT_ENTRY
       }
     });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('codex');
+  });
+
+  test('isolates a corrupt agy entry from legacy rebind state', () => {
+    writeFile({
+      revision: 5,
+      runners: {
+        agy: {
+          scope: 'global',
+          mode: 'switch',
+          accounts: ['raw'],
+          preempt_pct: 70
+        },
+        codex: { ...DEFAULT_ENTRY, auto_switch: true }
+      },
+      rebind_pending: ['agy', 'codex']
+    });
+    const store = makeStore();
+
+    expect(store.runner('agy')).toEqual(DEFAULT_ENTRY);
+    expect(store.runner('codex').auto_switch).toBe(true);
+    expect(store.rebindPending()).toEqual(['codex']);
   });
 
   test('falls back a stored entry that lacks a field to auto switch off', () => {
@@ -179,6 +206,7 @@ describe('migrating the UI-giog shape (UI-32oq §4.1)', () => {
     store.migrate();
 
     expect(readFile().runners).toEqual({
+      agy: DEFAULT_ENTRY,
       claude: DEFAULT_ENTRY,
       codex: {
         auto_switch: true,
@@ -329,6 +357,7 @@ describe('finishing a pending rebind', () => {
     writeFile({
       revision: 8,
       runners: {
+        agy: DEFAULT_ENTRY,
         claude: DEFAULT_ENTRY,
         codex: { ...DEFAULT_ENTRY, auto_switch: true, accounts: ['k1'] }
       },
@@ -371,6 +400,7 @@ describe('writing the settings', () => {
     expect(readFile()).toEqual({
       revision: 1,
       runners: {
+        agy: DEFAULT_ENTRY,
         claude: DEFAULT_ENTRY,
         codex: {
           ...DEFAULT_ENTRY,
@@ -427,23 +457,26 @@ describe('writing the settings', () => {
     expect(store.runner('claude').auto_switch).toBe(false);
   });
 
-  // UI-h0hwo Phase 2 keeps agy out of the limit policy: its accounts and auto
-  // switch open with agy-auth (Phase 3), so nothing may store an agy entry yet.
-  test('refuses an agy patch as an unknown runner and writes nothing', () => {
+  test('persists ordered agy email choices independently of the default', () => {
     const store = makeStore();
+    const patch = {
+      auto_switch: true,
+      default_account: 'A@EXAMPLE.TEST',
+      accounts: ['C@example.test', 'B@example.test', 'c@example.test'],
+      preempt_pct: 75
+    };
 
-    const result = store.set({
-      expected_revision: 0,
-      runners: { agy: { auto_switch: true } }
-    });
+    const result = store.set({ expected_revision: 0, runners: { agy: patch } });
 
-    expect(result).toMatchObject({
-      ok: false,
-      code: 'invalid_value',
-      runner: 'agy'
+    expect(result.ok).toBe(true);
+    expect(makeStore().runner('agy')).toEqual({
+      ...patch,
+      default_account: 'a@example.test',
+      accounts: ['c@example.test', 'b@example.test']
     });
-    expect(fs.existsSync(file)).toBe(false);
-    expect(Object.keys(store.snapshot().runners)).toEqual(['claude', 'codex']);
+    expect(
+      store.set({ expected_revision: 0, runners: { agy: { accounts: [] } } }).ok
+    ).toBe(false);
   });
 
   test('refuses an old-shape scope field as invalid_value', () => {

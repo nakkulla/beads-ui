@@ -15,7 +15,9 @@
  *
  * @typedef {import('lit-html').TemplateResult} TemplateResult
  * @typedef {import('../../data/limit-policy-settings-store.js').LimitPolicySettingsState} LimitPolicySettingsState
- * @typedef {'claude'|'codex'} LimitRunner
+ * @typedef {'claude'|'codex'|'agy'} LimitRunner
+ * @typedef {{ accounts: any[], switch_supported?:boolean, list_available?:boolean }} Provider
+ * @typedef {{claude:Provider|null,codex:Provider|null,agy?:Provider|null}} Catalog
  */
 import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
@@ -37,7 +39,8 @@ const NO_DEFAULT = '';
 /** @type {ReadonlyArray<[LimitRunner, string]>} */
 const RUNNERS = [
   ['claude', 'Claude'],
-  ['codex', 'Codex']
+  ['codex', 'Codex'],
+  ['agy', 'agy']
 ];
 
 /**
@@ -47,14 +50,14 @@ const RUNNERS = [
  * @param {{
  *   transport: (type: any, payload?: unknown) => Promise<any>,
  *   limitPolicySettingsStore?: { get: () => LimitPolicySettingsState|null, set?: (state: LimitPolicySettingsState|null) => void, subscribe?: (fn: () => void) => () => void },
- *   loadCatalog?: () => Promise<{ claude: { accounts: any[] }|null, codex: { accounts: any[] }|null }>,
+ *   loadCatalog?: () => Promise<Catalog>,
  *   toast?: (message: string, kind?: string) => void
  * }} options
  * @returns {{ render: () => void, destroy: () => void }}
  */
 export function createLimitPolicySection(host, options) {
   let destroyed = false;
-  /** @type {{ claude: { accounts: any[] }|null, codex: { accounts: any[] }|null }} */
+  /** @type {Catalog} */
   let catalog = { claude: null, codex: null };
   /** One write at a time, in click order, across both runners. */
   /** @type {Promise<void>} */
@@ -136,9 +139,13 @@ export function createLimitPolicySection(host, options) {
   }
 
   const editor = createLimitPolicyEditor({
-    policyOf: (runner) => snapshot()?.runners[runner] ?? null,
+    policyOf: (/** @type {LimitRunner} */ runner) =>
+      snapshot()?.runners[runner] ?? null,
     save,
-    catalogOf: (runner) => catalog[runner],
+    catalogOf: (runner) =>
+      runner === 'agy' && catalog.agy?.list_available === false
+        ? null
+        : (catalog[runner] ?? null),
     render: () => doRender()
   });
 
@@ -176,6 +183,10 @@ export function createLimitPolicySection(host, options) {
    */
   function defaultSelect(runner, label, current) {
     const rows = catalog[runner]?.accounts ?? [];
+    const suffix =
+      runner === 'agy' && (!catalog.agy || catalog.agy.list_available === false)
+        ? '목록 확인 불가'
+        : '목록에 없음';
     const listed = rows.some((/** @type {any} */ row) => row.key === current);
     return html`<select
       class="ui-select ui-select--bare"
@@ -197,7 +208,7 @@ export function createLimitPolicySection(host, options) {
       )}
       ${current !== null && !listed
         ? html`<option value=${current} selected>
-            ${`${current} (목록에 없음)`}
+            ${`${current} (${suffix})`}
           </option>`
         : ''}
     </select>`;
@@ -211,13 +222,24 @@ export function createLimitPolicySection(host, options) {
    */
   function runnerGroup(state, runner, label) {
     const entry = state.runners[runner];
+    if (!entry) {
+      return html``;
+    }
+    const agy_error =
+      runner !== 'agy'
+        ? ''
+        : !catalog.agy || catalog.agy.list_available === false
+          ? '계정 목록을 불러올 수 없습니다'
+          : catalog.agy.switch_supported !== true
+            ? '이 agy-auth는 계정 전환을 지원하지 않습니다'
+            : '';
     const on = entry.auto_switch === true;
     /** @type {Array<[boolean, string]>} */
     const choices = [
       [true, '켬'],
       [false, '끔']
     ];
-    return html`<section
+    const content = html`<section
       class="settings-dialog__group"
       data-limit-global=${runner}
     >
@@ -247,7 +269,10 @@ export function createLimitPolicySection(host, options) {
         </span>
       </div>
       <p class="settings-dialog__hint-block" data-limit-auto-guide=${runner}>
-        ${ACTIVE_SWITCH_GUIDE}
+        ${runner === 'agy'
+          ? '후보 계정을 한 번 활성화해 모델 목록을 확인하세요. 요청 모델이 확인된 계정으로만 전환합니다.'
+          : ACTIVE_SWITCH_GUIDE}
+        ${agy_error}
       </p>
       <div class="settings-dialog__row" data-limit-default-row=${runner}>
         <span class="settings-dialog__row-label">default 계정</span>
@@ -257,6 +282,11 @@ export function createLimitPolicySection(host, options) {
       </div>
       ${editor.template(runner, label, { mode_label: null, dim: !on })}
     </section>`;
+    return runner === 'agy'
+      ? html`<fieldset style="display:contents" ?disabled=${Boolean(agy_error)}>
+          ${content}
+        </fieldset>`
+      : content;
   }
 
   function doRender() {
@@ -276,13 +306,26 @@ export function createLimitPolicySection(host, options) {
     );
   }
 
-  void (options.loadCatalog ?? loadAccountCatalog)().then((loaded) => {
-    if (destroyed) {
-      return;
-    }
-    catalog = loaded;
-    doRender();
-  });
+  void (options.loadCatalog ?? loadAccountCatalog)()
+    .catch(() => ({ claude: null, codex: null, agy: null }))
+    .then((loaded) => {
+      if (destroyed) {
+        return;
+      }
+      const agy = loaded.agy;
+      catalog = {
+        ...loaded,
+        agy: agy
+          ? {
+              ...agy,
+              accounts: agy.accounts
+                .filter((row) => typeof row.policy_email === 'string')
+                .map((row) => ({ ...row, key: row.policy_email }))
+            }
+          : null
+      };
+      doRender();
+    });
 
   return {
     render: doRender,

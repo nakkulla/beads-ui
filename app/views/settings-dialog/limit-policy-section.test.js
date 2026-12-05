@@ -26,7 +26,7 @@ function entry(auto_switch, extra = {}) {
 }
 
 /**
- * @param {{ claude?: any, codex?: any, transport?: (type: string, payload: any) => Promise<any> }} [options]
+ * @param {{ claude?: any, codex?: any, agy?:any, agyCatalog?:any, transport?: (type: string, payload: any) => Promise<any> }} [options]
  */
 async function mount(options = {}) {
   const host = document.createElement('div');
@@ -35,6 +35,7 @@ async function mount(options = {}) {
   store.set({
     revision: 5,
     runners: {
+      agy: options.agy ?? entry(false),
       claude: options.claude ?? entry(false),
       codex: options.codex ?? entry(false)
     }
@@ -50,6 +51,7 @@ async function mount(options = {}) {
     transport,
     limitPolicySettingsStore: store,
     loadCatalog: async () => ({
+      agy: options.agyCatalog ?? null,
       claude: { accounts: [] },
       codex: {
         accounts: [
@@ -92,7 +94,7 @@ afterEach(() => {
 });
 
 describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
-  test.each(['claude', 'codex'])(
+  test.each(['claude', 'codex', 'agy'])(
     'orders the four %s active login rows like the Worker account tab',
     async (runner) => {
       const { host } = await mount();
@@ -108,6 +110,42 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
     }
   );
 
+  test.each([true, false])(
+    'keeps saved agy choices with catalog available=%s',
+    async (available) => {
+      const { host } = await mount({
+        agy: entry(true, { accounts: ['gone@example.test'] }),
+        agyCatalog: available
+          ? {
+              switch_supported: true,
+              accounts: [
+                {
+                  key: 'slot',
+                  email: 'a@example.test',
+                  policy_email: 'a@example.test'
+                },
+                { key: 'active', email: '현재 로그인' }
+              ]
+            }
+          : null
+      });
+      const group = el(host, '[data-limit-global="agy"]');
+
+      expect(group.textContent).toContain(
+        available
+          ? 'gone@example.test (목록에 없음)'
+          : 'gone@example.test (목록 확인 불가)'
+      );
+      expect(group.querySelector('button')?.matches(':disabled')).toBe(
+        !available
+      );
+      expect(
+        Boolean(group.querySelector('[data-limit-account="a@example.test"]'))
+      ).toBe(available);
+      expect(group.querySelector('[data-limit-account="active"]')).toBeNull();
+    }
+  );
+
   test('draws one group per runner, Claude first', async () => {
     const { host } = await mount();
 
@@ -115,7 +153,7 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
       (node) => node.getAttribute('data-limit-global')
     );
 
-    expect(groups).toEqual(['claude', 'codex']);
+    expect(groups).toEqual(['claude', 'codex', 'agy']);
   });
 
   test('orders the rows auto switch, guidance, default, targets, trigger', async () => {

@@ -53,8 +53,13 @@ import {
 import { publishRuntimeIdentity } from './runtime-startup.js';
 import { onTimingSettingsChanged, timingSeconds } from './timing-settings.js';
 import { watchDb } from './watcher.js';
+import { agyActiveAccount } from './worker/agy-active-account.js';
 import { agyModelList } from './worker/agy-model-list.js';
-import { initWorkerRuntime, tickWorkerQueue } from './worker/attach.js';
+import {
+  initWorkerRuntime,
+  probeProviderAfterLogin,
+  tickWorkerQueue
+} from './worker/attach.js';
 import { codexModelList } from './worker/codex-model-list.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
 import { visibleWorkspaceRoots } from './worker/foreign-blocker-status.js';
@@ -212,6 +217,8 @@ codex_model_list.start();
 // default-visible five and pushes the choices like a Codex list change.
 startAgyModelList(agyModelList(), () => {
   notifyModelListChanged('agy');
+  probeProviderAfterLogin('agy');
+  checkAgyReturn();
 });
 
 // Worker queue placement judgment (UI-izba §4.2): the jev pair cache is read
@@ -371,7 +378,22 @@ claude_active_return.start();
 // A settings write hands both passes one judgment at once: the Codex timer is
 // idle until a trigger, and a changed default or a switch turned off ends a
 // departure record at the top of the next pass (UI-32oq §4.2 rule 5).
-onLimitPolicySettingsChanged(() => {
+function checkAgyReturn() {
+  if (activeLoginReturnStore().get('agy')) {
+    void agyActiveAccount
+      .evaluate(null, [])
+      .catch((err) => log('agy return failed: %o', err));
+  }
+}
+setInterval(checkAgyReturn, 60_000).unref();
+checkAgyReturn();
+onLimitPolicySettingsChanged((next, previous) => {
+  if (
+    JSON.stringify(next.runners.agy) !== JSON.stringify(previous.runners.agy)
+  ) {
+    checkAgyReturn();
+    probeProviderAfterLogin('agy');
+  }
   void codex_active_return.evaluateNow();
   void claude_active_return.evaluateNow();
 });

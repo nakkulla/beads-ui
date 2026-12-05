@@ -2586,8 +2586,17 @@ function agyHarness(options = {}) {
       /** @type {() => Promise<import('./agy-usage.js').AgyAuthListWithCheckpoint>} */ (
         async () => ({
           ok: true,
-          active: null,
-          slots: [],
+          active: 'main',
+          slots: [
+            {
+              name: 'main',
+              account: 'agyuser@gmail.test',
+              active: true,
+              saved_at: null,
+              usage: null,
+              usage_at: null
+            }
+          ],
           checkpoint: null,
           capabilities: {
             save: true,
@@ -2956,6 +2965,45 @@ describe('agy login over a signed-in account', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     return started.login_id;
   }
+
+  test.each([
+    'active_unsaved',
+    'account_list_unavailable',
+    'restore_pending',
+    'active_account_mismatch'
+  ])('protects the signed-in account on %s', async (reason) => {
+    const h = agyHarness();
+    const list = await h.agy.list();
+    if (!list.ok) {
+      throw new Error('fixture');
+    }
+    if (reason === 'active_unsaved') {
+      list.slots = [];
+      list.active = null;
+    }
+    if (reason === 'active_account_mismatch') {
+      list.slots[0].account = 'other@example.test';
+    }
+    if (reason === 'restore_pending') {
+      list.checkpoint = {
+        account: 'other@example.test',
+        slot: 'other',
+        owner: 'test',
+        created_at: 'now'
+      };
+    }
+    h.agy.list.mockResolvedValue(
+      reason === 'account_list_unavailable' ? { ok: false } : list
+    );
+
+    const id = await startSignedIn(h, { mode: 'add' });
+
+    expect(h.tmux.calls).not.toContainEqual(AGY_LOGOUT_KEYS);
+    expect(h.manager.status(id)).toMatchObject({
+      state: 'failed',
+      error: reason
+    });
+  });
 
   test('logs the signed-in account out once for an add', async () => {
     const h = agyHarness();

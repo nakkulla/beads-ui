@@ -1,0 +1,214 @@
+import { describe, expect, test, vi } from 'vitest';
+import { createDepartureStore } from '../active-login-return-store.js';
+import { createAgyActiveAccount } from './agy-active-account.js';
+
+/** @param {string} name */
+function slot(name) {
+  return {
+    name,
+    account: name + '@example.test',
+    active: name === 'main',
+    saved_at: '2026-12-01T00:00:00Z',
+    usage_at: '2026-12-02T00:00:00Z',
+    usage: [
+      {
+        group: 'Gemini Models',
+        window: '5h',
+        remaining_fraction: 1,
+        reset_time: null
+      }
+    ]
+  };
+}
+function setup() {
+  const slots = ['main', 'starter', 'limited', 'spare'].map(slot);
+  const list = {
+    ok: true,
+    active: 'main',
+    slots,
+    capabilities: { switch: true }
+  };
+  const settings = {
+    auto_switch: true,
+    default_account: slots[0].account,
+    accounts: slots.slice(1).map((s) => s.account),
+    preempt_pct: 80
+  };
+  const departures = createDepartureStore({ filePath: null });
+  const switchTo = vi.fn(async (/** @type {string} */ name) => {
+    const target = slots.find((s) => s.name === name);
+    if (!target) {
+      throw new Error('fixture');
+    }
+    list.active = name;
+    slots.forEach((s) => {
+      s.active = s === target;
+    });
+    return {
+      ok: true,
+      active: name,
+      account: target.account,
+      usage: target.usage
+    };
+  });
+  const deps = {
+    settings: () => settings,
+    departures,
+    list: async () => list,
+    change: async (/** @type {any} */ action) => action(),
+    switchTo,
+    supports: (/** @type {any} */ s) => s.name !== 'starter',
+    verify: async () => true,
+    now: () => Date.parse('2026-12-05T00:00:00Z')
+  };
+  const policy = createAgyActiveAccount(/** @type {any} */ (deps));
+  return { policy, settings, slots, departures, switchTo, deps, list };
+}
+describe('agy active account policy', () => {
+  test('selects the first observed model with room in all reported groups', async () => {
+    const h = setup();
+    h.slots[2].usage.push({
+      group: 'Claude and GPT models',
+      window: 'weekly',
+      remaining_fraction: 0.1,
+      reset_time: null
+    });
+
+    const result = await h.policy.evaluate('neon', [
+      { key: '5h', pct: 85, resetsAt: null }
+    ]);
+
+    expect(result).toBe('switched');
+    expect(h.switchTo).toHaveBeenCalledExactlyOnceWith('spare');
+    expect(h.departures.get('agy')).toMatchObject({
+      default_slot: 'main',
+      to_slot: 'spare',
+      model: 'neon'
+    });
+  });
+  test.each(['off', 'empty', 'unmanaged', 'below threshold'])(
+    'skips automatic movement for %s',
+    async (mode) => {
+      const h = setup();
+      if (mode === 'off') {
+        h.settings.auto_switch = false;
+      }
+      if (mode === 'empty') {
+        h.settings.accounts = [];
+      }
+      if (mode === 'unmanaged') {
+        h.settings.default_account = 'other@example.test';
+      }
+
+      await h.policy.evaluate('neon', [
+        {
+          key: '5h',
+          pct: mode === 'below threshold' ? 79 : 100,
+          resetsAt: null
+        }
+      ]);
+
+      expect(h.switchTo).not.toHaveBeenCalled();
+    }
+  );
+  test.each(['disabled', 'changed default', 'external switch', 'reused slot'])(
+    'ends a departure after %s',
+    async (event) => {
+      const h = setup();
+      await h.policy.evaluate('neon', [
+        { key: '5h', pct: 100, resetsAt: null }
+      ]);
+      if (event === 'disabled') {
+        h.settings.auto_switch = false;
+      }
+      if (event === 'changed default') {
+        h.settings.default_account = 'other@example.test';
+      }
+      if (event === 'external switch') {
+        h.list.active = 'starter';
+        h.slots.forEach((s) => {
+          s.active = s.name === 'starter';
+        });
+      }
+      if (event === 'reused slot') {
+        h.slots[2].saved_at = '2026-12-06T01:00:00Z';
+      }
+
+      await h.policy.evaluate(null, []);
+
+      expect(h.departures.get('agy')).toBeNull();
+      expect(h.switchTo).toHaveBeenCalledTimes(1);
+    }
+  );
+  test('waits for a fresh home observation after an unknown reset', async () => {
+    const h = setup();
+    await h.policy.evaluate('neon', [{ key: '5h', pct: 100, resetsAt: null }]);
+
+    await h.policy.evaluate(null, []);
+    expect(h.list.active).toBe('limited');
+    h.slots[0].usage_at = '2026-12-05T00:01:00Z';
+    await h.policy.evaluate(null, []);
+
+    expect(h.list.active).toBe('main');
+  });
+  test('keeps a record across a failed list or a busy return', async () => {
+    const h = setup();
+    await h.policy.evaluate('neon', [
+      { key: '5h', pct: 100, resetsAt: '2026-12-04T00:00:00Z' }
+    ]);
+    const blocked = createAgyActiveAccount(
+      /** @type {any} */ ({ ...h.deps, list: async () => ({ ok: false }) })
+    );
+    await blocked.evaluate(null, []);
+    await h.policy.evaluate(null, [], () => true);
+
+    expect(h.departures.get('agy')?.to_slot).toBe('limited');
+    expect(h.switchTo).toHaveBeenCalledTimes(1);
+  });
+  test('follows the next automatic destination before the default resets', async () => {
+    const h = setup();
+    const windows = [{ key: '5h', pct: 100, resetsAt: '2026-12-06T00:00:00Z' }];
+    await h.policy.evaluate('neon', windows);
+
+    await h.policy.evaluate('neon', windows);
+
+    expect(h.departures.get('agy')).toMatchObject({
+      default_slot: 'main',
+      to_slot: 'spare',
+      to_saved_at: h.slots[3].saved_at,
+      until: new Date(windows[0].resetsAt).toISOString()
+    });
+  });
+  test('rejects a different account returned by a successful switch', async () => {
+    const h = setup();
+    const policy = createAgyActiveAccount(
+      /** @type {any} */ ({
+        ...h.deps,
+        switchTo: async () => ({
+          ok: true,
+          active: 'stranger',
+          account: 'someone@example.test'
+        })
+      })
+    );
+
+    const result = await policy.evaluate('neon', [
+      { key: '5h', pct: 100, resetsAt: null }
+    ]);
+
+    expect(result).toBe('deferred');
+    expect(h.departures.get('agy')).toBeNull();
+  });
+  test('returns to a recovered default outside the allowed list after restart', async () => {
+    const h = setup();
+    await h.policy.evaluate('neon', [
+      { key: '5h', pct: 100, resetsAt: '2026-12-04T00:00:00Z' }
+    ]);
+    const restarted = createAgyActiveAccount(/** @type {any} */ (h.deps));
+
+    await restarted.evaluate(null, []);
+
+    expect(h.list.active).toBe('main');
+    expect(h.departures.get('agy')).toBeNull();
+  });
+});

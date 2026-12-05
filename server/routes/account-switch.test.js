@@ -1381,7 +1381,13 @@ describe('agy account switch', () => {
         invalidateModels,
         invalidateUsage
       });
-    const handler = createAgySwitchHandler({ listAccounts, runSwitch, change });
+    const clearDeparture = vi.fn();
+    const handler = createAgySwitchHandler({
+      listAccounts,
+      runSwitch,
+      change,
+      clearDeparture
+    });
     /**
      * @param {unknown} body
      */
@@ -1405,7 +1411,13 @@ describe('agy account switch', () => {
       );
       return out;
     }
-    return { post, runSwitch, invalidateModels, invalidateUsage };
+    return {
+      post,
+      runSwitch,
+      invalidateModels,
+      invalidateUsage,
+      clearDeparture
+    };
   }
 
   test('switches to the slot the row number names and invalidates usage', async () => {
@@ -1416,6 +1428,7 @@ describe('agy account switch', () => {
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ ok: true, active: 'spare' });
     expect(h.runSwitch).toHaveBeenCalledWith('spare');
+    expect(h.clearDeparture).toHaveBeenCalledOnce();
     expect(h.invalidateModels).toHaveBeenCalledOnce();
     expect(h.invalidateUsage).toHaveBeenCalledOnce();
   });

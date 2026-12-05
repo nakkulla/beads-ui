@@ -229,6 +229,7 @@ describe('GET /api/agy-usage', () => {
     expect(res.body.accounts).toEqual([
       {
         key: 'main',
+        policy_email: 'main@gmail.test',
         number: 1,
         email: 'main@gmail.test',
         alias: 'main',
@@ -241,6 +242,7 @@ describe('GET /api/agy-usage', () => {
       },
       {
         key: 'spare',
+        policy_email: 'spare@gmail.test',
         number: 2,
         email: 'spare@gmail.test',
         alias: 'spare',
@@ -365,6 +367,40 @@ describe('GET /api/agy-usage', () => {
     await h.get();
 
     expect(h.readUsage).toHaveBeenCalledTimes(2);
+  });
+
+  test('reads again when an external switch leaves the credential stat unchanged', async () => {
+    const h = usageHarness();
+    await h.get();
+    const other = authList({ active: 'spare' });
+    other.slots.forEach((slot) => {
+      slot.active = slot.name === 'spare';
+    });
+    h.listAccounts.mockResolvedValue(parseAgyAuthList(JSON.stringify(other)));
+
+    const res = await h.get();
+
+    expect(
+      res.body.accounts.find((/** @type {any} */ row) => row.active)
+        ?.policy_email
+    ).toBe('spare@gmail.test');
+    expect(h.readUsage).toHaveBeenCalledTimes(2);
+  });
+
+  test('drops an in-flight usage response when its account changed', async () => {
+    const h = usageHarness();
+    const switched = authList({ active: 'spare' });
+    switched.slots.forEach((slot) => {
+      slot.active = slot.name === 'spare';
+    });
+    h.listAccounts
+      .mockResolvedValueOnce(parseAgyAuthList(JSON.stringify(authList())))
+      .mockResolvedValue(parseAgyAuthList(JSON.stringify(switched)));
+
+    const stale = await h.get();
+
+    expect(stale.body.available).toBe(false);
+    expect(stale.body.windows).toBeUndefined();
   });
 
   test('expires a reused observation 180 seconds after it was observed', async () => {

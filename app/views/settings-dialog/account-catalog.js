@@ -10,7 +10,7 @@ import { claudeLabel, codexLabel } from '../detail-panel/exec-accounts.js';
 export { claudeLabel, codexLabel };
 
 /**
- * @typedef {{ accounts: any[], active: any }} AccountProviderCatalog
+ * @typedef {{ accounts: any[], active: any, switch_supported?: boolean, list_available?: boolean }} AccountProviderCatalog
  * @typedef {{ claude: AccountProviderCatalog|null, codex: AccountProviderCatalog|null, agy: AccountProviderCatalog|null }} AccountCatalog
  */
 
@@ -50,6 +50,12 @@ export async function fetchAccountProvider(endpoint) {
     );
     return {
       accounts,
+      ...(endpoint === '/api/agy-usage' && payload.capabilities
+        ? {
+            switch_supported: payload.capabilities.switch === true,
+            list_available: payload.list_available !== false
+          }
+        : {}),
       active:
         accounts.find((/** @type {any} */ row) => row.active === true) || null
     };

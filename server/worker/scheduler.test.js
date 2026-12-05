@@ -7,16 +7,22 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { hubReply } from '../../test/session-hub.js';
+import { createDepartureStore } from '../active-login-return-store.js';
 import * as conversationSettings from '../conversation-settings.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
   __resetLimitPolicySettingsForTest,
-  __setLimitPolicySettingsForTest
+  __setLimitPolicySettingsForTest,
+  activeSwitchSettingsOf
 } from '../limit-policy-settings.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
+import {
+  createAgyActiveAccount,
+  verifyAgyModels
+} from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
   __setAgyModelListForTest,
@@ -2320,7 +2326,7 @@ function setup(opts) {
     // Absent by default: no agy model is in the catalog, so no agy gate runs.
     agyModels: /** @type {any} */ (opts).agyModels,
     // Absent by default: no agy account list, so no agy auto-switch runs.
-    agyAccounts: /** @type {any} */ (opts).agyAccounts,
+    agyPolicy: /** @type {any} */ (opts).agyPolicy,
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
     kvGet: opts.kvGet,
@@ -18611,6 +18617,7 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
      */
     function agyAccounts(options = {}) {
       const fraction = 1 - (options.spare_pct ?? 10) / 100;
+      let active = 'main';
       return {
         list: vi.fn(async () => ({
           ok: true,
@@ -18619,13 +18626,21 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
             switch: options.switch ?? true,
             remove: true
           },
-          active: 'main',
+          active,
+          checkpoint: null,
           slots: [
-            { name: 'main', account: 'main@gmail.test', active: true },
+            {
+              name: 'main',
+              account: 'main@gmail.test',
+              active: active === 'main',
+              saved_at: '2026-11-27T00:00:00Z'
+            },
             {
               name: 'spare',
               account: 'spare@gmail.test',
-              active: false,
+              saved_at: '2026-11-27T00:00:00Z',
+              active: active === 'spare',
+              usage_at: '2026-12-02T00:00:00Z',
               usage: [
                 {
                   group: 'Gemini Models',
@@ -18640,7 +18655,19 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
         })),
         switchTo: vi.fn(async () => {
           options.onSwitch?.();
-          return { ok: true };
+          active = 'spare';
+          return {
+            ok: true,
+            active,
+            account: 'spare@gmail.test',
+            usage: [
+              {
+                group: 'Gemini Models',
+                window: '5h',
+                remaining_fraction: fraction
+              }
+            ]
+          };
         })
       };
     }
@@ -18649,16 +18676,82 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
      * @param {ReturnType<typeof agyModels>} models
      * @param {ReturnType<typeof agyAccounts>} accounts
      * @param {number} [slots]
+     * @param {{remaining:number,post_usage:boolean}} [live]
      */
-    function switchSetup(models, accounts, slots = 1) {
+    function switchSetup(
+      models,
+      accounts,
+      slots = 1,
+      live = { remaining: 1, post_usage: true }
+    ) {
+      __setLimitPolicySettingsForTest({
+        agy: {
+          auto_switch: true,
+          default_account: 'main@gmail.test',
+          accounts: ['spare@gmail.test']
+        }
+      });
+      let fraction = 1;
+      const policy = createAgyActiveAccount({
+        settings: () => activeSwitchSettingsOf('agy'),
+        departures: createDepartureStore({ filePath: null }),
+        list: /** @type {any} */ (accounts.list),
+        supports: () => true,
+        change: (action) => action(),
+        switchTo: accounts.switchTo,
+        verify: (slot, ids, threshold) =>
+          verifyAgyModels(ids, threshold, slot, {
+            refresh: async () => models.ready(),
+            confirmIdentity: async () => true,
+            names: models.names,
+            isActive: () => true,
+            quota: async () =>
+              live.post_usage
+                ? { state: 'ok' }
+                : { state: 'unknown', reason: 'usage_unreadable' },
+            usage: () => ({
+              quota: { state: 'ok' },
+              identity: null,
+              read_at: 1,
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [{ window: '5h', remaining_fraction: 1 }]
+                }
+              ]
+            })
+          }),
+        now: Date.now
+      });
       __setAgyModelListForTest(/** @type {any} */ (models));
       __resetRuntimeCatalogForTest();
       return setup(
         /** @type {any} */ ({
           config: { A1: { model: AGY_MODEL }, A2: { model: AGY_MODEL } },
           slots,
-          agyModels: models,
-          agyAccounts: accounts
+          agyModels: {
+            ...models,
+            quota: async () => {
+              const quota = await models.quota();
+              fraction = quota.state === 'exhausted' ? 0 : live.remaining;
+              return quota;
+            },
+            usage: () => ({
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [
+                    {
+                      window: '5h',
+                      remaining_fraction: fraction,
+                      reset_time: new Date(RESET).toISOString()
+                    }
+                  ]
+                }
+              ]
+            })
+          },
+          agyPolicy: policy
         })
       );
     }
@@ -18771,6 +18864,53 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       expect(env.runner.spawnOrder).toEqual(['A1', 'A2']);
     });
 
+    test('keeps an exhausted account held when global agy switching is off', async () => {
+      const models = agyModels({ quota: async () => EXHAUSTED });
+      const accounts = agyAccounts();
+      const env = switchSetup(models, accounts);
+      __setLimitPolicySettingsForTest({ agy: { auto_switch: false } });
+      seedQueue(env.store, ['A1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(accounts.switchTo).not.toHaveBeenCalled();
+      expect(env.store.providerHolds.holds().agy.targets).toHaveLength(1);
+    });
+
+    test('runs on the original account above the preempt threshold with no allowed candidate', async () => {
+      const models = agyModels();
+      const accounts = agyAccounts();
+      const env = switchSetup(models, accounts, 1, {
+        remaining: 0.1,
+        post_usage: true
+      });
+      __setLimitPolicySettingsForTest({
+        agy: { preempt_pct: 80, accounts: [] }
+      });
+      seedQueue(env.store, ['A1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(accounts.switchTo).not.toHaveBeenCalled();
+      expect(env.runner.spawnOrder).toEqual(['A1']);
+      expect(env.store.providerHolds.holds().agy).toBeUndefined();
+    });
+    test('defers a preempted run when destination usage cannot be confirmed', async () => {
+      const models = agyModels();
+      const accounts = agyAccounts();
+      const env = switchSetup(models, accounts, 1, {
+        remaining: 0.1,
+        post_usage: false
+      });
+      __setLimitPolicySettingsForTest({ agy: { preempt_pct: 80 } });
+      seedQueue(env.store, ['A1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(accounts.switchTo).toHaveBeenCalledExactlyOnceWith('spare');
+      expect(env.runner.spawnOrder).toEqual([]);
+      expect(env.store.providerHolds.holds().agy).toBeUndefined();
+    });
     test('holds instead of switching when agy-auth cannot switch', async () => {
       const models = agyModels({ quota: async () => EXHAUSTED });
       const accounts = agyAccounts({ switch: false });
@@ -18839,6 +18979,34 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
 
       expect(result).toEqual({ ok: false, reason: 'provider_gate' });
       expect(env.runner.spawnOrder).toEqual(['A1']);
+    });
+
+    test('holds an old agy attempt with an empty model under its exact CLI default', async () => {
+      const models = agyModels();
+      const env = await pausedAgyEnv(models);
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { model: null }
+      });
+      models.quota.mockResolvedValue({
+        state: 'exhausted',
+        resets_at: RESET,
+        buckets: ['5h']
+      });
+
+      await env.scheduler.resume(WS, env.attempt_id, {
+        retry: {
+          cause: 'spawn_failed',
+          attempts: 1,
+          max: 3,
+          next_at: null,
+          origin_attempt_id: env.attempt_id
+        }
+      });
+
+      expect(env.store.providerHolds.holds().agy?.targets[0]?.model).toBe(
+        AGY_MODEL
+      );
     });
 
     test('resumes when the list and the quota allow it', async () => {

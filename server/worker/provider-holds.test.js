@@ -391,8 +391,9 @@ describe('agy quota hold release (UI-h0hwo Phase 2)', () => {
    * timer and the quota read injected.
    *
    * @param {() => Promise<import('./agy-model-list.js').AgyQuota>} agyQuota
+   * @param {(model:string)=>Promise<boolean>} [confirmAgyModel]
    */
-  function agyHealth(agyQuota) {
+  function agyHealth(agyQuota, confirmAgyModel) {
     let clock = NOW;
     /** @type {Array<{ fn: () => void, delay: number, done: boolean }>} */
     const timers = [];
@@ -408,6 +409,7 @@ describe('agy quota hold release (UI-h0hwo Phase 2)', () => {
       spawnImpl,
       repo: WS,
       agyQuota,
+      confirmAgyModel,
       now: () => clock,
       stateDir: () => tmp_state,
       setTimeoutImpl: (fn, delay) => {
@@ -445,14 +447,15 @@ describe('agy quota hold release (UI-h0hwo Phase 2)', () => {
 
   /**
    * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} [model]
    */
-  function holdAgy(store) {
+  function holdAgy(store, model = 'agy') {
     return store.providerHolds.enter({
       runner: 'agy',
       origin: WS,
       target: {
         kind: 'usage_limit',
-        model: 'gemini-4-neon-high',
+        model,
         account: AGY_HOLD_ACCOUNT,
         detail: 'usage_limit',
         last_error: 'Gemini 잔량 소진',
@@ -521,6 +524,32 @@ describe('agy quota hold release (UI-h0hwo Phase 2)', () => {
     expect(env.store.providerHolds.holds().agy).toBeUndefined();
   });
 
+  test('preserves a concrete model target across restart and unconfirmed probes', async () => {
+    const quota = vi.fn(async () => ({
+      state: /** @type {const} */ ('unknown'),
+      reason: 'read failed'
+    }));
+    const old = agyHealth(quota);
+    const model = 'gemini-4-neon-high';
+    holdAgy(old.store, model);
+    const confirm = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const restarted = agyHealth(quota, confirm);
+    restarted.health.sync(WS);
+
+    await restarted.fireNext();
+    expect(restarted.store.providerHolds.holds().agy.targets[0].model).toBe(
+      model
+    );
+    restarted.health.probeNow('agy');
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    expect(restarted.store.providerHolds.holds().agy).toBeUndefined();
+  });
   test('resolves an agy probe without spawning a process', async () => {
     const quota = vi.fn(async () => ({ state: /** @type {const} */ ('ok') }));
     const env = agyHealth(quota);

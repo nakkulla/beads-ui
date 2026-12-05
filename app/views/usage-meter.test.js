@@ -4243,6 +4243,12 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     }
   );
 
+  test('explains why an add stopped before logout', () => {
+    expect(
+      loginFailureText(AGY, { error: 'active_account_mismatch' })
+    ).toContain('활성 슬롯');
+  });
+
   test('says why an agy credential change was refused', () => {
     const body = { error: 'busy' };
 
