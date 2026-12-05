@@ -30,6 +30,18 @@ const DEPLOY_SCRIPT = path.join(
 const INSTANCE_ID = '11111111-2222-4333-8444-555555555555';
 const OTHER_INSTANCE_ID = '99999999-8888-4777-8666-555555555555';
 
+// Inherited Git config can redirect hook installation outside the fixture.
+/** @type {NodeJS.ProcessEnv} */
+const FIXTURE_ENV = {
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith('GIT_CONFIG_')
+    )
+  ),
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null'
+};
+
 /** @type {string} */
 let root;
 /** @type {string} */
@@ -52,7 +64,9 @@ let health_server;
  * @param {string} cwd
  */
 function git(args, cwd) {
-  return String(execFileSync('git', args, { cwd, encoding: 'utf8' })).trim();
+  return String(
+    execFileSync('git', args, { cwd, encoding: 'utf8', env: FIXTURE_ENV })
+  ).trim();
 }
 
 /**
@@ -169,8 +183,8 @@ function runDeploy(health_url, options = {}) {
     const child = spawn(DEPLOY_SCRIPT, [], {
       cwd: repo,
       env: {
-        ...process.env,
-        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        ...FIXTURE_ENV,
+        PATH: `${bin}${path.delimiter}${FIXTURE_ENV.PATH}`,
         REPO_OPS_TARGET_SHA: target_sha,
         REPO_OPS_TARGET_BASE: 'main',
         REPO_OPS_REPO_ROOT: repo,
