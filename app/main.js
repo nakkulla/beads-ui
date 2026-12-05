@@ -49,6 +49,7 @@ import { createDetailPanel } from './views/detail-panel/index.js';
 import { createMdViewer } from './views/detail-panel/md-viewer.js';
 import { createFatalErrorDialog } from './views/fatal-error-dialog.js';
 import { createHelpDialog } from './views/help-dialog/index.js';
+import { createMaintenanceView } from './views/maintenance/index.js';
 import { depCandidateModel } from './views/monitor/dep-candidates.js';
 import {
   MONITOR_PIPELINE_KEY,
@@ -281,6 +282,7 @@ export function bootstrap(root_element) {
     <section id="worker-root" class="route worker"></section>
     <section id="monitor-root" class="route monitor" hidden></section>
     <section id="compare-root" class="route compare" hidden></section>
+    <section id="maintenance-root" class="route maintenance" hidden></section>
     <section id="adr-root" class="route adr" hidden></section>
     <section id="detail-panel" class="route detail" hidden></section>
   `;
@@ -301,13 +303,22 @@ export function bootstrap(root_element) {
   /** @type {HTMLElement|null} */
   const compare_root = document.getElementById('compare-root');
   /** @type {HTMLElement|null} */
+  const maintenance_root = document.getElementById('maintenance-root');
+  /** @type {HTMLElement|null} */
   const adr_root = document.getElementById('adr-root');
   /** @type {HTMLElement|null} */
   const detail_mount = document.getElementById('detail-panel');
 
   const usage_meter = usage_mount ? createUsageMeter(usage_mount) : null;
 
-  if (worker_root && monitor_root && compare_root && adr_root && detail_mount) {
+  if (
+    worker_root &&
+    monitor_root &&
+    compare_root &&
+    maintenance_root &&
+    adr_root &&
+    detail_mount
+  ) {
     /** @type {HTMLElement|null} */
     const header_loading = document.getElementById('header-loading');
     const activity = createActivityIndicator(header_loading);
@@ -959,7 +970,7 @@ export function bootstrap(root_element) {
      * 탭을 옮겨도 후보가 비거나 낡지 않는다 — 채널을 끊어도 store는 비워지지
      * 않으므로, 술어가 갈리면 오래된 snapshot이 남는다.
      *
-     * @param {{ view: 'worker'|'monitor'|'compare'|'adr', selected_id: string | null }} state
+     * @param {{ view: 'worker'|'monitor'|'compare'|'adr'|'maintenance', selected_id: string | null }} state
      * @returns {boolean}
      */
     function pipelineChannelWanted(state) {
@@ -1398,7 +1409,7 @@ export function bootstrap(root_element) {
 
     let workspace_picker_request = 0;
     let workspace_picker_view_revision = 0;
-    /** @type {'worker'|'monitor'|'compare'|'adr'|null} */
+    /** @type {'worker'|'monitor'|'compare'|'adr'|'maintenance'|null} */
     let workspace_picker_observed_view = null;
 
     /**
@@ -1621,7 +1632,7 @@ export function bootstrap(root_element) {
 
     // Load last-view from storage (worker/monitor/compare/adr only; a stored
     // 'board' from the retired tab falls back to worker — UI-p7s2 §7.1).
-    /** @type {'worker'|'monitor'|'compare'|'adr'} */
+    /** @type {'worker'|'monitor'|'compare'|'adr'|'maintenance'} */
     let last_view = 'worker';
     try {
       const raw_view = window.localStorage.getItem('beads-ui.view');
@@ -1629,7 +1640,8 @@ export function bootstrap(root_element) {
         raw_view === 'worker' ||
         raw_view === 'monitor' ||
         raw_view === 'compare' ||
-        raw_view === 'adr'
+        raw_view === 'adr' ||
+        raw_view === 'maintenance'
       ) {
         last_view = raw_view;
       }
@@ -1705,6 +1717,9 @@ export function bootstrap(root_element) {
     });
 
     const router = createHashRouter(store);
+    if (!window.location.hash && last_view === 'maintenance') {
+      window.history.replaceState(null, '', '#/maintenance');
+    }
     router.start();
 
     // Request types whose caller must distinguish a valid empty result or render
@@ -1956,6 +1971,13 @@ export function bootstrap(root_element) {
       gotoIssue: (id) => router.gotoIssue(id)
     });
 
+    // 유지보수 탭(UI-z23a3)은 작업공간을 바꿔도 같은 보고를 표시한다.
+    const maintenance_view = createMaintenanceView(maintenance_root, {
+      gotoIssue: (id) => router.gotoIssue(id),
+      switchWorkspace: (root_dir) => handleWorkspaceChange(root_dir),
+      getWorkspacePath: () => store.getState().workspace.current?.path
+    });
+
     // ADR 탭 (다섯 번째 탭, UI-8uz7 §7): 저장소별 ADR 표와 신호를 그린다.
     // 문서 링크·bead 클릭은 Monitor 카드와 같은 경로를 그대로 쓴다.
     createAdrView(adr_root, {
@@ -2043,7 +2065,9 @@ export function bootstrap(root_element) {
         const s = store.getState();
         store.setState({ selected_id: null });
         try {
-          router.gotoView(s.view === 'monitor' ? s.view : 'worker');
+          router.gotoView(
+            s.view === 'monitor' || s.view === 'maintenance' ? s.view : 'worker'
+          );
         } catch {
           // ignore
         }
@@ -2080,12 +2104,18 @@ export function bootstrap(root_element) {
     /**
      * Manage route visibility and per-view subscriptions.
      *
-     * @param {{ selected_id: string | null, view: 'worker'|'monitor'|'compare'|'adr' }} s
+     * @param {{ selected_id: string | null, view: 'worker'|'monitor'|'compare'|'adr'|'maintenance' }} s
      */
     const onRouteChange = (s) => {
       worker_root.hidden = s.view !== 'worker';
       monitor_root.hidden = s.view !== 'monitor';
       compare_root.hidden = s.view !== 'compare';
+      maintenance_root.hidden = s.view !== 'maintenance';
+      if (s.view === 'maintenance') {
+        maintenance_view.load();
+      } else {
+        maintenance_view.pause();
+      }
       adr_root.hidden = s.view !== 'adr';
       // 모니터는 여러 저장소를 한 번에 보는 탭이라 새 이슈를 만들 저장소가
       // 모호하다 — 헤더 버튼을 숨기고 단축키도 열지 않는다 (UI-f2sy §8).
@@ -2097,7 +2127,10 @@ export function bootstrap(root_element) {
         // 비교도 Monitor와 같이 저장소 전체를 보는 탭이라 레포 캡슐이 물러난다.
         repo_scope_mount.classList.toggle(
           'is-quiet',
-          s.view === 'monitor' || s.view === 'compare' || s.view === 'adr'
+          s.view === 'monitor' ||
+            s.view === 'compare' ||
+            s.view === 'adr' ||
+            s.view === 'maintenance'
         );
       }
       const pipeline_wanted = pipelineChannelWanted(s);

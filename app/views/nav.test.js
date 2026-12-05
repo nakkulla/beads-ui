@@ -42,7 +42,7 @@ describe('views/nav', () => {
     const links = global_mount.querySelectorAll('a.ctl-tab');
     links[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
 
-    expect(links.length).toBe(3);
+    expect(links.length).toBe(4);
     expect(links[0].classList.contains('ctl-tab--monitor')).toBe(true);
     expect(links[0].getAttribute('href')).toBe('#/monitor');
     expect(router.gotoView).toHaveBeenCalledWith('monitor');
@@ -96,7 +96,7 @@ describe('views/nav', () => {
     expect(router.gotoView).toHaveBeenCalledWith('compare');
   });
 
-  test('renders the fifth tab ADR rightmost on the global mount', async () => {
+  test('renders the fifth tab ADR on the global mount', async () => {
     const { global_mount, repo_mount, store, router } = setup();
 
     createTopNav(
@@ -105,13 +105,14 @@ describe('views/nav', () => {
       /** @type {any} */ (router)
     );
     const links = global_mount.querySelectorAll('a.ctl-tab');
-    const adr = links[links.length - 1];
+    const adr = links[2];
     adr.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 
     expect(Array.from(links).map((a) => a.getAttribute('href'))).toEqual([
       '#/monitor',
       '#/compare',
-      '#/adr'
+      '#/adr',
+      '#/maintenance'
     ]);
     expect(adr.classList.contains('ctl-tab--adr')).toBe(true);
     expect(adr.textContent?.trim()).toBe('ADR');
@@ -131,6 +132,20 @@ describe('views/nav', () => {
     const active = global_mount.querySelectorAll('a.ctl-tab.is-active');
     expect(active.length).toBe(1);
     expect(active[0].getAttribute('href')).toBe('#/adr');
+  });
+  test('marks only the maintenance link active on the maintenance view', async () => {
+    const { global_mount, repo_mount, store, router } = setup();
+    store.set({ view: 'maintenance' });
+
+    createTopNav(
+      { global_element: global_mount, repo_element: repo_mount },
+      /** @type {any} */ (store),
+      /** @type {any} */ (router)
+    );
+
+    const active = global_mount.querySelectorAll('a.ctl-tab.is-active');
+    expect(active.length).toBe(1);
+    expect(active[0].getAttribute('href')).toBe('#/maintenance');
   });
 
   test('renders only Worker on the repo mount and routes to it', async () => {

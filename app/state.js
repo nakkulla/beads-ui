@@ -12,7 +12,7 @@ import { debug } from './utils/logging.js';
  */
 
 /**
- * @typedef {'worker'|'monitor'|'compare'|'adr'} ViewName
+ * @typedef {'worker'|'monitor'|'compare'|'adr'|'maintenance'} ViewName
  */
 
 /**

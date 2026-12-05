@@ -12449,3 +12449,29 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
     white-space: nowrap;
   }
 }
+
+.maintenance-report {
+  min-width: 0;
+  padding: var(--space-6);
+  overflow-wrap: anywhere;
+}
+.maintenance-report__section {
+  margin-block: var(--space-6);
+  border-top: thin solid var(--border-chip);
+}
+.maintenance-report li {
+  margin-block: var(--space-3);
+}
+
+.maintenance-report__meta,
+.maintenance-report__actions,
+.maintenance-report__session,
+.maintenance-report__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-control);
+}
+.maintenance-report__approval {
+  overflow-wrap: anywhere;
+}
