@@ -3,7 +3,7 @@ import { createMaintenanceView } from './index.js';
 
 const row = {
   item: 'dotfiles-example#2',
-  kind: '설계 필요',
+  kind: '권한 변경',
   plain: '계획',
   revision: '012345abcdef',
   days: 0
@@ -83,11 +83,23 @@ test('blocks only approval when evidence is missing', async () => {
   expect(control('승인')?.disabled).toBe(true);
   expect(control('거절')?.disabled).toBe(false);
 });
+test('explains both budget cleanup outcomes before confirmation', async () => {
+  const { root, control } = await setup({
+    ...report,
+    pending_approvals: [{ ...row, kind: '예산 정리' }]
+  });
+
+  control('승인')?.click();
+
+  expect(root.textContent).toContain(
+    '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
+  );
+});
 test('cancels without sending a decision', async () => {
   const { root, control, fetcher } = await setup();
 
   control('승인')?.click();
-  expect(root.textContent).toContain('설계가 필요한 Bead 등록');
+  expect(root.textContent).toContain('고침 생성·배치');
   control('취소')?.click();
 
   expect(fetcher).toHaveBeenCalledTimes(1);

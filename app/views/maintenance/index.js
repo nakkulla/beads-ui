@@ -247,8 +247,8 @@ export function createMaintenanceView(root, navigation) {
                   !(selected === 'approve' && row.approve_block_reason)
                 ? html` ${selected === 'decline'
                     ? '대기 종료'
-                    : kind === '설계 필요'
-                      ? '설계가 필요한 Bead 등록'
+                    : kind === '예산 정리'
+                      ? '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
                       : '고침 생성·배치'}
                   ${button('확정', () => decide(row, selected))}
                   ${button('취소', () => {

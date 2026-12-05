@@ -10,7 +10,7 @@ const row = {
 const report = {
   schema_version: 1,
   decision_version: 1,
-  pending_approvals: [{ ...row, plain: '내용', kind: '설계 필요', days: 0 }]
+  pending_approvals: [{ ...row, plain: '내용', kind: '권한 변경', days: 0 }]
 };
 /**
  * @param {unknown} data
