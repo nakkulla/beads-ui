@@ -44,6 +44,7 @@ import {
   prewarmIssuePrefix,
   visibleWorkspaceRoots
 } from '../worker/foreign-blocker-status.js';
+import { recommendDemand } from '../worker/placement-recommend.js';
 import { onQueueChanged } from '../worker/queue-events.js';
 import { runtimeCatalog } from '../worker/runner/index.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
@@ -1254,15 +1255,17 @@ function runnableCache() {
  * monitor count alone would leave a worker-tab-only viewer with a lane that
  * never fills.
  */
-function runnableScanSubscriberCount() {
-  return SUBSCRIBERS.size + workerQueueSubscriberTotal();
+export function runnableScanSubscriberCount() {
+  return (
+    SUBSCRIBERS.size + workerQueueSubscriberTotal() + recommendDemand.count()
+  );
 }
 
 /**
  * Re-push one workspace's worker-queue snapshot after a scan lands (UI-0a2m) —
  * the worker channel's delivery path for a `session_active` list that missed
  * the snapshot that asked for it, mirroring what {@link schedulePush} does for
- * the monitor. `fanout` no-ops when the workspace has no subscriber.
+ * the monitor. The projection also runs for recommend demand without a tab.
  *
  * @param {string} workspace
  */
@@ -1337,6 +1340,27 @@ function monitorShowsWorkspace(workspace) {
   );
 }
 
+/** @type {WeakSet<ReturnType<typeof runnableCache>>} */
+const WIRED_RUNNABLE_CACHES = new WeakSet();
+
+/** Wire candidate fills without arming the periodic driver. */
+export function ensureRunnableCacheWired() {
+  try {
+    const cache = runnableCache();
+    if (WIRED_RUNNABLE_CACHES.has(cache)) {
+      return;
+    }
+    cache.setOnFilled((workspace) => {
+      schedulePush();
+      refanoutWorkerSnapshot(workspace);
+    });
+    cache.setSubscriberCount(runnableScanSubscriberCount);
+    WIRED_RUNNABLE_CACHES.add(cache);
+  } catch (err) {
+    log('monitor: runnable cache wiring failed: %o', err);
+  }
+}
+
 /**
  * Attach the queue-refresh observer exactly once, and only while somebody is
  * watching: with no monitor subscriber the aggregation has nothing to feed.
@@ -1360,6 +1384,7 @@ function monitorShowsWorkspace(workspace) {
  * - the subscriber count gates the cache's `bd` spawning on somebody watching.
  */
 function ensureRefreshWired() {
+  ensureRunnableCacheWired();
   if (!queue_changed_unsubscribe) {
     setHistoricalUsageRetainer(monitorShowsWorkspace);
     // 모니터가 보는 레포도 jev 쌍 판정 일정에 넣는다 (UI-hf8v §3.1) — 숨긴 레포는
@@ -1376,17 +1401,6 @@ function ensureRefreshWired() {
       }
       schedulePush();
     });
-    try {
-      // 채운 스캔은 두 채널 모두에 전달된다 (UI-0a2m): 모니터는 집계 재푸시,
-      // 워커는 그 워크스페이스의 스냅샷 재전송으로.
-      runnableCache().setOnFilled((workspace) => {
-        schedulePush();
-        refanoutWorkerSnapshot(workspace);
-      });
-      runnableCache().setSubscriberCount(runnableScanSubscriberCount);
-    } catch (err) {
-      log('monitor: runnable cache wiring failed: %o', err);
-    }
   }
   if (!foreign_resolved_unsubscribe) {
     // 요청자 집합은 무시한다 (UI-u6zf §3.3): 한 스냅샷이 보이는 모든 workspace를
@@ -1547,7 +1561,7 @@ function ensureDriverStarted() {
  * also gates every tick on the same count, so a driver left armed with zero
  * subscribers spawns nothing.
  */
-function stopDriverIfIdle() {
+export function stopDriverIfIdle() {
   if (runnableScanSubscriberCount() > 0 || !refresh_driver) {
     return;
   }

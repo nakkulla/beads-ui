@@ -1,5 +1,5 @@
 /**
- * @import { Express, Request, Response } from 'express'
+ * @import { Express, NextFunction, Request, Response } from 'express'
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -46,6 +46,7 @@ import {
   workerQueueGetHandler,
   workerQueuePlaceBundleHandler,
   workerQueuePlaceHandler,
+  workerQueueRecommendHandler,
   workerQueueRemoveHandler
 } from './routes/worker-queue.js';
 import { workerIncidentsHandler } from './worker/incidents.js';
@@ -163,6 +164,25 @@ export function createApp(config) {
     res.type('application/json');
     res.status(result.ok ? 200 : 503).send(result);
   });
+
+  app.post(
+    '/api/worker/queue/recommend',
+    express.json(),
+    /**
+     * @param {{ type?: string }} err
+     * @param {Request} _req
+     * @param {Response} res
+     * @param {NextFunction} next
+     */
+    (err, _req, res, next) => {
+      if (err.type === 'entity.parse.failed') {
+        res.status(400).json({ ok: false, error: 'bad_request' });
+        return;
+      }
+      next(err);
+    },
+    workerQueueRecommendHandler
+  );
 
   // Enable JSON body parsing for API endpoints
   app.use(express.json());
