@@ -69,3 +69,28 @@ describe('ADR channel lifecycle (UI-8uz7 §7)', () => {
     expect(worker_root.hidden).toBe(true);
   });
 });
+
+test('opens the maintenance deep link and leaves ADR hidden', async () => {
+  window.location.hash = '#/maintenance';
+  document.body.innerHTML = '<main id="app"></main>';
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({ state: 'ok', report: { schema_version: 1 } })
+    )
+  );
+  try {
+    bootstrap(/** @type {HTMLElement} */ (document.getElementById('app')));
+    await settle();
+
+    expect(document.getElementById('maintenance-root')?.hidden).toBe(false);
+    expect(document.getElementById('maintenance-root')?.textContent).toContain(
+      '승인 대기'
+    );
+    expect(document.getElementById('adr-root')?.hidden).toBe(true);
+  } finally {
+    window.location.hash = '#/worker';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    vi.unstubAllGlobals();
+  }
+});

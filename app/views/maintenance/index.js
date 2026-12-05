@@ -1,0 +1,436 @@
+import { html, nothing, render } from 'lit-html';
+import {
+  formatTimestampLocal,
+  formatTimestampTitle
+} from '../../utils/relative-time.js';
+
+/** @type {Record<string,string>} */
+const FAILURE_LABELS = {
+  timeout: '5분 실행 제한 초과',
+  command_failed: '명령 실패',
+  parse_failed: '보고 해석 실패',
+  unsupported_version: '지원하지 않는 보고 버전'
+};
+
+/**
+ * Show a report period bound in local time; a date-only or unparsable value
+ * stays as the provider gave it, and a missing one reads as `—`.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function periodBound(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return '—';
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return value;
+  }
+  return formatTimestampLocal(value) || value;
+}
+
+/**
+ * Render an action using the shared control style.
+ *
+ * @param {string} label
+ * @param {()=>unknown} action
+ * @param {boolean} disabled
+ */
+function button(label, action, disabled = false) {
+  return html`<button
+    type="button"
+    class="op-btn"
+    ?disabled=${disabled}
+    @click=${action}
+  >
+    ${label}
+  </button>`;
+}
+/**
+ * Manage the shared report while the maintenance tab is visible.
+ *
+ * @param {HTMLElement} root
+ * @param {{gotoIssue:(id:string)=>void,switchWorkspace:(owner:string)=>Promise<boolean>,getWorkspacePath:()=>string|undefined}} navigation */
+export function createMaintenanceView(root, navigation) {
+  /** @type {any} */
+  let snapshot = {};
+  /** @type {Map<string,{status:string,bead_id?:string,bead_roots:Record<string,string>,row?:any}>} */
+  const decisions = new Map();
+  /** @type {Set<string>} */
+  const pending = new Set();
+  /** @type {Map<string,string>} */
+  const messages = new Map();
+  /** @type {Map<string,{busy?:boolean,error?:string,bead_id?:string,bead_roots?:Record<string,string>}>} */
+  const sessions = new Map();
+  /** @type {{item:string,revision:string,decision:string}|null} */
+  let confirmation = null;
+  let active = false;
+  let loading = false;
+  let generation = 0;
+  let error = '';
+  let timer = 0;
+  /**
+   * Link a reported issue through its owning workspace.
+   *
+   * @param {string} id
+   * @param {Record<string,string>} roots
+   */
+  function bead(id, roots) {
+    const owner = roots?.[id];
+    if (!owner) {
+      return id ?? '—';
+    }
+    return html`<a
+      href="#/maintenance?issue=${encodeURIComponent(id)}"
+      @click=${async (/** @type {MouseEvent} */ ev) => {
+        ev.preventDefault();
+        if (
+          navigation.getWorkspacePath() === owner ||
+          (await navigation.switchWorkspace(owner))
+        ) {
+          navigation.gotoIssue(id);
+        }
+      }}
+      >${id}</a
+    >`;
+  }
+  /**
+   * Display the latest requested report while preserving the last successful read.
+   *
+   * @param {boolean} force */
+  async function read(force = false) {
+    const current = ++generation;
+    loading = true;
+    draw();
+    try {
+      const response = await fetch(
+        '/api/maintenance/report' + (force ? '?refresh=1' : '')
+      );
+      if (!response.ok) {
+        throw new Error(String(response.status));
+      }
+      const data = await response.json();
+      if (current !== generation) {
+        return;
+      }
+      if (data.report) {
+        snapshot = data;
+      }
+      for (const [item, record] of Object.entries(data.decisions ?? {})) {
+        decisions.set(item, {
+          ...decisions.get(item),
+          .../** @type {any} */ (record)
+        });
+      }
+      error = '';
+      if (data.error) {
+        const { reason, message } = data.error;
+        error = FAILURE_LABELS[reason] ?? '보고 조회 실패';
+        if (message && message !== reason && message !== error) {
+          error += ' · ' + message;
+        }
+      }
+    } catch (err) {
+      if (current === generation) {
+        error = String(err);
+      }
+    } finally {
+      if (current === generation) {
+        loading = false;
+        draw();
+      }
+    }
+  }
+  /**
+   * Send a JSON mutation to the maintenance service.
+   *
+   * @param {string} endpoint
+   * @param {object} payload
+   */
+  async function post(endpoint, payload) {
+    const response = await fetch('/api/maintenance/' + endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return response.json();
+  }
+  /**
+   * Open one session per kind and retain its result for display.
+   *
+   * @param {string} kind */
+  async function open(kind) {
+    if (sessions.get(kind)?.busy) {
+      return;
+    }
+    sessions.set(kind, { busy: true });
+    draw();
+    try {
+      sessions.set(kind, await post('open', { kind }));
+    } catch (err) {
+      sessions.set(kind, { error: String(err) });
+    }
+    draw();
+  }
+  /**
+   * Submit the confirmed revision and keep its result across refreshes.
+   *
+   * @param {any} row
+   * @param {string} decision
+   */
+  async function decide(row, decision) {
+    const { item, revision } = row;
+    if (pending.has(item) || decisions.has(item)) {
+      return;
+    }
+    confirmation = null;
+    pending.add(item);
+    messages.delete(item);
+    draw();
+    try {
+      const data = await post('decide', { item, revision, decision });
+      if (data.ok) {
+        decisions.set(item, { ...data, row });
+        void read();
+      } else if (data.conflict) {
+        messages.set(item, '충돌: ' + data.reason);
+        void read();
+      } else {
+        messages.set(item, data.error ?? '결과 확인 못 함 · 다시 시도');
+      }
+    } catch {
+      messages.set(item, '결과 확인 못 함 · 다시 시도');
+    } finally {
+      pending.delete(item);
+      draw();
+    }
+  }
+  /**
+   * Render the allowed actions and current result for a pending item.
+   *
+   * @param {any} row */
+  function approval(row) {
+    const { item, revision, kind, plain } = row;
+    const done = decisions.get(item);
+    const lock =
+      row.lock_reason ||
+      (!plain || !kind ? '원문 확인 실패' : '') ||
+      (snapshot.report.decision_version !== 1 ? '결정 기능 미지원' : '') ||
+      (!revision ? '판본 확인 실패' : '');
+    const selected =
+      confirmation &&
+      confirmation.item === item &&
+      confirmation.revision === revision
+        ? confirmation.decision
+        : null;
+    /**
+     * Keep the displayed revision until the user confirms.
+     *
+     * @param {string} choice */
+    function select(choice) {
+      confirmation = { item, revision, decision: choice };
+      draw();
+    }
+    return html`<li class="maintenance-report__approval">
+      <strong>${kind ?? '원문 확인 실패'}</strong> · ${item} ·
+      ${row.days ?? '—'}일
+      <div>${plain ?? '원문 확인 실패'}</div>
+      ${messages.get(item)}
+      <div class="maintenance-report__actions">
+        ${done
+          ? html`${done.status === 'approved' ? '승인됨' : '거절됨'}
+            ${done.bead_id ? bead(done.bead_id, done.bead_roots) : nothing}`
+          : lock ||
+            (pending.has(item)
+              ? '처리 중'
+              : selected &&
+                  !(selected === 'approve' && row.approve_block_reason)
+                ? html` ${selected === 'decline'
+                    ? '대기 종료'
+                    : kind === '예산 정리'
+                      ? '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
+                      : '고침 생성·배치'}
+                  ${button('확정', () => decide(row, selected))}
+                  ${button('취소', () => {
+                    confirmation = null;
+                    draw();
+                  })}`
+                : html`${row.approve_block_reason}
+                  ${button(
+                    '승인',
+                    () => select('approve'),
+                    Boolean(row.approve_block_reason)
+                  )}
+                  ${button('거절', () => select('decline'))}`)}
+      </div>
+    </li>`;
+  }
+  /**
+   * Display the session control with its result or retry action.
+   *
+   * @param {string} kind
+   * @param {string} label
+   */
+  function session(kind, label) {
+    const result = sessions.get(kind);
+    return html`<div class="maintenance-report__session">
+      ${button(
+        result?.error ? label + ' 다시 시도' : label,
+        () => open(kind),
+        result?.busy
+      )}
+      ${result?.error}
+      ${result?.bead_id
+        ? bead(result.bead_id, result.bead_roots ?? {})
+        : nothing}
+    </div>`;
+  }
+  /**
+   * Distinguish absent report data from an empty list.
+   *
+   * @param {any[]|undefined} rows
+   * @param {(row:any)=>unknown} format
+   */
+  function list(rows, format) {
+    return rows
+      ? rows.length
+        ? html`<ul>
+            ${rows.map(format)}
+          </ul>`
+        : '없음'
+      : '—';
+  }
+  /** Render the current snapshot and outstanding user actions. */
+  function draw() {
+    const r = snapshot.report;
+    const approvals = r?.pending_approvals;
+    const extra = [...decisions]
+      .filter(
+        ([item, record]) =>
+          record.row &&
+          !approvals?.some((/** @type {any} */ row) => row.item === item)
+      )
+      .map(([item, record]) => record.row ?? { item });
+    render(
+      html`<article class="maintenance-report">
+        <header class="maintenance-report__header">
+          <h2>유지보수</h2>
+          <div class="maintenance-report__meta">
+            조회 기간 ${periodBound(r?.since)} ~ ${periodBound(r?.through)}
+            (${r?.days ?? '—'}일)
+          </div>
+          <div class="maintenance-report__meta">
+            <span
+              >마지막 성공
+              <time title=${formatTimestampTitle(snapshot.fetched_at)}
+                >${formatTimestampLocal(snapshot.fetched_at) || '—'}</time
+              ></span
+            >
+            ${button('새로고침', () => read(true), loading)}
+          </div>
+        </header>
+        <div class="maintenance-report__status" role="status">
+          ${loading ? (r ? '갱신 중' : '첫 보고 조회 중') : nothing}
+          ${error
+            ? html`${error} ${button('재시도', () => read(true), loading)}`
+            : nothing}
+        </div>
+        ${r
+          ? html`<section class="maintenance-report__section">
+                <h3>승인 대기</h3>
+                ${list(
+                  extra.length ? [...(approvals ?? []), ...extra] : approvals,
+                  approval
+                )}
+              </section>
+              <section class="maintenance-report__section">
+                <h3>고침 효과</h3>
+                ${['재발', '조용함', '표본 부족'].map(
+                  (key) =>
+                    html`<div>${key} ${r.effect?.counts?.[key] ?? '—'}</div>`
+                )}
+                ${list(
+                  r.effect?.fixes,
+                  (row) =>
+                    html`<li>
+                      ${bead(row.bead_id, snapshot.bead_roots)} ·
+                      ${row.status ?? '—'}${row.skill ? ' · ' + row.skill : ''}
+                    </li>`
+                )}
+                <h3>열린 원인 조사</h3>
+                ${list(
+                  r.open_investigations,
+                  (row) =>
+                    html`<li>${bead(row.bead_id, snapshot.bead_roots)}</li>`
+                )}
+                <p>단발 신호 ${r.single_occurrence_signals ?? '—'}</p>
+              </section>
+              <section class="maintenance-report__section">
+                <h3>스킬별 메모</h3>
+                ${list(
+                  r.memos && Object.entries(r.memos),
+                  ([skill, m]) =>
+                    html`<li>
+                      ${skill} · ${m.lines ?? '—'} / ${m.target ?? '—'}줄
+                    </li>`
+                )}
+              </section>
+              <section class="maintenance-report__section">
+                <h3>턴 끝 확인</h3>
+                ${list(
+                  r.turn_checks && Object.entries(r.turn_checks),
+                  ([day, t]) =>
+                    html`<li>
+                      ${day} · 확인 ${t.checked ?? '—'} · 통과
+                      ${t.passed ?? '—'} · 기록 ${t.written ?? '—'}
+                    </li>`
+                )}
+              </section>
+              <section class="maintenance-report__section">
+                <h3>판정 질문</h3>
+                ${session('calibration', '보정 세션 열기')}${list(
+                  r.judge_questions,
+                  (q) =>
+                    html`<li>
+                      ${q.question ?? '—'} · 표본 ${q.samples ?? '—'} · 적중
+                      ${q.accuracy ?? '—'}
+                    </li>`
+                )}
+              </section>
+              <section class="maintenance-report__section">
+                <h3>예산 초과 ${r.over_budget_items ?? '—'}건</h3>
+                ${session('budget-cleanup', '예산 정리 세션 열기')}
+              </section>`
+          : nothing}
+      </article>`,
+      root
+    );
+  }
+  /** Poll only while this tab and the document are visible. */
+  function visibility() {
+    window.clearInterval(timer);
+    if (active && document.visibilityState !== 'hidden') {
+      void read();
+      timer = window.setInterval(() => void read(), 300_000);
+    }
+  }
+  return {
+    /** Start observation on route entry. */
+    load() {
+      if (!active) {
+        active = true;
+        document.addEventListener('visibilitychange', visibility);
+        visibility();
+      }
+    },
+    /** Release visibility listeners and discard unconfirmed choices. */
+    pause() {
+      if (active) {
+        active = false;
+        confirmation = null;
+        window.clearInterval(timer);
+        document.removeEventListener('visibilitychange', visibility);
+      }
+    }
+  };
+}

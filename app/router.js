@@ -36,7 +36,7 @@ export function parseHash(hash) {
  * #/issues and #/epics) resolves to 'worker'.
  *
  * @param {string} hash
- * @returns {'worker'|'monitor'|'compare'|'adr'}
+ * @returns {'worker'|'monitor'|'compare'|'adr'|'maintenance'}
  */
 export function parseView(hash) {
   const h = String(hash || '');
@@ -48,6 +48,9 @@ export function parseView(hash) {
   }
   if (/^#\/compare(\b|\/|$)/.test(h)) {
     return 'compare';
+  }
+  if (/^#\/maintenance(\b|\/|$)/.test(h)) {
+    return 'maintenance';
   }
   if (/^#\/adr(\b|\/|$)/.test(h)) {
     return 'adr';
@@ -111,7 +114,10 @@ export function createHashRouter(store) {
     gotoIssue(id) {
       const s = store.getState ? store.getState() : { view: 'worker' };
       const view =
-        s.view === 'monitor' || s.view === 'compare' || s.view === 'adr'
+        s.view === 'monitor' ||
+        s.view === 'compare' ||
+        s.view === 'adr' ||
+        s.view === 'maintenance'
           ? s.view
           : 'worker';
       const next = issueHashFor(view, id);
@@ -131,7 +137,7 @@ export function createHashRouter(store) {
     /**
      * Navigate to a top-level view.
      *
-     * @param {'worker'|'monitor'|'compare'|'adr'} view
+     * @param {'worker'|'monitor'|'compare'|'adr'|'maintenance'} view
      */
     gotoView(view) {
       const s = store.getState

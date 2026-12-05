@@ -11,7 +11,7 @@ import { debug } from '../utils/logging.js';
  *
  * @type {ReadonlyArray<ViewName>}
  */
-const NAV_VIEWS = ['worker', 'monitor', 'compare', 'adr'];
+const NAV_VIEWS = ['worker', 'monitor', 'compare', 'adr', 'maintenance'];
 
 /**
  * Render the header navigation split by scope: the global mount gets the
@@ -85,6 +85,12 @@ export function createTopNav(mounts, store, router) {
           class="ctl-tab ctl-tab--adr ${active === 'adr' ? 'is-active' : ''}"
           @click=${onClick('adr')}
           >ADR</a
+        >
+        <a
+          href="#/maintenance"
+          class="ctl-tab ${active === 'maintenance' ? 'is-active' : ''}"
+          @click=${onClick('maintenance')}
+          >유지보수</a
         >
       </div>
     `;

@@ -133,6 +133,26 @@ describe('router', () => {
     expect(store.getState().selected_id).toBe('UI-8uz7');
     router.stop();
   });
+  test('gotoView and gotoIssue round trip the maintenance view through the hash', () => {
+    document.body.innerHTML = '<div></div>';
+    // 앞 테스트의 issue 해시가 남아 있으면 그 선택이 maintenance 해시에 실린다.
+    window.location.hash = '';
+    const store = createStore();
+    const router = createHashRouter(store);
+    router.start();
+
+    router.gotoView('maintenance');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    expect(window.location.hash).toBe('#/maintenance');
+    expect(store.getState().view).toBe('maintenance');
+
+    router.gotoIssue('UI-8uz7');
+    expect(window.location.hash).toBe('#/maintenance?issue=UI-8uz7');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    expect(parseView(window.location.hash)).toBe('maintenance');
+    expect(store.getState().selected_id).toBe('UI-8uz7');
+    router.stop();
+  });
 
   test('compare hash opens the detail overlay on the same issue parameter', () => {
     document.body.innerHTML = '<div></div>';

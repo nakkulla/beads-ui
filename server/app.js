@@ -31,6 +31,7 @@ import { claudeUsageHandler } from './routes/claude-usage.js';
 import { codexSwitchCandidateHandler } from './routes/codex-switch-candidate.js';
 import { codexUsageHandler } from './routes/codex-usage.js';
 import { docHandler } from './routes/doc.js';
+import { createMaintenanceRoutes } from './routes/maintenance.js';
 import { repoOpsLogHandler } from './routes/repo-ops-log.js';
 import { repoOpsScriptHandler } from './routes/repo-ops-script.js';
 import {
@@ -206,6 +207,9 @@ export function createApp(config) {
 
   // Fail-quiet Codex usage snapshot from the versioned codex-auth contract.
   app.get('/api/codex-usage', codexUsageHandler);
+
+  // Global self-improvement report, sessions and pending decisions.
+  app.use('/api/maintenance', createMaintenanceRoutes());
 
   // Fail-quiet agy usage snapshot: the active account's `/usage` read and the
   // saved agy-auth slots (agy-runtime §3.4).
