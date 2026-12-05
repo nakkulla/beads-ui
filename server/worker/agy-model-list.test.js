@@ -788,6 +788,60 @@ test('holds a nonblocking shared lock across both lists and the model command', 
     await ended;
   }
 });
+
+test('finds agy-auth on PATH before the home fallback', async () => {
+  const bin = path.join(tmp_dir, 'bin');
+  fs.mkdirSync(bin);
+  const slot = {
+    name: 'main',
+    account: 'a@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    active: true,
+    usage: null,
+    usage_at: null
+  };
+  const slots = {
+    ok: true,
+    active: 'main',
+    capabilities: { save: true, switch: true, remove: true, restore: true },
+    slots: [slot]
+  };
+  const trace = path.join(tmp_dir, 'trace');
+  const fake = path.join(bin, 'agy-auth');
+  fs.writeFileSync(
+    fake,
+    [
+      '#!/usr/bin/env python3',
+      'import os,sys',
+      'with open(os.environ["FAKE_TRACE"],"a") as log: print(sys.argv[1],file=log)',
+      'print(os.environ["FAKE_LIST"] if sys.argv[1]=="list" else "neon\\tNeon")'
+    ].join('\n'),
+    { mode: 0o700 }
+  );
+  const reader = makeList({
+    lockPath: () => path.join(tmp_dir, 'fake.lock'),
+    command: () => fake,
+    listAccounts: async () => slots,
+    env: () => ({
+      ...process.env,
+      HOME: tmp_dir,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      FAKE_LIST: JSON.stringify(slots),
+      FAKE_TRACE: trace
+    })
+  });
+
+  const refreshed = await reader.refresh();
+
+  expect(refreshed).toBe(true);
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual([
+    'list',
+    'models',
+    'list'
+  ]);
+  expect(reader.supports(slot, 'neon')).toBe(true);
+});
+
 test('disowns a late locked response when the active identity changes', async () => {
   const slot = {
     name: 'main',

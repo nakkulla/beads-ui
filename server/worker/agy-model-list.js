@@ -49,8 +49,9 @@ export function activeAgySlot(list) {
 }
 
 // Both identity reads and the launcher's own shared lock overlap this lock.
-const LOCKED_MODELS = `import fcntl, json, os, subprocess, sys
+const LOCKED_MODELS = `import fcntl, json, os, shutil, subprocess, sys
 lock, auth, launcher = sys.argv[1:]
+auth = auth or shutil.which('agy-auth') or os.path.expanduser('~/.local/bin/agy-auth')
 os.makedirs(os.path.dirname(lock), mode=0o700, exist_ok=True)
 with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600), 'rb') as handle:
     try:
@@ -637,8 +638,7 @@ export function createAgyModelList(options = {}) {
         '-c',
         LOCKED_MODELS,
         (options.lockPath ?? agyMachineLockPath)(),
-        options.authCommand?.() ??
-          path.join(os.homedir(), '.local', 'bin', 'agy-auth'),
+        options.authCommand?.() ?? '',
         command()
       ],
       { timeout: 85_000, env: env(), maxBuffer: 4 * 1024 * 1024 }
