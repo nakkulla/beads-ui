@@ -46298,6 +46298,225 @@ describe('session lane (UI-lbm5)', () => {
   });
 
   describe('answer wait and result', () => {
+    test.each([
+      'timeout',
+      'wake',
+      'human',
+      'question',
+      'active',
+      'deadline-wake',
+      'deadline-stop',
+      'deadline-owner'
+    ])(
+      'keeps a Claude background wait through restart and handles %s at its deadline',
+      async (outcome) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const file = path.join(tmp_state, 'background.jsonl');
+          let at = 1500;
+          /** @param {Record<string, any>} record */
+          function append(record) {
+            fs.appendFileSync(
+              file,
+              JSON.stringify({
+                timestamp: new Date(at).toISOString(),
+                ...record
+              }) + '\n'
+            );
+          }
+          const extra = {
+            readLastAssistantMessage,
+            resolveSessionFile: () => ({
+              locality: 'local',
+              file,
+              last_event_at: at
+            })
+          };
+          const env = laneEnv({ config: { S1: {} }, extra });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const { attempt_id, session_id } = env.laneAttempt('S1');
+          const dir = hubAttemptDirectory(WS, attempt_id);
+          const task_prompt = env.launchInput().runner_settings.task_prompt;
+          fs.mkdirSync(dir, { recursive: true });
+          writeHubRecord(dir, 'owner.json', {
+            attempt_id,
+            bead_id: 'S1',
+            pane_id: env.panes.rows[0].pane
+          });
+          writeHubRecord(dir, 'turn.json', {
+            attempt_id,
+            session_id,
+            task_prompt,
+            offset: 0,
+            launched_at: 1000
+          });
+          append({ type: 'user', message: { content: task_prompt } });
+          for (const [tool, id] of [
+            ['Agent', 'a'],
+            ['Bash', 'b']
+          ]) {
+            append({
+              type: 'assistant',
+              message: {
+                stop_reason: 'tool_use',
+                content: [{ type: 'tool_use', name: tool, id }]
+              }
+            });
+            append({
+              type: 'user',
+              message: { content: [{ type: 'tool_result', tool_use_id: id }] },
+              toolUseResult:
+                id === 'a'
+                  ? { isAsync: true, agentId: 'agent-one' }
+                  : { backgroundTaskId: 'shell-two' }
+            });
+          }
+          append({
+            type: 'assistant',
+            message: {
+              content: '작업 완료를 기다립니다',
+              stop_reason: 'end_turn'
+            }
+          });
+          append({
+            type: 'system',
+            subtype: 'turn_duration',
+            pendingBackgroundAgentCount: 1
+          });
+          env.panes.rows[0].agent_running = '';
+          env.clock.at = at + 120000;
+
+          await env.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          expect(env.laneAttempt('S1').background_wait_since).toBe(at);
+          const restarted = laneEnv({
+            config: { S1: {} },
+            extra: { ...extra, store: createQueueStore() }
+          });
+          restarted.panes.rows = env.panes.rows;
+          const deadline = at + 45 * 60000;
+          at = deadline - 1000;
+          /**
+           * @param {string} task
+           * @param {string} launch
+           * @param {Record<string,any>} [patch]
+           */
+          function notify(task, launch, patch = {}) {
+            append({
+              type: 'attachment',
+              attachment: {
+                type: 'queued_command',
+                commandMode: 'task-notification',
+                prompt: `<task-notification><task-id>${task}</task-id><tool-use-id>${launch}</tool-use-id><status>completed</status></task-notification>`
+              },
+              ...patch
+            });
+          }
+          notify('shell-two', 'b');
+          notify('shell-two', 'b');
+          notify('agent-one', 'wrong');
+          notify('agent-one', 'a', { sessionId: 'other' });
+          restarted.clock.at = at;
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          if (outcome === 'wake') {
+            append({
+              type: 'user',
+              origin: { kind: 'task-notification' },
+              message: {
+                content:
+                  '<task-notification><task-id>agent-one</task-id><status>stopped</status></task-notification>'
+              }
+            });
+          } else if (outcome === 'human') {
+            append({
+              type: 'user',
+              message: { content: '사람이 이어서 확인합니다' }
+            });
+          } else if (outcome === 'question') {
+            restarted.panes.rows[0].agent_attention = 'question';
+          } else if (outcome === 'active') {
+            restarted.panes.rows[0].agent_running = '1';
+          } else if (outcome.startsWith('deadline-')) {
+            const list =
+              restarted.launcher.listPanesExtended.getMockImplementation();
+            let reads = 0;
+            restarted.launcher.listPanesExtended.mockImplementation(
+              async (marker) => {
+                if (marker === SESSION_LANE_PANE_MARKER && ++reads === 2) {
+                  if (outcome === 'deadline-wake') {
+                    append({
+                      type: 'queue-operation',
+                      operation: 'enqueue',
+                      content:
+                        '<task-notification><task-id>agent-one</task-id><status>completed</status></task-notification>'
+                    });
+                  } else if (outcome === 'deadline-stop') {
+                    restarted.store.updateAttempt(WS, {
+                      attempt_id,
+                      patch: { hub_close_intent: 'stop' }
+                    });
+                  } else {
+                    restarted.panes.rows[0].attempt_id = 'other';
+                  }
+                }
+                return /** @type {NonNullable<typeof list>} */ (list)(marker);
+              }
+            );
+          }
+          restarted.clock.at = deadline;
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(dir, 'stop.json', attempt_id)?.reason ?? null
+          ).toBe(outcome === 'timeout' ? 'background_wait_timeout' : null);
+          expect(restarted.laneAttempt('S1').status).toBe('running');
+          if (outcome === 'deadline-wake') {
+            restarted.clock.at = at + 120000;
+            await restarted.scheduler.reconcileInteractiveSessions(WS);
+            expect(readHubRecord(dir, 'stop.json', attempt_id)?.reason).toBe(
+              'background_wait_timeout'
+            );
+          }
+          if (outcome === 'wake') {
+            append({
+              type: 'assistant',
+              message: { content: '성공 · PR #1', stop_reason: 'end_turn' }
+            });
+            await restarted.scheduler.reconcileInteractiveSessions(WS);
+            expect(
+              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
+            ).toBe(true);
+            expect(
+              restarted.pushes.filter(([kind]) => kind === 'attemptStarted')
+            ).toHaveLength(0);
+          }
+          if (outcome === 'timeout' || outcome === 'wake') {
+            writeHubRecord(dir, 'exit.json', {
+              attempt_id,
+              code: outcome === 'timeout' ? 143 : 0
+            });
+            await restarted.scheduler.reconcileInteractiveSessions(WS);
+            await restarted.scheduler.reconcileInteractiveSessions(WS);
+            if (outcome === 'timeout') {
+              expect(restarted.laneAttempt('S1').cause).toBe(
+                'background_wait_timeout'
+              );
+              expect(
+                restarted.store.snapshot(WS).attempt_failure_resumes.S1
+                  ?.reservation?.tier
+              ).toBe('individual');
+            } else {
+              expect(restarted.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
+            }
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
     test.each(['before', 'after'])(
       'settles the saved turn once after restarting %s the result write',
       async (boundary) => {

@@ -1,17 +1,57 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { readHubRecord } from './hub-attempt.js';
+import { claudeTaskNotification } from './runner/claude-task-notification.js';
+import { terminalResultOf } from './runner/session.js';
 
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
 export const CORRECTION_IDLE_MS = 120_000;
+export const BACKGROUND_WAIT_MS = 45 * 60_000;
 
 /**
  * @typedef {{ text:string, at:number, end:number, complete:boolean }} TurnAnswer
  * @typedef {{anchored:boolean, active:boolean, feedback:boolean, activity_at:number,
- *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, ancestors:Set<string>}} TurnState
+ *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, ancestors:Set<string>,
+ *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
+ *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
+ *   foreign_notification:boolean}} TurnState
+ * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
  */
 
-/** @type {Map<string, {ino:number, size:number, mtime:number, reservation_end:number|null, state:TurnState}>} */
+/** @type {Map<string, {ino:number, size:number, mtime:number, reservation_end:number|null, stops:string, state:TurnState}>} */
 const observations = new Map();
+
+/** @param {string} text */
+export function answerDigest(text) {
+  return createHash('sha256').update(text.trim()).digest('hex');
+}
+
+/**
+ * @param {string} dir
+ * @param {StopSnapshot} snapshot
+ */
+export function recordBackgroundStop(dir, snapshot) {
+  fs.appendFileSync(
+    path.join(dir, 'background-stops.jsonl'),
+    JSON.stringify(snapshot) + '\n',
+    { mode: 0o600 }
+  );
+}
+
+/**
+ * @param {TurnState} state
+ * @param {number} pending
+ * @param {number} at
+ * @param {number} end
+ */
+function markBackgroundWait(state, pending, at, end) {
+  if (pending > 0 && Number.isFinite(at)) {
+    state.pending = Math.max(state.pending, pending);
+    state.evidence_end = end;
+    state.background_since = Math.min(state.background_since ?? at, at);
+  }
+}
 
 /** @param {any} content */
 function contentText(content) {
@@ -34,8 +74,9 @@ function contentText(content) {
  * @param {number} offset
  * @param {number} limit
  * @param {(record: any, end: number) => void} consume
+ * @param {(end: number) => void} [after_boundary]
  */
-function scanLines(file, offset, limit, consume) {
+function scanLines(file, offset, limit, consume, after_boundary) {
   const fd = fs.openSync(file, 'r');
   try {
     if (offset > limit) {
@@ -67,6 +108,7 @@ function scanLines(file, offset, limit, consume) {
         const line = Buffer.concat(parts).toString('utf8');
         if (line.trim()) {
           consume(JSON.parse(line), cursor + end + 1);
+          after_boundary?.(cursor + end + 1);
         }
         parts = [];
         start = end + 1;
@@ -100,7 +142,22 @@ export function readClaudeTurn(file, binding) {
     return null;
   }
   const reservation = readHubRecord(dir, 'correction.json', attempt_id);
+  const stops_file = path.join(dir, 'background-stops.jsonl');
+  const stops = fs.existsSync(stops_file)
+    ? fs.readFileSync(stops_file, 'utf8')
+    : '';
+  /** @type {StopSnapshot[]} */
+  const snapshots = stops
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter(
+      (snapshot) =>
+        snapshot.attempt_id === attempt_id && snapshot.session_id === session_id
+    );
   const stat = fs.statSync(file);
+  const silent_stops = snapshots.filter((snapshot) => !snapshot.digest);
   const key = JSON.stringify([dir, file, session_id, launch.launched_at]);
   const previous = observations.get(key);
   const reuse =
@@ -108,7 +165,8 @@ export function readClaudeTurn(file, binding) {
     previous.ino === stat.ino &&
     previous.size <= stat.size &&
     (previous.size !== stat.size || previous.mtime === stat.mtimeMs) &&
-    previous.reservation_end === (reservation?.end ?? null)
+    previous.reservation_end === (reservation?.end ?? null) &&
+    previous.stops === stops
       ? previous
       : null;
   /** @type {TurnState} */
@@ -120,134 +178,298 @@ export function readClaudeTurn(file, binding) {
     tools: new Set(),
     answer: null,
     provider_error: null,
-    ancestors: new Set()
+    ancestors: new Set(),
+    launches: new Map(),
+    tasks: new Map(),
+    shells: new Set(),
+    completed: new Set(),
+    queued: new Map(),
+    background_since: null,
+    pending: 0,
+    tip: null,
+    last_final_end: launch.offset,
+    evidence_end: launch.offset,
+    foreign_notification: false
   };
   const tools = state.tools;
   // Do not retain a partly updated cursor after malformed or incomplete data.
   observations.delete(key);
-  scanLines(file, reuse?.size ?? launch.offset, stat.size, (record, end) => {
-    if (
-      record.isSidechain ||
-      (record.sessionId && record.sessionId !== session_id)
-    ) {
-      return;
-    }
-    const at = Date.parse(record.timestamp);
-    if (state.active && record.type === 'user' && record.isCompactSummary) {
-      // Compaction can introduce a new parent chain within the same work turn.
-      if (record.uuid) {
-        state.ancestors.add(record.uuid);
-      }
-      state.activity_at = Math.max(state.activity_at, at || 0);
-      state.answer = null;
-      return;
-    }
-    if (
-      state.active &&
-      record.parentUuid &&
-      state.ancestors.size &&
-      !state.ancestors.has(record.parentUuid) &&
-      (record.type === 'assistant' || record.type === 'user')
-    ) {
-      state.active = false;
-      state.answer = null;
-    }
-    if (state.active && record.uuid) {
-      state.ancestors.add(record.uuid);
-    }
-    const message = record.message;
-    const content = message?.content;
-    const text = contentText(content);
-    const attachment = record.attachment;
-    if (
-      state.active &&
-      reservation &&
-      end > reservation.end &&
-      ((attachment?.type === 'hook_blocking_error' &&
-        attachment.hookEvent === 'Stop' &&
-        attachment.blockingError?.blockingError === CORRECTION_PROMPT) ||
-        (record.type === 'user' &&
-          record.isMeta === true &&
-          text === 'Stop hook feedback:\n' + CORRECTION_PROMPT))
-    ) {
-      state.feedback = true;
-      if (record.uuid) {
-        state.ancestors.clear();
-        state.ancestors.add(record.uuid);
-      }
-      state.activity_at = Math.max(state.activity_at, at || 0);
-      state.answer = null;
-      return;
-    }
-    if (record.type === 'user') {
-      const results = Array.isArray(content)
-        ? content.filter((block) => block?.type === 'tool_result')
-        : [];
-      if (results.length > 0 && state.active) {
-        for (const result of results) {
-          tools.delete(result.tool_use_id);
-        }
-        state.activity_at = Math.max(state.activity_at, at || 0);
-      } else if (record.isMeta && !record.isCompactSummary) {
-        // Other hooks can supply context on this same turn.
+  scanLines(
+    file,
+    reuse?.size ?? launch.offset,
+    stat.size,
+    (record, end) => {
+      if (
+        record.isSidechain ||
+        (record.sessionId && record.sessionId !== session_id)
+      ) {
         return;
-      } else {
-        state.active =
-          !state.anchored &&
-          !record.isMeta &&
-          !record.isCompactSummary &&
-          text === launch.task_prompt &&
-          at >= launch.launched_at;
-        state.anchored ||= state.active;
-        if (state.active && record.uuid) {
+      }
+      const at = Date.parse(record.timestamp);
+      const notice = claudeTaskNotification(record);
+      const parent_matches =
+        !record.parentUuid || !state.tip || record.parentUuid === state.tip;
+      if (
+        record.uuid &&
+        (parent_matches || record.isCompactSummary || !state.active)
+      ) {
+        state.tip = record.uuid;
+      }
+      if (state.active && record.type === 'user' && record.isCompactSummary) {
+        // Compaction can introduce a new parent chain within the same work turn.
+        if (record.uuid) {
           state.ancestors.add(record.uuid);
         }
-        tools.clear();
+        state.activity_at = Math.max(state.activity_at, at || 0);
+        state.answer = null;
+        return;
+      }
+      if (
+        state.active &&
+        record.parentUuid &&
+        state.ancestors.size &&
+        !state.ancestors.has(record.parentUuid) &&
+        !notice &&
+        (record.type === 'assistant' || record.type === 'user')
+      ) {
+        state.active = false;
+        state.answer = null;
+      }
+      if (state.active && record.uuid) {
+        state.ancestors.add(record.uuid);
+      }
+      const message = record.message;
+      const content = message?.content;
+      const text = contentText(content);
+      const attachment = record.attachment;
+      if (notice && state.active) {
+        const launch_id = state.tasks.get(notice.task_id);
+        if (
+          parent_matches &&
+          launch_id !== undefined &&
+          (!notice.launch_id || !launch_id || notice.launch_id === launch_id) &&
+          ['completed', 'failed', 'stopped', 'killed'].includes(notice.status)
+        ) {
+          if (record.type === 'queue-operation') {
+            if (!state.queued.has(notice.task_id) && Number.isFinite(at)) {
+              state.queued.set(notice.task_id, at);
+            }
+            return;
+          }
+          state.queued.delete(notice.task_id);
+          state.foreign_notification = false;
+          state.tasks.delete(notice.task_id);
+          state.shells.delete(notice.task_id);
+          state.completed.add(notice.task_id);
+          if (state.pending > 0) {
+            state.pending = Math.max(state.tasks.size, state.pending - 1);
+          }
+          if (!state.pending) {
+            state.background_since = null;
+            if (!state.answer || !terminalResultOf(state.answer.text)) {
+              state.answer = null;
+            }
+          }
+          state.activity_at = Math.max(state.activity_at, at || 0);
+        } else if (
+          record.type === 'user' &&
+          parent_matches &&
+          !state.completed.has(notice.task_id)
+        ) {
+          state.foreign_notification = true;
+        }
+        return;
+      }
+      if (
+        state.foreign_notification &&
+        (record.type !== 'user' ||
+          record.isMeta ||
+          (Array.isArray(content) &&
+            content.some((block) => block.type === 'tool_result')))
+      ) {
+        return;
+      }
+      if (
+        state.active &&
+        reservation &&
+        end > reservation.end &&
+        ((attachment?.type === 'hook_blocking_error' &&
+          attachment.hookEvent === 'Stop' &&
+          attachment.blockingError?.blockingError === CORRECTION_PROMPT) ||
+          (record.type === 'user' &&
+            record.isMeta === true &&
+            text === 'Stop hook feedback:\n' + CORRECTION_PROMPT))
+      ) {
+        state.feedback = true;
+        if (record.uuid) {
+          state.ancestors.clear();
+          state.ancestors.add(record.uuid);
+        }
+        state.activity_at = Math.max(state.activity_at, at || 0);
+        state.answer = null;
+        return;
+      }
+      if (record.type === 'user') {
+        const results = Array.isArray(content)
+          ? content.filter((block) => block?.type === 'tool_result')
+          : [];
+        if (results.length > 0 && state.active) {
+          for (const result of results) {
+            const tool = state.launches.get(result.tool_use_id);
+            const receipt = record.toolUseResult ?? record.tool_use_result;
+            const task_id =
+              tool === 'Bash'
+                ? receipt?.backgroundTaskId
+                : tool === 'Agent' &&
+                    (receipt?.isAsync || receipt?.status === 'async_launched')
+                  ? receipt.agentId
+                  : null;
+            if (
+              typeof task_id === 'string' &&
+              task_id &&
+              !state.completed.has(task_id)
+            ) {
+              state.tasks.set(task_id, result.tool_use_id);
+              if (tool === 'Bash') {
+                state.shells.add(task_id);
+              }
+            }
+            tools.delete(result.tool_use_id);
+            state.launches.delete(result.tool_use_id);
+          }
+          state.activity_at = Math.max(state.activity_at, at || 0);
+        } else if (record.isMeta && !record.isCompactSummary) {
+          // Other hooks can supply context on this same turn.
+          return;
+        } else {
+          state.active =
+            !state.anchored &&
+            !record.isMeta &&
+            !record.isCompactSummary &&
+            text === launch.task_prompt &&
+            at >= launch.launched_at;
+          state.anchored ||= state.active;
+          if (state.active && record.uuid) {
+            state.ancestors.add(record.uuid);
+          }
+          tools.clear();
+          state.tasks.clear();
+          state.shells.clear();
+          state.pending = 0;
+          state.background_since = null;
+        }
+        state.answer = null;
+        return;
+      }
+      if (!state.active) {
+        return;
+      }
+      if (
+        record.type === 'system' &&
+        record.subtype === 'turn_duration' &&
+        parent_matches &&
+        !tools.size &&
+        at >= Math.max(state.activity_at, launch.launched_at) &&
+        Number.isSafeInteger(record.pendingBackgroundAgentCount) &&
+        record.pendingBackgroundAgentCount > 0
+      ) {
+        markBackgroundWait(
+          state,
+          Math.max(
+            record.pendingBackgroundAgentCount + state.shells.size,
+            state.tasks.size
+          ),
+          at,
+          end
+        );
+      }
+      if (record.type === 'result' && state.answer) {
+        state.answer.complete =
+          record.subtype === 'success' &&
+          !record.is_error &&
+          record.result === state.answer.text;
+        return;
+      }
+      if (record.type !== 'assistant') {
+        return;
       }
       state.answer = null;
-      return;
-    }
-    if (!state.active) {
-      return;
-    }
-    if (record.type === 'result' && state.answer) {
-      state.answer.complete =
-        record.subtype === 'success' &&
-        !record.is_error &&
-        record.result === state.answer.text;
-      return;
-    }
-    if (record.type !== 'assistant') {
-      return;
-    }
-    state.answer = null;
-    if (record.isApiErrorMessage) {
-      state.provider_error = text || 'provider_error';
-      return;
-    }
-    if (
-      message?.model === '<synthetic>' ||
-      record.isMeta ||
-      !Number.isFinite(at)
-    ) {
-      return;
-    }
-    state.provider_error = null;
-    state.activity_at = Math.max(state.activity_at, at);
-    for (const block of Array.isArray(content) ? content : []) {
-      if (block?.type === 'tool_use') {
-        tools.add(block.id);
+      if (record.isApiErrorMessage) {
+        state.provider_error = text || 'provider_error';
+        return;
       }
-    }
-    if (text.trim() && !tools.size && message?.stop_reason !== 'tool_use') {
-      state.answer = {
-        text,
-        at,
-        end,
-        complete: ['end_turn', 'stop_sequence'].includes(message.stop_reason)
-      };
-    }
-  });
+      if (
+        message?.model === '<synthetic>' ||
+        record.isMeta ||
+        !Number.isFinite(at)
+      ) {
+        return;
+      }
+      state.provider_error = null;
+      state.activity_at = Math.max(state.activity_at, at);
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block?.type === 'tool_use') {
+          tools.add(block.id);
+          if (block.name === 'Bash' || block.name === 'Agent') {
+            state.launches.set(block.id, block.name);
+          }
+        }
+      }
+      if (text.trim() && !tools.size && message?.stop_reason !== 'tool_use') {
+        state.answer = {
+          text,
+          at,
+          end,
+          complete: ['end_turn', 'stop_sequence'].includes(message.stop_reason)
+        };
+        if (state.answer.complete && snapshots.length) {
+          const digest = answerDigest(text);
+          for (const snapshot of snapshots) {
+            if (
+              (snapshot.end === end ||
+                (snapshot.end === null &&
+                  snapshot.offset >= state.last_final_end &&
+                  snapshot.offset < end)) &&
+              snapshot.digest === digest
+            ) {
+              if (!snapshot.ids.length) {
+                if (end > state.evidence_end) {
+                  state.tasks.clear();
+                  state.shells.clear();
+                  state.queued.clear();
+                  state.pending = 0;
+                  state.background_since = null;
+                }
+                continue;
+              }
+              for (const id of snapshot.ids) {
+                if (!state.tasks.has(id) && !state.completed.has(id)) {
+                  state.tasks.set(id, null);
+                }
+              }
+              markBackgroundWait(state, state.tasks.size, snapshot.at, end);
+            }
+          }
+        }
+        if (state.answer.complete) {
+          state.last_final_end = end;
+        }
+      }
+    },
+    silent_stops.length
+      ? (end) => {
+          for (const snapshot of silent_stops) {
+            if (
+              state.active &&
+              snapshot.offset === end &&
+              snapshot.ids.some((id) => state.tasks.has(id))
+            ) {
+              markBackgroundWait(state, state.tasks.size, snapshot.at, end);
+            }
+          }
+        }
+      : undefined
+  );
   if (observations.size >= 32) {
     const oldest = observations.keys().next().value;
     if (oldest !== undefined) {
@@ -259,12 +481,23 @@ export function readClaudeTurn(file, binding) {
     size: stat.size,
     mtime: stat.mtimeMs,
     reservation_end: reservation?.end ?? null,
+    stops,
     state
   });
   const last = state.answer;
   return {
     reservation,
-    active: state.active,
+    offset: stat.size,
+    background_since: state.active ? state.background_since : null,
+    wake_queued_at:
+      state.pending > 0 && state.queued.size >= state.pending
+        ? Math.max(...state.queued.values())
+        : null,
+    evidence_end: state.evidence_end,
+    // A resumed conversation can still list a task from before the launch offset.
+    resumed_task_ids: launch.offset > 0 ? [...state.tasks.keys()] : null,
+    pending_launch: state.tasks.size > 0,
+    active: state.active && !state.foreign_notification,
     feedback: state.feedback,
     activity_at: state.activity_at,
     tool_running: tools.size > 0,

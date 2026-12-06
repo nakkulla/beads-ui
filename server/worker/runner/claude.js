@@ -18,6 +18,7 @@ import { resolveCswapPath } from '../../routes/claude-usage.js';
 import { preToolHookGroup } from '../guard-hook.js';
 import { builtinCatalog } from '../runner-catalog.js';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
+import { claudeTaskNotification } from './claude-task-notification.js';
 import { probeGuardMirror } from './guard-mirror.js';
 import { applyPreamble, defaultTaskPrompt } from './preamble.js';
 import {
@@ -391,19 +392,6 @@ function epochOf(value) {
 }
 
 /**
- * The trimmed text of one `<tag>` element in a `<task-notification>` prompt,
- * or null when the tag is absent or empty.
- *
- * @param {string} prompt
- * @param {'tool-use-id'|'task-id'|'status'} tag
- * @returns {string|null}
- */
-function notificationTag(prompt, tag) {
-  const match = new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(prompt);
-  return match ? nonEmpty(match[1].trim()) : null;
-}
-
-/**
  * The subagent usage block of a terminal `tool_use_result`, or null when it is
  * absent or not four integers.
  *
@@ -496,8 +484,8 @@ export function liftDelegation(raw) {
     raw.attachment.type === 'queued_command' &&
     raw.attachment.commandMode === 'task-notification'
   ) {
-    const prompt = nonEmpty(raw.attachment.prompt) ?? '';
-    const launch_id = notificationTag(prompt, 'tool-use-id');
+    const notification = claudeTaskNotification(raw);
+    const launch_id = notification?.launch_id;
     if (!launch_id) {
       return null;
     }
@@ -510,8 +498,8 @@ export function liftDelegation(raw) {
       source: 'notification',
       launch_id,
       is_error: false,
-      result_status: notificationTag(prompt, 'status'),
-      agent_id: notificationTag(prompt, 'task-id'),
+      result_status: notification.status,
+      agent_id: notification.task_id,
       agent_type: null,
       model: null,
       usage: null,

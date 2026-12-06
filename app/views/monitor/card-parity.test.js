@@ -994,6 +994,27 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('shows a pending background task on both running cards', async () => {
+    const { attempts } = rawQueue();
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...attempts,
+        'att-r1': {
+          ...attempts['att-r1'],
+          transport: 'hub',
+          background_wait_since: NOW - HOUR
+        }
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      expect(
+        mount.querySelector('.rtile[data-bead-id="R-1"] .rtile__activity-text')
+          ?.textContent
+      ).toBe('백그라운드 작업 대기 중');
+    }
+  });
+
   test('renders the same agy usage badge in both running cards', async () => {
     const raw_queue = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {

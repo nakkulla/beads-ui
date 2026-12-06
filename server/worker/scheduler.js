@@ -95,7 +95,7 @@ import {
   observeClaudeEffort as defaultObserveClaudeEffort,
   observeClaudeSubagentEffort as defaultObserveClaudeSubagentEffort
 } from './claude-effort-observer.js';
-import { CORRECTION_IDLE_MS } from './claude-hub-turn.js';
+import { BACKGROUND_WAIT_MS, CORRECTION_IDLE_MS } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -133,7 +133,7 @@ import { createExternalWaitSessionResume } from './external-wait/session-resume.
 import { resumeBlocked } from './external-wait/store.js';
 import {
   ATTEMPT_FAILURE_RESUME_MAX,
-  RESULT_CORRECTION_CAUSES,
+  HUB_TURN_FAILURE_CAUSES,
   RETRY_MAX,
   attemptFailureFingerprint,
   causeKey,
@@ -8951,7 +8951,7 @@ export function createScheduler(deps) {
           prior,
           verdict.blocked
             ? 'loud_fail_blocker'
-            : RESULT_CORRECTION_CAUSES.has(verdict.reason)
+            : HUB_TURN_FAILURE_CAUSES.has(verdict.reason)
               ? verdict.reason
               : `session_failed:${verdict.reason}`,
           verdict.blocked
@@ -15113,7 +15113,10 @@ export function createScheduler(deps) {
         rows &&
         !row &&
         owner.pane_id === attempt.interactive?.pane_id &&
-        (turn?.answer || reservation) &&
+        (turn?.answer ||
+          reservation ||
+          turn?.background_since != null ||
+          attempt.background_wait_since != null) &&
         Number.isInteger(owner.bootstrap_pid) &&
         Number.isInteger(owner.pane_group) &&
         owner.bootstrap_started_at &&
@@ -15160,8 +15163,32 @@ export function createScheduler(deps) {
       ) {
         candidate = sessionLaneVerdict(message);
       }
-      if (RESULT_CORRECTION_CAUSES.has(stop_reason)) {
+      const background_since = turn?.background_since ?? null;
+      if (
+        turn &&
+        (attempt.background_wait_since ?? null) !== background_since
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { background_wait_since: background_since }
+        });
+        notifyChanged(workspace);
+      }
+      if (HUB_TURN_FAILURE_CAUSES.has(stop_reason)) {
         correction_reason = stop_reason;
+      } else if (
+        !exit &&
+        !candidate &&
+        !provider_error &&
+        background_since !== null
+      ) {
+        if (
+          row?.pane === owner.pane_id &&
+          now() - background_since >= BACKGROUND_WAIT_MS &&
+          (await backgroundWaitExpired(workspace, attempt, background_since))
+        ) {
+          correction_reason = 'background_wait_timeout';
+        }
       } else if (
         !candidate &&
         !provider_error &&
@@ -15335,6 +15362,64 @@ export function createScheduler(deps) {
     if (closed.ok) {
       await tick(workspace);
     }
+  }
+
+  /**
+   * Relisting yields to pause, close and task delivery. Re-read all three
+   * owners after the await, immediately before the stop receipt is published.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {number} since
+   */
+  async function backgroundWaitExpired(workspace, attempt, since) {
+    const listing = await deps.interactiveLauncher?.listPanesExtended(
+      SESSION_LANE_PANE_MARKER,
+      true
+    );
+    const queue = deps.store.snapshot(workspace);
+    const latest = queue.attempts[attempt.attempt_id];
+    if (
+      !listing?.ok ||
+      !latest ||
+      latest.status !== 'running' ||
+      latest.hub_close_intent ||
+      latest.control?.kind === 'pause' ||
+      discardActive(queue, latest)
+    ) {
+      return false;
+    }
+    const row = sessionLaneWindowRow(listing.rows, latest);
+    const dir = hubAttemptDirectory(workspace, latest.attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', latest.attempt_id);
+    if (
+      !row ||
+      row.pane !== owner?.pane_id ||
+      owner.bead_id !== latest.bead_id ||
+      row.pane !== latest.interactive?.pane_id ||
+      interactiveTurnState(row.agent_running, row.agent_attention) !== 'idle' ||
+      ['stop.json', 'exit.json', 'gone.json', 'result.json'].some((file) =>
+        readHubRecord(dir, file, latest.attempt_id)
+      )
+    ) {
+      return false;
+    }
+    let expired = false;
+    const message = readSessionLaneMessage(
+      latest,
+      latest.session_id,
+      workspace,
+      (turn) => {
+        expired =
+          turn?.background_since === since &&
+          !turn.tool_running &&
+          (turn.answer || now() - turn.activity_at >= CORRECTION_IDLE_MS) &&
+          (turn.wake_queued_at === null ||
+            now() - turn.wake_queued_at >= CORRECTION_IDLE_MS) &&
+          !turn.provider_error;
+      }
+    );
+    return expired && !(message && sessionLaneVerdict(message));
   }
 
   /**
