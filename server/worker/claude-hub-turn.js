@@ -132,6 +132,16 @@ export function readClaudeTurn(file, binding) {
     ) {
       return;
     }
+    const at = Date.parse(record.timestamp);
+    if (state.active && record.type === 'user' && record.isCompactSummary) {
+      // Compaction can introduce a new parent chain within the same work turn.
+      if (record.uuid) {
+        state.ancestors.add(record.uuid);
+      }
+      state.activity_at = Math.max(state.activity_at, at || 0);
+      state.answer = null;
+      return;
+    }
     if (
       state.active &&
       record.parentUuid &&
@@ -147,7 +157,6 @@ export function readClaudeTurn(file, binding) {
     }
     const message = record.message;
     const content = message?.content;
-    const at = Date.parse(record.timestamp);
     const text = contentText(content);
     const attachment = record.attachment;
     if (
@@ -262,7 +271,7 @@ export function readClaudeTurn(file, binding) {
     provider_error: state.provider_error,
     answer:
       last?.complete &&
-      (!reservation || state.feedback || last.end === reservation.end)
+      (!reservation || state.feedback || last.end >= reservation.end)
         ? last
         : null
   };

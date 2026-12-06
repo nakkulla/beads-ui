@@ -50,6 +50,7 @@ import {
 } from './hub-attempt.js';
 import { readLastAssistantMessage } from './interactive-progress.js';
 import { resolveExecSettings } from './policy.js';
+import * as processController from './process-controller.js';
 import { createProviderHealth } from './provider-health.js';
 import { RETRY_DELAYS_MS } from './queue-hold.js';
 import {
@@ -21845,6 +21846,44 @@ describe('scheduler resume (spec §1)', () => {
       expect(env.runner.spawnOrder).toEqual(action === 'launch' ? ['B1'] : []);
     }
   );
+
+  test('restores workflow mode when a resume is cancelled during its stamp', async () => {
+    const store = makeQueueStore();
+    const env = setup({
+      store,
+      slots: 1,
+      config: {
+        B1: {
+          workflow_mode: 'standard',
+          metadata: { workflow_mode_source: 'user' },
+          onSet(/** @type {{key:string,value:string}} */ { key, value }) {
+            if (key === 'workflow_mode' && value === 'fast_track') {
+              const child = Object.values(store.snapshot(WS).attempts).find(
+                (attempt) => attempt.resumed_from === 'r1'
+              );
+              if (!child) {
+                throw new Error('missing resume child');
+              }
+              store.updateAttempt(WS, {
+                attempt_id: child.attempt_id,
+                patch: { status: 'stopped' }
+              });
+            }
+          }
+        }
+      }
+    });
+    seedAttempt(env.store, 'r1', resumablePrior());
+
+    const result = await env.scheduler.resume(WS, 'r1');
+
+    expect(result).toEqual({ ok: false, reason: 'resume_cancelled' });
+    expect(await env.bd.readMetadata('B1', 'workflow_mode')).toBe('standard');
+    expect(await env.bd.readMetadata('B1', 'workflow_mode_source')).toBe(
+      'user'
+    );
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
 
   test('refuses resume when the current Bead snapshot cannot be read', async () => {
     const env = setup({
@@ -46322,9 +46361,20 @@ describe('session lane (UI-lbm5)', () => {
     test.each(
       /** @type {Array<[string, string | null, boolean, string]>} */ ([
         ['성공 · PR #1', 'end_turn', true, 'fresh'],
-        ...['success', 'missing', 'timeout', 'unknown', 'gone'].map(
-          (outcome) => ['작업 설명만 남김', 'stop_sequence', false, outcome]
-        ),
+        ['성공 · 압축 뒤 작업', 'end_turn', true, 'compaction'],
+        ...[
+          'success',
+          'late-success',
+          'missing',
+          'timeout',
+          'unknown',
+          'gone'
+        ].map((outcome) => [
+          '작업 설명만 남김',
+          'stop_sequence',
+          false,
+          outcome
+        ]),
         ['성공 · PR #2', null, true, 'resume'],
         ['성공 · 이전 작업', 'end_turn', false, 'unbound-exit']
       ])
@@ -46338,15 +46388,15 @@ describe('session lane (UI-lbm5)', () => {
           /**
            * @param {string} type
            * @param {{content: unknown, stop_reason?: unknown, model?: string}} message
-           * @param {boolean} [is_meta]
+           * @param {{uuid?:string,parentUuid?:string,isMeta?:boolean,isCompactSummary?:boolean}} [record]
            */
-          function append(type, message, is_meta = false) {
+          function append(type, message, record = {}) {
             last_event_at += 100;
             fs.appendFileSync(
               file,
               JSON.stringify({
                 type,
-                isMeta: is_meta,
+                ...record,
                 timestamp: new Date(last_event_at).toISOString(),
                 message: { role: type, ...message }
               }) + '\n'
@@ -46420,7 +46470,7 @@ describe('session lane (UI-lbm5)', () => {
             expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
             return;
           }
-          append('user', { content: task_prompt });
+          append('user', { content: task_prompt }, { uuid: 'work-input' });
           append('assistant', {
             content: '성공 · 합성 응답',
             model: '<synthetic>',
@@ -46456,10 +46506,25 @@ describe('session lane (UI-lbm5)', () => {
           });
           await env.scheduler.reconcileInteractiveSessions(WS);
           expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          append('assistant', {
-            content: [{ type: 'text', text: answer }],
-            stop_reason
-          });
+          if (outcome === 'compaction') {
+            append(
+              'user',
+              { content: '압축된 문맥' },
+              {
+                isCompactSummary: true,
+                uuid: 'summary',
+                parentUuid: 'compact-boundary'
+              }
+            );
+          }
+          append(
+            'assistant',
+            {
+              content: [{ type: 'text', text: answer }],
+              stop_reason
+            },
+            outcome === 'compaction' ? { parentUuid: 'summary' } : {}
+          );
           const trailer =
             stop_reason === null
               ? { type: 'result', subtype: 'success', result: answer }
@@ -46503,6 +46568,13 @@ describe('session lane (UI-lbm5)', () => {
               expect(env.laneAttempt('S1').cause).toBe(
                 'result_correction_failed'
               );
+              expect(
+                env.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
+                  ?.tier
+              ).toBe('individual');
+              expect(
+                readHubRecord(dir, 'release.json', attempt_id)
+              ).toBeTruthy();
               return;
             }
             const first = invoke();
@@ -46513,16 +46585,25 @@ describe('session lane (UI-lbm5)', () => {
               reason: '작업 상태에 맞는 결과 줄로 마무리해 주세요'
             });
             expect(invoke().stdout.trim()).toBe('');
-            if (outcome !== 'unknown') {
+            if (outcome !== 'unknown' && outcome !== 'late-success') {
               append(
                 'user',
                 { content: 'Stop hook feedback:\n' + decision.reason },
-                true
+                { isMeta: true }
               );
             }
-            if (outcome === 'success' || outcome === 'missing') {
+            const corrected =
+              outcome === 'success' || outcome === 'late-success';
+            if (corrected || outcome === 'missing') {
+              if (outcome === 'late-success') {
+                last_event_at = readHubRecord(
+                  dir,
+                  'correction.json',
+                  attempt_id
+                )?.at;
+              }
               append('assistant', {
-                content: outcome === 'success' ? '성공 · PR #3' : '작업 마침',
+                content: corrected ? '성공 · PR #3' : '작업 마침',
                 stop_reason: 'end_turn'
               });
             }
@@ -46539,7 +46620,10 @@ describe('session lane (UI-lbm5)', () => {
               }
             });
             restarted.panes.rows = env.panes.rows;
-            restarted.clock.at = Date.now() + 121000;
+            restarted.clock.at =
+              outcome === 'late-success'
+                ? last_event_at + 1000
+                : Date.now() + 121000;
             if (outcome === 'timeout') {
               last_event_at = restarted.clock.at;
               append('assistant', {
@@ -46564,10 +46648,13 @@ describe('session lane (UI-lbm5)', () => {
               restarted.clock.at = last_event_at + 120001;
             }
             await restarted.scheduler.reconcileInteractiveSessions(WS);
-            if (outcome === 'success') {
+            if (corrected) {
               expect(
                 readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
               ).toBe(true);
+              writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
+              await restarted.scheduler.reconcileInteractiveSessions(WS);
+              expect(restarted.laneAttempt('S1').status).toBe('done');
             } else {
               const reason =
                 outcome === 'missing'
@@ -46596,6 +46683,64 @@ describe('session lane (UI-lbm5)', () => {
         }
       }
     );
+
+    test('settles a vanished Claude hub once from its dead pane and process group', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      const bootstrap = vi
+        .spyOn(processController, 'inspectProcess')
+        .mockReturnValue({ ok: true, alive: false });
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      try {
+        const env = laneEnv({ config: { S1: {} } });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const { attempt_id, interactive, session_id } = env.laneAttempt('S1');
+        const dir = hubAttemptDirectory(WS, attempt_id);
+        fs.mkdirSync(dir, { recursive: true });
+        writeHubRecord(dir, 'owner.json', {
+          attempt_id,
+          bead_id: 'S1',
+          pane_id: interactive.pane_id,
+          bootstrap_pid: 789,
+          pane_group: 789,
+          bootstrap_started_at: 1000
+        });
+        writeHubRecord(dir, 'correction.json', {
+          attempt_id,
+          at: 1000,
+          end: 123,
+          session_id
+        });
+        env.panes.rows = [];
+        const updates = vi.spyOn(env.store, 'updateAttempt');
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(readHubRecord(dir, 'exit.json', attempt_id)).toBeNull();
+        expect(readHubRecord(dir, 'gone.json', attempt_id)).toMatchObject({
+          pane_group: 789
+        });
+        expect(readHubRecord(dir, 'release.json', attempt_id)).toBeTruthy();
+        expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+          status: 'failed',
+          cause: 'result_correction_unknown',
+          hub_phase: 'closed'
+        });
+        expect(
+          updates.mock.calls.filter(
+            ([, input]) =>
+              input.attempt_id === attempt_id && input.patch.status === 'failed'
+          )
+        ).toHaveLength(1);
+      } finally {
+        group.mockRestore();
+        bootstrap.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
 
     test('stops an automatic Codex hub turn without a result once and settles its runner exit', async () => {
       vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');

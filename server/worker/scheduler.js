@@ -15152,7 +15152,12 @@ export function createScheduler(deps) {
         }
       }
       provider_error = turn?.provider_error;
-      if (message && (!reservation || turn?.feedback)) {
+      if (
+        message &&
+        (!reservation ||
+          turn?.feedback ||
+          (turn?.answer && turn.answer.end > reservation.end))
+      ) {
         candidate = sessionLaneVerdict(message);
       }
       if (RESULT_CORRECTION_CAUSES.has(stop_reason)) {
@@ -25302,8 +25307,23 @@ export function createScheduler(deps) {
     removeGuardHook(workspace, attempt_id);
     claimed.add(bead_id);
 
+    async function restoreRelaunchWorkflowMode() {
+      try {
+        await revertWorkflowMode(
+          bead_id,
+          prior_wf,
+          workflowModeSourcePriorOf(workspace, new_attempt_id)
+        );
+      } catch (err) {
+        log('resume workflow_mode restore failed for %s: %o', bead_id, err);
+      }
+    }
+
     const stamped = await stampWorkerWorkflowMode(bead_id);
     if (!failure_resume && childLaunchCancelled(workspace, new_attempt_id)) {
+      if (stamped.ok) {
+        await restoreRelaunchWorkflowMode();
+      }
       claimed.delete(bead_id);
       removeGuardHook(workspace, new_attempt_id);
       return { ok: false, reason: 'resume_cancelled' };
@@ -25346,15 +25366,7 @@ export function createScheduler(deps) {
         repo,
         cause_detail: stamped.cause_detail
       });
-      try {
-        await revertWorkflowMode(
-          bead_id,
-          prior_wf,
-          workflowModeSourcePriorOf(workspace, new_attempt_id)
-        );
-      } catch {
-        // The failed attempt remains the durable recovery evidence.
-      }
+      await restoreRelaunchWorkflowMode();
       removeGuardHook(workspace, new_attempt_id);
       claimed.delete(bead_id);
       notifyChanged(workspace);
@@ -25544,6 +25556,9 @@ export function createScheduler(deps) {
     }
     if (!launched.ok) {
       if (launched.reason === 'resume_cancelled') {
+        if (!failure_resume) {
+          await restoreRelaunchWorkflowMode();
+        }
         removeGuardHook(workspace, new_attempt_id);
         return launched;
       }

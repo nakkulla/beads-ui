@@ -1666,6 +1666,58 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
+  test.each([
+    [
+      'result_correction_failed',
+      '결과 줄을 요청할 수 없어 보정을 종료했습니다.'
+    ],
+    [
+      'result_correction_unknown',
+      '결과 줄 요청의 전달 여부를 확인할 수 없어 보정을 종료했습니다.'
+    ],
+    [
+      'result_correction_timeout',
+      '결과 줄 요청 뒤 120초 동안 작업 진전이 없어 창을 닫았습니다.'
+    ],
+    [
+      'result_line_missing_after_correction',
+      '결과 줄을 한 번 요청했지만 응답에 없어 창을 닫았습니다.'
+    ]
+  ])(
+    'shows correction cause %s on both cards and in their failure details',
+    async (cause, sentence) => {
+      const attempt = makeAttempt({
+        attempt_id: 'correction-O-1',
+        bead_id: 'O-1',
+        status: 'failed',
+        transport: 'hub',
+        started_at: NOW - 2 * HOUR,
+        finished_at: NOW - HOUR,
+        cause
+      });
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        attempts: { 'correction-O-1': attempt }
+      });
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get('O-1');
+        expect(card?.querySelector('.rtile__cause')?.textContent?.trim()).toBe(
+          sentence
+        );
+        card
+          ?.querySelector('button.rtile__failure-badge')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        const detail = cardsByBead(mount)
+          .get('O-1')
+          ?.querySelector('.rtile__failure-pop');
+        expect(detail?.textContent).toContain(sentence);
+        expect(
+          detail?.querySelector('.rtile__failure-more code')?.textContent
+        ).toBe(cause);
+      }
+    }
+  );
+
   test('draws the same log-view control on a PR 대기 row whose completion failed', async () => {
     const log_path = path.join(tmp_root, 'state', 'deploy.log');
     const { worker, monitor } = await drawBothTabs(undefined, {
