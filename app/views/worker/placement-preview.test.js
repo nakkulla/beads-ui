@@ -332,6 +332,51 @@ test('pins an unchecked waiting card in replan', () => {
   ).not.toBeNull();
 });
 
+test('names both placement modes and the separate judgment refresh', () => {
+  const { mount } = mountView(vi.fn());
+
+  const labels = Array.from(
+    mount.querySelectorAll('.worker-plan-controls button'),
+    (button) => button.textContent?.trim()
+  );
+
+  expect(labels).toEqual([
+    '남은 후보 이어 배치',
+    '대기열 전체 재배치',
+    '판정 새로고침'
+  ]);
+});
+
+test('excludes an unchecked new candidate from the replan preview', () => {
+  const { mount } = mountView(vi.fn());
+  click(mount.querySelector('.worker-plan__replan'));
+
+  uncheck(mount, 'RD-1');
+
+  expect(mount.querySelector('[data-preview-id="RD-1"]')).toBeNull();
+  expect(
+    mount.querySelector(
+      '.worker-plan__left [data-plan-id="RD-1"] input:not(:checked)'
+    )
+  ).not.toBeNull();
+});
+
+test('refreshes judgments for the open replan without applying it', async () => {
+  const send = vi.fn().mockResolvedValue({ cleared: 3 });
+  const { mount, queueStore } = mountView(send);
+  click(mount.querySelector('.worker-plan__replan'));
+  send.mockClear();
+  const before = queueStore.get();
+
+  click(mount.querySelector('.worker-plan__rejudge'));
+  await flush();
+
+  expect(send.mock.calls).toEqual([
+    ['worker-placement-rejudge', expect.objectContaining({ mode: 'replan' })]
+  ]);
+  expect(queueStore.get()).toBe(before);
+});
+
 test('keeps replan applicable while explaining a retained row and an omitted candidate', () => {
   const { mount } = mountView(
     vi.fn(),

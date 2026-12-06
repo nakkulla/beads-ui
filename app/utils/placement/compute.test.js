@@ -974,6 +974,46 @@ describe('computePlacement predecessors (UI-ey6v §3.4)', () => {
 });
 
 describe('immovable partners', () => {
+  test('preserves two conflicting parallel occupants without blocking a replan', () => {
+    const queue = queueOf({
+      queue: entries(['R', 'S']),
+      attempts: Object.fromEntries([
+        attempt('R', 'running'),
+        attempt('S', 'running')
+      ])
+    });
+
+    const result = plan({
+      mode: 'replan',
+      queue,
+      pairs: [rel('R', 'S', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(false);
+    expect(result.layout.parallel).toEqual(['R', 'S', 'C-1']);
+  });
+
+  test('blocks a user pin that conflicts with a parallel occupant', () => {
+    const queue = queueOf({
+      queue: entries(['R', 'W']),
+      attempts: Object.fromEntries([attempt('R', 'running')])
+    });
+
+    const result = plan({
+      mode: 'replan',
+      queue,
+      pins: { W: { lane: 'parallel', index: 1 } },
+      pairs: [rel('R', 'W', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(true);
+    expect(result.excluded).toContainEqual({
+      id: 'R',
+      other: 'W',
+      reason: '고정한 두 항목이 동시에 실행될 수 있습니다'
+    });
+  });
+
   test('retains an unsafe waiting row at its original index during replan', () => {
     const queue = queueOf({
       queue: entries(['P', 'W', 'R']),

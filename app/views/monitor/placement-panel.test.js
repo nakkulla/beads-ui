@@ -1126,6 +1126,132 @@ test('includes a waiting-only repository when opening replan', () => {
   ).not.toBeNull();
 });
 
+test('names both monitor placement modes and the separate judgment refresh', () => {
+  const { mount } = setup([repo('A', 'repo-a', WS_A)]);
+
+  const labels = Array.from(
+    mount.querySelectorAll('.mon-plan-controls button'),
+    text
+  );
+
+  expect(labels).toEqual([
+    '남은 후보 이어 배치 · 1개 레포',
+    '대기열 전체 재배치',
+    '판정 새로고침'
+  ]);
+});
+
+test('keeps append disabled during a waiting-only replan', () => {
+  const { mount } = setup([
+    repo('A', 'repo-a', WS_A, { placement_status: {} })
+  ]);
+
+  click(mount, '.mon-plan__replan');
+
+  expect(mount.querySelector('.mon-plan__open:disabled')).not.toBeNull();
+});
+
+test('enables replan from a preview reply without a pipeline push', async () => {
+  const entry = repo('A', 'repo-a', WS_A, {
+    placement_foundation: [],
+    placement_waiting_status: {}
+  });
+  const { mount } = setup([entry], async (type) =>
+    type === 'worker-placement-preview'
+      ? {
+          queue: {
+            ...entry,
+            placement_waiting_status: { 'A-P': { state: 'ready' } }
+          }
+        }
+      : null
+  );
+
+  click(mount, '.mon-plan__replan');
+  expect(mount.querySelector('.mon-plan__apply-all:disabled')).not.toBeNull();
+  await flush();
+
+  expect(mount.querySelector('.mon-plan__apply-all:enabled')).not.toBeNull();
+});
+
+test('updates the candidate count from the replan apply reply', async () => {
+  const entry = repo('A', 'repo-a', WS_A, {
+    placement_waiting_status: { 'A-P': { state: 'ready' } }
+  });
+  const { mount } = setup([entry], async (type, payload) =>
+    type === 'worker-queue-replan'
+      ? {
+          applied: true,
+          queue: {
+            ...entry,
+            revision: 6,
+            placement_status: {},
+            queue: payload.layout.parallel.map(
+              (/** @type {string} */ bead_id) => ({ bead_id, added_at: NOW })
+            )
+          }
+        }
+      : null
+  );
+  click(mount, '.mon-plan__replan');
+
+  click(mount, '.mon-plan__apply-all');
+  await flush();
+
+  expect(text(mount.querySelector('.mon-plan__open'))).toBe(
+    '남은 후보 이어 배치 · 0개 레포'
+  );
+});
+
+test('fixes an unchecked waiting card at its current lane and index', async () => {
+  const { mount, send } = setup([
+    repo('A', 'repo-a', WS_A, {
+      placement_waiting_status: { 'A-P': { state: 'ready' } }
+    })
+  ]);
+  click(mount, '.mon-plan__replan');
+
+  setInclude(
+    card(mount, WS_A).querySelector('[data-preview-id="A-P"] input'),
+    false
+  );
+  click(mount, '.mon-plan__apply-all');
+  await flush();
+
+  expect(send).toHaveBeenCalledWith(
+    'worker-queue-replan',
+    expect.objectContaining({
+      pins: { 'A-P': { lane: 'parallel', index: 0 } },
+      layout: { parallel: ['A-P', 'A-1'], s1: [] }
+    })
+  );
+});
+
+test('leaves an unchecked new candidate out of the repository replan', async () => {
+  const { mount, send } = setup([
+    repo('A', 'repo-a', WS_A, {
+      placement_waiting_status: { 'A-P': { state: 'ready' } }
+    })
+  ]);
+  click(mount, '.mon-plan__replan');
+
+  setInclude(
+    card(mount, WS_A).querySelector('[data-preview-id="A-1"] input'),
+    false
+  );
+  click(mount, '.mon-plan__apply-all');
+  await flush();
+
+  expect(send).toHaveBeenCalledWith(
+    'worker-queue-replan',
+    expect.objectContaining({
+      chosen: [],
+      unchecked: ['A-1'],
+      layout: { parallel: ['A-P'], s1: [] }
+    })
+  );
+});
+
 test('reports each atomic replan result and keeps refresh independent from apply', async () => {
   const repos = [
     repo('A', 'repo-a', WS_A, {

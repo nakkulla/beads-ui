@@ -711,7 +711,8 @@ function computePass(input, retained, omitted) {
     { ...input.priority, ...queue.placement_priority },
     new Set(input.foundation || queue.placement_foundation || [])
   );
-  const pins = { ...input.pins };
+  const user_pins = input.pins || {};
+  const pins = { ...user_pins };
   const excluded = [...omitted];
   const retained_ids = new Set(retained.map(({ id }) => id));
   const omitted_ids = new Set(omitted.map(({ id }) => id));
@@ -1211,7 +1212,10 @@ function computePass(input, retained, omitted) {
         });
       }
       for (const other of Object.keys(pins)) {
-        if (other <= id) {
+        if (
+          other <= id ||
+          (!Object.hasOwn(user_pins, id) && !Object.hasOwn(user_pins, other))
+        ) {
           continue;
         }
         const line = relationBetween(relations, id, other);
@@ -1219,7 +1223,6 @@ function computePass(input, retained, omitted) {
           line &&
           CONSTRAINTS.has(line.relation) &&
           line.basis !== 'blocks' &&
-          !alreadyRunning(id, other) &&
           (pin.lane === 'parallel' || pin.lane !== pins[other].lane)
         ) {
           blocked = true;
@@ -1257,7 +1260,7 @@ function computePass(input, retained, omitted) {
     }
   }
   return {
-    user_pins: input.pins || {},
+    user_pins,
     selected: [...input.chosen].filter((id) => !waiting.includes(id)),
     added: order.map((row) => row.id).filter((id) => !waiting.includes(id)),
     display_order: input.display_order,

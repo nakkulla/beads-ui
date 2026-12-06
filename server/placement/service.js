@@ -614,17 +614,19 @@ export function createPlacementService(options) {
         }
       });
       if (mode.observe) {
-        const signature = out.jev_pairs
-          .map(({ a, b }) =>
-            pairCacheKey(
-              a,
-              b,
-              /** @type {string} */ (digests[a]),
-              /** @type {string} */ (digests[b])
-            )
+        const pair_keys = out.jev_pairs.map(({ a, b }) =>
+          pairCacheKey(
+            a,
+            b,
+            /** @type {string} */ (digests[a]),
+            /** @type {string} */ (digests[b])
           )
-          .sort()
-          .join('\n');
+        );
+        const foundation_keys = foundation_ids.flatMap((id) => {
+          const digest = digests[id];
+          return digest ? [foundationKey(id, digest)] : [];
+        });
+        const signature = [...pair_keys, ...foundation_keys].sort().join('\n');
         const previous = workspaces.get(workspace);
         workspaces.set(workspace, {
           foundation_ids,
@@ -640,7 +642,12 @@ export function createPlacementService(options) {
           }
           const next = setTimeout(() => {
             batch_timers.delete(workspace);
-            void fire(workspace);
+            const scope = requested_waiting.get(workspace)?.size
+              ? 'replan'
+              : requested_foundation.get(workspace)?.size
+                ? 'append'
+                : 'snapshot';
+            void fire(workspace, scope);
           }, BATCH_DELAY_MS);
           next.unref?.();
           batch_timers.set(workspace, next);

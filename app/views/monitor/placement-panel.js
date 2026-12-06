@@ -145,6 +145,15 @@ export function createMonitorPlacementPanel(options) {
 
   /**
    * @param {string} root_dir
+   * @param {any} queue
+   */
+  function adoptQueue(root_dir, queue) {
+    options.adopt(root_dir, queue);
+    requestRender();
+  }
+
+  /**
+   * @param {string} root_dir
    * @returns {Map<string, boolean>}
    */
   function checksOf(root_dir) {
@@ -323,7 +332,7 @@ export function createMonitorPlacementPanel(options) {
         const outcome =
           plan.mode === 'replan'
             ? await sendReplan(send, root_dir, plan, (q) =>
-                options.adopt(root_dir, q)
+                adoptQueue(root_dir, q)
               )
             : await sendPlacementBatch({
                 transport: send,
@@ -331,10 +340,7 @@ export function createMonitorPlacementPanel(options) {
                 shown,
                 queue: options.queueOf(root_dir),
                 recompute: placementRecompute(order),
-                adopt: (queue) => {
-                  options.adopt(root_dir, queue);
-                  requestRender();
-                },
+                adopt: (queue) => adoptQueue(root_dir, queue),
                 snapshot: () => options.queueOf(root_dir)
               });
         result = {
@@ -632,7 +638,7 @@ export function createMonitorPlacementPanel(options) {
             ? ' is-active'
             : ''}"
           aria-pressed=${open && mode === 'append' ? 'true' : 'false'}
-          ?disabled=${shown === 0 && !open}
+          ?disabled=${shown === 0 && !(open && mode === 'append')}
           title=${shown > 0
             ? '보이는 레포마다 후보 배치안을 대기 레인 안 자리와 포함 체크로 봅니다'
             : '배치안을 볼 후보가 있는 레포가 없습니다'}
@@ -822,7 +828,7 @@ export function createMonitorPlacementPanel(options) {
                 root,
                 mode,
                 options.queueOf(root),
-                (q) => options.adopt(root, q),
+                (q) => adoptQueue(root, q),
                 (m) => options.showToast(m, 'error')
               );
             }

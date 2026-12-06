@@ -102,7 +102,7 @@ function rowMap(rows) {
 }
 
 /**
- * @param {{ fetch?: any, keys?: any, file?: string }} [options]
+ * @param {{ fetch?: any, keys?: any, file?: string, specSections?: import('./service.js').PlacementServiceOptions['specSections'] }} [options]
  */
 function serviceWith(options = {}) {
   const pairCache = createPairCache({
@@ -121,11 +121,11 @@ function serviceWith(options = {}) {
   const service = createPlacementService({
     client: createJevClient({ fetch, keys }),
     pairCache,
-    specSections: /** @type {any} */ ({
+    specSections: options.specSections || {
       peek: () => ({ state: 'miss' }),
       fill: async () => {},
       onFilled: () => () => {}
-    }),
+    },
     callLog: /** @type {any} */ (callLog)
   });
   return { service, fetch, pairCache, callLog };
@@ -803,6 +803,45 @@ test('asks about waiting pairs only on demand and reuses both kinds of answers',
   expect(fetch).toHaveBeenCalledTimes(6);
 });
 
+test('requests waiting pairs and foundations when cold replan material arrives', async () => {
+  const peek = vi.fn().mockReturnValue({ state: 'miss' });
+  const onFilled = vi.fn().mockReturnValue(() => {});
+  const fetch = vi.fn(async (_url, init) =>
+    JSON.parse(init.body).questions.foundation
+      ? foundationReply(0.95)
+      : { ok: true, status: 200, json: async () => validAnswer() }
+  );
+  const { service } = serviceWith({
+    fetch,
+    specSections: { peek, onFilled, fill: async () => {} }
+  });
+  const material = input(
+    [],
+    ['A', 'B'],
+    rowMap({
+      A: { ...row('A'), spec_id: 'a.md' },
+      B: { ...row('B'), spec_id: 'b.md' }
+    })
+  );
+  const project = () => service.project(WS, material, OBSERVE);
+  service.onFilled(project);
+  project();
+  await service.preview(WS, 'replan');
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  expect(fetch).not.toHaveBeenCalled();
+
+  peek.mockReturnValue({ state: 'hit', value: { sections: {}, scope: [] } });
+  onFilled.mock.calls[0][0](WS);
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  await service.idle();
+
+  expect(project()).toMatchObject({
+    placement_waiting_status: { A: { state: 'ready' }, B: { state: 'ready' } },
+    placement_foundation: ['A', 'B']
+  });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
 /** @param {number} confidence */
 function foundationReply(confidence) {
   return {
@@ -835,6 +874,7 @@ test('asks about one issue and invalidates its cached answer when its descriptio
   service.project(WS, first, OBSERVE);
   await service.preview(WS, 'append');
   await service.idle();
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
   const changed = input(
     ['A'],
     [],
@@ -842,7 +882,7 @@ test('asks about one issue and invalidates its cached answer when its descriptio
   );
   service.project(WS, changed, OBSERVE);
 
-  await service.preview(WS, 'append');
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
   await service.idle();
 
   expect(
