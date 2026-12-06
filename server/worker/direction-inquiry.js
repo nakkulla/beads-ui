@@ -73,7 +73,7 @@ const SPEC_AUTHORING_REFERENCE = 'spec-authoring-conversation.md';
 
 /** Verbatim dotfiles spec-authoring-conversation.md (prerequisite entry) text block, without a trailing newline. */
 export const SPEC_AUTHORING_ENTRY_BLOCK = [
-  '이 세션은 Worker 대기열 작업을 막는 스펙 미발행 spec_backed 선행의 스펙을 쓰도록 열린 스펙 작성 대화다. 사용자는 이 창이나 Discord 스레드에서 답한다.',
+  '이 세션은 Worker 대기열 작업을 막는 선행 Bead를 분류하고 그 route의 승인까지 마치도록 열린 선행 작성 대화다. 사용자는 이 창이나 Discord 스레드에서 답한다.',
   '- 대상 Bead: <대상 Bead ID>',
   '- 막힌 원 Bead: <원 Bead ID 목록>',
   '- 선행 조건: <원 Bead마다 `prerequisite:` notes 줄의 조건 | (없음)>',

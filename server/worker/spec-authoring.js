@@ -3,15 +3,21 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { workerLabels } from '../../app/utils/worker-eligibility.js';
-import { runBdJsonProjected } from '../bd.js';
+import { runBdJsonProjected, runShell } from '../bd.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION, getConfig } from '../config.js';
 import {
   conversationAutoLaunchEnabled,
   freshConversationRuntime,
   getConversationSettings
 } from '../conversation-settings.js';
+import { planGroupForPath } from '../list-adapters.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { resolveSpecEvidence } from '../spec-id.js';
+import {
+  classifyPlanReviewRecord,
+  parsePlanApprovalReceipt,
+  parsePlanReviewReceipt
+} from '../workflow-enrich.js';
 import {
   fillFollowupSpecAuthoringEntry,
   fillSpecAuthoringEntry
@@ -24,6 +30,7 @@ import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
 import { SessionReviewReply } from './session-review.js';
+import { resolveTargetBase } from './target-base.js';
 import {
   SPEC_AUTHORING_PANE_MARKER,
   createTmuxLauncher
@@ -31,6 +38,7 @@ import {
 
 /** @typedef {{ workspace: string, bead_id: string, blockers: any[], attempt: any|null }} SpecEvidence */
 /** @typedef {'spec_needed'} SpecAuthoringState */
+/** @typedef {{ issue: any, queue: any, ready: boolean|null, root: string|null }} AuthoringInput */
 /** @typedef {Pick<import('./queue-store.js').Attempt, 'attempt_id'|'bead_id'|'repo'|'started_at'|'finished_at'>} SourceAttempt */
 /** @typedef {{ issue: any, originals: SpecEvidence[], followup?: { sources: string[], attempt?: SourceAttempt } }} AuthoringTarget */
 /** @type {Set<string>} Reservations shared by auto triggers and clicks. */
@@ -95,34 +103,33 @@ export function specAuthoringEvidence(workspace, queue) {
 }
 
 /**
- * The same target judgment serves launches, clicks and card projection. A
- * published spec takes B out of the target set (UI-a444).
+ * Cards can only report prerequisites whose observed metadata is sufficient.
  *
- * @param {{ issue: any, queue: any, ready: boolean|null, root: string|null, blocks: boolean }} input
+ * @param {AuthoringInput & { blocks: boolean }} input
  * @returns {SpecAuthoringState|null}
  */
-export function specAuthoringState({ issue, queue, ready, root, blocks }) {
-  return blocks ? unpublishedSpecTarget({ issue, queue, ready, root }) : null;
+export function specAuthoringState(input) {
+  return input.blocks && prerequisiteNeedsAuthoring(input) === true
+    ? 'spec_needed'
+    : null;
 }
 
 /**
- * @param {{ issue: any, queue: any, ready: boolean|null, root: string|null }} input
- * @returns {SpecAuthoringState|null}
+ * @param {AuthoringInput} input
  */
-function unpublishedSpecTarget({ issue, queue, ready, root }) {
+function availableForAuthoring({ issue, queue, ready, root }) {
   if (
     !root ||
     !issue ||
     issue.status !== 'open' ||
-    issue.metadata?.route !== 'spec_backed' ||
     issue.is_gate === true ||
     issue.issue_type === 'gate'
   ) {
-    return null;
+    return false;
   }
   const defer = issue.defer ?? issue.defer_until;
   if (defer !== undefined && defer !== null && defer !== '') {
-    return null;
+    return false;
   }
   if (
     queuedIds(queue).has(issue.id) ||
@@ -130,19 +137,73 @@ function unpublishedSpecTarget({ issue, queue, ready, root }) {
       (attempt) => attempt.bead_id === issue.id && attempt.status === 'running'
     )
   ) {
-    return null;
+    return false;
   }
-  const spec = resolveSpecEvidence(issue).evidence;
-  if (spec === 'published') {
-    return null;
+  return (
+    !workerLabels(issue.labels).includes('spec-after-blocker') || ready === true
+  );
+}
+
+/**
+ * @param {AuthoringInput} input
+ * @returns {SpecAuthoringState|null}
+ */
+function unpublishedSpecTarget(input) {
+  return input.issue?.metadata?.route === 'spec_backed' &&
+    availableForAuthoring(input) &&
+    resolveSpecEvidence(input.issue).evidence !== 'published'
+    ? 'spec_needed'
+    : null;
+}
+
+/** @param {Record<string, any>} meta */
+function hasPlanPath(meta) {
+  return typeof meta.plan_path === 'string' && meta.plan_path.trim().length > 0;
+}
+
+/** @param {Record<string, any>} meta */
+function hasPlanReceipts(meta) {
+  if (!hasPlanPath(meta)) {
+    return false;
   }
+  const { kind } = classifyPlanReviewRecord(meta);
+  if (!Object.hasOwn(meta, 'plan_approval')) {
+    return meta.workflow_mode === 'fast_track' && kind === 'review';
+  }
+  return (
+    parsePlanApprovalReceipt(meta.plan_approval) !== null &&
+    (kind === 'review' ||
+      (kind === 'none' && parsePlanReviewReceipt(meta.plan_review) !== null))
+  );
+}
+
+/**
+ * Null means a potentially complete plan needs repository evidence.
+ *
+ * @param {AuthoringInput} input
+ * @returns {boolean|null}
+ */
+function prerequisiteNeedsAuthoring(input) {
+  if (!availableForAuthoring(input)) {
+    return false;
+  }
+  const meta = input.issue.metadata ?? {};
   if (
-    workerLabels(issue.labels).includes('spec-after-blocker') &&
-    ready !== true
+    meta.route_pin_unset === 'proxy_gate' ||
+    meta.route_pin_unset === 'route_pin_last'
   ) {
-    return null;
+    return false;
   }
-  return 'spec_needed';
+  if (meta.route === 'spec_backed') {
+    return resolveSpecEvidence(input.issue).evidence !== 'published';
+  }
+  if (meta.route === 'full_plan') {
+    return hasPlanReceipts(meta) ? null : true;
+  }
+  return (
+    meta.route == null ||
+    (typeof meta.route === 'string' && meta.route.trim() === '')
+  );
 }
 
 /**
@@ -186,7 +247,12 @@ const SPEC_DRAFT_IDLE_LIMIT_MS = SPEC_DRAFT_IDLE_LIMIT_HOURS * 3_600_000;
  * @returns {number|null}
  */
 export function specDraftLimitAt(issue, now_ms) {
-  if (resolveSpecEvidence(issue).evidence !== 'draft') {
+  const meta = issue?.metadata;
+  const plan_draft =
+    meta?.route === 'full_plan' &&
+    hasPlanPath(meta) &&
+    !parsePlanApprovalReceipt(meta.plan_approval);
+  if (!plan_draft && resolveSpecEvidence(issue).evidence !== 'draft') {
     return null;
   }
   const updated_at = issue?.updated_at;
@@ -316,6 +382,72 @@ export async function readSpecAuthoringIssue(root, bead_id) {
 }
 
 /**
+ * Check both immutable trees and the registration in the prerequisite's rig.
+ * A successful ls-tree with no matching blob proves absence. A failed read
+ * leaves the prerequisite pending another observation.
+ *
+ * @param {string} root
+ * @param {any} issue
+ * @returns {Promise<boolean|null>}
+ */
+async function readPlanCompletion(root, issue) {
+  const gitRun = (
+    /** @type {string[]} */ args,
+    /** @type {{ cwd?: string, timeout_ms?: number }} */ options
+  ) => runShell('git', args, options);
+  const base = await resolveTargetBase({ repo: root, gitRun });
+  if (!base.ok) {
+    return null;
+  }
+  const plan_path = issue.metadata.plan_path.trim();
+  const approval = parsePlanApprovalReceipt(issue.metadata.plan_approval);
+  const commits = new Set([base.base_oid]);
+  if (approval) {
+    const commit = await gitRun(
+      ['rev-parse', '--verify', '--quiet', `${approval.sha}^{commit}`],
+      { cwd: root }
+    );
+    if (commit.code !== 0) {
+      return commit.code === 1 ? false : null;
+    }
+    commits.add(commit.stdout.trim());
+  }
+  for (const commit of commits) {
+    const entry = await gitRun(
+      [
+        '--literal-pathspecs',
+        'ls-tree',
+        '--full-tree',
+        '-z',
+        commit,
+        '--',
+        plan_path
+      ],
+      { cwd: root }
+    );
+    if (entry.code !== 0) {
+      return null;
+    }
+    if (
+      !/^\d+ blob /.test(entry.stdout) ||
+      !entry.stdout.endsWith(`\t${plan_path}\0`)
+    ) {
+      return false;
+    }
+  }
+  const rows = await runBdJsonProjected(
+    'list',
+    ['list', '--all', '--limit', '0', '--json'],
+    { cwd: root }
+  );
+  if (!rows.ok) {
+    return null;
+  }
+  const group = planGroupForPath({ all: rows.data }, plan_path);
+  return group?.members.some((member) => member.id === issue.id) ?? false;
+}
+
+/**
  * @param {string} root
  * @param {string} bead_id
  * @returns {Promise<boolean|null>}
@@ -378,6 +510,7 @@ async function readFollowupCandidates(root, started_at) {
  *   launcher?: Pick<ReturnType<typeof createTmuxLauncher>, 'launch'|'listPanes'>,
  *   notifier?: Pick<ReturnType<typeof createNotifier>, 'conversationConfirm'>,
  *   readIssue?: typeof readSpecAuthoringIssue, readReady?: typeof readSpecAuthoringReady,
+ *   readPlanCompletion?: typeof readPlanCompletion,
  *   readCandidates?: typeof readFollowupCandidates, readSources?: typeof readFollowupSources,
  *   listFollowupRoots?: () => string[],
  *   resolveForeign?: typeof queryForeignBlockerStatus,
@@ -396,6 +529,7 @@ export function createSpecAuthoring(deps) {
   const notifier = deps.notifier || createNotifier({ getConfig });
   const issueOf = deps.readIssue || readSpecAuthoringIssue;
   const readyOf = deps.readReady || readSpecAuthoringReady;
+  const planCompletion = deps.readPlanCompletion || readPlanCompletion;
   const candidatesOf = deps.readCandidates || readFollowupCandidates;
   const sourcesOf = deps.readSources || readFollowupSources;
   const foreignOf = deps.resolveForeign || queryForeignBlockerStatus;
@@ -453,18 +587,28 @@ export function createSpecAuthoring(deps) {
     if (issue?.id !== bead_id) {
       return { target: null, unread: true };
     }
-    const ready = workerLabels(issue?.labels).includes('spec-after-blocker')
-      ? await readyOf(root, bead_id)
-      : null;
-    const state = specAuthoringState({
+    const needs_ready = workerLabels(issue.labels).includes(
+      'spec-after-blocker'
+    );
+    const ready = needs_ready ? await readyOf(root, bead_id) : null;
+    if (needs_ready && ready === null) {
+      return { target: null, unread: true };
+    }
+    let needed = prerequisiteNeedsAuthoring({
       issue,
       queue: deps.store.snapshot(root),
       ready,
-      root,
-      blocks: true
+      root
     });
+    if (needed === null) {
+      const complete = await planCompletion(root, issue).catch(() => null);
+      if (complete === null) {
+        return { target: null, unread: true };
+      }
+      needed = !complete;
+    }
     return {
-      target: state ? { issue, state, originals } : null,
+      target: needed ? { issue, state: 'spec_needed', originals } : null,
       unread: false
     };
   }

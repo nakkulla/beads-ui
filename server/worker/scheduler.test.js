@@ -2223,6 +2223,9 @@ function makeFakeBd(config) {
         id: bead_id,
         status: statuses[bead_id] ?? cfg.status ?? 'open',
         dependencies: cfg.dependencies ?? [],
+        // A routeless prerequisite is an unclassified draft that opens an
+        // authoring conversation; the default models an already pinned one.
+        metadata: cfg.metadata ?? { route: 'quick_fix' },
         ...(cfg.defer === undefined ? {} : { defer: cfg.defer })
       };
     }
