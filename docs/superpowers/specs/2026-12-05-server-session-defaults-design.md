@@ -17,7 +17,7 @@ scope:
 
 - 서버 전체에는 활성 계정, 프리셋·모델, 운영 탭이 있고 실행 안에는 Hermes와 충돌 해소 항목이 있다 — app/views/settings-dialog/index.js:57, app/views/settings-dialog/execution-subtabs.js:11
 - Worker 대화는 agy에 모델만 전달하고 충돌 전용 설정 네 개를 별도로 읽는다 — server/conversation-settings.js:272, server/conversation-settings.js:441
-- 원본 대화를 복제하거나 새로 여는 충돌 경로와 이전 실행에서 이어가는 경로 양쪽에 실행 설정이 관여한다 — server/worker/scheduler.js:23180, server/worker/scheduler.js:23521
+- 원본 대화를 복제하거나 새로 여는 충돌 경로와 이전 실행에서 이어가는 경로 양쪽에 실행 설정이 관여한다 — server/worker/scheduler.js:24212, server/worker/scheduler.js:24549
 - Hermes 설정의 허용 키와 저장 버전은 dotfiles가 제공한다. agy 시작 인자에는 모델만 들어간다 — dotfiles의 src/shell/lib/session_hub/relay_defaults.py:8, src/shell/lib/session_hub/agy_adapter.py:458. 설치된 agy의 추론 강도 값은 `agy --help`에서 확인했다.
 
 ## 화면과 적용 범위
@@ -60,9 +60,9 @@ Worker 실행에서 만든 PR과 외부 세션에서 만든 PR 모두 저장소�
 ## 결정 (ADR 후보)
 
 - 전제: ADR UI-jlov — 외부 실행 계약은 소유 저장소에서 정의하고 beads-ui는 지원 범위를 읽는다.
-- 서버 공통 세션 기본값은 한 탭에서 편집한다. 여러 설정 진입점과 Worker·Hermes 소비자가 같은 적용 범위를 유지해야 하며 저장소별로 보이면 사용자가 영향 범위를 잘못 판단한다. UI-fjfeu가 승계한 UI-32oq-2의 ‘운영 › 대화 세션’과 세션 탭 폐지 조항만 교체하고 과거 모드·주소·base 동기화 이동은 유지한다. `summary`: "Hermes와 Worker 새 대화의 공통 기본값을 서버 전체 › 세션에서 편집한다." → ADR, supersede UI-fjfeu
+- 서버 공통 세션 기본값은 한 탭에서 편집한다. 여러 설정 진입점과 Worker·Hermes 소비자가 같은 적용 범위를 유지해야 하며 저장소별로 보이면 사용자가 영향 범위를 잘못 판단한다. UI-gkv3x가 승계한 UI-32oq-2의 ‘운영 › 대화 세션’과 세션 탭 폐지 조항만 교체하고 과거 모드·주소·base 동기화 이동은 유지한다. `summary`: "Hermes와 Worker 새 대화의 공통 기본값을 서버 전체 › 세션에서 편집한다." → ADR, supersede UI-gkv3x
 - agy 세션 모델 ID는 CLI 목록에서 그대로 고르고, 대화 창에서 별도로 강도를 정한다. UI-h0hwo의 ‘대화 창은 노력 선택지를 따로 두지 않는다’는 조항을 교체한다. 총괄·워크플로 모델의 기존 선택 방식은 유지한다. 선택 목록과 실행 인자의 소유자는 서버의 runner-catalog와 conversation-settings다. Hermes와 Worker가 같은 ID를 서로 다르게 분해하지 않도록 두 소비자에 적용한다. `summary`: "agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다." → ADR, supersede UI-h0hwo
-- PR 충돌에서 원본 재개와 새 실행의 설정 출처를 구분한다. UI-fjfeu가 승계한 UI-jbl1의 모든 대화 기동에 현재 설정을 붙이는 조항에 원본 재개 예외를 둔다. 새 대화용 agy 강도·Codex 속도를 추가하고 충돌 전용 키는 폐기한다. 화면 배치는 settings-dialog, 저장·실행 인자는 conversation-settings, 충돌 기동은 worker/scheduler가 소유한다. 수동·자동 충돌 진입은 같은 재개 권한과 대체 조건을 적용한다. `summary`: "PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다." → ADR, supersede UI-fjfeu
+- PR 충돌에서 원본 재개와 새 실행의 설정 출처를 구분한다. UI-gkv3x가 승계한 UI-jbl1의 모든 대화 기동에 현재 설정을 붙이는 조항에 원본 재개 예외를 둔다. 새 대화용 agy 강도·Codex 속도를 추가하고 충돌 전용 키는 폐기한다. 화면 배치는 settings-dialog, 저장·실행 인자는 conversation-settings, 충돌 기동은 worker/scheduler가 소유한다. 수동·자동 충돌 진입은 같은 재개 권한과 대체 조건을 적용한다. `summary`: "PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다." → ADR, supersede UI-gkv3x
 
 ## 착지 뒤 확인
 
