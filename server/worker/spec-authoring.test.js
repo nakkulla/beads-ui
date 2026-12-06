@@ -8,6 +8,7 @@ import {
   SPEC_DRAFT_IDLE_LIMIT_HOURS,
   createSpecAuthoring,
   projectSpecAuthoring,
+  reserveToolRepair,
   specAuthoringState,
   specDraftInProgress,
   specDraftLimitAt
@@ -33,6 +34,48 @@ const APPROVED_PLAN = {
   plan_approval: `user@${'b'.repeat(40)}`
 };
 const FAST_TRACK_PLAN = { ...PLAN_REVIEW, workflow_mode: 'fast_track' };
+
+test('동시 발견과 재시작 뒤 한 수리 초안을 재사용한다', async () => {
+  const issues = new Map();
+  const bd = {
+    findIssue: async (/** @type {string} */ id) => issues.get(id) || null,
+    createIssue: vi.fn(async (/** @type {any} */ input) => {
+      issues.set(input.id, { ...input, status: 'open' });
+    })
+  };
+  const io = {
+    bdFor: () => bd,
+    roots: () => [ROOT],
+    prefix: async () => 'UI',
+    candidates: async () => [...issues.values()],
+    git: async () => ({ code: 0, stdout: 'HEAD:guard.py', stderr: '' })
+  };
+  const diagnosis = {
+    repo: ROOT,
+    file: 'guard.py',
+    symbol: 'check_edge',
+    action: 'bd dep add',
+    signal: 'invalid edge',
+    reason: '잘못된 방향 판정'
+  };
+  const discover = (/** @type {string} */ id) =>
+    reserveToolRepair(
+      diagnosis,
+      { bead_id: id, attempt_id: id + '-1', record: 2, tool: 'shell' },
+      () => true,
+      io
+    );
+
+  const [first, second] = await Promise.all([
+    discover('UI-a'),
+    discover('UI-b')
+  ]);
+  const replay = await discover('UI-b');
+
+  expect([second, replay]).toEqual([first, first]);
+  expect(bd.createIssue).toHaveBeenCalledTimes(1);
+  await expect(discover(first)).rejects.toThrow('자기 의존');
+});
 /** @type {string} */
 let tmp;
 /** @type {string|undefined} */
@@ -485,6 +528,59 @@ describe('spec draft in progress judgment', () => {
 });
 
 describe('automatic prerequisite spec conversations', () => {
+  test.each([
+    { state: '미분류', metadata: {}, status: 'open', launches: 1 },
+    {
+      state: '설계 대기',
+      metadata: { route: 'spec_backed' },
+      status: 'open',
+      launches: 1
+    },
+    {
+      state: '배치된 간단한 수리',
+      metadata: { route: 'quick_fix' },
+      status: 'open',
+      launches: 0
+    },
+    {
+      state: '진행 중인 수리',
+      metadata: {},
+      status: 'in_progress',
+      launches: 0
+    }
+  ])(
+    '수리 분류에 따라 기존 배치와 설계 질문을 보존한다 ($state)',
+    async ({ metadata, status, launches }) => {
+      const h = fixture();
+      h.issues[B] = issue({ metadata, status });
+      if (metadata.route === 'quick_fix') {
+        h.store.place(ROOT, {
+          bead_id: B,
+          expected_revision: h.store.snapshot(ROOT).revision
+        });
+      }
+      h.store.appendAttempt(ROOT, {
+        expected_revision: h.store.snapshot(ROOT).revision,
+        attempt: {
+          attempt_id: 'source',
+          bead_id: O,
+          repo: ROOT,
+          status: 'waiting',
+          cause: 'prerequisite_unmet',
+          cause_detail: { tool_fix_id: B, blockers: BLOCKERS }
+        }
+      });
+      const before = h.store.snapshot(ROOT);
+
+      await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+      await h.create().observe({ workspace: ROOT, blockers: BLOCKERS });
+
+      expect(h.launcher.launch).toHaveBeenCalledTimes(launches);
+      expect(h.store.snapshot(ROOT).attempts).toEqual(before.attempts);
+      expect(h.store.snapshot(ROOT).queue).toEqual(before.queue);
+    }
+  );
+
   test('deduplicates settlement and dispatch observations, including after restart', async () => {
     const h = fixture();
     h.store.appendAttempt(ROOT, {

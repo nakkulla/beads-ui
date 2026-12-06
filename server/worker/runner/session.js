@@ -159,6 +159,206 @@ export function prerequisiteBlockerDetail(message) {
 }
 
 /**
+ * Pair completed tool failures with the final report of the same root turn.
+ * The record number addresses the original attempt log after a restart.
+ *
+ * @param {any[]} raw
+ */
+export function reportedToolFailure(raw) {
+  /** @type {Map<string, { tool: string, operation: string }>} */
+  const calls = new Map();
+  /** @type {Map<string, { tool: string, operation: string, output: string, record: number }>} */
+  const failures = new Map();
+  /**
+   * @param {string} tool
+   * @param {string} operation
+   * @param {boolean} failed
+   * @param {string} output
+   * @param {number} record
+   */
+  function completed(tool, operation, failed, output, record) {
+    const key = JSON.stringify([tool, operation]);
+    failures.delete(key);
+    if (failed && typeof output === 'string' && output.trim()) {
+      failures.set(key, { tool, operation, output, record });
+    }
+  }
+  let report = '';
+  let ended = false;
+  let report_record = -1;
+  let response_index = -1;
+  for (const [record, event] of raw.entries()) {
+    if (!event || event.parent_tool_use_id) {
+      continue;
+    }
+    const blocks = Array.isArray(event.message?.content)
+      ? event.message.content
+      : [];
+    const step = event.step_update;
+    if (
+      event.type === 'turn.started' ||
+      step?.step_type === 'user_input' ||
+      (ended &&
+        ['assistant', 'item.started', 'item.completed'].includes(event.type)) ||
+      (event.type === 'user' &&
+        !blocks.some(
+          (/** @type {any} */ block) => block?.type === 'tool_result'
+        ))
+    ) {
+      calls.clear();
+      failures.clear();
+      report = '';
+      report_record = -1;
+      response_index = -1;
+      ended = false;
+    }
+    for (const block of blocks) {
+      if (
+        event.type === 'assistant' &&
+        block?.type === 'tool_use' &&
+        typeof block.id === 'string'
+      ) {
+        calls.set(block.id, {
+          tool: block.name === 'Bash' ? 'shell' : block.name,
+          operation: block.input?.command || block.name
+        });
+      } else if (event.type === 'user' && block?.type === 'tool_result') {
+        const call = calls.get(block.tool_use_id);
+        if (call) {
+          const output =
+            typeof block.content === 'string'
+              ? block.content
+              : Array.isArray(block.content)
+                ? block.content
+                    .map((/** @type {any} */ part) => part?.text || '')
+                    .join('\n')
+                : '';
+          completed(
+            call.tool,
+            call.operation,
+            block.is_error === true,
+            output,
+            record
+          );
+        }
+        calls.delete(block.tool_use_id);
+      }
+    }
+    const item = event.item;
+    if (
+      event.type === 'item.completed' &&
+      item?.type === 'command_execution' &&
+      Number.isInteger(item.exit_code)
+    ) {
+      const wrapper =
+        typeof item.command === 'string' &&
+        /^(?:\/[\w/-]+\/)?(?:bash|zsh|sh) -lc (['"])(.+)\1$/.exec(item.command);
+      const operation = wrapper ? wrapper[2] : item.command;
+      completed(
+        'shell',
+        operation,
+        item.exit_code !== 0,
+        item.aggregated_output,
+        record
+      );
+    } else if (
+      event.type === 'item.completed' &&
+      item?.type === 'mcp_tool_call' &&
+      ['completed', 'failed'].includes(item.status)
+    ) {
+      completed(
+        item.server,
+        item.tool,
+        item.status === 'failed',
+        item.error?.message,
+        record
+      );
+    } else if (
+      step?.state === 'DONE' &&
+      step.tool_name === 'run_command' &&
+      /^Command exited with code \d+\.$/m.test(step.tool_info?.output)
+    ) {
+      completed(
+        'shell',
+        step.tool_info.parameters?.CommandLine,
+        !/^Command exited with code 0\.$/m.test(step.tool_info.output),
+        step.tool_info.output,
+        record
+      );
+    }
+    if (event.type === 'result') {
+      report = event.result;
+      report_record = record;
+    } else if (
+      event.type === 'item.completed' &&
+      item?.type === 'agent_message'
+    ) {
+      report = item.text;
+      report_record = record;
+    } else if (
+      step?.step_type === 'agent_response' &&
+      typeof step.text_delta === 'string'
+    ) {
+      report =
+        (response_index === step.step_index ? report : '') + step.text_delta;
+      response_index = step.step_index;
+      report_record = record;
+    }
+    if (
+      event.type === 'result' ||
+      event.type === 'turn.completed' ||
+      event.event === 'result'
+    ) {
+      ended = true;
+    }
+  }
+  if (!ended || typeof report !== 'string') {
+    return null;
+  }
+  const registration = prerequisiteBlockerDetail(report).prerequisite_blocker;
+  const operation = registration?.split(' · ')[1];
+  const terminal = terminalResultOf(report);
+  if (
+    !operation &&
+    terminal &&
+    !(
+      terminal?.kind === 'failure' ||
+      (terminal?.kind === 'recovery_wait' && terminal.reason === 'no_progress')
+    )
+  ) {
+    return null;
+  }
+  if (
+    !operation &&
+    !/막[혀혔힌]|중단|진행.{0,12}(?:불가|못|없)|blocked|cannot (?:continue|proceed)/i.test(
+      report
+    )
+  ) {
+    return null;
+  }
+  // A later success or an incidental error cannot supply the diagnosis merely
+  // because it occurred in the same long log. Require the named operation.
+  return (
+    [...failures.values()]
+      .reverse()
+      .find(
+        (failure) =>
+          failure.record < report_record &&
+          typeof failure.operation === 'string' &&
+          failure.operation.length > 0 &&
+          typeof failure.output === 'string' &&
+          failure.output.trim().length > 0 &&
+          !/permission denied|access denied|unauthori[sz]ed|authentication required|quota exceeded|usage limit|rate limit|인증 필요|사용량 한도/i.test(
+            failure.output
+          ) &&
+          (operation
+            ? failure.operation === operation
+            : report.includes(failure.operation))
+      ) || null
+  );
+}
+
+/**
  * The diagnosis of a fail-closed stop. A merge guard fills both fields; an
  * interactive-question blocker has no command to name, so `command` is null.
  *
