@@ -215,6 +215,17 @@ test('releases a wait when a later final answer explicitly reports no tasks', ()
   expect(turn()?.background_since).toBeNull();
 });
 
+test('releases only the next matching answer when its empty Stop arrives before the transcript', () => {
+  answer(waiting);
+  stop(waiting, [task]);
+  expect(stop('최종 응답', [])).toBeNull();
+  expect(turn()?.background_since).toEqual(expect.any(Number));
+
+  answer('최종 응답');
+
+  expect(turn()?.background_since).toBeNull();
+});
+
 test('does not adopt the response to another task in a resumed conversation', () => {
   answer(waiting);
   stop(waiting, [task]);

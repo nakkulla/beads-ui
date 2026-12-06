@@ -46,7 +46,10 @@ function correctionDecision(input) {
       .map((/** @type {any} */ task) => task.id);
     if (
       ids.length ||
-      (turn.background_since !== null && reply && reply.end > turn.evidence_end)
+      (turn.background_since !== null &&
+        text &&
+        (reply?.text.trim() !== text ||
+          (reply && reply.end > turn.evidence_end)))
     ) {
       recordBackgroundStop(dir, {
         attempt_id,

@@ -15163,26 +15163,26 @@ export function createScheduler(deps) {
       ) {
         candidate = sessionLaneVerdict(message);
       }
-      const background_since = turn?.background_since ?? null;
+      const background_since = turn
+        ? turn.background_since
+        : (attempt.background_wait_since ?? null);
+      const displayed_since =
+        saved || candidate || provider_error || exit ? null : background_since;
       if (
-        turn &&
-        (attempt.background_wait_since ?? null) !== background_since
+        (turn || saved || exit) &&
+        (attempt.background_wait_since ?? null) !== displayed_since
       ) {
         deps.store.updateAttempt(workspace, {
           attempt_id,
-          patch: { background_wait_since: background_since }
+          patch: { background_wait_since: displayed_since }
         });
         notifyChanged(workspace);
       }
       if (HUB_TURN_FAILURE_CAUSES.has(stop_reason)) {
         correction_reason = stop_reason;
-      } else if (
-        !exit &&
-        !candidate &&
-        !provider_error &&
-        background_since !== null
-      ) {
+      } else if (!candidate && !provider_error && background_since !== null) {
         if (
+          !exit &&
           row?.pane === owner.pane_id &&
           now() - background_since >= BACKGROUND_WAIT_MS &&
           (await backgroundWaitExpired(workspace, attempt, background_since))
