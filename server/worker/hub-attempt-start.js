@@ -34,7 +34,8 @@ const identity = {
   mux: 'herdr',
   pane_id,
   bootstrap_pid: process.pid,
-  bootstrap_started_at: pane_process.started_at ?? null
+  bootstrap_started_at: pane_process.started_at ?? null,
+  pane_group: pane_process.ok ? pane_process.pgid : null
 };
 writeHubRecord(dir, 'owner.json', identity);
 fs.unlinkSync(path.join(dir, 'command.json'));
@@ -183,6 +184,19 @@ try {
       resumed && spec.settings.session_id === spec.settings.resume_session_id
         ? fs.statSync(resumed).size
         : 0;
+    if (
+      spec.settings.task_prompt &&
+      spec.runner === 'claude' &&
+      !spec.stream_job
+    ) {
+      writeHubRecord(dir, 'turn.json', {
+        attempt_id,
+        session_id: spec.settings.session_id,
+        task_prompt: spec.settings.task_prompt,
+        offset,
+        launched_at
+      });
+    }
     const log_path = spec.log_path || path.join(dir, 'runner.jsonl');
     /** @type {import('node:child_process').ChildProcess|undefined} */
     let child;

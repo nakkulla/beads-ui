@@ -28,6 +28,7 @@ vi.mock('../../../server/worker/attach.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
+    readBeadTimeline: vi.fn(actual.readBeadTimeline),
     workerWaitState: vi.fn(actual.workerWaitState),
     workerAttached: vi.fn(actual.workerAttached)
   };
@@ -55,7 +56,9 @@ const { runBdJsonProjected } = await import('../../../server/bd.js');
 const { fetchListForSubscription } =
   await import('../../../server/list-adapters.js');
 const { makeAttempt } = await import('../../../server/worker/queue-store.js');
-const { workerAttached, workerWaitState } =
+const { hubAttemptDirectory, writeHubRecord } =
+  await import('../../../server/worker/hub-attempt.js');
+const { workerAttached, workerWaitState, readBeadTimeline } =
   await import('../../../server/worker/attach.js');
 const { judgeWaitReasons } =
   await import('../../../server/worker/wait-judgment.js');
@@ -1575,43 +1578,93 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
-  test('draws the same automatic-resume hold on a failed tile', async () => {
-    const attempts = Object.fromEntries(
-      ['O-1', 'K-1'].map((bead_id) => [
-        `failure-${bead_id}`,
-        {
-          ...makeAttempt({
-            attempt_id: `failure-${bead_id}`,
-            bead_id,
-            status: 'failed',
-            started_at: NOW - 2 * HOUR,
-            finished_at: NOW - HOUR,
-            cause: 'session_failed:is_error',
-            session_id: `session-${bead_id}`
-          }),
-          ...(bead_id === 'O-1' ? { attempt_failure_resume_pending: true } : {})
-        }
-      ])
-    );
-    const { worker, monitor } = await drawBothTabs(undefined, { attempts });
+  test.each([true, false])(
+    'draws the same automatic-resume hold on a failed tile (legacy stop %s)',
+    async (legacy_stop) => {
+      const attempts = Object.fromEntries(
+        ['O-1', 'K-1'].map((bead_id) => [
+          `failure-${bead_id}`,
+          {
+            ...makeAttempt({
+              attempt_id: `failure-${bead_id}`,
+              bead_id,
+              status: 'failed',
+              started_at: NOW - 2 * HOUR,
+              finished_at: NOW - HOUR,
+              transport: 'hub',
+              cause:
+                bead_id === 'O-1'
+                  ? 'result_line_missing_after_correction'
+                  : 'session_failed:no_result',
+              session_id: `session-${bead_id}`
+            }),
+            ...(bead_id === 'O-1'
+              ? { attempt_failure_resume_pending: true }
+              : {})
+          }
+        ])
+      );
+      const dir = hubAttemptDirectory(WS, 'failure-K-1');
+      fs.mkdirSync(dir, { recursive: true });
+      if (legacy_stop) {
+        writeHubRecord(dir, 'stop.json', {
+          attempt_id: 'failure-K-1',
+          reason: 'no_result'
+        });
+      }
+      vi.mocked(readBeadTimeline).mockImplementation((_ws, bead_id) =>
+        bead_id === 'O-1'
+          ? [
+              'auto_retry',
+              'auto_retry',
+              'auto_retry',
+              'auto_recovery',
+              'manual_resume'
+            ].map((detail, index) => ({
+              kind: 'dispatched',
+              bead_id,
+              attempt_id: `child-${index}`,
+              event_id: `dispatch-${index}`,
+              detail,
+              summary: 'Worker 창',
+              at: NOW - HOUR * (7 - index)
+            }))
+          : []
+      );
+      const { worker, monitor } = await drawBothTabs(undefined, { attempts });
+      vi.mocked(readBeadTimeline).mockReset();
 
-    const worker_cards = cardsByBead(worker);
-    const monitor_cards = cardsByBead(monitor);
-    const worker_tile = /** @type {HTMLElement} */ (worker_cards.get('O-1'));
-    const monitor_tile = /** @type {HTMLElement} */ (monitor_cards.get('O-1'));
-    expect(partsOf(monitor_tile)).toEqual(partsOf(worker_tile));
-    for (const tile of [worker_tile, monitor_tile]) {
-      expect(
-        tile.querySelector('.rtile__hd-main .wait-verdict')?.textContent
-      ).toContain('자동 재개 대기');
-      expect(tile.textContent).toContain('이어하기');
-      expect(tile.textContent).not.toContain('지금 재시도');
+      const worker_cards = cardsByBead(worker);
+      const monitor_cards = cardsByBead(monitor);
+      const worker_tile = /** @type {HTMLElement} */ (worker_cards.get('O-1'));
+      const monitor_tile = /** @type {HTMLElement} */ (
+        monitor_cards.get('O-1')
+      );
+      expect(partsOf(monitor_tile)).toEqual(partsOf(worker_tile));
+      for (const tile of [worker_tile, monitor_tile]) {
+        expect(tile.textContent).toContain(
+          '결과 줄을 한 번 요청했지만 응답에 없어 창을 닫았습니다'
+        );
+        expect(tile.textContent).toContain(
+          '자동 재시도 3회 · 자동 복구 1회 · 수동 이어하기 1회'
+        );
+        expect(
+          tile.querySelector('.rtile__hd-main .wait-verdict')?.textContent
+        ).toContain('자동 재개 대기');
+        expect(tile.textContent).toContain('이어하기');
+        expect(tile.textContent).not.toContain('지금 재시도');
+      }
+      for (const cards of [worker_cards, monitor_cards]) {
+        expect(cards.get('K-1')?.textContent).toContain('실패');
+        expect(cards.get('K-1')?.textContent).not.toContain('자동 재개 대기');
+        expect(
+          cards
+            .get('K-1')
+            ?.textContent?.includes('결과 줄이 없어 허브가 창을 닫았습니다')
+        ).toBe(legacy_stop);
+      }
     }
-    for (const cards of [worker_cards, monitor_cards]) {
-      expect(cards.get('K-1')?.textContent).toContain('실패');
-      expect(cards.get('K-1')?.textContent).not.toContain('자동 재개 대기');
-    }
-  });
+  );
 
   test('draws the same log-view control on a PR 대기 row whose completion failed', async () => {
     const log_path = path.join(tmp_root, 'state', 'deploy.log');

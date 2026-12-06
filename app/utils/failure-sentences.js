@@ -329,6 +329,13 @@ export const FAILURE_CATEGORIES = Object.freeze({
  * @type {Readonly<Record<string, string>>}
  */
 export const EXACT_FAILURE_TEXT = Object.freeze({
+  result_correction_failed: '결과 줄을 요청할 수 없어 보정을 종료했습니다.',
+  result_correction_unknown:
+    '결과 줄 요청의 전달 여부를 확인할 수 없어 보정을 종료했습니다.',
+  result_correction_timeout:
+    '결과 줄 요청 뒤 120초 동안 작업 진전이 없어 창을 닫았습니다.',
+  result_line_missing_after_correction:
+    '결과 줄을 한 번 요청했지만 응답에 없어 창을 닫았습니다.',
   'session_hard_stop:failure': '세션이 실패를 보고하고 종료',
   'session_hard_stop:environment': '세션이 환경 오류를 보고하고 종료',
   'resume_failed:transcript_missing':

@@ -1294,6 +1294,12 @@ function failureProjection(a, ctx) {
       : {}),
     cause: typeof a.cause === 'string' ? a.cause : null,
     cause_detail,
+    ...(ctx.history?.hub_stop_reason === 'no_result'
+      ? { hub_stop_missing: true }
+      : {}),
+    ...(ctx.history?.recovery_launches
+      ? { recovery_launches: ctx.history.recovery_launches }
+      : {}),
     summary:
       cause_detail && typeof cause_detail.summary === 'string'
         ? cause_detail.summary

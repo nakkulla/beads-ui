@@ -137,15 +137,32 @@ export const WORKER_SETTINGS_OVERRIDE = Object.freeze({
 });
 
 /**
- * @param {{ guard_hook_path?: string }} settings
+ * @param {{ guard_hook_path?: string, stop_hook_command?: string }} settings
  */
 export function workerSettingsOverride(settings) {
   return {
     ...WORKER_SETTINGS_OVERRIDE,
-    ...(settings.guard_hook_path
+    ...(settings.guard_hook_path || settings.stop_hook_command
       ? {
           hooks: {
-            PreToolUse: [preToolHookGroup(settings.guard_hook_path, 'claude')]
+            ...(settings.guard_hook_path
+              ? {
+                  PreToolUse: [
+                    preToolHookGroup(settings.guard_hook_path, 'claude')
+                  ]
+                }
+              : {}),
+            ...(settings.stop_hook_command
+              ? {
+                  Stop: [
+                    {
+                      hooks: [
+                        { type: 'command', command: settings.stop_hook_command }
+                      ]
+                    }
+                  ]
+                }
+              : {})
           }
         }
       : {})

@@ -144,6 +144,13 @@ export const ENV_ERROR_PATTERNS = Object.freeze([
   })
 ]);
 
+export const RESULT_CORRECTION_CAUSES = new Set([
+  'result_correction_failed',
+  'result_correction_unknown',
+  'result_correction_timeout',
+  'result_line_missing_after_correction'
+]);
+
 /** Causes that are environmental regardless of the session's error text. */
 const ALWAYS_ENV_CAUSES = new Set([
   'verify_failed:gh_observation_failed',
@@ -476,6 +483,9 @@ function classification(tier, cause, summary, env_group) {
 export function classifyFailure(input) {
   const summary = readSummary(input);
   const raw_cause = typeof input.cause === 'string' ? input.cause : '';
+  if (RESULT_CORRECTION_CAUSES.has(raw_cause)) {
+    return classification('individual', raw_cause, summary, null);
+  }
 
   if (raw_cause === 'loud_fail_blocker') {
     return classification('individual', raw_cause, summary, null);

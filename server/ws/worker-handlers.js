@@ -126,6 +126,7 @@ import {
   ownerRootsForBlockerIds
 } from '../worker/foreign-blocker-status.js';
 import { HERMES_POLL_MS, readHermesSession } from '../worker/hermes-session.js';
+import { hubAttemptDirectory, readHubRecord } from '../worker/hub-attempt.js';
 import { observationVerifyPolicy } from '../worker/merge-candidates.js';
 import {
   evaluateMergeGate,
@@ -1252,7 +1253,7 @@ function beadTimesFor(workspace_key, queue) {
 }
 
 /**
- * @typedef {{ events: import('../worker/bead-timeline.js').TimelineEvent[], log_path: string|null, log_expired: boolean, log_unreadable?: boolean } & Partial<import('../worker/failure-incident-lines.js').FailureIncidents>} BeadTileTimeline
+ * @typedef {{ events: import('../worker/bead-timeline.js').TimelineEvent[], log_path: string|null, log_expired: boolean, log_unreadable?: boolean, hub_stop_reason?: string, recovery_launches?: string } & Partial<import('../worker/failure-incident-lines.js').FailureIncidents>} BeadTileTimeline
  */
 
 /**
@@ -1390,8 +1391,57 @@ export function beadTimelinesFor(workspace_key, queue, repo_operations = null) {
     ) {
       continue;
     }
+    const started_after_finish =
+      typeof attempt.started_at === 'number' &&
+      typeof attempt.finished_at === 'number' &&
+      attempt.started_at > attempt.finished_at;
+    const hub_stop_reason =
+      !started_after_finish &&
+      attempt.transport === 'hub' &&
+      attempt.exec !== 'session' &&
+      ['session_failed:no_result', 'session_ended_unresolved'].includes(
+        attempt.cause
+      )
+        ? readHubRecord(
+            hubAttemptDirectory(workspace_key, attempt.attempt_id),
+            'stop.json',
+            attempt.attempt_id
+          )?.reason
+        : null;
+    const counts = new Map();
+    const recorded = new Set();
+    for (const event of history) {
+      if (
+        event.kind !== 'dispatched' ||
+        !event.attempt_id ||
+        recorded.has(event.attempt_id)
+      ) {
+        continue;
+      }
+      const label =
+        event.detail === 'auto_retry'
+          ? '자동 재시도'
+          : event.detail === 'auto_recovery'
+            ? '자동 복구'
+            : event.detail === 'manual_resume'
+              ? '수동 이어하기'
+              : null;
+      if (label) {
+        recorded.add(event.attempt_id);
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+    }
     out[bead_id] = {
       events,
+      ...(hub_stop_reason === 'no_result' ? { hub_stop_reason } : {}),
+      ...(counts.size
+        ? {
+            recovery_launches: Array.from(
+              counts,
+              ([label, count]) => `${label} ${count}회`
+            ).join(' · ')
+          }
+        : {}),
       log_path,
       log_expired,
       ...(log_unreadable ? { log_unreadable: true } : {}),

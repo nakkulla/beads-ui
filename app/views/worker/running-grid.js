@@ -290,6 +290,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 /**
  * @typedef {Object} FailureTile
  * @property {boolean} [attempt_failure_resume_pending] - The Worker reserved a recorded-session continuation.
+ * @property {boolean} [hub_stop_missing]
+ * @property {string} [recovery_launches]
  * @property {string|null} cause
  * @property {{ reason?: string|null, command?: string|null, summary?: string|null, message?: string|null, resets_at?: number|null }|null} cause_detail
  * @property {string|null} [summary] - 세션의 마지막 오류/보고 한 줄 (UI-5ym8
@@ -591,13 +593,7 @@ function failurePopoverTemplate(failure, now) {
       ? '이어갈 세션 기록이 없습니다. 새 세션을 자동으로 시작하지 않았습니다.'
       : `${base_cause_text} 새 세션을 자동으로 시작하지 않았습니다.`
     : base_cause_text;
-  // 이 실패가 처음이 아니었다는 사실 (UI-5ym8 §8). 재시도 lineage는 같은 원인을
-  // 몇 번 다시 시도했는지만 말한다 — 다른 원인이었다면 그 attempt는 이 lineage에
-  // 속하지 않았을 것이므로, 문장은 "같은 오류"로 고정이다.
-  const retry_history =
-    failure.retry && failure.retry.attempts > 0
-      ? `자동 재시도 ${failure.retry.attempts}회 — 같은 오류`
-      : '';
+  const retry_history = failure.recovery_launches;
   const detail = failure.cause_detail;
   const landing =
     failure.quickfix_lane && failure.quickfix_landing
@@ -827,7 +823,9 @@ function failureCauseText(failure, status) {
   const operation = failure.operation || null;
   const classified =
     status === 'orphaned' ? mappedFailureCategory(failure.cause) : null;
-  const cause_line = failureCauseLine(failure.cause, failure.cause_detail);
+  const cause_line = failure.hub_stop_missing
+    ? '결과 줄이 없어 허브가 창을 닫았습니다.'
+    : failureCauseLine(failure.cause, failure.cause_detail);
   const sentence =
     operation && typeof operation.exit_code === 'number'
       ? scriptExitSentence(operation.kind, operation.exit_code)
@@ -848,9 +846,7 @@ function failureCauseText(failure, status) {
     ? '자동 재시도 1회도 같은 오류'
     : operation?.retry_exhausted
       ? '자동 재시도 1회도 실패'
-      : failure.retry && failure.retry.attempts > 0
-        ? `자동 재시도 ${failure.retry.attempts}회도 같은 오류`
-        : '';
+      : failure.recovery_launches || '';
   const head =
     sentence && summary
       ? `${sentence.endsWith('.') ? sentence : `${sentence}.`} ${summary}`
@@ -1087,10 +1083,7 @@ function failureDetailTemplate(failure, material, now) {
     .join(' · ');
   const log_line = logStateTemplate(failure);
   const detail = failure.cause_detail;
-  const retry_history =
-    failure.retry && failure.retry.attempts > 0
-      ? `자동 재시도 ${failure.retry.attempts}회 — 같은 오류`
-      : '';
+  const retry_history = failure.recovery_launches;
   return html`<div
     class="rtile__failure-pop"
     role="dialog"
@@ -2281,11 +2274,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${failure_tile
+    ${failure && (failure_tile || failure_resume_wait)
       ? failureCauseTemplate(failure, tile.status)
-      : failure_resume_wait
-        ? ''
-        : wait_body_lines.body}${parked || waiting || paused
+      : wait_body_lines.body}${parked || waiting || paused
       ? interactiveProgressLineTemplate(tile.interactive_sessions, now)
       : ''}${external_wait
       ? // 세션 소유 외부 대기 타일 (UI-l48z §4.1): 활동 줄 없이 4a·4b·5 재료와

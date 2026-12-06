@@ -21781,6 +21781,71 @@ describe('scheduler resume (spec §1)', () => {
     });
   });
 
+  test.each(['launch', 'cancel', 'restart'])(
+    'owns the child during parent landing observation (%s)',
+    async (action) => {
+      let enter = () => {};
+      const entered = new Promise((resolve) => {
+        enter = () => resolve(undefined);
+      });
+      let release = () => {};
+      const gate = new Promise((resolve) => {
+        release = () => resolve(undefined);
+      });
+      let held = false;
+      const env = setup({
+        config: { B1: { status: 'open' } },
+        slots: 1,
+        gitRun: ownedWorktreeGit(),
+        probePid: () => ({ alive: false, started_at: null }),
+        resolveBase: async () => {
+          if (
+            !held &&
+            Object.keys(env.store.snapshot(WS).attempts).length > 1
+          ) {
+            held = true;
+            enter();
+            await gate;
+          }
+          return { ok: false, reason: 'unavailable' };
+        }
+      });
+      seedAttempt(env.store, 'r1', resumablePrior());
+      const resume = env.scheduler.resume(WS, 'r1');
+      await entered;
+      const id = Object.keys(env.store.snapshot(WS).attempts).find(
+        (key) => key !== 'r1'
+      );
+      if (!id) {
+        throw new Error('missing resume child');
+      }
+
+      await env.scheduler.reconcile(WS);
+      const status = env.store.snapshot(WS).attempts[id].status;
+      if (action === 'cancel') {
+        env.store.updateAttempt(WS, {
+          attempt_id: id,
+          patch: { status: 'stopped' }
+        });
+      } else if (action === 'restart') {
+        const restarted = setup({
+          config: { B1: { status: 'open' } },
+          store: env.store,
+          verifyOk: false,
+          probePid: () => ({ alive: false, started_at: null })
+        });
+        await restarted.scheduler.reconcile(WS);
+        expect(env.store.snapshot(WS).attempts[id].status).not.toBe('running');
+      }
+      release();
+      const result = await resume;
+
+      expect(status).toBe('running');
+      expect(result.ok).toBe(action === 'launch');
+      expect(env.runner.spawnOrder).toEqual(action === 'launch' ? ['B1'] : []);
+    }
+  );
+
   test('refuses resume when the current Bead snapshot cannot be read', async () => {
     const env = setup({
       config: { B1: { throwOnSnapshotAt: 'all' } },
@@ -46254,27 +46319,34 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
-    test.each([
-      ['성공 · PR #1', 'end_turn', true],
-      ['작업 설명만 남김', 'stop_sequence', false],
-      ['성공 · PR #2', null, true]
-    ])(
-      'current-claude-turn waits through a resumed turn until its final answer %s',
-      async (answer, stop_reason, success) => {
+    test.each(
+      /** @type {Array<[string, string | null, boolean, string]>} */ ([
+        ['성공 · PR #1', 'end_turn', true, 'fresh'],
+        ...['success', 'missing', 'timeout', 'unknown', 'gone'].map(
+          (outcome) => ['작업 설명만 남김', 'stop_sequence', false, outcome]
+        ),
+        ['성공 · PR #2', null, true, 'resume'],
+        ['성공 · 이전 작업', 'end_turn', false, 'unbound-exit']
+      ])
+    )(
+      'current-claude-turn accepts only the work answer (%s, %s, %s, %s)',
+      async (answer, stop_reason, success, outcome) => {
         vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
         try {
           const file = path.join(tmp_state, 'resume.jsonl');
           let last_event_at = 1100;
           /**
            * @param {string} type
-           * @param {object} message
+           * @param {{content: unknown, stop_reason?: unknown, model?: string}} message
+           * @param {boolean} [is_meta]
            */
-          function append(type, message) {
+          function append(type, message, is_meta = false) {
             last_event_at += 100;
             fs.appendFileSync(
               file,
               JSON.stringify({
                 type,
+                isMeta: is_meta,
                 timestamp: new Date(last_event_at).toISOString(),
                 message: { role: type, ...message }
               }) + '\n'
@@ -46301,6 +46373,24 @@ describe('session lane (UI-lbm5)', () => {
             bead_id: 'S1',
             pane_id: env.panes.rows[0].pane
           });
+          const launch = env.launchInput();
+          const task_prompt = launch.commandArgs.at(-1);
+          const session_id = env.laneAttempt('S1').session_id;
+          if (outcome === 'resume') {
+            append('user', { content: task_prompt });
+            append('assistant', {
+              content: '성공 · 이전 시도',
+              stop_reason: 'end_turn'
+            });
+          }
+          writeHubRecord(dir, 'turn.json', {
+            attempt_id,
+            task_prompt: launch.runner_settings.task_prompt,
+            session_id,
+            offset: fs.existsSync(file) ? fs.statSync(file).size : 0,
+            launched_at: 1000
+          });
+          env.panes.rows[0].agent_running = '';
           append('assistant', {
             content: '이전 턴 종료',
             stop_reason: 'stop_sequence'
@@ -46308,7 +46398,34 @@ describe('session lane (UI-lbm5)', () => {
           await env.scheduler.reconcileInteractiveSessions(WS);
           env.panes.rows[0].agent_running = '';
           env.clock.at = 2000;
-          append('user', { content: '작업 재개' });
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          if (outcome === 'unbound-exit') {
+            append('assistant', {
+              content: answer,
+              stop_reason: 'end_turn',
+              model: '<synthetic>'
+            });
+            writeHubRecord(dir, 'exit.json', {
+              attempt_id,
+              code: 0,
+              verdict: {
+                success: true,
+                reason: 'ok',
+                terminal_result: { kind: 'success' },
+                summary: answer
+              }
+            });
+            await env.scheduler.reconcileInteractiveSessions(WS);
+            expect(env.laneAttempt('S1').status).not.toBe('done');
+            expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
+            return;
+          }
+          append('user', { content: task_prompt });
+          append('assistant', {
+            content: '성공 · 합성 응답',
+            model: '<synthetic>',
+            stop_reason: 'end_turn'
+          });
 
           await env.scheduler.reconcileInteractiveSessions(WS);
           expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
@@ -46325,7 +46442,13 @@ describe('session lane (UI-lbm5)', () => {
           await env.scheduler.reconcileInteractiveSessions(WS);
           expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
           append('user', {
-            content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 't1',
+                content: 'x'.repeat(70000)
+              }
+            ]
           });
           append('assistant', {
             content: [{ type: 'text', text: '성공 · 중간 진행' }],
@@ -46346,23 +46469,138 @@ describe('session lane (UI-lbm5)', () => {
           await env.scheduler.reconcileInteractiveSessions(WS);
 
           expect(readHubRecord(dir, 'stop.json', attempt_id)).toEqual(
-            success ? { attempt_id } : { attempt_id, reason: 'no_result' }
+            success ? { attempt_id } : null
           );
           expect(
             Boolean(
               readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
             )
           ).toBe(success);
+          if (!success) {
+            const settings = JSON.parse(
+              launch.commandArgs[launch.commandArgs.indexOf('--settings') + 1]
+            );
+            const command = settings.hooks.Stop[0].hooks[0].command;
+            expect(settings.hooks.PreToolUse).toHaveLength(1);
+            const invoke = () =>
+              spawnSync('/bin/sh', ['-c', command], {
+                input: JSON.stringify({
+                  hook_event_name: 'Stop',
+                  transcript_path: file,
+                  session_id,
+                  last_assistant_message: answer
+                }),
+                env: {
+                  ...process.env,
+                  HERDR_PANE_ID: env.panes.rows[0].pane,
+                  BDUI_ATTEMPT_ID: attempt_id
+                },
+                encoding: 'utf8'
+              });
+            if (outcome === 'gone') {
+              writeHubRecord(dir, 'exit.json', { attempt_id, code: 143 });
+              await env.scheduler.reconcileInteractiveSessions(WS);
+              expect(env.laneAttempt('S1').cause).toBe(
+                'result_correction_failed'
+              );
+              return;
+            }
+            const first = invoke();
+            expect(first.status).toBe(0);
+            const decision = JSON.parse(first.stdout);
+            expect(decision).toEqual({
+              decision: 'block',
+              reason: '작업 상태에 맞는 결과 줄로 마무리해 주세요'
+            });
+            expect(invoke().stdout.trim()).toBe('');
+            if (outcome !== 'unknown') {
+              append(
+                'user',
+                { content: 'Stop hook feedback:\n' + decision.reason },
+                true
+              );
+            }
+            if (outcome === 'success' || outcome === 'missing') {
+              append('assistant', {
+                content: outcome === 'success' ? '성공 · PR #3' : '작업 마침',
+                stop_reason: 'end_turn'
+              });
+            }
+            const restarted = laneEnv({
+              config: { S1: {} },
+              extra: {
+                store: env.store,
+                readLastAssistantMessage,
+                resolveSessionFile: () => ({
+                  locality: 'local',
+                  file,
+                  last_event_at
+                })
+              }
+            });
+            restarted.panes.rows = env.panes.rows;
+            restarted.clock.at = Date.now() + 121000;
+            if (outcome === 'timeout') {
+              last_event_at = restarted.clock.at;
+              append('assistant', {
+                content: [{ type: 'tool_use', id: 'follow-up-tool' }],
+                stop_reason: 'tool_use'
+              });
+              restarted.clock.at += 125000;
+              await restarted.scheduler.reconcileInteractiveSessions(WS);
+              expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+              last_event_at = restarted.clock.at;
+              append('user', {
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'follow-up-tool',
+                    content: 'done'
+                  }
+                ]
+              });
+              await restarted.scheduler.reconcileInteractiveSessions(WS);
+              expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+              restarted.clock.at = last_event_at + 120001;
+            }
+            await restarted.scheduler.reconcileInteractiveSessions(WS);
+            if (outcome === 'success') {
+              expect(
+                readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
+              ).toBe(true);
+            } else {
+              const reason =
+                outcome === 'missing'
+                  ? 'result_line_missing_after_correction'
+                  : 'result_correction_' + outcome;
+              expect(readHubRecord(dir, 'stop.json', attempt_id)?.reason).toBe(
+                reason
+              );
+              writeHubRecord(dir, 'exit.json', { attempt_id, code: 143 });
+              await restarted.scheduler.reconcileInteractiveSessions(WS);
+              expect(restarted.laneAttempt('S1')).toMatchObject({
+                status: 'failed',
+                cause: reason
+              });
+              expect(
+                restarted.store.snapshot(WS).attempt_failure_resumes.S1
+                  ?.reservation?.tier
+              ).toBe('individual');
+              expect(
+                readHubRecord(dir, 'release.json', attempt_id)
+              ).toBeTruthy();
+            }
+          }
         } finally {
           vi.unstubAllEnvs();
         }
       }
     );
 
-    test('stops an automatic hub turn without a result once and settles its runner exit', async () => {
+    test('stops an automatic Codex hub turn without a result once and settles its runner exit', async () => {
       vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
       try {
-        const env = laneEnv({ config: { S1: {} } });
+        const env = laneEnv({ config: { S1: { model: 'sol' } } });
         seedQueue(env.store, ['S1']);
         await env.scheduler.tick(WS);
         const { attempt_id } = env.laneAttempt('S1');
@@ -46376,6 +46614,8 @@ describe('session lane (UI-lbm5)', () => {
         env.panes.rows[0].agent_running = '';
         env.clock.at = 2000;
         env.message.value = { text: '작업 설명만 남김', at: 1500 };
+        env.panes.rows[0].session_id = 'codex-thread';
+        await env.scheduler.reconcileInteractiveSessions(WS);
 
         await env.scheduler.reconcileInteractiveSessions(WS);
 
