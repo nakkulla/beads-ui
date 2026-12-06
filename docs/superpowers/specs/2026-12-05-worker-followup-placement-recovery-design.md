@@ -17,8 +17,8 @@ scope:
 
 - 자동 배치 자격을 확인하는 주체는 후속을 만든 세션 또는 인수한 세션이다. 선행 스펙 미발행 시 인계를 미룬다 — dotfiles workflow 스킬 `references/execution-lane-placement.md:32`.
 - HTTP 배치 요청에는 저장소·후속 ID·판단 당시 큐 버전이 있고 레인과 위치를 지정할 수 있다. 처리 코드는 배치 자격 검사와 실제 자리 확인을 공유한다 — `server/routes/worker-queue.js:229`, `server/worker/queue-place.js:5`.
-- 배치 함수를 같은 ID로 두 번 부르면 기존 자리에서 꺼내 다시 넣을 수 있다 — `server/worker/queue-store.js:9727`. 머지 후 수리 경로에는 기존 대기·실행·완료 기록부터 확인하는 선례가 있다 — `server/worker/repo-operation-coordinator.js:1531`.
-- Worker가 추천 위치를 자동 선택하는 것은 현행 결정의 범위를 벗어난다 — `docs/adr/UI-fjfeu-placement-recommend-rest-and-demand.md:5`.
+- 배치 함수를 같은 ID로 두 번 부르면 기존 자리에서 꺼내 다시 넣을 수 있다 — `server/worker/queue-store.js:9785`. 머지 후 수리 경로에는 기존 대기·실행·완료 기록부터 확인하는 선례가 있다 — `server/worker/repo-operation-coordinator.js:1531`.
+- Worker가 추천 위치를 자동 선택하는 것은 현행 결정의 범위를 벗어난다 — `docs/adr/UI-gkv3x-queue-append-and-replan.md:1444`.
 
 ## 배치 요청과 복구
 
@@ -68,5 +68,5 @@ UI-slzta는 agy 한도와 계정 전환 뒤 같은 리뷰를 재개한다. UI-v3
 배치 수락은 `server/worker/queue-place.js`, 요청 수명과 원자적 변경은 `server/worker/queue-store.js`, 재점검은 `server/worker/scheduler.js`, 표시 위치는 카드 문법 §5.1이 소유한다. 요청을 보낸 세션과 재시작된 Worker 및 두 탭이 같은 취소·소비 의미를 공유해야 하므로 단일 모듈 주석으로 이 결정을 보존할 수 없다.
 
 - 전제: ADR UI-jlov — 자동 배치 자격은 dotfiles 계약이 정하며 Worker는 제출된 요청을 처리한다.
-- 전제: ADR UI-fjfeu — 복구는 제출된 자리만 사용하며 새로운 추천 자리를 선택하지 않는다.
+- 전제: ADR UI-gkv3x — 복구는 제출된 자리만 사용하며 새로운 추천 자리를 선택하지 않는다.
 - 같은 저장소의 후속 배치 요청은 큐가 영속 보존하고 소비한다. 요청 유실·사용자 제거 뒤 재삽입을 함께 막아야 하고, 세션 재개에만 맡기는 대안은 부모가 돌아오지 않는 경우를 놓친다. HTTP 요청, 큐 보관, 스케줄러, 사용자 상태 표시가 이 결정에 의존하며 재시작 후에도 같은 의미를 유지해야 한다. `summary`: "Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다." → ADR
