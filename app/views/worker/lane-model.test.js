@@ -6383,6 +6383,20 @@ describe('lane model candidate eligibility (UI-4tud §4.2)', () => {
     expect(lanes.queue[0].reason).toBe('');
   });
 
+  test('names the previous window cleanup on the queue row', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          queue: [{ bead_id: 'A-1' }],
+          admission: { 'A-1': { reason: 'prior_window_active', at: 1 } }
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.queue[0].reason).toBe('이전 창 정리 대기');
+  });
+
   test('keeps only the open admission blockers on the queue row chips', () => {
     const lanes = buildLanes(
       [

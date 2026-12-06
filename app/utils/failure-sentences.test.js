@@ -169,6 +169,16 @@ test('gives the last known segment sentence of a composite cause', () => {
   );
 });
 
+test.each(['prior_window_active', 'session_launch_failed:prior_window_active'])(
+  'explains the previous window in a %s failure record',
+  (code) => {
+    const sentence = failureCauseSentence(code);
+
+    expect(sentence).toContain('이전 실행 창');
+    expect(failureSummaryWords(code)).toContain('이전 실행 창');
+  }
+);
+
 test('gives the default sentence for a cause no dictionary knows', () => {
   expect(failureCauseSentence('quickfix_landing_failed:mystery_token')).toBe(
     UNKNOWN_FAILURE_TEXT

@@ -2367,6 +2367,9 @@ function admissionBadge(admission, bead_id, now) {
     return '';
   }
   const reason = typeof record.reason === 'string' ? record.reason : '';
+  if (reason === 'prior_window_active') {
+    return '이전 창 정리 대기';
+  }
   // 유예는 거절이 아니라 곧 스스로 풀리는 진단이므로 `⛔` danger 뱃지를 달지
   // 않는다 (UI-q1tg §3.3). 표시는 남은 초를 세는 `⏳` 칩이 소유하고 그 판정은 이
   // 레코드가 아니라 `added_at`이므로, 만료된 레코드가 남아도 행에 `0초`가 서지

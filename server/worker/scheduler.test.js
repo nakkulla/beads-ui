@@ -43402,6 +43402,117 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     );
   });
 
+  test('waits for the previous window before continuing a worktree with a different HEAD', async () => {
+    const launcher = {
+      listPanesExtended: vi.fn(async () => ({ ok: true, rows: [] })),
+      paneAlive: vi.fn(async () => 'dead'),
+      killWindow: vi.fn()
+    };
+    const env = returnEnv({ slots: 2, interactiveLauncher: launcher });
+    seedPrior(
+      env,
+      waitingPrior({
+        head_oid: 'd'.repeat(40),
+        transport: 'hub',
+        hub_phase: 'closing'
+      })
+    );
+    const dir = hubAttemptDirectory(WS, 'prior');
+    fs.mkdirSync(dir, { recursive: true });
+    writeHubRecord(dir, 'owner.json', {
+      attempt_id: 'prior',
+      bead_id: 'S1',
+      pane_id: 'w1:p7'
+    });
+    writeHubRecord(dir, 'exit.json', { attempt_id: 'prior', code: 0 });
+    env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+
+    await env.scheduler.tick(WS);
+    await env.scheduler.tick(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    const waiting = env.store.snapshot(WS);
+    expect(waiting.admission.S1?.reason).toBe('prior_window_active');
+    expect(Object.keys(waiting.attempts)).toEqual(['prior']);
+    expect(waiting.attempts.prior.hub_phase).toBe('closing');
+    expect(env.worktree.removeIfDiscardable).not.toHaveBeenCalled();
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+    expect(launcher.killWindow).not.toHaveBeenCalled();
+
+    writeHubRecord(dir, 'released.json', { attempt_id: 'prior' });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+    expect(env.store.snapshot(WS).admission.S1).toBeUndefined();
+    await env.scheduler.tick(WS);
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('defers a continuation when a previous window is found at launch', async () => {
+    let reveal_owner = true;
+    const env = returnEnv(
+      { slots: 2 },
+      {
+        onSet(/** @type {{ key: string }} */ { key }) {
+          if (reveal_owner && key === 'workflow_mode') {
+            reveal_owner = false;
+            env.store.updateAttempt(WS, {
+              attempt_id: 'prior',
+              patch: { hub_phase: 'closing' }
+            });
+          }
+        }
+      }
+    );
+    seedPrior(
+      env,
+      waitingPrior({
+        head_oid: 'd'.repeat(40),
+        transport: 'hub',
+        hub_phase: 'closed'
+      })
+    );
+    env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+
+    await env.scheduler.tick(WS);
+
+    const waiting = env.store.snapshot(WS);
+    expect(waiting.admission.S1?.reason).toBe('prior_window_active');
+    expect(Object.keys(waiting.attempts)).toEqual(['prior']);
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+
+    env.store.updateAttempt(WS, {
+      attempt_id: 'prior',
+      patch: { hub_phase: 'closed' }
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('leaves a cancelled continuation stopped after the previous window closes', async () => {
+    const env = returnEnv();
+    seedPrior(env, waitingPrior({ transport: 'hub', hub_phase: 'closing' }));
+    env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.S1?.reason).toBe(
+      'prior_window_active'
+    );
+
+    env.store.dropFromQueue(WS, { bead_id: 'S1' });
+    env.store.updateAttempt(WS, {
+      attempt_id: 'prior',
+      patch: { hub_phase: 'closed' }
+    });
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual(['prior']);
+  });
+
   describe('judgePrerequisiteWait records the worktree HEAD (D3)', () => {
     /**
      * A git seam that answers the bead branch tip, so the dispatch records a

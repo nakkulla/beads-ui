@@ -36,6 +36,8 @@ export const FAILURE_SENTENCES = Object.freeze({
   condition_wait:
     '배포 스크립트가 외부 조건이 맞지 않아 거부했습니다 — Worker가 정해진 간격으로 다시 확인합니다.',
   interrupted_without_terminal_exit: '작업이 종료 기록 없이 중단됐습니다.',
+  prior_window_active:
+    '이전 실행 창이 아직 정리 중이어서 새 실행을 시작하지 못했습니다.',
   manual_target_missing:
     '수동 배포 기록에 핀된 대상 SHA가 없어 실행하지 않았습니다.',
   // Cleanup step 1 (base 포함 확인). This step runs before any repo operation

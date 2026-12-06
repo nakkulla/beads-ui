@@ -11813,6 +11813,32 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Roll back a launch reservation that never gained a process, window, or
+     * Worker claim. Leave the queue row and its preceding attempt intact.
+     *
+     * @param {string} workspace
+     * @param {string} attempt_id
+     * @returns {QueueOpResult}
+     */
+    rollbackUnstartedAttempt(workspace, attempt_id) {
+      return applyUnconditional(workspace, (next) => {
+        const attempt = next.attempts[attempt_id];
+        if (
+          !attempt ||
+          attempt.status !== 'running' ||
+          attempt.started_at !== null ||
+          attempt.worker_claim === 'written' ||
+          hubWindowPending(attempt) ||
+          hasFailureResumeLaunchEvidence(next, attempt_id)
+        ) {
+          return false;
+        }
+        delete next.attempts[attempt_id];
+        return true;
+      });
+    },
+
+    /**
      * Prerecord, adopt, or settle ONE `review_session` attempt (UI-d7fy §5).
      * The three moments share this method because they are the
      * same idempotent write from different points in the same lifecycle, and

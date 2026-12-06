@@ -685,6 +685,8 @@ const TERMINAL_ATTEMPT_STATUSES = new Set([
   'waiting'
 ]);
 
+const PRIOR_WINDOW_ACTIVE = 'prior_window_active';
+
 /**
  * Attempt kinds whose LIFECYCLE this engine owns (review-session lifecycle
  * spec §3.1). A `retired_kind` record is a lane removal's tombstone with no
@@ -4435,6 +4437,20 @@ export function createScheduler(deps) {
     claimed.delete(bead_id);
     dispatch_refused.add(bead_id);
     requestRescan();
+  }
+
+  /**
+   * Leave the queued continuation eligible for the window-release tick.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   */
+  function waitForPriorWindow(workspace, bead_id) {
+    if (waitingEntryOf(deps.store.snapshot(workspace), bead_id)) {
+      recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+      requestRescan();
+    }
+    claimed.delete(bead_id);
   }
 
   /**
@@ -18567,6 +18583,14 @@ export function createScheduler(deps) {
       // `serial_lane_id` snapshot must match the lane the launch actually
       // consumed.
       const dispatch_snapshot = deps.store.snapshot(workspace);
+      const defer_prior_window =
+        retry_context === null &&
+        waitingEntryOf(dispatch_snapshot, bead_id) !== null;
+      if (defer_prior_window && hubOwner(dispatch_snapshot, bead_id)) {
+        reservation?.release();
+        refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+        return;
+      }
       const waiting = latestImplementationAttempt(dispatch_snapshot, bead_id);
       if (
         isPrerequisiteWaitAttempt(waiting) &&
@@ -18575,9 +18599,12 @@ export function createScheduler(deps) {
         reservation?.release();
         const result = await resume(workspace, waiting.attempt_id, {
           preclaimed: true,
+          defer_prior_window,
           continuation: 'prior_attempt'
         });
-        if (!result.ok) {
+        if (result.reason === PRIOR_WINDOW_ACTIVE) {
+          waitForPriorWindow(workspace, bead_id);
+        } else if (!result.ok) {
           refuseDispatch(
             workspace,
             bead_id,
@@ -19081,7 +19108,16 @@ export function createScheduler(deps) {
         await abortPreparedLaunch(null);
         return;
       }
-      const final_head = serialHeadOf(deps.store.snapshot(workspace), bead_id);
+      const final_queue = deps.store.snapshot(workspace);
+      if (defer_prior_window && hubOwner(final_queue, bead_id)) {
+        // The old window still owns the worktree, including when it appeared
+        // during preparation. Only the new launch's hook belongs to us.
+        reservation.release();
+        removeGuardHook(workspace, attempt_id);
+        refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+        return;
+      }
+      const final_head = serialHeadOf(final_queue, bead_id);
       if (!final_head.ok || !final_snap.ready || final_snap.blocked) {
         await abortPreparedLaunch(
           final_head.ok ? 'serial_lane_not_head' : final_head.reason
@@ -19283,6 +19319,7 @@ export function createScheduler(deps) {
         runner_name,
         attempt_facts,
         session_lane,
+        defer_prior_window: defer_prior_window && stale_context !== null,
         model: exec.orchestration_model ?? null,
         effort: exec.orchestration_effort ?? null,
         speed: exec.orchestration_speed ?? 'default',
@@ -19956,6 +19993,7 @@ export function createScheduler(deps) {
           ? { external_wait: retry_options.external_wait }
           : {})
       });
+    const defer_prior_window = !continue_dispatch && !retry_options.retry;
     for (let pass = Number(rechecked); pass < 2; pass++) {
       const owner_reason = await staleWorkOwnerReason(
         workspace,
@@ -19964,11 +20002,19 @@ export function createScheduler(deps) {
         residue.identity,
         owner_observed
       );
+      if (
+        defer_prior_window &&
+        hubOwner(deps.store.snapshot(workspace), bead_id)
+      ) {
+        refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+        return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+      }
       if (owner_reason) {
         failure = owner_reason;
       } else if (residue.can_resume && resume_attempt) {
         const result = await resume(workspace, resume_attempt.attempt_id, {
           preclaimed: true,
+          defer_prior_window,
           ...(retry_options.retry ? { retry: retry_options.retry } : {})
         });
         if (result.ok) {
@@ -19976,6 +20022,10 @@ export function createScheduler(deps) {
           return result;
         }
         const reason = result.reason || 'resume_failed';
+        if (defer_prior_window && reason === PRIOR_WINDOW_ACTIVE) {
+          waitForPriorWindow(workspace, bead_id);
+          return { ok: false, reason };
+        }
         if (
           !isPrerequisiteWaitAttempt(resume_attempt) ||
           !PREREQUISITE_RESUME_REFUSALS.has(reason)
@@ -20373,9 +20423,14 @@ export function createScheduler(deps) {
     }
     const current_owner = hubOwner(deps.store.snapshot(workspace), bead_id);
     if (current_owner) {
-      return current_owner.attempt_id === attempt_id
-        ? { ok: true }
-        : refuse('prior_window_active');
+      if (current_owner.attempt_id === attempt_id) {
+        return { ok: true };
+      }
+      if (input.defer_prior_window) {
+        await finalizeLaunchRefusal(input, PRIOR_WINDOW_ACTIVE, false);
+        return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+      }
+      return refuse(PRIOR_WINDOW_ACTIVE);
     }
     const started_at = now();
     const facts = {
@@ -20697,6 +20752,7 @@ export function createScheduler(deps) {
    *   verify_worktree?: boolean,
    *   before_spawn?: () => Promise<string|null>,
    *   before_spawn_sync?: () => string|null,
+   *   defer_prior_window?: boolean,
    *   failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation,
    *   initial_head_oid?: string,
    *   disposition?: string|null,
@@ -20727,8 +20783,8 @@ export function createScheduler(deps) {
       if (existing.attempt_id === input.attempt_id) {
         return { ok: true };
       }
-      await finalizeLaunchRefusal(input, 'prior_window_active', false);
-      return { ok: false, reason: 'prior_window_active' };
+      await finalizeLaunchRefusal(input, PRIOR_WINDOW_ACTIVE, false);
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
     }
     if (input.session_lane === true) {
       return launchSessionLane(input);
@@ -21542,6 +21598,8 @@ export function createScheduler(deps) {
     dismissed,
     cause_detail = null
   ) {
+    const window_wait =
+      input.defer_prior_window === true && cause === PRIOR_WINDOW_ACTIVE;
     removeGuardHook(input.workspace, input.attempt_id);
     usage_receipts.removeEmptyUsageReceiptInbox(
       input.workspace,
@@ -21571,6 +21629,7 @@ export function createScheduler(deps) {
     // environment retry for a bead that is only waiting on a receipt, and
     // then the review path would write its own settlement over that record.
     if (
+      !window_wait &&
       !input.failure_resume &&
       !childLaunchCancelled(input.workspace, input.attempt_id) &&
       !reviewSessionOf(input.workspace, input.attempt_id)
@@ -21607,7 +21666,15 @@ export function createScheduler(deps) {
         attempt_id: input.attempt_id
       });
     }
-    claimed.delete(input.bead_id);
+    if (window_wait) {
+      const { workspace, attempt_id, bead_id } = input;
+      if (!childLaunchCancelled(workspace, attempt_id)) {
+        deps.store.rollbackUnstartedAttempt(workspace, attempt_id);
+      }
+      waitForPriorWindow(workspace, bead_id);
+    } else {
+      claimed.delete(input.bead_id);
+    }
     notifyChanged(input.workspace);
   }
 
@@ -22841,7 +22908,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -22979,6 +23046,9 @@ export function createScheduler(deps) {
     }
     const bead_id = prior.bead_id;
     const repo = typeof prior.repo === 'string' ? prior.repo : '';
+    if (continuation.defer_prior_window && hubOwner(q, bead_id)) {
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     // Which resume a failed quick_fix landing gets is decided by the FAILURE
     // REASON, never by the settlement cursor (UI-8h1x §3.2). The same cursor
     // carries opposite-natured failures — `base_containment` holds both
@@ -23415,6 +23485,7 @@ export function createScheduler(deps) {
       continuation: continuation.continuation,
       decision_token: continuation.decision_token,
       retry: continuation.retry,
+      defer_prior_window: continuation.defer_prior_window,
       manual_resume: continuation.job_retry_authorized === true,
       provider_auto_resume: continuation.provider_auto_resume === true,
       provider_receipt_resume: continuation.provider_receipt_resume === true,
@@ -26255,6 +26326,13 @@ export function createScheduler(deps) {
       serial_lease.release();
       return { ok: false, reason: 'bead_running' };
     }
+    if (
+      options.defer_prior_window &&
+      hubOwner(deps.store.snapshot(workspace), bead_id)
+    ) {
+      serial_lease.release();
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     // The baseline and revalidation reads above await, so a bundle placement
     // may have bound this lineage to a lane since the acquire: re-read
     // synchronously and revalidate the held reservation with the lane the
@@ -26691,6 +26769,7 @@ export function createScheduler(deps) {
         prompt
       },
       verify_worktree: true,
+      defer_prior_window: options.defer_prior_window,
       ...(failure_resume
         ? {
             failure_resume,
@@ -29244,6 +29323,15 @@ export function createScheduler(deps) {
     // what the cap limits, so a bead in both sets is never counted twice.
     const occupied = occupiedBeadIds(q);
     let free = slotsOf(q) - occupied.size;
+    const closing_windows = new Set(
+      Object.values(q.attempts)
+        .filter(
+          (attempt) =>
+            TERMINAL_ATTEMPT_STATUSES.has(attempt.status) &&
+            hubWindowPending(attempt)
+        )
+        .map((attempt) => attempt.bead_id)
+    );
     // Parallel entries keep their ordinary order. An unoccupied serial lane
     // contributes only its head; any head refusal stops that lane for the pass.
     const lane_occupancy = activeLaneLineages(q);
@@ -29284,8 +29372,12 @@ export function createScheduler(deps) {
       if (targets !== null && !targets.has(entry.bead_id)) {
         continue;
       }
+      if (closing_windows.has(entry.bead_id)) {
+        recordSkipReason(workspace, entry.bead_id, PRIOR_WINDOW_ACTIVE);
+        continue;
+      }
       if (free <= 0) {
-        break;
+        continue;
       }
       const lane_id = entry.serial_lane_id;
       if (lane_id !== null && stopped_serial_lanes.has(lane_id)) {
