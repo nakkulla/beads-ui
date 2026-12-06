@@ -11,9 +11,9 @@ UI-dse1u는 dotfiles-pwc3u의 승인된 설계를 beads-ui에 적용한다. 원 
 
 ## 검증된 전제
 
-- 실제 의존 증거로 대상을 판정해도 열린 이슈의 경로가 spec_backed가 아니면 후보에서 빠진다 — server/worker/spec-authoring.js:103–123.
-- 큐에 있거나 실행 중인 대상은 자동 기동 대상에서 빠진다 — server/worker/spec-authoring.js:125–131.
-- 기동 시 대상 자료와 자동 여부를 선행 대화 진입 글에 넘긴다 — server/worker/spec-authoring.js:557.
+- 실제 의존 증거로 대상을 판정해도 열린 이슈의 경로가 spec_backed가 아니면 후보에서 빠진다 — server/worker/spec-authoring.js:104–124.
+- 큐에 있거나 실행 중인 대상은 자동 기동 대상에서 빠진다 — server/worker/spec-authoring.js:126–132.
+- 기동 시 대상 자료와 자동 여부를 선행 대화 진입 글에 넘긴다 — server/worker/spec-authoring.js:560.
 
 ## 수용 기준
 
