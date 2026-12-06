@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
   createLimitPolicySettingsStore,
+  departureStateOf,
   departuresOf,
   isLimitPolicySnapshot,
   limitPolicyStateOf
@@ -97,6 +98,31 @@ describe('departure records on a snapshot (UI-32oq §4.4)', () => {
       departures: { claude: RECORD, codex: null }
     });
   });
+
+  test.each([
+    ['a valid record', { departures: { claude: RECORD } }, RECORD],
+    ['an explicit null', { departures: { claude: null } }, null],
+    ['an absent departures object', {}, undefined],
+    ['an absent runner key', { departures: { codex: null } }, undefined],
+    [
+      'a malformed record',
+      { departures: { claude: { ...RECORD, until: 'later' } } },
+      undefined
+    ]
+  ])(
+    'preserves the state of %s across normalization',
+    (_name, fields, expected) => {
+      const payload = /** @type {any} */ ({
+        revision: 2,
+        runners: { claude: ENTRY, codex: ENTRY },
+        ...fields
+      });
+
+      const departure = departureStateOf(limitPolicyStateOf(payload), 'claude');
+
+      expect(departure).toEqual(expected);
+    }
+  );
 
   test('reads a snapshot without records as no record', () => {
     const payload = { revision: 2, runners: { claude: ENTRY, codex: ENTRY } };

@@ -2788,7 +2788,11 @@ describe('createExecutionPane active-login lines (UI-32oq §4.4)', () => {
     store.set({
       revision: 1,
       runners: {
-        claude: { ...entry, auto_switch: claude_on },
+        claude: {
+          ...entry,
+          auto_switch: claude_on,
+          default_account: 'a@example.com'
+        },
         codex: entry
       },
       departures: departures ?? { claude: null, codex: null }
@@ -2989,7 +2993,64 @@ describe('createExecutionPane active-login lines (UI-32oq §4.4)', () => {
     expect(
       root.querySelector('[data-account-login-text]')?.textContent?.trim()
     ).toBe(
-      '활성 로그인: Claude b@example.com (default a@example.com 리셋 14:05 뒤 복귀) · Codex c@example.com · agy main@gmail.test'
+      '활성 로그인: Claude b@example.com (자동 전환 · 14:05 이후 기본 계정 a@example.com의 사용량 회복을 확인하면 복귀) · Codex c@example.com · agy main@gmail.test'
+    );
+  });
+
+  test('reconciles the return hint after the store triggers a new catalog read', async () => {
+    const loaded = {
+      ok: true,
+      json: async () => ({
+        accounts: [
+          { key: 'b@example.com', email: 'b@example.com', active: true }
+        ]
+      })
+    };
+    /** @type {Array<() => void>} */
+    const pending = [];
+    const next_read = new Promise((resolve) => {
+      pending.push(() => resolve(loaded));
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(loaded)
+        .mockResolvedValueOnce(loaded)
+        .mockResolvedValueOnce(loaded)
+        .mockReturnValue(next_read)
+    );
+    const record = {
+      default_account: 'a@example.com',
+      to_account: 'b@example.com',
+      until: null
+    };
+    const store = settingsStore(true, { claude: record, codex: null });
+    const { root, pane } = mount({
+      section: 'account',
+      limitPolicySettingsStore: store
+    });
+    const statusText = () =>
+      root.querySelector('[data-account-login-text]')?.textContent?.trim();
+    await pane.load();
+
+    store.set({
+      .../** @type {any} */ (store.get()),
+      departures: {
+        claude: {
+          ...record,
+          until: new Date(2099, 10, 10, 14, 5).toISOString()
+        },
+        codex: null
+      }
+    });
+
+    expect(statusText()).not.toContain('복귀');
+    pending[0]();
+    await vi.waitFor(() =>
+      expect(statusText()).toContain(
+        'Claude b@example.com (자동 전환 · 14:05 이후 기본 계정 a@example.com의 사용량 회복을 확인하면 복귀)'
+      )
     );
   });
 

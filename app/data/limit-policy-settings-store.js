@@ -10,8 +10,8 @@
  *
  * Every snapshot also carries the read-only active-login departure records
  * (UI-32oq §4.4 status lines). They are not settings: no write names them and
- * they move no `revision`. A snapshot without them, or a malformed record,
- * reads as no record (fail-quiet).
+ * they move no `revision`. An absent key represents an unreadable record;
+ * an explicit null represents an empty one.
  *
  * @typedef {'claude'|'codex'} LimitPolicyRunner
  * @typedef {Object} LimitPolicyEntry
@@ -27,7 +27,7 @@
  * @typedef {Object} LimitPolicySettingsState
  * @property {number} revision
  * @property {Record<LimitPolicyRunner, LimitPolicyEntry> & {agy?: LimitPolicyEntry}} runners
- * @property {DepartureRecords} [departures]
+ * @property {Partial<DepartureRecords>} [departures]
  */
 import { parseDepartureRecord } from '../utils/active-login-return.js';
 
@@ -98,15 +98,31 @@ export function isLimitPolicySnapshot(payload) {
  * @returns {DepartureRecords}
  */
 export function departuresOf(payload) {
-  const raw =
+  return {
+    claude: departureStateOf(payload, 'claude') ?? null,
+    codex: departureStateOf(payload, 'codex') ?? null
+  };
+}
+
+/**
+ * @param {unknown} payload
+ * @param {LimitPolicyRunner} runner
+ * @returns {DepartureRecord|null|undefined}
+ */
+export function departureStateOf(payload, runner) {
+  const records =
     !!payload && typeof payload === 'object'
       ? /** @type {any} */ (payload).departures
-      : null;
-  const records = !!raw && typeof raw === 'object' ? raw : {};
-  return {
-    claude: parseDepartureRecord(records.claude),
-    codex: parseDepartureRecord(records.codex)
-  };
+      : undefined;
+  if (
+    !records ||
+    typeof records !== 'object' ||
+    !Object.hasOwn(records, runner)
+  ) {
+    return undefined;
+  }
+  const raw = records[runner];
+  return raw === null ? null : (parseDepartureRecord(raw) ?? undefined);
 }
 
 /**
@@ -117,6 +133,8 @@ export function departuresOf(payload) {
  * @returns {LimitPolicySettingsState}
  */
 export function limitPolicyStateOf(payload) {
+  const claude = departureStateOf(payload, 'claude');
+  const codex = departureStateOf(payload, 'codex');
   return {
     revision: payload.revision,
     runners: {
@@ -130,6 +148,9 @@ export function limitPolicyStateOf(payload) {
         candidate_order: 'listed'
       }
     },
-    departures: departuresOf(payload)
+    departures: {
+      ...(claude === undefined ? {} : { claude }),
+      ...(codex === undefined ? {} : { codex })
+    }
   };
 }

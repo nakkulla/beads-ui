@@ -13,7 +13,7 @@ const UNTIL = new Date(2026, 10, 10, 14, 5).toISOString();
 const CLAUDE = {
   accounts: [
     { key: 'a@example.com', email: 'a@example.com', alias: 'main' },
-    { key: 'b@example.com', email: 'b@example.com' }
+    { key: 'b@example.com', email: 'b@example.com', active: true }
   ],
   active: { key: 'b@example.com', email: 'b@example.com' }
 };
@@ -48,23 +48,28 @@ afterEach(() => {
 });
 
 describe('active-login status wording (UI-32oq §4.4)', () => {
-  test('names the active login alone without a departure record', () => {
+  test('names the active login alone without settings', () => {
     const text = runnerStatusText('Claude', CLAUDE, null);
 
     expect(text).toBe('Claude 활성 로그인 b@example.com');
   });
 
-  test('adds the default and its reset clock while a record stands', () => {
+  test('shares the matching departure hint across both summaries', () => {
     const record = {
       default_account: 'a@example.com',
       to_account: 'b@example.com',
       until: UNTIL
     };
 
-    const text = runnerStatusText('Claude', CLAUDE, record);
+    const state = storeWith({ claude: record, codex: null }).get();
+
+    const text = runnerStatusText('Claude', CLAUDE, state, 'claude');
 
     expect(text).toBe(
-      'Claude 활성 로그인 b@example.com · default a@example.com (main) 리셋 14:05 뒤 복귀'
+      'Claude 활성 로그인 b@example.com · 자동 전환 · 14:05 이후 기본 계정 a@example.com (main)의 사용량 회복을 확인하면 복귀'
+    );
+    expect(accountTabStatusText({ claude: CLAUDE, codex: null }, state)).toBe(
+      '활성 로그인: Claude b@example.com (자동 전환 · 14:05 이후 기본 계정 a@example.com (main)의 사용량 회복을 확인하면 복귀) · Codex 확인 불가'
     );
   });
 
@@ -75,10 +80,12 @@ describe('active-login status wording (UI-32oq §4.4)', () => {
       until: null
     };
 
-    const text = runnerStatusText('Claude', CLAUDE, record);
+    const state = storeWith({ claude: record, codex: null }).get();
+
+    const text = runnerStatusText('Claude', CLAUDE, state, 'claude');
 
     expect(text).toBe(
-      'Claude 활성 로그인 b@example.com · default a@example.com (main) 사용량 회복 확인 뒤 복귀'
+      'Claude 활성 로그인 b@example.com · 자동 전환 · 기본 계정 a@example.com (main)의 사용량 회복을 확인하면 복귀'
     );
   });
 
@@ -88,21 +95,23 @@ describe('active-login status wording (UI-32oq §4.4)', () => {
     expect(text).toBe('Codex 활성 로그인 확인 불가');
   });
 
-  test('keeps a default key the list does not hold', () => {
-    const record = { default_account: 'gone', to_account: 'b', until: null };
+  test('hides the return hint for a malformed record', () => {
+    const state = storeWith({
+      claude: {
+        default_account: 'a@example.com',
+        to_account: 'b@example.com',
+        until: 'later'
+      },
+      codex: null
+    }).get();
 
-    const text = runnerStatusText('Codex', null, record);
+    const text = runnerStatusText('Claude', CLAUDE, state, 'claude');
 
-    expect(text).toBe(
-      'Codex 활성 로그인 확인 불가 · default gone 사용량 회복 확인 뒤 복귀'
-    );
+    expect(text).toBe('Claude 활성 로그인 b@example.com');
   });
 
   test('joins both runners on the account tab line', () => {
-    const text = accountTabStatusText(
-      { claude: CLAUDE, codex: null },
-      { claude: null, codex: null }
-    );
+    const text = accountTabStatusText({ claude: CLAUDE, codex: null }, null);
 
     expect(text).toBe('활성 로그인: Claude b@example.com · Codex 확인 불가');
   });
@@ -110,7 +119,7 @@ describe('active-login status wording (UI-32oq §4.4)', () => {
   test('adds the agy login to the account tab line', () => {
     const text = accountTabStatusText(
       { claude: CLAUDE, codex: null, agy: AGY },
-      { claude: null, codex: null }
+      null
     );
 
     expect(text).toBe(
@@ -121,7 +130,7 @@ describe('active-login status wording (UI-32oq §4.4)', () => {
   test('says the agy login is unknown on the account tab line when its list fails', () => {
     const text = accountTabStatusText(
       { claude: CLAUDE, codex: null, agy: null },
-      { claude: null, codex: null }
+      null
     );
 
     expect(text).toBe(
@@ -213,7 +222,7 @@ describe('active-login status lines on 활성 계정 (UI-32oq §4.4)', () => {
     const { host, status } = await mountStatus(store);
 
     expect(lineOf(host, 'claude')).toBe(
-      'Claude 활성 로그인 b@example.com · default a@example.com (main) 리셋 14:05 뒤 복귀'
+      'Claude 활성 로그인 b@example.com · 자동 전환 · 14:05 이후 기본 계정 a@example.com (main)의 사용량 회복을 확인하면 복귀'
     );
     expect(lineOf(host, 'codex')).toBe('Codex 활성 로그인 확인 불가');
     status.destroy();
@@ -283,6 +292,65 @@ describe('active-login status lines on 활성 계정 (UI-32oq §4.4)', () => {
 
     expect(loadCatalog).toHaveBeenCalledTimes(2);
     status.destroy();
+  });
+
+  test('hides the return hint during catalog reload and reconciles with the new account', async () => {
+    const record = {
+      default_account: 'a@example.com',
+      to_account: 'b@example.com',
+      until: null
+    };
+    const store = storeWith({ claude: record, codex: null });
+    const { host, status, loadCatalog } = await mountStatus(store);
+    const active = {
+      key: 'c@example.com',
+      email: 'c@example.com',
+      active: true
+    };
+    const next = {
+      claude: { accounts: [CLAUDE.accounts[0], active], active },
+      codex: null
+    };
+    /** @type {Array<() => void>} */
+    const pending = [];
+    loadCatalog.mockReturnValueOnce(
+      new Promise((resolve) => {
+        pending.push(() => resolve(next));
+      })
+    );
+
+    store.set({
+      .../** @type {any} */ (store.get()),
+      departures: { claude: { ...record, until: UNTIL }, codex: null }
+    });
+
+    expect(lineOf(host, 'claude')).not.toContain('복귀');
+    pending[0]();
+    await vi.waitFor(() =>
+      expect(lineOf(host, 'claude')).toBe('Claude 활성 로그인 c@example.com')
+    );
+    status.destroy();
+  });
+
+  test('opens a fresh line without a previous return hint while the catalog loads', async () => {
+    const record = {
+      default_account: 'a@example.com',
+      to_account: 'b@example.com',
+      until: null
+    };
+    const store = storeWith({ claude: record, codex: null });
+    const { host, status } = await mountStatus(store);
+    status.destroy();
+    const read = new Promise(() => {});
+
+    const reopened = createActiveLoginStatus(host, {
+      limitPolicySettingsStore: store,
+      loadCatalog: () => read
+    });
+    reopened.render();
+
+    expect(lineOf(host, 'claude')).toBe('Claude 활성 로그인 확인 불가');
+    reopened.destroy();
   });
 
   test('keeps the account list when only the settings change', async () => {
