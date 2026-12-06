@@ -1039,6 +1039,52 @@ describe('전체 배치안 explanations', () => {
 });
 
 describe('full plan include on the dotted cards (UI-golv)', () => {
+  /** @param {string} [parent_status] */
+  function withdrawnRetryQueue(parent_status = 'retry_wait') {
+    const withdrawn = { at: 30, from_status: 'retry_wait' };
+    return queueOf({
+      attempts: {
+        parent: {
+          attempt_id: 'parent',
+          bead_id: 'RD-1',
+          status: parent_status,
+          started_at: 10
+        },
+        retry: {
+          attempt_id: 'retry',
+          bead_id: 'RD-1',
+          status: 'paused',
+          cause: 'withdrawn',
+          resumed_from: 'parent',
+          started_at: 20,
+          withdrawn
+        }
+      },
+      withdrawn_beads: { 'RD-1': { attempt_id: 'retry', ...withdrawn } }
+    });
+  }
+
+  test.each(['retry_wait', 'paused'])(
+    'draws a dotted card for a withdrawn child of a %s parent',
+    (parent_status) => {
+      const { mount } = mountView(vi.fn(), withdrawnRetryQueue(parent_status));
+
+      click(mount.querySelector('.worker-plan__open'));
+
+      expect(previewCard(mount, 'RD-1')).not.toBeNull();
+    }
+  );
+
+  test('labels the candidate of a withdrawn retry', () => {
+    const { mount } = mountView(vi.fn(), withdrawnRetryQueue());
+
+    const chip = mount.querySelector(
+      '.worker-card[data-bead-id="RD-1"] [data-chip-key="withdrawn"]'
+    );
+
+    expect(chip?.textContent?.trim()).toBe('⏏ 내려옴');
+  });
+
   test('draws no plan table', () => {
     const { mount } = mountView(vi.fn());
 

@@ -12699,6 +12699,78 @@ describe('worker/queue-store — 배치안 묶음 단일 CAS (UI-blx2 §3.4)', (
     );
   }
 
+  /** @param {string} [parent_status] */
+  function storeWithWithdrawnRetry(parent_status = 'retry_wait') {
+    const store = createQueueStore();
+    seedWaiting(store, 'X', 's1');
+    seedAttempt(store, 'X', {
+      status: parent_status,
+      serial_lane_id: 's1'
+    });
+    seedAttempt(store, 'X', {
+      attempt_id: 'retry-X',
+      resumed_from: 'att-X',
+      status: 'retry_wait',
+      serial_lane_id: 's1'
+    });
+    const result = store.withdrawAttempt(WS, {
+      attempt_id: 'retry-X',
+      from_status: 'retry_wait',
+      at: 90
+    });
+    expect(result.ok).toBe(true);
+    return store;
+  }
+
+  test.each(['retry_wait', 'paused'])(
+    'places a withdrawn child of a %s parent in a bundle',
+    (parent_status) => {
+      const store = storeWithWithdrawnRetry(parent_status);
+
+      const result = submitBundle(store, {
+        steps: [{ bead_id: 'X', index: 0 }]
+      });
+
+      expect(result).toMatchObject({ ok: true });
+      expect(laneIds(result.queue)).toEqual(['X']);
+    }
+  );
+
+  test.each(['retry_wait', 'paused'])(
+    'adds a withdrawn child of a %s parent during a full replan',
+    (parent_status) => {
+      const store = storeWithWithdrawnRetry(parent_status);
+      const before = store.snapshot(WS);
+      const layout = Object.fromEntries([
+        ['parallel', ['X']],
+        ...before.serial_lanes.map((lane) => [lane.id, []])
+      ]);
+
+      const result = store.replan(WS, {
+        expected_revision: before.revision,
+        layout,
+        pins: {},
+        added: ['X']
+      });
+
+      expect(result).toMatchObject({ ok: true });
+      expect(result.queue.queue.map((row) => row.bead_id)).toEqual(['X']);
+    }
+  );
+
+  test('places a withdrawn retry individually', () => {
+    const store = storeWithWithdrawnRetry();
+
+    const result = store.place(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'X',
+      lane: 's1'
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(laneIds(result.queue)).toEqual(['X']);
+  });
+
   test('writes a bind, a move and an add in one revision', () => {
     const store = createQueueStore();
     seedWaiting(store, 'R');

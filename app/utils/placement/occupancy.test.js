@@ -51,6 +51,58 @@ describe('occupancy status sets', () => {
 
 describe('occupancyReader', () => {
   test.each([
+    { parent_status: 'retry_wait', serial_lane_id: null },
+    { parent_status: 'retry_wait', serial_lane_id: 's2' },
+    { parent_status: 'paused', serial_lane_id: null }
+  ])(
+    'frees placement after withdrawing the child of a $parent_status parent with lane stamp $serial_lane_id',
+    ({ parent_status, serial_lane_id }) => {
+      const attempts = history([parent_status, 'paused']);
+      Object.assign(attempts['att-1'], {
+        cause: 'withdrawn',
+        withdrawn: { at: 200, from_status: 'retry_wait' },
+        resumed_from: 'att-0',
+        serial_lane_id
+      });
+
+      const read = occupancyReader({ attempts }, new Map())('X-1');
+
+      expect(read).toMatchObject({
+        occupant: false,
+        bindable: false,
+        held_lane: null
+      });
+    }
+  );
+
+  test.each([
+    ['a separately paused attempt', { attempts: history(['paused']) }],
+    ['a separately running attempt', { attempts: history(['running']) }],
+    ['a PR wait', { attempts: {}, pr_wait: [{ bead_id: 'X-1' }] }],
+    [
+      'a discard in flight',
+      {
+        attempts: {},
+        discard_operations: { x: { bead_id: 'X-1', phase: 'requested' } }
+      }
+    ]
+  ])('keeps %s in place after a withdrawal', (_label, queue) => {
+    const withdrawn = {
+      attempt_id: 'withdrawn',
+      bead_id: 'X-1',
+      status: 'paused',
+      withdrawn: { at: 90 }
+    };
+
+    const read = occupancyReader(
+      { ...queue, attempts: { withdrawn, ...queue.attempts } },
+      new Map()
+    )('X-1');
+
+    expect(read.occupant).toBe(true);
+  });
+
+  test.each([
     [['running']],
     [['paused']],
     [['failed']],
