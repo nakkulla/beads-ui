@@ -1223,6 +1223,7 @@ function computePass(input, retained, omitted) {
           line &&
           CONSTRAINTS.has(line.relation) &&
           line.basis !== 'blocks' &&
+          !alreadyRunning(id, other) &&
           (pin.lane === 'parallel' || pin.lane !== pins[other].lane)
         ) {
           blocked = true;
