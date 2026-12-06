@@ -936,6 +936,29 @@ export function createTranscriptDrawer(mount_element, options = {}) {
           : ''}
       </div>`;
     }
+    if (line.kind === 'compaction') {
+      const is_expanded = expanded.has(idx);
+      return html`<div
+        class="sv__compaction sv__work${is_expanded ? ' sv__work--open' : ''}"
+      >
+        <button
+          type="button"
+          class="op-btn sv__work-sum"
+          aria-expanded=${is_expanded ? 'true' : 'false'}
+          @click=${() => toggleExpand(idx)}
+        >
+          <span class="sv__work-caret" aria-hidden="true"
+            >${is_expanded ? '▾' : '▸'}</span
+          >
+          <span class="sv__work-title">자동 압축</span>
+        </button>
+        ${is_expanded
+          ? html`<div class="sv__work-rows">
+              <pre class="sv__think-expand">${line.text}</pre>
+            </div>`
+          : ''}
+      </div>`;
+    }
     if (line.kind === 'user') {
       // What a person typed (UI-4xzk §5.4). Never through `renderMarkdown` —
       // an instruction is prose, and a stray `#` or `_` is a character, not

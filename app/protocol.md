@@ -1593,7 +1593,7 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
   다시 열지 않는다 (다시 열면 새 snapshot).
 - 두 push payload 모두 `launch_id`를 싣지 않는다.
 
-### session-log 라인의 `user` 종류 (UI-4xzk §5.3)
+### session-log의 사람 입력과 자동 압축 요약 (UI-4xzk §5.3, UI-mmfe8)
 
 세션 transcript에는 attempt 로그에 없는 **사람 입력 턴**이 있다. 파서
 (`app/utils/transcript-lines.js`)는 이를 `DisplayLine.kind === 'user'`로 낸다:
@@ -1601,9 +1601,14 @@ Claude `type: 'user'` 레코드의 `message.content` 텍스트(문자열이거�
 연결)에서 `<system-reminder>…</system-reminder>`를 제거하고 trim한 결과가 비어
 있지 않을 때, 그리고 Codex `item.completed` + `item.type === 'user_message'`일
 때다. `user_message`는 beads-ui가 정의한 확장 항목이며, 서버 어댑터가 rollout의
-`event_msg`/`user_message`를 그 형식으로 투영한다. Worker attempt 로그의 `user`
-레코드는 `tool_result`뿐이라 이 라인이 생기지 않고, `last_activity` overlay에도
-규칙이 더해지지 않는다.
+`event_msg`/`user_message`를 그 형식으로 투영한다. `tool_result`만 담은 Worker
+attempt 로그에는 사람 입력 줄이 생기지 않는다.
+
+Claude가 `type: 'user'` 레코드에 `isCompactSummary: true`를 붙이면, 같은
+방식으로 추출한 텍스트를 `DisplayLine.kind === 'compaction'`으로 낸다. 기록 창은
+각 요약을 도착 순서대로 「자동 압축」 한 줄로 접어 표시하고, 해당 줄을 누르면
+요약 전문을 펼친다. 같은 문구라도 이 표식이 없는 사람 입력은 `user`로 표시한다.
+같은 레코드의 `tool_result`는 도구 실행 줄에 연결한다.
 
 ## Prompt inspection (UI-rxp3 §4/§5)
 

@@ -340,6 +340,32 @@ describe('claude system progress lines (UI-bau6)', () => {
 });
 
 describe('사람 입력 턴 (UI-4xzk §5.3)', () => {
+  test.each([
+    ['string', '앞선 대화의 요약\n남은 작업'],
+    [
+      'text blocks',
+      [
+        { type: 'text', text: '앞선 대화의 요약' },
+        { type: 'text', text: '남은 작업' }
+      ]
+    ]
+  ])(
+    'classifies Claude compaction by its marker with %s',
+    (_shape, content) => {
+      const user = { type: 'user', message: { content } };
+
+      const lines = parseTranscript([
+        user,
+        { ...user, isCompactSummary: true }
+      ]);
+
+      expect(lines).toEqual([
+        { kind: 'user', text: '앞선 대화의 요약\n남은 작업' },
+        { kind: 'compaction', text: '앞선 대화의 요약\n남은 작업' }
+      ]);
+    }
+  );
+
   test('returns a user line for a claude user turn carrying a string', () => {
     const lines = parseTranscript([
       { type: 'user', message: { content: '테스트를 먼저 붙여 줘' } }
@@ -429,6 +455,29 @@ describe('사람 입력 턴 (UI-4xzk §5.3)', () => {
 
     expect(lines.map((line) => line.kind)).toEqual(['tool']);
     expect(lines[0].result).toBe('ok');
+  });
+
+  test('pairs a tool result that shares a Claude compaction record', () => {
+    const lines = parseTranscript([
+      {
+        type: 'assistant',
+        message: {
+          content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }]
+        }
+      },
+      {
+        type: 'user',
+        isCompactSummary: true,
+        message: {
+          content: [
+            { type: 'text', text: '앞선 대화의 요약' },
+            { type: 'tool_result', tool_use_id: 't1', content: '읽기 완료' }
+          ]
+        }
+      }
+    ]);
+
+    expect(lines[0]).toMatchObject({ kind: 'tool', output: '읽기 완료' });
   });
 
   test('returns a user line for the codex user_message extension item', () => {

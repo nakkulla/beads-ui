@@ -1782,6 +1782,48 @@ function drawerOver(attempt, lines) {
   });
 }
 
+test('folds each Claude compaction independently in transcript order', () => {
+  const drawer = drawerOver('att-compaction', [
+    {
+      type: 'user',
+      isCompactSummary: true,
+      message: { content: '첫 번째 요약\n계속할 일' }
+    },
+    assistantText('중간 응답'),
+    {
+      type: 'user',
+      isCompactSummary: true,
+      message: { content: [{ type: 'text', text: '두 번째 요약' }] }
+    }
+  ]);
+
+  drawer.open({ attempt_id: 'att-compaction' });
+
+  const rows = mount.querySelectorAll('.sv__compaction button, .sv__as');
+  expect(
+    Array.from(rows, (row) =>
+      (row.querySelector('.sv__work-title') || row).textContent?.trim()
+    )
+  ).toEqual(['자동 압축', '중간 응답', '자동 압축']);
+  expect(mount.querySelectorAll('.sv__compaction pre')).toHaveLength(0);
+
+  const first = /** @type {HTMLButtonElement} */ (rows[0]);
+  const second = /** @type {HTMLButtonElement} */ (rows[2]);
+  first.click();
+  expect(first.parentElement?.querySelector('pre')?.textContent).toBe(
+    '첫 번째 요약\n계속할 일'
+  );
+  expect(second.getAttribute('aria-expanded')).toBe('false');
+
+  second.click();
+  first.click();
+  expect(first.getAttribute('aria-expanded')).toBe('false');
+  expect(second.parentElement?.querySelector('pre')?.textContent).toBe(
+    '두 번째 요약'
+  );
+  drawer.destroy();
+});
+
 /**
  * Four tool lines of distinct tools, so no same-tool fold hides a row.
  *

@@ -36,8 +36,8 @@
  *     `details_truncated` (dotfiles D4).
  *
  * Line kinds (order-preserving): `assistant` · `thinking` · `tool` · `gate` ·
- * `phase` · `result` · `error` · `blocker` · `user`. Assistant text that matches a
- * gate-receipt or a Phase-heading pattern is reclassified into `gate`/`phase` so
+ * `phase` · `result` · `error` · `blocker` · `user` · `compaction`. Assistant text
+ * that matches a gate-receipt or a Phase-heading pattern becomes `gate`/`phase` so
  * the drawer can highlight it per the mockup (`✓ spec 게이트 — codex APPROVE`,
  * `Phase 2/4 …`).
  */
@@ -46,8 +46,8 @@
  * A parsed display line.
  *
  * @typedef {Object} DisplayLine
- * @property {'assistant'|'thinking'|'tool'|'gate'|'phase'|'result'|'error'|'blocker'|'user'} kind
- * @property {string} [text] - Assistant/error/result/blocker/user body.
+ * @property {'assistant'|'thinking'|'tool'|'gate'|'phase'|'result'|'error'|'blocker'|'user'|'compaction'} kind
+ * @property {string} [text] - Display line body.
  * @property {boolean} [success] - Result verdict (kind='result').
  * @property {string} [tool] - Tool name (kind='tool').
  * @property {string} [icon] - Display glyph (kind='tool').
@@ -543,18 +543,18 @@ function thinkingLine(text) {
 const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 
 /**
- * The human-input line of a Claude `user` record (UI-4xzk §5.3), or null when
- * the record carries no typed text — which is every user record an unattended
- * Worker run writes, since those hold `tool_result` blocks only.
+ * The text of a Claude `user` record (UI-4xzk §5.3), whether typed by a person
+ * or generated during compaction. A `tool_result` alone has no display text.
  *
  * Text blocks are joined by newline rather than concatenated: a pasted block
  * and a typed one arrive as separate blocks, and gluing them would invent a
  * sentence neither side wrote.
  *
  * @param {unknown} content - `message.content`.
+ * @param {'user'|'compaction'} [kind]
  * @returns {DisplayLine | null}
  */
-function userLine(content) {
+function userLine(content, kind = 'user') {
   /** @type {string} */
   let text;
   if (typeof content === 'string') {
@@ -570,7 +570,7 @@ function userLine(content) {
     return null;
   }
   const stripped = text.replace(SYSTEM_REMINDER_RE, '').trim();
-  return stripped.length > 0 ? { kind: 'user', text: stripped } : null;
+  return stripped.length > 0 ? { kind, text: stripped } : null;
 }
 
 /**
@@ -692,9 +692,7 @@ function parseClaude(raw, toolsById, filled) {
     return parent_tool_use_id ? tagDelegated(out, parent_tool_use_id) : out;
   }
   if (raw.type === 'user') {
-    // An UNATTENDED run's user turn only carries tool_result blocks, which pair
-    // to their tool line rather than becoming a line; an interactive session's
-    // (UI-4xzk §5.3) also carries what the human typed, and that IS a line.
+    // Tool results back-fill their tool lines even when the record also has text.
     const msg = /** @type {any} */ (raw.message);
     const content = msg && Array.isArray(msg.content) ? msg.content : [];
     for (const c of content) {
@@ -711,8 +709,14 @@ function parseClaude(raw, toolsById, filled) {
         }
       }
     }
-    const line = userLine(msg && msg.content);
-    return line ? [line] : [];
+    const kind = raw.isCompactSummary === true ? 'compaction' : 'user';
+    const line = userLine(msg && msg.content, kind);
+    if (!line) {
+      return [];
+    }
+    return kind === 'compaction' && parent_tool_use_id
+      ? tagDelegated([line], parent_tool_use_id)
+      : [line];
   }
   if (raw.type === 'result') {
     const success = raw.is_error === false && raw.subtype === 'success';
