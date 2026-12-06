@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { activeAttemptStates } from '../../app/utils/active-attempts.js';
+import { computePlacement } from '../../app/utils/placement/compute.js';
 import {
   __resetLimitPolicySettingsForTest,
   __setLimitPolicySettingsForTest
@@ -44,6 +45,94 @@ import { ensureUsageReceiptInbox } from './usage-receipts.js';
 /** @type {string} */
 let tmp_state;
 const WS = '/tmp/example-workspace/project-a';
+
+test('refuses a replan that would move the waiting row of a running review', () => {
+  const store = createQueueStore();
+  store.place(WS, {
+    bead_id: 'A',
+    lane: 'parallel',
+    expected_revision: store.snapshot(WS).revision
+  });
+  store.upsertReviewSessionAttempt(WS, {
+    attempt_id: 'review-A',
+    patch: {
+      bead_id: 'A',
+      kind: 'review_session',
+      status: 'running',
+      authority_id: 'authority-A',
+      head_sha: 'a'.repeat(40)
+    }
+  });
+  const before = store.snapshot(WS);
+  const layout = Object.fromEntries([
+    ['parallel', ['B', 'A']],
+    ...before.serial_lanes.map((lane) => [lane.id, []])
+  ]);
+
+  const result = store.replan(WS, {
+    expected_revision: before.revision,
+    layout,
+    pins: {},
+    added: ['B']
+  });
+
+  expect(result.ok).toBe(false);
+  expect(store.snapshot(WS)).toEqual(before);
+});
+
+test('rejects a pinned position change without adding any of the new rows', () => {
+  const store = createQueueStore();
+  const before = store.place(WS, {
+    bead_id: 'A',
+    lane: 'parallel',
+    expected_revision: store.snapshot(WS).revision
+  }).queue;
+  const layout = Object.fromEntries([
+    ['parallel', ['B', 'A']],
+    ...before.serial_lanes.map((lane) => [lane.id, []])
+  ]);
+
+  const result = store.replan(WS, {
+    expected_revision: before.revision,
+    layout,
+    pins: { A: { lane: 'parallel', index: 0 } },
+    added: ['B']
+  });
+
+  expect(result.ok).toBe(false);
+  expect(result.queue.queue).toEqual(before.queue);
+  expect(result.queue.revision).toBe(before.revision);
+});
+
+test('replaces waiting entries at one exact revision and preserves their records', () => {
+  const store = createQueueStore();
+  const before = store.place(WS, {
+    bead_id: 'A',
+    lane: 'parallel',
+    expected_revision: store.snapshot(WS).revision
+  }).queue;
+  const { layout } = computePlacement({
+    mode: 'replan',
+    queue: before,
+    relations: {},
+    display_order: ['B', 'A'],
+    chosen: ['B']
+  });
+  const input = {
+    expected_revision: before.revision,
+    layout,
+    pins: {},
+    added: ['B']
+  };
+
+  const applied = store.replan(WS, input);
+  const stale = store.replan(WS, input);
+
+  expect(applied.queue.queue.map((row) => row.bead_id)).toEqual(['B', 'A']);
+  expect(applied.queue.queue[1]).toEqual(before.queue[0]);
+  expect(stale.conflict).toBe(true);
+  expect(stale.queue.revision).toBe(applied.queue.revision);
+});
 
 describe('interactive session persistence', () => {
   test('preserves external feedback through cold reload without private payloads', () => {

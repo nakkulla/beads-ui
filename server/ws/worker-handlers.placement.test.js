@@ -12,6 +12,7 @@ import {
   __setPlacementServiceForTest,
   createPlacementService
 } from '../placement/service.js';
+import * as workerAttach from '../worker/attach.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
   __resetWorkspaceSnapshotRuntimeForTest,
@@ -21,7 +22,8 @@ import {
 import { setConnWorkspace } from './context.js';
 import {
   decorateQueue,
-  handleWorkerPlacementRejudge
+  handleWorkerPlacementRejudge,
+  handleWorkerQueueReplan
 } from './worker-handlers.js';
 
 vi.mock('../bd.js', async (importOriginal) => {
@@ -138,19 +140,19 @@ function queueWith(waiting) {
 /**
  * Install a placement service whose pair cache already answers `pairs`.
  *
- * @param {Array<[string, string]>} [pairs]
+ * @param {Array<[string, string, ('independent'|'conflict')?]>} [pairs]
  */
 function installService(pairs = []) {
   const pairCache = createPairCache({ file: path.join(dir, 'cache.json') });
   pairCache.load();
   installed_cache = pairCache;
-  for (const [a, b] of pairs) {
+  for (const [a, b, choice = 'independent'] of pairs) {
     pairCache.set(
       a,
       b,
       /** @type {any} */ (issueMaterial(issueRow(a), '', null)).digest,
       /** @type {any} */ (issueMaterial(issueRow(b), '', null)).digest,
-      { choice: 'independent', confidence: 0.93, judged_at: 1_234 }
+      { choice, confidence: 0.93, judged_at: 1_234 }
     );
   }
   const fetch = vi.fn();
@@ -420,4 +422,83 @@ describe('worker-placement-rejudge', () => {
     expect(reply.payload).toEqual({ cleared: 3 });
     expect(service.rejudge).toHaveBeenCalledWith(WS);
   });
+});
+
+test('rejects a stale replan without entering the queue mutation', async () => {
+  installService();
+  seedSnapshot(['A']);
+  mockCandidates([]);
+  const store = getWorkerRuntime().queueStore;
+  vi.spyOn(store, 'snapshot').mockReturnValue(
+    /** @type {any} */ (queueWith(['A']))
+  );
+  const write = vi.spyOn(store, 'replan');
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'stale',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: 0,
+      chosen: [],
+      unchecked: [],
+      display_order: [],
+      pins: {},
+      layout: { parallel: ['A'], s1: [] }
+    }
+  });
+
+  expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toMatchObject({
+    conflict: true,
+    applied: false
+  });
+  expect(write).not.toHaveBeenCalled();
+});
+
+test('admits and stores only candidates present in the previewed layout', async () => {
+  installService([
+    ['A', 'R', 'conflict'],
+    ['A', 'B'],
+    ['B', 'R']
+  ]);
+  seedSnapshot(['A', 'B', 'R']);
+  mockCandidates([candidateRow('A'), candidateRow('B')]);
+  const queue = {
+    ...queueWith([]),
+    serial_lane_count: 1,
+    pr_wait: [{ bead_id: 'R', added_at: 1 }]
+  };
+  const store = getWorkerRuntime().queueStore;
+  vi.spyOn(store, 'snapshot').mockReturnValue(/** @type {any} */ (queue));
+  const write = vi.spyOn(store, 'replan').mockReturnValue({
+    ok: true,
+    conflict: false,
+    queue: /** @type {any} */ (queue)
+  });
+  const admission = vi
+    .spyOn(workerAttach, 'checkWorkerQueueAdmission')
+    .mockResolvedValue({ ok: true });
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'partial-selection',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: 1,
+      chosen: ['A', 'B'],
+      unchecked: [],
+      display_order: ['A', 'B'],
+      pins: {},
+      layout: { parallel: ['B'], s1: [] }
+    }
+  });
+
+  expect(admission.mock.calls).toEqual([[WS, 'B']]);
+  expect(write).toHaveBeenCalledWith(
+    WS,
+    expect.objectContaining({ added: ['B'] })
+  );
+  expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(true);
 });

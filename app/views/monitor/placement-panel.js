@@ -19,21 +19,25 @@
  * @import { PlacementPlan, PlannedPlacement } from '../../utils/placement/compute.js'
  */
 import { html } from 'lit-html';
-import { sendPlacementBatch } from '../../utils/placement/apply.js';
+import { sendPlacementBatch, sendReplan } from '../../utils/placement/apply.js';
 import {
   formatClockLocal,
   formatTimestampLocal
 } from '../../utils/relative-time.js';
 import {
+  PLACEMENT_LABELS,
   fullPlacementPlan,
+  hasReplanRows,
   latestJudgedAt,
+  placementApplyCount,
   placementOrderOf,
   placementPlanLines,
   placementRecompute,
   placementStateWord,
   placementStopReason,
   placementTitleOf,
-  previewablePlan
+  previewablePlan,
+  requestPlacementPreview
 } from '../worker/placement.js';
 
 /**
@@ -110,6 +114,10 @@ export function foldedStateCounts(status, rows) {
 export function createMonitorPlacementPanel(options) {
   const { transport, requestRender } = options;
   let open = false;
+  /** @type {'append'|'replan'} */
+  let mode = 'append';
+  /** @type {Map<string,PlacementPlan>} */
+  const displayed = new Map();
   /**
    * The reader's checkbox changes, keyed by repository then Bead, kept until
    * the panel closes.
@@ -134,6 +142,15 @@ export function createMonitorPlacementPanel(options) {
    * results or clear checks into a panel reopened after it started.
    */
   let generation = 0;
+
+  /**
+   * @param {string} root_dir
+   * @param {any} queue
+   */
+  function adoptQueue(root_dir, queue) {
+    options.adopt(root_dir, queue);
+    requestRender();
+  }
 
   /**
    * @param {string} root_dir
@@ -173,6 +190,7 @@ export function createMonitorPlacementPanel(options) {
   function entryRepos() {
     return materialRepos().filter(
       (repo) =>
+        (mode === 'replan' && hasReplanRows(options.queueOf(repo.root_dir))) ||
         Object.keys(objectOf(options.queueOf(repo.root_dir).placement_status))
           .length > 0
     );
@@ -232,7 +250,8 @@ export function createMonitorPlacementPanel(options) {
     return fullPlacementPlan(
       options.queueOf(root_dir),
       orderOf(root_dir),
-      checksOf(root_dir)
+      checksOf(root_dir),
+      mode
     );
   }
 
@@ -245,10 +264,10 @@ export function createMonitorPlacementPanel(options) {
   function applicable() {
     return panelRepos()
       .filter((repo) => !results.has(repo.root_dir))
-      .map((repo) => ({
-        repo,
-        count: planOf(repo.root_dir).plan.order.length
-      }))
+      .map((repo) => {
+        const { plan } = planOf(repo.root_dir);
+        return { repo, count: placementApplyCount(plan) };
+      })
       .filter((item) => item.count > 0);
   }
 
@@ -263,6 +282,7 @@ export function createMonitorPlacementPanel(options) {
   }
 
   function reset() {
+    displayed.clear();
     generation += 1;
     checks.clear();
     targets.clear();
@@ -280,21 +300,19 @@ export function createMonitorPlacementPanel(options) {
     if (!transport || applying !== null) {
       return;
     }
-    /** @type {Array<{ repo: MonitorPlacementRepo, order: import('../worker/placement.js').PlacementOrder, shown: PlannedPlacement[] }>} */
+    /** @type {Array<{ repo: MonitorPlacementRepo, order: import('../worker/placement.js').PlacementOrder, shown: PlannedPlacement[],plan:PlacementPlan }>} */
     const targets = [];
     for (const repo of repos) {
       if (results.has(repo.root_dir)) {
         continue;
       }
       const order = orderOf(repo.root_dir);
-      const shown = fullPlacementPlan(
-        options.queueOf(repo.root_dir),
-        order,
-        checksOf(repo.root_dir)
-      ).plan.order;
-      if (shown.length > 0) {
-        targets.push({ repo, order, shown });
+      const plan = displayed.get(repo.root_dir) || planOf(repo.root_dir).plan;
+      if (placementApplyCount(plan) === 0) {
+        continue;
       }
+      const shown = plan.order;
+      targets.push({ repo, order, shown, plan });
     }
     if (targets.length === 0) {
       return;
@@ -304,25 +322,27 @@ export function createMonitorPlacementPanel(options) {
     let placed_total = 0;
     let stopped_total = 0;
     for (let at = 0; at < targets.length; at += 1) {
-      const { repo, order, shown } = targets[at];
+      const { repo, order, shown, plan } = targets[at];
       const root_dir = repo.root_dir;
       applying = { at: at + 1, total: targets.length };
       requestRender();
       /** @type {RepoApplyResult} */
       let result;
       try {
-        const outcome = await sendPlacementBatch({
-          transport: send,
-          root_dir,
-          shown,
-          queue: options.queueOf(root_dir),
-          recompute: placementRecompute(order),
-          adopt: (queue) => {
-            options.adopt(root_dir, queue);
-            requestRender();
-          },
-          snapshot: () => options.queueOf(root_dir)
-        });
+        const outcome =
+          plan.mode === 'replan'
+            ? await sendReplan(send, root_dir, plan, (q) =>
+                adoptQueue(root_dir, q)
+              )
+            : await sendPlacementBatch({
+                transport: send,
+                root_dir,
+                shown,
+                queue: options.queueOf(root_dir),
+                recompute: placementRecompute(order),
+                adopt: (queue) => adoptQueue(root_dir, queue),
+                snapshot: () => options.queueOf(root_dir)
+              });
         result = {
           placed: outcome.placed.length,
           stopped: outcome.stopped
@@ -369,7 +389,9 @@ export function createMonitorPlacementPanel(options) {
     if (!transport || rejudging) {
       return;
     }
-    const targets = materialRepos();
+    const targets = materialRepos().filter(
+      (repo) => !open || isTarget(repo.root_dir)
+    );
     if (targets.length === 0) {
       return;
     }
@@ -381,6 +403,7 @@ export function createMonitorPlacementPanel(options) {
     for (const repo of targets) {
       try {
         await transport('worker-placement-rejudge', {
+          ...(open && mode === 'replan' ? { mode } : {}),
           root_dir: repo.root_dir
         });
         requested += 1;
@@ -421,7 +444,9 @@ export function createMonitorPlacementPanel(options) {
       >
         ${result.stopped
           ? `✕ ${result.placed}건 넣음 — ${result.stopped.id}에서 멈춤: ${result.stopped.why}`
-          : `✓ ${result.placed}건 넣음`}
+          : mode === 'replan'
+            ? `✓ ${result.placed}건 재배치`
+            : `✓ ${result.placed}건 넣음`}
       </span>
       ${result.stopped
         ? html`<button
@@ -459,7 +484,8 @@ export function createMonitorPlacementPanel(options) {
     const busy = applying !== null;
     const progress = judgingProgress(queue);
     const latest = latestJudgedAt(queue);
-    const count = material.plan.order.length;
+    displayed.set(repo.root_dir, material.plan);
+    const count = placementApplyCount(material.plan);
     const on = isTarget(repo.root_dir);
     return html`<div
       class="mon-plan__head${on ? '' : ' mon-plan__head--off'}"
@@ -499,7 +525,9 @@ export function createMonitorPlacementPanel(options) {
         class="op-btn op-btn--primary mon-plan__apply-repo"
         data-root-dir=${repo.root_dir}
         ?disabled=${count === 0 || busy}
-        title="이 레포의 체크한 후보를 번호 순서대로 하나씩 넣습니다"
+        title=${mode === 'replan'
+          ? '이 저장소의 대기열 순서를 한 번에 반영합니다'
+          : '체크한 후보를 기존 대기열 뒤에 넣습니다'}
       >
         이 레포만 적용 (${count})
       </button>
@@ -606,14 +634,26 @@ export function createMonitorPlacementPanel(options) {
       return html`<span class="mon-plan-controls">
         <button
           type="button"
-          class="op-btn mon-plan__open${open ? ' is-active' : ''}"
-          aria-pressed=${open ? 'true' : 'false'}
-          ?disabled=${shown === 0 && !open}
+          class="op-btn mon-plan__open${open && mode === 'append'
+            ? ' is-active'
+            : ''}"
+          aria-pressed=${open && mode === 'append' ? 'true' : 'false'}
+          ?disabled=${shown === 0 && !(open && mode === 'append')}
           title=${shown > 0
             ? '보이는 레포마다 후보 배치안을 대기 레인 안 자리와 포함 체크로 봅니다'
             : '배치안을 볼 후보가 있는 레포가 없습니다'}
         >
-          전체 배치안 · ${shown}개 레포
+          ${PLACEMENT_LABELS.append} · ${shown}개 레포
+        </button>
+        <button
+          type="button"
+          class="op-btn mon-plan__replan"
+          aria-pressed=${open && mode === 'replan'}
+          ?disabled=${!material.some((repo) =>
+            hasReplanRows(options.queueOf(repo.root_dir))
+          )}
+        >
+          ${PLACEMENT_LABELS.replan}
         </button>
         ${judging > 0
           ? html`<span class="mon-plan__judging"
@@ -624,9 +664,9 @@ export function createMonitorPlacementPanel(options) {
           type="button"
           class="op-btn mon-plan__rejudge"
           ?disabled=${rejudging}
-          title="보이는 레포마다 후보의 jev 쌍 판정을 지우고 다시 받습니다"
+          title="대상 저장소의 쌍별 판정과 기반 판정을 다시 받습니다"
         >
-          ↻ 전부 다시 판정
+          ${PLACEMENT_LABELS.refresh}
         </button>
       </span>`;
     },
@@ -739,7 +779,7 @@ export function createMonitorPlacementPanel(options) {
       return html`<div
         class="mon-plan__summary"
         role="group"
-        aria-label="전체 배치안"
+        aria-label=${PLACEMENT_LABELS[mode]}
       >
         <span class="mon-plan__total">${summaryText(chosen)}</span>
         <button
@@ -753,8 +793,8 @@ export function createMonitorPlacementPanel(options) {
         <button
           type="button"
           class="op-btn op-btn--ghost op-btn--icon mon-plan__close"
-          title="전체 배치안 닫기"
-          aria-label="전체 배치안 닫기"
+          title="배치안 닫기"
+          aria-label="배치안 닫기"
         >
           ✕
         </button>
@@ -771,11 +811,28 @@ export function createMonitorPlacementPanel(options) {
         return false;
       }
       const toggle = /** @type {HTMLButtonElement|null} */ (
-        target.closest('.mon-plan__open')
+        target.closest('.mon-plan__open, .mon-plan__replan')
       );
       if (toggle) {
         if (!toggle.disabled) {
-          open = !open;
+          const next = toggle.classList.contains('mon-plan__replan')
+            ? 'replan'
+            : 'append';
+          open = !open || mode !== next;
+          mode = next;
+          if (open) {
+            for (const repo of entryRepos()) {
+              const root = repo.root_dir;
+              requestPlacementPreview(
+                transport,
+                root,
+                mode,
+                options.queueOf(root),
+                (q) => adoptQueue(root, q),
+                (m) => options.showToast(m, 'error')
+              );
+            }
+          }
           reset();
           requestRender();
         }
@@ -823,7 +880,9 @@ export function createMonitorPlacementPanel(options) {
         const root_dir = review.dataset.rootDir || '';
         if (root_dir && !review.disabled) {
           results.delete(root_dir);
-          checks.delete(root_dir);
+          if (mode === 'append') {
+            checks.delete(root_dir);
+          }
           requestRender();
         }
         return true;

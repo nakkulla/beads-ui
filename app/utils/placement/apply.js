@@ -16,7 +16,12 @@
  *
  * @import { PlacementPlan, PlannedPlacement } from './compute.js'
  */
-import { isLonePlace, sameBundle, serialLaneNumber } from './compute.js';
+import {
+  isLonePlace,
+  sameBundle,
+  serialLaneNumber,
+  waitingLayout
+} from './compute.js';
 
 const MAX_CONFLICT_RETRIES = 5;
 
@@ -406,4 +411,67 @@ export async function sendPlacementBatch(input) {
     at = end;
   }
   return { placed, stopped: null };
+}
+
+/**
+ * @param {PlacementTransport} transport
+ * @param {string} root_dir
+ * @param {PlacementPlan} plan
+ * @param {(queue:any)=>void} adopt
+ * @returns {Promise<PlacementBatchResult>}
+ */
+export async function sendReplan(transport, root_dir, plan, adopt) {
+  const placed = plan.order.map((row) => row.id);
+  /** @type {PlacementSendResult} */
+  let result = { status: 'moved', placement: null, queue: null };
+  if (!plan.blocked && !plan.awaiting_judgments) {
+    try {
+      const reply = await transport('worker-queue-replan', {
+        ...(root_dir ? { root_dir } : {}),
+        expected_revision: plan.revision,
+        chosen: plan.selected,
+        unchecked: plan.unchecked || [],
+        display_order: plan.display_order,
+        pins: plan.user_pins,
+        layout: plan.layout
+      });
+      if (reply?.queue) {
+        adopt(reply.queue);
+      }
+      if (reply?.applied) {
+        return { placed, stopped: null };
+      }
+    } catch (error) {
+      result = { status: 'error', message: errorMessage(error) };
+      try {
+        const { queue } = await transport('worker-placement-preview', {
+          ...(root_dir ? { root_dir } : {}),
+          read_only: true
+        });
+        if (queue) {
+          adopt(queue);
+          const current = waitingLayout(queue);
+          if (
+            Object.keys(current).length === Object.keys(plan.layout).length &&
+            Object.entries(plan.layout).every(
+              ([lane, ids]) =>
+                JSON.stringify(
+                  current[
+                    /** @type {import('./compute.js').PlacementLane} */ (lane)
+                  ]
+                ) === JSON.stringify(ids)
+            )
+          ) {
+            return { placed, stopped: null };
+          }
+        }
+      } catch {
+        // A later explicit apply uses a fresh snapshot and revision.
+      }
+    }
+  }
+  return {
+    placed: [],
+    stopped: { id: placed[0] || root_dir, cause: result.status, result }
+  };
 }

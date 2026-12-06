@@ -127,6 +127,9 @@
  * {@link placementPairKey}.
  * @property {Record<string, PlacementStatus>} placement_status - Keyed by
  * candidate bead id.
+ * @property {Record<string,number>} [placement_priority]
+ * @property {string[]} [placement_foundation]
+ * @property {Record<string, PlacementStatus>} [placement_waiting_status]
  * @property {PlacementProgress} placement_progress
  */
 

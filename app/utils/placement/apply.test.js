@@ -4,7 +4,8 @@ import { placementPairKey } from '../../../server/placement/wire.js';
 import {
   placementSendNotice,
   sendPlacement,
-  sendPlacementBatch
+  sendPlacementBatch,
+  sendReplan
 } from './apply.js';
 import { computePlacement } from './compute.js';
 import { orderLaneByBlocks } from './lane-order.js';
@@ -960,7 +961,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       computePlacement({ queue, relations, display_order, chosen });
   }
 
-  test('sends a bundle as one worker-queue-place-bundle with its bind and steps', async () => {
+  test('sends no writes for a candidate requiring a bind and move', async () => {
     const relations = Object.fromEntries([
       conflict('C-1', 'P-1'),
       conflict('C-1', 'R-1')
@@ -984,24 +985,10 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       snapshot: () => start
     });
 
-    expect(transport.mock.calls).toEqual([
-      [
-        'worker-queue-place-bundle',
-        {
-          lane: 's2',
-          binds: ['R-1'],
-          steps: [
-            { bead_id: 'P-1', index: 0 },
-            { bead_id: 'C-1', index: 1 }
-          ],
-          root_dir: '/repo',
-          expected_revision: 1
-        }
-      ]
-    ]);
+    expect(transport).not.toHaveBeenCalled();
   });
 
-  test('finishes [전체 적용] of a move bundle, a bind bundle and a lone place over the reply snapshots', async () => {
+  test('appends the safe candidate while preserving the two conflicting partners', async () => {
     const display_order = ['C-1', 'C-2', 'C-3'];
     const relations = Object.fromEntries([
       conflict('C-1', 'P-1'),
@@ -1033,33 +1020,19 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       snapshot: () => latest
     });
 
-    expect(result).toEqual({ placed: ['C-1', 'C-2', 'C-3'], stopped: null });
-    expect({
-      types: transport.mock.calls.map((call) => call[0]),
-      parallel: latest.queue.map((/** @type {any} */ e) => e.bead_id),
-      s2: latest.serial_lanes[1].entries.map(
-        (/** @type {any} */ e) => e.bead_id
-      ),
-      s3: latest.serial_lanes[2].entries.map(
-        (/** @type {any} */ e) => e.bead_id
-      )
-    }).toEqual({
-      types: [
-        'worker-queue-place-bundle',
-        'worker-queue-place-bundle',
-        'worker-queue-place'
-      ],
-      parallel: ['C-3'],
-      s2: ['P-1', 'C-1'],
-      s3: ['R-1', 'C-2']
-    });
+    expect(result).toEqual({ placed: ['C-3'], stopped: null });
+    expect(latest.queue.map((/** @type {any} */ row) => row.bead_id)).toEqual([
+      'P-1',
+      'R-1',
+      'C-3'
+    ]);
   });
 
   test('stops as moved without sending when the partner started before its bundle', async () => {
     const relations = Object.fromEntries([conflict('C-1', 'P-1')]);
     const recompute = recomputeWith(relations, ['C-1']);
     const start = startQueue(['C-1'], {
-      queue: [{ bead_id: 'P-1', added_at: 1 }]
+      serial_lanes: [{ id: 's1', entries: [{ bead_id: 'P-1', added_at: 1 }] }]
     });
     const started = {
       ...start,
@@ -1083,8 +1056,8 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
   });
 
   test('stops on a refused bundle with the store reason and the bundles already in', async () => {
-    const display_order = ['C-1', 'C-2'];
-    const relations = Object.fromEntries([conflict('C-2', 'P-1')]);
+    const display_order = ['C-1', 'C-2', 'C-3'];
+    const relations = Object.fromEntries([conflict('C-2', 'C-3')]);
     const recompute = recomputeWith(relations, display_order);
     const start = startQueue(display_order, {
       queue: [{ bead_id: 'P-1', added_at: 1 }]
@@ -1124,9 +1097,9 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
 
   test('stops with the unsupported-server notice when the server answers unknown_type', async () => {
     const relations = Object.fromEntries([conflict('C-1', 'P-1')]);
-    const recompute = recomputeWith(relations, ['C-1']);
-    const start = startQueue(['C-1'], {
-      queue: [{ bead_id: 'P-1', added_at: 1 }]
+    const recompute = recomputeWith(relations, ['P-1', 'C-1']);
+    const start = startQueue(['P-1', 'C-1'], {
+      queue: []
     });
     const transport = vi.fn().mockRejectedValue({
       code: 'unknown_type',
@@ -1136,7 +1109,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
     const result = await sendPlacementBatch({
       transport,
       root_dir: '',
-      shown: recompute(start, ['C-1']).order,
+      shown: recompute(start, ['P-1', 'C-1']).order,
       queue: start,
       recompute,
       adopt: () => {},
@@ -1145,7 +1118,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
 
     expect(result).toMatchObject({
       placed: [],
-      stopped: { id: 'C-1', cause: 'unsupported' }
+      stopped: { id: 'P-1', cause: 'unsupported' }
     });
     expect(
       placementSendNotice(/** @type {any} */ (result.stopped).result)
@@ -1154,9 +1127,9 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
 
   test('grows the serial lanes once before a single bundle into a new lane', async () => {
     const relations = Object.fromEntries([conflict('C-1', 'P-1')]);
-    const recompute = recomputeWith(relations, ['C-1']);
-    const start = startQueue(['C-1'], {
-      queue: [{ bead_id: 'P-1', added_at: 1 }],
+    const recompute = recomputeWith(relations, ['P-1', 'C-1']);
+    const start = startQueue(['P-1', 'C-1'], {
+      queue: [],
       serial_lane_count: 1,
       serial_lanes: [{ id: 's1', entries: [{ bead_id: 'S-1', added_at: 1 }] }]
     });
@@ -1171,7 +1144,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
     const result = await sendPlacementBatch({
       transport,
       root_dir: '',
-      shown: recompute(start, ['C-1']).order,
+      shown: recompute(start, ['P-1', 'C-1']).order,
       queue: start,
       recompute,
       adopt: () => {},
@@ -1441,4 +1414,28 @@ describe('[전체 적용] with preferences (UI-unf5 §3.8)', () => {
     expect(result.stopped).toMatchObject({ id: 'C-2', cause: 'moved' });
     expect(transport).toHaveBeenCalledOnce();
   });
+});
+
+test('confirms a lost replan reply from the actual waiting order', async () => {
+  const plan = computePlacement({
+    mode: 'replan',
+    queue: { revision: 4 },
+    chosen: ['A'],
+    relations: {},
+    display_order: ['A']
+  });
+  const transport = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('lost'))
+    .mockResolvedValueOnce({
+      queue: { revision: 5, queue: [{ bead_id: 'A' }] }
+    });
+
+  const result = await sendReplan(transport, '/repo', plan, vi.fn());
+
+  expect(result.stopped).toBeNull();
+  expect(transport.mock.calls.map(([type]) => type)).toEqual([
+    'worker-queue-replan',
+    'worker-placement-preview'
+  ]);
 });

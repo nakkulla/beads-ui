@@ -142,3 +142,22 @@ export const KEY_RECHECK_MS = 10 * 60_000;
 
 /** @type {number} A cached answer unused for this long is pruned. */
 export const CACHE_UNUSED_TTL_MS = 30 * 24 * 60 * 60_000;
+
+export const FOUNDATION_QUESTION = Object.freeze({
+  foundation: {
+    type: 'choice',
+    instructions:
+      'Does this issue introduce or change a reusable foundation for multiple tasks? Judge the work it delivers from its title, description and implementation material.',
+    criteria: {
+      provides_foundation:
+        'Introduces or changes a shared schema, interface, service or infrastructure that several tasks can build on.',
+      no_foundation:
+        'Uses existing shared infrastructure for a feature, or does not establish that multiple tasks can use its deliverable.'
+    }
+  }
+});
+export const FOUNDATION_QUESTION_VERSION = crypto
+  .createHash('sha256')
+  .update(JSON.stringify(FOUNDATION_QUESTION))
+  .digest('hex')
+  .slice(0, 12);

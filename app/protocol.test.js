@@ -14,6 +14,12 @@ import {
   makeRequest
 } from './protocol.js';
 
+test.each(
+  /** @type {const} */ (['worker-placement-preview', 'worker-queue-replan'])
+)('registers %s', (type) => {
+  expect(MESSAGE_TYPES).toContain(type);
+});
+
 describe('protocol', () => {
   test('accepts the common Worker address request', () => {
     const payload = { value: null, expected_revision: 'missing' };

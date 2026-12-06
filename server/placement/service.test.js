@@ -7,6 +7,7 @@ import { createPairCache } from './pair-cache.js';
 import {
   BATCH_DELAY_MS,
   FAILURE_BACKOFF_MS,
+  FOUNDATION_QUESTION_VERSION,
   JEV_MODEL,
   KEY_RECHECK_MS,
   PLACEMENT_PREFER_QUESTION,
@@ -101,7 +102,7 @@ function rowMap(rows) {
 }
 
 /**
- * @param {{ fetch?: any, keys?: any, file?: string }} [options]
+ * @param {{ fetch?: any, keys?: any, file?: string, specSections?: import('./service.js').PlacementServiceOptions['specSections'] }} [options]
  */
 function serviceWith(options = {}) {
   const pairCache = createPairCache({
@@ -120,11 +121,11 @@ function serviceWith(options = {}) {
   const service = createPlacementService({
     client: createJevClient({ fetch, keys }),
     pairCache,
-    specSections: /** @type {any} */ ({
+    specSections: options.specSections || {
       peek: () => ({ state: 'miss' }),
       fill: async () => {},
       onFilled: () => () => {}
-    }),
+    },
     callLog: /** @type {any} */ (callLog)
   });
   return { service, fetch, pairCache, callLog };
@@ -459,7 +460,7 @@ describe('placement schedule', () => {
     await service.idle();
 
     expect(outcome).toEqual({ cleared: 1 });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   test('announces the workspace once its calls are answered', async () => {
@@ -755,4 +756,191 @@ describe('placeable candidate', () => {
 
     expect(placeable).toBe(true);
   });
+});
+
+test('asks about waiting pairs only on demand and reuses both kinds of answers', async () => {
+  const fetch = vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    return {
+      ok: true,
+      status: 200,
+      json: async () =>
+        body.questions.foundation
+          ? {
+              model: JEV_MODEL,
+              answers: {
+                foundation: {
+                  choice: 'provides_foundation',
+                  confidence: 0.95,
+                  probabilities: {
+                    provides_foundation: 0.95,
+                    no_foundation: 0.05
+                  }
+                }
+              }
+            }
+          : validAnswer()
+    };
+  });
+  const { service } = serviceWith({ fetch });
+  const material = input([], ['A', 'B'], rowMap({ A: row('A'), B: row('B') }));
+  service.project(WS, material, OBSERVE);
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  expect(fetch).not.toHaveBeenCalled();
+
+  await service.preview(WS, 'replan');
+  await service.idle();
+  await service.preview(WS, 'replan');
+  await service.idle();
+
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(service.project(WS, material, OBSERVE).placement_foundation).toEqual([
+    'A',
+    'B'
+  ]);
+  await service.preview(WS, 'replan', true);
+  await service.idle();
+  expect(fetch).toHaveBeenCalledTimes(6);
+});
+
+test('requests waiting pairs and foundations when cold replan material arrives', async () => {
+  const peek = vi.fn().mockReturnValue({ state: 'miss' });
+  const onFilled = vi.fn().mockReturnValue(() => {});
+  const fetch = vi.fn(async (_url, init) =>
+    JSON.parse(init.body).questions.foundation
+      ? foundationReply(0.95)
+      : { ok: true, status: 200, json: async () => validAnswer() }
+  );
+  const { service } = serviceWith({
+    fetch,
+    specSections: { peek, onFilled, fill: async () => {} }
+  });
+  const material = input(
+    [],
+    ['A', 'B'],
+    rowMap({
+      A: { ...row('A'), spec_id: 'a.md' },
+      B: { ...row('B'), spec_id: 'b.md' }
+    })
+  );
+  const project = () => service.project(WS, material, OBSERVE);
+  service.onFilled(project);
+  project();
+  await service.preview(WS, 'replan');
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  expect(fetch).not.toHaveBeenCalled();
+
+  peek.mockReturnValue({ state: 'hit', value: { sections: {}, scope: [] } });
+  onFilled.mock.calls[0][0](WS);
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  await service.idle();
+
+  expect(project()).toMatchObject({
+    placement_waiting_status: { A: { state: 'ready' }, B: { state: 'ready' } },
+    placement_foundation: ['A', 'B']
+  });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+/** @param {number} confidence */
+function foundationReply(confidence) {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      model: JEV_MODEL,
+      answers: {
+        foundation: {
+          choice: 'provides_foundation',
+          confidence,
+          probabilities: {
+            provides_foundation: confidence,
+            no_foundation: 1 - confidence
+          }
+        }
+      }
+    })
+  };
+}
+
+test('asks about one issue and invalidates its cached answer when its description changes', async () => {
+  const fetch = vi.fn().mockResolvedValue(foundationReply(0.95));
+  const { service } = serviceWith({ fetch });
+  const first = input(
+    ['A'],
+    [],
+    rowMap({ A: row('A', 'introduce a shared schema') })
+  );
+  service.project(WS, first, OBSERVE);
+  await service.preview(WS, 'append');
+  await service.idle();
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  const changed = input(
+    ['A'],
+    [],
+    rowMap({ A: row('A', 'consume the schema') })
+  );
+  service.project(WS, changed, OBSERVE);
+
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  await service.idle();
+
+  expect(
+    fetch.mock.calls.map(([, init]) =>
+      Object.keys(JSON.parse(init.body).questions)
+    )
+  ).toEqual([['foundation'], ['foundation']]);
+  expect(JSON.parse(fetch.mock.calls[1][1].body).state).toContain(
+    'consume the schema'
+  );
+});
+
+test('ignores a saved foundation answer from an earlier question version', async () => {
+  const file = path.join(dir, 'version.json');
+  const first = serviceWith({
+    file,
+    fetch: vi.fn().mockResolvedValue(foundationReply(0.95))
+  });
+  const material = input(['A'], [], rowMap({ A: row('A') }));
+  first.service.project(WS, material, OBSERVE);
+  await first.service.preview(WS, 'append');
+  await first.service.idle();
+  await first.pairCache.flush();
+  const data = fs
+    .readFileSync(file, 'utf8')
+    .replace(FOUNDATION_QUESTION_VERSION, 'old-version');
+  fs.writeFileSync(file, data);
+  const fetch = vi.fn().mockResolvedValue(foundationReply(0.6));
+  const { service } = serviceWith({ file, fetch });
+
+  service.project(WS, material, OBSERVE);
+  await service.preview(WS, 'append');
+  await service.idle();
+
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(service.project(WS, material, OBSERVE).placement_foundation).toEqual(
+    []
+  );
+});
+
+test('keeps a failed foundation judgment neutral until an explicit refresh', async () => {
+  const fetch = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue(foundationReply(0.95));
+  const { service } = serviceWith({ fetch });
+  const material = input(['A'], [], rowMap({ A: row('A') }));
+  service.project(WS, material, OBSERVE);
+  await service.preview(WS, 'append');
+  await service.idle();
+
+  expect(service.project(WS, material, OBSERVE).placement_foundation).toEqual(
+    []
+  );
+  await service.preview(WS, 'append', true);
+  await service.idle();
+
+  expect(service.project(WS, material, OBSERVE).placement_foundation).toEqual([
+    'A'
+  ]);
 });

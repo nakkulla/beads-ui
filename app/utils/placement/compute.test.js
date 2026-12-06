@@ -80,6 +80,7 @@ function entries(ids) {
  */
 function plan(input) {
   return computePlacement({
+    ...input,
     queue: input.queue || queueOf(),
     relations: Object.fromEntries(input.pairs || []),
     display_order: input.display_order || ['C-1', 'C-2', 'C-3'],
@@ -108,22 +109,6 @@ function preferring(entry, first, confidence = 0.8) {
       prefer_confidence: confidence
     }
   ];
-}
-
-/**
- * The bundle steps of a candidate as `[kind, id, index, before]`.
- *
- * @param {import('./compute.js').PlacementPlan} result
- * @param {string} id
- * @returns {Array<[string, string, number|null, string|null]>}
- */
-function steps(result, id) {
-  return result.by_id[id].bundle_steps.map((step) => [
-    step.kind,
-    step.id,
-    step.index,
-    step.before
-  ]);
 }
 
 /**
@@ -310,7 +295,7 @@ describe('computePlacement lane rules', () => {
     });
   });
 
-  test('places the candidate before its c_first item in that lane', () => {
+  test('excludes an append that would insert ahead of a waiting row', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2']) },
@@ -320,14 +305,13 @@ describe('computePlacement lane rules', () => {
 
     const result = plan({ queue, pairs: [rel('C-1', 'S-2', 'c_first')] });
 
-    expect(result.by_id['C-1']).toMatchObject({
-      lane: 's1',
-      index: 1,
-      before: 'S-1'
-    });
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'S-2' })
+    );
+    expect(result.order).toEqual([]);
   });
 
-  test('moves a partner waiting in another serial lane into the lane where most of K waits', () => {
+  test('excludes a candidate anchored in two different serial lanes', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1']) },
@@ -344,28 +328,24 @@ describe('computePlacement lane rules', () => {
       ]
     });
 
-    expect(steps(result, 'C-1')).toEqual([
-      ['move', 'S-1', 2, 'T-2'],
-      ['place', 'C-1', 3, 'S-1']
-    ]);
-    expect(result.by_id['C-1']).toMatchObject({ lane: 's2', warnings: [] });
-    expect(result.layout.s1).toEqual([]);
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'T-1' })
+    );
+    expect(result.order).toEqual([]);
   });
 
-  test('pulls a lone candidate and its parallel conflict partner into the emptiest serial lane, partner first', () => {
+  test('keeps a conflicting parallel partner in its current position', () => {
     const queue = queueOf({ queue: entries(['P-1']) });
 
     const result = plan({ queue, pairs: [rel('C-1', 'P-1', 'conflict')] });
 
-    expect(result.by_id['C-1']).toMatchObject({ lane: 's1', warnings: [] });
-    expect(steps(result, 'C-1')).toEqual([
-      ['move', 'P-1', 0, null],
-      ['place', 'C-1', 1, 'P-1']
-    ]);
-    expect(result.layout).toMatchObject({ parallel: [], s1: ['P-1', 'C-1'] });
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'P-1' })
+    );
+    expect(result.order).toEqual([]);
   });
 
-  test('puts the candidate at the tail with order_unsatisfiable when its in-lane bounds cross', () => {
+  test('excludes a candidate whose in-lane bounds cross', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2']) },
@@ -378,13 +358,13 @@ describe('computePlacement lane rules', () => {
       pairs: [rel('C-1', 'S-1', 'c_first'), rel('C-1', 'S-2', 'x_first')]
     });
 
-    expect(result.by_id['C-1']).toMatchObject({ lane: 's1', index: 2 });
-    expect(result.by_id['C-1'].warnings).toEqual([
-      { code: 'order_unsatisfiable' }
-    ]);
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'S-1' })
+    );
+    expect(result.order).toEqual([]);
   });
 
-  test('warns blocks_reordered when the blocks correction moves past a constraint', () => {
+  test('excludes an insertion that would disturb the existing blocks order', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2', 'S-3']) },
@@ -406,14 +386,10 @@ describe('computePlacement lane rules', () => {
       ]
     });
 
-    expect(result.by_id['C-1']).toMatchObject({
-      index: 2,
-      final_index: 1,
-      before: 'S-2'
-    });
-    expect(result.by_id['C-1'].warnings).toEqual([
-      { code: 'blocks_reordered' }
-    ]);
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'S-3' })
+    );
+    expect(result.order).toEqual([]);
   });
 
   test('reads an occupying lineage from lane_states as standing in its serial lane', () => {
@@ -459,17 +435,15 @@ describe('computePlacement lane rules', () => {
     expect(result.layout.s1).toEqual(['S-2', 'S-1', 'C-1']);
   });
 
-  test('binds an unshelved PR-waiting partner without a serial lane to the emptiest lane', () => {
+  test('keeps an unshelved PR wait unbound', () => {
     const queue = queueOf({ pr_wait: [{ bead_id: 'R-1' }] });
 
     const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
 
-    expect(result.by_id['C-1']).toMatchObject({ lane: 's1', warnings: [] });
-    expect(result.by_id['C-1'].bundle_steps[0]).toMatchObject({
-      kind: 'bind',
-      id: 'R-1',
-      from_state: 'pr_wait'
-    });
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-1', other: 'R-1' })
+    );
+    expect(result.order).toEqual([]);
   });
 
   test('skips a shelved pr_wait entry as an occupant', () => {
@@ -727,7 +701,11 @@ describe('computePlacement new serial lanes (UI-lsr4)', () => {
 
 describe('computePlacement pair counts (UI-lsr4)', () => {
   test('counts every compared pair by kind', () => {
-    const queue = queueOf({ queue: entries(['P-1', 'P-2', 'P-3', 'P-4']) });
+    const queue = queueOf({
+      serial_lanes: [
+        { id: 's1', entries: entries(['P-1', 'P-2', 'P-3', 'P-4']) }
+      ]
+    });
 
     const result = plan({
       queue,
@@ -995,331 +973,169 @@ describe('computePlacement predecessors (UI-ey6v §3.4)', () => {
   });
 });
 
-describe('computePlacement conflicting partners (UI-blx2 §3)', () => {
-  test('puts the candidate before a c_first partner it moves', () => {
-    const queue = queueOf({ queue: entries(['P-1']) });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'P-1', 'c_first')] });
-
-    expect(steps(result, 'C-1')).toEqual([
-      ['place', 'C-1', 0, null],
-      ['move', 'P-1', 1, 'C-1']
-    ]);
-  });
-
-  test('binds a running partner without a serial lane before the candidate', () => {
+describe('immovable partners', () => {
+  test('preserves two conflicting parallel occupants without blocking a replan', () => {
     const queue = queueOf({
-      attempts: Object.fromEntries([attempt('R-1', 'running')])
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(steps(result, 'C-1')).toEqual([
-      ['bind', 'R-1', null, null],
-      ['place', 'C-1', 0, null]
-    ]);
-    expect(result.by_id['C-1']).toMatchObject({ lane: 's1', warnings: [] });
-  });
-
-  test('binds a running partner that kept its waiting row and seats that row at the lane head', () => {
-    const queue = queueOf({
-      queue: entries(['R-1']),
-      attempts: Object.fromEntries([attempt('R-1', 'running')])
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(steps(result, 'C-1')).toEqual([
-      ['bind', 'R-1', null, null],
-      ['place', 'C-1', 0, 'R-1']
-    ]);
-    expect(result.layout).toMatchObject({ parallel: [], s1: ['R-1', 'C-1'] });
-  });
-
-  test('binds rather than moves a waiting partner whose latest attempt waits to retry', () => {
-    const queue = queueOf({
-      queue: entries(['R-1']),
+      queue: entries(['R', 'S']),
       attempts: Object.fromEntries([
-        attempt('R-1', 'retry_wait', { finished_at: 120 })
-      ])
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(result.by_id['C-1'].bundle_steps[0]).toMatchObject({
-      kind: 'bind',
-      id: 'R-1',
-      from_state: 'retry_wait'
-    });
-  });
-
-  test('binds one of two lane-less partners and leaves the other lane_occupied', () => {
-    const queue = queueOf({
-      attempts: Object.fromEntries([
-        attempt('R-1', 'running'),
-        attempt('R-2', 'running')
+        attempt('R', 'running'),
+        attempt('S', 'running')
       ])
     });
 
     const result = plan({
+      mode: 'replan',
       queue,
-      pairs: [rel('C-1', 'R-1', 'conflict'), rel('C-1', 'R-2', 'conflict')]
+      pairs: [rel('R', 'S', 'conflict')]
     });
 
-    expect(steps(result, 'C-1')[0]).toEqual(['bind', 'R-1', null, null]);
-    expect(result.by_id['C-1'].warnings).toEqual([
-      {
-        code: 'uncovered',
-        other: 'R-2',
-        other_lane: 'parallel',
-        reason: 'lane_occupied'
-      }
-    ]);
+    expect(result.blocked).toBe(false);
+    expect(result.layout.parallel).toEqual(['R', 'S', 'C-1']);
   });
 
-  test('binds nothing into a chosen lane another bead occupies', () => {
+  test('blocks a user pin that conflicts with a parallel occupant', () => {
     const queue = queueOf({
-      lane_states: { s2: { occupied_by: ['F-1'] } },
-      attempts: Object.fromEntries([attempt('R-1', 'running')])
+      queue: entries(['R', 'W']),
+      attempts: Object.fromEntries([attempt('R', 'running')])
     });
 
     const result = plan({
+      mode: 'replan',
       queue,
-      pairs: [rel('C-1', 'F-1', 'conflict'), rel('C-1', 'R-1', 'conflict')]
+      pins: { W: { lane: 'parallel', index: 1 } },
+      pairs: [rel('R', 'W', 'conflict')]
     });
 
-    expect(steps(result, 'C-1')).toEqual([['place', 'C-1', 0, null]]);
-    expect(result.by_id['C-1']).toMatchObject({
-      lane: 's2',
-      warnings: [
-        {
-          code: 'uncovered',
-          other: 'R-1',
-          other_lane: 'parallel',
-          reason: 'lane_occupied'
-        }
-      ]
+    expect(result.blocked).toBe(true);
+    expect(result.excluded).toContainEqual({
+      id: 'R',
+      other: 'W',
+      reason: '고정한 두 항목이 동시에 실행될 수 있습니다'
     });
   });
 
-  test('picks the occupied lane holding more of K and warns occupied_other_lane for the other', () => {
+  test('retains an unsafe waiting row at its original index during replan', () => {
     const queue = queueOf({
-      serial_lanes: [
-        { id: 's1', entries: [] },
-        { id: 's2', entries: entries(['T-1']) }
-      ],
-      lane_states: {
-        s1: { occupied_by: ['F-1'] },
-        s2: { occupied_by: ['F-2'] }
-      }
+      queue: entries(['P', 'W', 'R']),
+      attempts: Object.fromEntries([attempt('R', 'running')])
     });
 
     const result = plan({
+      mode: 'replan',
       queue,
-      pairs: [
-        rel('C-1', 'F-1', 'conflict'),
-        rel('C-1', 'F-2', 'conflict'),
-        rel('C-1', 'T-1', 'conflict')
-      ]
+      pairs: [rel('W', 'R', 'conflict')]
     });
 
-    expect(result.by_id['C-1']).toMatchObject({
-      lane: 's2',
-      before: 'T-1',
-      warnings: [
-        {
-          code: 'uncovered',
-          other: 'F-1',
-          other_lane: 's1',
-          reason: 'occupied_other_lane'
-        }
-      ]
+    expect(result.blocked).toBe(false);
+    expect(result.layout.parallel?.[1]).toBe('W');
+    expect(result.order.map((row) => row.id)).toContain('C-1');
+    expect(result.retained).toContainEqual({
+      id: 'W',
+      other: 'R',
+      reason: expect.any(String)
     });
+    expect(result.excluded).toEqual([]);
   });
 
-  test('leaves a partner that blocks another waiting item in place with uncovered predecessor', () => {
-    const queue = queueOf({ queue: entries(['P-1', 'P-2']) });
-
+  test('leaves an unsafe new candidate out while replanning the rest', () => {
     const result = plan({
-      queue,
-      pairs: [rel('C-1', 'P-1', 'conflict'), memberBlocks('P-1', 'P-2')]
-    });
-
-    expect(steps(result, 'C-1')).toEqual([['place', 'C-1', 2, 'P-2']]);
-    expect(result.by_id['C-1'].warnings).toEqual([
-      {
-        code: 'uncovered',
-        other: 'P-1',
-        other_lane: 'parallel',
-        reason: 'predecessor'
-      }
-    ]);
-  });
-
-  test('binds no partner that waits on an item waiting in the chosen lane', () => {
-    const queue = queueOf({
-      serial_lanes: [
-        { id: 's1', entries: entries(['W-1']) },
-        { id: 's2', entries: [] }
-      ],
-      attempts: Object.fromEntries([attempt('R-1', 'running')])
-    });
-
-    const result = plan({
-      queue,
-      pairs: [
-        rel('C-1', 'W-1', 'conflict'),
-        rel('C-1', 'R-1', 'conflict'),
-        memberBlocks('W-1', 'R-1')
-      ]
-    });
-
-    expect(steps(result, 'C-1')).toEqual([['place', 'C-1', 1, 'W-1']]);
-    expect(result.by_id['C-1']).toMatchObject({
-      lane: 's1',
-      warnings: [
-        {
-          code: 'uncovered',
-          other: 'R-1',
-          other_lane: 'parallel',
-          reason: 'waits_in_lane'
-        }
-      ]
-    });
-  });
-
-  test('leaves a lane-less partner with a discard in flight in place with uncovered discard_active', () => {
-    const queue = queueOf({
-      attempts: Object.fromEntries([attempt('R-1', 'running')]),
-      discard_operations: { 'op-1': { bead_id: 'R-1', phase: 'requested' } }
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(steps(result, 'C-1')).toEqual([['place', 'C-1', 0, null]]);
-    expect(result.by_id['C-1'].warnings).toEqual([
-      {
-        code: 'uncovered',
-        other: 'R-1',
-        other_lane: 'parallel',
-        reason: 'discard_active'
-      }
-    ]);
-  });
-
-  test('leaves a waiting partner whose review session runs in place with uncovered not_holdable', () => {
-    const queue = queueOf({
-      queue: entries(['R-1']),
-      attempts: Object.fromEntries([
-        attempt('R-1', 'running', { kind: 'review_session' })
-      ])
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(result.by_id['C-1'].warnings).toEqual([
-      {
-        code: 'uncovered',
-        other: 'R-1',
-        other_lane: 'parallel',
-        reason: 'not_holdable'
-      }
-    ]);
-  });
-
-  test('leaves a session-delivered PR-waiting partner in place with uncovered not_holdable', () => {
-    const queue = queueOf({ pr_wait: [{ bead_id: 'R-1', external: true }] });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
-
-    expect(result.by_id['C-1'].warnings).toEqual([
-      {
-        code: 'uncovered',
-        other: 'R-1',
-        other_lane: 'parallel',
-        reason: 'not_holdable'
-      }
-    ]);
-  });
-
-  test('warns no_serial_lane for a partner a snapshot without serial lanes cannot take', () => {
-    const queue = queueOf({
-      serial_lane_count: 0,
-      serial_lanes: [],
-      queue: entries(['P-1'])
-    });
-
-    const result = plan({ queue, pairs: [rel('C-1', 'P-1', 'conflict')] });
-
-    expect(result.by_id['C-1']).toMatchObject({
-      lane: 'parallel',
-      warnings: [
-        {
-          code: 'uncovered',
-          other: 'P-1',
-          other_lane: 'parallel',
-          reason: 'no_serial_lane'
-        }
-      ]
-    });
-  });
-
-  test('joins two candidates that pull the same partner into one bundle', () => {
-    const queue = queueOf({ queue: entries(['P-1']) });
-
-    const result = plan({
-      queue,
+      mode: 'replan',
+      queue: queueOf({ pr_wait: entries(['R']) }),
       chosen: ['C-1', 'C-2'],
-      pairs: [
-        rel('C-1', 'P-1', 'conflict'),
-        rel('C-2', 'P-1', 'conflict'),
-        rel('C-1', 'C-2', 'independent')
-      ]
+      pairs: [rel('C-1', 'R', 'conflict'), rel('C-1', 'C-2', 'conflict')]
     });
 
-    expect(result.bundles).toHaveLength(1);
-    expect(steps(result, 'C-2')).toEqual([
-      ['move', 'P-1', 0, null],
-      ['place', 'C-1', 1, 'P-1'],
-      ['place', 'C-2', 2, 'C-1']
+    expect(result.blocked).toBe(false);
+    expect(result.order.map((row) => row.id)).toEqual(['C-2']);
+    expect(result.excluded).toEqual([
+      {
+        id: 'C-1',
+        other: 'R',
+        reason: expect.any(String)
+      }
     ]);
-    expect(result.by_id['C-1'].pulled.map((step) => step.id)).toEqual(['P-1']);
-    expect(result.by_id['C-2'].pulled).toEqual([]);
   });
 
-  test('keeps a predecessor alone in the parallel lane without pulling its partner', () => {
+  test('retains a waiting row behind an already running mandatory successor', () => {
     const queue = queueOf({
-      queue: entries(['P-1']),
-      serial_lanes: [
-        { id: 's1', entries: entries(['S-1']) },
-        { id: 's2', entries: [] }
-      ]
+      queue: entries(['R', 'W']),
+      attempts: Object.fromEntries([attempt('R', 'running')])
     });
 
     const result = plan({
+      mode: 'replan',
       queue,
-      pairs: [
-        rel('C-1', 'S-1', 'c_first', { source: 'fixed', basis: 'blocks' }),
-        rel('C-1', 'P-1', 'conflict')
-      ]
+      pairs: [rel('W', 'R', 'c_first')]
     });
 
-    expect(steps(result, 'C-1')).toEqual([['place', 'C-1', 1, 'P-1']]);
-    expect(result.by_id['C-1']).toMatchObject({ lane: 'parallel' });
+    expect(result.blocked).toBe(false);
+    expect(result.layout.parallel).toEqual(['R', 'W', 'C-1']);
+    expect(result.retained).toContainEqual(
+      expect.objectContaining({ id: 'W', other: 'R' })
+    );
   });
 
-  test('numbers a moved partner and the candidate in apply order', () => {
+  test('replans around a direct blocks predecessor reserved for the parallel tail', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({ queue: entries(['W']) }),
+      chosen: ['C-1', 'C-2'],
+      pairs: [memberBlocks('C-1', 'W'), rel('C-1', 'C-2', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(false);
+    expect(result.layout.parallel?.at(-1)).toBe('C-1');
+    expect(result.bundles.at(-1)?.members).toEqual(['C-1']);
+    expect(result.by_id['C-1'].warnings).toEqual([
+      { code: 'predecessor_parallel', other: 'C-2' }
+    ]);
+  });
+
+  test.each(['running', 'retry_wait', 'paused', 'failed'])(
+    'preserves the waiting row of a %s attempt',
+    (status) => {
+      const queue = queueOf({
+        queue: entries(['R-1']),
+        attempts: Object.fromEntries([attempt('R-1', status)])
+      });
+
+      const result = plan({
+        mode: 'replan',
+        queue,
+        pairs: [rel('C-1', 'R-1', 'conflict')]
+      });
+
+      expect(result.blocked).toBe(false);
+      expect(result.layout.parallel).toEqual(['R-1']);
+    }
+  );
+
+  test('keeps a new candidate with its movable partner in replan', () => {
     const queue = queueOf({ queue: entries(['P-1']) });
 
-    const result = plan({ queue, pairs: [rel('C-1', 'P-1', 'conflict')] });
+    const result = plan({
+      mode: 'replan',
+      queue,
+      pairs: [rel('C-1', 'P-1', 'c_first')]
+    });
 
-    expect(
-      result.by_id['C-1'].bundle_steps.map((step) => [step.id, step.number])
-    ).toEqual([
-      ['P-1', 1],
-      ['C-1', 2]
-    ]);
-    expect(result.by_id['C-1'].number).toBe(2);
+    expect(result.layout.s1).toEqual(['C-1', 'P-1']);
+    expect(result.layout.parallel).toEqual([]);
+  });
+
+  test('omits a candidate whose partners occupy different serial lanes', () => {
+    const queue = queueOf({
+      lane_states: { s1: { occupied_by: ['X'] }, s2: { occupied_by: ['Y'] } }
+    });
+
+    const result = plan({
+      mode: 'replan',
+      queue,
+      pairs: [rel('C-1', 'X', 'conflict'), rel('C-1', 'Y', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(false);
+    expect(result.order).toEqual([]);
   });
 });
 
@@ -1419,7 +1235,7 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
     ]);
   });
 
-  test('keeps a step with an upper bound ahead of a waiting item when a preference puts its conflict partner first', () => {
+  test('omits an upper-bounded candidate and keeps its independently placeable partner', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1']) },
@@ -1437,7 +1253,10 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
       ]
     });
 
-    expect(result.layout.s1).toEqual(['C-2', 'S-1', 'C-1']);
+    expect(result.order.map((row) => row.id)).toEqual(['C-1']);
+    expect(result.excluded).toContainEqual(
+      expect.objectContaining({ id: 'C-2', other: 'S-1' })
+    );
     expect(result.order.flatMap((item) => item.warnings)).toEqual([]);
   });
 
@@ -1495,14 +1314,11 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
     const queue = queueOf({ queue: entries(['P-1']) });
 
     const result = plan({
+      mode: 'replan',
       queue,
       pairs: [preferring(rel('C-1', 'P-1', 'conflict'), 'C-1')]
     });
 
-    expect(steps(result, 'C-1')).toEqual([
-      ['place', 'C-1', 0, null],
-      ['move', 'P-1', 1, 'C-1']
-    ]);
     expect(result.layout).toMatchObject({ parallel: [], s1: ['C-1', 'P-1'] });
   });
 
@@ -1637,5 +1453,61 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
         prefer_confidence: 0.82
       })
     ]);
+  });
+});
+
+describe('queue placement modes', () => {
+  test.each(['waiting', 'occupied'])(
+    'leaves a candidate out for a parallel %s partner',
+    (kind) => {
+      const queue =
+        kind === 'waiting'
+          ? queueOf({ queue: entries(['X']) })
+          : queueOf({ pr_wait: entries(['X']) });
+
+      const result = plan({ queue, pairs: [rel('C-1', 'X', 'conflict')] });
+
+      expect(result.order).toEqual([]);
+      expect(result.excluded).toContainEqual(
+        expect.objectContaining({ id: 'C-1', other: 'X' })
+      );
+    }
+  );
+
+  test('replans a waiting pair without new candidates', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({ queue: entries(['X', 'Y']) }),
+      chosen: [],
+      pairs: [rel('Y', 'X', 'c_first')]
+    });
+
+    expect(result.layout.s1).toEqual(['Y', 'X']);
+    expect(result.blocked).toBe(false);
+  });
+
+  test('uses foundation between priority and display rank', () => {
+    const result = plan({
+      chosen: ['A', 'B', 'C'],
+      display_order: ['A', 'B', 'C'],
+      priority: { A: 2, B: 2, C: 1 },
+      foundation: ['B']
+    });
+
+    expect(result.layout.parallel).toEqual(['C', 'B', 'A']);
+  });
+
+  test('blocks a required predecessor behind a pinned first row', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        serial_lanes: [{ id: 's1', entries: entries(['X', 'Y']) }]
+      }),
+      chosen: [],
+      pins: { X: { lane: 's1', index: 0 } },
+      pairs: [rel('Y', 'X', 'c_first')]
+    });
+
+    expect(result.blocked).toBe(true);
   });
 });

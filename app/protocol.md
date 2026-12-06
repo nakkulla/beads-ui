@@ -971,12 +971,20 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   is `snapshot_unavailable`, `plan_group_not_found`, `no_eligible`, `rejected`
   or the store's refusal such as `member_present`. A stale `expected_revision`
   is `conflict: true` with no write.
-- `worker-placement-rejudge` payload: `{ root_dir? }` (UI-izba §4.4
-  `↻ 다시 판정`) — drops the cached jev answers and remembered failures that
-  name one of that workspace's current placeable 후보 and queues those pairs
-  again at once; the next snapshot reads them `pending`. `root_dir` is validated
-  like every Worker mutation. Reply: `{ cleared }` (cached answers dropped). A
-  server without placement judgment answers the error `placement_unavailable`.
+- `worker-placement-preview` requests missing judgments for
+  `{ root_dir?, mode: 'append'|'replan' }` and returns the decorated queue. With
+  `read_only: true` it only reads the queue.
+- `worker-placement-rejudge` refreshes the saved answers and failures for the
+  selected mode and returns `{ cleared }`. Replan includes waiting pairs.
+  Neither judgment operation changes the queue.
+- `worker-queue-replan` accepts
+  `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout }`.
+  The store replaces one repository's waiting lanes at the exact preview
+  revision. `chosen` and `unchecked` identify new candidates, `pins` maps fixed
+  IDs to lane and zero-based index, and `layout` maps each lane to its ordered
+  bead IDs. A changed proposal returns
+  `{ applied: false, conflict: true, queue }` for another preview. Success
+  returns `{ applied: true, conflict: false, queue }`.
 - `worker-queue-reorder` payload:
   `{ bead_id, lane?: 'parallel' | 's1'..'s5', to_index, expected_revision }` —
   reorders within one lane; cross-lane moves go through `worker-queue-place`.
