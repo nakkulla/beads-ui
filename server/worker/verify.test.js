@@ -4,6 +4,53 @@ import { createVerifier } from './verify.js';
 const PR_URL = 'https://github.com/o/r/pull/7';
 const INPUT = { repo: '/repo', bead_id: 'UI-1' };
 
+test.each(['same', 'changed'])(
+  'settles the %s head of the PR that closed the window',
+  async (version) => {
+    const head = 'a'.repeat(40);
+    const { verifier, bd } = makeFallback({
+      detail: detailOf('OPEN', {
+        head_sha: version === 'same' ? head : 'b'.repeat(40)
+      })
+    });
+
+    const result = await verifier.verifyPrSubmitted({
+      ...INPUT,
+      confirmed_pr: { identity: PR_URL + '@' + head, target_base: 'main' }
+    });
+
+    expect(result.ok).toBe(version === 'same');
+    expect(bd.calls.length).toBe(version === 'same' ? 2 : 0);
+  }
+);
+
+test.each(['valid', 'old head', 'wrong base', 'wrong repository', 'no push'])(
+  'observes a %s attempt PR without updating the Bead',
+  async (condition) => {
+    const { verifier, bd } = makeFallback({
+      recorded: PR_URL,
+      detail: detailOf('OPEN', {
+        base_ref: condition === 'wrong base' ? 'release' : 'main'
+      }),
+      slug: condition === 'wrong repository' ? 'another/repo' : 'o/r'
+    });
+    const head = (condition === 'old head' ? 'b' : 'a').repeat(40);
+    const pushes =
+      condition === 'no push'
+        ? []
+        : [{ remote_ref: 'refs/heads/UI-1-r2', local_oid: head }];
+
+    const result = await verifier.observePushedPr({
+      ...INPUT,
+      target_base: 'main',
+      pushes
+    });
+
+    expect(result).toBe(condition === 'valid' ? PR_URL + '@' + head : null);
+    expect(bd.calls).toEqual([]);
+  }
+);
+
 /**
  * A fake bd writer that records every write and answers readbacks from what it
  * actually stored (so a readback mismatch is expressible).

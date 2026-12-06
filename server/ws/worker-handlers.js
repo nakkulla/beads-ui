@@ -2951,6 +2951,15 @@ export function attemptsWithUsage(queue, workspace_key) {
             at: attempt.background_wait_since
           }
         };
+      } else if (typeof attempt.result_unconfirmed_since === 'number') {
+        projected = {
+          ...projected,
+          last_activity: {
+            kind: 'status',
+            text: '결과 미확인',
+            at: attempt.result_unconfirmed_since
+          }
+        };
       } else if (activity) {
         projected = { ...projected, last_activity: activity };
       }

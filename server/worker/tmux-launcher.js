@@ -81,6 +81,7 @@ export const BRIDGE_MAX_AGE_MS = 15_000;
  * @property {string} pane
  * @property {string} dead - '1' for an ended pane, else '0'.
  * @property {string} agent_running - '1' while a turn runs, else ''.
+ * @property {boolean} [running_known] - False when the hub omitted its turn observation.
  * @property {string} agent_attention
  * @property {string} cwd
  * @property {string} agent_runtime
@@ -644,6 +645,9 @@ export function createTmuxLauncher(deps = {}) {
         pane,
         dead: row.dead === true ? '1' : '0',
         agent_running: row.running === true ? '1' : '',
+        ...(include_owner && typeof row.running !== 'boolean'
+          ? { running_known: false }
+          : {}),
         agent_attention: typeof row.attention === 'string' ? row.attention : '',
         cwd: typeof row.cwd === 'string' ? row.cwd : '',
         agent_runtime: typeof row.runtime === 'string' ? row.runtime : '',

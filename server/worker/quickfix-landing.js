@@ -117,7 +117,7 @@ const NO_CHANGE_CLOSE_KINDS = Object.freeze({
  * @param {unknown} close_reason
  * @returns {'refuted'|'no_delta'|null}
  */
-function noChangeCloseKind(close_reason) {
+export function noChangeCloseKind(close_reason) {
   if (typeof close_reason !== 'string') {
     return null;
   }
@@ -1877,5 +1877,65 @@ export function createQuickfixLanding(deps) {
     return { ok: true };
   }
 
-  return { settle, observeFailureFacts };
+  /**
+   * Check the actual remote without moving a ref or releasing the claim.
+   * A pre-push hook alone also records pushes the remote subsequently rejected.
+   *
+   * @param {{ attempt_id: string, bead_id: string, target_base: string }} input
+   */
+  async function observeDelivery(input) {
+    const read = deps.readPushLog?.({ attempt_id: input.attempt_id });
+    if (!read?.ok || !read.entries.length) {
+      return null;
+    }
+    const pins = await readForeignLanding(input.bead_id);
+    if (!pins.ok) {
+      return null;
+    }
+    const foreign = pins.foreign;
+    const ref = 'refs/heads/' + (foreign?.base ?? input.target_base);
+    const push = read.entries
+      .filter((entry) => entry.remote_ref === ref)
+      .at(-1);
+    const receipt = await readReceipt(input.bead_id);
+    if (
+      !receipt.ok ||
+      receipt.sha !== push?.local_oid ||
+      push.remote_oid === push.local_oid
+    ) {
+      return null;
+    }
+    const remote = foreign
+      ? await resolveForeignRemote(foreign)
+      : { ok: true, remote: 'origin' };
+    if (!remote.ok || !('remote' in remote)) {
+      return null;
+    }
+    const cwd = foreign?.path ?? repo;
+    const tip = await deps.gitRun(['ls-remote', '--refs', remote.remote, ref], {
+      cwd
+    });
+    const [sha, name, ...extra] = tip.stdout.trim().split(/\s+/);
+    if (
+      tip.code !== 0 ||
+      name !== ref ||
+      extra.length ||
+      !/^[0-9a-f]{40}$/i.test(sha)
+    ) {
+      return null;
+    }
+    if (
+      sha !== receipt.sha &&
+      (
+        await deps.gitRun(['merge-base', '--is-ancestor', receipt.sha, sha], {
+          cwd
+        })
+      ).code !== 0
+    ) {
+      return null;
+    }
+    return receipt.sha;
+  }
+
+  return { settle, observeFailureFacts, observeDelivery };
 }

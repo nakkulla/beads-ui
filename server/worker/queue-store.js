@@ -154,7 +154,7 @@
  * durable true-to-false auto-advance transition. LEGACY: the failure tiers of
  * the 2026-08-28 spec never write it; it is what limits the "unhandled
  * failure" judgment to the records the old regime halted on (§4).
- * @property {{ cause: string, attempts: number, max: number, next_at: number|null, origin_attempt_id: string|null, exhausted?: boolean, migrated?: 'unclassified_wait', base_moved_count?: number }|null} retry -
+ * @property {{ cause: string, attempts: number, recorded_attempts?: number, max: number, next_at: number|null, origin_attempt_id: string|null, exhausted?: boolean, migrated?: 'unclassified_wait', base_moved_count?: number }|null} retry -
  * The env retry ladder this attempt sits on (spec §3.3/§6). `origin_attempt_id`
  * names the FIRST attempt of the lineage, so a bead's retries read as one
  * chain. Null on every attempt that is not part of a ladder.
@@ -230,6 +230,9 @@
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
  * @property {'stop'|'withdraw'} [hub_close_intent]
  * @property {number|null} [background_wait_since] - First evidence of the current Claude background wait.
+ * @property {number|null} [result_unconfirmed_since]
+ * @property {boolean} [result_unconfirmed_notified]
+ * @property {boolean} [hub_retry_excluded] - This historical no_result rung was initiated by the Worker.
  * @property {SessionLaneWindow} [interactive] - The session-lane window and its
  * liveness observation; present only with `exec: 'session'`.
  * @property {string|null} resumed_from - Prior attempt_id this attempt resumes
@@ -1493,6 +1496,7 @@ import {
 } from './failure-class.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
+import { correctHubRetryHistory } from './hub-retry-history.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
@@ -4770,6 +4774,9 @@ function normalizeAttemptRetry(value) {
   }
   return {
     cause: value.cause,
+    ...(typeof value.recorded_attempts === 'number'
+      ? { recorded_attempts: value.recorded_attempts }
+      : {}),
     ...(value.migrated === 'unclassified_wait'
       ? { migrated: /** @type {const} */ ('unclassified_wait') }
       : {}),
@@ -4930,6 +4937,16 @@ export function makeAttempt(fields) {
       : {}),
     ...(fields.transport === 'hub' && fields.hub_phase
       ? { hub_phase: fields.hub_phase }
+      : {}),
+    ...(fields.hub_retry_excluded === true ? { hub_retry_excluded: true } : {}),
+    ...(fields.transport === 'hub' &&
+    fields.status === 'running' &&
+    typeof fields.result_unconfirmed_since === 'number'
+      ? {
+          result_unconfirmed_since: fields.result_unconfirmed_since,
+          result_unconfirmed_notified:
+            fields.result_unconfirmed_notified === true
+        }
       : {}),
     ...(fields.transport === 'hub' &&
     fields.status === 'running' &&
@@ -8044,6 +8061,7 @@ export function createQueueStore(options = {}) {
       retirements = planRepairLaneRetirements(parsed);
       retired_kinds = planRetiredKindAttempts(parsed);
       q = normalizeQueue(parsed);
+      correctHubRetryHistory(workspace, q);
     } catch (error) {
       if (
         error instanceof Error &&

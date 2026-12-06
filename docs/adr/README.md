@@ -6,10 +6,9 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
+| UI-ts1p9 | [자동 구현 창을 닫는 결과 근거](UI-ts1p9-automatic-hub-result-evidence.md) | 2026-12-06 | 자동 구현 창은 현재 시도의 결과를 확인한 뒤 닫고, 결과 미확인 유휴가 5분 이어지면 사람에게 한 번 알린다 |
 | UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |
-| UI-sk2kj | [서버 전체 세션 탭의 새 대화 기본값](UI-sk2kj-server-session-defaults-tab.md) | 2026-12-06 | Hermes와 Worker 새 대화의 공통 기본값을 서버 전체 › 세션에서 편집한다. |
-| UI-l7is8 | [자동 Claude 창의 백그라운드 작업 대기](UI-l7is8-claude-hub-background-wait.md) | 2026-12-06 | 자동 Claude 창은 백그라운드 작업을 같은 시도에서 기다리고 연속 대기 45분에 별도 사유로 닫는다 |
 | UI-8wpal | [후속 작업의 배치 요청 보존](UI-8wpal-followup-placement-recovery.md) | 2026-12-06 | Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다. |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
 | UI-4ki7g | [활성 계정 자동 전환의 agy 허용 순서·모델 근거와 복귀](UI-4ki7g-agy-active-account-allowlist-model-evidence.md) | 2026-12-05 | agy 자동 전환은 서버 전체에서 허용한 순서와 계정별 CLI의 모델 관측을 함께 적용하며, 계정을 바꾼 뒤 같은 모델과 사용량을 확인한다. 기본 계정 복귀는 기록된 자동 이동에서만 일어난다 |

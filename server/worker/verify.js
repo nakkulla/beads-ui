@@ -52,6 +52,7 @@
 import {
   parsePrUrlStrict,
   readForeignPins,
+  repositorySlugOf,
   sameRepository
 } from './foreign-target.js';
 import { branchForBead } from './worktree.js';
@@ -118,7 +119,7 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  *   sleep?: (ms: number) => Promise<void>,
  *   retry_delay_ms?: number
  * }} deps
- * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string }) => Promise<VerifyResult> }}
+ * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] }) => Promise<string|null> }}
  */
 export function createVerifier(deps) {
   const retries =
@@ -443,8 +444,61 @@ export function createVerifier(deps) {
   }
 
   return {
+    /** @param {{ repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] }} input */
+    async observePushedPr({ repo, bead_id, target_base, pushes }) {
+      const pins = await readPins(repo, bead_id);
+      if (!pins.ok || !pushes.length) {
+        return null;
+      }
+      const slug = pins.foreign
+        ? repositorySlugOf(pins.foreign.repo)
+        : await deps.gh.repoSlug(repo);
+      if (!slug) {
+        return null;
+      }
+      const base = pins.foreign?.base ?? target_base;
+      const target_slug = slug.toLowerCase();
+      /** @param {PrObservation|PrDetail} pr */
+      function matches(pr) {
+        const push = pushes
+          .filter((entry) => entry.remote_ref === 'refs/heads/' + pr.head_ref)
+          .at(-1);
+        return (
+          parsePrUrlStrict(pr.url)?.slug.toLowerCase() === target_slug &&
+          ['OPEN', 'MERGED'].includes(pr.state) &&
+          pr.base_ref === base &&
+          /^[0-9a-f]{40}$/i.test(pr.head_sha) &&
+          push?.local_oid === pr.head_sha &&
+          push.remote_oid !== pr.head_sha
+        );
+      }
+      if (!pins.foreign) {
+        const branch = await deps.gh.openPrForBranch(
+          repo,
+          branchForBead(bead_id)
+        );
+        if (branch.state === 'error') {
+          return null;
+        }
+        if (branch.state === 'ok' && matches(branch.data)) {
+          return branch.data.url + '@' + branch.data.head_sha;
+        }
+      }
+      const recorded = await deps.bd.readMetadata(bead_id, 'pr_url');
+      const parsed = parsePrUrlStrict(recorded);
+      if (!parsed || parsed.slug.toLowerCase() !== slug.toLowerCase()) {
+        return null;
+      }
+      const client = pins.foreign ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
+      const detail = await client?.prDetail(repo, parsed.number);
+      return detail?.state === 'ok' &&
+        detail.data.url === recorded &&
+        matches(detail.data)
+        ? detail.data.url + '@' + detail.data.head_sha
+        : null;
+    },
     /**
-     * @param {{ repo: string, bead_id: string }} input
+     * @param {{ repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string } }} input
      * @returns {Promise<VerifyResult>}
      */
     async verifyPrSubmitted(input) {
@@ -459,6 +513,43 @@ export function createVerifier(deps) {
           pr_state: null,
           already_finished: false
         };
+      }
+      if (input.confirmed_pr) {
+        const { identity, target_base } = input.confirmed_pr;
+        const split = identity.lastIndexOf('@');
+        const url = identity.slice(0, split);
+        const head = identity.slice(split + 1);
+        const parsed = parsePrUrlStrict(url);
+        const slug = pins.foreign
+          ? repositorySlugOf(pins.foreign.repo)
+          : await deps.gh.repoSlug(input.repo);
+        const client =
+          pins.foreign && parsed ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
+        const base = pins.foreign?.base ?? target_base;
+        const missing = {
+          ok: false,
+          reason: /** @type {const} */ ('no_pr'),
+          pr_url: null,
+          pr_number: null,
+          gh_reason: null,
+          pr_state: null,
+          already_finished: false
+        };
+        return admitRecorded(input.bead_id, url, missing, async () => {
+          if (
+            !slug ||
+            !parsed ||
+            !client ||
+            parsed.slug.toLowerCase() !== slug.toLowerCase()
+          ) {
+            return { state: 'error', reason: 'pr_identity_changed' };
+          }
+          const detail = await client.prDetail(input.repo, parsed.number);
+          return detail.state === 'ok' &&
+            (detail.data.head_sha !== head || detail.data.base_ref !== base)
+            ? { state: 'error', reason: 'pr_identity_changed' }
+            : detail;
+        });
       }
       if (pins.foreign !== null) {
         return verifyForeign(input.repo, input.bead_id, pins.foreign);

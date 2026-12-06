@@ -259,6 +259,13 @@ function makeLanding(options = {}) {
       return foreignGit(args);
     }
     calls.push(`git:${args.join(' ')}`);
+    if (args[0] === 'ls-remote') {
+      return {
+        code: 0,
+        stdout: FETCHED_SHA + '\trefs/heads/main\n',
+        stderr: ''
+      };
+    }
     if (args[0] === 'fetch') {
       return { code: options.fetchCode ?? 0, stdout: '', stderr: '' };
     }
@@ -419,6 +426,30 @@ function timelineRecorder() {
     }
   };
 }
+
+test.each([0, 1, 128])(
+  'observes a reviewed base push with containment exit %i',
+  async (code) => {
+    const { landing, bd, store } = makeLanding({
+      containmentCode: code,
+      receipt: 'reviewer@' + HEAD_SHA,
+      pushLog: {
+        ok: true,
+        entries: [{ remote_ref: 'refs/heads/main', local_oid: HEAD_SHA }]
+      }
+    });
+
+    const result = await landing.observeDelivery({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main'
+    });
+
+    expect(result).toBe(code === 0 ? HEAD_SHA : null);
+    expect(bd.setStatus).not.toHaveBeenCalled();
+    expect(store.moveToDone).not.toHaveBeenCalled();
+  }
+);
 
 test('records each landing step it reaches on the bead timeline', async () => {
   const timeline = timelineRecorder();
