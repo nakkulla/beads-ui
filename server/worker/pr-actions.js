@@ -129,15 +129,6 @@ const CLASS_TAILED_GATE_ERRORS = new Set([
   'base_fetch_failed'
 ]);
 
-/** @type {Set<string>} */
-const RESUMABLE_TERMINAL_STATUSES = new Set([
-  'done',
-  'failed',
-  'orphaned',
-  'stopped',
-  'discarded'
-]);
-
 /**
  * The post-merge cleanup steps, IN THE ORDER the pr-finish contract fixes them
  * (worker-phase2 §6, worker-deploy-hook §2). Exported so the failure record,
@@ -4607,18 +4598,13 @@ export function createPrActions(deps) {
     // so the row goes back to its ordinary conflict state rather than showing a
     // merge that is not happening.
     clearStep(bead_id);
-    const attempts = Object.values(
-      deps.store.snapshot(workspace).attempts || {}
-    );
-    const resumable = attempts.some(
-      (attempt) =>
-        attempt &&
-        attempt.bead_id === bead_id &&
-        RESUMABLE_TERMINAL_STATUSES.has(String(attempt.status)) &&
-        typeof attempt.session_id === 'string' &&
-        attempt.session_id.length > 0
-    );
-    if (!resumable) {
+    const row = deps.store
+      .snapshot(workspace)
+      .pr_wait.find((/** @type {any} */ entry) => entry.bead_id === bead_id);
+    if (
+      row?.external ||
+      (row?.pr_url && external?.get(workspace, bead_id)?.pr_url === row.pr_url)
+    ) {
       return dispatchExternalResolution(
         bead_id,
         head_sha,

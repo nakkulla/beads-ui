@@ -2244,9 +2244,7 @@ describe('dialogs use parts (§3.4 check 3)', () => {
 
   test.each(
     ['single', 'monitor'].flatMap((scope) =>
-      ['worker', 'quick_fix', 'session_review', 'hermes', 'resolution'].map(
-        (tab) => [scope, tab]
-      )
+      ['worker', 'quick_fix', 'session_review'].map((tab) => [scope, tab])
     )
   )(
     'draws every execution sub tab control with a part (%s %s)',
@@ -2259,7 +2257,7 @@ describe('dialogs use parts (§3.4 check 3)', () => {
       await settle();
 
       expect(dialog.querySelectorAll('[data-execution-subtab]')).toHaveLength(
-        5
+        3
       );
       expect(
         dialog
@@ -2267,11 +2265,6 @@ describe('dialogs use parts (§3.4 check 3)', () => {
           ?.classList.contains('is-active')
       ).toBe(true);
       expect(controlsWithoutPart(dialog)).toEqual([]);
-      if (tab === 'hermes') {
-        expect(
-          dialog.querySelectorAll('[data-group="relay-defaults"] select')
-        ).toHaveLength(5);
-      }
     }
   );
 

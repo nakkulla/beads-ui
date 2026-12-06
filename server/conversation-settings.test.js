@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
-  conflictLaunchSettings,
   conversationLaunchFlags,
   createConversationSettingsStore,
   freshConversationRuntime
 } from './conversation-settings.js';
+import { agySpec } from './worker/runner/agy.js';
+import { codexSpec } from './worker/runner/codex.js';
 
 /** A catalog slice with one model and effort list per runner. */
 const CATALOG = {
@@ -17,7 +18,13 @@ const CATALOG = {
       efforts: ['low', 'high']
     },
     codex: {
-      models: { sol: { id: 'gpt-6-sol', efforts: ['low', 'xhigh'] } },
+      models: {
+        sol: {
+          id: 'gpt-6-sol',
+          efforts: ['low', 'xhigh'],
+          speed_tiers: ['default', 'fast']
+        }
+      },
       efforts: ['minimal', 'low']
     }
   }
@@ -74,94 +81,138 @@ function writeFile(body) {
 }
 
 describe('conversation settings store (UI-jbl1 §3.4)', () => {
-  test('persists conflict overrides independently of conversation models', () => {
+  test('drops retired file keys on the next successful save', () => {
+    writeFile({
+      revision: 4,
+      overrides: { conflict_codex_model: 'sol', codex_model: 'sol' }
+    });
     const store = makeStore();
+    const before = store.snapshot();
 
-    const result = store.set({
-      expected_revision: 0,
-      values: {
-        codex_model: 'sol',
-        codex_effort: 'low',
-        conflict_codex_model: 'sol',
-        conflict_codex_effort: 'xhigh'
+    store.set({ expected_revision: 4, values: { agy_effort: 'low' } });
+
+    expect(before.values).not.toHaveProperty('conflict_codex_model');
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(dir, 'conversation-settings.json'), 'utf8')
+      ).overrides
+    ).toEqual({ codex_model: 'sol', agy_effort: 'low' });
+  });
+
+  test('rejects fast speed for a model that only supports default speed', () => {
+    const store = makeStore({
+      catalog: {
+        runners: {
+          codex: {
+            models: { slow: { id: 'slow', speed_tiers: ['default'] } },
+            efforts: []
+          }
+        }
       }
     });
 
-    expect(result.ok).toBe(true);
-    expect(makeStore().effective()).toMatchObject({
-      codex_effort: 'low',
-      conflict_codex_model: 'sol',
-      conflict_codex_effort: 'xhigh'
+    const result = store.set({
+      expected_revision: 0,
+      values: { codex_speed: 'fast', codex_model: 'slow' }
     });
-    expect(result.snapshot.fields.conflict_codex_effort.choices).toEqual([
-      'low',
-      'xhigh'
+
+    expect(result).toMatchObject({
+      ok: false,
+      key: 'codex_speed',
+      snapshot: { revision: 0 }
+    });
+  });
+
+  test('preserves the agy resume id and permission flag alongside conflict effort', () => {
+    const runner = agySpec();
+
+    const launch = runner.buildArgv({ id: 'B1', prompt: 'resolve' }, '/repo', {
+      launch_kind: 'conflict',
+      model: 'gemini-4-neon-high',
+      effort: 'max',
+      resume_session_id: 'agy-id'
+    });
+
+    expect(launch.args.slice(-7)).toEqual([
+      '--model',
+      'gemini-4-neon-high',
+      '--effort',
+      'max',
+      '--dangerously-skip-permissions',
+      '--conversation',
+      'agy-id'
     ]);
   });
 
-  test('rejects an effort outside the conflict model capabilities', () => {
+  test.each([false, true])(
+    'preserves Codex conflict resume arguments with cli_default_speed=%s',
+    (cli_default_speed) => {
+      const runner = codexSpec();
+
+      const { args } = runner.buildArgv(
+        { id: 'B1', prompt: 'resolve' },
+        '/repo',
+        {
+          launch_kind: 'conflict',
+          speed: 'fast',
+          cli_default_speed,
+          resume_session_id: 'codex-id'
+        }
+      );
+
+      expect(args.slice(0, 3)).toEqual(['exec', 'resume', 'codex-id']);
+      expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
+      expect(
+        args.filter(
+          (arg, i) => args[i - 1] === '-c' && arg.startsWith('service_tier=')
+        )
+      ).toEqual(cli_default_speed ? [] : ['service_tier="fast"']);
+    }
+  );
+
+  test('rejects an unsupported agy effort', () => {
     const store = makeStore();
 
     const result = store.set({
       expected_revision: 0,
-      values: {
-        conflict_codex_model: 'sol',
-        conflict_codex_effort: 'high'
-      }
+      values: { agy_effort: 'ultra' }
     });
 
-    expect(result).toMatchObject({ ok: false, key: 'conflict_codex_effort' });
-    expect(store.snapshot().revision).toBe(0);
+    expect(result).toMatchObject({ ok: false, key: 'agy_effort' });
   });
 
-  test('skips an effort-only override incompatible with the launch model', () => {
-    const values = {
-      ...makeStore().effective(),
-      conflict_codex_effort: 'minimal'
-    };
-    const base = { model: 'sol', effort: 'low', speed: 'default' };
+  test('rejects a retired key before saving other changes', () => {
+    const store = makeStore();
 
-    const result = conflictLaunchSettings(
-      'codex',
-      base,
-      values,
-      /** @type {any} */ (CATALOG)
-    );
+    const result = store.set({
+      expected_revision: 0,
+      values: { auto_launch: true, conflict_codex_model: 'sol' }
+    });
 
-    expect(result).toEqual(base);
+    expect(result).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('새로고침'),
+      snapshot: { revision: 0 }
+    });
   });
 
-  test('clears an inherited effort incompatible with a changed conflict model', () => {
-    const values = { ...makeStore().effective(), conflict_codex_model: 'sol' };
+  test('passes persisted agy effort to the CLI', () => {
+    const store = makeStore();
+    store.set({ expected_revision: 0, values: { agy_effort: 'max' } });
 
-    const result = conflictLaunchSettings(
-      'codex',
-      { model: null, effort: 'minimal', speed: 'default' },
-      values,
-      /** @type {any} */ (CATALOG)
-    );
+    const flags = makeStore().launchFlags('agy');
 
-    expect(result).toEqual({ model: 'sol', effort: null, speed: 'default' });
+    expect(flags).toEqual(['--effort', 'max']);
   });
 
-  test.each(['sol', 'gpt-6-sol'])(
-    'validates an effort-only override against the actual %s model',
-    (model) => {
-      const values = {
-        ...makeStore().effective(),
-        conflict_codex_effort: 'xhigh'
-      };
+  test('passes persisted Codex speed to the CLI', () => {
+    const store = makeStore();
+    store.set({ expected_revision: 0, values: { codex_speed: 'fast' } });
 
-      const result = conflictLaunchSettings(
-        'codex',
-        { model, effort: 'low', speed: 'default' },
-        values,
-        /** @type {any} */ (CATALOG)
-      );
+    const flags = makeStore().launchFlags('codex');
 
-      expect(result).toEqual({ model, effort: 'xhigh', speed: 'default' });
-    }
-  );
+    expect(flags).toEqual(['-c', 'service_tier="fast"']);
+  });
 
   test('reads config.toml, claude and "따름" without a file', () => {
     const store = makeStore({ config: true });
@@ -176,10 +227,8 @@ describe('conversation settings store (UI-jbl1 §3.4)', () => {
       codex_model: null,
       codex_effort: null,
       agy_model: null,
-      conflict_claude_model: null,
-      conflict_claude_effort: null,
-      conflict_codex_model: null,
-      conflict_codex_effort: null
+      agy_effort: null,
+      codex_speed: null
     });
   });
 
@@ -493,26 +542,5 @@ describe('agy conversations (UI-ufgo Phase 4)', () => {
     );
 
     expect(runtime).toBe('agy');
-  });
-
-  test('keeps the base launch settings for agy despite codex conflict overrides', () => {
-    const base = {
-      model: 'gemini-4-neon-high',
-      effort: null,
-      speed: 'default'
-    };
-    const values = /** @type {any} */ ({
-      conflict_codex_model: 'sol',
-      conflict_codex_effort: 'xhigh'
-    });
-
-    const result = conflictLaunchSettings(
-      'agy',
-      base,
-      values,
-      /** @type {any} */ (agyCatalog(['gemini-4-neon-high']))
-    );
-
-    expect(result).toBe(base);
   });
 });

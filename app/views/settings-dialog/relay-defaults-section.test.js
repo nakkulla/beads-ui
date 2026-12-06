@@ -64,6 +64,33 @@ beforeEach(() => {
 });
 
 describe('Hermes session defaults section', () => {
+  test.each([
+    ['high', 'high'],
+    ['', null]
+  ])(
+    'writes the advertised agy effort selection %s',
+    async (value, expected) => {
+      const transport = vi.fn().mockResolvedValue(
+        reply({
+          snapshot: {
+            ...SNAPSHOT,
+            overrides: { 'agy.effort': 'low' },
+            allowed: { ...SNAPSHOT.allowed, 'agy.effort': ['low', 'high'] }
+          }
+        })
+      );
+      const { host } = mount(transport);
+      await settle();
+
+      choose(selectOf(host, 'agy.effort'), String(value));
+
+      expect(transport).toHaveBeenLastCalledWith('relay-defaults-set', {
+        expected_revision: 0,
+        values: { 'agy.effort': expected }
+      });
+    }
+  );
+
   test('loads hub choices and shows effective defaults', async () => {
     const transport = vi.fn().mockResolvedValue(reply());
     const { host } = mount(transport);
@@ -71,9 +98,9 @@ describe('Hermes session defaults section', () => {
     await settle();
 
     expect(transport).toHaveBeenCalledExactlyOnceWith('relay-defaults-get', {});
-    expect(host.querySelectorAll('select')).toHaveLength(5);
+    expect(selectOf(host, 'agy.effort').disabled).toBe(true);
     expect(selectOf(host, 'claude.model').value).toBe('');
-    expect(host.textContent).toContain('적용: opus');
+    expect(host.textContent).toMatch(/적용:\s*opus/);
     expect(
       Array.from(selectOf(host, 'codex.model').options).map((option) => [
         option.value,

@@ -22950,6 +22950,18 @@ describe('scheduler resume (spec §1)', () => {
   });
 });
 
+function setFreshConflictDefaults() {
+  vi.spyOn(conversationSettings, 'getConversationSettings').mockReturnValue({
+    auto_launch: false,
+    fresh_runtime: 'codex',
+    claude_model: 'sonnet',
+    claude_effort: 'low',
+    codex_model: 'sol',
+    codex_effort: 'xhigh',
+    codex_speed: 'fast'
+  });
+}
+
 describe('scheduler conflict resolution (worker-phase2 §6)', () => {
   /**
    * Seed the `done` attempt a `pr_wait` bead carries: the original session,
@@ -22982,17 +22994,152 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
     });
   }
 
-  test('resumes the original session in its existing worktree', async () => {
-    const env = setup({ config: {}, slots: 1 });
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function queueResolution(store) {
+    store.moveToPrWait(WS, {
+      bead_id: 'B1',
+      attempt_id: 'd1',
+      patch: { status: 'done' }
+    });
+    store.enqueueMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id: 'B1' }]
+    });
+    return {
+      queue_bead_id: 'B1',
+      wait_ms: 100,
+      dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+      base_ref: 'main',
+      head_ref: 'feature/B1'
+    };
+  }
+
+  test('tracks a claimed conflict attempt before its spawn returns a pid', async () => {
+    const env = setup({
+      config: {},
+      probePid: () => ({ alive: false, started_at: null })
+    });
     seedDoneAttempt(env.store);
+    const wait = queueResolution(env.store);
+    const append = env.store.appendResolutionAttempt.bind(env.store);
+    /** @type {Promise<{ok:boolean,attempt_id?:string}>[]} */
+    const duplicates = [];
+    vi.spyOn(env.store, 'appendResolutionAttempt').mockImplementationOnce(
+      (workspace, input) => {
+        const result = append(workspace, input);
+        duplicates.push(env.scheduler.resolveConflict(WS, 'B1', wait));
+        return result;
+      }
+    );
+
+    const launch = await env.scheduler.resolveConflict(WS, 'B1', wait);
+
+    expect(launch.ok).toBe(true);
+    expect(await Promise.all(duplicates)).toEqual([launch]);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  test.each([true, false])(
+    'reconciles a persisted conflict binding with process liveness %s',
+    async (alive) => {
+      const first = setup({ config: {} });
+      seedDoneAttempt(first.store);
+      const wait = queueResolution(first.store);
+      const original = await first.scheduler.resolveConflict(WS, 'B1', wait);
+      expect(original.ok).toBe(true);
+      const restarted = setup({
+        config: {},
+        store: first.store,
+        probePid: () => ({ alive, started_at: null })
+      });
+
+      const repeated = await restarted.scheduler.resolveConflict(
+        WS,
+        'B1',
+        wait
+      );
+
+      expect(repeated.ok).toBe(alive);
+      expect(repeated.attempt_id).toBe(alive ? original.attempt_id : undefined);
+      expect(restarted.runner.spawnOrder).toEqual([]);
+    }
+  );
+
+  test('resumes the original session in its existing worktree', async () => {
+    setFreshConflictDefaults();
+    const env = setup({
+      config: {},
+      slots: 1,
+      probePid: () => ({ alive: false, started_at: null })
+    });
+    seedDoneAttempt(env.store, {
+      pid: 2431,
+      model: 'opus',
+      effort: 'high',
+      speed: 'default'
+    });
 
     const res = await env.scheduler.resolveConflict(WS, 'B1');
 
     expect(res.ok).toBe(true);
     // `--resume <session_id>` argv branch + the bead's own worktree, not a new one.
     expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-orig');
-    expect(env.runner.settingsFor('B1').speed).toBe('default');
+    expect(env.runner.settingsFor('B1')).toMatchObject({
+      model: 'opus',
+      effort: 'high',
+      speed: 'default'
+    });
     expect(env.worktree.add).not.toHaveBeenCalled();
+  });
+
+  test('starts one fresh resolver after the resumed CLI reports a missing transcript', async () => {
+    setFreshConflictDefaults();
+    const env = setup({
+      config: {},
+      slots: 1,
+      probePid: () => ({ alive: false, started_at: null })
+    });
+    seedDoneAttempt(env.store, { pid: 2431 });
+    const wait = queueResolution(env.store);
+    const original = await env.scheduler.resolveConflict(WS, 'B1', wait);
+    const attempt_id = String(original.attempt_id);
+    env.worktree.exists.mockReturnValueOnce(false);
+    const log_path = path.join(tmp_state, `${attempt_id}.jsonl`);
+    env.store.updateAttempt(WS, { attempt_id, patch: { log_path } });
+    fs.writeFileSync(
+      stderrPathOf(log_path),
+      'No conversation found with session ID sid-orig'
+    );
+
+    env.runner.finish('B1', { success: false, reason: 'no_result' });
+    await flush();
+
+    const children = Object.values(env.store.snapshot(WS).attempts).filter(
+      (a) => a.resumed_from === attempt_id
+    );
+    expect(children).toHaveLength(1);
+    expect(await env.scheduler.resolveConflict(WS, 'B1', wait)).toEqual({
+      ok: true,
+      attempt_id: children[0].attempt_id
+    });
+    expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+    expect(env.runner.spawnedBead('B1').prompt).toContain(
+      'PR 브랜치: feature/B1'
+    );
+    expect(env.worktree.restore).toHaveBeenCalledWith({
+      repo: '/repo',
+      bead_id: 'B1',
+      head_ref: 'feature/B1'
+    });
+    expect(children[0]).toMatchObject({
+      runner: 'codex',
+      model: 'sol',
+      effort: 'xhigh',
+      speed: 'fast',
+      continuation_mode: 'fresh',
+      conflict_resolution: true,
+      conflict_fallback_reason: 'resume_failed:transcript_missing'
+    });
   });
 
   test('links the new attempt with resumed_from and marks it a resolution attempt', async () => {
@@ -23182,14 +23329,21 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
       }
     });
 
-    const result = await env.scheduler.resolveConflict(WS, 'B1', {
+    const wait = {
       queue_bead_id: 'B1',
       wait_ms: 100,
       dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
       base_ref: 'main',
       head_ref: 'B1'
+    };
+    const result = await env.scheduler.resolveConflict(WS, 'B1', wait);
+    env.store.setSlots(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      slots: 1
     });
+    const repeated = await env.scheduler.resolveConflict(WS, 'B1', wait);
 
+    expect(repeated).toEqual(result);
     expect(result.ok).toBe(true);
     expect(env.runner.spawnOrder).toEqual(['B1']);
   });
@@ -23261,12 +23415,15 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
     expect(env.runner.spawnOrder).toEqual(['B1']);
   });
 
-  test('refuses no_session_id when no attempt of the bead captured one', async () => {
+  test('starts a fresh conversation when the attempt has no session id', async () => {
     const env = setup({ config: {}, slots: 1 });
     seedDoneAttempt(env.store, { session_id: null });
 
-    expect((await env.scheduler.resolveConflict(WS, 'B1')).reason).toBe(
-      'no_session_id'
+    const result = await env.scheduler.resolveConflict(WS, 'B1');
+
+    expect(result.ok).toBe(true);
+    expect(env.runner.settingsFor('B1')).not.toHaveProperty(
+      'resume_session_id'
     );
   });
 
@@ -23512,11 +23669,11 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
         if (repeated) {
           expect(q.attempts[String(result.attempt_id)]).toMatchObject({
             resumed_from: 'prev-1',
-            continuation_mode: 'session'
+            continuation_mode: 'fresh'
           });
-          expect(env.runner.settingsFor('X1').resume_session_id).toBe(
-            'prior-external-session'
-          );
+          expect(
+            env.runner.settingsFor('X1').resume_session_id
+          ).toBeUndefined();
         }
       });
 
@@ -24105,11 +24262,9 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
         expect(q.attempts[String(result.attempt_id)]).toMatchObject({
           resumed_from: 'prev-1',
           serial_lane_id: 's2',
-          continuation_mode: 'session'
+          continuation_mode: 'fresh'
         });
-        expect(env.runner.settingsFor('X1').resume_session_id).toBe(
-          'prior-external-session'
-        );
+        expect(env.runner.settingsFor('X1').resume_session_id).toBeUndefined();
       }
     }
   );
@@ -24237,7 +24392,7 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     );
 
     expect(result.ok).toBe(true);
-    expect(env.runner.settingsFor('X1')).toMatchObject({ model: 'sonnet' });
+    expect(env.runner.settingsFor('X1')).toMatchObject({ model: undefined });
     expect(env.runner.settingsFor('X1')).not.toHaveProperty(
       'resume_session_id'
     );
@@ -24277,7 +24432,75 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     return home_dir;
   }
 
-  test('forks the bead own interactive session for the first conflict', async () => {
+  function externalSourceEnv() {
+    const session_id = 'c8206fbe-source';
+    const homeDir = seedClaudeTranscript(session_id);
+    fs.mkdirSync(path.join(homeDir, '.claude', 'sessions'), {
+      recursive: true
+    });
+    const env = setup({
+      config: {
+        X1: {
+          repo: '/repo',
+          session_ref: `claude:${session_id}@${os.hostname()}`
+        }
+      },
+      homeDir,
+      externalPrs: { X1: EXT_ROW }
+    });
+
+    return { env, session_id };
+  }
+
+  test('replaces an external resume rejected by the CLI with one fresh session', async () => {
+    setFreshConflictDefaults();
+    const { env } = externalSourceEnv();
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+    const attempt_id = String(original.attempt_id);
+    const log_path = path.join(tmp_state, `${attempt_id}.jsonl`);
+    env.store.updateAttempt(WS, { attempt_id, patch: { log_path } });
+    fs.writeFileSync(stderrPathOf(log_path), 'No session found');
+
+    env.runner.finish('X1', { success: false, reason: 'no_result' });
+    await flush();
+
+    const children = Object.values(env.store.snapshot(WS).attempts).filter(
+      (attempt) => attempt.resumed_from === attempt_id
+    );
+    expect(children).toHaveLength(1);
+    expect(children[0]).toMatchObject({
+      runner: 'codex',
+      model: 'sol',
+      effort: 'xhigh',
+      speed: 'fast',
+      external_conflict: true,
+      continuation_mode: 'fresh'
+    });
+  });
+
+  test('reopens an external Claude transcript after verifying its owner exited', async () => {
+    setFreshConflictDefaults();
+    const { env, session_id } = externalSourceEnv();
+    const result = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+
+    expect(result.ok).toBe(true);
+    expect(env.runner.settingsFor('X1')).toMatchObject({
+      resume_session_id: session_id,
+      model: undefined,
+      effort: undefined
+    });
+    expect(env.runner.settingsFor('X1')).not.toHaveProperty('fork_session');
+  });
+
+  test('opens a fresh conversation when the external owner cannot be verified', async () => {
     const session_id = 'c8206fbe-source';
     const env = extEnv({
       homeDir: seedClaudeTranscript(session_id),
@@ -24287,14 +24510,13 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     const res = await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
 
     expect(res.ok).toBe(true);
-    expect(env.runner.settingsFor('X1')).toMatchObject({
-      resume_session_id: session_id,
-      fork_session: true
-    });
+    expect(env.runner.settingsFor('X1')).not.toHaveProperty(
+      'resume_session_id'
+    );
     expect(
       env.store.snapshot(WS).attempts[/** @type {string} */ (res.attempt_id)]
         .forked_from_session_id
-    ).toBe(session_id);
+    ).toBe(null);
   });
 
   test('keeps the fresh dispatch when the named session is not on this host', async () => {
@@ -24554,7 +24776,7 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     expect(env.runner.spawnOrder).toEqual([]);
   });
 
-  test('launches on the workspace orchestration values without stamping them', async () => {
+  test('keeps unconfigured conversation flags independent of workspace defaults', async () => {
     const env = extEnv({
       bead: { model: null, effort: null },
       defaults: {
@@ -24569,10 +24791,10 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     const a =
       env.store.snapshot(WS).attempts[/** @type {string} */ (res.attempt_id)];
     expect(a.exec_stamped_keys).toBe(null);
-    expect(a.model).toBe('sol');
-    expect(a.speed).toBe('fast');
-    expect(env.runner.settingsFor('X1').model).toBe('sol');
-    expect(env.runner.settingsFor('X1').speed).toBe('fast');
+    expect(a.model).toBeNull();
+    expect(a.speed).toBe('default');
+    expect(env.runner.settingsFor('X1').model).toBeUndefined();
+    expect(env.runner.settingsFor('X1').speed).toBe('default');
     expect(
       env.bd.calls.some(
         (/** @type {any} */ c) =>
@@ -35872,13 +36094,10 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
     vi.spyOn(conversationSettings, 'getConversationSettings').mockReturnValue({
       auto_launch: false,
       fresh_runtime: 'inherit',
-      claude_model: null,
-      claude_effort: null,
-      codex_model: null,
-      codex_effort: null,
-      ...(runner === 'claude'
-        ? { conflict_claude_model: 'sonnet', conflict_claude_effort: 'high' }
-        : { conflict_codex_model: 'luna', conflict_codex_effort: 'high' })
+      claude_model: runner === 'claude' ? 'sonnet' : null,
+      claude_effort: runner === 'claude' ? 'high' : null,
+      codex_model: runner === 'codex' ? 'luna' : null,
+      codex_effort: runner === 'codex' ? 'high' : null
     });
   }
 
@@ -35914,7 +36133,7 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
   );
 
   test.each(/** @type {const} */ (['claude', 'codex']))(
-    'uses %s conflict settings when resuming a prior resolver',
+    'starts a fresh %s resolver when the owner cannot be verified',
     async (runner) => {
       conflictPreferences(runner);
       const model = runner === 'claude' ? 'opus' : 'sol';
@@ -35937,8 +36156,7 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
       expect(result.ok).toBe(true);
       expect(env.runner.settingsFor('X1')).toMatchObject({
         model: runner === 'claude' ? 'sonnet' : 'luna',
-        effort: 'high',
-        resume_session_id: 'sid-conflict'
+        effort: 'high'
       });
       expect(
         env.store.snapshot(WS).attempts[String(result.attempt_id)]
@@ -36051,7 +36269,8 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
     await flush();
   });
 
-  test('resolves an external conflict from exec when no attempt precedes it', async () => {
+  test('inherits the dispatch runner when no source names a provider', async () => {
+    conflictPreferences('codex');
     const env = extRunnerEnv({ model: 'sol' });
 
     await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
@@ -36071,7 +36290,7 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
     await flush();
   });
 
-  test('uses the current model and effort for a source-less external conflict', async () => {
+  test('leaves CLI defaults unset for a source-less external conflict', async () => {
     const env = extRunnerEnv({ model: 'opus', effort: 'low' });
     seedSettledAttempt(env.store, 'prev-1', {
       runner: 'codex',
@@ -36082,12 +36301,12 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
     const res = await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
 
     expect(env.runner.factoryNames).toEqual(['claude']);
-    expect(env.runner.settingsFor('X1').model).toBe('opus');
-    expect(env.runner.settingsFor('X1').effort).toBe('low');
+    expect(env.runner.settingsFor('X1').model).toBeUndefined();
+    expect(env.runner.settingsFor('X1').effort).toBeUndefined();
     const a =
       env.store.snapshot(WS).attempts[/** @type {string} */ (res.attempt_id)];
-    expect(a.model).toBe('opus');
-    expect(a.effort).toBe('low');
+    expect(a.model).toBeNull();
+    expect(a.effort).toBeNull();
     await flush();
   });
 
@@ -36097,7 +36316,7 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
 
     await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
 
-    expect(env.runner.settingsFor('X1').model).toBe('opus');
+    expect(env.runner.settingsFor('X1').model).toBeUndefined();
     await flush();
   });
 
@@ -36118,11 +36337,11 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
     const a =
       env.store.snapshot(WS).attempts[/** @type {string} */ (res.attempt_id)];
     expect(a.exec_stamped_keys).toBe(null);
-    expect(a.model).toBe('sonnet');
+    expect(a.model).toBeNull();
     await flush();
   });
 
-  test('uses the current runner on a conflict relaunch', async () => {
+  test('inherits the source runner when reopening a conflict', async () => {
     const env = setup({
       config: { B1: { model: 'sol', effort: 'xhigh' } },
       slots: 1
@@ -36144,6 +36363,7 @@ describe('scheduler runner resolution (worker-multi-provider-runner §C-2)', () 
       }
     });
 
+    conflictPreferences('codex');
     const res = await env.scheduler.resolveConflict(WS, 'B1');
 
     expect(res.ok).toBe(true);

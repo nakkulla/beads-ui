@@ -1457,11 +1457,10 @@ describe('merge click — driver-approved latest probe (UI-yup9)', () => {
 
     await h.actions.merge(BEAD);
 
-    expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
-    expect(h.scheduler.dispatchExternalConflict).toHaveBeenCalledWith(
+    expect(h.scheduler.dispatchExternalConflict).not.toHaveBeenCalled();
+    expect(h.scheduler.resolveConflict).toHaveBeenCalledWith(
       WS,
       BEAD,
-      'main',
       null,
       {},
       BEAD

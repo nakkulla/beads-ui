@@ -6,12 +6,13 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
+| UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
+| UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |
+| UI-sk2kj | [서버 전체 세션 탭의 새 대화 기본값](UI-sk2kj-server-session-defaults-tab.md) | 2026-12-06 | Hermes와 Worker 새 대화의 공통 기본값을 서버 전체 › 세션에서 편집한다. |
 | UI-l7is8 | [자동 Claude 창의 백그라운드 작업 대기](UI-l7is8-claude-hub-background-wait.md) | 2026-12-06 | 자동 Claude 창은 백그라운드 작업을 같은 시도에서 기다리고 연속 대기 45분에 별도 사유로 닫는다 |
-| UI-gkv3x | [대기열 이어 배치와 전체 재배치](UI-gkv3x-queue-append-and-replan.md) | 2026-12-06 | Worker와 모니터는 이어 배치에서 기존 대기 자리를 지키고 전체 재배치에서만 선택한 대기 항목까지 저장소 단위로 함께 옮기며, 같은 우선순위에서는 공용 기반을 먼저 놓는다. |
 | UI-8wpal | [후속 작업의 배치 요청 보존](UI-8wpal-followup-placement-recovery.md) | 2026-12-06 | Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다. |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
 | UI-4ki7g | [활성 계정 자동 전환의 agy 허용 순서·모델 근거와 복귀](UI-4ki7g-agy-active-account-allowlist-model-evidence.md) | 2026-12-05 | agy 자동 전환은 서버 전체에서 허용한 순서와 계정별 CLI의 모델 관측을 함께 적용하며, 계정을 바꾼 뒤 같은 모델과 사용량을 확인한다. 기본 계정 복귀는 기록된 자동 이동에서만 일어난다 |
-| UI-h0hwo | [Codex·agy 모델 카탈로그의 원천은 CLI 목록이다](UI-h0hwo-model-catalog-from-cli-lists.md) | 2026-11-28 | beads-ui의 Codex 모델 선택지는 서버가 Codex CLI 목록(codex debug models)을 비동기로 읽어 dotfiles와 같은 규칙(계열별 최신 list·v2 → 별칭, 모든 적격 버전 → <계열>-<버전> 고정 이름)으로 만들고, 규칙은 JS로 복제해 dotfiles 해석기와 교차 테스트로 묶는다; 마지막 성공 목록을 영속해 읽기 실패가 카탈로그를 줄이지 않으며, effort·speed는 계열 템플릿을, 단가는 별칭이 해석된 고정 이름의 것을 상속하며, 목록에서 빠진 고정 이름의 저장값은 원문을 보존하고 실행은 기본값으로 대신한다 — agy 모델 선택지도 서버가 agy models 목록을 읽어 보관한 것이고 보관값은 읽을 때의 활성 계정에 묶여 계정이 바뀌면 버리며, 세션 모델은 id 그대로, 워크플로우 모델은 계열과 노력으로 나눠 저장한다 |
 | UI-y7h1 | [auto 구현 리프 후보는 beads-ui 서버 전역 설정이다](UI-y7h1-auto-pool-server-global-setting.md) | 2026-11-11 | auto 구현 리프의 후보 모델과 effort 범위는 beads-ui 서버 전역 설정이 정본이고 저장소별 값 없이 dotfiles가 GET /api/auto-pool로만 읽으며, 빠진 런타임은 dotfiles 출하 기본값을 따른다 |
 | UI-jlov | [dotfiles 계약 소비와 설치본 체커 소비](UI-jlov-dotfiles-contract-and-checker-consumption.md) | 2026-11-11 | beads-ui는 dotfiles 계약을 런타임에 읽지 않고 필요한 subset만 코드 registry로 복제하며 계약 키 부재는 fail-quiet 표시 생략이다; ADR 탭 신호와 Worker 착지 알림의 보호 경로 표시는 설치본 체커를 비동기로 spawn해 --json을 소비하고 규칙을 JS로 복제하지 않으며, 보호 경로 판정 실패는 생략하지 않고 확인 못 함으로 적는다 |
 | UI-ny0h | [Worker 머지 큐·머지 자격·독립 스위치와 해소 대기 설정](UI-ny0h-merge-queue-and-resolution-wait-setting.md) | 2026-10-03 | PR 랜딩 작업의 머지는 Worker의 단일 순차 큐만 실행하고 완료는 MERGED 관측이다; 머지 자격은 저장소 안의 입력(PR·base·head identity, mergeability, 리뷰·실행 영수증, [verify])만 보고 GitHub checks는 읽지 않는다; auto_merge와 auto_advance는 독립 스위치이고 어떤 클릭도 둘을 함께 바꾸지 않는다; 해소 세션의 큐 점유는 실패가 아니라 queue-yield deadline이고 그 길이는 서버 전역 타이밍 설정이 정하며 충돌 해소 fence는 수동 권한 면제·슬롯 여유로 판정한다 |
@@ -143,7 +144,7 @@
 | UI-9w5l | [버튼으로 풀리는 조치 필요와 대기 사유 무알림](history/UI-9w5l-action-required-resolvable-by-button.md) | superseded | [UI-k467](history/UI-k467-foreign-pr-handoff-failure-row.md) |
 | UI-btsr | [정리 재시도는 멈춘 저장소 작업을 새 실행으로 다시 돌린다](history/UI-btsr-cleanup-retry-reruns-repo-operation.md) | superseded | [UI-gske](history/UI-gske-session-inquiry-row-and-failure-auto-launch.md) |
 | UI-c74x | [세션이 선언한 자격 증명 대기의 같은 세션 대화](history/UI-c74x-credential-wait-conversation.md) | superseded | [UI-btsr](history/UI-btsr-cleanup-retry-reruns-repo-operation.md) |
-| UI-gpac | [Codex 모델 카탈로그의 원천은 Codex CLI 목록이다](history/UI-gpac-codex-catalog-from-cli-list.md) | superseded | [UI-h0hwo](UI-h0hwo-model-catalog-from-cli-lists.md) |
+| UI-gpac | [Codex 모델 카탈로그의 원천은 Codex CLI 목록이다](history/UI-gpac-codex-catalog-from-cli-list.md) | superseded | UI-h0hwo |
 | UI-gpac-2 | [모델 활성은 꺼 둔 목록으로 거르고 새 Codex 고정 이름은 숨긴다](history/UI-gpac-2-model-visibility-hides-new-codex-pinned.md) | superseded | [UI-32oq-2](history/UI-32oq-2-settings-one-window-target-and-server-tabs.md) |
 | UI-k467 | [외부 PR 사람 처리 필요 실패 행과 알림 클래스](history/UI-k467-foreign-pr-handoff-failure-row.md) | superseded | [UI-c74x](history/UI-c74x-credential-wait-conversation.md) |
 | UI-gske | [세션 소유 사람 필요 행과 실패 대화 자동 기동](history/UI-gske-session-inquiry-row-and-failure-auto-launch.md) | superseded | [UI-5chz](history/UI-5chz-conversation-answer-wait-thread-only.md) |

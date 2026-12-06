@@ -26,6 +26,8 @@ describe('relay defaults CLI', () => {
       {
         expected_revision: 2,
         values: {
+          'agy.model': 'gemini-4-neon-high',
+          'agy.effort': null,
           'codex.model': 'gpt-6.1-sol',
           'claude.model': null,
           'codex.speed': 'fast',
@@ -37,9 +39,11 @@ describe('relay defaults CLI', () => {
 
     expect(run).toHaveBeenCalledExactlyOnceWith([
       'set',
+      'agy.model=gemini-4-neon-high',
       'codex.model=gpt-6.1-sol',
       'codex.speed=fast',
       '--unset',
+      'agy.effort',
       'claude.model',
       'claude.effort',
       '--revision',

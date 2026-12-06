@@ -296,11 +296,7 @@ describe('Hermes execution settings', () => {
         ).click();
         await settle();
       }
-      await openTab(root, 'execution');
-
-      /** @type {HTMLButtonElement} */ (
-        root.querySelector('[data-execution-subtab="hermes"]')
-      ).click();
+      await openTab(root, 'session');
       await settle();
 
       expect(transport).toHaveBeenCalledWith('relay-defaults-get', {});
@@ -338,7 +334,7 @@ describe('createSettingsDialog tabs (UI-32oq §4.4)', () => {
       SERVER_TABS.map((tab) => tab.label)
     ]).toEqual([
       ['실행', '계정', '저장소', '표시'],
-      ['활성 계정', '프리셋·모델', '운영']
+      ['활성 계정', '프리셋·모델', '세션', '운영']
     ]);
   });
 
@@ -360,13 +356,35 @@ describe('createSettingsDialog tabs (UI-32oq §4.4)', () => {
     expect(new Set(glyphs).size).toBe(glyphs.length);
   });
 
-  test('draws no session tab', async () => {
-    const { root, dialog } = mount();
-    dialog.open();
-    await settle();
+  test.each(['hermes', 'resolution'])(
+    'focuses the %s group when restoring its execution selection',
+    async (legacy) => {
+      const { root, dialog } = mount({
+        conversationSettings: {
+          revision: 0,
+          fields: {},
+          values: {},
+          overrides: {}
+        }
+      });
+      dialog.open('execution', {
+        scope: 'repo',
+        root_dir: REPO_B,
+        execution_subtab: legacy
+      });
+      await settle();
 
-    expect(root.querySelector('[data-tab="session"]')).toBe(null);
-  });
+      const group = legacy === 'hermes' ? 'relay-defaults' : 'conversation';
+      expect(
+        document.activeElement?.querySelector(`[data-group="${group}"]`)
+      ).not.toBeNull();
+      await openTab(root, 'active_account');
+      await openTab(root, 'session');
+      for (const name of ['relay-defaults', 'conversation']) {
+        expect(root.querySelectorAll(`[data-group="${name}"]`)).toHaveLength(1);
+      }
+    }
+  );
 
   test('opens on the 실행 tab', async () => {
     const { root, dialog } = mount();
@@ -1765,10 +1783,7 @@ describe('createSettingsDialog server-wide tabs (UI-32oq §4.4)', () => {
       '외부 작업'
     ]);
     expect(root.querySelector('[data-group="conversation"]')).toBeNull();
-    await openTab(root, 'execution');
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('[data-execution-subtab="resolution"]')
-    ).click();
+    await openTab(root, 'session');
     await settle();
     expect(root.querySelector('[data-group="conversation"]')).not.toBeNull();
     expect(transport).toHaveBeenCalledWith('conversation-settings-get', {});
@@ -1811,11 +1826,7 @@ describe('createSettingsDialog server-wide tabs (UI-32oq §4.4)', () => {
 
   test('shows the conversation config fallback on 해소 세션', async () => {
     const { root, dialog } = mount({ conversationSettings: CONVERSATION });
-    dialog.open('execution');
-    await settle();
-    /** @type {HTMLButtonElement} */ (
-      root.querySelector('[data-execution-subtab="resolution"]')
-    ).click();
+    dialog.open('resolution');
     await settle();
 
     expect(

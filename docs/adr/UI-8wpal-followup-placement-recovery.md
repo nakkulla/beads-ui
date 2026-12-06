@@ -16,7 +16,7 @@ bead: UI-8wpal
 
 ## Decision
 
-Worker는 같은 저장소에서 출처와 본문 점검 기록을 확인한 후속의 실제 HTTP 요청을 저장한다. `queue-place.js`가 수락하고 `queue-store.js`가 자리와 요청 소비를 한 번에 기록한다. `scheduler.js`는 저장된 자리가 여전히 유효할 때 배치를 마친다. 자동 배치 자격은 dotfiles 계약을 따르고(ADR UI-jlov), 복구는 제출자가 고른 자리만 사용한다(ADR UI-gkv3x).
+Worker는 같은 저장소에서 출처와 본문 점검 기록을 확인한 후속의 실제 HTTP 요청을 저장한다. `queue-place.js`가 수락하고 `queue-store.js`가 자리와 요청 소비를 한 번에 기록한다. `scheduler.js`는 저장된 자리가 여전히 유효할 때 배치를 마친다. 자동 배치 자격은 dotfiles 계약을 따르고(ADR UI-jlov), 복구는 제출자가 고른 자리만 사용한다(ADR UI-sk2kj).
 
 ## Consequences
 

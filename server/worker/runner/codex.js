@@ -493,7 +493,9 @@ export function codexSpec(catalog_entry, options = {}) {
       if (speed !== 'default' && speed !== 'fast') {
         throw new Error(`unknown orchestration speed: ${String(speed)}`);
       }
-      args.push('-c', `service_tier="${speed}"`);
+      if (!s.cli_default_speed) {
+        args.push('-c', `service_tier="${speed}"`);
+      }
       // Unattended: no approval prompt can appear. The user's codex hooks stay
       // ENABLED since codex-orchestration-parity §3.1 — the workflow policy
       // hooks are the dotfiles-owned check a Codex work session must run under,

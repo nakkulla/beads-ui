@@ -33,12 +33,14 @@ import { createActiveLoginStatus } from './active-login-status.js';
 import { createAutoPoolSection } from './auto-pool-section.js';
 import { createBulkPane } from './bulk-pane.js';
 import { createChipBindingsTab } from './chip-bindings-tab.js';
+import { createConversationSection } from './conversation-section.js';
 import { chipsSection, labelsSection, prefixesSection } from './display-tab.js';
 import { createExecutionPane } from './execution-pane.js';
 import { createExternalWaitSection } from './external-wait-section.js';
 import { createLimitPolicySection } from './limit-policy-section.js';
 import { createModelVisibilitySection } from './model-visibility-section.js';
 import { createPresetManageSection } from './preset-manage-section.js';
+import { createRelayDefaultsSection } from './relay-defaults-section.js';
 import { createRepoPane } from './repo-pane.js';
 import { createTimingSection } from './timing-section.js';
 import { createWorkerUrlSection } from './worker-url-section.js';
@@ -58,6 +60,7 @@ export const TARGET_TABS = [
 export const SERVER_TABS = [
   { id: 'active_account', label: '활성 계정', glyph: '★' },
   { id: 'presets', label: '프리셋·모델', glyph: '⬡' },
+  { id: 'session', label: '세션', glyph: '◇' },
   { id: 'operations', label: '운영', glyph: '◷' }
 ];
 
@@ -111,6 +114,7 @@ const TAB_COPY = {
     title: '프리셋·모델',
     sub: '모든 저장소가 같이 쓰는 목록입니다.'
   },
+  session: { title: '세션', sub: '다음에 여는 세션의 기본값입니다.' },
   operations: {
     title: '운영',
     sub: '모든 저장소가 같이 쓰는 연결·대기 설정입니다.'
@@ -267,6 +271,14 @@ export function createSettingsDialog(mount_element, options) {
   /** @type {ReturnType<typeof createExternalWaitSection>|null} */
   let external_wait_section = null;
   /** The `운영` tab's host: Worker address, waits, and external jobs. */
+  const session_host = makeHost();
+  const relay_host = makeHost();
+  const conversation_host = makeHost();
+  session_host.append(relay_host, conversation_host);
+  /** @type {ReturnType<typeof createRelayDefaultsSection>|null} */
+  let relay = null;
+  /** @type {ReturnType<typeof createConversationSection>|null} */
+  let conversation = null;
   const operations_host = makeHost();
   const worker_url_host = document.createElement('div');
   const timing_host = document.createElement('div');
@@ -583,6 +595,11 @@ export function createSettingsDialog(mount_element, options) {
     timing_section = null;
     external_wait_section?.destroy();
     external_wait_section = null;
+    relay?.destroy();
+    conversation?.destroy();
+    relay = null;
+    conversation = null;
+    session_host.remove();
     operations_host.remove();
   }
 
@@ -801,6 +818,7 @@ export function createSettingsDialog(mount_element, options) {
           : null;
       case 'active_account':
       case 'presets':
+      case 'session':
       case 'operations':
         return active_tab;
       default:
@@ -868,6 +886,14 @@ export function createSettingsDialog(mount_element, options) {
       drawActiveAccount();
     } else if (slot === 'presets' && attach(presets_host, slot)) {
       drawPresets();
+    } else if (slot === 'session' && attach(session_host, slot)) {
+      relay ??= createRelayDefaultsSection(relay_host, options);
+      conversation ??= createConversationSection(conversation_host, {
+        ...options,
+        toast
+      });
+      relay.render();
+      conversation.render();
     } else if (slot === 'operations' && attach(operations_host, slot)) {
       drawOperations();
     }
@@ -1126,7 +1152,7 @@ export function createSettingsDialog(mount_element, options) {
    * `scope: 'repo'` that one repository, anything else the connected one.
    *
    * @param {string} [tab_id]
-   * @param {{ scope?: 'monitor'|'repo', root_dir?: string }} [open_options]
+   * @param {{ scope?: 'monitor'|'repo', root_dir?: string, execution_subtab?: string }} [open_options]
    */
   function open(tab_id = 'execution', open_options = {}) {
     if (is_open) {
@@ -1145,14 +1171,34 @@ export function createSettingsDialog(mount_element, options) {
     destroyTargetPanes();
     destroyServerSections();
     options.onOpenChange?.(true);
-    active_tab = SETTINGS_TABS.some((tab) => tab.id === tab_id)
-      ? tab_id
-      : 'execution';
+    const legacy =
+      tab_id === 'execution' ? open_options.execution_subtab : tab_id;
+    const focus_host =
+      legacy === 'hermes'
+        ? relay_host
+        : legacy === 'resolution'
+          ? conversation_host
+          : null;
+    if (
+      tab_id === 'execution' &&
+      (legacy === 'quick_fix' || legacy === 'session_review')
+    ) {
+      execution_subtab = legacy;
+    }
+    active_tab = focus_host
+      ? 'session'
+      : SETTINGS_TABS.some((tab) => tab.id === tab_id)
+        ? tab_id
+        : 'execution';
     doRender();
     if (typeof dialog.showModal === 'function') {
       dialog.showModal();
     } else {
       dialog.setAttribute('open', '');
+    }
+    if (focus_host) {
+      focus_host.tabIndex = -1;
+      focus_host.focus();
     }
     if (target_mode === 'single') {
       void ensureExecutionPane().load();
