@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
+  activeLoginReturnStatus,
   parseDepartureRecord,
   returnHintOf,
   returnWhenOf
@@ -87,4 +88,24 @@ describe('return wording (UI-32oq §4.2, §4.4)', () => {
 
     expect(hint).toBe('default a@example.com 사용량 회복 확인 뒤 복귀');
   });
+});
+
+test('describes a matching departure with the default display name', () => {
+  const entry = { auto_switch: true, default_account: 'a' };
+  const record = { default_account: 'a', to_account: 'b', until: UNTIL };
+
+  const status = activeLoginReturnStatus(entry, record, 'b', 'Main');
+
+  expect(status).toEqual({
+    kind: 'automatic',
+    text: '자동 전환 · 14:05 이후 기본 계정 Main의 사용량 회복을 확인하면 복귀'
+  });
+});
+
+test('identifies the active default without an extra hint', () => {
+  const entry = { auto_switch: true, default_account: 'a' };
+
+  const status = activeLoginReturnStatus(entry, null, 'a', 'Main');
+
+  expect(status).toEqual({ kind: 'default' });
 });

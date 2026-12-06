@@ -30,7 +30,6 @@
  */
 import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
-import { departuresOf } from '../../data/limit-policy-settings-store.js';
 import { errorText } from '../../utils/error-text.js';
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
 import {
@@ -285,6 +284,8 @@ export function createExecutionPane(mount_element, binding) {
    */
   let account_catalog = { claude: null, codex: null };
   let account_catalog_loaded = false;
+  let account_catalog_loading = false;
+  let account_catalog_generation = 0;
 
   /**
    * The orchestration provider the model list is narrowed to. UI-only: the
@@ -683,12 +684,15 @@ export function createExecutionPane(mount_element, binding) {
 
   /** Read both account lists once, in parallel. */
   async function loadAccountCatalog() {
+    const generation = ++account_catalog_generation;
     account_catalog_loaded = true;
+    account_catalog_loading = true;
     const catalog = await readAccountCatalog();
-    if (destroyed) {
+    if (destroyed || generation !== account_catalog_generation) {
       return;
     }
     account_catalog = catalog;
+    account_catalog_loading = false;
     doRender();
   }
 
@@ -2351,7 +2355,7 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {TemplateResult|''}
    */
   function activeLoginLine() {
-    const state = limitPolicyState();
+    const state = account_catalog_loading ? null : limitPolicyState();
     if (!binding.limitPolicySettingsStore) {
       return '';
     }
@@ -2361,7 +2365,7 @@ export function createExecutionPane(mount_element, binding) {
       data-account-login-status
     >
       <span data-account-login-text
-        >${accountTabStatusText(account_catalog, departuresOf(state))}</span
+        >${accountTabStatusText(account_catalog, state)}</span
       >
       ${open
         ? html`<button

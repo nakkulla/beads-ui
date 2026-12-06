@@ -1,7 +1,10 @@
 import { render } from 'lit-html';
 import fs from 'node:fs';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { createLimitPolicySettingsStore } from '../data/limit-policy-settings-store.js';
+import {
+  createLimitPolicySettingsStore,
+  limitPolicyStateOf
+} from '../data/limit-policy-settings-store.js';
 import {
   createUsageMeter,
   formatResetClock,
@@ -2042,35 +2045,197 @@ describe('usage meter default account (UI-32oq §4.4)', () => {
     meter.destroy();
   });
 
-  test('adds the return time to the head line while a departure stands', async () => {
-    const mount = mountMeter();
-    serveTwoClaudeAccounts();
-    const until = new Date(2026, 10, 10, 9, 30).toISOString();
-    const meter = createUsageMeter(mount, {
-      limitPolicy: {
-        store: settingsStore(
-          { default_account: 'two@example.com' },
+  describe.each([
+    { runner: 'claude', label: 'Claude' },
+    { runner: 'codex', label: 'Codex' }
+  ])('$label active account return', ({ runner, label }) => {
+    const record = {
+      default_account: 'default-key',
+      to_account: 'active-key',
+      until: null
+    };
+    const recovery = '기본 계정 two@example.com의 사용량 회복을 확인하면 복귀';
+    const future = new Date(2099, 10, 10, 9, 30).toISOString();
+    const past = new Date(2000, 10, 10, 8, 15).toISOString();
+    const entry = { ...ENTRY, default_account: 'default-key' };
+
+    /**
+     * @param {any} snapshot_fields
+     * @param {any} [overrides]
+     * @param {boolean} [default_active]
+     */
+    function setupReturn(
+      snapshot_fields,
+      overrides = {},
+      default_active = false
+    ) {
+      const mount = mountMeter();
+      const payload = {
+        available: true,
+        windows: [],
+        accounts: [
+          { ...accountRow({ active: !default_active }), key: 'active-key' },
           {
-            claude: {
-              default_account: 'two@example.com',
-              to_account: 'one@example.com',
-              until
-            },
-            codex: null
+            ...accountRow({
+              number: 2,
+              email: 'two@example.com',
+              active: default_active
+            }),
+            key: 'default-key'
           }
-        ),
-        transport: vi.fn()
+        ]
+      };
+      stubProviders(
+        runner === 'claude' ? payload : {},
+        runner === 'codex' ? payload : {}
+      );
+      const store = createLimitPolicySettingsStore();
+      store.set(
+        limitPolicyStateOf({
+          revision: 1,
+          runners: {
+            claude: ENTRY,
+            codex: ENTRY,
+            [runner]: { ...entry, ...overrides }
+          },
+          ...snapshot_fields
+        })
+      );
+      const meter = createUsageMeter(mount, {
+        limitPolicy: { store, transport: vi.fn() }
+      });
+      return { mount, meter, store };
+    }
+
+    test.each([
+      {
+        name: 'a future reset clock',
+        value: { ...record, until: future },
+        expected: `자동 전환 · 09:30 이후 ${recovery}`
+      },
+      {
+        name: 'no reset clock',
+        value: record,
+        expected: `자동 전환 · ${recovery}`
+      },
+      {
+        name: 'a past reset clock',
+        value: { ...record, until: past },
+        expected: `자동 전환 · 08:15 이후 ${recovery}`
+      },
+      {
+        name: 'an explicitly empty record',
+        value: null,
+        expected: '전환 경로 알 수 없음 · 기본 계정 복귀 예정 없음'
       }
+    ])(
+      'shows the return status once in the active card for $name',
+      async ({ value, expected }) => {
+        const { mount, meter } = setupReturn({
+          departures: { [runner]: value }
+        });
+
+        await openCard(mount, label);
+
+        const hints = document.querySelectorAll(
+          `[data-active-return="${runner}"]`
+        );
+        expect(hints).toHaveLength(1);
+        expect(
+          hints[0]?.closest('.usage-meter__account--active')
+        ).not.toBeNull();
+        expect(hints[0]?.textContent?.trim()).toBe(expected);
+        meter.destroy();
+      }
+    );
+
+    test('keeps the policy line on the switch setting and default name', async () => {
+      const { mount, meter } = setupReturn({
+        departures: { [runner]: record }
+      });
+
+      await openCard(mount, label);
+
+      expect(
+        document
+          .querySelector(`[data-limit-policy-line="${runner}"]`)
+          ?.textContent?.trim()
+      ).toBe('자동 전환 켬 · default two@example.com');
+      meter.destroy();
     });
 
-    await openCard(mount);
+    test.each([
+      {
+        name: 'the default is active',
+        value: record,
+        overrides: {},
+        default_active: true
+      },
+      {
+        name: 'the destination differs',
+        value: { ...record, to_account: 'other' },
+        overrides: {}
+      },
+      {
+        name: 'the recorded default differs',
+        value: { ...record, default_account: 'other' },
+        overrides: {}
+      },
+      {
+        name: 'auto switch is off',
+        value: record,
+        overrides: { auto_switch: false }
+      },
+      {
+        name: 'the default is unset',
+        value: record,
+        overrides: { default_account: null }
+      },
+      { name: 'departures are absent', overrides: {} },
+      {
+        name: 'the record is malformed',
+        value: { ...record, until: 'later' },
+        overrides: {}
+      }
+    ])(
+      'hides the return status when $name',
+      async ({ value, overrides, default_active }) => {
+        const { mount, meter } = setupReturn(
+          value === undefined ? {} : { departures: { [runner]: value } },
+          overrides,
+          default_active
+        );
 
-    expect(
-      document
-        .querySelector('[data-limit-policy-line="claude"]')
-        ?.textContent?.trim()
-    ).toBe('자동 전환 켬 · default two@example.com · 리셋 09:30 뒤 복귀');
-    meter.destroy();
+        await openCard(mount, label);
+
+        expect(document.querySelector('[data-active-return]')).toBeNull();
+        meter.destroy();
+      }
+    );
+
+    test('hides the return status when a refresh fails and holds the previous list', async () => {
+      const { mount, meter, store } = setupReturn({
+        departures: { [runner]: record }
+      });
+      await openCard(mount, label);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: false }))
+      );
+
+      store.set({
+        .../** @type {any} */ (store.get()),
+        departures: { [runner]: { ...record, until: future } }
+      });
+
+      await vi.waitFor(() =>
+        expect(
+          toggleButton(mount, label)?.closest('.usage-meter__group--stale')
+        ).not.toBeNull()
+      );
+      expect(document.querySelector('[data-active-return]')).toBeNull();
+      meter.destroy();
+    });
   });
 
   test('re-reads the account lists when a departure record appears', async () => {

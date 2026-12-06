@@ -10,23 +10,23 @@
  * - The agy line shows the usage catalog's active row, including an unsaved
  *   login. The settings editor separately selects verified saved emails.
  *
- * Every account name goes through `accountDisplayName`, and the return wording
- * is the one the server notices use (`app/utils/active-login-return.js`).
+ * Every account name goes through `accountDisplayName`. Both summaries share
+ * the return wording with the usage meter.
  *
  * @typedef {import('lit-html').TemplateResult} TemplateResult
  * @typedef {'claude'|'codex'} LoginRunner
- * @typedef {import('../../utils/active-login-return.js').DepartureRecord} DepartureRecord
  * @typedef {{ accounts: any[], active: any }|null} ProviderCatalog
  * @typedef {{ claude: ProviderCatalog, codex: ProviderCatalog, agy?: ProviderCatalog }} LoginCatalog
  * @typedef {import('../../data/limit-policy-settings-store.js').LimitPolicySettingsState} LimitPolicySettingsState
  */
 import { html, render } from 'lit-html';
 import {
+  departureStateOf,
   departuresOf,
   isLimitPolicySnapshot
 } from '../../data/limit-policy-settings-store.js';
 import { accountDisplayName } from '../../utils/account-display-name.js';
-import { returnHintOf } from '../../utils/active-login-return.js';
+import { activeLoginReturnStatus } from '../../utils/active-login-return.js';
 import { loadAccountCatalog } from './account-catalog.js';
 
 /** @type {ReadonlyArray<[LoginRunner, string]>} */
@@ -70,35 +70,38 @@ export function activeLoginName(provider) {
 }
 
 /**
- * The return hint naming the default by its display name, e.g. `default
- * a@x.com 리셋 14:00 뒤 복귀`, or `default a@x.com 사용량 회복 확인 뒤 복귀`
- * when `until` is null.
- *
- * @param {DepartureRecord} record
  * @param {ProviderCatalog} provider
+ * @param {LimitPolicySettingsState|null} state
+ * @param {LoginRunner} runner
  * @returns {string}
  */
-export function departureHintText(record, provider) {
-  return returnHintOf(
-    record,
-    accountDisplayName(provider?.accounts, record.default_account)
+function returnStatusText(provider, state, runner) {
+  if (!provider || !state) {
+    return '';
+  }
+  const active = provider.accounts.filter((row) => row.active === true);
+  const entry = state.runners[runner];
+  const default_key = entry?.default_account;
+  const status = activeLoginReturnStatus(
+    entry ?? null,
+    departureStateOf(state, runner),
+    active.length === 1 ? active[0].key : null,
+    default_key ? accountDisplayName(provider.accounts, default_key) : ''
   );
+  return 'text' in status ? status.text : '';
 }
 
 /**
- * One runner's status text for the `활성 계정` tab: `Claude 활성 로그인
- * <이름>`, plus the return hint while a departure record stands.
- *
  * @param {string} label - The runner's display name (`Claude`, `Codex`).
  * @param {ProviderCatalog} provider
- * @param {DepartureRecord|null} record
+ * @param {LimitPolicySettingsState|null} state
+ * @param {LoginRunner} [runner]
  * @returns {string}
  */
-export function runnerStatusText(label, provider, record) {
+export function runnerStatusText(label, provider, state, runner) {
   const head = `${label} 활성 로그인 ${activeLoginName(provider)}`;
-  return record === null
-    ? head
-    : `${head} · ${departureHintText(record, provider)}`;
+  const hint = runner ? returnStatusText(provider, state, runner) : '';
+  return hint ? `${head} · ${hint}` : head;
 }
 
 /** The agy line's label. */
@@ -120,17 +123,15 @@ function hasAgyEntry(catalog) {
  * its return hint in parentheses while a record stands.
  *
  * @param {LoginCatalog} catalog
- * @param {Record<LoginRunner, DepartureRecord|null>} departures
+ * @param {LimitPolicySettingsState|null} state
  * @returns {string}
  */
-export function accountTabStatusText(catalog, departures) {
+export function accountTabStatusText(catalog, state) {
   const parts = LOGIN_RUNNERS.map(([runner, label]) => {
     const provider = catalog[runner];
-    const record = departures[runner];
+    const hint = returnStatusText(provider, state, runner);
     const name = `${label} ${activeLoginName(provider)}`;
-    return record === null
-      ? name
-      : `${name} (${departureHintText(record, provider)})`;
+    return hint ? `${name} (${hint})` : name;
   });
   if (hasAgyEntry(catalog)) {
     parts.push(`${AGY_LABEL} ${activeLoginName(catalog.agy)}`);
@@ -182,6 +183,8 @@ export function createActiveLoginStatus(host, options) {
   /** @type {LoginCatalog} */
   let catalog = { claude: null, codex: null };
   let catalog_read = false;
+  let catalog_loading = false;
+  let catalog_generation = 0;
   let last_signature = departureSignature(snapshot());
   /** @type {(() => void)|null} */
   let unsubscribe = null;
@@ -193,12 +196,15 @@ export function createActiveLoginStatus(host, options) {
   }
 
   function reloadCatalog() {
+    const generation = ++catalog_generation;
+    catalog_loading = true;
     void (options.loadCatalog ?? loadAccountCatalog)().then((loaded) => {
-      if (destroyed) {
+      if (destroyed || generation !== catalog_generation) {
         return;
       }
       catalog = loaded;
       catalog_read = true;
+      catalog_loading = false;
       doRender();
     });
   }
@@ -220,7 +226,7 @@ export function createActiveLoginStatus(host, options) {
       render(html``, host);
       return;
     }
-    const departures = departuresOf(snapshot());
+    const state = catalog_read && !catalog_loading ? snapshot() : null;
     render(
       html`<div data-active-login-status aria-live="polite">
         ${LOGIN_RUNNERS.map(
@@ -229,7 +235,7 @@ export function createActiveLoginStatus(host, options) {
               class="settings-dialog__hint-block settings-dialog__login-line"
               data-active-login-line=${runner}
             >
-              ${runnerStatusText(label, catalog[runner], departures[runner])}
+              ${runnerStatusText(label, catalog[runner], state, runner)}
             </p>`
         )}
         ${hasAgyEntry(catalog)

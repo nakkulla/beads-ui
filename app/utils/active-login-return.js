@@ -1,10 +1,6 @@
 /**
  * The active-login departure record's shape and wording (UI-32oq §4.2, §4.4)
- * — the copy the server notices and the app status lines both read.
- *
- * It lives in `app/utils/` with no imports, like `account-display-name.js`:
- * pure data shared by both runtimes, so a notice and a status line never word
- * the same return two ways.
+ * with pure formatters for server notices and account status screens.
  *
  * @typedef {Object} DepartureRecord
  * @property {string} [model]
@@ -147,4 +143,44 @@ export function returnHintOf(record, default_name) {
       ? `default ${default_name}`
       : 'default';
   return `${who} ${returnWhenOf(record)}`;
+}
+
+/**
+ * @param {{auto_switch: boolean, default_account: string|null}|null} entry
+ * @param {DepartureRecord|null|undefined} departure - Undefined if unreadable.
+ * @param {string|null} active_key
+ * @param {string} default_name
+ * @returns {{kind: 'hidden'|'default'}|{kind: 'automatic'|'unknown-route', text: string}}
+ */
+export function activeLoginReturnStatus(
+  entry,
+  departure,
+  active_key,
+  default_name
+) {
+  if (entry?.auto_switch !== true || !entry.default_account || !active_key) {
+    return { kind: 'hidden' };
+  }
+  if (active_key === entry.default_account) {
+    return { kind: 'default' };
+  }
+  if (departure === null) {
+    return {
+      kind: 'unknown-route',
+      text: '전환 경로 알 수 없음 · 기본 계정 복귀 예정 없음'
+    };
+  }
+  if (
+    departure === undefined ||
+    departure.default_account !== entry.default_account ||
+    departure.to_account !== active_key
+  ) {
+    return { kind: 'hidden' };
+  }
+  const time =
+    departure.until === null ? '' : `${clockOf(departure.until)} 이후 `;
+  return {
+    kind: 'automatic',
+    text: `자동 전환 · ${time}기본 계정 ${default_name}의 사용량 회복을 확인하면 복귀`
+  };
 }

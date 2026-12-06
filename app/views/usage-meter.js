@@ -2,12 +2,13 @@ import { html, nothing, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import { repeat } from 'lit-html/directives/repeat.js';
 import {
+  departureStateOf,
   departuresOf,
   isLimitPolicySnapshot,
   limitPolicyStateOf
 } from '../data/limit-policy-settings-store.js';
 import { accountDisplayName } from '../utils/account-display-name.js';
-import { returnWhenOf } from '../utils/active-login-return.js';
+import { activeLoginReturnStatus } from '../utils/active-login-return.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { errorText } from '../utils/error-text.js';
 import { showToast } from '../utils/toast.js';
@@ -861,9 +862,9 @@ function orderAccounts(accounts, entry) {
  * Render and poll independent provider usage snapshots.
  *
  * With the active-login settings bound (at creation or later through
- * `bindLimitPolicy`), each card section also says `자동 전환 켬/끔 · default
- * <이름>` and, while a departure record stands, when the default comes back;
- * every account row gets a ★ that makes it that runner's default account, or
+ * `bindLimitPolicy`), each provider section says `자동 전환 켬/끔 · default
+ * <이름>` and the active row can show how it switched and when it can return.
+ * Every account row gets a ★ that makes it that runner's default account, or
  * clears the default when it already is (UI-32oq §4.4). Without a settings
  * snapshot neither is drawn (fail-quiet).
  *
@@ -926,6 +927,7 @@ export function createUsageMeter(mount_element, options = {}) {
   // A poll started before an account switch can settle after the post-switch
   // refresh; only the newest refresh may write the snapshots.
   let refresh_generation = 0;
+  let departure_refresh_pending = false;
   /** @type {HTMLElement | null} */
   let layer_element = null;
   const doc = mount_element.ownerDocument;
@@ -1328,8 +1330,7 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
-   * The section's head line: `자동 전환 켬/끔 · default <이름>`, plus when the
-   * default comes back while a departure record stands.
+   * The section's head line: `자동 전환 켬/끔 · default <이름>`.
    *
    * @param {ProviderDescriptor} provider
    * @param {UsageAccount[]} accounts
@@ -1339,19 +1340,12 @@ export function createUsageMeter(mount_element, options = {}) {
     if (!entry) {
       return '';
     }
-    const record =
-      departuresOf(limitPolicyState())[
-        /** @type {'claude'|'codex'} */ (provider.key)
-      ];
     const parts = [
       `자동 전환 ${entry.auto_switch === true ? '켬' : '끔'}`,
       typeof entry.default_account !== 'string' || entry.default_account === ''
         ? 'default 비움'
         : `default ${accountDisplayName(accounts, entry.default_account)}`
     ];
-    if (record !== null) {
-      parts.push(returnWhenOf(record));
-    }
     return html`<p
       class="usage-meter__policy"
       data-limit-policy-line=${provider.key}
@@ -1376,14 +1370,13 @@ export function createUsageMeter(mount_element, options = {}) {
         if (destroyed) {
           return;
         }
-        renderProviders();
-        // A record that appears or ends means the active login moved; read
-        // the lists now so the rows' `active` agrees with the head line.
         const signature = JSON.stringify(departuresOf(limitPolicyState()));
         if (signature !== departure_signature) {
           departure_signature = signature;
+          departure_refresh_pending = true;
           void refresh();
         }
+        renderProviders();
       }) ?? null;
     if (!destroyed) {
       renderProviders();
@@ -2253,8 +2246,16 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {number} now_ms
    * @param {ProviderSnapshot} snapshot - The provider's snapshot, whose
    * capabilities decide whether the row offers a switch.
+   * @param {string} return_text
    */
-  function renderAccount(provider, account, accounts, now_ms, snapshot) {
+  function renderAccount(
+    provider,
+    account,
+    accounts,
+    now_ms,
+    snapshot,
+    return_text
+  ) {
     const is_ok = account.status === 'ok';
     const stale =
       typeof account.ageSeconds === 'number' &&
@@ -2327,6 +2328,14 @@ export function createUsageMeter(mount_element, options = {}) {
               ${row_switching ? '전환 중…' : '전환'}
             </button>`}
       </div>
+      ${account.active && return_text
+        ? html`<p
+            class="usage-meter__account-message"
+            data-active-return=${provider.key}
+          >
+            ${return_text}
+          </p>`
+        : ''}
       ${managed_relogin || remove
         ? html`<div class="usage-meter__account-ops">
             ${managed_relogin
@@ -2519,14 +2528,44 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
+   * @param {string} runner
+   * @param {ProviderSnapshot} snapshot
+   * @param {UsageAccount|null} active
+   */
+  function activeReturnText(runner, snapshot, active) {
+    if (
+      (runner !== 'claude' && runner !== 'codex') ||
+      departure_refresh_pending ||
+      snapshot.held ||
+      !active
+    ) {
+      return '';
+    }
+    const state = limitPolicyState();
+    const entry = state?.runners[runner] ?? null;
+    const default_key = entry?.default_account;
+    const status = activeLoginReturnStatus(
+      entry,
+      departureStateOf(state, runner),
+      active.key,
+      default_key ? accountDisplayName(snapshot.accounts, default_key) : ''
+    );
+    return 'text' in status ? status.text : '';
+  }
+
+  /**
    * @param {ProviderDescriptor} provider
    * @param {ProviderSnapshot} snapshot
    * @param {number} now_ms
    */
   function renderSection(provider, snapshot, now_ms) {
-    const active_count = snapshot.accounts.filter(
-      (account) => account.active
-    ).length;
+    const active = snapshot.accounts.filter((account) => account.active);
+    const active_count = active.length;
+    const return_text = activeReturnText(
+      provider.key,
+      snapshot,
+      active_count === 1 ? active[0] : null
+    );
     const managing = manage_providers.has(provider.key);
     const section_message = section_messages.get(provider.key);
     return html`<section class="usage-meter__section">
@@ -2576,7 +2615,14 @@ export function createUsageMeter(mount_element, options = {}) {
         // email behind when lit only updates that text in place.
         (account) => `${provider.key}:${account.number}:${account.key}`,
         (account) =>
-          renderAccount(provider, account, snapshot.accounts, now_ms, snapshot)
+          renderAccount(
+            provider,
+            account,
+            snapshot.accounts,
+            now_ms,
+            snapshot,
+            return_text
+          )
       )}
     </section>`;
   }
@@ -2718,6 +2764,7 @@ export function createUsageMeter(mount_element, options = {}) {
     if (destroyed || generation !== refresh_generation) {
       return;
     }
+    departure_refresh_pending = false;
     for (const result of results) {
       const provider_key = result.provider.key;
       if (result.read.kind === 'ok') {
