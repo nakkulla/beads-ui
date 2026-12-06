@@ -702,7 +702,7 @@ export function createDirectionInquiry(deps) {
       return { outcome: refusal(UNKNOWN_RUNNER, facts), title, repo, stop };
     }
     const target = { ...chosen, runner: chosen.runner };
-    if (target.session_id !== null) {
+    if (target.session_id !== null || attempt.cause_detail?.tool_failure) {
       const refused = runnerLivenessRefusal(attempt);
       if (refused !== null) {
         return {
@@ -741,6 +741,19 @@ export function createDirectionInquiry(deps) {
       in_flight.add(bead_id);
     }
     try {
+      if (
+        attempt.cause_detail?.tool_failure &&
+        (attempt.cause_detail.repair_recursive ||
+          attempt.cause_detail.repair_superseded ||
+          deps.attemptSpent?.(workspace, attempt_id))
+      ) {
+        return {
+          outcome: refusal('attempt_unavailable', facts),
+          title,
+          repo,
+          stop
+        };
+      }
       // A handoff reservation belongs to the reconcile pass that continues it
       // (UI-nuwy §3.4). Checked with no await left before the launch, so a new
       // window can neither reopen the handed-off session nor replace the record.
@@ -762,6 +775,19 @@ export function createDirectionInquiry(deps) {
         situation:
           [
             sentence,
+            attempt.cause_detail?.tool_failure
+              ? [
+                  '현재 시도의 도구 실패를 읽기로 진단한다. 정상 권한 거절, 인증·한도, 근거 부족이면 기존 문의로 둔다. 이 대화에서는 수리 Bead나 간선을 쓰지 않는다.',
+                  '기록 ' +
+                    attempt.cause_detail.tool_failure.record +
+                    ' (0부터, ' +
+                    (attempt.log_path || attempt_id) +
+                    ')과 소유 저장소의 코드를 확인한다.',
+                  '코드 결함이면 기존 나중에 결과 줄 아래에 짧은 JSON 한 줄로 진단을 남긴다. attempt=' +
+                    attempt_id +
+                    ', record=기록 번호, repo=등록 저장소 절대 경로, file=상대 경로, symbol=코드 식별자, action=인자를 제외한 도구 동작, signal=오류 출력의 고유 문구, reason=정상 거절과 구별한 원인. 같은 수리가 있으면 existing=그 ID. 전체 400자 이내.'
+                ].join('\n')
+              : '',
             recovery?.self_repair_exhausted
               ? `자가 수리: 소진 — ${recovery.self_repair_exhausted}`
               : ''

@@ -69,7 +69,11 @@ import {
 import { claudeSpec } from './runner/claude.js';
 import { makeFixtureSpawn } from './runner/fixture-spawn.js';
 import { __resetRuntimeCatalogForTest, createRunner } from './runner/index.js';
-import { runSession, terminalResultOf } from './runner/session.js';
+import {
+  reportedToolFailure,
+  runSession,
+  terminalResultOf
+} from './runner/session.js';
 import {
   BASE_FETCH_RETRY_MS,
   INTERACTIVE_EXIT_DEFER_MAX_MS,
@@ -84,6 +88,7 @@ import {
   staleFailureTier,
   withQuickFixSelfReview
 } from './scheduler.js';
+import * as sessionLane from './session-lane.js';
 import { createSessionLog, stderrPathOf } from './session-log.js';
 import * as specAuthoring from './spec-authoring.js';
 import {
@@ -1948,6 +1953,7 @@ function makeFakeRunner() {
         success: v.success ?? true,
         reason: v.reason ?? 'ok',
         summary: v.summary ?? null,
+        prerequisite_blocker: v.prerequisite_blocker,
         ...(v.background_shell_at_result
           ? { background_shell_at_result: v.background_shell_at_result }
           : {}),
@@ -2222,6 +2228,9 @@ function makeFakeBd(config) {
       return {
         id: bead_id,
         status: statuses[bead_id] ?? cfg.status ?? 'open',
+        ...(cfg.description === undefined
+          ? {}
+          : { description: cfg.description }),
         dependencies: cfg.dependencies ?? [],
         // A routeless prerequisite is an unclassified draft that opens an
         // authoring conversation; the default models an already pinned one.
@@ -2325,6 +2334,7 @@ function setup(opts) {
     });
   const scheduler = createScheduler({
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
+    toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
     workspace: /** @type {any} */ (opts).workspace,
     store,
     makeRunner: opts.makeRunner || runner.factory,
@@ -2921,7 +2931,234 @@ describe('scheduler verify repair reservations', () => {
   });
 });
 
+/** @param {string} bead_id */
+function failedRegistration(bead_id) {
+  const operation = 'bd dep add ' + bead_id + ' UI-other --type blocks';
+  const signal = 'guard invariant failed';
+  const summary = '대기 · recovery:prerequisite';
+  const prerequisite_blocker = 'UI-other · ' + operation + ' · ' + signal;
+  return {
+    success: true,
+    summary,
+    prerequisite_blocker,
+    terminal_result: {
+      kind: /** @type {const} */ ('recovery_wait'),
+      reason: 'prerequisite'
+    },
+    raw: [
+      { type: 'turn.started' },
+      {
+        type: 'item.completed',
+        item: {
+          type: 'command_execution',
+          id: 'call-1',
+          command: operation,
+          exit_code: 1,
+          aggregated_output: signal
+        }
+      },
+      {
+        type: 'item.completed',
+        item: {
+          type: 'agent_message',
+          text: summary + '\nblocker: ' + prerequisite_blocker
+        }
+      },
+      { type: 'turn.completed' }
+    ]
+  };
+}
+
 describe('scheduler work recovery waits', () => {
+  test('결과 줄이 없어도 최종 보고에서 진척을 막은 호출을 확인한다', () => {
+    const raw = [
+      { type: 'turn.started' },
+      {
+        type: 'item.completed',
+        item: {
+          type: 'mcp_tool_call',
+          status: 'failed',
+          server: 'tracker',
+          tool: 'register_issue',
+          error: { message: 'schema conflict' }
+        }
+      },
+      {
+        type: 'item.completed',
+        item: { type: 'agent_message', text: 'register_issue 실패로 진행 불가' }
+      },
+      { type: 'turn.completed' }
+    ];
+
+    expect(reportedToolFailure(raw)).toMatchObject({
+      tool: 'tracker',
+      operation: 'register_issue',
+      record: 1
+    });
+  });
+
+  test.each([
+    'later turn',
+    'permission denied',
+    'quota exceeded',
+    'successful retry'
+  ])('does not diagnose a %s as a blocking tool defect', (scenario) => {
+    const operation = 'bd dep add S1 S3';
+    const item = {
+      type: 'command_execution',
+      command: operation,
+      exit_code: 1,
+      aggregated_output: scenario
+    };
+    const raw = [
+      { type: 'turn.started' },
+      { type: 'item.completed', item },
+      ...(scenario === 'later turn'
+        ? [{ type: 'turn.completed' }, { type: 'turn.started' }]
+        : []),
+      ...(scenario === 'successful retry'
+        ? [{ type: 'item.completed', item: { ...item, exit_code: 0 } }]
+        : []),
+      {
+        type: 'item.completed',
+        item: {
+          type: 'agent_message',
+          text: '실패 · ' + operation + ' 때문에 진행 불가'
+        }
+      },
+      { type: 'turn.completed' }
+    ];
+
+    expect(reportedToolFailure(raw)).toBeNull();
+  });
+
+  test.each([false, true])(
+    '다른 선행이 있어도 등록 실패를 현재 시도에 귀속한다 (기존 실패 행 %s)',
+    async (has_failure_row) => {
+      const verdict = failedRegistration('S1');
+      const onParkedAttempt = vi.fn(async () => ({ session: 'launched' }));
+      const env = recoveryEnv({
+        directionInquiry: { onParkedAttempt },
+        config: {
+          S1: { dependencies: [{ id: 'S2', dependency_type: 'blocks' }] },
+          S2: { status: 'open' }
+        }
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      if (has_failure_row) {
+        const operation_id = 'discard-S1';
+        expect(
+          env.store.createDiscardOperation(WS, {
+            expected_revision: env.store.snapshot(WS).revision,
+            operation: {
+              operation_id,
+              bead_id: 'S1',
+              source_snapshot: { repo: '/repo', branch: 'S1' }
+            }
+          }).ok
+        ).toBe(true);
+        expect(
+          env.store.failDiscardOperation(WS, {
+            operation_id,
+            expected_phase: 'requested',
+            reason: 'archive_failed'
+          }).ok
+        ).toBe(true);
+        expect(
+          failureHandoffTarget(env.store.snapshot(WS), 'S1')
+        ).toMatchObject({ kind: 'discard' });
+      }
+
+      const prior = await endSession(env, verdict);
+
+      expect(prior.cause_detail.tool_failure).toMatchObject({
+        attempt_id: prior.attempt_id,
+        operation: 'bd dep add S1 UI-other --type blocks',
+        record: 1
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(onParkedAttempt).toHaveBeenCalledTimes(has_failure_row ? 0 : 1);
+    }
+  );
+
+  test('hub 결과에 등록 실패 설명이 빠져도 호출 기록으로 멈춤 문의를 한 번 연다', async () => {
+    const report = failedRegistration('S1');
+    const verdict = sessionLane.sessionLaneVerdict({
+      first_line: report.summary
+    });
+    const onParkedAttempt = vi.fn(async () => ({ session: 'launched' }));
+    const original = {
+      ready: true,
+      dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+    };
+    const env = recoveryEnv({
+      directionInquiry: { onParkedAttempt },
+      config: { S1: original, S2: { status: 'open' } }
+    });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    original.ready = false;
+
+    const prior = await endSession(env, { ...verdict, raw: report.raw });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(prior).toMatchObject({
+      status: 'waiting',
+      cause: 'session_recovery_wait',
+      cause_detail: {
+        tool_failure: { attempt_id: prior.attempt_id, record: 1 },
+        prerequisite_blocker: report.prerequisite_blocker,
+        recovery: { reason: 'prerequisite' }
+      }
+    });
+    expect(onParkedAttempt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ attempt_id: prior.attempt_id })
+    );
+  });
+
+  test('수리 시도에서 같은 실패가 재발하면 자기 의존이나 재귀 문의 없이 알린다', async () => {
+    const key = 'a'.repeat(20);
+    const repair = 'UI-' + key;
+    const needsHuman = vi.fn();
+    const onParkedAttempt = vi.fn();
+    const createIssue = vi.fn();
+    const addDep = vi.fn();
+    const env = recoveryEnv({
+      config: {
+        [repair]: {
+          status: 'open',
+          description: [
+            '가드가 정상 선행을 거절함',
+            'tool: shell',
+            'src/guard.js · checkDependency',
+            'bd dep add · guard invariant failed',
+            'repair_key: ' + key
+          ].join('\n')
+        }
+      },
+      directionInquiry: { onParkedAttempt },
+      notify: { needsHuman },
+      toolRepairIO: { bdFor: () => ({ createIssue }) }
+    });
+    Object.assign(env.bd, { addDep });
+    seedQueue(env.store, [repair]);
+    await env.scheduler.tick(WS);
+
+    env.runner.finish(repair, failedRegistration(repair));
+    await flush();
+    await flush();
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(needsHuman).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ bead_id: repair })
+    );
+    expect(onParkedAttempt).not.toHaveBeenCalled();
+    expect(createIssue).not.toHaveBeenCalled();
+    expect(addDep).not.toHaveBeenCalled();
+    expect((await env.bd.readIssue(repair)).dependencies).toEqual([]);
+  });
+
   test('preserves prerequisite registration conflict in the confirmation card', async () => {
     const detail = `dotfiles-abc · bd dep add S1 dotfiles-abc --type blocks · dependencies 테이블에서 S1과 dotfiles-abc를 연결하는 기존 discovered-from 관계 때문에 요청한 blocks 관계를 추가할 수 없습니다. 기존 관계의 유형과 방향을 보존한 채 등록 실패를 보고합니다. UNIQUE constraint failed: dependencies.issue_id, dependencies.depends_on_id`;
     const message = `대기 · recovery:prerequisite\n\nblocker: ${detail}`;
@@ -3197,6 +3434,7 @@ describe('scheduler work recovery waits', () => {
       cause: 'prerequisite_unmet'
     });
     expect(attempt.cause_detail.recovery).toBeUndefined();
+    expect(attempt.cause_detail.tool_failure).toBeUndefined();
     expect(onParkedAttempt).not.toHaveBeenCalled();
     config.S2.status = 'closed';
     config.S1.ready = true;
@@ -4745,6 +4983,189 @@ describe('same-session conversation return (UI-nuwy)', () => {
     }
   );
 
+  test.each([false, true])(
+    '진단을 남긴 뒤 다시 시작해 기존 선행과 수리 연결을 함께 되읽는다 (이미 연결됨 %s)',
+    async (already_linked) => {
+      const operation = 'bd dep add S1 UI-other';
+      const report =
+        '대기 · recovery:prerequisite\nblocker: UI-other · ' +
+        operation +
+        ' · guard invariant failed';
+      const raw = [
+        {
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'failed',
+                name: 'Bash',
+                input: { command: operation }
+              }
+            ]
+          }
+        },
+        {
+          type: 'user',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'failed',
+                is_error: true,
+                content: 'guard invariant failed'
+              }
+            ]
+          }
+        },
+        { type: 'result', result: report }
+      ];
+      const edges = [{ id: 'UI-before', dependency_type: 'blocks' }];
+      const env = conversationEnv({ bead: { dependencies: edges } });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.runner.eventsFor('S1').emit('session_id', 'session-original');
+      env.runner.finish('S1', {
+        success: true,
+        raw,
+        summary: report.split('\n')[0],
+        prerequisite_blocker: report.split('blocker: ')[1],
+        terminal_result: { kind: 'recovery_wait', reason: 'prerequisite' }
+      });
+      await flush();
+      await flush();
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      openConversation(env, prior, {
+        conversation: { stop: '멈춤 recovery:prerequisite (옛 기록)' }
+      });
+      const line = '나중에 · 수리 대기';
+      const diagnosis = {
+        attempt: prior.attempt_id,
+        record: 1,
+        repo: WS,
+        file: 'src/guard.js',
+        symbol: 'checkDependency',
+        action: 'bd dep add',
+        signal: 'guard invariant failed',
+        reason: '가드가 정상 선행을 거절함',
+        existing: 'UI-fix'
+      };
+      say(env, line);
+      env.message.current.at = null;
+      env.message.current.excerpt = line + ' ' + JSON.stringify(diagnosis);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        env.store.snapshot(WS).attempts[prior.attempt_id].cause_detail
+      ).toMatchObject({
+        repair_diagnosis: {
+          ...diagnosis,
+          at: env.transcript.location.last_event_at
+        }
+      });
+
+      const fix = {
+        id: 'UI-fix',
+        status: 'in_progress',
+        description:
+          'src/guard.js checkDependency bd dep add guard invariant failed'
+      };
+      const createIssue = vi.fn();
+      if (already_linked) {
+        edges.push({ id: fix.id, dependency_type: 'blocks' });
+      }
+      const original = { status: 'open', dependencies: edges, ready: false };
+      const restarted = setup({
+        config: {
+          S1: original,
+          'UI-before': { status: 'open' },
+          'UI-fix': fix
+        },
+        store: makeQueueStore(),
+        now: () => 2000,
+        worktree: {
+          observeOwnedByBead: async () => ({
+            ok: true,
+            present: true,
+            branch: 'S1',
+            head_sha: '1'.repeat(40)
+          })
+        },
+        sessionLog: { attach: vi.fn(), read: () => raw },
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file: '/transcript',
+          last_event_at: 1000
+        }),
+        ...{
+          toolRepairIO: {
+            roots: () => [WS],
+            prefix: async () => 'UI',
+            candidates: async () => [fix],
+            git: async () => ({ code: 0, stdout: 'HEAD:src/guard.js' }),
+            bdFor: () => ({
+              findIssue: async (/** @type {string} */ id) =>
+                id === fix.id ? fix : null,
+              createIssue
+            })
+          }
+        }
+      });
+      const addDep = vi.fn(async (from, id, type) => {
+        expect(from).toBe('S1');
+        edges.push({ id, dependency_type: type });
+      });
+      Object.assign(restarted.bd, { addDep });
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        restarted.store.snapshot(WS).attempts[prior.attempt_id]
+      ).toMatchObject({
+        cause: 'prerequisite_unmet',
+        cause_detail: {
+          tool_fix_id: 'UI-fix',
+          prerequisite_blocker: report.split('blocker: ')[1],
+          blockers: [
+            { id: 'UI-before', status: 'open' },
+            { id: 'UI-fix', status: 'in_progress' }
+          ]
+        }
+      });
+      expect(addDep).toHaveBeenCalledTimes(already_linked ? 0 : 1);
+      expect(createIssue).not.toHaveBeenCalled();
+      expect(
+        restarted.store.snapshot(WS).attempts[prior.attempt_id].cause_detail
+      ).not.toHaveProperty('recovery');
+      expect(restarted.store.snapshot(WS).auto_advance).toBe(false);
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      restarted.store.removeInteractiveSession(WS, 'S1:inquiry');
+      landFix(restarted.store);
+      restarted.bd.statuses['UI-fix'] = 'closed';
+      restarted.store.setAutoAdvance(WS, true);
+      await restarted.scheduler.tick(WS);
+      expect(restarted.runner.spawnOrder).toEqual([]);
+
+      restarted.bd.statuses['UI-before'] = 'closed';
+      original.ready = true;
+      await restarted.scheduler.tick(WS);
+      await restarted.scheduler.tick(WS);
+
+      expect(
+        restarted.runner.spawnOrder,
+        JSON.stringify(restarted.store.snapshot(WS).admission.S1)
+      ).toEqual(['S1']);
+      expect(restarted.runner.cwdFor('S1')).toBe(env.runner.cwdFor('S1'));
+      expect(restarted.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+      expect(
+        Object.values(restarted.store.snapshot(WS).attempts).filter(
+          (a) => a.resumed_from === prior.attempt_id
+        )
+      ).toHaveLength(1);
+    }
+  );
+
   test('resumes a no-progress session once after its prerequisite fix lands', async () => {
     const env = conversationEnv();
     const prior = await stopForConversation(env);
@@ -4753,40 +5174,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     });
     say(env, '수정 대기 · UI-fix — prerequisite defect');
     await env.scheduler.reconcileInteractiveSessions(WS);
-    const sha = 'c'.repeat(40);
-    env.store.appendAttempt(WS, {
-      expected_revision: env.store.snapshot(WS).revision,
-      attempt: { attempt_id: 'fix', bead_id: 'UI-fix' }
-    });
-    env.store.moveToPrWait(WS, {
-      bead_id: 'UI-fix',
-      attempt_id: 'fix',
-      patch: { status: 'done' }
-    });
-    env.store.setCleanupCursor(WS, {
-      bead_id: 'UI-fix',
-      cursor: 'base_containment',
-      merge_sha: sha
-    });
-    env.store.moveToDone(WS, { bead_id: 'UI-fix' });
-    env.store.ensureRepoOperation(WS, {
-      operation_id: 'fix-deploy',
-      repo_id: WS,
-      kind: 'deploy',
-      subjects: [{ bead_id: 'UI-fix', merged_sha: sha }],
-      effective_base_sha: sha,
-      target_base: 'main',
-      target_sha: sha,
-      script_mode: '100755',
-      script_blob_sha: sha
-    });
-    const deploy = env.store.snapshot(WS).repo_operations['fix-deploy'];
-    env.store.settleRepoOperation(WS, {
-      operation_id: 'fix-deploy',
-      attempt_id: deploy.attempt_id,
-      exit_code: 0,
-      signal: null
-    });
+    landFix(env.store);
     const readIssue = env.bd.readIssue;
     env.bd.readIssue = async (id) =>
       id === 'UI-fix'
@@ -4808,8 +5196,179 @@ describe('same-session conversation return (UI-nuwy)', () => {
     ).toHaveLength(1);
   });
 
+  test('두 원 작업이 동시에 발견한 결함을 수리 하나에 각각 연결한다', async ({
+    onTestFinished
+  }) => {
+    const automatic = vi
+      .spyOn(conversationSettings, 'conversationAutoLaunchEnabled')
+      .mockReturnValue(true);
+    onTestFinished(() => automatic.mockRestore());
+    const sources = ['S1', 'S2'];
+    /** @type {Map<string, unknown[]>} */
+    const logs = new Map();
+    /** @type {Map<string, Record<string, any>>} */
+    const repairs = new Map();
+    const createIssue = vi.fn(async (/** @type {any} */ draft) => {
+      const issue = { ...draft, status: 'open', metadata: {} };
+      repairs.set(draft.id, issue);
+      env.config[draft.id] = issue;
+      env.bd.statuses[draft.id] = 'open';
+    });
+    const env = conversationEnv({
+      slots: 2,
+      beads: {
+        S1: { status: 'open', dependencies: [] },
+        S2: { status: 'open', dependencies: [] }
+      },
+      sessionLog: {
+        attach: vi.fn(),
+        read: (_workspace, attempt_id) => logs.get(attempt_id) || []
+      },
+      toolRepairIO: {
+        roots: () => [WS],
+        prefix: async () => 'UI',
+        candidates: async () => [...repairs.values()],
+        git: async () => ({ code: 0, stdout: 'HEAD:src/guard.js', stderr: '' }),
+        bdFor: () => ({
+          createIssue,
+          findIssue: async (id) => repairs.get(id) || null
+        })
+      }
+    });
+    Object.assign(env.bd, {
+      addDep: async (
+        /** @type {string} */ from,
+        /** @type {string} */ id,
+        /** @type {string} */ type
+      ) => {
+        env.config[from].dependencies.push({ id, dependency_type: type });
+      }
+    });
+    const launch = vi.fn(async () => ({
+      session: 'launched',
+      pane_id: '%7',
+      tmux_window: 'repair'
+    }));
+    Object.assign(env.launcher, {
+      listPanes: async () => ({ ok: true, rows: [] }),
+      launch
+    });
+    seedQueue(env.store, sources);
+    await env.scheduler.tick(WS);
+    const attempts = Object.values(env.store.snapshot(WS).attempts);
+    expect(attempts.map((row) => row.bead_id).sort()).toEqual(sources);
+    for (const prior of attempts) {
+      const verdict = failedRegistration(prior.bead_id);
+      logs.set(prior.attempt_id, verdict.raw);
+      env.runner.finish(prior.bead_id, verdict);
+    }
+    await flush();
+    await flush();
+    env.setTime(1500);
+    for (const [index, prior] of attempts.entries()) {
+      const id = prior.bead_id;
+      const pane = {
+        ...env.pane,
+        key: id,
+        window: id,
+        pane: '%' + (5 + index)
+      };
+      env.panes.rows[index] = pane;
+      const line = '나중에 · 수리 대기';
+      const diagnosis = {
+        attempt: prior.attempt_id,
+        record: 1,
+        repo: WS,
+        file: 'src/guard.js',
+        symbol: 'checkDependency',
+        action: 'bd dep add',
+        signal: 'guard invariant failed',
+        reason: '가드가 정상 선행을 거절함'
+      };
+      openConversation(env, prior, {
+        bead_id: id,
+        pane_id: pane.pane,
+        tmux_window: id,
+        session_id: 'session-' + id,
+        conversation: { stop: 'recovery:prerequisite' },
+        launched_at: 1100,
+        last_seen_alive_at: 1100,
+        last_message_read_at: 1210,
+        last_message: {
+          text: line,
+          first_line: line,
+          excerpt: line + ' ' + JSON.stringify(diagnosis),
+          at: 1200,
+          event_at: 1200
+        }
+      });
+    }
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    const [repair] = repairs.keys();
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        key: repair,
+        marker: SPEC_AUTHORING_PANE_MARKER
+      })
+    );
+    for (const prior of attempts) {
+      expect((await env.bd.readIssue(prior.bead_id)).dependencies).toEqual([
+        { id: repair, dependency_type: 'blocks' }
+      ]);
+      expect(env.store.snapshot(WS).attempts[prior.attempt_id]).toMatchObject({
+        cause: 'prerequisite_unmet',
+        cause_detail: {
+          tool_fix_id: repair,
+          blockers: [{ id: repair, status: 'open' }]
+        }
+      });
+    }
+  });
+
+  /** @param {import('./scheduler.js').SchedulerDeps['store']} store */
+  function landFix(store) {
+    const sha = 'c'.repeat(40);
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id: 'fix', bead_id: 'UI-fix' }
+    });
+    store.moveToPrWait(WS, {
+      bead_id: 'UI-fix',
+      attempt_id: 'fix',
+      patch: { status: 'done' }
+    });
+    store.setCleanupCursor(WS, {
+      bead_id: 'UI-fix',
+      cursor: 'base_containment',
+      merge_sha: sha
+    });
+    store.moveToDone(WS, { bead_id: 'UI-fix' });
+    store.ensureRepoOperation(WS, {
+      operation_id: 'fix-deploy',
+      repo_id: WS,
+      kind: 'deploy',
+      subjects: [{ bead_id: 'UI-fix', merged_sha: sha }],
+      effective_base_sha: sha,
+      target_base: 'main',
+      target_sha: sha,
+      script_mode: '100755',
+      script_blob_sha: sha
+    });
+    const deploy = store.snapshot(WS).repo_operations['fix-deploy'];
+    store.settleRepoOperation(WS, {
+      operation_id: 'fix-deploy',
+      attempt_id: deploy.attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+  }
+
   /**
-   * @param {{ bead?: Record<string, any>, park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any }} [options]
+   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -4856,11 +5415,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
     };
     /** @type {Record<string, any>} */
     const config = {
-      S1: { status: 'open', model: 'opus', effort: 'high', ...options.bead }
+      S1: { status: 'open', model: 'opus', effort: 'high', ...options.bead },
+      ...options.beads
     };
     const env = setup({
       config,
-      slots: 1,
+      slots: options.slots ?? 1,
+      sessionLog: options.sessionLog,
       now: () => at,
       verify: options.park
         ? {
@@ -4884,7 +5445,11 @@ describe('same-session conversation return (UI-nuwy)', () => {
         }))
       },
       resolveSessionFile: () => transcript.location,
-      ...{ interactiveLauncher: launcher, readLastAssistantMessage: reader }
+      ...{
+        interactiveLauncher: launcher,
+        readLastAssistantMessage: reader,
+        toolRepairIO: options.toolRepairIO
+      }
     });
     return {
       ...env,
@@ -46455,6 +47020,52 @@ describe('session lane (UI-lbm5)', () => {
 
       expect(env.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
       expect(env.laneAttempt('S1').status).toBe('done');
+    });
+
+    test('창 정리에서 관측한 등록 실패는 도구 수리 문의를 열지 않는다', async ({
+      onTestFinished
+    }) => {
+      const report = failedRegistration('S1');
+      const onParkedAttempt = vi.fn();
+      const original = {
+        ready: true,
+        labels: ['worker-ineligible'],
+        dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+      };
+      const env = laneEnv({
+        config: { S1: original, S2: { status: 'open' } },
+        extra: { directionInquiry: { onParkedAttempt } }
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.clock.at = 2000;
+      original.ready = false;
+      env.message.value = {
+        text: report.summary,
+        first_line: report.summary,
+        excerpt: report.summary,
+        at: 1500
+      };
+      env.panes.rows = [];
+      // Exercise the closure guard even when the verdict carries the full runner log.
+      const verdict = sessionLane.sessionLaneVerdict(env.message.value);
+      if (!verdict) {
+        throw new Error('missing prerequisite verdict');
+      }
+      const read = vi
+        .spyOn(sessionLane, 'sessionLaneVerdict')
+        .mockReturnValueOnce({ ...verdict, raw: report.raw });
+      onTestFinished(() => read.mockRestore());
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(read).toHaveBeenCalled();
+      expect(env.laneAttempt('S1').cause).toBe('prerequisite_unmet');
+      expect(env.laneAttempt('S1').cause_detail).not.toHaveProperty(
+        'tool_failure'
+      );
+      expect(onParkedAttempt).not.toHaveBeenCalled();
     });
 
     test('settles a closed window whose last message is no result line as session_exited', async () => {
