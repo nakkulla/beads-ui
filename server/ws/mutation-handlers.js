@@ -10,6 +10,7 @@ import {
   normalizeSessionDefaults
 } from '../session-defaults.js';
 import { sharedVisibleWorkspacesStore } from '../visible-workspaces-store.js';
+import { recheckWorkerExecAccount } from '../worker/attach.js';
 import { beadDeferLockKey } from '../worker/bead-defer.js';
 import {
   ACCOUNT_KEYS,
@@ -25,6 +26,7 @@ import { emitQueueChanged } from '../worker/queue-events.js';
 import { runtimeCatalog } from '../worker/runner/index.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
+  getConnWorkspace,
   getGitUserNameInWorkspace,
   kvGetJsonInWorkspace,
   log,
@@ -490,6 +492,14 @@ export async function handleUpdateExecSettings(ws, req) {
       JSON.stringify(makeError(req, 'bd_error', res.stderr || 'bd failed'))
     );
     return;
+  }
+  if (ACCOUNT_KEYS.includes(key)) {
+    const root_dir = getConnWorkspace(ws)?.root_dir;
+    if (root_dir) {
+      void recheckWorkerExecAccount(root_dir, id).catch((err) => {
+        log('worker account recheck failed for %s: %o', id, err);
+      });
+    }
   }
   const shown = await runBdJsonProjectedInWorkspace(
     ws,

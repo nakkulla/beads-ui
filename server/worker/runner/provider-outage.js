@@ -19,6 +19,17 @@ export const CREDENTIAL_RE =
 const CSWAP_CREDENTIAL_RE =
   /\bsession login (?:is not valid|has not finished)\b|\bfailed validation\. Log in with that account\b/i;
 
+// cswap emits this diagnostic from setup_session before exec'ing Claude.
+const CSWAP_PRELAUNCH_LOGIN_RE =
+  /^Error: Account-\d+ \([^)]+\)'s session login (?:is not valid|has not finished) — run `cswap session login \d+`(?: or `cswap session logout \d+`)?\.$/;
+
+/** @param {string|null} stderr_tail */
+export function hasClaudePrelaunchLoginFailure(stderr_tail) {
+  return sourceLines(stderr_tail).some((line) =>
+    CSWAP_PRELAUNCH_LOGIN_RE.test(line)
+  );
+}
+
 const ACCESS_DISABLED_RE = /organization has disabled.*subscription access/i;
 
 /** @type {RegExp} */

@@ -166,7 +166,7 @@ import {
  * @property {(provider: CswapProvider) => boolean} [acquireLock]
  * @property {(provider: CswapProvider) => void} [releaseLock]
  * @property {AgyLoginDeps} [agy]
- * @property {(provider: LoginProvider) => void} [onLoginDone]
+ * @property {(provider: LoginProvider, account?: string) => void} [onLoginDone]
  * @property {(ms: number) => Promise<void>} [sleep]
  * @property {() => string} [randomId]
  * @property {number} [owner_pid] - The pid of the server process that owns
@@ -1119,7 +1119,11 @@ export function createAccountLoginManager(options = {}) {
     drop.unref?.();
     if (end.state === 'done') {
       try {
-        onLoginDone(session.provider);
+        if (session.provider === 'agy') {
+          onLoginDone(session.provider);
+        } else if (session.result) {
+          onLoginDone(session.provider, session.result.key);
+        }
       } catch {
         log('could not start provider probe after %s login', session.provider);
       }

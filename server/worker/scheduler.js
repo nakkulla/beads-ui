@@ -251,7 +251,10 @@ import {
   runtimeCatalog
 } from './runner/index.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
-import { hubProviderLimit } from './runner/provider-outage.js';
+import {
+  hasClaudePrelaunchLoginFailure,
+  hubProviderLimit
+} from './runner/provider-outage.js';
 import { reportedToolFailure, terminalResultOf } from './runner/session.js';
 import { attemptCostUsage } from './session-cost.js';
 import {
@@ -1833,6 +1836,7 @@ export function interactiveTurnState(running, attention) {
  *   commentsIdle: () => Promise<void>,
  *   resolveSessionAccounts: import('./session-launch-accounts.js').ResolveSessionAccounts,
  *   tick: (workspace: string) => Promise<void>,
+ *   recheckExecAccount: (workspace: string, bead_id: string) => Promise<void>,
  *   disposeStaleResidue: (workspace: string, bead_id: string, observation: WorktreeObservation, resume_attempt: Attempt|null, cut_base: string) => Promise<any>,
  *   stop: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
@@ -2406,6 +2410,9 @@ export function createScheduler(deps) {
    * @type {Set<string>}
    */
   const dispatch_refused = new Set();
+  /** @type {Set<string>} */
+  const pending_account_rechecks = new Set();
+  let full_pass_requested = false;
   /**
    * The skip reason recorded for a bead while a due retry dispatches it, so
    * the retry can tell WHY nothing launched (2026-10-01 stall-reconcile D3)
@@ -9106,6 +9113,8 @@ export function createScheduler(deps) {
             !fallback_used &&
             !strict_preserved &&
             !failed_record.forked_from_session_id &&
+            (!failed_record.auto_resume_kind ||
+              source?.cause !== 'provider_outage:credential') &&
             source_session_id &&
             failed_record.continuation_choice !== 'prior_attempt'
           ) {
@@ -12214,6 +12223,9 @@ export function createScheduler(deps) {
       await settleExternalWaitReservations(workspace);
       await reconcileInteractiveSessions(workspace);
       await resumeDueProviderWaits(workspace);
+      void consumeProviderAutoResume(workspace, true).catch((err) => {
+        log('credential recovery failed for %s: %o', workspace, err);
+      });
       startConditionRechecks(workspace);
       if (
         Object.values(q.verify_repairs).some((repair) => repair.reservation) ||
@@ -18505,6 +18517,9 @@ export function createScheduler(deps) {
     reservation = null,
     options = {}
   ) {
+    // The queue pass supplies a lease before dispatch. Standalone retries
+    // and continuations take their own and cannot be replayed by that pass.
+    const queue_dispatch = reservation !== null;
     if (
       deps.store.snapshot(workspace).fix_waits[bead_id]?.state === 'waiting'
     ) {
@@ -19024,7 +19039,7 @@ export function createScheduler(deps) {
       // reason: after the first metadata write nothing can tell an appeared key
       // from a pre-existing one (UI-bu6d §2).
       const receipt_baseline = await captureReceiptBaseline(bead_id);
-      /** @param {string} reason */
+      /** @param {string|null} reason */
       const abortPreparedLaunch = async (reason) => {
         reservation?.release();
         removeGuardHook(workspace, attempt_id);
@@ -19035,7 +19050,11 @@ export function createScheduler(deps) {
             // The visible refusal remains the recovery evidence.
           }
         }
-        refuseDispatch(workspace, bead_id, reason);
+        if (reason === null) {
+          claimed.delete(bead_id);
+        } else {
+          refuseDispatch(workspace, bead_id, reason);
+        }
       };
 
       // Every awaited preparation step above can change readiness or queue
@@ -19052,6 +19071,16 @@ export function createScheduler(deps) {
       // The last await before launch: the head check below through the
       // pre-record must stay one synchronous stretch.
       const exec_profile = await dispatchProfile(workspace, final_snap);
+      if (
+        queue_dispatch &&
+        (pending_account_rechecks.has(bead_id) ||
+          final_snap.claude_account !== snap.claude_account ||
+          final_snap.codex_account !== snap.codex_account)
+      ) {
+        pending_account_rechecks.add(bead_id);
+        await abortPreparedLaunch(null);
+        return;
+      }
       const final_head = serialHeadOf(deps.store.snapshot(workspace), bead_id);
       if (!final_head.ok || !final_snap.ready || final_snap.blocked) {
         await abortPreparedLaunch(
@@ -22812,7 +22841,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -23226,6 +23255,12 @@ export function createScheduler(deps) {
         return { ok: false, reason: agy_after };
       }
     }
+    if (
+      continuation.credential_account !== undefined &&
+      (!snap.ready || snap.blocked)
+    ) {
+      return { ok: false, reason: notReadyReason(snap) };
+    }
     const lane_mismatch = provider_wait_resume
       ? laneMismatchOf(prior, snap)
       : refuseLaneMismatch(workspace, prior, snap);
@@ -23383,6 +23418,7 @@ export function createScheduler(deps) {
       manual_resume: continuation.job_retry_authorized === true,
       provider_auto_resume: continuation.provider_auto_resume === true,
       provider_receipt_resume: continuation.provider_receipt_resume === true,
+      credential_account: continuation.credential_account,
       resolve_provider_account: continuation.resolve_provider_account === true,
       auto_resume_kind: continuation.auto_resume_kind,
       auto_resume_origin: continuation.auto_resume_origin,
@@ -23764,9 +23800,10 @@ export function createScheduler(deps) {
    * that one record.
    *
    * @param {string} workspace
+   * @param {boolean} [credential_only] - Reconcile retries deferred credential receipts.
    * @returns {Promise<ProviderAutoResumeOutcome>}
    */
-  async function consumeProviderAutoResume(workspace) {
+  async function consumeProviderAutoResume(workspace, credential_only = false) {
     const snapshot = deps.store.snapshot(workspace);
     /** @type {string[]} */
     const resumed_beads = [];
@@ -23786,6 +23823,9 @@ export function createScheduler(deps) {
     for (const pending of snapshot.auto_resume_pending || []) {
       const current = deps.store.snapshot(workspace);
       const prior = current.attempts[pending.attempt_id];
+      if (credential_only && prior?.cause !== 'provider_outage:credential') {
+        continue;
+      }
       const live_preempt = pending.origin === 'live_preempt';
       if (
         resume_in_flight.has(pending.attempt_id) ||
@@ -23905,6 +23945,8 @@ export function createScheduler(deps) {
         const account_override_key =
           prior?.runner === 'codex' ? 'codex_account' : 'claude_account';
         const locked = prior?.continuation_choice === 'prior_attempt';
+        const credential_recovery =
+          prior?.cause === 'provider_outage:credential';
         // A changed-account wait resume keeps the ordinary account provenance
         // (UI-np4t §4.3), so it does not hand its source over as a switch.
         const resume_switched_from =
@@ -23915,13 +23957,18 @@ export function createScheduler(deps) {
           ),
           provider_auto_resume: true,
           provider_receipt_resume: true,
-          resolve_provider_account: pending.account === null,
+          resolve_provider_account:
+            !credential_recovery && pending.account === null,
           auto_resume_kind: resume_kind,
           auto_resume_origin:
             wait || pending.origin === 'live_preempt'
               ? pending.origin
               : undefined,
-          ...(pending.account !== null &&
+          ...(credential_recovery && pending.account !== null
+            ? { credential_account: pending.account }
+            : {}),
+          ...(!credential_recovery &&
+          pending.account !== null &&
           (!locked || resume_kind === 'account_switch')
             ? { exec_override: { [account_override_key]: pending.account } }
             : {}),
@@ -23933,6 +23980,8 @@ export function createScheduler(deps) {
         let result;
         if (!prior) {
           result = { ok: false, reason: 'attempt_not_found' };
+        } else if (credential_recovery && pending.account === null) {
+          result = { ok: false, reason: 'prior_session_unavailable' };
         } else if (prior.status === 'waiting' && prior.cause_detail?.recovery) {
           result = { ok: false, reason: 'recovery_wait' };
         } else if (
@@ -23959,6 +24008,16 @@ export function createScheduler(deps) {
           (settling.has(pending.attempt_id) ||
             paused_done.has(pending.attempt_id))
         ) {
+          continue;
+        }
+        if (
+          !result.ok &&
+          credential_recovery &&
+          ['slots_full', 'automatic_resume_disabled', 'provider_gate'].includes(
+            result.reason || ''
+          )
+        ) {
+          deferred_attempt_ids.push(pending.attempt_id);
           continue;
         }
         deps.store.consumeAutoResumePending(workspace, pending);
@@ -25274,6 +25333,26 @@ export function createScheduler(deps) {
     // record-derived tuple rather than resolving current settings, because
     // "same settings" is the whole request.
     const prior_attempt_choice = options.continuation === 'prior_attempt';
+    const credential_account = options.credential_account;
+    const credential_recovery = typeof credential_account === 'string';
+    const has_session =
+      typeof prior.session_id === 'string' && prior.session_id.length > 0;
+    const restart_before_session = credential_recovery && !has_session;
+    if (restart_before_session) {
+      const parent =
+        deps.store.snapshot(workspace).attempts[prior.resumed_from];
+      if (
+        prior.runner !== 'claude' ||
+        (prior.continuation_mode === 'fresh' &&
+          parent?.cause === 'provider_outage:credential') ||
+        !hasClaudePrelaunchLoginFailure(
+          providerStderrTail(workspace, prior.attempt_id, prior)
+        ) ||
+        persistedSessionRaw(workspace, prior.attempt_id, prior)?.length
+      ) {
+        return { ok: false, reason: 'prior_session_unavailable' };
+      }
+    }
     const account_switch =
       provider_auto_resume && options.auto_resume_kind === 'account_switch';
     // A wait receipt follows the ordinary account even under a
@@ -25295,7 +25374,7 @@ export function createScheduler(deps) {
     ) {
       return { ok: false, reason: 'bad_request' };
     }
-    if (prior_attempt_choice) {
+    if (prior_attempt_choice && !restart_before_session) {
       const repair_return =
         isPrerequisiteWaitAttempt(prior) && !!prior.cause_detail?.tool_fix_id;
       const record = recordedExecutionEligibility(prior);
@@ -25312,6 +25391,7 @@ export function createScheduler(deps) {
         record.eligible ||
         ((wait_receipt ||
           provider_wait_resume ||
+          credential_recovery ||
           options.failure_resume ||
           repair_return) &&
           record.code === 'account_missing');
@@ -25332,6 +25412,7 @@ export function createScheduler(deps) {
           account_free:
             wait_receipt ||
             ((provider_wait_resume ||
+              credential_recovery ||
               options.failure_resume ||
               repair_return) &&
               activeAccountOf(prior) === null)
@@ -25401,11 +25482,25 @@ export function createScheduler(deps) {
     if (base_resolved.exec.invalid_reason) {
       return { ok: false, reason: base_resolved.exec.invalid_reason };
     }
+    if (credential_recovery) {
+      const recorded_account = activeAccountOf(prior);
+      if (
+        (recorded_prior_runner !== 'claude' &&
+          recorded_prior_runner !== 'codex') ||
+        (recorded_account !== null && recorded_account !== credential_account)
+      ) {
+        return { ok: false, reason: 'prior_session_unavailable' };
+      }
+      const account_key =
+        recorded_prior_runner === 'claude' ? 'claude' : 'codex';
+      base_resolved.accounts[account_key] = credential_account;
+    }
     const resume_runner = /** @type {'claude'|'codex'} */ (
       base_resolved.exec.runner
     );
     const switched_source = base_resolved.account_sources[resume_runner];
     const return_switched_account =
+      !credential_recovery &&
       (options.conversation_return === true || provider_auto_resume) &&
       !ladder_retry &&
       !recovery_wait &&
@@ -25652,8 +25747,8 @@ export function createScheduler(deps) {
         (options.resume === false && !internal_fresh_fallback) ||
         (decision !== 'fresh_current' &&
           options.resume !== false &&
-          (typeof prior.session_id !== 'string' ||
-            prior.session_id.length === 0)))
+          !has_session &&
+          !restart_before_session))
     ) {
       return {
         ok: false,
@@ -25664,7 +25759,8 @@ export function createScheduler(deps) {
     if (
       decision === 'auto' &&
       options.resume !== false &&
-      (typeof prior.session_id !== 'string' || prior.session_id.length === 0)
+      !has_session &&
+      !restart_before_session
     ) {
       return { ok: false, reason: 'no_session_id' };
     }
@@ -25729,7 +25825,7 @@ export function createScheduler(deps) {
     // The exhausted check judges the account this launch really spends, so it
     // runs after the launch runner and accounts are final (spec §4.4).
     let preempt = wait_preempt;
-    if (preempt === null && runner_name === 'codex') {
+    if (preempt === null && runner_name === 'codex' && !credential_recovery) {
       const launch_target = {
         accounts: launch_accounts,
         account_sources: resolved.account_sources
@@ -25762,7 +25858,9 @@ export function createScheduler(deps) {
       exec_restore_values[key] = restore_capture.values[key];
     }
     let continuation_mode =
-      decision === 'fresh_current' || options.resume === false
+      decision === 'fresh_current' ||
+      options.resume === false ||
+      restart_before_session
         ? 'fresh'
         : 'session';
     /** @type {{ reason: 'transcript_missing', session_id: string }|null} */
@@ -25782,7 +25880,12 @@ export function createScheduler(deps) {
       }
       // §5.3: `prior_attempt` never substitutes a fresh session — the refusal
       // is the answer, and the paused parent stays where the user left it.
-      if (prior_attempt_choice || strict_preserved || ladder_retry) {
+      if (
+        prior_attempt_choice ||
+        strict_preserved ||
+        ladder_retry ||
+        credential_recovery
+      ) {
         return { ok: false, reason: 'prior_session_unavailable' };
       }
       continuation_mode = 'fresh';
@@ -25912,6 +26015,17 @@ export function createScheduler(deps) {
     );
     if (!continuation.ok) {
       return continuation;
+    }
+    if (options.credential_account !== undefined) {
+      const gate = await providerDispatchHeld(
+        workspace,
+        continuation.runner_name,
+        continuation.accounts,
+        continuation.launch_model
+      );
+      if (gate.held) {
+        return { ok: false, reason: 'provider_gate' };
+      }
     }
     const external_wait_resume = options.external_wait_resume === true;
     /** @type {number|null} */
@@ -26205,6 +26319,23 @@ export function createScheduler(deps) {
       if (refusal !== null) {
         serial_lease.release();
         return { ok: false, reason: refusal };
+      }
+    }
+    if (options.credential_account !== undefined) {
+      const q = deps.store.snapshot(workspace);
+      if (latestImplementationAttempt(q, bead_id)?.attempt_id !== attempt_id) {
+        serial_lease.release();
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
+      const reason =
+        q.auto_advance !== true
+          ? 'automatic_resume_disabled'
+          : occupiedBeadIds(q).size >= slotsOf(q)
+            ? 'slots_full'
+            : null;
+      if (reason !== null) {
+        serial_lease.release();
+        return { ok: false, reason };
       }
     }
     continuation.expected_revision = revalidated.expected_revision;
@@ -27463,6 +27594,16 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Reconsider one waiting entry after its account pin was written.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   */
+  function recheckExecAccount(workspace, bead_id) {
+    return tickPass(workspace, bead_id);
+  }
+
+  /**
    * @param {any} prior
    * @param {import('./queue-store.js').AttemptFailureResumeReservation} reservation
    */
@@ -28060,21 +28201,47 @@ export function createScheduler(deps) {
    * not leave the guard permanently occupied.
    *
    * @param {string} workspace
+   * @param {string|null} [bead_id]
    * @returns {Promise<void>}
    */
-  function tickPass(workspace) {
+  function tickPass(workspace, bead_id = null) {
+    if (bead_id === null) {
+      full_pass_requested = true;
+    } else {
+      pending_account_rechecks.add(bead_id);
+    }
     if (draining) {
-      rescan = true;
       return draining;
     }
     draining = (async () => {
       try {
         // 유예가 이 drain 도중에 끝난 항목은 펜스를 풀고 한 라운드를 더 돈다
         // (§3.3): 그 항목의 만료는 drain 뒤의 타이머가 보지 못한다.
+        /** @type {Set<string>|null} */
+        let targets = null;
         do {
+          if (full_pass_requested || pending_account_rechecks.size > 0) {
+            targets = full_pass_requested
+              ? null
+              : new Set(pending_account_rechecks);
+            for (const id of pending_account_rechecks) {
+              dispatch_refused.delete(id);
+              grace_refused.delete(id);
+            }
+            pending_account_rechecks.clear();
+            full_pass_requested = false;
+          }
           rescan = false;
-          await runPass(workspace);
-        } while (rescan || liftElapsedGraceFences());
+          await runPass(workspace, targets);
+          if (rescan && targets === null) {
+            full_pass_requested = true;
+          }
+        } while (
+          full_pass_requested ||
+          pending_account_rechecks.size > 0 ||
+          rescan ||
+          (targets === null && liftElapsedGraceFences())
+        );
       } finally {
         draining = null;
         // 유예로 넘어간 항목이 남았으면 그 만료 하나에 깨우기를 건다 (§3.3).
@@ -28990,21 +29157,38 @@ export function createScheduler(deps) {
    * refusal, and a user-paused attempt.
    *
    * @param {string} workspace
+   * @param {Set<string>|null} targets
    * @returns {Promise<void>}
    */
-  async function runPass(workspace) {
-    if (deps.recoverSubmittedPlacements) {
-      await deps.recoverSubmittedPlacements(workspace);
+  async function runPass(workspace, targets) {
+    if (targets === null) {
+      if (deps.recoverSubmittedPlacements) {
+        await deps.recoverSubmittedPlacements(workspace);
+      }
+      await dispatchFailureResumes(workspace);
     }
-    await dispatchFailureResumes(workspace);
     let q = deps.store.snapshot(workspace);
     if (
+      targets === null &&
       deps.verifyRepair &&
       q.auto_merge &&
       Object.values(q.verify_repairs).some((repair) => repair.reservation)
     ) {
       await dispatchVerifyRepairs(workspace);
       q = deps.store.snapshot(workspace);
+    }
+    if (targets !== null) {
+      const active = activeBeadIdsFrom(q);
+      for (const id of targets) {
+        if (
+          waitingEntryOf(q, id) &&
+          !active.has(id) &&
+          q.admission?.[id]?.reason === 'provider_gate' &&
+          deps.store.clearAdmission(workspace, id).ok
+        ) {
+          notifyChanged(workspace);
+        }
+      }
     }
     const at = now();
     const explicit_only = q.auto_advance !== true;
@@ -29016,7 +29200,10 @@ export function createScheduler(deps) {
         candidate_index += 1
       ) {
         const entry = lane.entries[candidate_index];
-        if (!isStartNowEntry(workspace, entry, at)) {
+        if (
+          (targets !== null && !targets.has(entry.bead_id)) ||
+          !isStartNowEntry(workspace, entry, at)
+        ) {
           continue;
         }
         if (candidate_index === 0) {
@@ -29094,6 +29281,9 @@ export function createScheduler(deps) {
     }
     const stopped_serial_lanes = new Set();
     for (const entry of candidates) {
+      if (targets !== null && !targets.has(entry.bead_id)) {
+        continue;
+      }
       if (free <= 0) {
         break;
       }
@@ -30805,6 +30995,7 @@ export function createScheduler(deps) {
       return comment_chain;
     },
     tick,
+    recheckExecAccount,
     disposeStaleResidue,
     stop,
     stopReviewSessionProcess,

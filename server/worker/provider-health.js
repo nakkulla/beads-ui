@@ -1719,9 +1719,10 @@ export function createProviderHealth(deps) {
    * serves every workspace waiting on the target (UI-3v1h §5.4).
    *
    * @param {string} runner
+   * @param {string} [account] - A verified login only pulls forward its account's probes.
    * @returns {{ armed: number, eligible: number }}
    */
-  function probeNow(runner) {
+  function probeNow(runner, account) {
     const hold = holds.holds()[runner];
     if (!hold) {
       return { armed: 0, eligible: 0 };
@@ -1729,7 +1730,12 @@ export function createProviderHealth(deps) {
     let armed = 0;
     let eligible = 0;
     for (const target of hold.targets) {
-      if (providerTargetScope(target) === 'unresolved') {
+      const scope = providerTargetScope(target);
+      if (
+        scope === 'unresolved' ||
+        (account !== undefined &&
+          (scope !== 'account' || target.account !== account))
+      ) {
         continue;
       }
       eligible += 1;

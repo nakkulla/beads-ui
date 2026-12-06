@@ -11467,6 +11467,101 @@ describe('scheduler provider hold and recovery', () => {
     return { ...result, generation: result.generation };
   }
 
+  test('rechecks only the waiting Bead whose account was saved', async () => {
+    const config = {
+      B1: { claude_account: 'held@example.com' },
+      B2: { claude_account: 'held@example.com' },
+      B3: { claude_account: 'running@example.com' }
+    };
+    const env = setup({ config, slots: 3, ...accountDeps() });
+    seedProviderAttempt(env.store, 'hold-source', 'source', { status: 'done' });
+    registerProviderHold(
+      env.store,
+      'hold-source',
+      'usage_limit',
+      'held@example.com'
+    );
+    seedQueue(env.store, ['B1', 'B2', 'B3']);
+    await env.scheduler.tick(WS);
+    config.B3.claude_account = 'changed@example.com';
+    const other_admission = env.store.snapshot(WS).admission.B2;
+
+    config.B1.claude_account = 'ready@example.com';
+    config.B2.claude_account = 'ready@example.com';
+    await env.scheduler.recheckExecAccount(WS, 'B1');
+
+    expect(env.runner.spawnOrder).toEqual(['B3', 'B1']);
+    expect(env.runner.settingsFor('B3').claude_account).toBe(
+      'running@example.com'
+    );
+    expect(other_admission?.reason).toBe('provider_gate');
+    expect(env.store.snapshot(WS).admission.B2).toEqual(other_admission);
+  });
+
+  test('uses the last saved account when another save arrives during launch preparation', async () => {
+    const config = { B1: { claude_account: 'initial@example.com' } };
+    let enter = () => {};
+    let release = () => {};
+    const entered = new Promise((resolve) => {
+      enter = () => resolve(undefined);
+    });
+    const prepared = new Promise((resolve) => {
+      release = () => resolve(undefined);
+    });
+    const installDependencies = vi
+      .fn(async () => 'ok')
+      .mockImplementationOnce(async () => {
+        enter();
+        await prepared;
+        return 'ok';
+      });
+    const env = setup({
+      config,
+      worktree: { installDependencies },
+      ...accountDeps()
+    });
+    seedQueue(env.store, ['B1']);
+
+    const first = env.scheduler.recheckExecAccount(WS, 'B1');
+    await entered;
+    config.B1.claude_account = 'second@example.com';
+    const second = env.scheduler.recheckExecAccount(WS, 'B1');
+    config.B1.claude_account = 'last@example.com';
+    const last = env.scheduler.recheckExecAccount(WS, 'B1');
+    release();
+    await Promise.all([first, second, last]);
+
+    expect(Object.values(env.store.snapshot(WS).attempts)).toMatchObject([
+      { claude_account: 'last@example.com', status: 'running' }
+    ]);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  test('records the new held account when neither account can run', async () => {
+    const config = { B1: { claude_account: 'first@example.com' } };
+    const env = setup({ config, ...accountDeps() });
+    for (const account of ['first', 'second']) {
+      seedProviderAttempt(env.store, account, account, { status: 'done' });
+      registerProviderHold(
+        env.store,
+        account,
+        'usage_limit',
+        `${account}@example.com`
+      );
+    }
+    seedQueue(env.store, ['B1']);
+    await env.scheduler.tick(WS);
+
+    config.B1.claude_account = 'second@example.com';
+    await env.scheduler.recheckExecAccount(WS, 'B1');
+
+    expect(env.store.snapshot(WS).admission.B1).toMatchObject({
+      reason: 'provider_gate',
+      gate: { account: 'second@example.com' }
+    });
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
   test('re-reads conversation account defaults and keeps the Bead pin first', async () => {
     let account = 'repo@example.com';
     const env = setup({
@@ -15925,6 +16020,102 @@ describe('scheduler provider hold and recovery', () => {
     ]);
     expect(queue.lineages).toEqual([]);
     expect(providerHealth.sync).toHaveBeenCalledWith(WS);
+  });
+
+  /**
+   * @param {string} stderr
+   */
+  async function credentialRecoveryFixture(stderr) {
+    const config = {
+      B1: { claude_account: 'held@example.com', model: 'opus' }
+    };
+    const env = setup({
+      config,
+      ...accountDeps({
+        accountCatalog: {
+          ...accountDeps().accountCatalog,
+          readClaude: async (/** @type {string} */ email) => ({
+            ok: true,
+            account: { email }
+          })
+        }
+      })
+    });
+    seedQueue(env.store, ['B1']);
+    await env.scheduler.tick(WS);
+    const [attempt_id] = Object.keys(env.store.snapshot(WS).attempts);
+    const log_path = path.join(tmp_state, `${attempt_id}.jsonl`);
+    env.store.updateAttempt(WS, { attempt_id, patch: { log_path } });
+    fs.writeFileSync(stderrPathOf(log_path), stderr);
+    env.runner.finish('B1', { success: false, reason: 'no_result', raw: [] });
+    await flush();
+    expect(env.store.snapshot(WS).attempts[attempt_id].cause).toBe(
+      'provider_outage:credential'
+    );
+    config.B1.claude_account = 'other@example.com';
+    config.B1.model = 'sonnet';
+    recoverTarget(env.store, WS, {
+      runner: 'claude',
+      kind: 'outage',
+      model: 'opus',
+      account: 'held@example.com'
+    });
+    return { env, attempt_id };
+  }
+
+  const cswap_login_error =
+    "Error: Account-4 (held@example.com)'s session login is not valid — run `cswap session login 4`.";
+
+  test('restarts a confirmed pre-launch credential failure once with recorded settings', async () => {
+    const { env, attempt_id } =
+      await credentialRecoveryFixture(cswap_login_error);
+
+    const [outcome] = await Promise.all([
+      env.scheduler.consumeProviderAutoResume(WS),
+      env.scheduler.consumeProviderAutoResume(WS)
+    ]);
+
+    expect(outcome.refusals).toEqual([]);
+    const children = Object.values(env.store.snapshot(WS).attempts).filter(
+      (attempt) => attempt.resumed_from === attempt_id
+    );
+    expect(children).toMatchObject([
+      {
+        bead_id: 'B1',
+        runner: 'claude',
+        model: 'opus',
+        claude_account: 'held@example.com',
+        status: 'running'
+      }
+    ]);
+    expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+    expect(env.runner.settingsFor('B1').resume_session_id ?? null).toBeNull();
+  });
+
+  test('refuses a fresh start when credential failure does not establish that launch was prevented', async () => {
+    const { env, attempt_id } = await credentialRecoveryFixture(
+      'Failed to authenticate: OAuth session expired'
+    );
+
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    expect(
+      env.store.snapshot(WS).attempts[attempt_id].auto_resume_refused
+    ).toBe('prior_session_unavailable');
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  test('retains credential recovery while automatic starts are paused', async () => {
+    const { env, attempt_id } =
+      await credentialRecoveryFixture(cswap_login_error);
+    env.store.setAutoAdvance(WS, false);
+
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    expect(env.store.snapshot(WS).auto_resume_pending).toMatchObject([
+      { attempt_id }
+    ]);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
   });
 
   // RED 14 (spec §5)
@@ -39356,6 +39547,33 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
     ).toEqual(1000);
     expect(after_first).toBe(2);
     expect(Object.keys(env.store.snapshot(WS).attempts).length).toBe(2);
+  });
+
+  test('keeps a parked continuation when its account pin changes during preparation', async () => {
+    /** @type {Record<string, any>} */
+    const config = {
+      S1: {
+        claude_account: 'original@example.com',
+        metadata: { awaiting_user: 'spec_review_stale:revise' }
+      }
+    };
+    const installDependencies = vi.fn(async () => 'ok');
+    const { env, attempt_id } = await parkOne(config, undefined, {
+      worktree: { installDependencies },
+      ...accountDeps()
+    });
+    config.S1.metadata = {};
+    installDependencies.mockImplementationOnce(async () => {
+      config.S1.claude_account = 'changed@example.com';
+      return 'ok';
+    });
+
+    await env.scheduler.onIssuesChanged(WS);
+
+    expect(env.store.snapshot(WS).attempts[attempt_id].parked_resumed_at).toBe(
+      1000
+    );
+    expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
   });
 
   test('excludes implementation-conflict parks from transition redispatch', async () => {
