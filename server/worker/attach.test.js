@@ -3621,17 +3621,16 @@ describe('worker/attach createLiveBd bd show parsing', () => {
       runJson: asProjected(runJson)
     });
     const snap = await bd.snapshotBead('UI-1');
+    for (const stage of ['spec', 'plan']) {
+      for (const field of ['model', 'effort', 'speed']) {
+        expect(snap).not.toHaveProperty(`${stage}_review_${field}`);
+      }
+    }
     expect(snap).toMatchObject({
       orchestration_speed: 'fast',
-      spec_review_model: 'codex',
-      spec_review_effort: 'high',
-      spec_review_speed: 'fast',
       impl_review_model: 'self',
       impl_review_effort: 'low',
       impl_review_speed: 'default',
-      plan_review_model: 'fable',
-      plan_review_effort: 'xhigh',
-      plan_review_speed: 'fast',
       impl_model: 'luna',
       impl_effort: 'max',
       claude_account: 'user@example.com',

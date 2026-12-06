@@ -22,6 +22,7 @@ import {
   GENERAL_PRESET_KEYS,
   GENERAL_PRESET_KV_KEYS,
   IMPL_RUNTIMES,
+  LEGACY_REVIEW_KEYS,
   ORCHESTRATION_KEYS,
   PLAN_REVIEW_MODELS,
   QUICK_FIX_IMPL_KEYS,
@@ -32,6 +33,7 @@ import {
   REVIEW_EFFORTS,
   REVIEW_SPEEDS,
   REVIEW_STEP_MODELS,
+  SESSION_REVIEW_KEYS,
   SIDE_AGENTS,
   WORKSPACE_KV_KEYS,
   execSettingEnums,
@@ -100,20 +102,17 @@ describe('validateOrchestrationPin', () => {
     }
   );
 
-  test.each(['spec_review', 'plan_review', 'impl_review'])(
-    'rejects Claude fast on the %s leg',
-    (prefix) => {
-      const result = validateExecSettings({
-        [`${prefix}_model`]: 'fable',
-        [`${prefix}_speed`]: 'fast'
-      });
+  test.each(['impl_review'])('rejects Claude fast on the %s leg', (prefix) => {
+    const result = validateExecSettings({
+      [`${prefix}_model`]: 'fable',
+      [`${prefix}_speed`]: 'fast'
+    });
 
-      expect(result).toEqual({
-        ok: false,
-        reason: `${prefix}_speed_unsupported`
-      });
-    }
-  );
+    expect(result).toEqual({
+      ok: false,
+      reason: `${prefix}_speed_unsupported`
+    });
+  });
 
   test.each([
     [{}, { ok: true }],
@@ -197,12 +196,6 @@ const EXPECTED_KEYS = [
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -214,8 +207,8 @@ const EXPECTED_KEYS = [
 describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   test('orders the 17 issue pin keys with orchestration first', () => {
     expect(BEAD_PIN_KEYS).toEqual([...ORCHESTRATION_KEYS, ...BEAD_APPLY_KEYS]);
-    expect(BEAD_PIN_KEYS).toHaveLength(17);
-    expect(new Set(BEAD_PIN_KEYS).size).toBe(17);
+    expect(BEAD_PIN_KEYS).toHaveLength(11);
+    expect(new Set(BEAD_PIN_KEYS).size).toBe(11);
   });
 
   test('keeps account pins outside every preset and exec axis', () => {
@@ -269,7 +262,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
         key.endsWith('_review_speed')
     );
 
-    expect(review_keys).toHaveLength(9);
+    expect(review_keys).toHaveLength(3);
     for (const key of review_keys) {
       expect(GENERAL_PRESET_KEYS.includes(key)).toBe(
         key.startsWith('impl_review_')
@@ -306,14 +299,14 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   });
 
   test('keeps fourteen execution keys on the per-bead apply list', () => {
-    expect(BEAD_APPLY_KEYS).toHaveLength(14);
+    expect(BEAD_APPLY_KEYS).toHaveLength(8);
 
     expect(BEAD_APPLY_KEYS).toContain('impl_dispatch');
     expect(BEAD_APPLY_KEYS).not.toContain('workflow_mode');
   });
 
   test('drops impl_dispatch from the workspace kv list', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(24);
+    expect(WORKSPACE_KV_KEYS).toHaveLength(42);
 
     expect(WORKSPACE_KV_KEYS).toEqual([
       'workflow_mode',
@@ -323,6 +316,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
       'plan_review_model',
       'plan_review_effort',
       'plan_review_speed',
+      ...SESSION_REVIEW_KEYS,
       'impl_review_model',
       'impl_review_effort',
       'impl_review_speed',
@@ -354,6 +348,8 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
 
     expect(extra).toEqual([
       'workflow_mode',
+      ...LEGACY_REVIEW_KEYS,
+      ...SESSION_REVIEW_KEYS,
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
       'side_agent'
@@ -849,15 +845,9 @@ describe('worker/exec-enums execSettingEnums (catalog-driven)', () => {
   test('the review keys are catalog-independent contract vocabularies', () => {
     const table = execSettingEnums(resolveCatalog({ active: ['claude'] }));
 
-    expect(table.spec_review_model).toEqual(REVIEW_STEP_MODELS);
     expect(table.impl_review_model).toEqual(REVIEW_STEP_MODELS);
-    expect(table.plan_review_model).toEqual(PLAN_REVIEW_MODELS);
-    expect(table.spec_review_effort).toEqual(REVIEW_EFFORTS);
     expect(table.impl_review_effort).toEqual(REVIEW_EFFORTS);
-    expect(table.plan_review_effort).toEqual(REVIEW_EFFORTS);
-    expect(table.spec_review_speed).toEqual(REVIEW_SPEEDS);
     expect(table.impl_review_speed).toEqual(REVIEW_SPEEDS);
-    expect(table.plan_review_speed).toEqual(REVIEW_SPEEDS);
   });
 
   test('exposes the implementation runtime contract enum', () => {
@@ -1472,3 +1462,18 @@ describe('worker/exec-enums splitAgyWorkflowModels (UI-ufgo Phase 4)', () => {
     expect(result).toEqual({ ok: true, settings });
   });
 });
+
+test.each(SESSION_REVIEW_KEYS.filter((key) => key.endsWith('_speed')))(
+  'validates %s against its nonempty reviewer',
+  (speed_key) => {
+    const model_key = speed_key.replace(/_speed$/, '_model');
+    const settings = { [speed_key]: 'fast' };
+
+    expect(enums.validateExecSpeeds(settings)).toEqual({ ok: true });
+    for (const model of ['opus', 'fable', 'neon', 'self', 'skip']) {
+      expect(
+        enums.validateExecSpeeds({ ...settings, [model_key]: model })
+      ).toEqual({ ok: false, reason: speed_key + '_unsupported' });
+    }
+  }
+);

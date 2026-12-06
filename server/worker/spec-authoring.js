@@ -23,6 +23,7 @@ import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
+import { SessionReviewReply } from './session-review.js';
 import {
   SPEC_AUTHORING_PANE_MARKER,
   createTmuxLauncher
@@ -519,8 +520,9 @@ export function createSpecAuthoring(deps) {
    * @param {string} bead_id
    * @param {AuthoringTarget} target
    * @param {boolean} automatic
+   * @param {((runtime: string, mode: string) => Promise<Record<string,string>>)} [review]
    */
-  async function launch(root, bead_id, target, automatic) {
+  async function launch(root, bead_id, target, automatic, review) {
     // Without a wired resolver the conversation keeps its claude default. When
     // the conversation inherits a runner that is not registered (`null` is how
     // dispatch resolution reports `unknown_runner`), it is refused rather than
@@ -535,6 +537,7 @@ export function createSpecAuthoring(deps) {
     if (runner !== 'claude' && runner !== 'codex' && runner !== 'agy') {
       return refused(UNKNOWN_RUNNER);
     }
+    const review_env = review ? await review(runner, 'fresh') : null;
     const accounts = await resolveSessionLaunchOptions(
       deps.resolveSessionAccounts,
       root,
@@ -561,6 +564,7 @@ export function createSpecAuthoring(deps) {
       DEFAULT_INQUIRY_TMUX_SESSION;
     const outcome = await launcher.launch({
       ...accounts,
+      ...(review_env ? { env: { ...accounts.env, ...review_env } } : {}),
       marker: SPEC_AUTHORING_PANE_MARKER,
       key: bead_id,
       tmux_session,
@@ -998,14 +1002,33 @@ export function createSpecAuthoring(deps) {
     /**
      * Explicit clicks rejudge both states and bypass the automatic once record.
      *
-     * @param {{ workspace: string, bead_id: string }} input
+     * @param {{ workspace: string, bead_id: string, review?: (runtime: string, mode: string) => Promise<Record<string,string>> }} input
      */
     async launchForClick(input) {
       const key = `${input.workspace}\0${input.bead_id}`;
       if (in_flight.has(key)) {
         return refused('launch_in_flight');
       }
-      in_flight.add(key);
+      let reserved = false;
+      function reserve() {
+        in_flight.add(key);
+        reserved = true;
+      }
+      const check = input.review;
+      /** @type {typeof check} */
+      const review = check
+        ? async (runtime, mode) => {
+            const env = await check(runtime, mode);
+            if (in_flight.has(key)) {
+              throw new SessionReviewReply(refused('launch_in_flight'));
+            }
+            reserve();
+            return env;
+          }
+        : undefined;
+      if (!review) {
+        reserve();
+      }
       try {
         const { workspace, bead_id } = input;
         const prerequisite = await judgeTarget(workspace, bead_id);
@@ -1032,12 +1055,18 @@ export function createSpecAuthoring(deps) {
         }
         const gate = await conversationGate(input.workspace, input.bead_id);
         return (
-          gate ?? (await launch(input.workspace, input.bead_id, target, false))
+          gate ??
+          (await launch(input.workspace, input.bead_id, target, false, review))
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof SessionReviewReply) {
+          throw error;
+        }
         return refused('error');
       } finally {
-        in_flight.delete(key);
+        if (reserved) {
+          in_flight.delete(key);
+        }
       }
     }
   };

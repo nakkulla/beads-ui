@@ -1135,7 +1135,6 @@ describe('exec-preset-coordinator session-defaults migration (spec §F)', () => 
     expect(result.ok).toBe(true);
     expect(fixture.kvValue()).toMatchObject({
       schema: 1,
-      spec_review_model: 'codex',
       impl_runtime: 'claude'
     });
   });
@@ -1295,7 +1294,7 @@ describe('exec-preset-coordinator session-defaults migration (spec §F)', () => 
     const result = await resumed.coordinator.migrateWorkspaces([WORKSPACE]);
 
     expect(result.ok).toBe(true);
-    expect(resumed.kvValue()).toMatchObject({ spec_review_model: 'codex' });
+    expect(resumed.kvValue()).not.toHaveProperty('spec_review_model');
     expect(
       resumed.queueStore.snapshot(WORKSPACE).session_defaults_migration
     ).toMatchObject({ version: 1 });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { runBdJsonProjected } from '../bd.js';
+import { kvGetJson, runBdJsonProjected } from '../bd.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { registerWorkspace } from '../registry-watcher.js';
 import {
@@ -16,6 +16,7 @@ import {
   cachedIssuePrefixFor,
   prewarmIssuePrefix
 } from '../worker/foreign-blocker-status.js';
+import { createResolveSession } from '../worker/resolve-session.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
   __resetScopeCacheForTest,
@@ -44,7 +45,11 @@ import {
 vi.mock('../bd.js', async (importOriginal) => {
   /** @type {any} */
   const actual = await importOriginal();
-  return { ...actual, runBdJsonProjected: vi.fn() };
+  return {
+    ...actual,
+    kvGetJson: vi.fn(actual.kvGetJson),
+    runBdJsonProjected: vi.fn()
+  };
 });
 
 // Neither `workspace-snapshot-runtime.js` nor `foreign-blocker-status.js` is
@@ -808,7 +813,8 @@ describe('completion hold projection', () => {
           log_path: '/logs/verify.log',
           exit: 'fix_commit_push'
         }
-      })
+      }),
+      expect.any(Function)
     );
     expect(JSON.parse(socket.send.mock.calls[0][0]).payload.launched).toBe(
       true
@@ -1444,3 +1450,57 @@ describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)
     expect(Object.hasOwn(out, 'withdrawn_beads')).toBe(false);
   });
 });
+
+test.each(['fork', 'fresh'])(
+  'checks a failure %s without opening a window or publishing a queue',
+  async (mode) => {
+    const runtime = getWorkerRuntime();
+    const queue = heldQueue();
+    vi.spyOn(runtime.queueStore, 'snapshot').mockReturnValue(
+      /** @type {any} */ (queue)
+    );
+    vi.mocked(kvGetJson).mockResolvedValueOnce({ ok: true, value: {} });
+    const runSessionHub = vi.fn();
+    const metadata =
+      mode === 'fork' ? { session_ref: 'claude:source@host' } : {};
+    const resolve = createResolveSession({
+      getConfig: () => ({}),
+      bd: { readIssue: async () => ({ metadata }) },
+      runSessionHub,
+      sessionRefOptions: {
+        home_dir: WS,
+        hostname: 'host',
+        fs: { readdirSync: () => ['project'], statSync: () => ({ mtimeMs: 1 }) }
+      }
+    });
+    vi.spyOn(runtime.resolveSession, 'resolve').mockImplementation(
+      resolve.resolve
+    );
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+    const refresh = vi.fn();
+    const unsubscribe = onWorkerSnapshotRefresh(refresh);
+
+    try {
+      await handleWorkerResolveInSession(socket, {
+        id: 'resolve',
+        type: 'worker-resolve-in-session',
+        payload: {
+          bead_id: 'UI-3',
+          expected_revision: queue.revision,
+          precheck: true
+        }
+      });
+    } finally {
+      unsubscribe();
+    }
+
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toMatchObject({
+      launched: false,
+      review_target: { mode },
+      review_stages: { spec: '', plan: '' }
+    });
+    expect(runSessionHub).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  }
+);

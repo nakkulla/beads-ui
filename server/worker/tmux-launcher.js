@@ -974,9 +974,10 @@ export function createTmuxLauncher(deps = {}) {
    * focuses it, for a caller that must answer a click before building one.
    *
    * @param {Pick<LaunchInput, 'marker'|'key'|'tmux_session'|'window_name'|'placement'>} input
+   * @param {(pane_id:string) => Promise<unknown>} [beforeFocus] - Validate a manual confirmation after locating the window.
    * @returns {Promise<{ ok: true, outcome: LaunchOutcome|null }|{ ok: false, error: string }>}
    */
-  async function focusRunning(input) {
+  async function focusRunning(input, beforeFocus) {
     const found = await hubChecked([
       'find',
       '--marker-option',
@@ -996,6 +997,9 @@ export function createTmuxLauncher(deps = {}) {
       return { ok: false, error: 'launch_failed:session_hub_invalid_response' };
     }
     if (input.placement === 'user') {
+      if (beforeFocus) {
+        await beforeFocus(location.pane);
+      }
       await focusPane(location.pane, input.key);
     }
     return {

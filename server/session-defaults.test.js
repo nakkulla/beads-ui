@@ -9,6 +9,26 @@ import { resolveCatalog } from './worker/runner-catalog.js';
 
 const CATALOG = resolveCatalog({ warn: () => {} });
 
+test.each(['claude', 'codex', 'agy'])(
+  'stores independent review stages for %s',
+  (runtime) => {
+    const values = {
+      [`${runtime}_spec_review_model`]: 'opus',
+      [`${runtime}_spec_review_effort`]: 'high',
+      [`${runtime}_spec_review_speed`]: 'fast',
+      [`${runtime}_plan_review_model`]: 'self',
+      [`${runtime}_plan_review_effort`]: 'low',
+      [`${runtime}_plan_review_speed`]: 'default'
+    };
+
+    expect(validate(values)).toEqual({ ok: true, patch: values });
+    expect(normalize(values)).toEqual({ values, warnings: [] });
+    expect(validate({ [`${runtime}_plan_review_model`]: 'opus' }).ok).toBe(
+      false
+    );
+  }
+);
+
 /** @param {unknown} raw */
 function normalize(raw) {
   return normalizeSessionDefaults(raw, { catalog: CATALOG });

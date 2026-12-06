@@ -1628,9 +1628,10 @@ export function createResolveSession(deps) {
      * §3.1).
      *
      * @param {{ workspace: string, repo?: string|null, bead_id: string, failure: ResolveFailureContext, attempt?: any, placement?: import('./tmux-launcher.js').LaunchPlacement, verify_hold?: { pr_url: string|null, head_sha: string }|null }} input
+     * @param {(runtime: string, mode: string, session_id: string|null) => Promise<Record<string,string>>} [review] - Check a manual start before constructing its launch.
      * @returns {Promise<ResolveSessionOutcome>}
      */
-    async resolve(input) {
+    async resolve(input, review) {
       const checkout =
         typeof input.repo === 'string' && input.repo.length > 0
           ? input.repo
@@ -1653,6 +1654,13 @@ export function createResolveSession(deps) {
           session_id
         });
       }
+      const review_env = review
+        ? await review(
+            runner,
+            session_id === null ? 'fresh' : 'fork',
+            session_id
+          )
+        : null;
       const cwd =
         runner === 'codex' && session_id !== null
           ? (codexSessionDirectory(session_id, deps.sessionRefOptions) ??
@@ -1676,13 +1684,15 @@ export function createResolveSession(deps) {
         session_id === null
           ? freshArgs(runner, launch_session_id, prompt)
           : forkArgs(fork_runner, session_id, prompt, launch_session_id, cwd);
+      const accounts = await resolveSessionLaunchOptions(
+        deps.resolveSessionAccounts,
+        input.workspace,
+        input.bead_id,
+        runner
+      );
       const outcome = await launcher.launch({
-        ...(await resolveSessionLaunchOptions(
-          deps.resolveSessionAccounts,
-          input.workspace,
-          input.bead_id,
-          runner
-        )),
+        ...accounts,
+        ...(review_env ? { env: { ...accounts.env, ...review_env } } : {}),
         marker: RESOLVE_PANE_MARKER,
         key: input.bead_id,
         tmux_session: tmuxSessionName(),

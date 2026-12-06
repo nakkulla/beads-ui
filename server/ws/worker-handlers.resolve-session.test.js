@@ -12,6 +12,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { hubReply } from '../../test/session-hub.js';
+import { createDirectionInquiry } from '../worker/direction-inquiry.js';
+import { createResolveSession } from '../worker/resolve-session.js';
+
+vi.mock('../bd.js', async (importOriginal) => ({
+  .../** @type {any} */ (await importOriginal()),
+  kvGetJson: async () => ({ ok: true, value: {} })
+}));
 
 const WS = '/tmp/example/resolve-session-ws';
 const BEAD = 'UI-jw27';
@@ -646,6 +654,117 @@ describe('worker-resolve-in-session picks the launcher by row (UI-18a5 §3.2)', 
     runtime.externalWaitStore = original_external_store;
   });
 
+  test('returns an unavailable inquiry precheck without recording or broadcasting a click', async () => {
+    const runtime = getWorkerRuntime();
+    runtime.queueStore.appendAttempt(WS, {
+      expected_revision: revision(),
+      attempt: {
+        attempt_id: 'park-review',
+        bead_id: BEAD,
+        status: 'paused',
+        repo: WS
+      }
+    });
+    runtime.directionInquiry = createDirectionInquiry({
+      getConfig: () => ({}),
+      notifier: {},
+      bd: { readIssue: async () => null },
+      runSessionHub: async () => hubReply({ found: false })
+    });
+    const before = runtime.queueStore.snapshot(WS);
+    const refresh = vi.fn();
+    const unsubscribe = handlers.onWorkerSnapshotRefresh(refresh);
+
+    try {
+      const result = await click({
+        bead_id: BEAD,
+        expected_revision: revision(),
+        precheck: true
+      });
+      expect(result.payload).toMatchObject({
+        launched: false,
+        reason: 'bd_unavailable'
+      });
+    } finally {
+      unsubscribe();
+    }
+
+    expect(refresh).not.toHaveBeenCalled();
+    expect(runtime.queueStore.snapshot(WS)).toEqual(before);
+  });
+
+  test.each(['stop', 'paused'])(
+    'checks a %s row against its actual resume or fresh target',
+    async (row) => {
+      const runtime = getWorkerRuntime();
+      const attempt = {
+        attempt_id: 'review-attempt',
+        bead_id: BEAD,
+        repo: WS,
+        status: row === 'stop' ? 'waiting' : 'paused',
+        cause_detail:
+          row === 'stop' ? { recovery: { reason: 'authority' } } : undefined,
+        session_id: 'source',
+        runner: 'claude'
+      };
+      runtime.queueStore.appendAttempt(WS, {
+        expected_revision: revision(),
+        attempt
+      });
+      const before = runtime.queueStore.snapshot(WS);
+      let present = true;
+      const runSessionHub = vi.fn(async (/** @type {string[]} */ args) =>
+        args[0] === 'find'
+          ? hubReply({ found: false })
+          : hubReply({ code: 'unexpected_command' }, 1)
+      );
+      runtime.directionInquiry = createDirectionInquiry({
+        getConfig: () => ({}),
+        notifier: {},
+        bd: { readIssue: async () => ({ id: BEAD }) },
+        runSessionHub,
+        readAttempt: async () => attempt,
+        existsSync: () => present,
+        sessionRefOptions: {
+          home_dir: WS,
+          hostname: 'host',
+          fs: {
+            readdirSync: () => ['project'],
+            statSync: () => ({ mtimeMs: 1 })
+          }
+        }
+      });
+
+      const resumed = await click({
+        bead_id: BEAD,
+        expected_revision: revision(),
+        precheck: true
+      });
+      present = false;
+      const changed = await click({
+        bead_id: BEAD,
+        expected_revision: revision(),
+        review_target: resumed.payload.review_target
+      });
+
+      expect(resumed.payload).toMatchObject({
+        launched: false,
+        review_target: { mode: 'resume', session_id: 'source' },
+        review_stages: {}
+      });
+      expect(changed.payload).toMatchObject({
+        launched: false,
+        review_target: { mode: 'fresh', session_id: null },
+        review_stages: { spec: '', plan: '' }
+      });
+      expect(
+        runSessionHub.mock.calls.every(([args]) => args[0] === 'find')
+      ).toBe(true);
+      expect(runtime.queueStore.snapshot(WS)).toEqual(before);
+      expect(runtime.directionInquiry.isInFlight(BEAD)).toBe(false);
+    }
+  );
+
   test('opens the same-session conversation for a recovery wait', async () => {
     getWorkerRuntime().queueStore.appendAttempt(WS, {
       expected_revision: revision(),
@@ -802,6 +921,24 @@ describe('worker-resolve-in-session picks the launcher by row (UI-18a5 §3.2)', 
       ]
     };
 
+    const service = getWorkerRuntime().resolveSession;
+    const previous = service.resolve;
+    service.resolve = createResolveSession({
+      getConfig: () => ({}),
+      bd: { readIssue: async () => ({}) }
+    }).resolve;
+    const checked = await click({
+      bead_id: BEAD,
+      expected_revision: revision(),
+      precheck: true
+    });
+    expect(checked.payload).toMatchObject({
+      launched: false,
+      review_target: { mode: 'fresh' },
+      review_stages: { spec: '', plan: '' }
+    });
+    service.resolve = previous;
+
     const reply = await click({ bead_id: BEAD, expected_revision: revision() });
 
     expect(launches).toHaveLength(1);
@@ -949,6 +1086,33 @@ describe('worker-resolve-in-session focuses a live conversation (UI-9w5l §3.5)'
       turn_state: 'question'
     });
   }
+
+  test('checks the live window without focusing it', async () => {
+    recordLiveConversation('resolve');
+    const launcher = getWorkerRuntime().interactiveLauncher;
+    launcher.listPanes = vi.fn().mockResolvedValue({
+      ok: true,
+      rows: [{ key: BEAD, dead: '0', pane: '%7' }]
+    });
+
+    const result = await click({
+      bead_id: BEAD,
+      expected_revision: revision(),
+      precheck: true
+    });
+
+    expect(result.payload).toMatchObject({
+      launched: false,
+      review_target: { mode: 'conversation', session_id: '%7' },
+      review_stages: {}
+    });
+    expect([focuses, launches, inquiry_launches, session_resumes]).toEqual([
+      [],
+      [],
+      [],
+      []
+    ]);
+  });
 
   test.each([
     ['inquiry', INQUIRY_PANE_MARKER],

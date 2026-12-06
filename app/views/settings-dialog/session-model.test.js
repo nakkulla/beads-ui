@@ -31,6 +31,7 @@ import {
   REVIEW_EFFORTS,
   REVIEW_SPEEDS,
   REVIEW_STEP_MODELS,
+  SESSION_REVIEW_KEYS,
   WORKSPACE_KV_KEYS,
   adoptSessionDefaultValues,
   adoptWorkerCommon,
@@ -215,7 +216,7 @@ describe('orchestration runtime row', () => {
 
 describe('session key lists', () => {
   test('names the fourteen per-bead keys and no orchestration key', () => {
-    expect(BEAD_APPLY_KEYS).toHaveLength(14);
+    expect(BEAD_APPLY_KEYS).toHaveLength(8);
     expect(BEAD_APPLY_KEYS).toContain('impl_dispatch');
     expect(BEAD_APPLY_KEYS).toContain('impl_speed');
     expect(
@@ -226,7 +227,7 @@ describe('session key lists', () => {
   test('mirrors the 17 server pin keys with orchestration first', () => {
     expect(BEAD_PIN_KEYS).toEqual([...ORCHESTRATION_KEYS, ...BEAD_APPLY_KEYS]);
     expect(BEAD_PIN_KEYS).toEqual([...SERVER_BEAD_PIN_KEYS]);
-    expect(BEAD_PIN_KEYS).toHaveLength(17);
+    expect(BEAD_PIN_KEYS).toHaveLength(11);
   });
 
   test('keeps workflow_mode out of the per-bead keys', () => {
@@ -238,7 +239,7 @@ describe('session key lists', () => {
   });
 
   test('drops impl_dispatch from the twenty-four workspace kv keys', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(24);
+    expect(WORKSPACE_KV_KEYS).toHaveLength(42);
 
     expect(WORKSPACE_KV_KEYS).not.toContain('impl_dispatch');
   });
@@ -599,7 +600,6 @@ describe('writablePresetSettings', () => {
     expect(writable).toEqual({
       impl_runtime: 'agy',
       impl_model: 'opus',
-      spec_review_model: 'neon',
       impl_review_model: 'codex'
     });
   });
@@ -686,6 +686,7 @@ describe('buildPresetDiff', () => {
       'plan_review_model',
       'plan_review_effort',
       'plan_review_speed',
+      ...SESSION_REVIEW_KEYS,
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
       'side_agent'
@@ -792,9 +793,9 @@ describe('buildExecutionOptionView', () => {
   });
 
   test('keeps saved codex selected through the distinct Codex labels', () => {
-    const draft = { spec_review_model: 'codex' };
+    const draft = { impl_review_model: 'codex' };
     const view = buildExecutionOptionView(
-      'spec_review_model',
+      'impl_review_model',
       ['codex', 'astra', 'fable'],
       draft,
       PROJECTION,
@@ -816,23 +817,23 @@ describe('buildExecutionOptionView', () => {
       { value: 'fable', label: 'fable', full_value: 'fable' }
     ]);
     expect(
-      view.options.find((option) => option.value === draft.spec_review_model)
+      view.options.find((option) => option.value === draft.impl_review_model)
         ?.label
     ).toBe('Codex · Sol');
   });
 
   test('recalculates dependent effort from the current reviewer draft', () => {
     const codex = buildExecutionOptionView(
-      'plan_review_effort',
+      'impl_review_effort',
       REVIEW_EFFORTS,
-      { plan_review_model: 'codex' },
+      { impl_review_model: 'codex' },
       PROJECTION,
       CATALOG
     );
     const fable = buildExecutionOptionView(
-      'plan_review_effort',
+      'impl_review_effort',
       REVIEW_EFFORTS,
-      { plan_review_model: 'fable' },
+      { impl_review_model: 'fable' },
       PROJECTION,
       CATALOG
     );
@@ -864,19 +865,19 @@ describe('buildSessionDefaultsPatch', () => {
     const patch = buildSessionDefaultsPatch(
       {
         workflow_mode: 'standard',
-        spec_review_speed: 'default',
+        agy_spec_review_speed: 'default',
         impl_speed: 'fast'
       },
       {
         workflow_mode: 'fast_track',
-        spec_review_speed: 'fast',
+        agy_spec_review_speed: 'fast',
         impl_speed: 'fast'
       }
     );
 
     expect(patch).toEqual({
       workflow_mode: 'fast_track',
-      spec_review_speed: 'fast'
+      agy_spec_review_speed: 'fast'
     });
   });
 
@@ -1210,5 +1211,26 @@ describe('agy workflow models (UI-ufgo, agy-runtime §3.3)', () => {
     );
 
     expect(diff.rows).toEqual([]);
+  });
+});
+
+test('keeps the stored hidden reviewer selected and names its visibility', () => {
+  const key = 'claude_spec_review_model';
+
+  const view = buildExecutionOptionView(
+    key,
+    ['opus', 'self'],
+    { [key]: 'codex' },
+    PROJECTION,
+    CATALOG,
+    undefined,
+    null,
+    ['codex']
+  );
+
+  expect(view.options[0]).toEqual({
+    value: 'codex',
+    label: 'codex (비활성)',
+    full_value: 'codex'
   });
 });

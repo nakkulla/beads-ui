@@ -27,6 +27,22 @@ client, governed by network isolation). See the README's "Access model" section.
 
 `ping` → `{ ok, payload: { ts } }` is available as a liveness check.
 
+## Manual session review selection
+
+For a bead click, `worker-spec-authoring-session` and
+`worker-resolve-in-session` accept `precheck: true` with the workspace, bead and
+expected revision. A successful precheck returns `review_target` and
+`review_stages`. A reply with stages to answer also includes
+`review_fast_models`, the reviewers supporting fast speed. Each missing or
+invalid stage has an entry, including the reason for an invalid model. A read
+failure returns `review_error`.
+
+Confirm with the same request identity and revision, the returned
+`review_target`, and `review_answers` keyed by answered stage. Each answer
+contains a model and optional effort and speed. Confirmation can return another
+precheck result or a conflict. Only a confirmed fresh or forked conversation
+receives the answered stages via `WORKFLOW_SESSION_REVIEW`.
+
 ## Issue subscriptions (push protocol)
 
 Read data flows through subscriptions, never one-shot list RPCs.

@@ -38,7 +38,6 @@
 import {
   REVIEW_EFFORTS,
   REVIEW_SPEEDS,
-  STORED_PLAN_REVIEW_MODELS,
   STORED_REVIEW_STEP_MODELS,
   validateImplSettings
 } from './exec-enums.js';
@@ -235,15 +234,15 @@ function normalizeImplLayer(layer, catalog) {
  *   orchestration_effort: string|undefined,
  *   orchestration_speed: string,
  *   runner: string|null,
- *   spec_review_model: string|undefined,
- *   spec_review_effort: string|undefined,
- *   spec_review_speed: string|undefined,
+ *   spec_review_model?: undefined,
+ *   spec_review_effort?: undefined,
+ *   spec_review_speed?: undefined,
  *   impl_review_model: string|undefined,
  *   impl_review_effort: string|undefined,
  *   impl_review_speed: string|undefined,
- *   plan_review_model: string|undefined,
- *   plan_review_effort: string|undefined,
- *   plan_review_speed: string|undefined,
+ *   plan_review_model?: undefined,
+ *   plan_review_effort?: undefined,
+ *   plan_review_speed?: undefined,
  *   impl_runtime: string|undefined,
  *   impl_runtime_inferred: boolean,
  *   impl_model: string|undefined,
@@ -315,18 +314,6 @@ export function resolveExecSettings(input) {
         ? defaults.orchestration_speed
         : 'default'
     : (speed_pick.value ?? 'default');
-  const spec_review_model = pickBead(
-    STORED_REVIEW_STEP_MODELS,
-    bead.spec_review_model
-  );
-  const spec_review_effort = pickBead(REVIEW_EFFORTS, bead.spec_review_effort);
-  const spec_review_speed = pickBead(REVIEW_SPEEDS, bead.spec_review_speed);
-  const plan_review_model = pickBead(
-    STORED_PLAN_REVIEW_MODELS,
-    bead.plan_review_model
-  );
-  const plan_review_effort = pickBead(REVIEW_EFFORTS, bead.plan_review_effort);
-  const plan_review_speed = pickBead(REVIEW_SPEEDS, bead.plan_review_speed);
   const impl_review_model = pickBead(
     STORED_REVIEW_STEP_MODELS,
     bead.impl_review_model
@@ -358,12 +345,6 @@ export function resolveExecSettings(input) {
     orchestration_effort,
     orchestration_speed,
     runner,
-    spec_review_model,
-    spec_review_effort,
-    spec_review_speed,
-    plan_review_model,
-    plan_review_effort,
-    plan_review_speed,
     impl_review_model,
     impl_review_effort,
     impl_review_speed,

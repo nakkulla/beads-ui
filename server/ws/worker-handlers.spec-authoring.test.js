@@ -12,10 +12,21 @@ vi.mock('../registry-watcher.js', async (importOriginal) => ({
 }));
 vi.mock('../bd.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
+  kvGetJson: vi.fn(async () => ({
+    ok: true,
+    found: true,
+    value: {
+      claude_spec_review_model: 'self',
+      claude_plan_review_model: 'skip',
+      codex_spec_review_model: 'self',
+      codex_plan_review_model: 'skip'
+    }
+  })),
+  kvSetJson: vi.fn(),
   runBdJsonProjected: vi.fn()
 }));
 
-const { runBdJsonProjected } = await import('../bd.js');
+const { runBdJsonProjected, kvGetJson, kvSetJson } = await import('../bd.js');
 const { conversationSettingsStore, __resetConversationSettingsForTest } =
   await import('../conversation-settings.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
@@ -94,9 +105,13 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-/** @param {number} [revision] */
+/**
+ * @param {number} [revision]
+ * @param {Record<string,unknown>} [extra]
+ */
 async function click(
-  revision = getWorkerRuntime().queueStore.snapshot(ROOT).revision
+  revision = getWorkerRuntime().queueStore.snapshot(ROOT).revision,
+  extra = {}
 ) {
   /** @type {any} */
   const socket = { send: vi.fn(), readyState: 1, OPEN: 1 };
@@ -104,7 +119,7 @@ async function click(
   await handleWorkerSpecAuthoringSession(socket, {
     id: 'spec',
     type: 'worker-spec-authoring-session',
-    payload: { bead_id: B, expected_revision: revision }
+    payload: { bead_id: B, expected_revision: revision, ...extra }
   });
   return JSON.parse(socket.send.mock.calls.at(-1)[0]).payload;
 }
@@ -151,6 +166,24 @@ test('refuses a live conversation on the blocker row', async () => {
     reason: 'live_conversation'
   });
   expect(launch).not.toHaveBeenCalled();
+});
+
+test('lets concurrent prechecks inspect the same target without reserving it', async () => {
+  const before = getWorkerRuntime().queueStore.snapshot(ROOT);
+
+  const replies = await Promise.all([
+    click(before.revision, { precheck: true }),
+    click(before.revision, { precheck: true })
+  ]);
+
+  for (const reply of replies) {
+    expect(reply).toMatchObject({
+      launched: false,
+      review_target: { runtime: 'claude', mode: 'fresh' }
+    });
+  }
+  expect(launch).not.toHaveBeenCalled();
+  expect(getWorkerRuntime().queueStore.snapshot(ROOT)).toEqual(before);
 });
 
 test('refuses a Bead that no longer targets spec authoring', async () => {
@@ -242,4 +275,56 @@ describe('non-blocking follow-up click', () => {
     expect(result.reason).toBe('live_conversation');
     expect(launch).not.toHaveBeenCalled();
   });
+});
+
+test('prechecks a new conversation before launching with its human answers', async () => {
+  const empty = /** @type {const} */ ({ ok: true, found: true, value: {} });
+  vi.mocked(kvGetJson)
+    .mockResolvedValueOnce(empty)
+    .mockResolvedValueOnce(empty);
+  const before = getWorkerRuntime().queueStore.snapshot(ROOT);
+  const answers = { spec: { model: 'skip' }, plan: { model: 'self' } };
+
+  const state = await click(before.revision, { precheck: true });
+
+  expect(state).toMatchObject({
+    launched: false,
+    review_target: { runtime: 'claude' },
+    review_stages: { spec: '', plan: '' }
+  });
+  expect(launch).not.toHaveBeenCalled();
+  expect(getWorkerRuntime().queueStore.snapshot(ROOT)).toEqual(before);
+
+  const result = await click(before.revision, {
+    review_target: state.review_target,
+    review_answers: answers
+  });
+
+  expect(result.launched).toBe(true);
+  expect(kvSetJson).not.toHaveBeenCalled();
+  expect(
+    JSON.parse(launch.mock.calls[0][0].env.WORKFLOW_SESSION_REVIEW)
+  ).toEqual({ runtime: 'claude', ...answers });
+  expect(
+    vi
+      .mocked(runBdJsonProjected)
+      .mock.calls.every(([, args]) => args[0] !== 'update')
+  ).toBe(true);
+});
+
+test('returns a changed runtime before opening the spec authoring window', async () => {
+  const state = await click(undefined, { precheck: true });
+  conversationSettingsStore().set({
+    expected_revision: 1,
+    values: { fresh_runtime: 'agy' }
+  });
+
+  const result = await click(undefined, { review_target: state.review_target });
+
+  expect(result).toMatchObject({
+    launched: false,
+    review_target: { runtime: 'agy' },
+    review_stages: { spec: '', plan: '' }
+  });
+  expect(launch).not.toHaveBeenCalled();
 });

@@ -315,6 +315,9 @@ export function buildImplTargetArgs(id, target) {
  * @returns {string | null}
  */
 function validateExecSetting(key, value) {
+  if (/^(?:(?:claude|codex|agy)_)?(?:spec|plan)_review_/.test(key)) {
+    return `unknown exec-setting key: ${key}`;
+  }
   if (ACCOUNT_KEYS.includes(key)) {
     if (value === '') {
       return null;

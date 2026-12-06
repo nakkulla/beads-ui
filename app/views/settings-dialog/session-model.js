@@ -18,12 +18,6 @@ import { buildOptionView } from '../../utils/execution-defaults.js';
  * them: a bead's mode is not a value a preset decides (UI-7yh2 §3.7).
  */
 export const BEAD_APPLY_KEYS = [
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -59,8 +53,17 @@ export const QUICK_FIX_KV_KEYS = [
  * are kv-only keys — none has a per-bead layer, so no preset and no pin can
  * carry them.
  */
+const LEGACY_REVIEW_KEYS = ['spec', 'plan'].flatMap((stage) =>
+  ['model', 'effort', 'speed'].map((field) => `${stage}_review_${field}`)
+);
+export const SESSION_REVIEW_KEYS = ['claude', 'codex', 'agy'].flatMap(
+  (runtime) => LEGACY_REVIEW_KEYS.map((key) => `${runtime}_${key}`)
+);
+
 export const WORKSPACE_KV_KEYS = [
   'workflow_mode',
+  ...LEGACY_REVIEW_KEYS,
+  ...SESSION_REVIEW_KEYS,
   ...BEAD_APPLY_KEYS.filter((key) => key !== 'impl_dispatch'),
   ...QUICK_FIX_KV_KEYS,
   'base_sync_accept_local_commits',
@@ -221,17 +224,8 @@ export function normalizeAppliesTo(value) {
   return value === 'quick_fix' ? 'quick_fix' : 'general';
 }
 
-/**
- * The six session-only review keys; mirrors server SESSION_REVIEW_KEYS.
- */
-export const SESSION_REVIEW_KEYS = BEAD_APPLY_KEYS.filter(
-  (key) => key.startsWith('spec_review_') || key.startsWith('plan_review_')
-);
-
 /** The eleven orchestration, implementation and implementation review keys. */
-export const GENERAL_PRESET_KEYS = BEAD_PIN_KEYS.filter(
-  (key) => !SESSION_REVIEW_KEYS.includes(key)
-);
+export const GENERAL_PRESET_KEYS = BEAD_PIN_KEYS;
 
 /**
  * The five implementation keys a `quick_fix` preset may carry, in CANONICAL
@@ -749,6 +743,34 @@ export function presetSpeedOptions(catalog, row) {
 }
 
 /**
+ * Speed controls for configured stages in the currently edited runtime.
+ *
+ * @param {string} runtime
+ * @param {Record<string,string>} values
+ * @param {any} catalog
+ * @param {(reviewer:string) => string|null} modelToken
+ */
+export function sessionReviewSpeedVisibility(
+  runtime,
+  values,
+  catalog,
+  modelToken
+) {
+  /** @type {Record<string,boolean>} */
+  const visibility = {};
+  for (const stage of ['spec', 'plan']) {
+    const prefix = `${runtime}_${stage}_review_`;
+    const reviewer = values[prefix + 'model'];
+    if (reviewer) {
+      visibility[prefix + 'speed'] = presetSpeedOptions(catalog, {
+        model: modelToken(reviewer) || undefined
+      }).includes('fast');
+    }
+  }
+  return visibility;
+}
+
+/**
  * The orchestration runtime choices, in catalog order. There is no `전체`
  * option: the row picks ONE provider and the model list follows it.
  *
@@ -853,8 +875,6 @@ function presetIgnoredKeysFor(applies_to) {
  */
 const PRESET_WRITE_VALUES = Object.freeze({
   impl_runtime: IMPL_RUNTIMES,
-  spec_review_model: REVIEW_STEP_MODELS,
-  plan_review_model: PLAN_REVIEW_MODELS,
   impl_review_model: REVIEW_STEP_MODELS
 });
 
@@ -869,6 +889,9 @@ export function writablePresetSettings(settings) {
   /** @type {Record<string, string>} */
   const out = {};
   for (const [key, value] of Object.entries(settings)) {
+    if (LEGACY_REVIEW_KEYS.includes(key) || SESSION_REVIEW_KEYS.includes(key)) {
+      continue;
+    }
     const allowed = Object.hasOwn(PRESET_WRITE_VALUES, key)
       ? PRESET_WRITE_VALUES[
           /** @type {keyof typeof PRESET_WRITE_VALUES} */ (key)
@@ -959,6 +982,24 @@ export function buildExecutionOptionView(
   route = null,
   hidden_choices = []
 ) {
+  if (SESSION_REVIEW_KEYS.includes(key)) {
+    const stored = draft[key];
+    const options =
+      stored && !choices.includes(stored) ? [stored, ...choices] : choices;
+    const model_key = key.replace(/_(effort|speed)$/, '_model');
+    return {
+      unset_label: key === model_key ? '시작할 때 묻기' : '기본값',
+      full_value: null,
+      unavailable: false,
+      disabled:
+        key !== model_key && ['self', 'skip'].includes(draft[model_key] || ''),
+      options: options.map((value) => ({
+        value,
+        label: hidden_choices.includes(value) ? `${value} (비활성)` : value,
+        full_value: value
+      }))
+    };
+  }
   return buildOptionView({
     key,
     choices,
@@ -992,6 +1033,9 @@ export function buildSessionDefaultsPatch(baseline, draft) {
   /** @type {Record<string, string|boolean|null>} */
   const patch = {};
   for (const key of WORKSPACE_KV_KEYS) {
+    if (LEGACY_REVIEW_KEYS.includes(key)) {
+      continue;
+    }
     const before = baseline?.[key];
     const after = draft?.[key];
     if (before === after) {

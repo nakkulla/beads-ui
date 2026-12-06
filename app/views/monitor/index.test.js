@@ -318,6 +318,25 @@ test('demotes a prerequisite wait to its queue row and keeps the summary', () =>
   ).toMatch(/\ub9c9\ud798\s*1/);
 });
 
+const REVIEW_PRECHECK = {
+  review_target: { mode: 'fresh', runtime: 'codex' },
+  review_stages: {}
+};
+const REVIEW_CONFIRM = {
+  review_target: REVIEW_PRECHECK.review_target,
+  review_answers: {}
+};
+
+/**
+ * @param {string} type
+ * @param {any} payload
+ */
+async function reviewTransport(type, payload) {
+  return type === 'worker-resolve-in-session' && payload.precheck
+    ? REVIEW_PRECHECK
+    : { launched: true };
+}
+
 /**
  * @param {{ workspaces?: any[], workspaces_state?: any[], cross_lanes?: { revision: number, lanes: Array<Record<string, any>> }|null, now?: () => number, current?: string, switchWorkspace?: (root: string) => Promise<unknown>, transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message: string) => boolean, openDoc?: (doc: any, root_dir?: string) => void, execPresetStore?: any }} [input]
  */
@@ -6771,6 +6790,7 @@ describe('views/monitor withdrawn discard recovery', () => {
     'handles %s from a withdrawn candidate after backup failure',
     async (action) => {
       const { mount, view, sent } = setup({
+        transport: reviewTransport,
         workspaces: [
           workspace({
             revision: 7,
@@ -6800,6 +6820,17 @@ describe('views/monitor withdrawn discard recovery', () => {
       button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await flushMicrotasks();
 
+      if (action === 'resolve') {
+        expect(sent[0]).toEqual({
+          type: 'worker-resolve-in-session',
+          payload: {
+            bead_id: 'A-9',
+            root_dir: WS_A,
+            expected_revision: 7,
+            precheck: true
+          }
+        });
+      }
       expect(sent).toContainEqual({
         type:
           action === 'resolve'
@@ -6807,7 +6838,9 @@ describe('views/monitor withdrawn discard recovery', () => {
             : 'worker-discard-abandon',
         payload: {
           bead_id: 'A-9',
-          ...(action === 'discard-abandon' ? { operation_id: 'op1' } : {}),
+          ...(action === 'discard-abandon'
+            ? { operation_id: 'op1' }
+            : REVIEW_CONFIRM),
           expected_revision: 7,
           root_dir: WS_A
         }
@@ -7012,8 +7045,9 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
     });
   });
 
-  test('sends worker-resolve-in-session with its repository from [세션에서 해결]', () => {
+  test('sends worker-resolve-in-session with its repository from [세션에서 해결]', async () => {
     const { mount, view, sent } = setup({
+      transport: reviewTransport,
       workspaces: [stoppedCleanup()],
       workspaces_state: [state({ revision: 4 })]
     });
@@ -7021,9 +7055,17 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
     view.load();
     click(mount, '#monitor-pr_wait .worker-mini__resolve');
 
-    expect(sent[0]).toEqual({
+    const payload = { bead_id: 'A-1', root_dir: WS_A, expected_revision: 4 };
+    expect(sent).toEqual([
+      {
+        type: 'worker-resolve-in-session',
+        payload: { ...payload, precheck: true }
+      }
+    ]);
+    await flushMicrotasks();
+    expect(sent[1]).toEqual({
       type: 'worker-resolve-in-session',
-      payload: { bead_id: 'A-1', root_dir: WS_A, expected_revision: 4 }
+      payload: { ...payload, ...REVIEW_CONFIRM }
     });
   });
 
@@ -7387,16 +7429,24 @@ describe('views/monitor 저장소 작업 서랍 (UI-f2sy §7)', () => {
     });
   });
 
-  test('sends 세션에서 해결 with the drawer repository and its revision', () => {
-    const { mount, view, sent } = twoRepos();
+  test('sends 세션에서 해결 with the drawer repository and its revision', async () => {
+    const { mount, view, sent } = twoRepos({ transport: reviewTransport });
 
     view.load();
     openDrawer(mount, WS_B);
     click(mount, '.worker-cleanup__resolve');
 
-    expect(sent[0]).toEqual({
+    const payload = { bead_id: 'A-1', root_dir: WS_B, expected_revision: 7 };
+    expect(sent).toEqual([
+      {
+        type: 'worker-resolve-in-session',
+        payload: { ...payload, precheck: true }
+      }
+    ]);
+    await flushMicrotasks();
+    expect(sent[1]).toEqual({
       type: 'worker-resolve-in-session',
-      payload: { bead_id: 'A-1', root_dir: WS_B, expected_revision: 7 }
+      payload: { ...payload, ...REVIEW_CONFIRM }
     });
   });
 

@@ -58,6 +58,7 @@ import {
 } from '../placement/service.js';
 import { listAccounts as listClaudeAccounts } from '../routes/claude-usage.js';
 import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
+import { SESSION_DEFAULTS_KV_KEY } from '../session-defaults.js';
 import { createAccountCatalog } from '../worker/account-catalog.js';
 import {
   abandonWorkerDiscard,
@@ -198,6 +199,10 @@ import {
   resolveSessionFile,
   sessionRefViews
 } from '../worker/session-ref.js';
+import {
+  SessionReviewReply,
+  manualReviewGate
+} from '../worker/session-review.js';
 import {
   createSpecAuthoring,
   projectSpecAuthoring,
@@ -8431,6 +8436,12 @@ export async function handleWorkerCleanupRetry(ws, req) {
  */
 export async function handleWorkerResolveInSession(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
+  if ((p.precheck || p.review_target) && !p.bead_id) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'review requires bead_id'))
+    );
+    return;
+  }
   if (
     typeof p.operation_id === 'string' &&
     p.operation_id.trim().length > 0 &&
@@ -8483,7 +8494,55 @@ export async function handleWorkerResolveInSession(ws, req) {
   // §3.5): bring its own window forward and launch nothing. No record or wait
   // state changes, so the reply carries the same queue and nothing fans out.
   // A record whose window is gone falls through to the row choice below.
-  const live_window = await focusLiveConversation(current, p.bead_id);
+  const review = manualReviewGate(
+    p,
+    key,
+    req.type,
+    () => queueStore().snapshot(key).revision,
+    () => kvGetJsonAtRoot(key, SESSION_DEFAULTS_KV_KEY)
+  );
+  let live_window = null;
+  try {
+    if (p.precheck === true) {
+      for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
+        const record = current.interactive_sessions?.[`${p.bead_id}:${kind}`];
+        if (
+          !record ||
+          record.state !== 'live' ||
+          typeof record.settled_at === 'number'
+        ) {
+          continue;
+        }
+        const listed =
+          await getWorkerRuntime().interactiveLauncher.listPanes(marker);
+        if (!listed.ok) {
+          throw new SessionReviewReply({
+            review_error: '기존 세션을 확인하지 못했습니다.'
+          });
+        }
+        const live_pane = listed.rows.find(
+          (pane) => pane.key === p.bead_id && pane.dead === '0'
+        );
+        if (live_pane) {
+          await review(null, 'conversation', live_pane.pane);
+        }
+      }
+    } else {
+      live_window = await focusLiveConversation(
+        current,
+        p.bead_id,
+        Object.hasOwn(p, 'review_target')
+          ? (pane_id) => review(null, 'conversation', pane_id)
+          : undefined
+      );
+    }
+  } catch (error) {
+    if (!(error instanceof SessionReviewReply)) {
+      throw error;
+    }
+    ws.send(JSON.stringify(makeOk(req, { launched: false, ...error.payload })));
+    return;
+  }
   if (live_window !== null) {
     ws.send(
       JSON.stringify(
@@ -8659,6 +8718,7 @@ export async function handleWorkerResolveInSession(ws, req) {
   }
   try {
     if (row === 'external') {
+      await review(null, row);
       const resumed = /** @type {any} */ (
         await getWorkerRuntime().externalWait.resume(
           key,
@@ -8695,31 +8755,37 @@ export async function handleWorkerResolveInSession(ws, req) {
           attempt = record;
         }
       }
-      result = await getWorkerRuntime().directionInquiry.launchForClick({
-        workspace: key,
-        bead_id: p.bead_id,
-        attempt_id: attempt?.attempt_id ?? '',
-        repo:
-          typeof attempt?.repo === 'string' && attempt.repo.length > 0
-            ? attempt.repo
-            : key,
-        awaiting_user: attempt?.cause_detail?.awaiting_user ?? null,
-        ...(recovery ? { recovery } : {})
-      });
+      result = await getWorkerRuntime().directionInquiry.launchForClick(
+        {
+          workspace: key,
+          bead_id: p.bead_id,
+          attempt_id: attempt?.attempt_id ?? '',
+          repo:
+            typeof attempt?.repo === 'string' && attempt.repo.length > 0
+              ? attempt.repo
+              : key,
+          awaiting_user: attempt?.cause_detail?.awaiting_user ?? null,
+          ...(recovery ? { recovery } : {})
+        },
+        review
+      );
     } else if (row === 'paused') {
       // The same inquiry launcher and click placement as a park (UI-6kj0
       // §3.3); only the stop reason differs.
-      result = await getWorkerRuntime().directionInquiry.launchForClick({
-        workspace: key,
-        bead_id: p.bead_id,
-        attempt_id: String(paused.attempt_id ?? ''),
-        repo:
-          typeof paused.repo === 'string' && paused.repo.length > 0
-            ? paused.repo
-            : key,
-        awaiting_user: null,
-        paused: true
-      });
+      result = await getWorkerRuntime().directionInquiry.launchForClick(
+        {
+          workspace: key,
+          bead_id: p.bead_id,
+          attempt_id: String(paused.attempt_id ?? ''),
+          repo:
+            typeof paused.repo === 'string' && paused.repo.length > 0
+              ? paused.repo
+              : key,
+          awaiting_user: null,
+          paused: true
+        },
+        review
+      );
     } else {
       // The hold a verify-hold conversation is judged against (UI-nqbx §4.2);
       // absent for every other failure row.
@@ -8727,16 +8793,23 @@ export async function handleWorkerResolveInSession(ws, req) {
         !recovery && !takeover_job && completing === null
           ? verifyHoldOf(current, p.bead_id)
           : null;
-      result = await getWorkerRuntime().resolveSession.resolve({
-        workspace: key,
-        repo: key,
-        bead_id: p.bead_id,
-        failure: /** @type {any} */ (failure),
-        attempt: latest_attempt,
-        ...(verify_hold ? { verify_hold } : {})
-      });
+      result = await getWorkerRuntime().resolveSession.resolve(
+        {
+          workspace: key,
+          repo: key,
+          bead_id: p.bead_id,
+          failure: /** @type {any} */ (failure),
+          attempt: latest_attempt,
+          ...(verify_hold ? { verify_hold } : {})
+        },
+        review
+      );
     }
   } catch (err) {
+    if (err instanceof SessionReviewReply) {
+      ws.send(JSON.stringify(makeOk(req, { launched: false, ...err.payload })));
+      return;
+    }
     log('resolve-in-session failed for %s/%s: %o', key, p.bead_id, err);
     result = {
       launched: false,
@@ -8747,6 +8820,10 @@ export async function handleWorkerResolveInSession(ws, req) {
       command: null,
       bridge_active: false
     };
+  }
+  if (p.precheck === true) {
+    ws.send(JSON.stringify(makeOk(req, { ...result, launched: false, row })));
+    return;
   }
   recordUserAction(
     key,
@@ -8860,10 +8937,26 @@ export async function handleWorkerSpecAuthoringSession(ws, req) {
     resolveSessionAccounts: async (root, id, runner) =>
       runtime.session_account_resolvers.get(root)?.(root, id, runner) ?? null
   });
-  const result = await authoring.launchForClick({
-    workspace: key,
-    bead_id: p.bead_id
-  });
+  let result;
+  try {
+    result = await authoring.launchForClick({
+      workspace: key,
+      bead_id: p.bead_id,
+      review: manualReviewGate(
+        p,
+        key,
+        req.type,
+        () => queueStore().snapshot(key).revision,
+        () => kvGetJsonAtRoot(key, SESSION_DEFAULTS_KV_KEY)
+      )
+    });
+  } catch (error) {
+    if (!(error instanceof SessionReviewReply)) {
+      throw error;
+    }
+    ws.send(JSON.stringify(makeOk(req, { launched: false, ...error.payload })));
+    return;
+  }
   const latest = queueStore().snapshot(key);
   ws.send(
     JSON.stringify(
@@ -8971,9 +9064,10 @@ export async function handleWorkerSessionFinish(ws, req) {
  * @param {any} queue - The queue snapshot the click was validated against.
  * @param {string} bead_id - A Bead id, or a repo-operation row key
  * (`repo-op:<operation_id>`) whose records are keyed the same way.
+ * @param {(pane_id:string|null) => Promise<unknown>} [beforeFocus] - Recheck the observed target before focusing it.
  * @returns {Promise<{ placement?: string|null, tmux_session?: string|null, tmux_window?: string|null }|null>}
  */
-async function focusLiveConversation(queue, bead_id) {
+async function focusLiveConversation(queue, bead_id, beforeFocus) {
   for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
     const record = queue.interactive_sessions?.[`${bead_id}:${kind}`];
     if (
@@ -8991,12 +9085,16 @@ async function focusLiveConversation(queue, bead_id) {
           tmux_session: record.tmux_session,
           window_name: record.tmux_window,
           placement: 'user'
-        }
+        },
+        beforeFocus
       );
       if (focused.ok && focused.outcome?.session === 'already_running') {
         return focused.outcome;
       }
     } catch (err) {
+      if (err instanceof SessionReviewReply) {
+        throw err;
+      }
       log('conversation focus failed for %s/%s: %o', bead_id, kind, err);
     }
   }

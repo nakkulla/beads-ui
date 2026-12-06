@@ -19733,7 +19733,7 @@ describe('scheduler exec-setting global defaults (worker-global-exec-defaults §
               exec_stamped_keys: null,
               exec_values: {
                 orchestration_model: 'sonnet',
-                spec_review_model: null
+                impl_review_model: null
               }
             });
           }
@@ -19759,7 +19759,7 @@ describe('scheduler exec-setting global defaults (worker-global-exec-defaults §
       exec_default_preset_revision: null,
       exec_values: {
         orchestration_model: 'sonnet',
-        spec_review_model: null
+        impl_review_model: null
       }
     });
     expect(Object.keys(attempt.exec_values)).toEqual(EXEC_SETTING_KEYS);

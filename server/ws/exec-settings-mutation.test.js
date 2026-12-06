@@ -244,28 +244,24 @@ describe('handleUpdateExecSettings', () => {
     expect(sent[0].error.message).toContain('unknown exec-setting key');
   });
 
-  test('a per-step review key reaches bd with its own metadata name', async () => {
-    const { ws } = fakeWs();
+  test.each([
+    'plan_review_model',
+    'spec_review_model',
+    'claude_spec_review_model'
+  ])('rejects the session review key %s before a bead write', async (key) => {
+    const { ws, sent } = fakeWs();
     await handleUpdateExecSettings(ws, {
       id: 'r3c',
       type: 'update-exec-settings',
-      payload: { id: 'UI-1', key: 'plan_review_model', value: 'fable' }
+      payload: { id: 'UI-1', key, value: 'fable' }
     });
-    expect(runBdInWorkspace).toHaveBeenCalledWith(expect.anything(), [
-      'update',
-      'UI-1',
-      '--set-metadata',
-      'plan_review_model=fable'
-    ]);
+    expect(runBdInWorkspace).not.toHaveBeenCalled();
+    expect(sent[0].ok).toBe(false);
   });
 
   test.each([
-    ['spec_review_model', 'codex'],
-    ['spec_review_model', 'astra'],
     ['impl_review_model', 'codex'],
-    ['impl_review_model', 'astra'],
-    ['plan_review_model', 'codex'],
-    ['plan_review_model', 'astra']
+    ['impl_review_model', 'astra']
   ])(
     'writes %s=%s through the metadata mutation',
     async (key, reviewer_model) => {

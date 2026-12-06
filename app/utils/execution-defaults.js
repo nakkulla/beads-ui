@@ -8,12 +8,6 @@ import { isCodexPinnedName } from '../../server/worker/runner-catalog.js';
 
 export const EXECUTION_SETTING_KEYS = [
   'workflow_mode',
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -91,14 +85,10 @@ const QUICK_FIX_RESOLUTION_KEYS = {
 };
 
 const REVIEW_PAIRS = {
-  spec_review_effort: 'spec_review_model',
-  plan_review_effort: 'plan_review_model',
   impl_review_effort: 'impl_review_model'
 };
 
 const REVIEW_SPEED_PAIRS = {
-  spec_review_speed: 'spec_review_model',
-  plan_review_speed: 'plan_review_model',
   impl_review_speed: 'impl_review_model'
 };
 
@@ -518,17 +508,14 @@ export function resolveExecutionSettings(input) {
           )
         : explicitResult(workflow.value, workflow.source);
 
-    for (const prefix of ['spec_review', 'plan_review', 'impl_review']) {
-      const model_key = `${prefix}_model`;
-      const base_model =
-        prefix === 'plan_review'
-          ? usableString(
-              workflow.value === 'fast_track'
-                ? session.plan_review?.fast_track_default
-                : session.plan_review?.standard_recommended
-            )
-          : usableString(session.review?.default);
-      const chosen = layeredValue(model_key, pin, global_values, base_model);
+    {
+      const model_key = 'impl_review_model';
+      const chosen = layeredValue(
+        model_key,
+        pin,
+        global_values,
+        usableString(session.review?.default)
+      );
       if (chosen.value === null) {
         rows[model_key] = result(
           null,

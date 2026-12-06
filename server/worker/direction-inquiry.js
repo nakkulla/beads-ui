@@ -48,6 +48,7 @@ import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
 import { qualifyAttemptSession } from './session-ref.js';
+import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
 // The tmux launch primitives are shared with the failure conversation
 // (`resolve-session.js`, UI-jw27 §4). The marker option and the entry block
@@ -610,9 +611,10 @@ export function createDirectionInquiry(deps) {
    *
    * @param {any} input
    * @param {boolean} automatic
+   * @param {ReturnType<typeof import('./session-review.js').manualReviewGate>} [review]
    * @returns {Promise<{ outcome: InquiryOutcome, title: string|null, repo: string, stop: string|null }>}
    */
-  async function dispose(input, automatic) {
+  async function dispose(input, automatic, review) {
     const workspace = String(input.workspace ?? '');
     const bead_id = String(input.bead_id ?? '');
     const attempt_id = String(input.attempt_id ?? '');
@@ -717,157 +719,195 @@ export function createDirectionInquiry(deps) {
       bead_id,
       target.runner
     );
-    // A handoff reservation belongs to the reconcile pass that continues it
-    // (UI-nuwy §3.4). Checked with no await left before the launch, so a new
-    // window can neither reopen the handed-off session nor replace the record.
-    if (deps.handoffPending?.(workspace, bead_id) === true) {
-      return {
-        outcome: refusal('handoff_pending', {
-          ...facts,
-          runner: target.runner
-        }),
-        title,
-        repo,
-        stop
-      };
-    }
-    const reason = stopConversationReason(stop);
-    const block = fillConversationEntry({
-      runtime: target.runner,
-      reason,
-      situation:
-        [
-          sentence,
-          recovery?.self_repair_exhausted
-            ? `자가 수리: 소진 — ${recovery.self_repair_exhausted}`
-            : ''
-        ]
-          .filter(Boolean)
-          .join('\n') || null,
-      worktree,
-      checkout
-    });
-    const launch_session_id =
-      target.session_id === null && target.runner === 'claude'
-        ? randomUUID()
-        : null;
-    // agy takes its first input through `-i`; its conversation id is read
-    // from the hub later, like codex's (UI-ufgo Phase 4).
-    const command_args =
-      target.runner === 'agy'
-        ? agyConversationArgs({
-            conversation_id: target.session_id,
-            prompt: block
-          })
-        : target.session_id !== null
-          ? target.runner === 'codex'
-            ? ['resume', target.session_id, block]
-            : ['--resume', target.session_id, block]
-          : target.runner === 'claude'
-            ? ['--session-id', /** @type {string} */ (launch_session_id), block]
-            : [block];
-    const cwd = worktree_present ? worktree : checkout;
-    // Both open in the inquiry session; only a click selects the window
-    // (UI-1fss §4.4).
-    const launched = await launcher.launch({
-      ...account_options,
-      marker: PANE_MARKER,
-      key: bead_id,
-      tmux_session: config.tmux_session,
-      window_name: bead_id,
-      cwd,
-      commandArgs: command_args,
-      runner: target.runner,
-      placement: automatic ? 'inquiry' : 'user'
-    });
-    if (launched.session === 'launched') {
-      let recorded = true;
-      try {
-        const launched_at = deps.now ? deps.now() : Date.now();
-        const session_id = target.session_id ?? launch_session_id;
-        if (deps.store) {
-          const stored = deps.store.recordInteractiveSession(workspace, {
-            bead_id,
-            kind: 'inquiry',
-            provider: target.runner,
-            session_id,
-            session_id_source: session_id === null ? null : 'launch',
-            mode: target.session_id === null ? 'fresh' : 'resume',
-            source: target.source,
-            forked_from: null,
-            fallback_reason: target.fallback_reason,
-            attempt_id: attempt_id || null,
-            failure_class: null,
-            tmux_session: launched.tmux_session,
-            tmux_window: launched.tmux_window,
-            pane_id: launched.pane_id,
-            mux: launched.mux,
-            cwd,
-            launched_at,
-            last_seen_alive_at: launched_at,
-            settled_at: null,
-            settled_by: null,
-            state: 'live',
-            exit_requested_at: null,
-            defer_since: null,
-            ...(typeof launched.codex_project_untrusted === 'boolean'
-              ? { codex_project_untrusted: launched.codex_project_untrusted }
-              : {}),
-            conversation: {
-              stop: reason ?? ABSENT,
-              wait_id: null,
-              processed_message_at: null,
-              message_excerpt: null,
-              result: null,
-              handoff: null,
-              takeover_notified_at: null
-            }
-          });
-          recorded = stored?.ok !== false;
-        } else {
-          log('interactive session store unavailable for %s', bead_id);
-        }
-      } catch (err) {
-        recorded = false;
-        log('interactive session record failed for %s: %o', bead_id, err);
-      }
-      if (paused && !recorded) {
-        // Once the reservation is released only this record refuses a paused
-        // resume, so a window without one would share its session with that
-        // resume (UI-6kj0 §3.3): close it and report the click refused.
-        try {
-          await launcher.killWindow(
-            launched.tmux_session,
-            launched.tmux_window,
-            { marker: PANE_MARKER, key: bead_id }
-          );
-        } catch (err) {
-          log('unrecorded paused window close failed for %s: %o', bead_id, err);
-        }
+    const review_env = review
+      ? await review(
+          target.session_id === null ? target.runner : null,
+          target.session_id === null ? 'fresh' : 'resume',
+          target.session_id
+        )
+      : null;
+    if (review) {
+      if (in_flight.has(bead_id)) {
         return {
-          outcome: refusal('record_failed', facts),
+          outcome: refusal('inquiry_in_flight', facts),
           title,
           repo,
           stop
         };
       }
+      if (paused && deps.attemptSpent?.(workspace, attempt_id) === true) {
+        return { outcome: refusal('not_paused', facts), title, repo, stop };
+      }
+      in_flight.add(bead_id);
     }
-    return {
-      outcome: inquiryOutcome(
-        launched,
-        target,
-        {
-          tmux_session: config.tmux_session,
-          bead_id,
-          stop: stop ?? ABSENT,
-          sentence
-        },
-        launch_session_id
-      ),
-      title,
-      repo,
-      stop
-    };
+    try {
+      // A handoff reservation belongs to the reconcile pass that continues it
+      // (UI-nuwy §3.4). Checked with no await left before the launch, so a new
+      // window can neither reopen the handed-off session nor replace the record.
+      if (deps.handoffPending?.(workspace, bead_id) === true) {
+        return {
+          outcome: refusal('handoff_pending', {
+            ...facts,
+            runner: target.runner
+          }),
+          title,
+          repo,
+          stop
+        };
+      }
+      const reason = stopConversationReason(stop);
+      const block = fillConversationEntry({
+        runtime: target.runner,
+        reason,
+        situation:
+          [
+            sentence,
+            recovery?.self_repair_exhausted
+              ? `자가 수리: 소진 — ${recovery.self_repair_exhausted}`
+              : ''
+          ]
+            .filter(Boolean)
+            .join('\n') || null,
+        worktree,
+        checkout
+      });
+      const launch_session_id =
+        target.session_id === null && target.runner === 'claude'
+          ? randomUUID()
+          : null;
+      // agy takes its first input through `-i`; its conversation id is read
+      // from the hub later, like codex's (UI-ufgo Phase 4).
+      const command_args =
+        target.runner === 'agy'
+          ? agyConversationArgs({
+              conversation_id: target.session_id,
+              prompt: block
+            })
+          : target.session_id !== null
+            ? target.runner === 'codex'
+              ? ['resume', target.session_id, block]
+              : ['--resume', target.session_id, block]
+            : target.runner === 'claude'
+              ? [
+                  '--session-id',
+                  /** @type {string} */ (launch_session_id),
+                  block
+                ]
+              : [block];
+      const cwd = worktree_present ? worktree : checkout;
+      // Both open in the inquiry session; only a click selects the window
+      // (UI-1fss §4.4).
+      const launched = await launcher.launch({
+        ...account_options,
+        ...(review_env
+          ? { env: { ...account_options.env, ...review_env } }
+          : {}),
+        marker: PANE_MARKER,
+        key: bead_id,
+        tmux_session: config.tmux_session,
+        window_name: bead_id,
+        cwd,
+        commandArgs: command_args,
+        runner: target.runner,
+        placement: automatic ? 'inquiry' : 'user'
+      });
+      if (launched.session === 'launched') {
+        let recorded = true;
+        try {
+          const launched_at = deps.now ? deps.now() : Date.now();
+          const session_id = target.session_id ?? launch_session_id;
+          if (deps.store) {
+            const stored = deps.store.recordInteractiveSession(workspace, {
+              bead_id,
+              kind: 'inquiry',
+              provider: target.runner,
+              session_id,
+              session_id_source: session_id === null ? null : 'launch',
+              mode: target.session_id === null ? 'fresh' : 'resume',
+              source: target.source,
+              forked_from: null,
+              fallback_reason: target.fallback_reason,
+              attempt_id: attempt_id || null,
+              failure_class: null,
+              tmux_session: launched.tmux_session,
+              tmux_window: launched.tmux_window,
+              pane_id: launched.pane_id,
+              mux: launched.mux,
+              cwd,
+              launched_at,
+              last_seen_alive_at: launched_at,
+              settled_at: null,
+              settled_by: null,
+              state: 'live',
+              exit_requested_at: null,
+              defer_since: null,
+              ...(typeof launched.codex_project_untrusted === 'boolean'
+                ? { codex_project_untrusted: launched.codex_project_untrusted }
+                : {}),
+              conversation: {
+                stop: reason ?? ABSENT,
+                wait_id: null,
+                processed_message_at: null,
+                message_excerpt: null,
+                result: null,
+                handoff: null,
+                takeover_notified_at: null
+              }
+            });
+            recorded = stored?.ok !== false;
+          } else {
+            log('interactive session store unavailable for %s', bead_id);
+          }
+        } catch (err) {
+          recorded = false;
+          log('interactive session record failed for %s: %o', bead_id, err);
+        }
+        if (paused && !recorded) {
+          // Once the reservation is released only this record refuses a paused
+          // resume, so a window without one would share its session with that
+          // resume (UI-6kj0 §3.3): close it and report the click refused.
+          try {
+            await launcher.killWindow(
+              launched.tmux_session,
+              launched.tmux_window,
+              { marker: PANE_MARKER, key: bead_id }
+            );
+          } catch (err) {
+            log(
+              'unrecorded paused window close failed for %s: %o',
+              bead_id,
+              err
+            );
+          }
+          return {
+            outcome: refusal('record_failed', facts),
+            title,
+            repo,
+            stop
+          };
+        }
+      }
+      return {
+        outcome: inquiryOutcome(
+          launched,
+          target,
+          {
+            tmux_session: config.tmux_session,
+            bead_id,
+            stop: stop ?? ABSENT,
+            sentence
+          },
+          launch_session_id
+        ),
+        title,
+        repo,
+        stop
+      };
+    } finally {
+      if (review) {
+        in_flight.delete(bead_id);
+      }
+    }
   }
 
   /**
@@ -947,9 +987,10 @@ export function createDirectionInquiry(deps) {
      * pause when read under the reservation.
      *
      * @param {{ workspace: string, bead_id: string, attempt_id: string, repo: string|null, awaiting_user: string|null, recovery?: { reason: string }, paused?: boolean }} input
+     * @param {ReturnType<typeof import('./session-review.js').manualReviewGate>} [review]
      * @returns {Promise<InquiryOutcome>}
      */
-    async launchForClick(input) {
+    async launchForClick(input, review) {
       const bead_id =
         input && typeof input.bead_id === 'string' ? input.bead_id : '';
       const awaiting_user =
@@ -964,13 +1005,16 @@ export function createDirectionInquiry(deps) {
       ) {
         return refusal('invalid_park');
       }
-      const focused = await launcher.focusRunning({
-        marker: PANE_MARKER,
-        key: bead_id,
-        tmux_session: readInquiryConfig().tmux_session,
-        window_name: bead_id,
-        placement: 'user'
-      });
+      const focused = await launcher.focusRunning(
+        {
+          marker: PANE_MARKER,
+          key: bead_id,
+          tmux_session: readInquiryConfig().tmux_session,
+          window_name: bead_id,
+          placement: 'user'
+        },
+        review ? (pane) => review(null, 'conversation', pane) : undefined
+      );
       if (!focused.ok) {
         return refusal('mux_unavailable');
       }
@@ -991,14 +1035,21 @@ export function createDirectionInquiry(deps) {
         // next click read the settled state.
         return refusal('inquiry_in_flight');
       }
-      in_flight.add(bead_id);
+      if (!review) {
+        in_flight.add(bead_id);
+      }
       try {
-        return (await dispose(input, false)).outcome;
+        return (await dispose(input, false, review)).outcome;
       } catch (err) {
+        if (err instanceof SessionReviewReply) {
+          throw err;
+        }
         log('conversation click failed for %s: %o', bead_id, err);
         return refusal('error');
       } finally {
-        in_flight.delete(bead_id);
+        if (!review) {
+          in_flight.delete(bead_id);
+        }
       }
     },
 

@@ -58,8 +58,10 @@ import {
   orchestrationModelOptions,
   orchestrationRuntimeInitial,
   orchestrationRuntimeOptions,
+  sessionReviewSpeedVisibility,
   speedVisible
 } from './session-model.js';
+import { sessionReviewRuntime } from './session-review-runtime.js';
 
 /** The `기본값 사용` sentinel every select carries as its first option. */
 const UNSET = '';
@@ -219,6 +221,7 @@ export function createBulkWorkerForm({
   /** The queue keys of this profile. */
   const queue_keys = bulkFormQueueKeysFor(profile);
   const is_quick_fix = profile === 'quick_fix';
+  let review_runtime = 'claude';
 
   /** @type {Record<string, string>} */
   const values = {};
@@ -468,13 +471,15 @@ export function createBulkWorkerForm({
       };
     }
     return {
+      ...(profile === 'session_review'
+        ? sessionReviewSpeedVisibility(
+            review_runtime,
+            values,
+            catalog,
+            reviewerModelToken
+          )
+        : {}),
       orchestration_speed: speedVisible(catalog, { runtime: worker_runtime }),
-      spec_review_speed: speedVisible(catalog, {
-        model: reviewerModelToken(values.spec_review_model)
-      }),
-      plan_review_speed: speedVisible(catalog, {
-        model: reviewerModelToken(values.plan_review_model)
-      }),
       impl_review_speed: speedVisible(catalog, {
         model: reviewerModelToken(values.impl_review_model)
       }),
@@ -747,7 +752,12 @@ export function createBulkWorkerForm({
     /** @type {Record<string, string|null>} */
     const out = {};
     for (const key of keys) {
-      if (applied.has(key)) {
+      if (
+        applied.has(key) &&
+        (profile !== 'session_review' ||
+          edited.has(key) ||
+          cleared_speeds.has(key))
+      ) {
         out[key] = storedValue(values[key]);
       }
     }
@@ -1091,24 +1101,31 @@ export function createBulkWorkerForm({
         <span class="settings-dialog__hint">모델 · effort · 속도</span>
       </div>
       ${profile === 'session_review'
-        ? html`${gateRow(
+        ? html`${sessionReviewRuntime(
+            review_runtime,
+            (runtime) => {
+              review_runtime = runtime;
+              notifyChange();
+            },
+            disabled
+          )}${gateRow(
             '사양 리뷰',
             'spec',
-            'spec_review_model',
+            `${review_runtime}_spec_review_model`,
             REVIEW_STEP_MODELS,
-            'spec_review_effort',
-            'spec_review_speed',
-            visibility.spec_review_speed,
+            `${review_runtime}_spec_review_effort`,
+            `${review_runtime}_spec_review_speed`,
+            visibility[`${review_runtime}_spec_review_speed`],
             disabled
           )}
           ${gateRow(
             '계획 리뷰',
             'plan',
-            'plan_review_model',
-            PLAN_REVIEW_MODELS,
-            'plan_review_effort',
-            'plan_review_speed',
-            visibility.plan_review_speed,
+            `${review_runtime}_plan_review_model`,
+            [...PLAN_REVIEW_MODELS, 'self'],
+            `${review_runtime}_plan_review_effort`,
+            `${review_runtime}_plan_review_speed`,
+            visibility[`${review_runtime}_plan_review_speed`],
             disabled
           )} `
         : gateRow(

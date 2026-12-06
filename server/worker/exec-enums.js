@@ -166,12 +166,6 @@ export const AUTO_LITERAL = 'auto';
  * @type {ReadonlyArray<string>}
  */
 export const BEAD_APPLY_KEYS = [
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -251,8 +245,20 @@ export const KV_ONLY_SESSION_DEFAULT_ENUMS = Object.freeze({
  *
  * @type {ReadonlyArray<string>}
  */
+export const LEGACY_REVIEW_KEYS = ['spec', 'plan'].flatMap((stage) =>
+  ['model', 'effort', 'speed'].map((field) => `${stage}_review_${field}`)
+);
+const SESSION_REVIEW_PREFIXES = ['claude', 'codex', 'agy'].flatMap((runtime) =>
+  ['spec', 'plan'].map((stage) => `${runtime}_${stage}_review`)
+);
+export const SESSION_REVIEW_KEYS = SESSION_REVIEW_PREFIXES.flatMap((prefix) =>
+  ['model', 'effort', 'speed'].map((field) => `${prefix}_${field}`)
+);
+
 export const WORKSPACE_KV_KEYS = [
   'workflow_mode',
+  ...LEGACY_REVIEW_KEYS,
+  ...SESSION_REVIEW_KEYS,
   ...BEAD_APPLY_KEYS.filter((key) => key !== 'impl_dispatch'),
   ...QUICK_FIX_KV_KEYS,
   'base_sync_accept_local_commits',
@@ -354,19 +360,8 @@ export function normalizeAppliesTo(value) {
   return value === 'quick_fix' ? 'quick_fix' : 'general';
 }
 
-/**
- * The six review keys used only by interactive sessions, outside presets.
- *
- * @type {ReadonlyArray<string>}
- */
-export const SESSION_REVIEW_KEYS = BEAD_APPLY_KEYS.filter(
-  (key) => key.startsWith('spec_review_') || key.startsWith('plan_review_')
-);
-
 /** The eleven orchestration, implementation and implementation review keys. */
-export const GENERAL_PRESET_KEYS = BEAD_PIN_KEYS.filter(
-  (key) => !SESSION_REVIEW_KEYS.includes(key)
-);
+export const GENERAL_PRESET_KEYS = BEAD_PIN_KEYS;
 
 /**
  * The five implementation keys shared by both profiles, in canonical names.
@@ -451,6 +446,18 @@ export function presetKvKeysFor(applies_to) {
 export function sessionDefaultEnums(catalog = runtimeCatalog()) {
   const base = execSettingEnums(catalog);
   return {
+    ...Object.fromEntries(
+      SESSION_REVIEW_KEYS.map((key) => [
+        key,
+        key.endsWith('_effort')
+          ? REVIEW_EFFORTS
+          : key.endsWith('_speed')
+            ? REVIEW_SPEEDS
+            : key.endsWith('_plan_review_model')
+              ? REVIEW_STEP_MODELS.filter((model) => model !== 'opus')
+              : REVIEW_STEP_MODELS
+      ])
+    ),
     workflow_mode: WORKFLOW_MODES,
     spec_review_model: REVIEW_STEP_MODELS,
     spec_review_effort: REVIEW_EFFORTS,
@@ -631,9 +638,8 @@ export function validateExecSpeeds(settings, catalog = runtimeCatalog()) {
   for (const prefix of [
     'orchestration',
     'impl',
-    'spec_review',
-    'plan_review',
-    'impl_review'
+    'impl_review',
+    ...SESSION_REVIEW_PREFIXES
   ]) {
     if (settings[`${prefix}_speed`] !== 'fast') {
       continue;
@@ -735,12 +741,6 @@ export const EXEC_SETTING_KEYS = [
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -981,12 +981,6 @@ export function execSettingEnums(catalog = runtimeCatalog()) {
     orchestration_model: models,
     orchestration_effort: orchestration_efforts,
     orchestration_speed: catalogSpeedTiers(catalog),
-    spec_review_model: REVIEW_STEP_MODELS,
-    spec_review_effort: REVIEW_EFFORTS,
-    spec_review_speed: REVIEW_SPEEDS,
-    plan_review_model: PLAN_REVIEW_MODELS,
-    plan_review_effort: REVIEW_EFFORTS,
-    plan_review_speed: REVIEW_SPEEDS,
     impl_review_model: REVIEW_STEP_MODELS,
     impl_review_effort: REVIEW_EFFORTS,
     impl_review_speed: REVIEW_SPEEDS,

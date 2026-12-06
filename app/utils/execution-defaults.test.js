@@ -81,15 +81,15 @@ describe('resolveExecutionSettings', () => {
 
   test('derives base effort from the effective global reviewer', () => {
     const rows = resolveExecutionSettings({
-      global: { plan_review_model: 'fable' },
+      global: { impl_review_model: 'fable' },
       execution_defaults: PROJECTION
     });
 
-    expect(rows.plan_review_model).toMatchObject({
+    expect(rows.impl_review_model).toMatchObject({
       display: 'fable',
       source: 'global'
     });
-    expect(rows.plan_review_effort).toEqual({
+    expect(rows.impl_review_effort).toEqual({
       value: 'high',
       source: 'base',
       display: 'high',
@@ -100,7 +100,7 @@ describe('resolveExecutionSettings', () => {
 
   test('resolves the Astra reviewer from the generated preset', () => {
     const rows = resolveExecutionSettings({
-      pin: { spec_review_model: 'astra' },
+      pin: { impl_review_model: 'astra' },
       execution_defaults: {
         supported: true,
         schema_version: EXECUTION_DEFAULTS.schema_version,
@@ -109,14 +109,14 @@ describe('resolveExecutionSettings', () => {
       runner_catalog: resolveCatalog({ warn: () => {} })
     });
 
-    expect(rows.spec_review_model).toMatchObject({
+    expect(rows.impl_review_model).toMatchObject({
       value: 'astra',
       source: 'pin',
       display: '6-astra',
       full_value: 'gpt-6-astra',
       resolution: 'explicit'
     });
-    expect(rows.spec_review_effort).toMatchObject({
+    expect(rows.impl_review_effort).toMatchObject({
       value: 'xhigh',
       source: 'base',
       full_value: 'xhigh',
@@ -126,7 +126,7 @@ describe('resolveExecutionSettings', () => {
 
   test('resolves the codex reviewer alias through the runtime catalog', () => {
     const rows = resolveExecutionSettings({
-      pin: { spec_review_model: 'codex' },
+      pin: { impl_review_model: 'codex' },
       execution_defaults: {
         supported: true,
         schema_version: EXECUTION_DEFAULTS.schema_version,
@@ -135,7 +135,7 @@ describe('resolveExecutionSettings', () => {
       runner_catalog: resolveCatalog({ warn: () => {} })
     });
 
-    expect(rows.spec_review_model).toMatchObject({
+    expect(rows.impl_review_model).toMatchObject({
       value: 'codex',
       display: '6.1-sol',
       full_value: 'gpt-6.1-sol'
@@ -208,21 +208,21 @@ describe('resolveExecutionSettings', () => {
     });
   });
 
-  test('uses workflow mode to choose the plan reviewer preset', () => {
+  test('omits per-issue spec and plan review rows', () => {
     const rows = resolveExecutionSettings({
       pin: { workflow_mode: 'fast_track' },
       execution_defaults: PROJECTION
     });
 
-    expect(rows.plan_review_model.value).toBe('fable');
-    expect(rows.plan_review_effort.value).toBe('high');
+    expect(Object.keys(rows)).not.toContain('spec_review_model');
+    expect(Object.keys(rows)).not.toContain('plan_review_model');
   });
 
   test('compacts only gpt model ids and preserves the full id', () => {
     const rows = resolveExecutionSettings({ execution_defaults: PROJECTION });
 
-    expect(rows.spec_review_model.display).toBe('5.6-sol');
-    expect(rows.spec_review_model.full_value).toBe('gpt-5.6-sol');
+    expect(rows.impl_review_model.display).toBe('5.6-sol');
+    expect(rows.impl_review_model.full_value).toBe('gpt-5.6-sol');
     expect(rows.orchestration_model.display).toBe('opus');
     expect(rows.orchestration_model.full_value).toBe('opus');
   });
@@ -264,18 +264,18 @@ describe('resolveExecutionSettings', () => {
 
   test('keeps selector-defined disabled states when projection is unavailable', () => {
     const rows = resolveExecutionSettings({
-      pin: { spec_review_model: 'self', impl_dispatch: 'main' },
+      pin: { impl_review_model: 'self', impl_dispatch: 'main' },
       execution_defaults: { supported: false }
     });
 
-    expect(rows.spec_review_effort.resolution).toBe('not_applicable');
+    expect(rows.impl_review_effort.resolution).toBe('not_applicable');
     expect(rows.impl_dispatch.display).toBe('메인');
     expect(rows.impl_model.display).toBe('해당 없음');
   });
 
   test('marks self skip main and an auto runtime as not applicable or dynamic', () => {
     const self_rows = resolveExecutionSettings({
-      pin: { spec_review_model: 'self', impl_runtime: 'auto' },
+      pin: { impl_review_model: 'self', impl_runtime: 'auto' },
       execution_defaults: PROJECTION
     });
     const main_rows = resolveExecutionSettings({
@@ -283,7 +283,7 @@ describe('resolveExecutionSettings', () => {
       execution_defaults: PROJECTION
     });
 
-    expect(self_rows.spec_review_effort).toMatchObject({
+    expect(self_rows.impl_review_effort).toMatchObject({
       display: '해당 없음',
       resolution: 'not_applicable'
     });
@@ -716,11 +716,11 @@ describe('resolveExecutionSettings', () => {
     const projection = /** @type {any} */ (structuredClone(PROJECTION));
     delete projection.session.review.reviewers.astra;
     const rows = resolveExecutionSettings({
-      pin: { spec_review_model: 'astra' },
+      pin: { impl_review_model: 'astra' },
       execution_defaults: projection
     });
 
-    expect(rows.spec_review_model).toMatchObject({
+    expect(rows.impl_review_model).toMatchObject({
       value: 'astra',
       display: 'astra (비호환)',
       full_value: 'astra',
@@ -816,19 +816,19 @@ describe('unsetOptionLabel', () => {
   test('names no layer for the dialog that edits that layer itself', () => {
     const unset = resolveExecutionSettings({
       execution_defaults: PROJECTION
-    }).spec_review_model;
+    }).impl_review_model;
 
     expect(unsetOptionLabel(unset, false)).toBe('기본값 사용 — 5.6-sol');
   });
 
   test('names the supplying layer for the per-bead editor', () => {
     const from_global = resolveExecutionSettings({
-      global: { spec_review_model: 'fable' },
+      global: { impl_review_model: 'fable' },
       execution_defaults: PROJECTION
-    }).spec_review_model;
+    }).impl_review_model;
     const from_base = resolveExecutionSettings({
       execution_defaults: PROJECTION
-    }).spec_review_model;
+    }).impl_review_model;
 
     expect(unsetOptionLabel(from_global, true)).toBe(
       '기본값 사용 — fable (전역)'
@@ -853,7 +853,7 @@ describe('unsetOptionLabel', () => {
 describe('buildOptionView', () => {
   test('labels Codex reviewer choices without changing resolved model ids', () => {
     const view = buildOptionView({
-      key: 'spec_review_model',
+      key: 'impl_review_model',
       choices: ['codex', 'astra', 'fable', 'self'],
       layer: 'pin',
       execution_defaults: PROJECTION
@@ -879,10 +879,10 @@ describe('buildOptionView', () => {
     const projection = /** @type {any} */ (structuredClone(PROJECTION));
     delete projection.session.review.reviewers.astra;
     const view = buildOptionView({
-      key: 'spec_review_model',
+      key: 'impl_review_model',
       choices: ['codex', 'astra'],
       layer: 'pin',
-      pin: { spec_review_model: 'astra' },
+      pin: { impl_review_model: 'astra' },
       execution_defaults: projection
     });
 
@@ -981,11 +981,11 @@ describe('buildOptionView', () => {
 
   test('resolves the unset option against the remaining layers only', () => {
     const view = buildOptionView({
-      key: 'spec_review_model',
+      key: 'impl_review_model',
       choices: ['codex', 'fable'],
       layer: 'pin',
-      pin: { spec_review_model: 'fable' },
-      global: { spec_review_model: 'opus' },
+      pin: { impl_review_model: 'fable' },
+      global: { impl_review_model: 'opus' },
       execution_defaults: PROJECTION
     });
 

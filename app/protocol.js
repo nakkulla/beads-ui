@@ -588,6 +588,7 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   // session on a terminal failure row, forked off the bead's recorded session
   // when one is forkable. The click is the only trigger; nothing dispatches it.
   'worker-resolve-in-session',
+  // Manual bead starts use precheck, then review_target and review_answers.
   'worker-spec-authoring-session',
   'worker-session-finish',
   // [워커로 이어가기] (UI-nuwy §3.6): hand a conversation stop back to the
