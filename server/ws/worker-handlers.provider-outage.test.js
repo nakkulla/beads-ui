@@ -134,7 +134,9 @@ describe('worker provider limit policy handler', () => {
     const expected_policy = {
       mode: 'wait',
       accounts: ['a@example.com'],
-      preempt_pct: 80
+      preempt_5h_pct: 80,
+      preempt_weekly_pct: 80,
+      candidate_order: 'listed'
     };
     expect(sent(caller)[0].payload).toMatchObject({
       applied: true,

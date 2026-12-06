@@ -18,7 +18,10 @@
  * @property {boolean} auto_switch
  * @property {string|null} default_account
  * @property {string[]} accounts
- * @property {number|null} preempt_pct
+ * @property {number|null} [preempt_pct] - Legacy snapshots used one threshold.
+ * @property {number|null} [preempt_5h_pct]
+ * @property {number|null} [preempt_weekly_pct]
+ * @property {'listed'|'weekly'} [candidate_order]
  * @typedef {import('../utils/active-login-return.js').DepartureRecord} DepartureRecord
  * @typedef {Record<LimitPolicyRunner, DepartureRecord|null>} DepartureRecords
  * @typedef {Object} LimitPolicySettingsState
@@ -122,7 +125,9 @@ export function limitPolicyStateOf(payload) {
         auto_switch: false,
         default_account: null,
         accounts: [],
-        preempt_pct: null
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
       }
     },
     departures: departuresOf(payload)

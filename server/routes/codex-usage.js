@@ -58,7 +58,9 @@ function epochToIso(value) {
 }
 
 /**
- * Derive a compact label from a usage window length.
+ * Derive a compact label from a usage window length. The switch policy
+ * recognizes `5h` from 300 minutes and `7d` from 10,080 minutes in either
+ * window position.
  *
  * @param {unknown} value
  * @returns {string | null}

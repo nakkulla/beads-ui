@@ -117,7 +117,7 @@ function readBody(raw) {
  * user's order.
  *
  * @param {any} queue
- * @returns {{ reason: 'policy_wait'|'unconfigured' }|{ allowed: string[] }}
+ * @returns {{ reason: 'policy_wait'|'unconfigured' }|{ allowed: string[], policy: import('../limit-policy-settings.js').ProviderLimitPolicy }}
  */
 function policyOf(queue) {
   const policy = normalizeProviderLimitPolicyEntry(
@@ -127,7 +127,9 @@ function policyOf(queue) {
     return { reason: 'policy_wait' };
   }
   const allowed = policy.accounts;
-  return allowed.length === 0 ? { reason: 'unconfigured' } : { allowed };
+  return allowed.length === 0
+    ? { reason: 'unconfigured' }
+    : { allowed, policy };
 }
 
 /**
@@ -236,6 +238,7 @@ export function createCodexSwitchCandidateHandler(deps = {}) {
     const decision = selectCodexSwitchCandidate({
       accounts,
       allowed: after.allowed,
+      policy: after.policy,
       current_account,
       held_accounts: heldAccountsOf(fresh),
       excluded_accounts,

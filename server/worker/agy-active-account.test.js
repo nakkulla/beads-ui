@@ -32,7 +32,9 @@ function setup() {
     auto_switch: true,
     default_account: slots[0].account,
     accounts: slots.slice(1).map((s) => s.account),
-    preempt_pct: 80
+    preempt_5h_pct: 80,
+    preempt_weekly_pct: 80,
+    candidate_order: 'listed'
   };
   const departures = createDepartureStore({ filePath: null });
   const switchTo = vi.fn(async (/** @type {string} */ name) => {
@@ -65,6 +67,31 @@ function setup() {
   return { policy, settings, slots, departures, switchTo, deps, list };
 }
 describe('agy active account policy', () => {
+  test('ranks model-eligible accounts by reported weekly usage', async () => {
+    const h = setup();
+    Object.assign(h.settings, {
+      preempt_5h_pct: null,
+      preempt_weekly_pct: 80,
+      candidate_order: 'weekly'
+    });
+    for (const [index, remaining_fraction] of [
+      [1, 1],
+      [2, 0.4],
+      [3, 0.7]
+    ]) {
+      h.slots[index].usage.push({
+        group: 'Gemini Models',
+        window: 'weekly',
+        remaining_fraction,
+        reset_time: null
+      });
+    }
+
+    await h.policy.evaluate('neon', [{ key: '7d', pct: 80, resetsAt: null }]);
+
+    expect(h.switchTo).toHaveBeenCalledExactlyOnceWith('spare');
+  });
+
   test('selects the first observed model with room in all reported groups', async () => {
     const h = setup();
     h.slots[2].usage.push({

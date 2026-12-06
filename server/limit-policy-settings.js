@@ -2,7 +2,7 @@
  * Server-global active-login auto-switch settings, per runner (UI-32oq §4.1).
  *
  * Each runner (`claude`, `codex`, `agy`) carries `{ auto_switch, default_account,
- * accounts, preempt_pct }`: whether bdui moves that runner's global active
+ * accounts, preempt_5h_pct, preempt_weekly_pct, candidate_order }`: whether bdui moves that runner's global active
  * login on its own, the default account it leaves from and returns to (it
  * need not be in `accounts`), the accounts it may move TO (for Codex the
  * order is the switch order), and the trigger (null means the provider's
@@ -29,17 +29,19 @@
  *
  * @typedef {'claude'|'codex'} LimitPolicyRunner
  * @typedef {LimitPolicyRunner|'agy'} ActiveRunner
- * @typedef {Object} ProviderLimitPolicy
- * @property {'wait'|'switch'} mode - What a usage limit does on this runner.
- * @property {string[]} accounts - Catalog keys the user allows a switch TO.
- * @property {number|null} preempt_pct - Preemptive switch threshold, or null.
+ * @typedef {'listed'|'weekly'} CandidateOrder
+ * @typedef {{ preempt_5h_pct: number|null, preempt_weekly_pct: number|null, candidate_order: CandidateOrder }} SwitchPreferences
+ * @typedef {SwitchPreferences & { mode: 'wait'|'switch', accounts: string[] }} ProviderLimitPolicy
+ * @typedef {Partial<ProviderLimitPolicy> & { preempt_pct?: number|null }} ProviderLimitPolicyPatch
  * @typedef {Object} ActiveSwitchSettings
  * @property {boolean} auto_switch - Whether the global active login moves on
  * its own.
  * @property {string|null} default_account - The account a departure starts
  * from and a return goes back to, or null while unset.
  * @property {string[]} accounts - Catalog keys the active login may move TO.
- * @property {number|null} preempt_pct - The trigger, or null for exhausted.
+ * @property {number|null} preempt_5h_pct - Five-hour trigger, or null.
+ * @property {number|null} preempt_weekly_pct - Weekly trigger, or null.
+ * @property {CandidateOrder} candidate_order - Ranking within the eligible candidates.
  * @typedef {Object} LimitPolicySnapshot
  * @property {number} revision
  * @property {Record<ActiveRunner, ActiveSwitchSettings>} runners
@@ -57,13 +59,17 @@ export const LIMIT_POLICY_RUNNERS = Object.freeze(['claude', 'codex']);
 /** @type {ReadonlyArray<ActiveRunner>} */
 const ACTIVE_RUNNERS = [...LIMIT_POLICY_RUNNERS, 'agy'];
 
-/** The only fields a stored entry or a write patch may carry. */
-const SWITCH_SETTINGS_FIELDS = Object.freeze([
-  'auto_switch',
-  'default_account',
-  'accounts',
-  'preempt_pct'
+const ACTIVE_FIELDS = ['auto_switch', 'default_account', 'accounts'];
+const THRESHOLD_FIELDS = /** @type {const} */ ([
+  'preempt_5h_pct',
+  'preempt_weekly_pct'
 ]);
+const SWITCH_SETTINGS_FIELDS = [
+  ...ACTIVE_FIELDS,
+  ...THRESHOLD_FIELDS,
+  'candidate_order',
+  'preempt_pct'
+];
 
 /**
  * @param {unknown} value
@@ -111,6 +117,48 @@ function isPreemptPct(value) {
 }
 
 /**
+ * Normalize saved preferences, filling any absent period from the old scalar.
+ * An explicit null always overrides the legacy value.
+ *
+ * @param {Record<string, unknown>} value
+ * @returns {SwitchPreferences}
+ */
+function normalizeSwitchPreferences(value) {
+  const legacy = isPreemptPct(value.preempt_pct) ? value.preempt_pct : null;
+  /** @param {typeof THRESHOLD_FIELDS[number]} field */
+  function threshold(field) {
+    return Object.hasOwn(value, field)
+      ? isPreemptPct(value[field])
+        ? value[field]
+        : null
+      : legacy;
+  }
+  return {
+    preempt_5h_pct: threshold('preempt_5h_pct'),
+    preempt_weekly_pct: threshold('preempt_weekly_pct'),
+    candidate_order: value.candidate_order === 'weekly' ? 'weekly' : 'listed'
+  };
+}
+
+/**
+ * Apply an older writer's scalar to both periods before merging the patch.
+ *
+ * @param {Record<string, unknown>} current
+ * @param {Record<string, unknown>} patch
+ */
+export function mergeSwitchPolicyPatch(current, patch) {
+  const preferences = normalizeSwitchPreferences(current);
+  if (Object.hasOwn(patch, 'preempt_pct')) {
+    const scalar = normalizeSwitchPreferences({
+      preempt_pct: patch.preempt_pct
+    });
+    preferences.preempt_5h_pct = scalar.preempt_5h_pct;
+    preferences.preempt_weekly_pct = scalar.preempt_weekly_pct;
+  }
+  return { ...current, ...preferences, ...patch };
+}
+
+/**
  * Account keys in their given order, without duplicates or illegal entries.
  *
  * @param {unknown} value
@@ -136,7 +184,7 @@ function normalizeAccountKeys(value) {
  * @returns {ProviderLimitPolicy}
  */
 export function defaultProviderLimitPolicy() {
-  return { mode: 'switch', accounts: [], preempt_pct: null };
+  return { mode: 'switch', accounts: [], ...normalizeSwitchPreferences({}) };
 }
 
 /**
@@ -153,7 +201,7 @@ export function normalizeProviderLimitPolicyEntry(value) {
   return {
     mode: value.mode === 'wait' ? 'wait' : 'switch',
     accounts: normalizeAccountKeys(value.accounts),
-    preempt_pct: isPreemptPct(value.preempt_pct) ? value.preempt_pct : null
+    ...normalizeSwitchPreferences(value)
   };
 }
 
@@ -177,12 +225,21 @@ export function providerLimitPolicyPatchError(patch) {
       return 'accounts must be an array of account keys';
     }
   }
+  for (const field of [...THRESHOLD_FIELDS, 'preempt_pct']) {
+    if (
+      field in patch &&
+      patch[field] !== null &&
+      !isPreemptPct(patch[field])
+    ) {
+      return `${field} must be null or an integer 1-99`;
+    }
+  }
   if (
-    'preempt_pct' in patch &&
-    patch.preempt_pct !== null &&
-    !isPreemptPct(patch.preempt_pct)
+    'candidate_order' in patch &&
+    patch.candidate_order !== 'listed' &&
+    patch.candidate_order !== 'weekly'
   ) {
-    return 'preempt_pct must be null or an integer 1-99';
+    return "candidate_order must be 'listed' or 'weekly'";
   }
   return null;
 }
@@ -224,10 +281,7 @@ function switchSettingsPatchError(patch, agy = false) {
       return 'agy accounts must be email addresses';
     }
   }
-  return providerLimitPolicyPatchError({
-    ...('accounts' in patch ? { accounts: patch.accounts } : {}),
-    ...('preempt_pct' in patch ? { preempt_pct: patch.preempt_pct } : {})
-  });
+  return providerLimitPolicyPatchError(patch);
 }
 
 /**
@@ -241,7 +295,7 @@ export function defaultActiveSwitchSettings() {
     auto_switch: false,
     default_account: null,
     accounts: [],
-    preempt_pct: null
+    ...normalizeSwitchPreferences({})
   };
 }
 
@@ -293,7 +347,7 @@ function normalizeSwitchSettings(value, agy = false) {
         : value.default_account
       : null,
     accounts: agy ? [...new Set(keys.map((key) => key.toLowerCase()))] : keys,
-    preempt_pct: isPreemptPct(value.preempt_pct) ? value.preempt_pct : null
+    ...normalizeSwitchPreferences(value)
   };
 }
 
@@ -310,10 +364,16 @@ function storedEntryError(raw, agy) {
   }
   // A persisted entry is a whole value, not a patch: a missing field must not
   // fall back to a default and silently turn a switch on or off.
-  for (const field of SWITCH_SETTINGS_FIELDS) {
+  for (const field of ACTIVE_FIELDS) {
     if (!(field in raw)) {
       return `${field} 필드가 없습니다`;
     }
+  }
+  if (
+    !('preempt_pct' in raw) &&
+    !THRESHOLD_FIELDS.every((field) => field in raw)
+  ) {
+    return 'preempt_pct 또는 기간별 기준 필드가 없습니다';
   }
   return switchSettingsPatchError(raw, agy);
 }
@@ -354,7 +414,7 @@ function convertLegacyEntry(raw) {
         global && policy.mode === 'switch' && policy.accounts.length > 0,
       default_account: null,
       accounts: policy.accounts,
-      preempt_pct: policy.preempt_pct
+      ...normalizeSwitchPreferences(raw)
     },
     global,
     error: null
@@ -678,10 +738,10 @@ export function createLimitPolicySettingsStore(options = {}) {
           };
         }
         next[runner] = normalizeSwitchSettings(
-          {
-            ...next[runner],
-            .../** @type {Record<string, unknown>} */ (patch)
-          },
+          mergeSwitchPolicyPatch(
+            next[runner],
+            /** @type {Record<string, unknown>} */ (patch)
+          ),
           runner === 'agy'
         );
       }
@@ -719,7 +779,7 @@ export function createLimitPolicySettingsStore(options = {}) {
     /**
      * Test hook: replace runner entries in memory (no disk) and notify.
      *
-     * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings>>>} runners
+     * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings> & { preempt_pct?: number|null }>>} runners
      */
     __setRunnersForTest(runners) {
       const state = ensureLoaded();
@@ -729,7 +789,7 @@ export function createLimitPolicySettingsStore(options = {}) {
         const patch = runners[runner];
         if (patch) {
           next[runner] = normalizeSwitchSettings(
-            { ...next[runner], ...patch },
+            mergeSwitchPolicyPatch(next[runner], patch),
             runner === 'agy'
           );
         }
@@ -791,7 +851,7 @@ export function __resetLimitPolicySettingsForTest() {
 /**
  * Test-only: pin runner entries of the shared store in memory and notify.
  *
- * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings>>>} runners
+ * @param {Partial<Record<ActiveRunner, Partial<ActiveSwitchSettings> & { preempt_pct?: number|null }>>} runners
  */
 export function __setLimitPolicySettingsForTest(runners) {
   limitPolicySettingsStore().__setRunnersForTest(runners);

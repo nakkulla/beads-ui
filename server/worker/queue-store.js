@@ -1463,6 +1463,7 @@ import {
 } from '../../app/utils/github-wait.js';
 import {
   defaultProviderLimitPolicy,
+  mergeSwitchPolicyPatch,
   normalizeProviderLimitPolicyEntry
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
@@ -11683,7 +11684,7 @@ export function createQueueStore(options = {}) {
      * Merge one runner's usage-limit policy patch with revision CAS.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, runner: string, patch: { mode?: 'wait'|'switch', accounts?: string[], preempt_pct?: number|null } }} input
+     * @param {{ expected_revision: number, runner: string, patch: import('../limit-policy-settings.js').ProviderLimitPolicyPatch }} input
      * @returns {QueueOpResult}
      */
     setProviderLimitPolicy(workspace, input) {
@@ -11698,12 +11699,9 @@ export function createQueueStore(options = {}) {
         next.provider_limit_policy = {
           ...emptyProviderLimitPolicy(),
           ...next.provider_limit_policy,
-          [input.runner]: normalizeProviderLimitPolicyEntry({
-            mode: patch.mode ?? current.mode,
-            accounts: patch.accounts ?? current.accounts,
-            preempt_pct:
-              'preempt_pct' in patch ? patch.preempt_pct : current.preempt_pct
-          })
+          [input.runner]: normalizeProviderLimitPolicyEntry(
+            mergeSwitchPolicyPatch(current, patch)
+          )
         };
         rebindSwitchVerdicts(next, input.runner);
         return true;
@@ -12775,7 +12773,7 @@ export function createQueueStore(options = {}) {
      *
      * @param {string} workspace
      * @param {import('./provider-holds.js').GlobalProviderTarget} target
-     * @returns {{ allowed: string[], held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null}
+     * @returns {{ allowed: string[], candidate_order: ProviderLimitPolicy['candidate_order'], held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null}
      */
     crossCandidateInputs(workspace, target) {
       const q = ensureLoaded(workspace);
@@ -12804,6 +12802,7 @@ export function createQueueStore(options = {}) {
       return groups.size > 0
         ? {
             allowed: policy.accounts,
+            candidate_order: policy.candidate_order,
             held_accounts: heldAccountsOf(q),
             groups: [...groups.values()]
           }

@@ -203,6 +203,19 @@ afterEach(() => {
 });
 
 describe('codex usage normalization', () => {
+  test('maps reversed windows by reported duration', () => {
+    const snapshot = usageSnapshot();
+    const usage = /** @type {any} */ (snapshot.accounts[1]).usage;
+    [usage.primary, usage.secondary] = [usage.secondary, usage.primary];
+
+    const payload = normalizeCodexUsage(snapshot, () => 1_786_334_400_000);
+
+    expect(payload.available && payload.windows.map(({ key }) => key)).toEqual([
+      '7d',
+      '5h'
+    ]);
+  });
+
   test('selects the active account and normalizes windows', () => {
     const payload = normalizeCodexUsage(
       usageSnapshot(),

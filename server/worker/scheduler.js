@@ -307,6 +307,10 @@ import {
 } from './tmux-launcher.js';
 import * as default_usage_receipts from './usage-receipts.js';
 import {
+  orderSwitchCandidates,
+  reachesSwitchThreshold
+} from './usage-switch-policy.js';
+import {
   providerWaitResumeCandidate,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
@@ -701,7 +705,7 @@ const SESSION_EFFORT_RETRY_LIMIT = 3;
 
 /**
  * Window usage percent at which a Codex account counts as exhausted (100 means
- * the window is full); it sits above the stored `preempt_pct` range of 1-99.
+ * the window is full); it sits above the stored threshold range of 1-99.
  */
 export const CODEX_EXHAUSTED_WINDOW_PCT = 100;
 
@@ -2698,31 +2702,33 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Choose the healthy account the user allows for one runner. Codex follows
-   * the allow list's own order with a reactive-only credit pass
-   * (`selectCodexSwitchCandidate`, UI-9y1k §4.2); Claude takes the first
-   * account in that same order whose every reported window is under its limit
-   * (`windowsHaveRoom`, UI-d9c1).
+   * Choose an allowed account with headroom under the latest workspace policy.
    *
    * @param {string} workspace
    * @param {string} runner
    * @param {string|null} current_account
-   * @param {string[]} allowed
-   * @param {{ max_pct?: number|null, catalog_accounts?: import('./account-catalog.js').Account[], kind?: 'reactive'|'preempt' }} [options]
+   * @param {{ catalog_accounts?: import('./account-catalog.js').Account[], kind?: 'reactive'|'preempt', exclude_same_workspace?: boolean }} [options]
    * @returns {Promise<string|null>}
    */
   async function selectProviderSwitchAccount(
     workspace,
     runner,
     current_account,
-    allowed,
     options = {}
   ) {
-    if (!Array.isArray(allowed) || allowed.length === 0) {
-      return null;
+    if (!options.catalog_accounts) {
+      const current = providerLimitPolicyOf(workspace, runner);
+      if (current.mode !== 'switch' || current.accounts.length === 0) {
+        return null;
+      }
     }
     const accounts =
       options.catalog_accounts || (await providerSwitchAccounts(runner));
+    const policy = providerLimitPolicyOf(workspace, runner);
+    const allowed = policy.accounts;
+    if (policy.mode !== 'switch' || allowed.length === 0) {
+      return null;
+    }
     const held_accounts = new Set();
     for (const hold of Object.values(
       deps.store.snapshot(workspace).provider_hold || {}
@@ -2739,30 +2745,32 @@ export function createScheduler(deps) {
         allowed,
         current_account,
         held_accounts,
-        max_pct: options.max_pct,
+        policy,
+        exclude_same_workspace: options.exclude_same_workspace,
         kind: options.kind === 'preempt' ? 'preempt' : 'reactive',
         credit: deps.codexCredit ?? null
       });
       return decision.decision === 'switch' ? decision.key : null;
     }
+    const eligible = accounts.filter(
+      (account) =>
+        account?.status === 'ok' &&
+        allowed.includes(account.key) &&
+        account.key !== current_account &&
+        !held_accounts.has(account.key) &&
+        windowsHaveRoom(
+          account,
+          options.kind === 'preempt' ? policy : undefined
+        )
+    );
     return (
-      accounts
-        .filter((/** @type {any} */ account) => {
-          if (
-            account?.status !== 'ok' ||
-            typeof account.key !== 'string' ||
-            !allowed.includes(account.key) ||
-            account.key === current_account ||
-            held_accounts.has(account.key)
-          ) {
-            return false;
-          }
-          return windowsHaveRoom(account, options.max_pct);
-        })
-        .sort(
-          (/** @type {any} */ left, /** @type {any} */ right) =>
-            allowed.indexOf(left.key) - allowed.indexOf(right.key)
-        )[0]?.key || null
+      orderSwitchCandidates(
+        eligible,
+        allowed,
+        policy.candidate_order,
+        (account) => account.key,
+        (account) => account.windows
+      )[0]?.key ?? null
     );
   }
 
@@ -2937,8 +2945,11 @@ export function createScheduler(deps) {
                       workspace,
                       runner,
                       account,
-                      policy.accounts,
-                      { catalog_accounts: accounts }
+                      {
+                        catalog_accounts: accounts,
+                        exclude_same_workspace:
+                          target.limit_kind === 'workspace_credits'
+                      }
                     )
                   : null;
               const switched = candidate
@@ -4800,22 +4811,16 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} runner
    * @param {{ accounts: { claude: string|null, codex: string|null }, account_sources: AccountSources }} resolved
-   * @param {{ exhausted_only?: boolean }} [options] - `exhausted_only` keeps only the Codex exhausted-window trigger.
    * @returns {Promise<{ from: string, to: string, window: string, pct: number, held?: boolean }|null>}
    */
-  async function applyPreemptSwitch(workspace, runner, resolved, options = {}) {
+  async function applyPreemptSwitch(workspace, runner, resolved) {
     if (runner !== 'claude' && runner !== 'codex') {
-      return null;
-    }
-    const exhausted_only = options.exhausted_only === true;
-    if (exhausted_only && runner !== 'codex') {
       return null;
     }
     const policy = providerLimitPolicyOf(workspace, runner);
     if (policy.mode !== 'switch' || policy.accounts.length === 0) {
       return null;
     }
-    const preempt_pct = policy.preempt_pct;
     const list =
       runner === 'codex'
         ? deps.accountCatalog?.listCodex
@@ -4843,13 +4848,7 @@ export function createScheduler(deps) {
       (/** @type {any} */ account) => account?.key === current
     );
     const windows = Array.isArray(row?.windows) ? row.windows : [];
-    const crossed =
-      preempt_pct === null || exhausted_only
-        ? undefined
-        : windows.find(
-            (/** @type {any} */ window) =>
-              typeof window?.pct === 'number' && window.pct >= preempt_pct
-          );
+    const fresh = providerLimitPolicyOf(workspace, runner);
     const exhausted_pct =
       runner === 'codex' ? CODEX_EXHAUSTED_WINDOW_PCT : WINDOW_LIMIT_PCT;
     const exhausted = windows.find(
@@ -4859,14 +4858,17 @@ export function createScheduler(deps) {
         (runner === 'codex' || window.key === '5h' || window.key === '7d')
     );
     const held =
-      !exhausted_only &&
       deps.store
         .snapshot(workspace)
         .provider_hold?.[
           runner
         ]?.targets?.some((/** @type {any} */ target) => target.kind === 'usage_limit' && target.account === current) ===
-        true;
-    const trigger = crossed ?? exhausted;
+      true;
+    const trigger =
+      exhausted ??
+      windows.find((/** @type {any} */ window) =>
+        reachesSwitchThreshold(window, fresh, Infinity)
+      );
     if (!trigger && !held) {
       return null;
     }
@@ -4874,21 +4876,14 @@ export function createScheduler(deps) {
       workspace,
       runner,
       current,
-      policy.accounts,
-      { max_pct: preempt_pct, kind: 'preempt' }
+      { catalog_accounts: listed.accounts, kind: 'preempt' }
     );
     if (candidate === null) {
       return null;
     }
-    // The catalog read above is async, so the policy this decision started from
-    // may already be stale: re-read it and drop the switch unless the STORED
-    // policy still asks for exactly this move (spec §3.3). An unchanged
-    // threshold also keeps a crossed window crossed.
-    const fresh = providerLimitPolicyOf(workspace, runner);
     if (
-      fresh.mode !== 'switch' ||
-      fresh.preempt_pct !== preempt_pct ||
-      !fresh.accounts.includes(candidate)
+      JSON.stringify(providerLimitPolicyOf(workspace, runner)) !==
+      JSON.stringify(fresh)
     ) {
       return null;
     }
@@ -4907,7 +4902,7 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Reevaluate every running attempt against its account's current windows.
+   * Recover running attempts whose account has exhausted a usage window.
    *
    * @param {string} workspace
    */
@@ -4930,12 +4925,13 @@ export function createScheduler(deps) {
       const policy = providerLimitPolicyOf(workspace, runner);
       if (
         policy.mode !== 'switch' ||
-        (policy.preempt_pct === null && runner !== 'codex') ||
-        policy.accounts.length === 0
+        policy.accounts.length === 0 ||
+        (runner === 'claude' &&
+          policy.preempt_5h_pct === null &&
+          policy.preempt_weekly_pct === null)
       ) {
         continue;
       }
-      const preempt_pct = policy.preempt_pct;
       live_preempt_in_flight.add(attempt_id);
       try {
         const list =
@@ -4956,30 +4952,20 @@ export function createScheduler(deps) {
         const row = listed?.ok
           ? listed.accounts?.find((/** @type {any} */ row) => row.key === from)
           : null;
-        const crossed =
-          preempt_pct === null
-            ? undefined
-            : row?.windows?.find(
-                (/** @type {any} */ window) =>
-                  typeof window.pct === 'number' && window.pct >= preempt_pct
-              );
-        const exhausted =
-          runner === 'codex'
-            ? row?.windows?.find(
-                (/** @type {any} */ window) =>
-                  typeof window.pct === 'number' &&
-                  window.pct >= CODEX_EXHAUSTED_WINDOW_PCT
-              )
-            : undefined;
-        const trigger = crossed ?? exhausted;
+        const trigger = row?.windows?.find(
+          (/** @type {any} */ window) =>
+            window.pct >=
+              (runner === 'codex'
+                ? CODEX_EXHAUSTED_WINDOW_PCT
+                : WINDOW_LIMIT_PCT) &&
+            (runner === 'codex' || window.key === '5h' || window.key === '7d')
+        );
+        const fresh = providerLimitPolicyOf(workspace, runner);
         const to = trigger
-          ? await selectProviderSwitchAccount(
-              workspace,
-              runner,
-              from,
-              policy.accounts,
-              { max_pct: preempt_pct, kind: 'preempt' }
-            )
+          ? await selectProviderSwitchAccount(workspace, runner, from, {
+              catalog_accounts: listed?.ok ? listed.accounts : [],
+              kind: 'preempt'
+            })
           : null;
         if (!row || (trigger && !to)) {
           deps.store.updateAttempt(workspace, {
@@ -4994,14 +4980,12 @@ export function createScheduler(deps) {
           notifyChanged(workspace);
           continue;
         }
-        const fresh = providerLimitPolicyOf(workspace, runner);
         if (
           !trigger ||
           !to ||
           typeof from !== 'string' ||
-          fresh.mode !== 'switch' ||
-          fresh.preempt_pct !== preempt_pct ||
-          !fresh.accounts.includes(to)
+          JSON.stringify(providerLimitPolicyOf(workspace, runner)) !==
+            JSON.stringify(fresh)
         ) {
           continue;
         }
@@ -8470,26 +8454,25 @@ export function createScheduler(deps) {
       usage_limit || outage.detail === 'access_disabled'
         ? 'usage_limit'
         : 'outage';
-    const policy = providerLimitPolicyOf(workspace, target_runner);
+    // The branch tip is the progress evidence the auto-resume cap reads
+    // against `head_oid` (UI-87gn §3.1).
+    const stop_oid = await branchTip(attempt.repo, bead_id);
     // An unresolved account is fail-closed (§6 F3): the target neither probes
     // nor auto-resumes, because nothing here knows which pool hit the limit,
     // and switching away from an unknown account is an auto-resume. Its only
     // exit is the manual continuation in §9.
     const switch_account =
-      usage_limit &&
-      !cross_runner &&
-      policy.mode === 'switch' &&
-      classified.account !== null
+      usage_limit && !cross_runner && classified.account !== null
         ? await selectProviderSwitchAccount(
             workspace,
             target_runner,
             classified.account,
-            policy.accounts
+            {
+              exclude_same_workspace:
+                classified.target?.limit_kind === 'workspace_credits'
+            }
           )
         : null;
-    // The branch tip at the stop is the progress evidence the auto-resume cap
-    // reads against `head_oid` (UI-87gn §3.1); a failed read leaves it absent.
-    const stop_oid = await branchTip(attempt.repo, bead_id);
     const current = deps.store.snapshot(workspace);
     const held_attempt = current.attempts[attempt_id];
     // A retroactive entry re-reads the sweep's whole candidate rule on the
@@ -18631,9 +18614,11 @@ export function createScheduler(deps) {
         isStartNowEntry(workspace, waiting_entry, now());
       // Preemptive switch runs BEFORE the gate so the gate judges the account
       // this launch will actually spend (spec §3.3).
-      const preempt = options.retry_source
-        ? null
-        : await applyPreemptSwitch(workspace, runner_name, resolved_exec);
+      const preempt = await applyPreemptSwitch(
+        workspace,
+        runner_name,
+        resolved_exec
+      );
       // The timeline entry belongs to the LAUNCH, not to this decision: a row
       // the gate below turns away is rescheduled, and recording here would
       // append one unexecuted switch per scheduling pass.
@@ -25471,13 +25456,11 @@ export function createScheduler(deps) {
       );
       let return_blocked = gate.held;
       const policy = providerLimitPolicyOf(workspace, resume_runner);
-      const preempt_pct = policy.preempt_pct;
       if (
         !return_blocked &&
         switched_source === 'live_switch' &&
         policy.mode === 'switch' &&
-        policy.accounts.length > 0 &&
-        preempt_pct !== null
+        policy.accounts.length > 0
       ) {
         const list =
           resume_runner === 'codex'
@@ -25499,7 +25482,10 @@ export function createScheduler(deps) {
             Array.isArray(row?.windows) &&
             row.windows.some(
               (/** @type {any} */ window) =>
-                typeof window?.pct === 'number' && window.pct >= preempt_pct
+                (resume_runner === 'codex' ||
+                  window.key === '5h' ||
+                  window.key === '7d') &&
+                reachesSwitchThreshold(window, policy)
             );
         } catch {
           // An unavailable catalog is no evidence for blocking a return.
@@ -25531,10 +25517,6 @@ export function createScheduler(deps) {
             : 'outage_switch'
       };
     }
-    const wait_preempt =
-      options.external_wait_resume === true
-        ? await applyPreemptSwitch(workspace, resolved.exec.runner, resolved)
-        : null;
     const prior_runner = recorded_prior_runner ?? resolved.exec.runner;
     const requested_decision = options.continuation || 'auto';
     if (
@@ -25717,27 +25699,25 @@ export function createScheduler(deps) {
       orchestration_effort: launch_effort,
       orchestration_speed: launch_speed
     };
+    const launch_target = {
+      accounts: launch_accounts,
+      account_sources: resolved.account_sources
+    };
+    const preempt = await applyPreemptSwitch(
+      workspace,
+      runner_name,
+      launch_target
+    );
+    resolved.account_sources = launch_target.account_sources;
     if (options.capture_restore === false) {
       return {
         ok: true,
         bead_snapshot,
         decision,
         decision_token,
-        runner_mismatch
+        runner_mismatch,
+        accounts: launch_accounts
       };
-    }
-    // The exhausted check judges the account this launch really spends, so it
-    // runs after the launch runner and accounts are final (spec §4.4).
-    let preempt = wait_preempt;
-    if (preempt === null && runner_name === 'codex') {
-      const launch_target = {
-        accounts: launch_accounts,
-        account_sources: resolved.account_sources
-      };
-      preempt = await applyPreemptSwitch(workspace, 'codex', launch_target, {
-        exhausted_only: true
-      });
-      resolved.account_sources = launch_target.account_sources;
     }
     const candidate_stamped_keys = use_prior
       ? EXEC_SETTING_KEYS
@@ -25876,7 +25856,11 @@ export function createScheduler(deps) {
     }
     // The resolver awaits external reads while holding a source snapshot.
     // Its later queue revision cannot prove that source stayed unchanged.
+    // The launch account is chosen after the token, so a usage change since
+    // the first resolution must be compared separately.
     if (
+      JSON.stringify(latest.accounts) !==
+        JSON.stringify(continuation.accounts) ||
       continuationSourceDigest(current_prior, null, true) !==
         continuationSourceDigest(live_prior, null, true) ||
       (current_prior.exec_default_preset_id ?? null) !==

@@ -780,7 +780,9 @@ describe('codex active-account return through the shared switch path', () => {
         auto_switch: true,
         default_account: null,
         accounts: [K1, K2, K3],
-        preempt_pct: null
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
       }),
       listWorkspaces: () => [{ key: '/repos/beads-ui', name: 'beads-ui' }],
       queueSnapshot: () => ({
@@ -1106,7 +1108,9 @@ describe('claude active-account return through the shared switch path', () => {
         auto_switch: true,
         default_account: null,
         accounts: [A3, A4],
-        preempt_pct: null
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
       }),
       listWorkspaces: () => [{ key: '/repos/beads-ui', name: 'beads-ui' }],
       queueSnapshot: () => ({

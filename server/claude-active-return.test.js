@@ -87,7 +87,9 @@ function settingsOf(accounts, extra = {}) {
     auto_switch: true,
     default_account: null,
     accounts,
-    preempt_pct: null,
+    preempt_5h_pct: null,
+    preempt_weekly_pct: null,
+    candidate_order: 'listed',
     ...extra
   };
 }
@@ -529,13 +531,71 @@ describe('active-switch settings criterion', () => {
 });
 
 describe('trigger', () => {
+  test.each([null, 80])(
+    'returns after the weekly reset with a five-hour threshold of %s',
+    async (threshold) => {
+      const harness = makeHarness({
+        accounts: [
+          account(A3, 3, windowsOf(92, 80), { active: true }),
+          account(A4, 4, windowsOf(0, 30))
+        ],
+        settings: defaultSettings({
+          preempt_5h_pct: threshold,
+          preempt_weekly_pct: 80
+        })
+      });
+      await harness.pass.observe(harness.state.cached);
+      const until = harness.departures.get('claude')?.until;
+      harness.state.cached = harness.state.fresh = listOf([
+        account(A3, 3, windowsOf(30, 50)),
+        account(A4, 4, windowsOf(0, 30), { active: true })
+      ]);
+      harness.state.now = Date.parse('2026-11-12T00:00:00.000Z') - 1;
+      await harness.pass.observe(harness.state.cached);
+      const before_reset = harness.switchAccount.mock.calls.slice();
+
+      harness.state.now = Date.parse('2026-11-12T01:00:00.000Z');
+      await harness.pass.observe(harness.state.cached);
+
+      expect({
+        until,
+        before_reset,
+        after_reset: harness.switchAccount.mock.calls
+      }).toEqual({
+        until: '2026-11-12T00:00:00.000Z',
+        before_reset: [[4]],
+        after_reset: [[4], [3]]
+      });
+    }
+  );
+
+  test('switches at 80% weekly with the five-hour threshold off', async () => {
+    const harness = makeHarness({
+      accounts: [
+        account(A3, 3, windowsOf(99, 80), { active: true }),
+        account(A4, 4, windowsOf(95, 30))
+      ],
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: null,
+        preempt_weekly_pct: 80
+      })
+    });
+
+    await harness.pass.observe(harness.state.cached);
+
+    expect(harness.switchAccount.mock.calls).toEqual([[4]]);
+  });
+
   test('switches once a judged window reaches the preemptive threshold', async () => {
     const harness = makeHarness({
       accounts: [
         account(A3, 3, windowsOf(85, 10), { active: true }),
         account(A4, 4, windowsOf(0, 10))
       ],
-      settings: settingsOf([A3, A4], { preempt_pct: 80 })
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -549,7 +609,10 @@ describe('trigger', () => {
         account(A3, 3, windowsOf(79, 10), { active: true }),
         account(A4, 4, windowsOf(0, 10))
       ],
-      settings: settingsOf([A3, A4], { preempt_pct: 80 })
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -563,7 +626,10 @@ describe('trigger', () => {
         account(A3, 3, windowsOf(20, 85), { active: true }),
         account(A4, 4, windowsOf(0, 10))
       ],
-      settings: settingsOf([A3, A4], { preempt_pct: 80 })
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -577,7 +643,10 @@ describe('trigger', () => {
         account(A3, 3, windowsOf(85, 10), { active: true }),
         account(A4, 4, windowsOf(80, 10))
       ],
-      settings: settingsOf([A3, A4], { preempt_pct: 80 })
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -591,7 +660,10 @@ describe('trigger', () => {
         account(A3, 3, windowsOf(85, 10), { active: true }),
         account(A4, 4, windowsOf(0, 10))
       ],
-      settings: settingsOf([A3, A4], { preempt_pct: 80 })
+      settings: settingsOf([A3, A4], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);

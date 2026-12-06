@@ -11,7 +11,7 @@
  * - Criterion: the runner's server-global active-switch settings alone
  *   (UI-32oq §4.1). `auto_switch` must be on and the target list non-empty;
  *   a repo's own limit policy never moves the global login.
- * - Departure: an active window at or above `preempt_pct` (else 100) moves
+ * - Departure: an active window at its period threshold or exhausted moves
  *   the login to the target list's first window-headroom account (`kind:
  *   'preempt'`, never a credit account). Only the default account or a listed
  *   account is moved; any other active account was chosen on purpose.
@@ -58,8 +58,7 @@
  *   | { kind: 'switch', forget: boolean, returning: boolean, active: ActiveRow, exhausted: ActiveWindow[], candidate: ReturnCandidate, settings: ActiveSwitchSettings, record: DepartureRecord|null }} Assessment
  * `forget`: the observed active ends the standing record (applied only under
  * the lock, on the fresh list). `returning`: the switch goes to the default.
- * @typedef {{ accounts: any[], allowed: string[], current_account: string, held_accounts: Set<string>, excluded_accounts: Set<string>, max_pct: number }} CandidateInput
- * `max_pct` is the trigger: every judged candidate window must stay below it.
+ * @typedef {{ accounts: any[], allowed: string[], current_account: string, held_accounts: Set<string>, excluded_accounts: Set<string>, policy: ActiveSwitchSettings }} CandidateInput
  * @typedef {Object} ActiveReturnRules
  * @property {'codex'|'claude'} provider - Lock key, settings key and log label.
  * @property {string} label - The provider name the notices carry.
@@ -97,8 +96,7 @@
  * @property {(message: string) => void} notify - One `ops` notice.
  * @property {(message: string, ...args: any[]) => void} [log]
  * @property {() => number} [now] - Clock for `until`.
- * @property {number} [exhausted_pct] - The trigger while the settings set no
- * `preempt_pct`.
+ * @property {number} [exhausted_pct] - The full usage limit.
  * @property {number} [interval_ms] - Timer period.
  * @property {(fn: () => void, ms: number) => any} [setInterval]
  * @property {(handle: any) => void} [clearInterval]
@@ -115,6 +113,7 @@
 import { accountDisplayName } from '../app/utils/account-display-name.js';
 import { returnHintOf } from '../app/utils/active-login-return.js';
 import { createDepartureStore } from './active-login-return-store.js';
+import { reachesSwitchThreshold } from './worker/usage-switch-policy.js';
 
 // The return-hint wording is shared with the app's status lines (UI-32oq §4.4).
 export { clockOf, returnHintOf } from '../app/utils/active-login-return.js';
@@ -235,12 +234,12 @@ export function createActiveReturn(rules, deps) {
    * without window info.
    *
    * @param {ActiveRow} account
-   * @param {number} trigger_pct
+   * @param {ActiveSwitchSettings} settings
    * @returns {ActiveWindow[]}
    */
-  function triggeredWindowsOf(account, trigger_pct) {
-    return judgedWindowsOf(account).filter(
-      (window) => window.pct >= trigger_pct
+  function triggeredWindowsOf(account, settings) {
+    return judgedWindowsOf(account).filter((window) =>
+      reachesSwitchThreshold(window, settings, exhausted_pct)
     );
   }
 
@@ -275,11 +274,10 @@ export function createActiveReturn(rules, deps) {
    * @param {DepartureRecord} record
    * @param {any[]} accounts
    * @param {ActiveSwitchSettings} settings
-   * @param {number} trigger_pct
    * @param {boolean} cached - The first stage, on the cached list.
    * @returns {boolean}
    */
-  function returnDue(record, accounts, settings, trigger_pct, cached) {
+  function returnDue(record, accounts, settings, cached) {
     if (record.default_account !== settings.default_account) {
       return false;
     }
@@ -298,7 +296,7 @@ export function createActiveReturn(rules, deps) {
       windows.length > 0 &&
       windows.every(
         (window) =>
-          window.pct < trigger_pct ||
+          !reachesSwitchThreshold(window, settings, exhausted_pct) ||
           (cached &&
             typeof window.resetsAt === 'string' &&
             Date.parse(window.resetsAt) <= at)
@@ -373,7 +371,6 @@ export function createActiveReturn(rules, deps) {
     if (settings === null) {
       return { kind: 'off' };
     }
-    const trigger_pct = settings.preempt_pct ?? exhausted_pct;
     const active = list.accounts.find((account) => account?.active === true);
     // A list without an active row says nothing about who switched.
     if (!active) {
@@ -391,10 +388,9 @@ export function createActiveReturn(rules, deps) {
       (active.key === settings.default_account ||
         active.key !== backed.to_account);
     const record = forget ? null : backed;
-    const exhausted = triggeredWindowsOf(active, trigger_pct);
+    const exhausted = triggeredWindowsOf(active, settings);
     const returning =
-      record !== null &&
-      returnDue(record, list.accounts, settings, trigger_pct, !locked);
+      record !== null && returnDue(record, list.accounts, settings, !locked);
     if (exhausted.length === 0 && !returning) {
       return { kind: 'clear', forget };
     }
@@ -445,7 +441,7 @@ export function createActiveReturn(rules, deps) {
       current_account: active.key,
       held_accounts: scan.held,
       excluded_accounts: excluded,
-      max_pct: trigger_pct
+      policy: settings
     });
     if (candidate === null) {
       return { kind: 'none', reason: 'no_candidate', forget };

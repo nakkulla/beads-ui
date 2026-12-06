@@ -22,6 +22,10 @@ import {
   agySlotKey,
   agyUsageBuckets
 } from './agy-model-list.js';
+import {
+  orderSwitchCandidates,
+  reachesSwitchThreshold
+} from './usage-switch-policy.js';
 
 /**
  * @param {unknown} buckets
@@ -60,12 +64,12 @@ export function agyPolicyWindows(buckets) {
 
 /**
  * @param {AgyUsageWindow[]} windows
- * @param {number|null} threshold
+ * @param {ActiveSwitchSettings} [settings]
  */
-function hasRoom(windows, threshold) {
+function hasRoom(windows, settings) {
   return (
     windows.some((w) => w.key === '5h' || w.key === '7d') &&
-    windows.every((w) => w.pct < (threshold ?? 100))
+    windows.every((w) => !reachesSwitchThreshold(w, settings))
   );
 }
 
@@ -90,22 +94,29 @@ export function selectAgyCandidate({
   ) {
     return undefined;
   }
-  for (const email of settings.accounts) {
+  const candidates = settings.accounts.flatMap((email) => {
     if (email === from || email === reserved_default) {
-      continue;
+      return [];
     }
     const slot = slots.find((row) => agyEmail(row.account) === email);
     if (
-      slot &&
-      slot.usage_at &&
-      agySlotKey(slot) &&
-      supports(slot, model) &&
-      hasRoom(agyPolicyWindows(slot.usage), settings.preempt_pct)
+      !slot ||
+      !slot.usage_at ||
+      !agySlotKey(slot) ||
+      !supports(slot, model)
     ) {
-      return slot;
+      return [];
     }
-  }
-  return undefined;
+    const windows = agyPolicyWindows(slot.usage);
+    return hasRoom(windows, settings) ? [{ slot, email, windows }] : [];
+  });
+  return orderSwitchCandidates(
+    candidates,
+    settings.accounts,
+    settings.candidate_order,
+    (row) => row.email,
+    (row) => row.windows
+  )[0]?.slot;
 }
 
 /**
@@ -118,7 +129,7 @@ export function selectAgyCandidate({
  * observedAt?: (slot:AgyAuthSlot)=>number|null,
  * identified?:()=>boolean,
  * isSource?: (slot:AgyAuthSlot)=>boolean,
- * verify: (slot:AgyAuthSlot, ids:string[], threshold:number|null)=>Promise<boolean>,
+ * verify: (slot:AgyAuthSlot, ids:string[], settings:ActiveSwitchSettings)=>Promise<boolean>,
  * now: ()=>number, log?: (message:string)=>void
  * }} deps
  */
@@ -204,11 +215,7 @@ export function createAgyActiveAccount(deps) {
     if (pending) {
       waiting =
         pending.slot === from_key &&
-        !(await deps.verify(
-          from,
-          model ? [model] : pending.ids,
-          settings.preempt_pct
-        ));
+        !(await deps.verify(from, model ? [model] : pending.ids, settings));
       if (!waiting) {
         pending = null;
       }
@@ -216,9 +223,10 @@ export function createAgyActiveAccount(deps) {
     if (deps.isSource && model && !deps.isSource(from)) {
       return 'deferred';
     }
-    const threshold = settings.preempt_pct;
     const triggered = windows.filter(
-      (w) => (w.key === '5h' || w.key === '7d') && w.pct >= (threshold ?? 100)
+      (w) =>
+        (w.key === '5h' || w.key === '7d') &&
+        reachesSwitchThreshold(w, settings)
     );
     /** @type {AgyAuthSlot|undefined} */
     let target;
@@ -242,7 +250,7 @@ export function createAgyActiveAccount(deps) {
           ));
       if (
         fresh_reset &&
-        hasRoom(prior, threshold) &&
+        hasRoom(prior, settings) &&
         record.windows?.every((key) => prior.some((w) => w.key === key)) &&
         deps.supports(home, record.model) &&
         (!model || deps.supports(home, model))
@@ -314,7 +322,7 @@ export function createAgyActiveAccount(deps) {
             agyPolicyWindows(slot.usage).some((w) => w.key === key)
           )) ||
         !ids.every((id) => deps.supports(slot, id)) ||
-        !hasRoom(agyPolicyWindows(slot.usage), threshold)
+        !hasRoom(agyPolicyWindows(slot.usage), settings)
       ) {
         return { ok: false, error: 'busy' };
       }
@@ -345,7 +353,7 @@ export function createAgyActiveAccount(deps) {
           ...(record ?? {
             departed_at: new Date(deps.now()).toISOString(),
             depleted_windows: agyPolicyWindows(from.usage)
-              .filter((w) => w.pct >= (threshold ?? 100))
+              .filter((w) => reachesSwitchThreshold(w, settings))
               .map((w) => w.key),
             default_account: email,
             default_slot: from.name,
@@ -374,8 +382,8 @@ export function createAgyActiveAccount(deps) {
       return 'deferred';
     }
     pending = { slot: key, ids };
-    const confirmed = await deps.verify(chosen, ids, threshold);
-    if (!confirmed || !hasRoom(agyPolicyWindows(result.usage), threshold)) {
+    const confirmed = await deps.verify(chosen, ids, settings);
+    if (!confirmed || !hasRoom(agyPolicyWindows(result.usage), settings)) {
       const updated = activeAgySlot(await deps.list());
       if (updated && agySlotKey(updated) === key) {
         for (const id of ids) {
@@ -412,13 +420,13 @@ export function createAgyActiveAccount(deps) {
 
 /**
  * @param {string[]} ids
- * @param {number|null} threshold
+ * @param {ActiveSwitchSettings} [settings]
  * @param {AgyAuthSlot} [slot]
  * @param {Pick<import('./agy-model-list.js').AgyModelList,'refresh'|'confirmIdentity'|'names'|'quota'|'usage'|'isActive'>} [models]
  */
 export async function verifyAgyModels(
   ids,
-  threshold,
+  settings,
   slot,
   models = agyModelList()
 ) {
@@ -438,7 +446,7 @@ export async function verifyAgyModels(
     quota.state === 'ok' &&
     (!slot || models.isActive(slot)) &&
     ids.every((id) => models.names().includes(id)) &&
-    hasRoom(relevant, threshold)
+    hasRoom(relevant, settings)
   );
 }
 
@@ -456,7 +464,7 @@ export const agyActiveAccount = createAgyActiveAccount({
   observedAt: (slot) => agyModelList().observedAt(slot),
   isSource: (slot) => agyModelList().isActive(slot),
   identified: () => agyModelList().identified(),
-  verify: (slot, ids, threshold) => verifyAgyModels(ids, threshold, slot),
+  verify: (slot, ids, settings) => verifyAgyModels(ids, settings, slot),
   now: Date.now,
   log: console.warn
 });
@@ -490,6 +498,6 @@ export async function confirmAgyModel(id) {
   );
   return (
     verdict === 'switched' ||
-    (verdict === 'none' && (await verifyAgyModels([id], null)))
+    (verdict === 'none' && (await verifyAgyModels([id])))
   );
 }

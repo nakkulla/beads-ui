@@ -249,10 +249,11 @@ already-projected `external_job` reason is `overdue` or `action_required`).
   lane. The workspace's own orchestration display row keeps showing the general
   triple.
 - `provider_limit_policy: { claude, codex }` is that workspace's stored
-  per-runner limit policy (`{ mode, accounts, preempt_pct }`), carried verbatim
-  from the queue so a repo panel opened from the monitor draws the stored policy
-  rather than the default, and so the bulk 계정 적용 section can read its copy
-  source (UI-8ncz §5).
+  per-runner limit policy
+  (`{ mode, accounts, preempt_5h_pct, preempt_weekly_pct, candidate_order }`),
+  carried verbatim from the queue so a repo panel opened from the monitor draws
+  the stored policy rather than the default, and so the bulk 계정 적용 section
+  can read its copy source (UI-8ncz §5).
 - `execution_defaults` is the same read-only projection the worker snapshot
   carries (see below), repeated here so a repo panel can resolve chips for a
   workspace it holds no worker subscription to.
@@ -1841,6 +1842,40 @@ pricing ignore it. State lives in `$XDG_STATE_HOME/bdui/model-visibility.json`.
   - `unknown_model` — a name the current catalog does not know.
   - `runner_all_disabled` — every model of one runner would be disabled.
   - `internal_error` — the file could not be written.
+
+## Account switch policies
+
+`subscribe-limit-policy-settings` and `unsubscribe-limit-policy-settings` take
+`{ id }`. The `limit-policy-settings-snapshot` push carries
+`{ id, revision, runners: { claude, codex, agy }, departures }`. Each runner has
+`{ auto_switch, default_account, accounts, preempt_5h_pct, preempt_weekly_pct, candidate_order }`.
+`default_account` is an account key or `null`. `accounts` is the ordered list of
+allowed destinations. `departures` carries the read-only active-login return
+records.
+
+`limit-policy-settings-set` takes `{ expected_revision, runners }`, with a
+partial entry for each runner being changed. A reply carries `ok` and the
+current `snapshot`. A rejected write also carries `code` (`conflict` or
+`invalid_value`) and `message`. A write uses one revision for all runner
+patches.
+
+Worker and monitor queue snapshots carry `provider_limit_policy` for Claude and
+Codex. Each entry has
+`{ mode, accounts, preempt_5h_pct, preempt_weekly_pct, candidate_order }`, where
+`mode` is `wait` or `switch`. `worker-provider-limit-policy-set` takes
+`{ root_dir?, runner, patch, expected_revision }`. The patch carries only the
+fields being written. Bulk account edits issue the same request separately for
+each repository and runner, using the repository's current queue revision and
+sending each threshold and order only if the user edited it. Omitted fields keep
+their current values.
+
+Each threshold is `null` (off) or an integer from 1 to 99 inclusive.
+`candidate_order` is `listed` (default) or `weekly` (lowest reported weekly
+usage first). Unreported weekly usage ranks after measured usage. Ties and
+all-unreported candidates use the allow-list order. An old stored `preempt_pct`
+supplies both thresholds on read. Legacy writes of `preempt_pct` update both
+periods, with any explicit period field taking precedence. Replies use the
+period-specific fields.
 
 ## Auto pool channel
 

@@ -6138,7 +6138,8 @@ export function handleWorkerAutomationToggle(ws, req) {
 
 /**
  * Handle `worker-provider-limit-policy-set`. Payload:
- * `{ runner: 'claude'|'codex', patch: { mode?, accounts?, preempt_pct? }, expected_revision }`.
+ * `{ runner: 'claude'|'codex', patch: { mode?, accounts?, preempt_5h_pct?,
+ * preempt_weekly_pct?, candidate_order? }, expected_revision }`.
  *
  * Strict on every field (spec §3.1): a malformed patch is a `bad_request`
  * rather than a silently normalized write, because the stored set decides

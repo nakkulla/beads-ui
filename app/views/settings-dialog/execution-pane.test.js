@@ -1705,7 +1705,14 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
           group.querySelectorAll('.settings-dialog__row-label'),
           (node) => node.textContent.trim()
         )
-      ).toEqual(['자동 전환', 'default 계정', '전환 허용 계정', '옮기는 시점']);
+      ).toEqual([
+        '자동 전환',
+        'default 계정',
+        '전환 허용 계정',
+        '5시간 사용량',
+        '주간 사용량',
+        '후보 선택 순서'
+      ]);
     }
   );
 
@@ -2167,7 +2174,7 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
     expect(payloadsOf(calls, 'worker-provider-limit-policy-set')).toEqual([
       {
         runner: 'claude',
-        patch: { preempt_pct: null },
+        patch: { preempt_5h_pct: null },
         expected_revision: 3
       }
     ]);
@@ -2195,20 +2202,20 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
     await settle();
 
     expect(payloadsOf(calls, 'worker-provider-limit-policy-set')).toEqual([
-      { runner: 'claude', patch: { preempt_pct: 45 }, expected_revision: 3 }
+      { runner: 'claude', patch: { preempt_5h_pct: 45 }, expected_revision: 3 }
     ]);
   });
 
   // 모니터는 1초마다 pane을 다시 그린다 — 입력 중인 값이 저장값으로 되돌아가면 안 된다.
-  test('explains live switching and usage delays beside the preempt threshold', async () => {
+  test('explains start and resume switching beside the preemptive thresholds', async () => {
     const { root, pane } = mount({ section: 'account' });
 
     await pane.load();
 
-    expect(el(root, '[data-limit-preempt-row="claude"]').textContent).toContain(
-      '실행 중인 세션도 이 값에서 전환합니다'
+    expect(el(root, '[data-limit-timing="claude"]').textContent).toContain(
+      '다음 실행이나 재개 전에 기준을 확인합니다'
     );
-    expect(el(root, '[data-limit-preempt-row="claude"]').textContent).toContain(
+    expect(el(root, '[data-limit-timing="claude"]').textContent).toContain(
       '사용량 반영은 최대 몇 분 지연될 수 있습니다'
     );
   });
@@ -2745,10 +2752,10 @@ describe('createExecutionPane repo limit rows (UI-32oq §4.1)', () => {
 
     const controls = Array.from(
       root.querySelectorAll(
-        '[data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct]'
+        '[data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct], [data-limit-order]'
       )
     );
-    expect(controls.length).toBe(8);
+    expect(controls.length).toBe(14);
     expect(
       controls.every((node) => /** @type {any} */ (node).disabled === false)
     ).toBe(true);
@@ -2925,10 +2932,10 @@ describe('createExecutionPane active-login lines (UI-32oq §4.4)', () => {
 
     const controls = Array.from(
       root.querySelectorAll(
-        'select[data-account-key], [data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct]'
+        'select[data-account-key], [data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct], [data-limit-order]'
       )
     );
-    expect(controls.length).toBe(10);
+    expect(controls.length).toBe(16);
     expect(
       controls.every((node) => /** @type {any} */ (node).disabled === false)
     ).toBe(true);

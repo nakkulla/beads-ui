@@ -61,7 +61,9 @@ const DEFAULT_ENTRY = {
   auto_switch: false,
   default_account: null,
   accounts: [],
-  preempt_pct: null
+  preempt_5h_pct: null,
+  preempt_weekly_pct: null,
+  candidate_order: 'listed'
 };
 
 /** The UI-giog file measured on 2026-11-10 (spec §2). */
@@ -90,6 +92,37 @@ afterEach(() => {
 });
 
 describe('reading the settings file', () => {
+  test.each([80, null])(
+    'preserves the other period of a legacy %s threshold on partial save',
+    (legacy) => {
+      writeFile({
+        revision: 3,
+        runners: {
+          codex: {
+            auto_switch: true,
+            default_account: null,
+            accounts: [],
+            preempt_pct: legacy
+          }
+        }
+      });
+      const store = makeStore();
+
+      store.set({
+        expected_revision: 3,
+        runners: {
+          codex: { preempt_weekly_pct: 65, candidate_order: 'weekly' }
+        }
+      });
+
+      expect(makeStore().runner('codex')).toMatchObject({
+        preempt_5h_pct: legacy,
+        preempt_weekly_pct: 65,
+        candidate_order: 'weekly'
+      });
+    }
+  );
+
   test('reads both runners as auto switch off without a file', () => {
     const store = makeStore();
 
@@ -143,7 +176,9 @@ describe('reading the settings file', () => {
           auto_switch: true,
           default_account: 'a@example.test',
           accounts: ['b@example.test'],
-          preempt_pct: 80
+          preempt_5h_pct: 80,
+          preempt_weekly_pct: 80,
+          candidate_order: 'listed'
         },
         agy: DEFAULT_ENTRY,
         codex: DEFAULT_ENTRY
@@ -212,7 +247,9 @@ describe('migrating the UI-giog shape (UI-32oq §4.1)', () => {
         auto_switch: true,
         default_account: null,
         accounts: ['k1', 'k2', 'k3'],
-        preempt_pct: 90
+        preempt_5h_pct: 90,
+        preempt_weekly_pct: 90,
+        candidate_order: 'listed'
       }
     });
   });
@@ -463,7 +500,9 @@ describe('writing the settings', () => {
       auto_switch: true,
       default_account: 'A@EXAMPLE.TEST',
       accounts: ['C@example.test', 'B@example.test', 'c@example.test'],
-      preempt_pct: 75
+      preempt_5h_pct: 75,
+      preempt_weekly_pct: null,
+      candidate_order: 'weekly'
     };
 
     const result = store.set({ expected_revision: 0, runners: { agy: patch } });

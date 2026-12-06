@@ -26,7 +26,10 @@ export { formatBulkResult, messageOf };
  * @typedef {Object} LimitPatch
  * @property {'wait'|'switch'} mode
  * @property {string[]} accounts
- * @property {number|null} preempt_pct
+ * @property {number|null} preempt_pct - Legacy scalar patch.
+ * @property {number|null} preempt_5h_pct
+ * @property {number|null} preempt_weekly_pct
+ * @property {'listed'|'weekly'} candidate_order
  */
 
 /**
@@ -69,6 +72,11 @@ export const ACCOUNT_VALUE_KEYS = /** @type {const} */ ([
  * @type {ReadonlyArray<'claude'|'codex'>}
  */
 export const LIMIT_RUNNERS = ['claude', 'codex'];
+const THRESHOLD_FIELDS = /** @type {const} */ ([
+  'preempt_5h_pct',
+  'preempt_weekly_pct',
+  'preempt_pct'
+]);
 
 /** 계정 kv op. */
 export const ACCOUNTS_OP = 'set-workspace-accounts';
@@ -154,8 +162,13 @@ function sanitizedPatch(raw) {
         typeof key === 'string' && key.length > 0 && !/\s/.test(key)
     );
   }
-  if (Object.hasOwn(raw, 'preempt_pct')) {
-    patch.preempt_pct = raw.preempt_pct;
+  for (const field of THRESHOLD_FIELDS) {
+    if (Object.hasOwn(raw, field)) {
+      patch[field] = raw[field];
+    }
+  }
+  if (raw.candidate_order === 'listed' || raw.candidate_order === 'weekly') {
+    patch.candidate_order = raw.candidate_order;
   }
   return Object.keys(patch).length > 0 ? patch : null;
 }
@@ -234,8 +247,10 @@ export function planBulkAccountApply({
     const patch = patches[runner];
     return (
       !!patch &&
-      Object.hasOwn(patch, 'preempt_pct') &&
-      !isValidPreemptPct(patch.preempt_pct)
+      THRESHOLD_FIELDS.some(
+        (field) =>
+          Object.hasOwn(patch, field) && !isValidPreemptPct(patch[field])
+      )
     );
   });
   /** @type {string|null} */

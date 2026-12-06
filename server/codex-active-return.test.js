@@ -107,7 +107,9 @@ function settingsOf(accounts, extra = {}) {
     auto_switch: true,
     default_account: null,
     accounts,
-    preempt_pct: null,
+    preempt_5h_pct: null,
+    preempt_weekly_pct: null,
+    candidate_order: 'listed',
     ...extra
   };
 }
@@ -445,10 +447,71 @@ describe('active-switch settings criterion', () => {
 });
 
 describe('trigger', () => {
+  test.each([null, 80])(
+    'returns after the weekly reset with a five-hour threshold of %s',
+    async (threshold) => {
+      const harness = makeHarness({
+        accounts: [
+          account(K1, 1, 92, { windows: windowsOf(92, 80), active: true }),
+          account(K2, 2, 0, { windows: windowsOf(0, 30) })
+        ],
+        settings: defaultSettings({
+          preempt_5h_pct: threshold,
+          preempt_weekly_pct: 80
+        })
+      });
+      await harness.pass.observe(harness.state.cached);
+      const until = harness.departures.get('codex')?.until;
+      harness.state.cached = harness.state.fresh = listOf([
+        account(K1, 1, 30, { windows: windowsOf(30, 50) }),
+        account(K2, 2, 0, { windows: windowsOf(0, 30), active: true })
+      ]);
+      harness.state.now = Date.parse(RESET_7D) - 1;
+      await harness.pass.observe(harness.state.cached);
+      const before_reset = harness.switchAccount.mock.calls.slice();
+
+      harness.state.now = Date.parse(RESET_7D) + 1;
+      await harness.pass.observe(harness.state.cached);
+
+      expect({
+        until,
+        before_reset,
+        after_reset: harness.switchAccount.mock.calls
+      }).toEqual({
+        until: RESET_7D,
+        before_reset: [[2]],
+        after_reset: [[2], [1]]
+      });
+    }
+  );
+
+  test('switches at 80% weekly when the weekly window appears first', async () => {
+    const harness = makeHarness({
+      accounts: [
+        account(K1, 1, 95, { windows: windowsOf(95, 30) }),
+        account(K3, 3, 99, {
+          active: true,
+          windows: windowsOf(99, 80).reverse()
+        })
+      ],
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: null,
+        preempt_weekly_pct: 80
+      })
+    });
+
+    await harness.pass.observe(harness.state.cached);
+
+    expect(harness.switchAccount.mock.calls).toEqual([[1]]);
+  });
+
   test('switches once the active window reaches the preemptive threshold', async () => {
     const harness = makeHarness({
       accounts: [account(K1, 1, 0), account(K3, 3, 85, { active: true })],
-      settings: settingsOf([K1, K3], { preempt_pct: 80 })
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -459,7 +522,10 @@ describe('trigger', () => {
   test('names the window at the threshold in the notice', async () => {
     const harness = makeHarness({
       accounts: [account(K1, 1, 0), account(K3, 3, 85, { active: true })],
-      settings: settingsOf([K1, K3], { preempt_pct: 80 })
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -472,7 +538,10 @@ describe('trigger', () => {
   test('leaves an active account below the preemptive threshold alone', async () => {
     const harness = makeHarness({
       accounts: [account(K1, 1, 0), account(K3, 3, 79, { active: true })],
-      settings: settingsOf([K1, K3], { preempt_pct: 80 })
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -486,7 +555,10 @@ describe('trigger', () => {
         account(K1, 1, 0),
         account(K3, 3, 0, { active: true, windows: windowsOf(20, 85) })
       ],
-      settings: settingsOf([K1, K3], { preempt_pct: 80 })
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: 80,
+        preempt_weekly_pct: 80
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
@@ -500,7 +572,10 @@ describe('trigger', () => {
         account(K1, 1, 0, { windows: windowsOf(10, 60) }),
         account(K3, 3, 85, { active: true })
       ],
-      settings: settingsOf([K1, K3], { preempt_pct: 60 })
+      settings: settingsOf([K1, K3], {
+        preempt_5h_pct: 60,
+        preempt_weekly_pct: 60
+      })
     });
 
     await harness.pass.observe(harness.state.cached);
