@@ -12,8 +12,8 @@ scope:
 ## 검증된 전제
 
 - 세 실행기에서 쓰는 결과 해석기는 선행 대기 결과의 둘째 줄 이후에 담긴 등록 실패 설명을 보존한다 — server/worker/runner/session.js:150, `rg -l prerequisiteBlockerDetail server/worker/runner`.
-- 스케줄러는 등록 실패 설명을 별도로 보존한다. 이 설명이 없으면 기존 blocks 목록을 읽어 선행 대기를 판정한다 — server/worker/scheduler.js:8125, server/worker/scheduler.js:8142.
-- 실패 대화 기동 전에 더 최근 세션의 소유권을 확인하는 경로가 있다 — server/worker/scheduler.js:18885.
+- 스케줄러는 등록 실패 설명을 별도로 보존한다. 이 설명이 없으면 기존 blocks 목록을 읽어 선행 대기를 판정한다 — server/worker/scheduler.js:8139, server/worker/scheduler.js:8156.
+- 실패 대화 기동 전에 더 최근 세션의 소유권을 확인하는 경로가 있다 — server/worker/scheduler.js:18915.
 - 사례 기록에는 세 번째 시도가 기존 선행 herdr-272의 대기로 끝났고 다섯 번째 시도는 창 정리 경합으로 실패했다고 남았다 — dotfiles-2tsiy/events.jsonl의 두 시도별 session_ended·attempt_failed 조회. 기존 선행 ID만으로 쓰기 가드의 결함을 판정할 수 없다.
 - 결과 줄은 대기 의사를 나타낸다. 종료와 실제 쓰기 결과는 따로 확인한다. 설계가 필요한 선행의 대화는 대상 Bead별로 열며 사용자 답을 기다린다 — dotfiles docs/contracts/workflow-state.yaml:1341, :1557 (기준 9cf59407c098d0f5f0ac96589635a7c9506c2acc).
 
@@ -49,5 +49,5 @@ Test scope: `npx vitest run server/worker/scheduler.test.js server/worker/spec-a
 
 ## 결정 (ADR 후보)
 
-- 전제: ADR UI-0reqp — 기존 실패 행의 수정 대기와 재실행은 발견 출처와 fix_waits를 사용한다. server/worker/scheduler.js:14805 및 server/worker/resolve-session.js:1182에서 확인한 대상 판정은 일반 선행 등록 실패만 있는 경우를 제외한다.
+- 전제: ADR UI-sk2kj — 기존 실패 행의 수정 대기와 재실행은 발견 출처와 fix_waits를 사용한다. server/worker/scheduler.js:14835 및 server/worker/resolve-session.js:1182에서 확인한 대상 판정은 일반 선행 등록 실패만 있는 경우를 제외한다.
 - 없음 — 해당 실패 행의 연결·재실행 기준을 유지한다.
