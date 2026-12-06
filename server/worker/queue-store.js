@@ -229,6 +229,7 @@
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
  * @property {'stop'|'withdraw'} [hub_close_intent]
+ * @property {number|null} [background_wait_since] - First evidence of the current Claude background wait.
  * @property {SessionLaneWindow} [interactive] - The session-lane window and its
  * liveness observation; present only with `exec: 'session'`.
  * @property {string|null} resumed_from - Prior attempt_id this attempt resumes
@@ -4916,6 +4917,11 @@ export function makeAttempt(fields) {
       : {}),
     ...(fields.transport === 'hub' && fields.hub_phase
       ? { hub_phase: fields.hub_phase }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    fields.status === 'running' &&
+    typeof fields.background_wait_since === 'number'
+      ? { background_wait_since: fields.background_wait_since }
       : {}),
     ...(fields.transport === 'hub' &&
     (fields.hub_close_intent === 'stop' ||

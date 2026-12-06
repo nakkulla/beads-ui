@@ -994,6 +994,27 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('shows a pending background task on both running cards', async () => {
+    const { attempts } = rawQueue();
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...attempts,
+        'att-r1': {
+          ...attempts['att-r1'],
+          transport: 'hub',
+          background_wait_since: NOW - HOUR
+        }
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      expect(
+        mount.querySelector('.rtile[data-bead-id="R-1"] .rtile__activity-text')
+          ?.textContent
+      ).toBe('백그라운드 작업 대기 중');
+    }
+  });
+
   test('renders the same agy usage badge in both running cards', async () => {
     const raw_queue = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {
@@ -1668,6 +1689,10 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
 
   test.each([
     [
+      'background_wait_timeout',
+      '백그라운드 대기 시간 초과로 45분 뒤 창을 닫았습니다.'
+    ],
+    [
       'result_correction_failed',
       '결과 줄을 요청할 수 없어 보정을 종료했습니다.'
     ],
@@ -1684,7 +1709,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       '결과 줄을 한 번 요청했지만 응답에 없어 창을 닫았습니다.'
     ]
   ])(
-    'shows correction cause %s on both cards and in their failure details',
+    'shows hub failure cause %s on both cards and in their failure details',
     async (cause, sentence) => {
       const attempt = makeAttempt({
         attempt_id: 'correction-O-1',

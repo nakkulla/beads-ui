@@ -144,7 +144,8 @@ export const ENV_ERROR_PATTERNS = Object.freeze([
   })
 ]);
 
-export const RESULT_CORRECTION_CAUSES = new Set([
+export const HUB_TURN_FAILURE_CAUSES = new Set([
+  'background_wait_timeout',
   'result_correction_failed',
   'result_correction_unknown',
   'result_correction_timeout',
@@ -483,7 +484,7 @@ function classification(tier, cause, summary, env_group) {
 export function classifyFailure(input) {
   const summary = readSummary(input);
   const raw_cause = typeof input.cause === 'string' ? input.cause : '';
-  if (RESULT_CORRECTION_CAUSES.has(raw_cause)) {
+  if (HUB_TURN_FAILURE_CAUSES.has(raw_cause)) {
     return classification('individual', raw_cause, summary, null);
   }
 

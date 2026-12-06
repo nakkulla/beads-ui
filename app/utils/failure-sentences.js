@@ -329,6 +329,8 @@ export const FAILURE_CATEGORIES = Object.freeze({
  * @type {Readonly<Record<string, string>>}
  */
 export const EXACT_FAILURE_TEXT = Object.freeze({
+  background_wait_timeout:
+    '백그라운드 대기 시간 초과로 45분 뒤 창을 닫았습니다.',
   result_correction_failed: '결과 줄을 요청할 수 없어 보정을 종료했습니다.',
   result_correction_unknown:
     '결과 줄 요청의 전달 여부를 확인할 수 없어 보정을 종료했습니다.',

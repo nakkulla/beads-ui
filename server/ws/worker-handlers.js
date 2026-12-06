@@ -2835,7 +2835,16 @@ export function attemptsWithUsage(queue, workspace_key) {
         session_log && typeof session_log.lastActivity === 'function'
           ? session_log.lastActivity(workspace_key, attempt_id)
           : null;
-      if (activity) {
+      if (typeof attempt.background_wait_since === 'number') {
+        projected = {
+          ...projected,
+          last_activity: {
+            kind: 'status',
+            text: '백그라운드 작업 대기 중',
+            at: attempt.background_wait_since
+          }
+        };
+      } else if (activity) {
         projected = { ...projected, last_activity: activity };
       }
       const legs = attemptLegs(

@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CORRECTION_PROMPT, readClaudeTurn } from './claude-hub-turn.js';
+import {
+  CORRECTION_PROMPT,
+  answerDigest,
+  readClaudeTurn,
+  recordBackgroundStop
+} from './claude-hub-turn.js';
 import { readHubRecord } from './hub-attempt.js';
 import { terminalResultOf } from './runner/session.js';
 
@@ -16,23 +21,61 @@ function correctionDecision(input) {
     !owner?.pane_id ||
     owner.pane_id !== process.env.HERDR_PANE_ID ||
     !input.session_id ||
-    input.background_tasks?.length ||
     readHubRecord(dir, 'stop.json', attempt_id) ||
     readHubRecord(dir, 'exit.json', attempt_id)
   ) {
     return;
   }
-  const turn = readClaudeTurn(input.transcript_path, {
+  const binding = {
     dir,
     attempt_id,
     session_id: input.session_id
-  });
+  };
+  let turn = readClaudeTurn(input.transcript_path, binding);
   const reply = turn?.answer;
+  const text = input.last_assistant_message?.trim();
+  if (turn?.active && Array.isArray(input.background_tasks)) {
+    const resumed_tasks = turn.resumed_task_ids;
+    const ids = input.background_tasks
+      .filter(
+        (/** @type {any} */ task) =>
+          task?.status === 'running' &&
+          typeof task.id === 'string' &&
+          (!resumed_tasks || resumed_tasks.includes(task.id))
+      )
+      .map((/** @type {any} */ task) => task.id);
+    if (
+      ids.length ||
+      (turn.background_since !== null &&
+        text &&
+        (reply?.text.trim() !== text ||
+          (reply && reply.end > turn.evidence_end)))
+    ) {
+      recordBackgroundStop(dir, {
+        attempt_id,
+        session_id: input.session_id,
+        end: reply && reply.text.trim() === text ? reply.end : null,
+        offset: turn.offset,
+        digest: text ? answerDigest(text) : '',
+        at: Date.now(),
+        ids
+      });
+      if (ids.length) {
+        return;
+      }
+      turn = readClaudeTurn(input.transcript_path, binding);
+    }
+  }
   if (
     !reply ||
+    !turn ||
+    !turn.active ||
+    turn.answer?.end !== reply.end ||
+    turn.background_since !== null ||
+    (turn.pending_launch && !Array.isArray(input.background_tasks)) ||
     turn.reservation ||
     turn.provider_error ||
-    reply.text.trim() !== input.last_assistant_message?.trim() ||
+    reply.text.trim() !== text ||
     terminalResultOf(reply.text)
   ) {
     return;

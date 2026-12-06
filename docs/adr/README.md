@@ -6,6 +6,7 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
+| UI-l7is8 | [자동 Claude 창의 백그라운드 작업 대기](UI-l7is8-claude-hub-background-wait.md) | 2026-12-06 | 자동 Claude 창은 백그라운드 작업을 같은 시도에서 기다리고 연속 대기 45분에 별도 사유로 닫는다 |
 | UI-0reqp | [자동 Claude 허브 결과 줄 보정과 시도 귀속 복구](UI-0reqp-claude-hub-result-correction-recovery.md) | 2026-12-06 | 자동 Claude 허브는 현재 작업 턴의 결과 줄 누락을 같은 창에서 한 번 보정하고 확인된 보정 실패는 개별 실패로 복구한다 |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
 | UI-4ki7g | [활성 계정 자동 전환의 agy 허용 순서·모델 근거와 복귀](UI-4ki7g-agy-active-account-allowlist-model-evidence.md) | 2026-12-05 | agy 자동 전환은 서버 전체에서 허용한 순서와 계정별 CLI의 모델 관측을 함께 적용하며, 계정을 바꾼 뒤 같은 모델과 사용량을 확인한다. 기본 계정 복귀는 기록된 자동 이동에서만 일어난다 |
