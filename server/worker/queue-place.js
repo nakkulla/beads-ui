@@ -152,6 +152,39 @@ function placementEvidence(issue) {
 }
 
 /**
+ * Journal only the incoming bead's in-lane relations from the admission read.
+ * The display cache may still be filling, especially on the first replay.
+ *
+ * @param {Queue} queue
+ * @param {string} lane
+ * @param {string} bead_id
+ * @param {string[]} blockers
+ * @param {unknown} dependents
+ */
+function followupLaneEdges(queue, lane, bead_id, blockers, dependents) {
+  const entries = queue.serial_lanes.find((row) => row.id === lane)?.entries;
+  if (!entries?.length) {
+    return [];
+  }
+  const members = new Set(entries.map((row) => row.bead_id));
+  const edges = blockers
+    .filter((id) => members.has(id))
+    .map((blocker) => ({ blocker, blockee: bead_id }));
+  /** @type {Set<string>} */
+  const blockees = new Set();
+  for (const edge of Array.isArray(dependents) ? dependents : []) {
+    const id = edge?.issue_id || edge?.id;
+    if ((edge?.dependency_type || edge?.type) === 'blocks' && members.has(id)) {
+      blockees.add(id);
+    }
+  }
+  for (const blockee of blockees) {
+    edges.push({ blocker: bead_id, blockee });
+  }
+  return edges;
+}
+
+/**
  * @param {string} workspace
  * @param {FollowupRequest} request
  * @param {ReturnType<typeof queueStore>} store
@@ -246,10 +279,16 @@ async function finishFollowup(
         prerequisite_state = 'unknown';
         break;
       }
+      if (['closed', 'resolved'].includes(issue.status)) {
+        continue;
+      }
+      const route = issue.metadata?.route;
       if (
-        !issue.metadata?.route ||
-        (issue.metadata.route === 'spec_backed' &&
-          resolveSpecEvidence(issue).evidence !== 'published')
+        route !== 'quick_fix' &&
+        !(
+          ['spec_backed', 'full_plan'].includes(route) &&
+          resolveSpecEvidence(issue).evidence === 'published'
+        )
       ) {
         prerequisite_state = 'changed';
         break;
@@ -302,7 +341,13 @@ async function finishFollowup(
     index,
     expected_revision: queue.revision,
     followup_generation: request.accepted_revision,
-    blocks_edges: laneBlocksEdges(workspace, queue, lane, bead_id)
+    blocks_edges: followupLaneEdges(
+      queue,
+      lane,
+      bead_id,
+      evidence.blockers,
+      issue.dependents
+    )
   });
   if (result.ok) {
     if (result.queue.followup_requests[bead_id]?.state === 'consumed') {
@@ -512,7 +557,13 @@ export async function placeBeadInQueue(
         ...evidence,
         prior_attempt_ids,
         lane,
-        blocks_edges: laneBlocksEdges(workspace_key, queue, lane, bead_id)
+        blocks_edges: followupLaneEdges(
+          queue,
+          lane,
+          bead_id,
+          evidence.blockers,
+          admission.issue.dependents
+        )
       });
       if (!result.ok) {
         return {

@@ -18,8 +18,7 @@ vi.mock('../bd.js', async (importOriginal) => ({
 }));
 vi.mock('../ws/worker-handlers.js', async (importOriginal) => ({
   ...(await importOriginal()),
-  fanout: () => {},
-  laneBlocksEdges: () => []
+  fanout: () => {}
 }));
 
 /** @type {string} */
@@ -68,11 +67,23 @@ function seedParent(source_workspace = workspace) {
   });
 }
 
-async function submit() {
+/** @param {string} bead_id */
+function queueInSerialLane(bead_id) {
+  const store = getWorkerRuntime().queueStore;
+  store.place(workspace, {
+    bead_id,
+    lane: 's1',
+    expected_revision: store.snapshot(workspace).revision
+  });
+}
+
+/** @param {number} [index] */
+async function submit(index) {
   const body = {
     root_dir: workspace,
     bead_id: 'UI-child',
     lane: 's1',
+    index,
     expected_revision:
       getWorkerRuntime().queueStore.snapshot(workspace).revision
   };
@@ -138,32 +149,124 @@ test('admits a separated prerequisite with the same HTTP body', async () => {
   });
 });
 
-test('requires a fresh decision when replay discovers an unpublished prerequisite', async () => {
+test.each(['spec_backed', 'full_plan', 'unknown'])(
+  'requires a fresh decision when replay discovers an unpublished %s prerequisite',
+  async (route) => {
+    seedParent();
+    show
+      .mockResolvedValueOnce({ ok: true, data: followup })
+      .mockResolvedValueOnce({ ok: false });
+    const interrupted = await submit();
+    show.mockImplementation(async (_family, args) => ({
+      ok: true,
+      data:
+        args[1] === 'UI-child'
+          ? followup
+          : {
+              id: 'UI-blocker',
+              status: 'open',
+              metadata: { route }
+            }
+    }));
+
+    await recoverSubmittedPlacements(workspace);
+
+    expect(interrupted.applied).toBe(false);
+    expect(getWorkerRuntime().queueStore.snapshot(workspace)).toMatchObject({
+      followup_requests: { 'UI-child': { state: 'changed' } },
+      serial_lanes: [{ entries: [] }]
+    });
+  }
+);
+
+test('recovers the submitted serial placement with a cold title cache', async () => {
   seedParent();
+  queueInSerialLane('UI-blocker');
+  const { titleCache, queueStore } = getWorkerRuntime();
+  const blocker = {
+    id: 'UI-blocker',
+    title: 'Prerequisite',
+    status: 'open',
+    metadata: { route: 'quick_fix' }
+  };
+  titleCache.refreshFromIssue(workspace, blocker);
+  titleCache.refreshFromIssue(workspace, { ...followup, title: 'Follow-up' });
   show
     .mockResolvedValueOnce({ ok: true, data: followup })
     .mockResolvedValueOnce({ ok: false });
-  const interrupted = await submit();
+  await submit();
+  const saved = queueStore.snapshot(workspace).followup_requests['UI-child'];
+  __resetWorkerRuntimeForTest();
   show.mockImplementation(async (_family, args) => ({
     ok: true,
-    data:
-      args[1] === 'UI-child'
-        ? followup
-        : {
-            id: 'UI-blocker',
-            status: 'open',
-            metadata: { route: 'spec_backed' }
-          }
+    data: args[1] === blocker.id ? blocker : followup
   }));
 
   await recoverSubmittedPlacements(workspace);
 
-  expect(interrupted.applied).toBe(false);
+  expect(saved.state).toBe('pending');
+  expect(JSON.parse(saved.premises).edges).toEqual([
+    ['UI-blocker', 'UI-child']
+  ]);
   expect(getWorkerRuntime().queueStore.snapshot(workspace)).toMatchObject({
-    followup_requests: { 'UI-child': { state: 'changed' } },
-    serial_lanes: [{ entries: [] }]
+    followup_requests: { 'UI-child': { state: 'consumed' } },
+    serial_lanes: [
+      { entries: [{ bead_id: 'UI-blocker' }, { bead_id: 'UI-child' }] }
+    ]
   });
 });
+
+test('applies a synchronous serial placement while the title cache fills', async () => {
+  seedParent();
+  queueInSerialLane('UI-blocker');
+  queueInSerialLane('UI-dependent');
+  const { titleCache, queueStore } = getWorkerRuntime();
+  const child = {
+    ...followup,
+    title: 'Follow-up',
+    dependents: [{ id: 'UI-dependent', dependency_type: 'blocks' }]
+  };
+  show.mockImplementation(async (_family, args) => {
+    if (args[1] !== child.id) {
+      return { ok: true, data: { id: args[1], title: 'Lane member' } };
+    }
+    if (queueStore.snapshot(workspace).followup_requests[child.id]) {
+      titleCache.refreshFromIssue(workspace, child);
+    }
+    return { ok: true, data: child };
+  });
+
+  const response = await submit(0);
+
+  expect(response).toMatchObject({ applied: true, lane: 's1', index: 1 });
+  const request = queueStore.snapshot(workspace).followup_requests[child.id];
+  expect(JSON.parse(request.premises).edges).toEqual([
+    ['UI-blocker', 'UI-child'],
+    ['UI-child', 'UI-dependent']
+  ]);
+});
+
+test.each(['closed', 'resolved'])(
+  'recovers past a %s prerequisite without a route',
+  async (status) => {
+    seedParent();
+    show
+      .mockResolvedValueOnce({ ok: true, data: followup })
+      .mockResolvedValueOnce({ ok: false });
+    await submit();
+    show.mockImplementation(async (_family, args) => ({
+      ok: true,
+      data: args[1] === followup.id ? followup : { id: 'UI-blocker', status }
+    }));
+
+    await recoverSubmittedPlacements(workspace);
+
+    expect(getWorkerRuntime().queueStore.snapshot(workspace)).toMatchObject({
+      followup_requests: { 'UI-child': { state: 'consumed' } },
+      serial_lanes: [{ entries: [{ bead_id: 'UI-child' }] }]
+    });
+  }
+);
 
 test('keeps a source attempt in another workspace out of the local journal', async () => {
   seedParent(path.join(workspace, 'foreign'));
