@@ -12,7 +12,7 @@
  *     original session's runtime, so this is never read for one.
  *   - `<runner>_model` / `<runner>_effort`: flags appended to every
  *     conversation launch of that runtime; unset means "따름" — no flag.
- *     agy has `agy_model` only: its effort is part of the model id.
+ *     agy effort is independent of its model id.
  *
  * Deliberately NOT a `workflow_session_defaults` key: that table is the
  * contract's registered vocabulary and the dotfiles skills never read these.
@@ -32,12 +32,10 @@
  * @property {string|null} codex_model
  * @property {string|null} codex_effort
  * @property {string|null} [agy_model]
- * @property {string|null} [conflict_claude_model]
- * @property {string|null} [conflict_claude_effort]
- * @property {string|null} [conflict_codex_model]
- * @property {string|null} [conflict_codex_effort]
+ * @property {string|null} [agy_effort]
+ * @property {string|null} [codex_speed]
  * @typedef {Object} ConversationSettingFieldWire
- * @property {'boolean'|'choice'|'model'|'effort'} kind
+ * @property {'boolean'|'choice'|'model'|'effort'|'speed'} kind
  * @property {boolean|string|null} default
  * @property {string[]} [choices]
  * @property {ConversationRunner} [runner]
@@ -49,7 +47,7 @@
  * @typedef {'conflict'|'invalid_value'} ConversationSettingsErrorCode
  * @typedef {{ ok: true, snapshot: ConversationSettingsSnapshot }
  *   | { ok: false, code: ConversationSettingsErrorCode, key?: string, message: string, snapshot: ConversationSettingsSnapshot }} ConversationSettingsSetResult
- * @typedef {{ runners: Record<string, { models: Record<string, { id: string, efforts?: string[] }>, efforts: string[] }> }} CatalogLike
+ * @typedef {{ runners: Record<string, { models: Record<string, { id: string, efforts?: string[], speed_tiers?: string[] }>, efforts: string[] }> }} CatalogLike
  */
 import nodeFs from 'node:fs';
 import path from 'node:path';
@@ -82,10 +80,8 @@ export const CONVERSATION_SETTINGS_FIELDS = Object.freeze({
   codex_model: { kind: 'model', runner: 'codex', default: null },
   codex_effort: { kind: 'effort', runner: 'codex', default: null },
   agy_model: { kind: 'model', runner: 'agy', default: null },
-  conflict_claude_model: { kind: 'model', runner: 'claude', default: null },
-  conflict_claude_effort: { kind: 'effort', runner: 'claude', default: null },
-  conflict_codex_model: { kind: 'model', runner: 'codex', default: null },
-  conflict_codex_effort: { kind: 'effort', runner: 'codex', default: null }
+  agy_effort: { kind: 'effort', runner: 'agy', default: null },
+  codex_speed: { kind: 'speed', runner: 'codex', default: null }
 });
 
 /**
@@ -168,6 +164,21 @@ function pairedModel(key, overrides) {
  */
 function choicesOf(key, catalog, overrides) {
   const field = CONVERSATION_SETTINGS_FIELDS[key];
+  if (key === 'agy_effort') {
+    return ['low', 'medium', 'high', 'xhigh', 'max'];
+  }
+  if (key === 'codex_speed') {
+    const models = catalog.runners.codex?.models ?? {};
+    const model = overrides.codex_model;
+    return typeof model === 'string'
+      ? (models[model]?.speed_tiers ?? ['default'])
+      : [
+          ...new Set([
+            'default',
+            ...Object.values(models).flatMap((entry) => entry.speed_tiers ?? [])
+          ])
+        ];
+  }
   if (field.kind === 'choice') {
     return [...FRESH_RUNTIMES];
   }
@@ -185,17 +196,18 @@ function choicesOf(key, catalog, overrides) {
 }
 
 /**
- * Whether a key names an effort field.
+ * Whether the field must be checked after its runner's model.
  *
  * @param {string} key
  * @returns {boolean}
  */
-function isEffortKey(key) {
+function isModelDependentKey(key) {
   return (
-    Object.hasOwn(CONVERSATION_SETTINGS_FIELDS, key) &&
-    CONVERSATION_SETTINGS_FIELDS[
-      /** @type {keyof ConversationSettingValues} */ (key)
-    ].kind === 'effort'
+    (Object.hasOwn(CONVERSATION_SETTINGS_FIELDS, key) &&
+      CONVERSATION_SETTINGS_FIELDS[
+        /** @type {keyof ConversationSettingValues} */ (key)
+      ].kind === 'effort') ||
+    key === 'codex_speed'
   );
 }
 
@@ -216,7 +228,7 @@ function checkValue(key, value, catalog, overrides) {
   const choices = /** @type {string[]} */ (choicesOf(key, catalog, overrides));
   // Until the first `agy models` read the agy list is empty; a stored id
   // spelled as one is kept rather than dropped by every later write.
-  if (field.runner === 'agy' && choices.length === 0 && isAgyModelId(value)) {
+  if (key === 'agy_model' && choices.length === 0 && isAgyModelId(value)) {
     return null;
   }
   if (typeof value !== 'string' || !choices.includes(value)) {
@@ -264,16 +276,17 @@ function configAutoLaunch() {
  * adds nothing.
  *
  * @param {string} runner
- * @param {Pick<ConversationSettingValues, 'claude_model'|'claude_effort'|'codex_model'|'codex_effort'|'agy_model'>} values
+ * @param {Pick<ConversationSettingValues, 'claude_model'|'claude_effort'|'codex_model'|'codex_effort'|'agy_model'|'agy_effort'|'codex_speed'>} values
  * @param {CatalogLike|null} [catalog]
  * @returns {string[]}
  */
 export function conversationLaunchFlags(runner, values, catalog = null) {
   if (runner === 'agy') {
     const model = values.agy_model;
-    return typeof model === 'string' && model.length > 0
-      ? ['--model', model]
-      : [];
+    return [
+      ...(model ? ['--model', model] : []),
+      ...(values.agy_effort ? ['--effort', values.agy_effort] : [])
+    ];
   }
   if (runner !== 'claude' && runner !== 'codex') {
     return [];
@@ -294,6 +307,9 @@ export function conversationLaunchFlags(runner, values, catalog = null) {
         ? ['--effort', effort]
         : ['-c', `model_reasoning_effort=${effort}`])
     );
+  }
+  if (runner === 'codex' && values.codex_speed) {
+    flags.push('-c', `service_tier="${values.codex_speed}"`);
   }
   return flags;
 }
@@ -392,7 +408,8 @@ export function createConversationSettingsStore(options = {}) {
     // An effort is checked against the model already accepted, so efforts go
     // last whatever the file's key order.
     const entries = Object.entries(parsed.overrides).sort(
-      ([a], [b]) => Number(isEffortKey(a)) - Number(isEffortKey(b))
+      ([a], [b]) =>
+        Number(isModelDependentKey(a)) - Number(isModelDependentKey(b))
     );
     for (const [key, value] of entries) {
       const reason = Object.hasOwn(CONVERSATION_SETTINGS_FIELDS, key)
@@ -438,10 +455,8 @@ export function createConversationSettingsStore(options = {}) {
       codex_model: overrides.codex_model ?? null,
       codex_effort: overrides.codex_effort ?? null,
       agy_model: overrides.agy_model ?? null,
-      conflict_claude_model: overrides.conflict_claude_model ?? null,
-      conflict_claude_effort: overrides.conflict_claude_effort ?? null,
-      conflict_codex_model: overrides.conflict_codex_model ?? null,
-      conflict_codex_effort: overrides.conflict_codex_effort ?? null
+      agy_effort: overrides.agy_effort ?? null,
+      codex_speed: overrides.codex_speed ?? null
     };
   }
 
@@ -536,6 +551,19 @@ export function createConversationSettingsStore(options = {}) {
      */
     set(input) {
       const state = ensureLoaded();
+      if (
+        isRecord(input.values) &&
+        Object.keys(input.values).some((key) =>
+          /^conflict_(claude|codex)_(model|effort)$/.test(key)
+        )
+      ) {
+        return {
+          ok: false,
+          code: 'invalid_value',
+          message: '충돌 전용 설정이 폐기되었습니다. 창을 새로고침하세요.',
+          snapshot: snapshot()
+        };
+      }
       if (input.expected_revision !== state.revision) {
         return {
           ok: false,
@@ -556,16 +584,22 @@ export function createConversationSettingsStore(options = {}) {
       /** @type {Record<string, unknown>} */
       const next = { ...state.overrides };
       for (const [key, value] of Object.entries(input.values)) {
-        const reason = Object.hasOwn(CONVERSATION_SETTINGS_FIELDS, key)
-          ? value === null || isEffortKey(key)
-            ? null
-            : checkValue(
-                /** @type {keyof ConversationSettingValues} */ (key),
-                value,
-                current_catalog,
-                next
-              )
-          : '알 수 없는 키입니다';
+        const reason =
+          key === 'agy_model' &&
+          value !== null &&
+          value !== state.overrides.agy_model &&
+          modelChoices(current_catalog, 'agy').length === 0
+            ? 'agy 모델 목록을 기다려 주세요'
+            : Object.hasOwn(CONVERSATION_SETTINGS_FIELDS, key)
+              ? value === null || isModelDependentKey(key)
+                ? null
+                : checkValue(
+                    /** @type {keyof ConversationSettingValues} */ (key),
+                    value,
+                    current_catalog,
+                    next
+                  )
+              : '알 수 없는 키입니다';
         if (reason) {
           return {
             ok: false,
@@ -584,7 +618,7 @@ export function createConversationSettingsStore(options = {}) {
       // Every stored effort — sent now or kept — must pair with the model it
       // will launch with after this request.
       for (const key of Object.keys(next)) {
-        if (!isEffortKey(key)) {
+        if (!isModelDependentKey(key)) {
           continue;
         }
         const reason = checkValue(
@@ -647,56 +681,28 @@ export function getConversationSettings() {
 }
 
 /**
- * Resolve conflict-only overrides against the model this launch really runs.
- * agy has no conflict overrides, so an agy launch keeps `base`.
- *
  * @param {string} runner
- * @param {{ model: string|null, effort: string|null, speed: string }} base
- * @param {ConversationSettingValues} [values]
- * @param {import('./worker/runner-catalog.js').ResolvedCatalog} [catalog]
+ * @param {ConversationSettingValues} values
  */
-export function conflictLaunchSettings(
-  runner,
-  base,
-  values = getConversationSettings(),
-  catalog = runtimeCatalog()
-) {
-  if (runner !== 'claude' && runner !== 'codex') {
-    return base;
+export function freshLaunchSettings(runner, values) {
+  if (runner === 'agy') {
+    return {
+      model: values.agy_model ?? null,
+      effort: values.agy_effort ?? null,
+      speed: 'default'
+    };
   }
-  const model =
-    runner === 'claude'
-      ? values.conflict_claude_model
-      : values.conflict_codex_model;
-  const effort =
-    runner === 'claude'
-      ? values.conflict_claude_effort
-      : values.conflict_codex_effort;
-  if (!model && !effort) {
-    return base;
-  }
-  const launch_model = model || base.model;
-  const models = catalog.runners[runner]?.models || {};
-  const model_key =
-    launch_model &&
-    (Object.hasOwn(models, launch_model)
-      ? launch_model
-      : Object.keys(models).find((key) => models[key].id === launch_model));
-  const entry = model_key ? models[model_key] : null;
-  const allowed = entry ? effortChoices(catalog, runner, model_key) : [];
-  return {
-    model: launch_model,
-    effort:
-      effort && allowed.includes(effort)
-        ? effort
-        : model && base.effort && !allowed.includes(base.effort)
-          ? null
-          : base.effort,
-    speed:
-      model && !(entry?.speed_tiers || ['default']).includes(base.speed)
-        ? 'default'
-        : base.speed
-  };
+  return runner === 'codex'
+    ? {
+        model: values.codex_model,
+        effort: values.codex_effort,
+        speed: values.codex_speed ?? 'default'
+      }
+    : {
+        model: values.claude_model,
+        effort: values.claude_effort,
+        speed: 'default'
+      };
 }
 
 /**

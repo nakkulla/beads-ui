@@ -10030,6 +10030,20 @@ button.detail-session__leg:focus-visible {
   font-weight: 600;
 }
 
+.settings-session__runner {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, calc(var(--sp-20) * 7)), 1fr)
+  );
+  gap: var(--sp-8);
+  margin-block: var(--sp-8);
+}
+
+.settings-session__runner select {
+  max-width: 100%;
+}
+
 .settings-timing__row + .settings-timing__row {
   margin-top: var(--sp-6);
 }

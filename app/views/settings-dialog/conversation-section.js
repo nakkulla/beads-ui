@@ -30,9 +30,6 @@ export const CONVERSATION_CONFLICT_TOAST =
 /** The option label of a conversation model or effort left to the CLI's own default. */
 export const FOLLOW_LABEL = 'CLI 기본값';
 
-/** The option label of a conflict model or effort left to the session or execution settings. */
-export const CONFLICT_FOLLOW_LABEL = '원래 세션·실행 설정';
-
 /** The fresh-runtime option labels. */
 const RUNTIME_LABELS = /** @type {Record<string, string>} */ ({
   inherit: '원래 세션 따름',
@@ -58,39 +55,15 @@ export const CONVERSATION_ROWS = [
     label: '새 세션 런타임',
     note: '새 세션으로 여는 대화에만 씁니다. 원래 세션을 이어 쓰거나 fork하는 대화는 원래 세션의 런타임으로 엽니다.'
   },
-  {
-    key: 'claude_model',
-    label: 'Claude 모델',
-    lead: '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex·agy 값을 모두 둡니다.'
-  },
+  { key: 'claude_model', label: 'Claude 모델' },
   { key: 'claude_effort', label: 'Claude effort' },
+  { key: 'claude_speed', label: 'Claude 속도' },
   { key: 'codex_model', label: 'Codex 모델' },
-  {
-    key: 'codex_effort',
-    label: 'Codex effort',
-    note: '모델·effort는 그 런타임으로 여는 모든 대화(클릭·자동, 멈춤·실패·외부 작업 완료)에 붙습니다. CLI 기본값이면 플래그를 붙이지 않습니다.'
-  },
-  {
-    key: 'agy_model',
-    label: 'agy 모델',
-    note: '새 세션 런타임이 agy일 때 씁니다. agy는 effort가 모델 id 안에 있어 effort 칸이 없습니다.'
-  }
-];
-
-/**
- * Conflict settings share the same snapshot and revision as conversations.
- *
- * @type {ReadonlyArray<{ key: string, label: string, note?: string, lead?: string }>}
- */
-export const CONFLICT_ROWS = [
-  { key: 'conflict_claude_model', label: 'Claude 모델' },
-  { key: 'conflict_claude_effort', label: 'Claude effort' },
-  { key: 'conflict_codex_model', label: 'Codex 모델' },
-  {
-    key: 'conflict_codex_effort',
-    label: 'Codex effort',
-    note: 'PR 충돌을 해소할 때 씁니다. 원래 세션·실행 설정이면 원래 세션의 값이나 실행 설정을 따릅니다.'
-  }
+  { key: 'codex_effort', label: 'Codex effort' },
+  { key: 'codex_speed', label: 'Codex 속도' },
+  { key: 'agy_model', label: 'agy 모델' },
+  { key: 'agy_effort', label: 'agy effort' },
+  { key: 'agy_speed', label: 'agy 속도' }
 ];
 
 /**
@@ -161,7 +134,7 @@ export function createConversationSection(host, options) {
     try {
       const res = await options.transport('conversation-settings-get', {});
       adopt(res?.snapshot);
-      error = '';
+      error = state ? '' : '대화 세션 설정을 읽을 수 없습니다';
     } catch (err) {
       error = `대화 세션 설정 읽기 실패: ${errorText(err)}`;
     } finally {
@@ -249,6 +222,9 @@ export function createConversationSection(host, options) {
    */
   function rowTemplate(current, row, follow_label) {
     const field = current.fields[row.key];
+    if (row.key === 'claude_speed' || row.key === 'agy_speed') {
+      return html`<div class="settings-timing__row">${row.label} –</div>`;
+    }
     if (!field) {
       return '';
     }
@@ -275,7 +251,8 @@ export function createConversationSection(host, options) {
               class="ui-select"
               aria-label=${row.label}
               .value=${live(String(value ?? ''))}
-              ?disabled=${busy}
+              ?disabled=${busy ||
+              (row.key === 'agy_model' && !field.choices?.length)}
               @change=${(/** @type {Event} */ ev) => {
                 const next = /** @type {HTMLSelectElement} */ (ev.target).value;
                 void submit(
@@ -323,9 +300,14 @@ export function createConversationSection(host, options) {
               </button>`
             : ''}
         </div>
-        ${row.note
-          ? html`<p class="settings-dialog__hint-block">${row.note}</p>`
-          : ''}
+        ${row.key === 'auto_launch'
+          ? html`<details>
+              <summary>언제 열리나요?</summary>
+              <p class="settings-dialog__hint-block">${row.note}</p>
+            </details>`
+          : row.note
+            ? html`<p class="settings-dialog__hint-block">${row.note}</p>`
+            : ''}
       </div>`;
   }
 
@@ -335,15 +317,14 @@ export function createConversationSection(host, options) {
     }
     if (!state) {
       render(
-        error
-          ? html`<section
-              class="settings-dialog__group"
-              data-group="conversation"
-            >
-              <div class="settings-dialog__group-title">대화 세션</div>
-              <p class="settings-chips__error">${error}</p>
-            </section>`
-          : html``,
+        html`<section class="settings-dialog__group" data-group="conversation">
+          <div class="settings-dialog__group-title">
+            Worker가 막혔을 때 여는 대화
+          </div>
+          ${error
+            ? html`<p class="settings-chips__error">${error}</p>`
+            : html`<p class="settings-dialog__hint-block">불러오는 중…</p>`}
+        </section>`,
         host
       );
       void load();
@@ -352,20 +333,22 @@ export function createConversationSection(host, options) {
     const current = state;
     render(
       html`<section class="settings-dialog__group" data-group="conversation">
-          <div class="settings-dialog__group-title">대화 세션</div>
-          ${CONVERSATION_ROWS.map((row) =>
-            rowTemplate(current, row, FOLLOW_LABEL)
-          )}
-          ${error ? html`<p class="settings-chips__error">${error}</p>` : ''}
-        </section>
-        ${CONFLICT_ROWS.some((row) => current.fields[row.key])
-          ? html`<section class="settings-dialog__group" data-group="conflict">
-              <div class="settings-dialog__group-title">충돌 해소 세션</div>
-              ${CONFLICT_ROWS.map((row) =>
-                rowTemplate(current, row, CONFLICT_FOLLOW_LABEL)
-              )}
-            </section>`
-          : ''}`,
+        <div class="settings-dialog__group-title">
+          Worker가 막혔을 때 여는 대화
+        </div>
+        ${CONVERSATION_ROWS.slice(0, 2).map((row) =>
+          rowTemplate(current, row, FOLLOW_LABEL)
+        )}
+        ${['claude', 'codex', 'agy'].map(
+          (runner) =>
+            html`<div class="settings-session__runner">
+              ${CONVERSATION_ROWS.filter((row) =>
+                row.key.startsWith(runner + '_')
+              ).map((row) => rowTemplate(current, row, FOLLOW_LABEL))}
+            </div>`
+        )}
+        ${error ? html`<p class="settings-chips__error">${error}</p>` : ''}
+      </section>`,
       host
     );
   }

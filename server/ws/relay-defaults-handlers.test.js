@@ -6,7 +6,10 @@ vi.mock('../relay-defaults.js', () => ({ relayDefaults: vi.fn() }));
 vi.mock('../worker/runner/index.js', async (importOriginal) => ({
   ...(await importOriginal()),
   runtimeCatalog: () => ({
-    runners: { codex: { models: { sol: { id: 'gpt-6.1-sol' } } } }
+    runners: {
+      agy: { models: { 'gemini-4-neon-high': { id: 'gemini-4-neon-high' } } },
+      codex: { models: { sol: { id: 'gpt-6.1-sol' } } }
+    }
   })
 }));
 
@@ -43,6 +46,7 @@ describe('relay defaults WebSocket dispatch', () => {
         payload: {
           ok: true,
           snapshot: { revision: 4 },
+          agy_models: { 'gemini-4-neon-high': { id: 'gemini-4-neon-high' } },
           codex_models: { sol: { id: 'gpt-6.1-sol' } }
         }
       });

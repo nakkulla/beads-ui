@@ -16,11 +16,13 @@ export async function handleRelayDefaults(ws, req) {
       ? /** @type {any} */ (req.payload ?? {})
       : null
   );
+  const { runners } = runtimeCatalog();
   ws.send(
     JSON.stringify(
       makeOk(req, {
         ...result,
-        codex_models: runtimeCatalog().runners.codex.models
+        codex_models: runners.codex.models,
+        agy_models: runners.agy?.models ?? {}
       })
     )
   );

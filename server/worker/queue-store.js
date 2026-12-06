@@ -282,6 +282,7 @@
  * @property {{ mismatch: Record<string, unknown>, continuation: null }|null} continuation_action -
  * Durable action-required descriptor when a background relaunch cannot choose
  * across runners. Null on ordinary attempts.
+ * @property {string} [conflict_fallback_reason] - Reason the resolver opened a fresh session.
  * @property {boolean} conflict_resolution - Whether this attempt was dispatched
  * to RESOLVE a PR conflict (worker-phase2 §6). It is the single input that
  * relaxes the session-side base-into-branch `git merge` guard, so it is
@@ -5143,6 +5144,9 @@ export function makeAttempt(fields) {
         : null,
     ...(typeof fields.bead_session_ref === 'string'
       ? { bead_session_ref: fields.bead_session_ref }
+      : {}),
+    ...(typeof fields.conflict_fallback_reason === 'string'
+      ? { conflict_fallback_reason: fields.conflict_fallback_reason }
       : {}),
     conflict_resolution: fields.conflict_resolution === true,
     ...(fields.verify_repair === true

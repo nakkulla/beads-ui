@@ -63,9 +63,11 @@ import { laneMismatchOf, laneOfRoute } from '../../app/utils/quickfix-lane.js';
 import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
 import { createTranscriptReducer } from '../../app/utils/transcript-lines.js';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
+import { runShell } from '../bd.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION } from '../config.js';
 import {
-  conflictLaunchSettings,
+  freshConversationRuntime,
+  freshLaunchSettings,
   getConversationSettings
 } from '../conversation-settings.js';
 import { normalizeProviderLimitPolicyEntry } from '../limit-policy-settings.js';
@@ -129,7 +131,10 @@ import {
 } from './exec-enums.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { externalWaitCompletionPrompt } from './external-wait/completion-prompt.js';
-import { createExternalWaitSessionResume } from './external-wait/session-resume.js';
+import {
+  createExternalWaitSessionResume,
+  createOwnerLiveness
+} from './external-wait/session-resume.js';
 import { resumeBlocked } from './external-wait/store.js';
 import {
   ATTEMPT_FAILURE_RESUME_MAX,
@@ -172,6 +177,7 @@ import {
   readLastAssistantMessage as defaultReadLastAssistantMessage,
   parseConversationResult
 } from './interactive-progress.js';
+import { resolvePrRef } from './pr-poller.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
 import { providerTargetScope } from './provider-holds.js';
@@ -1863,6 +1869,12 @@ export function createScheduler(deps) {
   const conditionWait =
     deps.conditionWaitPolicy || (() => conditionWaitPolicy());
   const fs = deps.fs || nodeFs;
+  const conflictOwnerLiveness = createOwnerLiveness({
+    fs: nodeFs,
+    sessionsDir: path.join(deps.homeDir || os.homedir(), '.claude', 'sessions'),
+    run: (argv, options) => runShell(argv[0], argv.slice(1), options),
+    log
+  });
   const guardHook = deps.guardHook || default_guard_hook;
   const interactiveTmuxSession =
     deps.interactiveTmuxSession || (() => DEFAULT_INQUIRY_TMUX_SESSION);
@@ -8922,6 +8934,19 @@ export function createScheduler(deps) {
           // fresh substitute below is the ORDINARY resume's promise, and this
           // child was launched on the opposite one.
           if (
+            failed_record.conflict_resolution &&
+            !failed_record.verify_repair
+          ) {
+            await dispatchExternalConflict(
+              workspace,
+              bead_id,
+              failed_record.target_base,
+              null,
+              {},
+              null,
+              { source: failed_record, retry: true }
+            );
+          } else if (
             !fallback_used &&
             !strict_preserved &&
             !failed_record.forked_from_session_id &&
@@ -19760,6 +19785,7 @@ export function createScheduler(deps) {
    *   model: string|null,
    *   effort: string|null,
    *   speed: string,
+   *   cli_default_speed?: boolean,
    *   accounts: { claude: string|null, codex: string|null },
    *   account_sources?: AccountSources,
    *   preempt?: { from: string, to: string, window: string, pct: number, held?: boolean },
@@ -19881,6 +19907,8 @@ export function createScheduler(deps) {
       model: model ?? undefined,
       effort: effort ?? undefined,
       speed,
+      launch_kind: input.launch_kind,
+      cli_default_speed: input.cli_default_speed,
       fast_track: true,
       // The base wiring (worker-base-scope-alignment §3): `launchSession`
       // already destructured `repo`/`target_base`/`base_oid`, but the settings
@@ -23593,11 +23621,14 @@ export function createScheduler(deps) {
     /** @type {any|null} */
     let source = null;
     let source_at = -1;
+    const pr = resolvePrRef(q, bead_id);
     for (const a of Object.values(q.attempts || {})) {
-      if (!isImplementationSource(a) || a.bead_id !== bead_id) {
-        continue;
-      }
-      if (typeof a.session_id !== 'string' || a.session_id.length === 0) {
+      if (
+        !isImplementationSource(a) ||
+        a.conflict_resolution ||
+        a.bead_id !== bead_id ||
+        (pr && a.verify_result?.pr_url !== pr.url)
+      ) {
         continue;
       }
       const at =
@@ -23611,50 +23642,15 @@ export function createScheduler(deps) {
         source_at = at;
       }
     }
-    if (!source) {
-      return { ok: false, reason: 'no_session_id' };
-    }
-    if (claimed.has(bead_id)) {
-      return { ok: false, reason: 'bead_running' };
-    }
-    for (const a of Object.values(q.attempts || {})) {
-      if (a && a.bead_id === bead_id && a.status === 'running') {
-        return { ok: false, reason: 'bead_running' };
-      }
-    }
-    /** @type {BeadSnapshot} */
-    let snap;
-    try {
-      snap = await deps.bd.snapshotBead(bead_id);
-    } catch {
-      return { ok: false, reason: 'bd_snapshot_failed' };
-    }
-    const lane_mismatch = refuseLaneMismatch(workspace, source, snap);
-    if (lane_mismatch) {
-      return lane_mismatch;
-    }
-    const repo = typeof source.repo === 'string' ? source.repo : '';
-    const wt_present =
-      typeof deps.worktree.exists === 'function'
-        ? deps.worktree.exists(repo, bead_id)
-        : true;
-    if (!wt_present) {
-      const restored = await restoreWorktree(repo, bead_id, head_ref);
-      if (!restored.ok) {
-        return { ok: false, reason: restored.reason };
-      }
-    }
-    const target_base =
-      typeof source.target_base === 'string' ? source.target_base : 'main';
-    return relaunchFromAttempt(workspace, source, {
-      prompt: (/** @type {string} */ new_attempt_id) =>
-        conflictPrompt(bead_id, target_base, new_attempt_id),
-      conflict_resolution: true,
+    return dispatchExternalConflict(
+      workspace,
+      bead_id,
+      resolution_wait?.base_ref ?? source?.target_base ?? 'main',
       resolution_wait,
-      bead_snapshot: snap,
-      continuation: continuation.continuation,
-      decision_token: continuation.decision_token
-    });
+      continuation,
+      head_ref,
+      { source }
+    );
   }
 
   /**
@@ -23818,41 +23814,18 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Dispatch a conflict-resolution session for an EXTERNAL PR row (UI-w0hi §1):
-   * a bead an ordinary session delivered a PR for, which the durable lanes and
-   * the attempt registry never held.
-   *
-   * {@link resolveConflict} cannot serve it — it relaunches FROM an attempt, so
-   * a bead with none is refused `no_session_id` every time. The way out is that
-   * {@link conflictPrompt} is self-contained (fetch, merge base into branch,
-   * preserve both intents, verify, push, never merge the PR): the original
-   * session's context improves the result, it is not an input the task needs.
-   * So this mints a FRESH attempt-less session instead — `resume_session_id`
-   * null, `dispatchReviseFix`'s precedent — in the worktree the shared
-   * `<repo>/.worktrees/<bead-id>` convention already put there.
-   *
-   * The four guards refuse BEFORE anything is recorded, because none of them is
-   * a session that failed: `bead_running` (a resolution is already up),
-   * `not_external` (the click is about a row this registry does not know —
-   * fail-closed when the registry is not wired at all), `bd_snapshot_failed`
-   * (nothing to resolve exec settings or the repo from), `worktree_missing`
-   * (this path never recreates one).
-   *
-   * `snapshotBead` is read for the repo AND the exec settings, but its
-   * `ready`/`blocked` verdict is deliberately NOT consulted: an external bead is
-   * `resolved`, hence always blocked. This is a human click on an existing PR,
-   * not a queue dispatch.
-   *
-   * Cap-exempt like every other human-click dispatch.
+   * Start one resolver for either PR origin. Register its attempt and queue
+   * ownership before spawning. Only a qualified, idle source may be resumed.
    *
    * @param {string} workspace
    * @param {string} bead_id
    * @param {string} [target_base] - The base branch the CLICK observed on the
    * PR (pr-actions §2); empty/absent falls back to `main`.
    * @param {{ queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha?: string, base_ref?: string, head_ref?: string }|null} [resolution_wait]
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }} [_continuation]
    * @param {string|null} [head_ref] - The PR head branch the caller OBSERVED.
    * A deleted worktree is restored from it rather than refused (UI-p49g §5.2).
+   * @param {{ source: any, retry?: boolean }|null} [worker_pr]
    * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string }>}
    */
   async function dispatchExternalConflict(
@@ -23860,9 +23833,35 @@ export function createScheduler(deps) {
     bead_id,
     target_base,
     resolution_wait = null,
-    continuation = {},
-    head_ref = null
+    _continuation = {},
+    head_ref = null,
+    worker_pr = null
   ) {
+    // Legacy clients may still supply a continuation choice at this position.
+    void _continuation;
+    /** @type {import('./queue-store.js').Queue} */
+    const initial_queue = deps.store.snapshot(workspace);
+    const pr_ref = resolvePrRef(
+      initial_queue,
+      bead_id,
+      deps.externalPrs?.get(workspace, bead_id)
+    );
+    const binding =
+      resolution_wait &&
+      initial_queue.merge_queue.find(
+        (row) => row.bead_id === resolution_wait.queue_bead_id
+      )?.resolution;
+    if (
+      binding &&
+      binding.state !== 'invalid' &&
+      binding.subject_bead_id === bead_id &&
+      binding.dispatch_head_sha === resolution_wait?.dispatch_head_sha &&
+      binding.head_ref === resolution_wait?.head_ref &&
+      binding.base_ref === resolution_wait?.base_ref &&
+      initial_queue.attempts[binding.attempt_id]?.status === 'running'
+    ) {
+      return { ok: true, attempt_id: binding.attempt_id };
+    }
     if (
       resolution_wait &&
       resolution_wait.manual_authority !== true &&
@@ -23875,12 +23874,44 @@ export function createScheduler(deps) {
         .filter((attempt) => attempt.bead_id === bead_id)
         .map((attempt) => attempt.attempt_id)
     );
-    const prepared = prepareExternalConflict(
-      workspace,
-      bead_id,
-      head_ref,
-      baseline_attempt_ids
-    );
+    /** @param {boolean} [reserved] */
+    function prepare(reserved = false) {
+      const queue = deps.store.snapshot(workspace);
+      if (
+        worker_pr?.retry &&
+        (queue.attempts[worker_pr.source.attempt_id]?.cause !==
+          'resume_failed:transcript_missing' ||
+          Object.values(queue.attempts).some(
+            (attempt) => attempt.resumed_from === worker_pr.source.attempt_id
+          ))
+      ) {
+        return { ok: false, reason: 'resolution_attempt_changed' };
+      }
+      if (!worker_pr) {
+        return prepareExternalConflict(
+          workspace,
+          bead_id,
+          head_ref,
+          baseline_attempt_ids,
+          reserved
+        );
+      }
+      if (discardActive(queue, { bead_id })) {
+        return { ok: false, reason: 'discard_in_progress' };
+      }
+      if (
+        claimed.has(bead_id) ||
+        Object.values(queue.attempts).some(
+          (a) =>
+            a.bead_id === bead_id &&
+            (a.status === 'running' || !baseline_attempt_ids.has(a.attempt_id))
+        )
+      ) {
+        return { ok: false, reason: 'bead_running' };
+      }
+      return { ok: true };
+    }
+    const prepared = prepare();
     if (!prepared.ok) {
       return prepared;
     }
@@ -23891,14 +23922,16 @@ export function createScheduler(deps) {
     } catch {
       return { ok: false, reason: 'bd_snapshot_failed' };
     }
-    const prior_attempt = lastExternalConflictAttemptOf(workspace, bead_id);
+    const prior_attempt = worker_pr
+      ? worker_pr.source
+      : lastExternalConflictAttemptOf(workspace, bead_id);
     if (prior_attempt) {
       const lane_mismatch = refuseLaneMismatch(workspace, prior_attempt, snap);
       if (lane_mismatch) {
         return lane_mismatch;
       }
     }
-    const repo = snap.repo;
+    const repo = prior_attempt?.repo || snap.repo;
     const wt_present =
       typeof deps.worktree.exists === 'function'
         ? deps.worktree.exists(repo, bead_id)
@@ -23914,50 +23947,54 @@ export function createScheduler(deps) {
       typeof target_base === 'string' && target_base.length > 0
         ? target_base
         : 'main';
-    // The first observed external conflict has no durable source session and
-    // remains a fresh dispatch. A later conflict is attempt-derived and must
-    // cross the same current-resolution / mismatch boundary as every other
-    // relaunch.
-    if (prior_attempt) {
-      return relaunchFromAttempt(workspace, prior_attempt, {
-        prompt: (/** @type {string} */ new_attempt_id) =>
-          conflictPrompt(bead_id, base, new_attempt_id),
-        conflict_resolution: true,
-        external_conflict: true,
-        resolution_wait,
-        bead_snapshot: snap,
-        resume:
-          typeof prior_attempt.session_id === 'string' &&
-          prior_attempt.session_id.length > 0,
-        continuation: continuation.continuation,
-        decision_token: continuation.decision_token,
-        before_launch: (/** @type {boolean} */ launch_reserved) =>
-          prepareExternalConflict(
-            workspace,
-            bead_id,
-            head_ref,
-            baseline_attempt_ids,
-            launch_reserved
-          )
-      });
+    const ref = parseSessionRef(snap.session_ref).at(-1);
+    const qualified = prior_attempt
+      ? prior_attempt.session_id &&
+        RUNNERS.includes(prior_attempt.runner) &&
+        transcriptPresent(
+          prior_attempt.runner,
+          prior_attempt.session_id,
+          prior_attempt
+        )
+        ? {
+            ok: true,
+            provider: prior_attempt.runner,
+            session_id: prior_attempt.session_id
+          }
+        : { ok: false, reason: 'attempt_session_unavailable' }
+      : qualifySessionFork({ session_ref: snap.session_ref }, null, {
+          home_dir: deps.homeDir
+        });
+    let resume = false;
+    const local_host =
+      !ref ||
+      ref.host.toLowerCase().split('.')[0] ===
+        os.hostname().toLowerCase().split('.')[0];
+    if (!worker_pr?.retry && qualified.ok && (prior_attempt || local_host)) {
+      if (
+        prior_attempt &&
+        (prior_attempt.pid ||
+          prior_attempt.transport === 'hub' ||
+          prior_attempt.exec === 'session')
+      ) {
+        resume = isDeadAttempt(prior_attempt);
+      } else if (!prior_attempt && qualified.provider !== 'agy') {
+        const live = await conflictOwnerLiveness(
+          qualified.provider,
+          qualified.session_id
+        );
+        resume = live?.state === 'dead';
+      }
     }
-    /** @type {string} */
-    let runner_name;
-    /** @type {string|null} */
-    let launch_model;
-    /** @type {string|null} */
-    let launch_effort;
-    /** @type {string} */
-    let launch_speed;
-    /** @type {string[]} */
-    let stamped_keys;
-    /** @type {Record<string, string|null>|null} */
-    let exec_values;
-    const resolved_exec = resolveDispatchSettings(
-      workspace,
-      snap,
-      await readWorkspaceAccountsLayer(workspace)
-    );
+    const settings = getConversationSettings();
+    const resolved_exec =
+      resume && prior_attempt
+        ? recordedDispatchSettings(prior_attempt)
+        : resolveDispatchSettings(
+            workspace,
+            snap,
+            await readWorkspaceAccountsLayer(workspace)
+          );
     if (!resolved_exec.ok) {
       return { ok: false, reason: resolved_exec.reason };
     }
@@ -23965,51 +24002,36 @@ export function createScheduler(deps) {
     if (exec.invalid_reason) {
       return { ok: false, reason: exec.invalid_reason };
     }
-    runner_name = exec.runner;
-    const conflict_launch = conflictLaunchSettings(
-      runner_name,
-      {
-        model: exec.orchestration_model ?? null,
-        effort: exec.orchestration_effort ?? null,
-        speed: exec.orchestration_speed ?? 'default'
-      },
-      getConversationSettings()
-    );
-    launch_model = conflict_launch.model;
-    launch_effort = conflict_launch.effort;
-    launch_speed = conflict_launch.speed;
-    stamped_keys = exec.stamped_keys;
-    exec_values = execValuesFor({
+    const provider = prior_attempt?.runner || ref?.provider;
+    const runner_name =
+      resume && qualified.ok
+        ? qualified.provider
+        : freshConversationRuntime(
+            settings,
+            RUNNERS.includes(provider) ? provider : exec.runner
+          );
+    const launch = resume
+      ? {
+          model: prior_attempt?.model ?? null,
+          effort: prior_attempt?.effort ?? null,
+          speed: prior_attempt?.speed ?? 'default'
+        }
+      : freshLaunchSettings(runner_name, settings);
+    const {
+      model: launch_model,
+      effort: launch_effort,
+      speed: launch_speed
+    } = launch;
+    const stamped_keys = resume && prior_attempt ? [] : exec.stamped_keys;
+    const exec_values = execValuesFor({
       ...exec,
+      runner: runner_name,
       orchestration_model: launch_model,
       orchestration_effort: launch_effort,
       orchestration_speed: launch_speed
     });
-    // The first observed conflict on an external row (UI-p206 §5.2). The bead
-    // was implemented by an interactive session whose judgments — which review
-    // points were taken and which were refused, and why — never all reach the
-    // spec document, so resolving the conflict without that context loses them.
-    // The qualification runs against the runner THIS dispatch resolved to, not
-    // the one that wrote the ref, because a claude session cannot be forked by
-    // codex or the reverse.
-    //
-    // A refusal is a normal fallback rather than a failure: it produces exactly
-    // today's fresh dispatch, so it is logged and the dispatch continues.
-    const fork_qualified = qualifySessionFork(
-      { session_ref: snap.session_ref },
-      runner_name,
-      { home_dir: deps.homeDir }
-    );
-    if (!fork_qualified.ok) {
-      log(
-        'external conflict for %s opens a fresh session (%s)',
-        bead_id,
-        fork_qualified.reason
-      );
-    }
-    const forked_from_session_id = fork_qualified.ok
-      ? fork_qualified.session_id
-      : null;
+    const resume_session_id =
+      resume && qualified.ok ? qualified.session_id : null;
     const restore_capture = await captureExecRestoreValues(
       bead_id,
       stamped_keys
@@ -24021,12 +24043,7 @@ export function createScheduler(deps) {
     const receipt_baseline = await captureReceiptBaseline(bead_id);
     const attempt_id = makeAttemptId(bead_id);
     const prior = snap.workflow_mode ?? null;
-    const launch_prepared = prepareExternalConflict(
-      workspace,
-      bead_id,
-      head_ref,
-      baseline_attempt_ids
-    );
+    const launch_prepared = prepare();
     if (!launch_prepared.ok) {
       return launch_prepared;
     }
@@ -24050,13 +24067,7 @@ export function createScheduler(deps) {
     // The last await before launch: the revalidation below through the
     // pre-record must stay one synchronous stretch.
     const exec_profile = await dispatchProfile(workspace, snap);
-    const fenced = prepareExternalConflict(
-      workspace,
-      bead_id,
-      head_ref,
-      baseline_attempt_ids,
-      true
-    );
+    const fenced = prepare(true);
     if (!fenced.ok) {
       serial_lease.release();
       return fenced;
@@ -24125,12 +24136,17 @@ export function createScheduler(deps) {
         exec_restore_values,
         serial_lane_id: final_lane_id,
         conflict_resolution: true,
-        external_conflict: true,
-        // Written HERE rather than at the init event (UI-p206 §5.3): the id
-        // being forked FROM is already decided at dispatch, while the id the
-        // session announces is a new one. Recording the pair is what keeps the
-        // relationship readable without excavating the queue JSON.
-        forked_from_session_id,
+        session_id: resume_session_id,
+        external_conflict: !worker_pr || !!prior_attempt?.external_conflict,
+        resumed_from: prior_attempt?.attempt_id ?? null,
+        continuation_mode: resume ? 'session' : 'fresh',
+        conflict_fallback_reason: worker_pr?.retry
+          ? 'resume_failed:transcript_missing'
+          : resume
+            ? null
+            : qualified.ok
+              ? 'owner_active_or_unverified'
+              : qualified.reason,
         started_at: prerecord_started_at,
         status: 'running',
         pid: null
@@ -24228,16 +24244,20 @@ export function createScheduler(deps) {
       attempt_facts: conflict_facts,
       hygiene: snap.hygiene === true,
       launch_kind: 'conflict',
-      // A FORK of the bead's own interactive session when one qualified, else
-      // the fresh session this path has always opened. The two values move
-      // together on purpose (UI-p206 §4): `resume_session_id` WITHOUT
-      // `fork_session` would be a plain resume, which appends to the user's
-      // transcript, and that is the one combination this design forbids.
-      resume_session_id: forked_from_session_id,
-      ...(forked_from_session_id !== null ? { fork_session: true } : {}),
+      cli_default_speed: !resume
+        ? !settings.codex_speed
+        : !prior_attempt?.speed,
+      resume_session_id,
       spawnBead: {
         id: bead_id,
-        prompt: conflictPrompt(bead_id, base, attempt_id)
+        prompt: [
+          conflictPrompt(bead_id, base, attempt_id),
+          pr_ref?.url,
+          head_ref && `PR 브랜치: ${head_ref}`,
+          conflict_wt_path && `작업 위치: ${conflict_wt_path}`
+        ]
+          .filter(Boolean)
+          .join('\n')
       }
     });
     if (!launched.ok) {
@@ -24544,10 +24564,6 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'bad_request' };
     }
     const current_exec_values = execValuesFor(resolved.exec);
-    const conflict_settings =
-      options.conflict_resolution === true && !override_result.applied
-        ? getConversationSettings()
-        : null;
     let current_exec_preset = resolved.exec_preset ?? null;
     if (provider_auto_resume && override_result.applied) {
       try {
@@ -24571,14 +24587,6 @@ export function createScheduler(deps) {
       preset_id: resolved.preset_id,
       preset_revision: resolved.preset_revision,
       effective_exec_digest: continuationDigest({
-        ...(conflict_settings
-          ? {
-              conflict_claude_model: conflict_settings.conflict_claude_model,
-              conflict_claude_effort: conflict_settings.conflict_claude_effort,
-              conflict_codex_model: conflict_settings.conflict_codex_model,
-              conflict_codex_effort: conflict_settings.conflict_codex_effort
-            }
-          : {}),
         runner: resolved.exec.runner,
         model: resolved.exec.orchestration_model ?? null,
         effort: resolved.exec.orchestration_effort ?? null,
@@ -24719,16 +24727,9 @@ export function createScheduler(deps) {
     const base_speed = use_prior
       ? (prior.speed ?? 'default')
       : (resolved.exec.orchestration_speed ?? 'default');
-    const launch = conflict_settings
-      ? conflictLaunchSettings(
-          runner_name,
-          { model: base_model, effort: base_effort, speed: base_speed },
-          conflict_settings
-        )
-      : { model: base_model, effort: base_effort, speed: base_speed };
-    const launch_model = launch.model;
-    const launch_effort = launch.effort;
-    const launch_speed = launch.speed;
+    const launch_model = base_model;
+    const launch_effort = base_effort;
+    const launch_speed = base_speed;
     const exec_values = {
       ...(use_prior ? prior.exec_values : current_exec_values),
       orchestration_model: launch_model,
@@ -25752,26 +25753,14 @@ export function createScheduler(deps) {
     const fork = qualified?.ok === true ? qualified : null;
     const runner_name = source?.runner || fork?.provider || exec.runner;
     const same_runner = runner_name === exec.runner;
-    const { model, effort, speed } = conflictLaunchSettings(
-      runner_name,
-      {
-        model: source
-          ? source.model
-          : same_runner
-            ? (exec.orchestration_model ?? null)
-            : null,
-        effort: source
-          ? source.effort
-          : same_runner
-            ? (exec.orchestration_effort ?? null)
-            : null,
-        speed:
-          source?.speed ??
-          (same_runner ? exec.orchestration_speed : null) ??
-          'default'
-      },
-      getConversationSettings()
-    );
+    const model =
+      source?.model ?? (same_runner ? exec.orchestration_model : null);
+    const effort =
+      source?.effort ?? (same_runner ? exec.orchestration_effort : null);
+    const speed =
+      source?.speed ??
+      (same_runner ? exec.orchestration_speed : null) ??
+      'default';
     const wt_path = deps.worktree.pathFor?.(repo, bead_id);
     if (!wt_path || !deps.worktree.checkPrHead) {
       return { ok: false, reason: 'worktree_status_unreadable' };

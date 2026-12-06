@@ -138,32 +138,6 @@ beforeEach(() => {
 });
 
 describe('conversation section load (UI-jbl1 §3.4)', () => {
-  test('renders conflict settings below conversations and saves with the shared revision', async () => {
-    const snapshot = /** @type {any} */ (snapshotOf());
-    for (const runner of ['claude', 'codex']) {
-      for (const axis of ['model', 'effort']) {
-        const key = `conflict_${runner}_${axis}`;
-        snapshot.fields[key] = { ...snapshot.fields[`${runner}_${axis}`] };
-        snapshot.values[key] = null;
-      }
-    }
-    const { host, send } = mountSection(serving(snapshot));
-    await settle();
-
-    choose(selectOf(host, 'conflict_claude_model'), 'opus');
-    await settle();
-
-    expect(
-      Array.from(host.querySelectorAll('.settings-dialog__group-title'), (el) =>
-        el.textContent?.trim()
-      )
-    ).toEqual(['대화 세션', '충돌 해소 세션']);
-    expect(send).toHaveBeenLastCalledWith('conversation-settings-set', {
-      expected_revision: 4,
-      values: { conflict_claude_model: 'opus' }
-    });
-  });
-
   test('requests the snapshot once on mount', async () => {
     const { send } = mountSection(serving(snapshotOf()));
 
@@ -173,10 +147,13 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
     expect(send).toHaveBeenCalledWith('conversation-settings-get', {});
   });
 
-  test('draws nothing before the snapshot arrives', () => {
+  test('draws only the group title while the snapshot is pending', () => {
     const { host } = mountSection(() => new Promise(() => {}));
 
-    expect(host.querySelector('[data-group="conversation"]')).toBeNull();
+    expect(
+      host.querySelector('.settings-dialog__group-title')?.textContent?.trim()
+    ).toBe('Worker가 막혔을 때 여는 대화');
+    expect(host.querySelectorAll('[data-key]')).toHaveLength(0);
   });
 
   test('draws the six rows in spec order under the group title', async () => {
@@ -186,7 +163,7 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
 
     expect(
       host.querySelector('.settings-dialog__group-title')?.textContent?.trim()
-    ).toBe('대화 세션');
+    ).toBe('Worker가 막혔을 때 여는 대화');
     expect(
       Array.from(host.querySelectorAll('[data-key]')).map((row) =>
         row.getAttribute('data-key')
@@ -267,21 +244,7 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
     ).toContain('agy');
   });
 
-  test('explains both runtime rows right above the Claude model row', async () => {
-    const { host } = mountSection(serving(snapshotOf()));
-
-    await settle();
-
-    const lead = host.querySelector('[data-lead="claude_model"]');
-    expect(lead?.textContent?.trim()).toBe(
-      '이어받는 대화는 원래 세션의 런타임을 쓰므로 Claude·Codex·agy 값을 모두 둡니다.'
-    );
-    expect(lead?.nextElementSibling?.getAttribute('data-key')).toBe(
-      'claude_model'
-    );
-  });
-
-  test('labels an unset conflict model as the session or execution settings', async () => {
+  test('omits retired fields from a legacy snapshot', async () => {
     const snapshot = /** @type {any} */ (snapshotOf());
     snapshot.fields.conflict_claude_model = { ...snapshot.fields.claude_model };
     snapshot.values.conflict_claude_model = null;
@@ -289,10 +252,7 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
 
     await settle();
 
-    const select = selectOf(host, 'conflict_claude_model');
-    expect(select.options[select.selectedIndex].textContent?.trim()).toBe(
-      '원래 세션·실행 설정'
-    );
+    expect(host.querySelector('[data-key="conflict_claude_model"]')).toBeNull();
   });
 
   test('shows the stored values in the controls', async () => {

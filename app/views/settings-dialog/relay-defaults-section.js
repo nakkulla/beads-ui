@@ -12,9 +12,13 @@ export const HUB_DEFAULT_LABEL = '허브 기본값';
 const ROWS = [
   ['claude.model', 'Claude 모델'],
   ['claude.effort', 'Claude effort'],
+  ['claude.speed', 'Claude 속도'],
   ['codex.model', 'Codex 모델'],
   ['codex.effort', 'Codex effort'],
-  ['codex.speed', 'Codex 속도']
+  ['codex.speed', 'Codex 속도'],
+  ['agy.model', 'agy 모델'],
+  ['agy.effort', 'agy effort'],
+  ['agy.speed', 'agy 속도']
 ];
 
 /**
@@ -26,6 +30,8 @@ export function createRelayDefaultsSection(host, options) {
   let state = null;
   /** @type {Record<string, { id: string }>} */
   let codex_models = {};
+  /** @type {Record<string, { id: string }>} */
+  let agy_models = {};
   let requested = false;
   let busy = false;
   let readonly = true;
@@ -44,6 +50,7 @@ export function createRelayDefaultsSection(host, options) {
     ) {
       state = snapshot;
       codex_models = result.codex_models || {};
+      agy_models = result.agy_models || {};
       readonly = false;
     } else {
       readonly = true;
@@ -72,7 +79,13 @@ export function createRelayDefaultsSection(host, options) {
    * @param {string|null} value
    */
   async function submit(key, value) {
-    if (busy || readonly || !state || destroyed) {
+    if (
+      busy ||
+      readonly ||
+      !state ||
+      !Object.hasOwn(state.allowed, key) ||
+      destroyed
+    ) {
       return;
     }
     busy = true;
@@ -99,13 +112,14 @@ export function createRelayDefaultsSection(host, options) {
   function choicesOf(key) {
     /** @type {Array<{ value: string, label: string }>} */
     const choices = [{ value: '', label: HUB_DEFAULT_LABEL }];
-    if (key === 'codex.model') {
+    if (key === 'codex.model' || key === 'agy.model') {
+      const models = key === 'agy.model' ? agy_models : codex_models;
       const names = visibleModelChoices(
-        Object.keys(codex_models),
+        Object.keys(models),
         disabledModelsOf(options.modelVisibilityStore)
       );
       for (const name of names) {
-        const value = codex_models[name].id;
+        const value = models[name].id;
         if (!choices.some((choice) => choice.value === value)) {
           choices.push({ value, label: name });
         }
@@ -130,7 +144,11 @@ export function createRelayDefaultsSection(host, options) {
    * @param {string[]} row
    */
   function rowTemplate([key, label]) {
-    if (!Object.hasOwn(state.allowed, key)) {
+    if (key === 'claude.speed' || key === 'agy.speed') {
+      return html`<div class="settings-timing__row">${label} –</div>`;
+    }
+    const unavailable = !Object.hasOwn(state.allowed, key);
+    if (unavailable && !key.startsWith('agy.')) {
       return '';
     }
     const value = state.overrides[key] || '';
@@ -142,7 +160,10 @@ export function createRelayDefaultsSection(host, options) {
             class="ui-select"
             aria-label=${label}
             .value=${live(value)}
-            ?disabled=${busy || readonly}
+            ?disabled=${busy ||
+            readonly ||
+            unavailable ||
+            (key === 'agy.model' && !Object.keys(agy_models).length)}
             @change=${(/** @type {Event} */ event) => {
               const next = /** @type {HTMLSelectElement} */ (event.target)
                 .value;
@@ -161,7 +182,10 @@ export function createRelayDefaultsSection(host, options) {
           </select>
         </span>
         <span class="settings-timing__default"
-          >적용: ${state.effective[key] || '에이전트 설정 따름'}</span
+          >적용:
+          ${unavailable
+            ? '허브에서 지원하지 않음'
+            : state.effective[key] || '에이전트 설정 따름'}</span
         >
       </div>
     </div>`;
@@ -173,14 +197,23 @@ export function createRelayDefaultsSection(host, options) {
     }
     render(
       html`<section class="settings-dialog__group" data-group="relay-defaults">
-        <div class="settings-dialog__group-title">Hermes 세션</div>
+        <div class="settings-dialog__group-title">
+          Hermes(개발봇)로 여는 세션
+        </div>
         <p class="settings-dialog__hint-block">
-          모든 저장소에 공통으로 적용됩니다. 다음에 Hermes로 여는 세션부터
+          모든 저장소에 공통으로 적용됩니다. 다음에 텔레그램에서 여는 세션부터
           씁니다. 허브 기본값을 고르면 값을 따로 정하지 않고 허브가 정한 값을
           씁니다.
         </p>
         ${state
-          ? ROWS.map(rowTemplate)
+          ? ['claude', 'codex', 'agy'].map(
+              (runner) =>
+                html`<div class="settings-session__runner">
+                  ${ROWS.filter(([key]) => key.startsWith(runner + '.')).map(
+                    rowTemplate
+                  )}
+                </div>`
+            )
           : html`<p class="settings-dialog__hint-block">
               ${requested && error
                 ? '설정을 사용할 수 없습니다.'

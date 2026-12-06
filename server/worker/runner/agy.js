@@ -528,7 +528,9 @@ export function agySpec(catalog_entry, options = {}) {
       const model_id =
         requested !== null && Object.hasOwn(entry.models, requested)
           ? entry.models[requested].id
-          : (requested ?? entry.default_model ?? null);
+          : (requested ??
+            (s.launch_kind === 'conflict' ? null : entry.default_model) ??
+            null);
       const recovery_env = workRecoveryReadinessEnv();
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
         runtime: 'agy',
@@ -552,6 +554,9 @@ export function agySpec(catalog_entry, options = {}) {
       ];
       if (model_id) {
         args.push('--model', model_id);
+      }
+      if (s.effort && s.launch_kind === 'conflict') {
+        args.push('--effort', s.effort);
       }
       args.push('--dangerously-skip-permissions');
       if (s.resume_session_id) {
