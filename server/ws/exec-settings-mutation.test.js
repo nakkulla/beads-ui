@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { projectedResponse } from '../__fixtures__/bd-json/projected.js';
 
 vi.mock('../worker-url.js', () => ({
@@ -82,6 +82,8 @@ const {
 
 const { handleGetSessionDefaults, handleSetSessionDefaults } =
   await import('./session-defaults-handlers.js');
+const { __registerWorkerAttachmentForTest, __resetWorkerAttachmentsForTest } =
+  await import('../worker/attach.js');
 
 /**
  * @returns {{ ws: any, sent: any[] }}
@@ -130,6 +132,9 @@ describe('buildExecSettingsArgs', () => {
 });
 
 describe('handleUpdateExecSettings', () => {
+  afterEach(() => {
+    __resetWorkerAttachmentsForTest();
+  });
   beforeEach(() => {
     runBdInWorkspace.mockReset();
     runBdJsonProjectedInWorkspace.mockReset();
@@ -401,6 +406,40 @@ describe('handleUpdateExecSettings', () => {
         `${key}=account@example.com`
       ]);
       expect(sent[0].ok).toBe(true);
+    }
+  );
+
+  test.each([0, 1])(
+    'signals the waiting Bead only for a successful account write (exit %d)',
+    async (code) => {
+      const recheckExecAccount = vi.fn();
+      const root_dir = '/exec-settings-test';
+      __registerWorkerAttachmentForTest(
+        root_dir,
+        /** @type {any} */ ({
+          scheduler: { recheckExecAccount }
+        })
+      );
+      runBdInWorkspace.mockResolvedValue({
+        code,
+        stderr: code ? 'write failed' : ''
+      });
+      const { ws } = fakeWs();
+      ws.workspace = { root_dir };
+
+      await handleUpdateExecSettings(ws, {
+        id: 'account-signal',
+        type: 'update-exec-settings',
+        payload: {
+          id: 'UI-1',
+          key: 'claude_account',
+          value: 'account@example.com'
+        }
+      });
+
+      expect(recheckExecAccount.mock.calls).toEqual(
+        code === 0 ? [[root_dir, 'UI-1']] : []
+      );
     }
   );
 

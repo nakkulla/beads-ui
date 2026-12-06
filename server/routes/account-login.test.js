@@ -1469,7 +1469,10 @@ describe('claude login result', () => {
       },
       url: null
     });
-    expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith('claude');
+    expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith(
+      'claude',
+      'two@example.com'
+    );
   });
 
   test.each(['session', 'both'])(
@@ -1515,7 +1518,10 @@ describe('claude login result', () => {
         phase: 'session',
         result: { outcome: 'updated', number: 2 }
       });
-      expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith('claude');
+      expect(h.onLoginDone).toHaveBeenCalledExactlyOnceWith(
+        'claude',
+        'two@example.com'
+      );
     }
   );
 

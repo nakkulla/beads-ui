@@ -2114,6 +2114,22 @@ describe('provider health probe', () => {
     expect(spawnImpl).not.toHaveBeenCalled();
   });
 
+  test('probes only the verified login account when another account is also held', async () => {
+    const store = createQueueStore({ now: () => NOW });
+    const timers = makeTimers();
+    const spawnImpl = makeHangingSpawn();
+    const env = setup(store, timers, spawnImpl);
+    seedHold(store, 'usage_limit', 'first@example.com');
+    seedHold(store, 'usage_limit', 'second@example.com', {
+      attempt_id: 'att-2'
+    });
+    await env.health.start(WS);
+
+    const result = env.health.probeNow('claude', 'first@example.com');
+
+    expect(result).toEqual({ armed: 1, eligible: 1 });
+  });
+
   // RED 8 (spec §5)
   test('keeps the outage failure count across a manual probe', async () => {
     const store = createQueueStore({ now: () => NOW });

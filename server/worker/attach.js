@@ -3704,6 +3704,15 @@ export async function tickWorkerQueue(workspace_root) {
 }
 
 /**
+ * @param {string} workspace_root
+ * @param {string} bead_id
+ */
+export async function recheckWorkerExecAccount(workspace_root, bead_id) {
+  const key = keyFor(workspace_root);
+  await ATTACHMENTS.get(key)?.scheduler.recheckExecAccount(key, bead_id);
+}
+
+/**
  * Reconsider held usage-limit attempts after the workspace's switch policy
  * changed, so a policy saved while they wait applies to them now. The tick
  * after it does the same for queued rows the provider gate turned away: the
@@ -4137,14 +4146,21 @@ export async function probeProviderNow(workspace_root, input) {
   return { ok: true, armed: fired.armed };
 }
 
-/** @param {string} runner */
-export function probeProviderAfterLogin(runner) {
+/**
+ * @param {string} runner
+ * @param {string} [account]
+ */
+export function probeProviderAfterLogin(runner, account) {
   for (const [workspace, attachment] of ATTACHMENTS) {
     if (
       attachment.providerHealth &&
       attachment.runtime.queueStore.snapshot(workspace).provider_hold[runner]
     ) {
-      attachment.providerHealth.probeNow(runner);
+      if (account === undefined) {
+        attachment.providerHealth.probeNow(runner);
+      } else {
+        attachment.providerHealth.probeNow(runner, account);
+      }
       return;
     }
   }
