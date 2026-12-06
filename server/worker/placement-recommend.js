@@ -165,7 +165,11 @@ export function recommendPlacement(workspace, bead_ids) {
     });
     const [first] = plan.order;
     if (!first) {
-      throw new Error('Placement plan has no target bundle');
+      return {
+        ...reply,
+        state: 'unavailable',
+        reason: 'no_placeable_candidate'
+      };
     }
     if (serialLaneNumber(first.lane) > plan.configured_lane_count) {
       return { ...reply, state: 'unavailable', reason: 'lane_growth_needed' };

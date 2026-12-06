@@ -1114,7 +1114,7 @@ describe('queue recommendation', () => {
         ok: true,
         revision: 7,
         state: 'unavailable',
-        reason: 'recommend_failed'
+        reason: 'no_placeable_candidate'
       }
     });
   });
