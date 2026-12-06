@@ -550,6 +550,22 @@ function toolResultText(item) {
     .join('');
 }
 
+/** @param {any} item */
+function bridgeEnvelope(item) {
+  if (item?.type !== 'tool_result') {
+    return null;
+  }
+  const text = toolResultText(item);
+  if (text === null) {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read one codex-runner bridge manifest that ended on `usage_limit` (UI-gggh
  * §3.1). Only a tool_result body that parses WHOLE as a JSON object whose
@@ -561,20 +577,7 @@ function toolResultText(item) {
  * @returns {{ leaf: CodexLeafLimit, message: string }|null}
  */
 function bridgeLimitOf(item) {
-  if (item?.type !== 'tool_result') {
-    return null;
-  }
-  const text = toolResultText(item);
-  if (text === null) {
-    return null;
-  }
-  /** @type {any} */
-  let envelope;
-  try {
-    envelope = JSON.parse(text);
-  } catch {
-    return null;
-  }
+  const envelope = bridgeEnvelope(item);
   const manifest =
     envelope && typeof envelope === 'object' && !Array.isArray(envelope)
       ? envelope.bridge_result
@@ -687,6 +690,48 @@ export function classifyProviderRecoveryOutage(ctx) {
           ? resets_at_seconds * 1000
           : null
     };
+  }
+  return null;
+}
+
+/**
+ * Native failures in the final turn of an exited interactive Claude process.
+ * An agy bridge rejection can explain a wait without identifying a parent account.
+ *
+ * @param {any[]} raw
+ * @returns {ProviderRecoveryOutage|'unattributed_leaf'|null}
+ */
+export function hubProviderLimit(raw) {
+  let end = raw.length;
+  if (raw[end - 1]?.type === 'result') {
+    end -= 1;
+  }
+  for (
+    let index = end - 1;
+    index >= 0 && raw[index]?.type !== 'result';
+    index--
+  ) {
+    const event = raw[index];
+    if (event?.type === 'user' && Array.isArray(event.message?.content)) {
+      for (const item of event.message.content) {
+        const envelope = bridgeEnvelope(item);
+        const manifest = envelope?.bridge_result;
+        if (
+          envelope?.terminal === true &&
+          envelope.live === false &&
+          manifest?.transport === 'agy_runner' &&
+          manifest.error_code === 'usage_limit' &&
+          typeof manifest.launch_id === 'string' &&
+          manifest.launch_id.length > 0
+        ) {
+          return 'unattributed_leaf';
+        }
+      }
+    }
+    const found = classifyProviderRecoveryOutage({ raw: [event] });
+    if (found) {
+      return found;
+    }
   }
   return null;
 }

@@ -158,6 +158,7 @@ import {
   hubAttemptDirectory,
   hubOwner,
   hubWindowPending,
+  matchesHubBootstrap,
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
@@ -245,6 +246,7 @@ import {
   runtimeCatalog
 } from './runner/index.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
+import { hubProviderLimit } from './runner/provider-outage.js';
 import { terminalResultOf } from './runner/session.js';
 import { attemptCostUsage } from './session-cost.js';
 import {
@@ -3673,6 +3675,14 @@ export function createScheduler(deps) {
     if (!outage) {
       return null;
     }
+    return resolveRecoveryHold(attempt, outage);
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {import('./runner/provider-outage.js').ProviderRecoveryOutage} outage
+   */
+  async function resolveRecoveryHold(attempt, outage) {
     if (outage.leaf) {
       return leafLimitHold(outage, outage.leaf);
     }
@@ -8737,6 +8747,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence] - Defined only for automatic hub exits.
    */
   async function onSessionDone(
     workspace,
@@ -8745,7 +8756,8 @@ export function createScheduler(deps) {
     snap,
     prior,
     verdict,
-    ended_by_pane_closure = false
+    ended_by_pane_closure = false,
+    hub_evidence
   ) {
     /**
      * The stale park a handed-back child leaves for the redispatch below the
@@ -8889,21 +8901,50 @@ export function createScheduler(deps) {
 
       // The server record owns external waits, including exits without a result line.
       if (
-        await judgeExternalWait(workspace, attempt_id, bead_id, prior, verdict)
+        (hub_evidence === undefined ||
+          (verdict.success && hub_evidence?.kind === 'external')) &&
+        (await judgeExternalWait(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          verdict
+        ))
       ) {
         return;
       }
 
       if (!verdict.success) {
         if (!verdict.blocked) {
-          const outage = await providerOutageFor(
-            workspace,
-            attempt_id,
-            verdict.raw,
-            false
-          );
+          const failed = deps.store.snapshot(workspace).attempts[attempt_id];
+          const limit =
+            hub_evidence === null && failed?.runner === 'claude'
+              ? hubProviderLimit(verdict.raw)
+              : null;
+          const outage =
+            (await providerOutageFor(
+              workspace,
+              attempt_id,
+              verdict.raw,
+              false
+            )) ??
+            (limit && limit !== 'unattributed_leaf'
+              ? await resolveRecoveryHold(failed, limit)
+              : null);
           if (outage) {
             await holdAttempt(workspace, attempt_id, bead_id, prior, outage);
+          } else if (limit) {
+            await failAttempt(
+              workspace,
+              attempt_id,
+              bead_id,
+              prior,
+              'session_recovery_wait',
+              { reason_token: 'provider' },
+              { verdict }
+            );
+          }
+          if (outage || limit) {
             notifyChanged(workspace);
             await tick(workspace);
             return;
@@ -9105,15 +9146,6 @@ export function createScheduler(deps) {
         return;
       }
 
-      const hub_evidence = automaticImplementationHub(
-        deps.store.snapshot(workspace).attempts[attempt_id]
-      )
-        ? readHubRecord(
-            hubAttemptDirectory(workspace, attempt_id),
-            'stop.json',
-            attempt_id
-          )?.evidence
-        : null;
       if (hub_evidence?.kind === 'parked') {
         await failAttempt(
           workspace,
@@ -9160,35 +9192,38 @@ export function createScheduler(deps) {
         // dispose of. It stays behind `recordReceiptCheck` for the reason
         // UI-bu6d put that observation ahead of every success branch.
         if (
-          await judgePrerequisiteWait(
+          hub_evidence === undefined &&
+          (await judgePrerequisiteWait(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
         if (
-          await judgeQuickfixPark(
+          hub_evidence === undefined &&
+          (await judgeQuickfixPark(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
         if (
-          await judgeUnrecognizedQuickfixEnding(
+          hub_evidence === undefined &&
+          (await judgeUnrecognizedQuickfixEnding(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
@@ -9304,6 +9339,16 @@ export function createScheduler(deps) {
             repo: snap.repo
           });
         }
+      } else if (hub_evidence) {
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          `verify_failed:${vr.reason}`,
+          undefined,
+          { verdict }
+        );
       } else {
         // The prerequisite wait applies to every route (contract
         // `prerequisite_gate.applies_to.routes`), so a spec_backed/full_plan
@@ -11118,13 +11163,15 @@ export function createScheduler(deps) {
    * @param {any} attempt
    * @param {import('./runner/session.js').RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence]
    */
   async function settleSessionLaneVerdict(
     workspace,
     attempt_id,
     attempt,
     verdict,
-    ended_by_pane_closure = false
+    ended_by_pane_closure = false,
+    hub_evidence
   ) {
     appendTimeline({
       bead_id: attempt.bead_id,
@@ -11146,7 +11193,8 @@ export function createScheduler(deps) {
         ),
         attempt.workflow_mode_prior ?? null,
         verdict,
-        ended_by_pane_closure
+        ended_by_pane_closure,
+        hub_evidence
       );
       await reportCompletionSettlement(workspace, attempt_id, verdict);
     } catch (err) {
@@ -15050,11 +15098,21 @@ export function createScheduler(deps) {
     const automatic = automaticImplementationHub(attempt);
     const requested = readHubRecord(dir, 'stop.json', attempt_id);
     const saved = automatic
-      ? requested?.evidence && requested.verdict
+      ? null
       : readHubRecord(dir, 'result.json', attempt_id)?.verdict;
     const initialized = readHubRecord(dir, 'runner.json', attempt_id);
     const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    if (
+      automatic &&
+      exit?.pane_id &&
+      (owner?.bead_id !== bead_id ||
+        (attempt.interactive?.pane_id &&
+          owner.pane_id !== attempt.interactive.pane_id) ||
+        !matchesHubBootstrap(exit, owner))
+    ) {
+      return;
+    }
     const row =
       rows &&
       sessionLaneWindowRow(rows, {
@@ -15182,19 +15240,13 @@ export function createScheduler(deps) {
       return;
     }
     const bound = ownsClaudeTurn(attempt);
-    let candidate = null;
     let provider_error = null;
     if (bound && attempt.status === 'running' && owner?.bead_id === bead_id) {
       /** @type {{turn: ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>}} */
       const observation = { turn: null };
-      const message = readSessionLaneMessage(
-        attempt,
-        attempt.session_id,
-        workspace,
-        (turn) => {
-          observation.turn = turn;
-        }
-      );
+      readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
+        observation.turn = turn;
+      });
       const turn = observation.turn;
       const reservation =
         turn?.reservation ?? readHubRecord(dir, 'correction.json', attempt_id);
@@ -15226,12 +15278,7 @@ export function createScheduler(deps) {
         ) {
           exit = readHubRecord(dir, 'exit.json', attempt_id);
           if (!exit) {
-            exit = {
-              attempt_id,
-              code: null,
-              pane_group: owner.pane_group,
-              at: now()
-            };
+            exit = { ...owner, code: null, at: now() };
             writeHubRecord(dir, 'gone.json', exit);
           }
         }
@@ -15246,9 +15293,6 @@ export function createScheduler(deps) {
         }
       }
       provider_error = turn?.provider_error;
-      if (exit && message && turn?.answer) {
-        candidate = sessionLaneVerdict(message);
-      }
       const since = turn
         ? turn.background_since
         : (attempt.background_wait_since ?? null);
@@ -15288,35 +15332,47 @@ export function createScheduler(deps) {
         return;
       }
       const raw = persistedSessionRaw(workspace, attempt_id, attempt);
-      // A stream summary can include responses from before the work input.
-      const direct_failure =
+      const hub_evidence = automatic
+        ? owner?.bead_id === bead_id &&
+          owner.pane_id === attempt.interactive?.pane_id &&
+          Number.isFinite(owner.bootstrap_started_at) &&
+          matchesHubBootstrap(requested, owner) &&
+          matchesHubBootstrap(exit, owner)
+          ? (requested.evidence ?? null)
+          : null
+        : undefined;
+      const native_failure =
         exit.verdict?.blocked ||
-        (automatic &&
-          !exit.verdict?.success &&
+        (!exit.verdict?.success &&
           ['turn_failed', 'is_error', 'subtype', 'exit_nonzero'].includes(
             exit.verdict?.reason
           ));
-      // The runner can report a provider wait even when the work answer is
-      // unavailable. Settlement uses this attempt's log to attribute any hold.
-      const exit_result = exit.verdict?.terminal_result;
-      const provider_wait =
-        !provider_error &&
-        exit_result?.kind === 'recovery_wait' &&
-        exit_result.reason === 'provider';
-      const verdict = (direct_failure ? exit.verdict : null) ??
-        saved ??
-        (automatic ? candidate : goneSessionLaneVerdict(attempt)) ??
-        (!bound || provider_wait ? exit.verdict : null) ?? {
-          success: false,
-          reason: provider_error ? 'is_error' : 'session_exited',
-          summary: provider_error || exit.error || 'session_exited',
-          terminal_result: null,
-          raw: raw ?? [],
-          events: [],
-          blocked: false,
-          blocked_detail: null,
-          exit: exit.code
-        };
+      const failure = {
+        success: false,
+        reason: native_failure
+          ? exit.verdict.reason
+          : provider_error
+            ? 'is_error'
+            : 'session_exited',
+        summary: native_failure
+          ? exit.verdict.summary
+          : provider_error || exit.error || 'session_exited',
+        terminal_result: null,
+        raw: raw ?? [],
+        events: [],
+        blocked: !!exit.verdict?.blocked,
+        blocked_detail: exit.verdict?.blocked_detail ?? null,
+        exit: exit.code
+      };
+      const verdict = automatic
+        ? ((native_failure || provider_error
+            ? null
+            : hubEvidenceVerdict(hub_evidence)) ?? failure)
+        : ((exit.verdict?.blocked ? exit.verdict : null) ??
+          saved ??
+          goneSessionLaneVerdict(attempt) ??
+          exit.verdict ??
+          failure);
       if (attempt.exec === 'session' && !verdict.terminal_result) {
         await disposeDeadSessionLane(workspace, attempt_id, attempt);
       } else {
@@ -15324,19 +15380,26 @@ export function createScheduler(deps) {
           verdict.success &&
           !verdict.terminal_result &&
           readHubRecord(dir, 'stop.json', attempt_id)?.reason === 'no_result';
-        await settleSessionLaneVerdict(workspace, attempt_id, attempt, {
-          ...verdict,
-          reason: missing_result ? 'no_result' : verdict.reason,
-          success:
-            (verdict.success && !missing_result) ||
-            (attempt.kind === 'review_session' &&
-              !verdict.blocked &&
-              exit.code === 0 &&
-              (verdict.reason === 'no_result' ||
-                verdict.reason === 'session_exited')),
-          raw: raw ?? verdict.raw,
-          exit: exit.code
-        });
+        await settleSessionLaneVerdict(
+          workspace,
+          attempt_id,
+          attempt,
+          {
+            ...verdict,
+            reason: missing_result ? 'no_result' : verdict.reason,
+            success:
+              (verdict.success && !missing_result) ||
+              (attempt.kind === 'review_session' &&
+                !verdict.blocked &&
+                exit.code === 0 &&
+                (verdict.reason === 'no_result' ||
+                  verdict.reason === 'session_exited')),
+            raw: raw ?? verdict.raw,
+            exit: exit.code
+          },
+          false,
+          hub_evidence
+        );
       }
     }
     const current = deps.store.snapshot(workspace).attempts[attempt_id];
@@ -15386,6 +15449,34 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A redispatch can inherit a previous human question or dependency. Capture those
+   * registrations before this window can write, including on a session resume.
+   *
+   * @param {string} bead_id
+   */
+  async function initialHubWait(bead_id) {
+    try {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (issue?.id === bead_id && issue.status) {
+        return {
+          awaiting_user:
+            typeof issue.metadata?.awaiting_user === 'string'
+              ? issue.metadata.awaiting_user.trim()
+              : null,
+          blockers: (issue.dependencies ?? [])
+            .filter(
+              (/** @type {any} */ edge) => edge?.dependency_type === 'blocks'
+            )
+            .map((/** @type {any} */ edge) => edge.id)
+        };
+      }
+    } catch (err) {
+      log('hub initial wait read failed for %s: %o', bead_id, err);
+    }
+    return null;
+  }
+
+  /**
    * Read the live result independently of the conversation. Repeating this
    * observation must not change the claim, checkout, Bead, or queue.
    *
@@ -15418,11 +15509,20 @@ export function createScheduler(deps) {
           return { kind: 'external', identity: ext.wait_id };
         }
         const waiting = issue.metadata?.awaiting_user;
-        if (typeof waiting === 'string' && waiting.trim()) {
+        const initial = attempt.hub_initial_wait;
+        if (
+          initial &&
+          typeof waiting === 'string' &&
+          waiting.trim() &&
+          initial.awaiting_user !== waiting.trim()
+        ) {
           return { kind: 'parked', identity: waiting.trim() };
         }
-        if (!hasDeferReason(issue.defer)) {
-          const blockers = await unresolvedBlockersOf(workspace, issue);
+        if (initial && !hasDeferReason(issue.defer)) {
+          const unresolved = await unresolvedBlockersOf(workspace, issue);
+          const blockers = unresolved?.filter(
+            (blocker) => !initial.blockers.includes(blocker.id)
+          );
           if (blockers?.length) {
             return {
               kind: 'blocks',
@@ -15575,6 +15675,7 @@ export function createScheduler(deps) {
       endIdle(a);
       return;
     }
+    const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
     const evidence = await readHubEvidence(workspace, a);
     const live = current();
     if (!live) {
@@ -15638,30 +15739,52 @@ export function createScheduler(deps) {
       }
       return;
     }
-    const terminal =
-      evidence.kind === 'blocks'
-        ? { kind: 'waiting_blocks' }
-        : evidence.kind === 'external'
-          ? { kind: 'waiting_external', wait_id: evidence.identity }
-          : evidence.kind === 'parked'
-            ? { kind: 'parked' }
-            : { kind: 'success' };
-    writeHubRecord(dir, 'stop.json', {
-      attempt_id,
-      evidence,
-      verdict: {
-        success: true,
-        reason: 'ok',
-        summary: evidence.identity,
-        terminal_result: terminal,
-        blocked: false,
-        blocked_detail: null,
-        exit: null,
-        events: [],
-        raw: []
-      }
-    });
+    const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    if (
+      !Number.isFinite(owner?.bootstrap_started_at) ||
+      !matchesHubBootstrap(owner, original_owner)
+    ) {
+      return;
+    }
+    writeHubRecord(dir, 'stop.json', { ...owner, evidence: verified });
     endIdle(latest);
+  }
+
+  /**
+   * A business outcome is reconstructed solely from the Worker observation
+   * accepted by this bootstrap. Runner prose is only a card excerpt.
+   *
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} evidence
+   * @returns {RunnerVerdict|null}
+   */
+  function hubEvidenceVerdict(evidence) {
+    if (
+      !evidence ||
+      !evidence.identity ||
+      !['pr', 'push', 'no_change', 'blocks', 'external', 'parked'].includes(
+        evidence.kind
+      )
+    ) {
+      return null;
+    }
+    return {
+      success: true,
+      reason: 'ok',
+      summary: evidence.identity,
+      terminal_result:
+        evidence.kind === 'blocks'
+          ? { kind: 'waiting_blocks' }
+          : evidence.kind === 'external'
+            ? { kind: 'waiting_external', wait_id: evidence.identity }
+            : evidence.kind === 'parked'
+              ? { kind: 'parked' }
+              : { kind: 'success' },
+      blocked: false,
+      blocked_detail: null,
+      exit: null,
+      events: [],
+      raw: []
+    };
   }
 
   /**
@@ -15678,14 +15801,28 @@ export function createScheduler(deps) {
     }
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
-    if (!owner || owner.bead_id !== attempt.bead_id) {
+    const automatic = automaticImplementationHub(attempt);
+    if (
+      !owner ||
+      owner.bead_id !== attempt.bead_id ||
+      (automatic &&
+        attempt.interactive?.pane_id &&
+        owner.pane_id !== attempt.interactive.pane_id)
+    ) {
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
     const exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
       readHubRecord(dir, 'gone.json', attempt_id);
+    if (automatic && exit?.pane_id && !matchesHubBootstrap(exit, owner)) {
+      return { ok: false, reason: 'hub_owner_unconfirmed' };
+    }
     if (!exit) {
-      if (!readHubRecord(dir, 'stop.json', attempt_id)) {
+      const request = readHubRecord(dir, 'stop.json', attempt_id);
+      if (
+        !request ||
+        (request.evidence && !matchesHubBootstrap(request, owner))
+      ) {
         writeHubRecord(dir, 'stop.json', { attempt_id });
       }
       return { ok: false, reason: 'hub_runner_stopping' };
@@ -19658,6 +19795,16 @@ export function createScheduler(deps) {
       });
       wrapper = sessionLaunchAccountOptions(account_settings, runner_name);
     }
+    const hub_initial_wait =
+      owned &&
+      automatic &&
+      !input.stream_job &&
+      automaticImplementationHub({
+        ...deps.store.snapshot(workspace).attempts[attempt_id],
+        transport: 'hub'
+      })
+        ? await initialHubWait(bead_id)
+        : null;
     const start_oid =
       input.initial_head_oid ?? (await branchTip(repo, bead_id));
     // The same last agy check the headless spawn makes (launchSession), read
@@ -19701,6 +19848,7 @@ export function createScheduler(deps) {
     const started_at = now();
     const facts = {
       ...(automatic ? {} : { exec: /** @type {const} */ ('session') }),
+      ...(hub_initial_wait ? { hub_initial_wait } : {}),
       ...(input.failure_resume ? { status: 'running' } : {}),
       ...(start_oid === null ? {} : { head_oid: start_oid }),
       started_at,

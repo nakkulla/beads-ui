@@ -230,6 +230,7 @@
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
  * @property {'stop'|'withdraw'} [hub_close_intent]
  * @property {number|null} [background_wait_since] - First evidence of the current Claude background wait.
+ * @property {{ awaiting_user: string|null, blockers: string[] }} [hub_initial_wait]
  * @property {number|null} [result_unconfirmed_since]
  * @property {boolean} [result_unconfirmed_notified]
  * @property {boolean} [hub_retry_excluded] - This historical no_result rung was initiated by the Worker.
@@ -4939,6 +4940,13 @@ export function makeAttempt(fields) {
       ? { hub_phase: fields.hub_phase }
       : {}),
     ...(fields.hub_retry_excluded === true ? { hub_retry_excluded: true } : {}),
+    ...(fields.transport === 'hub' &&
+    fields.hub_initial_wait &&
+    (fields.hub_initial_wait.awaiting_user === null ||
+      typeof fields.hub_initial_wait.awaiting_user === 'string') &&
+    Array.isArray(fields.hub_initial_wait.blockers)
+      ? { hub_initial_wait: fields.hub_initial_wait }
+      : {}),
     ...(fields.transport === 'hub' &&
     fields.status === 'running' &&
     typeof fields.result_unconfirmed_since === 'number'

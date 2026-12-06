@@ -52,6 +52,31 @@ export function reserveHubCommand(dir, record) {
   writeHubRecord(dir, 'command.json', record);
 }
 
+/**
+ * Bind a result-driven stop to the bootstrap that actually launched this window.
+ *
+ * @param {any} record
+ * @param {any} owner
+ */
+export function matchesHubBootstrap(record, owner) {
+  return (
+    !!record &&
+    !!owner &&
+    !!owner.pane_id &&
+    Number.isInteger(owner.bootstrap_pid) &&
+    owner.bootstrap_pid > 0 &&
+    [
+      'attempt_id',
+      'bead_id',
+      'pane_id',
+      'mux',
+      'bootstrap_pid',
+      'bootstrap_started_at',
+      'pane_group'
+    ].every((key) => record[key] === owner[key])
+  );
+}
+
 /** @param {any} attempt */
 export function hubWindowPending(attempt) {
   return (

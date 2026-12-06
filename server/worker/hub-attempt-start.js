@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   ATTEMPT_PANE_MARKER,
+  matchesHubBootstrap,
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
@@ -170,7 +171,13 @@ function interactiveSource(file, offset, onLine) {
 /** @param {() => void} stop */
 function observeStop(stop) {
   const timer = setInterval(() => {
-    if (readHubRecord(dir, 'stop.json', attempt_id)) {
+    const request = readHubRecord(dir, 'stop.json', attempt_id);
+    if (
+      request &&
+      (!request.evidence ||
+        (Number.isFinite(identity.bootstrap_started_at) &&
+          matchesHubBootstrap(request, identity)))
+    ) {
       stop();
     }
   }, 250);

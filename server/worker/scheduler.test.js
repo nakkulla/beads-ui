@@ -12482,16 +12482,29 @@ describe('scheduler provider hold and recovery', () => {
 
           if (transport === 'hub') {
             const dir = hubAttemptDirectory(WS, id);
+            const exit_raw = delegated
+              ? raw.map((event) =>
+                  event.type === 'result'
+                    ? { ...event, result: '작업 진행 중' }
+                    : event
+                )
+              : raw;
             const log = String(attempt.log_path);
             fs.mkdirSync(path.dirname(log), { recursive: true });
             fs.writeFileSync(
               log,
-              raw.map((row) => JSON.stringify(row)).join('\n') + '\n'
+              exit_raw.map((row) => JSON.stringify(row)).join('\n') + '\n'
             );
             writeHubRecord(dir, 'exit.json', {
               attempt_id: id,
               code: verdict.exit,
-              verdict: { ...verdict, raw: [] }
+              verdict: {
+                ...verdict,
+                ...(delegated
+                  ? { summary: '작업 진행 중', terminal_result: null }
+                  : {}),
+                raw: []
+              }
             });
             await env.scheduler.reconcileInteractiveSessions(WS);
           } else {
@@ -46695,7 +46708,11 @@ describe('session lane (UI-lbm5)', () => {
       writeHubRecord(dir, 'owner.json', {
         attempt_id: a.attempt_id,
         bead_id: 'S1',
-        pane_id: pane.pane
+        pane_id: pane.pane,
+        mux: 'herdr',
+        bootstrap_pid: 789,
+        bootstrap_started_at: 900,
+        pane_group: 789
       });
       Object.assign(pane, {
         agent_running: '',
@@ -46705,6 +46722,171 @@ describe('session lane (UI-lbm5)', () => {
       env.clock.at = 2000;
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
+
+    test.each([
+      ['codex', '파킹 · 이전 질문', 0],
+      ['codex', '대기 · recovery:provider', 1],
+      ['agy', '실패 · 선행 등록', 0],
+      ['claude', '대기 · recovery:provider', 0]
+    ])(
+      'records the actual %s exit despite an unconfirmed "%s" line (code %i)',
+      async (runner, line, code) => {
+        try {
+          const file = path.join(tmp_state, 'natural-exit.jsonl');
+          const env = await automaticWindow({
+            config: { S1: { model: runner === 'claude' ? 'opus' : 'sol' } },
+            extra: {
+              readLastAssistantMessage,
+              resolveSessionFile: () => ({
+                locality: 'local',
+                file,
+                last_event_at: 1900
+              })
+            }
+          });
+          const a = env.laneAttempt('S1');
+          env.store.updateAttempt(WS, {
+            attempt_id: a.attempt_id,
+            patch: { runner }
+          });
+          if (runner === 'claude') {
+            const task_prompt = env.launchInput().runner_settings.task_prompt;
+            writeHubRecord(env.dir, 'turn.json', {
+              attempt_id: a.attempt_id,
+              session_id: a.session_id,
+              task_prompt,
+              offset: 0,
+              launched_at: 1000
+            });
+            fs.writeFileSync(
+              file,
+              [
+                { type: 'user', message: { content: task_prompt } },
+                {
+                  type: 'assistant',
+                  message: { content: line, stop_reason: 'end_turn' }
+                }
+              ]
+                .map((record) =>
+                  JSON.stringify({
+                    ...record,
+                    sessionId: a.session_id,
+                    timestamp: new Date(1500).toISOString()
+                  })
+                )
+                .join('\n') + '\n'
+            );
+          }
+          writeHubRecord(env.dir, 'exit.json', {
+            ...readHubRecord(env.dir, 'owner.json', a.attempt_id),
+            code,
+            verdict: {
+              success: true,
+              reason: 'ok',
+              summary: line,
+              terminal_result: terminalResultOf(String(line)),
+              raw: [],
+              events: [],
+              blocked: false,
+              exit: code
+            }
+          });
+
+          await env.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(env.laneAttempt('S1')).toMatchObject({
+            cause: 'session_failed:session_exited',
+            exit: code
+          });
+          expect(env.store.snapshot(WS).provider_hold).toEqual({});
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each(['parked', 'blocks'])(
+      'keeps an existing %s registration from before launch out of the current result',
+      async (kind) => {
+        try {
+          const config = {
+            S1: {
+              model: 'sol',
+              metadata: kind === 'parked' ? { awaiting_user: '이전 질문' } : {},
+              dependencies:
+                kind === 'blocks'
+                  ? [{ id: 'P1', dependency_type: 'blocks' }]
+                  : []
+            },
+            P1: { status: 'open' }
+          };
+          const env = await automaticWindow({ config });
+          const restarted = laneEnv({
+            config,
+            extra: { store: createQueueStore() }
+          });
+          restarted.panes.rows = env.panes.rows;
+
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(
+            readHubRecord(env.dir, 'stop.json', env.attempt_id)
+          ).toBeNull();
+          expect(restarted.laneAttempt('S1').status).toBe('running');
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test('keeps an exit marker from another bootstrap out of the running attempt', async () => {
+      try {
+        const env = await automaticWindow();
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          bootstrap_started_at: owner.bootstrap_started_at - 1,
+          code: 0
+        });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(env.laneAttempt('S1').status).toBe('running');
+        expect(
+          readHubRecord(env.dir, 'release.json', env.attempt_id)
+        ).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('rejects a saved result attributed to another bootstrap at exit', async () => {
+      try {
+        const env = await automaticWindow();
+        vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+          id: 'S1',
+          status: 'open',
+          metadata: { awaiting_user: '새 질문' }
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+        expect(stop?.evidence.kind).toBe('parked');
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'stop.json', {
+          ...stop,
+          bootstrap_pid: owner.bootstrap_pid + 1
+        });
+        writeHubRecord(env.dir, 'exit.json', { ...owner, code: 0 });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(env.laneAttempt('S1').cause).toBe(
+          'session_failed:session_exited'
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
 
     test.each(['claude', 'agy'])(
       'leaves %s progress and result-looking turns open',
@@ -46982,7 +47164,7 @@ describe('session lane (UI-lbm5)', () => {
           expect(quickfixLanding.settle).not.toHaveBeenCalled();
 
           writeHubRecord(env.dir, 'exit.json', {
-            attempt_id: env.attempt_id,
+            ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
             code: null
           });
           await env.scheduler.reconcileInteractiveSessions(WS);

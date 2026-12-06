@@ -79,66 +79,89 @@ function openedCommand(runSessionHub) {
 }
 
 describe('conversation model/effort flags', () => {
-  test('runs a finite child with its reserved environment and waits for settlement before exiting', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-bootstrap-'));
-    const dir = path.join(root, 'attempt');
-    const attempt_id = 'reserved-worker';
-    const launcher = fileURLToPath(
-      new URL('./hub-attempt-start.js', import.meta.url)
-    );
-    fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
-      mode: 0o700
-    });
-    reserveHubCommand(dir, {
-      attempt_id,
-      bead_id: 'S1',
-      cwd: root,
-      runner: 'claude',
-      automatic: true,
-      stream_job: true,
-      command: process.execPath,
-      args: [
-        '-e',
-        'process.exit(process.env.BDUI_ATTEMPT_ID === "reserved-worker" ? 0 : 1)'
-      ],
-      env: { BDUI_ATTEMPT_ID: attempt_id },
-      settings: {}
-    });
-    const child = spawn(process.execPath, [launcher, dir, attempt_id], {
-      cwd: root,
-      env: {
-        ...process.env,
-        HERDR_PANE_ID: 'mock-pane',
-        PATH: root + path.delimiter + process.env.PATH
-      },
-      stdio: 'ignore'
-    });
-    const closed = once(child, 'close');
-    try {
-      await vi.waitFor(
-        () =>
-          expect(readHubRecord(dir, 'exit.json', attempt_id)).toMatchObject({
-            code: 0,
-            verdict: { success: false, raw: [] }
-          }),
-        { timeout: 5000 }
+  test.each(['natural exit', 'foreign result', 'owned result'])(
+    'runs the reserved child to its %s and waits for settlement',
+    async (boundary) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-bootstrap-'));
+      const dir = path.join(root, 'attempt');
+      const attempt_id = 'reserved-worker';
+      const launcher = fileURLToPath(
+        new URL('./hub-attempt-start.js', import.meta.url)
       );
-
-      expect(child.exitCode).toBeNull();
-      expect(readHubRecord(dir, 'owner.json', attempt_id)).toMatchObject({
-        pane_id: 'mock-pane',
-        bead_id: 'S1'
+      fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
+        mode: 0o700
       });
-      writeHubRecord(dir, 'release.json', { attempt_id });
-      expect((await closed)[0]).toBe(0);
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-        await closed;
+      reserveHubCommand(dir, {
+        attempt_id,
+        bead_id: 'S1',
+        cwd: root,
+        runner: 'claude',
+        automatic: true,
+        stream_job: true,
+        command: process.execPath,
+        args: [
+          '-e',
+          boundary === 'natural exit'
+            ? 'process.exit(process.env.BDUI_ATTEMPT_ID === "reserved-worker" ? 0 : 1)'
+            : 'setTimeout(() => process.exit(0), 1000)'
+        ],
+        env: { BDUI_ATTEMPT_ID: attempt_id },
+        settings: {}
+      });
+      const child = spawn(process.execPath, [launcher, dir, attempt_id], {
+        cwd: root,
+        env: {
+          ...process.env,
+          HERDR_PANE_ID: 'mock-pane',
+          PATH: root + path.delimiter + process.env.PATH
+        },
+        stdio: 'ignore'
+      });
+      const closed = once(child, 'close');
+      try {
+        if (boundary !== 'natural exit') {
+          const owner = await vi.waitFor(
+            () => {
+              const record = readHubRecord(dir, 'owner.json', attempt_id);
+              expect(record).toBeTruthy();
+              return record;
+            },
+            { timeout: 5000 }
+          );
+          writeHubRecord(dir, 'stop.json', {
+            ...owner,
+            bootstrap_pid:
+              boundary === 'foreign result'
+                ? owner.bootstrap_pid + 1
+                : owner.bootstrap_pid,
+            evidence: { kind: 'parked', identity: '새 질문' }
+          });
+        }
+        await vi.waitFor(
+          () =>
+            expect(readHubRecord(dir, 'exit.json', attempt_id)).toMatchObject({
+              code: boundary === 'owned result' ? null : 0,
+              verdict: { success: false, raw: [] }
+            }),
+          { timeout: 5000 }
+        );
+
+        expect(child.exitCode).toBeNull();
+        expect(readHubRecord(dir, 'owner.json', attempt_id)).toMatchObject({
+          pane_id: 'mock-pane',
+          bead_id: 'S1'
+        });
+        writeHubRecord(dir, 'release.json', { attempt_id });
+        expect((await closed)[0]).toBe(0);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await closed;
+        }
+        fs.rmSync(root, { recursive: true, force: true });
       }
-      fs.rmSync(root, { recursive: true, force: true });
     }
-  });
+  );
 
   test('passes the attempt identity through the hub and reserves the runner environment privately', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-command-'));
