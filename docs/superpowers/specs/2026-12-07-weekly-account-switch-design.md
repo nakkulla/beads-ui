@@ -5,6 +5,9 @@ scope:
   - server/claude-active-return
   - server/codex-active-return
   - server/routes/codex-usage
+  - server/routes/codex-switch-candidate
+  - app/protocol.md
+  - app/views/monitor/bulk-account-apply
   - app/data/limit-policy-settings-store
   - app/views/settings-dialog/
 ---
@@ -24,6 +27,8 @@ UI-6lmib. 터미널·Hermes의 대화형 Claude·Codex 창은 서버가 기준 �
 - Codex는 보고된 기간을 분에서 일·시간·분으로 환산해 이름을 붙인다. 첫 번째와 두 번째 항목의 위치만으로 기간을 정할 수 없다 — server/routes/codex-usage.js:66, server/routes/codex-usage.js:98, server/routes/codex-usage.js:130
 - Claude는 5h·7d를 판정하고 agy는 weekly를 7d로 읽는다 — server/claude-active-return.js:46, server/worker/agy-active-account.js:51
 - 실제 소진된 Codex 작업은 사용 가능한 후보가 생기면 실행 도중에도 전환한다 — docs/adr/UI-4ki7g-agy-active-account-allowlist-model-evidence.md:522
+- 현재 재개 경로는 외부 작업 대기에서 돌아올 때만 선제 기준을 다시 적용한다 — server/worker/scheduler.js:25534
+- Codex 세션용 후보 조회는 Worker와 같은 선택 함수를 쓰고, 저장소 일괄 적용은 단일 선제 기준만 전송한다 — server/routes/codex-switch-candidate.js:236, app/views/monitor/bulk-account-apply.js:142
 
 ## 설정과 기존 값
 
@@ -34,6 +39,8 @@ Claude·Codex·agy 각각에 ‘5시간 사용량’과 ‘주간 사용량’�
 두 기간을 구별해 저장하고 부분 저장에는 기존 설정 버전 대조를 적용한다. Codex는 실제 기간이 300분이면 5시간, 10,080분이면 주간으로 읽는다. 그 밖의 기간도 실제 소진 검사에는 포함한다. Claude 모델별 사용량에는 계정 전체의 선제 기준을 적용하지 않는다.
 
 ## 전환할 계정
+
+서버 전체의 러너별 활성 계정 설정과 저장소별 Claude·Codex Worker 정책은 기준 및 순서 방식을 각각 저장한다. agy는 기존 서버 전체 설정을 사용한다. 저장소 설정 일괄 적용은 변경한 기간과 순서 항목만 전송하며, 각 저장소에서 건드리지 않은 값은 유지한다. 설정 읽기·쓰기 메시지와 일괄 적용의 필드 정의를 app/protocol.md에 반영한다. Codex 세션용 후보 조회와 Worker 반응 전환은 같은 저장소의 최신 순서 방식을 읽는다.
 
 목록 순서가 업데이트 직후 기본값이다. 러너별로 ‘주간 사용량 낮은 순’을 선택할 수 있다. 어느 방식이든 기존 허용 목록, 사용 가능 여부, 보류 여부, agy 요청 모델 지원 조건을 먼저 적용한다. 정상적인 선제 전환에서는 보고된 기간이 해당 기준에 걸린 후보를 제외한다.
 
@@ -65,6 +72,10 @@ Claude·Codex·agy 각각에 ‘5시간 사용량’과 ‘주간 사용량’�
 - 두 기간 중 마지막 리셋 이후 기본 계정에 여유가 생겼을 때 복귀하는지와 수동 이동 보호를 러너별로 확인한다. 모바일 폭에서 두 기준과 순서 선택을 저장하고 다시 열 수 있어야 한다.
 - 대화형 전환과 복귀는 server/claude-active-return.test.js·server/codex-active-return.test.js에서 5시간 꺼짐·주간 80% 조합으로 검증한다. 기존 단일 값으로는 이 입력을 표현할 수 없다. 사용 중 계정 제외와 잠금 재확인은 보존 검사다. agy 자격·모델·복귀 조건은 server/worker/agy-active-account.test.js에서 확인한다.
 
+- app/views/settings-dialog/bulk-pane.test.js에서 서로 다른 5시간 값을 둔 두 저장소에 주간 값만 일괄 적용한 뒤, 각 5시간 값과 선택 순서를 대조한다. 현재 단일 필드로는 기간별 전송이 불가능하다.
+- server/routes/codex-switch-candidate.test.js와 server/worker/scheduler.test.js에 같은 저장소 정책·후보를 주고 반응 전환 목적지가 같은지 확인한다. 목록 순서는 보존 사례이며 주간 우선에서 목록 순서를 뒤집는 검사는 기존에 실패한다.
+- 모바일 화면은 390px 폭에서 각 기준과 순서를 바꾸고 설정 창을 다시 열어 저장값과 가로 넘침을 확인한다.
+
 ## 착지 뒤 확인
 
 1. 배포를 맡은 Worker 또는 세션이 repo-ops/config.toml의 배포 절차 뒤 공유 서버의 실행 경로·포트·HTTP 응답을 확인한다.
@@ -74,4 +85,5 @@ Claude·Codex·agy 각각에 ‘5시간 사용량’과 ‘주간 사용량’�
 ## 결정 (ADR 후보)
 
 - 전제: ADR UI-4ki7g — 서버 전체 활성 로그인과 저장소별 정책의 범위, 실제 소진 복구, agy 모델 확인·사용 중 보호, 자동 이동 기록에 따른 기본 계정 복귀를 승계한다.
+  개정할 조항은 실행 중 선제 기준에서 중단, 외부 대기 재개에만 선제 기준 적용, 기간 구분 없는 Codex 선제 기준, 사용자 순서만 허용한 후보 선택이다. 실제 소진이 여러 기간 중 하나에서 발생하면 즉시 복구하는 조항은 승계한다. 구현 시 다른 결정이 먼저 착지하면 그 승계본에서 이 네 조항을 대조한다.
 - 기간별 전환과 다음 계정 선택을 공유하되 실행 중 선제 전환의 효력을 호출 주체에 따라 정한다. 되돌리려면 설정 저장·대화형 활성 로그인·Worker 시작 및 재개·실시간 점검을 함께 수정해야 한다. 같은 사용률에서 대화형 로그인만 먼저 움직이는 까닭은 사용자가 Worker의 캐시를 지키기로 했기 때문이다. 모든 실행을 즉시 옮기면 아직 남은 사용량으로 일할 때에도 중단 비용을 치른다. 설정과 여러 실행 경로에 걸친 이 선택의 이유는 한 함수에 담을 수 없다. `summary`: "대화형 활성 로그인은 기간별 기준에서 전환하고 Worker는 실제 소진 때만 실행 중 전환하며, 다음 계정은 러너별 허용 순서 또는 주간 사용률로 고른다" → ADR, supersede UI-4ki7g
