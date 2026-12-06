@@ -8161,6 +8161,7 @@ export function createScheduler(deps) {
           });
     const source = deps.store.snapshot(workspace).attempts[attempt_id];
     const result = options.verdict?.terminal_result;
+    let registration = options.verdict?.prerequisite_blocker;
     const failed_call =
       options.verdict &&
       !options.ended_by_pane_closure &&
@@ -8182,7 +8183,8 @@ export function createScheduler(deps) {
       work_recovery_policy.workRecoveryReady() &&
       (!classification.env_group || classification.env_group === 'unknown')
     ) {
-      const { output, ...call } = failed_call;
+      const { output, prerequisite_blocker, ...call } = failed_call;
+      registration ||= prerequisite_blocker;
       cause_detail = {
         ...cause_detail,
         tool_failure: {
@@ -8240,20 +8242,16 @@ export function createScheduler(deps) {
         };
       }
     }
-    if (
-      classification.recovery?.reason === 'prerequisite' &&
-      options.verdict?.prerequisite_blocker
-    ) {
+    if (classification.recovery?.reason === 'prerequisite' && registration) {
       // An unrelated blocks edge cannot confirm the registration that failed.
       cause_detail = {
         ...cause_detail,
-        prerequisite_blocker: options.verdict.prerequisite_blocker
+        prerequisite_blocker: registration
       };
-      classification.summary = extractSummary(
-        options.verdict.prerequisite_blocker
-      );
+      classification.summary = extractSummary(registration);
     } else if (
       classification.recovery?.reason === 'prerequisite' &&
+      !cause_detail?.tool_failure &&
       !cause_detail?.prerequisite_blocker &&
       !Array.isArray(cause_detail?.blockers)
     ) {
@@ -8280,6 +8278,7 @@ export function createScheduler(deps) {
     }
     if (
       classification.recovery?.reason === 'prerequisite' &&
+      !cause_detail?.tool_failure &&
       !cause_detail?.prerequisite_blocker &&
       !cause_detail?.blockers_unavailable &&
       cause_detail?.blockers?.length > 0
@@ -16681,7 +16680,7 @@ export function createScheduler(deps) {
         !reopenable &&
         record.kind === 'inquiry' &&
         record.attempt_id &&
-        typeof message.at === 'number' &&
+        typeof message_at === 'number' &&
         currentToolFailure(workspace, record.attempt_id)
       ) {
         const body = message.excerpt?.slice(read.line.length).trim();
@@ -16699,7 +16698,7 @@ export function createScheduler(deps) {
                 patch: {
                   cause_detail: {
                     ...attempt.cause_detail,
-                    repair_diagnosis: { ...diagnosis, at: message.at },
+                    repair_diagnosis: { ...diagnosis, at: message_at },
                     repair_refusal: null
                   }
                 }

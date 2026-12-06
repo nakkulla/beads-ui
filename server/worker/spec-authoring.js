@@ -158,9 +158,8 @@ export async function reserveToolRepair(diagnosis, source, current, io = {}) {
       throw new Error('수리 Bead 소유권 또는 자기 의존 확인 실패');
     }
     const reserved = await bd.findIssue(reserved_id);
-    const chosen = reserved ? reserved_id : id;
-    let issue =
-      reserved || (chosen !== reserved_id ? await bd.findIssue(chosen) : null);
+    const chosen = reserved && reserved.status !== 'closed' ? reserved_id : id;
+    let issue = chosen === reserved_id ? reserved : await bd.findIssue(chosen);
     if (!issue && chosen === reserved_id && current()) {
       try {
         await bd.createIssue({
@@ -188,6 +187,9 @@ export async function reserveToolRepair(diagnosis, source, current, io = {}) {
         }
       }
       issue = await bd.findIssue(chosen);
+    }
+    if (issue?.status === 'closed') {
+      throw new Error('수리 Bead가 이미 닫혀 있음');
     }
     const description = issue?.description;
     if (

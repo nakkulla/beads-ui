@@ -338,24 +338,28 @@ export function reportedToolFailure(raw) {
   }
   // A later success or an incidental error cannot supply the diagnosis merely
   // because it occurred in the same long log. Require the named operation.
-  return (
-    [...failures.values()]
-      .reverse()
-      .find(
-        (failure) =>
-          failure.record < report_record &&
-          typeof failure.operation === 'string' &&
-          failure.operation.length > 0 &&
-          typeof failure.output === 'string' &&
-          failure.output.trim().length > 0 &&
-          !/permission denied|access denied|unauthori[sz]ed|authentication required|quota exceeded|usage limit|rate limit|인증 필요|사용량 한도/i.test(
-            failure.output
-          ) &&
-          (operation
-            ? failure.operation === operation
-            : report.includes(failure.operation))
-      ) || null
-  );
+  const failure = [...failures.values()]
+    .reverse()
+    .find(
+      (failure) =>
+        failure.record < report_record &&
+        typeof failure.operation === 'string' &&
+        failure.operation.length > 0 &&
+        typeof failure.output === 'string' &&
+        failure.output.trim().length > 0 &&
+        !/permission denied|access denied|unauthori[sz]ed|authentication required|quota exceeded|usage limit|rate limit|인증 필요|사용량 한도/i.test(
+          failure.output
+        ) &&
+        (operation
+          ? failure.operation === operation
+          : report.includes(failure.operation))
+    );
+  return failure
+    ? {
+        ...failure,
+        ...(registration ? { prerequisite_blocker: registration } : {})
+      }
+    : null;
 }
 
 /**

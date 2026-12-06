@@ -35,7 +35,8 @@ const APPROVED_PLAN = {
 };
 const FAST_TRACK_PLAN = { ...PLAN_REVIEW, workflow_mode: 'fast_track' };
 
-test('동시 발견과 재시작 뒤 한 수리 초안을 재사용한다', async () => {
+function repairFixture() {
+  /** @type {Map<string, any>} */
   const issues = new Map();
   const bd = {
     findIssue: async (/** @type {string} */ id) => issues.get(id) || null,
@@ -58,14 +59,22 @@ test('동시 발견과 재시작 뒤 한 수리 초안을 재사용한다', asyn
     signal: 'invalid edge',
     reason: '잘못된 방향 판정'
   };
-  const discover = (/** @type {string} */ id) =>
+  /**
+   * @param {string} id
+   * @param {string} [existing]
+   */
+  const discover = (id, existing) =>
     reserveToolRepair(
-      diagnosis,
+      { ...diagnosis, existing },
       { bead_id: id, attempt_id: id + '-1', record: 2, tool: 'shell' },
       () => true,
       io
     );
+  return { issues, bd, discover };
+}
 
+test('동시 발견과 재시작 뒤 한 수리 초안을 재사용한다', async () => {
+  const { discover, bd } = repairFixture();
   const [first, second] = await Promise.all([
     discover('UI-a'),
     discover('UI-b')
@@ -76,6 +85,39 @@ test('동시 발견과 재시작 뒤 한 수리 초안을 재사용한다', asyn
   expect(bd.createIssue).toHaveBeenCalledTimes(1);
   await expect(discover(first)).rejects.toThrow('자기 의존');
 });
+
+test('예약한 수리가 닫히면 같은 결함의 열린 수리를 채택한다', async () => {
+  const { issues, bd, discover } = repairFixture();
+  const id = await discover('UI-a');
+  const closed = issues.get(id);
+  closed.status = 'closed';
+  issues.set('UI-open', { ...closed, id: 'UI-open', status: 'open' });
+
+  const chosen = await discover('UI-b');
+
+  expect(chosen).toBe('UI-open');
+  expect(bd.createIssue).toHaveBeenCalledTimes(1);
+});
+
+test.each(['reserved', 'existing'])(
+  '닫힌 수리만 있으면 연결할 대상을 반환하지 않는다 (%s)',
+  async (source) => {
+    const { issues, bd, discover } = repairFixture();
+    const id = await discover('UI-a');
+    const closed = issues.get(id);
+    closed.status = 'closed';
+    if (source === 'existing') {
+      issues.delete(id);
+      issues.set('UI-old', { ...closed, id: 'UI-old' });
+    }
+
+    await expect(
+      discover('UI-b', source === 'existing' ? 'UI-old' : undefined)
+    ).rejects.toThrow();
+    expect(bd.createIssue).toHaveBeenCalledTimes(1);
+  }
+);
+
 /** @type {string} */
 let tmp;
 /** @type {string|undefined} */
@@ -531,6 +573,13 @@ describe('automatic prerequisite spec conversations', () => {
   test.each([
     { state: '미분류', metadata: {}, status: 'open', launches: 1 },
     {
+      state: '기존 미발행 초안',
+      metadata: { route: 'spec_backed' },
+      spec_id: 'docs/spec.md',
+      status: 'open',
+      launches: 1
+    },
+    {
       state: '설계 대기',
       metadata: { route: 'spec_backed' },
       status: 'open',
@@ -550,9 +599,13 @@ describe('automatic prerequisite spec conversations', () => {
     }
   ])(
     '수리 분류에 따라 기존 배치와 설계 질문을 보존한다 ($state)',
-    async ({ metadata, status, launches }) => {
-      const h = fixture();
-      h.issues[B] = issue({ metadata, status });
+    async ({ metadata, status, launches, spec_id }) => {
+      const h = fixture({ now: () => LIMIT_MS + 1 });
+      h.issues[B] = issue({
+        metadata,
+        status,
+        ...(spec_id ? { spec_id, updated_at: UPDATED_AT } : {})
+      });
       if (metadata.route === 'quick_fix') {
         h.store.place(ROOT, {
           bead_id: B,

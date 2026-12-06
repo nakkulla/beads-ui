@@ -88,6 +88,7 @@ import {
   staleFailureTier,
   withQuickFixSelfReview
 } from './scheduler.js';
+import * as sessionLane from './session-lane.js';
 import { createSessionLog, stderrPathOf } from './session-log.js';
 import * as specAuthoring from './spec-authoring.js';
 import {
@@ -3081,6 +3082,41 @@ describe('scheduler work recovery waits', () => {
     }
   );
 
+  test('hub 결과에 등록 실패 설명이 빠져도 호출 기록으로 멈춤 문의를 한 번 연다', async () => {
+    const report = failedRegistration('S1');
+    const verdict = sessionLane.sessionLaneVerdict({
+      first_line: report.summary
+    });
+    const onParkedAttempt = vi.fn(async () => ({ session: 'launched' }));
+    const original = {
+      ready: true,
+      dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+    };
+    const env = recoveryEnv({
+      directionInquiry: { onParkedAttempt },
+      config: { S1: original, S2: { status: 'open' } }
+    });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    original.ready = false;
+
+    const prior = await endSession(env, { ...verdict, raw: report.raw });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(prior).toMatchObject({
+      status: 'waiting',
+      cause: 'session_recovery_wait',
+      cause_detail: {
+        tool_failure: { attempt_id: prior.attempt_id, record: 1 },
+        prerequisite_blocker: report.prerequisite_blocker,
+        recovery: { reason: 'prerequisite' }
+      }
+    });
+    expect(onParkedAttempt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ attempt_id: prior.attempt_id })
+    );
+  });
+
   test('수리 시도에서 같은 실패가 재발하면 자기 의존이나 재귀 문의 없이 알린다', async () => {
     const key = 'a'.repeat(20);
     const repair = 'UI-' + key;
@@ -5015,8 +5051,17 @@ describe('same-session conversation return (UI-nuwy)', () => {
         existing: 'UI-fix'
       };
       say(env, line);
+      env.message.current.at = null;
       env.message.current.excerpt = line + ' ' + JSON.stringify(diagnosis);
       await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        env.store.snapshot(WS).attempts[prior.attempt_id].cause_detail
+      ).toMatchObject({
+        repair_diagnosis: {
+          ...diagnosis,
+          at: env.transcript.location.last_event_at
+        }
+      });
 
       const fix = {
         id: 'UI-fix',
@@ -5151,7 +5196,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
     ).toHaveLength(1);
   });
 
-  test('두 원 작업이 동시에 발견한 결함을 수리 하나에 각각 연결한다', async () => {
+  test('두 원 작업이 동시에 발견한 결함을 수리 하나에 각각 연결한다', async ({
+    onTestFinished
+  }) => {
+    const automatic = vi
+      .spyOn(conversationSettings, 'conversationAutoLaunchEnabled')
+      .mockReturnValue(true);
+    onTestFinished(() => automatic.mockRestore());
     const sources = ['S1', 'S2'];
     /** @type {Map<string, unknown[]>} */
     const logs = new Map();
@@ -5193,13 +5244,14 @@ describe('same-session conversation return (UI-nuwy)', () => {
         env.config[from].dependencies.push({ id, dependency_type: type });
       }
     });
+    const launch = vi.fn(async () => ({
+      session: 'launched',
+      pane_id: '%7',
+      tmux_window: 'repair'
+    }));
     Object.assign(env.launcher, {
       listPanes: async () => ({ ok: true, rows: [] }),
-      launch: async () => ({
-        session: 'launched',
-        pane_id: '%7',
-        tmux_window: 'repair'
-      })
+      launch
     });
     seedQueue(env.store, sources);
     await env.scheduler.tick(WS);
@@ -5257,6 +5309,12 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
     expect(createIssue).toHaveBeenCalledTimes(1);
     const [repair] = repairs.keys();
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        key: repair,
+        marker: SPEC_AUTHORING_PANE_MARKER
+      })
+    );
     for (const prior of attempts) {
       expect((await env.bd.readIssue(prior.bead_id)).dependencies).toEqual([
         { id: repair, dependency_type: 'blocks' }
@@ -46949,6 +47007,52 @@ describe('session lane (UI-lbm5)', () => {
 
       expect(env.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
       expect(env.laneAttempt('S1').status).toBe('done');
+    });
+
+    test('창 정리에서 관측한 등록 실패는 도구 수리 문의를 열지 않는다', async ({
+      onTestFinished
+    }) => {
+      const report = failedRegistration('S1');
+      const onParkedAttempt = vi.fn();
+      const original = {
+        ready: true,
+        labels: ['worker-ineligible'],
+        dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+      };
+      const env = laneEnv({
+        config: { S1: original, S2: { status: 'open' } },
+        extra: { directionInquiry: { onParkedAttempt } }
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      env.clock.at = 2000;
+      original.ready = false;
+      env.message.value = {
+        text: report.summary,
+        first_line: report.summary,
+        excerpt: report.summary,
+        at: 1500
+      };
+      env.panes.rows = [];
+      // Exercise the closure guard even when the verdict carries the full runner log.
+      const verdict = sessionLane.sessionLaneVerdict(env.message.value);
+      if (!verdict) {
+        throw new Error('missing prerequisite verdict');
+      }
+      const read = vi
+        .spyOn(sessionLane, 'sessionLaneVerdict')
+        .mockReturnValueOnce({ ...verdict, raw: report.raw });
+      onTestFinished(() => read.mockRestore());
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(read).toHaveBeenCalled();
+      expect(env.laneAttempt('S1').cause).toBe('prerequisite_unmet');
+      expect(env.laneAttempt('S1').cause_detail).not.toHaveProperty(
+        'tool_failure'
+      );
+      expect(onParkedAttempt).not.toHaveBeenCalled();
     });
 
     test('settles a closed window whose last message is no result line as session_exited', async () => {
