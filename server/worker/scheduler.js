@@ -10876,23 +10876,19 @@ export function createScheduler(deps) {
   }
 
   /**
-   * The terminal verdict a GONE session-lane window left in its transcript,
-   * or null (UI-lbm5 §4.5): the last assistant message, read where the launch
-   * wrote it, counts only when it came after the attempt started and after
-   * the last message the live observation processed, and opens with a
-   * terminal result line. The one exception is the message the live
-   * observation processed itself when it is a result line that kept the
-   * window open (UI-mcth §4.4): it is the session's answer to the closing
-   * window. An unreadable transcript is no result.
+   * Read the session-lane transcript from the account used at launch.
    *
    * @param {any} attempt
-   * @returns {import('./runner/session.js').RunnerVerdict|null}
+   * @param {string|null} session_id
+   * @param {boolean} [completed_turn_only]
    */
-  function goneSessionLaneVerdict(attempt) {
-    const session_id =
-      typeof attempt.session_id === 'string' ? attempt.session_id : null;
+  function readSessionLaneMessage(
+    attempt,
+    session_id,
+    completed_turn_only = false
+  ) {
     if (
-      session_id === null ||
+      typeof session_id !== 'string' ||
       !['claude', 'codex', 'agy'].includes(attempt.runner)
     ) {
       return null;
@@ -10918,27 +10914,12 @@ export function createScheduler(deps) {
       if (location.locality !== 'local' || location.file === null) {
         return null;
       }
-      const message = reader({ provider: attempt.runner, file: location.file });
-      const message_at = message?.at ?? location.last_event_at ?? null;
-      const processed_at = attempt.interactive?.processed_message_at ?? null;
-      if (
-        message === null ||
-        message_at === null ||
-        (typeof attempt.started_at === 'number' &&
-          message_at <= attempt.started_at) ||
-        (processed_at !== null && message_at < processed_at)
-      ) {
-        return null;
-      }
-      const verdict = sessionLaneVerdict(message);
-      if (
-        processed_at !== null &&
-        message_at === processed_at &&
-        !(verdict !== null && sessionLaneHoldsWindow(verdict.terminal_result))
-      ) {
-        return null;
-      }
-      return verdict;
+      const message = reader({
+        provider: attempt.runner,
+        file: location.file,
+        ...(completed_turn_only ? { completed_turn_only } : {})
+      });
+      return message && { ...message, event_at: location.last_event_at };
     } catch (err) {
       log(
         'session lane transcript read failed for %s: %o',
@@ -10947,6 +10928,43 @@ export function createScheduler(deps) {
       );
       return null;
     }
+  }
+
+  /**
+   * The terminal verdict a GONE session-lane window left in its transcript,
+   * or null (UI-lbm5 §4.5): the last assistant message, read where the launch
+   * wrote it, counts only when it came after the attempt started and after
+   * the last message the live observation processed, and opens with a
+   * terminal result line. The one exception is the message the live
+   * observation processed itself when it is a result line that kept the
+   * window open (UI-mcth §4.4): it is the session's answer to the closing
+   * window. An unreadable transcript is no result.
+   *
+   * @param {any} attempt
+   * @returns {import('./runner/session.js').RunnerVerdict|null}
+   */
+  function goneSessionLaneVerdict(attempt) {
+    const message = readSessionLaneMessage(attempt, attempt.session_id);
+    const message_at = message?.at ?? message?.event_at ?? null;
+    const processed_at = attempt.interactive?.processed_message_at ?? null;
+    if (
+      message === null ||
+      message_at === null ||
+      (typeof attempt.started_at === 'number' &&
+        message_at <= attempt.started_at) ||
+      (processed_at !== null && message_at < processed_at)
+    ) {
+      return null;
+    }
+    const verdict = sessionLaneVerdict(message);
+    if (
+      processed_at !== null &&
+      message_at === processed_at &&
+      !(verdict !== null && sessionLaneHoldsWindow(verdict.terminal_result))
+    ) {
+      return null;
+    }
+    return verdict;
   }
 
   /**
@@ -16265,7 +16283,13 @@ export function createScheduler(deps) {
       ) {
         return;
       }
-      const message = record.last_message;
+      const message =
+        automatic && record.provider === 'claude'
+          ? readSessionLaneMessage(attempt, record.session_id, true)
+          : record.last_message;
+      if (!message) {
+        return;
+      }
       const message_at = message.at ?? message.event_at ?? null;
       if (
         message_at === null ||

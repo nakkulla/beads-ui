@@ -198,7 +198,10 @@ function lineTimestamp(line, event) {
  * line uncut (a long result line must stay whole), and `excerpt` the whole
  * message with whitespace collapsed, cut to 400 code points.
  *
- * @param {{ provider: 'claude'|'codex'|'agy', file: string, since_offset?: number, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
+ * With completed_turn_only, a Claude hub may act only on the current turn's
+ * final text. The default keeps the latest display excerpt across turns.
+ *
+ * @param {{ provider: 'claude'|'codex'|'agy', file: string, since_offset?: number, completed_turn_only?: boolean, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
  * @returns {{ text: string, at: number|null, first_line: string, excerpt: string }|null}
  */
 export function readLastAssistantMessage(input) {
@@ -223,10 +226,34 @@ export function readLastAssistantMessage(input) {
     lines.shift();
   }
   const transcript = createSessionRefTranscript(input.provider);
+  const require_completion =
+    input.provider === 'claude' && input.completed_turn_only;
+  let completed = false;
   /** @type {{ text: string, at: number|null, first_line: string, excerpt: string }|null} */
   let last = null;
   for (const line of lines) {
     for (const event of transcript.project(line)) {
+      if (require_completion && isObject(event)) {
+        if (event.type === 'result') {
+          completed = event.subtype === 'success' && event.is_error !== true;
+        } else {
+          // A prompt, tool result, or new assistant block supersedes the
+          // previous answer even when it supplies no displayable text.
+          last = null;
+          completed = false;
+          if (event.type === 'assistant' && isObject(event.message)) {
+            const { content, stop_reason } = event.message;
+            if (
+              Array.isArray(content) &&
+              content.some((part) => isObject(part) && part.type === 'tool_use')
+            ) {
+              continue;
+            }
+            completed =
+              stop_reason === 'end_turn' || stop_reason === 'stop_sequence';
+          }
+        }
+      }
       const text = assistantText(event);
       const head = text === null ? null : firstLine(text);
       if (text !== null && head !== null) {
@@ -242,5 +269,5 @@ export function readLastAssistantMessage(input) {
       }
     }
   }
-  return last;
+  return require_completion && !completed ? null : last;
 }

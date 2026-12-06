@@ -48,6 +48,7 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { readLastAssistantMessage } from './interactive-progress.js';
 import { resolveExecSettings } from './policy.js';
 import { createProviderHealth } from './provider-health.js';
 import { RETRY_DELAYS_MS } from './queue-hold.js';
@@ -46247,6 +46248,111 @@ describe('session lane (UI-lbm5)', () => {
           expect(restarted.laneAttempt('S1').status).toBe('done');
           expect(restarted.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
           expect(restarted.launcher.launch).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each([
+      ['성공 · PR #1', 'end_turn', true],
+      ['작업 설명만 남김', 'stop_sequence', false],
+      ['성공 · PR #2', null, true]
+    ])(
+      'current-claude-turn waits through a resumed turn until its final answer %s',
+      async (answer, stop_reason, success) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const file = path.join(tmp_state, 'resume.jsonl');
+          let last_event_at = 1100;
+          /**
+           * @param {string} type
+           * @param {object} message
+           */
+          function append(type, message) {
+            last_event_at += 100;
+            fs.appendFileSync(
+              file,
+              JSON.stringify({
+                type,
+                timestamp: new Date(last_event_at).toISOString(),
+                message: { role: type, ...message }
+              }) + '\n'
+            );
+          }
+          const env = laneEnv({
+            config: { S1: {} },
+            extra: {
+              resolveSessionFile: () => ({
+                locality: 'local',
+                file,
+                last_event_at
+              }),
+              readLastAssistantMessage
+            }
+          });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const { attempt_id } = env.laneAttempt('S1');
+          const dir = hubAttemptDirectory(WS, attempt_id);
+          fs.mkdirSync(dir, { recursive: true });
+          writeHubRecord(dir, 'owner.json', {
+            attempt_id,
+            bead_id: 'S1',
+            pane_id: env.panes.rows[0].pane
+          });
+          append('assistant', {
+            content: '이전 턴 종료',
+            stop_reason: 'stop_sequence'
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          env.panes.rows[0].agent_running = '';
+          env.clock.at = 2000;
+          append('user', { content: '작업 재개' });
+
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          append('assistant', {
+            content: [{ type: 'text', text: '도구 결과를 확인합니다' }],
+            stop_reason: 'tool_use'
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          append('assistant', {
+            content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }],
+            stop_reason: 'tool_use'
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          append('user', {
+            content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]
+          });
+          append('assistant', {
+            content: [{ type: 'text', text: '성공 · 중간 진행' }],
+            stop_reason: null
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          append('assistant', {
+            content: [{ type: 'text', text: answer }],
+            stop_reason
+          });
+          const trailer =
+            stop_reason === null
+              ? { type: 'result', subtype: 'success', result: answer }
+              : { type: 'system', subtype: 'stop_hook_summary' };
+          fs.appendFileSync(file, JSON.stringify(trailer) + '\n');
+          last_event_at += 100;
+          await env.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toEqual(
+            success ? { attempt_id } : { attempt_id, reason: 'no_result' }
+          );
+          expect(
+            Boolean(
+              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
+            )
+          ).toBe(success);
         } finally {
           vi.unstubAllEnvs();
         }
