@@ -1000,6 +1000,22 @@ describe('direction-inquiry fresh fallback', () => {
 describe('direction-inquiry runner liveness', () => {
   const identity = { pid: 42, pgid: 42, started_at: 5000 };
 
+  test('keeps a spent diagnostic attempt out of a fresh inquiry window', async () => {
+    const { inquiry, tmux } = makeInquiry({
+      readAttempt: async () =>
+        attempt({
+          session_id: null,
+          cause_detail: { tool_failure: { record: 2 } }
+        }),
+      attemptSpent: () => true
+    });
+
+    const outcome = await inquiry.onParkedAttempt(recoveryInput());
+
+    expect(outcome).toMatchObject({ reason: 'attempt_unavailable' });
+    expect(tmux.names()).not.toContain('open');
+  });
+
   test('refuses while the attempt runner is still alive', async () => {
     const tmux = launchingHub();
     const { inquiry } = makeInquiry({
@@ -1144,6 +1160,35 @@ describe('direction-inquiry confirm notification', () => {
     expect(conversationConfirm).toHaveBeenCalledWith(
       expect.objectContaining({ session: 'not_launched', reason: 'disabled' })
     );
+  });
+
+  test('자동 기동이 꺼진 도구 실패는 알림을 남기고 수동 클릭으로 연다', async () => {
+    const input = recoveryInput({ recovery: { reason: 'prerequisite' } });
+    const { inquiry, tmux, conversationConfirm } = makeInquiry({
+      tmux: makeHub({
+        panes_seq: [[], [], [['bdui-inquiry', '%9', BEAD, '0']]]
+      }),
+      autoLaunchEnabled: () => false,
+      readAttempt: async () =>
+        attempt({
+          cause_detail: { tool_failure: { attempt_id: 'a1', record: 1 } }
+        })
+    });
+
+    await inquiry.onParkedAttempt(input);
+
+    expect(tmux.names()).not.toContain('open');
+    expect(conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        session: 'not_launched',
+        reason: 'disabled',
+        bead_id: BEAD
+      })
+    );
+    expect(await inquiry.launchForClick(input)).toMatchObject({
+      session: 'launched'
+    });
+    expect(tmux.names().filter((name) => name === 'open')).toHaveLength(1);
   });
 
   test('reads the stored shared switch over a disabled config', async () => {

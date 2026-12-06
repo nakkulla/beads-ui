@@ -245,7 +245,7 @@ import {
   runtimeCatalog
 } from './runner/index.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
-import { terminalResultOf } from './runner/session.js';
+import { reportedToolFailure, terminalResultOf } from './runner/session.js';
 import { attemptCostUsage } from './session-cost.js';
 import {
   SESSION_LANE_KIND,
@@ -274,7 +274,8 @@ import { isSessionStalledRecovery } from './session-stall.js';
 import {
   createSpecAuthoring,
   readSpecAuthoringIssue,
-  readSpecAuthoringReady
+  readSpecAuthoringReady,
+  reserveToolRepair
 } from './spec-authoring.js';
 import { staleResidueIntact } from './stale-work.js';
 import {
@@ -1003,8 +1004,10 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue?: (bead_id: string) => Promise<Record<string, any>|null>,
+ *   addDep?: (from_id: string, to_id: string, type: string) => Promise<void>,
  *   readyBeadIds?: () => Promise<Set<string>>
  * }} bd
+ * @property {Parameters<typeof reserveToolRepair>[3]} [toolRepairIO]
  * `comment` is OPTIONAL because a scheduler built without it — every existing
  * unit test — must settle failures identically and simply post nothing
  * (record-timeline-retention §9). `readIssue` is optional on the same rule
@@ -1908,6 +1911,8 @@ export function createScheduler(deps) {
     deps.makeAttemptId || ((bead_id) => `${bead_id}-${now()}-${++attempt_seq}`);
   /** @type {Set<string>} */
   const external_wait_resumes = new Set();
+  /** @type {Set<string>} */
+  const diagnostic_launches = new Set();
   /** @type {Map<string, { promise: Promise<void>, rerun: boolean, refresh_catalog: boolean, all_runners: boolean, follow: boolean, catalog_accounts: import('./account-catalog.js').Account[]|null, catalog_signature: string|null }>} */
   const provider_switch_passes = new Map();
   // When each workspace's wait receipt last failed to resolve its account,
@@ -7267,6 +7272,17 @@ export function createScheduler(deps) {
       }
       const queue = deps.store.snapshot(workspace);
       const wait = queue.fix_waits[bead_id];
+      const diagnosis = !!attempt.cause_detail?.tool_failure;
+      const launch_key = workspace + '\0' + attempt_id;
+      if (diagnosis) {
+        if (
+          diagnostic_launches.has(launch_key) ||
+          !currentToolFailure(workspace, attempt_id)
+        ) {
+          return;
+        }
+        diagnostic_launches.add(launch_key);
+      }
       if (
         recovery?.reason === 'no_progress' &&
         wait?.state === 'rerunning' &&
@@ -7315,8 +7331,15 @@ export function createScheduler(deps) {
         });
       }
       void Promise.resolve()
-        .then(() =>
-          deps.directionInquiry?.onParkedAttempt({
+        .then(async () => {
+          if (
+            attempt.cause_detail?.tool_failure &&
+            ((await sessionOwnerRefusal(workspace, bead_id)) ||
+              !currentToolFailure(workspace, attempt_id))
+          ) {
+            return { session: 'not_launched', reason: 'owner_changed' };
+          }
+          return deps.directionInquiry?.onParkedAttempt({
             workspace,
             bead_id,
             attempt_id,
@@ -7328,13 +7351,14 @@ export function createScheduler(deps) {
             awaiting_user,
             confirm,
             ...(recovery ? { recovery } : {})
-          })
-        )
+          });
+        })
         .catch((err) => {
           log('direction inquiry trigger failed for %s: %o', bead_id, err);
           return { session: 'not_launched', reason: 'error' };
         })
         .then((outcome) => {
+          diagnostic_launches.delete(launch_key);
           if (!recovery) {
             return;
           }
@@ -8135,20 +8159,100 @@ export function createScheduler(deps) {
               : {}),
             ...(options.tier_hint ? { tier_hint: options.tier_hint } : {})
           });
+    const source = deps.store.snapshot(workspace).attempts[attempt_id];
+    const result = options.verdict?.terminal_result;
+    let registration = options.verdict?.prerequisite_blocker;
+    const failed_call =
+      options.verdict &&
+      !options.ended_by_pane_closure &&
+      !options.verdict.blocked &&
+      !options.awaiting_user &&
+      isOrdinaryImplementationAttempt(source) &&
+      isImplementationSource(source) &&
+      ((!result &&
+        (!cause ||
+          cause === 'session_ended_unresolved' ||
+          cause.startsWith('session_failed:'))) ||
+        result?.kind === 'failure' ||
+        (result?.kind === 'recovery_wait' &&
+          ['no_progress', 'prerequisite'].includes(result.reason)))
+        ? reportedToolFailure(options.verdict.raw || [])
+        : null;
     if (
-      classification.recovery?.reason === 'prerequisite' &&
-      options.verdict?.prerequisite_blocker
+      failed_call &&
+      work_recovery_policy.workRecoveryReady() &&
+      (!classification.env_group || classification.env_group === 'unknown')
     ) {
+      const { output, prerequisite_blocker, ...call } = failed_call;
+      registration ||= prerequisite_blocker;
+      cause_detail = {
+        ...cause_detail,
+        tool_failure: {
+          ...call,
+          attempt_id,
+          repo: source.repo,
+          head_oid: await prerequisiteWaitHeadOid(workspace, attempt_id),
+          output_hash: createHash('sha256').update(output).digest('hex')
+        }
+      };
+      const own_issue = await deps.bd.readIssue?.(bead_id).catch(() => null);
+      const description = own_issue?.description;
+      if (
+        typeof description === 'string' &&
+        /^repair_key: [a-f0-9]{20}$/m.test(description) &&
+        description.split('\n').some((line) => {
+          const [action, signal] = line.split(' · ');
+          return (
+            signal &&
+            (call.operation === action ||
+              call.operation.startsWith(action + ' ')) &&
+            output.includes(signal)
+          );
+        })
+      ) {
+        cause_detail.repair_recursive = true;
+        cause_detail.repair_refusal =
+          '수리 작업 자체에서 같은 도구 실패가 재발함';
+        void Promise.resolve()
+          .then(() =>
+            deps.notify?.needsHuman?.({
+              bead_id,
+              repo: source.repo,
+              failure_class: '도구 수리',
+              reason: '수리 작업 자체에서 같은 도구 실패가 재발함',
+              next_action: '수리 시도의 실패 기록 확인'
+            })
+          )
+          .catch((err) =>
+            log(
+              'repair recurrence notification failed for %s: %o',
+              bead_id,
+              err
+            )
+          );
+      }
+      if (!result || result.kind === 'failure') {
+        classification.tier = 'waiting';
+        classification.retry = null;
+        classification.env_group = null;
+        classification.recovery = {
+          classification: 'past_failure_line',
+          reason: 'no_progress',
+          disposition: 'wait'
+        };
+      }
+    }
+    if (classification.recovery?.reason === 'prerequisite' && registration) {
       // An unrelated blocks edge cannot confirm the registration that failed.
       cause_detail = {
         ...cause_detail,
-        prerequisite_blocker: options.verdict.prerequisite_blocker
+        prerequisite_blocker: registration
       };
-      classification.summary = extractSummary(
-        options.verdict.prerequisite_blocker
-      );
+      classification.summary = extractSummary(registration);
     } else if (
       classification.recovery?.reason === 'prerequisite' &&
+      !cause_detail?.tool_failure &&
+      !cause_detail?.prerequisite_blocker &&
       !Array.isArray(cause_detail?.blockers)
     ) {
       try {
@@ -8174,6 +8278,8 @@ export function createScheduler(deps) {
     }
     if (
       classification.recovery?.reason === 'prerequisite' &&
+      !cause_detail?.tool_failure &&
+      !cause_detail?.prerequisite_blocker &&
       !cause_detail?.blockers_unavailable &&
       cause_detail?.blockers?.length > 0
     ) {
@@ -8199,7 +8305,6 @@ export function createScheduler(deps) {
         background_shell_at_result
       });
     }
-    const source = deps.store.snapshot(workspace).attempts[attempt_id];
     let bead_status = options.bead_status ?? null;
     let failure_route = null;
     let allow_failure_resume = false;
@@ -9971,6 +10076,9 @@ export function createScheduler(deps) {
     prior,
     verdict
   ) {
+    if (!verdict.terminal_result && reportedToolFailure(verdict.raw || [])) {
+      return false;
+    }
     const proven = await provePrerequisiteWait(
       workspace,
       attempt_id,
@@ -14180,46 +14288,12 @@ export function createScheduler(deps) {
         if (!found || found.issue.status !== 'closed') {
           continue;
         }
-        /** @type {any} */
-        let fix_queue = null;
-        try {
-          fix_queue =
-            wait.rig === workspace
-              ? deps.store.snapshot(workspace)
-              : JSON.parse(
-                  nodeFs.readFileSync(queueFilePath(wait.rig), 'utf8')
-                );
-        } catch {
-          exhausted = '착지 확인 불가';
-        }
-        const done = fix_queue?.done?.find(
-          (/** @type {any} */ row) => row.bead_id === wait.bead_id
+        exhausted = repairLandingRefusal(
+          workspace,
+          wait.rig,
+          wait.bead_id,
+          found.issue
         );
-        const discarded = Object.values(
-          fix_queue?.discard_operations || {}
-        ).some((/** @type {any} */ row) => row.bead_id === wait.bead_id);
-        const landed =
-          !!done &&
-          Object.values(fix_queue?.repo_operations || {}).some(
-            (/** @type {any} */ row) =>
-              row.kind === 'deploy' &&
-              row.state === 'succeeded' &&
-              Array.isArray(row.subjects) &&
-              row.subjects.some(
-                (/** @type {any} */ subject) =>
-                  subject.bead_id === wait.bead_id &&
-                  typeof subject.merged_sha === 'string' &&
-                  /^[0-9a-f]{40}$/i.test(subject.merged_sha)
-              )
-          );
-        if (
-          /^(refuted:|no-delta:)/.test(found.issue.close_reason || '') ||
-          discarded
-        ) {
-          exhausted = '착지 없이 닫힘';
-        } else if (!landed) {
-          exhausted = '착지 확인 불가';
-        }
         if (exhausted === null) {
           const current = deps.store.snapshot(workspace);
           if (
@@ -15537,10 +15611,333 @@ export function createScheduler(deps) {
     return { ok: result.ok, reason: result.reason };
   }
 
+  /**
+   * @param {string} workspace
+   * @param {string} rig
+   * @param {string} repair_id
+   * @param {any} issue
+   */
+  function repairLandingRefusal(workspace, rig, repair_id, issue) {
+    /** @type {any} */
+    let fix_queue = null;
+    try {
+      fix_queue =
+        rig === workspace
+          ? deps.store.snapshot(workspace)
+          : JSON.parse(nodeFs.readFileSync(queueFilePath(rig), 'utf8'));
+    } catch {
+      return '착지 확인 불가';
+    }
+    const done = fix_queue?.done?.find(
+      (/** @type {any} */ row) => row.bead_id === repair_id
+    );
+    const discarded = Object.values(fix_queue?.discard_operations || {}).some(
+      (/** @type {any} */ row) => row.bead_id === repair_id
+    );
+    const landed =
+      !!done &&
+      Object.values(fix_queue?.repo_operations || {}).some(
+        (/** @type {any} */ row) =>
+          row.kind === 'deploy' &&
+          row.state === 'succeeded' &&
+          Array.isArray(row.subjects) &&
+          row.subjects.some(
+            (/** @type {any} */ subject) =>
+              subject.bead_id === repair_id &&
+              typeof subject.merged_sha === 'string' &&
+              /^[0-9a-f]{40}$/i.test(subject.merged_sha)
+          )
+      );
+    if (/^(refuted:|no-delta:)/.test(issue.close_reason || '') || discarded) {
+      return '착지 없이 닫힘';
+    } else if (!landed) {
+      return '착지 확인 불가';
+    }
+    return null;
+  }
+
+  /**
+   * Only the latest, still seated implementation owns the diagnosis. Failure
+   * rows keep their own handoff even if they appeared during a rig read.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function currentToolFailure(workspace, attempt_id) {
+    const queue = deps.store.snapshot(workspace);
+    const attempt = queue.attempts[attempt_id];
+    if (
+      !attempt ||
+      attempt.status !== 'waiting' ||
+      !attempt.cause_detail?.recovery ||
+      attempt.cause_detail?.tool_failure?.attempt_id !== attempt_id ||
+      attempt.dismissed_at
+    ) {
+      return false;
+    }
+    const id = attempt.bead_id;
+    return (
+      !attempt.cause_detail?.repair_superseded &&
+      !attempt.cause_detail?.repair_recursive &&
+      latestImplementationAttempt(queue, id)?.attempt_id === attempt_id &&
+      !!waitingEntryOf(queue, id) &&
+      !failureHandoffTarget(queue, id) &&
+      !['waiting', 'rerunning'].includes(queue.fix_waits[id]?.state || '') &&
+      !hubWindowPending(attempt) &&
+      !liveSessionLaneWindow(workspace, id)
+    );
+  }
+
+  /**
+   * Re-read the runner evidence independently of the inquiry. The reservation
+   * precedes the first external write, so an interrupted create/link is
+   * recovered by its actual id and outgoing edge.
+   *
+   * @param {string} workspace
+   * @param {any} attempt
+   */
+  async function reconcileToolRepair(workspace, attempt) {
+    const { bead_id, attempt_id, cause_detail } = attempt;
+    const diagnosis = cause_detail.repair_diagnosis;
+    const evidence = cause_detail.tool_failure;
+    const current = () => currentToolFailure(workspace, attempt_id);
+    let stage = '진단 확인';
+    try {
+      if (!current() || (await sessionOwnerRefusal(workspace, bead_id))) {
+        return;
+      }
+      const raw = deps.sessionLog.read?.(workspace, attempt_id, {
+        bead_id,
+        log_path: attempt.log_path
+      });
+      const call = raw && reportedToolFailure(raw);
+      if (
+        !call ||
+        diagnosis.attempt !== attempt_id ||
+        diagnosis.record !== call.record ||
+        call.tool !== evidence.tool ||
+        call.record !== evidence.record ||
+        call.operation !== evidence.operation ||
+        createHash('sha256').update(call.output).digest('hex') !==
+          evidence.output_hash ||
+        !['repo', 'file', 'symbol', 'action', 'signal', 'reason'].every(
+          (field) =>
+            typeof diagnosis[field] === 'string' &&
+            diagnosis[field].trim().length > 0
+        ) ||
+        diagnosis.signal.length < 4 ||
+        !call.output.includes(diagnosis.signal) ||
+        !(
+          call.operation === diagnosis.action ||
+          call.operation.startsWith(diagnosis.action + ' ')
+        )
+      ) {
+        throw new Error('도구 호출·실패 기록과 진단이 일치하지 않음');
+      }
+      stage = '원 작업 배치 권한 확인';
+      const issue = await deps.bd.readIssue?.(bead_id);
+      const snap = await deps.bd.snapshotBead(bead_id);
+      if (
+        issue?.id !== bead_id ||
+        issue?.status !== 'open' ||
+        hasDeferReason(issue.defer) ||
+        Object.hasOwn(snap, 'awaiting_user') ||
+        laneMismatchOf(attempt, snap) ||
+        !current() ||
+        !deps.bd.addDep
+      ) {
+        throw new Error('열린 원 작업의 배치 권한을 확인할 수 없음');
+      }
+      stage = '수리 Bead 접수';
+      const repair = await reserveToolRepair(
+        diagnosis,
+        { ...evidence, bead_id },
+        current,
+        deps.toolRepairIO
+      );
+      if (!current()) {
+        return;
+      }
+      const before_link =
+        deps.store.snapshot(workspace).attempts[attempt_id].cause_detail;
+      if (
+        before_link.repair_reserved_bead &&
+        before_link.repair_reserved_bead !== repair
+      ) {
+        throw new Error('예약한 수리 Bead와 현재 수리가 다름');
+      }
+      if (
+        !before_link.repair_reserved_bead &&
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            cause_detail: { ...before_link, repair_reserved_bead: repair }
+          }
+        }).ok
+      ) {
+        return;
+      }
+      stage = 'blocks 연결';
+      const original = await deps.bd.readIssue?.(bead_id);
+      if (
+        !current() ||
+        (await sessionOwnerRefusal(workspace, bead_id)) ||
+        !current()
+      ) {
+        return;
+      }
+      if (!original || original.id !== bead_id || original.status !== 'open') {
+        throw new Error('원 Bead 소유권이 바뀜');
+      }
+      const linked = (/** @type {any} */ row) =>
+        row?.dependencies?.some(
+          (/** @type {any} */ edge) =>
+            edge.id === repair && edge.dependency_type === 'blocks'
+        );
+      if (!linked(original)) {
+        await deps.bd.addDep(bead_id, repair, 'blocks');
+      }
+      stage = 'blocks 되읽기';
+      const confirmed = await deps.bd.readIssue?.(bead_id);
+      if (!confirmed || !linked(confirmed)) {
+        throw new Error('원 작업의 수리 연결을 확인할 수 없음');
+      }
+      const blockers = await unresolvedBlockersOf(workspace, confirmed);
+      if (!blockers) {
+        throw new Error('열린 선행 목록을 확인할 수 없음');
+      }
+      const head_oid =
+        evidence.head_oid ||
+        (await prerequisiteWaitHeadOid(workspace, attempt_id));
+      if ((await sessionOwnerRefusal(workspace, bead_id)) || !current()) {
+        return;
+      }
+      const { recovery, ...detail } =
+        deps.store.snapshot(workspace).attempts[attempt_id].cause_detail;
+      const settled = deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          cause: 'prerequisite_unmet',
+          ...(head_oid ? { head_oid } : {}),
+          cause_detail: {
+            ...detail,
+            original_recovery: recovery,
+            original_cause: attempt.cause,
+            tool_fix_id: repair,
+            blockers,
+            authoring_pending: true
+          }
+        }
+      });
+      if (settled.ok) {
+        notifyChanged(workspace);
+      }
+    } catch (err) {
+      if (current()) {
+        const detail =
+          deps.store.snapshot(workspace).attempts[attempt_id].cause_detail;
+        const reason = stage + ' · ' + errorDetail(err);
+        if (detail.repair_refusal === reason) {
+          return;
+        }
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            cause_detail: {
+              ...detail,
+              repair_refusal: reason,
+              repair_retry_read: stage === 'blocks 되읽기'
+            }
+          }
+        });
+        appendTimeline({
+          bead_id,
+          attempt_id,
+          kind: 'interactive_session',
+          seq: 'repair:' + diagnosis.at,
+          summary: reason
+        });
+        await deps.notify?.needsHuman?.({
+          bead_id,
+          repo: workspace,
+          failure_class: '도구 수리',
+          reason,
+          next_action: '멈춤 대화에서 확인'
+        });
+      }
+    }
+  }
+
   /** @param {string} workspace */
   async function reconcileInteractivePass(workspace) {
     reconcileCoverageResumes(workspace);
     await reconcileFixWaits(workspace, await observeFixBeads(workspace));
+    const tool_queue = deps.store.snapshot(workspace);
+    for (const attempt of latestImplementationSources(
+      tool_queue.attempts
+    ).values()) {
+      const detail = attempt.cause_detail;
+      if (!detail?.tool_failure || attempt.status !== 'waiting') {
+        continue;
+      }
+      const existing_wait = tool_queue.fix_waits[attempt.bead_id];
+      if (
+        detail.recovery &&
+        !detail.repair_superseded &&
+        (failureHandoffTarget(tool_queue, attempt.bead_id) ||
+          (existing_wait &&
+            existing_wait.entered_at >= (attempt.finished_at ?? Infinity)))
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id: attempt.attempt_id,
+          patch: {
+            cause_detail: { ...detail, repair_superseded: true }
+          }
+        });
+        continue;
+      }
+      if (
+        !detail.inquiry &&
+        !detail.conversation &&
+        !detail.repair_diagnosis &&
+        !tool_queue.interactive_sessions[attempt.bead_id + ':inquiry'] &&
+        currentToolFailure(workspace, attempt.attempt_id)
+      ) {
+        fireDirectionInquiry(
+          workspace,
+          attempt.attempt_id,
+          attempt.bead_id,
+          attempt.repo,
+          null,
+          detail.recovery
+        );
+      }
+      if (
+        detail.repair_diagnosis &&
+        (!detail.repair_refusal || detail.repair_retry_read) &&
+        currentToolFailure(workspace, attempt.attempt_id)
+      ) {
+        await reconcileToolRepair(workspace, attempt);
+      }
+      const latest =
+        deps.store.snapshot(workspace).attempts[attempt.attempt_id];
+      if (
+        latest.cause === 'prerequisite_unmet' &&
+        latest.cause_detail?.authoring_pending
+      ) {
+        await observePrerequisiteSpecs(workspace, latest.cause_detail.blockers);
+        deps.store.updateAttempt(workspace, {
+          attempt_id: attempt.attempt_id,
+          patch: {
+            cause_detail: {
+              ...deps.store.snapshot(workspace).attempts[attempt.attempt_id]
+                .cause_detail,
+              authoring_pending: false
+            }
+          }
+        });
+      }
+    }
     sweepLandingDeployFailures(workspace);
     const launcher = deps.interactiveLauncher;
     if (!launcher) {
@@ -16278,6 +16675,43 @@ export function createScheduler(deps) {
       }
       const at = now();
       const read = parseConversationResult(message.first_line ?? message.text);
+      if (
+        read?.kind === 'hold' &&
+        !reopenable &&
+        record.kind === 'inquiry' &&
+        record.attempt_id &&
+        typeof message_at === 'number' &&
+        currentToolFailure(workspace, record.attempt_id)
+      ) {
+        const body = message.excerpt?.slice(read.line.length).trim();
+        if (body?.startsWith('{')) {
+          try {
+            const diagnosis = JSON.parse(body);
+            const attempt =
+              deps.store.snapshot(workspace).attempts[record.attempt_id];
+            if (
+              diagnosis?.attempt === record.attempt_id &&
+              diagnosis.record === attempt.cause_detail?.tool_failure?.record
+            ) {
+              const reserved = deps.store.updateAttempt(workspace, {
+                attempt_id: record.attempt_id,
+                patch: {
+                  cause_detail: {
+                    ...attempt.cause_detail,
+                    repair_diagnosis: { ...diagnosis, at: message_at },
+                    repair_refusal: null
+                  }
+                }
+              });
+              if (!reserved.ok) {
+                return;
+              }
+            }
+          } catch {
+            // An ordinary hold carries no machine-readable diagnosis.
+          }
+        }
+      }
       if (read?.kind === 'auto_proceed') {
         await processAutoProceedLine(key, record, message, at, read.line);
         return;
@@ -16317,6 +16751,9 @@ export function createScheduler(deps) {
               target?.kind || ''
             )) ||
           (record.kind === 'inquiry' &&
+            (target ||
+              !q.attempts[record.attempt_id || '']?.cause_detail
+                ?.tool_failure) &&
             /(?:^|\s)recovery:no_progress(?:\s|$)/.test(conversation.stop));
         const identity = selfRepairFailureIdentity(
           q,
@@ -17719,6 +18156,25 @@ export function createScheduler(deps) {
       // `serial_lane_id` snapshot must match the lane the launch actually
       // consumed.
       const dispatch_snapshot = deps.store.snapshot(workspace);
+      const waiting = latestImplementationAttempt(dispatch_snapshot, bead_id);
+      if (
+        isPrerequisiteWaitAttempt(waiting) &&
+        waiting.cause_detail?.tool_fix_id
+      ) {
+        reservation?.release();
+        const result = await resume(workspace, waiting.attempt_id, {
+          preclaimed: true,
+          continuation: 'prior_attempt'
+        });
+        if (!result.ok) {
+          refuseDispatch(
+            workspace,
+            bead_id,
+            result.reason || 'prerequisite_unmet'
+          );
+        }
+        return;
+      }
       const serial_head = serialHeadOf(dispatch_snapshot, bead_id);
       if (!serial_head.ok) {
         reservation?.release();
@@ -22278,7 +22734,48 @@ export function createScheduler(deps) {
     // is the exception: that is the earlier attempt's own claim, which every
     // session continuation resumes under, so refusing it would park the rung
     // for good on the claim it is meant to carry on.
-    if (continuation.retry || provider_wait_resume) {
+    const tool_fix_id = isPrerequisiteWaitAttempt(prior)
+      ? prior.cause_detail?.tool_fix_id
+      : null;
+    if (tool_fix_id) {
+      const rig = prior.cause_detail.repair_diagnosis.repo;
+      const fix = await readFixBead(workspace, tool_fix_id, rig);
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (
+        !fix ||
+        fix.issue.status !== 'closed' ||
+        repairLandingRefusal(workspace, rig, tool_fix_id, fix.issue) ||
+        !issue?.dependencies?.some(
+          (/** @type {any} */ edge) =>
+            edge.id === tool_fix_id && edge.dependency_type === 'blocks'
+        ) ||
+        (await unresolvedBlockersOf(workspace, issue))?.length !== 0
+      ) {
+        return { ok: false, reason: 'prerequisite_unmet' };
+      }
+      const head = await prerequisiteWaitHeadOid(workspace, attempt_id);
+      if (!head || head !== prior.head_oid) {
+        return { ok: false, reason: 'worktree_identity_changed' };
+      }
+      if (await sessionOwnerRefusal(workspace, bead_id)) {
+        return { ok: false, reason: 'session_owned' };
+      }
+      const queue = deps.store.snapshot(workspace);
+      if (
+        failureHandoffTarget(queue, bead_id) ||
+        !serialHeadOf(queue, bead_id).ok ||
+        latestImplementationAttempt(queue, bead_id)?.attempt_id !==
+          attempt_id ||
+        !waitingEntryOf(queue, bead_id) ||
+        !snap.ready ||
+        snap.blocked ||
+        hubWindowPending(prior) ||
+        liveSessionLaneWindow(workspace, bead_id)
+      ) {
+        return { ok: false, reason: 'prerequisite_unmet' };
+      }
+    }
+    if (continuation.retry || provider_wait_resume || tool_fix_id) {
       if ((!snap.ready || snap.blocked) && snap.status !== 'in_progress') {
         if (dequeueIfClosed(workspace, bead_id, snap)) {
           return { ok: false, reason: notReadyReason(snap) };
@@ -22335,7 +22832,9 @@ export function createScheduler(deps) {
       isPrerequisiteWaitAttempt(prior) &&
       (typeof prior.session_id !== 'string' ||
         prior.session_id.length === 0 ||
-        (prior.runner !== 'claude' && prior.runner !== 'codex') ||
+        (prior.runner !== 'claude' &&
+          prior.runner !== 'codex' &&
+          !(tool_fix_id && prior.runner === 'agy')) ||
         !transcriptPresent(prior.runner, prior.session_id, prior))
     ) {
       return { ok: false, reason: 'transcript_missing' };
@@ -22439,6 +22938,26 @@ export function createScheduler(deps) {
     };
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
+      ...(tool_fix_id
+        ? {
+            before_launch: () => {
+              const queue = deps.store.snapshot(workspace);
+              const owned =
+                latestImplementationAttempt(queue, bead_id)?.attempt_id ===
+                  attempt_id &&
+                !!waitingEntryOf(queue, bead_id) &&
+                !failureHandoffTarget(queue, bead_id) &&
+                !['waiting', 'rerunning'].includes(
+                  queue.fix_waits[bead_id]?.state || ''
+                ) &&
+                !hubWindowPending(queue.attempts[attempt_id]) &&
+                !liveSessionLaneWindow(workspace, bead_id);
+              return owned
+                ? { ok: true }
+                : { ok: false, reason: 'prerequisite_unmet' };
+            }
+          }
+        : {}),
       ...(failure_resume
         ? { failure_resume, attempt_id: failure_resume.child_attempt_id }
         : {}),
@@ -22511,7 +23030,7 @@ export function createScheduler(deps) {
   async function resume(workspace, attempt_id, continuation = {}) {
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts?.[attempt_id];
-    if (!isUserPausedAttempt(prior)) {
+    if (!isUserPausedAttempt(prior) && !prior?.cause_detail?.tool_fix_id) {
       return resumeAttempt(workspace, attempt_id, continuation);
     }
     const bead_id = /** @type {string} */ (prior.bead_id);
@@ -24370,6 +24889,8 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'bad_request' };
     }
     if (prior_attempt_choice) {
+      const repair_return =
+        isPrerequisiteWaitAttempt(prior) && !!prior.cause_detail?.tool_fix_id;
       const record = recordedExecutionEligibility(prior);
       const pause_settled =
         prior.status === 'paused' &&
@@ -24382,14 +24903,20 @@ export function createScheduler(deps) {
       // tuple checks before it still hold.
       const record_usable =
         record.eligible ||
-        ((wait_receipt || provider_wait_resume || options.failure_resume) &&
+        ((wait_receipt ||
+          provider_wait_resume ||
+          options.failure_resume ||
+          repair_return) &&
           record.code === 'account_missing');
       // A provider auto-resume of a `prior_attempt` child continues the SAME
       // choice from whatever resumable state the outage left it in (§5.3); a
       // user restart is only ever the exit of a completed durable pause.
       if (
         !record_usable ||
-        (!provider_auto_resume && !pause_settled && !options.failure_resume)
+        (!provider_auto_resume &&
+          !pause_settled &&
+          !options.failure_resume &&
+          !repair_return)
       ) {
         return { ok: false, reason: 'prior_session_unavailable' };
       }
@@ -24397,7 +24924,9 @@ export function createScheduler(deps) {
         !(await priorExecutionUsable(prior, {
           account_free:
             wait_receipt ||
-            ((provider_wait_resume || options.failure_resume) &&
+            ((provider_wait_resume ||
+              options.failure_resume ||
+              repair_return) &&
               activeAccountOf(prior) === null)
         }))
       ) {
@@ -24411,6 +24940,18 @@ export function createScheduler(deps) {
       } catch {
         return { ok: false, reason: 'bd_snapshot_failed' };
       }
+    }
+    if (
+      isPrerequisiteWaitAttempt(prior) &&
+      prior.cause_detail?.tool_fix_id &&
+      (!bead_snapshot.ready ||
+        bead_snapshot.blocked ||
+        bead_snapshot.status !== 'open' ||
+        Object.hasOwn(bead_snapshot, 'awaiting_user') ||
+        latestImplementationAttempt(deps.store.snapshot(workspace), bead_id)
+          ?.attempt_id !== prior.attempt_id)
+    ) {
+      return { ok: false, reason: 'prerequisite_unmet' };
     }
     const lane_mismatch = provider_wait_resume
       ? laneMismatchOf(prior, bead_snapshot)

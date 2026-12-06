@@ -1,5 +1,5 @@
 /** Fresh spec conversations for prerequisites and Worker follow-ups. */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { workerLabels } from '../../app/utils/worker-eligibility.js';
@@ -18,12 +18,14 @@ import {
   parsePlanApprovalReceipt,
   parsePlanReviewReceipt
 } from '../workflow-enrich.js';
+import { createBdMetadata } from './bd-metadata.js';
 import {
   fillFollowupSpecAuthoringEntry,
   fillSpecAuthoringEntry
 } from './direction-inquiry.js';
 import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
 import { latestImplementationSources } from './implementation-attempt.js';
+import { createLockManager } from './locks.js';
 import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
@@ -43,10 +45,168 @@ import {
 /** @typedef {{ issue: any, originals: SpecEvidence[], followup?: { sources: string[], attempt?: SourceAttempt } }} AuthoringTarget */
 /** @type {Set<string>} Reservations shared by auto triggers and clicks. */
 const in_flight = new Set();
+const repair_locks = createLockManager();
 
 /** @returns {string[]} */
 export function specAuthoringRoots() {
   return getAvailableWorkspaces().map((entry) => path.resolve(entry.path));
+}
+
+/** @param {string} root */
+async function repairPrefix(root) {
+  const result = await runBdJsonProjected(
+    'config',
+    ['config', 'list', '--json'],
+    { cwd: root }
+  );
+  return result.ok ? result.data.issue_prefix : null;
+}
+
+/** @param {string} root */
+async function readRepairCandidates(root) {
+  const result = await runBdJsonProjected(
+    'list',
+    ['list', '--all', '--limit', '0', '--json'],
+    { cwd: root }
+  );
+  if (!result.ok || !Array.isArray(result.data)) {
+    throw new Error('등록 저장소의 기존 수리 목록 확인 실패');
+  }
+  return result.data;
+}
+
+/**
+ * Create the intake draft under an id reserved by its owning rig and defect.
+ * The same id also arbitrates between two schedulers and an interrupted write.
+ *
+ * @param {{repo: string, file: string, symbol: string, action: string, signal: string, reason: string, existing?: string}} diagnosis
+ * @param {{bead_id: string, attempt_id: string, tool: string, record: number}} source
+ * @param {() => boolean} current
+ * @param {{roots?: typeof specAuthoringRoots, prefix?: typeof repairPrefix, candidates?: typeof readRepairCandidates, bdFor?: (root: string) => Pick<ReturnType<typeof createBdMetadata>, 'findIssue'|'createIssue'>, git?: typeof runShell}} [io]
+ */
+export async function reserveToolRepair(diagnosis, source, current, io = {}) {
+  const { repo, file, symbol, action, signal, reason } = diagnosis;
+  if (
+    !(io.roots || specAuthoringRoots)().includes(repo) ||
+    !/^[\w./-]+$/.test(file) ||
+    file.split('/').some((part) => !part || part === '..' || part === '.') ||
+    !/^[\w.:-]{3,100}$/.test(symbol)
+  ) {
+    throw new Error('수리 저장소 또는 소스 위치를 확인할 수 없음');
+  }
+  const code = await (io.git || runShell)(
+    'git',
+    [
+      '--literal-pathspecs',
+      'grep',
+      '-F',
+      '-l',
+      '-e',
+      symbol,
+      'HEAD',
+      '--',
+      file
+    ],
+    { cwd: repo }
+  );
+  if (code.code !== 0 || code.stdout.trim() !== 'HEAD:' + file) {
+    throw new Error('수리 저장소에서 진단한 코드를 확인할 수 없음');
+  }
+  const prefix = await (io.prefix || repairPrefix)(repo);
+  if (typeof prefix !== 'string' || !/^[a-z][\w-]*$/i.test(prefix)) {
+    throw new Error('수리 저장소의 Bead 접두사를 읽을 수 없음');
+  }
+  const key = createHash('sha256')
+    .update(JSON.stringify([source.tool, action, file, symbol, signal]))
+    .digest('hex')
+    .slice(0, 20);
+  const reserved_id = prefix + '-' + key;
+  const marker = 'repair_key: ' + key;
+  /** @param {unknown} description */
+  function matchesDefect(description) {
+    if (typeof description !== 'string') {
+      return false;
+    }
+    if (/^repair_key: /m.test(description)) {
+      return description.split('\n').includes(marker);
+    }
+    return [
+      file,
+      symbol,
+      action,
+      signal,
+      ...(source.tool === 'shell' ? [] : [source.tool])
+    ].every((token) => description.includes(token));
+  }
+  const release = await repair_locks.dupRunLock(repo, reserved_id);
+  try {
+    const bd = io.bdFor ? io.bdFor(repo) : createBdMetadata({ cwd: repo });
+    const candidates = await (io.candidates || readRepairCandidates)(repo);
+    const matches = candidates.filter(
+      (row) => row.status !== 'closed' && matchesDefect(row.description)
+    );
+    if (matches.length > 1) {
+      throw new Error('동일 결함의 기존 수리가 여럿임');
+    }
+    const id = matches[0]?.id || diagnosis.existing || reserved_id;
+    if (
+      !id.startsWith(prefix + '-') ||
+      !/^[a-z][\w-]*-[a-z0-9]+(?:\.\d+)*$/i.test(id) ||
+      id === source.bead_id ||
+      source.bead_id === reserved_id
+    ) {
+      throw new Error('수리 Bead 소유권 또는 자기 의존 확인 실패');
+    }
+    const reserved = await bd.findIssue(reserved_id);
+    const chosen = reserved && reserved.status !== 'closed' ? reserved_id : id;
+    let issue = chosen === reserved_id ? reserved : await bd.findIssue(chosen);
+    if (!issue && chosen === reserved_id && current()) {
+      try {
+        await bd.createIssue({
+          id: chosen,
+          title: action + ' 실패 수리',
+          type: 'bug',
+          priority: 2,
+          description: [
+            reason,
+            'tool: ' + source.tool,
+            file + ' · ' + symbol,
+            action + ' · ' + signal,
+            source.bead_id +
+              ' / ' +
+              source.attempt_id +
+              ' / log record ' +
+              source.record,
+            marker
+          ].join('\n')
+        });
+      } catch (err) {
+        issue = await bd.findIssue(chosen);
+        if (!issue) {
+          throw err;
+        }
+      }
+      issue = await bd.findIssue(chosen);
+    }
+    if (issue?.status === 'closed') {
+      throw new Error('수리 Bead가 이미 닫혀 있음');
+    }
+    const description = issue?.description;
+    if (
+      chosen === source.bead_id ||
+      !issue ||
+      issue.id !== chosen ||
+      typeof description !== 'string' ||
+      !(chosen === reserved_id
+        ? description.split('\n').includes(marker)
+        : matchesDefect(description))
+    ) {
+      throw new Error('동일 결함의 수리 Bead 되읽기 실패');
+    }
+    return chosen;
+  } finally {
+    release();
+  }
 }
 
 /**
