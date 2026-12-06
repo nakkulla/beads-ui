@@ -1,4 +1,8 @@
-import { sessionDefaultEnums } from './exec-enums.js';
+import {
+  REVIEW_STEP_MODELS,
+  sessionDefaultEnums,
+  validateExecSpeeds
+} from './exec-enums.js';
 
 /** A manual open paused before launch. */
 export class SessionReviewReply extends Error {
@@ -89,6 +93,14 @@ export function manualReviewGate(
           !answer ||
           typeof answer !== 'object' ||
           !Object.hasOwn(answer, 'model') ||
+          (['self', 'skip'].includes(answer.model) &&
+            (Object.hasOwn(answer, 'effort') ||
+              Object.hasOwn(answer, 'speed'))) ||
+          (answer.speed === 'fast' &&
+            !validateExecSpeeds({
+              [prefix + 'model']: answer.model,
+              [prefix + 'speed']: answer.speed
+            }).ok) ||
           Object.entries(answer).some(
             ([field, value]) =>
               !['model', 'effort', 'speed'].includes(field) ||
@@ -113,7 +125,18 @@ export function manualReviewGate(
     ) {
       throw new SessionReviewReply({
         review_target: target,
-        review_stages: stages
+        review_stages: stages,
+        ...(Object.keys(stages).length
+          ? {
+              review_fast_models: REVIEW_STEP_MODELS.filter(
+                (model) =>
+                  validateExecSpeeds({
+                    [runtime + '_spec_review_model']: model,
+                    [runtime + '_spec_review_speed']: 'fast'
+                  }).ok
+              )
+            }
+          : {})
       });
     }
     return Object.keys(envelope).length > 1

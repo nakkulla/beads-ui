@@ -3008,3 +3008,30 @@ describe('createExecutionPane active-login lines (UI-32oq §4.4)', () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 });
+
+test.each([
+  ['', { claude_spec_review_model: null }],
+  ['self', { claude_spec_review_model: 'self', claude_spec_review_speed: null }]
+])(
+  'saves the session reviewer change to %s and clears only incompatible speed',
+  async (model, values) => {
+    const { root, pane, calls } = mount({
+      values: {
+        claude_spec_review_model: 'codex',
+        claude_spec_review_speed: 'fast',
+        agy_spec_review_model: 'opus'
+      }
+    });
+    await pane.load();
+    el(root, '[data-execution-subtab="session_review"]').click();
+
+    const control = /** @type {HTMLSelectElement} */ (
+      el(root, 'select[data-key="claude_spec_review_model"]')
+    );
+    control.value = String(model);
+    control.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(payloadsOf(calls, 'set-session-defaults')).toEqual([{ values }]);
+  }
+);

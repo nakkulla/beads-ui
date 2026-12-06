@@ -743,6 +743,34 @@ export function presetSpeedOptions(catalog, row) {
 }
 
 /**
+ * Speed controls for configured stages in the currently edited runtime.
+ *
+ * @param {string} runtime
+ * @param {Record<string,string>} values
+ * @param {any} catalog
+ * @param {(reviewer:string) => string|null} modelToken
+ */
+export function sessionReviewSpeedVisibility(
+  runtime,
+  values,
+  catalog,
+  modelToken
+) {
+  /** @type {Record<string,boolean>} */
+  const visibility = {};
+  for (const stage of ['spec', 'plan']) {
+    const prefix = `${runtime}_${stage}_review_`;
+    const reviewer = values[prefix + 'model'];
+    if (reviewer) {
+      visibility[prefix + 'speed'] = presetSpeedOptions(catalog, {
+        model: modelToken(reviewer) || undefined
+      }).includes('fast');
+    }
+  }
+  return visibility;
+}
+
+/**
  * The orchestration runtime choices, in catalog order. There is no `전체`
  * option: the row picks ONE provider and the model list follows it.
  *
@@ -955,6 +983,9 @@ export function buildExecutionOptionView(
   hidden_choices = []
 ) {
   if (SESSION_REVIEW_KEYS.includes(key)) {
+    const stored = draft[key];
+    const options =
+      stored && !choices.includes(stored) ? [stored, ...choices] : choices;
     const model_key = key.replace(/_(effort|speed)$/, '_model');
     return {
       unset_label: key === model_key ? '시작할 때 묻기' : '기본값',
@@ -962,9 +993,9 @@ export function buildExecutionOptionView(
       unavailable: false,
       disabled:
         key !== model_key && ['self', 'skip'].includes(draft[model_key] || ''),
-      options: choices.map((value) => ({
+      options: options.map((value) => ({
         value,
-        label: value,
+        label: hidden_choices.includes(value) ? `${value} (비활성)` : value,
         full_value: value
       }))
     };

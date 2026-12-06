@@ -1462,3 +1462,18 @@ describe('worker/exec-enums splitAgyWorkflowModels (UI-ufgo Phase 4)', () => {
     expect(result).toEqual({ ok: true, settings });
   });
 });
+
+test.each(SESSION_REVIEW_KEYS.filter((key) => key.endsWith('_speed')))(
+  'validates %s against its nonempty reviewer',
+  (speed_key) => {
+    const model_key = speed_key.replace(/_speed$/, '_model');
+    const settings = { [speed_key]: 'fast' };
+
+    expect(enums.validateExecSpeeds(settings)).toEqual({ ok: true });
+    for (const model of ['opus', 'fable', 'neon', 'self', 'skip']) {
+      expect(
+        enums.validateExecSpeeds({ ...settings, [model_key]: model })
+      ).toEqual({ ok: false, reason: speed_key + '_unsupported' });
+    }
+  }
+);

@@ -1909,3 +1909,20 @@ describe('direction-inquiry paused conversation (UI-6kj0)', () => {
     expect(inquiry.isInFlight(BEAD)).toBe(false);
   });
 });
+
+test('passes a fresh inquiry answer only to the opened window', async () => {
+  const tmux = makeHub({
+    panes_seq: [[], [], [['bdui-inquiry', '%9', BEAD, '0']]]
+  });
+  const { inquiry } = makeInquiry({ tmux, existsSync: () => false });
+  const answer = JSON.stringify({ runtime: 'codex', plan: { model: 'self' } });
+  const review = vi.fn().mockResolvedValue({ WORKFLOW_SESSION_REVIEW: answer });
+
+  const result = await inquiry.launchForClick(recoveryInput(), review);
+
+  expect(result.mode).toBe('fresh');
+  expect(review).toHaveBeenCalledExactlyOnceWith('codex', 'fresh', null);
+  expect(tmux.calls.find((args) => args[0] === 'open')).toContain(
+    'WORKFLOW_SESSION_REVIEW=' + answer
+  );
+});

@@ -756,3 +756,42 @@ describe('createBulkWorkerForm holds (UI-e1ta §3.1, §3.2)', () => {
     expect(kv.impl_effort).toBe('high');
   });
 });
+
+test('retains only explicitly edited session settings across runtime switches', () => {
+  const rows = [
+    row({
+      session_defaults: {
+        claude_spec_review_model: 'opus',
+        codex_plan_review_model: 'codex',
+        codex_plan_review_speed: 'fast',
+        agy_plan_review_model: 'skip'
+      }
+    })
+  ];
+  const form = createBulkWorkerForm({
+    rows: () => rows,
+    profile: 'session_review'
+  });
+  const host = document.createElement('div');
+  form.observe(false);
+  render(form.template(), host);
+
+  choose(host, 'claude_spec_review_model', '');
+  const runtime = el(host, 'select[aria-label="세션 종류"]');
+  runtime.value = 'codex';
+  runtime.dispatchEvent(new Event('change'));
+  render(form.template(), host);
+  choose(host, 'codex_plan_review_model', 'self');
+  runtime.value = 'agy';
+  runtime.dispatchEvent(new Event('change'));
+  render(form.template(), host);
+
+  expect(el(host, '[data-bulk-key="agy_plan_review_model"]').value).toBe(
+    'skip'
+  );
+  expect(form.kvValues()).toEqual({
+    claude_spec_review_model: null,
+    codex_plan_review_model: 'self',
+    codex_plan_review_speed: null
+  });
+});

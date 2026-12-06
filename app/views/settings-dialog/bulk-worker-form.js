@@ -58,6 +58,7 @@ import {
   orchestrationModelOptions,
   orchestrationRuntimeInitial,
   orchestrationRuntimeOptions,
+  sessionReviewSpeedVisibility,
   speedVisible
 } from './session-model.js';
 import { sessionReviewRuntime } from './session-review-runtime.js';
@@ -470,6 +471,14 @@ export function createBulkWorkerForm({
       };
     }
     return {
+      ...(profile === 'session_review'
+        ? sessionReviewSpeedVisibility(
+            review_runtime,
+            values,
+            catalog,
+            reviewerModelToken
+          )
+        : {}),
       orchestration_speed: speedVisible(catalog, { runtime: worker_runtime }),
       impl_review_speed: speedVisible(catalog, {
         model: reviewerModelToken(values.impl_review_model)
@@ -745,7 +754,9 @@ export function createBulkWorkerForm({
     for (const key of keys) {
       if (
         applied.has(key) &&
-        (profile !== 'session_review' || edited.has(key))
+        (profile !== 'session_review' ||
+          edited.has(key) ||
+          cleared_speeds.has(key))
       ) {
         out[key] = storedValue(values[key]);
       }
@@ -1104,11 +1115,7 @@ export function createBulkWorkerForm({
             REVIEW_STEP_MODELS,
             `${review_runtime}_spec_review_effort`,
             `${review_runtime}_spec_review_speed`,
-            speedVisible(catalogOf(), {
-              model: reviewerModelToken(
-                values[`${review_runtime}_spec_review_model`]
-              )
-            }),
+            visibility[`${review_runtime}_spec_review_speed`],
             disabled
           )}
           ${gateRow(
@@ -1118,11 +1125,7 @@ export function createBulkWorkerForm({
             [...PLAN_REVIEW_MODELS, 'self'],
             `${review_runtime}_plan_review_effort`,
             `${review_runtime}_plan_review_speed`,
-            speedVisible(catalogOf(), {
-              model: reviewerModelToken(
-                values[`${review_runtime}_plan_review_model`]
-              )
-            }),
+            visibility[`${review_runtime}_plan_review_speed`],
             disabled
           )} `
         : gateRow(

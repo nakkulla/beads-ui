@@ -23,7 +23,12 @@ function askReview(state) {
      */
     function select(label, key, choices, required) {
       return html`<label
-        >${label}<select class="ui-select" name=${key} ?required=${required}>
+        >${label}<select
+          class="ui-select"
+          name=${key}
+          ?required=${required}
+          ?disabled=${!required}
+        >
           <option value="">${required ? '선택' : '기본값'}</option>
           ${choices.map(
             (value) => html`<option value=${value}>${value}</option>`
@@ -32,7 +37,34 @@ function askReview(state) {
       >`;
     }
     render(
-      html`<form method="dialog">
+      html`<form
+        method="dialog"
+        @change=${(/** @type {Event} */ event) => {
+          const control = event.target;
+          if (
+            !(control instanceof HTMLSelectElement) ||
+            !control.name.endsWith('_model') ||
+            !control.form
+          ) {
+            return;
+          }
+          const prefix = control.name.slice(0, -'model'.length);
+          for (const field of ['effort', 'speed']) {
+            const option = control.form.elements.namedItem(prefix + field);
+            if (!(option instanceof HTMLSelectElement)) {
+              continue;
+            }
+            option.disabled =
+              !control.value ||
+              ['self', 'skip'].includes(control.value) ||
+              (field === 'speed' &&
+                !state.review_fast_models?.includes(control.value));
+            if (option.disabled) {
+              option.value = '';
+            }
+          }
+        }}
+      >
         <h2>세션 리뷰</h2>
         ${state.review_error || state.review_target?.runtime}
         ${state.review_changed
@@ -71,13 +103,13 @@ function askReview(state) {
       'close',
       () => {
         const form = dialog.querySelector('form');
+        const data = form ? new FormData(form) : null;
         const answers = Object.fromEntries(
           stages.map(([stage]) => [
             stage,
             Object.fromEntries(
               ['model', 'effort', 'speed'].flatMap((field) => {
-                const value =
-                  form && new FormData(form).get(stage + '_' + field);
+                const value = data?.get(stage + '_' + field);
                 return value ? [[field, value]] : [];
               })
             )

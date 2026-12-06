@@ -248,8 +248,11 @@ export const KV_ONLY_SESSION_DEFAULT_ENUMS = Object.freeze({
 export const LEGACY_REVIEW_KEYS = ['spec', 'plan'].flatMap((stage) =>
   ['model', 'effort', 'speed'].map((field) => `${stage}_review_${field}`)
 );
-export const SESSION_REVIEW_KEYS = ['claude', 'codex', 'agy'].flatMap(
-  (runtime) => LEGACY_REVIEW_KEYS.map((key) => `${runtime}_${key}`)
+const SESSION_REVIEW_PREFIXES = ['claude', 'codex', 'agy'].flatMap((runtime) =>
+  ['spec', 'plan'].map((stage) => `${runtime}_${stage}_review`)
+);
+export const SESSION_REVIEW_KEYS = SESSION_REVIEW_PREFIXES.flatMap((prefix) =>
+  ['model', 'effort', 'speed'].map((field) => `${prefix}_${field}`)
 );
 
 export const WORKSPACE_KV_KEYS = [
@@ -632,7 +635,12 @@ function runnerSupportsSpeed(catalog, runtime, speed) {
  */
 export function validateExecSpeeds(settings, catalog = runtimeCatalog()) {
   const reviewers = loadExecutionDefaults().session?.review?.reviewers;
-  for (const prefix of ['orchestration', 'impl', 'impl_review']) {
+  for (const prefix of [
+    'orchestration',
+    'impl',
+    'impl_review',
+    ...SESSION_REVIEW_PREFIXES
+  ]) {
     if (settings[`${prefix}_speed`] !== 'fast') {
       continue;
     }

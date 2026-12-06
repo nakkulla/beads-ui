@@ -86,6 +86,7 @@ import {
   orchestrationRuntimeInitial,
   orchestrationRuntimeOptions,
   presetKeysFor,
+  sessionReviewSpeedVisibility,
   speedVisible,
   writablePresetSettings
 } from './session-model.js';
@@ -779,7 +780,7 @@ export function createExecutionPane(mount_element, binding) {
     } else {
       session_draft[key] = value;
     }
-    const pruned = pruneHiddenSpeeds();
+    const pruned = pruneHiddenSpeeds(key);
     doRender();
     queueSessionSave();
     if (pruned.queue) {
@@ -1002,6 +1003,14 @@ export function createExecutionPane(mount_element, binding) {
     const quick_fix_orchestration_model =
       orchestration.quick_fix_orchestration_model;
     return {
+      ...(execution_subtab === 'session_review'
+        ? sessionReviewSpeedVisibility(
+            review_runtime,
+            session_draft,
+            catalog,
+            reviewerModelToken
+          )
+        : {}),
       orchestration_speed: speedVisible(catalog, { runtime: worker_runtime }),
       impl_review_speed: speedVisible(catalog, {
         model: reviewerModelToken(session_draft.impl_review_model)
@@ -1034,14 +1043,19 @@ export function createExecutionPane(mount_element, binding) {
    * caller saves: the return says which store moved.
    *
    * @returns {{ session: boolean, queue: boolean }}
+   * @param {string} [changed_key]
    */
-  function pruneHiddenSpeeds() {
+  function pruneHiddenSpeeds(changed_key) {
     const visibility = speedVisibility();
     const orchestration = currentOrchestrationValues();
     let session_changed = false;
     let queue_changed = false;
     for (const [key, visible] of Object.entries(visibility)) {
-      if (visible) {
+      if (
+        visible ||
+        (key.startsWith(review_runtime + '_') &&
+          key !== changed_key?.replace(/_model$/, '_speed'))
+      ) {
         continue;
       }
       if (QUEUE_SPEED_KEYS.includes(key)) {
@@ -2045,11 +2059,7 @@ export function createExecutionPane(mount_element, binding) {
             REVIEW_STEP_MODELS,
             `${review_runtime}_spec_review_effort`,
             `${review_runtime}_spec_review_speed`,
-            speedVisible(runnerCatalog(), {
-              model: reviewerModelToken(
-                session_draft[`${review_runtime}_spec_review_model`]
-              )
-            })
+            visibility[`${review_runtime}_spec_review_speed`]
           )}
           ${gateRow(
             '계획 리뷰',
@@ -2058,11 +2068,7 @@ export function createExecutionPane(mount_element, binding) {
             [...PLAN_REVIEW_MODELS, 'self'],
             `${review_runtime}_plan_review_effort`,
             `${review_runtime}_plan_review_speed`,
-            speedVisible(runnerCatalog(), {
-              model: reviewerModelToken(
-                session_draft[`${review_runtime}_plan_review_model`]
-              )
-            })
+            visibility[`${review_runtime}_plan_review_speed`]
           )} `
         : gateRow(
             '구현 리뷰',

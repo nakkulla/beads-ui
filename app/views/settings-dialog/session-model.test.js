@@ -1213,3 +1213,24 @@ describe('agy workflow models (UI-ufgo, agy-runtime §3.3)', () => {
     expect(diff.rows).toEqual([]);
   });
 });
+
+test('keeps the stored hidden reviewer selected and names its visibility', () => {
+  const key = 'claude_spec_review_model';
+
+  const view = buildExecutionOptionView(
+    key,
+    ['opus', 'self'],
+    { [key]: 'codex' },
+    PROJECTION,
+    CATALOG,
+    undefined,
+    null,
+    ['codex']
+  );
+
+  expect(view.options[0]).toEqual({
+    value: 'codex',
+    label: 'codex (비활성)',
+    full_value: 'codex'
+  });
+});

@@ -32,8 +32,10 @@ client, governed by network isolation). See the README's "Access model" section.
 For a bead click, `worker-spec-authoring-session` and
 `worker-resolve-in-session` accept `precheck: true` with the workspace, bead and
 expected revision. A successful precheck returns `review_target` and
-`review_stages`. Each missing or invalid stage has an entry, including the
-reason for an invalid model. A read failure returns `review_error`.
+`review_stages`. A reply with stages to answer also includes
+`review_fast_models`, the reviewers supporting fast speed. Each missing or
+invalid stage has an entry, including the reason for an invalid model. A read
+failure returns `review_error`.
 
 Confirm with the same request identity and revision, the returned
 `review_target`, and `review_answers` keyed by answered stage. Each answer

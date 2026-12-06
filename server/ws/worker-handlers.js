@@ -8717,10 +8717,8 @@ export async function handleWorkerResolveInSession(ws, req) {
     return;
   }
   try {
-    if (row !== 'failure') {
-      await review(null, row);
-    }
     if (row === 'external') {
+      await review(null, row);
       const resumed = /** @type {any} */ (
         await getWorkerRuntime().externalWait.resume(
           key,
@@ -8757,31 +8755,37 @@ export async function handleWorkerResolveInSession(ws, req) {
           attempt = record;
         }
       }
-      result = await getWorkerRuntime().directionInquiry.launchForClick({
-        workspace: key,
-        bead_id: p.bead_id,
-        attempt_id: attempt?.attempt_id ?? '',
-        repo:
-          typeof attempt?.repo === 'string' && attempt.repo.length > 0
-            ? attempt.repo
-            : key,
-        awaiting_user: attempt?.cause_detail?.awaiting_user ?? null,
-        ...(recovery ? { recovery } : {})
-      });
+      result = await getWorkerRuntime().directionInquiry.launchForClick(
+        {
+          workspace: key,
+          bead_id: p.bead_id,
+          attempt_id: attempt?.attempt_id ?? '',
+          repo:
+            typeof attempt?.repo === 'string' && attempt.repo.length > 0
+              ? attempt.repo
+              : key,
+          awaiting_user: attempt?.cause_detail?.awaiting_user ?? null,
+          ...(recovery ? { recovery } : {})
+        },
+        review
+      );
     } else if (row === 'paused') {
       // The same inquiry launcher and click placement as a park (UI-6kj0
       // §3.3); only the stop reason differs.
-      result = await getWorkerRuntime().directionInquiry.launchForClick({
-        workspace: key,
-        bead_id: p.bead_id,
-        attempt_id: String(paused.attempt_id ?? ''),
-        repo:
-          typeof paused.repo === 'string' && paused.repo.length > 0
-            ? paused.repo
-            : key,
-        awaiting_user: null,
-        paused: true
-      });
+      result = await getWorkerRuntime().directionInquiry.launchForClick(
+        {
+          workspace: key,
+          bead_id: p.bead_id,
+          attempt_id: String(paused.attempt_id ?? ''),
+          repo:
+            typeof paused.repo === 'string' && paused.repo.length > 0
+              ? paused.repo
+              : key,
+          awaiting_user: null,
+          paused: true
+        },
+        review
+      );
     } else {
       // The hold a verify-hold conversation is judged against (UI-nqbx §4.2);
       // absent for every other failure row.
@@ -8798,7 +8802,7 @@ export async function handleWorkerResolveInSession(ws, req) {
           attempt: latest_attempt,
           ...(verify_hold ? { verify_hold } : {})
         },
-        row === 'failure' ? review : undefined
+        review
       );
     }
   } catch (err) {
@@ -8816,6 +8820,10 @@ export async function handleWorkerResolveInSession(ws, req) {
       command: null,
       bridge_active: false
     };
+  }
+  if (p.precheck === true) {
+    ws.send(JSON.stringify(makeOk(req, { ...result, launched: false, row })));
+    return;
   }
   recordUserAction(
     key,

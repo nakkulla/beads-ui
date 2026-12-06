@@ -1009,7 +1009,26 @@ export function createSpecAuthoring(deps) {
       if (in_flight.has(key)) {
         return refused('launch_in_flight');
       }
-      in_flight.add(key);
+      let reserved = false;
+      function reserve() {
+        in_flight.add(key);
+        reserved = true;
+      }
+      const check = input.review;
+      /** @type {typeof check} */
+      const review = check
+        ? async (runtime, mode) => {
+            const env = await check(runtime, mode);
+            if (in_flight.has(key)) {
+              throw new SessionReviewReply(refused('launch_in_flight'));
+            }
+            reserve();
+            return env;
+          }
+        : undefined;
+      if (!review) {
+        reserve();
+      }
       try {
         const { workspace, bead_id } = input;
         const prerequisite = await judgeTarget(workspace, bead_id);
@@ -1037,13 +1056,7 @@ export function createSpecAuthoring(deps) {
         const gate = await conversationGate(input.workspace, input.bead_id);
         return (
           gate ??
-          (await launch(
-            input.workspace,
-            input.bead_id,
-            target,
-            false,
-            input.review
-          ))
+          (await launch(input.workspace, input.bead_id, target, false, review))
         );
       } catch (error) {
         if (error instanceof SessionReviewReply) {
@@ -1051,7 +1064,9 @@ export function createSpecAuthoring(deps) {
         }
         return refused('error');
       } finally {
-        in_flight.delete(key);
+        if (reserved) {
+          in_flight.delete(key);
+        }
       }
     }
   };

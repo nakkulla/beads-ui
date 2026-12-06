@@ -131,3 +131,15 @@ test('refuses a one-shot start when the queue changes during the defaults read',
     payload: { conflict: true }
   });
 });
+
+test.each([
+  { model: 'skip', speed: 'default' },
+  { model: 'self', effort: 'high' },
+  { model: 'fable', speed: 'fast' }
+])('rejects unsupported session review options %j', async (answer) => {
+  const gate = confirm({ codex_plan_review_model: 'self' }, { spec: answer });
+
+  await expect(gate('codex', 'fork', 'old')).rejects.toMatchObject({
+    payload: { review_error: '세션 리뷰 선택값을 확인하세요.' }
+  });
+});

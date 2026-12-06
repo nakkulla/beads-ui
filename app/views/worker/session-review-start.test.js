@@ -71,3 +71,84 @@ test('retries a failed lookup before confirming a fully configured session', asy
     [{ ...payload, review_target: target, review_answers: {} }]
   ]);
 });
+
+/**
+ * @param {string} name
+ * @param {string} value
+ */
+async function choose(name, value) {
+  const query = 'dialog[open] select[name="' + name + '"]';
+  await vi.waitFor(() => expect(document.querySelector(query)).toBeTruthy());
+  const control = /** @type {HTMLSelectElement} */ (
+    document.querySelector(query)
+  );
+  control.value = value;
+  control.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+test('submits both answers with only the options their models support', async () => {
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce({
+      review_target: target,
+      review_stages: { spec: '', plan: '' },
+      review_fast_models: ['codex']
+    })
+    .mockResolvedValueOnce({ launched: true });
+
+  const pending = startWithSessionReview(
+    'worker-resolve-in-session',
+    payload,
+    send
+  );
+  await choose('spec_model', 'codex');
+  await choose('spec_effort', 'high');
+  await choose('spec_speed', 'fast');
+  await choose('plan_model', 'codex');
+  await choose('plan_speed', 'fast');
+  await choose('plan_model', 'self');
+  await closeDialog('confirm');
+
+  expect(await pending).toEqual({ launched: true });
+  expect(send).toHaveBeenLastCalledWith({
+    ...payload,
+    review_target: target,
+    review_answers: {
+      spec: { model: 'codex', effort: 'high', speed: 'fast' },
+      plan: { model: 'self' }
+    }
+  });
+});
+
+test('asks again for the remaining stage when confirmation discovers a different runtime', async () => {
+  const changed = { runtime: 'agy' };
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce({
+      review_target: target,
+      review_stages: { spec: '' }
+    })
+    .mockResolvedValueOnce({
+      review_target: changed,
+      review_stages: { plan: '' }
+    })
+    .mockResolvedValueOnce({ launched: true });
+
+  const pending = startWithSessionReview(
+    'worker-spec-authoring-session',
+    payload,
+    send
+  );
+  await choose('spec_model', 'skip');
+  await closeDialog('confirm');
+  await choose('plan_model', 'fable');
+  expect(document.querySelector('dialog')?.textContent).toContain('다시 확인');
+  await closeDialog('confirm');
+
+  expect(await pending).toEqual({ launched: true });
+  expect(send).toHaveBeenLastCalledWith({
+    ...payload,
+    review_target: changed,
+    review_answers: { plan: { model: 'fable' } }
+  });
+});
