@@ -46,6 +46,12 @@ import {
   readForeignPins,
   resolveForeignRemote as resolveSharedForeignRemote
 } from './foreign-target.js';
+import {
+  foreignPublication,
+  remoteContains,
+  remoteRef,
+  sameDeliveryTarget
+} from './hub-delivery.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
 import { collectChangedPaths } from './protected-paths.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
@@ -691,7 +697,7 @@ export function createQuickfixLanding(deps) {
    * confirming readback — an unconfirmed write is a record failure, not a
    * landing.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string }} input
+   * @param {{ attempt_id: string, bead_id: string, target_base: string, expected_sha?:string }} input
    * @returns {Promise<{ ok: true, receipt_sha: string }|{ ok: false, reason: QuickfixLandingReason }>}
    */
   async function proveDelivery(input) {
@@ -728,7 +734,9 @@ export function createQuickfixLanding(deps) {
     const landed = base_pushes[base_pushes.length - 1].local_oid;
     if (
       typeof landed !== 'string' ||
-      landed.toLowerCase() !== receipt.sha.toLowerCase()
+      landed.toLowerCase() !== receipt.sha.toLowerCase() ||
+      (input.expected_sha !== undefined &&
+        input.expected_sha !== receipt.sha.toLowerCase())
     ) {
       return {
         ok: false,
@@ -1285,7 +1293,7 @@ export function createQuickfixLanding(deps) {
    * (dotfiles-rnyd9): the coordinator alone decides whether its time came,
    * and the same pending record follows when it records a successor.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean }} input
+   * @param {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }} input
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step: string|null }>}
    */
   async function settle(input) {
@@ -1359,6 +1367,16 @@ export function createQuickfixLanding(deps) {
     }
     const status = typeof issue.status === 'string' ? issue.status : null;
     const self_improvement_auto = isSelfImprovementAuto(issue);
+    if (input.confirmed_push && status === 'closed') {
+      return fail(
+        attempt_id,
+        'head_mismatch',
+        null,
+        input.confirmed_push.sha,
+        landing_extra,
+        bound
+      );
+    }
     if (
       status === 'closed' &&
       durable_cursor === 'parent_close' &&
@@ -1416,7 +1434,22 @@ export function createQuickfixLanding(deps) {
       // about the work — it is a missing self-report, and the attempt's own
       // push record plus the review receipt answer the question the report was
       // standing in for.
-      const proven = await proveDelivery({ attempt_id, bead_id, target_base });
+      if (input.confirmed_push?.target) {
+        return fail(
+          attempt_id,
+          'delivery_unproven:push_log_absent',
+          null,
+          input.confirmed_push.sha,
+          landing_extra,
+          bound
+        );
+      }
+      const proven = await proveDelivery({
+        attempt_id,
+        bead_id,
+        target_base,
+        expected_sha: input.confirmed_push?.sha
+      });
       if (!proven.ok) {
         return fail(
           attempt_id,
@@ -1472,7 +1505,9 @@ export function createQuickfixLanding(deps) {
     if (
       head_sha === null ||
       !/^[0-9a-f]{40}$/i.test(head_sha) ||
-      (durable_cursor && receipt_head_sha !== head_sha)
+      (durable_cursor && receipt_head_sha !== head_sha) ||
+      (input.confirmed_push &&
+        head_sha.toLowerCase() !== input.confirmed_push.sha)
     ) {
       return fail(
         attempt_id,
@@ -1502,6 +1537,19 @@ export function createQuickfixLanding(deps) {
       );
     }
     const foreign = foreign_read.foreign;
+    if (
+      input.confirmed_push &&
+      !sameDeliveryTarget(input.confirmed_push.target, foreign)
+    ) {
+      return fail(
+        attempt_id,
+        'head_mismatch',
+        'base_containment',
+        head_sha,
+        landing_extra,
+        bound
+      );
+    }
     // The rig base is always fetched: it is the discard judgment for the rig
     // worktree below. For a foreign landing the containment question is asked
     // in the pinned checkout instead, because the landed SHA does not exist in
@@ -1881,61 +1929,53 @@ export function createQuickfixLanding(deps) {
    * Check the actual remote without moving a ref or releasing the claim.
    * A pre-push hook alone also records pushes the remote subsequently rejected.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string }} input
+   * @param {{ attempt_id: string, bead_id: string, target_base: string } & import('./hub-delivery.js').DeliveryContext} input
    */
   async function observeDelivery(input) {
-    const read = deps.readPushLog?.({ attempt_id: input.attempt_id });
-    if (!read?.ok || !read.entries.length) {
-      return null;
-    }
     const pins = await readForeignLanding(input.bead_id);
-    if (!pins.ok) {
+    if (
+      !pins.ok ||
+      (input.expected_target !== undefined &&
+        !sameDeliveryTarget(input.expected_target, pins.foreign)) ||
+      (input.initial_delivery?.target &&
+        !sameDeliveryTarget(input.initial_delivery.target, pins.foreign))
+    ) {
       return null;
     }
-    const foreign = pins.foreign;
-    const ref = 'refs/heads/' + (foreign?.base ?? input.target_base);
-    const push = read.entries
-      .filter((entry) => entry.remote_ref === ref)
-      .at(-1);
     const receipt = await readReceipt(input.bead_id);
-    if (
-      !receipt.ok ||
-      receipt.sha !== push?.local_oid ||
-      push.remote_oid === push.local_oid
-    ) {
+    if (!receipt.ok) {
       return null;
     }
-    const remote = foreign
-      ? await resolveForeignRemote(foreign)
-      : { ok: true, remote: 'origin' };
-    if (!remote.ok || !('remote' in remote)) {
+    const sha = receipt.sha.toLowerCase();
+    if (pins.foreign) {
+      if ((await deps.bd.readStatus(input.bead_id)) !== 'resolved') {
+        return null;
+      }
+      const published = await foreignPublication({
+        gitRun: deps.gitRun,
+        foreign: pins.foreign,
+        initial: input.initial_delivery,
+        started_at: input.started_at,
+        branch: pins.foreign.base,
+        sha,
+        fresh: input.initial_delivery?.receipt_sha !== sha,
+        quickfix: true
+      });
+      return published ? sha : null;
+    }
+    const read = deps.readPushLog?.({ attempt_id: input.attempt_id });
+    const ref = 'refs/heads/' + input.target_base;
+    const push = read?.ok
+      ? read.entries.filter((entry) => entry.remote_ref === ref).at(-1)
+      : null;
+    if (push?.local_oid !== sha || push.remote_oid === sha) {
       return null;
     }
-    const cwd = foreign?.path ?? repo;
-    const tip = await deps.gitRun(['ls-remote', '--refs', remote.remote, ref], {
-      cwd
-    });
-    const [sha, name, ...extra] = tip.stdout.trim().split(/\s+/);
-    if (
-      tip.code !== 0 ||
-      name !== ref ||
-      extra.length ||
-      !/^[0-9a-f]{40}$/i.test(sha)
-    ) {
-      return null;
-    }
-    if (
-      sha !== receipt.sha &&
-      (
-        await deps.gitRun(['merge-base', '--is-ancestor', receipt.sha, sha], {
-          cwd
-        })
-      ).code !== 0
-    ) {
-      return null;
-    }
-    return receipt.sha;
+    const tip = await remoteRef(deps.gitRun, repo, 'origin', ref);
+    return tip?.sha &&
+      (await remoteContains(deps.gitRun, repo, 'origin', sha, tip.sha))
+      ? sha
+      : null;
   }
-
   return { settle, observeFailureFacts, observeDelivery };
 }

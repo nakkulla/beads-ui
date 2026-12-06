@@ -55,6 +55,11 @@ import {
   repositorySlugOf,
   sameRepository
 } from './foreign-target.js';
+import {
+  foreignPublication,
+  reviewSha,
+  sameDeliveryTarget
+} from './hub-delivery.js';
 import { branchForBead } from './worktree.js';
 
 /**
@@ -119,7 +124,7 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  *   sleep?: (ms: number) => Promise<void>,
  *   retry_delay_ms?: number
  * }} deps
- * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] }) => Promise<string|null> }}
+ * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
  */
 export function createVerifier(deps) {
   const retries =
@@ -444,14 +449,31 @@ export function createVerifier(deps) {
   }
 
   return {
-    /** @param {{ repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] }} input */
-    async observePushedPr({ repo, bead_id, target_base, pushes }) {
+    /** @param {{ repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] } & import('./hub-delivery.js').DeliveryContext} input */
+    async observePushedPr({
+      repo,
+      bead_id,
+      target_base,
+      pushes,
+      initial_delivery,
+      started_at,
+      expected_target
+    }) {
       const pins = await readPins(repo, bead_id);
-      if (!pins.ok || !pushes.length) {
+      if (!pins.ok || (!pins.foreign && !pushes.length)) {
         return null;
       }
-      const slug = pins.foreign
-        ? repositorySlugOf(pins.foreign.repo)
+      const foreign = pins.foreign;
+      if (
+        (expected_target !== undefined &&
+          !sameDeliveryTarget(expected_target, foreign)) ||
+        (initial_delivery?.target &&
+          !sameDeliveryTarget(initial_delivery.target, foreign))
+      ) {
+        return null;
+      }
+      const slug = foreign
+        ? repositorySlugOf(foreign.repo)
         : await deps.gh.repoSlug(repo);
       if (!slug) {
         return null;
@@ -468,8 +490,10 @@ export function createVerifier(deps) {
           ['OPEN', 'MERGED'].includes(pr.state) &&
           pr.base_ref === base &&
           /^[0-9a-f]{40}$/i.test(pr.head_sha) &&
-          push?.local_oid === pr.head_sha &&
-          push.remote_oid !== pr.head_sha
+          (foreign
+            ? pr.head_ref === branchForBead(bead_id)
+            : push?.local_oid === pr.head_sha &&
+              push.remote_oid !== pr.head_sha)
         );
       }
       if (!pins.foreign) {
@@ -491,14 +515,40 @@ export function createVerifier(deps) {
       }
       const client = pins.foreign ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
       const detail = await client?.prDetail(repo, parsed.number);
-      return detail?.state === 'ok' &&
-        detail.data.url === recorded &&
-        matches(detail.data)
-        ? detail.data.url + '@' + detail.data.head_sha
-        : null;
+      if (
+        detail?.state !== 'ok' ||
+        detail.data.url !== recorded ||
+        !matches(detail.data)
+      ) {
+        return null;
+      }
+      if (pins.foreign) {
+        if (!deps.gitRun || !initial_delivery) {
+          return null;
+        }
+        const sha = detail.data.head_sha.toLowerCase();
+        const receipt = reviewSha(
+          await deps.bd.readMetadata(bead_id, 'impl_review')
+        );
+        const published = await foreignPublication({
+          gitRun: deps.gitRun,
+          foreign: pins.foreign,
+          initial: initial_delivery,
+          started_at,
+          branch: detail.data.head_ref,
+          sha,
+          fresh: receipt === sha && receipt !== initial_delivery.receipt_sha,
+          quickfix: false,
+          merged_pr: detail.data.state === 'MERGED' ? detail.data.number : null
+        });
+        if (!published) {
+          return null;
+        }
+      }
+      return detail.data.url + '@' + detail.data.head_sha;
     },
     /**
-     * @param {{ repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string } }} input
+     * @param {{ repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }} input
      * @returns {Promise<VerifyResult>}
      */
     async verifyPrSubmitted(input) {
@@ -515,7 +565,7 @@ export function createVerifier(deps) {
         };
       }
       if (input.confirmed_pr) {
-        const { identity, target_base } = input.confirmed_pr;
+        const { identity, target_base, target } = input.confirmed_pr;
         const split = identity.lastIndexOf('@');
         const url = identity.slice(0, split);
         const head = identity.slice(split + 1);
@@ -540,13 +590,23 @@ export function createVerifier(deps) {
             !slug ||
             !parsed ||
             !client ||
-            parsed.slug.toLowerCase() !== slug.toLowerCase()
+            parsed.slug.toLowerCase() !== slug.toLowerCase() ||
+            (target !== undefined && !sameDeliveryTarget(pins.foreign, target))
+          ) {
+            return { state: 'error', reason: 'pr_identity_changed' };
+          }
+          if (
+            pins.foreign &&
+            (await deps.bd.readMetadata(input.bead_id, 'pr_url')) !== url
           ) {
             return { state: 'error', reason: 'pr_identity_changed' };
           }
           const detail = await client.prDetail(input.repo, parsed.number);
           return detail.state === 'ok' &&
-            (detail.data.head_sha !== head || detail.data.base_ref !== base)
+            (detail.data.head_sha !== head ||
+              detail.data.base_ref !== base ||
+              (pins.foreign &&
+                detail.data.head_ref !== branchForBead(input.bead_id)))
             ? { state: 'error', reason: 'pr_identity_changed' }
             : detail;
         });

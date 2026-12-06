@@ -152,7 +152,11 @@ import {
   prefixOfBeadId,
   queryForeignBlockerStatus
 } from './foreign-blocker-status.js';
-import { bindForeignTarget, readForeignTarget } from './foreign-target.js';
+import {
+  bindForeignTarget,
+  judgeForeignPinShape,
+  readForeignTarget
+} from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
   hubAttemptDirectory,
@@ -162,6 +166,7 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { initialDelivery, sameDeliveryTarget } from './hub-delivery.js';
 import {
   isImplementationSource,
   latestImplementationSources
@@ -1020,10 +1025,10 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * workspace-wide ready reader, waiting return scans fail quiet and ordinary
  * scheduler behavior stays unchanged.
  * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
- * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string } }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
+ * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
- * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
+ * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
  * Worker-dispatched quick_fix landing settlement (design §6). An attachment
  * without this dep fails the landing attempt closed; it never falls back to PR
  * observation.
@@ -9233,7 +9238,15 @@ export function createScheduler(deps) {
           bead_id,
           prior,
           snap.target_base,
-          true
+          true,
+          hub_evidence?.kind === 'push'
+            ? {
+                confirmed_push: {
+                  sha: hub_evidence.identity,
+                  target: hub_evidence.target ?? null
+                }
+              }
+            : {}
         );
         return;
       }
@@ -9248,7 +9261,8 @@ export function createScheduler(deps) {
           ? {
               confirmed_pr: {
                 identity: hub_evidence.identity,
-                target_base: snap.target_base
+                target_base: snap.target_base,
+                target: hub_evidence.target ?? null
               }
             }
           : {})
@@ -10278,7 +10292,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean }} [options]
+   * @param {{ job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }} [options]
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
@@ -10376,7 +10390,10 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         target_base,
-        ...(options.job_retry === true ? { job_retry: true } : {})
+        ...(options.job_retry === true ? { job_retry: true } : {}),
+        ...(options.confirmed_push
+          ? { confirmed_push: options.confirmed_push }
+          : {})
       });
     } catch (err) {
       log('quick_fix landing threw for %s: %o', attempt_id, err);
@@ -15453,25 +15470,34 @@ export function createScheduler(deps) {
    * registrations before this window can write, including on a session resume.
    *
    * @param {string} bead_id
+   * @param {boolean} quickfix
    */
-  async function initialHubWait(bead_id) {
+  async function initialHubFacts(bead_id, quickfix) {
     try {
       const issue = await deps.bd.readIssue?.(bead_id);
       if (issue?.id === bead_id && issue.status) {
         return {
-          awaiting_user:
-            typeof issue.metadata?.awaiting_user === 'string'
-              ? issue.metadata.awaiting_user.trim()
-              : null,
-          blockers: (issue.dependencies ?? [])
-            .filter(
-              (/** @type {any} */ edge) => edge?.dependency_type === 'blocks'
-            )
-            .map((/** @type {any} */ edge) => edge.id)
+          hub_initial_delivery: await initialDelivery(
+            issue.metadata ?? {},
+            bead_id,
+            quickfix,
+            deps.gitRun
+          ),
+          hub_initial_wait: {
+            awaiting_user:
+              typeof issue.metadata?.awaiting_user === 'string'
+                ? issue.metadata.awaiting_user.trim()
+                : null,
+            blockers: (issue.dependencies ?? [])
+              .filter(
+                (/** @type {any} */ edge) => edge?.dependency_type === 'blocks'
+              )
+              .map((/** @type {any} */ edge) => edge.id)
+          }
         };
       }
     } catch (err) {
-      log('hub initial wait read failed for %s: %o', bead_id, err);
+      log('hub initial facts read failed for %s: %o', bead_id, err);
     }
     return null;
   }
@@ -15535,25 +15561,45 @@ export function createScheduler(deps) {
           }
         }
       }
+      const pins = judgeForeignPinShape(issue.metadata ?? {});
+      if (!pins.ok) {
+        return null;
+      }
+      const context = {
+        // Older running attempts have no pre-launch snapshot. Their checkout's
+        // dated push can still bind publication, just as for a pin added later.
+        initial_delivery: attempt.hub_initial_delivery ?? {
+          target: null,
+          receipt_sha: null
+        },
+        started_at: attempt.started_at,
+        expected_target: pins.foreign
+      };
       if (attempt.quickfix_lane) {
         const sha = await deps.quickfixLanding?.observeDelivery?.({
           attempt_id,
           bead_id,
-          target_base
+          target_base,
+          ...context
         });
-        return sha ? { kind: 'push', identity: sha } : null;
+        return sha
+          ? { kind: 'push', identity: sha, target: pins.foreign }
+          : null;
       }
-      const pushes = guardHook.readPushLog?.({ workspace, attempt_id });
-      if (!pushes?.ok || !pushes.entries.length) {
+      const pushes = pins.foreign
+        ? null
+        : guardHook.readPushLog?.({ workspace, attempt_id });
+      if (!pins.foreign && (!pushes?.ok || !pushes.entries.length)) {
         return null;
       }
       const pr = await deps.verify.observePushedPr?.({
         repo,
         bead_id,
         target_base,
-        pushes: pushes.entries
+        pushes: pushes?.ok ? pushes.entries : [],
+        ...context
       });
-      return pr ? { kind: 'pr', identity: pr } : null;
+      return pr ? { kind: 'pr', identity: pr, target: pins.foreign } : null;
     } catch (err) {
       log('hub result observation failed for %s: %o', attempt_id, err);
       return null;
@@ -15716,7 +15762,8 @@ export function createScheduler(deps) {
     const verified = await readHubEvidence(workspace, live);
     if (
       verified?.kind !== evidence.kind ||
-      verified.identity !== evidence.identity
+      verified.identity !== evidence.identity ||
+      !sameDeliveryTarget(verified.target, evidence.target)
     ) {
       return;
     }
@@ -19795,7 +19842,7 @@ export function createScheduler(deps) {
       });
       wrapper = sessionLaunchAccountOptions(account_settings, runner_name);
     }
-    const hub_initial_wait =
+    const hub_initial =
       owned &&
       automatic &&
       !input.stream_job &&
@@ -19803,7 +19850,7 @@ export function createScheduler(deps) {
         ...deps.store.snapshot(workspace).attempts[attempt_id],
         transport: 'hub'
       })
-        ? await initialHubWait(bead_id)
+        ? await initialHubFacts(bead_id, input.quickfix_lane === true)
         : null;
     const start_oid =
       input.initial_head_oid ?? (await branchTip(repo, bead_id));
@@ -19848,7 +19895,7 @@ export function createScheduler(deps) {
     const started_at = now();
     const facts = {
       ...(automatic ? {} : { exec: /** @type {const} */ ('session') }),
-      ...(hub_initial_wait ? { hub_initial_wait } : {}),
+      ...hub_initial,
       ...(input.failure_resume ? { status: 'running' } : {}),
       ...(start_oid === null ? {} : { head_oid: start_oid }),
       started_at,

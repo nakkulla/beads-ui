@@ -13,6 +13,9 @@ import {
   resolveForeignRemote,
   sameRepository
 } from './foreign-target.js';
+import { initialDelivery } from './hub-delivery.js';
+import { createQuickfixLanding } from './quickfix-landing.js';
+import { createVerifier } from './verify.js';
 
 const PINS = {
   foreign_repo: 'git@github.com:acme/research-repo-template.git',
@@ -233,9 +236,11 @@ async function realGit(args, options) {
 
 /**
  * A target checkout with a bare remote, a `.worktrees/<bead>` worktree on the
- * bead branch, and that branch pushed.
+ * bead branch and an optional initial publication.
+ *
+ * @param {boolean} [publish]
  */
-function makeTargetRepo() {
+function makeTargetRepo(publish = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'foreign-target-'));
   temp_dirs.push(root);
   const remote = path.join(root, 'remote.git');
@@ -252,10 +257,219 @@ function makeTargetRepo() {
   fs.writeFileSync(path.join(wt, 'b.txt'), 'b\n');
   git(wt, ['add', '.']);
   git(wt, ['commit', '-m', 'work']);
-  git(wt, ['push', 'upstream', 'UI-9']);
+  if (publish) {
+    git(wt, ['push', 'upstream', 'UI-9']);
+  }
   const head = git(wt, ['rev-parse', 'HEAD']);
   return { repo, remote, wt, head };
 }
+
+describe('automatic hub delivery on a real remote', () => {
+  test.each([
+    'rig',
+    'foreign',
+    'late pins',
+    'unresolved',
+    'no delta',
+    'older receipt'
+  ])(
+    'observes the reviewed %s landing behind an unseen remote commit without moving local refs',
+    async (mode) => {
+      const t = makeTargetRepo();
+      git(t.repo, ['remote', 'add', 'origin', t.remote]);
+      const base = git(t.repo, ['rev-parse', 'main']);
+      const foreign =
+        mode !== 'rig' ? { repo: t.remote, path: t.repo, base: 'main' } : null;
+      /** @type {Record<string,string>} */
+      const metadata = foreign
+        ? { foreign_repo: t.remote, foreign_path: t.repo, foreign_base: 'main' }
+        : {};
+      if (mode === 'older receipt') {
+        git(t.wt, ['push', 'upstream', 'HEAD:main']);
+      }
+      const before = await initialDelivery(
+        mode === 'late pins' ? {} : metadata,
+        'UI-9',
+        true,
+        realGit
+      );
+      const other = t.repo + '-other';
+      git(t.repo, ['clone', t.remote, other]);
+      git(t.wt, ['push', 'upstream', 'HEAD:main']);
+      git(other, ['pull', '--ff-only']);
+      git(other, ['commit', '--allow-empty', '-m', 'another writer']);
+      git(other, ['push', 'origin', 'main']);
+      const tip = git(other, ['rev-parse', 'HEAD']);
+      const refs = git(t.repo, ['show-ref']);
+      const wt_head = git(t.wt, ['rev-parse', 'HEAD']);
+      const fetch_head = path.join(t.repo, '.git', 'FETCH_HEAD');
+      fs.writeFileSync(fetch_head, 'preserved\n');
+      const input = {
+        attempt_id: 'attempt',
+        bead_id: 'UI-9',
+        target_base: 'main',
+        initial_delivery: before,
+        started_at: Date.now() - 5000
+      };
+      const landing = createQuickfixLanding(
+        /** @type {any} */ ({
+          workspace: 'workspace',
+          repo: t.repo,
+          gitRun: realGit,
+          bd: {
+            readMetadata: async (
+              /** @type {string} */ _id,
+              /** @type {string} */ key
+            ) =>
+              key === 'impl_review'
+                ? 'reviewer@' + (mode === 'no delta' ? base : t.head)
+                : (metadata[key] ?? null),
+            readStatus: async () =>
+              mode === 'unresolved' ? 'in_progress' : 'resolved'
+          },
+          readPushLog: () =>
+            mode !== 'rig'
+              ? { ok: false, reason: 'absent' }
+              : {
+                  ok: true,
+                  entries: [
+                    {
+                      local_oid: t.head,
+                      remote_oid: base,
+                      remote_ref: 'refs/heads/main'
+                    }
+                  ]
+                }
+        })
+      );
+      expect(
+        (await realGit(['cat-file', '-e', tip], { cwd: t.repo })).code
+      ).not.toBe(0);
+
+      const result = await landing.observeDelivery(input);
+
+      expect(result).toBe(
+        ['rig', 'foreign', 'late pins'].includes(mode) ? t.head : null
+      );
+      expect(git(t.repo, ['show-ref'])).toBe(refs);
+      expect(git(t.wt, ['rev-parse', 'HEAD'])).toBe(wt_head);
+      expect(fs.readFileSync(fetch_head, 'utf8')).toBe('preserved\n');
+    }
+  );
+
+  test.each([
+    'new',
+    'late pins',
+    'stale',
+    'late old push',
+    'wrong branch',
+    'wrong base',
+    'missing pin',
+    'unrelated'
+  ])(
+    'binds a %s foreign PR to the Bead and its remote branch without a rig push',
+    async (scenario) => {
+      const t = makeTargetRepo(
+        scenario === 'stale' || scenario === 'late old push'
+      );
+      const bead_id = 'UI-9';
+      const metadata = {
+        ...PINS,
+        foreign_path: t.repo,
+        foreign_base: scenario === 'missing pin' ? '' : 'main',
+        impl_review: 'reviewer@' + t.head,
+        pr_url: PR_URL
+      };
+      const gitRun = (
+        /** @type {string[]} */ args,
+        /** @type {{cwd?:string}} */ opts
+      ) =>
+        args[0] === 'remote' && args[1] === 'get-url'
+          ? Promise.resolve({ code: 0, stdout: PINS.foreign_repo, stderr: '' })
+          : realGit(args, opts);
+      const late = ['late pins', 'late old push'].includes(scenario);
+      const initial_delivery = await initialDelivery(
+        late
+          ? {}
+          : {
+              ...metadata,
+              impl_review: scenario === 'stale' ? metadata.impl_review : null
+            },
+        bead_id,
+        false,
+        gitRun
+      );
+      let head_sha = t.head;
+      if (scenario === 'unrelated') {
+        const other = t.repo + '-other';
+        git(t.repo, ['clone', t.remote, other]);
+        git(other, ['commit', '--allow-empty', '-m', 'concurrent work']);
+        git(other, ['push', 'origin', 'HEAD:refs/heads/UI-9']);
+        head_sha = git(other, ['rev-parse', 'HEAD']);
+      } else if (scenario !== 'stale' && scenario !== 'late old push') {
+        git(t.wt, ['push', 'upstream', bead_id]);
+      }
+      const detail = {
+        number: 4,
+        url: PR_URL,
+        state: 'OPEN',
+        base_ref: scenario === 'wrong base' ? 'old' : 'main',
+        head_ref: scenario === 'wrong branch' ? 'someone-else' : bead_id,
+        head_sha
+      };
+      const bd = {
+        readMetadata: async (
+          /** @type {string} */ _id,
+          /** @type {string} */ key
+        ) => /** @type {any} */ (metadata)[key] ?? null,
+        setMetadata: vi.fn(),
+        readStatus: async () => 'resolved',
+        setStatus: vi.fn()
+      };
+      const verifier = createVerifier(
+        /** @type {any} */ ({
+          bd,
+          gitRun,
+          gh: {
+            forSlug: () => ({
+              prDetail: async () => ({ state: 'ok', data: detail })
+            })
+          }
+        })
+      );
+      const input = {
+        repo: t.repo,
+        bead_id,
+        target_base: 'main',
+        pushes: [],
+        initial_delivery,
+        started_at: Date.now() + (scenario === 'late old push' ? 2000 : -5000)
+      };
+
+      const result = await verifier.observePushedPr(input);
+
+      expect(result).toBe(
+        ['new', 'late pins'].includes(scenario) ? PR_URL + '@' + t.head : null
+      );
+      expect(bd.setMetadata).not.toHaveBeenCalled();
+      if (result) {
+        expect(
+          (
+            await verifier.verifyPrSubmitted({
+              repo: t.repo,
+              bead_id,
+              confirmed_pr: {
+                identity: result,
+                target_base: 'main',
+                target: { repo: PINS.foreign_repo, path: t.repo, base: 'main' }
+              }
+            })
+          ).ok
+        ).toBe(true);
+      }
+    }
+  );
+});
 
 describe('foreign-target — owned residue cleanup', () => {
   test('removes the clean worktree, the local branch and the remote head at the pinned head', async () => {

@@ -259,6 +259,9 @@ function makeLanding(options = {}) {
       return foreignGit(args);
     }
     calls.push(`git:${args.join(' ')}`);
+    if (args[0] === 'cat-file') {
+      return { code: 1, stdout: '', stderr: '' };
+    }
     if (args[0] === 'ls-remote') {
       return {
         code: 0,
@@ -2505,6 +2508,36 @@ test('records one timeline line for a cleanup that made a backup but kept the wo
     })
   ]);
 });
+
+test.each(['resolved', 'in_progress', 'changed receipt', 'changed pin'])(
+  'settles a confirmed foreign push with %s and no rig log',
+  async (scenario) => {
+    const { landing, store } = makeLanding({
+      status: scenario === 'in_progress' ? scenario : 'resolved',
+      receipt:
+        'reviewer@' + (scenario === 'changed receipt' ? FETCHED_SHA : HEAD_SHA),
+      foreign: { pins: FOREIGN_PINS },
+      pushLog: { ok: false, reason: 'absent' }
+    });
+    const target = {
+      repo: FOREIGN_URL,
+      path: FOREIGN_PATH,
+      base: scenario === 'changed pin' ? 'release' : 'main'
+    };
+
+    const result = await landing.settle({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main',
+      confirmed_push: { sha: HEAD_SHA, target }
+    });
+
+    expect(result.ok).toBe(scenario === 'resolved');
+    expect(store.moveToDone.mock.calls.length).toBe(
+      scenario === 'resolved' ? 1 : 0
+    );
+  }
+);
 
 test('judges a foreign landing in the pinned checkout, not the rig', async () => {
   const { landing, calls } = makeLanding({ foreign: { pins: FOREIGN_PINS } });

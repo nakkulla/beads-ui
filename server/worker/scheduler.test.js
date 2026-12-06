@@ -47065,9 +47065,20 @@ describe('session lane (UI-lbm5)', () => {
       }
     });
 
-    test.each(['parked', 'blocks', 'external', 'pr', 'push', 'no_change'])(
+    test.each([
+      'parked',
+      'blocks',
+      'external',
+      'pr',
+      'push',
+      'no_change',
+      'foreign pr',
+      'foreign push'
+    ])(
       'settles the observed %s once after the owned idle runner exits without a message',
-      async (kind) => {
+      async (scenario) => {
+        const foreign = scenario.startsWith('foreign ');
+        const kind = scenario.replace('foreign ', '');
         try {
           const wait_id = 'w-0123456789ab';
           const verify = {
@@ -47115,7 +47126,12 @@ describe('session lane (UI-lbm5)', () => {
           });
           const issue = vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
             id: 'S1',
-            status: kind === 'no_change' ? 'closed' : 'in_progress',
+            status:
+              kind === 'no_change'
+                ? 'closed'
+                : foreign
+                  ? 'resolved'
+                  : 'in_progress',
             ...(kind === 'no_change'
               ? {
                   close_reason: 'no-delta: existing repair',
@@ -47131,7 +47147,13 @@ describe('session lane (UI-lbm5)', () => {
                 ? { awaiting_user: '검토 범위 결정' }
                 : kind === 'external'
                   ? { external_wait: wait_id }
-                  : {}
+                  : foreign
+                    ? {
+                        foreign_repo: 'https://github.com/o/r',
+                        foreign_path: '/tmp/foreign',
+                        foreign_base: 'main'
+                      }
+                    : {}
           });
           if (kind === 'blocks') {
             const read = env.bd.readStatus.bind(env.bd);
@@ -47139,7 +47161,7 @@ describe('session lane (UI-lbm5)', () => {
               id === 'P1' ? Promise.resolve('open') : read(id)
             );
           }
-          if (kind === 'pr') {
+          if (kind === 'pr' && !foreign) {
             fs.writeFileSync(
               pushLogPath(WS, env.attempt_id),
               JSON.stringify({
@@ -47183,6 +47205,28 @@ describe('session lane (UI-lbm5)', () => {
           expect(quickfixLanding.settle.mock.calls.length).toBe(
             ['no_change', 'push'].includes(kind) ? 1 : 0
           );
+          if (foreign && kind === 'pr') {
+            expect(verify.observePushedPr).toHaveBeenCalledWith(
+              expect.objectContaining({
+                pushes: [],
+                initial_delivery: expect.any(Object)
+              })
+            );
+          }
+          if (foreign && kind === 'push') {
+            expect(quickfixLanding.settle).toHaveBeenCalledWith(
+              expect.objectContaining({
+                confirmed_push: {
+                  sha: 'a'.repeat(40),
+                  target: {
+                    repo: 'https://github.com/o/r',
+                    path: '/tmp/foreign',
+                    base: 'main'
+                  }
+                }
+              })
+            );
+          }
           issue.mockRestore();
         } finally {
           vi.unstubAllEnvs();
