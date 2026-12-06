@@ -586,6 +586,48 @@ test('projects live implementation attempts and nothing else', async () => {
   ]);
 });
 
+test('identifies the unplaced members after a partial plan bundle placement', async () => {
+  const bundle = ['UI-queued', 'UI-running', 'UI-parked', 'UI-remaining'];
+  seedQueueFile({
+    revision: 6,
+    serial_lane_count: 1,
+    serial_lanes: [
+      { id: 's1', entries: [{ bead_id: 'UI-queued', added_at: 10 }] }
+    ],
+    attempts: {
+      a1: {
+        attempt_id: 'a1',
+        bead_id: 'UI-running',
+        status: 'running',
+        serial_lane_id: null
+      },
+      a2: {
+        attempt_id: 'a2',
+        bead_id: 'UI-parked',
+        status: 'parked',
+        serial_lane_id: 's1'
+      }
+    }
+  });
+
+  const { status, body } = await getQueue(
+    `root_dir=${encodeURIComponent(workspace)}`
+  );
+  const active = [
+    ...body.lanes.flatMap(
+      (/** @type {{ entries: {bead_id: string}[] }} */ lane) => lane.entries
+    ),
+    ...body.running,
+    ...body.attempts
+  ].map((row) => row.bead_id);
+
+  expect(status).toBe(200);
+  expect(body.running).toEqual([
+    { bead_id: 'UI-running', serial_lane_id: null }
+  ]);
+  expect(bundle.filter((id) => !active.includes(id))).toEqual(['UI-remaining']);
+});
+
 test('keeps the six existing GET keys unchanged alongside attempts', async () => {
   seedQueueFile({
     revision: 9,

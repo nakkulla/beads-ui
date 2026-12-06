@@ -22,6 +22,17 @@ const HOUR_MS = 3_600_000;
 const UPDATED_AT = '2026-11-17T09:41:37Z';
 const UPDATED_MS = Date.parse(UPDATED_AT);
 const LIMIT_MS = UPDATED_MS + SPEC_DRAFT_IDLE_LIMIT_HOURS * HOUR_MS;
+const PLAN_REVIEW = {
+  route: 'full_plan',
+  plan_path: 'docs/plan.md',
+  plan_review: `codex@${'a'.repeat(40)}`,
+  plan_review_stats: `r1:b0/m0:APPROVE@${'a'.repeat(40)}`
+};
+const APPROVED_PLAN = {
+  ...PLAN_REVIEW,
+  plan_approval: `user@${'b'.repeat(40)}`
+};
+const FAST_TRACK_PLAN = { ...PLAN_REVIEW, workflow_mode: 'fast_track' };
 /** @type {string} */
 let tmp;
 /** @type {string|undefined} */
@@ -145,10 +156,18 @@ describe('prerequisite spec target judgment', () => {
         'has an unreadable ready judgment',
         { issue: issue({ labels: ['spec-after-blocker'] }), ready: null }
       ],
-      ...['quick_fix', 'full_plan', undefined].map((route) => [
-        `has route ${route}`,
-        { issue: issue({ metadata: { route } }) }
-      ]),
+      [
+        'has an approved plan pending verification',
+        { issue: issue({ metadata: APPROVED_PLAN }) }
+      ],
+      [
+        'has a reviewed fast-track plan pending verification',
+        { issue: issue({ metadata: FAST_TRACK_PLAN }) }
+      ],
+      [
+        'has route quick_fix',
+        { issue: issue({ metadata: { route: 'quick_fix' } }) }
+      ],
       ...['in_progress', 'deferred', 'resolved', 'closed'].map((status) => [
         `has status ${status}`,
         { issue: issue({ status }) }
@@ -182,6 +201,17 @@ describe('prerequisite spec target judgment', () => {
 
     expect(state).toBeNull();
   });
+
+  test.each([{}, { route: 'full_plan' }])(
+    'projects a blocker with incomplete metadata %j',
+    (metadata) => {
+      const state = specAuthoringState(
+        judgment({ issue: issue({ metadata }) })
+      );
+
+      expect(state).toBe('spec_needed');
+    }
+  );
 });
 
 describe('follow-up spec authoring', () => {
@@ -245,6 +275,7 @@ describe('follow-up spec authoring', () => {
       { created_at: new Date(source.finished_at + 1).toISOString() }
     ],
     ['draft', { spec_id: 'spec.md' }],
+    ['without a route', { metadata: {} }],
     ['deferred', { defer: 'later' }]
   ])('skips a candidate %s', async (_reason, patch) => {
     const h = followup(patch);
@@ -592,7 +623,7 @@ describe('automatic prerequisite spec conversations', () => {
     expect(h.launcher.launch).toHaveBeenCalledTimes(1);
   });
 
-  test.each(['quick_fix', 'full_plan', undefined, 'published'])(
+  test.each(['quick_fix', 'unknown', 'published'])(
     'omits launch and notification for %s',
     async (route) => {
       const h = fixture();
@@ -613,6 +644,153 @@ describe('automatic prerequisite spec conversations', () => {
       expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
     }
   );
+
+  test.each([
+    {},
+    { route: '  ', 'route_pin.unjudgeable': 'unset_for_intake' },
+    { route: 'full_plan' },
+    PLAN_REVIEW,
+    { ...FAST_TRACK_PLAN, plan_approval: '' },
+    {
+      ...APPROVED_PLAN,
+      plan_review_stats: `r1:b0/m0:APPROVE@${'c'.repeat(40)}`
+    }
+  ])(
+    'opens a prerequisite with unfinished route metadata %j',
+    async (metadata) => {
+      const readPlanCompletion = vi.fn();
+      const h = fixture({ readPlanCompletion });
+      h.issues[B] = issue({ metadata, spec_id: 'spec.md' });
+
+      await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+      expect(h.launcher.launch).toHaveBeenCalledOnce();
+      expect(readPlanCompletion).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([
+    { metadata: { route_pin_unset: 'proxy_gate' } },
+    { metadata: { route: 'spec_backed', route_pin_unset: 'route_pin_last' } },
+    { metadata: {}, is_gate: true },
+    { metadata: { route: 'full_plan' }, issue_type: 'gate' },
+    { metadata: {}, labels: ['spec-after-blocker'] },
+    { metadata: { route: 'full_plan' }, labels: ['spec-after-blocker'] }
+  ])('skips an excluded prerequisite %j', async (patch) => {
+    const h = fixture({ readReady: async () => false });
+    h.issues[B] = issue(patch);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.store.snapshot(ROOT).spec_authoring_launches).toEqual({});
+  });
+
+  test.each([
+    APPROVED_PLAN,
+    FAST_TRACK_PLAN,
+    {
+      route: 'full_plan',
+      workflow_mode: 'fast_track',
+      plan_path: PLAN_REVIEW.plan_path,
+      plan_review: 'self@abcdef012345'
+    },
+    { ...APPROVED_PLAN, plan_review: 'self@abcdef012345' }
+  ])(
+    'keeps a verified registered plan out of authoring %j',
+    async (metadata) => {
+      const readPlanCompletion = vi.fn(async () => true);
+      const h = fixture({ readPlanCompletion });
+      h.issues[B] = issue({ metadata });
+
+      await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+      expect(readPlanCompletion).toHaveBeenCalledExactlyOnceWith(
+        ROOT,
+        h.issues[B]
+      );
+      expect(h.launcher.launch).not.toHaveBeenCalled();
+      expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+    }
+  );
+
+  test('rechecks an unread plan and opens it once registration is known to be missing', async () => {
+    const readPlanCompletion = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(false);
+    const onDraftSettled = vi.fn();
+    const h = fixture({ readPlanCompletion, onDraftSettled });
+    h.issues[B] = issue({ metadata: APPROVED_PLAN });
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+    expect(h.store.snapshot(ROOT).spec_authoring_launches).toEqual({});
+    expect(onDraftSettled).not.toHaveBeenCalled();
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+
+  test('opens one conversation for two consumers of the same prerequisite', async () => {
+    const h = fixture();
+    const second = 'UI-second';
+    h.store.place(ROOT, {
+      bead_id: second,
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: second,
+      reason: 'prerequisite_unmet',
+      blockers: BLOCKERS
+    });
+    h.issues[B] = issue({ metadata: {} });
+
+    await h.authoring.observe({
+      workspace: ROOT,
+      blockers: [...BLOCKERS, ...BLOCKERS]
+    });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spec_authoring: { originals: [O, second] }
+      })
+    );
+  });
+
+  test('retains the same reservation when a prerequisite gains its route', async () => {
+    const h = fixture();
+    h.issues[B] = issue({ metadata: {} });
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+    h.issues[B] = issue();
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+
+  test('opens an unclassified prerequisite on click after an automatic launch fails', async () => {
+    const h = fixture();
+    h.issues[B] = issue({ metadata: {} });
+    h.launcher.launch.mockRejectedValueOnce(new Error('spawn failed'));
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    const result = await h.authoring.launchForClick({
+      workspace: ROOT,
+      bead_id: B
+    });
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledOnce();
+    expect(result.launched).toBe(true);
+    expect(h.launcher.launch.mock.calls[1][0].commandArgs[0]).toContain(
+      '- 열린 경로: 클릭'
+    );
+  });
 
   test('opens fresh at B root and preserves the original attempt and queue slot', async () => {
     const h = fixture();
@@ -659,8 +837,9 @@ describe('automatic prerequisite spec conversations', () => {
     });
   });
 
-  test('uses the foreign prerequisite resolver for the owning root', async () => {
+  test('opens an unclassified foreign prerequisite at its owning root', async () => {
     const h = fixture();
+    h.issues[B] = issue({ metadata: {} });
     const foreign_root = '/tmp/spec-authoring-foreign';
     const blockers = [{ id: B, rig: 'foreign', status: 'open' }];
     h.store.recordAdmission(ROOT, {
@@ -810,12 +989,34 @@ describe('deferring a draft that is still being written', () => {
 
   test('opens at once for a Bead without spec evidence', async () => {
     const h = draftFixture();
-    h.issues[B] = issue({ updated_at: UPDATED_AT });
+    h.issues[B] = issue({
+      metadata: {},
+      created_at: UPDATED_AT,
+      updated_at: UPDATED_AT
+    });
 
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
 
     expect(h.launcher.launch).toHaveBeenCalledTimes(1);
     expect(h.hooks.onDraftDeferred).not.toHaveBeenCalled();
+  });
+
+  test('defers a plan draft until its 24-hour idle limit', async () => {
+    const h = draftFixture();
+    h.issues[B] = issue({ metadata: PLAN_REVIEW, updated_at: UPDATED_AT });
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.hooks.onDraftDeferred).toHaveBeenCalledWith(
+      expect.objectContaining({ until_ms: LIMIT_MS })
+    );
+    expect(h.store.snapshot(ROOT).spec_authoring_launches).toEqual({});
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+
+    h.clock.now = LIMIT_MS;
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
   });
 
   test('opens at once for a draft whose updated_at is unreadable', async () => {

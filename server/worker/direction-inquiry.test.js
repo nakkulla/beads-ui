@@ -345,12 +345,22 @@ describe('direction-inquiry entry block', () => {
         '.codex/skills/workflow/references/worker-conversation-entry.md'
     },
     {
+      runtime: /** @type {const} */ ('claude'),
+      reference:
+        '.claude/skills/workflow/references/spec-authoring-conversation.md'
+    },
+    {
+      runtime: /** @type {const} */ ('codex'),
+      reference:
+        '.codex/skills/workflow/references/spec-authoring-conversation.md'
+    },
+    {
       runtime: /** @type {const} */ ('agy'),
       reference:
         '.gemini/config/skills/workflow/references/spec-authoring-conversation.md'
     }
   ])(
-    'fills the installed procedure path for $runtime',
+    'fills the installed procedure path $reference',
     ({ runtime, reference }, { onTestFinished }) => {
       const home_dir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'entry-reference-')
@@ -362,19 +372,18 @@ describe('direction-inquiry entry block', () => {
       fs.mkdirSync(path.dirname(installed), { recursive: true });
       fs.writeFileSync(installed, '');
 
-      const block =
-        runtime === 'codex'
-          ? fillConversationEntry(
-              {
-                runtime,
-                reason: '멈춤 paused',
-                situation: null,
-                worktree: null,
-                checkout: null
-              },
-              home_dir
-            )
-          : fillSpecAuthoringEntry({ runtime, bead_id: 'UI-x1' }, home_dir);
+      const block = reference.endsWith('/worker-conversation-entry.md')
+        ? fillConversationEntry(
+            {
+              runtime,
+              reason: '멈춤 paused',
+              situation: null,
+              worktree: null,
+              checkout: null
+            },
+            home_dir
+          )
+        : fillSpecAuthoringEntry({ runtime, bead_id: 'UI-x1' }, home_dir);
 
       expect(block).toContain(installed);
       expect(block).not.toContain('<이 파일의 설치 경로>');
@@ -420,7 +429,7 @@ describe('direction-inquiry entry block', () => {
       .digest('hex');
 
     expect(digest).toBe(
-      '9749384888e4a2c5b4078280feef9411a65bfd0d9b1813e37afe5aaaec0eea7c'
+      '118d81ecec95431762197464aad84d964954a4ec60fc550c3cc6ad050a178fc5'
     );
     expect(SPEC_AUTHORING_ENTRY_BLOCK.endsWith('\n')).toBe(false);
   });
