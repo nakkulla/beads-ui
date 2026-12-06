@@ -689,6 +689,12 @@ describe('automatic prerequisite spec conversations', () => {
   test.each([
     APPROVED_PLAN,
     FAST_TRACK_PLAN,
+    {
+      route: 'full_plan',
+      workflow_mode: 'fast_track',
+      plan_path: PLAN_REVIEW.plan_path,
+      plan_review: 'self@abcdef012345'
+    },
     { ...APPROVED_PLAN, plan_review: 'self@abcdef012345' }
   ])(
     'keeps a verified registered plan out of authoring %j',

@@ -167,14 +167,13 @@ function hasPlanReceipts(meta) {
     return false;
   }
   const { kind } = classifyPlanReviewRecord(meta);
+  const has_review =
+    kind === 'review' ||
+    (kind === 'none' && parsePlanReviewReceipt(meta.plan_review) !== null);
   if (!Object.hasOwn(meta, 'plan_approval')) {
-    return meta.workflow_mode === 'fast_track' && kind === 'review';
+    return meta.workflow_mode === 'fast_track' && has_review;
   }
-  return (
-    parsePlanApprovalReceipt(meta.plan_approval) !== null &&
-    (kind === 'review' ||
-      (kind === 'none' && parsePlanReviewReceipt(meta.plan_review) !== null))
-  );
+  return parsePlanApprovalReceipt(meta.plan_approval) !== null && has_review;
 }
 
 /**
