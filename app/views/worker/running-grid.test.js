@@ -3934,9 +3934,9 @@ describe('worker 실패 팝오버의 §6 재료 (UI-5ym8 §8)', () => {
       }
     });
 
-    expect(mount.querySelector('.rtile__failure-pop')?.textContent).toContain(
-      '자동 재시도 3회 — 같은 오류'
-    );
+    expect(
+      mount.querySelector('.rtile__failure-pop')?.textContent
+    ).not.toContain('같은 오류');
   });
 
   test('renders the incident lines oldest first with the failure line marked', () => {
@@ -5928,7 +5928,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     });
 
     expect(tile.querySelector('.rtile__cause')?.textContent?.trim()).toBe(
-      '원격 base 브랜치를 fetch하지 못했습니다. · 자동 재시도 2회도 같은 오류'
+      '원격 base 브랜치를 fetch하지 못했습니다.'
     );
   });
 

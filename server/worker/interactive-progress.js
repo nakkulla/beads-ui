@@ -7,6 +7,7 @@
  * in one place for both providers.
  */
 import nodeFs from 'node:fs';
+import { readClaudeTurn } from './claude-hub-turn.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
 export const PROGRESS_TAIL_BYTES = 64 * 1024;
@@ -201,10 +202,27 @@ function lineTimestamp(line, event) {
  * With completed_turn_only, a Claude hub may act only on the current turn's
  * final text. The default keeps the latest display excerpt across turns.
  *
- * @param {{ provider: 'claude'|'codex'|'agy', file: string, since_offset?: number, completed_turn_only?: boolean, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
+ * @param {{ provider: 'claude'|'codex'|'agy', file: string, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
  * @returns {{ text: string, at: number|null, first_line: string, excerpt: string }|null}
  */
 export function readLastAssistantMessage(input) {
+  if (input.claude_turn) {
+    const turn = readClaudeTurn(input.file, input.claude_turn);
+    input.observe_turn?.(turn);
+    const answer = turn?.answer;
+    const head = answer && firstLine(answer.text);
+    return answer && head
+      ? {
+          text: cut(head, PROGRESS_MESSAGE_MAX_CHARS),
+          first_line: head,
+          at: answer.at,
+          excerpt: cut(
+            answer.text.replace(/\s+/g, ' ').trim(),
+            PROGRESS_EXCERPT_MAX_CHARS
+          )
+        }
+      : null;
+  }
   const file_system = input.fs || nodeFs;
   const size = file_system.statSync(input.file).size;
   const floor = Math.max(0, input.since_offset || 0);

@@ -88,13 +88,14 @@ import {
   agyModelList,
   agyUsageBuckets
 } from './agy-model-list.js';
-import { buildAttemptFacts } from './attempt-facts.js';
+import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
 import { observeBaseDrift } from './base-drift.js';
 import {
   observeClaudeEffort as defaultObserveClaudeEffort,
   observeClaudeSubagentEffort as defaultObserveClaudeSubagentEffort
 } from './claude-effort-observer.js';
+import { CORRECTION_IDLE_MS } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -132,6 +133,7 @@ import { createExternalWaitSessionResume } from './external-wait/session-resume.
 import { resumeBlocked } from './external-wait/store.js';
 import {
   ATTEMPT_FAILURE_RESUME_MAX,
+  RESULT_CORRECTION_CAUSES,
   RETRY_MAX,
   attemptFailureFingerprint,
   causeKey,
@@ -2275,6 +2277,40 @@ export function createScheduler(deps) {
   const running = new Map();
   /** Beads currently claimed (dispatching or running) — prevents double launch. @type {Set<string>} */
   const claimed = new Set();
+
+  /** @param {any} attempt */
+  function ownsClaudeTurn(attempt) {
+    return (
+      attempt?.transport === 'hub' &&
+      attempt.runner === 'claude' &&
+      attempt.exec !== 'session' &&
+      !attempt.verify_repair &&
+      isOrdinaryImplementationAttempt(attempt)
+    );
+  }
+  /** @type {Set<string>} Process-local ownership ends on restart. */
+  const launching_children = new Set();
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function childLaunchCancelled(workspace, attempt_id) {
+    if (!launching_children.has(attempt_id)) {
+      return false;
+    }
+    const queue = deps.store.snapshot(workspace);
+    const child = queue.attempts[attempt_id];
+    return (
+      !child ||
+      (child.status !== null && child.status !== 'running') ||
+      !!child.hub_close_intent ||
+      child.hub_phase === 'closing' ||
+      (child.control?.kind === 'pause' &&
+        !['done', 'failed'].includes(child.control.phase)) ||
+      discardActive(queue, { attempt_id, bead_id: child.bead_id })
+    );
+  }
   /**
    * @typedef {{ bead_id: string, lineage_id: string, serial_lane_id: string|null, continuation?: boolean }} LaneLaunchInput
    */
@@ -8915,7 +8951,9 @@ export function createScheduler(deps) {
           prior,
           verdict.blocked
             ? 'loud_fail_blocker'
-            : `session_failed:${verdict.reason}`,
+            : RESULT_CORRECTION_CAUSES.has(verdict.reason)
+              ? verdict.reason
+              : `session_failed:${verdict.reason}`,
           verdict.blocked
             ? blockerCauseDetail(verdict.blocked_detail)
             : undefined,
@@ -10654,6 +10692,9 @@ export function createScheduler(deps) {
    * @returns {boolean}
    */
   function isDeadAttempt(attempt) {
+    if (launching_children.has(attempt?.attempt_id)) {
+      return false;
+    }
     if (attempt?.transport === 'hub') {
       return attempt.hub_phase === 'closed';
     }
@@ -10880,12 +10921,14 @@ export function createScheduler(deps) {
    *
    * @param {any} attempt
    * @param {string|null} session_id
-   * @param {boolean} [completed_turn_only]
+   * @param {string} [workspace]
+   * @param {(turn: ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>) => void} [observe_turn]
    */
   function readSessionLaneMessage(
     attempt,
     session_id,
-    completed_turn_only = false
+    workspace,
+    observe_turn
   ) {
     if (
       typeof session_id !== 'string' ||
@@ -10917,7 +10960,19 @@ export function createScheduler(deps) {
       const message = reader({
         provider: attempt.runner,
         file: location.file,
-        ...(completed_turn_only ? { completed_turn_only } : {})
+        ...(workspace && attempt.runner === 'claude'
+          ? { completed_turn_only: true }
+          : {}),
+        ...(workspace && ownsClaudeTurn(attempt)
+          ? {
+              claude_turn: {
+                dir: hubAttemptDirectory(workspace, attempt.attempt_id),
+                attempt_id: attempt.attempt_id,
+                session_id
+              },
+              observe_turn
+            }
+          : {})
       });
       return message && { ...message, event_at: location.last_event_at };
     } catch (err) {
@@ -11816,7 +11871,7 @@ export function createScheduler(deps) {
         if (discardActive(q, { bead_id: a.bead_id, attempt_id })) {
           continue;
         }
-        if (a.transport === 'hub') {
+        if (a.transport === 'hub' || launching_children.has(attempt_id)) {
           continue;
         }
         if (isOrphanedLegacyCleanupDiagnosis(attempt_id, a)) {
@@ -14901,7 +14956,9 @@ export function createScheduler(deps) {
   async function observeHubAttempt(workspace, attempt, rows) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
-    const exit = readHubRecord(dir, 'exit.json', attempt_id);
+    let exit =
+      readHubRecord(dir, 'exit.json', attempt_id) ??
+      readHubRecord(dir, 'gone.json', attempt_id);
     const saved = readHubRecord(dir, 'result.json', attempt_id)?.verdict;
     const initialized = readHubRecord(dir, 'runner.json', attempt_id);
     const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
@@ -15032,6 +15089,129 @@ export function createScheduler(deps) {
       }
       return;
     }
+    const bound = ownsClaudeTurn(attempt);
+    let candidate = null;
+    let correction_reason = null;
+    let provider_error = null;
+    if (bound && attempt.status === 'running' && owner?.bead_id === bead_id) {
+      /** @type {{turn: ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>}} */
+      const observation = { turn: null };
+      const message = readSessionLaneMessage(
+        attempt,
+        attempt.session_id,
+        workspace,
+        (turn) => {
+          observation.turn = turn;
+        }
+      );
+      const turn = observation.turn;
+      const reservation =
+        turn?.reservation ?? readHubRecord(dir, 'correction.json', attempt_id);
+      const stop_reason = readHubRecord(dir, 'stop.json', attempt_id)?.reason;
+      if (
+        !exit &&
+        rows &&
+        !row &&
+        owner.pane_id === attempt.interactive?.pane_id &&
+        (turn?.answer || reservation) &&
+        Number.isInteger(owner.bootstrap_pid) &&
+        Number.isInteger(owner.pane_group) &&
+        owner.bootstrap_started_at &&
+        (await deps.interactiveLauncher?.paneAlive(
+          owner.pane_id,
+          null,
+          true
+        )) === 'dead'
+      ) {
+        const process = inspectProcess(owner.bootstrap_pid);
+        if (
+          process.ok &&
+          (!process.alive ||
+            process.started_at !== owner.bootstrap_started_at) &&
+          processGroupAlive(owner.pane_group) === false
+        ) {
+          exit = readHubRecord(dir, 'exit.json', attempt_id);
+          if (!exit) {
+            exit = {
+              attempt_id,
+              code: null,
+              pane_group: owner.pane_group,
+              at: now()
+            };
+            writeHubRecord(dir, 'gone.json', exit);
+          }
+        }
+        const latest = deps.store.snapshot(workspace).attempts[attempt_id];
+        if (
+          !latest ||
+          latest.status !== 'running' ||
+          latest.hub_close_intent ||
+          latest.control?.kind === 'pause'
+        ) {
+          return;
+        }
+      }
+      provider_error = turn?.provider_error;
+      if (
+        message &&
+        (!reservation ||
+          turn?.feedback ||
+          (turn?.answer && turn.answer.end > reservation.end))
+      ) {
+        candidate = sessionLaneVerdict(message);
+      }
+      if (RESULT_CORRECTION_CAUSES.has(stop_reason)) {
+        correction_reason = stop_reason;
+      } else if (
+        !candidate &&
+        !provider_error &&
+        (turn?.answer || reservation)
+      ) {
+        if (
+          turn?.feedback &&
+          turn.answer &&
+          turn.answer.end > reservation.end
+        ) {
+          correction_reason = 'result_line_missing_after_correction';
+        } else if (exit) {
+          correction_reason =
+            reservation && !turn?.feedback
+              ? 'result_correction_unknown'
+              : 'result_correction_failed';
+        } else if (
+          row &&
+          turn?.active &&
+          !turn.tool_running &&
+          !['question', 'plan', 'limit'].includes(row.agent_attention) &&
+          now() - Math.max(reservation?.at || 0, turn.activity_at) >=
+            CORRECTION_IDLE_MS
+        ) {
+          correction_reason = reservation
+            ? turn?.feedback
+              ? 'result_correction_timeout'
+              : 'result_correction_unknown'
+            : 'result_correction_failed';
+        }
+      }
+      if (
+        !exit &&
+        row?.pane === owner.pane_id &&
+        !readHubRecord(dir, 'stop.json', attempt_id)
+      ) {
+        if (candidate) {
+          writeHubRecord(dir, 'result.json', {
+            attempt_id,
+            verdict: candidate
+          });
+          writeHubRecord(dir, 'stop.json', { attempt_id });
+        } else if (correction_reason) {
+          writeHubRecord(dir, 'stop.json', {
+            attempt_id,
+            reason: correction_reason
+          });
+        }
+      }
+    }
     if (attempt.status === 'running' && exit) {
       deps.sessionMonitors?.stop(workspace, attempt_id);
       if (
@@ -15056,12 +15236,32 @@ export function createScheduler(deps) {
         return;
       }
       const raw = persistedSessionRaw(workspace, attempt_id, attempt);
-      const verdict = (exit.verdict?.blocked ? exit.verdict : saved) ??
-        goneSessionLaneVerdict(attempt) ??
-        exit.verdict ?? {
+      // A stream summary can include responses from before the work input.
+      const direct_failure =
+        exit.verdict?.blocked ||
+        (bound &&
+          !exit.verdict?.success &&
+          ['is_error', 'subtype'].includes(exit.verdict?.reason));
+      // The runner can report a provider wait even when the work answer is
+      // unavailable. Settlement uses this attempt's log to attribute any hold.
+      const exit_result = exit.verdict?.terminal_result;
+      const provider_wait =
+        !provider_error &&
+        exit_result?.kind === 'recovery_wait' &&
+        exit_result.reason === 'provider';
+      const verdict = (direct_failure ? exit.verdict : null) ??
+        saved ??
+        (bound ? candidate : goneSessionLaneVerdict(attempt)) ??
+        (!bound || provider_wait ? exit.verdict : null) ?? {
           success: false,
-          reason: 'session_exited',
-          summary: exit.error ?? 'session_exited',
+          reason: provider_error
+            ? 'is_error'
+            : (correction_reason ?? 'session_exited'),
+          summary:
+            provider_error ||
+            correction_reason ||
+            exit.error ||
+            'session_exited',
           terminal_result: null,
           raw: raw ?? [],
           events: [],
@@ -15154,7 +15354,9 @@ export function createScheduler(deps) {
     if (!owner || owner.bead_id !== attempt.bead_id) {
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
-    const exit = readHubRecord(dir, 'exit.json', attempt_id);
+    const exit =
+      readHubRecord(dir, 'exit.json', attempt_id) ??
+      readHubRecord(dir, 'gone.json', attempt_id);
     if (!exit) {
       if (!readHubRecord(dir, 'stop.json', attempt_id)) {
         writeHubRecord(dir, 'stop.json', { attempt_id });
@@ -15259,6 +15461,7 @@ export function createScheduler(deps) {
       if (
         hubWindowPending(attempt) &&
         !claimed.has(attempt.bead_id) &&
+        !launching_children.has(id) &&
         !settling.has(id)
       ) {
         await observeHubAttempt(
@@ -16270,7 +16473,9 @@ export function createScheduler(deps) {
       // own settlement, even if a progress message looks like a finished turn.
       if (
         automatic &&
-        (attempt.kind === 'review_session' || attempt.verify_repair)
+        (attempt.kind === 'review_session' ||
+          attempt.verify_repair ||
+          ownsClaudeTurn(attempt))
       ) {
         return;
       }
@@ -16285,7 +16490,7 @@ export function createScheduler(deps) {
       }
       const message =
         automatic && record.provider === 'claude'
-          ? readSessionLaneMessage(attempt, record.session_id, true)
+          ? readSessionLaneMessage(attempt, record.session_id, workspace)
           : record.last_message;
       if (!message) {
         return;
@@ -18098,6 +18303,7 @@ export function createScheduler(deps) {
         title: snap.title ?? null,
         hygiene: final_snap.hygiene === true,
         launch_kind: stale_context ? 'stale_work_continue' : 'dispatch',
+        launch_origin: retry_context ? 'auto_retry' : undefined,
         // The adapter reads only `id`/`prompt`; the plan-receipt fields the
         // retired runner guard needed are no longer carried (worker-phase1 §4).
         // A fresh receipt carries no `prompt`, so the adapter builds the default
@@ -19043,10 +19249,30 @@ export function createScheduler(deps) {
     let command_args;
     let env;
     let wrapper;
+    const turn_hook =
+      automatic &&
+      !input.stream_job &&
+      ownsClaudeTurn({
+        ...deps.store.snapshot(workspace).attempts[attempt_id],
+        runner: runner_name,
+        transport: owned ? 'hub' : null
+      });
     if (automatic) {
       const settings = input.automatic_settings;
       const built = adapterSpec(runner_name).buildArgv(spawnBead, wt_path, {
         ...settings,
+        ...(turn_hook
+          ? {
+              stop_hook_command: [
+                process.execPath,
+                path.join(import.meta.dirname, 'claude-hub-stop.js'),
+                hubAttemptDirectory(workspace, attempt_id),
+                attempt_id
+              ]
+                .map(shellQuote)
+                .join(' ')
+            }
+          : {}),
         session_id,
         hub: !input.stream_job
       });
@@ -19135,6 +19361,10 @@ export function createScheduler(deps) {
       await finalizeLaunchRefusal(input, refusal, false);
       return { ok: false, reason: refusal };
     }
+    if (childLaunchCancelled(workspace, attempt_id)) {
+      claimed.delete(bead_id);
+      return { ok: false, reason: 'resume_cancelled' };
+    }
     const current_owner = hubOwner(deps.store.snapshot(workspace), bead_id);
     if (current_owner) {
       return current_owner.attempt_id === attempt_id
@@ -19200,6 +19430,7 @@ export function createScheduler(deps) {
                 session_id,
                 resume_session_id,
                 fork_session: input.fork_session,
+                ...(turn_hook ? { task_prompt } : {}),
                 sessions_root: sessionLaneSessionsRoot({
                   runner: runner_name,
                   codex_account: account_settings.codex_account
@@ -19232,6 +19463,13 @@ export function createScheduler(deps) {
             attempt_id
           })
         : null;
+      if (
+        childLaunchCancelled(workspace, attempt_id) &&
+        !input.failure_resume
+      ) {
+        claimed.delete(bead_id);
+        return { ok: false, reason: 'resume_cancelled' };
+      }
       if (!row) {
         const cancelled =
           deps.store.snapshot(workspace).attempts[attempt_id]?.hub_phase ===
@@ -19253,6 +19491,16 @@ export function createScheduler(deps) {
         tmux_session: row.session,
         tmux_window: row.window
       };
+    }
+    if (childLaunchCancelled(workspace, attempt_id) && !input.failure_resume) {
+      if (!owned && outcome.session === 'launched') {
+        await launcher.killWindow(outcome.tmux_session, outcome.tmux_window, {
+          marker: SESSION_LANE_PANE_MARKER,
+          key: bead_id
+        });
+      }
+      claimed.delete(bead_id);
+      return { ok: false, reason: 'resume_cancelled' };
     }
     if (outcome.session !== 'launched') {
       if (owned) {
@@ -19378,6 +19626,7 @@ export function createScheduler(deps) {
       attempt_id,
       kind: 'dispatched',
       seq: input.launch_kind ?? 'dispatch',
+      ...(input.launch_origin ? { detail: input.launch_origin } : {}),
       summary: input.provider_wait_resume
         ? providerWaitResumeSummary(input.provider_wait_resume)
         : `${dispatchSummary(runner_name, model, effort, base_oid)} · ${automatic ? 'Worker 창' : '세션 레인'} ${window.tmux_session}:${window.tmux_window}`
@@ -19433,6 +19682,7 @@ export function createScheduler(deps) {
    *   title?: string|null,
    *   hygiene?: boolean,
    *   launch_kind?: 'dispatch'|'stale_work_continue'|'resume'|'conversation_return'|'conflict'|'disposition'|'review',
+   *   launch_origin?: string,
    *   conversation_decision?: string|null,
    *   resume_session_id?: string|null,
    *   fork_session?: boolean,
@@ -19812,6 +20062,11 @@ export function createScheduler(deps) {
           }
         }
       }
+      if (childLaunchCancelled(workspace, attempt_id)) {
+        release_launch?.();
+        claimed.delete(bead_id);
+        return { ok: false, reason: 'resume_cancelled' };
+      }
       handle = runner.spawn(spawnBead, wt_path, settings);
       if (release_launch) {
         observeClaudeLaunch(handle, release_launch);
@@ -19946,6 +20201,7 @@ export function createScheduler(deps) {
       // different fact, and there is exactly one of each per attempt. A replay
       // of the same launch therefore re-appends one id the reader dedupes.
       seq: input.launch_kind ?? 'dispatch',
+      ...(input.launch_origin ? { detail: input.launch_origin } : {}),
       summary: input.provider_wait_resume
         ? providerWaitResumeSummary(input.provider_wait_resume)
         : dispatchSummary(runner_name, model, effort, base_oid),
@@ -20306,6 +20562,7 @@ export function createScheduler(deps) {
     // then the review path would write its own settlement over that record.
     if (
       !input.failure_resume &&
+      !childLaunchCancelled(input.workspace, input.attempt_id) &&
       !reviewSessionOf(input.workspace, input.attempt_id)
     ) {
       settleFailureTier(
@@ -22079,6 +22336,7 @@ export function createScheduler(deps) {
       continuation: continuation.continuation,
       decision_token: continuation.decision_token,
       retry: continuation.retry,
+      manual_resume: continuation.job_retry_authorized === true,
       provider_auto_resume: continuation.provider_auto_resume === true,
       provider_receipt_resume: continuation.provider_receipt_resume === true,
       resolve_provider_account: continuation.resolve_provider_account === true,
@@ -24626,13 +24884,22 @@ export function createScheduler(deps) {
         options.reserveExternalWait();
       }
     }
-    return relaunchResolvedAttempt(
-      workspace,
-      prior,
-      options,
-      continuation,
-      agy_generation
-    );
+    const child_id = options.attempt_id || makeAttemptId(prior.bead_id);
+    if (launching_children.has(child_id)) {
+      return { ok: false, reason: 'bead_running' };
+    }
+    launching_children.add(child_id);
+    try {
+      return await relaunchResolvedAttempt(
+        workspace,
+        prior,
+        { ...options, attempt_id: child_id },
+        continuation,
+        agy_generation
+      );
+    } finally {
+      launching_children.delete(child_id);
+    }
   }
 
   /**
@@ -24978,10 +25245,14 @@ export function createScheduler(deps) {
     } finally {
       serial_lease.release();
     }
-    if (
+    const parent_landed =
       prior.base_drift == null &&
-      (await settleBaseDrift(workspace, attempt_id))
-    ) {
+      (await settleBaseDrift(workspace, attempt_id));
+    if (childLaunchCancelled(workspace, new_attempt_id) && !failure_resume) {
+      removeGuardHook(workspace, new_attempt_id);
+      return { ok: false, reason: 'resume_cancelled' };
+    }
+    if (parent_landed) {
       if (failure_resume) {
         removeGuardHook(workspace, new_attempt_id);
         return { ok: false, reason: 'base_landing_detected' };
@@ -25036,7 +25307,27 @@ export function createScheduler(deps) {
     removeGuardHook(workspace, attempt_id);
     claimed.add(bead_id);
 
+    async function restoreRelaunchWorkflowMode() {
+      try {
+        await revertWorkflowMode(
+          bead_id,
+          prior_wf,
+          workflowModeSourcePriorOf(workspace, new_attempt_id)
+        );
+      } catch (err) {
+        log('resume workflow_mode restore failed for %s: %o', bead_id, err);
+      }
+    }
+
     const stamped = await stampWorkerWorkflowMode(bead_id);
+    if (!failure_resume && childLaunchCancelled(workspace, new_attempt_id)) {
+      if (stamped.ok) {
+        await restoreRelaunchWorkflowMode();
+      }
+      claimed.delete(bead_id);
+      removeGuardHook(workspace, new_attempt_id);
+      return { ok: false, reason: 'resume_cancelled' };
+    }
     if (!stamped.ok) {
       if (stamped.thrown !== null) {
         log(
@@ -25075,15 +25366,7 @@ export function createScheduler(deps) {
         repo,
         cause_detail: stamped.cause_detail
       });
-      try {
-        await revertWorkflowMode(
-          bead_id,
-          prior_wf,
-          workflowModeSourcePriorOf(workspace, new_attempt_id)
-        );
-      } catch {
-        // The failed attempt remains the durable recovery evidence.
-      }
+      await restoreRelaunchWorkflowMode();
       removeGuardHook(workspace, new_attempt_id);
       claimed.delete(bead_id);
       notifyChanged(workspace);
@@ -25183,6 +25466,13 @@ export function createScheduler(deps) {
         options.auto_resume_kind === 'provider_wait'
           ? providerWaitResumeSchedule(prior)
           : null,
+      launch_origin: options.retry
+        ? 'auto_retry'
+        : failure_resume || options.provider_auto_resume
+          ? 'auto_recovery'
+          : options.manual_resume
+            ? 'manual_resume'
+            : undefined,
       launch_kind: options.disposition
         ? 'disposition'
         : options.conversation_return === true
@@ -25265,6 +25555,13 @@ export function createScheduler(deps) {
       }
     }
     if (!launched.ok) {
+      if (launched.reason === 'resume_cancelled') {
+        if (!failure_resume) {
+          await restoreRelaunchWorkflowMode();
+        }
+        removeGuardHook(workspace, new_attempt_id);
+        return launched;
+      }
       if (!failure_resume) {
         await reportCompletionSettlement(workspace, new_attempt_id, null);
       }
