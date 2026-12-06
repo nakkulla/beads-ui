@@ -8,6 +8,7 @@ import {
   freshConversationRuntime
 } from './conversation-settings.js';
 import { agySpec } from './worker/runner/agy.js';
+import { codexSpec } from './worker/runner/codex.js';
 
 /** A catalog slice with one model and effort list per runner. */
 const CATALOG = {
@@ -142,6 +143,32 @@ describe('conversation settings store (UI-jbl1 §3.4)', () => {
       'agy-id'
     ]);
   });
+
+  test.each([false, true])(
+    'preserves Codex conflict resume arguments with cli_default_speed=%s',
+    (cli_default_speed) => {
+      const runner = codexSpec();
+
+      const { args } = runner.buildArgv(
+        { id: 'B1', prompt: 'resolve' },
+        '/repo',
+        {
+          launch_kind: 'conflict',
+          speed: 'fast',
+          cli_default_speed,
+          resume_session_id: 'codex-id'
+        }
+      );
+
+      expect(args.slice(0, 3)).toEqual(['exec', 'resume', 'codex-id']);
+      expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
+      expect(
+        args.filter(
+          (arg, i) => args[i - 1] === '-c' && arg.startsWith('service_tier=')
+        )
+      ).toEqual(cli_default_speed ? [] : ['service_tier="fast"']);
+    }
+  );
 
   test('rejects an unsupported agy effort', () => {
     const store = makeStore();

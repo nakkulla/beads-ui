@@ -53,6 +53,7 @@ import nodeFs from 'node:fs';
 import path from 'node:path';
 import { getConfig } from './config.js';
 import { isAgyModelId } from './worker/agy-model-list.js';
+import { AGY_SESSION_EFFORTS } from './worker/runner-catalog.js';
 import { runtimeCatalog } from './worker/runner/index.js';
 import { stateHome } from './worker/state-paths.js';
 
@@ -165,7 +166,7 @@ function pairedModel(key, overrides) {
 function choicesOf(key, catalog, overrides) {
   const field = CONVERSATION_SETTINGS_FIELDS[key];
   if (key === 'agy_effort') {
-    return ['low', 'medium', 'high', 'xhigh', 'max'];
+    return [...AGY_SESSION_EFFORTS];
   }
   if (key === 'codex_speed') {
     const models = catalog.runners.codex?.models ?? {};

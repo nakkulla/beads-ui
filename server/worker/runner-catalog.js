@@ -85,6 +85,14 @@ export const ACTIVE_RUNNERS = ['claude', 'codex', 'agy'];
  */
 export const SELECTABLE_RUNNERS = ACTIVE_RUNNERS;
 
+export const AGY_SESSION_EFFORTS = Object.freeze([
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+]);
+
 /**
  * Builtin catalog. Values are measured against the installed CLIs, not copied
  * from provider docs. The codex runner carries no model of its own here: its
@@ -114,7 +122,7 @@ const BUILTIN = {
     efforts: ['minimal', 'low', 'medium', 'high', 'xhigh']
   },
   // The agy model ids come from `agy models` (`agy-model-list.js`) and carry
-  // their effort inside the id, so the runner has no effort vocabulary.
+  // workflow effort inside the id. Conversation effort is independently selectable.
   agy: {
     command: 'agy',
     models: {},

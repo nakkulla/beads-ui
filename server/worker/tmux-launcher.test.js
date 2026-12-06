@@ -1500,6 +1500,35 @@ describe('tmux-launcher session-lane launch input (UI-lbm5 §4.3)', () => {
     ]);
   });
 
+  test('preserves the Codex conversation id alongside its service tier', async () => {
+    const hub = recordingHub();
+    const launcher = createTmuxLauncher({
+      runSessionHub: hub.runSessionHub,
+      resolveRunner: () => '/usr/bin/true',
+      launchFlags: () => ['-c', 'service_tier="fast"']
+    });
+
+    await launcher.launch({
+      marker: SESSION_LANE_PANE_MARKER,
+      key: 'B1',
+      tmux_session: 'inquiry',
+      window_name: 'B1',
+      cwd: test_dir,
+      runner: 'codex',
+      commandArgs: ['resume', 'sid', 'next'],
+      env: { CODEX_HOME: path.join(test_dir, 'account-home') }
+    });
+
+    const opened = hub.calls.find((call) => call[0] === 'open');
+    expect(opened?.slice(-5)).toEqual([
+      'resume',
+      '-c',
+      'service_tier="fast"',
+      'sid',
+      'next'
+    ]);
+  });
+
   test('writes the codex trust into the account CODEX_HOME it launches under', async () => {
     const account_home = path.join(test_dir, 'account-home');
     const hub = recordingHub();
@@ -2092,7 +2121,7 @@ describe('tmux-launcher agy conversations (UI-ufgo Phase 4)', () => {
 
   test('resumes an agy conversation with --conversation after the flags', async () => {
     const { launcher, openedArgv } = agyLauncher({
-      flags: ['--model', 'gemini-4-carbon-high']
+      flags: ['--model', 'gemini-4-carbon-high', '--effort', 'max']
     });
 
     await launcher.launch(
@@ -2109,6 +2138,8 @@ describe('tmux-launcher agy conversations (UI-ufgo Phase 4)', () => {
       '--model',
       'gemini-4-carbon-high',
       '--dangerously-skip-permissions',
+      '--effort',
+      'max',
       '--conversation',
       'conv-1',
       '-i',

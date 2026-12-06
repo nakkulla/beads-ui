@@ -23607,13 +23607,6 @@ export function createScheduler(deps) {
     continuation = {},
     head_ref = null
   ) {
-    if (
-      resolution_wait &&
-      resolution_wait.manual_authority !== true &&
-      queueConflictBlocked(workspace, resolution_wait.queue_bead_id, bead_id)
-    ) {
-      return { ok: false, reason: 'worker_sessions_busy' };
-    }
     const q = deps.store.snapshot(workspace);
     if (discardActive(q, { bead_id })) {
       return { ok: false, reason: 'discard_in_progress' };
@@ -23846,6 +23839,18 @@ export function createScheduler(deps) {
       bead_id,
       deps.externalPrs?.get(workspace, bead_id)
     );
+    const branch =
+      head_ref ||
+      resolution_wait?.head_ref ||
+      initial_queue.merge_queue
+        .map((row) => row.resolution)
+        .filter(
+          (resolution) => resolution != null && resolution.state !== 'invalid'
+        )
+        .find((resolution) => resolution.subject_bead_id === bead_id)
+        ?.head_ref ||
+      initial_queue.pr_wait.find((row) => row.bead_id === bead_id)?.head_ref ||
+      null;
     const binding =
       resolution_wait &&
       initial_queue.merge_queue.find(
@@ -23857,10 +23862,38 @@ export function createScheduler(deps) {
       binding.subject_bead_id === bead_id &&
       binding.dispatch_head_sha === resolution_wait?.dispatch_head_sha &&
       binding.head_ref === resolution_wait?.head_ref &&
-      binding.base_ref === resolution_wait?.base_ref &&
-      initial_queue.attempts[binding.attempt_id]?.status === 'running'
+      binding.base_ref === resolution_wait?.base_ref
     ) {
-      return { ok: true, attempt_id: binding.attempt_id };
+      let leaf = initial_queue.attempts[binding.attempt_id];
+      const visited = new Set();
+      while (
+        leaf?.bead_id === bead_id &&
+        leaf.conflict_resolution &&
+        !visited.has(leaf.attempt_id)
+      ) {
+        visited.add(leaf.attempt_id);
+        const children = Object.values(initial_queue.attempts).filter(
+          (attempt) =>
+            attempt.bead_id === bead_id &&
+            attempt.conflict_resolution &&
+            attempt.resumed_from === leaf.attempt_id
+        );
+        if (children.length === 0) {
+          if (
+            running.has(leaf.attempt_id) ||
+            hubWindowPending(leaf) ||
+            (leaf.status === 'running' &&
+              (claimed.has(bead_id) || !isDeadAttempt(leaf)))
+          ) {
+            return { ok: true, attempt_id: leaf.attempt_id };
+          }
+          break;
+        }
+        if (children.length !== 1) {
+          break;
+        }
+        leaf = children[0];
+      }
     }
     if (
       resolution_wait &&
@@ -23891,7 +23924,7 @@ export function createScheduler(deps) {
         return prepareExternalConflict(
           workspace,
           bead_id,
-          head_ref,
+          branch,
           baseline_attempt_ids,
           reserved
         );
@@ -23937,7 +23970,7 @@ export function createScheduler(deps) {
         ? deps.worktree.exists(repo, bead_id)
         : true;
     if (!wt_present) {
-      const restored = await restoreWorktree(repo, bead_id, head_ref);
+      const restored = await restoreWorktree(repo, bead_id, branch);
       if (!restored.ok) {
         return { ok: false, reason: restored.reason };
       }
@@ -24253,7 +24286,7 @@ export function createScheduler(deps) {
         prompt: [
           conflictPrompt(bead_id, base, attempt_id),
           pr_ref?.url,
-          head_ref && `PR 브랜치: ${head_ref}`,
+          branch && `PR 브랜치: ${branch}`,
           conflict_wt_path && `작업 위치: ${conflict_wt_path}`
         ]
           .filter(Boolean)

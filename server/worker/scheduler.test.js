@@ -22950,6 +22950,18 @@ describe('scheduler resume (spec §1)', () => {
   });
 });
 
+function setFreshConflictDefaults() {
+  vi.spyOn(conversationSettings, 'getConversationSettings').mockReturnValue({
+    auto_launch: false,
+    fresh_runtime: 'codex',
+    claude_model: 'sonnet',
+    claude_effort: 'low',
+    codex_model: 'sol',
+    codex_effort: 'xhigh',
+    codex_speed: 'fast'
+  });
+}
+
 describe('scheduler conflict resolution (worker-phase2 §6)', () => {
   /**
    * Seed the `done` attempt a `pr_wait` bead carries: the original session,
@@ -22982,7 +22994,79 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
     });
   }
 
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function queueResolution(store) {
+    store.moveToPrWait(WS, {
+      bead_id: 'B1',
+      attempt_id: 'd1',
+      patch: { status: 'done' }
+    });
+    store.enqueueMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id: 'B1' }]
+    });
+    return {
+      queue_bead_id: 'B1',
+      wait_ms: 100,
+      dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+      base_ref: 'main',
+      head_ref: 'feature/B1'
+    };
+  }
+
+  test('tracks a claimed conflict attempt before its spawn returns a pid', async () => {
+    const env = setup({
+      config: {},
+      probePid: () => ({ alive: false, started_at: null })
+    });
+    seedDoneAttempt(env.store);
+    const wait = queueResolution(env.store);
+    const append = env.store.appendResolutionAttempt.bind(env.store);
+    /** @type {Promise<{ok:boolean,attempt_id?:string}>[]} */
+    const duplicates = [];
+    vi.spyOn(env.store, 'appendResolutionAttempt').mockImplementationOnce(
+      (workspace, input) => {
+        const result = append(workspace, input);
+        duplicates.push(env.scheduler.resolveConflict(WS, 'B1', wait));
+        return result;
+      }
+    );
+
+    const launch = await env.scheduler.resolveConflict(WS, 'B1', wait);
+
+    expect(launch.ok).toBe(true);
+    expect(await Promise.all(duplicates)).toEqual([launch]);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  test.each([true, false])(
+    'reconciles a persisted conflict binding with process liveness %s',
+    async (alive) => {
+      const first = setup({ config: {} });
+      seedDoneAttempt(first.store);
+      const wait = queueResolution(first.store);
+      const original = await first.scheduler.resolveConflict(WS, 'B1', wait);
+      expect(original.ok).toBe(true);
+      const restarted = setup({
+        config: {},
+        store: first.store,
+        probePid: () => ({ alive, started_at: null })
+      });
+
+      const repeated = await restarted.scheduler.resolveConflict(
+        WS,
+        'B1',
+        wait
+      );
+
+      expect(repeated.ok).toBe(alive);
+      expect(repeated.attempt_id).toBe(alive ? original.attempt_id : undefined);
+      expect(restarted.runner.spawnOrder).toEqual([]);
+    }
+  );
+
   test('resumes the original session in its existing worktree', async () => {
+    setFreshConflictDefaults();
     const env = setup({
       config: {},
       slots: 1,
@@ -23009,14 +23093,17 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
   });
 
   test('starts one fresh resolver after the resumed CLI reports a missing transcript', async () => {
+    setFreshConflictDefaults();
     const env = setup({
       config: {},
       slots: 1,
       probePid: () => ({ alive: false, started_at: null })
     });
     seedDoneAttempt(env.store, { pid: 2431 });
-    const original = await env.scheduler.resolveConflict(WS, 'B1');
+    const wait = queueResolution(env.store);
+    const original = await env.scheduler.resolveConflict(WS, 'B1', wait);
     const attempt_id = String(original.attempt_id);
+    env.worktree.exists.mockReturnValueOnce(false);
     const log_path = path.join(tmp_state, `${attempt_id}.jsonl`);
     env.store.updateAttempt(WS, { attempt_id, patch: { log_path } });
     fs.writeFileSync(
@@ -23031,7 +23118,24 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
       (a) => a.resumed_from === attempt_id
     );
     expect(children).toHaveLength(1);
+    expect(await env.scheduler.resolveConflict(WS, 'B1', wait)).toEqual({
+      ok: true,
+      attempt_id: children[0].attempt_id
+    });
+    expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+    expect(env.runner.spawnedBead('B1').prompt).toContain(
+      'PR 브랜치: feature/B1'
+    );
+    expect(env.worktree.restore).toHaveBeenCalledWith({
+      repo: '/repo',
+      bead_id: 'B1',
+      head_ref: 'feature/B1'
+    });
     expect(children[0]).toMatchObject({
+      runner: 'codex',
+      model: 'sol',
+      effort: 'xhigh',
+      speed: 'fast',
       continuation_mode: 'fresh',
       conflict_resolution: true,
       conflict_fallback_reason: 'resume_failed:transcript_missing'
@@ -23233,6 +23337,10 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
       head_ref: 'B1'
     };
     const result = await env.scheduler.resolveConflict(WS, 'B1', wait);
+    env.store.setSlots(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      slots: 1
+    });
     const repeated = await env.scheduler.resolveConflict(WS, 'B1', wait);
 
     expect(repeated).toEqual(result);
@@ -24345,6 +24453,7 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
   }
 
   test('replaces an external resume rejected by the CLI with one fresh session', async () => {
+    setFreshConflictDefaults();
     const { env } = externalSourceEnv();
     const original = await env.scheduler.dispatchExternalConflict(
       WS,
@@ -24364,12 +24473,17 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     );
     expect(children).toHaveLength(1);
     expect(children[0]).toMatchObject({
+      runner: 'codex',
+      model: 'sol',
+      effort: 'xhigh',
+      speed: 'fast',
       external_conflict: true,
       continuation_mode: 'fresh'
     });
   });
 
   test('reopens an external Claude transcript after verifying its owner exited', async () => {
+    setFreshConflictDefaults();
     const { env, session_id } = externalSourceEnv();
     const result = await env.scheduler.dispatchExternalConflict(
       WS,
