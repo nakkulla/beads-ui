@@ -24,17 +24,17 @@ test('renders the session review bulk form over six keys', () => {
   const rows = [
     row({
       session_defaults: {
-        spec_review_model: 'codex',
-        plan_review_model: 'codex',
-        spec_review_effort: 'high'
+        claude_spec_review_model: 'codex',
+        claude_plan_review_model: 'codex',
+        claude_spec_review_effort: 'high'
       }
     }),
     row({
       root_dir: '/tmp/example/repo-b',
       session_defaults: {
-        spec_review_model: 'codex',
-        plan_review_model: 'codex',
-        spec_review_effort: 'low'
+        claude_spec_review_model: 'codex',
+        claude_plan_review_model: 'codex',
+        claude_spec_review_effort: 'low'
       }
     })
   ];
@@ -51,11 +51,12 @@ test('renders the session review bulk form over six keys', () => {
     Array.from(host.querySelectorAll('[data-bulk-key]'), (control) =>
       control.getAttribute('data-bulk-key')
     )
-  ).toEqual(SESSION_REVIEW_KEYS);
+  ).toEqual(SESSION_REVIEW_KEYS.filter((key) => key.startsWith('claude_')));
   expect(form.queueValues()).toEqual({});
-  expect(form.kvValues()).not.toHaveProperty('spec_review_effort');
+  expect(form.kvValues()).not.toHaveProperty('claude_spec_review_effort');
   expect(
-    host.querySelector('[data-bulk-key="spec_review_effort"]')?.textContent
+    host.querySelector('[data-bulk-key="claude_spec_review_effort"]')
+      ?.textContent
   ).toContain('갈림');
 });
 
@@ -64,8 +65,12 @@ test('omits spec and plan review rows from the general bulk form', () => {
 
   const keys = Object.keys(form.kvValues());
 
-  expect(host.querySelector('[data-bulk-key="spec_review_model"]')).toBe(null);
-  expect(host.querySelector('[data-bulk-key="plan_review_model"]')).toBe(null);
+  expect(host.querySelector('[data-bulk-key="claude_spec_review_model"]')).toBe(
+    null
+  );
+  expect(host.querySelector('[data-bulk-key="claude_plan_review_model"]')).toBe(
+    null
+  );
   expect(keys.some((key) => SESSION_REVIEW_KEYS.includes(key))).toBe(false);
 });
 

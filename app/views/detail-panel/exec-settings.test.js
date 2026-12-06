@@ -230,7 +230,7 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
     ).toContain('codex · 5.6-sol');
     expect(
       mount.querySelector('[data-exec-summary="review"]')?.textContent
-    ).toContain('스펙 5.6-sol/xhigh · 계획 5.6-sol/xhigh · 구현 5.6-sol/xhigh');
+    ).toContain('구현 5.6-sol/xhigh');
   });
 
   test('groups core keys above the supported advanced keys', () => {
@@ -261,24 +261,14 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
           '[data-exec-settings-group="review"] select[data-key]'
         )
       ).map((select) => select.getAttribute('data-key'))
-    ).toEqual([
-      'spec_review_model',
-      'spec_review_effort',
-      'spec_review_speed',
-      'plan_review_model',
-      'plan_review_effort',
-      'plan_review_speed',
-      'impl_review_model',
-      'impl_review_effort',
-      'impl_review_speed'
-    ]);
+    ).toEqual(['impl_review_model', 'impl_review_effort', 'impl_review_speed']);
     expect(
       mount.querySelectorAll('[data-exec-settings-advanced] select[data-key]')
-    ).toHaveLength(12);
-    expect(EXEC_KEYS).toHaveLength(15);
+    ).toHaveLength(6);
+    expect(EXEC_KEYS).toHaveLength(9);
     expect(
       EXEC_ADVANCED_GROUPS.find((group) => group.id === 'review')?.keys
-    ).toHaveLength(9);
+    ).toHaveLength(3);
     // 16, not 15: the label table also carries the per-bead-only workflow_mode.
     expect(Object.keys(EXEC_SETTING_PRESENTATION)).toHaveLength(16);
   });
@@ -307,16 +297,10 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
       'orchestration_model',
       'orchestration_effort',
       'orchestration_speed',
-      'spec_review_model',
-      'spec_review_effort',
-      'spec_review_speed',
       'impl_review_model',
       'impl_review_effort',
       'impl_review_speed',
       'impl_runtime',
-      'plan_review_model',
-      'plan_review_effort',
-      'plan_review_speed',
       'impl_model',
       'impl_effort',
       'workflow_mode'
@@ -344,12 +328,6 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
       { label: '워커 reasoning effort', key: 'orchestration_effort' },
       { label: '구현 모델', key: 'impl_model' },
       { label: '구현 reasoning effort', key: 'impl_effort' },
-      { label: '스펙 리뷰어', key: 'spec_review_model' },
-      { label: '스펙 리뷰 reasoning effort', key: 'spec_review_effort' },
-      { label: '스펙 리뷰 속도', key: 'spec_review_speed' },
-      { label: '계획 리뷰어', key: 'plan_review_model' },
-      { label: '계획 리뷰 reasoning effort', key: 'plan_review_effort' },
-      { label: '계획 리뷰 속도', key: 'plan_review_speed' },
       { label: '구현 리뷰어', key: 'impl_review_model' },
       { label: '구현 리뷰 reasoning effort', key: 'impl_review_effort' },
       { label: '구현 리뷰 속도', key: 'impl_review_speed' }
@@ -359,16 +337,7 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
   test('the review model vocabularies follow the contract, plan narrowed', () => {
     const mount = mountTemplate();
 
-    expect(optionValues(selectFor(mount, 'spec_review_model'))).toEqual([
-      '',
-      'codex',
-      'astra',
-      'opus',
-      'fable',
-      'neon',
-      'self',
-      'skip'
-    ]);
+    expect(selectFor(mount, 'spec_review_model')).toBeNull();
     expect(optionValues(selectFor(mount, 'impl_review_model'))).toEqual([
       '',
       'codex',
@@ -379,31 +348,20 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
       'self',
       'skip'
     ]);
-    expect(optionValues(selectFor(mount, 'plan_review_model'))).toEqual([
-      '',
-      'codex',
-      'astra',
-      'fable',
-      'neon',
-      'skip'
-    ]);
+    expect(selectFor(mount, 'plan_review_model')).toBeNull();
   });
 
   test('offers the neon reviewer to every review step (UI-ufgo)', () => {
     const mount = mountTemplate();
 
-    for (const key of [
-      'spec_review_model',
-      'plan_review_model',
-      'impl_review_model'
-    ]) {
+    for (const key of ['impl_review_model']) {
       expect(optionValues(selectFor(mount, key))).toContain('neon');
     }
   });
 
   test('labels both Codex reviewer options distinctly', () => {
     const mount = mountTemplate();
-    const options = Array.from(selectFor(mount, 'spec_review_model').options);
+    const options = Array.from(selectFor(mount, 'impl_review_model').options);
 
     expect(
       options
@@ -416,8 +374,8 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
   });
 
   test('keeps a saved codex reviewer selected as Codex Sol', () => {
-    const mount = mountTemplate({ spec_review_model: 'codex' });
-    const select = selectFor(mount, 'spec_review_model');
+    const mount = mountTemplate({ impl_review_model: 'codex' });
+    const select = selectFor(mount, 'impl_review_model');
 
     expect(select.value).toBe('codex');
     expect(select.options[select.selectedIndex].textContent?.trim()).toBe(
@@ -428,11 +386,7 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
   test('every review effort selector offers the fixed four levels', () => {
     const mount = mountTemplate();
 
-    for (const key of [
-      'spec_review_effort',
-      'impl_review_effort',
-      'plan_review_effort'
-    ]) {
+    for (const key of ['impl_review_effort']) {
       expect(optionValues(selectFor(mount, key))).toEqual([
         '',
         'low',
@@ -460,12 +414,6 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
       ['orchestration_speed', 'fast'],
       ['impl_model', 'sol'],
       ['impl_effort', 'medium'],
-      ['spec_review_model', 'codex'],
-      ['spec_review_effort', 'high'],
-      ['spec_review_speed', 'fast'],
-      ['plan_review_model', 'skip'],
-      ['plan_review_effort', 'xhigh'],
-      ['plan_review_speed', 'fast'],
       ['impl_review_model', 'self'],
       ['impl_review_effort', 'low'],
       ['impl_review_speed', 'fast']
@@ -611,12 +559,12 @@ describe('views/detail-panel/exec-settings catalog-driven selectors', () => {
   test('gates review speed from resolved reviewer model ids', () => {
     const codex = mountTemplate();
 
-    expect(optionValues(selectFor(codex, 'spec_review_speed'))).toEqual([
+    expect(optionValues(selectFor(codex, 'impl_review_speed'))).toEqual([
       '',
       'default',
       'fast'
     ]);
-    expect(selectFor(codex, 'spec_review_speed').disabled).toBe(false);
+    expect(selectFor(codex, 'impl_review_speed').disabled).toBe(false);
 
     document.body.innerHTML = '<div id="m"></div>';
     const gated = mountTemplate({
@@ -637,9 +585,9 @@ describe('views/detail-panel/exec-settings catalog-driven selectors', () => {
   });
 
   test('hides review speed for incompatible and unavailable reviewers', () => {
-    const incompatible = mountTemplate({ spec_review_model: 'removed' });
+    const incompatible = mountTemplate({ impl_review_model: 'removed' });
 
-    expect(selectFor(incompatible, 'spec_review_speed')).toBeNull();
+    expect(selectFor(incompatible, 'impl_review_speed')).toBeNull();
 
     document.body.innerHTML = '<div id="m"></div>';
     const unavailable_mount = /** @type {HTMLElement} */ (
@@ -657,12 +605,12 @@ describe('views/detail-panel/exec-settings catalog-driven selectors', () => {
       unavailable_mount
     );
 
-    expect(selectFor(unavailable_mount, 'spec_review_speed')).toBeNull();
+    expect(selectFor(unavailable_mount, 'impl_review_speed')).toBeNull();
   });
 
   test('does not borrow Sol speed tiers for Astra review', () => {
-    const mount = mountTemplate({ spec_review_model: 'astra' });
-    const speed = selectFor(mount, 'spec_review_speed');
+    const mount = mountTemplate({ impl_review_model: 'astra' });
+    const speed = selectFor(mount, 'impl_review_speed');
 
     expect(speed).toBeNull();
   });
@@ -752,10 +700,9 @@ describe('views/detail-panel/exec-settings self/skip effort gating (mqcj §4.4)'
   });
 
   test('disables the paired effort when the review model is self', () => {
-    const mount = mountTemplate({ spec_review_model: 'self' });
+    const mount = mountTemplate({ impl_review_model: 'self' });
 
-    expect(selectFor(mount, 'spec_review_effort').disabled).toBe(true);
-    expect(selectFor(mount, 'impl_review_effort').disabled).toBe(false);
+    expect(selectFor(mount, 'impl_review_effort').disabled).toBe(true);
   });
 
   test('disables the paired effort when the review model is skip', () => {
@@ -765,22 +712,22 @@ describe('views/detail-panel/exec-settings self/skip effort gating (mqcj §4.4)'
     });
 
     expect(selectFor(mount, 'impl_review_effort').disabled).toBe(true);
-    expect(selectFor(mount, 'plan_review_effort').disabled).toBe(true);
+    expect(selectFor(mount, 'plan_review_effort')).toBeNull();
   });
 
   test('a workspace-global self/skip gates the effort too', () => {
-    const mount = mountTemplate({}, { spec_review_model: 'skip' });
+    const mount = mountTemplate({}, { impl_review_model: 'skip' });
 
-    expect(selectFor(mount, 'spec_review_effort').disabled).toBe(true);
+    expect(selectFor(mount, 'impl_review_effort').disabled).toBe(true);
   });
 
   test('a bead value overrides a self/skip global and re-enables the effort', () => {
     const mount = mountTemplate(
-      { spec_review_model: 'codex' },
-      { spec_review_model: 'skip' }
+      { impl_review_model: 'codex' },
+      { impl_review_model: 'skip' }
     );
 
-    expect(selectFor(mount, 'spec_review_effort').disabled).toBe(false);
+    expect(selectFor(mount, 'impl_review_effort').disabled).toBe(false);
   });
 });
 
@@ -796,15 +743,9 @@ describe('views/detail-panel/exec-settings projected default labels', () => {
     const expected = [
       ['orchestration_model', '기본값 사용 — opus'],
       ['orchestration_effort', '기본값 사용 — CLI 기본 (미지정)'],
-      ['spec_review_model', '기본값 사용 — 5.6-sol'],
       ['impl_review_model', '기본값 사용 — 5.6-sol'],
-      ['plan_review_model', '기본값 사용 — 5.6-sol'],
-      ['spec_review_effort', '기본값 사용 — xhigh'],
-      ['spec_review_speed', '기본값 사용 — default (일반)'],
       ['impl_review_effort', '기본값 사용 — xhigh'],
       ['impl_review_speed', '기본값 사용 — default (일반)'],
-      ['plan_review_effort', '기본값 사용 — xhigh'],
-      ['plan_review_speed', '기본값 사용 — default (일반)'],
       ['impl_model', '기본값 사용 — 5.6-sol'],
       ['impl_effort', '기본값 사용 — auto (실행 시 결정)']
     ];
@@ -836,9 +777,9 @@ describe('views/detail-panel/exec-settings projected default labels', () => {
   });
 
   test('a selected workspace value supplies the concrete default label', () => {
-    const mount = mountTemplate({}, { spec_review_model: 'opus' });
+    const mount = mountTemplate({}, { impl_review_model: 'opus' });
 
-    const sel = selectFor(mount, 'spec_review_model');
+    const sel = selectFor(mount, 'impl_review_model');
     expect(sel.options[0].textContent).toContain('기본값 사용 — opus');
   });
 });

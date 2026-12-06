@@ -225,14 +225,14 @@ describe('layerSummary', () => {
   test('derives reviewer effort and dynamic disabled states from the same rows', () => {
     const rows = effectiveRows(
       [
-        'plan_review_model',
-        'plan_review_effort',
+        'impl_review_model',
+        'impl_review_effort',
         'impl_dispatch',
         'impl_runtime',
         'impl_model'
       ],
       { impl_dispatch: 'main', impl_runtime: 'inherit' },
-      { plan_review_model: 'fable' },
+      { impl_review_model: 'fable' },
       PROJECTION
     );
 

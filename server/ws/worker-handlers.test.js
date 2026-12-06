@@ -808,7 +808,8 @@ describe('completion hold projection', () => {
           log_path: '/logs/verify.log',
           exit: 'fix_commit_push'
         }
-      })
+      }),
+      expect.any(Function)
     );
     expect(JSON.parse(socket.send.mock.calls[0][0]).payload.launched).toBe(
       true

@@ -654,7 +654,7 @@ describe('detail summary header', () => {
 });
 
 describe('effective-settings card', () => {
-  test('uses the server-derived route to show plan review settings', async () => {
+  test('omits per-issue plan review settings on a full plan', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const { panel } = seed(mount, {
       metadata: { plan_path: 'docs/plans/task.md' },
@@ -664,7 +664,7 @@ describe('effective-settings card', () => {
 
     await openEffective(mount);
 
-    expect(rowOf(mount, 'plan_review_model')).not.toBeNull();
+    expect(rowOf(mount, 'plan_review_model')).toBeNull();
     panel.destroy();
   });
 
@@ -687,7 +687,7 @@ describe('effective-settings card', () => {
     expect(summary.textContent).toContain('5.6-sol');
     expect(summary.textContent).toContain('핀 0');
     expect(summary.textContent).toContain('전역 0');
-    expect(summary.textContent).toContain('기본 15');
+    expect(summary.textContent).toContain('기본 12');
     expect(
       summary.querySelector('.detail-effective__summary')?.getAttribute('title')
     ).toContain('gpt-5.6-sol');
@@ -748,13 +748,13 @@ describe('effective-settings card', () => {
   test('shows the Astra reviewer model and preset effort', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const { panel } = seed(mount, {
-      metadata: { spec_review_model: 'astra' }
+      metadata: { impl_review_model: 'astra' }
     });
     await settle();
     await openEffective(mount);
 
-    const model_row = rowOf(mount, 'spec_review_model');
-    const effort_row = rowOf(mount, 'spec_review_effort');
+    const model_row = rowOf(mount, 'impl_review_model');
+    const effort_row = rowOf(mount, 'impl_review_effort');
 
     expect(model_row.textContent).toContain('6-astra');
     expect(
@@ -777,37 +777,13 @@ describe('effective-settings card', () => {
     await settle();
     await openEffective(mount);
 
-    for (const key of ['spec_review_speed', 'impl_review_speed']) {
-      const row = rowOf(mount, key);
-      const select = /** @type {HTMLSelectElement} */ (
-        row.querySelector(`select[data-edit-key="${key}"]`)
-      );
-      expect(row.textContent).toContain('해당 없음');
-      expect(select.disabled).toBe(true);
-    }
-    panel.destroy();
-  });
-
-  test('shows Standard as applicable for opus and fable review speeds', async () => {
-    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
-    const { panel } = seed(mount, {
-      metadata: {
-        route: 'full_plan',
-        spec_review_model: 'opus',
-        plan_review_model: 'fable'
-      }
-    });
-    await settle();
-    await openEffective(mount);
-
-    for (const key of ['spec_review_speed', 'plan_review_speed']) {
-      const row = rowOf(mount, key);
-      const select = /** @type {HTMLSelectElement} */ (
-        row.querySelector(`select[data-edit-key="${key}"]`)
-      );
-      expect(row.textContent).toContain('default (일반)');
-      expect(select.disabled).toBe(false);
-    }
+    expect(rowOf(mount, 'spec_review_speed')).toBeNull();
+    const row = rowOf(mount, 'impl_review_speed');
+    const select = /** @type {HTMLSelectElement} */ (
+      row.querySelector('select[data-edit-key="impl_review_speed"]')
+    );
+    expect(row.textContent).toContain('해당 없음');
+    expect(select.disabled).toBe(true);
     panel.destroy();
   });
 
@@ -1160,7 +1136,7 @@ describe('effective-settings card', () => {
     });
     expect(
       mount.querySelectorAll('.detail-effective__row [data-source="pin"]')
-    ).toHaveLength(18);
+    ).toHaveLength(12);
     panel.destroy();
   });
 
@@ -1350,7 +1326,7 @@ describe('effective-settings card', () => {
     await openEffective(mount);
 
     const select = /** @type {HTMLSelectElement} */ (
-      rowOf(mount, 'spec_review_model').querySelector('select')
+      rowOf(mount, 'impl_review_model').querySelector('select')
     );
     const codex = /** @type {HTMLOptionElement} */ (
       Array.from(select.options).find((option) => option.value === 'codex')
@@ -1375,14 +1351,14 @@ describe('effective-settings card', () => {
     await openEffective(mount);
 
     const harness_unset = /** @type {HTMLSelectElement} */ (
-      rowOf(mount, 'spec_review_model').querySelector('select')
+      rowOf(mount, 'workflow_mode').querySelector('select')
     ).options[0];
     const global_unset = /** @type {HTMLSelectElement} */ (
       rowOf(mount, 'impl_review_model').querySelector('select')
     ).options[0];
 
     expect(harness_unset.textContent?.trim()).toBe(
-      '기본값 사용 — 5.6-sol (harness)'
+      '기본값 사용 — standard (harness)'
     );
     expect(global_unset.textContent?.trim()).toBe('기본값 사용 — fable (전역)');
     panel.destroy();

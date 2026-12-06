@@ -147,6 +147,7 @@ import {
   sessionLaneRef
 } from './running-grid.js';
 import { runSessionFinishAction } from './session-finish-action.js';
+import { startWithSessionReview } from './session-review-start.js';
 import { createSessionToggle } from './session-toggle.js';
 import { sessionFinishBoundaryMs, tileResolveFields } from './tile-resolve.js';
 import { createTranscriptDrawer } from './transcript-drawer.js';
@@ -1339,12 +1340,17 @@ export function createWorkerView(mount_element, options = {}) {
     doRender();
     try {
       const res = /** @type {any} */ (
-        await transport(op, {
-          ...payload,
-          ...(root_dir ? { root_dir } : {}),
-          expected_revision: revision
-        })
+        await startWithSessionReview(op, payload, (request) =>
+          transport(op, {
+            ...request,
+            ...(root_dir ? { root_dir } : {}),
+            expected_revision: revision
+          })
+        )
       );
+      if (!res) {
+        return;
+      }
       adopt(res, root_dir);
       await showResolveToast(res);
     } finally {

@@ -485,9 +485,9 @@ describe('createSettingsDialog target (UI-32oq §4.4)', () => {
         .querySelector('[data-execution-subtab="session_review"]')
         ?.getAttribute('aria-pressed')
     ).toBe('true');
-    expect(root.querySelector('[data-bulk-key="spec_review_model"]')).not.toBe(
-      null
-    );
+    expect(
+      root.querySelector('[data-bulk-key="claude_spec_review_model"]')
+    ).not.toBe(null);
     dialog.close();
     dialog.open();
     await settle();
@@ -1890,7 +1890,7 @@ describe('createSettingsDialog server-wide tabs (UI-32oq §4.4)', () => {
 });
 
 describe('createSettingsDialog 실행 tab session defaults', () => {
-  test('renders actual defaults with source badge and full model id', async () => {
+  test('renders an unset session-review model as asked at start', async () => {
     const { root, dialog } = mount();
     dialog.open();
     await settle();
@@ -1899,14 +1899,11 @@ describe('createSettingsDialog 실행 tab session defaults', () => {
     ).click();
 
     const select = /** @type {HTMLSelectElement} */ (
-      root.querySelector('select[data-key="spec_review_model"]')
+      root.querySelector('select[data-key="claude_spec_review_model"]')
     );
 
-    expect(select.options[0].textContent).toContain('기본값 사용 — 5.6-sol');
-    expect(select.title).toBe('gpt-5.6-sol');
-    expect(select.parentElement?.textContent).toContain('기본');
+    expect(select.options[0].textContent?.trim()).toBe('시작할 때 묻기');
     expect(select.options[1].value).toBe('codex');
-    expect(select.options[1].textContent).toContain('Codex · Sol');
   });
 
   test('renders the kv parse-failure warning as a banner', async () => {

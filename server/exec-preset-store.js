@@ -30,8 +30,8 @@ import nodeFs from 'node:fs';
 import path from 'node:path';
 import {
   CHIP_BINDING_KEYS,
+  LEGACY_REVIEW_KEYS,
   QUICK_FIX_LANE_MAP,
-  SESSION_REVIEW_KEYS,
   implPresetEnums,
   normalizeAppliesTo,
   splitAgyWorkflowModels,
@@ -925,7 +925,7 @@ export function createExecPresetStore(options = {}) {
         }
         /** @type {Record<string, string>} */
         const removed = {};
-        for (const key of SESSION_REVIEW_KEYS) {
+        for (const key of LEGACY_REVIEW_KEYS) {
           if (Object.hasOwn(preset.settings, key)) {
             removed[key] = preset.settings[key];
             delete preset.settings[key];

@@ -193,6 +193,18 @@ async function settle() {
   await Promise.resolve();
 }
 
+/**
+ * @param {HTMLElement} root
+ * @param {string} key
+ * @returns {HTMLOptionElement[]}
+ */
+function optionsOf(root, key) {
+  return Array.from(
+    /** @type {HTMLSelectElement} */ (el(root, `select[data-key="${key}"]`))
+      .options
+  );
+}
+
 describe('execution sub tabs', () => {
   test('renders execution sub tabs with the worker tab first', async () => {
     const { root, pane } = mount();
@@ -218,19 +230,51 @@ describe('execution sub tabs', () => {
   test('renders spec and plan review rows only in the session review sub tab', async () => {
     const { root, pane } = mount();
     await pane.load();
-    expect(root.querySelector('[data-key="spec_review_model"]')).toBe(null);
+    expect(root.querySelector('[data-key="claude_spec_review_model"]')).toBe(
+      null
+    );
     qf(root);
-    expect(root.querySelector('[data-key="plan_review_model"]')).toBe(null);
+    expect(root.querySelector('[data-key="claude_plan_review_model"]')).toBe(
+      null
+    );
 
     el(root, '[data-execution-subtab="session_review"]').click();
 
-    expect(root.querySelector('[data-key="spec_review_model"]')).not.toBe(null);
-    expect(root.querySelector('[data-key="plan_review_model"]')).not.toBe(null);
+    expect(
+      root.querySelector('[data-key="claude_spec_review_model"]')
+    ).not.toBe(null);
+    expect(
+      root.querySelector('[data-key="claude_plan_review_model"]')
+    ).not.toBe(null);
     expect(root.querySelector('[data-key="impl_review_model"]')).toBe(null);
     expect(root.querySelector('[data-preset-bar]')).toBe(null);
     expect(root.textContent).toContain(
       'Worker는 이 두 리뷰를 돌리지 않습니다 · 이 저장소에서 여는 세션이 씁니다'
     );
+  });
+
+  test('switches both stage selectors across all conversation runtimes', async () => {
+    const { root, pane } = mount();
+    await pane.load();
+    el(root, '[data-execution-subtab="session_review"]').click();
+    const selector = /** @type {HTMLSelectElement} */ (
+      el(root, 'select[aria-label="세션 종류"]')
+    );
+
+    for (const runtime of ['codex', 'agy', 'claude']) {
+      selector.value = runtime;
+      selector.dispatchEvent(new Event('change'));
+      const plan = optionsOf(root, runtime + '_plan_review_model').map(
+        (option) => option.value
+      );
+      expect(plan).toContain('self');
+      expect(plan).not.toContain('opus');
+      expect(
+        optionsOf(root, runtime + '_spec_review_model').map(
+          (option) => option.value
+        )
+      ).toContain('opus');
+    }
   });
 
   test('keeps unsent input across a sub tab switch', async () => {
@@ -397,18 +441,6 @@ describe('createExecutionPane model visibility (UI-ooc0 §4.2)', () => {
     model_index: { opus: 'claude', sonnet: 'claude', sol: 'codex' }
   };
 
-  /**
-   * @param {HTMLElement} root
-   * @param {string} key
-   * @returns {HTMLOptionElement[]}
-   */
-  function optionsOf(root, key) {
-    return Array.from(
-      /** @type {HTMLSelectElement} */ (el(root, `select[data-key="${key}"]`))
-        .options
-    );
-  }
-
   test('omits a disabled model from the worker-tab implementation choices', async () => {
     const { root, pane } = mount({
       queue: queueRow({ runner_catalog: TWO_CLAUDE_MODELS }),
@@ -449,7 +481,7 @@ describe('createExecutionPane model visibility (UI-ooc0 §4.2)', () => {
     await pane.load();
     el(root, '[data-execution-subtab="session_review"]').click();
 
-    const values = optionsOf(root, 'spec_review_model').map(
+    const values = optionsOf(root, 'claude_spec_review_model').map(
       (option) => option.value
     );
     expect(values).toContain('fable');
@@ -659,7 +691,9 @@ describe('createExecutionPane quick fix tab (UI-uohc §6.1)', () => {
     expect(
       block.querySelectorAll('[data-key="quick_fix_impl_review_model"]')
     ).toHaveLength(1);
-    expect(block.querySelector('[data-key="spec_review_model"]')).toBe(null);
+    expect(block.querySelector('[data-key="claude_spec_review_model"]')).toBe(
+      null
+    );
   });
 
   test('keeps the selected execution sub tab across a re-render', async () => {
@@ -1208,25 +1242,29 @@ describe('createExecutionPane 속도 rows', () => {
   });
 
   test('hides a review gate speed row answered by self', async () => {
-    const { root, pane } = mount({ values: { spec_review_model: 'self' } });
+    const { root, pane } = mount({
+      values: { claude_spec_review_model: 'self' }
+    });
 
     await pane.load();
     el(root, '[data-execution-subtab="session_review"]').click();
 
-    expect(root.querySelector('select[data-key="spec_review_speed"]')).toBe(
-      null
-    );
+    expect(
+      root.querySelector('select[data-key="claude_spec_review_speed"]')
+    ).toBe(null);
   });
 
   test('draws a review gate speed row for a codex reviewer', async () => {
-    const { root, pane } = mount({ values: { spec_review_model: 'codex' } });
+    const { root, pane } = mount({
+      values: { claude_spec_review_model: 'codex' }
+    });
 
     await pane.load();
     el(root, '[data-execution-subtab="session_review"]').click();
 
-    expect(root.querySelector('select[data-key="spec_review_speed"]')).not.toBe(
-      null
-    );
+    expect(
+      root.querySelector('select[data-key="claude_spec_review_speed"]')
+    ).not.toBe(null);
   });
 });
 

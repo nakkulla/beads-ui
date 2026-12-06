@@ -48,17 +48,7 @@ export const EFFECTIVE_GROUPS = [
   {
     id: 'review',
     label: '리뷰',
-    keys: [
-      'spec_review_model',
-      'spec_review_effort',
-      'spec_review_speed',
-      'plan_review_model',
-      'plan_review_effort',
-      'plan_review_speed',
-      'impl_review_model',
-      'impl_review_effort',
-      'impl_review_speed'
-    ]
+    keys: ['impl_review_model', 'impl_review_effort', 'impl_review_speed']
   }
 ];
 
@@ -400,10 +390,6 @@ const PREVIEW_LEAD_KEYS = [
   'impl_effort',
   'orchestration_model',
   'orchestration_effort',
-  'spec_review_model',
-  'spec_review_effort',
-  'plan_review_model',
-  'plan_review_effort',
   'impl_review_model',
   'impl_review_effort'
 ];

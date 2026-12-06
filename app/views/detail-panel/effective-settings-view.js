@@ -303,7 +303,7 @@ function rowTemplate(row, view) {
  */
 export function effectiveSettingsCardTemplate(model, handlers) {
   const route = model.route || model.metadata?.route;
-  const gates = routeGates(route);
+
   // 이 이슈가 받을 수 있는 계열만 고를 수 있게 한다 (design §6.3). 서버는 어긋난
   // 적용을 `preset_route_mismatch`로 거부하므로, 목록을 좁히는 것이 그 거부를
   // 정상 경로에서 만나지 않게 하는 유일한 장치다.
@@ -316,18 +316,26 @@ export function effectiveSettingsCardTemplate(model, handlers) {
   // 도착 전에는 아무 말도 하지 않는다 (fail-quiet).
   const preset_profile_empty =
     model.presets_loaded === true && presets.length === 0;
-  const groups = EFFECTIVE_GROUPS.map((group) => ({
-    ...group,
-    keys: group.keys.filter((key) => {
-      if (key.startsWith('spec_review_')) {
-        return gates.some((gate) => gate.id === 'spec');
-      }
-      if (key.startsWith('plan_review_')) {
-        return gates.some((gate) => gate.id === 'plan');
-      }
-      return true;
-    })
-  }));
+  const groups = EFFECTIVE_GROUPS;
+  const runtime = model.controller_runtime;
+  const defaults =
+    runtime && ['claude', 'codex', 'agy'].includes(runtime)
+      ? ['spec', 'plan'].flatMap((stage) => {
+          const prefix = `${runtime}_${stage}_review_`;
+          const value = model.workspace_values?.[prefix + 'model'];
+          if (typeof value !== 'string' || !value) {
+            return [];
+          }
+          const options = ['self', 'skip'].includes(value)
+            ? []
+            : ['effort', 'speed']
+                .map((field) => model.workspace_values?.[prefix + field])
+                .filter(Boolean);
+          return [
+            `${stage === 'spec' ? '사양' : '계획'} 리뷰 · ${[value, ...options].join(' / ')}`
+          ];
+        })
+      : [];
   const all_keys = groups.flatMap((group) => group.keys);
   const resolved_rows = effectiveRows(
     all_keys,
@@ -482,6 +490,9 @@ export function effectiveSettingsCardTemplate(model, handlers) {
     </summary>
     ${model.expanded
       ? html`<div class="detail-effective__body">
+          ${defaults.map(
+            (line) => html`<p>저장소 기본값 (${runtime}) · ${line}</p>`
+          )}
           ${groups.map(
             (group) => html`
               <div class="detail-effective__subhead">${group.label}</div>

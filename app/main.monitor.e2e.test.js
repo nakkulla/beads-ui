@@ -626,6 +626,12 @@ describe('monitor tab direct entry (UI-nprg)', () => {
       ]
     });
     await flush();
+    const review_target = { runtime: 'claude', mode: 'conversation' };
+    client._reply('worker-resolve-in-session', (/** @type {any} */ payload) =>
+      payload.precheck
+        ? { review_target, review_stages: {} }
+        : { launched: true }
+    );
     client._clearSent();
 
     /** @type {HTMLButtonElement} */ (
@@ -638,7 +644,9 @@ describe('monitor tab direct entry (UI-nprg)', () => {
       payload: {
         bead_id: 'UI-parked',
         root_dir: '/tmp/ws-a',
-        expected_revision: 4
+        expected_revision: 4,
+        review_target,
+        review_answers: {}
       }
     });
   });

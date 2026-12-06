@@ -57,12 +57,6 @@ export const EXEC_KEYS = [
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
-  'spec_review_model',
-  'spec_review_effort',
-  'spec_review_speed',
-  'plan_review_model',
-  'plan_review_effort',
-  'plan_review_speed',
   'impl_review_model',
   'impl_review_effort',
   'impl_review_speed',
@@ -89,17 +83,7 @@ export const EXEC_ADVANCED_GROUPS = [
   {
     id: 'review',
     label: '리뷰',
-    keys: [
-      'spec_review_model',
-      'spec_review_effort',
-      'spec_review_speed',
-      'plan_review_model',
-      'plan_review_effort',
-      'plan_review_speed',
-      'impl_review_model',
-      'impl_review_effort',
-      'impl_review_speed'
-    ]
+    keys: ['impl_review_model', 'impl_review_effort', 'impl_review_speed']
   }
 ];
 
@@ -857,8 +841,6 @@ function execSummaryTemplate(effectiveOf, default_source, resolved) {
 
   const impl_value = `${resolved.impl_runtime.display} · ${resolved.impl_model.display}`;
   const review_steps = [
-    ['스펙', 'spec_review_model', 'spec_review_effort'],
-    ['계획', 'plan_review_model', 'plan_review_effort'],
     ['구현', 'impl_review_model', 'impl_review_effort']
   ].map(([label, model_key, effort_key]) => {
     const model = resolved[model_key].display;
@@ -881,14 +863,7 @@ function execSummaryTemplate(effectiveOf, default_source, resolved) {
     {
       id: 'review',
       label: '리뷰',
-      keys: [
-        'spec_review_model',
-        'spec_review_effort',
-        'plan_review_model',
-        'plan_review_effort',
-        'impl_review_model',
-        'impl_review_effort'
-      ],
+      keys: ['impl_review_model', 'impl_review_effort'],
       value: review_steps.join(' · ')
     }
   ];

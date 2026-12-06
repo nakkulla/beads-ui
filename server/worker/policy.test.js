@@ -132,12 +132,6 @@ describe('worker/policy resolveExecSettings (bead > global > final fallback)', (
     });
 
     expect(r).toMatchObject({
-      spec_review_model: 'skip',
-      spec_review_effort: 'low',
-      spec_review_speed: 'fast',
-      plan_review_model: 'fable',
-      plan_review_effort: 'medium',
-      plan_review_speed: 'default',
       impl_review_model: 'codex',
       impl_review_effort: 'xhigh',
       impl_review_speed: 'fast',
@@ -170,10 +164,6 @@ describe('worker/policy resolveExecSettings (bead > global > final fallback)', (
     expect(r).toMatchObject({
       orchestration_model: 'fable',
       orchestration_effort: 'low',
-      spec_review_model: 'skip',
-      spec_review_effort: 'low',
-      plan_review_model: 'skip',
-      plan_review_effort: 'medium',
       impl_review_model: 'codex',
       impl_review_effort: 'xhigh',
       impl_runtime: 'claude',
@@ -351,7 +341,7 @@ describe('worker/policy resolveExecSettings (bead > global > final fallback)', (
       defaults: {}
     });
 
-    expect(r.spec_review_speed).toBe('fast');
+    expect(r.spec_review_speed).toBeUndefined();
     expect(r.plan_review_speed).toBe(undefined);
     expect(r.impl_review_speed).toBe('default');
   });
@@ -419,7 +409,7 @@ describe('worker/policy resolveExecSettings (bead > global > final fallback)', (
       bead: { spec_review_model: 'skip' },
       defaults: { orchestration_model: 'haiku' }
     });
-    expect(r.spec_review_model).toBe('skip');
+    expect(r.spec_review_model).toBeUndefined();
     expect(r.orchestration_model).toBe('haiku');
     expect(r.stamped_keys).toEqual([]);
   });
@@ -784,7 +774,7 @@ describe('worker/policy stored agy values and closed runner default (UI-6o70)', 
       r.spec_review_model,
       r.plan_review_model,
       r.impl_review_model
-    ]).toEqual(['neon', 'neon', 'neon']);
+    ]).toEqual([undefined, undefined, 'neon']);
   });
 
   test('still blocks a stored gemini implementation runtime', () => {

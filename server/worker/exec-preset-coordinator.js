@@ -17,7 +17,6 @@ import {
   GENERAL_PRESET_KV_KEYS,
   ORCHESTRATION_KEYS,
   QUICK_FIX_LANE_MAP,
-  SESSION_REVIEW_KEYS,
   execSettingEnums,
   implPresetEnums,
   normalizeAppliesTo,
@@ -427,7 +426,7 @@ export function createExecPresetCoordinator(options) {
     const enums = execSettingEnums();
     /** @type {Record<string, string>} */
     const candidates = {};
-    for (const key of [...GENERAL_PRESET_KV_KEYS, ...SESSION_REVIEW_KEYS]) {
+    for (const key of GENERAL_PRESET_KV_KEYS) {
       const value = legacy_settings[key];
       const allowed = enums[key];
       if (

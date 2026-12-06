@@ -1317,10 +1317,12 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
     });
     pane.render('execution');
     click(host, '[data-execution-subtab="session_review"]');
-    choose(host, '[data-bulk-key="spec_review_effort"]', 'high');
+    choose(host, '[data-bulk-key="claude_spec_review_effort"]', 'high');
     click(host, '[data-execution-subtab="worker"]');
     click(host, '[data-execution-subtab="session_review"]');
-    expect(el(host, '[data-bulk-key="spec_review_effort"]').value).toBe('high');
+    expect(el(host, '[data-bulk-key="claude_spec_review_effort"]').value).toBe(
+      'high'
+    );
     expect(host.querySelector('[data-bulk-preset]')).toBe(null);
 
     click(host, '[data-bulk-apply="session_review"]');
@@ -1331,12 +1333,7 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
       'set-session-defaults'
     ]);
     expect(calls[0][1].values).toEqual({
-      spec_review_model: null,
-      spec_review_effort: 'high',
-      spec_review_speed: null,
-      plan_review_model: null,
-      plan_review_effort: null,
-      plan_review_speed: null
+      claude_spec_review_effort: 'high'
     });
     expect(
       host.querySelector('[data-bulk-results]')?.textContent || host.textContent
@@ -1355,7 +1352,7 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
     });
     pane.render('execution');
     click(host, '[data-execution-subtab="session_review"]');
-    choose(host, '[data-bulk-key="spec_review_effort"]', 'high');
+    choose(host, '[data-bulk-key="claude_spec_review_effort"]', 'high');
 
     click(host, '[data-bulk-apply="session_review"]');
     await settle();
@@ -1377,7 +1374,9 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
     click(host, '[data-bulk-apply="session_review"]');
     await settle();
 
-    expect(calls[0][1].values).toEqual({});
+    expect(calls.filter(([type]) => type === 'set-session-defaults')).toEqual(
+      []
+    );
     expect(host.textContent).toContain('미확인');
   });
   test('draws the worker block first without a quick fix fold', () => {

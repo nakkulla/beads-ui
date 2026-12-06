@@ -363,6 +363,15 @@ function drag(mount, bead_id, pane_id) {
   zone.dispatchEvent(drop);
 }
 
+const REVIEW_PRECHECK = {
+  review_target: { mode: 'fresh', runtime: 'codex' },
+  review_stages: {}
+};
+const REVIEW_CONFIRM = {
+  review_target: REVIEW_PRECHECK.review_target,
+  review_answers: {}
+};
+
 async function flush() {
   for (let i = 0; i < 5; i++) {
     await Promise.resolve();
@@ -2973,6 +2982,7 @@ describe('views/worker', () => {
       tmux_session: 'dev',
       tmux_window: 'PARKED'
     });
+    transport.mockResolvedValueOnce(REVIEW_PRECHECK);
     const mount = mountAttemptTiles(
       {
         attempts: {
@@ -2992,11 +3002,13 @@ describe('views/worker', () => {
       .querySelector('.rtile[data-attempt-id="parked"] .rtile__resolve')
       ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
-
-    expect(transport).toHaveBeenCalledWith('worker-resolve-in-session', {
-      bead_id: 'PARKED',
-      expected_revision: 1
-    });
+    const payload = { bead_id: 'PARKED', expected_revision: 1 };
+    expect(
+      transport.mock.calls.filter(([op]) => op === 'worker-resolve-in-session')
+    ).toEqual([
+      ['worker-resolve-in-session', { ...payload, precheck: true }],
+      ['worker-resolve-in-session', { ...payload, ...REVIEW_CONFIRM }]
+    ]);
     expect(document.querySelector('.toast')?.textContent).toBe(
       'dev:PARKED에 열었습니다 · 활성 창 · codex 새 세션으로 시작 (attempt_transcript_missing)'
     );
@@ -3315,6 +3327,7 @@ describe('views/worker', () => {
 
   test('opens the inquiry session for a recovery wait', async () => {
     const transport = vi.fn().mockResolvedValue({});
+    transport.mockResolvedValueOnce(REVIEW_PRECHECK);
     const mount = mountAttemptTiles(
       {
         revision: 7,
@@ -3336,11 +3349,13 @@ describe('views/worker', () => {
       mount.querySelector('.rtile__resolve')
     ).click();
     await flush();
-
-    expect(transport).toHaveBeenCalledWith('worker-resolve-in-session', {
-      bead_id: 'WAIT',
-      expected_revision: 7
-    });
+    const payload = { bead_id: 'WAIT', expected_revision: 7 };
+    expect(
+      transport.mock.calls.filter(([op]) => op === 'worker-resolve-in-session')
+    ).toEqual([
+      ['worker-resolve-in-session', { ...payload, precheck: true }],
+      ['worker-resolve-in-session', { ...payload, ...REVIEW_CONFIRM }]
+    ]);
   });
 
   test('re-reads the revision for each resume send and never retries twice', async () => {
@@ -3958,6 +3973,9 @@ describe('views/worker', () => {
     async (action) => {
       vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
       const transport = vi.fn().mockResolvedValue({ accepted: true });
+      if (action === 'resolve') {
+        transport.mockResolvedValueOnce(REVIEW_PRECHECK);
+      }
       const mount = mountAttemptTiles(
         {
           revision: 7,
@@ -3983,12 +4001,18 @@ describe('views/worker', () => {
       button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await flush();
 
+      if (action === 'resolve') {
+        expect(transport.mock.calls[0]).toEqual([
+          'worker-resolve-in-session',
+          { bead_id: 'RD-1', expected_revision: 7, precheck: true }
+        ]);
+      }
       expect(transport).toHaveBeenCalledWith(
         action === 'resolve'
           ? 'worker-resolve-in-session'
           : 'worker-discard-abandon',
         action === 'resolve'
-          ? { bead_id: 'RD-1', expected_revision: 7 }
+          ? { bead_id: 'RD-1', expected_revision: 7, ...REVIEW_CONFIRM }
           : { bead_id: 'RD-1', operation_id: 'op1', expected_revision: 7 }
       );
     }
@@ -7217,7 +7241,10 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
   });
 
   test('sends worker-resolve-in-session from that button', async () => {
-    const transport = vi.fn(async () => ({ ok: true, launched: true }));
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(REVIEW_PRECHECK)
+      .mockResolvedValue({ ok: true, launched: true });
     const { mount } = mountWith(
       mergedWithCleanup({ step: 'branch_cleanup', reason: 'boom', at: 1 }),
       transport
@@ -7227,10 +7254,14 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       mount.querySelector('.worker-mini__resolve')
     ).click();
 
-    expect(transport).toHaveBeenCalledWith('worker-resolve-in-session', {
-      bead_id: 'RD-1',
-      expected_revision: 1
-    });
+    await flush();
+    const payload = { bead_id: 'RD-1', expected_revision: 1 };
+    expect(
+      transport.mock.calls.filter(([op]) => op === 'worker-resolve-in-session')
+    ).toEqual([
+      ['worker-resolve-in-session', { ...payload, precheck: true }],
+      ['worker-resolve-in-session', { ...payload, ...REVIEW_CONFIRM }]
+    ]);
   });
 
   test('marks the post_merge_jobs pip on the cleanup stepper', () => {

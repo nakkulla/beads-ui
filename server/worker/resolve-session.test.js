@@ -20,6 +20,7 @@ import {
   repoOperationFailureContext,
   resolveFailureContext
 } from './resolve-session.js';
+import { manualReviewGate } from './session-review.js';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';
@@ -1952,6 +1953,73 @@ function launchedWrapper(tmux) {
 }
 
 describe('resolution session launch settings (UI-jbl1 §3.4)', () => {
+  test('prechecks the recorded fork provider before opening or recording a session', async () => {
+    const store = { recordInteractiveSession: vi.fn() };
+    const { resolver, tmux } = makeLauncher({
+      metadata: { session_ref: `codex:${SESSION_ID}@${HOST}` },
+      codex: true,
+      settings: { fresh_runtime: 'claude' },
+      store
+    });
+    const review = manualReviewGate(
+      { bead_id: BEAD, expected_revision: 1, precheck: true },
+      REPO,
+      'resolve',
+      () => 1,
+      async () => ({ ok: true })
+    );
+
+    await expect(
+      resolver.resolve(
+        {
+          workspace: REPO,
+          bead_id: BEAD,
+          failure: FAILURE
+        },
+        review
+      )
+    ).rejects.toMatchObject({
+      payload: {
+        review_target: {
+          mode: 'fork',
+          runtime: 'codex',
+          session_id: SESSION_ID
+        }
+      }
+    });
+
+    expect(tmux.names()).not.toContain('open');
+    expect(store.recordInteractiveSession).not.toHaveBeenCalled();
+  });
+
+  test('forwards only this click’s review envelope in the session-hub argv', async () => {
+    const { resolver, tmux } = makeLauncher({
+      metadata: {},
+      settings: { fresh_runtime: 'claude' }
+    });
+    const value = JSON.stringify({
+      runtime: 'claude',
+      spec: { model: 'self' }
+    });
+    const review = vi.fn(async () => ({ WORKFLOW_SESSION_REVIEW: value }));
+
+    await resolver.resolve(
+      {
+        workspace: REPO,
+        repo: REPO,
+        bead_id: BEAD,
+        failure: FAILURE
+      },
+      review
+    );
+
+    expect(review).toHaveBeenCalledWith('claude', 'fresh', null);
+    const argv = tmux.calls.find((call) => call[0] === 'open') || [];
+    expect(
+      argv.slice(argv.indexOf('--env'), argv.indexOf('--env') + 2)
+    ).toEqual(['--env', 'WORKFLOW_SESSION_REVIEW=' + value]);
+  });
+
   test('opens a fresh session on the configured runtime with its flags', async () => {
     const { resolver, tmux } = makeLauncher({
       metadata: {},

@@ -706,6 +706,31 @@ describe('hub session location', () => {
     });
   });
 
+  test('checks the pane returned by the hub before moving focus', async () => {
+    const { launcher, runSessionHub } = hubLauncher({
+      found: true,
+      pane: '%3',
+      tmux_session: 'dev'
+    });
+    const beforeFocus = vi.fn().mockRejectedValue(new Error('changed target'));
+
+    await expect(
+      launcher.focusRunning(
+        {
+          marker: RESOLVE_PANE_MARKER,
+          key: 'UI-1',
+          tmux_session: 'dev',
+          window_name: 'UI-1',
+          placement: 'user'
+        },
+        beforeFocus
+      )
+    ).rejects.toThrow('changed target');
+
+    expect(beforeFocus).toHaveBeenCalledWith('%3');
+    expect(runSessionHub.mock.calls.map(([args]) => args[0])).toEqual(['find']);
+  });
+
   test('focuses the window of a session by its id', async () => {
     const { launcher, runSessionHub } = hubLauncher((args) =>
       args[0] === 'locate'

@@ -649,13 +649,17 @@ export function createBulkPane(host, options) {
   function presetPlan(tab) {
     const preset = tab === 'session_review' ? null : chosenPreset(tab);
     const form = formOf(tab);
+    const kv_values = form.kvValues();
+    if (tab === 'session_review' && Object.keys(kv_values).length === 0) {
+      return { targets: [], disabled_reason: '적용할 항목을 변경하세요' };
+    }
     return planBulkApply({
       rows: mergedRows(),
       selected_roots: selected,
       preset_state: presetState(),
       preset_id: preset ? preset_choice[tab] : '',
       form: {
-        kv_values: form.kvValues(),
+        kv_values,
         queue_values: form.queueValues(),
         equals_preset: preset !== null && form.equalsPreset(preset.settings)
       },
@@ -1783,7 +1787,7 @@ export function createBulkPane(host, options) {
             ${session_review_form.template(running !== null)}
             <div class="settings-dialog__bulk-hd settings-dialog__bulk-foot">
               <span class="settings-dialog__bulk-count" data-bulk-count
-                >${footerCount(6, session_review_form.holdCounts())}</span
+                >${`변경한 항목 ${Object.keys(session_review_form.kvValues()).length}개 · 저장소 ${selectedRows().length}곳`}</span
               >
               ${applyButtonTemplate(
                 'session_review',

@@ -89,6 +89,7 @@ import {
   speedVisible,
   writablePresetSettings
 } from './session-model.js';
+import { sessionReviewRuntime } from './session-review-runtime.js';
 
 /** The `(기본)` sentinel a select uses for "no explicit value". */
 const UNSET = '';
@@ -336,6 +337,7 @@ export function createExecutionPane(mount_element, binding) {
   let active_section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = binding.executionSubtab || 'worker';
+  let review_runtime = 'claude';
 
   let destroyed = false;
 
@@ -1001,12 +1003,6 @@ export function createExecutionPane(mount_element, binding) {
       orchestration.quick_fix_orchestration_model;
     return {
       orchestration_speed: speedVisible(catalog, { runtime: worker_runtime }),
-      spec_review_speed: speedVisible(catalog, {
-        model: reviewerModelToken(session_draft.spec_review_model)
-      }),
-      plan_review_speed: speedVisible(catalog, {
-        model: reviewerModelToken(session_draft.plan_review_model)
-      }),
       impl_review_speed: speedVisible(catalog, {
         model: reviewerModelToken(session_draft.impl_review_model)
       }),
@@ -2039,23 +2035,34 @@ export function createExecutionPane(mount_element, binding) {
         <span class="settings-dialog__hint">모델 · effort · 속도</span>
       </div>
       ${execution_subtab === 'session_review'
-        ? html`${gateRow(
+        ? html`${sessionReviewRuntime(review_runtime, (runtime) => {
+            review_runtime = runtime;
+            doRender();
+          })}${gateRow(
             '사양 리뷰',
             'spec',
-            'spec_review_model',
+            `${review_runtime}_spec_review_model`,
             REVIEW_STEP_MODELS,
-            'spec_review_effort',
-            'spec_review_speed',
-            visibility.spec_review_speed
+            `${review_runtime}_spec_review_effort`,
+            `${review_runtime}_spec_review_speed`,
+            speedVisible(runnerCatalog(), {
+              model: reviewerModelToken(
+                session_draft[`${review_runtime}_spec_review_model`]
+              )
+            })
           )}
           ${gateRow(
             '계획 리뷰',
             'plan',
-            'plan_review_model',
-            PLAN_REVIEW_MODELS,
-            'plan_review_effort',
-            'plan_review_speed',
-            visibility.plan_review_speed
+            `${review_runtime}_plan_review_model`,
+            [...PLAN_REVIEW_MODELS, 'self'],
+            `${review_runtime}_plan_review_effort`,
+            `${review_runtime}_plan_review_speed`,
+            speedVisible(runnerCatalog(), {
+              model: reviewerModelToken(
+                session_draft[`${review_runtime}_plan_review_model`]
+              )
+            })
           )} `
         : gateRow(
             '구현 리뷰',

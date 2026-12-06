@@ -12,6 +12,16 @@ vi.mock('../registry-watcher.js', async (importOriginal) => ({
 }));
 vi.mock('../bd.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
+  kvGetJson: async () => ({
+    ok: true,
+    found: true,
+    value: {
+      claude_spec_review_model: 'self',
+      claude_plan_review_model: 'skip',
+      codex_spec_review_model: 'self',
+      codex_plan_review_model: 'skip'
+    }
+  }),
   runBdJsonProjected: vi.fn()
 }));
 

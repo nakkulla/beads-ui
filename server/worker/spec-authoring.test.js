@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createQueueStore } from './queue-store.js';
+import { manualReviewGate } from './session-review.js';
 import {
   SPEC_DRAFT_IDLE_LIMIT_HOURS,
   createSpecAuthoring,
@@ -839,6 +840,31 @@ describe('deferring a draft that is still being written', () => {
 });
 
 describe('spec conversation clicks', () => {
+  test('prechecks the configured runner without opening a pane or recording a queue event', async () => {
+    const h = fixture({
+      conversationSettings: () => ({ fresh_runtime: 'codex' })
+    });
+    const snapshot = structuredClone(h.store.snapshot(ROOT));
+    const review = manualReviewGate(
+      { bead_id: B, precheck: true, expected_revision: 1 },
+      ROOT,
+      'spec',
+      () => 1,
+      async () => ({ ok: true })
+    );
+
+    await expect(
+      h.authoring.launchForClick({ workspace: ROOT, bead_id: B, review })
+    ).rejects.toMatchObject({
+      payload: {
+        review_target: { runtime: 'codex', mode: 'fresh' },
+        review_stages: { spec: '', plan: '' }
+      }
+    });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.store.snapshot(ROOT)).toEqual(snapshot);
+  });
   test('opens a draft that is still in progress', async () => {
     const h = fixture({ now: () => UPDATED_MS + 4 * 60_000 });
     h.issues[B] = draft();

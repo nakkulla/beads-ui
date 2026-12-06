@@ -122,6 +122,7 @@ import {
   sessionLaneRef
 } from '../worker/running-grid.js';
 import { runSessionFinishAction } from '../worker/session-finish-action.js';
+import { startWithSessionReview } from '../worker/session-review-start.js';
 import { createSessionToggle } from '../worker/session-toggle.js';
 import {
   sessionFinishBoundaryMs,
@@ -1212,7 +1213,12 @@ export function createMonitorView(mount_element, options) {
     resolve_pending.add(key);
     doRender();
     try {
-      const res = await sendCas(op, payload, root_dir, revision, false);
+      const res = await startWithSessionReview(op, payload, (request) =>
+        sendCas(op, request, root_dir, revision, false)
+      );
+      if (!res) {
+        return;
+      }
       // 성공은 언제나 창 자리를 말한다 (UI-a119 §3.3) — Worker 탭과 같은 문장이다.
       // 외부 작업 완료 응답은 세션 재개 응답과 같이 읽는다 (UI-18a5 §3.2).
       if (res?.row === 'external' && res.conflict !== true) {

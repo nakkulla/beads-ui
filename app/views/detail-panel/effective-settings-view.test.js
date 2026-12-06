@@ -178,10 +178,10 @@ function renderCard(model_overrides = {}, handler_overrides = {}) {
 describe('effective-settings card route visibility', () => {
   test.each([
     ['quick_fix', ['impl']],
-    ['spec_backed', ['spec', 'impl']],
-    ['full_plan', ['spec', 'plan', 'impl']],
-    [undefined, ['spec', 'impl']],
-    ['unknown', ['spec', 'impl']]
+    ['spec_backed', ['impl']],
+    ['full_plan', ['impl']],
+    [undefined, ['impl']],
+    ['unknown', ['impl']]
   ])('shows only applicable review settings for %s', (route, reviews) => {
     const mount = renderCard({ metadata: { route } });
 
@@ -213,19 +213,30 @@ describe('effective-settings card route visibility', () => {
     expect(counts?.textContent).toContain('기본 11');
   });
 
-  test('restores hidden pins when the route changes without editing metadata', () => {
+  test('shows only the known runtime repository default after a route change', () => {
     const metadata = { spec_review_model: 'opus', plan_review_model: 'fable' };
     const onEdit = vi.fn();
     renderCard({ metadata, route: 'quick_fix' }, { onEdit });
 
-    const mount = renderCard({ metadata, route: 'full_plan' }, { onEdit });
+    const mount = renderCard(
+      {
+        metadata,
+        route: 'full_plan',
+        controller_runtime: 'codex',
+        workspace_values: { codex_plan_review_model: 'self' }
+      },
+      { onEdit }
+    );
 
     expect(
       mount.querySelector('[data-edit-key="plan_review_model"]')
-    ).toHaveProperty('value', 'fable');
+    ).toBeNull();
     expect(
       mount.querySelector('[data-edit-key="spec_review_model"]')
-    ).toHaveProperty('value', 'opus');
+    ).toBeNull();
+    expect(mount.textContent).toContain(
+      '저장소 기본값 (codex) · 계획 리뷰 · self'
+    );
     expect(onEdit).not.toHaveBeenCalled();
     expect(metadata).toEqual({
       spec_review_model: 'opus',
