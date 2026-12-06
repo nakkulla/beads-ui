@@ -8,6 +8,7 @@
  * the deliberate import cycle out of the test graph while making every fanout
  * argument observable.
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +48,9 @@ const {
 } = await import('./attach.js');
 const { __resetWorkerRuntimeForTest, getWorkerRuntime } =
   await import('./runtime.js');
-const { placeBeadInQueue } = await import('./queue-place.js');
+const { placeBeadInQueue, recoverSubmittedPlacements } =
+  await import('./queue-place.js');
+const { queueFilePath } = await import('./state-paths.js');
 const { placeBundleInQueue } = await import('./queue-place-bundle.js');
 const { createScheduler } = await import('./scheduler.js');
 const { __setTimingOverridesForTest } = await import('../timing-settings.js');
@@ -83,6 +86,368 @@ afterEach(() => {
 function snapshot() {
   return getWorkerRuntime().queueStore.snapshot(WS);
 }
+
+/** @param {string[]} [blockers] */
+function followupIssue(blockers = []) {
+  const description = 'reviewed body';
+  const digest = createHash('sha256')
+    .update(description)
+    .digest('hex')
+    .slice(0, 12);
+  return {
+    id: 'UI-child',
+    status: 'open',
+    description,
+    metadata: { route: 'quick_fix', quick_fix_review: 'codex@' + digest },
+    dependencies: [
+      { dependency_type: 'discovered-from', id: 'UI-source' },
+      ...blockers.map((id) => ({ dependency_type: 'blocks', id }))
+    ]
+  };
+}
+
+function parentAndRequest() {
+  const store = getWorkerRuntime().queueStore;
+  const result = store.appendAttempt(WS, {
+    expected_revision: 0,
+    attempt: { bead_id: 'UI-source', attempt_id: 'parent', status: 'running' }
+  });
+  return {
+    bead_id: 'UI-child',
+    lane: 's1',
+    expected_revision: result.queue.revision
+  };
+}
+
+/** @param {string[]} [blockers] */
+async function interruptedRequest(blockers = []) {
+  const input = parentAndRequest();
+  __setUnattachedAdmissionCheckForTest(
+    vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, issue: followupIssue(blockers) })
+      .mockResolvedValue({ ok: false, reason: 'bd_snapshot_failed' })
+  );
+  await placeBeadInQueue(WS, input, true);
+  return input;
+}
+
+function admitFollowup() {
+  __setUnattachedAdmissionCheckForTest(async () => ({
+    ok: true,
+    issue: followupIssue()
+  }));
+}
+
+test('recovers the original seat on the first paused scheduler pass after a parent stops', async () => {
+  await interruptedRequest();
+  getWorkerRuntime().queueStore.updateAttempt(WS, {
+    attempt_id: 'parent',
+    patch: { status: 'stopped' }
+  });
+  __resetWorkerRuntimeForTest();
+  const scheduler = createScheduler(
+    /** @type {any} */ ({
+      store: getWorkerRuntime().queueStore,
+      usageReceipts: {},
+      recoverSubmittedPlacements
+    })
+  );
+  admitFollowup();
+
+  await scheduler.tick(WS);
+
+  expect(snapshot()).toMatchObject({
+    auto_advance: false,
+    serial_lanes: [{ entries: [{ bead_id: 'UI-child' }] }],
+    followup_requests: { 'UI-child': { state: 'consumed' } }
+  });
+  expect(Object.values(snapshot().attempts).map((a) => a.bead_id)).toEqual([
+    'UI-source'
+  ]);
+});
+
+test('rejects a changed lane order after reload', async () => {
+  await interruptedRequest();
+  getWorkerRuntime().queueStore.place(WS, {
+    bead_id: 'other',
+    lane: 's1',
+    expected_revision: snapshot().revision
+  });
+  __resetWorkerRuntimeForTest();
+  admitFollowup();
+
+  await recoverSubmittedPlacements(WS);
+
+  expect(snapshot()).toMatchObject({
+    serial_lanes: [{ entries: [{ bead_id: 'other' }] }],
+    followup_requests: { 'UI-child': { state: 'changed' } }
+  });
+});
+
+test('adopts a lost response when the parent retries alongside the scheduler', async () => {
+  const input = await interruptedRequest();
+  admitFollowup();
+
+  const [outcome] = await Promise.all([
+    placeBeadInQueue(WS, input, true),
+    recoverSubmittedPlacements(WS)
+  ]);
+  const revision = snapshot().revision;
+  const retry = await placeBeadInQueue(WS, input, true);
+
+  expect([outcome, retry]).toEqual(
+    Array(2).fill(
+      expect.objectContaining({ applied: true, lane: 's1', index: 0 })
+    )
+  );
+  expect(revision).toBe(input.expected_revision + 2);
+  expect(snapshot().revision).toBe(revision);
+});
+
+test('keeps a cancellation made during the final read', async () => {
+  const input = await interruptedRequest();
+  __setUnattachedAdmissionCheckForTest(async () => {
+    getWorkerRuntime().queueStore.remove(WS, {
+      ...input,
+      expected_revision: snapshot().revision
+    });
+    return { ok: true, issue: followupIssue() };
+  });
+
+  await recoverSubmittedPlacements(WS);
+
+  expect(snapshot()).toMatchObject({
+    serial_lanes: [{ entries: [] }],
+    followup_requests: { 'UI-child': { state: 'cancelled' } }
+  });
+});
+
+test.each(['submitted', 'pending'])(
+  'honors a remove issued against the %s revision after insertion wins the race',
+  async (observed) => {
+    const input = await interruptedRequest();
+    const expected_revision =
+      observed === 'submitted' ? input.expected_revision : snapshot().revision;
+    admitFollowup();
+    await recoverSubmittedPlacements(WS);
+
+    const removal = getWorkerRuntime().queueStore.remove(WS, {
+      ...input,
+      expected_revision
+    });
+    const late = await placeBeadInQueue(WS, input, true);
+
+    expect(removal.ok).toBe(true);
+    expect(late).toMatchObject({
+      applied: false,
+      queue: { serial_lanes: [{ entries: [] }] }
+    });
+  }
+);
+
+test('rejects old submissions after detail pruning and accepts a fresh placement', async () => {
+  const input = parentAndRequest();
+  admitFollowup();
+  await placeBeadInQueue(WS, input, true);
+  getWorkerRuntime().queueStore.remove(WS, {
+    ...input,
+    expected_revision: snapshot().revision
+  });
+  const file = queueFilePath(WS);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete saved.followup_requests;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  __resetWorkerRuntimeForTest();
+
+  const late = await placeBeadInQueue(WS, input, true);
+  const fresh = await placeBeadInQueue(
+    WS,
+    { ...input, expected_revision: snapshot().revision },
+    true
+  );
+
+  expect(late.applied).toBe(false);
+  expect(fresh).toMatchObject({ applied: true, lane: 's1', index: 0 });
+});
+
+test.each([
+  ['body', { description: 'edited' }, 'changed'],
+  [
+    'user wait',
+    { metadata: { ...followupIssue().metadata, awaiting_user: 'answer' } },
+    'held'
+  ],
+  ['defer', { status: 'deferred' }, 'held'],
+  ['close', { status: 'closed' }, 'cancelled']
+])(
+  'terminates the original request after a %s change',
+  async (_name, patch, state) => {
+    const input = await interruptedRequest();
+    __setUnattachedAdmissionCheckForTest(async () => ({
+      ok: true,
+      issue: { ...followupIssue(), ...Object(patch) }
+    }));
+    await recoverSubmittedPlacements(WS);
+    admitFollowup();
+
+    const late = await placeBeadInQueue(WS, input, true);
+
+    expect(late).toMatchObject({
+      applied: false,
+      queue: {
+        followup_requests: { 'UI-child': { state } },
+        serial_lanes: [{ entries: [] }]
+      }
+    });
+  }
+);
+
+test('adopts a new attempt without repeating placement', async () => {
+  await interruptedRequest();
+  getWorkerRuntime().queueStore.appendAttempt(WS, {
+    expected_revision: snapshot().revision,
+    attempt: {
+      bead_id: 'UI-child',
+      attempt_id: 'child-run',
+      status: 'done',
+      started_at: Date.now()
+    }
+  });
+
+  await recoverSubmittedPlacements(WS);
+
+  expect(snapshot()).toMatchObject({
+    followup_requests: { 'UI-child': { state: 'consumed' } },
+    serial_lanes: [{ entries: [] }]
+  });
+});
+
+test.each([
+  ['missing_description', ''],
+  ['worker_ineligible', followupIssue().description]
+])(
+  'ends a follow-up refused for %s without checking it again',
+  async (reason, description) => {
+    await interruptedRequest();
+    const check = vi.fn().mockResolvedValue({
+      ok: false,
+      reason,
+      issue: { ...followupIssue(), description }
+    });
+    __setUnattachedAdmissionCheckForTest(check);
+
+    await recoverSubmittedPlacements(WS);
+    await recoverSubmittedPlacements(WS);
+
+    expect(snapshot().followup_requests['UI-child'].state).toBe('changed');
+    expect(check).toHaveBeenCalledTimes(1);
+  }
+);
+
+test('retries a pending follow-up after a snapshot lookup failure', async () => {
+  await interruptedRequest();
+  const issue = followupIssue();
+  const check = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: false, reason: 'bd_snapshot_failed', issue })
+    .mockResolvedValueOnce({ ok: true, issue });
+  __setUnattachedAdmissionCheckForTest(check);
+
+  await recoverSubmittedPlacements(WS);
+  const first = snapshot();
+  await recoverSubmittedPlacements(WS);
+
+  expect(first.followup_requests['UI-child'].state).toBe('pending');
+  expect(snapshot().serial_lanes[0].entries.map((row) => row.bead_id)).toEqual([
+    'UI-child'
+  ]);
+});
+
+test.each(['screen', 'bundle', 'replan'])(
+  'keeps the %s placement when the original request returns',
+  async (action) => {
+    const input = await interruptedRequest();
+    const store = getWorkerRuntime().queueStore;
+    const expected_revision = snapshot().revision;
+    const bead_id = input.bead_id;
+    if (action === 'screen') {
+      store.place(WS, { expected_revision, bead_id });
+    } else if (action === 'bundle') {
+      store.placeBundle(WS, {
+        expected_revision,
+        lane: 's1',
+        binds: [],
+        steps: [
+          { bead_id: 'first', index: 0 },
+          { bead_id, index: 1 }
+        ]
+      });
+    } else {
+      store.replan(WS, {
+        expected_revision,
+        layout: { parallel: [bead_id], s1: [] },
+        pins: {},
+        added: [bead_id]
+      });
+    }
+    const placed = snapshot();
+    admitFollowup();
+
+    const late = await placeBeadInQueue(WS, input, true);
+
+    expect(late).toMatchObject({
+      applied: true,
+      lane: action === 'bundle' ? 's1' : 'parallel',
+      index: action === 'bundle' ? 1 : 0
+    });
+    expect(snapshot().revision).toBe(placed.revision);
+  }
+);
+
+test('ignores a completed attempt already present at acceptance', async () => {
+  const input = parentAndRequest();
+  const store = getWorkerRuntime().queueStore;
+  const old = store.appendAttempt(WS, {
+    expected_revision: input.expected_revision,
+    attempt: {
+      attempt_id: 'old',
+      bead_id: input.bead_id,
+      status: 'done',
+      started_at: 1,
+      finished_at: 2
+    }
+  });
+  admitFollowup();
+
+  const placed = await placeBeadInQueue(
+    WS,
+    { ...input, expected_revision: old.queue.revision },
+    true
+  );
+
+  expect(placed).toMatchObject({ applied: true, lane: 's1', index: 0 });
+});
+
+test('retains an accepted follow-up when the second admission read fails', async () => {
+  const input = parentAndRequest();
+  __setUnattachedAdmissionCheckForTest(
+    vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, issue: followupIssue() })
+      .mockResolvedValue({ ok: false, reason: 'bd_snapshot_failed' })
+  );
+
+  const outcome = await placeBeadInQueue(WS, input, true);
+
+  expect(outcome).toMatchObject({
+    applied: false,
+    queue: {
+      followup_requests: { 'UI-child': { state: 'pending' } },
+      serial_lanes: expect.arrayContaining([{ id: 's1', entries: [] }])
+    }
+  });
+});
 
 test('admits a bundle with a stale revision after an unrelated write', async () => {
   const store = getWorkerRuntime().queueStore;

@@ -7,11 +7,13 @@
  * admission-record → fanout → tick sequence that both entry points must run
  * identically, because a second copy of it would drift.
  *
- * @import { Queue } from './queue-store.js'
+ * @import { Queue, FollowupRequest } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
  */
+import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { planGroupForPath } from '../list-adapters.js';
 import { debug } from '../logging.js';
+import { resolveSpecEvidence } from '../spec-id.js';
 import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 // Import cycle accepted: `worker-handlers.js` imports this module back. Both
 // symbols are function declarations called only after both modules initialize,
@@ -23,9 +25,23 @@ import {
   laneMemberIds
 } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
+import { beadDeferLockKey } from './bead-defer.js';
+import { isImplementationSource } from './implementation-attempt.js';
+import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { getWorkerRuntime } from './runtime.js';
+import {
+  discoveredFromSources,
+  readSpecAuthoringIssue
+} from './spec-authoring.js';
 
 const log = debug('worker:queue-place');
+const ADMISSION_LOOKUP_FAILURES = new Set([
+  'bd_snapshot_failed',
+  'gh_unavailable',
+  'git_error',
+  'base_unresolved:git_error',
+  'base_unresolved:fetch'
+]);
 
 /**
  * @typedef {Object} PlaceOutcome
@@ -86,14 +102,337 @@ function waitingSeatOf(queue, bead_id) {
  *
  * @param {string} workspace_key
  * @param {string} bead_id
+ * @param {boolean} [include_issue]
  * @returns {Promise<AdmissionResult>}
  */
-async function admitBead(workspace_key, bead_id) {
+async function admitBead(workspace_key, bead_id, include_issue = false) {
   try {
-    return await checkWorkerQueueAdmission(workspace_key, bead_id);
+    return await checkWorkerQueueAdmission(
+      workspace_key,
+      bead_id,
+      include_issue
+    );
   } catch (err) {
     log('admission check failed for %s/%s: %o', workspace_key, bead_id, err);
     return { ok: false, reason: 'git_error' };
+  }
+}
+
+/**
+ * @param {Record<string,any>|undefined} issue
+ */
+function placementEvidence(issue) {
+  if (!issue || issue.metadata?.route !== 'quick_fix') {
+    return null;
+  }
+  const sources = discoveredFromSources(issue.dependencies);
+  if (sources.length !== 1) {
+    return null;
+  }
+  const review = judgeQuickFixHandoff(issue);
+  if (review?.state !== 'reviewed' || !review.digest) {
+    return null;
+  }
+  /** @type {Set<string>} */
+  const blockers = new Set();
+  for (const edge of issue.dependencies) {
+    if ((edge?.dependency_type || edge?.type) === 'blocks') {
+      const id = edge.depends_on_id || edge.id;
+      if (typeof id !== 'string' || !id) {
+        return null;
+      }
+      blockers.add(id);
+    }
+  }
+  return {
+    source_id: sources[0],
+    digest: review.digest,
+    blockers: [...blockers].sort()
+  };
+}
+
+/**
+ * Journal only the incoming bead's in-lane relations from the admission read.
+ * The display cache may still be filling, especially on the first replay.
+ *
+ * @param {Queue} queue
+ * @param {string} lane
+ * @param {string} bead_id
+ * @param {string[]} blockers
+ * @param {unknown} dependents
+ */
+function followupLaneEdges(queue, lane, bead_id, blockers, dependents) {
+  const entries = queue.serial_lanes.find((row) => row.id === lane)?.entries;
+  if (!entries?.length) {
+    return [];
+  }
+  const members = new Set(entries.map((row) => row.bead_id));
+  const edges = blockers
+    .filter((id) => members.has(id))
+    .map((blocker) => ({ blocker, blockee: bead_id }));
+  /** @type {Set<string>} */
+  const blockees = new Set();
+  for (const edge of Array.isArray(dependents) ? dependents : []) {
+    const id = edge?.issue_id || edge?.id;
+    if ((edge?.dependency_type || edge?.type) === 'blocks' && members.has(id)) {
+      blockees.add(id);
+    }
+  }
+  for (const blockee of blockees) {
+    edges.push({ blocker: bead_id, blockee });
+  }
+  return edges;
+}
+
+/**
+ * @param {string} workspace
+ * @param {FollowupRequest} request
+ * @param {ReturnType<typeof queueStore>} store
+ * @returns {PlaceOutcome}
+ */
+function followupOutcome(workspace, request, store) {
+  const queue = store.snapshot(workspace);
+  const current = queue.followup_requests[request.bead_id];
+  if (
+    current?.accepted_revision === request.accepted_revision &&
+    current.state === 'consumed'
+  ) {
+    const seat = waitingSeatOf(queue, request.bead_id);
+    if (seat) {
+      return { applied: true, conflict: false, ...seat, queue };
+    }
+    if (hasFollowupExecution(workspace, request, store)) {
+      return { applied: true, conflict: false, ...current.seat, queue };
+    }
+  }
+  return { applied: false, conflict: current?.state === 'changed', queue };
+}
+
+/**
+ * @param {string} workspace
+ * @param {FollowupRequest} request
+ * @param {ReturnType<typeof queueStore>} store
+ */
+function hasFollowupExecution(workspace, request, store) {
+  const queue = store.snapshot(workspace);
+  return (
+    queue.pr_wait.some((row) => row.bead_id === request.bead_id) ||
+    queue.done.some(
+      (row) =>
+        row.bead_id === request.bead_id && row.added_at >= request.accepted_at
+    ) ||
+    store
+      .readAttemptsForBead(workspace, request.bead_id, true)
+      .some(
+        (attempt) =>
+          isImplementationAttempt(attempt) &&
+          (attempt.status === 'running' ||
+            (!request.prior_attempt_ids.includes(attempt.attempt_id) &&
+              (attempt.started_at ??
+                attempt.finished_at ??
+                request.accepted_at) >= request.accepted_at))
+      )
+  );
+}
+
+/**
+ * @param {string} workspace
+ * @param {FollowupRequest} request
+ * @param {boolean} replay
+ * @param {ReturnType<typeof queueStore>} store
+ * @param {typeof admitBead} check
+ * @param {typeof readSpecAuthoringIssue} readIssue
+ * @returns {Promise<PlaceOutcome>}
+ */
+async function finishFollowup(
+  workspace,
+  request,
+  replay,
+  store,
+  check,
+  readIssue
+) {
+  const { bead_id, lane, index } = request;
+  const end = (
+    /** @type {Exclude<import('./queue-store.js').FollowupState,'pending'>} */ state
+  ) => {
+    const result = store.endFollowup(workspace, request, state);
+    if (result.ok) {
+      fanout(workspace, result.queue);
+    }
+    return followupOutcome(workspace, request, store);
+  };
+  if (request.state !== 'pending') {
+    return followupOutcome(workspace, request, store);
+  }
+  if (
+    waitingSeatOf(store.snapshot(workspace), bead_id) ||
+    hasFollowupExecution(workspace, request, store)
+  ) {
+    return end('consumed');
+  }
+  let prerequisite_state = 'ready';
+  if (replay) {
+    for (const blocker of request.blockers) {
+      const issue = await readIssue(workspace, blocker).catch(() => null);
+      if (!issue) {
+        prerequisite_state = 'unknown';
+        break;
+      }
+      if (['closed', 'resolved'].includes(issue.status)) {
+        continue;
+      }
+      const route = issue.metadata?.route;
+      if (
+        route !== 'quick_fix' &&
+        !(
+          ['spec_backed', 'full_plan'].includes(route) &&
+          resolveSpecEvidence(issue).evidence === 'published'
+        )
+      ) {
+        prerequisite_state = 'changed';
+        break;
+      }
+    }
+  }
+  const admission = await check(workspace, bead_id, true);
+  const issue = admission.issue;
+  if (
+    issue &&
+    (issue.status === 'deferred' ||
+      Object.hasOwn(issue.metadata || {}, 'awaiting_user'))
+  ) {
+    return end('held');
+  }
+  if (issue && ['closed', 'resolved'].includes(issue.status)) {
+    return end('cancelled');
+  }
+  if (!issue) {
+    return followupOutcome(workspace, request, store);
+  }
+  const evidence = placementEvidence(issue);
+  if (
+    prerequisite_state === 'changed' ||
+    issue.status !== 'open' ||
+    evidence?.source_id !== request.source_id ||
+    evidence.digest !== request.digest ||
+    JSON.stringify(evidence.blockers) !== JSON.stringify(request.blockers)
+  ) {
+    return end('changed');
+  }
+  if (!admission.ok) {
+    return ADMISSION_LOOKUP_FAILURES.has(admission.reason || '')
+      ? followupOutcome(workspace, request, store)
+      : end('changed');
+  }
+  if (prerequisite_state === 'unknown') {
+    return followupOutcome(workspace, request, store);
+  }
+  const queue = store.snapshot(workspace);
+  if (
+    waitingSeatOf(queue, bead_id) ||
+    hasFollowupExecution(workspace, request, store)
+  ) {
+    return end('consumed');
+  }
+  const result = store.place(workspace, {
+    bead_id,
+    lane,
+    index,
+    expected_revision: queue.revision,
+    followup_generation: request.accepted_revision,
+    blocks_edges: followupLaneEdges(
+      queue,
+      lane,
+      bead_id,
+      evidence.blockers,
+      issue.dependents
+    )
+  });
+  if (result.ok) {
+    if (result.queue.followup_requests[bead_id]?.state === 'consumed') {
+      settleAdmission(workspace, bead_id, admission, store);
+    }
+    fanout(workspace, store.snapshot(workspace));
+  }
+  return followupOutcome(workspace, request, store);
+}
+
+/**
+ * A live synchronous admission keeps its original rules even if a scheduler
+ * pass or retransmission sees the journal before that admission returns.
+ *
+ * @param {string} workspace
+ * @param {FollowupRequest} request
+ * @param {boolean} replay
+ * @param {ReturnType<typeof queueStore>} [store]
+ * @param {typeof admitBead} [check]
+ * @param {typeof readSpecAuthoringIssue} [readIssue]
+ */
+async function checkFollowup(
+  workspace,
+  request,
+  replay,
+  store = queueStore(),
+  check = admitBead,
+  readIssue = readSpecAuthoringIssue
+) {
+  const release = await getWorkerRuntime().locks.acquire(
+    beadDeferLockKey(workspace, request.bead_id)
+  );
+  try {
+    const current =
+      store.snapshot(workspace).followup_requests[request.bead_id];
+    if (
+      current?.state !== 'pending' ||
+      current.accepted_revision !== request.accepted_revision
+    ) {
+      return followupOutcome(workspace, request, store);
+    }
+    return await finishFollowup(
+      workspace,
+      request,
+      replay,
+      store,
+      check,
+      readIssue
+    );
+  } catch (err) {
+    log(
+      'follow-up check interrupted for %s/%s: %o',
+      workspace,
+      request.bead_id,
+      err
+    );
+    return {
+      applied: false,
+      conflict: false,
+      admission_reason: 'bd_snapshot_failed',
+      queue: store.snapshot(workspace)
+    };
+  } finally {
+    release();
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {ReturnType<typeof queueStore>} [store]
+ * @param {typeof admitBead} [check]
+ * @param {typeof readSpecAuthoringIssue} [readIssue]
+ */
+export async function recoverSubmittedPlacements(
+  workspace,
+  store = queueStore(),
+  check = admitBead,
+  readIssue = readSpecAuthoringIssue
+) {
+  for (const request of Object.values(
+    store.snapshot(workspace).followup_requests || {}
+  )) {
+    if (request.state === 'pending') {
+      await checkFollowup(workspace, request, true, store, check, readIssue);
+    }
   }
 }
 
@@ -105,16 +444,41 @@ async function admitBead(workspace_key, bead_id) {
  * @param {string} workspace_key
  * @param {string} bead_id
  * @param {AdmissionResult} admission
+ * @param {ReturnType<typeof queueStore>} [store]
  * @returns {import('./queue-store.js').QueueOpResult}
  */
-function settleAdmission(workspace_key, bead_id, admission) {
+function settleAdmission(
+  workspace_key,
+  bead_id,
+  admission,
+  store = queueStore()
+) {
   return admission.stale
-    ? queueStore().recordAdmission(workspace_key, {
+    ? store.recordAdmission(workspace_key, {
         bead_id,
         reason: 'spec_review_stale',
         stale: true
       })
-    : queueStore().clearAdmission(workspace_key, bead_id);
+    : store.clearAdmission(workspace_key, bead_id);
+}
+
+/**
+ * @param {FollowupRequest|undefined} prior
+ * @param {{expected_revision:number,lane?:string,index?:number}} input
+ */
+function sameSubmission(prior, input) {
+  if (
+    !prior ||
+    input.expected_revision !== prior.submitted_revision ||
+    (input.lane || 'parallel') !== prior.lane
+  ) {
+    return false;
+  }
+  const index =
+    input.index === undefined || input.index < 0
+      ? prior.lane_length
+      : Math.min(input.index, prior.lane_length);
+  return index === prior.index;
 }
 
 /**
@@ -127,11 +491,102 @@ function settleAdmission(workspace_key, bead_id, admission) {
  *
  * @param {string} workspace_key
  * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number }} input
+ * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
-export async function placeBeadInQueue(workspace_key, input) {
+export async function placeBeadInQueue(
+  workspace_key,
+  input,
+  submitted = false
+) {
   const { bead_id } = input;
-  const admission = await admitBead(workspace_key, bead_id);
+  if (submitted) {
+    const prior =
+      queueStore().snapshot(workspace_key).followup_requests[bead_id];
+    if (sameSubmission(prior, input)) {
+      return checkFollowup(workspace_key, prior, true);
+    }
+  }
+  const admission = await admitBead(workspace_key, bead_id, submitted);
+  if (submitted) {
+    const store = queueStore();
+    const queue = store.snapshot(workspace_key);
+    const prior = queue.followup_requests[bead_id];
+    const lane = input.lane || 'parallel';
+    if (sameSubmission(prior, input)) {
+      return checkFollowup(workspace_key, prior, true);
+    }
+    if (
+      prior?.state === 'pending' ||
+      input.expected_revision <= (queue.followup_invalid_through[bead_id] ?? -1)
+    ) {
+      return { applied: false, conflict: true, queue };
+    }
+    const evidence = placementEvidence(admission.issue);
+    let prior_attempt_ids;
+    if (admission.ok && evidence) {
+      try {
+        const source = store.readAttemptsForBead(
+          workspace_key,
+          evidence.source_id,
+          true
+        );
+        if (source.some(isImplementationSource)) {
+          prior_attempt_ids = store
+            .readAttemptsForBead(workspace_key, bead_id, true)
+            .map((attempt) => attempt.attempt_id);
+        }
+      } catch {
+        return {
+          applied: false,
+          conflict: false,
+          admission_reason: 'bd_snapshot_failed',
+          queue
+        };
+      }
+    }
+    if (evidence && prior_attempt_ids) {
+      if (
+        admission.issue?.status !== 'open' ||
+        Object.hasOwn(admission.issue.metadata || {}, 'awaiting_user')
+      ) {
+        return { applied: false, conflict: false, reason: 'rejected', queue };
+      }
+      const result = store.acceptFollowup(workspace_key, {
+        ...input,
+        ...evidence,
+        prior_attempt_ids,
+        lane,
+        blocks_edges: followupLaneEdges(
+          queue,
+          lane,
+          bead_id,
+          evidence.blockers,
+          admission.issue.dependents
+        )
+      });
+      if (!result.ok) {
+        return {
+          applied: false,
+          conflict: result.conflict,
+          queue: result.queue
+        };
+      }
+      const processing = checkFollowup(
+        workspace_key,
+        result.queue.followup_requests[bead_id],
+        false
+      );
+      fanout(workspace_key, result.queue);
+      const outcome = await processing;
+      if (outcome.applied) {
+        Promise.resolve(tickWorkerQueue(workspace_key)).catch((err) =>
+          log('tick after follow-up: %o', err)
+        );
+      }
+      return outcome;
+    }
+  }
   if (!admission.ok) {
     const reason = admission.reason || 'git_error';
     // Persist the refusal so the candidate badge renders it for EVERY client

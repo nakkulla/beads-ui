@@ -59,6 +59,33 @@ function seedCollections() {
   };
   const raw = {
     ...store.snapshot(WS),
+    revision: 3,
+    followup_requests: {
+      FOLLOWUP: {
+        bead_id: 'FOLLOWUP',
+        source_id: 'HELD',
+        digest: '0123456789ab',
+        lane: 'parallel',
+        index: 0,
+        lane_length: 0,
+        blockers: [],
+        prior_attempt_ids: [],
+        submitted_revision: 0,
+        accepted_revision: 1,
+        accepted_at: 1,
+        state: 'cancelled',
+        premises: JSON.stringify({
+          order: [],
+          before: null,
+          after: null,
+          lane_count: 1,
+          slots: 2,
+          occupancy: null,
+          edges: []
+        })
+      }
+    },
+    followup_invalid_through: { FOLLOWUP: 1 },
     queue: [{ bead_id: 'QUEUED', added_at: 1 }],
     serial_lanes: [{ id: 's1', entries: [{ bead_id: 'SERIAL', added_at: 1 }] }],
     pr_wait: [{ bead_id: 'MERGE', added_at: 1 }],

@@ -848,6 +848,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
 
 /**
  * @typedef {Object} BeadSnapshot
+ * @property {Record<string,any>} [placement_issue]
  * @property {boolean} ready - Runnable now.
  * @property {boolean} blocked - Blocked by unmet dependencies.
  * @property {string} repo - Target repo root.
@@ -980,6 +981,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * §4.3). Absent wiring reads as every account's credits off, so a Codex
  * switch then uses window headroom alone.
  * @property {string} [homeDir]
+ * @property {(workspace:string) => Promise<void>} [recoverSubmittedPlacements]
  * @property {() => Promise<string|null>} [resolveDotfilesRoot]
  * The dotfiles repository root, for the dispatch facts card (harness-reduction
  * spec D1). Optional and fail-quiet: an unwired resolver omits the
@@ -11810,6 +11812,9 @@ export function createScheduler(deps) {
     }
     reconciling.add(workspace);
     try {
+      if (deps.recoverSubmittedPlacements) {
+        await deps.recoverSubmittedPlacements(workspace);
+      }
       // The stalled-continuation sweep rides this pass (2026-10-01
       // stall-reconcile D6). What it re-arms runs off this pass, so a slow or
       // failing resume never holds up the dead-attempt reconciliation below.
@@ -28018,6 +28023,9 @@ export function createScheduler(deps) {
    * @returns {Promise<void>}
    */
   async function runPass(workspace) {
+    if (deps.recoverSubmittedPlacements) {
+      await deps.recoverSubmittedPlacements(workspace);
+    }
     await dispatchFailureResumes(workspace);
     let q = deps.store.snapshot(workspace);
     if (

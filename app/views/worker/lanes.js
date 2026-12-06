@@ -2519,6 +2519,7 @@ export function interactiveSessionClosingTemplate(views) {
  * 내렸다 (2026-10-01 stall-reconcile D8). 후보 카드와 출발 전 대기 행의 슬롯 1
  * `⏏ 내려옴` 칩과 그 팝업의 재료이고, 아니면 필드도 없다.
  * @property {string} [from_id] - Origin bead of a `discovered-from` edge.
+ * @property {{reason:string,cancellable:boolean}} [followup_placement]
  * @property {string} [worker_created_from] - Immutable Worker creation source.
  * @property {string} [worker_created_from_root_dir] - Confirmed source owner.
  * @property {number} [priority] - Bead 우선순위 0..4. 숫자가 아니면 배지를
@@ -5621,6 +5622,16 @@ export const SESSION_TOGGLE_HINT = '누르면 세션 레인 ↔ Worker 전환';
  * @returns {import('lit-html').TemplateResult}
  */
 export function candidateCard(item, place_menu = null, options = {}) {
+  const cancel_followup = item.followup_placement?.cancellable
+    ? html`<button
+        type="button"
+        class="op-btn worker-mini__rowops-remove"
+        data-action="queue-remove"
+        data-bead-id=${item.id}
+      >
+        배치 취소
+      </button>`
+    : '';
   const is_deferred = options.variant === 'deferred';
   const revive = is_deferred && options.revive === true;
   const head_discord = interactiveSessionDiscordTemplate(
@@ -5753,6 +5764,10 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })
+      : ''}${item.followup_placement
+      ? html`<div class="worker-card__reason">
+          ${item.followup_placement.reason}
+        </div>`
       : ''}${external.body}${deps_el}
     ${plan_el || route_el || from_el
       ? html`<div class="worker-chips worker-chips--coords">
@@ -5770,13 +5785,13 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? // 보류 변형에도 외부 대기 조작은 foot이다 (UI-l48z §4.3): 보류가 관찰을
         // 멈추지 않으므로 확인·중단·재개 출구가 카드에서 사라지면 안 된다.
         // `↺ 되살리기`는 그 뒤 슬롯 6이다 (UI-0d9i §3.5).
-        item.reason || external.badge || revive
+        item.reason || external.badge || revive || cancel_followup
         ? html`<div
             class="worker-card__foot${item.reason
               ? ''
               : ' worker-card__foot--actions-only'}"
           >
-            ${specAuthoringActionsTemplate(item)}${item.reason
+            ${cancel_followup}${specAuthoringActionsTemplate(item)}${item.reason
               ? html`<span class="worker-card__reason">${item.reason}</span>`
               : ''}${external.badge
               ? html`${external_session_el}${external.actions}`
@@ -5797,7 +5812,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
             ? ''
             : ' worker-card__foot--actions-only'}"
         >
-          ${specAuthoringActionsTemplate(item)}${menu_open
+          ${cancel_followup}${specAuthoringActionsTemplate(item)}${menu_open
             ? html`<div class="worker-card__place-menu">
                 ${placeMenuList(place_menu.lanes, item.id)}
                 <button

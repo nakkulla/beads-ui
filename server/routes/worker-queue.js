@@ -257,12 +257,16 @@ export async function workerQueuePlaceHandler(req, res) {
     res.status(400).json({ ok: false, error: 'bad_request' });
     return;
   }
-  const outcome = await placeBeadInQueue(workspace_key, {
-    bead_id: body.bead_id,
-    lane: body.lane,
-    index: body.index,
-    expected_revision: body.expected_revision
-  });
+  const outcome = await placeBeadInQueue(
+    workspace_key,
+    {
+      bead_id: body.bead_id,
+      lane: body.lane,
+      index: body.index,
+      expected_revision: body.expected_revision
+    },
+    true
+  );
   res.set('Cache-Control', 'no-store');
   if (typeof outcome.admission_reason === 'string') {
     res.status(200).json({

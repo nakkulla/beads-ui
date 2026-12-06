@@ -608,9 +608,10 @@ export function createLiveBd(config) {
     readyBeadIds: readReadyBeadIds,
     /**
      * @param {string} bead_id
+     * @param {boolean} [include_issue]
      * @returns {Promise<BeadSnapshot>}
      */
-    async snapshotBead(bead_id) {
+    async snapshotBead(bead_id, include_issue = false) {
       const shown = await runJson('show', ['show', bead_id, '--json'], {
         cwd,
         expected_id: bead_id
@@ -705,6 +706,7 @@ export function createLiveBd(config) {
 
       return {
         ready,
+        ...(include_issue ? { placement_issue: issue } : {}),
         blocked,
         repo: config.repo,
         target_base: resolved.ok ? resolved.base : '',
@@ -1149,16 +1151,20 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     },
     /**
      * @param {string} bead_id
+     * @param {boolean} [include_issue]
      * @returns {Promise<import('./admission.js').AdmissionResult>}
      */
-    async check(bead_id) {
+    async check(bead_id, include_issue = false) {
       let snap;
       try {
-        snap = await bd.snapshotBead(bead_id);
+        snap = await bd.snapshotBead(bead_id, include_issue);
       } catch {
         return { ok: false, reason: 'git_error' };
       }
-      return this.validate(snap);
+      const result = await this.validate(snap);
+      return include_issue
+        ? { ...result, issue: snap.placement_issue }
+        : result;
     }
   };
   const recoveryArchive = options.recoveryArchive || createRecoveryArchive();
@@ -1411,6 +1417,24 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   let providerHealth = null;
 
   const scheduler = createScheduler({
+    async recoverSubmittedPlacements(workspace) {
+      const requests = runtime.queueStore.snapshot(workspace).followup_requests;
+      if (
+        !Object.values(requests || {}).some(
+          (request) => request.state === 'pending'
+        )
+      ) {
+        return;
+      }
+      // Queue placement imports the WS handlers, which consume this attachment.
+      const { recoverSubmittedPlacements } = await import('./queue-place.js');
+      await recoverSubmittedPlacements(
+        workspace,
+        runtime.queueStore,
+        (_workspace, id) => admission.check(id, true),
+        (_workspace, id) => bd.readIssue(id)
+      );
+    },
     store: runtime.queueStore,
     workspace: workspace_root,
     resolveForeignSessionAccounts: async (root, bead_id, runner) =>
@@ -3728,9 +3752,14 @@ subscribeAccountSwitched(() => followWorkerActiveAccounts());
  *
  * @param {string} workspace_root
  * @param {string} bead_id
+ * @param {boolean} [include_issue]
  * @returns {Promise<import('./admission.js').AdmissionResult>}
  */
-async function checkUnattachedWorkerAdmission(workspace_root, bead_id) {
+async function checkUnattachedWorkerAdmission(
+  workspace_root,
+  bead_id,
+  include_issue = false
+) {
   const shown = await runBdJsonProjected('show', ['show', bead_id, '--json'], {
     cwd: keyFor(workspace_root),
     expected_id: bead_id
@@ -3738,7 +3767,12 @@ async function checkUnattachedWorkerAdmission(workspace_root, bead_id) {
   if (!shown || shown.ok !== true) {
     return { ok: false, reason: 'bd_snapshot_failed' };
   }
-  return { ok: true };
+  return {
+    ok: true,
+    ...(include_issue
+      ? { issue: /** @type {Record<string,any>} */ (shown.data) }
+      : {})
+  };
 }
 
 /** @type {typeof checkUnattachedWorkerAdmission} */
@@ -3751,14 +3785,19 @@ let unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
  *
  * @param {string} workspace_root
  * @param {string} bead_id
+ * @param {boolean} [include_issue]
  * @returns {Promise<import('./admission.js').AdmissionResult>}
  */
-export async function checkWorkerQueueAdmission(workspace_root, bead_id) {
+export async function checkWorkerQueueAdmission(
+  workspace_root,
+  bead_id,
+  include_issue = false
+) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att || !att.admission) {
-    return unattachedAdmissionCheck(workspace_root, bead_id);
+    return unattachedAdmissionCheck(workspace_root, bead_id, include_issue);
   }
-  return att.admission.check(bead_id);
+  return att.admission.check(bead_id, include_issue);
 }
 
 /**

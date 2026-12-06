@@ -17,7 +17,7 @@ function queueStore() {
 
 /**
  * @param {string} workspace_key
- * @param {{ bead_id: string, expected_revision: number }} input
+ * @param {{ bead_id: string, expected_revision: number, followup_state?:'held' }} input
  * @returns {import('./queue-store.js').QueueOpResult}
  */
 export function removeBeadFromQueue(workspace_key, input) {

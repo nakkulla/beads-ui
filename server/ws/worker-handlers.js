@@ -134,6 +134,10 @@ import {
 } from '../worker/foreign-blocker-status.js';
 import { HERMES_POLL_MS, readHermesSession } from '../worker/hermes-session.js';
 import { hubAttemptDirectory, readHubRecord } from '../worker/hub-attempt.js';
+import {
+  isImplementationSource,
+  latestImplementationSources
+} from '../worker/implementation-attempt.js';
 import { observationVerifyPolicy } from '../worker/merge-candidates.js';
 import {
   evaluateMergeGate,
@@ -2457,6 +2461,97 @@ function runnableRows(workspace_key, queue) {
 }
 
 /**
+ * @param {string} workspace
+ * @param {Record<string,any>} queue
+ */
+function followupPlacementStatus(workspace, queue) {
+  /** @type {Record<string,{reason:string,cancellable:boolean}>} */
+  const result = {};
+  let snapshot;
+  try {
+    snapshot = peekWorkspaceSnapshot(workspace);
+  } catch (err) {
+    log('follow-up provenance unavailable for %s: %o', workspace, err);
+    return result;
+  }
+  if (!snapshot?.edges_in) {
+    return result;
+  }
+  const occupied = new Set([
+    ...laneMemberIds(queue, true),
+    ...(queue.done || []).map((/** @type {any} */ row) => row.bead_id)
+  ]);
+  const parents = latestImplementationSources(queue.attempts || {});
+  const messages = {
+    pending: '후속 배치 확인 중',
+    changed: '후속 미배치 · 자리 재확인 필요',
+    held: '후속 배치 보류',
+    cancelled: '후속 배치 취소됨',
+    missing: '후속 미배치 · 배치 요청 미확인'
+  };
+  for (const [source_id, edges] of snapshot.edges_in) {
+    for (const edge of edges) {
+      const id = edge.issue_id;
+      if (edge.type !== 'discovered-from' || occupied.has(id)) {
+        continue;
+      }
+      const issue = /** @type {Record<string,any>|undefined} */ (
+        snapshot.id_index.get(id)
+      );
+      if (
+        !issue ||
+        !['open', 'deferred'].includes(issue.status) ||
+        issue.metadata?.route !== 'quick_fix'
+      ) {
+        continue;
+      }
+      const request = queue.followup_requests?.[id];
+      if (!request && Object.hasOwn(queue.followup_invalid_through || {}, id)) {
+        continue;
+      }
+      if (
+        request &&
+        (request.source_id !== source_id || request.state === 'consumed')
+      ) {
+        continue;
+      }
+      if (!parents.has(source_id)) {
+        parents.set(
+          source_id,
+          transferredAttemptsFor(workspace, source_id)
+            .filter(isImplementationSource)
+            .at(-1)
+        );
+      }
+      const parent = parents.get(source_id);
+      if (
+        !parent ||
+        ![
+          'stopped',
+          'orphaned',
+          'failed',
+          'paused',
+          'parked',
+          'waiting',
+          'retry_wait'
+        ].includes(parent.status)
+      ) {
+        continue;
+      }
+      const held =
+        issue.status === 'deferred' ||
+        Object.hasOwn(issue.metadata, 'awaiting_user');
+      const state = held ? 'held' : request?.state || 'missing';
+      const reason = messages[/** @type {keyof typeof messages} */ (state)];
+      if (reason) {
+        result[id] = { reason, cancellable: request?.state === 'pending' };
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * The four partial lane decorations (`titlesFor` · `timesFor` · `labelsFor` ·
  * `blockedByFor`) share one id set: `queue` ∪ `pr_wait` ∪ `done` ∪ the serial
  * lanes ∪ the 실행중 레인 beads (UI-anna §3.2). The running lane is in the set
@@ -3868,6 +3963,12 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  delete public_queue.followup_requests;
+  delete public_queue.followup_invalid_through;
+  const followup_status = followupPlacementStatus(workspace_key, overlaid);
+  if (Object.keys(followup_status).length > 0) {
+    public_queue.followup_status = followup_status;
+  }
   const launcher = getWorkerRuntime().interactiveLauncher;
   const threads = launcher?.readBridgeThreads();
   /** @type {boolean|null} */
@@ -7840,11 +7941,12 @@ function prepareDeferQueue(key, bead_id, status) {
     ...q.queue,
     ...q.serial_lanes.flatMap((lane) => lane.entries)
   ].some((entry) => entry.bead_id === bead_id);
-  if (!placed) {
+  if (!placed && q.followup_requests?.[bead_id]?.state !== 'pending') {
     return null;
   }
   const removed = removeBeadFromQueue(key, {
     bead_id,
+    followup_state: 'held',
     expected_revision: q.revision
   });
   return removed.ok ? null : 'queue_withdraw_failed';
