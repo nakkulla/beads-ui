@@ -9814,6 +9814,120 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Replace the waiting lanes in one exact-revision write.
+     *
+     * @param {string} workspace
+     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[]}} input
+     */
+    replan(workspace, input) {
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        const { layout, pins, added } = input;
+        const ids = Object.values(layout).flat();
+        const unique = new Set(ids);
+        /** @type {Map<string,QueueEntry>} */
+        const existing = new Map();
+        /** @type {Map<string,string>} */
+        const source_lane = new Map();
+        const lanes = [
+          { id: 'parallel', entries: next.queue },
+          ...next.serial_lanes
+        ];
+        const active = activeBeadIds(next);
+        const facts = laneHoldFacts(next);
+        for (const attempt of Object.values(next.attempts)) {
+          if (
+            isImplementationAttempt(attempt) &&
+            attemptHoldsSerialLane(attempt, facts)
+          ) {
+            active.add(attempt.bead_id);
+          }
+        }
+        if (
+          unique.size !== ids.length ||
+          Object.keys(layout).some(
+            (lane) => lane !== 'parallel' && !/^s[1-5]$/.test(lane)
+          )
+        ) {
+          return false;
+        }
+        for (const lane of lanes) {
+          if (!Array.isArray(layout[lane.id])) {
+            return false;
+          }
+          for (const [index, row] of lane.entries.entries()) {
+            const id = row.bead_id;
+            existing.set(id, row);
+            source_lane.set(id, lane.id);
+            if (
+              !unique.has(id) ||
+              (active.has(id) && layout[lane.id][index] !== id)
+            ) {
+              return false;
+            }
+          }
+        }
+        for (const [id, pin] of Object.entries(pins)) {
+          if (
+            waitingLaneEntries(next, pin.lane)?.[pin.index]?.bead_id !== id ||
+            layout[pin.lane]?.[pin.index] !== id
+          ) {
+            return false;
+          }
+        }
+        const additions = new Set(added);
+        if (
+          ids.some(
+            (id) => !existing.has(id) && (!additions.has(id) || active.has(id))
+          ) ||
+          added.some((id) => !unique.has(id) || existing.has(id))
+        ) {
+          return false;
+        }
+        const count = Math.max(
+          next.serial_lane_count,
+          ...Object.keys(layout)
+            .filter((id) => id !== 'parallel')
+            .map((id) => Number(id.slice(1)))
+        );
+        for (const id of added) {
+          removeFromLanes(next, id);
+          if (input.stale?.includes(id)) {
+            next.admission[id] = {
+              reason: 'spec_review_stale',
+              stale: true,
+              at: now()
+            };
+          } else {
+            delete next.admission[id];
+          }
+        }
+        while (next.serial_lanes.length < count) {
+          next.serial_lanes.push({
+            id: 's' + (next.serial_lanes.length + 1),
+            entries: []
+          });
+        }
+        next.serial_lane_count = count;
+        for (const [lane, order] of Object.entries(layout)) {
+          const entries = order.map(
+            (id) => existing.get(id) || makeQueueEntry(id, now())
+          );
+          for (const id of order) {
+            if (!active.has(id) && lane !== source_lane.get(id)) {
+              rebindLineageLane(next, id, lane === 'parallel' ? null : lane);
+            }
+          }
+          if (lane === 'parallel') {
+            next.queue = entries;
+          } else {
+            next.serial_lanes[Number(lane.slice(1)) - 1].entries = entries;
+          }
+        }
+        return true;
+      });
+    },
+
+    /**
      * Reorder a bead within one waiting lane. CAS-guarded. A bead absent from
      * the named lane is REJECTED — cross-lane moves go through {@link place}.
      *

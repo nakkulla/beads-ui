@@ -25,8 +25,13 @@ import { stateRootDir } from '../worker/state-paths.js';
 import { createCallLog } from './call-log.js';
 import { createJevClient } from './jev-client.js';
 import { issueMaterial, pairState } from './material.js';
-import { createPairCache, pairCacheKey } from './pair-cache.js';
-import { BATCH_DELAY_MS, CONCURRENCY, FAILURE_BACKOFF_MS } from './question.js';
+import { createPairCache, foundationKey, pairCacheKey } from './pair-cache.js';
+import {
+  ADOPT_CONFIDENCE,
+  BATCH_DELAY_MS,
+  CONCURRENCY,
+  FAILURE_BACKOFF_MS
+} from './question.js';
 import { placementRelations } from './relations.js';
 import { createSpecSectionCache } from './spec-sections.js';
 
@@ -103,6 +108,7 @@ export function scopeDirectoryTest(root) {
 /**
  * @typedef {Object} ProjectInput
  * @property {string[]} candidates - Placeable candidate ids, display order.
+ * @property {string[]} [waiting] - Movable waiting rows.
  * @property {string[]} members - Waiting entries and lane-occupying lineages.
  * @property {Record<string, string[]>} blocked_by
  * @property {Record<string, string[]>} scopes
@@ -113,6 +119,7 @@ export function scopeDirectoryTest(root) {
 
 /**
  * @typedef {Object} WorkspaceState
+ * @property {string[]} foundation_ids
  * @property {string[]} candidates
  * @property {Map<string, IssueMaterial>} materials
  * @property {Array<{ a: string, b: string, overlap?: string[] }>} pairs
@@ -121,6 +128,9 @@ export function scopeDirectoryTest(root) {
 
 /**
  * @typedef {Object} Job
+ * @property {'append'|'replan'|'snapshot'} [scope]
+ * @property {boolean} [foundation]
+ * @property {number} [generation]
  * @property {string} workspace
  * @property {string} key
  * @property {string} a
@@ -150,6 +160,14 @@ export function createPlacementService(options) {
 
   /** @type {Map<string, WorkspaceState>} */
   const workspaces = new Map();
+  /** @type {Map<string,Set<string>>} */
+  const requested_waiting = new Map();
+  /** @type {Map<string,ProjectInput>} */
+  const latest_inputs = new Map();
+  /** @type {Map<string,Set<string>>} */
+  const requested_foundation = new Map();
+  /** @type {Map<string,number>} */
+  const generations = new Map();
   /**
    * Material memo by workspace and id: a row object and a spec value that did
    * not change since the last projection reuse the same text and digest.
@@ -224,12 +242,18 @@ export function createPlacementService(options) {
    *
    * @param {string} workspace
    * @param {number|null} at
+   * @param {Job['scope']} [scope]
    */
-  function scheduleRecheck(workspace, at) {
+  function scheduleRecheck(
+    workspace,
+    at,
+    scope = /** @type {NonNullable<Job['scope']>} */ ('snapshot')
+  ) {
     if (at === null) {
       return;
     }
-    const existing = recheck_timers.get(workspace);
+    const timer_key = JSON.stringify([workspace, scope]);
+    const existing = recheck_timers.get(timer_key);
     if (existing && existing.at <= at) {
       return;
     }
@@ -238,13 +262,13 @@ export function createPlacementService(options) {
     }
     const timer = setTimeout(
       () => {
-        recheck_timers.delete(workspace);
-        void fire(workspace);
+        recheck_timers.delete(timer_key);
+        void fire(workspace, scope);
       },
       Math.max(0, at - now())
     );
     timer.unref?.();
-    recheck_timers.set(workspace, { at, timer });
+    recheck_timers.set(timer_key, { at, timer });
   }
 
   /**
@@ -267,8 +291,9 @@ export function createPlacementService(options) {
    * Queue the uncached pairs of a workspace's latest projection.
    *
    * @param {string} workspace
+   * @param {'append'|'replan'|'snapshot'} [scope]
    */
-  async function fire(workspace) {
+  async function fire(workspace, scope = 'snapshot') {
     const state = workspaces.get(workspace);
     if (!state) {
       return;
@@ -278,6 +303,13 @@ export function createPlacementService(options) {
     /** @type {number|null} */
     let next_retry = null;
     for (const { a, b, overlap } of state.pairs) {
+      if (
+        scope !== 'replan' &&
+        !state.candidates.includes(a) &&
+        !state.candidates.includes(b)
+      ) {
+        continue;
+      }
       const material_a = state.materials.get(a);
       const material_b = state.materials.get(b);
       if (!material_a || !material_b) {
@@ -309,18 +341,47 @@ export function createPlacementService(options) {
         overlap: overlap || []
       });
     }
-    scheduleRecheck(workspace, next_retry);
+    for (const a of state.foundation_ids) {
+      if (
+        scope === 'snapshot' ||
+        (scope === 'append' && !state.candidates.includes(a))
+      ) {
+        continue;
+      }
+      const material_a = state.materials.get(a);
+      if (!material_a) {
+        continue;
+      }
+      const key = foundationKey(a, material_a.digest);
+      const failure = activeFailure(key);
+      if (failure) {
+        const at = failure.at + FAILURE_BACKOFF_MS;
+        next_retry = next_retry === null ? at : Math.min(next_retry, at);
+      } else if (!outstanding.has(key) && !pairCache.getFoundation(key)) {
+        jobs.push({
+          foundation: true,
+          workspace,
+          key,
+          a,
+          b: a,
+          material_a,
+          material_b: material_a,
+          overlap: []
+        });
+      }
+    }
+    scheduleRecheck(workspace, next_retry, scope);
     if (jobs.length === 0) {
       return;
     }
     if (client.keys.state() === 'missing') {
-      scheduleRecheck(workspace, client.keys.recheckAt());
+      scheduleRecheck(workspace, client.keys.recheckAt(), scope);
       return;
     }
     if (client.keys.state() !== 'present') {
       const key = await client.keys.get();
       if (key === null) {
-        scheduleRecheck(workspace, client.keys.recheckAt());
+        scheduleRecheck(workspace, client.keys.recheckAt(), scope);
         announce(workspace);
         return;
       }
@@ -334,6 +395,8 @@ export function createPlacementService(options) {
         workspace,
         (outstanding_by_workspace.get(workspace) || 0) + 1
       );
+      job.scope = scope;
+      job.generation = generations.get(job.key) || 0;
       queue.push(job);
     }
     announce(workspace);
@@ -353,6 +416,9 @@ export function createPlacementService(options) {
         } else {
           outstanding_by_workspace.delete(job.workspace);
         }
+        if (job.generation !== (generations.get(job.key) || 0)) {
+          void fire(job.workspace, job.scope);
+        }
         scheduleAnnounce(job.workspace);
         pump();
       });
@@ -371,6 +437,23 @@ export function createPlacementService(options) {
    */
   async function run(job) {
     const started = now();
+    if (job.foundation) {
+      const result = await client.foundation(job.material_a.text).catch(() => ({
+        ok: /** @type {const} */ (false),
+        reason: 'connection_failed'
+      }));
+      if (job.generation !== (generations.get(job.key) || 0)) {
+        return;
+      }
+      if (result.ok) {
+        pairCache.setFoundation(job.key, result);
+        failures.delete(job.key);
+      } else {
+        failures.set(job.key, { reason: result.reason, at: now() });
+        scheduleRecheck(job.workspace, now() + FAILURE_BACKOFF_MS, job.scope);
+      }
+      return;
+    }
     /** @type {import('./jev-client.js').JevResult} */
     let result;
     try {
@@ -385,6 +468,9 @@ export function createPlacementService(options) {
       );
     } catch {
       result = { ok: false, reason: 'connection_failed' };
+    }
+    if (job.generation !== (generations.get(job.key) || 0)) {
+      return;
     }
     const ended = now();
     if (result.ok) {
@@ -404,7 +490,7 @@ export function createPlacementService(options) {
       );
     } else {
       failures.set(job.key, { reason: result.reason, at: ended });
-      scheduleRecheck(job.workspace, ended + FAILURE_BACKOFF_MS);
+      scheduleRecheck(job.workspace, ended + FAILURE_BACKOFF_MS, job.scope);
     }
     void callLog.append({
       at: new Date(ended).toISOString(),
@@ -466,6 +552,7 @@ export function createPlacementService(options) {
      * @returns {PlacementWire}
      */
     project(workspace, input, mode) {
+      latest_inputs.set(workspace, input);
       /** @type {Map<string, IssueMaterial>} */
       const materials = new Map();
       /** @type {Record<string, string|null>} */
@@ -491,10 +578,20 @@ export function createPlacementService(options) {
           }
         }
       }
+      const waiting = (input.waiting || input.members).filter((id) =>
+        requested_waiting.get(workspace)?.has(id)
+      );
+      const foundation_ids = [...ids].filter((id) =>
+        requested_foundation.get(workspace)?.has(id)
+      );
+      const blocked_by = { ...input.blocked_by };
+      for (const { blocker, blockee } of input.lane_edges) {
+        blocked_by[blockee] = [...(blocked_by[blockee] || []), blocker];
+      }
       const out = placementRelations({
-        candidates: input.candidates,
+        candidates: [...new Set([...input.candidates, ...waiting])],
         members: input.members,
-        blocked_by: input.blocked_by,
+        blocked_by,
         scopes: input.scopes,
         lane_edges: input.lane_edges,
         digests,
@@ -530,6 +627,7 @@ export function createPlacementService(options) {
           .join('\n');
         const previous = workspaces.get(workspace);
         workspaces.set(workspace, {
+          foundation_ids,
           candidates: [...input.candidates],
           materials,
           pairs: out.jev_pairs,
@@ -549,8 +647,30 @@ export function createPlacementService(options) {
         }
       }
       return {
+        placement_priority: Object.fromEntries(
+          [...ids].flatMap((id) => {
+            const level = input.rows?.get(id)?.priority;
+            return typeof level === 'number' ? [[id, level]] : [];
+          })
+        ),
         placement_relations: out.relations,
-        placement_status: out.status,
+        placement_status: Object.fromEntries(
+          input.candidates.map((id) => [id, out.status[id]])
+        ),
+        placement_waiting_status: Object.fromEntries(
+          waiting.map((id) => [id, out.status[id]])
+        ),
+        placement_foundation: [...materials]
+          .filter(([id, material]) => {
+            const entry = pairCache.getFoundation(
+              foundationKey(id, material.digest)
+            );
+            return (
+              entry?.choice === 'provides_foundation' &&
+              entry.confidence >= ADOPT_CONFIDENCE
+            );
+          })
+          .map(([id]) => id),
         placement_progress: out.progress
       };
     },
@@ -564,23 +684,52 @@ export function createPlacementService(options) {
      * @returns {Promise<{ cleared: number }>}
      */
     async rejudge(workspace) {
-      const state = workspaces.get(workspace);
-      if (!state) {
+      return this.preview(workspace, 'append', true);
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {'append'|'replan'} mode
+     * @param {boolean} [refresh]
+     */
+    async preview(workspace, mode, refresh = false) {
+      const input = latest_inputs.get(workspace);
+      if (!input) {
         return { cleared: 0 };
       }
-      const ids = new Set(state.candidates);
-      const cleared = pairCache.deleteInvolving(ids);
-      for (const { a, b } of state.pairs) {
-        const material_a = state.materials.get(a);
-        const material_b = state.materials.get(b);
-        if (material_a && material_b && (ids.has(a) || ids.has(b))) {
-          failures.delete(
-            pairCacheKey(a, b, material_a.digest, material_b.digest)
-          );
+      const waiting = mode === 'replan' ? input.waiting || input.members : [];
+      const ids = new Set([...input.candidates, ...waiting]);
+      if (mode === 'replan') {
+        requested_waiting.set(workspace, new Set(waiting));
+      }
+      requested_foundation.set(workspace, ids);
+      this.project(workspace, input, { observe: true });
+      const current = /** @type {WorkspaceState} */ (workspaces.get(workspace));
+      let cleared = 0;
+      if (refresh) {
+        const keys = current.foundation_ids.flatMap((id) => {
+          const m = current.materials.get(id);
+          return m ? [foundationKey(id, m.digest)] : [];
+        });
+        for (const { a, b } of current.pairs) {
+          const material_a = current.materials.get(a);
+          const material_b = current.materials.get(b);
+          if (material_a && material_b && (ids.has(a) || ids.has(b))) {
+            keys.push(pairCacheKey(a, b, material_a.digest, material_b.digest));
+          }
+        }
+        for (const key of keys) {
+          if (pairCache.forget(key)) {
+            cleared++;
+          }
+          failures.delete(key);
+          if (outstanding.has(key)) {
+            generations.set(key, (generations.get(key) || 0) + 1);
+          }
         }
       }
       announce(workspace);
-      await fire(workspace);
+      await fire(workspace, mode);
       return { cleared };
     },
 

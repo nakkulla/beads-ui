@@ -30,10 +30,12 @@ import { resolveSpecEvidence } from '../../../server/spec-id.js';
 import { WORKFLOW_ROUTES } from '../../../server/worker/routes.js';
 import {
   placementSendNotice,
-  sendPlacementBatch
+  sendPlacementBatch,
+  sendReplan
 } from '../../utils/placement/apply.js';
 import {
   computePlacement,
+  movablePositions,
   serialLaneNumber
 } from '../../utils/placement/compute.js';
 import {
@@ -640,7 +642,7 @@ export function bundleStepText(step, lane) {
  * @returns {string}
  */
 export function outsideLineText(line) {
-  return `${line.other}(후보)와 부딪힘 — 함께 넣으려면 전체 배치안`;
+  return `${line.other}(후보)와 부딪힘 — 함께 넣으려면 남은 후보 이어 배치`;
 }
 
 /**
@@ -785,6 +787,57 @@ export function placementRecompute(order) {
  * candidate display order (unknown ids last, by id).
  */
 
+export const PLACEMENT_LABELS = {
+  append: '남은 후보 이어 배치',
+  replan: '대기열 전체 재배치',
+  refresh: '판정 새로고침'
+};
+
+/** @param {PlacementPlan} plan */
+export function placementApplyCount(plan) {
+  return plan.blocked || plan.awaiting_judgments ? 0 : plan.order.length;
+}
+
+/** @param {any} queue */
+export function hasReplanRows(queue) {
+  return (
+    Object.keys(movablePositions(queue)).length > 0 ||
+    recommendableIds(queue).length > 0
+  );
+}
+
+/** @param {any} transport
+ * @param {string} root_dir
+ * @param {'append'|'replan'} mode
+ * @param {any} queue
+ * @param {(queue:any)=>void} adopt
+ * @param {(message:string)=>void} report
+ */
+export function requestPlacementPreview(
+  transport,
+  root_dir,
+  mode,
+  queue,
+  adopt,
+  report
+) {
+  if (!transport || !queue || !Object.hasOwn(queue, 'placement_foundation')) {
+    return;
+  }
+  void Promise.resolve(
+    transport('worker-placement-preview', {
+      ...(root_dir ? { root_dir } : {}),
+      mode
+    })
+  )
+    .then((/** @type {any} */ reply) => {
+      if (reply?.queue) {
+        adopt(reply.queue);
+      }
+    })
+    .catch(() => report('배치 판정을 요청하지 못했습니다'));
+}
+
 /**
  * The full plan of one snapshot: every recommendable candidate (`ready`,
  * `fixed_only`, `no_counterpart`) starts checked — warnings and low-confidence rows included,
@@ -798,21 +851,50 @@ export function placementRecompute(order) {
  * @param {PlacementOrder} order - That repository's candidate order material
  * (`placementOrderOf`); the rows keep the display order alone.
  * @param {ReadonlyMap<string, boolean>} checks - The reader's checkbox changes.
+ * @param {'append'|'replan'} [mode]
  * @returns {FullPlacementPlan}
  */
-export function fullPlacementPlan(queue, order, checks) {
+export function fullPlacementPlan(queue, order, checks, mode = 'append') {
   const raw_status = objectOf(queue).placement_status;
   /** @type {Record<string, PlacementStatus>} */
   const status = raw_status && typeof raw_status === 'object' ? raw_status : {};
-  const recompute = placementRecompute(order);
-  /** @param {string[]} chosen */
-  const planOn = (chosen) => recompute(queue, chosen);
-  const ready = recommendableIds(queue);
-  const checked = new Set(
-    ready.filter((id) => !checks.has(id) || checks.get(id) === true)
-  );
+  const waiting = mode === 'replan' ? movablePositions(queue) : {};
+  const ready = [
+    ...new Set([...recommendableIds(queue), ...Object.keys(waiting)])
+  ];
+  const checked = new Set(ready.filter((id) => checks.get(id) !== false));
+  /** @param {string[]} ids */
+  const planOn = (ids) => {
+    const chosen = ids.filter((id) => !Object.hasOwn(waiting, id));
+    const pins = Object.fromEntries(
+      Object.entries(waiting).filter(([id]) => !ids.includes(id))
+    );
+    const plan = computePlacement({
+      queue,
+      mode,
+      pins,
+      chosen,
+      relations: queue?.placement_relations,
+      ...order
+    });
+    plan.unchecked = Object.keys(status).filter(
+      (id) => checks.get(id) === false
+    );
+    if (
+      mode === 'replan' &&
+      Object.keys(waiting).some(
+        (id) =>
+          !isRecommendableState(queue?.placement_waiting_status?.[id]?.state)
+      )
+    ) {
+      plan.awaiting_judgments = true;
+    }
+    return plan;
+  };
   const display_order = order.display_order;
-  const rows = Object.keys(status).sort((a, b) => {
+  const rows = [
+    ...new Set([...Object.keys(status), ...Object.keys(waiting)])
+  ].sort((a, b) => {
     const ra = display_order.indexOf(a);
     const rb = display_order.indexOf(b);
     if (ra !== rb) {
@@ -820,10 +902,14 @@ export function fullPlacementPlan(queue, order, checks) {
     }
     return a < b ? -1 : 1;
   });
+  const plan = planOn([...checked]);
   return {
-    status,
-    plan: planOn([...checked]),
-    base: planOn(ready),
+    status: {
+      ...status,
+      ...(mode === 'replan' ? queue?.placement_waiting_status : {})
+    },
+    plan,
+    base: checked.size === ready.length ? plan : planOn(ready),
     ready,
     checked,
     rows
@@ -941,12 +1027,45 @@ export function placementPlanLines(material, view) {
     .filter((id) => !carded.has(id) && plan.by_id[id])
     .map((id) => plan.by_id[id]);
   const fresh_ids = new Set(fresh.map((item) => item.id));
-  const left = rows.filter((id) => !carded.has(id) && !fresh_ids.has(id));
+  const left = rows.filter(
+    (id) =>
+      !carded.has(id) &&
+      !fresh_ids.has(id) &&
+      !(plan.mode === 'replan' && plan.pins?.[id])
+  );
   const growth = laneGrowthText(plan);
-  if (!growth && fresh.length === 0 && left.length === 0 && !view.notice) {
+  const conflicts = plan.excluded || [];
+  const retained = plan.retained || [];
+  if (
+    !plan.blocked &&
+    !plan.awaiting_judgments &&
+    !retained.length &&
+    !conflicts.length &&
+    !growth &&
+    fresh.length === 0 &&
+    left.length === 0 &&
+    !view.notice
+  ) {
     return '';
   }
-  return html`${growth || fresh.length > 0
+  return html`${conflicts.map(
+    (item) =>
+      html`<div class="worker-plan__warn">
+        ${item.id} · ${item.other} — ${item.reason}
+      </div>`
+  )}
+  ${retained.map(
+    (item) =>
+      html`<div class="worker-plan__warn">
+        ${item.id} · 현재 위치 유지 · ${item.other} — ${item.reason}
+      </div>`
+  )}
+  ${plan.awaiting_judgments
+    ? html`<div class="worker-plan__notice">
+        대기 항목의 판정 결과를 확인해야 적용할 수 있습니다
+      </div>`
+    : ''}
+  ${growth || fresh.length > 0
     ? html`<div class="worker-plan__group worker-plan__growth-group">
         ${growth
           ? html`<div class="worker-plan__notice worker-plan__growth">
@@ -983,7 +1102,11 @@ export function placementPlanLines(material, view) {
               checked: ready && checked.has(id),
               ready,
               state: ready ? '' : recommendButtonState(status[id]).title,
-              position: '',
+              position:
+                (
+                  plan.excluded?.find((row) => row.id === id) ||
+                  base.excluded?.find((row) => row.id === id)
+                )?.other || '',
               warnings: explained ? explained.warnings : []
             },
             view
@@ -1175,6 +1298,40 @@ export function interleavePreview(rows, lane, plan, titleOf, include = null) {
         .map((step) => step.id)
     )
   );
+  if (plan?.mode === 'replan') {
+    const by_id = new Map(rows.map((row) => [row.id, row.template]));
+    const layout = plan.layout[lane] || [];
+    return [
+      ...layout.flatMap((id) => {
+        const preview = previews.get(id);
+        if (preview) {
+          return [preview];
+        }
+        const row = by_id.get(id);
+        if (!row) {
+          return [];
+        }
+        return [
+          include &&
+          (plan.user_pins?.[id] ||
+            plan.retained?.some((item) => item.id === id))
+            ? html`<div>
+                ${includeBoxTemplate(
+                  id,
+                  !plan.user_pins?.[id],
+                  include.busy,
+                  include.root_dir
+                )}
+                고정 ${row}
+              </div>`
+            : row
+        ];
+      }),
+      ...rows
+        .filter((row) => !Object.values(plan.layout).flat().includes(row.id))
+        .map((row) => row.template)
+    ];
+  }
   if (!plan || previews.size === 0) {
     return rows.map((row) => row.template);
   }
@@ -1305,6 +1462,10 @@ export function createPlacementPreview(options) {
   /** @type {string|null} */
   let open_id = null;
   let full_open = false;
+  /** @type {'append'|'replan'} */
+  let mode = 'append';
+  /** @type {PlacementPlan|null} */
+  let displayed = null;
   /** @type {Map<string, boolean>} */
   const checks = new Map();
   /** @type {{ id: string, text: string }|null} */
@@ -1349,7 +1510,7 @@ export function createPlacementPreview(options) {
    * @returns {FullPlacementPlan}
    */
   function fullPlanOn(queue) {
-    return fullPlacementPlan(queue, orderNow(), checks);
+    return fullPlacementPlan(queue, orderNow(), checks, mode);
   }
 
   /**
@@ -1366,7 +1527,7 @@ export function createPlacementPreview(options) {
       return null;
     }
     const plan = planOn(getQueue(), [open_id]);
-    return plan.by_id[open_id] ? plan : null;
+    return plan;
   }
 
   /**
@@ -1431,28 +1592,41 @@ export function createPlacementPreview(options) {
     // Frozen at the click like the monitor's: the shown order material is
     // what every reply recomputes with (UI-unf5 §3.8).
     const order = orderNow();
-    const shown = fullPlacementPlan(queue, order, checks).plan.order;
-    if (!transport || shown.length === 0 || busy) {
+    const plan = displayed || fullPlanOn(queue).plan;
+    const shown = plan.order;
+    if (!transport || placementApplyCount(plan) === 0 || busy) {
       return;
     }
     busy = true;
     plan_notice = null;
     requestRender();
     const root_dir = rootDir();
-    const result = await sendPlacementBatch({
-      transport,
-      root_dir,
-      shown,
-      queue,
-      recompute: placementRecompute(order),
-      adopt: (next) => adopt(next, root_dir),
-      snapshot: getQueue
-    });
+    const result =
+      plan.mode === 'replan'
+        ? await sendReplan(transport, root_dir, plan, (next) =>
+            adopt(next, root_dir)
+          )
+        : await sendPlacementBatch({
+            transport,
+            root_dir,
+            shown,
+            queue,
+            recompute: placementRecompute(order),
+            adopt: (next) => adopt(next, root_dir),
+            snapshot: getQueue
+          });
     busy = false;
     if (result.stopped === null) {
       full_open = false;
       checks.clear();
-      options.showToast(`${result.placed.length}건을 넣었습니다`, 'success');
+      options.showToast(
+        plan.mode === 'replan'
+          ? '미리 본 대기열 순서를 적용했습니다'
+          : `${result.placed.length}건을 넣었습니다`,
+        'success'
+      );
+    } else if (plan.mode === 'replan') {
+      plan_notice = `${placementStopReason(result.stopped)} · 최신 배치안을 확인하고 다시 적용하세요`;
     } else {
       plan_notice = `묶음 ${placedBundleCount(shown, result.placed)}개 넣음 — ${result.stopped.id}에서 멈춤: ${placementStopReason(result.stopped)}`;
     }
@@ -1465,7 +1639,10 @@ export function createPlacementPreview(options) {
     }
     const root_dir = rootDir();
     try {
-      await transport('worker-placement-rejudge', root_dir ? { root_dir } : {});
+      await transport('worker-placement-rejudge', {
+        ...(root_dir ? { root_dir } : {}),
+        ...(full_open && mode === 'replan' ? { mode } : {})
+      });
       options.showToast('jev 판정을 다시 요청했습니다', 'info', 2000);
     } catch (error) {
       const message =
@@ -1496,7 +1673,7 @@ export function createPlacementPreview(options) {
       return {
         enabled: state.enabled,
         title: state.title,
-        open: !!placement,
+        open: !!plan,
         box:
           plan && placement
             ? recommendBoxTemplate(placement, {
@@ -1507,7 +1684,18 @@ export function createPlacementPreview(options) {
                     : null,
                 lanes: plan
               })
-            : ''
+            : plan?.excluded?.length
+              ? html`<div class="worker-recommend">
+                  ${plan.excluded.map(
+                    (item) => html`<div>${item.other} · ${item.reason}</div>`
+                  )}<button
+                    type="button"
+                    class="op-btn worker-recommend__close"
+                  >
+                    닫기
+                  </button>
+                </div>`
+              : ''
       };
     },
     /**
@@ -1549,14 +1737,24 @@ export function createPlacementPreview(options) {
       return html`<span class="worker-plan-controls">
         <button
           type="button"
-          class="op-btn worker-plan__open${full_open ? ' is-active' : ''}"
-          aria-pressed=${full_open ? 'true' : 'false'}
+          class="op-btn worker-plan__open${full_open && mode === 'append'
+            ? ' is-active'
+            : ''}"
+          aria-pressed=${full_open && mode === 'append' ? 'true' : 'false'}
           ?disabled=${!any_ready}
           title=${any_ready
             ? '추천할 수 있는 후보(jev 판정 완료·고정 조건만) 전부의 배치안을 봅니다'
             : '추천할 수 있는 후보가 없습니다'}
         >
-          전체 배치안
+          ${PLACEMENT_LABELS.append}
+        </button>
+        <button
+          type="button"
+          class="op-btn worker-plan__replan"
+          aria-pressed=${full_open && mode === 'replan'}
+          ?disabled=${!hasReplanRows(queue)}
+        >
+          ${PLACEMENT_LABELS.replan}
         </button>
         ${judging
           ? html`<span
@@ -1580,9 +1778,9 @@ export function createPlacementPreview(options) {
         <button
           type="button"
           class="op-btn worker-plan__rejudge"
-          title="이 저장소 후보의 jev 쌍 판정을 지우고 다시 받습니다"
+          title="이 배치에 쓰는 쌍별 판정과 기반 판정을 다시 받습니다"
         >
-          ↻ 다시 판정
+          ${PLACEMENT_LABELS.refresh}
         </button>
         ${typeof latest === 'number'
           ? html`<span
@@ -1606,6 +1804,7 @@ export function createPlacementPreview(options) {
       }
       const material = fullPlanOn(getQueue());
       const { plan } = material;
+      displayed = plan;
       return html`<section class="worker-plan">
         ${placementPlanLines(material, {
           titleOf,
@@ -1616,16 +1815,18 @@ export function createPlacementPreview(options) {
           <button
             type="button"
             class="op-btn op-btn--primary worker-plan__apply"
-            ?disabled=${plan.order.length === 0 || busy}
-            title="체크한 후보를 번호 순서대로 하나씩 넣습니다"
+            ?disabled=${placementApplyCount(plan) === 0 || busy}
+            title=${mode === 'replan'
+              ? '미리 본 대기열 순서를 한 번에 반영합니다'
+              : '체크한 후보를 기존 대기열 뒤에 넣습니다'}
           >
             전체 적용 (${plan.order.length})
           </button>
           <button
             type="button"
             class="op-btn op-btn--ghost op-btn--icon worker-plan__close"
-            title="전체 배치안 닫기"
-            aria-label="전체 배치안 닫기"
+            title="배치안 닫기"
+            aria-label="배치안 닫기"
           >
             ✕
           </button>
@@ -1672,11 +1873,26 @@ export function createPlacementPreview(options) {
         return true;
       }
       const open_plan = /** @type {HTMLButtonElement|null} */ (
-        target.closest('.worker-plan__open')
+        target.closest('.worker-plan__open, .worker-plan__replan')
       );
       if (open_plan) {
         if (!open_plan.disabled) {
-          full_open = !full_open;
+          const next = open_plan.classList.contains('worker-plan__replan')
+            ? 'replan'
+            : 'append';
+          full_open = !full_open || mode !== next;
+          mode = next;
+          if (full_open) {
+            const root = rootDir();
+            requestPlacementPreview(
+              transport,
+              root,
+              mode,
+              getQueue(),
+              (q) => adopt(q, root),
+              (m) => options.showToast(m, 'error')
+            );
+          }
           open_id = null;
           checks.clear();
           plan_notice = null;

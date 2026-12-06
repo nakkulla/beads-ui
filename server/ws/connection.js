@@ -157,6 +157,7 @@ import {
   handleWorkerMergeQueueAddAll,
   handleWorkerMergeQueueRemove,
   handleWorkerMergeShelve,
+  handleWorkerPlacementPreview,
   handleWorkerPlacementRejudge,
   handleWorkerPrDiscard,
   handleWorkerProviderLimitPolicySet,
@@ -166,6 +167,7 @@ import {
   handleWorkerQueuePlacePlan,
   handleWorkerQueueRemove,
   handleWorkerQueueReorder,
+  handleWorkerQueueReplan,
   handleWorkerQueueSetOrchestrationDefaults,
   handleWorkerQueueSetSerialLaneCount,
   handleWorkerQueueSetSlots,
@@ -707,6 +709,12 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-placement-rejudge':
       await handleWorkerPlacementRejudge(ws, req);
+      return;
+    case 'worker-placement-preview':
+      await handleWorkerPlacementPreview(ws, req);
+      return;
+    case 'worker-queue-replan':
+      await handleWorkerQueueReplan(ws, req);
       return;
     case 'worker-queue-reorder':
       handleWorkerQueueReorder(ws, req);

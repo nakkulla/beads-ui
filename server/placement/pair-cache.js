@@ -14,11 +14,25 @@ import path from 'node:path';
 import { debug } from '../logging.js';
 import {
   CACHE_UNUSED_TTL_MS,
+  FOUNDATION_QUESTION_VERSION,
   JEV_MODEL,
   PLACEMENT_CHOICES,
   PLACEMENT_PREFER_CHOICES,
   PLACEMENT_QUESTION_VERSION
 } from './question.js';
+
+/** @param {string} id
+ * @param {string} digest
+ */
+export function foundationKey(id, digest) {
+  return JSON.stringify([
+    'foundation',
+    id,
+    digest,
+    FOUNDATION_QUESTION_VERSION,
+    JEV_MODEL
+  ]);
+}
 
 const log = debug('placement:pair-cache');
 
@@ -163,6 +177,8 @@ export function createPairCache(options) {
   const now = options.now || (() => Date.now());
   /** @type {Map<string, PairEntry>} */
   const entries = new Map();
+  /** @type {Map<string,{choice:string,confidence:number,used_at:number}>} */
+  const foundations = new Map();
   /** @type {ReturnType<typeof setTimeout>|null} */
   let save_timer = null;
   /** @type {Promise<void>} */
@@ -170,6 +186,11 @@ export function createPairCache(options) {
 
   function prune() {
     const cutoff = now() - CACHE_UNUSED_TTL_MS;
+    for (const [key, entry] of foundations) {
+      if (entry.used_at < cutoff) {
+        foundations.delete(key);
+      }
+    }
     for (const [key, entry] of entries) {
       if (entry.used_at < cutoff) {
         entries.delete(key);
@@ -181,6 +202,7 @@ export function createPairCache(options) {
     prune();
     const body = JSON.stringify({
       version: 1,
+      foundations: Object.fromEntries(foundations),
       entries: [...entries.values()].map((entry) => {
         const stored = { ...entry };
         delete stored.persisted_used_at;
@@ -221,6 +243,19 @@ export function createPairCache(options) {
         parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       } catch {
         parsed = null;
+      }
+      foundations.clear();
+      for (const [key, value] of Object.entries(
+        /** @type {any} */ (parsed)?.foundations || {}
+      )) {
+        if (
+          value &&
+          typeof value.choice === 'string' &&
+          Number.isFinite(value.confidence) &&
+          Number.isFinite(value.used_at)
+        ) {
+          foundations.set(key, value);
+        }
       }
       const list =
         parsed && typeof parsed === 'object'
@@ -326,6 +361,34 @@ export function createPairCache(options) {
       await writing;
     },
 
+    /** @param {string} key */
+    getFoundation(key) {
+      const entry = foundations.get(key);
+      if (entry && now() - entry.used_at >= TOUCH_PERSIST_MS) {
+        entry.used_at = now();
+        scheduleSave();
+      }
+      return entry;
+    },
+    /** @param {string} key
+     * @param {{choice:string,confidence:number}} answer
+     */
+    setFoundation(key, answer) {
+      foundations.set(key, {
+        choice: answer.choice,
+        confidence: answer.confidence,
+        used_at: now()
+      });
+      scheduleSave();
+    },
+    /** @param {string} key */
+    forget(key) {
+      const removed = foundations.delete(key) || entries.delete(key);
+      if (removed) {
+        scheduleSave();
+      }
+      return removed;
+    },
     /** @returns {number} */
     size() {
       return entries.size;

@@ -15,6 +15,7 @@ import { runShell } from '../bd.js';
 import { debug } from '../logging.js';
 import { resolveDotfilesRoot } from '../worker/attempt-facts.js';
 import {
+  FOUNDATION_QUESTION,
   JEV_ENDPOINT,
   JEV_MODEL,
   JEV_TIMEOUT_MS,
@@ -346,61 +347,85 @@ export function createJevClient(options = {}) {
     options.fetch || /** @type {JevFetch} */ (/** @type {unknown} */ (fetch));
   const keys = options.keys || createJevKeySource();
 
+  /**
+   * @template T
+   * @param {string} state
+   * @param {object} questions
+   * @param {(raw:unknown)=>T} validate
+   * @returns {Promise<T|{ok:false,reason:string}>}
+   */
+  async function ask(state, questions, validate) {
+    const key = await keys.get();
+    if (key === null) {
+      return { ok: false, reason: 'key_missing' };
+    }
+    /** @type {Awaited<ReturnType<JevFetch>>} */
+    let response;
+    try {
+      response = await fetchImpl(JEV_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'User-Agent': JEV_USER_AGENT
+        },
+        body: JSON.stringify({ model: JEV_MODEL, state, questions }),
+        signal: AbortSignal.timeout(JEV_TIMEOUT_MS)
+      });
+    } catch (err) {
+      const name =
+        err && typeof err === 'object'
+          ? String(/** @type {any} */ (err).name)
+          : '';
+      return {
+        ok: false,
+        reason:
+          name === 'TimeoutError' || name === 'AbortError'
+            ? 'timeout'
+            : 'connection_failed'
+      };
+    }
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        keys.invalidate();
+      }
+      return { ok: false, reason: `http_${response.status}` };
+    }
+    /** @type {unknown} */
+    let raw;
+    try {
+      raw = await response.json();
+    } catch {
+      return { ok: false, reason: 'schema_mismatch' };
+    }
+    return validate(raw);
+  }
   return {
     keys,
-
-    /**
-     * Ask the placement questions about one pair state. Never throws and never
-     * reports the key or the state back.
-     *
-     * @param {string} state
-     * @returns {Promise<JevResult>}
-     */
-    async judge(state) {
-      const key = await keys.get();
-      if (key === null) {
-        return { ok: false, reason: 'key_missing' };
-      }
-      /** @type {Awaited<ReturnType<JevFetch>>} */
-      let response;
-      try {
-        response = await fetchImpl(JEV_ENDPOINT, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            'User-Agent': JEV_USER_AGENT
-          },
-          body: JSON.stringify(jevRequestBody(state)),
-          signal: AbortSignal.timeout(JEV_TIMEOUT_MS)
-        });
-      } catch (err) {
-        const name =
-          err && typeof err === 'object'
-            ? String(/** @type {any} */ (err).name)
-            : '';
-        return {
-          ok: false,
-          reason:
-            name === 'TimeoutError' || name === 'AbortError'
-              ? 'timeout'
-              : 'connection_failed'
-        };
-      }
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          keys.invalidate();
-        }
-        return { ok: false, reason: `http_${response.status}` };
-      }
-      /** @type {unknown} */
-      let raw;
-      try {
-        raw = await response.json();
-      } catch {
-        return { ok: false, reason: 'schema_mismatch' };
-      }
-      return validateJevResponse(raw);
+    /** @param {string} state */
+    judge(state) {
+      return ask(state, PLACEMENT_QUESTIONS, validateJevResponse);
+    },
+    /** @param {string} state */
+    foundation(state) {
+      return ask(state, FOUNDATION_QUESTION, (raw) => {
+        const body = /** @type {any} */ (raw);
+        const answer =
+          body?.model === JEV_MODEL &&
+          body.answers &&
+          Object.keys(body.answers).length === 1 &&
+          checkedAnswer(
+            body.answers.foundation,
+            Object.keys(FOUNDATION_QUESTION.foundation.criteria)
+          );
+        return answer
+          ? {
+              ok: /** @type {const} */ (true),
+              choice: String(answer.choice),
+              confidence: Number(answer.confidence)
+            }
+          : { ok: /** @type {const} */ (false), reason: 'schema_mismatch' };
+      });
     }
   };
 }

@@ -1,31 +1,7 @@
 /**
- * Placement computation of the Worker queue recommendation (UI-izba §4.6).
- *
- * Pure and deterministic: the same queue snapshot, pair relations, candidate
- * display order and priorities, and chosen set always give the same plan. The
- * browser runs it because the display order is a per-browser `localStorage`
- * preference the server cannot see, and because a preview computed from the
- * very snapshot a `[적용]` carries as its `expected_revision` cannot disagree
- * with it.
- *
- * The plan is a SIMULATION of the store: bundles go in one at a time in the
- * apply order, each the way the store writes it — a lone candidate as `place`
- * (one insertion, then `orderLaneByBlocks`), a larger bundle as `place-bundle`
- * (the bind, every move and place inserted in order, ONE `orderLaneByBlocks`,
- * then the bound bead's waiting row at the lane head) — and the next bundle is
- * placed on that result. Recomputing on the snapshot a send produced therefore
- * yields the same bundles for the rest when nothing else moved.
- *
- * A bundle pulls the waiting and lane-less occupying partners its candidates
- * conflict with into its serial lane (UI-blx2 §3): `uncovered` stays only on a
- * partner that cannot be moved or bound, and says why.
- *
- * What mandatory order (a direct `blocks` edge, an adopted jev order, a
- * conflict) leaves open — the order of a bundle's steps and the apply order of
- * bundles — goes to an adopted jev preference, then the BASE order: priority
- * ascending (a non-number after 4), then the display order, then the id
- * (UI-unf5 §3.1). A preference only orders: it never bundles, lanes, warns or
- * moves an insert index (§3.7).
+ * Compute waiting-lane placement from a queue snapshot, judgments and the
+ * reader's selection. Append simulates the existing place/bundle writes.
+ * Replan solves for a final layout shared by the preview and store validation.
  *
  * @import { PlacementRelation } from '../../../server/placement/wire.js'
  */
@@ -166,8 +142,21 @@ import { occupancyReader } from './occupancy.js';
  * drawn under the first in apply order.
  */
 
+/** @typedef {{id:string,other:string,reason:string}} PlacementIssue */
+
 /**
  * @typedef {Object} PlacementPlan
+ * @property {'append'|'replan'} [mode]
+ * @property {Record<string,{lane:PlacementLane,index:number}>} [user_pins]
+ * @property {string[]} [unchecked]
+ * @property {string[]} [added]
+ * @property {string[]} [selected]
+ * @property {string[]} [display_order]
+ * @property {boolean} [blocked]
+ * @property {boolean} [awaiting_judgments]
+ * @property {PlacementIssue[]} [excluded]
+ * @property {PlacementIssue[]} [retained]
+ * @property {Record<string,{lane:PlacementLane,index:number}>} [pins]
  * @property {number} revision - The snapshot revision the plan was computed on.
  * @property {PlannedPlacement[]} order - Apply order.
  * @property {PlannedBundle[]} bundles - Apply order.
@@ -191,6 +180,9 @@ import { occupancyReader } from './occupancy.js';
  * @property {string[]} display_order - Candidate ids in the lane's sort order.
  * @property {Record<string, number>} [priority] - Candidate priority (0..4) by
  * id, the base order's first key; an id without a number sorts after 4.
+ * @property {'append'|'replan'} [mode]
+ * @property {Record<string,{lane:PlacementLane,index:number}>} [pins]
+ * @property {Iterable<string>} [foundation]
  * @property {Iterable<string>} chosen - Candidates to place.
  * @property {Iterable<string>} [candidates] - Every placeable candidate; the
  * ones not chosen become `outside` lines. Defaults to the keys of
@@ -350,6 +342,39 @@ function serialLanesOf(queue) {
   return lanes;
 }
 
+/** @param {any} snapshot */
+export function waitingLayout(snapshot) {
+  const queue = objectOf(snapshot);
+  return /** @type {Partial<Record<PlacementLane,string[]>>} */ (
+    Object.fromEntries([
+      ['parallel', idsOf(queue.queue)],
+      ...serialLanesOf(queue).map((l) => [l.id, l.entries])
+    ])
+  );
+}
+
+/** @param {any} snapshot */
+export function movablePositions(snapshot) {
+  const queue = objectOf(snapshot);
+  const done = new Map(
+    (queue.done || []).map((/** @type {any} */ row) => [
+      row.bead_id,
+      row.added_at
+    ])
+  );
+  const occupancy = occupancyReader(queue, done);
+  /** @type {Record<string,{lane:PlacementLane,index:number}>} */
+  const result = {};
+  for (const [lane, ids] of Object.entries(waitingLayout(queue))) {
+    ids.forEach((id, index) => {
+      if (!occupancy(id).occupant) {
+        result[id] = { lane: /** @type {PlacementLane} */ (lane), index };
+      }
+    });
+  }
+  return result;
+}
+
 /**
  * The number of a serial lane id, 0 for the parallel lane.
  *
@@ -413,13 +438,14 @@ function byDisplay(display_order) {
 
 /**
  * Base rank of a candidate (UI-unf5 §3.1): priority ascending — an id without
- * a 0..4 priority after 4 — then the display rank, then the id.
+ * a 0..4 priority after 4 — then foundation, display rank and id.
  *
  * @param {string[]} display_order
  * @param {Record<string, number>} priority
+ * @param {Set<string>} foundation
  * @returns {(a: string, b: string) => number}
  */
-function byBase(display_order, priority) {
+function byBase(display_order, priority, foundation) {
   const display = byDisplay(display_order);
   /**
    * @param {string} id
@@ -431,7 +457,10 @@ function byBase(display_order, priority) {
       ? Number(value)
       : 5;
   };
-  return (a, b) => level(a) - level(b) || display(a, b);
+  return (a, b) =>
+    level(a) - level(b) ||
+    Number(foundation.has(b)) - Number(foundation.has(a)) ||
+    display(a, b);
 }
 
 /**
@@ -533,19 +562,37 @@ function softOrder(units, mustBefore, preferBefore) {
  * @returns {PlacementPlan}
  */
 export function computePlacement(input) {
+  const selection = {
+    ...input,
+    chosen: [...input.chosen],
+    candidates: input.candidates && [...input.candidates],
+    foundation: input.foundation && [...input.foundation]
+  };
+  /** @type {PlacementIssue[]} */
+  const retained = [];
+  /** @type {PlacementIssue[]} */
+  const omitted = [];
+  for (;;) {
+    const result = computePass(selection, retained, omitted);
+    if ('layout' in result) {
+      return result;
+    }
+    // Each retry fixes or removes one member, then plans its partners afresh.
+    (result.waiting ? retained : omitted).push(result.issue);
+  }
+}
+
+/**
+ * @param {PlacementInput} input
+ * @param {PlacementIssue[]} retained
+ * @param {PlacementIssue[]} omitted
+ * @returns {PlacementPlan|{waiting:boolean,issue:PlacementIssue}}
+ */
+function computePass(input, retained, omitted) {
   const queue = objectOf(input.queue);
   const relations = /** @type {Record<string, PlacementRelation>} */ (
     objectOf(input.relations)
   );
-  const compare = byBase(input.display_order, objectOf(input.priority));
-  const chosen = [...new Set(input.chosen)].sort(compare);
-  const chosen_set = new Set(chosen);
-  const candidates = new Set(
-    input.candidates
-      ? [...input.candidates]
-      : Object.keys(objectOf(queue.placement_status))
-  );
-
   // The simulated waiting lanes and the lane occupants (which stand before
   // every waiting entry of their lane: they already run or wait on a PR).
   /** @type {Map<PlacementLane, string[]>} */
@@ -604,9 +651,7 @@ export function computePlacement(input) {
       occupant_lane.set(id, 'parallel');
     }
   }
-  // What the store's `place-bundle` would take each bead as (UI-blx2 §3.1):
-  // a bead it refuses as a step — running, paused, a latest failure, `parked`,
-  // `retry_wait`, PR 대기 — is an occupant even when a waiting row of it stays.
+  // Active lineages can retain waiting rows. Their positions are immutable.
   const occupancy = occupancyReader(queue, done_at_by_bead);
 
   /**
@@ -658,6 +703,40 @@ export function computePlacement(input) {
     return waiting;
   };
 
+  const mode = input.mode || 'append';
+  const original = new Map(lanes);
+  const waiting = [...lanes.values()].flat();
+  const compare = byBase(
+    [...new Set([...input.display_order, ...waiting])],
+    { ...input.priority, ...queue.placement_priority },
+    new Set(input.foundation || queue.placement_foundation || [])
+  );
+  const pins = { ...input.pins };
+  const excluded = [...omitted];
+  const retained_ids = new Set(retained.map(({ id }) => id));
+  const omitted_ids = new Set(omitted.map(({ id }) => id));
+  let blocked = false;
+  for (const [lane, entries] of lanes) {
+    entries.forEach((id, index) => {
+      if (mode === 'append' || isOccupant(id) || retained_ids.has(id)) {
+        pins[id] = { lane, index };
+      }
+    });
+  }
+  const movable = waiting.filter((id) => !Object.hasOwn(pins, id));
+  const chosen = [...new Set([...movable, ...input.chosen])]
+    .filter(
+      (id) =>
+        !isOccupant(id) && !Object.hasOwn(pins, id) && !omitted_ids.has(id)
+    )
+    .sort(compare);
+  const chosen_set = new Set(chosen);
+  const candidates = new Set(
+    input.candidates || Object.keys(objectOf(queue.placement_status))
+  );
+  for (const id of waiting) {
+    candidates.delete(id);
+  }
   /** @type {Map<string, RelationLine[]>} */
   const lines_by_candidate = new Map();
   for (const c of chosen) {
@@ -695,114 +774,20 @@ export function computePlacement(input) {
    */
   const kindOf = (c, x) => relationBetween(relations, c, x)?.relation ?? null;
 
-  // A candidate that blocks a waiting or lane-occupying item goes to the parallel
-  // lane alone (UI-ey6v §3.4): in that item's serial lane its occupancy could
-  // keep the candidate from ever starting, and the `blocks` edge already keeps
-  // the order. Only such a member relation counts: a chosen or outside partner
-  // holds no lane, so a full_plan group keeps its in-lane order.
-  /** @type {Set<string>} */
+  // A direct blocker of an incumbent must be able to start even if the
+  // incumbent holds its lane until that blocker finishes (UI-ey6v).
   const predecessors = new Set(
-    chosen.filter((c) =>
-      /** @type {RelationLine[]} */ (lines_by_candidate.get(c)).some(
-        (line) =>
-          line.side === 'member' &&
-          line.basis === 'blocks' &&
-          line.relation === 'c_first'
-      )
+    chosen.filter(
+      (id) =>
+        !waiting.includes(id) &&
+        (lines_by_candidate.get(id) || []).some(
+          (line) =>
+            line.basis === 'blocks' &&
+            line.relation === 'c_first' &&
+            (waiting.includes(line.other) || isOccupant(line.other))
+        )
     )
   );
-
-  /**
-   * A candidate's partners (UI-blx2 §3.1): the waiting and lane-occupying
-   * items it is constrained against other than by `blocks` alone — the edge
-   * already keeps a `blocks` pair apart.
-   *
-   * @param {string} c
-   * @returns {RelationLine[]}
-   */
-  const partnerLines = (c) =>
-    /** @type {RelationLine[]} */ (lines_by_candidate.get(c)).filter(
-      (line) =>
-        line.side === 'member' &&
-        CONSTRAINTS.has(line.relation) &&
-        line.basis !== 'blocks'
-    );
-
-  /**
-   * Whether `x` directly blocks other work: another waiting or lane-occupying
-   * item, or a chosen candidate. Pulled into a lane, such a prerequisite could
-   * wait behind an occupant that waits on it (UI-ey6v). Chosen candidates
-   * count too so the answer is the same before and after earlier bundles of
-   * `[전체 적용]` turn them into waiting items.
-   *
-   * @param {string} x
-   * @returns {boolean}
-   */
-  const blocksOtherWork = (x) => {
-    for (const raw of Object.values(relations)) {
-      if (!raw || raw.source !== 'fixed' || raw.basis !== 'blocks') {
-        continue;
-      }
-      /** @type {string|null} */
-      let blockee = null;
-      if (
-        raw.a === x &&
-        (raw.relation === 'a_first' || raw.relation === 'conflict')
-      ) {
-        blockee = raw.b;
-      } else if (
-        raw.b === x &&
-        (raw.relation === 'b_first' || raw.relation === 'conflict')
-      ) {
-        blockee = raw.a;
-      }
-      if (
-        blockee !== null &&
-        blockee !== x &&
-        (chosen_set.has(blockee) ||
-          (!candidates.has(blockee) && locate(blockee) !== null))
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  /**
-   * The class of a partner (UI-blx2 §3.1), fixed for the whole plan: `move` —
-   * waiting and not an occupant; `bind` — a lane-less occupant the store would
-   * bind; `fixed` — holds a serial lane; `excluded` — blocks other work;
-   * `stuck` — an occupant the store would neither move nor bind.
-   *
-   * @type {Map<string, 'move'|'bind'|'fixed'|'excluded'|'stuck'>}
-   */
-  const partner_class = new Map();
-  /**
-   * @param {string} x
-   * @returns {'move'|'bind'|'fixed'|'excluded'|'stuck'}
-   */
-  const classOf = (x) => {
-    const known = partner_class.get(x);
-    if (known) {
-      return known;
-    }
-    /** @type {'move'|'bind'|'fixed'|'excluded'|'stuck'} */
-    let kind = 'stuck';
-    if (blocksOtherWork(x)) {
-      kind = 'excluded';
-    } else if (!isOccupant(x)) {
-      kind = 'move';
-    } else if (heldLaneOf(x) !== null) {
-      kind = 'fixed';
-    } else if (occupancy(x).bindable) {
-      kind = 'bind';
-    }
-    partner_class.set(x, kind);
-    return kind;
-  };
-
-  // Bundles: chosen candidates joined by a constraint relation, and those
-  // that pull the same partner (UI-blx2 §3.2). A predecessor pulls nothing.
   /** @type {Map<string, string>} */
   const parent = new Map(chosen.map((id) => [id, id]));
   /**
@@ -827,33 +812,25 @@ export function computePlacement(input) {
       parent.set(rb, ra);
     }
   };
-  /** @type {Map<string, string>} */
-  const first_puller = new Map();
+  /** @type {Map<string,string>} */
+  const sharing = new Map();
   for (const c of chosen) {
-    if (predecessors.has(c)) {
-      continue;
-    }
-    for (const line of /** @type {RelationLine[]} */ (
-      lines_by_candidate.get(c)
-    )) {
+    for (const line of lines_by_candidate.get(c) || []) {
       if (
-        line.side === 'chosen' &&
-        CONSTRAINTS.has(line.relation) &&
-        !predecessors.has(line.other)
+        predecessors.has(c) ||
+        predecessors.has(line.other) ||
+        !CONSTRAINTS.has(line.relation)
       ) {
-        join(c, line.other);
-      }
-    }
-    for (const line of partnerLines(c)) {
-      const kind = classOf(line.other);
-      if (kind !== 'move' && kind !== 'bind') {
         continue;
       }
-      const first = first_puller.get(line.other);
-      if (first === undefined) {
-        first_puller.set(line.other, c);
-      } else {
-        join(first, c);
+      if (line.side === 'chosen') {
+        join(c, line.other);
+      } else if (line.side === 'member' && line.basis !== 'blocks') {
+        const first = sharing.get(line.other);
+        if (first) {
+          join(c, first);
+        }
+        sharing.set(line.other, c);
       }
     }
   }
@@ -865,25 +842,22 @@ export function computePlacement(input) {
     list.push(c);
     bundle_members.set(root, list);
   }
-  // `chosen` is in base order, so every member list is too, and a bundle's
-  // tie key is its first member's base rank. Predecessors apply last: once
-  // queued, one is a member to the candidates still waiting, and a chosen
-  // blocker of it would turn predecessor mid-batch and stop `[전체 적용]` with
-  // `moved`. Applied after them it never reads as one. Each group is sorted on
-  // its own (UI-unf5 §3.6): a member's `c_first` toward another bundle's
-  // member is a mandatory edge — between predecessors, which are never
-  // joined — and an adopted preference between members a preferred one. A
-  // mandatory cycle is broken by the base order, without a warning.
   const bundles = [false, true].flatMap(
     (trailing) =>
       softOrder(
-        [...bundle_members.values()]
-          .filter((members) => predecessors.has(members[0]) === trailing)
-          .sort((p, q) => compare(p[0], q[0])),
+        [...bundle_members.values()].filter(
+          (members) => predecessors.has(members[0]) === trailing
+        ),
         (p, q) => p.some((c) => q.some((x) => kindOf(c, x) === 'c_first')),
         (p, q) => p.some((c) => q.some((x) => prefersFirst(relations, c, x)))
       ).order
   );
+  for (const [lane, entries] of lanes) {
+    lanes.set(
+      lane,
+      entries.filter((id) => Object.hasOwn(pins, id))
+    );
+  }
 
   /**
    * Waiting entries plus occupants of one serial lane.
@@ -927,491 +901,186 @@ export function computePlacement(input) {
     return best;
   };
 
-  /**
-   * Blocks edges among one lane's ids: every fixed `blocks` relation whose two
-   * ends are both in the lane — the in-lane member edges and the candidate's
-   * own edges, which is what the store's `place` reads for the incoming bead.
-   *
-   * @param {string[]} ids
-   * @returns {{ blocker: string, blockee: string }[]}
-   */
-  const edgesAmong = (ids) => {
-    const in_lane = new Set(ids);
-    /** @type {{ blocker: string, blockee: string }[]} */
-    const edges = [];
-    for (const raw of Object.values(relations)) {
-      if (
-        !raw ||
-        raw.source !== 'fixed' ||
-        raw.basis !== 'blocks' ||
-        !in_lane.has(raw.a) ||
-        !in_lane.has(raw.b)
-      ) {
-        continue;
-      }
-      if (raw.relation === 'a_first' || raw.relation === 'conflict') {
-        edges.push({ blocker: raw.a, blockee: raw.b });
-      }
-      if (raw.relation === 'b_first' || raw.relation === 'conflict') {
-        edges.push({ blocker: raw.b, blockee: raw.a });
-      }
-    }
-    return edges;
-  };
-
-  /**
-   * Whether the candidate's in-lane constraints hold in `order`. A conflict
-   * with another step of its own bundle (`steps`) orders nothing: the serial
-   * lane already keeps the two apart, whichever goes first.
-   *
-   * @param {string} c
-   * @param {string[]} order
-   * @param {PlacementLane} lane
-   * @param {Set<string>} steps
-   * @returns {boolean}
-   */
-  const constraintsHold = (c, order, lane, steps) => {
-    const own = order.indexOf(c);
-    for (const x of order) {
-      if (x === c) {
-        continue;
-      }
-      const kind = kindOf(c, x);
-      const at = order.indexOf(x);
-      if (kind === 'conflict' && steps.has(x)) {
-        continue;
-      }
-      if ((kind === 'x_first' || kind === 'conflict') && at > own) {
-        return false;
-      }
-      if (kind === 'c_first' && at < own) {
-        return false;
-      }
-    }
-    for (const [x, at] of occupant_lane) {
-      if (at === lane && !order.includes(x) && kindOf(c, x) === 'c_first') {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  /**
-   * The occupants of one lane, this plan's binds included.
-   *
-   * @param {PlacementLane} lane
-   * @returns {string[]}
-   */
-  const occupantsOf = (lane) =>
-    [...occupant_lane].filter(([, at]) => at === lane).map(([id]) => id);
-
-  /**
-   * Whether `x` is directly blocked by an item waiting in `lane`: bound
-   * there, it would hold the lane its own prerequisite needs (§3.1 제외).
-   *
-   * @param {string} x
-   * @param {PlacementLane} lane
-   * @returns {boolean}
-   */
-  const waitsInLane = (x, lane) =>
-    (lanes.get(lane) || []).some((w) => {
-      const line = w === x ? null : relationBetween(relations, x, w);
-      return (
-        !!line &&
-        line.basis === 'blocks' &&
-        (line.relation === 'x_first' || line.relation === 'conflict')
-      );
-    });
-
-  /**
-   * The lane holding the most K items by `count`, lowest number on a tie.
-   *
-   * @param {Iterable<PlacementLane>} choices
-   * @param {(lane: PlacementLane) => number} count
-   * @returns {PlacementLane}
-   */
-  const busiest = (choices, count) =>
-    [...choices].sort(
-      (p, q) => count(q) - count(p) || serialLaneNumber(p) - serialLaneNumber(q)
-    )[0];
-
-  /**
-   * Queue order of a waiting item: the parallel lane first, then serial lanes
-   * by number, each by index (§3.3 tie rule for moves).
-   *
-   * @param {string} id
-   * @returns {number}
-   */
-  const queueRank = (id) => {
-    const at = locate(id);
-    return at ? serialLaneNumber(at.lane) * 10_000 + at.index : 0;
-  };
-
   /** @type {PlannedPlacement[]} */
   const order = [];
   /** @type {PlannedBundle[]} */
   const planned_bundles = [];
-  let step_number = 0;
-  bundles.forEach((members, bundle_index) => {
-    const predecessor_bundle = predecessors.has(members[0]);
-    // K: the waiting and lane-occupying items a member is constrained against,
-    // `blocks` lines included — those choose a lane but are never pulled.
-    /** @type {string[]} */
-    const k_ids = [];
-    /** @type {string[]} */
-    const pulls = [];
-    for (const c of members) {
-      for (const line of /** @type {RelationLine[]} */ (
-        lines_by_candidate.get(c)
-      )) {
-        if (
-          line.side === 'member' &&
-          CONSTRAINTS.has(line.relation) &&
-          !k_ids.includes(line.other)
-        ) {
-          k_ids.push(line.other);
-        }
+  for (const members of bundles) {
+    const constraints = members.flatMap((id) =>
+      (lines_by_candidate.get(id) || [])
+        .filter(
+          (line) => line.side === 'member' && CONSTRAINTS.has(line.relation)
+        )
+        .map((line) => ({ id, line }))
+    );
+    const predecessor = predecessors.has(members[0]);
+    const anchor =
+      constraints.find(({ line }) => line.basis !== 'blocks') ||
+      constraints.find(({ line }) => line.relation !== 'c_first');
+    const serial_needed =
+      members.length > 1 ||
+      members.some((id) =>
+        (lines_by_candidate.get(id) || []).some(
+          (line) => line.side === 'outside' && CONSTRAINTS.has(line.relation)
+        )
+      );
+    const home = [...original].find(([, entries]) =>
+      members.some((id) => entries.includes(id))
+    )?.[0];
+    const lane = predecessor
+      ? 'parallel'
+      : anchor?.line.other_lane ||
+        (serial_needed
+          ? home && home !== 'parallel'
+            ? home
+            : emptiestSerial()
+          : home || 'parallel');
+    const unsafe = constraints.find(({ line }) => {
+      const same = lane === line.other_lane;
+      if (
+        line.relation === 'c_first' &&
+        (isOccupant(line.other) || (mode === 'append' && same))
+      ) {
+        return true;
       }
-      if (predecessor_bundle) {
+      return line.basis !== 'blocks' && (!same || lane === 'parallel');
+    });
+    if (
+      !predecessor &&
+      (unsafe || (members.length > 1 && lane === 'parallel'))
+    ) {
+      const culprit = unsafe?.id || members[0];
+      const other = unsafe?.line.other || members[1];
+      const reason =
+        unsafe?.line.relation === 'c_first'
+          ? '기존 항목보다 먼저 실행해야 합니다'
+          : isOccupant(other)
+            ? '점유 중인 상대의 레인을 바꿔야 합니다'
+            : '동시 실행을 피하려면 기존 대기 항목을 옮겨야 합니다';
+      if (mode === 'replan') {
+        return {
+          waiting: waiting.includes(culprit),
+          issue: { id: culprit, other, reason }
+        };
+      }
+      if (members.length > 1) {
+        const removed = new Set([culprit]);
+        // A required successor must not be appended ahead of its omitted prerequisite.
+        for (let pass = 0; pass < chosen.length; pass++) {
+          for (const id of chosen) {
+            if (
+              !predecessors.has(id) &&
+              [...removed].some((x) => kindOf(x, id) === 'c_first')
+            ) {
+              removed.add(id);
+            }
+          }
+        }
+        const rest = computePlacement({
+          ...input,
+          chosen: chosen.filter((id) => !removed.has(id)),
+          candidates: [...new Set([...candidates, ...chosen])]
+        });
+        rest.excluded = [
+          ...(rest.excluded || []),
+          ...[...removed].map((id) => ({
+            id,
+            other: id === culprit ? other : culprit,
+            reason:
+              id === culprit ? reason : '선행 후보가 이번 배치에서 빠졌습니다'
+          }))
+        ];
+        return rest;
+      }
+      for (const id of members) {
+        excluded.push({ id, other, reason });
+      }
+      continue;
+    }
+    if (mode === 'append' && lane !== 'parallel') {
+      const existing = lanes.get(lane) || [];
+      const edges = Object.values(relations)
+        .filter(
+          (line) =>
+            line.source === 'fixed' &&
+            line.basis === 'blocks' &&
+            existing.includes(line.a) &&
+            existing.includes(line.b)
+        )
+        .flatMap((line) => [
+          ...(line.relation === 'a_first' || line.relation === 'conflict'
+            ? [{ blocker: line.a, blockee: line.b }]
+            : []),
+          ...(line.relation === 'b_first' || line.relation === 'conflict'
+            ? [{ blocker: line.b, blockee: line.a }]
+            : [])
+        ]);
+      const correction = orderLaneByBlocks(existing, edges);
+      if (
+        !correction.cycle &&
+        correction.order.some((id, index) => id !== existing[index])
+      ) {
+        const other =
+          correction.order.find((id, index) => id !== existing[index]) || '';
+        excluded.push(
+          ...members.map((id) => ({
+            id,
+            other,
+            reason: '적용하면 기존 대기 순서가 바뀝니다'
+          }))
+        );
         continue;
       }
-      for (const line of partnerLines(c)) {
-        const kind = classOf(line.other);
-        if (
-          (kind === 'move' || kind === 'bind') &&
-          !pulls.includes(line.other)
-        ) {
-          pulls.push(line.other);
-        }
-      }
     }
-
-    /** @type {PlacementLane} */
-    let lane = 'parallel';
-    if (!predecessor_bundle) {
-      const k_at = k_ids
-        .map((id) => ({ id, at: locate(id) }))
-        .filter((item) => item.at !== null)
-        .map((item) => ({
-          id: item.id,
-          at: /** @type {{ lane: PlacementLane, index: number }} */ (item.at)
-        }));
-      // §3.2 step 1: the serial lanes of K items that will not move — the
-      // occupants and the excluded items waiting there.
-      /** @type {Set<PlacementLane>} */
-      const anchors = new Set();
-      /** @type {Set<PlacementLane>} */
-      const waiting_lanes = new Set();
-      for (const item of k_at) {
-        if (item.at.lane === 'parallel') {
-          continue;
-        }
-        if (item.at.index < 0 || classOf(item.id) === 'excluded') {
-          anchors.add(item.at.lane);
-        } else {
-          waiting_lanes.add(item.at.lane);
-        }
-      }
-      if (anchors.size > 0) {
-        lane = busiest(
-          anchors,
-          (choice) => k_at.filter((item) => item.at.lane === choice).length
-        );
-      } else if (waiting_lanes.size > 0) {
-        // Step 2: the lane where most of K already waits — the fewest moves.
-        lane = busiest(
-          waiting_lanes,
-          (choice) =>
-            k_at.filter((item) => item.at.lane === choice && item.at.index >= 0)
-              .length
-        );
-      } else {
-        // Step 3: a lone member with nothing to pull and no constraint with a
-        // candidate this plan leaves out stays parallel. Otherwise — that
-        // partner, recommended later, follows it through K — the emptiest
-        // serial lane, which also has no occupant to bind against.
-        const needs_serial =
-          members.length > 1 ||
-          pulls.length > 0 ||
-          members.some((c) =>
-            /** @type {RelationLine[]} */ (lines_by_candidate.get(c)).some(
-              (line) =>
-                line.side === 'outside' && CONSTRAINTS.has(line.relation)
-            )
-          );
-        lane = needs_serial ? emptiestSerial() : 'parallel';
-      }
-    }
-
-    // Binds (§3.1): one per lane, only into a lane nothing occupies, and not
-    // for a partner waiting on an item waiting in that lane.
-    /** @type {string|null} */
-    let bound = null;
-    /** @type {Map<string, UncoveredReason>} */
-    const held_back = new Map();
-    if (lane !== 'parallel') {
-      for (const x of pulls) {
-        if (classOf(x) !== 'bind') {
-          continue;
-        }
-        if (waitsInLane(x, lane)) {
-          held_back.set(x, 'waits_in_lane');
-        } else if (
-          bound !== null ||
-          occupantsOf(lane).length > 0 ||
-          (hidden_load.get(lane) || 0) > 0
-        ) {
-          held_back.set(x, 'lane_occupied');
-        } else {
-          bound = x;
-        }
-      }
-    }
-    const lane_now = new Set(lanes.get(lane) || []);
-    const moves =
-      lane === 'parallel'
-        ? []
-        : pulls
-            .filter((x) => classOf(x) === 'move' && !lane_now.has(x))
-            .sort((p, q) => queueRank(p) - queueRank(q));
-    /** @type {Map<string, { lane: PlacementLane, index: number }>} */
-    const move_from = new Map(
-      moves.map((x) => [
-        x,
-        /** @type {{ lane: PlacementLane, index: number }} */ (locate(x))
-      ])
-    );
-    // §3.3, UI-unf5 §3.5: mandatory order, then adopted preferences, then the
-    // tie key — moves first in queue order, then the candidates in base order.
     const sorted = softOrder(
-      [...moves, ...members],
+      members,
       (u, v) => kindOf(u, v) === 'c_first',
       (u, v) => prefersFirst(relations, u, v)
     );
-    const step_ids = new Set(sorted.order);
-
-    // The store's write order: the bound bead's waiting row leaves every
-    // lane first, every step is spliced in turn, one blocks correction runs,
-    // and the bound row goes back at the lane head.
-    let bound_row = false;
-    if (bound !== null) {
-      const bound_id = bound;
-      for (const [at_lane, row_ids] of lanes) {
-        if (row_ids.includes(bound_id)) {
-          bound_row = true;
-          lanes.set(
-            at_lane,
-            row_ids.filter((id) => id !== bound_id)
-          );
-        }
-      }
-      occupant_lane.set(bound_id, lane);
-    }
-    for (const x of moves) {
-      const from = /** @type {{ lane: PlacementLane, index: number }} */ (
-        move_from.get(x)
-      );
-      lanes.set(
-        from.lane,
-        /** @type {string[]} */ (lanes.get(from.lane)).filter((id) => id !== x)
-      );
-    }
-    /** @type {string[]} */
-    const entries = [...(lanes.get(lane) || [])];
-    /** @type {Map<string, number>} */
-    const splice_index = new Map();
-    /** @type {Map<string, Set<string>>} */
-    const present_at = new Map();
-    /** @type {Map<string, PlacementWarning[]>} */
-    const warnings_of = new Map();
-    for (const y of sorted.order) {
-      /** @type {PlacementWarning[]} */
-      const warnings = sorted.cycle ? [{ code: 'order_cycle' }] : [];
-      let index = entries.length;
-      if (lane !== 'parallel') {
-        let lower = 0;
-        let upper = entries.length;
-        let has_upper = false;
-        for (const x of new Set([...entries, ...occupantsOf(lane)])) {
-          // A cyclic bundle's cycle is broken by tie key (§4.6), so its
-          // steps' relations to each other set no bound.
-          if (x === y || (sorted.cycle && step_ids.has(x))) {
-            continue;
-          }
-          const kind = kindOf(y, x);
-          // A conflict between two steps of this bundle orders nothing: the
-          // serial lane keeps them apart either way. As a bound it would let
-          // the step order — a preference included — push a step with an
-          // upper bound behind a waiting item (UI-unf5 §3.7).
-          if (
-            kind === null ||
-            !CONSTRAINTS.has(kind) ||
-            (kind === 'conflict' && step_ids.has(x))
-          ) {
-            continue;
-          }
-          const at = entries.indexOf(x);
-          if (kind === 'c_first') {
-            upper = has_upper ? Math.min(upper, at) : at;
-            has_upper = true;
-          } else {
-            lower = Math.max(lower, at + 1);
-          }
-        }
-        // The LATEST index the bounds allow: right before the first `c_first`
-        // item, else the lane tail. Never jumping ahead of unrelated waiting
-        // entries is what keeps an empty-K bundle appended in bundle order
-        // (§4.6) and what lets `[전체 적용]` recompute the remaining bundles
-        // on each reply and land on the table's places.
-        if (has_upper && lower > upper) {
-          warnings.push({ code: 'order_unsatisfiable' });
-          index = entries.length;
-        } else if (has_upper) {
-          index = upper;
-        }
-      }
-      entries.splice(index, 0, y);
-      splice_index.set(y, index);
-      present_at.set(y, new Set(entries));
-      warnings_of.set(y, warnings);
-    }
-    let final_order = entries;
-    if (lane !== 'parallel') {
-      const topo = orderLaneByBlocks(entries, edgesAmong(entries));
-      if (!topo.cycle) {
-        final_order = topo.order;
-      }
-      for (const c of members) {
-        const warnings = /** @type {PlacementWarning[]} */ (warnings_of.get(c));
-        const present = /** @type {Set<string>} */ (present_at.get(c));
-        const spliced = entries.filter((id) => present.has(id));
-        if (
-          !warnings.some((w) => w.code === 'order_unsatisfiable') &&
-          constraintsHold(c, spliced, lane, step_ids) &&
-          !constraintsHold(
-            c,
-            final_order.filter((id) => present.has(id)),
-            lane,
-            step_ids
-          )
-        ) {
-          warnings.push({ code: 'blocks_reordered' });
-        }
-      }
-      if (bound_row && bound !== null) {
-        final_order = [bound, ...final_order];
-      }
-    }
-    lanes.set(lane, final_order);
-
+    const bundle_index = planned_bundles.length;
+    const entries = lanes.get(lane) || [];
     /** @type {BundleStep[]} */
     const steps = [];
-    if (bound !== null) {
-      steps.push({
-        kind: 'bind',
-        id: bound,
-        from_lane: null,
-        from_index: null,
-        from_state: occupancy(bound).state,
-        index: null,
-        final_index: null,
-        before: null,
-        number: null
-      });
-    }
-    for (const y of sorted.order) {
-      const final_index = final_order.indexOf(y);
-      const from = move_from.get(y);
-      step_number += 1;
-      steps.push({
-        kind: from ? 'move' : 'place',
-        id: y,
-        from_lane: from ? from.lane : null,
-        from_index: from ? from.index : null,
-        from_state: null,
-        index: /** @type {number} */ (splice_index.get(y)),
-        final_index,
-        before: final_index > 0 ? final_order[final_index - 1] : null,
-        number: step_number
-      });
-    }
-    const placed_members = sorted.order.filter((id) => !move_from.has(id));
     planned_bundles.push({
-      bundle: bundle_index,
       lane,
-      members: placed_members,
+      bundle: bundle_index,
+      members: sorted.order,
       steps
     });
-    /** @type {Map<string, BundleStep[]>} */
-    const pulled_by = new Map();
-    for (const step of steps) {
-      if (step.kind === 'place') {
-        continue;
-      }
-      const owner = placed_members.find((c) =>
-        partnerLines(c).some((line) => line.other === step.id)
+    for (const c of sorted.order) {
+      const index = entries.length;
+      const step = {
+        kind: /** @type {const} */ ('place'),
+        id: c,
+        from_lane: null,
+        from_index: null,
+        from_state: null,
+        index,
+        final_index: index,
+        before: entries.at(-1) || null,
+        number: order.length + 1
+      };
+      steps.push(step);
+      entries.push(c);
+      lanes.set(lane, entries);
+      const warnings = /** @type {PlacementWarning[]} */ (
+        sorted.cycle ? [{ code: 'order_cycle' }] : []
       );
-      if (owner !== undefined) {
-        pulled_by.set(owner, [...(pulled_by.get(owner) || []), step]);
-      }
-    }
-
-    for (const c of placed_members) {
-      const step = /** @type {BundleStep} */ (
-        steps.find((item) => item.id === c)
+      const lines = lines_by_candidate.get(c) || [];
+      const constraint_lines = lines.filter(
+        (line) => line.side !== 'outside' && CONSTRAINTS.has(line.relation)
       );
-      const warnings = /** @type {PlacementWarning[]} */ (warnings_of.get(c));
-      const lines = /** @type {RelationLine[]} */ (lines_by_candidate.get(c));
-      for (const line of lines) {
-        // A `blocks` line never runs concurrently: the edge keeps the order.
-        if (line.basis === 'blocks' || !CONSTRAINTS.has(line.relation)) {
-          continue;
-        }
-        if (predecessor_bundle) {
-          if (line.side !== 'outside') {
+      if (predecessor) {
+        for (const line of constraint_lines) {
+          if (line.basis !== 'blocks') {
             warnings.push({
               code: 'predecessor_parallel',
               other: line.other,
               ...(line.other_lane ? { other_lane: line.other_lane } : {})
             });
           }
-          continue;
         }
-        if (line.side !== 'member' || line.other === bound) {
-          continue;
-        }
-        const at = locate(line.other);
-        const there = at ? at.lane : line.other_lane || 'parallel';
-        if (lane !== 'parallel' && there === lane) {
-          continue;
-        }
-        const kind = classOf(line.other);
-        /** @type {UncoveredReason|null} */
-        let reason = held_back.get(line.other) ?? null;
-        if (reason === null) {
-          if (kind === 'fixed') {
-            reason = 'occupied_other_lane';
-          } else if (kind === 'excluded') {
-            reason = 'predecessor';
-          } else if (kind === 'stuck') {
-            // An external PR-wait row is no store record the store could bind.
-            reason = occupancy(line.other).bind_refusal ?? 'not_holdable';
-          } else if (lane === 'parallel') {
-            // A move or bind partner stays out only when the bundle kept the
-            // parallel lane: a snapshot without serial lanes.
-            reason = 'no_serial_lane';
-          }
-        }
-        warnings.push({
-          code: 'uncovered',
-          other: line.other,
-          other_lane: there,
-          ...(reason ? { reason } : {})
-        });
       }
-      const constraint_lines = lines.filter(
-        (line) => line.side !== 'outside' && CONSTRAINTS.has(line.relation)
-      );
       const independent = lines
         .filter(
           (line) =>
@@ -1429,7 +1098,7 @@ export function computePlacement(input) {
         bundle: bundle_index,
         lane,
         index: /** @type {number} */ (step.index),
-        final_index: /** @type {number} */ (step.final_index),
+        final_index: step.final_index,
         before: step.before,
         reasons: independent
           ? [...constraint_lines, independent]
@@ -1452,22 +1121,158 @@ export function computePlacement(input) {
           lines.every((line) => line.relation === 'unknown'),
         judged_at: judged.length > 0 ? Math.max(...judged) : null,
         bundle_steps: steps,
-        pulled: pulled_by.get(c) || []
+        pulled: []
       });
     }
-  });
+  }
+  if (mode === 'replan') {
+    // A retained wait cannot precede a partner that has already started,
+    // even when that partner still has a waiting row.
+    /**
+     * @param {string} id
+     * @param {string} other
+     */
+    const alreadyRunning = (id, other) =>
+      (retained_ids.has(id) && isOccupant(other)) ||
+      (retained_ids.has(other) && isOccupant(id));
+    /**
+     * @param {string} id
+     * @param {string} next
+     */
+    const mustPrecede = (id, next) =>
+      !alreadyRunning(id, next) && kindOf(id, next) === 'c_first';
+    for (const [lane, all_entries] of lanes) {
+      if (!all_entries.some((id) => pins[id])) {
+        continue;
+      }
+      const entries = all_entries.filter((id) => !predecessors.has(id));
+      const remaining = new Set(entries);
+      /** @type {string[]} */
+      const sorted = [];
+      // A movable ancestor inherits its earliest pinned descendant's deadline.
+      const deadlines = new Map(
+        entries.map((id) => [id, pins[id]?.index ?? Infinity])
+      );
+      for (let pass = 0; pass < entries.length; pass++) {
+        let changed = false;
+        for (const id of entries) {
+          for (const next of entries) {
+            if (
+              mustPrecede(id, next) &&
+              Number(deadlines.get(id)) > Number(deadlines.get(next))
+            ) {
+              deadlines.set(id, Number(deadlines.get(next)));
+              changed = true;
+            }
+          }
+        }
+        if (!changed) {
+          break;
+        }
+      }
+      while (remaining.size) {
+        const at = sorted.length;
+        const fixed = entries.find((id) => pins[id]?.index === at);
+        const available = [...remaining].filter(
+          (id) =>
+            (fixed ? id === fixed : !pins[id]) &&
+            ![...remaining].some((x) => mustPrecede(x, id))
+        );
+        available.sort(
+          (x, y) => Number(deadlines.get(x)) - Number(deadlines.get(y))
+        );
+        if (!available.length) {
+          const id = fixed || [...remaining][0];
+          blocked = true;
+          excluded.push({
+            id,
+            other: [...remaining].find((x) => mustPrecede(x, id)) || id,
+            reason: '고정 순번과 필수 관계가 충돌합니다'
+          });
+          break;
+        }
+        sorted.push(available[0]);
+        remaining.delete(available[0]);
+      }
+      if (!remaining.size) {
+        lanes.set(lane, [
+          ...sorted,
+          ...all_entries.filter((id) => predecessors.has(id))
+        ]);
+      }
+    }
+    for (const [id, pin] of Object.entries(pins)) {
+      if (lanes.get(pin.lane)?.[pin.index] !== id) {
+        blocked = true;
+        excluded.push({
+          id,
+          other: id,
+          reason: '고정한 레인과 순번을 유지할 수 없습니다'
+        });
+      }
+      for (const other of Object.keys(pins)) {
+        if (other <= id) {
+          continue;
+        }
+        const line = relationBetween(relations, id, other);
+        if (
+          line &&
+          CONSTRAINTS.has(line.relation) &&
+          line.basis !== 'blocks' &&
+          !alreadyRunning(id, other) &&
+          (pin.lane === 'parallel' || pin.lane !== pins[other].lane)
+        ) {
+          blocked = true;
+          excluded.push({
+            id,
+            other,
+            reason: '고정한 두 항목이 동시에 실행될 수 있습니다'
+          });
+        }
+      }
+    }
+    for (const item of order) {
+      const entries = lanes.get(item.lane) || [];
+      item.index = item.final_index = entries.indexOf(item.id);
+      item.before = entries[item.index - 1] || null;
+      const step = item.bundle_steps.find((entry) => entry.id === item.id);
+      if (step) {
+        Object.assign(step, {
+          index: item.index,
+          final_index: item.index,
+          before: item.before
+        });
+      }
+    }
+  }
 
+  const highest_lane = Math.max(
+    serial.length,
+    ...[...lanes.keys()].map(serialLaneNumber)
+  );
+  for (let n = serial.length + 1; n <= highest_lane; n++) {
+    const lane = SERIAL_IDS[n - 1];
+    if (!lanes.has(lane)) {
+      lanes.set(lane, []);
+    }
+  }
   return {
+    user_pins: input.pins || {},
+    selected: [...input.chosen].filter((id) => !waiting.includes(id)),
+    added: order.map((row) => row.id).filter((id) => !waiting.includes(id)),
+    display_order: input.display_order,
+    mode,
+    pins,
+    excluded,
+    retained,
+    blocked,
     revision: typeof queue.revision === 'number' ? queue.revision : 0,
     order,
     bundles: planned_bundles,
     by_id: Object.fromEntries(order.map((item) => [item.id, item])),
     layout: Object.fromEntries(lanes),
     configured_lane_count: serial.length,
-    lane_count: Math.max(
-      serial.length,
-      ...order.map((item) => serialLaneNumber(item.lane))
-    )
+    lane_count: highest_lane
   };
 }
 

@@ -19,10 +19,7 @@ import {
   test,
   vi
 } from 'vitest';
-import {
-  bundlePayload,
-  placePayload
-} from '../../app/utils/placement/apply.js';
+import { placePayload } from '../../app/utils/placement/apply.js';
 import { __setPlacementServiceForTest } from '../placement/service.js';
 import { createKeyedFrameNormalizer } from '../ws/keyed-frames-fixture.js';
 
@@ -1046,7 +1043,7 @@ describe('queue recommendation', () => {
     });
   });
 
-  test('returns the UI bundle payload for moving a waiting counterpart', async () => {
+  test('omits the write request when placing needs a waiting counterpart moved', async () => {
     projectRecommendation(
       { 'UI-a': { state: 'fixed_only' } },
       {
@@ -1074,21 +1071,8 @@ describe('queue recommendation', () => {
       body: {
         ok: true,
         revision: 7,
-        state: 'fixed_only',
-        request: {
-          endpoint: '/place-bundle',
-          body: bundlePayload(
-            /** @type {any} */ ({
-              lane: 's1',
-              bundle_steps: [
-                { kind: 'move', id: 'UI-p', index: 0 },
-                { kind: 'place', id: 'UI-a', index: 1 }
-              ]
-            }),
-            7,
-            workspace
-          )
-        }
+        state: 'unavailable',
+        reason: 'recommend_failed'
       }
     });
   });

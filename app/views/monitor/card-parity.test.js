@@ -2404,10 +2404,12 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
   function laneSequence(root, selector) {
     const zone = root.querySelector(selector);
     return zone
-      ? Array.from(zone.children, (node) =>
-          node.hasAttribute('data-preview-id')
-            ? `preview:${node.getAttribute('data-preview-id')}`
-            : node.getAttribute('data-bead-id') || ''
+      ? Array.from(
+          zone.querySelectorAll(':scope > :not(.worker-pane__empty)'),
+          (node) =>
+            node.hasAttribute('data-preview-id')
+              ? `preview:${node.getAttribute('data-preview-id')}`
+              : node.getAttribute('data-bead-id') || ''
         )
       : [];
   }
@@ -2451,9 +2453,10 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     const worker_lanes = lanes.map(([selector]) =>
       laneSequence(worker, selector)
     );
-    expect(
-      worker_lanes.flat().filter((id) => id.startsWith('preview:'))
-    ).not.toHaveLength(0);
+    expect(worker_lanes).toEqual([
+      ['R-1', 'S-1', 'Q-1', 'E-1', 'preview:C-2'],
+      []
+    ]);
     expect(
       lanes.map(([, selector]) => laneSequence(monitor, selector))
     ).toEqual(worker_lanes);

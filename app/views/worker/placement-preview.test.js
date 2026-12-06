@@ -316,6 +316,47 @@ describe('[추천 배치] button', () => {
   });
 });
 
+test('pins an unchecked waiting card in replan', () => {
+  const { mount } = mountView(vi.fn(), queueOf({ placement_status: {} }));
+  click(mount.querySelector('.worker-plan__replan'));
+  const box = /** @type {HTMLInputElement} */ (
+    mount.querySelector('[data-preview-id="P-1"] input')
+  );
+
+  box.checked = false;
+  box.dispatchEvent(new Event('change', { bubbles: true }));
+
+  expect(mount.querySelector('[data-preview-id="P-1"]')).toBeNull();
+  expect(
+    mount.querySelector('input[data-bead-id="P-1"]:not(:checked)')
+  ).not.toBeNull();
+});
+
+test('keeps replan applicable while explaining a retained row and an omitted candidate', () => {
+  const { mount } = mountView(
+    vi.fn(),
+    queueOf({
+      serial_lanes: [],
+      lane_states: {},
+      pr_wait: [{ bead_id: 'R', added_at: 1 }],
+      placement_waiting_status: { 'P-1': { state: 'ready' } },
+      placement_relations: Object.fromEntries([
+        rel('P-1', 'R', 'conflict'),
+        rel('RD-1', 'R', 'conflict')
+      ])
+    })
+  );
+
+  click(mount.querySelector('.worker-plan__replan'));
+
+  const section = mount.querySelector('.worker-plan');
+  expect(section?.textContent).toContain('P-1 · 현재 위치 유지 · R');
+  expect(section?.textContent).toContain('RD-1 · R');
+  expect(
+    section?.querySelector('button.worker-plan__apply:enabled')
+  ).not.toBeNull();
+});
+
 describe('a lone candidate without a counterpart (UI-gmww)', () => {
   /**
    * An empty queue and lanes with one candidate the server could not compare.
@@ -926,7 +967,7 @@ describe('전체 배치안 explanations', () => {
 
     expect(
       mount.querySelector('.worker-plan__row[data-plan-id="RD-3"]')?.textContent
-    ).toContain('P-1(병렬)과 동시에 돌 수 있음');
+    ).toContain('P-1');
   });
 
   test('draws no dotted card for a row the reader unchecks', () => {
@@ -1095,7 +1136,7 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     ]);
   });
 
-  test('draws the warning line in the slot 4b of its own dotted card only', () => {
+  test('names the parallel conflict partner beside the excluded candidate', () => {
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -1110,24 +1151,10 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
 
     click(mount.querySelector('.worker-plan__open'));
 
-    expect({
-      warned: Array.from(
-        previewCard(mount, 'RD-3').children,
-        (child) => child.className
-      ),
-      text: previewCard(mount, 'RD-3')
-        .querySelector('.worker-plan__warn')
-        ?.textContent?.trim(),
-      quiet: previewCard(mount, 'RD-1').querySelector('.worker-plan__line')
-    }).toEqual({
-      warned: [
-        'worker-card__head',
-        'worker-card__title',
-        'worker-plan__line worker-plan__warn'
-      ],
-      text: expect.stringContaining('P-1(병렬)과 동시에 돌 수 있음'),
-      quiet: null
-    });
+    expect(mount.querySelector('.worker-plan__warn')?.textContent).toContain(
+      'P-1'
+    );
+    expect(mount.querySelector('[data-preview-id="RD-3"]')).toBeNull();
   });
 
   test('draws no 빠진 후보 row while every candidate has a dotted card', () => {
@@ -1138,17 +1165,15 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     expect(mount.querySelector('.worker-plan__row')).toBeNull();
   });
 
-  test('draws no checkbox on the 옮김 card of a moved partner', () => {
+  test('preserves the parallel partner when append opens', () => {
     const { mount } = mountView(vi.fn(), partnerQueue());
 
     click(mount.querySelector('.worker-plan__open'));
 
-    expect({
-      lane: Boolean(
-        mount.querySelector('#worker-pane-lane-s1 [data-preview-id="P-1"]')
-      ),
-      box: previewCard(mount, 'P-1').querySelector('.worker-plan__include')
-    }).toEqual({ lane: true, box: null });
+    expect(mount.querySelector('[data-preview-id="P-1"]')).toBeNull();
+    expect(
+      mount.querySelector('[data-area="parallel"] [data-bead-id="P-1"]')
+    ).not.toBeNull();
   });
 });
 
@@ -1325,18 +1350,18 @@ describe('position and reason wording (UI-lsr4 §3.4)', () => {
           'RD-3': { state: 'fixed_only' }
         },
         placement_relations: Object.fromEntries([
-          sameFile('RD-1', 'P-1', ['a.js', 'b.js'])
+          sameFile('RD-1', 'S1-1', ['a.js', 'b.js'])
         ])
       })
     );
 
     const text = boxText(mount, 'RD-1');
 
-    expect(text).toContain('P-1 — 부딪힘 · 고정(같은 파일: a.js, b.js)');
+    expect(text).toContain('S1-1 — 부딪힘 · 고정(같은 파일: a.js, b.js)');
   });
 
   test('names the missed threshold on an overlap-guard reason line', () => {
-    const [key, wire] = rel('RD-1', 'P-1', 'independent', 0.85, ['tests']);
+    const [key, wire] = rel('RD-1', 'S1-1', 'independent', 0.85, ['tests']);
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -1348,7 +1373,7 @@ describe('position and reason wording (UI-lsr4 §3.4)', () => {
 
     const text = boxText(mount, 'RD-1');
 
-    expect(text).toContain('P-1 — 부딪힘 · jev 독립 0.85 < 0.9 (겹침: tests)');
+    expect(text).toContain('S1-1 — 부딪힘 · jev 독립 0.85 < 0.9 (겹침: tests)');
   });
 
   test('recommends two fixed-only same-file candidates into one serial lane in one bundle send', async () => {
@@ -1640,65 +1665,13 @@ describe('new serial lane (UI-lsr4 §3.3)', () => {
   });
 });
 
-describe('conflicting partner bundle (UI-blx2 §3.7)', () => {
-  test('sends the bundle of a single [적용] as one worker-queue-place-bundle', async () => {
-    const transport = vi.fn().mockResolvedValue({
-      applied: true,
-      conflict: false,
-      queue: partnerQueue()
-    });
-    const { mount } = mountView(transport, partnerQueue());
-    click(recommendButton(mount, 'RD-3'));
+test('explains why a single recommendation cannot append beside its waiting partner', () => {
+  const { mount } = mountView(vi.fn(), partnerQueue());
 
-    click(mount.querySelector('.worker-recommend__apply'));
-    await flush();
+  click(recommendButton(mount, 'RD-3'));
 
-    expect(transport.mock.calls).toEqual([
-      [
-        'worker-queue-place-bundle',
-        {
-          lane: 's1',
-          binds: [],
-          steps: [
-            { bead_id: 'P-1', index: 0 },
-            { bead_id: 'RD-3', index: 1 }
-          ],
-          expected_revision: 5
-        }
-      ]
-    ]);
-  });
-
-  test('draws the move line in the box under the position line', () => {
-    const { mount } = mountView(vi.fn(), partnerQueue());
-
-    click(recommendButton(mount, 'RD-3'));
-
-    expect(
-      mount.querySelector('.worker-recommend__move')?.textContent?.trim()
-    ).toBe('↪ P-1: 병렬 #1 → 직렬 1 #1 (옮김)');
-  });
-
-  test('draws a dotted 옮김 card in the new lane and keeps the partner card in place', () => {
-    const { mount } = mountView(vi.fn(), partnerQueue());
-
-    click(recommendButton(mount, 'RD-3'));
-
-    const moved = /** @type {HTMLElement} */ (
-      mount.querySelector('#worker-pane-lane-s1 [data-preview-id="P-1"]')
-    );
-    expect({
-      s1: laneOrder(mount, 's1'),
-      tag: moved.querySelector('.worker-card__preview-tag')?.textContent,
-      title: moved.querySelector('.worker-card__title')?.textContent,
-      own: Boolean(
-        mount.querySelector('[data-area="parallel"] [data-bead-id="P-1"]')
-      )
-    }).toEqual({
-      s1: ['P-1', 'RD-3'],
-      tag: '옮김',
-      title: 'P-1 title',
-      own: true
-    });
-  });
+  expect(mount.querySelector('.worker-recommend')?.textContent).toContain(
+    'P-1'
+  );
+  expect(mount.querySelector('.worker-recommend__apply')).toBeNull();
 });

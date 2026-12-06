@@ -224,7 +224,7 @@ describe('monitor queue header controls (UI-hf8v §3.2)', () => {
     ]);
 
     expect(text(mount.querySelector('.mon-plan__open'))).toBe(
-      '전체 배치안 · 2개 레포'
+      '남은 후보 이어 배치 · 2개 레포'
     );
   });
 
@@ -401,6 +401,10 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
   test('draws the preview card in the configured 직렬 1 a plan names (UI-5cmo §3.1)', () => {
     const { mount } = setup([
       repo('A', 'repo-a', WS_A, {
+        queue: [],
+        serial_lanes: [
+          { id: 's1', entries: [{ bead_id: 'A-P', added_at: 1 }] }
+        ],
         placement_relations: Object.fromEntries([rel('A-1', 'A-P', 'conflict')])
       })
     ]);
@@ -540,7 +544,7 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
       ),
       total: text(mount.querySelector('.mon-plan__total'))
     }).toEqual({
-      head: '전체 배치안 · 1개 레포',
+      head: '남은 후보 이어 배치 · 1개 레포',
       folded: false,
       parallel: true,
       total: '1건 · 1개 레포 — repo-c 1'
@@ -1105,4 +1109,51 @@ describe('monitor placement rejudge (UI-hf8v §3.5)', () => {
       '1개 레포 jev 판정을 다시 요청했습니다 · 실패 repo-b'
     );
   });
+});
+
+test('includes a waiting-only repository when opening replan', () => {
+  const { mount } = setup([
+    repo('A', 'repo-a', WS_A, {
+      queue: [{ bead_id: 'W', added_at: 1 }],
+      placement_status: {}
+    })
+  ]);
+
+  click(mount, '.mon-plan__replan');
+
+  expect(
+    mount.querySelector('[data-preview-id="W"] .worker-plan__include')
+  ).not.toBeNull();
+});
+
+test('reports each atomic replan result and keeps refresh independent from apply', async () => {
+  const repos = [
+    repo('A', 'repo-a', WS_A, {
+      placement_waiting_status: { 'A-P': { state: 'ready' } }
+    }),
+    repo('B', 'repo-b', WS_B, {
+      placement_waiting_status: { 'B-P': { state: 'ready' } }
+    })
+  ];
+  const { mount, send } = setup(repos, async (type, payload) => ({
+    applied: type === 'worker-queue-replan' && payload.root_dir === WS_B,
+    conflict: payload.root_dir === WS_A
+  }));
+  click(mount, '.mon-plan__replan');
+  click(mount, '.mon-plan__rejudge');
+  await flush();
+  expect(
+    send.mock.calls.filter(([type]) => type === 'worker-queue-replan')
+  ).toHaveLength(0);
+
+  click(mount, '.mon-plan__apply-all');
+  await flush();
+
+  expect(
+    send.mock.calls
+      .filter(([type]) => type === 'worker-queue-replan')
+      .map(([, payload]) => payload.root_dir)
+  ).toEqual([WS_A, WS_B]);
+  expect(text(head(mount, WS_A))).toContain('멈춤');
+  expect(text(head(mount, WS_B))).toContain('재배치');
 });

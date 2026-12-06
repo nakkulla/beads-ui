@@ -255,7 +255,7 @@ test('returns an unavailable result if projecting the recommendation throws', ()
   });
 });
 
-test('returns each uncovered counterpart from the first bundle once', () => {
+test('recommends the next candidate when the others would need a running occupant bound', () => {
   projectStatuses(
     { 'UI-a': FIXED, 'UI-b': FIXED, 'UI-c': READY },
     {
@@ -277,20 +277,7 @@ test('returns each uncovered counterpart from the first bundle once', () => {
   const result = recommendPlacement(WORKSPACE, ['UI-a', 'UI-b', 'UI-c']);
 
   expect(result).toMatchObject({
-    request: {
-      endpoint: '/place-bundle',
-      body: {
-        binds: ['UI-r1'],
-        steps: [{ bead_id: 'UI-a' }, { bead_id: 'UI-b' }]
-      }
-    },
-    warnings: [
-      {
-        code: 'uncovered',
-        other: 'UI-r2',
-        other_lane: 'parallel',
-        reason: 'lane_occupied'
-      }
-    ]
+    request: { endpoint: '/place', body: { bead_id: 'UI-c' } }
   });
+  expect(result).not.toHaveProperty('warnings');
 });

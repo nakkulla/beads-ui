@@ -40,6 +40,11 @@ import {
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
 import { githubReasonText } from '../../app/utils/github-wait.js';
+import {
+  computePlacement,
+  movablePositions,
+  waitingLayout
+} from '../../app/utils/placement/compute.js';
 import { sessionPreferredReason } from '../../app/utils/session-preferred.js';
 import {
   EXEC_LANE_KEY,
@@ -62,6 +67,7 @@ import { SESSION_DEFAULTS_KV_KEY } from '../session-defaults.js';
 import { createAccountCatalog } from '../worker/account-catalog.js';
 import {
   abandonWorkerDiscard,
+  checkWorkerQueueAdmission,
   clickWorkerSessionInquiry,
   conversationHandoffWorker,
   discardWorkerBead,
@@ -2126,6 +2132,7 @@ function placementFor(
       {
         candidates,
         members,
+        waiting: Object.keys(movablePositions(queue)),
         blocked_by,
         scopes,
         lane_edges,
@@ -4193,6 +4200,9 @@ export function decorateQueue(
     ...(placement
       ? {
           placement_relations: placement.placement_relations,
+          placement_priority: placement.placement_priority,
+          placement_waiting_status: placement.placement_waiting_status,
+          placement_foundation: placement.placement_foundation,
           placement_status: placement.placement_status,
           placement_progress: placement.placement_progress
         }
@@ -5651,8 +5661,176 @@ export async function handleWorkerPlacementRejudge(ws, req) {
     );
     return;
   }
-  const outcome = await service.rejudge(key);
+  const p = /** @type {any} */ (req.payload || {});
+  const outcome =
+    p.mode === 'replan'
+      ? await service.preview(key, 'replan', true)
+      : await service.rejudge(key);
   ws.send(JSON.stringify(makeOk(req, { cleared: outcome.cleared })));
+}
+
+/** @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerPlacementPreview(ws, req) {
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const p = /** @type {any} */ (req.payload || {});
+  const current = () => decorateQueue(key, queueStore().snapshot(key));
+  const queue = current();
+  if (p.read_only === true) {
+    ws.send(JSON.stringify(makeOk(req, { queue })));
+    return;
+  }
+  await placementServiceHandle()?.preview(
+    key,
+    p.mode === 'replan' ? 'replan' : 'append'
+  );
+  ws.send(JSON.stringify(makeOk(req, { queue: current() })));
+}
+
+/** @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerQueueReplan(ws, req) {
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const p = /** @type {any} */ (req.payload || {});
+  const strings = (/** @type {unknown} */ value) =>
+    Array.isArray(value) && value.every((id) => typeof id === 'string');
+  if (
+    !strings(p.chosen) ||
+    !strings(p.unchecked) ||
+    !strings(p.display_order) ||
+    !p.layout ||
+    !p.pins ||
+    Object.values(p.pins).some(
+      (pin) =>
+        !pin || typeof pin.lane !== 'string' || !Number.isInteger(pin.index)
+    )
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'invalid replan input'))
+    );
+    return;
+  }
+  const snapshot = () => queueStore().snapshot(key);
+  const refuse = () =>
+    replyMutation(ws, req, key, {
+      ok: false,
+      conflict: true,
+      queue: snapshot()
+    });
+  if (snapshot().revision !== p.expected_revision) {
+    refuse();
+    return;
+  }
+  const available = new Set(
+    runnableRows(key, snapshot())
+      .filter(isPlaceableCandidate)
+      .map((row) => row.bead_id)
+  );
+  if (p.chosen.some((/** @type {string} */ id) => !available.has(id))) {
+    refuse();
+    return;
+  }
+  const before = waitingLayout(snapshot());
+  const proposed_ids = new Set(Object.values(p.layout).flat());
+  const changed = new Set(
+    p.chosen.filter((/** @type {string} */ id) => proposed_ids.has(id))
+  );
+  for (const [lane, ids] of Object.entries(before)) {
+    for (const [index, id] of ids.entries()) {
+      if (p.layout[lane]?.[index] !== id) {
+        changed.add(id);
+      }
+    }
+  }
+  /** @type {string[]} */
+  const stale = [];
+  for (const id of changed) {
+    const admission = await checkWorkerQueueAdmission(key, id);
+    if (!admission.ok) {
+      refuse();
+      return;
+    }
+    if (admission.stale) {
+      stale.push(id);
+    }
+  }
+  const queue = /** @type {any} */ (decorateQueue(key, snapshot()));
+  if (
+    queue.revision !== p.expected_revision ||
+    !queue.placement_status ||
+    p.chosen.some(
+      (/** @type {string} */ id) =>
+        !['ready', 'fixed_only', 'no_counterpart'].includes(
+          queue.placement_status[id]?.state
+        )
+    )
+  ) {
+    refuse();
+    return;
+  }
+  const waiting = Object.keys(movablePositions(queue));
+  const ready = Object.keys(queue.placement_status).filter(
+    (id) =>
+      ['ready', 'fixed_only', 'no_counterpart'].includes(
+        queue.placement_status[id].state
+      ) && !p.unchecked.includes(id)
+  );
+  if (canonicalJson(ready.sort()) !== canonicalJson([...p.chosen].sort())) {
+    refuse();
+    return;
+  }
+  if (
+    waiting.some(
+      (id) =>
+        !['ready', 'fixed_only', 'no_counterpart'].includes(
+          queue.placement_waiting_status?.[id]?.state
+        )
+    )
+  ) {
+    refuse();
+    return;
+  }
+  const plan = computePlacement({
+    mode: 'replan',
+    queue,
+    relations: queue.placement_relations,
+    chosen: p.chosen,
+    display_order: p.display_order,
+    pins: p.pins
+  });
+  if (plan.blocked || canonicalJson(plan.layout) !== canonicalJson(p.layout)) {
+    refuse();
+    return;
+  }
+  if (canonicalJson(before) === canonicalJson(p.layout)) {
+    replyMutation(
+      ws,
+      req,
+      key,
+      { ok: true, conflict: false, queue: snapshot() },
+      false
+    );
+    return;
+  }
+  const result = queueStore().replan(key, {
+    expected_revision: p.expected_revision,
+    layout: p.layout,
+    pins: plan.pins || {},
+    added: plan.added || [],
+    stale
+  });
+  replyMutation(ws, req, key, result);
+  if (result.ok) {
+    void tickWorkerQueue(key).catch((err) => log('tick after replan: %o', err));
+  }
 }
 
 /**
