@@ -1455,7 +1455,10 @@ import nodeCrypto from 'node:crypto';
 import nodeFs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
+import {
+  isImplementationAttempt,
+  isWithdrawnAttempt
+} from '../../app/utils/active-attempts.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_WAIT_POINT_LABELS,
@@ -2686,12 +2689,11 @@ export function laneHoldFacts(q) {
  * Whether one attempt record holds the serial lane it carries (UI-ey6v §3.1) —
  * the one judgment occupancy and the transfer share.
  *
- * A record outside the releasing set holds its lane while it is a leaf, with
- * one more release: an implementation attempt that has ENDED holds only as its
- * bead's latest. The history behind a newer attempt is not this bead's current
- * state, and letting it keep the lane deadlocks a prerequisite parked behind
- * it. `running`/`paused` are not terminal, so a live session holds whatever
- * came after it, and a non-implementation record is not judged by this rule.
+ * A non-withdrawn leaf outside the releasing set holds its lane. A terminal
+ * implementation attempt holds only as its bead's latest. Letting older
+ * terminal attempts hold a lane deadlocks a prerequisite parked behind them.
+ * Non-terminal attempts and non-implementation records do not depend on
+ * being the latest implementation attempt.
  *
  * "Latest" is the INSERTION order, not the timestamp order the 실행중 seat reads
  * (`latestImplementationAttempts`): the transfer keeps a suffix of each bead's
@@ -2706,6 +2708,7 @@ export function laneHoldFacts(q) {
  */
 export function attemptHoldsSerialLane(attempt, facts) {
   if (
+    isWithdrawnAttempt(attempt) ||
     LANE_RELEASING_ATTEMPT_STATUSES.has(String(attempt.status)) ||
     facts.resumed_ids.has(attempt.attempt_id)
   ) {
@@ -2748,10 +2751,10 @@ export function serialLineageId(attempt) {
  * on every read so a restart reproduces it without a schema field. A lane is
  * held by a lineage while any of these holds for a record carrying its lane:
  *
- *   - an attempt for which {@link attemptHoldsSerialLane} says so — a leaf
- *     outside the releasing set, and when it has ended, its bead's latest
- *     implementation attempt (UI-ey6v §3.1); `dismissed_at` is a UI hide,
- *     never a release;
+ *   - an attempt for which {@link attemptHoldsSerialLane} says so — a
+ *     non-withdrawn leaf outside the releasing set. A terminal implementation
+ *     attempt must also be its bead's latest (UI-ey6v §3.1); `dismissed_at`
+ *     is a UI hide, never a release;
  *   - the bead sits in durable `pr_wait` without a `merge_shelved` record (its
  *     terminal `done` attempt holds the lane until shelving or merge cleanup);
  *     the bead's last attempt's lane wins when it names one, else the entry's;
@@ -7049,17 +7052,25 @@ function applyLaneBlocksOrder(q, lane, blocks_edges) {
 }
 
 /**
- * The beads that are doing work right now: a non-terminal attempt, a PR wait,
- * or a discard in flight. A lane op that would move or add one is refused.
+ * The beads that are doing work right now: an active attempt, a PR wait, or a
+ * discard in flight. Resume leaves the parent `paused` as history, so only a
+ * non-withdrawn leaf pause still counts.
  *
  * @param {Queue} q
+ * @param {LaneHoldFacts} [facts]
  * @returns {Set<string>}
  */
-function activeBeadIds(q) {
+function activeBeadIds(q, facts = laneHoldFacts(q)) {
   /** @type {Set<string>} */
   const active = new Set();
   for (const attempt of Object.values(q.attempts)) {
-    if (!TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status))) {
+    if (
+      !isWithdrawnAttempt(attempt) &&
+      !(
+        attempt.status === 'paused' && facts.resumed_ids.has(attempt.attempt_id)
+      ) &&
+      !TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status))
+    ) {
       active.add(attempt.bead_id);
     }
   }
@@ -10070,8 +10081,8 @@ export function createQueueStore(options = {}) {
           { id: 'parallel', entries: next.queue },
           ...next.serial_lanes
         ];
-        const active = activeBeadIds(next);
         const facts = laneHoldFacts(next);
+        const active = activeBeadIds(next, facts);
         for (const attempt of Object.values(next.attempts)) {
           if (
             isImplementationAttempt(attempt) &&
@@ -10485,7 +10496,7 @@ export function createQueueStore(options = {}) {
             return false;
           }
         }
-        const active = activeBeadIds(next);
+        const active = activeBeadIds(next, facts);
         for (const step of steps) {
           if (active.has(step.bead_id)) {
             reason = 'member_active';

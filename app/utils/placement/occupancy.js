@@ -17,12 +17,13 @@ import { discardOperationActive } from '../../../server/worker/discard-phase.js'
 import {
   activeAttemptStates,
   isImplementationAttempt,
+  isWithdrawnAttempt,
   latestImplementationAttempts
 } from '../active-attempts.js';
 
 /**
- * Copy of the store's `TERMINAL_ATTEMPT_STATUSES`: an attempt in any other
- * status still owns its bead, and the store refuses that bead as a step.
+ * Copy of the store's `TERMINAL_ATTEMPT_STATUSES`. Whether a non-terminal
+ * attempt still owns its bead also depends on withdrawal and resume history.
  *
  * @type {ReadonlySet<string>}
  */
@@ -165,14 +166,15 @@ export function occupancyReader(queue, done_at_by_bead) {
 
   /**
    * The store's `attemptHoldsSerialLane`: a record outside the releasing set
-   * that is a leaf, and when an ended implementation attempt, its bead's
-   * latest.
+   * that is a non-withdrawn leaf, and when an ended implementation attempt,
+   * its bead's latest.
    *
    * @param {any} attempt
    * @returns {boolean}
    */
   const holds = (attempt) => {
     if (
+      isWithdrawnAttempt(attempt) ||
       LANE_RELEASING_ATTEMPT_STATUSES.has(String(attempt.status)) ||
       resumed_ids.has(attempt.attempt_id)
     ) {
@@ -256,7 +258,12 @@ export function occupancyReader(queue, done_at_by_bead) {
     );
     const active =
       own.some(
-        (attempt) => !TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status))
+        (attempt) =>
+          !isWithdrawnAttempt(attempt) &&
+          !(
+            attempt.status === 'paused' && resumed_ids.has(attempt.attempt_id)
+          ) &&
+          !TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status))
       ) ||
       in_pr_wait ||
       discarding;
