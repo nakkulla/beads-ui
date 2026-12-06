@@ -3565,6 +3565,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
     const times = objectOf(workspace.bead_times);
     const observations = objectOf(workspace.pr_observations);
     const admission = objectOf(workspace.admission);
+    const followup_status = objectOf(
+      /** @type {any} */ (workspace).followup_status
+    );
     // `⏏ 내려옴` 재료 (2026-10-01 stall-reconcile D8). 키가 없는 스냅샷은 내린
     // 이슈가 없는 것으로 읽는다 (fail-quiet).
     const withdrawn_beads = objectOf(workspace.withdrawn_beads);
@@ -4739,6 +4742,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
       );
       runnable.push({
         ...base(bead_id),
+        followup_placement: followup_status[bead_id],
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'runnable',
         draggable: entry.observation !== true && queue_placeable,
@@ -4940,6 +4944,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
       }));
       deferred.push({
         ...base(bead_id),
+        followup_placement: followup_status[bead_id],
         title: entry.title || titles[bead_id] || bead_id,
         // 보류 카드는 후보 카드와 같은 렌더러를 쓰므로 레인 토큰도 후보의 것이다
         // (ADR 0014) — 변형은 `variant: 'deferred'` 하나뿐이다.

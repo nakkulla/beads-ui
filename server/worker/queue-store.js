@@ -722,7 +722,15 @@
  * same row does.
  */
 /**
+ * @typedef {'pending'|'consumed'|'changed'|'held'|'cancelled'} FollowupState
+ * @typedef {{bead_id:string, source_id:string, digest:string, lane:string, index:number,
+ * lane_length:number, submitted_revision:number, accepted_revision:number, accepted_at:number,
+ * premises:string, blockers:string[], prior_attempt_ids:string[], state:FollowupState, recovered_seat?:boolean, seat?:{lane:string,index:number}}} FollowupRequest
+ */
+/**
  * @typedef {Object} Queue
+ * @property {Record<string, FollowupRequest>} followup_requests
+ * @property {Record<string, number>} followup_invalid_through
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
@@ -2987,6 +2995,8 @@ function normalizeExecPresetRecord(value) {
 // migration that stops part-way still finds its source on the next start. The
 // migration deletes them itself once its completion marker is written.
 const KNOWN_QUEUE_FIELDS = new Set([
+  'followup_requests',
+  'followup_invalid_through',
   'applied_exec_preset',
   'applied_quick_fix_preset',
   'wait_notified',
@@ -3077,6 +3087,8 @@ function emptySerialLanes(count) {
  */
 function emptyQueue() {
   return {
+    followup_requests: {},
+    followup_invalid_through: {},
     applied_exec_preset: null,
     applied_quick_fix_preset: null,
     revision: 0,
@@ -6407,6 +6419,44 @@ function normalizeQueue(raw) {
       ? Math.max(0, Math.floor(raw.revision))
       : 0;
   q.provider_hold = normalizeProviderHolds(raw.provider_hold);
+  for (const [id, revision] of Object.entries(
+    isRecord(raw.followup_invalid_through) ? raw.followup_invalid_through : {}
+  )) {
+    if (
+      !Object.hasOwn(Object.prototype, id) &&
+      typeof revision === 'number' &&
+      Number.isSafeInteger(revision)
+    ) {
+      q.followup_invalid_through[id] = revision;
+    }
+  }
+  for (const [id, req] of Object.entries(
+    isRecord(raw.followup_requests) ? raw.followup_requests : {}
+  )) {
+    if (
+      isRecord(req) &&
+      req.bead_id === id &&
+      !Object.hasOwn(Object.prototype, id) &&
+      typeof req.digest === 'string' &&
+      typeof req.source_id === 'string' &&
+      typeof req.premises === 'string' &&
+      Array.isArray(req.blockers) &&
+      Array.isArray(req.prior_attempt_ids) &&
+      typeof req.lane === 'string' &&
+      [
+        req.index,
+        req.lane_length,
+        req.submitted_revision,
+        req.accepted_revision,
+        req.accepted_at
+      ].every(Number.isSafeInteger) &&
+      ['pending', 'consumed', 'changed', 'held', 'cancelled'].includes(
+        String(req.state)
+      )
+    ) {
+      q.followup_requests[id] = /** @type {FollowupRequest} */ (req);
+    }
+  }
   q.provider_hold_members = normalizeProviderHoldMembers(
     raw.provider_hold_members
   );
@@ -7019,6 +7069,48 @@ function removeFromLanes(q, bead_id) {
 }
 
 /**
+ * @param {Queue} q
+ * @param {string} bead_id
+ * @param {Exclude<FollowupState,'pending'>} state
+ */
+function settleFollowup(q, bead_id, state) {
+  const request = Object.hasOwn(q.followup_requests, bead_id)
+    ? q.followup_requests[bead_id]
+    : null;
+  if (request) {
+    // A later screen placement can consume a pending generation but cannot
+    // turn an already rejected or cancelled submission into a successful one.
+    if (state !== 'consumed' || request.state === 'pending') {
+      request.state = state;
+    }
+    delete request.recovered_seat;
+  }
+  if (request || Object.hasOwn(q.followup_invalid_through, bead_id)) {
+    q.followup_invalid_through[bead_id] = q.revision;
+  }
+}
+
+/**
+ * @param {Queue} q
+ * @param {string} lane
+ * @param {number} index
+ * @param {string} bead_id
+ * @param {{blocker:string, blockee:string}[]} edges
+ */
+function followupPremises(q, lane, index, bead_id, edges) {
+  const order = waitingLaneEntries(q, lane)?.map((entry) => entry.bead_id);
+  return JSON.stringify({
+    order,
+    before: order?.[index - 1] ?? null,
+    after: order?.[index] ?? null,
+    lane_count: q.serial_lane_count,
+    slots: q.slots,
+    occupancy: heldSerialLaneOf(q, bead_id),
+    edges: edges.map((edge) => [edge.blocker, edge.blockee]).sort()
+  });
+}
+
+/**
  * Settle one attempt as withdrawn (2026-10-01 stall-reconcile D7) inside the
  * caller's mutation: `paused` with the `withdrawn` stamp, the bead out of every
  * waiting lane with its serial-lane binding released, and every automatic
@@ -7047,6 +7139,7 @@ function applyWithdrawal(q, cur, withdrawal, patch = {}) {
     withdrawn: withdrawal
   });
   removeFromLanes(q, cur.bead_id);
+  settleFollowup(q, cur.bead_id, 'cancelled');
   clearFailureResume(q, cur.bead_id, true);
   rebindLineageLane(q, cur.bead_id, null);
   delete q.admission[cur.bead_id];
@@ -8665,9 +8758,10 @@ export function createQueueStore(options = {}) {
    *
    * @param {string} workspace
    * @param {string} bead_id
+   * @param {boolean} [strict] - Placement must distinguish unreadable history from absence.
    * @returns {Attempt[]}
    */
-  function readTransferredAttempts(workspace, bead_id) {
+  function readTransferredAttempts(workspace, bead_id, strict = false) {
     const dir = attemptRecordDir(workspace, bead_id);
     /** @type {string[]} */
     let names;
@@ -8675,6 +8769,9 @@ export function createQueueStore(options = {}) {
       names = fs.readdirSync(dir);
     } catch (err) {
       if (/** @type {NodeJS.ErrnoException} */ (err)?.code !== 'ENOENT') {
+        if (strict) {
+          throw err;
+        }
         log('attempt record listing failed for %s: %s', dir, errorDetail(err));
       }
       return [];
@@ -8692,13 +8789,16 @@ export function createQueueStore(options = {}) {
         bead_id,
         name.slice(0, -'.json'.length)
       );
-      if (record) {
+      if (record && (!strict || record.bead_id === bead_id)) {
         out.push(record);
       } else {
         skipped += 1;
       }
     }
     if (skipped > 0) {
+      if (strict) {
+        throw new Error('Incomplete attempt history for ' + bead_id);
+      }
       log('attempt records in %s: skipped %d unreadable file(s)', dir, skipped);
     }
     return out;
@@ -9006,6 +9106,69 @@ export function createQueueStore(options = {}) {
 
   return {
     placementRevisionMatches,
+
+    /**
+     * @param {string} workspace
+     * @param {{bead_id:string,source_id:string,digest:string,lane:string,index?:number,expected_revision:number,blockers:string[],prior_attempt_ids:string[],blocks_edges:{blocker:string,blockee:string}[]}} input
+     */
+    acceptFollowup(workspace, input) {
+      return applyPlacement(workspace, input.expected_revision, (q) => {
+        const { bead_id, source_id, digest, lane, blockers } = input;
+        const entries = waitingLaneEntries(q, lane);
+        if (
+          !entries ||
+          Object.hasOwn(Object.prototype, bead_id) ||
+          hasActiveDiscardOperation(q, bead_id) ||
+          input.expected_revision <=
+            (q.followup_invalid_through[bead_id] ?? -1) ||
+          q.followup_requests[bead_id]?.state === 'pending'
+        ) {
+          return false;
+        }
+        const index = clampIndex(input.index ?? entries.length, entries.length);
+        q.followup_requests[bead_id] = {
+          bead_id,
+          source_id,
+          digest,
+          lane,
+          index,
+          blockers,
+          prior_attempt_ids: input.prior_attempt_ids,
+          submitted_revision: input.expected_revision,
+          accepted_revision: q.revision + 1,
+          accepted_at: now(),
+          lane_length: entries.length,
+          state: 'pending',
+          premises: followupPremises(
+            q,
+            lane,
+            index,
+            bead_id,
+            input.blocks_edges
+          )
+        };
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {FollowupRequest} request
+     * @param {Exclude<FollowupState,'pending'>} state
+     */
+    endFollowup(workspace, request, state) {
+      return applyUnconditional(workspace, (q) => {
+        const current = q.followup_requests[request.bead_id];
+        if (
+          current?.state !== 'pending' ||
+          current.accepted_revision !== request.accepted_revision
+        ) {
+          return false;
+        }
+        settleFollowup(q, request.bead_id, state);
+        return true;
+      });
+    },
 
     /**
      * @param {string} workspace
@@ -9648,12 +9811,17 @@ export function createQueueStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
+     * @param {boolean} [strict]
      * @returns {Attempt[]}
      */
-    readAttemptsForBead(workspace, bead_id) {
+    readAttemptsForBead(workspace, bead_id, strict = false) {
       /** @type {Map<string, Attempt>} */
       const by_id = new Map();
-      for (const record of readTransferredAttempts(workspace, bead_id)) {
+      for (const record of readTransferredAttempts(
+        workspace,
+        bead_id,
+        strict
+      )) {
         by_id.set(record.attempt_id, record);
       }
       for (const attempt of Object.values(ensureLoaded(workspace).attempts)) {
@@ -9779,12 +9947,36 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, blocks_edges?: { blocker: string, blockee: string }[] }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[] }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
       const { expected_revision, bead_id, lane, index } = input;
       return applyPlacement(workspace, expected_revision, (next) => {
+        const request = Object.hasOwn(next.followup_requests, bead_id)
+          ? next.followup_requests[bead_id]
+          : null;
+        if (input.followup_generation !== undefined) {
+          if (
+            request?.state !== 'pending' ||
+            request.accepted_revision !== input.followup_generation
+          ) {
+            return false;
+          }
+          if (
+            request.premises !==
+            followupPremises(
+              next,
+              request.lane,
+              request.index,
+              bead_id,
+              input.blocks_edges || []
+            )
+          ) {
+            settleFollowup(next, bead_id, 'changed');
+            return true;
+          }
+        }
         if (typeof bead_id !== 'string' || bead_id.length === 0) {
           return false;
         }
@@ -9809,6 +10001,17 @@ export function createQueueStore(options = {}) {
           serialLaneIndex(lane) === null ? null : String(lane)
         );
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        settleFollowup(next, bead_id, 'consumed');
+        if (request) {
+          request.recovered_seat =
+            input.followup_generation === request.accepted_revision;
+          request.seat = {
+            lane: lane || 'parallel',
+            index: (waitingLaneEntries(next, lane) || []).findIndex(
+              (row) => row.bead_id === bead_id
+            )
+          };
+        }
         return true;
       });
     },
@@ -9913,6 +10116,7 @@ export function createQueueStore(options = {}) {
             (id) => existing.get(id) || makeQueueEntry(id, now())
           );
           for (const id of order) {
+            settleFollowup(next, id, 'consumed');
             if (!active.has(id) && lane !== source_lane.get(id)) {
               rebindLineageLane(next, id, lane === 'parallel' ? null : lane);
             }
@@ -10043,6 +10247,7 @@ export function createQueueStore(options = {}) {
         const added_at = now();
         for (const bead_id of ordered_bead_ids) {
           removeFromLanes(next, bead_id);
+          settleFollowup(next, bead_id, 'consumed');
         }
         const target = next.serial_lanes[index];
         for (const bead_id of ordered_bead_ids) {
@@ -10105,6 +10310,7 @@ export function createQueueStore(options = {}) {
         const added_at = now();
         for (const bead_id of ordered_bead_ids) {
           removeFromLanes(next, bead_id);
+          settleFollowup(next, bead_id, 'consumed');
         }
         const target = next.serial_lanes[index];
         for (const bead_id of ordered_bead_ids) {
@@ -10259,6 +10465,7 @@ export function createQueueStore(options = {}) {
         let bound_row = null;
         if (bind_id !== null) {
           rebindLineageLane(next, bind_id, lane_id);
+          settleFollowup(next, bind_id, 'consumed');
           for (const entry of next.pr_wait) {
             if (entry.bead_id === bind_id) {
               entry.serial_lane_id = lane_id;
@@ -10282,6 +10489,7 @@ export function createQueueStore(options = {}) {
         const target = next.serial_lanes[index];
         for (const step of steps) {
           removeFromLanes(next, step.bead_id);
+          settleFollowup(next, step.bead_id, 'consumed');
           target.entries.splice(
             clampIndex(step.index, target.entries.length),
             0,
@@ -11490,17 +11698,30 @@ export function createQueueStore(options = {}) {
      * Remove a bead from all placement lanes. CAS-guarded.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string }} input
+     * @param {{ expected_revision: number, bead_id: string, followup_state?:'held' }} input
      * @returns {QueueOpResult}
      */
     remove(workspace, input) {
       const { expected_revision, bead_id } = input;
       let not_found = false;
-      const result = applyPlacement(workspace, expected_revision, (next) => {
+      const current = ensureLoaded(workspace);
+      const request = current.followup_requests[bead_id];
+      // A remove submitted against the pending generation may finish after insertion.
+      const revision =
+        request &&
+        expected_revision >= request.submitted_revision &&
+        ((request.state === 'pending' &&
+          expected_revision <= current.revision) ||
+          (request.recovered_seat &&
+            expected_revision <= current.followup_invalid_through[bead_id]))
+          ? current.revision
+          : expected_revision;
+      const result = applyPlacement(workspace, revision, (next) => {
         if (hasActiveDiscardOperation(next, bead_id)) {
           return false;
         }
         if (
+          next.followup_requests[bead_id]?.state !== 'pending' &&
           ![
             ...next.queue,
             ...next.serial_lanes.flatMap((lane) => lane.entries),
@@ -11512,6 +11733,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        settleFollowup(next, bead_id, input.followup_state || 'cancelled');
         clearFailureResume(next, bead_id, true);
         rebindLineageLane(next, bead_id, null);
         delete next.admission[bead_id];
@@ -13307,6 +13529,9 @@ export function createQueueStore(options = {}) {
           return false;
         }
         next.discard_operations[normalized.operation_id] = normalized;
+        if (normalized.kind === 'discard') {
+          settleFollowup(next, normalized.bead_id, 'cancelled');
+        }
         clearFailureResume(next, normalized.bead_id, false);
         next.merge_queue = next.merge_queue.filter(
           (item) => item.bead_id !== normalized.bead_id
@@ -13481,6 +13706,7 @@ export function createQueueStore(options = {}) {
         }
         if (current.kind !== 'stale_work_backup_fresh') {
           removeFromLanes(next, current.bead_id);
+          settleFollowup(next, current.bead_id, 'cancelled');
           clearFailureResume(next, current.bead_id, true);
         }
         delete next.admission[current.bead_id];
@@ -13549,6 +13775,7 @@ export function createQueueStore(options = {}) {
         // Automatic retirement re-reads bd after disposal before releasing the seat.
         if (!input.preserve_waiting) {
           removeFromLanes(next, bead_id);
+          settleFollowup(next, bead_id, 'cancelled');
           clearFailureResume(next, bead_id, true);
           delete next.admission[bead_id];
         }
@@ -13980,6 +14207,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        settleFollowup(next, bead_id, 'cancelled');
         removeVerifyRepairs(next, bead_id);
         delete next.admission[bead_id];
         delete next.cleanup_failed[bead_id];
@@ -14404,10 +14632,15 @@ export function createQueueStore(options = {}) {
           ) ||
           next.pr_wait.some((e) => e.bead_id === bead_id) ||
           next.done.some((e) => e.bead_id === bead_id);
-        if (!in_lane && !Object.hasOwn(next.admission, bead_id)) {
+        if (
+          !in_lane &&
+          !Object.hasOwn(next.admission, bead_id) &&
+          next.followup_requests[bead_id]?.state !== 'pending'
+        ) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        settleFollowup(next, bead_id, 'cancelled');
         clearFailureResume(next, bead_id, true);
         delete next.admission[bead_id];
         return true;
@@ -17493,6 +17726,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         removeFromLanes(next, bead_id);
+        settleFollowup(next, bead_id, 'cancelled');
         removeVerifyRepairs(next, bead_id);
         return true;
       });

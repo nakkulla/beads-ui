@@ -152,7 +152,7 @@ function unpublishedSpecTarget({ issue, queue, ready, root }) {
  * @param {unknown} edges
  * @returns {string[]}
  */
-function discoveredFromSources(edges) {
+export function discoveredFromSources(edges) {
   /** @type {Set<string>} */
   const sources = new Set();
   for (const edge of Array.isArray(edges) ? edges : []) {

@@ -111,6 +111,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
 
 /**
  * @typedef {Object} AdmissionResult
+ * @property {Record<string, any>} [issue] - Same authoritative read, requested by HTTP follow-up placement.
  * @property {boolean} ok - True when the bead may auto-run.
  * @property {AdmissionReason} [reason]
  * @property {AdmissionStale} [stale] - Present only on an admitted result whose

@@ -1145,6 +1145,76 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   });
 
+  test.each([
+    ['missing', '후속 미배치 · 배치 요청 미확인'],
+    ['pending', '후속 배치 확인 중'],
+    ['changed', '후속 미배치 · 자리 재확인 필요'],
+    ['held', '후속 배치 보류'],
+    ['cancelled', '후속 배치 취소됨']
+  ])(
+    'renders the %s follow-up reason in the same candidate slot on both tabs',
+    async (state, reason) => {
+      const source_id = 'P-source';
+      const id = 'P-child';
+      extra_rows = [
+        row(source_id),
+        row(id, {
+          dependencies: [
+            { issue_id: id, depends_on_id: source_id, type: 'discovered-from' }
+          ]
+        })
+      ];
+      const patch = {
+        attempts: {
+          parent: makeAttempt({
+            attempt_id: 'parent',
+            bead_id: source_id,
+            status: 'stopped'
+          })
+        },
+        followup_requests:
+          state === 'missing' ? {} : { [id]: { source_id, state } }
+      };
+
+      const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get(id);
+        expect(card?.textContent).toContain(reason);
+        expect(
+          Boolean(
+            card?.querySelector(
+              '.worker-card__foot [data-action="queue-remove"]'
+            )
+          )
+        ).toBe(state === 'pending');
+      }
+    }
+  );
+
+  test('reads a shared source history once per projection even when it is empty', async () => {
+    const source_id = 'P-source';
+    extra_rows = [
+      row(source_id),
+      ...['P-first', 'P-second'].map((id) =>
+        row(id, {
+          dependencies: [
+            { issue_id: id, depends_on_id: source_id, type: 'discovered-from' }
+          ]
+        })
+      )
+    ];
+    stubBd();
+    await warmServerCaches();
+    const read = vi.spyOn(getWorkerRuntime().queueStore, 'readAttemptsForBead');
+
+    decorateQueue(WS, rawQueue());
+
+    expect(read.mock.calls.filter(([, id]) => id === source_id)).toHaveLength(
+      1
+    );
+  });
+
   test.each(['admission', 'waiting'])(
     'renders spec_needed from %s on the blocker and original identically in both tabs',
     async (evidence) => {
