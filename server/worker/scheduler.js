@@ -97,7 +97,6 @@ import {
   observeClaudeEffort as defaultObserveClaudeEffort,
   observeClaudeSubagentEffort as defaultObserveClaudeSubagentEffort
 } from './claude-effort-observer.js';
-import { BACKGROUND_WAIT_MS, CORRECTION_IDLE_MS } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -153,15 +152,21 @@ import {
   prefixOfBeadId,
   queryForeignBlockerStatus
 } from './foreign-blocker-status.js';
-import { bindForeignTarget, readForeignTarget } from './foreign-target.js';
+import {
+  bindForeignTarget,
+  judgeForeignPinShape,
+  readForeignTarget
+} from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
   hubAttemptDirectory,
   hubOwner,
   hubWindowPending,
+  matchesHubBootstrap,
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { initialDelivery, sameDeliveryTarget } from './hub-delivery.js';
 import {
   isImplementationSource,
   latestImplementationSources
@@ -195,6 +200,7 @@ import {
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
+import { noChangeCloseKind } from './quickfix-landing.js';
 import {
   RECEIPT_BASELINE_KEYS,
   RECEIPT_METADATA_KEYS,
@@ -245,6 +251,7 @@ import {
   runtimeCatalog
 } from './runner/index.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
+import { hubProviderLimit } from './runner/provider-outage.js';
 import { reportedToolFailure, terminalResultOf } from './runner/session.js';
 import { attemptCostUsage } from './session-cost.js';
 import {
@@ -1021,10 +1028,10 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * workspace-wide ready reader, waiting return scans fail quiet and ordinary
  * scheduler behavior stays unchanged.
  * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
- * @property {{ verifyPrSubmitted: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
+ * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
- * @property {{ settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
+ * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
  * Worker-dispatched quick_fix landing settlement (design §6). An attachment
  * without this dep fails the landing attempt closed; it never falls back to PR
  * observation.
@@ -1145,6 +1152,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   providerRecovered?: (i: any) => void,
  *   providerAutoResumeDisarmed?: (i: any) => void,
  *   providerLivePreempt?: (i: any) => void,
+ *   resultUnconfirmed?: (i: any) => void,
  *   startupWait?: (i: any) => void,
  *   startupAutoAdvance?: (i: any) => void,
  *   enabled?: () => boolean,
@@ -2299,9 +2307,13 @@ export function createScheduler(deps) {
 
   /** @param {any} attempt */
   function ownsClaudeTurn(attempt) {
+    return attempt?.runner === 'claude' && automaticImplementationHub(attempt);
+  }
+
+  /** @param {any} attempt */
+  function automaticImplementationHub(attempt) {
     return (
       attempt?.transport === 'hub' &&
-      attempt.runner === 'claude' &&
       attempt.exec !== 'session' &&
       !attempt.verify_repair &&
       isOrdinaryImplementationAttempt(attempt)
@@ -2515,7 +2527,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -3673,6 +3685,14 @@ export function createScheduler(deps) {
     if (!outage) {
       return null;
     }
+    return resolveRecoveryHold(attempt, outage);
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {import('./runner/provider-outage.js').ProviderRecoveryOutage} outage
+   */
+  async function resolveRecoveryHold(attempt, outage) {
     if (outage.leaf) {
       return leafLimitHold(outage, outage.leaf);
     }
@@ -8837,6 +8857,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence] - Defined only for automatic hub exits.
    */
   async function onSessionDone(
     workspace,
@@ -8845,7 +8866,8 @@ export function createScheduler(deps) {
     snap,
     prior,
     verdict,
-    ended_by_pane_closure = false
+    ended_by_pane_closure = false,
+    hub_evidence
   ) {
     /**
      * The stale park a handed-back child leaves for the redispatch below the
@@ -8989,21 +9011,50 @@ export function createScheduler(deps) {
 
       // The server record owns external waits, including exits without a result line.
       if (
-        await judgeExternalWait(workspace, attempt_id, bead_id, prior, verdict)
+        (hub_evidence === undefined ||
+          (verdict.success && hub_evidence?.kind === 'external')) &&
+        (await judgeExternalWait(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          verdict
+        ))
       ) {
         return;
       }
 
       if (!verdict.success) {
         if (!verdict.blocked) {
-          const outage = await providerOutageFor(
-            workspace,
-            attempt_id,
-            verdict.raw,
-            false
-          );
+          const failed = deps.store.snapshot(workspace).attempts[attempt_id];
+          const limit =
+            hub_evidence === null && failed?.runner === 'claude'
+              ? hubProviderLimit(verdict.raw)
+              : null;
+          const outage =
+            (await providerOutageFor(
+              workspace,
+              attempt_id,
+              verdict.raw,
+              false
+            )) ??
+            (limit && limit !== 'unattributed_leaf'
+              ? await resolveRecoveryHold(failed, limit)
+              : null);
           if (outage) {
             await holdAttempt(workspace, attempt_id, bead_id, prior, outage);
+          } else if (limit) {
+            await failAttempt(
+              workspace,
+              attempt_id,
+              bead_id,
+              prior,
+              'session_recovery_wait',
+              { reason_token: 'provider' },
+              { verdict }
+            );
+          }
+          if (outage || limit) {
             notifyChanged(workspace);
             await tick(workspace);
             return;
@@ -9205,7 +9256,45 @@ export function createScheduler(deps) {
         return;
       }
 
-      if (quickfixLaneOf(workspace, attempt_id)) {
+      if (hub_evidence?.kind === 'parked') {
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          null,
+          undefined,
+          {
+            verdict,
+            awaiting_user: hub_evidence.identity
+          }
+        );
+        notifyChanged(workspace);
+        await tick(workspace);
+        return;
+      }
+      if (
+        hub_evidence?.kind === 'blocks' &&
+        Array.isArray(hub_evidence.blockers)
+      ) {
+        const head_oid = await prerequisiteWaitHeadOid(workspace, attempt_id);
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          'prerequisite_unmet',
+          { blockers: hub_evidence.blockers },
+          { verdict, tier_hint: 'waiting', ...(head_oid ? { head_oid } : {}) }
+        );
+        notifyChanged(workspace);
+        await tick(workspace);
+        return;
+      }
+      if (
+        quickfixLaneOf(workspace, attempt_id) ||
+        hub_evidence?.kind === 'no_change'
+      ) {
         // The prerequisite wait is judged BEFORE the landing settlement
         // (waiting-tier spec §4.1, D1): inside `settleQuickfixLanding` the
         // missing push record is read first and this ending becomes
@@ -9213,35 +9302,38 @@ export function createScheduler(deps) {
         // dispose of. It stays behind `recordReceiptCheck` for the reason
         // UI-bu6d put that observation ahead of every success branch.
         if (
-          await judgePrerequisiteWait(
+          hub_evidence === undefined &&
+          (await judgePrerequisiteWait(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
         if (
-          await judgeQuickfixPark(
+          hub_evidence === undefined &&
+          (await judgeQuickfixPark(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
         if (
-          await judgeUnrecognizedQuickfixEnding(
+          hub_evidence === undefined &&
+          (await judgeUnrecognizedQuickfixEnding(
             workspace,
             attempt_id,
             bead_id,
             prior,
             verdict
-          )
+          ))
         ) {
           return;
         }
@@ -9251,7 +9343,15 @@ export function createScheduler(deps) {
           bead_id,
           prior,
           snap.target_base,
-          true
+          true,
+          hub_evidence?.kind === 'push'
+            ? {
+                confirmed_push: {
+                  sha: hub_evidence.identity,
+                  target: hub_evidence.target ?? null
+                }
+              }
+            : {}
         );
         return;
       }
@@ -9261,7 +9361,16 @@ export function createScheduler(deps) {
       // does the server OBSERVE an open PR for this attempt's branch?
       const vr = await deps.verify.verifyPrSubmitted({
         repo: snap.repo,
-        bead_id
+        bead_id,
+        ...(hub_evidence?.kind === 'pr'
+          ? {
+              confirmed_pr: {
+                identity: hub_evidence.identity,
+                target_base: snap.target_base,
+                target: hub_evidence.target ?? null
+              }
+            }
+          : {})
       });
       deps.store.updateAttempt(workspace, {
         attempt_id,
@@ -9349,6 +9458,16 @@ export function createScheduler(deps) {
             repo: snap.repo
           });
         }
+      } else if (hub_evidence) {
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          `verify_failed:${vr.reason}`,
+          undefined,
+          { verdict }
+        );
       } else {
         // The prerequisite wait applies to every route (contract
         // `prerequisite_gate.applies_to.routes`), so a spec_backed/full_plan
@@ -9755,11 +9874,9 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {string} bead_id
-   * @param {RunnerVerdict} _verdict
    * @returns {WaitRecord|null}
    */
-  function proveExternalWait(workspace, attempt_id, bead_id, _verdict) {
-    void _verdict;
+  function proveExternalWait(workspace, attempt_id, bead_id) {
     const record = deps.externalWait?.findByBead(workspace, bead_id);
     return record &&
       record.bead_id === bead_id &&
@@ -9786,7 +9903,7 @@ export function createScheduler(deps) {
     prior,
     verdict
   ) {
-    const record = proveExternalWait(workspace, attempt_id, bead_id, verdict);
+    const record = proveExternalWait(workspace, attempt_id, bead_id);
     if (!record && verdict.terminal_result?.kind !== 'waiting_external') {
       return false;
     }
@@ -10283,7 +10400,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean }} [options]
+   * @param {{ job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }} [options]
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
@@ -10381,7 +10498,10 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         target_base,
-        ...(options.job_retry === true ? { job_retry: true } : {})
+        ...(options.job_retry === true ? { job_retry: true } : {}),
+        ...(options.confirmed_push
+          ? { confirmed_push: options.confirmed_push }
+          : {})
       });
     } catch (err) {
       log('quick_fix landing threw for %s: %o', attempt_id, err);
@@ -11168,13 +11288,15 @@ export function createScheduler(deps) {
    * @param {any} attempt
    * @param {import('./runner/session.js').RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence]
    */
   async function settleSessionLaneVerdict(
     workspace,
     attempt_id,
     attempt,
     verdict,
-    ended_by_pane_closure = false
+    ended_by_pane_closure = false,
+    hub_evidence
   ) {
     appendTimeline({
       bead_id: attempt.bead_id,
@@ -11196,7 +11318,8 @@ export function createScheduler(deps) {
         ),
         attempt.workflow_mode_prior ?? null,
         verdict,
-        ended_by_pane_closure
+        ended_by_pane_closure,
+        hub_evidence
       );
       await reportCompletionSettlement(workspace, attempt_id, verdict);
     } catch (err) {
@@ -15063,10 +15186,24 @@ export function createScheduler(deps) {
     let exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
       readHubRecord(dir, 'gone.json', attempt_id);
-    const saved = readHubRecord(dir, 'result.json', attempt_id)?.verdict;
+    const automatic = automaticImplementationHub(attempt);
+    const requested = readHubRecord(dir, 'stop.json', attempt_id);
+    const saved = automatic
+      ? null
+      : readHubRecord(dir, 'result.json', attempt_id)?.verdict;
     const initialized = readHubRecord(dir, 'runner.json', attempt_id);
     const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    if (
+      automatic &&
+      exit?.pane_id &&
+      (owner?.bead_id !== bead_id ||
+        (attempt.interactive?.pane_id &&
+          owner.pane_id !== attempt.interactive.pane_id) ||
+        !matchesHubBootstrap(exit, owner))
+    ) {
+      return;
+    }
     const row =
       rows &&
       sessionLaneWindowRow(rows, {
@@ -15194,24 +15331,17 @@ export function createScheduler(deps) {
       return;
     }
     const bound = ownsClaudeTurn(attempt);
-    let candidate = null;
-    let correction_reason = null;
     let provider_error = null;
     if (bound && attempt.status === 'running' && owner?.bead_id === bead_id) {
       /** @type {{turn: ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>}} */
       const observation = { turn: null };
-      const message = readSessionLaneMessage(
-        attempt,
-        attempt.session_id,
-        workspace,
-        (turn) => {
-          observation.turn = turn;
-        }
-      );
+      readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
+        observation.turn = turn;
+      });
       const turn = observation.turn;
       const reservation =
         turn?.reservation ?? readHubRecord(dir, 'correction.json', attempt_id);
-      const stop_reason = readHubRecord(dir, 'stop.json', attempt_id)?.reason;
+
       if (
         !exit &&
         rows &&
@@ -15239,12 +15369,7 @@ export function createScheduler(deps) {
         ) {
           exit = readHubRecord(dir, 'exit.json', attempt_id);
           if (!exit) {
-            exit = {
-              attempt_id,
-              code: null,
-              pane_group: owner.pane_group,
-              at: now()
-            };
+            exit = { ...owner, code: null, at: now() };
             writeHubRecord(dir, 'gone.json', exit);
           }
         }
@@ -15259,89 +15384,20 @@ export function createScheduler(deps) {
         }
       }
       provider_error = turn?.provider_error;
-      if (
-        message &&
-        (!reservation ||
-          turn?.feedback ||
-          (turn?.answer && turn.answer.end > reservation.end))
-      ) {
-        candidate = sessionLaneVerdict(message);
-      }
-      const background_since = turn
+      const since = turn
         ? turn.background_since
         : (attempt.background_wait_since ?? null);
-      const displayed_since =
-        saved || candidate || provider_error || exit ? null : background_since;
-      if (
-        (turn || saved || exit) &&
-        (attempt.background_wait_since ?? null) !== displayed_since
-      ) {
+      const displayed = exit || saved || provider_error ? null : since;
+      if ((attempt.background_wait_since ?? null) !== displayed) {
         deps.store.updateAttempt(workspace, {
           attempt_id,
-          patch: { background_wait_since: displayed_since }
+          patch: { background_wait_since: displayed }
         });
         notifyChanged(workspace);
       }
-      if (HUB_TURN_FAILURE_CAUSES.has(stop_reason)) {
-        correction_reason = stop_reason;
-      } else if (!candidate && !provider_error && background_since !== null) {
-        if (
-          !exit &&
-          row?.pane === owner.pane_id &&
-          now() - background_since >= BACKGROUND_WAIT_MS &&
-          (await backgroundWaitExpired(workspace, attempt, background_since))
-        ) {
-          correction_reason = 'background_wait_timeout';
-        }
-      } else if (
-        !candidate &&
-        !provider_error &&
-        (turn?.answer || reservation)
-      ) {
-        if (
-          turn?.feedback &&
-          turn.answer &&
-          turn.answer.end > reservation.end
-        ) {
-          correction_reason = 'result_line_missing_after_correction';
-        } else if (exit) {
-          correction_reason =
-            reservation && !turn?.feedback
-              ? 'result_correction_unknown'
-              : 'result_correction_failed';
-        } else if (
-          row &&
-          turn?.active &&
-          !turn.tool_running &&
-          !['question', 'plan', 'limit'].includes(row.agent_attention) &&
-          now() - Math.max(reservation?.at || 0, turn.activity_at) >=
-            CORRECTION_IDLE_MS
-        ) {
-          correction_reason = reservation
-            ? turn?.feedback
-              ? 'result_correction_timeout'
-              : 'result_correction_unknown'
-            : 'result_correction_failed';
-        }
-      }
-      if (
-        !exit &&
-        row?.pane === owner.pane_id &&
-        !readHubRecord(dir, 'stop.json', attempt_id)
-      ) {
-        if (candidate) {
-          writeHubRecord(dir, 'result.json', {
-            attempt_id,
-            verdict: candidate
-          });
-          writeHubRecord(dir, 'stop.json', { attempt_id });
-        } else if (correction_reason) {
-          writeHubRecord(dir, 'stop.json', {
-            attempt_id,
-            reason: correction_reason
-          });
-        }
-      }
+    }
+    if (automatic && attempt.status === 'running' && !exit && !requested) {
+      await observeAutomaticResult(workspace, attempt, row);
     }
     if (attempt.status === 'running' && exit) {
       deps.sessionMonitors?.stop(workspace, attempt_id);
@@ -15367,39 +15423,47 @@ export function createScheduler(deps) {
         return;
       }
       const raw = persistedSessionRaw(workspace, attempt_id, attempt);
-      // A stream summary can include responses from before the work input.
-      const direct_failure =
+      const hub_evidence = automatic
+        ? owner?.bead_id === bead_id &&
+          owner.pane_id === attempt.interactive?.pane_id &&
+          Number.isFinite(owner.bootstrap_started_at) &&
+          matchesHubBootstrap(requested, owner) &&
+          matchesHubBootstrap(exit, owner)
+          ? (requested.evidence ?? null)
+          : null
+        : undefined;
+      const native_failure =
         exit.verdict?.blocked ||
-        (bound &&
-          !exit.verdict?.success &&
-          ['is_error', 'subtype'].includes(exit.verdict?.reason));
-      // The runner can report a provider wait even when the work answer is
-      // unavailable. Settlement uses this attempt's log to attribute any hold.
-      const exit_result = exit.verdict?.terminal_result;
-      const provider_wait =
-        !provider_error &&
-        exit_result?.kind === 'recovery_wait' &&
-        exit_result.reason === 'provider';
-      const verdict = (direct_failure ? exit.verdict : null) ??
-        saved ??
-        (bound ? candidate : goneSessionLaneVerdict(attempt)) ??
-        (!bound || provider_wait ? exit.verdict : null) ?? {
-          success: false,
-          reason: provider_error
+        (!exit.verdict?.success &&
+          ['turn_failed', 'is_error', 'subtype', 'exit_nonzero'].includes(
+            exit.verdict?.reason
+          ));
+      const failure = {
+        success: false,
+        reason: native_failure
+          ? exit.verdict.reason
+          : provider_error
             ? 'is_error'
-            : (correction_reason ?? 'session_exited'),
-          summary:
-            provider_error ||
-            correction_reason ||
-            exit.error ||
-            'session_exited',
-          terminal_result: null,
-          raw: raw ?? [],
-          events: [],
-          blocked: false,
-          blocked_detail: null,
-          exit: exit.code
-        };
+            : 'session_exited',
+        summary: native_failure
+          ? exit.verdict.summary
+          : provider_error || exit.error || 'session_exited',
+        terminal_result: null,
+        raw: raw ?? [],
+        events: [],
+        blocked: !!exit.verdict?.blocked,
+        blocked_detail: exit.verdict?.blocked_detail ?? null,
+        exit: exit.code
+      };
+      const verdict = automatic
+        ? ((native_failure || provider_error
+            ? null
+            : hubEvidenceVerdict(hub_evidence)) ?? failure)
+        : ((exit.verdict?.blocked ? exit.verdict : null) ??
+          saved ??
+          goneSessionLaneVerdict(attempt) ??
+          exit.verdict ??
+          failure);
       if (attempt.exec === 'session' && !verdict.terminal_result) {
         await disposeDeadSessionLane(workspace, attempt_id, attempt);
       } else {
@@ -15407,19 +15471,26 @@ export function createScheduler(deps) {
           verdict.success &&
           !verdict.terminal_result &&
           readHubRecord(dir, 'stop.json', attempt_id)?.reason === 'no_result';
-        await settleSessionLaneVerdict(workspace, attempt_id, attempt, {
-          ...verdict,
-          reason: missing_result ? 'no_result' : verdict.reason,
-          success:
-            (verdict.success && !missing_result) ||
-            (attempt.kind === 'review_session' &&
-              !verdict.blocked &&
-              exit.code === 0 &&
-              (verdict.reason === 'no_result' ||
-                verdict.reason === 'session_exited')),
-          raw: raw ?? verdict.raw,
-          exit: exit.code
-        });
+        await settleSessionLaneVerdict(
+          workspace,
+          attempt_id,
+          attempt,
+          {
+            ...verdict,
+            reason: missing_result ? 'no_result' : verdict.reason,
+            success:
+              (verdict.success && !missing_result) ||
+              (attempt.kind === 'review_session' &&
+                !verdict.blocked &&
+                exit.code === 0 &&
+                (verdict.reason === 'no_result' ||
+                  verdict.reason === 'session_exited')),
+            raw: raw ?? verdict.raw,
+            exit: exit.code
+          },
+          false,
+          hub_evidence
+        );
       }
     }
     const current = deps.store.snapshot(workspace).attempts[attempt_id];
@@ -15469,61 +15540,372 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Relisting yields to pause, close and task delivery. Re-read all three
-   * owners after the await, immediately before the stop receipt is published.
+   * A redispatch can inherit a previous human question or dependency. Capture those
+   * registrations before this window can write, including on a session resume.
+   *
+   * @param {string} bead_id
+   * @param {boolean} quickfix
+   */
+  async function initialHubFacts(bead_id, quickfix) {
+    try {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (issue?.id === bead_id && issue.status) {
+        return {
+          hub_initial_delivery: await initialDelivery(
+            issue.metadata ?? {},
+            bead_id,
+            quickfix,
+            deps.gitRun
+          ),
+          hub_initial_wait: {
+            awaiting_user:
+              typeof issue.metadata?.awaiting_user === 'string'
+                ? issue.metadata.awaiting_user.trim()
+                : null,
+            blockers: (issue.dependencies ?? [])
+              .filter(
+                (/** @type {any} */ edge) => edge?.dependency_type === 'blocks'
+              )
+              .map((/** @type {any} */ edge) => edge.id)
+          }
+        };
+      }
+    } catch (err) {
+      log('hub initial facts read failed for %s: %o', bead_id, err);
+    }
+    return null;
+  }
+
+  /**
+   * Read the live result independently of the conversation. Repeating this
+   * observation must not change the claim, checkout, Bead, or queue.
    *
    * @param {string} workspace
    * @param {Attempt} attempt
-   * @param {number} since
    */
-  async function backgroundWaitExpired(workspace, attempt, since) {
+  async function readHubEvidence(workspace, attempt) {
+    const { attempt_id, bead_id, target_base, repo } = attempt;
+    if (!target_base || !repo || !deps.bd.readIssue) {
+      return null;
+    }
+    try {
+      const issue = await deps.bd.readIssue(bead_id);
+      if (issue?.id !== bead_id || !issue.status) {
+        return null;
+      }
+      if (
+        issue.status === 'closed' &&
+        noChangeCloseKind(issue.close_reason) &&
+        attempt.started_at != null &&
+        Date.parse(issue.closed_at) >= attempt.started_at
+      ) {
+        return { kind: 'no_change', identity: issue.close_reason };
+      }
+      if (
+        ['open', 'in_progress', 'blocked', 'deferred'].includes(issue.status)
+      ) {
+        const ext = proveExternalWait(workspace, attempt_id, bead_id);
+        if (ext && ext.wait_id === issue.metadata?.external_wait) {
+          return { kind: 'external', identity: ext.wait_id };
+        }
+        const waiting = issue.metadata?.awaiting_user;
+        const initial = attempt.hub_initial_wait;
+        if (
+          initial &&
+          typeof waiting === 'string' &&
+          waiting.trim() &&
+          initial.awaiting_user !== waiting.trim()
+        ) {
+          return { kind: 'parked', identity: waiting.trim() };
+        }
+        if (initial && !hasDeferReason(issue.defer)) {
+          const unresolved = await unresolvedBlockersOf(workspace, issue);
+          const blockers = unresolved?.filter(
+            (blocker) => !initial.blockers.includes(blocker.id)
+          );
+          if (blockers?.length) {
+            return {
+              kind: 'blocks',
+              identity: blockers
+                .map((b) => b.id)
+                .sort()
+                .join(','),
+              blockers
+            };
+          }
+        }
+      }
+      const pins = judgeForeignPinShape(issue.metadata ?? {});
+      if (!pins.ok) {
+        return null;
+      }
+      const context = {
+        // Older running attempts have no pre-launch snapshot. Their checkout's
+        // dated push can still bind publication, just as for a pin added later.
+        initial_delivery: attempt.hub_initial_delivery ?? {
+          target: null,
+          receipt_sha: null
+        },
+        started_at: attempt.started_at,
+        expected_target: pins.foreign
+      };
+      if (attempt.quickfix_lane) {
+        const sha = await deps.quickfixLanding?.observeDelivery?.({
+          attempt_id,
+          bead_id,
+          target_base,
+          ...context
+        });
+        return sha
+          ? { kind: 'push', identity: sha, target: pins.foreign }
+          : null;
+      }
+      const pushes = pins.foreign
+        ? null
+        : guardHook.readPushLog?.({ workspace, attempt_id });
+      if (!pins.foreign && (!pushes?.ok || !pushes.entries.length)) {
+        return null;
+      }
+      const pr = await deps.verify.observePushedPr?.({
+        repo,
+        bead_id,
+        target_base,
+        pushes: pushes?.ok ? pushes.entries : [],
+        ...context
+      });
+      return pr ? { kind: 'pr', identity: pr, target: pins.foreign } : null;
+    } catch (err) {
+      log('hub result observation failed for %s: %o', attempt_id, err);
+      return null;
+    }
+  }
+
+  /**
+   * Raw pane markers can be empty at startup and between tool calls. Only
+   * positive end-of-turn observations start the idle clock.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  function idleActivityAt(workspace, attempt, row) {
+    const id = attempt.attempt_id;
+    const dir = hubAttemptDirectory(workspace, id);
+    const owner = readHubRecord(dir, 'owner.json', id);
+    if (
+      !row ||
+      row.dead !== '0' ||
+      row.attempt_id !== id ||
+      row.pane !== owner?.pane_id ||
+      owner.bead_id !== attempt.bead_id ||
+      row.pane !== attempt.interactive?.pane_id ||
+      (row.session_id &&
+        attempt.session_id &&
+        row.session_id !== attempt.session_id) ||
+      row.agent_running !== '' ||
+      row.running_known === false ||
+      row.agent_attention === 'limit'
+    ) {
+      return null;
+    }
+    const marked = ['done', 'stopped', 'answer', 'question', 'plan'].includes(
+      row.agent_attention
+    );
+    const delegated =
+      delegation_tail_states.get(id)?.sessions.values() ??
+      attempt.delegation_sessions;
+    const children =
+      deps.workerSessionObservations?.get(workspace, id)?.codex_children ??
+      attempt.codex_children;
+    if (
+      [...delegated, ...children].some((child) => child.status === 'running')
+    ) {
+      return null;
+    }
+    if (!ownsClaudeTurn(attempt)) {
+      const turn = readHubRecord(dir, 'activity.json', id);
+      if (turn && turn.session_id !== attempt.session_id) {
+        return null;
+      }
+      if (turn) {
+        return turn.state === 'idle' && Number.isFinite(turn.at)
+          ? turn.at
+          : null;
+      }
+      return marked ? 0 : null;
+    }
+    /** @type {number|null} */
+    let idle = null;
+    readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
+      if (
+        turn?.active &&
+        !turn.tool_running &&
+        turn.background_since === null &&
+        !turn.pending_launch &&
+        !turn.provider_error &&
+        (turn.answer || marked)
+      ) {
+        idle = turn.activity_at;
+      }
+    });
+    return idle;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  async function observeAutomaticResult(workspace, attempt, row) {
+    const { attempt_id, bead_id } = attempt;
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const current = () => {
+      const q = deps.store.snapshot(workspace);
+      const a = q.attempts[attempt_id];
+      return a?.status === 'running' &&
+        a.hub_phase === 'live' &&
+        !a.hub_close_intent &&
+        !a.control &&
+        !discardActive(q, a) &&
+        !settling.has(attempt_id) &&
+        !['stop.json', 'exit.json', 'gone.json'].some((f) =>
+          readHubRecord(dir, f, attempt_id)
+        )
+        ? a
+        : null;
+    };
+    /** @param {Attempt} a */
+    function endIdle(a) {
+      if (a.result_unconfirmed_since != null) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            result_unconfirmed_since: null,
+            result_unconfirmed_notified: false
+          }
+        });
+        notifyChanged(workspace);
+      }
+    }
+    const a = current();
+    if (!a) {
+      return;
+    }
+    if (idleActivityAt(workspace, a, row) == null) {
+      endIdle(a);
+      return;
+    }
+    const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
+    const evidence = await readHubEvidence(workspace, a);
+    const live = current();
+    if (!live) {
+      return;
+    }
+    if (!evidence) {
+      const activity_at = idleActivityAt(workspace, live, row);
+      if (activity_at == null) {
+        endIdle(live);
+        return;
+      }
+      if (
+        live.result_unconfirmed_since == null ||
+        activity_at > live.result_unconfirmed_since
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            result_unconfirmed_since: now(),
+            result_unconfirmed_notified: false
+          }
+        });
+        notifyChanged(workspace);
+      } else if (
+        !live.result_unconfirmed_notified &&
+        now() - live.result_unconfirmed_since >= 300_000
+      ) {
+        const receipt = deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { result_unconfirmed_notified: true }
+        });
+        if (receipt.ok) {
+          notifyLifecycle('resultUnconfirmed', { bead_id, repo: live.repo });
+        }
+      }
+      return;
+    }
+    const verified = await readHubEvidence(workspace, live);
+    if (
+      verified?.kind !== evidence.kind ||
+      verified.identity !== evidence.identity ||
+      !sameDeliveryTarget(verified.target, evidence.target)
+    ) {
+      return;
+    }
     const listing = await deps.interactiveLauncher?.listPanesExtended(
       SESSION_LANE_PANE_MARKER,
       true
     );
-    const queue = deps.store.snapshot(workspace);
-    const latest = queue.attempts[attempt.attempt_id];
+    const latest = current();
     if (
-      !listing?.ok ||
       !latest ||
-      latest.status !== 'running' ||
-      latest.hub_close_intent ||
-      latest.control?.kind === 'pause' ||
-      discardActive(queue, latest)
+      !listing?.ok ||
+      idleActivityAt(
+        workspace,
+        latest,
+        sessionLaneWindowRow(listing.rows, latest)
+      ) == null
     ) {
-      return false;
+      if (latest) {
+        endIdle(latest);
+      }
+      return;
     }
-    const row = sessionLaneWindowRow(listing.rows, latest);
-    const dir = hubAttemptDirectory(workspace, latest.attempt_id);
-    const owner = readHubRecord(dir, 'owner.json', latest.attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', attempt_id);
     if (
-      !row ||
-      row.pane !== owner?.pane_id ||
-      owner.bead_id !== latest.bead_id ||
-      row.pane !== latest.interactive?.pane_id ||
-      interactiveTurnState(row.agent_running, row.agent_attention) !== 'idle' ||
-      ['stop.json', 'exit.json', 'gone.json', 'result.json'].some((file) =>
-        readHubRecord(dir, file, latest.attempt_id)
+      !Number.isFinite(owner?.bootstrap_started_at) ||
+      !matchesHubBootstrap(owner, original_owner)
+    ) {
+      return;
+    }
+    writeHubRecord(dir, 'stop.json', { ...owner, evidence: verified });
+    endIdle(latest);
+  }
+
+  /**
+   * A business outcome is reconstructed solely from the Worker observation
+   * accepted by this bootstrap. Runner prose is only a card excerpt.
+   *
+   * @param {Awaited<ReturnType<typeof readHubEvidence>>} evidence
+   * @returns {RunnerVerdict|null}
+   */
+  function hubEvidenceVerdict(evidence) {
+    if (
+      !evidence ||
+      !evidence.identity ||
+      !['pr', 'push', 'no_change', 'blocks', 'external', 'parked'].includes(
+        evidence.kind
       )
     ) {
-      return false;
+      return null;
     }
-    let expired = false;
-    const message = readSessionLaneMessage(
-      latest,
-      latest.session_id,
-      workspace,
-      (turn) => {
-        expired =
-          turn?.background_since === since &&
-          !turn.tool_running &&
-          (turn.answer || now() - turn.activity_at >= CORRECTION_IDLE_MS) &&
-          (turn.wake_queued_at === null ||
-            now() - turn.wake_queued_at >= CORRECTION_IDLE_MS) &&
-          !turn.provider_error;
-      }
-    );
-    return expired && !(message && sessionLaneVerdict(message));
+    return {
+      success: true,
+      reason: 'ok',
+      summary: evidence.identity,
+      terminal_result:
+        evidence.kind === 'blocks'
+          ? { kind: 'waiting_blocks' }
+          : evidence.kind === 'external'
+            ? { kind: 'waiting_external', wait_id: evidence.identity }
+            : evidence.kind === 'parked'
+              ? { kind: 'parked' }
+              : { kind: 'success' },
+      blocked: false,
+      blocked_detail: null,
+      exit: null,
+      events: [],
+      raw: []
+    };
   }
 
   /**
@@ -15540,14 +15922,28 @@ export function createScheduler(deps) {
     }
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
-    if (!owner || owner.bead_id !== attempt.bead_id) {
+    const automatic = automaticImplementationHub(attempt);
+    if (
+      !owner ||
+      owner.bead_id !== attempt.bead_id ||
+      (automatic &&
+        attempt.interactive?.pane_id &&
+        owner.pane_id !== attempt.interactive.pane_id)
+    ) {
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
     const exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
       readHubRecord(dir, 'gone.json', attempt_id);
+    if (automatic && exit?.pane_id && !matchesHubBootstrap(exit, owner)) {
+      return { ok: false, reason: 'hub_owner_unconfirmed' };
+    }
     if (!exit) {
-      if (!readHubRecord(dir, 'stop.json', attempt_id)) {
+      const request = readHubRecord(dir, 'stop.json', attempt_id);
+      if (
+        !request ||
+        (request.evidence && !matchesHubBootstrap(request, owner))
+      ) {
         writeHubRecord(dir, 'stop.json', { attempt_id });
       }
       return { ok: false, reason: 'hub_runner_stopping' };
@@ -17027,7 +17423,7 @@ export function createScheduler(deps) {
         automatic &&
         (attempt.kind === 'review_session' ||
           attempt.verify_repair ||
-          ownsClaudeTurn(attempt))
+          automaticImplementationHub(attempt))
       ) {
         return;
       }
@@ -19902,6 +20298,16 @@ export function createScheduler(deps) {
       });
       wrapper = sessionLaunchAccountOptions(account_settings, runner_name);
     }
+    const hub_initial =
+      owned &&
+      automatic &&
+      !input.stream_job &&
+      automaticImplementationHub({
+        ...deps.store.snapshot(workspace).attempts[attempt_id],
+        transport: 'hub'
+      })
+        ? await initialHubFacts(bead_id, input.quickfix_lane === true)
+        : null;
     const start_oid =
       input.initial_head_oid ?? (await branchTip(repo, bead_id));
     // The same last agy check the headless spawn makes (launchSession), read
@@ -19945,6 +20351,7 @@ export function createScheduler(deps) {
     const started_at = now();
     const facts = {
       ...(automatic ? {} : { exec: /** @type {const} */ ('session') }),
+      ...hub_initial,
       ...(input.failure_resume ? { status: 'running' } : {}),
       ...(start_oid === null ? {} : { head_oid: start_oid }),
       started_at,

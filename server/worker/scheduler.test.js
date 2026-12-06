@@ -13047,16 +13047,29 @@ describe('scheduler provider hold and recovery', () => {
 
           if (transport === 'hub') {
             const dir = hubAttemptDirectory(WS, id);
+            const exit_raw = delegated
+              ? raw.map((event) =>
+                  event.type === 'result'
+                    ? { ...event, result: '작업 진행 중' }
+                    : event
+                )
+              : raw;
             const log = String(attempt.log_path);
             fs.mkdirSync(path.dirname(log), { recursive: true });
             fs.writeFileSync(
               log,
-              raw.map((row) => JSON.stringify(row)).join('\n') + '\n'
+              exit_raw.map((row) => JSON.stringify(row)).join('\n') + '\n'
             );
             writeHubRecord(dir, 'exit.json', {
               attempt_id: id,
               code: verdict.exit,
-              verdict: { ...verdict, raw: [] }
+              verdict: {
+                ...verdict,
+                ...(delegated
+                  ? { summary: '작업 진행 중', terminal_result: null }
+                  : {}),
+                raw: []
+              }
             });
             await env.scheduler.reconcileInteractiveSessions(WS);
           } else {
@@ -47132,17 +47145,7 @@ describe('session lane (UI-lbm5)', () => {
   });
 
   describe('answer wait and result', () => {
-    test.each([
-      'timeout',
-      'result',
-      'wake',
-      'human',
-      'question',
-      'active',
-      'deadline-wake',
-      'deadline-stop',
-      'deadline-owner'
-    ])(
+    test.each(['timeout', 'result', 'wake', 'human', 'question', 'active'])(
       'keeps a Claude background wait through restart and handles %s at its deadline',
       async (outcome) => {
         vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
@@ -47280,112 +47283,22 @@ describe('session lane (UI-lbm5)', () => {
             restarted.panes.rows[0].agent_attention = 'question';
           } else if (outcome === 'active') {
             restarted.panes.rows[0].agent_running = '1';
-          } else if (outcome.startsWith('deadline-')) {
-            const list =
-              restarted.launcher.listPanesExtended.getMockImplementation();
-            let reads = 0;
-            restarted.launcher.listPanesExtended.mockImplementation(
-              async (marker) => {
-                if (marker === SESSION_LANE_PANE_MARKER && ++reads === 2) {
-                  if (outcome === 'deadline-wake') {
-                    append({
-                      type: 'queue-operation',
-                      operation: 'enqueue',
-                      content:
-                        '<task-notification><task-id>agent-one</task-id><status>completed</status></task-notification>'
-                    });
-                  } else if (outcome === 'deadline-stop') {
-                    restarted.store.updateAttempt(WS, {
-                      attempt_id,
-                      patch: { hub_close_intent: 'stop' }
-                    });
-                  } else {
-                    restarted.panes.rows[0].attempt_id = 'other';
-                  }
-                }
-                return /** @type {NonNullable<typeof list>} */ (list)(marker);
-              }
-            );
           }
           restarted.clock.at = deadline;
           await restarted.scheduler.reconcileInteractiveSessions(WS);
-          expect(
-            readHubRecord(dir, 'stop.json', attempt_id)?.reason ?? null
-          ).toBe(outcome === 'timeout' ? 'background_wait_timeout' : null);
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
           expect(restarted.laneAttempt('S1').status).toBe('running');
-          if (outcome === 'result') {
-            expect(
-              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
-            ).toBe(true);
-            expect(
-              restarted.laneAttempt('S1').background_wait_since
-            ).toBeUndefined();
-          }
-          if (outcome === 'deadline-wake') {
-            restarted.clock.at = at + 120000;
-            await restarted.scheduler.reconcileInteractiveSessions(WS);
-            expect(readHubRecord(dir, 'stop.json', attempt_id)?.reason).toBe(
-              'background_wait_timeout'
-            );
-          }
+          expect(restarted.launcher.launch).not.toHaveBeenCalled();
           if (outcome === 'wake') {
             append({
               type: 'assistant',
               message: { content: '성공 · PR #1', stop_reason: 'end_turn' }
             });
             await restarted.scheduler.reconcileInteractiveSessions(WS);
+            expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
             expect(
-              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
-            ).toBe(true);
-            expect(
-              restarted.pushes.filter(([kind]) => kind === 'attemptStarted')
-            ).toHaveLength(0);
-          }
-          if (outcome === 'timeout' || outcome === 'wake') {
-            writeHubRecord(dir, 'exit.json', {
-              attempt_id,
-              code: outcome === 'timeout' ? 143 : 0
-            });
-            await restarted.scheduler.reconcileInteractiveSessions(WS);
-            await restarted.scheduler.reconcileInteractiveSessions(WS);
-            if (outcome === 'timeout') {
-              expect(restarted.laneAttempt('S1').cause).toBe(
-                'background_wait_timeout'
-              );
-              expect(
-                restarted.store.snapshot(WS).attempt_failure_resumes.S1
-                  ?.reservation?.tier
-              ).toBe('individual');
-              writeHubRecord(dir, 'released.json', { attempt_id });
-              restarted.panes.rows = [];
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              await restarted.scheduler.tick(WS);
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              await restarted.scheduler.tick(WS);
-              expect(restarted.launcher.launch).toHaveBeenCalledOnce();
-              const child = Object.values(
-                restarted.store.snapshot(WS).attempts
-              ).find((a) => a.resumed_from === attempt_id);
-              expect(child).toMatchObject({
-                status: 'running',
-                transport: 'hub',
-                hub_phase: 'live',
-                session_id
-              });
-              expect(child?.interactive?.pane_id).not.toBe(
-                env.laneAttempt('S1').interactive.pane_id
-              );
-              expect(
-                restarted.pushes.filter(([kind]) => kind === 'attemptStarted')
-              ).toEqual([
-                [
-                  'attemptStarted',
-                  expect.objectContaining({ kind: 'resume', bead_id: 'S1' })
-                ]
-              ]);
-            } else {
-              expect(restarted.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
-            }
+              restarted.laneAttempt('S1').background_wait_since
+            ).toBeUndefined();
           }
         } finally {
           vi.unstubAllEnvs();
@@ -47393,385 +47306,276 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
-    test.each(['before', 'after'])(
-      'settles the saved turn once after restarting %s the result write',
-      async (boundary) => {
-        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    /** @param {Parameters<typeof laneEnv>[0]} [input] */
+    async function automaticWindow(input = {}) {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      const env = laneEnv({ config: { S1: { model: 'sol' } }, ...input });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      const a = env.laneAttempt('S1');
+      const dir = hubAttemptDirectory(WS, a.attempt_id);
+      fs.mkdirSync(dir, { recursive: true });
+      const pane = env.panes.rows[0];
+      writeHubRecord(dir, 'owner.json', {
+        attempt_id: a.attempt_id,
+        bead_id: 'S1',
+        pane_id: pane.pane,
+        mux: 'herdr',
+        bootstrap_pid: 789,
+        bootstrap_started_at: 900,
+        pane_group: 789
+      });
+      Object.assign(pane, {
+        agent_running: '',
+        agent_attention: 'done',
+        session_id: a.session_id ?? 'codex-thread'
+      });
+      env.clock.at = 2000;
+      return { ...env, dir, attempt_id: a.attempt_id, pane };
+    }
+
+    test.each([
+      ['codex', '파킹 · 이전 질문', 0],
+      ['codex', '대기 · recovery:provider', 1],
+      ['agy', '실패 · 선행 등록', 0],
+      ['claude', '대기 · recovery:provider', 0]
+    ])(
+      'records the actual %s exit despite an unconfirmed "%s" line (code %i)',
+      async (runner, line, code) => {
         try {
-          const config = { S1: {} };
-          const env = laneEnv({ config });
-          seedQueue(env.store, ['S1']);
-          await env.scheduler.tick(WS);
-          const { attempt_id } = env.laneAttempt('S1');
-          const dir = hubAttemptDirectory(WS, attempt_id);
-          fs.mkdirSync(dir, { recursive: true });
-          writeHubRecord(dir, 'owner.json', {
-            attempt_id,
-            bead_id: 'S1',
-            pane_id: env.panes.rows[0].pane,
-            mux: 'herdr'
+          const file = path.join(tmp_state, 'natural-exit.jsonl');
+          const env = await automaticWindow({
+            config: { S1: { model: runner === 'claude' ? 'opus' : 'sol' } },
+            extra: {
+              readLastAssistantMessage,
+              resolveSessionFile: () => ({
+                locality: 'local',
+                file,
+                last_event_at: 1900
+              })
+            }
           });
-          env.panes.rows[0].agent_running = '';
-          env.clock.at = 2000;
-          const message = {
-            text: '성공 · PR #1',
-            first_line: '성공 · PR #1',
-            at: 1500
-          };
-          if (boundary === 'after') {
-            env.message.value = message;
-            await env.scheduler.reconcileInteractiveSessions(WS);
-            expect(
-              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
-            ).toBe(true);
-            fs.unlinkSync(path.join(dir, 'stop.json'));
+          const a = env.laneAttempt('S1');
+          env.store.updateAttempt(WS, {
+            attempt_id: a.attempt_id,
+            patch: { runner }
+          });
+          if (runner === 'claude') {
+            const task_prompt = env.launchInput().runner_settings.task_prompt;
+            writeHubRecord(env.dir, 'turn.json', {
+              attempt_id: a.attempt_id,
+              session_id: a.session_id,
+              task_prompt,
+              offset: 0,
+              launched_at: 1000
+            });
+            fs.writeFileSync(
+              file,
+              [
+                { type: 'user', message: { content: task_prompt } },
+                {
+                  type: 'assistant',
+                  message: { content: line, stop_reason: 'end_turn' }
+                }
+              ]
+                .map((record) =>
+                  JSON.stringify({
+                    ...record,
+                    sessionId: a.session_id,
+                    timestamp: new Date(1500).toISOString()
+                  })
+                )
+                .join('\n') + '\n'
+            );
           }
+          writeHubRecord(env.dir, 'exit.json', {
+            ...readHubRecord(env.dir, 'owner.json', a.attempt_id),
+            code,
+            verdict: {
+              success: true,
+              reason: 'ok',
+              summary: line,
+              terminal_result: terminalResultOf(String(line)),
+              raw: [],
+              events: [],
+              blocked: false,
+              exit: code
+            }
+          });
+
+          await env.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(env.laneAttempt('S1')).toMatchObject({
+            cause: 'session_failed:session_exited',
+            exit: code
+          });
+          expect(env.store.snapshot(WS).provider_hold).toEqual({});
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each(['parked', 'blocks'])(
+      'keeps an existing %s registration from before launch out of the current result',
+      async (kind) => {
+        try {
+          const config = {
+            S1: {
+              model: 'sol',
+              metadata: kind === 'parked' ? { awaiting_user: '이전 질문' } : {},
+              dependencies:
+                kind === 'blocks'
+                  ? [{ id: 'P1', dependency_type: 'blocks' }]
+                  : []
+            },
+            P1: { status: 'open' }
+          };
+          const env = await automaticWindow({ config });
           const restarted = laneEnv({
             config,
             extra: { store: createQueueStore() }
           });
           restarted.panes.rows = env.panes.rows;
-          restarted.clock.at = 2100;
-          restarted.message.value = boundary === 'before' ? message : null;
 
           await restarted.scheduler.reconcileInteractiveSessions(WS);
 
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toMatchObject({
-            attempt_id
-          });
+          expect(
+            readHubRecord(env.dir, 'stop.json', env.attempt_id)
+          ).toBeNull();
           expect(restarted.laneAttempt('S1').status).toBe('running');
-          expect(restarted.verify.verifyPrSubmitted).not.toHaveBeenCalled();
-          writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
-          await restarted.scheduler.reconcileInteractiveSessions(WS);
-          await restarted.scheduler.reconcileInteractiveSessions(WS);
-          expect(restarted.laneAttempt('S1').status).toBe('done');
-          expect(restarted.verify.verifyPrSubmitted).toHaveBeenCalledOnce();
-          expect(restarted.launcher.launch).not.toHaveBeenCalled();
         } finally {
           vi.unstubAllEnvs();
         }
       }
     );
 
-    test.each(
-      /** @type {Array<[string, string | null, boolean, string]>} */ ([
-        ['성공 · PR #1', 'end_turn', true, 'fresh'],
-        ['성공 · 압축 뒤 작업', 'end_turn', true, 'compaction'],
-        ...[
-          'success',
-          'late-success',
-          'missing',
-          'timeout',
-          'unknown',
-          'gone'
-        ].map((outcome) => [
-          '작업 설명만 남김',
-          'stop_sequence',
-          false,
-          outcome
-        ]),
-        ['성공 · PR #2', null, true, 'resume'],
-        ['성공 · 이전 작업', 'end_turn', false, 'unbound-exit']
-      ])
-    )(
-      'current-claude-turn accepts only the work answer (%s, %s, %s, %s)',
-      async (answer, stop_reason, success, outcome) => {
-        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    test('keeps an exit marker from another bootstrap out of the running attempt', async () => {
+      try {
+        const env = await automaticWindow();
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          bootstrap_started_at: owner.bootstrap_started_at - 1,
+          code: 0
+        });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(env.laneAttempt('S1').status).toBe('running');
+        expect(
+          readHubRecord(env.dir, 'release.json', env.attempt_id)
+        ).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('rejects a saved result attributed to another bootstrap at exit', async () => {
+      try {
+        const env = await automaticWindow();
+        vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+          id: 'S1',
+          status: 'open',
+          metadata: { awaiting_user: '새 질문' }
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+        expect(stop?.evidence.kind).toBe('parked');
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'stop.json', {
+          ...stop,
+          bootstrap_pid: owner.bootstrap_pid + 1
+        });
+        writeHubRecord(env.dir, 'exit.json', { ...owner, code: 0 });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(env.laneAttempt('S1').cause).toBe(
+          'session_failed:session_exited'
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test.each(['claude', 'agy'])(
+      'leaves %s progress and result-looking turns open',
+      async (runner) => {
         try {
-          const file = path.join(tmp_state, 'resume.jsonl');
-          let last_event_at = 1100;
-          /**
-           * @param {string} type
-           * @param {{content: unknown, stop_reason?: unknown, model?: string}} message
-           * @param {{uuid?:string,parentUuid?:string,isMeta?:boolean,isCompactSummary?:boolean}} [record]
-           */
-          function append(type, message, record = {}) {
-            last_event_at += 100;
-            fs.appendFileSync(
-              file,
-              JSON.stringify({
-                type,
-                ...record,
-                timestamp: new Date(last_event_at).toISOString(),
-                message: { role: type, ...message }
-              }) + '\n'
-            );
-          }
-          const env = laneEnv({
-            config: { S1: {} },
+          const file = path.join(tmp_state, 'hub-transcript.jsonl');
+          const env = await automaticWindow({
+            config: { S1: { model: runner === 'claude' ? 'opus' : 'sol' } },
             extra: {
+              readLastAssistantMessage,
               resolveSessionFile: () => ({
                 locality: 'local',
                 file,
-                last_event_at
-              }),
-              readLastAssistantMessage
+                last_event_at: 1900
+              })
             }
           });
-          seedQueue(env.store, ['S1']);
-          await env.scheduler.tick(WS);
-          const { attempt_id } = env.laneAttempt('S1');
-          const dir = hubAttemptDirectory(WS, attempt_id);
-          fs.mkdirSync(dir, { recursive: true });
-          writeHubRecord(dir, 'owner.json', {
-            attempt_id,
-            bead_id: 'S1',
-            pane_id: env.panes.rows[0].pane
+          const session_id =
+            env.laneAttempt('S1').session_id ?? 'agy-conversation';
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { runner, session_id }
           });
-          const launch = env.launchInput();
-          const task_prompt = launch.commandArgs.at(-1);
-          const session_id = env.laneAttempt('S1').session_id;
-          if (outcome === 'resume') {
-            append('user', { content: task_prompt });
-            append('assistant', {
-              content: '성공 · 이전 시도',
-              stop_reason: 'end_turn'
-            });
-          }
-          writeHubRecord(dir, 'turn.json', {
-            attempt_id,
-            task_prompt: launch.runner_settings.task_prompt,
+          env.pane.session_id = session_id;
+          env.pane.agent_runtime = runner;
+          const task_prompt = env.launchInput().runner_settings.task_prompt;
+          writeHubRecord(env.dir, 'turn.json', {
+            attempt_id: env.attempt_id,
             session_id,
-            offset: fs.existsSync(file) ? fs.statSync(file).size : 0,
+            task_prompt,
+            offset: 0,
             launched_at: 1000
           });
-          env.panes.rows[0].agent_running = '';
-          append('assistant', {
-            content: '이전 턴 종료',
-            stop_reason: 'stop_sequence'
-          });
-          await env.scheduler.reconcileInteractiveSessions(WS);
-          env.panes.rows[0].agent_running = '';
-          env.clock.at = 2000;
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          if (outcome === 'unbound-exit') {
-            append('assistant', {
-              content: answer,
-              stop_reason: 'end_turn',
-              model: '<synthetic>'
-            });
-            writeHubRecord(dir, 'exit.json', {
-              attempt_id,
-              code: 0,
-              verdict: {
-                success: true,
-                reason: 'ok',
-                terminal_result: { kind: 'success' },
-                summary: answer
-              }
-            });
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              type: 'user',
+              sessionId: session_id,
+              timestamp: new Date(1200).toISOString(),
+              message: { content: task_prompt }
+            }) + '\n'
+          );
+          for (const line of [
+            '진행 상황을 확인합니다',
+            '성공 · PR #1',
+            '환경 · 권한 확인'
+          ]) {
+            fs.appendFileSync(
+              file,
+              JSON.stringify(
+                runner === 'agy'
+                  ? {
+                      type: 'PLANNER_RESPONSE',
+                      source: 'MODEL',
+                      content: line,
+                      tool_calls: [],
+                      created_at: new Date(1500).toISOString()
+                    }
+                  : {
+                      type: 'assistant',
+                      sessionId: session_id,
+                      timestamp: new Date(1500).toISOString(),
+                      message: { content: line, stop_reason: 'end_turn' }
+                    }
+              ) + '\n'
+            );
+
             await env.scheduler.reconcileInteractiveSessions(WS);
-            expect(env.laneAttempt('S1').status).not.toBe('done');
-            expect(env.verify.verifyPrSubmitted).not.toHaveBeenCalled();
-            return;
-          }
-          append('user', { content: task_prompt }, { uuid: 'work-input' });
-          append('assistant', {
-            content: '성공 · 합성 응답',
-            model: '<synthetic>',
-            stop_reason: 'end_turn'
-          });
+            await env.scheduler.reconcileInteractiveSessions(WS);
 
-          await env.scheduler.reconcileInteractiveSessions(WS);
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          append('assistant', {
-            content: [{ type: 'text', text: '도구 결과를 확인합니다' }],
-            stop_reason: 'tool_use'
-          });
-          await env.scheduler.reconcileInteractiveSessions(WS);
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          append('assistant', {
-            content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }],
-            stop_reason: 'tool_use'
-          });
-          await env.scheduler.reconcileInteractiveSessions(WS);
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          append('user', {
-            content: [
-              {
-                type: 'tool_result',
-                tool_use_id: 't1',
-                content: 'x'.repeat(70000)
-              }
-            ]
-          });
-          append('assistant', {
-            content: [{ type: 'text', text: '성공 · 중간 진행' }],
-            stop_reason: null
-          });
-          await env.scheduler.reconcileInteractiveSessions(WS);
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-          if (outcome === 'compaction') {
-            append(
-              'user',
-              { content: '압축된 문맥' },
-              {
-                isCompactSummary: true,
-                uuid: 'summary',
-                parentUuid: 'compact-boundary'
-              }
-            );
-          }
-          append(
-            'assistant',
-            {
-              content: [{ type: 'text', text: answer }],
-              stop_reason
-            },
-            outcome === 'compaction' ? { parentUuid: 'summary' } : {}
-          );
-          const trailer =
-            stop_reason === null
-              ? { type: 'result', subtype: 'success', result: answer }
-              : { type: 'system', subtype: 'stop_hook_summary' };
-          fs.appendFileSync(file, JSON.stringify(trailer) + '\n');
-          last_event_at += 100;
-          await env.scheduler.reconcileInteractiveSessions(WS);
-
-          expect(readHubRecord(dir, 'stop.json', attempt_id)).toEqual(
-            success ? { attempt_id } : null
-          );
-          expect(
-            Boolean(
-              readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
-            )
-          ).toBe(success);
-          if (!success) {
-            const settings = JSON.parse(
-              launch.commandArgs[launch.commandArgs.indexOf('--settings') + 1]
-            );
-            const command = settings.hooks.Stop[0].hooks[0].command;
-            expect(settings.hooks.PreToolUse).toHaveLength(1);
-            const invoke = () =>
-              spawnSync('/bin/sh', ['-c', command], {
-                input: JSON.stringify({
-                  hook_event_name: 'Stop',
-                  transcript_path: file,
-                  session_id,
-                  last_assistant_message: answer
-                }),
-                env: {
-                  ...process.env,
-                  HERDR_PANE_ID: env.panes.rows[0].pane,
-                  BDUI_ATTEMPT_ID: attempt_id
-                },
-                encoding: 'utf8'
-              });
-            if (outcome === 'gone') {
-              writeHubRecord(dir, 'exit.json', { attempt_id, code: 143 });
-              await env.scheduler.reconcileInteractiveSessions(WS);
-              expect(env.laneAttempt('S1').cause).toBe(
-                'result_correction_failed'
-              );
-              expect(
-                env.store.snapshot(WS).attempt_failure_resumes.S1?.reservation
-                  ?.tier
-              ).toBe('individual');
-              expect(
-                readHubRecord(dir, 'release.json', attempt_id)
-              ).toBeTruthy();
-              return;
-            }
-            const first = invoke();
-            expect(first.status).toBe(0);
-            const decision = JSON.parse(first.stdout);
-            expect(decision).toEqual({
-              decision: 'block',
-              reason: '작업 상태에 맞는 결과 줄로 마무리해 주세요'
+            expect(
+              readHubRecord(env.dir, 'stop.json', env.attempt_id)
+            ).toBeNull();
+            expect(env.laneAttempt('S1')).toMatchObject({
+              status: 'running',
+              result_unconfirmed_since: 2000,
+              retry: null
             });
-            expect(invoke().stdout.trim()).toBe('');
-            if (outcome !== 'unknown' && outcome !== 'late-success') {
-              append(
-                'user',
-                { content: 'Stop hook feedback:\n' + decision.reason },
-                { isMeta: true }
-              );
-            }
-            const corrected =
-              outcome === 'success' || outcome === 'late-success';
-            if (corrected || outcome === 'missing') {
-              if (outcome === 'late-success') {
-                last_event_at = readHubRecord(
-                  dir,
-                  'correction.json',
-                  attempt_id
-                )?.at;
-              }
-              append('assistant', {
-                content: corrected ? '성공 · PR #3' : '작업 마침',
-                stop_reason: 'end_turn'
-              });
-            }
-            const restarted = laneEnv({
-              config: { S1: {} },
-              extra: {
-                store: env.store,
-                readLastAssistantMessage,
-                resolveSessionFile: () => ({
-                  locality: 'local',
-                  file,
-                  last_event_at
-                })
-              }
-            });
-            restarted.panes.rows = env.panes.rows;
-            restarted.clock.at =
-              outcome === 'late-success'
-                ? last_event_at + 1000
-                : Date.now() + 121000;
-            if (outcome === 'timeout') {
-              last_event_at = restarted.clock.at;
-              append('assistant', {
-                content: [{ type: 'tool_use', id: 'follow-up-tool' }],
-                stop_reason: 'tool_use'
-              });
-              restarted.clock.at += 125000;
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-              last_event_at = restarted.clock.at;
-              append('user', {
-                content: [
-                  {
-                    type: 'tool_result',
-                    tool_use_id: 'follow-up-tool',
-                    content: 'done'
-                  }
-                ]
-              });
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
-              restarted.clock.at = last_event_at + 120001;
-            }
-            await restarted.scheduler.reconcileInteractiveSessions(WS);
-            if (corrected) {
-              expect(
-                readHubRecord(dir, 'result.json', attempt_id)?.verdict.success
-              ).toBe(true);
-              writeHubRecord(dir, 'exit.json', { attempt_id, code: 0 });
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              expect(restarted.laneAttempt('S1').status).toBe('done');
-            } else {
-              const reason =
-                outcome === 'missing'
-                  ? 'result_line_missing_after_correction'
-                  : 'result_correction_' + outcome;
-              expect(readHubRecord(dir, 'stop.json', attempt_id)?.reason).toBe(
-                reason
-              );
-              writeHubRecord(dir, 'exit.json', { attempt_id, code: 143 });
-              await restarted.scheduler.reconcileInteractiveSessions(WS);
-              expect(restarted.laneAttempt('S1')).toMatchObject({
-                status: 'failed',
-                cause: reason
-              });
-              expect(
-                restarted.store.snapshot(WS).attempt_failure_resumes.S1
-                  ?.reservation?.tier
-              ).toBe('individual');
-              expect(
-                readHubRecord(dir, 'release.json', attempt_id)
-              ).toBeTruthy();
-            }
           }
         } finally {
           vi.unstubAllEnvs();
@@ -47779,6 +47583,316 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
+    test('alerts once per continuous idle interval across restart and resets on activity', async () => {
+      try {
+        const env = await automaticWindow();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.clock.at += 299999;
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          env.pushes.filter(([kind]) => kind === 'resultUnconfirmed')
+        ).toHaveLength(0);
+        const restarted = laneEnv({
+          config: { S1: { model: 'sol' } },
+          extra: { store: createQueueStore() }
+        });
+        restarted.panes.rows = env.panes.rows;
+        restarted.clock.at = env.clock.at + 1;
+
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          restarted.pushes.filter(([kind]) => kind === 'resultUnconfirmed')
+        ).toHaveLength(1);
+        env.pane.agent_running = '1';
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          restarted.laneAttempt('S1').result_unconfirmed_since
+        ).toBeUndefined();
+        env.pane.agent_running = '';
+        restarted.clock.at += 1;
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        restarted.clock.at += 300000;
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(
+          restarted.pushes.filter(([kind]) => kind === 'resultUnconfirmed')
+        ).toHaveLength(2);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('keeps a registered wait while Codex is still executing a turn or has a live child', async () => {
+      try {
+        const env = await automaticWindow();
+        vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+          id: 'S1',
+          status: 'in_progress',
+          metadata: { awaiting_user: '확인 대기' }
+        });
+        writeHubRecord(env.dir, 'activity.json', {
+          attempt_id: env.attempt_id,
+          session_id: 'codex-thread',
+          state: 'running',
+          at: 1900
+        });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+        writeHubRecord(env.dir, 'activity.json', {
+          attempt_id: env.attempt_id,
+          session_id: 'codex-thread',
+          state: 'idle',
+          at: 2000
+        });
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: {
+            codex_children: [
+              {
+                thread_id: 'child-thread',
+                parent_thread_id: 'codex-thread',
+                status: 'running',
+                launch_id: null,
+                agent_path: null,
+                model: null,
+                effort: null,
+                started_at: 2000,
+                completed_at: null,
+                last_event_at: null,
+                usage: null
+              }
+            ]
+          }
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+        expect(env.laneAttempt('S1').result_unconfirmed_since).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test.each([
+      'parked',
+      'blocks',
+      'external',
+      'pr',
+      'push',
+      'no_change',
+      'foreign pr',
+      'foreign push'
+    ])(
+      'settles the observed %s once after the owned idle runner exits without a message',
+      async (scenario) => {
+        const foreign = scenario.startsWith('foreign ');
+        const kind = scenario.replace('foreign ', '');
+        try {
+          const wait_id = 'w-0123456789ab';
+          const verify = {
+            observePushedPr: vi.fn(async () =>
+              kind === 'pr'
+                ? 'https://github.com/o/r/pull/1@' + 'a'.repeat(40)
+                : null
+            ),
+            verifyPrSubmitted: vi.fn(async () => ({
+              ok: true,
+              reason: 'ok',
+              pr_url: 'https://github.com/o/r/pull/1'
+            }))
+          };
+          const quickfixLanding = {
+            observeDelivery: vi.fn(async () =>
+              kind === 'push' ? 'a'.repeat(40) : null
+            ),
+            settle: vi.fn(async (/** @type {any} */ input) => {
+              env.store.moveToDone(WS, {
+                ...input,
+                patch: { status: 'done', finished_at: 3000 }
+              });
+              return { ok: true };
+            })
+          };
+          const externalWait = {
+            findByBead: () =>
+              kind === 'external'
+                ? {
+                    bead_id: 'S1',
+                    wait_id,
+                    stage: 'detached',
+                    owner: { kind: 'worker', attempt_id: env.attempt_id },
+                    jobs: []
+                  }
+                : null
+          };
+          const env = await automaticWindow({
+            extra: { verify, quickfixLanding, externalWait }
+          });
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { quickfix_lane: ['push', 'no_change'].includes(kind) }
+          });
+          const issue = vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+            id: 'S1',
+            status:
+              kind === 'no_change'
+                ? 'closed'
+                : foreign
+                  ? 'resolved'
+                  : 'in_progress',
+            ...(kind === 'no_change'
+              ? {
+                  close_reason: 'no-delta: existing repair',
+                  closed_at: new Date(1700).toISOString()
+                }
+              : {}),
+            dependencies:
+              kind === 'blocks'
+                ? [{ id: 'P1', dependency_type: 'blocks' }]
+                : [],
+            metadata:
+              kind === 'parked'
+                ? { awaiting_user: '검토 범위 결정' }
+                : kind === 'external'
+                  ? { external_wait: wait_id }
+                  : foreign
+                    ? {
+                        foreign_repo: 'https://github.com/o/r',
+                        foreign_path: '/tmp/foreign',
+                        foreign_base: 'main'
+                      }
+                    : {}
+          });
+          if (kind === 'blocks') {
+            const read = env.bd.readStatus.bind(env.bd);
+            vi.spyOn(env.bd, 'readStatus').mockImplementation((id) =>
+              id === 'P1' ? Promise.resolve('open') : read(id)
+            );
+          }
+          if (kind === 'pr' && !foreign) {
+            fs.writeFileSync(
+              pushLogPath(WS, env.attempt_id),
+              JSON.stringify({
+                remote_ref: 'refs/heads/S1',
+                local_oid: 'a'.repeat(40)
+              }) + '\n'
+            );
+          }
+          env.pane.agent_running = '1';
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(env.dir, 'stop.json', env.attempt_id)
+          ).toBeNull();
+          env.pane.agent_running = '';
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+          ).toBe(kind);
+          expect(env.laneAttempt('S1').status).toBe('running');
+          expect(verify.verifyPrSubmitted).not.toHaveBeenCalled();
+          expect(quickfixLanding.settle).not.toHaveBeenCalled();
+
+          writeHubRecord(env.dir, 'exit.json', {
+            ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
+            code: null
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
+
+          expect(env.laneAttempt('S1').status).toBe(
+            kind === 'parked'
+              ? 'parked'
+              : ['external', 'blocks'].includes(kind)
+                ? 'waiting'
+                : 'done'
+          );
+          expect(verify.verifyPrSubmitted.mock.calls.length).toBe(
+            kind === 'pr' ? 1 : 0
+          );
+          expect(quickfixLanding.settle.mock.calls.length).toBe(
+            ['no_change', 'push'].includes(kind) ? 1 : 0
+          );
+          if (foreign && kind === 'pr') {
+            expect(verify.observePushedPr).toHaveBeenCalledWith(
+              expect.objectContaining({
+                pushes: [],
+                initial_delivery: expect.any(Object)
+              })
+            );
+          }
+          if (foreign && kind === 'push') {
+            expect(quickfixLanding.settle).toHaveBeenCalledWith(
+              expect.objectContaining({
+                confirmed_push: {
+                  sha: 'a'.repeat(40),
+                  target: {
+                    repo: 'https://github.com/o/r',
+                    path: '/tmp/foreign',
+                    base: 'main'
+                  }
+                }
+              })
+            );
+          }
+          issue.mockRestore();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    test.each([
+      'owner',
+      'resumed',
+      'stale',
+      'unknown',
+      'read failure',
+      'foreign wait'
+    ])(
+      'keeps the automatic window through %s before confirmation',
+      async (change) => {
+        try {
+          const env = await automaticWindow();
+          let reads = 0;
+          vi.spyOn(env.bd, 'readIssue').mockImplementation(async () => {
+            if (++reads === 2 && change === 'owner') {
+              env.pane.attempt_id = 'replacement';
+            }
+            if (reads === 2 && change === 'resumed') {
+              env.pane.agent_running = '1';
+            }
+            if (change === 'read failure') {
+              throw new Error('unavailable');
+            }
+            return {
+              id: 'S1',
+              status: change === 'stale' ? 'closed' : 'in_progress',
+              close_reason: 'refuted: prior work',
+              closed_at: new Date(500).toISOString(),
+              metadata:
+                change === 'foreign wait'
+                  ? { external_wait: 'w-0123456789ab' }
+                  : { awaiting_user: '범위 확인' }
+            };
+          });
+          if (change === 'unknown') {
+            env.pane.agent_attention = '';
+          }
+
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(env.dir, 'stop.json', env.attempt_id)
+          ).toBeNull();
+          expect(env.laneAttempt('S1').status).toBe('running');
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
     test.each(['gone', 'gone-silent', 'exit', 'exit-reserved'])(
       'settles a background wait through the ordinary %s path when its window disappears',
       async (boundary) => {
@@ -47939,14 +48053,15 @@ describe('session lane (UI-lbm5)', () => {
         });
         expect(readHubRecord(dir, 'release.json', attempt_id)).toBeTruthy();
         expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
-          status: 'failed',
-          cause: 'result_correction_unknown',
+          status: 'retry_wait',
+          cause: 'session_failed:session_exited',
           hub_phase: 'closed'
         });
         expect(
           updates.mock.calls.filter(
             ([, input]) =>
-              input.attempt_id === attempt_id && input.patch.status === 'failed'
+              input.attempt_id === attempt_id &&
+              input.patch.status === 'retry_wait'
           )
         ).toHaveLength(1);
       } finally {
@@ -47956,62 +48071,48 @@ describe('session lane (UI-lbm5)', () => {
       }
     });
 
-    test('stops an automatic Codex hub turn without a result once and settles its runner exit', async () => {
-      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
-      try {
-        const env = laneEnv({ config: { S1: { model: 'sol' } } });
-        seedQueue(env.store, ['S1']);
-        await env.scheduler.tick(WS);
-        const { attempt_id } = env.laneAttempt('S1');
-        const dir = hubAttemptDirectory(WS, attempt_id);
-        fs.mkdirSync(dir, { recursive: true });
-        writeHubRecord(dir, 'owner.json', {
-          attempt_id,
-          bead_id: 'S1',
-          pane_id: env.panes.rows[0].pane
-        });
-        env.panes.rows[0].agent_running = '';
-        env.clock.at = 2000;
-        env.message.value = { text: '작업 설명만 남김', at: 1500 };
-        env.panes.rows[0].session_id = 'codex-thread';
-        await env.scheduler.reconcileInteractiveSessions(WS);
+    test.each([
+      '진행 상황을 확인합니다',
+      '성공 · PR #1',
+      '실패 · 선행 등록 실패'
+    ])(
+      'keeps an idle Codex window on the unconfirmed message %s',
+      async (line) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        try {
+          const env = laneEnv({ config: { S1: { model: 'sol' } } });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const { attempt_id } = env.laneAttempt('S1');
+          const dir = hubAttemptDirectory(WS, attempt_id);
+          fs.mkdirSync(dir, { recursive: true });
+          writeHubRecord(dir, 'owner.json', {
+            attempt_id,
+            bead_id: 'S1',
+            pane_id: env.panes.rows[0].pane
+          });
+          Object.assign(env.panes.rows[0], {
+            agent_running: '',
+            agent_attention: 'done',
+            session_id: 'codex-thread'
+          });
+          env.clock.at = 2000;
+          env.message.value = { text: line, at: 1500 };
 
-        await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
 
-        expect(readHubRecord(dir, 'stop.json', attempt_id)).toMatchObject({
-          attempt_id
-        });
-        expect(env.laneRecord('S1').conversation?.processed_message_at).toBe(
-          1500
-        );
-        const stop_file = path.join(dir, 'stop.json');
-        fs.utimesSync(stop_file, 1, 1);
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        expect(fs.statSync(stop_file).mtimeMs).toBe(1000);
-        expect(env.laneAttempt('S1').status).toBe('running');
-        writeHubRecord(dir, 'exit.json', {
-          attempt_id,
-          code: 0,
-          verdict: {
-            success: true,
-            reason: 'ok',
-            terminal_result: null,
-            events: [],
-            raw: []
-          }
-        });
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        expect(env.laneAttempt('S1')).toMatchObject({
-          status: 'retry_wait',
-          cause: 'session_failed:no_result'
-        });
-        expect(readHubRecord(dir, 'release.json', attempt_id)).toMatchObject({
-          attempt_id
-        });
-      } finally {
-        vi.unstubAllEnvs();
+          expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+          expect(env.laneAttempt('S1')).toMatchObject({
+            status: 'running',
+            result_unconfirmed_since: 2000,
+            retry: null
+          });
+        } finally {
+          vi.unstubAllEnvs();
+        }
       }
-    });
+    );
     /**
      * Dispatch S1 and settle its window into one observed message.
      *

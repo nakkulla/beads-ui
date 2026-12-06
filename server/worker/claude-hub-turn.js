@@ -6,8 +6,6 @@ import { claudeTaskNotification } from './runner/claude-task-notification.js';
 import { terminalResultOf } from './runner/session.js';
 
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
-export const CORRECTION_IDLE_MS = 120_000;
-export const BACKGROUND_WAIT_MS = 45 * 60_000;
 
 /**
  * @typedef {{ text:string, at:number, end:number, complete:boolean }} TurnAnswer
@@ -76,7 +74,7 @@ function contentText(content) {
  * @param {(record: any, end: number) => void} consume
  * @param {(end: number) => void} [after_boundary]
  */
-function scanLines(file, offset, limit, consume, after_boundary) {
+export function scanLines(file, offset, limit, consume, after_boundary) {
   const fd = fs.openSync(file, 'r');
   try {
     if (offset > limit) {

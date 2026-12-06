@@ -504,6 +504,16 @@ describe('worker/notify argv assembly', () => {
     );
   });
 
+  test('sends the unconfirmed result to the Worker notification channel', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.resultUnconfirmed({ bead_id: 'UI-1', repo: '/r/proj' });
+
+    expect(messageOf(spawn.last())).toContain('결과 미확인 — UI-1');
+    expect(messageOf(spawn.last())).toContain('5분');
+  });
+
   test('names the startup screen and its conversation window on the startup-wait push', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

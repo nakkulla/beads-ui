@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   ATTEMPT_PANE_MARKER,
+  matchesHubBootstrap,
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
@@ -113,6 +114,21 @@ function interactiveSource(file, offset, onLine) {
           ) {
             return;
           }
+          if (
+            spec.runner === 'codex' &&
+            raw.type === 'event_msg' &&
+            ['task_started', 'task_complete', 'turn_aborted'].includes(
+              raw.payload?.type
+            ) &&
+            Date.parse(raw.timestamp) >= launched_at
+          ) {
+            writeHubRecord(dir, 'activity.json', {
+              attempt_id,
+              session_id: sid,
+              at: Date.parse(raw.timestamp),
+              state: raw.payload.type === 'task_started' ? 'running' : 'idle'
+            });
+          }
           records =
             spec.runner === 'agy'
               ? agyTranscriptEvents(raw)
@@ -155,7 +171,13 @@ function interactiveSource(file, offset, onLine) {
 /** @param {() => void} stop */
 function observeStop(stop) {
   const timer = setInterval(() => {
-    if (readHubRecord(dir, 'stop.json', attempt_id)) {
+    const request = readHubRecord(dir, 'stop.json', attempt_id);
+    if (
+      request &&
+      (!request.evidence ||
+        (Number.isFinite(identity.bootstrap_started_at) &&
+          matchesHubBootstrap(request, identity)))
+    ) {
       stop();
     }
   }, 250);

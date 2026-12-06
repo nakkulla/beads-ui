@@ -994,7 +994,10 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
-  test('shows a pending background task on both running cards', async () => {
+  test.each([
+    ['background_wait_since', '백그라운드 작업 대기 중'],
+    ['result_unconfirmed_since', '결과 미확인']
+  ])('shows %s on both running cards', async (key, label) => {
     const { attempts } = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {
       attempts: {
@@ -1002,7 +1005,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         'att-r1': {
           ...attempts['att-r1'],
           transport: 'hub',
-          background_wait_since: NOW - HOUR
+          [key]: NOW - HOUR
         }
       }
     });
@@ -1011,7 +1014,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       expect(
         mount.querySelector('.rtile[data-bead-id="R-1"] .rtile__activity-text')
           ?.textContent
-      ).toBe('백그라운드 작업 대기 중');
+      ).toBe(label);
     }
   });
 

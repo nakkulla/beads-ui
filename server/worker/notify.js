@@ -528,6 +528,7 @@ function failureConversationLine(conversation) {
  *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
  *   startupWait: (input: { bead_id: string, title?: string|null, label: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
+ *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
  *   hold: (input: NeedsHumanInput) => Promise<void>,
@@ -1303,6 +1304,21 @@ export function createNotifier(deps) {
     // push as sent asks this first so a disabled notifier stamps nothing.
     enabled() {
       return resolveCmd() !== null;
+    },
+
+    resultUnconfirmed(input) {
+      return sendConversation('resultUnconfirmed', async () => {
+        const title = await lookupTitle(input.bead_id);
+        const lines = [
+          headline('결과 미확인', input.bead_id, title),
+          '자동 구현 창이 5분 동안 유휴 상태입니다. 실행 창과 작업 결과를 확인해 주세요.'
+        ];
+        const repo = repoLabel(input.repo);
+        if (repo) {
+          lines.push(`리포: ${repo}`);
+        }
+        return lines;
+      });
     },
 
     async startupWait(input) {

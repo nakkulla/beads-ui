@@ -98,7 +98,7 @@ afterEach(() => {
 });
 
 test.each(['before', 'after'])(
-  'attributes the Stop list arriving %s its answer and corrects once after delivery',
+  'attributes the Stop list arriving %s its answer and keeps the completed window after delivery',
   (order) => {
     if (order === 'before') {
       stop(waiting, [task]);
@@ -126,7 +126,7 @@ test.each(['before', 'after'])(
     answer('작업이 끝났습니다');
 
     expect(turn()?.background_since).toBeNull();
-    expect(stop('작업이 끝났습니다', [])).toBe('block');
+    expect(stop('작업이 끝났습니다', [])).toBeNull();
     expect(stop('작업이 끝났습니다', [])).toBeNull();
   }
 );
@@ -141,32 +141,12 @@ test('ignores a late Stop snapshot whose next answer differs', () => {
   expect(turn()?.background_since).toBeNull();
 });
 
-test('keeps the one correction spent before a background wait', () => {
+test('leaves a completed explanation in the window without a correction prompt', () => {
   answer('먼저 기록한 설명');
-  expect(stop('먼저 기록한 설명', [])).toBe('block');
-  append({
-    type: 'user',
-    isMeta: true,
-    message: {
-      content: 'Stop hook feedback:\n작업 상태에 맞는 결과 줄로 마무리해 주세요'
-    }
-  });
-  answer(waiting);
-  stop(waiting, [task]);
-  append({
-    type: 'user',
-    origin: { kind: 'task-notification' },
-    message: {
-      content:
-        '<task-notification><task-id>shell-one</task-id><status>completed</status></task-notification>'
-    }
-  });
-  answer('결과 줄이 없는 최종 답변');
 
-  expect(stop('결과 줄이 없는 최종 답변', [])).toBeNull();
-  expect(turn()?.feedback).toBe(true);
+  expect(stop('먼저 기록한 설명', [])).toBeNull();
+  expect(turn()?.reservation).toBeNull();
 });
-
 test('does not apply an old duration to a later answer on the same attempt', () => {
   append({
     type: 'assistant',
@@ -211,7 +191,7 @@ test('releases a wait when a later final answer explicitly reports no tasks', ()
   stop(waiting, [task]);
   answer('마지막 응답');
 
-  expect(stop('마지막 응답', [])).toBe('block');
+  expect(stop('마지막 응답', [])).toBeNull();
   expect(turn()?.background_since).toBeNull();
 });
 
@@ -255,7 +235,7 @@ test('excludes a shell already launched before the attempt offset from a Stop li
   append({ type: 'user', message: { content: task_prompt } });
   answer('새 작업 응답');
 
-  expect(stop('새 작업 응답', [task])).toBe('block');
+  expect(stop('새 작업 응답', [task])).toBeNull();
   expect(turn()?.background_since).toBeNull();
 });
 
