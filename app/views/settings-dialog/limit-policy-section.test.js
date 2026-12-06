@@ -74,6 +74,33 @@ async function settle() {
   }
 }
 
+test('reopens with independent threshold switches and a saved weekly order', async () => {
+  const { host } = await mount({
+    codex: {
+      ...entry(true),
+      preempt_5h_pct: null,
+      preempt_weekly_pct: 80,
+      candidate_order: 'weekly'
+    }
+  });
+
+  const five_hours = /** @type {HTMLInputElement} */ (
+    el(host, '[data-limit-preempt="codex"][data-period="5h"]')
+  );
+  const weekly = /** @type {HTMLInputElement} */ (
+    el(host, '[data-limit-preempt="codex"][data-period="weekly"]')
+  );
+  const order = /** @type {HTMLSelectElement} */ (
+    el(host, '[data-limit-order="codex"]')
+  );
+
+  expect([five_hours.checked, weekly.checked, order.value]).toEqual([
+    false,
+    true,
+    'weekly'
+  ]);
+});
+
 /**
  * @param {HTMLElement} root
  * @param {string} selector
@@ -95,7 +122,7 @@ afterEach(() => {
 
 describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
   test.each(['claude', 'codex', 'agy'])(
-    'orders the four %s active login rows like the Worker account tab',
+    'orders the %s active login rows like the Worker account tab',
     async (runner) => {
       const { host } = await mount();
 
@@ -106,7 +133,14 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
           group.querySelectorAll('.settings-dialog__row-label'),
           (node) => node.textContent.trim()
         )
-      ).toEqual(['자동 전환', 'default 계정', '전환 허용 계정', '옮기는 시점']);
+      ).toEqual([
+        '자동 전환',
+        'default 계정',
+        '전환 허용 계정',
+        '5시간 사용량',
+        '주간 사용량',
+        '후보 선택 순서'
+      ]);
     }
   );
 
@@ -156,7 +190,7 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
     expect(groups).toEqual(['claude', 'codex', 'agy']);
   });
 
-  test('orders the rows auto switch, guidance, default, targets, trigger', async () => {
+  test('places timing and order after the allowed accounts', async () => {
     const { host } = await mount();
 
     const order = Array.from(
@@ -172,7 +206,11 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
               ? 'accounts'
               : node.matches('[data-limit-preempt-row]')
                 ? 'preempt'
-                : node.className
+                : node.matches('[data-limit-order-row]')
+                  ? 'order'
+                  : node.matches('[data-limit-timing]')
+                    ? 'timing'
+                    : node.className
     );
 
     expect(order).toEqual([
@@ -181,7 +219,10 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
       'guide',
       'default',
       'accounts',
-      'preempt'
+      'preempt',
+      'preempt',
+      'order',
+      'timing'
     ]);
   });
 

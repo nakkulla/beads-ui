@@ -68,12 +68,16 @@ import {
   SESSION_REVIEW_NOTICE,
   executionSubtabs
 } from './execution-subtabs.js';
+import {
+  CANDIDATE_ORDERS,
+  DEFAULT_PREEMPT_PCT,
+  USAGE_PERIODS,
+  normalizeLimitPolicy
+} from './limit-policy-editor.js';
 import { normalizeAppliesTo } from './session-model.js';
 
 /** Select value for `기본값 사용` (sent as `null`). */
 const USE_DEFAULT = '__bulk_use_default__';
-/** Default preemptive threshold the number box starts from. */
-const DEFAULT_PREEMPT_PCT = '80';
 /** Loading copy while the monitor rows have not arrived. */
 const ROWS_LOADING = '저장소 목록을 불러오는 중입니다';
 /** The sentinel a `갈림 — 유지`·`미확인 — 유지` option carries (§3). */
@@ -137,8 +141,9 @@ const ACCOUNT_FIELDS = [
  * @typedef {Object} RunnerForm
  * @property {'wait'|'switch'} mode - Limit mode; the queue default to start.
  * @property {string[]} accounts - The allow set exactly as the boxes show it.
- * @property {'off'|'pct'} preempt - Threshold choice.
- * @property {string} pct_text - Raw number box text, written on every input.
+ * @property {Record<ThresholdField, { enabled: boolean, text: string }>} thresholds
+ * @property {'listed'|'weekly'} candidate_order
+ * @typedef {import('./limit-policy-editor.js').ThresholdField} ThresholdField
  */
 
 /**
@@ -178,8 +183,11 @@ function freshRunnerForm() {
   return {
     mode: 'switch',
     accounts: [],
-    preempt: 'off',
-    pct_text: DEFAULT_PREEMPT_PCT
+    thresholds: {
+      preempt_5h_pct: { enabled: false, text: String(DEFAULT_PREEMPT_PCT) },
+      preempt_weekly_pct: { enabled: false, text: String(DEFAULT_PREEMPT_PCT) }
+    },
+    candidate_order: 'listed'
   };
 }
 
@@ -388,7 +396,7 @@ export function createBulkPane(host, options) {
    * rides on the monitor row itself, so it has no lookup state (§3).
    *
    * @param {'claude'|'codex'} runner
-   * @param {'mode'|'preempt'} field
+   * @param {'mode'|'candidate_order'|ThresholdField} field
    * @returns {import('./bulk-observation.js').Observation}
    */
   function observeLimitField(runner, field) {
@@ -399,10 +407,8 @@ export function createBulkPane(host, options) {
       if (policy && field === 'mode') {
         value = typeof policy.mode === 'string' ? policy.mode : null;
       } else if (policy) {
-        value =
-          typeof policy.preempt_pct === 'number'
-            ? String(policy.preempt_pct)
-            : 'off';
+        const normalized = normalizeLimitPolicy(policy);
+        value = String(normalized[field] ?? 'off');
       }
       return { ...row, __limit_field: value };
     });
@@ -488,15 +494,22 @@ export function createBulkPane(host, options) {
         const accounts = observeLimitAccounts(runner);
         form.accounts = accounts.state === 'same' ? [...accounts.value] : [];
       }
-      if (!edited.has(`${runner}.preempt`)) {
-        const preempt = observeLimitField(runner, 'preempt');
-        const numeric =
-          preempt.state === 'same' && preempt.value !== null
-            ? preempt.value
-            : null;
-        form.preempt = numeric !== null && numeric !== 'off' ? 'pct' : 'off';
-        form.pct_text =
-          numeric !== null && numeric !== 'off' ? numeric : DEFAULT_PREEMPT_PCT;
+      for (const { field } of USAGE_PERIODS) {
+        if (!edited.has(`${runner}.${field}`)) {
+          const observation = observeLimitField(runner, field);
+          const pct = observation.state === 'same' ? observation.value : null;
+          form.thresholds[field] =
+            pct === null || pct === 'off'
+              ? { enabled: false, text: String(DEFAULT_PREEMPT_PCT) }
+              : { enabled: true, text: pct };
+        }
+      }
+      if (!edited.has(`${runner}.candidate_order`)) {
+        const observation = observeLimitField(runner, 'candidate_order');
+        form.candidate_order =
+          observation.state === 'same' && observation.value === 'weekly'
+            ? 'weekly'
+            : 'listed';
       }
     }
   }
@@ -587,7 +600,6 @@ export function createBulkPane(host, options) {
     }
     for (const runner of RUNNERS) {
       const form = runner_forms[runner];
-      const text = form.pct_text.trim();
       /** @type {Partial<import('../monitor/bulk-account-apply.js').LimitPatch>} */
       const patch = {};
       if (
@@ -598,32 +610,20 @@ export function createBulkPane(host, options) {
       if (holdOf(`${runner}.accounts`, observeLimitAccounts(runner)) === null) {
         patch.accounts = [...form.accounts];
       }
-      if (!preemptHeld(runner)) {
-        patch.preempt_pct =
-          form.preempt === 'off'
-            ? null
-            : /^-?\d+(\.\d+)?$/.test(text)
-              ? Number(text)
-              : NaN;
+      for (const { field } of USAGE_PERIODS) {
+        if (edited.has(`${runner}.${field}`)) {
+          const { enabled, text } = form.thresholds[field];
+          patch[field] = enabled ? Number(text) : null;
+        }
+      }
+      if (edited.has(`${runner}.candidate_order`)) {
+        patch.candidate_order = form.candidate_order;
       }
       if (Object.keys(patch).length > 0) {
         edit.patches[runner] = patch;
       }
     }
     return edit;
-  }
-
-  /**
-   * Whether this runner's preemptive threshold is still on a hold. The number
-   * box follows the select, so a held select sends no `preempt_pct` (§6).
-   *
-   * @param {'claude'|'codex'} runner
-   * @returns {boolean}
-   */
-  function preemptHeld(runner) {
-    return (
-      holdOf(`${runner}.preempt`, observeLimitField(runner, 'preempt')) !== null
-    );
   }
 
   /**
@@ -1367,10 +1367,11 @@ export function createBulkPane(host, options) {
     const switch_dim = switch_off ? ' settings-dialog__row--off' : '';
     const accounts_observation = observeLimitAccounts(runner);
     const accounts_hold = holdOf(`${runner}.accounts`, accounts_observation);
-    const preempt_observation = observeLimitField(runner, 'preempt');
-    const preempt_hold = holdOf(`${runner}.preempt`, preempt_observation);
     const mode_hold_option = holdOptionOf(mode_observation);
-    const preempt_hold_option = holdOptionOf(preempt_observation);
+    const order_observation = observeLimitField(runner, 'candidate_order');
+    const order_key = `${runner}.candidate_order`;
+    const order_hold = holdOf(order_key, order_observation);
+    const order_hold_option = holdOptionOf(order_observation);
     /**
      * Toggle one allow-set member. Pressing any box means the SCREEN's set is
      * now the runner's set (ADR UI-a5l2), so a hold counts from empty.
@@ -1587,66 +1588,115 @@ export function createBulkPane(host, options) {
           ${badgeTemplate(`${runner}.accounts`, accounts_observation)}
         </span>
       </div>
+      ${USAGE_PERIODS.map(({ id, field, label: period_label }) => {
+        const key = `${runner}.${field}`;
+        const observation = observeLimitField(runner, field);
+        const hold = holdOf(key, observation);
+        const hold_option = holdOptionOf(observation);
+        const threshold = form.thresholds[field];
+        return html`<div class=${`settings-dialog__row${switch_dim}`}>
+          <span class="settings-dialog__row-label">${period_label}</span>
+          <span class="settings-dialog__controls">
+            <select
+              class="ui-select ui-select--bare"
+              aria-label=${`${label} ${period_label}`}
+              data-bulk-preempt=${runner}
+              data-period=${id}
+              ?disabled=${switch_locked}
+              @change=${(/** @type {Event} */ ev) => {
+                const next = String(
+                  /** @type {HTMLSelectElement} */ (ev.target).value
+                );
+                if (next === HOLD) {
+                  edited.delete(key);
+                  observeForms();
+                } else {
+                  edited.add(key);
+                  threshold.enabled = next === 'pct';
+                }
+                doRender();
+              }}
+            >
+              ${hold_option === null
+                ? ''
+                : html`<option value=${HOLD} ?selected=${hold !== null}>
+                    ${HOLD_LABEL[hold_option]}
+                  </option>`}
+              <option
+                value="off"
+                ?selected=${hold === null && !threshold.enabled}
+              >
+                끔
+              </option>
+              <option
+                value="pct"
+                ?selected=${hold === null && threshold.enabled}
+              >
+                사용량 기준
+              </option>
+            </select>
+            <input
+              type="number"
+              class="ui-input settings-dialog__text settings-dialog__bulk-pct"
+              min="1"
+              max="99"
+              step="1"
+              inputmode="numeric"
+              aria-label=${`${label} ${period_label} 기준(%)`}
+              data-bulk-preempt-pct=${runner}
+              data-period=${id}
+              .value=${live(threshold.text)}
+              ?disabled=${switch_locked || hold !== null || !threshold.enabled}
+              @input=${(/** @type {Event} */ ev) => {
+                edited.add(key);
+                threshold.text = /** @type {HTMLInputElement} */ (
+                  ev.target
+                ).value;
+                doRender();
+              }}
+            />
+            <span class="settings-dialog__hint">% 이상이면 미리 전환</span>
+            ${badgeTemplate(key, observation)}
+          </span>
+        </div>`;
+      })}
       <div class=${`settings-dialog__row${switch_dim}`}>
-        <span class="settings-dialog__row-label">옮기는 시점</span>
+        <span class="settings-dialog__row-label">후보 선택 순서</span>
         <span class="settings-dialog__controls">
           <select
             class="ui-select ui-select--bare"
-            aria-label=${`${label} 선제 전환`}
-            data-bulk-preempt=${runner}
-            ?disabled=${switch_locked}
+            aria-label=${`${label} 후보 선택 순서`}
+            data-bulk-order=${runner}
+            ?disabled=${disabled}
             @change=${(/** @type {Event} */ ev) => {
-              const next = String(
-                /** @type {HTMLSelectElement} */ (ev.target).value
-              );
+              const next = /** @type {HTMLSelectElement} */ (ev.target).value;
               if (next === HOLD) {
-                edited.delete(`${runner}.preempt`);
+                edited.delete(order_key);
+                observeForms();
               } else {
-                edited.add(`${runner}.preempt`);
-                form.preempt = /** @type {'off'|'pct'} */ (next);
+                edited.add(order_key);
+                form.candidate_order = next === 'weekly' ? 'weekly' : 'listed';
               }
               doRender();
             }}
           >
-            ${preempt_hold_option === null
+            ${order_hold_option === null
               ? ''
-              : html`<option value=${HOLD} ?selected=${preempt_hold !== null}>
-                  ${HOLD_LABEL[preempt_hold_option]}
+              : html`<option value=${HOLD} ?selected=${order_hold !== null}>
+                  ${HOLD_LABEL[order_hold_option]}
                 </option>`}
-            <option
-              value="off"
-              ?selected=${preempt_hold === null && form.preempt === 'off'}
-            >
-              끔
-            </option>
-            <option
-              value="pct"
-              ?selected=${preempt_hold === null && form.preempt === 'pct'}
-            >
-              사용량 기준
-            </option>
+            ${CANDIDATE_ORDERS.map(
+              ([value, text]) =>
+                html`<option
+                  value=${value}
+                  ?selected=${order_hold === null &&
+                  form.candidate_order === value}
+                >
+                  ${text}
+                </option>`
+            )}
           </select>
-          <input
-            type="number"
-            class="ui-input settings-dialog__text settings-dialog__bulk-pct"
-            min="1"
-            max="99"
-            step="1"
-            inputmode="numeric"
-            aria-label=${`${label} 선제 전환 기준(%)`}
-            data-bulk-preempt-pct=${runner}
-            .value=${live(form.pct_text)}
-            ?disabled=${switch_locked ||
-            preempt_hold !== null ||
-            form.preempt !== 'pct'}
-            @input=${(/** @type {Event} */ ev) => {
-              edited.add(`${runner}.preempt`);
-              form.pct_text = /** @type {HTMLInputElement} */ (ev.target).value;
-              doRender();
-            }}
-          />
-          <span class="settings-dialog__hint">% 이상이면 미리 전환</span>
-          ${badgeTemplate(`${runner}.preempt`, preempt_observation)}
+          ${badgeTemplate(order_key, order_observation)}
         </span>
       </div>
     </div>`;
@@ -1678,6 +1728,14 @@ export function createBulkPane(host, options) {
   /** @returns {TemplateResult} */
   function accountTemplate() {
     const plan = accountPlan();
+    const holds = accountHoldCounts();
+    const edit = accountEdit();
+    const writes =
+      Object.keys(edit.values).length +
+      Object.values(edit.patches).reduce(
+        (count, patch) => count + Object.keys(patch).length,
+        0
+      );
     return html`${limitGroupTemplate('claude', 'Claude')}
       ${limitGroupTemplate('codex', 'Codex')} ${creditGroupTemplate()}
       ${catalogReady()
@@ -1687,10 +1745,7 @@ export function createBulkPane(host, options) {
           </p>`}
       <div class="settings-dialog__bulk-hd settings-dialog__bulk-foot">
         <span class="settings-dialog__bulk-count" data-bulk-count
-          >${footerCount(ACCOUNT_FIELDS.length + RUNNERS.length * 3, {
-            mixed: accountHoldCounts().mixed,
-            pending: accountHoldCounts().pending
-          })}</span
+          >${footerCount(writes + holds.mixed + holds.pending, holds)}</span
         >
         ${applyButtonTemplate('account', plan)}
       </div>
@@ -1698,7 +1753,7 @@ export function createBulkPane(host, options) {
   }
 
   /**
-   * How many of the account tab's eight rows are still on a hold (§3.2).
+   * How many account-tab fields still have mixed or missing observations.
    *
    * @returns {{ mixed: number, pending: number }}
    */
@@ -1713,7 +1768,13 @@ export function createBulkPane(host, options) {
     for (const runner of RUNNERS) {
       rows_of.push([`${runner}.mode`, observeLimitField(runner, 'mode')]);
       rows_of.push([`${runner}.accounts`, observeLimitAccounts(runner)]);
-      rows_of.push([`${runner}.preempt`, observeLimitField(runner, 'preempt')]);
+      rows_of.push([
+        `${runner}.candidate_order`,
+        observeLimitField(runner, 'candidate_order')
+      ]);
+      for (const { field } of USAGE_PERIODS) {
+        rows_of.push([`${runner}.${field}`, observeLimitField(runner, field)]);
+      }
     }
     for (const [id, observation] of rows_of) {
       const hold = holdOf(id, observation);

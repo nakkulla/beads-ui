@@ -5,13 +5,13 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-6lmib | [활성 계정의 기간별 전환 기준과 다음 계정 선택](UI-6lmib-period-switch-thresholds-candidate-order.md) | 2026-12-07 | 대화형 활성 로그인은 기간별 기준에서 전환하고 Worker는 실제 소진 때만 실행 중 전환하며, 다음 계정은 러너별 허용 순서 또는 주간 사용률로 고른다 |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
 | UI-ts1p9 | [자동 구현 창을 닫는 결과 근거](UI-ts1p9-automatic-hub-result-evidence.md) | 2026-12-06 | 자동 구현 창은 현재 시도의 결과를 확인한 뒤 닫고, 결과 미확인 유휴가 5분 이어지면 사람에게 한 번 알린다 |
 | UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |
 | UI-8wpal | [후속 작업의 배치 요청 보존](UI-8wpal-followup-placement-recovery.md) | 2026-12-06 | Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다. |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
-| UI-4ki7g | [활성 계정 자동 전환의 agy 허용 순서·모델 근거와 복귀](UI-4ki7g-agy-active-account-allowlist-model-evidence.md) | 2026-12-05 | agy 자동 전환은 서버 전체에서 허용한 순서와 계정별 CLI의 모델 관측을 함께 적용하며, 계정을 바꾼 뒤 같은 모델과 사용량을 확인한다. 기본 계정 복귀는 기록된 자동 이동에서만 일어난다 |
 | UI-y7h1 | [auto 구현 리프 후보는 beads-ui 서버 전역 설정이다](UI-y7h1-auto-pool-server-global-setting.md) | 2026-11-11 | auto 구현 리프의 후보 모델과 effort 범위는 beads-ui 서버 전역 설정이 정본이고 저장소별 값 없이 dotfiles가 GET /api/auto-pool로만 읽으며, 빠진 런타임은 dotfiles 출하 기본값을 따른다 |
 | UI-jlov | [dotfiles 계약 소비와 설치본 체커 소비](UI-jlov-dotfiles-contract-and-checker-consumption.md) | 2026-11-11 | beads-ui는 dotfiles 계약을 런타임에 읽지 않고 필요한 subset만 코드 registry로 복제하며 계약 키 부재는 fail-quiet 표시 생략이다; ADR 탭 신호와 Worker 착지 알림의 보호 경로 표시는 설치본 체커를 비동기로 spawn해 --json을 소비하고 규칙을 JS로 복제하지 않으며, 보호 경로 판정 실패는 생략하지 않고 확인 못 함으로 적는다 |
 | UI-ny0h | [Worker 머지 큐·머지 자격·독립 스위치와 해소 대기 설정](UI-ny0h-merge-queue-and-resolution-wait-setting.md) | 2026-10-03 | PR 랜딩 작업의 머지는 Worker의 단일 순차 큐만 실행하고 완료는 MERGED 관측이다; 머지 자격은 저장소 안의 입력(PR·base·head identity, mergeability, 리뷰·실행 영수증, [verify])만 보고 GitHub checks는 읽지 않는다; auto_merge와 auto_advance는 독립 스위치이고 어떤 클릭도 둘을 함께 바꾸지 않는다; 해소 세션의 큐 점유는 실패가 아니라 queue-yield deadline이고 그 길이는 서버 전역 타이밍 설정이 정하며 충돌 해소 fence는 수동 권한 면제·슬롯 여유로 판정한다 |

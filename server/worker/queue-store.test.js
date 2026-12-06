@@ -1981,8 +1981,20 @@ describe('worker/queue-store provider hold', () => {
     const loaded = createQueueStore().snapshot(WS);
 
     expect(loaded.provider_limit_policy).toEqual({
-      claude: { mode: 'switch', accounts: [], preempt_pct: null },
-      codex: { mode: 'switch', accounts: [], preempt_pct: null }
+      claude: {
+        mode: 'switch',
+        accounts: [],
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
+      },
+      codex: {
+        mode: 'switch',
+        accounts: [],
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
+      }
     });
     expect(
       /** @type {Record<string, unknown>} */ (loaded).provider_auto_switch
@@ -2008,15 +2020,59 @@ describe('worker/queue-store provider hold', () => {
     expect(applied.queue.provider_limit_policy.codex).toEqual({
       mode: 'wait',
       accounts: ['codex-a'],
-      preempt_pct: null
+      preempt_5h_pct: null,
+      preempt_weekly_pct: null,
+      candidate_order: 'listed'
     });
     expect(applied.queue.provider_limit_policy.claude).toEqual({
       mode: 'switch',
       accounts: [],
-      preempt_pct: null
+      preempt_5h_pct: null,
+      preempt_weekly_pct: null,
+      candidate_order: 'listed'
     });
     expect(stale.conflict).toBe(true);
     expect(stale.queue.provider_limit_policy.codex.mode).toBe('wait');
+  });
+
+  test('saves a weekly patch against the legacy policy revision', () => {
+    fs.mkdirSync(path.dirname(queueFilePath(WS)), { recursive: true });
+    fs.writeFileSync(
+      queueFilePath(WS),
+      JSON.stringify({
+        revision: 2,
+        provider_limit_policy: {
+          codex: { mode: 'switch', accounts: [], preempt_pct: 57 }
+        }
+      })
+    );
+    const store = createQueueStore();
+    const revision = store.snapshot(WS).revision;
+
+    store.setProviderLimitPolicy(WS, {
+      expected_revision: revision,
+      runner: 'codex',
+      patch: { preempt_weekly_pct: 80, candidate_order: 'weekly' }
+    });
+    const stale = store.setProviderLimitPolicy(WS, {
+      expected_revision: revision,
+      runner: 'codex',
+      patch: { preempt_5h_pct: 99 }
+    });
+
+    expect({
+      conflict: stale.conflict,
+      policy: createQueueStore().snapshot(WS).provider_limit_policy.codex
+    }).toEqual({
+      conflict: true,
+      policy: {
+        mode: 'switch',
+        accounts: [],
+        preempt_5h_pct: 57,
+        preempt_weekly_pct: 80,
+        candidate_order: 'weekly'
+      }
+    });
   });
 
   // RED 4 (spec §5)
@@ -2035,7 +2091,9 @@ describe('worker/queue-store provider hold', () => {
     expect(applied.queue.provider_limit_policy.claude).toEqual({
       mode: 'switch',
       accounts: ['a@example.com'],
-      preempt_pct: null
+      preempt_5h_pct: null,
+      preempt_weekly_pct: null,
+      candidate_order: 'listed'
     });
   });
 
@@ -2455,7 +2513,9 @@ describe('worker/queue-store provider hold', () => {
       expect(result.queue.provider_limit_policy.claude).toEqual({
         mode: 'wait',
         accounts: ['repo@example.com'],
-        preempt_pct: null
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
       });
     });
 

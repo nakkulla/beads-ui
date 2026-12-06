@@ -775,7 +775,7 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
     await settle();
 
     expect(el(host, '[data-bulk-count]').textContent.replace(/\s+/g, ' ')).toBe(
-      '8행을 저장소 2곳에 씁니다'
+      '6행을 저장소 2곳에 씁니다'
     );
   });
 
@@ -829,6 +829,39 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
     await settle();
 
     expect(calls).toEqual([]);
+  });
+
+  test('applies a weekly threshold without sending either repository’s other settings', async () => {
+    const rows = [45, 67].map((pct, index) =>
+      row({
+        root_dir: index === 0 ? WS_A : WS_B,
+        provider_limit_policy: {
+          claude: {
+            mode: 'switch',
+            accounts: [],
+            preempt_5h_pct: pct,
+            preempt_weekly_pct: null,
+            candidate_order: index === 0 ? 'weekly' : 'listed'
+          },
+          codex: { mode: 'switch', accounts: [], preempt_pct: null }
+        }
+      })
+    );
+    const { host, pane, calls } = setup({ rows });
+    pane.render('account');
+    await settle();
+
+    choose(host, '[data-bulk-preempt="claude"][data-period="weekly"]', 'pct');
+    click(host, '[data-bulk-apply="account"]');
+    await settle();
+
+    const patches = calls
+      .filter(([, p]) => p.runner === 'claude')
+      .map(([, p]) => p.patch);
+    expect(patches).toEqual([
+      { mode: 'switch', accounts: [], preempt_weekly_pct: 80 },
+      { mode: 'switch', accounts: [], preempt_weekly_pct: 80 }
+    ]);
   });
 
   test('writes the account and both limit policies for each repository', async () => {
@@ -885,7 +918,7 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
     expect(payloadsOf(calls, 'worker-provider-limit-policy-set')[1]).toEqual({
       root_dir: WS_A,
       runner: 'codex',
-      patch: { mode: 'switch', accounts: [], preempt_pct: null },
+      patch: { mode: 'switch', accounts: [] },
       expected_revision: 11
     });
   });
@@ -904,7 +937,7 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
 
     expect(
       payloadsOf(calls, 'worker-provider-limit-policy-set')[0].patch
-    ).toEqual({ mode: 'wait', accounts: [], preempt_pct: null });
+    ).toEqual({ mode: 'wait', accounts: [] });
   });
 
   test('sends the ticked allow accounts', async () => {
@@ -939,7 +972,14 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
           group.querySelectorAll('.settings-dialog__row-label'),
           (node) => node.textContent.trim()
         )
-      ).toEqual(['자동 전환', 'default 계정', '전환 허용 계정', '옮기는 시점']);
+      ).toEqual([
+        '자동 전환',
+        'default 계정',
+        '전환 허용 계정',
+        '5시간 사용량',
+        '주간 사용량',
+        '후보 선택 순서'
+      ]);
     }
   );
 
@@ -995,7 +1035,7 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
           'settings-dialog__row--off'
         )
       )
-    ).toEqual([false, false, true, true]);
+    ).toEqual([false, false, true, true, true, true]);
   });
 
   test('keeps the allow accounts live while the mode is split', async () => {
@@ -1056,7 +1096,8 @@ describe('createBulkPane account tab (UI-628r §3.3)', () => {
     await settle();
 
     expect(
-      payloadsOf(calls, 'worker-provider-limit-policy-set')[1].patch.preempt_pct
+      payloadsOf(calls, 'worker-provider-limit-policy-set')[1].patch
+        .preempt_5h_pct
     ).toBe(65);
   });
 
@@ -2034,7 +2075,7 @@ describe('createBulkPane codex order and credits (UI-9y1k §4.6)', () => {
     await settle();
 
     expect(el(host, '[data-bulk-count]').textContent.replace(/\s+/g, ' ')).toBe(
-      '8행을 저장소 2곳에 씁니다'
+      '6행을 저장소 2곳에 씁니다'
     );
   });
 });

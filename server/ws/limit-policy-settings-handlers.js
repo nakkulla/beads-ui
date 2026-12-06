@@ -297,7 +297,8 @@ export function handleUnsubscribeLimitPolicySettings(ws, req) {
 /**
  * Handle `limit-policy-settings-set`. Payload: `{ expected_revision, runners:
  * { claude?: patch, codex?: patch } }` where a patch may carry `auto_switch`,
- * `default_account`, `accounts`, and `preempt_pct` — any other field is
+ * `default_account`, `accounts`, `preempt_5h_pct`, `preempt_weekly_pct`, and
+ * `candidate_order`. The legacy `preempt_pct` sets both periods. Any other field is
  * refused as `invalid_value`.
  *
  * @param {WebSocket} ws

@@ -1385,7 +1385,7 @@ export function createProviderHealth(deps) {
         continue;
       }
       try {
-        /** @type {{ allowed: string[], held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null} */
+        /** @type {{ allowed: string[], candidate_order: import('../limit-policy-settings.js').CandidateOrder, held_accounts: Set<string>, groups: CrossCandidateGroup[] }|null} */
         const inputs = deps.store.crossCandidateInputs(workspace, target);
         if (!inputs) {
           continue;
@@ -1397,6 +1397,7 @@ export function createProviderHealth(deps) {
             const candidate = selectCodexSwitchCandidate({
               accounts,
               allowed: inputs.allowed,
+              policy: { candidate_order: inputs.candidate_order },
               held_accounts: inputs.held_accounts,
               current_account: target.account,
               excluded_accounts: rejected,

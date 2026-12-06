@@ -10,13 +10,13 @@
  * criterion: only the Claude server-global active-switch settings, with
  * `auto_switch` on and a non-empty target list. It differs only in its rules:
  *
- * - Trigger: the active row's `5h` or `7d` window at or above
- *   `preempt_pct`, else 100. Model windows never trigger a switch, and only
+ * - Trigger: the active row's `5h` or `7d` window at its own threshold or
+ *   exhausted. Model windows never trigger a switch, and only
  *   `5h`/`7d` decide whether the default has room to return.
  * - Candidate: in the target list, usage status `ok`, not the active
  *   account, not a `provider_hold` target, at least one reported `5h`/`7d`
- *   window and every such window below the trigger. The first such account
- *   in the target list's own order wins (UI-iopp), as on Codex. Model
+ *   window and every such window below its threshold. The configured
+ *   list or weekly usage order chooses among eligible accounts. Model
  *   windows are ignored here too.
  * - A Claude run without an account does NOT block the switch (§4.1): the
  *   active account is already refusing requests at 100%, and the switch
@@ -38,6 +38,10 @@ import {
   ACTIVE_RETURN_INTERVAL_MS,
   createActiveReturn
 } from './codex-active-return.js';
+import {
+  orderSwitchCandidates,
+  reachesSwitchThreshold
+} from './worker/usage-switch-policy.js';
 
 /** The always-on cached-list read period. */
 export const CLAUDE_ACTIVE_RETURN_INTERVAL_MS = ACTIVE_RETURN_INTERVAL_MS;
@@ -72,15 +76,12 @@ function judgedWindowsOf(row) {
 }
 
 /**
- * The departure target the target list yields, or null: the first allowed
- * account in list order whose judged windows all stay below `max_pct` (the
- * trigger; 100 when absent).
+ * Choose an allowed target with room under each reported account window.
  *
  * @param {CandidateInput} input
  * @returns {ReturnCandidate|null}
  */
 export function pickClaudeCandidate(input) {
-  const max_pct = typeof input.max_pct === 'number' ? input.max_pct : FULL_PCT;
   const eligible = input.accounts.filter((row) => {
     if (
       typeof row?.key !== 'string' ||
@@ -95,14 +96,19 @@ export function pickClaudeCandidate(input) {
     }
     const windows = judgedWindowsOf(row);
     return (
-      windows.length > 0 && windows.every((window) => window.pct < max_pct)
+      windows.length > 0 &&
+      windows.every(
+        (window) => !reachesSwitchThreshold(window, input.policy, FULL_PCT)
+      )
     );
   });
-  eligible.sort(
-    (left, right) =>
-      input.allowed.indexOf(left.key) - input.allowed.indexOf(right.key)
+  const [first] = orderSwitchCandidates(
+    eligible,
+    input.allowed,
+    input.policy.candidate_order,
+    (row) => row.key,
+    judgedWindowsOf
   );
-  const first = eligible[0];
   return first ? { key: first.key, number: first.number } : null;
 }
 

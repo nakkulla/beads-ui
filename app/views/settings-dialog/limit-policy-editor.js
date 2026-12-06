@@ -19,7 +19,8 @@
  *
  * @typedef {import('lit-html').TemplateResult} TemplateResult
  * @typedef {'claude'|'codex'|'agy'} LimitRunner
- * @typedef {{ mode: 'wait'|'switch', accounts: string[], preempt_pct: number|null }} LimitPolicyView
+ * @typedef {'preempt_5h_pct'|'preempt_weekly_pct'} ThresholdField
+ * @typedef {{ mode: 'wait'|'switch', accounts: string[], preempt_5h_pct: number|null, preempt_weekly_pct: number|null, candidate_order: 'listed'|'weekly' }} LimitPolicyView
  * @typedef {Object} LimitRowsOptions
  * @property {string|null} mode_label - The mode row's label, or null to leave
  * the mode row out.
@@ -36,6 +37,14 @@ import { accountRowLabel } from './account-catalog.js';
  * default is inside that range on purpose.
  */
 export const DEFAULT_PREEMPT_PCT = 80;
+export const USAGE_PERIODS = /** @type {const} */ ([
+  { id: '5h', field: 'preempt_5h_pct', label: '5시간 사용량' },
+  { id: 'weekly', field: 'preempt_weekly_pct', label: '주간 사용량' }
+]);
+export const CANDIDATE_ORDERS = /** @type {const} */ ([
+  ['listed', '목록 순서'],
+  ['weekly', '주간 사용량 낮은 순']
+]);
 
 /**
  * @param {unknown} value
@@ -60,14 +69,25 @@ export function normalizeLimitPolicy(raw) {
           typeof key === 'string' && key.length > 0
       )
     : [];
-  const pct = record?.preempt_pct;
+  /** @param {ThresholdField} field */
+  function threshold(field) {
+    const pct =
+      record && Object.hasOwn(record, field)
+        ? record[field]
+        : record?.preempt_pct;
+    return typeof pct === 'number' &&
+      Number.isInteger(pct) &&
+      pct >= 1 &&
+      pct <= 99
+      ? pct
+      : null;
+  }
   return {
     mode: record?.mode === 'wait' ? 'wait' : 'switch',
     accounts,
-    preempt_pct:
-      typeof pct === 'number' && Number.isInteger(pct) && pct >= 1 && pct <= 99
-        ? pct
-        : null
+    preempt_5h_pct: threshold('preempt_5h_pct'),
+    preempt_weekly_pct: threshold('preempt_weekly_pct'),
+    candidate_order: record?.candidate_order === 'weekly' ? 'weekly' : 'listed'
   };
 }
 
@@ -99,9 +119,9 @@ export function createLimitPolicyEditor(deps) {
    * Written on every keystroke: a screen may redraw every second, and `live()`
    * would reset the box to the stored value before `change` fires.
    *
-   * @type {{ claude: string|null, codex: string|null, agy:string|null }}
+   * @type {Map<string, string>}
    */
-  const preempt_draft = { claude: null, codex: null, agy: null };
+  const preempt_draft = new Map();
   /**
    * One save chain per runner, so a mode/threshold write cannot overtake the
    * allow-list write it was clicked after.
@@ -217,15 +237,12 @@ export function createLimitPolicyEditor(deps) {
 
   /**
    * @param {R} runner
+   * @param {ThresholdField} field
    * @param {boolean} on
    */
-  function onPreemptToggle(runner, on) {
-    if (!on) {
-      queueSave(runner, { preempt_pct: null });
-      return;
-    }
+  function onPreemptToggle(runner, field, on) {
     queueSave(runner, {
-      preempt_pct: policyOf(runner).preempt_pct ?? DEFAULT_PREEMPT_PCT
+      [field]: on ? (policyOf(runner)[field] ?? DEFAULT_PREEMPT_PCT) : null
     });
   }
 
@@ -234,25 +251,27 @@ export function createLimitPolicyEditor(deps) {
    * back to what the server holds rather than showing a rejected number.
    *
    * @param {R} runner
+   * @param {ThresholdField} field
    * @param {string} raw
    */
-  function onPreemptPctChange(runner, raw) {
-    const value = Number.parseInt(raw, 10);
+  function onPreemptPctChange(runner, field, raw) {
+    const key = `${runner}.${field}`;
+    const value = Number(raw);
     if (!Number.isInteger(value) || value < 1 || value > 99) {
-      preempt_draft[runner] = null;
+      preempt_draft.delete(key);
       deps.render();
       return;
     }
-    if (policyOf(runner).preempt_pct === value) {
-      preempt_draft[runner] = null;
+    if (policyOf(runner)[field] === value) {
+      preempt_draft.delete(key);
       return;
     }
     // 저장 응답이 오기 전 재렌더가 옛 값을 잠깐 그리지 않도록 초안은 저장이
     // 끝난 뒤에 걷는다 — 그 사이 새로 친 값이 있으면 그것을 남긴다.
-    preempt_draft[runner] = raw;
-    queueSave(runner, { preempt_pct: value }, () => {
-      if (preempt_draft[runner] === raw) {
-        preempt_draft[runner] = null;
+    preempt_draft.set(key, raw);
+    queueSave(runner, { [field]: value }, () => {
+      if (preempt_draft.get(key) === raw) {
+        preempt_draft.delete(key);
         deps.render();
       }
     });
@@ -425,57 +444,92 @@ export function createLimitPolicyEditor(deps) {
               >`}
         </span>
       </div>
-      <div
-        class=${`settings-dialog__row${dim}`}
-        data-limit-preempt-row=${runner}
-      >
-        <span class="settings-dialog__row-label">옮기는 시점</span>
-        <span class="settings-dialog__controls">
-          <label class="settings-dialog__check">
-            <input
-              type="checkbox"
-              data-limit-preempt=${runner}
-              .checked=${live(policy.preempt_pct !== null)}
-              @change=${(/** @type {Event} */ ev) =>
-                onPreemptToggle(
-                  runner,
-                  /** @type {HTMLInputElement} */ (ev.target).checked
-                )}
-            />
-            사용량
-          </label>
-          <input
-            type="number"
-            class="ui-input"
-            min="1"
-            max="99"
-            step="1"
-            aria-label=${`${label} 선제 전환 임계`}
-            data-limit-preempt-pct=${runner}
-            .value=${live(
-              preempt_draft[runner] ??
-                String(policy.preempt_pct ?? DEFAULT_PREEMPT_PCT)
-            )}
-            @input=${(/** @type {Event} */ ev) => {
-              preempt_draft[runner] = String(
-                /** @type {HTMLInputElement} */ (ev.target).value
-              );
-            }}
-            @change=${(/** @type {Event} */ ev) =>
-              onPreemptPctChange(
-                runner,
-                String(/** @type {HTMLInputElement} */ (ev.target).value)
-              )}
-          />
-          <span class="settings-dialog__hint"
-            >% 이상이면 미리 전환
-            ${runner === 'agy'
-              ? '· 다음 실행 전에 확인합니다'
-              : '· 실행 중인 세션도 이 값에서 전환합니다'}
-            · 사용량 반영은 최대 몇 분 지연될 수 있습니다</span
+      ${USAGE_PERIODS.map(
+        ({ id, field, label: period_label }) =>
+          html`<div
+            class=${`settings-dialog__row${dim}`}
+            data-limit-preempt-row=${runner}
+            data-period=${id}
           >
+            <span class="settings-dialog__row-label">${period_label}</span>
+            <span class="settings-dialog__controls">
+              <label class="settings-dialog__check">
+                <input
+                  type="checkbox"
+                  data-limit-preempt=${runner}
+                  data-period=${id}
+                  .checked=${live(policy[field] !== null)}
+                  @change=${(/** @type {Event} */ ev) =>
+                    onPreemptToggle(
+                      runner,
+                      field,
+                      /** @type {HTMLInputElement} */ (ev.target).checked
+                    )}
+                />
+                기준 사용
+              </label>
+              <input
+                type="number"
+                class="ui-input"
+                min="1"
+                max="99"
+                step="1"
+                aria-label=${`${label} ${period_label} 기준(%)`}
+                data-limit-preempt-pct=${runner}
+                data-period=${id}
+                .value=${live(
+                  preempt_draft.get(`${runner}.${field}`) ??
+                    String(policy[field] ?? DEFAULT_PREEMPT_PCT)
+                )}
+                @input=${(/** @type {Event} */ ev) => {
+                  preempt_draft.set(
+                    `${runner}.${field}`,
+                    String(/** @type {HTMLInputElement} */ (ev.target).value)
+                  );
+                }}
+                @change=${(/** @type {Event} */ ev) =>
+                  onPreemptPctChange(
+                    runner,
+                    field,
+                    String(/** @type {HTMLInputElement} */ (ev.target).value)
+                  )}
+              />
+              <span class="settings-dialog__hint">% 이상이면 미리 전환</span>
+            </span>
+          </div>`
+      )}
+      <div class=${`settings-dialog__row${dim}`} data-limit-order-row=${runner}>
+        <span class="settings-dialog__row-label">후보 선택 순서</span>
+        <span class="settings-dialog__controls">
+          <select
+            class="ui-select ui-select--bare"
+            aria-label=${`${label} 후보 선택 순서`}
+            data-limit-order=${runner}
+            .value=${live(policy.candidate_order)}
+            @change=${(/** @type {Event} */ ev) =>
+              queueSave(runner, {
+                candidate_order: /** @type {HTMLSelectElement} */ (ev.target)
+                  .value
+              })}
+          >
+            ${CANDIDATE_ORDERS.map(
+              ([value, text]) =>
+                html`<option
+                  value=${value}
+                  ?selected=${policy.candidate_order === value}
+                >
+                  ${text}
+                </option>`
+            )}
+          </select>
         </span>
-      </div>`;
+      </div>
+      <p class="settings-dialog__hint-block" data-limit-timing=${runner}>
+        ${options.mode_label !== null || runner === 'agy'
+          ? '다음 실행이나 재개 전에 기준을 확인합니다.'
+          : '사용량을 관측하면 활성 로그인을 전환합니다.'}
+        사용량 반영은 최대 몇 분 지연될 수 있습니다.
+      </p>`;
   }
 
   return { policyOf, template };

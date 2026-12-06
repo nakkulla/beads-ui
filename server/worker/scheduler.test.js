@@ -13817,7 +13817,7 @@ describe('scheduler provider hold and recovery', () => {
    * @param {any} queue_store
    * @param {'claude'|'codex'} runner
    * @param {string[]} accounts
-   * @param {{ preempt_pct?: number|null }} [options]
+   * @param {import('../limit-policy-settings.js').ProviderLimitPolicyPatch} [options]
    */
   function allowSwitchAccounts(queue_store, runner, accounts, options = {}) {
     queue_store.setProviderLimitPolicy(WS, {
@@ -13826,7 +13826,8 @@ describe('scheduler provider hold and recovery', () => {
       patch: {
         mode: 'switch',
         accounts,
-        preempt_pct: options.preempt_pct ?? null
+        preempt_pct: null,
+        ...options
       }
     });
   }
@@ -14128,8 +14129,9 @@ describe('scheduler provider hold and recovery', () => {
    * @param {any} catalog
    * @param {string[]} allowed
    * @param {any} [codexCredit]
+   * @param {import('../limit-policy-settings.js').ProviderLimitPolicyPatch} [policy]
    */
-  async function codexLimitChild(catalog, allowed, codexCredit) {
+  async function codexLimitChild(catalog, allowed, codexCredit, policy) {
     const env = setup({
       config: { X1: { model: 'sol', effort: 'xhigh' } },
       slots: 1,
@@ -14148,7 +14150,7 @@ describe('scheduler provider hold and recovery', () => {
         }
       })
     });
-    allowSwitchAccounts(env.store, 'codex', allowed);
+    allowSwitchAccounts(env.store, 'codex', allowed, policy);
     seedQueue(env.store, ['X1']);
     await env.scheduler.tick(WS);
     env.runner.eventsFor('X1').emit('session_id', 'sid-codex');
@@ -14183,6 +14185,25 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   /** UI-9y1k acceptance 2 (reactive). */
+  test('switches a codex usage limit to the lowest weekly usage under the repository policy', async () => {
+    const catalog = orderedCodexCatalog(
+      [
+        { key: 'user-2::ws-a', number: 2, pct: 60 },
+        { key: 'user-3::ws-b', number: 3, pct: 30 }
+      ],
+      95
+    );
+
+    const child = await codexLimitChild(
+      catalog,
+      ['user-2::ws-a', 'user-3::ws-b'],
+      undefined,
+      { candidate_order: 'weekly' }
+    );
+
+    expect(child?.codex_account).toBe('user-3::ws-b');
+  });
+
   test('switches a codex usage limit onto an allowed credit account', async () => {
     const catalog = orderedCodexCatalog([
       { key: 'codex-01', number: 1, pct: 100 },
@@ -14601,7 +14622,7 @@ describe('scheduler provider hold and recovery', () => {
    *
    * @returns {any}
    */
-  function claudeCatalog() {
+  function claudeCatalog(/** @type {number} */ pct = 85) {
     return {
       ok: true,
       active_key: 'hot@example.com',
@@ -14611,7 +14632,7 @@ describe('scheduler provider hold and recovery', () => {
           number: 1,
           email: 'hot@example.com',
           status: 'ok',
-          windows: [{ key: '5h', pct: 85, resetsAt: null }]
+          windows: [{ key: '5h', pct, resetsAt: null }]
         },
         {
           key: 'cool@example.com',
@@ -14630,9 +14651,10 @@ describe('scheduler provider hold and recovery', () => {
    * @param {any} config
    * @param {any} [extra]
    * @param {(() => void)|null} [onList] - Runs inside `listClaude`, false-free.
+   * @param {number} [pct]
    * @returns {any}
    */
-  function preemptEnv(config, extra = {}, onList = null) {
+  function preemptEnv(config, extra = {}, onList = null, pct = 85) {
     return setup({
       config,
       slots: 1,
@@ -14651,7 +14673,7 @@ describe('scheduler provider hold and recovery', () => {
             if (onList) {
               onList();
             }
-            return claudeCatalog();
+            return claudeCatalog(pct);
           })
         }
       }),
@@ -14659,8 +14681,11 @@ describe('scheduler provider hold and recovery', () => {
     });
   }
 
-  /** @param {Record<string, any>} [extra] */
-  async function livePreemptEnv(extra = {}) {
+  /**
+   * @param {Record<string, any>} [extra]
+   * @param {number} [pct]
+   */
+  async function livePreemptEnv(extra = {}, pct = 85) {
     /** @type {any} */
     let env;
     const processController = {
@@ -14679,7 +14704,9 @@ describe('scheduler provider hold and recovery', () => {
     const append = vi.fn();
     env = preemptEnv(
       { B1: { claude_account: 'hot@example.com' } },
-      { processController, notify, timeline: { append }, ...extra }
+      { processController, notify, timeline: { append }, ...extra },
+      null,
+      pct
     );
     seedQueue(env.store, ['B1']);
     await env.scheduler.tick(WS);
@@ -14693,8 +14720,22 @@ describe('scheduler provider hold and recovery', () => {
     return { ...env, processController, notify, append, attempt_id };
   }
 
-  test('preempts a live session once and resumes on the chosen account with one notification', async () => {
-    const env = await livePreemptEnv();
+  test('keeps an attempt running at the preemptive threshold without scheduling a resume', async () => {
+    const env = await livePreemptEnv({}, 80);
+
+    await Promise.all([
+      env.scheduler.livePreemptPass(WS),
+      env.scheduler.livePreemptPass(WS)
+    ]);
+
+    expect(env.processController.terminate).not.toHaveBeenCalled();
+    const queue = env.store.snapshot(WS);
+    expect(queue.attempts[env.attempt_id].status).toBe('running');
+    expect(queue.auto_resume_pending).toEqual([]);
+  });
+
+  test('resumes an observed exhausted session with one notification', async () => {
+    const env = await livePreemptEnv({}, 100);
 
     await Promise.all([
       env.scheduler.livePreemptPass(WS),
@@ -14709,7 +14750,7 @@ describe('scheduler provider hold and recovery', () => {
         from: 'hot@example.com',
         to: 'cool@example.com',
         window: '5h',
-        pct: 85
+        pct: 100
       }
     });
     const child = Object.values(env.store.snapshot(WS).attempts).find(
@@ -14739,7 +14780,7 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   test('resumes a live preempt when an unrelated queue write lands during relaunch', async () => {
-    const env = await livePreemptEnv();
+    const env = await livePreemptEnv({}, 100);
     const readMetadata = env.bd.readMetadata.bind(env.bd);
     let queue_changed = false;
     vi.spyOn(env.bd, 'readMetadata').mockImplementation(
@@ -14785,7 +14826,7 @@ describe('scheduler provider hold and recovery', () => {
   ])(
     'refuses a live preempt when source %s changes during revalidation',
     async (_field, patch) => {
-      const env = await livePreemptEnv();
+      const env = await livePreemptEnv({}, 100);
       const readMetadata = env.bd.readMetadata.bind(env.bd);
       const snapshotBead = env.bd.snapshotBead.bind(env.bd);
       let revalidating = false;
@@ -14892,8 +14933,8 @@ describe('scheduler provider hold and recovery', () => {
 
   test('switches a running Codex session using its own account override', async () => {
     const rows = [
-      { key: 'old', status: 'ok', windows: [{ key: '300m', pct: 90 }] },
-      { key: 'new', status: 'ok', windows: [{ key: '300m', pct: 10 }] }
+      { key: 'old', status: 'ok', windows: [{ key: '2h', pct: 100 }] },
+      { key: 'new', status: 'ok', windows: [{ key: '2h', pct: 10 }] }
     ];
     /** @type {any} */
     let env;
@@ -15039,15 +15080,18 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   // UI-ftww acceptance 1 (timeline wording)
-  test('records the exhausted window and its percent in the live preempt timeline', async () => {
+  test('records actual exhaustion ahead of a different window above the preemptive threshold', async () => {
     const append = vi.fn();
     const env = await codexExhaustedLiveEnv(
       [
         codexWindowRow('codex-01', 1, 0, 0),
-        codexWindowRow('codex-03', 3, 10, 100)
+        codexWindowRow('codex-03', 3, 85, 100)
       ],
       { timeline: { append } }
     );
+    allowSwitchAccounts(env.store, 'codex', ['codex-01'], {
+      preempt_5h_pct: 80
+    });
 
     await env.scheduler.livePreemptPass(WS);
 
@@ -15318,6 +15362,22 @@ describe('scheduler provider hold and recovery', () => {
     });
   });
 
+  test('switches a plain Codex resume at the current weekly threshold', async () => {
+    const env = codexResumeEnv(80);
+    allowSwitchAccounts(env.store, 'codex', ['codex-01', 'codex-03'], {
+      preempt_weekly_pct: 80
+    });
+
+    const result = await env.scheduler.resume(WS, 'codex-prior');
+
+    expect(
+      env.store.snapshot(WS).attempts[String(result.attempt_id)]
+    ).toMatchObject({
+      codex_account: 'codex-01',
+      account_sources: { codex: 'preempt_switch' }
+    });
+  });
+
   // UI-ftww acceptance 7a (cross-runner prior_session resume)
   test('moves a cross-runner prior_session resume off the exhausted prior codex account', async () => {
     const env = codexResumeEnv(100, {}, { model: 'opus', effort: 'high' });
@@ -15401,7 +15461,7 @@ describe('scheduler provider hold and recovery', () => {
       expect(env.processController.terminate).not.toHaveBeenCalled();
     });
 
-    test('preempts a live session at the repo threshold below the global trigger', async () => {
+    test('keeps a live attempt running at the repo threshold below the global trigger', async () => {
       const env = await livePreemptEnv();
       __setLimitPolicySettingsForTest({
         claude: {
@@ -15413,7 +15473,7 @@ describe('scheduler provider hold and recovery', () => {
 
       await env.scheduler.livePreemptPass(WS);
 
-      expect(env.processController.terminate).toHaveBeenCalledTimes(1);
+      expect(env.processController.terminate).not.toHaveBeenCalled();
     });
 
     test('stops no live session by saving the global settings alone', async () => {
@@ -15438,7 +15498,7 @@ describe('scheduler provider hold and recovery', () => {
   test.each(['no_candidate', 'no_row'])(
     'records %s without stopping the live attempt',
     async (reason) => {
-      const env = await livePreemptEnv();
+      const env = await livePreemptEnv({}, 100);
       if (reason === 'no_row') {
         env.store.updateAttempt(WS, {
           attempt_id: env.attempt_id,
@@ -15459,8 +15519,8 @@ describe('scheduler provider hold and recovery', () => {
     }
   );
 
-  test('rejects live candidates at the threshold to prevent account ping pong', async () => {
-    const env = await livePreemptEnv();
+  test('rejects an exhausted attempt’s live candidate at the candidate threshold', async () => {
+    const env = await livePreemptEnv({}, 100);
     allowSwitchAccounts(env.store, 'claude', ['cool@example.com'], {
       preempt_pct: 5
     });
@@ -15497,7 +15557,7 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   test('keeps the prior attempt session and tuple while switching its locked account', async () => {
-    const env = await livePreemptEnv();
+    const env = await livePreemptEnv({}, 100);
     env.store.updateAttempt(WS, {
       attempt_id: env.attempt_id,
       patch: { continuation_choice: 'prior_attempt' }
@@ -15778,7 +15838,7 @@ describe('scheduler provider hold and recovery', () => {
     });
 
     test('puts the branch tip beside the live preempt cause detail', async () => {
-      const env = await livePreemptEnv({ gitRun: branchGit(STOP_TIP) });
+      const env = await livePreemptEnv({ gitRun: branchGit(STOP_TIP) }, 100);
 
       await env.scheduler.livePreemptPass(WS);
 
@@ -15791,7 +15851,7 @@ describe('scheduler provider hold and recovery', () => {
     });
 
     test('leaves the live preempt stop tip absent when the branch read fails', async () => {
-      const env = await livePreemptEnv({ gitRun: branchGit(null) });
+      const env = await livePreemptEnv({ gitRun: branchGit(null) }, 100);
 
       await env.scheduler.livePreemptPass(WS);
 
@@ -49786,6 +49846,36 @@ describe('session lane (UI-lbm5)', () => {
 });
 
 describe('selectCodexSwitchCandidate (UI-9y1k §4.2)', () => {
+  test.each([
+    [[null, 20, 30], '02'],
+    [[20, 20, null], '01'],
+    [[null, null, null], '01'],
+    [[80, 30, 20], '03']
+  ])(
+    'orders weekly usages %j among the candidates under the thresholds',
+    (weekly, key) => {
+      const accounts = weekly.map((value, index) => {
+        const account = codexRow(`0${index + 1}`, index + 1, value ?? 0);
+        if (value === null) {
+          account.windows = account.windows.filter(
+            (window) => window.key !== '7d'
+          );
+        }
+        return account;
+      });
+
+      const decision = selectCodexSwitchCandidate({
+        accounts,
+        allowed: ['01', '02', '03'],
+        current_account: 'hot',
+        kind: 'preempt',
+        policy: { candidate_order: 'weekly', preempt_weekly_pct: 80 }
+      });
+
+      expect(decision).toMatchObject({ decision: 'switch', key });
+    }
+  );
+
   /**
    * One catalog row with a `5h` window at 10% and the given weekly usage.
    *
@@ -49918,7 +50008,7 @@ describe('selectCodexSwitchCandidate (UI-9y1k §4.2)', () => {
       allowed: ['01', '03'],
       current_account: 'hot',
       kind: 'preempt',
-      max_pct: 80,
+      policy: { preempt_5h_pct: 80 },
       credit: ledger(['03'])
     });
 

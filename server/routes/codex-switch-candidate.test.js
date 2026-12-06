@@ -231,6 +231,29 @@ describe('POST /api/codex/switch-candidate (UI-9y1k §4.4)', () => {
     expect(res.body).toMatchObject({ decision: 'switch', account_number: 1 });
   });
 
+  test('picks the lowest reported weekly usage when the repository orders by week', async () => {
+    const handler = makeHandler({
+      policy: {
+        mode: 'switch',
+        accounts: [ACCOUNT_2, ACCOUNT_3],
+        candidate_order: 'weekly'
+      }
+    });
+    const json = vi.fn();
+    const req = /** @type {import('express').Request} */ (
+      /** @type {unknown} */ ({ body: { root_dir: ROOT } })
+    );
+    const res = /** @type {import('express').Response} */ (
+      /** @type {unknown} */ ({ set: vi.fn(), status: () => ({ json }) })
+    );
+
+    await handler(req, res, vi.fn());
+
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: 'switch', account_number: 3 })
+    );
+  });
+
   test('picks the first allowed account in the user order', async () => {
     const handler = makeHandler();
 

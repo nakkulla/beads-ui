@@ -6,11 +6,14 @@ import {
   limitPolicyStateOf
 } from './limit-policy-settings-store.js';
 
+/** @type {import('./limit-policy-settings-store.js').LimitPolicyEntry} */
 const ENTRY = {
   auto_switch: false,
   default_account: null,
   accounts: [],
-  preempt_pct: null
+  preempt_5h_pct: null,
+  preempt_weekly_pct: null,
+  candidate_order: 'listed'
 };
 
 describe('limit-policy settings store (UI-giog §4.2, UI-32oq §4.1)', () => {

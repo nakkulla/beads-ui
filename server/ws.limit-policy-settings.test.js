@@ -203,19 +203,25 @@ describe('ws limit-policy settings channel', () => {
             auto_switch: false,
             default_account: null,
             accounts: [],
-            preempt_pct: null
+            preempt_5h_pct: null,
+            preempt_weekly_pct: null,
+            candidate_order: 'listed'
           },
           claude: {
             auto_switch: false,
             default_account: null,
             accounts: [],
-            preempt_pct: null
+            preempt_5h_pct: null,
+            preempt_weekly_pct: null,
+            candidate_order: 'listed'
           },
           codex: {
             auto_switch: false,
             default_account: null,
             accounts: [],
-            preempt_pct: null
+            preempt_5h_pct: null,
+            preempt_weekly_pct: null,
+            candidate_order: 'listed'
           }
         },
         departures: { claude: null, codex: null }
@@ -256,7 +262,14 @@ describe('ws limit-policy settings channel', () => {
     await vi.waitFor(() => expect(replyTo(editor, 'w')?.payload.ok).toBe(true));
     expect(snapshots(watcher).at(-1)).toMatchObject({
       revision: 1,
-      runners: { agy: { accounts: ['agy@example.test'], preempt_pct: 81 } }
+      runners: {
+        agy: {
+          accounts: ['agy@example.test'],
+          preempt_5h_pct: 81,
+          preempt_weekly_pct: 81,
+          candidate_order: 'listed'
+        }
+      }
     });
   });
 

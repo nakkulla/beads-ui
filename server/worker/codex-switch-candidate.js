@@ -5,11 +5,10 @@
  * moves to, so the Worker's reactive switch and the session-facing
  * `POST /api/codex/switch-candidate` can never disagree:
  *
- * 1. Walk the policy's allow list IN ITS ORDER — the user's order replaces the
- *    old long-window load sort — keeping accounts that are `ok`, not the
- *    current one, not held, and not excluded.
+ * 1. Keep allowed, usable accounts that are neither held nor excluded.
+ *    Within each tier, use the configured list or weekly usage order.
  * 2. Window pass: the first account whose every reported window is under
- *    `WINDOW_LIMIT_PCT` (and under `max_pct` for a preemptive move) →
+ *    its window limit (and for a preemptive move, its period threshold) →
  *    `credit_mode: false`. Free headroom is always used before paid credits.
  * 3. Credit pass, reactive selection only: the first account in the same order
  *    whose OWN credit permission is on, that has credits (`unlimited` or a
@@ -21,12 +20,17 @@
  * going (§4.7).
  *
  * @typedef {import('./account-catalog.js').Account} Account
+ * @typedef {import('../limit-policy-settings.js').SwitchPreferences} SwitchPreferences
  * @typedef {{ allow_credits: boolean, daily_cap: number }} CreditSetting
  * @typedef {{ settingsOf: (key: string) => CreditSetting, consumedToday: (key: string) => number }} CreditLedger
  * @typedef {'no_candidate'|'credit_cap_reached'|'credits_disabled'|'catalog_unavailable'} NoCandidateReason
  * @typedef {{ decision: 'switch', key: string, number: number|null, credit_mode: boolean, reason: 'window'|'credits' }
  *   | { decision: 'none', reason: NoCandidateReason }} CodexSwitchDecision
  */
+import {
+  orderSwitchCandidates,
+  reachesSwitchThreshold
+} from './usage-switch-policy.js';
 
 /**
  * A window at or above this percentage has hit its limit, so an account
@@ -35,16 +39,14 @@
 export const WINDOW_LIMIT_PCT = 100;
 
 /**
- * Whether every reported window is still under its limit (and under `max_pct`
- * for a preemptive move). Any window key counts, so a Codex window derived
- * from minutes is judged like `5h`; an account with no window has no evidence
- * of headroom.
+ * Whether every reported window has headroom. An account with no window has
+ * no evidence of headroom.
  *
  * @param {Account} account
- * @param {number|null|undefined} max_pct
+ * @param {Partial<SwitchPreferences>} [policy]
  * @returns {boolean}
  */
-export function windowsHaveRoom(account, max_pct) {
+export function windowsHaveRoom(account, policy) {
   const windows = Array.isArray(account.windows) ? account.windows : [];
   if (windows.length === 0) {
     return false;
@@ -53,10 +55,10 @@ export function windowsHaveRoom(account, max_pct) {
     if (typeof window?.pct !== 'number') {
       return false;
     }
-    if (typeof max_pct === 'number' && window.pct >= max_pct) {
-      return false;
-    }
-    return window.pct < WINDOW_LIMIT_PCT;
+    return (
+      Number.isFinite(window.pct) &&
+      !reachesSwitchThreshold(window, policy, WINDOW_LIMIT_PCT)
+    );
   });
 }
 
@@ -107,8 +109,7 @@ function hasSpendableCredits(account) {
  * @param {boolean} [input.exclude_same_workspace] - On a workspace-wide credit
  * limit, drop accounts sharing the current account's workspace id from the
  * credit pass only: windows are per account, the credit balance is shared.
- * @param {number|null} [input.max_pct] - Preemptive threshold every window must
- * stay under.
+ * @param {Partial<SwitchPreferences>} [input.policy] - Candidate order and preemptive thresholds.
  * @param {'reactive'|'preempt'} [input.kind] - `preempt` never uses credits.
  * @param {CreditLedger|null} [input.credit] - Credit settings and today's
  * consumption; absent means every account's credits are off.
@@ -133,7 +134,7 @@ export function selectCodexSwitchCandidate(input) {
     }
   }
   /** @type {Account[]} */
-  const ordered = [];
+  const eligible = [];
   for (const key of allowed) {
     const account = by_key.get(key);
     if (
@@ -142,14 +143,24 @@ export function selectCodexSwitchCandidate(input) {
       key === input.current_account ||
       held.has(key) ||
       excluded.has(key) ||
-      ordered.includes(account)
+      eligible.includes(account)
     ) {
       continue;
     }
-    ordered.push(account);
+    eligible.push(account);
   }
+  const ordered = orderSwitchCandidates(
+    eligible,
+    allowed,
+    input.policy?.candidate_order,
+    (account) => account.key,
+    (account) => account.windows
+  );
   const windowed = ordered.find((account) =>
-    windowsHaveRoom(account, input.max_pct)
+    windowsHaveRoom(
+      account,
+      input.kind === 'preempt' ? input.policy : undefined
+    )
   );
   if (windowed) {
     return {
