@@ -413,3 +413,20 @@ describe('worker-queue keyed patches', () => {
     }
   );
 });
+
+test('requests summary format on both queue channels with issue detail open', async () => {
+  CLIENT = makeClient({ current: '/repo-a' });
+  window.location.hash = '#/monitor?issue=W1';
+  bootstrap(setupShell());
+  await settle();
+  const frames = CLIENT.send.mock.calls;
+
+  expect(frames).toContainEqual([
+    'subscribe-monitor-pipeline',
+    expect.objectContaining({ format: 'summary' })
+  ]);
+  expect(frames).toContainEqual([
+    'subscribe-worker-queue',
+    expect.objectContaining({ format: 'summary' })
+  ]);
+});

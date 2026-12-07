@@ -35,6 +35,7 @@ import { handleGetCompare } from './compare-handlers.js';
 import {
   detachConnectionFromAllRegistries,
   ensureSubs,
+  getConnWorkspace,
   getDefaultWorkspace,
   log,
   setConnWorkspace,
@@ -125,7 +126,9 @@ import {
   handleUnsubscribeTimingSettings
 } from './timing-settings-handlers.js';
 import {
+  detachBeadDetails,
   detachWorkerQueue,
+  handleBeadDetail,
   handleChipSessionToggle,
   handleGetAttemptPrompt,
   handleGetBeadPrompt,
@@ -562,9 +565,14 @@ export async function handleMessage(ws, data) {
     case 'get-workspace':
       handleGetWorkspace(ws, req);
       return;
-    case 'set-workspace':
+    case 'set-workspace': {
+      const previous = getConnWorkspace(ws)?.root_dir;
       handleSetWorkspace(ws, req);
+      if (previous !== getConnWorkspace(ws)?.root_dir) {
+        detachBeadDetails(ws);
+      }
       return;
+    }
     case 'set-workspace-visibility':
       handleSetWorkspaceVisibility(ws, req);
       return;
@@ -859,6 +867,11 @@ export async function handleMessage(ws, data) {
       return;
     case 'get-bead-prompt':
       handleGetBeadPrompt(ws, req);
+      return;
+    case 'subscribe-bead-detail':
+    case 'page-bead-detail':
+    case 'unsubscribe-bead-detail':
+      await handleBeadDetail(ws, req);
       return;
     case 'get-bead-timeline':
       await handleGetBeadTimeline(ws, req);

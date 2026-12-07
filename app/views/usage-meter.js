@@ -927,6 +927,14 @@ export function createUsageMeter(mount_element, options = {}) {
   // A poll started before an account switch can settle after the post-switch
   // refresh; only the newest refresh may write the snapshots.
   let refresh_generation = 0;
+  /** @type {Map<string, string>} */
+  const provider_status = new Map();
+  /** @type {Set<string>} */
+  const provider_settled = new Set();
+  /** @type {Map<string, AbortController>} */
+  const provider_requests = new Map();
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const provider_retries = new Map();
   let departure_refresh_pending = false;
   /** @type {HTMLElement | null} */
   let layer_element = null;
@@ -2040,6 +2048,7 @@ export function createUsageMeter(mount_element, options = {}) {
   function headerSignature(entries, now_ms) {
     return JSON.stringify({
       open: open_provider,
+      status: [...provider_status],
       groups: entries.map(({ provider, snapshot }) => {
         const { shown, hidden } = splitHeaderWindows(
           snapshot.windows,
@@ -2069,9 +2078,16 @@ export function createUsageMeter(mount_element, options = {}) {
    */
   function renderMeter(entries, now_ms) {
     return html`<span class="usage-meter" aria-label="Usage">
-      ${entries.map((entry) =>
-        renderGroup(entry.provider, entry.snapshot, now_ms)
-      )}
+      ${PROVIDERS.map((provider) => {
+        const entry = entries.find((row) => row.provider.key === provider.key);
+        if (entry) {
+          return renderGroup(provider, entry.snapshot, now_ms);
+        }
+        const status = provider_status.get(provider.key);
+        return status
+          ? html`<span role="status"> ${provider.label} · ${status} </span>`
+          : '';
+      })}
     </span>`;
   }
 
@@ -2666,7 +2682,7 @@ export function createUsageMeter(mount_element, options = {}) {
         entries.push({ provider, snapshot: displaySnapshot(snapshot, now_ms) });
       }
     }
-    if (entries.length === 0) {
+    if (entries.length === 0 && provider_status.size === 0) {
       closeCard();
       hide();
       return;
@@ -2727,60 +2743,110 @@ export function createUsageMeter(mount_element, options = {}) {
     );
   }
 
-  /**
-   * Fetch one provider, separating a failed lookup from an empty one.
-   *
-   * @param {ProviderDescriptor} provider
-   * @returns {Promise<ProviderRead>}
-   */
-  async function fetchProvider(provider) {
-    try {
-      const response = await fetch(provider.endpoint);
-      if (!response.ok) {
-        return { kind: 'error' };
-      }
-      return readPayload(await response.json(), Date.now());
-    } catch {
-      return { kind: 'error' };
+  function cancelProviderWork() {
+    for (const controller of provider_requests.values()) {
+      controller.abort();
     }
+    provider_requests.clear();
+    for (const timer of provider_retries.values()) {
+      clearTimeout(timer);
+    }
+    provider_retries.clear();
   }
 
   /**
-   * Refresh every provider independently, then render one coherent tick. A
-   * failed lookup holds the provider's last good snapshot instead of dropping
-   * it: the usage tools fail for seconds at a time (a lock wait, a token
-   * refresh, a slow window fetch), and dropping the snapshot made the whole
-   * group vanish from the header for a poll interval or more.
+   * @param {ProviderDescriptor} provider
+   * @param {number} generation
+   * @param {number} retry
    */
-  async function refresh() {
-    refresh_generation += 1;
-    const generation = refresh_generation;
-    const results = await Promise.all(
-      PROVIDERS.map(async (provider) => ({
-        provider,
-        read: await fetchProvider(provider)
-      }))
-    );
+  async function refreshProvider(provider, generation, retry) {
+    const key = provider.key;
+    const controller = new AbortController();
+    provider_requests.set(key, controller);
+    const timeout = setTimeout(() => controller.abort(), 12_000);
+    /** @type {ProviderRead} */
+    let read = { kind: 'error' };
+    try {
+      read = await Promise.race([
+        (async () => {
+          const response = await fetch(provider.endpoint, {
+            signal: controller.signal
+          });
+          return response.ok
+            ? readPayload(await response.json(), Date.now())
+            : /** @type {const} */ ({ kind: 'error' });
+        })(),
+        new Promise((resolve) => {
+          controller.signal.addEventListener(
+            'abort',
+            () => resolve({ kind: 'error' }),
+            { once: true }
+          );
+        })
+      ]);
+    } catch {
+      read = { kind: 'error' };
+    } finally {
+      clearTimeout(timeout);
+    }
     if (destroyed || generation !== refresh_generation) {
       return;
     }
-    departure_refresh_pending = false;
-    for (const result of results) {
-      const provider_key = result.provider.key;
-      if (result.read.kind === 'ok') {
-        provider_snapshots.set(provider_key, result.read.snapshot);
-        continue;
+    provider_requests.delete(key);
+    provider_settled.add(key);
+    provider_status.delete(key);
+    if (read.kind === 'ok') {
+      provider_snapshots.set(key, read.snapshot);
+    } else if (read.kind === 'empty') {
+      provider_snapshots.delete(key);
+    } else {
+      const previous = provider_snapshots.get(key);
+      if (previous !== undefined) {
+        provider_snapshots.set(key, { ...previous, held: true });
+      } else {
+        provider_status.set(
+          key,
+          retry < 2 ? '조회 실패 · 재시도 중' : '조회 실패'
+        );
       }
-      if (result.read.kind === 'empty') {
-        provider_snapshots.delete(provider_key);
-        continue;
-      }
-      const previous = provider_snapshots.get(provider_key);
-      if (previous !== undefined && !previous.held) {
-        provider_snapshots.set(provider_key, { ...previous, held: true });
+      if (retry < 2 && pageShown()) {
+        provider_retries.set(
+          key,
+          setTimeout(
+            () => {
+              provider_retries.delete(key);
+              if (pageShown()) {
+                void refreshProvider(provider, generation, retry + 1);
+              } else {
+                missed_poll = true;
+              }
+            },
+            (retry + 1) * 5_000
+          )
+        );
+      } else if (retry < 2) {
+        missed_poll = true;
       }
     }
     renderProviders();
+  }
+
+  async function refresh() {
+    const generation = ++refresh_generation;
+    cancelProviderWork();
+    for (const provider of PROVIDERS) {
+      if (!provider_settled.has(provider.key)) {
+        provider_status.set(provider.key, '불러오는 중');
+      }
+    }
+    renderProviders();
+    await Promise.all(
+      PROVIDERS.map((provider) => refreshProvider(provider, generation, 0))
+    );
+    if (!destroyed && generation === refresh_generation) {
+      departure_refresh_pending = false;
+      renderProviders();
+    }
   }
 
   /**
@@ -2797,6 +2863,13 @@ export function createUsageMeter(mount_element, options = {}) {
 
   /** The page shows again: run the poll that came due while it was hidden. */
   function onVisibilityChange() {
+    if (!pageShown() && provider_retries.size > 0) {
+      for (const timer of provider_retries.values()) {
+        clearTimeout(timer);
+      }
+      provider_retries.clear();
+      missed_poll = true;
+    }
     if (pageShown() && missed_poll) {
       missed_poll = false;
       void refresh();
@@ -2816,6 +2889,7 @@ export function createUsageMeter(mount_element, options = {}) {
     /** Stop polling, release the document listeners and clear the mount. */
     destroy() {
       destroyed = true;
+      cancelProviderWork();
       if (interval_id !== null) {
         clearInterval(interval_id);
         interval_id = null;

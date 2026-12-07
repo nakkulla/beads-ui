@@ -3,10 +3,16 @@
  *
  * @import { WebSocket } from 'ws'
  * @import { KeyedMap } from '../../app/data/keyed-patch.js'
- * @typedef {{ ws: WebSocket, client_id: string, seq?: number, last?: Map<string, string|undefined> }} KeyedSubscriber
+ * @typedef {{ ws: WebSocket, client_id: string, summary?: boolean, seq?: number, last?: Map<string, string|undefined> }} KeyedSubscriber
  * @typedef {{ values: KeyedMap, canonical: Map<string, string|undefined> }} PreparedKeyed
  */
+import {
+  canonicalJson,
+  splitMonitorPipeline,
+  splitWorkerQueue
+} from '../../app/data/keyed-patch.js';
 import { log } from './context.js';
+import { summarizeQueue } from './queue-summary.js';
 
 /**
  * Callers share both maps across subscribers and never mutate them afterward.
@@ -66,4 +72,55 @@ export function pushKeyed(sub, channel, body, keyed) {
   sub.seq = seq;
   sub.last = keyed.canonical;
   return true;
+}
+
+/**
+ * @param {Iterable<KeyedSubscriber>} subscribers
+ * @param {'worker-queue'|'monitor-pipeline'} channel
+ * @param {Record<string, any>} body
+ */
+export function pushQueueFrames(subscribers, channel, body) {
+  /** @type {Map<boolean, { body: Record<string, any>, keyed: PreparedKeyed }>} */
+  const frames = new Map();
+  for (const sub of subscribers) {
+    const summary = sub.summary === true;
+    let frame = frames.get(summary);
+    if (!frame) {
+      const projected = !summary
+        ? body
+        : channel === 'worker-queue'
+          ? { ...body, queue: summarizeQueue(body.queue) }
+          : {
+              ...body,
+              workspaces: body.workspaces.map(
+                (/** @type {Record<string, any>} */ workspace) => {
+                  const state = body.workspaces_state.find(
+                    (/** @type {any} */ row) =>
+                      row.root_dir === workspace.root_dir
+                  );
+                  return summarizeQueue(
+                    workspace,
+                    state?.runner_catalog ?? workspace.runner_catalog
+                  );
+                }
+              )
+            };
+      const values =
+        channel === 'worker-queue'
+          ? splitWorkerQueue({
+              root_dir: projected.root_dir,
+              queue: projected.queue
+            })
+          : splitMonitorPipeline({
+              workspaces: projected.workspaces,
+              workspaces_state: projected.workspaces_state
+            });
+      const canonical = new Map(
+        [...values].map(([key, value]) => [key, canonicalJson(value)])
+      );
+      frame = { body: projected, keyed: { values, canonical } };
+      frames.set(summary, frame);
+    }
+    pushKeyed(sub, channel, frame.body, frame.keyed);
+  }
 }

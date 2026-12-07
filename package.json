@@ -74,6 +74,7 @@
     "app/protocol.js",
     "app/utils/worker-eligibility.js",
     "app/utils/active-attempts.js",
+    "app/utils/attempt-history.js",
     "app/utils/awaiting-user-reason.js",
     "app/utils/session-preferred.js",
     "app/utils/complex-judgement.js",

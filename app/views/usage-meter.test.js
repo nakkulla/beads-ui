@@ -40,8 +40,12 @@ function usageResponse(windows, age_seconds = 30) {
  */
 function stubFetch(payload) {
   const json = vi.fn().mockResolvedValue(payload);
-  const codex_json = vi.fn().mockResolvedValue({ available: false });
-  const agy_json = vi.fn().mockResolvedValue({ available: false });
+  const codex_json = vi
+    .fn()
+    .mockResolvedValue({ available: false, accounts: [] });
+  const agy_json = vi
+    .fn()
+    .mockResolvedValue({ available: false, accounts: [] });
   const fetchMock = vi.fn((url) =>
     Promise.resolve({
       ok: true,
@@ -157,17 +161,18 @@ describe('usage meter rendering', () => {
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
     );
-    const { json } = stubFetch({ available: false });
+    const { json } = stubFetch({ available: false, accounts: [] });
 
     const meter = createUsageMeter(mount);
-    await vi.waitFor(() => expect(json).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(mount.hidden).toBe(true));
+    expect(json).toHaveBeenCalledTimes(1);
 
     expect(mount.hidden).toBe(true);
     expect(mount.querySelector('.usage-meter')).toBeNull();
     meter.destroy();
   });
 
-  test('hides the mount when fetching usage fails', async () => {
+  test('shows a retrying failure state when fetching usage fails', async () => {
     document.body.innerHTML = '<div id="usage-meter"></div>';
     const mount = /** @type {HTMLElement} */ (
       document.getElementById('usage-meter')
@@ -176,10 +181,12 @@ describe('usage meter rendering', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const meter = createUsageMeter(mount);
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() =>
+      expect(mount.textContent).toContain('조회 실패 · 재시도 중')
+    );
 
-    expect(mount.hidden).toBe(true);
-    expect(mount.querySelector('.usage-meter')).toBeNull();
+    expect(mount.hidden).toBe(false);
+    expect(mount.querySelector('.usage-meter__window')).toBeNull();
     meter.destroy();
   });
 
@@ -193,7 +200,7 @@ describe('usage meter rendering', () => {
 
     const meter = createUsageMeter(mount);
     await vi.waitFor(() =>
-      expect(mount.querySelector('.usage-meter')).not.toBeNull()
+      expect(mount.querySelector('.usage-meter__window')).not.toBeNull()
     );
 
     expect(mount.querySelector('.usage-meter__group')?.classList).toContain(
@@ -314,7 +321,7 @@ describe('usage meter rendering', () => {
         json: () =>
           Promise.resolve(
             url === '/api/agy-usage'
-              ? { available: false }
+              ? { available: false, accounts: [] }
               : usageResponse([
                   {
                     key: url === '/api/codex-usage' ? '7d' : '5h',
@@ -338,8 +345,9 @@ describe('usage meter rendering', () => {
         (label) => label.textContent
       )
     ).toEqual(['Claude', 'Codex']);
-    expect(fetchMock).toHaveBeenCalledWith('/api/claude-usage');
-    expect(fetchMock).toHaveBeenCalledWith('/api/codex-usage');
+    const requested_urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(requested_urls).toContain('/api/claude-usage');
+    expect(requested_urls).toContain('/api/codex-usage');
     meter.destroy();
   });
 
@@ -356,7 +364,7 @@ describe('usage meter rendering', () => {
           Promise.resolve(
             url === '/api/codex-usage'
               ? usageResponse([{ key: '5h', pct: 26, resetsAt: reset_at }])
-              : { available: false }
+              : { available: false, accounts: [] }
           )
       })
     );
@@ -416,7 +424,7 @@ describe('usage meter rendering', () => {
         json: () =>
           Promise.resolve(
             url === '/api/agy-usage'
-              ? { available: false }
+              ? { available: false, accounts: [] }
               : usageResponse(
                   [{ key: '5h', pct: 26, resetsAt: reset_at }],
                   url === '/api/codex-usage' ? 601 : 30
@@ -538,7 +546,10 @@ function mountMeter() {
  * @param {unknown} claude_payload
  * @param {unknown} [codex_payload]
  */
-function stubProviders(claude_payload, codex_payload = { available: false }) {
+function stubProviders(
+  claude_payload,
+  codex_payload = { available: false, accounts: [] }
+) {
   const fetchMock = vi.fn((/** @type {string} */ url) =>
     Promise.resolve({
       ok: true,
@@ -547,7 +558,7 @@ function stubProviders(claude_payload, codex_payload = { available: false }) {
           url === '/api/codex-usage'
             ? codex_payload
             : url === '/api/agy-usage'
-              ? { available: false }
+              ? { available: false, accounts: [] }
               : claude_payload
         )
     })
@@ -938,7 +949,7 @@ describe('usage meter account card', () => {
   test('widens a repeated Codex email by its plan in the row label', async () => {
     const mount = mountMeter();
     stubProviders(
-      { available: false },
+      { available: false, accounts: [] },
       {
         available: false,
         accounts: [
@@ -967,7 +978,7 @@ describe('usage meter account card', () => {
   test('renders the Codex plan tag on an account row', async () => {
     const mount = mountMeter();
     stubProviders(
-      { available: false },
+      { available: false, accounts: [] },
       {
         available: false,
         accounts: [accountRow({ number: 1, plan: 'pro' })]
@@ -1135,7 +1146,7 @@ describe('usage meter account switch', () => {
           Promise.resolve(
             url === `/api/${provider}-usage`
               ? usage_payload
-              : { available: false }
+              : { available: false, accounts: [] }
           )
       });
     });
@@ -1387,7 +1398,9 @@ describe('usage meter account switch', () => {
         ok: true,
         json: () =>
           Promise.resolve(
-            url === '/api/codex-usage' ? { available: false } : claude_payload
+            url === '/api/codex-usage'
+              ? { available: false, accounts: [] }
+              : claude_payload
           )
       });
     });
@@ -1506,7 +1519,7 @@ describe('usage meter account switch', () => {
       if (url !== '/api/claude-usage') {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ available: false })
+          json: () => Promise.resolve({ available: false, accounts: [] })
         });
       }
       claude_calls += 1;
@@ -1610,7 +1623,7 @@ describe('usage meter snapshot hold', () => {
         if (url !== '/api/claude-usage') {
           return Promise.resolve({
             ok: true,
-            json: () => Promise.resolve({ available: false })
+            json: () => Promise.resolve({ available: false, accounts: [] })
           });
         }
         const payload = served
@@ -1763,7 +1776,7 @@ describe('usage meter polling while idle (UI-yu2o)', () => {
       vi.fn(() =>
         Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ available: false })
+          json: () => Promise.resolve({ available: false, accounts: [] })
         })
       )
     );
@@ -2287,7 +2300,7 @@ describe('usage meter default account (UI-32oq §4.4)', () => {
               ? switch_payload
               : url === '/api/claude-usage'
                 ? claude_payload()
-                : { available: false }
+                : { available: false, accounts: [] }
           )
       })
     );
@@ -2633,8 +2646,8 @@ describe('usage meter account login and removal (UI-xm29 §4.5)', () => {
    * @param {{ claude?: unknown, codex?: unknown, routes?: Record<string, unknown[]> }} options
    */
   function stubAccountApi({
-    claude = { available: false },
-    codex = { available: false },
+    claude = { available: false, accounts: [] },
+    codex = { available: false, accounts: [] },
     routes = {}
   }) {
     /** @type {Record<string, unknown[]>} */
@@ -4202,7 +4215,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
           Promise.resolve(
             url === '/api/agy-usage'
               ? agy_payload
-              : (actions[url] ?? { available: false })
+              : (actions[url] ?? { available: false, accounts: [] })
           )
       })
     );
@@ -4423,4 +4436,118 @@ describe('usage meter agy row (UI-qlxsw)', () => {
       '로그인 실패 — agy 실행·대화 창이 있거나 계정 변경 중 — 끝난 뒤 다시 시도'
     );
   });
+});
+
+test('shows a fast provider while agy hangs, then aborts agy at its deadline', async () => {
+  vi.useFakeTimers();
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const stalled = new Promise(() => {});
+  /** @type {AbortSignal|undefined} */
+  let signal;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((/** @type {string} */ url, /** @type {RequestInit} */ options) => {
+      if (url === '/api/agy-usage') {
+        signal = options.signal ?? undefined;
+        return stalled;
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve(
+            url === '/api/claude-usage'
+              ? usageResponse([
+                  {
+                    key: '5h',
+                    pct: 23,
+                    resetsAt: new Date(Date.now() + 60_000).toISOString()
+                  }
+                ])
+              : { available: false, accounts: [] }
+          )
+      });
+    })
+  );
+
+  const meter = createUsageMeter(mount);
+  try {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mount.querySelector('.usage-meter__window')).not.toBeNull();
+    expect(mount.textContent).toContain('불러오는 중');
+
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(/** @type {AbortSignal|undefined} */ (signal)?.aborted).toBe(true);
+    expect(mount.textContent).toContain('조회 실패 · 재시도 중');
+  } finally {
+    meter.destroy();
+  }
+});
+
+test('retries just Claude after a first error and displays its recovery', async () => {
+  vi.useFakeTimers();
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const fetch_mock = vi.fn(
+    /** @type {(url: string) => Promise<{ ok: boolean, json: () => Promise<unknown> }>} */
+    (
+      (url) =>
+        Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ available: false, accounts: [], url })
+        })
+    )
+  );
+  fetch_mock.mockRejectedValueOnce(new Error('temporary'));
+  fetch_mock.mockImplementationOnce(async () => ({
+    ok: true,
+    json: async () => ({ available: false, accounts: [] })
+  }));
+  vi.stubGlobal('fetch', fetch_mock);
+  const meter = createUsageMeter(mount);
+
+  try {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mount.textContent).toContain('조회 실패 · 재시도 중');
+    await vi.advanceTimersByTimeAsync(4_999);
+
+    expect(fetch_mock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/claude-usage',
+      '/api/codex-usage',
+      '/api/agy-usage',
+      '/api/claude-usage'
+    ]);
+    expect(mount.hidden).toBe(true);
+  } finally {
+    meter.destroy();
+  }
+});
+
+test('returns to the normal poll after two failed retries', async () => {
+  vi.useFakeTimers();
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const fetch_mock = vi.fn((/** @type {string} */ url) =>
+    url === '/api/claude-usage'
+      ? Promise.reject(new Error('offline'))
+      : Promise.resolve({
+          ok: true,
+          json: async () => ({ available: false, accounts: [] })
+        })
+  );
+  vi.stubGlobal('fetch', fetch_mock);
+  const meter = createUsageMeter(mount);
+
+  try {
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(mount.textContent).toContain('조회 실패');
+    expect(mount.textContent).not.toContain('재시도 중');
+    await vi.advanceTimersByTimeAsync(44_998);
+
+    expect(
+      fetch_mock.mock.calls.filter(([url]) => url === '/api/claude-usage')
+    ).toHaveLength(3);
+  } finally {
+    meter.destroy();
+  }
 });

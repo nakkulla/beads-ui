@@ -3,7 +3,7 @@
  *
  * A `worker-queue` subscription is per-workspace: on subscribe the client
  * receives a snapshot of the queue; subsequent mutations push only changed
- * keys to every subscriber of that workspace through {@link pushKeyed}.
+ * keys to every subscriber of that workspace through {@link pushQueueFrames}.
  *
  * Concurrency: every mutation carries an `expected_revision`; the queue store
  * runs a revision CAS so a stale client's drag cannot clobber a newer ordering.
@@ -25,10 +25,10 @@
  * @import { RequestEnvelope } from '../../app/protocol.js'
  * @import { KeyedSubscriber } from './push-patch.js'
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
-import { canonicalJson, splitWorkerQueue } from '../../app/data/keyed-patch.js';
+import { canonicalJson } from '../../app/data/keyed-patch.js';
 import { makeError, makeOk } from '../../app/protocol.js';
 import {
   activeAttemptStates,
@@ -46,6 +46,10 @@ import {
   waitingLayout
 } from '../../app/utils/placement/compute.js';
 import { sessionPreferredReason } from '../../app/utils/session-preferred.js';
+import {
+  sumAttemptUsage,
+  summarizeUsage
+} from '../../app/utils/token-usage.js';
 import {
   EXEC_LANE_KEY,
   EXEC_LANE_WORKER,
@@ -254,7 +258,7 @@ import {
   sessionExcludedBeadIds,
   sessionOwnershipOf
 } from './lane-membership.js';
-import { pushKeyed } from './push-patch.js';
+import { pushQueueFrames } from './push-patch.js';
 import { triggerMutationRefreshOnce } from './refresh.js';
 import { trimQueueProjection } from './snapshot-retention.js';
 import {
@@ -311,6 +315,7 @@ function recordUserAction(workspace, bead_id, action, summary) {
       seq: `${action}:${queueStore().snapshot(workspace).revision}`,
       summary
     });
+    refreshBeadDetails(workspace, undefined, bead_id);
   } catch (err) {
     log('user-action timeline record failed for %s: %o', bead_id, err);
   }
@@ -2816,9 +2821,10 @@ function attemptLegs(attempt, delegation_sessions) {
  *
  * @param {Record<string, unknown>} queue
  * @param {string} workspace_key
+ * @param {{ pruneHistorical?: boolean }} [options]
  * @returns {Record<string, unknown>}
  */
-export function attemptsWithUsage(queue, workspace_key) {
+export function attemptsWithUsage(queue, workspace_key, options = {}) {
   const attempts = /** @type {Record<string, any>} */ (queue.attempts || {});
   /** @type {ReturnType<typeof import('../worker/usage-store.js').createUsageStore>|null} */
   let store = null;
@@ -2977,7 +2983,12 @@ export function attemptsWithUsage(queue, workspace_key) {
     }
     out[attempt_id] = projected;
   }
-  observations?.pruneHistorical(workspace_key, new Set(Object.keys(attempts)));
+  if (options.pruneHistorical !== false) {
+    observations?.pruneHistorical(
+      workspace_key,
+      new Set(Object.keys(attempts))
+    );
+  }
   return out;
 }
 
@@ -4402,14 +4413,8 @@ export function fanout(workspace_key, queue) {
       root_dir: workspace_key,
       queue: decorateQueue(workspace_key, queue)
     };
-    const values = splitWorkerQueue(body);
-    const canonical = new Map(
-      [...values].map(([key, value]) => [key, canonicalJson(value)])
-    );
-    const keyed = { values, canonical };
-    for (const sub of subscribersFor(workspace_key)) {
-      pushKeyed(sub, 'worker-queue', body, keyed);
-    }
+    pushQueueFrames(subscribersFor(workspace_key), 'worker-queue', body);
+    refreshBeadDetails(workspace_key, body.queue);
   } catch (err) {
     log('worker: queue split failed for %s: %o', workspace_key, err);
   }
@@ -4439,6 +4444,7 @@ onQueueChanged((workspace) => {
  * @param {WebSocket} ws
  */
 export function detachWorkerQueue(ws) {
+  detachBeadDetails(ws);
   for (const [workspace, set] of SUBSCRIBERS) {
     for (const sub of set) {
       if (sub.ws === ws) {
@@ -5329,6 +5335,288 @@ export async function handleGetBeadTimeline(ws, req) {
 }
 
 /**
+ * @typedef {{ ws: WebSocket, id: string, root_dir: string, bead_id: string, fingerprint: string|undefined, live?: Record<string, any> }} BeadDetailSubscription
+ * @typedef {{ at: number, id: string }} BeadDetailCursor
+ */
+/** @type {Set<BeadDetailSubscription>} */
+const BEAD_DETAILS = new Set();
+const BEAD_DETAIL_PAGE_SIZE = 20;
+
+/** @param {WebSocket} ws */
+export function detachBeadDetails(ws) {
+  for (const sub of BEAD_DETAILS) {
+    if (sub.ws === ws) {
+      BEAD_DETAILS.delete(sub);
+    }
+  }
+}
+
+/**
+ * @param {BeadDetailSubscription} sub
+ * @param {any[]} [recorded]
+ */
+function beadDetailRecords(
+  sub,
+  recorded = queueStore().readAttemptsForBead(sub.root_dir, sub.bead_id, true)
+) {
+  const events = readBeadTimeline(sub.root_dir, sub.bead_id);
+  const observations = getWorkerRuntime().workerSessionObservations;
+  const live = sub.live || {};
+  const attempts = recorded.map((attempt) => {
+    const id = attempt.attempt_id;
+    const prepared = observations.get(sub.root_dir, id);
+    const activity = live[id];
+    if (attempt.status === 'running' && activity?.status === 'running') {
+      const {
+        usage,
+        usage_legs,
+        usage_segments,
+        codex_children,
+        delegation_sessions
+      } = activity;
+      return stripPrompts({
+        ...attempt,
+        usage,
+        usage_legs,
+        usage_segments,
+        codex_children,
+        delegation_sessions,
+        ...prepared
+      });
+    }
+    return stripPrompts({ ...attempt, ...prepared });
+  });
+  return { events, attempts };
+}
+
+/** @param {ReturnType<typeof beadDetailRecords>} records */
+function beadDetailFingerprint(records) {
+  return createHash('sha256')
+    .update(canonicalJson(records) || '')
+    .digest('hex');
+}
+
+/**
+ * @param {string} root_dir
+ * @param {Record<string, any>} [queue]
+ * @param {string} [bead_id]
+ */
+function refreshBeadDetails(root_dir, queue, bead_id) {
+  for (const sub of BEAD_DETAILS) {
+    if (
+      sub.root_dir !== root_dir ||
+      (bead_id && sub.bead_id !== bead_id) ||
+      sub.ws.readyState !== sub.ws.OPEN
+    ) {
+      continue;
+    }
+    try {
+      if (queue) {
+        sub.live = Object.fromEntries(
+          Object.entries(queue.attempts || {}).filter(
+            ([, attempt]) =>
+              /** @type {any} */ (attempt)?.bead_id === sub.bead_id
+          )
+        );
+      }
+      const fingerprint = beadDetailFingerprint(beadDetailRecords(sub));
+      if (fingerprint !== sub.fingerprint) {
+        sub.fingerprint = fingerprint;
+        sub.ws.send(
+          JSON.stringify({
+            id: `evt-${Date.now()}`,
+            ok: true,
+            type: 'bead-detail-changed',
+            payload: { id: sub.id, root_dir, bead_id: sub.bead_id }
+          })
+        );
+      }
+    } catch (err) {
+      log('bead detail refresh failed for %s: %o', sub.bead_id, err);
+    }
+  }
+}
+
+/**
+ * @param {any[]} records
+ * @param {string} id_field
+ * @param {string} time_field
+ * @param {BeadDetailCursor|null} cursor
+ */
+export function beadDetailPage(records, id_field, time_field, cursor) {
+  /** @param {any} row */
+  const keyOf = (row) => ({
+    at: Number.isFinite(row[time_field]) ? row[time_field] : 0,
+    id: String(row[id_field])
+  });
+  /**
+   * @param {BeadDetailCursor} a
+   * @param {BeadDetailCursor} b
+   */
+  const compare = (a, b) =>
+    b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+  const ordered = records
+    .filter((row) => cursor === null || compare(keyOf(row), cursor) > 0)
+    .sort((a, b) => compare(keyOf(a), keyOf(b)));
+  const items = ordered.slice(0, BEAD_DETAIL_PAGE_SIZE);
+  return {
+    items,
+    cursor:
+      ordered.length > items.length ? keyOf(items[items.length - 1]) : null
+  };
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleBeadDetail(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.id !== 'string' || !p.id) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'payload requires id'))
+    );
+    return;
+  }
+  let sub = [...BEAD_DETAILS].find((row) => row.ws === ws && row.id === p.id);
+  if (req.type === 'unsubscribe-bead-detail') {
+    if (sub) {
+      BEAD_DETAILS.delete(sub);
+    }
+    ws.send(JSON.stringify(makeOk(req, { id: p.id })));
+    return;
+  }
+  if (req.type === 'subscribe-bead-detail') {
+    const root_dir = typeof p.root_dir === 'string' && targetWorkspaceOf(ws, p);
+    if (!root_dir || typeof p.bead_id !== 'string' || !p.bead_id) {
+      ws.send(
+        JSON.stringify(
+          makeError(
+            req,
+            'bad_request',
+            'payload requires a registered root_dir and bead_id'
+          )
+        )
+      );
+      return;
+    }
+    if (sub) {
+      BEAD_DETAILS.delete(sub);
+    }
+    sub = {
+      ws,
+      id: p.id,
+      root_dir,
+      bead_id: p.bead_id,
+      fingerprint: undefined
+    };
+    BEAD_DETAILS.add(sub);
+  }
+  if (!sub) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'detail subscription not found')
+      )
+    );
+    return;
+  }
+
+  const stream = p.stream;
+  const cursor = p.cursor ?? null;
+  if (
+    (stream !== undefined && stream !== 'events' && stream !== 'attempts') ||
+    (cursor !== null &&
+      (!stream || !Number.isFinite(cursor.at) || typeof cursor.id !== 'string'))
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'invalid detail cursor'))
+    );
+    return;
+  }
+
+  try {
+    const observations = getWorkerRuntime().workerSessionObservations;
+    const { root_dir, bead_id } = sub;
+    const recorded = queueStore().readAttemptsForBead(root_dir, bead_id, true);
+    // Observations can reconcile delegated or native child usage for older rows.
+    // Include them in the total even when the detailed row lies outside the page.
+    await Promise.all(
+      recorded.map((attempt) =>
+        observations.prepareHistorical(root_dir, attempt)
+      )
+    );
+    if (!BEAD_DETAILS.has(sub)) {
+      ws.send(
+        JSON.stringify(
+          makeError(req, 'bad_request', 'detail subscription ended')
+        )
+      );
+      return;
+    }
+    // Read after preparation so the reply reflects a queue transition that
+    // happened while historical observations were being prepared.
+    const current = queueStore().readAttemptsForBead(root_dir, bead_id, true);
+    if (sub.live === undefined) {
+      const running = Object.fromEntries(
+        current
+          .filter((attempt) => attempt.status === 'running')
+          .map((attempt) => [attempt.attempt_id, attempt])
+      );
+      sub.live = attemptsWithUsage({ attempts: running }, root_dir, {
+        pruneHistorical: false
+      });
+    }
+    const records = beadDetailRecords(sub, current);
+    sub.fingerprint = beadDetailFingerprint(records);
+    const catalog = runtimeCatalog();
+    const attempts = Object.fromEntries(
+      records.attempts.map((row) => [row.attempt_id, row])
+    );
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          id: sub.id,
+          root_dir,
+          bead_id,
+          ...(stream !== 'attempts'
+            ? {
+                events: beadDetailPage(records.events, 'event_id', 'at', cursor)
+              }
+            : {}),
+          ...(stream !== 'events'
+            ? {
+                attempts: beadDetailPage(
+                  records.attempts,
+                  'attempt_id',
+                  'started_at',
+                  cursor
+                )
+              }
+            : {}),
+          ...(typeof p.attempt_id === 'string'
+            ? {
+                attempt: Object.hasOwn(attempts, p.attempt_id)
+                  ? attempts[p.attempt_id]
+                  : null
+              }
+            : {}),
+          usage: summarizeUsage(sumAttemptUsage(attempts, bead_id, catalog))
+        })
+      )
+    );
+  } catch (err) {
+    log('bead detail read failed for %s: %o', sub.bead_id, err);
+    if (ws.readyState === ws.OPEN) {
+      ws.send(
+        JSON.stringify(
+          makeError(req, 'server_error', 'Unable to read bead detail')
+        )
+      );
+    }
+  }
+}
+
+/**
  * Handle `get-worker-system-prompt`. Payload: `{}`.
  *
  * Assembles the contract through `preamble.js` — the single owner of the text —
@@ -5385,6 +5673,7 @@ export function handleGetWorkerSystemPrompt(ws, req) {
  */
 export function __resetWorkerQueueForTest() {
   SUBSCRIBERS.clear();
+  BEAD_DETAILS.clear();
   account_catalog_generation += 1;
   worker_account_catalog = defaultWorkerAccountCatalog();
   claude_account_catalog = null;
@@ -5432,7 +5721,11 @@ export function handleSubscribeWorkerQueue(ws, req) {
       subscribersFor(key).delete(existing);
     }
   }
-  const sub = { ws, client_id };
+  const sub = {
+    ws,
+    client_id,
+    summary: /** @type {any} */ (req.payload)?.format === 'summary'
+  };
   subscribersFor(key).add(sub);
   log('subscribe-worker-queue %s ws=%s', client_id, key);
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
@@ -5441,11 +5734,7 @@ export function handleSubscribeWorkerQueue(ws, req) {
       root_dir: key,
       queue: decorateQueue(key, queueStore().snapshot(key))
     };
-    const values = splitWorkerQueue(body);
-    const canonical = new Map(
-      [...values].map(([key, value]) => [key, canonicalJson(value)])
-    );
-    pushKeyed(sub, 'worker-queue', body, { values, canonical });
+    pushQueueFrames([sub], 'worker-queue', body);
   } catch (err) {
     log('worker: initial queue split failed for %s: %o', key, err);
   }

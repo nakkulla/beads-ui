@@ -67,6 +67,7 @@ import {
   fieldFiltersTemplate,
   labelOptionsOf
 } from './candidate-tools.js';
+import { createCardHistory } from './card-history.js';
 import { openDeferDialog } from './defer-dialog.js';
 import {
   resolveLaunchText,
@@ -529,8 +530,8 @@ const WORKER_CLIENT_IDS = [
  * Create the Worker console view.
  *
  * @param {HTMLElement} mount_element - Element to render into.
- * @param {{ transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
- * @returns {{ load: () => void, pause: () => void, refreshSessionDefaults: () => void, destroy: () => void }}
+ * @param {{ transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
+ * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, destroy: () => void }}
  */
 export function createWorkerView(mount_element, options = {}) {
   /** @type {Set<string>} */
@@ -665,6 +666,8 @@ export function createWorkerView(mount_element, options = {}) {
   let place_menu_bead_id = null;
   /** @type {string|null} */
   let open_failure_detail = null;
+  let failure_root = '';
+  const card_history = createCardHistory(options.beadDetailStore, doRender);
   /** @type {ProviderResumeDraft|null} */
   let provider_resume_draft = null;
   /**
@@ -2266,7 +2269,9 @@ export function createWorkerView(mount_element, options = {}) {
         runningTileInput(item, {
           dependency_chips: chipsWithOverlaps(item),
           chip_popover: popoverOf(item),
-          open_failure_detail,
+          open_failure_detail:
+            item.root_dir === failure_root ? open_failure_detail : null,
+          card_history,
           resolve_pending: resolve_pending.has(item.id),
           handoff_pending: handoff_pending.has(item.id)
         })
@@ -3238,6 +3243,13 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     const m = laneModel();
+    card_history.sync(
+      m.running.find(
+        (item) =>
+          item.attempt_id === open_failure_detail &&
+          item.root_dir === failure_root
+      )
+    );
     // 칩 맥락은 템플릿을 부르기 직전에 세운다 (§5.1): 두 탭이 같은 템플릿
     // 모듈을 쓰므로 그리는 쪽이 자기 맥락을 소유한다.
     setChipPresetContext(chipPresetContext(m));
@@ -4271,6 +4283,8 @@ export function createWorkerView(mount_element, options = {}) {
     );
     if (failure_badge) {
       const attempt_id = failure_badge.dataset.attemptId || '';
+      failure_root =
+        failure_badge.closest('.rtile')?.getAttribute('data-root-dir') || '';
       open_failure_detail =
         open_failure_detail === attempt_id ? null : attempt_id;
       doRender();
@@ -4654,18 +4668,25 @@ export function createWorkerView(mount_element, options = {}) {
       startTick();
       doRender();
     },
+    closeCardHistory() {
+      card_history.close();
+      open_failure_detail = null;
+    },
     /**
      * Pause the display timers when the route leaves this tab (UI-hhn9 §6).
      * 구독·필터·drawer 상태는 그대로 두고 표시용 타이머만 끈다. 재진입 load()가
      * 다시 그리며 타이머는 그때 한 번만 붙는다.
      */
     pause() {
+      card_history.close();
+      open_failure_detail = null;
       stopGraceTimer();
       stopFinishTimer();
       stopTick();
     },
     refreshSessionDefaults,
     destroy() {
+      card_history.close();
       stopGraceTimer();
       stopFinishTimer();
       stopTick();

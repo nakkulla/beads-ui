@@ -31,6 +31,12 @@ import {
   reviewSessionAttemptStates,
   sessionOwnershipMap
 } from '../../utils/active-attempts.js';
+import {
+  latestTerminalAttempt,
+  resolvesConflict,
+  reviewSessionAttemptBadges,
+  sumAttemptWorkMs
+} from '../../utils/attempt-history.js';
 import { isForeignBlocker } from '../../utils/blocker-scope.js';
 import { complexReason } from '../../utils/complex-judgement.js';
 import {
@@ -81,12 +87,7 @@ import {
   providerHoldBadgeText,
   providerReadyAt
 } from './gate-labels.js';
-import {
-  discardProjection,
-  quickFixLanded,
-  reviewSessionAttemptBadges,
-  sumAttemptWorkMs
-} from './lanes.js';
+import { discardProjection, quickFixLanded } from './lanes.js';
 import { placementFromFacts } from './placement.js';
 import { prWaitProgress } from './pr-wait-progress.js';
 // 칩의 모양은 두 탭이 공유한다 (UI-anna §5.1): 워커 투영도 같은 함수를 불러
@@ -103,6 +104,8 @@ import {
   tileResolveFields
 } from './tile-resolve.js';
 import { waitKindRow } from './wait-vocabulary.js';
+
+export { latestTerminalAttempt, resolvesConflict };
 
 /**
  * @import { DependencyChip, DependencyChips, MiniItem } from './lanes.js'
@@ -753,42 +756,6 @@ export function lastImplementationStatus(attempts, bead_id) {
 }
 
 /**
- * Pick the newest attempt of a bead that has already ENDED.
- *
- * @param {Record<string, any>} attempts
- * @param {string} bead_id
- * @returns {any|null}
- */
-export function latestTerminalAttempt(attempts, bead_id) {
-  /** @type {any|null} */
-  let best = null;
-  let best_at = -Infinity;
-  for (const attempt of Object.values(attempts)) {
-    if (
-      !attempt ||
-      attempt.bead_id !== bead_id ||
-      attempt.status === 'running' ||
-      // 완료 종류를 정하는 것은 이 bead의 구현 시도다 (UI-hk74 §7): 나중에 끝난
-      // head review가 이기면 실제 완료 종류 배지가 사라진다.
-      !isImplementationAttempt(attempt)
-    ) {
-      continue;
-    }
-    const at =
-      typeof attempt.finished_at === 'number'
-        ? attempt.finished_at
-        : typeof attempt.started_at === 'number'
-          ? attempt.started_at
-          : 0;
-    if (at >= best_at) {
-      best_at = at;
-      best = attempt;
-    }
-  }
-  return best;
-}
-
-/**
  * `queue` 스냅샷의 실행중 레인 구성원 (UI-6g3t §6.1). 레인을 세우는 판정
  * ({@link activeByBead})을 그대로 부르므로 배치 판정(`placement.js`)과 이 레인이
  * 같은 사실을 본다 — 술어를 다시 쓰면 두 화면이 서로 다른 "실행 중"을 말한다.
@@ -926,7 +893,7 @@ function pausedConversationEnd(attempt) {
  *
  * @param {Record<string, any>} attempts
  * @param {Map<string, number>} done_at_by_bead
- * @param {{ discard_operations?: Record<string, any>, observations?: Record<string, any>, bead_timelines?: Record<string, any>, provider_hold?: Record<string, any>, auto_resume_pending?: any[], account_catalog?: Record<string, any>, admission?: Record<string, any>, bead_blocked_by?: Record<string, any>, runner_catalog?: any, session_ownership?: Map<string, import('../../utils/active-attempts.js').SessionOwnershipMaterial> }} [input]
+ * @param {{ discard_operations?: Record<string, any>, observations?: Record<string, any>, bead_timelines?: Record<string, any>, provider_hold?: Record<string, any>, auto_resume_pending?: any[], account_catalog?: Record<string, any>, admission?: Record<string, any>, bead_blocked_by?: Record<string, any>, runner_catalog?: any, attempt_summary?: Record<string, any>, session_ownership?: Map<string, import('../../utils/active-attempts.js').SessionOwnershipMaterial> }} [input]
  * @returns {Map<string, any>}
  */
 export function activeByBead(attempts, done_at_by_bead, input = {}) {
@@ -984,7 +951,13 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
           })
         : null;
     map.set(bead_id, {
-      ...liveAttemptFields(a, attempts, run_state, input.runner_catalog),
+      ...liveAttemptFields(
+        a,
+        attempts,
+        run_state,
+        input.runner_catalog,
+        input.attempt_summary
+      ),
       started_at,
       ...(failure ? { failure } : {}),
       // 일시정지 행 (UI-6kj0 §3.1): the server's click routing reads the same
@@ -1037,7 +1010,13 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
           })
         : null;
     map.set(bead_id, {
-      ...liveAttemptFields(a, attempts, held.run_state, input.runner_catalog),
+      ...liveAttemptFields(
+        a,
+        attempts,
+        held.run_state,
+        input.runner_catalog,
+        input.attempt_summary
+      ),
       started_at: typeof a.started_at === 'number' ? a.started_at : null,
       ...(held.run_state === 'parked'
         ? {
@@ -1076,8 +1055,15 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
  * @param {Record<string, any>} attempts
  * @param {'running'|'paused'|'failed'|'parked'|'retry_wait'|'waiting'|'provider_hold'} run_state
  * @param {any} [runner_catalog] - Unit prices; without it only a reported cost prices a leg.
+ * @param {Record<string, any>} [attempt_summary]
  */
-function liveAttemptFields(a, attempts, run_state, runner_catalog = null) {
+function liveAttemptFields(
+  a,
+  attempts,
+  run_state,
+  runner_catalog = null,
+  attempt_summary = {}
+) {
   return {
     attempt_id: typeof a.attempt_id === 'string' ? a.attempt_id : '',
     run_state,
@@ -1103,7 +1089,9 @@ function liveAttemptFields(a, attempts, run_state, runner_catalog = null) {
     attempts[a.resumed_from]?.cause_detail?.recovery
       ? { status_label: '복구 중' }
       : {}),
-    usage: sumAttemptUsage(attempts, a.bead_id, runner_catalog)
+    usage: Object.hasOwn(attempt_summary, a.bead_id)
+      ? attempt_summary[a.bead_id].usage
+      : sumAttemptUsage(attempts, a.bead_id, runner_catalog)
   };
 }
 
@@ -2722,33 +2710,6 @@ function routeFilterValueOf(item) {
 }
 
 /**
- * Whether this attempt is doing conflict-resolution work (UI-dxgz §1). The ▶
- * resume path mints its child with `conflict_resolution: false`, so the flag is
- * inherited through `resumed_from` — otherwise resuming a paused resolution
- * makes the badge vanish.
- *
- * @param {any} attempt
- * @param {Map<string, any>} attempt_by_id
- * @returns {boolean}
- */
-export function resolvesConflict(attempt, attempt_by_id) {
-  /** @type {Set<string>} */
-  const seen = new Set();
-  let cur = attempt;
-  while (cur && !seen.has(cur.attempt_id)) {
-    if (cur.conflict_resolution === true) {
-      return true;
-    }
-    seen.add(cur.attempt_id);
-    cur =
-      typeof cur.resumed_from === 'string' && cur.resumed_from.length > 0
-        ? attempt_by_id.get(cur.resumed_from) || null
-        : null;
-  }
-  return false;
-}
-
-/**
  * The 완료 레인 토큰 KPI (UI-58y2 §툴바, UI-tq13 §5): 행이 이미 들고 있는
  * usage의 합이라 새 데이터 소스가 없다. 보고된 0과 아예 보고되지 않은 usage는
  * 다른 사실이므로, 아무 행도 보고하지 않았으면 `null`이다.
@@ -3511,6 +3472,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
           ? workspace.revision
           : 0;
     const attempts = objectOf(workspace.attempts);
+    const attempt_summary = objectOf(workspace.attempt_summary);
     // 실패·외부 작업 완료 대화의 인계 거절 사유 (UI-18a5 §3.4). 키가 없는
     // 구서버 스냅샷은 거절이 없는 것으로 읽는다 (fail-quiet).
     for (const [bead_id, refusal] of Object.entries(
@@ -4010,6 +3972,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
       discard_operations,
       observations,
       bead_timelines,
+      attempt_summary,
       provider_hold: objectOf(workspace.provider_hold),
       auto_resume_pending: Array.isArray(workspace.auto_resume_pending)
         ? workspace.auto_resume_pending
@@ -4861,8 +4824,12 @@ export function buildLanes(workspaces, workspaces_state, options) {
         ...(terminal?.exec === 'session' ? { exec: 'session' } : {}),
         // 완료 3줄 행 (§8): 레포 배지가 붙으면 2줄 변형에서 제목이 먼저 잘린다.
         done_layout: 'three_line',
-        usage: sumAttemptUsage(attempts, bead_id, runner_catalog),
-        work_ms: sumAttemptWorkMs(attempts, bead_id),
+        usage: Object.hasOwn(attempt_summary, bead_id)
+          ? attempt_summary[bead_id].usage
+          : sumAttemptUsage(attempts, bead_id, runner_catalog),
+        work_ms: Object.hasOwn(attempt_summary, bead_id)
+          ? attempt_summary[bead_id].work_ms
+          : sumAttemptWorkMs(attempts, bead_id),
         done_at:
           typeof entry.added_at === 'number' ? entry.added_at : undefined,
         done_kind: kind,
@@ -4873,7 +4840,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
         // 완료 종류 배지 + 이 bead에 섞인 head review·repair 시도 (UI-hk74 §7).
         badges: [
           ...(kind && DONE_KIND_LABELS[kind] ? [DONE_KIND_LABELS[kind]] : []),
-          ...reviewSessionAttemptBadges(attempts, bead_id)
+          ...(attempt_summary[bead_id]?.review_badges ??
+            reviewSessionAttemptBadges(attempts, bead_id))
         ]
       });
     }

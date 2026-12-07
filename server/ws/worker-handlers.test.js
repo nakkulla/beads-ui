@@ -33,6 +33,8 @@ import { setConnWorkspace } from './context.js';
 import {
   attemptsWithUsage,
   decorateQueue,
+  detachBeadDetails,
+  handleBeadDetail,
   handleWorkerAttemptRecheckPr,
   handleWorkerAttemptResume,
   handleWorkerAttemptRetryNow,
@@ -1543,3 +1545,52 @@ test.each(['fork', 'fresh'])(
     expect(refresh).not.toHaveBeenCalled();
   }
 );
+
+test('returns a direct historical attempt alongside a paged union and a full usage total', async () => {
+  const runtime = getWorkerRuntime();
+  const archive = Array.from({ length: 25 }, (_, i) => ({
+    attempt_id: `attempt-${i}`,
+    bead_id: 'UI-detail',
+    runner: 'claude',
+    status: 'done',
+    started_at: i,
+    usage: { input_tokens: 2, output_tokens: 1 }
+  }));
+  // The queue store's public read already resolves duplicates in favor of
+  // the current record. Only the worker detail's paging is under test here.
+  archive[0] = {
+    ...archive[0],
+    status: 'failed',
+    usage: { input_tokens: 12, output_tokens: 1 }
+  };
+  vi.spyOn(runtime.queueStore, 'readAttemptsForBead').mockReturnValue(
+    /** @type {any} */ (archive)
+  );
+  const send = vi.fn();
+  const ws = /** @type {any} */ ({ send, readyState: 1, OPEN: 1 });
+
+  try {
+    await handleBeadDetail(ws, {
+      id: 'req-detail',
+      type: 'subscribe-bead-detail',
+      payload: {
+        id: 'detail',
+        root_dir: WS,
+        bead_id: 'UI-detail',
+        attempt_id: 'attempt-0'
+      }
+    });
+
+    const reply = JSON.parse(send.mock.calls.at(-1)?.[0]).payload;
+    expect(reply.attempts.items).toHaveLength(20);
+    expect(
+      reply.attempts.items.some(
+        (/** @type {any} */ row) => row.attempt_id === 'attempt-0'
+      )
+    ).toBe(false);
+    expect(reply.attempt.status).toBe('failed');
+    expect(reply.usage.providers.claude.subtotal).toBe(85);
+  } finally {
+    detachBeadDetails(ws);
+  }
+});

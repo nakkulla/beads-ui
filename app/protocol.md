@@ -181,6 +181,14 @@ A sequence gap or regression clears the client store and resubscribes once for a
 fresh snapshot. Key splitting and assembly are defined in
 [`app/data/keyed-patch.js`](./data/keyed-patch.js).
 
+Both `subscribe-monitor-pipeline` and `subscribe-worker-queue` accept
+`format: "summary"`. With this option, the snapshot and keyed patches carry
+attempt fields used for card state and operations, plus `attempt_summary` keyed
+by bead ID with `{ usage, work_ms, review_badges }`. The server computes these
+totals from the same attempt population as the original snapshot. Historical
+attempt bodies are read through the bead detail channel. Omitting `format` keeps
+the original snapshot and patch format.
+
 Every visible workspace has a `workspaces_state` row:
 `{ root_dir, name, issue_prefix: string|null, auto_advance, auto_merge, slots, revision, runner_catalog }`
 plus, since UI-eey2 §9.4, the repo-panel control fields:
@@ -1623,6 +1631,23 @@ own unless the payload names a validated `root_dir`.
   attachment, and a bead that was never dispatched all reply
   `{ bead_id, events: [], attempts: [] }` rather than an error — the section
   then renders nothing at all, not an empty state.
+- `subscribe-bead-detail` payload: `{ id, root_dir, bead_id, attempt_id? }`. The
+  client supplies a subscription ID and a registered workspace path. The reply
+  is `{ id, root_dir, bead_id, events, attempts, usage, attempt? }`. Both
+  streams are `{ items, cursor }`, newest first, at most 20 rows. `cursor` is
+  `{ at, id }` for the last row when more exist, otherwise `null`. Events sort
+  by `at`, attempts by `started_at`, and both break timestamp ties by descending
+  stable ID. The attempt population is a union by attempt ID with the current
+  queue record taking precedence over the transferred record. `usage` summarizes
+  that whole union. Supplying `attempt_id` likewise reads that union and returns
+  the requested row separately, even if it lies outside the page.
+- `page-bead-detail` payload: `{ id, stream?, cursor?, attempt_id? }`. With
+  `stream: "events"` or `"attempts"` and its cursor, the reply contains that
+  stream's next page. Omitting both returns the first page of both. The server
+  sends `bead-detail-changed` with `{ id, root_dir, bead_id }` when the
+  subscribed bead's data changes so the client can refresh it.
+- `unsubscribe-bead-detail` payload: `{ id }`. Closing the connection or
+  changing its workspace also releases the subscriptions.
 - `get-session-refs` payload: `{ bead_id, root_dir? }` — replies
   `{ bead_id, sessions: SessionRefView[] }` with the same view shape and the
   same projection rules as `session_active[].session_refs` above. `root_dir`
