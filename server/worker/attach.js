@@ -4056,7 +4056,7 @@ export async function retryWorkerBeadNow(workspace_root, bead_id) {
  *
  * @param {string} workspace_root
  * @param {string} attempt_id
- * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string } }} [continuation]
+ * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, hub_account_handoff?: boolean }} [continuation]
  * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>}
  */
 export async function resumeWorkerAttempt(

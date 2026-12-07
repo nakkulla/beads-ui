@@ -349,9 +349,21 @@ const HANDBACK_TITLE =
  * occupies the same slot, carrying its op through to the click handler.
  *
  * @param {any} item
- * @returns {{ attempt_id: string|null, title: string|null, op?: string }|null}
+ * @returns {{ attempt_id: string|null, title: string|null, op?: string, account?: boolean }|null}
  */
 function handoffAction(item) {
+  if (
+    Array.isArray(item.hub_handoff_accounts) &&
+    item.hub_handoff_accounts.length > 0 &&
+    !holdsConversationOutcome(item.interactive_sessions)
+  ) {
+    return {
+      attempt_id: item.attempt_id,
+      title: '다른 Claude 계정을 골라 보존된 작업 공간에서 이어갑니다',
+      op: 'worker-attempt-resume',
+      account: true
+    };
+  }
   const resume = holdsConversationOutcome(item.interactive_sessions)
     ? null
     : projectedAction(item, 'worker-attempt-resume', 'recovery');
@@ -607,7 +619,7 @@ function failureRow(item) {
  * `merge_action`).
  * @param {boolean} [resolve_pending]
  * @param {boolean} [handoff_pending]
- * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
+ * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
  */
 export function tileResolveFields(
   item,
@@ -682,6 +694,7 @@ export function tileResolveFields(
             : handoff.title ||
               '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어갑니다',
           handoff_attempt_id: handoff.attempt_id,
+          ...(handoff.account ? { handoff_account: true } : {}),
           ...(handoff.op ? { handoff_op: handoff.op } : {})
         }
       : {};

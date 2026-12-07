@@ -979,12 +979,14 @@ export function createWorkerView(mount_element, options = {}) {
    * 소유하고, 이 화면은 draft 하나만 들고 있다.
    *
    * @param {string} attempt_id
+   * @param {boolean} [hub_account_handoff]
    */
-  function openProviderResumeDialog(attempt_id) {
+  function openProviderResumeDialog(attempt_id, hub_account_handoff = false) {
     const draft = providerResumeDraft(
       attempt_id,
       currentQueue(),
-      disabledModelsOf(modelVisibilityStore)
+      disabledModelsOf(modelVisibilityStore),
+      hub_account_handoff
     );
     if (!draft) {
       return;
@@ -4216,6 +4218,10 @@ export function createWorkerView(mount_element, options = {}) {
       target?.closest?.('.worker-mini__handoff, .rtile__handoff')
     );
     if (handoffBtn) {
+      if (handoffBtn.hasAttribute('data-handoff-account')) {
+        openProviderResumeDialog(handoffBtn.dataset.attemptId || '', true);
+        return;
+      }
       const tile = /** @type {HTMLElement|null} */ (
         handoffBtn.closest('.rtile')
       );

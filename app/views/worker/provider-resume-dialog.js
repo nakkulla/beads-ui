@@ -24,6 +24,7 @@ import { visibleModelChoices } from '../../utils/model-visibility.js';
  * `codex`는 durable account key다 — 보류가 선 러너의 계정만 고른다.
  * @property {boolean} fresh_current - `true`면 transcript를 잇지 않고 새 세션으로
  * 출발한다.
+ * @property {boolean} [hub_account_handoff] - Account-only continuation of an idle Claude hub.
  */
 
 /**
@@ -162,12 +163,29 @@ function runnerDefaultModel(runner_entry, disabled_models) {
  * @param {Record<string, any>} queue
  * @param {ReadonlyArray<string>|null} [disabled_models] - Server-global disabled
  * model list; `null` shows every model.
+ * @param {boolean} [hub_account_handoff]
  * @returns {ProviderResumeDraft|null} attempt를 못 찾으면 `null` (열지 않는다).
  */
-export function providerResumeDraft(attempt_id, queue, disabled_models = null) {
+export function providerResumeDraft(
+  attempt_id,
+  queue,
+  disabled_models = null,
+  hub_account_handoff = false
+) {
   const attempt = objectOf(objectOf(queue).attempts)[attempt_id];
   if (!attempt) {
     return null;
+  }
+  if (hub_account_handoff) {
+    return {
+      attempt_id,
+      original_runner: 'claude',
+      runner: 'claude',
+      model: attempt.model ?? '',
+      account: '',
+      fresh_current: false,
+      hub_account_handoff: true
+    };
   }
   const catalog = objectOf(objectOf(queue).runner_catalog);
   const runners = objectOf(catalog.runners);
@@ -307,7 +325,21 @@ function runnerHasAccounts(runner) {
  * @returns {{ attempt_id: string, payload: Record<string, unknown> }|null}
  */
 export function providerResumeOverride(draft) {
-  if (!draft || !draft.runner || !draft.model) {
+  if (!draft) {
+    return null;
+  }
+  if (draft.hub_account_handoff) {
+    return draft.account
+      ? {
+          attempt_id: draft.attempt_id,
+          payload: {
+            hub_account_handoff: true,
+            exec_override: { claude_account: draft.account }
+          }
+        }
+      : null;
+  }
+  if (!draft.runner || !draft.model) {
     return null;
   }
   if (runnerNeedsAccount(draft.runner) && !draft.account) {
@@ -353,56 +385,72 @@ export function providerResumeDialogTemplate(
     return '';
   }
   const runners = objectOf(objectOf(objectOf(queue).runner_catalog).runners);
-  const accounts = accountRowsFor(draft.runner, queue);
+  const handoff = draft.hub_account_handoff === true;
+  const eligible = queue.attempts?.[draft.attempt_id]?.hub_handoff_accounts;
+  const accounts = accountRowsFor(draft.runner, queue).filter(
+    (account) =>
+      !handoff || (Array.isArray(eligible) && eligible.includes(account.email))
+  );
+  const account_required = runnerNeedsAccount(draft.runner) && !draft.account;
+  const handoff_account_missing =
+    handoff && !accounts.some((account) => account.email === draft.account);
   const cross_runner = draft.runner !== draft.original_runner;
   /** @param {string} model */
   const isEnabled = (model) =>
     visibleModelChoices([model], disabled_models).length > 0;
   return html`<dialog
     class="op-dialog provider-resume-dialog"
-    aria-label="다른 방법으로 이어하기"
+    aria-label=${handoff ? '워커로 이어가기' : '다른 방법으로 이어하기'}
   >
-    <h2>다른 방법으로 이어하기</h2>
+    <h2>${handoff ? '워커로 이어가기' : '다른 방법으로 이어하기'}</h2>
     <div class="provider-resume-dialog__fields">
-      <label>
-        러너
-        <select
-          class="ui-select ui-select--bare provider-resume-dialog__runner"
-        >
-          ${Object.keys(runners).map(
-            (runner) =>
-              html`<option value=${runner} ?selected=${runner === draft.runner}>
-                ${runner}
-              </option>`
-          )}
-        </select>
-      </label>
-      <label>
-        모델
-        <select class="ui-select ui-select--bare provider-resume-dialog__model">
-          ${Object.entries(runners).map(
-            ([runner, entry]) =>
-              html`<optgroup label=${runner}>
-                ${Object.keys(objectOf(entry?.models))
-                  .filter(
-                    (model) =>
-                      (runner === draft.runner && model === draft.model) ||
-                      isEnabled(model)
-                  )
-                  .map(
-                    (model) =>
-                      html`<option
-                        value=${JSON.stringify([runner, model])}
-                        ?selected=${runner === draft.runner &&
-                        model === draft.model}
-                      >
-                        ${isEnabled(model) ? model : `${model} (비활성)`}
-                      </option>`
-                  )}
-              </optgroup>`
-          )}
-        </select>
-      </label>
+      ${handoff
+        ? ''
+        : html`<label>
+              러너
+              <select
+                class="ui-select ui-select--bare provider-resume-dialog__runner"
+              >
+                ${Object.keys(runners).map(
+                  (runner) =>
+                    html`<option
+                      value=${runner}
+                      ?selected=${runner === draft.runner}
+                    >
+                      ${runner}
+                    </option>`
+                )}
+              </select>
+            </label>
+            <label>
+              모델
+              <select
+                class="ui-select ui-select--bare provider-resume-dialog__model"
+              >
+                ${Object.entries(runners).map(
+                  ([runner, entry]) =>
+                    html`<optgroup label=${runner}>
+                      ${Object.keys(objectOf(entry?.models))
+                        .filter(
+                          (model) =>
+                            (runner === draft.runner &&
+                              model === draft.model) ||
+                            isEnabled(model)
+                        )
+                        .map(
+                          (model) =>
+                            html`<option
+                              value=${JSON.stringify([runner, model])}
+                              ?selected=${runner === draft.runner &&
+                              model === draft.model}
+                            >
+                              ${isEnabled(model) ? model : `${model} (비활성)`}
+                            </option>`
+                        )}
+                    </optgroup>`
+                )}
+              </select>
+            </label>`}
       ${runnerHasAccounts(draft.runner)
         ? html`<label>
             계정
@@ -422,10 +470,9 @@ export function providerResumeDialogTemplate(
                   </option>`
                 : ''}
               ${accounts.map((/** @type {any} */ account) => {
-                const eligibility = providerAccountEligibility(
-                  draft.runner,
-                  account
-                );
+                const eligibility = handoff
+                  ? { eligible: true, reason: '' }
+                  : providerAccountEligibility(draft.runner, account);
                 const value = accountValueOf(draft.runner, account);
                 const label = accountDisplayName(accounts, value, value);
                 return html`<option
@@ -442,14 +489,16 @@ export function providerResumeDialogTemplate(
             </select>
           </label>`
         : ''}
-      <label class="provider-resume-dialog__fresh">
-        <input
-          type="checkbox"
-          class="provider-resume-dialog__fresh-input"
-          .checked=${draft.fresh_current}
-        />
-        새 세션으로
-      </label>
+      ${handoff
+        ? ''
+        : html`<label class="provider-resume-dialog__fresh">
+            <input
+              type="checkbox"
+              class="provider-resume-dialog__fresh-input"
+              .checked=${draft.fresh_current}
+            />
+            새 세션으로
+          </label>`}
     </div>
     ${cross_runner || draft.fresh_current
       ? html`<p class="provider-resume-dialog__notice">
@@ -463,10 +512,12 @@ export function providerResumeDialogTemplate(
       <button
         type="button"
         class="op-btn op-btn--primary provider-resume-dialog__confirm"
-        ?disabled=${runnerNeedsAccount(draft.runner) && !draft.account}
-        title=${runnerNeedsAccount(draft.runner) && !draft.account
+        ?disabled=${account_required || handoff_account_missing}
+        title=${account_required
           ? '계정을 먼저 고르세요'
-          : ''}
+          : handoff_account_missing
+            ? '선택한 계정을 사용할 수 없습니다'
+            : ''}
       >
         이어하기
       </button>

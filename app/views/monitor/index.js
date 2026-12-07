@@ -3480,14 +3480,18 @@ export function createMonitorView(mount_element, options) {
       void retryBeadNow(bead_id, root_dir);
       return;
     }
-    if (cls.contains('rtile__resume-alternate')) {
+    if (
+      cls.contains('rtile__resume-alternate') ||
+      button.hasAttribute('data-handoff-account')
+    ) {
       // 공급자 보류의 두 번째 출구 (UI-jr8v §10). 선택기는 Worker 탭과 같은
       // 모듈이 그리므로, 이 탭이 하는 일은 어느 레포의 attempt인지를 실어 두는
       // 것뿐이다.
       const draft = providerResumeDraft(
         attempt_id,
         queueOf(root_dir),
-        disabledModelsOf(options.modelVisibilityStore)
+        disabledModelsOf(options.modelVisibilityStore),
+        button.hasAttribute('data-handoff-account')
       );
       if (draft) {
         provider_resume = { root_dir, bead_id, draft };

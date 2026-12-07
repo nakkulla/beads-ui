@@ -496,6 +496,7 @@ const DONE_KIND_LABELS = {
  *   user_paused?: boolean,
  *   paused_refusal?: string,
  *   paused_handback?: 'allowed'|'refused',
+ *   hub_handoff_accounts?: string[],
  *   started_at?: number|null,
  *   last_event_at?: number|null,
  *   last_activity?: Record<string, any>|null,
@@ -1068,6 +1069,7 @@ function liveAttemptFields(
     attempt_id: typeof a.attempt_id === 'string' ? a.attempt_id : '',
     run_state,
     last_event_at: typeof a.last_event_at === 'number' ? a.last_event_at : null,
+    hub_handoff_accounts: a.hub_handoff_accounts,
     last_activity:
       a.last_activity && typeof a.last_activity === 'object'
         ? a.last_activity
@@ -4053,6 +4055,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : {}),
         started_at: live.started_at,
         last_event_at: live.last_event_at,
+        ...(live.hub_handoff_accounts
+          ? { hub_handoff_accounts: live.hub_handoff_accounts }
+          : {}),
         last_activity: live.last_activity,
         legs: live.legs,
         runner: live.runner,

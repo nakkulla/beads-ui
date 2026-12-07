@@ -98,6 +98,13 @@ import {
   observeClaudeSubagentEffort as defaultObserveClaudeSubagentEffort
 } from './claude-effort-observer.js';
 import {
+  EARLY_PROVIDER_WAIT,
+  HUB_ACCOUNT_HANDOFF,
+  automaticImplementationHub,
+  canChooseClaudeHubAccount,
+  claudeHubHandoffAccounts
+} from './claude-hub-continuation.js';
+import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
   prepareCodexGuardHome
@@ -1856,7 +1863,7 @@ export function interactiveTurnState(running, attention) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -2323,15 +2330,6 @@ export function createScheduler(deps) {
     return attempt?.runner === 'claude' && automaticImplementationHub(attempt);
   }
 
-  /** @param {any} attempt */
-  function automaticImplementationHub(attempt) {
-    return (
-      attempt?.transport === 'hub' &&
-      attempt.exec !== 'session' &&
-      !attempt.verify_repair &&
-      isOrdinaryImplementationAttempt(attempt)
-    );
-  }
   /** @type {Set<string>} Process-local ownership ends on restart. */
   const launching_children = new Set();
 
@@ -8475,7 +8473,8 @@ export function createScheduler(deps) {
       0,
       200
     );
-    const usage_limit = outage.detail === 'usage_limit';
+    const usage_limit =
+      outage.detail === 'usage_limit' || outage.detail === EARLY_PROVIDER_WAIT;
     const target_kind =
       usage_limit || outage.detail === 'access_disabled'
         ? 'usage_limit'
@@ -8867,6 +8866,7 @@ export function createScheduler(deps) {
    * @param {RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
    * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence] - Defined only for automatic hub exits.
+   * @param {import('./claude-hub-continuation.js').ProviderContinuation} [provider_continuation]
    */
   async function onSessionDone(
     workspace,
@@ -8876,7 +8876,8 @@ export function createScheduler(deps) {
     prior,
     verdict,
     ended_by_pane_closure = false,
-    hub_evidence
+    hub_evidence,
+    provider_continuation
   ) {
     /**
      * The stale park a handed-back child leaves for the redispatch below the
@@ -9036,20 +9037,34 @@ export function createScheduler(deps) {
       if (!verdict.success) {
         if (!verdict.blocked) {
           const failed = deps.store.snapshot(workspace).attempts[attempt_id];
-          const limit =
-            hub_evidence === null && failed?.runner === 'claude'
+          const limit = provider_continuation
+            ? provider_continuation.limit
+            : hub_evidence === null && failed?.runner === 'claude'
               ? hubProviderLimit(verdict.raw)
               : null;
+          const native_outage = provider_continuation
+            ? null
+            : await providerOutageFor(
+                workspace,
+                attempt_id,
+                verdict.raw,
+                false
+              );
           const outage =
-            (await providerOutageFor(
-              workspace,
-              attempt_id,
-              verdict.raw,
-              false
-            )) ??
+            native_outage ??
             (limit && limit !== 'unattributed_leaf'
               ? await resolveRecoveryHold(failed, limit)
-              : null);
+              : provider_continuation && !limit
+                ? {
+                    outage: {
+                      detail: EARLY_PROVIDER_WAIT,
+                      message: 'Claude 유예 경고 뒤 공급자 대기',
+                      scope: /** @type {const} */ ('account'),
+                      resets_at: null
+                    },
+                    account: provider_continuation.account
+                  }
+                : null);
           if (outage) {
             await holdAttempt(workspace, attempt_id, bead_id, prior, outage);
           } else if (limit) {
@@ -11300,6 +11315,7 @@ export function createScheduler(deps) {
    * @param {import('./runner/session.js').RunnerVerdict} verdict
    * @param {boolean} [ended_by_pane_closure]
    * @param {Awaited<ReturnType<typeof readHubEvidence>>} [hub_evidence]
+   * @param {import('./claude-hub-continuation.js').ProviderContinuation} [provider_continuation]
    */
   async function settleSessionLaneVerdict(
     workspace,
@@ -11307,7 +11323,8 @@ export function createScheduler(deps) {
     attempt,
     verdict,
     ended_by_pane_closure = false,
-    hub_evidence
+    hub_evidence,
+    provider_continuation
   ) {
     appendTimeline({
       bead_id: attempt.bead_id,
@@ -11330,7 +11347,8 @@ export function createScheduler(deps) {
         attempt.workflow_mode_prior ?? null,
         verdict,
         ended_by_pane_closure,
-        hub_evidence
+        hub_evidence,
+        provider_continuation
       );
       await reportCompletionSettlement(workspace, attempt_id, verdict);
     } catch (err) {
@@ -12143,7 +12161,11 @@ export function createScheduler(deps) {
         if (discardActive(q, { bead_id: a.bead_id, attempt_id })) {
           continue;
         }
-        if (a.transport === 'hub' || launching_children.has(attempt_id)) {
+        if (
+          a.transport === 'hub' ||
+          launching_children.has(attempt_id) ||
+          interruptedClaudeHubRelaunch(workspace, q, a)
+        ) {
           continue;
         }
         if (isOrphanedLegacyCleanupDiagnosis(attempt_id, a)) {
@@ -15208,6 +15230,13 @@ export function createScheduler(deps) {
     const initialized = readHubRecord(dir, 'runner.json', attempt_id);
     const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    /** @type {import('./claude-hub-continuation.js').HubContinuation|null} */
+    const continuation =
+      ownsClaudeTurn(attempt) &&
+      requested?.evidence?.kind === 'claude_continuation' &&
+      matchesHubBootstrap(requested, owner)
+        ? requested.continuation
+        : null;
     if (
       automatic &&
       exit?.pane_id &&
@@ -15362,6 +15391,7 @@ export function createScheduler(deps) {
         !row &&
         owner.pane_id === attempt.interactive?.pane_id &&
         (turn?.answer ||
+          continuation ||
           (requested?.recovered_pr && matchesHubBootstrap(requested, owner)) ||
           reservation ||
           turn?.background_since != null ||
@@ -15415,6 +15445,42 @@ export function createScheduler(deps) {
     }
     if (automatic && attempt.status === 'running' && !exit && !requested) {
       await observeAutomaticResult(workspace, attempt, row);
+    }
+    if (continuation && attempt.status === 'running' && exit) {
+      if (!matchesHubBootstrap(exit, owner)) {
+        return;
+      }
+      const closed = await closeOwnedHubWindow(workspace, attempt);
+      if (!closed.ok) {
+        if (continuation.kind === 'manual') {
+          recordHubHandoffRefusal(
+            workspace,
+            attempt_id,
+            closed.reason ?? 'hub_window_unconfirmed'
+          );
+        }
+        return;
+      }
+      const queue = deps.store.snapshot(workspace);
+      attempt = queue.attempts[attempt_id];
+      if (
+        attempt?.status !== 'running' ||
+        attempt.hub_close_intent ||
+        attempt.control ||
+        discardActive(queue, attempt) ||
+        latestImplementationAttempt(queue, bead_id) !== attempt
+      ) {
+        return;
+      }
+      if (continuation.kind === 'manual' && !exit.verdict?.blocked) {
+        await finishManualHubHandoff(
+          workspace,
+          attempt,
+          continuation,
+          exit.code
+        );
+        return;
+      }
     }
     if (attempt.status === 'running' && exit) {
       deps.sessionMonitors?.stop(workspace, attempt_id);
@@ -15506,7 +15572,8 @@ export function createScheduler(deps) {
             exit: exit.code
           },
           false,
-          hub_evidence
+          hub_evidence,
+          continuation?.kind === 'provider' ? continuation : undefined
         );
       }
     }
@@ -16044,12 +16111,29 @@ export function createScheduler(deps) {
       return;
     }
     const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
+    const grace = claudeContinuationIdle(workspace, a, row);
     const evidence = await readHubEvidence(workspace, a);
     const live = current();
     if (!live) {
       return;
     }
     if (!evidence) {
+      if (grace?.wait) {
+        const refused = await reserveClaudeHubContinuation(
+          workspace,
+          a,
+          grace,
+          {
+            kind: 'provider',
+            limit: grace.wait.limit,
+            account: activeAccountOf(a)
+          }
+        );
+        if (refused === null) {
+          endIdle(live);
+        }
+        return;
+      }
       const activity_at = idleActivityAt(workspace, live, row);
       if (activity_at == null) {
         endIdle(live);
@@ -16120,6 +16204,520 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Bind a complete, idle Claude turn to the currently listed window and the
+   * bootstrap that can stop it. The transcript cursor covers notes and input
+   * that may not change the pane's attention marker.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  function claudeContinuationIdle(workspace, attempt, row) {
+    if (
+      !ownsClaudeTurn(attempt) ||
+      !attempt.session_id ||
+      row?.session_id !== attempt.session_id ||
+      !idleHubPane(workspace, attempt, row)
+    ) {
+      return null;
+    }
+    const dir = hubAttemptDirectory(workspace, attempt.attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', attempt.attempt_id);
+    const conversation = readHubRecord(
+      dir,
+      'conversation.json',
+      attempt.attempt_id
+    );
+    if (
+      !Number.isFinite(owner?.bootstrap_started_at) ||
+      (conversation && conversation.session_id !== attempt.session_id)
+    ) {
+      return null;
+    }
+    /** @type {{ key: string|null, at: number, wait: NonNullable<ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>>['grace_wait'] }} */
+    const idle = { key: null, at: 0, wait: null };
+    readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
+      idle.key = turn?.idle_key ?? null;
+      idle.at = turn?.activity_at ?? 0;
+      idle.wait = turn?.grace_wait ?? null;
+    });
+    return idle.key ? { ...idle, owner } : null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {NonNullable<ReturnType<typeof claudeContinuationIdle>>} idle
+   * @param {import('./claude-hub-continuation.js').HubContinuation} continuation
+   */
+  async function reserveClaudeHubContinuation(
+    workspace,
+    attempt,
+    idle,
+    continuation
+  ) {
+    const { attempt_id, bead_id } = attempt;
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    if (await readHubEvidence(workspace, attempt)) {
+      return 'result_confirmed';
+    }
+    const manual = continuation.kind === 'manual';
+    const accounts = manual ? await providerSwitchAccounts('claude') : [];
+    const listing = await deps.interactiveLauncher?.listPanesExtended(
+      SESSION_LANE_PANE_MARKER,
+      true
+    );
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    const session =
+      queue.interactive_sessions[bead_id + ':' + SESSION_LANE_KIND];
+    if (
+      !current ||
+      current.status !== 'running' ||
+      current.hub_phase !== 'live' ||
+      current.withdrawn ||
+      current.control ||
+      current.hub_close_intent ||
+      current.session_id !== attempt.session_id ||
+      current.claude_account !== attempt.claude_account ||
+      current.repo !== attempt.repo ||
+      current.target_base !== attempt.target_base ||
+      latestImplementationAttempt(queue, bead_id) !== current ||
+      (session && session.attempt_id !== attempt_id) ||
+      settling.has(attempt_id) ||
+      claimed.has(bead_id) ||
+      launching_children.has(attempt_id) ||
+      discardActive(queue, current) ||
+      ['stop.json', 'exit.json', 'gone.json'].some((file) =>
+        readHubRecord(dir, file, attempt_id)
+      )
+    ) {
+      return 'other_operation';
+    }
+    if (!listing?.ok) {
+      return 'pane_lookup_failed';
+    }
+    const checked = claudeContinuationIdle(
+      workspace,
+      current,
+      sessionLaneWindowRow(listing.rows, current)
+    );
+    if (
+      !checked ||
+      checked.key !== idle.key ||
+      !matchesHubBootstrap(checked.owner, idle.owner)
+    ) {
+      return 'idle_unconfirmed';
+    }
+    if (manual) {
+      if (
+        !canChooseClaudeHubAccount(current) ||
+        checked.at > (current.result_unconfirmed_since ?? 0)
+      ) {
+        return 'idle_unconfirmed';
+      }
+      if (
+        !claudeHubHandoffAccounts(
+          current,
+          accounts,
+          queue.provider_hold.claude
+        ).includes(continuation.account)
+      ) {
+        return 'claude_account_unavailable';
+      }
+      if (
+        !current.repo ||
+        deps.worktree.exists?.(current.repo, bead_id) === false
+      ) {
+        return 'worktree_missing';
+      }
+    } else if (!checked.wait) {
+      return 'idle_unconfirmed';
+    }
+    return reserveHubStop(dir, {
+      ...checked.owner,
+      evidence: { kind: 'claude_continuation' },
+      continuation
+    })
+      ? null
+      : 'other_operation';
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} reason
+   */
+  function recordHubHandoffRefusal(workspace, attempt_id, reason) {
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    const resume_refused = `${HUB_ACCOUNT_HANDOFF}:${reason}`;
+    if (attempt && attempt.resume_refused !== resume_refused) {
+      const saved = deps.store.recordAttemptDiagnostic(workspace, {
+        attempt_id,
+        patch: { resume_refused }
+      });
+      if (saved.ok) {
+        notifyChanged(workspace);
+      }
+    }
+    return { ok: false, reason };
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {NonNullable<Parameters<typeof resumeAttempt>[2]>} input
+   */
+  async function requestManualHubHandoff(workspace, attempt_id, input) {
+    const queue = deps.store.snapshot(workspace);
+    const attempt = queue.attempts[attempt_id];
+    if (!ownsClaudeTurn(attempt)) {
+      return { ok: false, reason: 'not_failed' };
+    }
+    const child = Object.values(queue.attempts).find(
+      (row) => row.resumed_from === attempt_id
+    );
+    if (child) {
+      return { ok: true, attempt_id: child.attempt_id };
+    }
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const requested = readHubRecord(dir, 'stop.json', attempt_id);
+    if (requested) {
+      if (requested.continuation?.kind === 'manual') {
+        if (
+          attempt.status === 'paused' &&
+          attempt.cause === HUB_ACCOUNT_HANDOFF &&
+          attempt.hub_phase === 'closed'
+        ) {
+          return resumeManualHubHandoff(workspace, attempt);
+        }
+        if (
+          !readHubRecord(dir, 'exit.json', attempt_id) &&
+          !readHubRecord(dir, 'gone.json', attempt_id)
+        ) {
+          return { ok: true };
+        }
+        return recordHubHandoffRefusal(
+          workspace,
+          attempt_id,
+          'hub_window_closing'
+        );
+      }
+      return recordHubHandoffRefusal(workspace, attempt_id, 'other_operation');
+    }
+    const account = input.exec_override?.claude_account;
+    if (!canChooseClaudeHubAccount(attempt)) {
+      return recordHubHandoffRefusal(workspace, attempt_id, 'idle_unconfirmed');
+    }
+    if (!account) {
+      return recordHubHandoffRefusal(
+        workspace,
+        attempt_id,
+        'claude_account_unavailable'
+      );
+    }
+    const listing = await deps.interactiveLauncher?.listPanesExtended(
+      SESSION_LANE_PANE_MARKER,
+      true
+    );
+    if (!listing?.ok) {
+      return recordHubHandoffRefusal(
+        workspace,
+        attempt_id,
+        'pane_lookup_failed'
+      );
+    }
+    const idle = claudeContinuationIdle(
+      workspace,
+      attempt,
+      sessionLaneWindowRow(listing.rows, attempt)
+    );
+    if (!idle) {
+      return recordHubHandoffRefusal(workspace, attempt_id, 'idle_unconfirmed');
+    }
+    const refused = await reserveClaudeHubContinuation(
+      workspace,
+      attempt,
+      idle,
+      {
+        kind: 'manual',
+        account,
+        ...(input.instructions ? { instructions: input.instructions } : {})
+      }
+    );
+    if (refused !== null) {
+      return recordHubHandoffRefusal(workspace, attempt_id, refused);
+    }
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        result_unconfirmed_since: null,
+        result_unconfirmed_notified: false,
+        resume_refused: `${HUB_ACCOUNT_HANDOFF}:hub_runner_stopping`
+      }
+    });
+    notifyChanged(workspace);
+    return { ok: true };
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./claude-hub-continuation.js').ManualContinuation} continuation
+   * @param {number|null} exit_code
+   */
+  async function finishManualHubHandoff(
+    workspace,
+    attempt,
+    continuation,
+    exit_code
+  ) {
+    const { attempt_id, bead_id } = attempt;
+    const prior = attempt.workflow_mode_prior ?? null;
+    settling.add(attempt_id);
+    try {
+      deps.sessionMonitors?.stop(workspace, attempt_id);
+      running.delete(attempt_id);
+      if (await settleBaseDrift(workspace, attempt_id)) {
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          'base_landing_detected',
+          { reason: 'base_landing_detected', command: null }
+        );
+        return;
+      }
+      await revertStamps(workspace, attempt_id, { bead_id, prior });
+      await releaseBeadClaim(bead_id, { workspace, attempt_id });
+      removeGuardHook(workspace, attempt_id);
+      const saved = deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          status: 'paused',
+          cause: HUB_ACCOUNT_HANDOFF,
+          finished_at: now(),
+          exit: exit_code,
+          resume_refused: null,
+          result_unconfirmed_since: null,
+          ...usagePatch(workspace, attempt_id)
+        }
+      });
+      if (!saved.ok) {
+        return;
+      }
+      notifyChanged(workspace);
+      await resumeManualHubHandoff(
+        workspace,
+        saved.queue.attempts[attempt_id],
+        continuation
+      );
+    } finally {
+      settling.delete(attempt_id);
+    }
+  }
+
+  /**
+   * Before the launcher reserves command.json, an opening hub has not submitted
+   * a pane request. Once its directory exists, leave it to hub observation.
+   *
+   * @param {string} workspace
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {Attempt|undefined} child
+   */
+  function interruptedClaudeHubRelaunch(workspace, queue, child) {
+    if (
+      !child?.resumed_from ||
+      child.status !== 'running' ||
+      child.runner !== 'claude' ||
+      child.exec === 'session' ||
+      child.withdrawn ||
+      child.control ||
+      child.hub_close_intent ||
+      (child.transport === 'hub'
+        ? child.hub_phase !== 'opening'
+        : child.transport != null || child.started_at != null) ||
+      hasFailureResumeLaunchEvidence(queue, child.attempt_id)
+    ) {
+      return null;
+    }
+    const source = queue.attempts[child.resumed_from];
+    if (
+      !source ||
+      !ownsClaudeTurn(source) ||
+      source.status !== 'paused' ||
+      source.hub_phase !== 'closed' ||
+      source.bead_id !== child.bead_id ||
+      source.repo !== child.repo ||
+      source.withdrawn ||
+      discardActive(queue, source) ||
+      discardActive(queue, child) ||
+      latestImplementationAttempt(queue, child.bead_id) !== child
+    ) {
+      return null;
+    }
+    const dir = hubAttemptDirectory(workspace, source.attempt_id);
+    const request = readHubRecord(dir, 'stop.json', source.attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', source.attempt_id);
+    if (
+      request?.evidence?.kind !== 'claude_continuation' ||
+      !matchesHubBootstrap(request, owner)
+    ) {
+      return null;
+    }
+    /** @type {import('./claude-hub-continuation.js').HubContinuation|undefined} */
+    const handoff = request.continuation;
+    if (
+      !handoff ||
+      (handoff.kind === 'manual'
+        ? source.cause !== HUB_ACCOUNT_HANDOFF ||
+          child.claude_account !== handoff.account
+        : handoff.kind !== 'provider' ||
+          !source.cause?.startsWith('provider_outage:') ||
+          !child.claude_account ||
+          !['provider_outage', 'account_switch'].includes(
+            child.auto_resume_kind ?? ''
+          ))
+    ) {
+      return null;
+    }
+    try {
+      nodeFs.lstatSync(hubAttemptDirectory(workspace, child.attempt_id));
+      return null;
+    } catch (err) {
+      return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT'
+        ? { source, handoff }
+        : null;
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} child
+   * @param {NonNullable<ReturnType<typeof interruptedClaudeHubRelaunch>>} interrupted
+   * @param {import('./tmux-launcher.js').PaneRow[]|null} rows
+   */
+  async function recoverInterruptedClaudeHubRelaunch(
+    workspace,
+    child,
+    interrupted,
+    rows
+  ) {
+    if (
+      process.env.BDUI_LOCAL_WORKER_TRANSPORT !== 'hub' ||
+      !rows ||
+      rows.some(
+        (row) =>
+          row.dead === '0' &&
+          (row.key === child.bead_id || row.attempt_id === child.attempt_id)
+      )
+    ) {
+      return;
+    }
+    const { source, handoff } = interrupted;
+    if (handoff.kind === 'manual') {
+      await resumeManualHubHandoff(
+        workspace,
+        source,
+        handoff,
+        child.attempt_id
+      );
+      return;
+    }
+    const resumed = await resumeAttempt(workspace, source.attempt_id, {
+      relaunch_child_id: child.attempt_id,
+      continuation:
+        child.continuation_choice === 'prior_attempt'
+          ? 'prior_attempt'
+          : 'auto',
+      exec_override: { claude_account: child.claude_account ?? undefined },
+      provider_auto_resume: true,
+      provider_receipt_resume: true,
+      auto_resume_kind:
+        child.auto_resume_kind === 'account_switch'
+          ? 'account_switch'
+          : 'provider_outage',
+      account_switched_from: child.account_switched_from ?? undefined,
+      resume_fallback: child.resume_fallback ?? undefined
+    });
+    if (!resumed.ok) {
+      recordHubHandoffRefusal(
+        workspace,
+        source.attempt_id,
+        resumed.reason ?? 'error'
+      );
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./claude-hub-continuation.js').ManualContinuation} [continuation]
+   * @param {string} [relaunch_child_id]
+   */
+  async function resumeManualHubHandoff(
+    workspace,
+    attempt,
+    continuation,
+    relaunch_child_id
+  ) {
+    const { attempt_id, bead_id } = attempt;
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const request = readHubRecord(dir, 'stop.json', attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    const handoff = continuation ?? request?.continuation;
+    if (handoff?.kind !== 'manual' || !matchesHubBootstrap(request, owner)) {
+      return recordHubHandoffRefusal(
+        workspace,
+        attempt_id,
+        'hub_owner_unconfirmed'
+      );
+    }
+    const accounts = await providerSwitchAccounts('claude');
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    if (
+      current?.status !== 'paused' ||
+      current.cause !== HUB_ACCOUNT_HANDOFF ||
+      current.hub_phase !== 'closed' ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !==
+        (relaunch_child_id ?? attempt_id) ||
+      discardActive(queue, current) ||
+      current.withdrawn
+    ) {
+      return { ok: false, reason: 'other_operation' };
+    }
+    if (
+      !claudeHubHandoffAccounts(
+        current,
+        accounts,
+        queue.provider_hold.claude
+      ).includes(handoff.account)
+    ) {
+      return recordHubHandoffRefusal(
+        workspace,
+        attempt_id,
+        'claude_account_unavailable'
+      );
+    }
+    const resumed = await resumeAttempt(workspace, attempt_id, {
+      hub_account_handoff: true,
+      relaunch_child_id,
+      exec_override: { claude_account: handoff.account },
+      instructions: handoff.instructions
+    });
+    if (!resumed.ok) {
+      return recordHubHandoffRefusal(
+        workspace,
+        attempt_id,
+        resumed.reason ?? 'error'
+      );
+    }
+    return resumed;
+  }
+
+  /**
    * A business outcome is reconstructed solely from the Worker observation
    * accepted by this bootstrap. Runner prose is only a card excerpt.
    *
@@ -16183,11 +16781,11 @@ export function createScheduler(deps) {
     const exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
       readHubRecord(dir, 'gone.json', attempt_id);
+    const request = readHubRecord(dir, 'stop.json', attempt_id);
     if (automatic && exit?.pane_id && !matchesHubBootstrap(exit, owner)) {
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
     if (!exit) {
-      const request = readHubRecord(dir, 'stop.json', attempt_id);
       if (
         !request ||
         (request.evidence && !matchesHubBootstrap(request, owner))
@@ -16199,7 +16797,12 @@ export function createScheduler(deps) {
     if (!readHubRecord(dir, 'release.json', attempt_id)) {
       writeHubRecord(dir, 'release.json', { attempt_id });
     }
-    if (!readHubRecord(dir, 'released.json', attempt_id)) {
+    const released = readHubRecord(dir, 'released.json', attempt_id);
+    if (
+      !released ||
+      (request?.evidence?.kind === 'claude_continuation' &&
+        !matchesHubBootstrap(released, owner))
+    ) {
       const proc =
         Number.isInteger(owner.bootstrap_pid) && owner.bootstrap_started_at
           ? inspectProcess(owner.bootstrap_pid)
@@ -16593,9 +17196,18 @@ export function createScheduler(deps) {
         deps.store.snapshot(workspace).interactive_sessions || {}
       );
     const session_lane_targets = sessionLaneObservationTargets(workspace);
-    const hub_targets = Object.values(
-      deps.store.snapshot(workspace).attempts
-    ).filter(hubWindowPending);
+    const hub_queue = deps.store.snapshot(workspace);
+    const hub_targets = Object.values(hub_queue.attempts).filter(
+      (attempt) =>
+        hubWindowPending(attempt) ||
+        interruptedClaudeHubRelaunch(workspace, hub_queue, attempt) ||
+        (ownsClaudeTurn(attempt) &&
+          attempt.hub_phase === 'closed' &&
+          (attempt.status === 'running' ||
+            (attempt.status === 'paused' &&
+              attempt.cause === HUB_ACCOUNT_HANDOFF &&
+              attempt.resume_refused === null)))
+    );
     const [
       resolve_panes,
       inquiry_panes,
@@ -16613,18 +17225,39 @@ export function createScheduler(deps) {
       launcher.listPanesExtended(SPEC_AUTHORING_PANE_MARKER)
     ]);
     for (const { attempt_id: id } of hub_targets) {
-      const attempt = deps.store.snapshot(workspace).attempts[id];
+      const queue = deps.store.snapshot(workspace);
+      const attempt = queue.attempts[id];
       if (
-        hubWindowPending(attempt) &&
+        attempt &&
         !claimed.has(attempt.bead_id) &&
         !launching_children.has(id) &&
         !settling.has(id)
       ) {
-        await observeHubAttempt(
+        const interrupted = interruptedClaudeHubRelaunch(
           workspace,
-          attempt,
-          session_lane_panes.ok ? session_lane_panes.rows : null
+          queue,
+          attempt
         );
+        if (interrupted) {
+          await recoverInterruptedClaudeHubRelaunch(
+            workspace,
+            attempt,
+            interrupted,
+            session_lane_panes.ok ? session_lane_panes.rows : null
+          );
+        } else if (
+          attempt.status === 'paused' &&
+          attempt.cause === HUB_ACCOUNT_HANDOFF &&
+          attempt.hub_phase === 'closed'
+        ) {
+          await resumeManualHubHandoff(workspace, attempt);
+        } else {
+          await observeHubAttempt(
+            workspace,
+            attempt,
+            session_lane_panes.ok ? session_lane_panes.rows : null
+          );
+        }
       }
     }
     // A partial tmux observation cannot prove either absence or safe recovery.
@@ -23130,7 +23763,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, relaunch_child_id?: string }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -23174,6 +23807,21 @@ export function createScheduler(deps) {
     }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts ? q.attempts[attempt_id] : null;
+    const relaunch_child_id = continuation.relaunch_child_id;
+    if (
+      relaunch_child_id &&
+      interruptedClaudeHubRelaunch(workspace, q, q.attempts[relaunch_child_id])
+        ?.source !== prior
+    ) {
+      return { ok: false, reason: 'continuation_source_stale' };
+    }
+    if (
+      prior?.cause === HUB_ACCOUNT_HANDOFF &&
+      prior.resume_refused === null &&
+      !continuation.hub_account_handoff
+    ) {
+      return { ok: false, reason: 'other_operation' };
+    }
     const self_repair_retry =
       continuation.self_repair_retry === true &&
       !!prior &&
@@ -23306,6 +23954,7 @@ export function createScheduler(deps) {
         a &&
         a.bead_id === bead_id &&
         (a.status === 'running' || hubWindowPending(a)) &&
+        a.attempt_id !== relaunch_child_id &&
         a.attempt_id !== failure_resume?.child_attempt_id
       ) {
         return { ok: false, reason: 'bead_running' };
@@ -23318,6 +23967,7 @@ export function createScheduler(deps) {
       if (
         a &&
         a.resumed_from === attempt_id &&
+        a.attempt_id !== relaunch_child_id &&
         a.attempt_id !== failure_resume?.child_attempt_id
       ) {
         return { ok: false, reason: 'already_resumed' };
@@ -23695,6 +24345,9 @@ export function createScheduler(deps) {
       ...(failure_resume
         ? { failure_resume, attempt_id: failure_resume.child_attempt_id }
         : {}),
+      ...(relaunch_child_id
+        ? { relaunch_child_id, attempt_id: relaunch_child_id }
+        : {}),
       ...(conversation_return
         ? {
             conversation_return: true,
@@ -23717,6 +24370,7 @@ export function createScheduler(deps) {
       auto_resume_origin: continuation.auto_resume_origin,
       exec_override: continuation.exec_override,
       account_switched_from: continuation.account_switched_from,
+      hub_account_handoff: continuation.hub_account_handoff,
       resume_fallback: continuation.resume_fallback,
       bead_snapshot: snap
     });
@@ -23764,6 +24418,11 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function resume(workspace, attempt_id, continuation = {}) {
+    if (continuation.hub_account_handoff === true) {
+      return withInteractiveLock(workspace, () =>
+        requestManualHubHandoff(workspace, attempt_id, continuation)
+      );
+    }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts?.[attempt_id];
     if (!isUserPausedAttempt(prior) && !prior?.cause_detail?.tool_fix_id) {
@@ -24240,6 +24899,8 @@ export function createScheduler(deps) {
         const locked = prior?.continuation_choice === 'prior_attempt';
         const credential_recovery =
           prior?.cause === 'provider_outage:credential';
+        const early_wait_recovery =
+          prior?.cause === `provider_outage:${EARLY_PROVIDER_WAIT}`;
         // A changed-account wait resume keeps the ordinary account provenance
         // (UI-np4t §4.3), so it does not hand its source over as a switch.
         const resume_switched_from =
@@ -24251,7 +24912,9 @@ export function createScheduler(deps) {
           provider_auto_resume: true,
           provider_receipt_resume: true,
           resolve_provider_account:
-            !credential_recovery && pending.account === null,
+            !credential_recovery &&
+            !early_wait_recovery &&
+            pending.account === null,
           auto_resume_kind: resume_kind,
           auto_resume_origin:
             wait || pending.origin === 'live_preempt'
@@ -24273,7 +24936,10 @@ export function createScheduler(deps) {
         let result;
         if (!prior) {
           result = { ok: false, reason: 'attempt_not_found' };
-        } else if (credential_recovery && pending.account === null) {
+        } else if (
+          (credential_recovery || early_wait_recovery) &&
+          pending.account === null
+        ) {
           result = { ok: false, reason: 'prior_session_unavailable' };
         } else if (prior.status === 'waiting' && prior.cause_detail?.recovery) {
           result = { ok: false, reason: 'recovery_wait' };
@@ -25762,7 +26428,8 @@ export function createScheduler(deps) {
       ladder_retry ||
       prior_attempt_choice ||
       recovery_wait ||
-      options.conversation_return === true
+      options.conversation_return === true ||
+      options.hub_account_handoff === true
         ? recordedDispatchSettings(prior)
         : resolveDispatchSettings(
             workspace,
@@ -25794,6 +26461,7 @@ export function createScheduler(deps) {
     const switched_source = base_resolved.account_sources[resume_runner];
     const return_switched_account =
       !credential_recovery &&
+      !options.relaunch_child_id &&
       (options.conversation_return === true || provider_auto_resume) &&
       !ladder_retry &&
       !recovery_wait &&
@@ -26109,9 +26777,13 @@ export function createScheduler(deps) {
     };
     // A credential recovery resumes on the account that was just signed in
     // again, so no threshold may move it elsewhere.
-    const preempt = credential_recovery
-      ? null
-      : await applyPreemptSwitch(workspace, runner_name, launch_target);
+    const preempt =
+      credential_recovery ||
+      options.relaunch_child_id ||
+      options.hub_account_handoff === true ||
+      prior.cause === `provider_outage:${EARLY_PROVIDER_WAIT}`
+        ? null
+        : await applyPreemptSwitch(workspace, runner_name, launch_target);
     resolved.account_sources = launch_target.account_sources;
     if (options.capture_restore === false) {
       return {
@@ -26308,7 +26980,11 @@ export function createScheduler(deps) {
     if (!continuation.ok) {
       return continuation;
     }
-    if (options.credential_account !== undefined) {
+    if (
+      options.credential_account !== undefined ||
+      options.relaunch_child_id ||
+      options.hub_account_handoff === true
+    ) {
       const gate = await providerDispatchHeld(
         workspace,
         continuation.runner_name,
@@ -26638,8 +27314,32 @@ export function createScheduler(deps) {
       }
     }
     continuation.expected_revision = revalidated.expected_revision;
-    const prior_wf =
-      typeof bead_snapshot.workflow_mode === 'string'
+    const q = deps.store.snapshot(workspace);
+    const recovery_child = options.relaunch_child_id
+      ? q.attempts[new_attempt_id]
+      : null;
+    if (
+      options.relaunch_child_id &&
+      (!recovery_child ||
+        q.revision !== continuation.expected_revision ||
+        interruptedClaudeHubRelaunch(workspace, q, recovery_child)?.source
+          .attempt_id !== attempt_id ||
+        session_lane ||
+        recovery_child.dispatch_route !== (bead_snapshot.route ?? null) ||
+        recovery_child.serial_lane_id !== final_lane_id ||
+        recovery_child.runner !== runner_name ||
+        recovery_child.model !== launch_model ||
+        recovery_child.effort !== launch_effort ||
+        recovery_child.speed !== launch_speed ||
+        recovery_child.claude_account !== accounts.claude ||
+        recovery_child.continuation_mode !== continuation_mode)
+    ) {
+      serial_lease.release();
+      return { ok: false, reason: 'continuation_settings_changed' };
+    }
+    const prior_wf = recovery_child
+      ? recovery_child.workflow_mode_prior
+      : typeof bead_snapshot.workflow_mode === 'string'
         ? bead_snapshot.workflow_mode
         : null;
     const prior_wf_source =
@@ -26727,15 +27427,25 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'guard_hook_install_failed' };
       }
       if (
-        !prerecordRelaunchAttempt(
-          workspace,
-          prior,
-          relaunch_attempt,
-          options.completion_resume === true,
-          options.resolution_wait ?? null,
-          continuation.expected_revision,
-          failure_resume ? attempt_id : undefined
-        )
+        recovery_child
+          ? recovery_child.transport === 'hub' &&
+            !deps.store.updateAttempt(workspace, {
+              attempt_id: new_attempt_id,
+              patch: {
+                transport: undefined,
+                hub_phase: undefined,
+                started_at: null
+              }
+            }).ok
+          : !prerecordRelaunchAttempt(
+              workspace,
+              prior,
+              relaunch_attempt,
+              options.completion_resume === true,
+              options.resolution_wait ?? null,
+              continuation.expected_revision,
+              failure_resume ? attempt_id : undefined
+            )
       ) {
         serial_lease.release();
         removeGuardHook(workspace, new_attempt_id);
@@ -26955,11 +27665,13 @@ export function createScheduler(deps) {
       effort: launch_effort,
       speed: launch_speed,
       accounts,
-      account_sources,
+      account_sources: recovery_child?.account_sources ?? account_sources,
       preempt: continuation.preempt,
       agy_credential_generation: agy_generation,
       prior_wf,
-      stamped_keys,
+      stamped_keys: recovery_child
+        ? (recovery_child.exec_stamped_keys ?? [])
+        : stamped_keys,
       wt_path,
       attempt_facts: relaunch_facts,
       hygiene: bead_snapshot.hygiene === true,
