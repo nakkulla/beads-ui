@@ -51,6 +51,7 @@ import {
   fieldFiltersTemplate,
   labelOptionsOf
 } from '../worker/candidate-tools.js';
+import { createCardHistory } from '../worker/card-history.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import {
   resolveLaunchText,
@@ -407,6 +408,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
 
 /**
  * @typedef {Object} MonitorViewOptions
+ * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(id: string) => void} gotoIssue
  * @property {{ get: () => Array<Record<string, any>>|null, getWorkspacesState?: () => Array<Record<string, any>>, subscribe?: (fn: () => void) => () => void }} [pipelineStore]
  * @property {any} [execPresetStore]
@@ -575,6 +577,8 @@ export function createMonitorView(mount_element, options) {
 
   /** @type {string|null} */
   let open_failure_detail = null;
+  let failure_root = '';
+  const card_history = createCardHistory(options.beadDetailStore, doRender);
   /**
    * 열려 있는 `⋯ 다른 방법으로` 복구 선택기 (UI-jr8v §10). 모니터는 여러 레포를
    * 한 화면에 모으므로 draft만으로는 어느 큐에 보낼지 알 수 없다 — 카드의
@@ -2256,7 +2260,9 @@ export function createMonitorView(mount_element, options) {
             runningTile(
               runningTileInput(item, {
                 chip_popover: popoverOf(item),
-                open_failure_detail,
+                open_failure_detail:
+                  item.root_dir === failure_root ? open_failure_detail : null,
+                card_history,
                 resolve_pending: resolve_pending.has(
                   pendingKey(item.root_dir, item.id)
                 ),
@@ -2612,7 +2618,10 @@ export function createMonitorView(mount_element, options) {
         runnable: entry.runnable,
         session_active: entry.session_active,
         external_waits: entry.external_waits,
-        bead_overlay: entry.bead_overlay
+        bead_overlay: entry.bead_overlay,
+        ...(Object.hasOwn(entry, 'attempt_summary')
+          ? { attempts: entry.attempts, attempt_summary: entry.attempt_summary }
+          : {})
       };
     });
   }
@@ -2739,6 +2748,13 @@ export function createMonitorView(mount_element, options) {
     const now = nowFn();
     setChipPresetContext(chipPresetContext());
     lanes = projectLanes();
+    card_history.sync(
+      lanes.running.find(
+        (item) =>
+          item.attempt_id === open_failure_detail &&
+          item.root_dir === failure_root
+      )
+    );
     // 열린 타임라인은 새 투영에서 다시 도출한다 — 닫은 기록이나 끝난 정리가
     // 다시 열지 않고도 사라져야 한다 (접힘 상태는 서랍이 지킨다).
     if (repo_ops_root !== null && repo_ops_drawer.isOpen()) {
@@ -3335,8 +3351,15 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('rtile__failure-badge')) {
+      const row = button.closest('.rtile');
+      const detail_root = row?.getAttribute('data-root-dir') || root_dir || '';
+      const detail_attempt =
+        button.getAttribute('data-attempt-id') || attempt_id;
       open_failure_detail =
-        open_failure_detail === attempt_id ? null : attempt_id;
+        failure_root === detail_root && open_failure_detail === detail_attempt
+          ? null
+          : detail_attempt;
+      failure_root = detail_root;
       doRender();
       return;
     }
@@ -4252,7 +4275,13 @@ export function createMonitorView(mount_element, options) {
       }
       doRender();
     },
+    closeCardHistory() {
+      card_history.close();
+      open_failure_detail = null;
+    },
     pause() {
+      card_history.close();
+      open_failure_detail = null;
       stopTick();
     },
     /**
@@ -4265,6 +4294,7 @@ export function createMonitorView(mount_element, options) {
       openRepoOpsDrawer(root_dir);
     },
     clear() {
+      card_history.close();
       stopTick();
       lane_drag.detach();
       if (unsubscribe_pipeline) {

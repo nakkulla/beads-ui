@@ -16,6 +16,21 @@ vi.mock('./ws.js', () => {
      */
     async send(type, payload) {
       sent.push([String(type), payload]);
+      if (type === 'list-workspaces') {
+        return {
+          workspaces: [{ path: '/repo', database: '/repo/.beads/db' }],
+          current: { root_dir: '/repo', db_path: '/repo/.beads/db' },
+          hidden: []
+        };
+      }
+      if (type === 'subscribe-bead-detail') {
+        return {
+          ...payload,
+          events: { items: [], cursor: null },
+          attempts: { items: [], cursor: null },
+          usage: null
+        };
+      }
       return null;
     },
     /**
@@ -86,6 +101,14 @@ describe('worker → shared detail overlay', () => {
       document.getElementById('detail-panel')
     );
     expect(detail.hidden).toBe(true);
+    expect(
+      client
+        ._sent()
+        .filter(
+          (/** @type {[string, any]} */ [type]) =>
+            type === 'subscribe-bead-detail'
+        )
+    ).toEqual([]);
 
     mini.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
@@ -94,5 +117,9 @@ describe('worker → shared detail overlay', () => {
     // parent selection and zeroes `selected_id`.
     expect(detail.hidden).toBe(false);
     expect(window.location.hash).toBe('#/worker');
+    expect(client._sent()).toContainEqual([
+      'subscribe-bead-detail',
+      expect.objectContaining({ root_dir: '/repo', bead_id: 'W1' })
+    ]);
   });
 });

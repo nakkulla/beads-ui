@@ -18,10 +18,6 @@
  * @import { KvGetResult } from '../bd.js'
  */
 import path from 'node:path';
-import {
-  canonicalJson,
-  splitMonitorPipeline
-} from '../../app/data/keyed-patch.js';
 import { makeOk } from '../../app/protocol.js';
 import {
   activeBeadIds,
@@ -62,7 +58,7 @@ import {
   sessionExcludedBeadIds,
   sessionOwnershipOf
 } from './lane-membership.js';
-import { pushKeyed } from './push-patch.js';
+import { pushQueueFrames } from './push-patch.js';
 import {
   decorateQueue,
   fanout,
@@ -1190,14 +1186,7 @@ function pushNow() {
     workspaces_state: safeWorkspacesState()
   };
   try {
-    const values = splitMonitorPipeline(body);
-    const canonical = new Map(
-      [...values].map(([key, value]) => [key, canonicalJson(value)])
-    );
-    const keyed = { values, canonical };
-    for (const sub of SUBSCRIBERS) {
-      pushKeyed(sub, 'monitor-pipeline', body, keyed);
-    }
+    pushQueueFrames(SUBSCRIBERS, 'monitor-pipeline', body);
   } catch (err) {
     log('monitor: pipeline split failed: %o', err);
   }
@@ -1697,7 +1686,11 @@ export function handleSubscribeMonitorPipeline(ws, req) {
       SUBSCRIBERS.delete(sub);
     }
   }
-  const sub = { ws, client_id };
+  const sub = {
+    ws,
+    client_id,
+    summary: /** @type {any} */ (req.payload)?.format === 'summary'
+  };
   SUBSCRIBERS.add(sub);
   ensureRefreshWired();
   ensureDriverStarted();
@@ -1719,11 +1712,7 @@ export function handleSubscribeMonitorPipeline(ws, req) {
       workspaces,
       workspaces_state: safeWorkspacesState(options)
     };
-    const values = splitMonitorPipeline(body);
-    const canonical = new Map(
-      [...values].map(([key, value]) => [key, canonicalJson(value)])
-    );
-    pushKeyed(sub, 'monitor-pipeline', body, { values, canonical });
+    pushQueueFrames([sub], 'monitor-pipeline', body);
   } catch (err) {
     log('monitor: initial pipeline split failed: %o', err);
   }

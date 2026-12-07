@@ -10,6 +10,7 @@ import {
   createAutomationScheduleStore,
   isAutomationScheduleSnapshot
 } from './data/automation-schedule-store.js';
+import { createBeadDetailStore } from './data/bead-detail-store.js';
 import { closedRangeSince, normalizeDoneRange } from './data/closed-range.js';
 import {
   createCodexCreditStore,
@@ -371,6 +372,10 @@ export function bootstrap(root_element) {
     );
     const subscriptions = createSubscriptionStore(tracked_send);
     const sub_issue_stores = createSubscriptionIssueStores();
+    const bead_detail_store = createBeadDetailStore((type, payload) =>
+      tracked_send(/** @type {MessageType} */ (type), payload)
+    );
+    client.on('bead-detail-changed', bead_detail_store.invalidate);
     const worker_queue_store = createWorkerQueueStore();
     const monitor_pipeline_store = createMonitorPipelineStore();
     const display_policy_store = createDisplayPolicyStore();
@@ -938,6 +943,7 @@ export function bootstrap(root_element) {
         });
       worker_queue_unsub = unsubscribe;
       void tracked_send('subscribe-worker-queue', {
+        format: 'summary',
         id: WORKER_QUEUE_CLIENT_ID
       }).catch((err) => {
         log('subscribe-worker-queue failed: %o', err);
@@ -1012,6 +1018,7 @@ export function bootstrap(root_element) {
       monitor_pipeline_unsub = unsubscribe;
       monitor_pipeline_passive = passive;
       void tracked_send('subscribe-monitor-pipeline', {
+        format: 'summary',
         id: MONITOR_PIPELINE_CLIENT_ID,
         ...(passive ? { passive: true } : {})
       }).catch((err) => {
@@ -1320,6 +1327,7 @@ export function bootstrap(root_element) {
       ensureWorkerQueueChannel(
         state.view === 'worker' || Boolean(state.selected_id)
       );
+      bead_detail_store.reconnect();
     }
 
     // --- Workspace management ---
@@ -1378,6 +1386,10 @@ export function bootstrap(root_element) {
           result?.workspace?.root_dir === workspace_path &&
           typeof result.workspace.db_path === 'string'
         ) {
+          if (store.getState().workspace.current?.path !== workspace_path) {
+            worker_view.closeCardHistory();
+            monitor_view.closeCardHistory();
+          }
           store.setState({
             workspace: {
               current: {
@@ -1595,6 +1607,10 @@ export function bootstrap(root_element) {
     client.on('workspace-changed', (payload) => {
       log('workspace-changed event: %o', payload);
       if (payload && payload.root_dir) {
+        if (store.getState().workspace.current?.path !== payload.root_dir) {
+          worker_view.closeCardHistory();
+          monitor_view.closeCardHistory();
+        }
         store.setState({
           workspace: {
             current: {
@@ -1912,6 +1928,7 @@ export function bootstrap(root_element) {
     // sets the selection directly instead of routing, so the hash stays put; a
     // Worker `?issue=` deep link opens the same overlay (UI-p7s2 §7.1).
     const worker_view = createWorkerView(worker_root, {
+      beadDetailStore: bead_detail_store,
       transport,
       issueStores: sub_issue_stores,
       queueStore: worker_queue_store,
@@ -1942,6 +1959,7 @@ export function bootstrap(root_element) {
     // the workspace its card belongs to. A card from another repo switches the
     // workspace through the picker's own path before opening the issue.
     const monitor_view = createMonitorView(monitor_root, {
+      beadDetailStore: bead_detail_store,
       openRepoSettings: (root_dir) =>
         settings_dialog.open(undefined, { scope: 'repo', root_dir }),
       closeRepoSettings: () => settings_dialog.close(),
@@ -1995,6 +2013,7 @@ export function bootstrap(root_element) {
     const detail_panel = createDetailPanel(detail_mount, {
       issueStores: sub_issue_stores,
       transport,
+      beadDetailStore: bead_detail_store,
       queueStore: worker_queue_store,
       pipelineStore: monitor_pipeline_store,
       execPresetStore: exec_preset_store,

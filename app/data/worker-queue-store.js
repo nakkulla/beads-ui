@@ -121,6 +121,13 @@ export function createWorkerQueueStore() {
         root_dir: keyed.get('root_dir') || '',
         queue: q
       });
+      if (keyed.has('queue/attempt_summary')) {
+        for (const key of overlay.keys()) {
+          if (key.startsWith('attempts/') || key === 'queue/attempt_summary') {
+            overlay.delete(key);
+          }
+        }
+      }
       adopt(new Map([...keyed, ...overlay]));
     },
     /** @param {import('./keyed-patch.js').KeyedPatch & { seq: number }} patch */

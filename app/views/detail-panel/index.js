@@ -138,6 +138,7 @@ const PRIORITY_OPTIONS = [0, 1, 2, 3, 4];
 /**
  * @typedef {Object} DetailPanelOptions
  * @property {{ snapshotFor?: (client_id: string) => any[], subscribe?: (fn: (client_id: string) => void) => () => void }} [issueStores]
+ * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(type: string, payload: unknown) => Promise<unknown>} [transport]
  * @property {{ get: () => any, set?: (queue: any, root_dir?: string) => void, subscribe?: (fn: () => void) => () => void }} [queueStore] - Client worker-queue store (source of a bead's attempts).
  * @property {{ get: () => Array<Record<string, any>>|null, subscribe?: (fn: () => void) => () => void }} [pipelineStore] - Current Monitor projection, including external waits.
@@ -689,6 +690,8 @@ export function createDetailPanel(mount_element, options) {
   let worker_timeline_loaded_for = null;
   // Guards a late reply from an issue (or workspace) the reader has already left.
   let worker_timeline_request_seq = 0;
+  /** @type {ReturnType<NonNullable<DetailPanelOptions['beadDetailStore']>['subscribe']>|null} */
+  let bead_detail = null;
 
   /**
    * Workspace + bead, for the same reason the prompt cache carries both: the
@@ -704,6 +707,8 @@ export function createDetailPanel(mount_element, options) {
   }
 
   function resetWorkerTimeline() {
+    bead_detail?.close();
+    bead_detail = null;
     worker_timeline = [];
     worker_attempts = [];
     worker_timeline_shown = WORKER_TIMELINE_PAGE;
@@ -755,6 +760,26 @@ export function createDetailPanel(mount_element, options) {
     if (worker_timeline_loaded_for === key) {
       return;
     }
+    if (options.beadDetailStore) {
+      resetWorkerTimeline();
+      const root_dir = options.getWorkspacePath?.();
+      if (root_dir) {
+        worker_timeline_loaded_for = key;
+        bead_detail = options.beadDetailStore.subscribe(
+          { root_dir, bead_id: current_id },
+          () => {
+            const detail = bead_detail?.get();
+            if (detail) {
+              worker_timeline = detail.events.items;
+              worker_timeline_shown = worker_timeline.length;
+              worker_attempts = detail.attempts.items;
+              doRender();
+            }
+          }
+        );
+      }
+      return;
+    }
     // The previous key's lines belong to another bead; they go before the new
     // reply lands, not after.
     worker_timeline = [];
@@ -799,6 +824,9 @@ export function createDetailPanel(mount_element, options) {
       if (a && typeof a === 'object' && a.bead_id === current_id) {
         merged[String(a.attempt_id)] = a;
       }
+    }
+    if (options.beadDetailStore) {
+      return merged;
     }
     const q = queueStore ? queueStore.get() : null;
     for (const a of q && q.attempts ? Object.values(q.attempts) : []) {
@@ -878,6 +906,9 @@ export function createDetailPanel(mount_element, options) {
     if (!current_id) {
       return null;
     }
+    if (options.beadDetailStore) {
+      return bead_detail?.get().usage ?? null;
+    }
     return sumAttemptUsage(
       attemptRecordsForBead(),
       current_id,
@@ -911,7 +942,7 @@ export function createDetailPanel(mount_element, options) {
    */
   function openTranscript(attempt_id) {
     const q = queueStore ? queueStore.get() : null;
-    const a = q && q.attempts ? q.attempts[attempt_id] : null;
+    const a = attemptRecordsForBead()[attempt_id] || q?.attempts?.[attempt_id];
     transcript_drawer.open({
       attempt_id,
       meta: a
@@ -932,7 +963,8 @@ export function createDetailPanel(mount_element, options) {
    */
   function openDelegationTranscript(attempt_id, launch_id) {
     const q = queueStore ? queueStore.get() : null;
-    const attempt = q && q.attempts ? q.attempts[attempt_id] : null;
+    const attempt =
+      attemptRecordsForBead()[attempt_id] || q?.attempts?.[attempt_id];
     /** @type {Array<Record<string, any>>} */
     const sessions =
       attempt && Array.isArray(attempt.delegation_sessions)
@@ -991,7 +1023,10 @@ export function createDetailPanel(mount_element, options) {
       const q = queueStore ? queueStore.get() : null;
       return q && typeof q.revision === 'number' ? q.revision : 0;
     };
-    const attempt = queueStore?.get()?.attempts?.[attempt_id] || null;
+    const attempt =
+      attemptRecordsForBead()[attempt_id] ||
+      queueStore?.get()?.attempts?.[attempt_id] ||
+      null;
     await runResumeFlow({
       context: {
         bead_id: attempt?.bead_id || current_id || '',
@@ -3648,10 +3683,39 @@ export function createDetailPanel(mount_element, options) {
             },
             session_refs
           )}
+          ${bead_detail?.get().attempts.cursor
+            ? html`<button
+                type="button"
+                class="op-btn"
+                ?disabled=${bead_detail.get().loading}
+                @click=${() => bead_detail?.more('attempts')}
+              >
+                세션 이력 더 보기
+              </button>`
+            : ''}
           ${workerTimelineTemplate(
             { events: worker_timeline, shown: worker_timeline_shown },
             { onMore: revealMoreWorkerTimeline }
           )}
+          ${bead_detail?.get().events.cursor
+            ? html`<button
+                type="button"
+                class="op-btn"
+                ?disabled=${bead_detail.get().loading}
+                @click=${() => bead_detail?.more('events')}
+              >
+                Worker 이력 더 보기
+              </button>`
+            : ''}
+          ${bead_detail?.get().failed
+            ? html`<button
+                type="button"
+                class="op-btn"
+                @click=${() => bead_detail?.retry()}
+              >
+                이력 조회 재시도
+              </button>`
+            : ''}
         </div>
       </div>
     `;

@@ -1394,3 +1394,26 @@ export function sumAttemptUsage(attempts, bead_id, catalog = null) {
   }
   return { providers: projected_providers, roles: projected_roles };
 }
+
+/**
+ * Retain provider totals and the parent rollup used by the usage badges.
+ *
+ * @param {UsageProjection|null} usage
+ * @returns {UsageProjection|null}
+ */
+export function summarizeUsage(usage) {
+  if (!usage) {
+    return null;
+  }
+  const parent = usage.roles.orchestrator;
+  if (!parent) {
+    return { ...usage, roles: {} };
+  }
+  const orchestrator = Object.fromEntries(
+    Object.entries(parent).map(([provider, summary]) => [
+      provider,
+      { ...summary, legs: [] }
+    ])
+  );
+  return { ...usage, roles: { orchestrator } };
+}

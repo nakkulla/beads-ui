@@ -289,6 +289,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} FailureTile
+ * @property {import('lit-html').TemplateResult|''} [history_content]
  * @property {boolean} [attempt_failure_resume_pending] - The Worker reserved a recorded-session continuation.
  * @property {boolean} [hub_stop_missing]
  * @property {string} [recovery_launches]
@@ -756,6 +757,7 @@ function failurePopoverTemplate(failure, now) {
           이미 base에 착지됨 — ${popover_resume_label}로 배포·정리를 재개
         </p>`
       : ''}
+    ${failure.history_content ?? ''}
   </div>`;
 }
 
@@ -1221,6 +1223,7 @@ function failureDetailTemplate(failure, material, now) {
           : ''}${legendLinkTemplate(next.anchor)}
       </div>
     </details>
+    ${failure.history_content ?? ''}
   </div>`;
 }
 
@@ -2464,10 +2467,12 @@ export function drawsRunningTile(item) {
  * reads nothing else, so a hand-picked key list can no longer drift.
  *
  * @param {any} item - A lane-model running item.
- * @param {{ chip_popover?: RunningTile['chip_popover'], dependency_chips?: RunningTile['dependency_chips'], open_failure_detail?: string|null, resolve_pending?: boolean, handoff_pending?: boolean }} [view]
+ * @param {{ chip_popover?: RunningTile['chip_popover'], dependency_chips?: RunningTile['dependency_chips'], open_failure_detail?: string|null, card_history?: ReturnType<typeof import('./card-history.js').createCardHistory>, resolve_pending?: boolean, handoff_pending?: boolean }} [view]
  * @returns {RunningTile}
  */
 export function runningTileInput(item, view = {}) {
+  const expanded = view.open_failure_detail === item.attempt_id;
+  const attempt = expanded ? view.card_history?.get() : null;
   return /** @type {any} */ ({
     ...item,
     bead_id: item.id,
@@ -2492,7 +2497,11 @@ export function runningTileInput(item, view = {}) {
     failure: item.failure
       ? {
           ...item.failure,
-          open: view.open_failure_detail === item.attempt_id
+          ...(attempt?.cause_detail
+            ? { cause_detail: attempt.cause_detail }
+            : {}),
+          open: expanded,
+          history_content: expanded ? view.card_history?.template() : undefined
         }
       : null,
     ...tileResolveFields(
