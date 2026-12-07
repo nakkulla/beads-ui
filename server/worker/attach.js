@@ -3999,6 +3999,19 @@ export async function pauseWorkerAttempt(workspace_root, attempt_id, options) {
 }
 
 /**
+ * @param {string} workspace_root
+ * @param {string} attempt_id
+ * @returns {Promise<import('../../app/protocol.js').WorkerAttemptPrRecheckResult>}
+ */
+export async function recheckWorkerAttemptPr(workspace_root, attempt_id) {
+  const key = keyFor(workspace_root);
+  const att = ATTACHMENTS.get(key);
+  return att
+    ? att.scheduler.recheckAttemptPr(key, attempt_id)
+    : { status: 'out_of_scope', reason: 'no_attachment' };
+}
+
+/**
  * Withdraw an attempt with ✕ (Worker에서 내리기, 2026-10-01 stall-reconcile
  * D7), IF an attachment is registered. Inert (`no_attachment`) without one.
  *

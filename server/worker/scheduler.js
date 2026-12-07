@@ -164,6 +164,7 @@ import {
   hubWindowPending,
   matchesHubBootstrap,
   readHubRecord,
+  reserveHubStop,
   writeHubRecord
 } from './hub-attempt.js';
 import { initialDelivery, sameDeliveryTarget } from './hub-delivery.js';
@@ -197,6 +198,7 @@ import {
   hasFailureResumeLaunchEvidence,
   heldSerialLaneOf,
   holdsHandoffReservation,
+  laneHoldFacts,
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -1843,6 +1845,7 @@ export function interactiveTurnState(running, attention) {
  *   resolveSessionAccounts: import('./session-launch-accounts.js').ResolveSessionAccounts,
  *   tick: (workspace: string) => Promise<void>,
  *   recheckExecAccount: (workspace: string, bead_id: string) => Promise<void>,
+ *   recheckAttemptPr: (workspace: string, attempt_id: string) => Promise<import('../../app/protocol.js').WorkerAttemptPrRecheckResult>,
  *   disposeStaleResidue: (workspace: string, bead_id: string, observation: WorktreeObservation, resume_attempt: Attempt|null, cut_base: string) => Promise<any>,
  *   stop: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
@@ -15359,6 +15362,7 @@ export function createScheduler(deps) {
         !row &&
         owner.pane_id === attempt.interactive?.pane_id &&
         (turn?.answer ||
+          (requested?.recovered_pr && matchesHubBootstrap(requested, owner)) ||
           reservation ||
           turn?.background_since != null ||
           attempt.background_wait_since != null) &&
@@ -15394,7 +15398,9 @@ export function createScheduler(deps) {
           return;
         }
       }
-      provider_error = turn?.provider_error;
+      provider_error = requested?.recovered_pr
+        ? turn?.resumed?.provider_error
+        : turn?.provider_error;
       const since = turn
         ? turn.background_since
         : (attempt.background_wait_since ?? null);
@@ -15593,8 +15599,9 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {Attempt} attempt
+   * @param {boolean} [recorded_only]
    */
-  async function readHubEvidence(workspace, attempt) {
+  async function readHubEvidence(workspace, attempt, recorded_only = false) {
     const { attempt_id, bead_id, target_base, repo } = attempt;
     if (!target_base || !repo || !deps.bd.readIssue) {
       return null;
@@ -15602,6 +15609,15 @@ export function createScheduler(deps) {
     try {
       const issue = await deps.bd.readIssue(bead_id);
       if (issue?.id !== bead_id || !issue.status) {
+        return null;
+      }
+      const recorded_pr = issue.metadata?.pr_url;
+      if (
+        recorded_only &&
+        (issue.status !== 'resolved' ||
+          typeof recorded_pr !== 'string' ||
+          !recorded_pr.trim())
+      ) {
         return null;
       }
       if (
@@ -15682,24 +15698,28 @@ export function createScheduler(deps) {
         bead_id,
         target_base,
         pushes: pushes?.ok ? pushes.entries : [],
+        ...(recorded_only ? { recorded_pr } : {}),
         ...context
       });
-      return pr ? { kind: 'pr', identity: pr, target: pins.foreign } : null;
+      return pr &&
+        (!recorded_only || pr.slice(0, pr.lastIndexOf('@')) === recorded_pr)
+        ? { kind: 'pr', identity: pr, target: pins.foreign }
+        : null;
     } catch (err) {
+      if (recorded_only) {
+        throw err;
+      }
       log('hub result observation failed for %s: %o', attempt_id, err);
       return null;
     }
   }
 
   /**
-   * Raw pane markers can be empty at startup and between tool calls. Only
-   * positive end-of-turn observations start the idle clock.
-   *
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
    */
-  function idleActivityAt(workspace, attempt, row) {
+  function idleHubPane(workspace, attempt, row) {
     const id = attempt.attempt_id;
     const dir = hubAttemptDirectory(workspace, id);
     const owner = readHubRecord(dir, 'owner.json', id);
@@ -15717,22 +15737,36 @@ export function createScheduler(deps) {
       row.running_known === false ||
       row.agent_attention === 'limit'
     ) {
-      return null;
+      return false;
     }
-    const marked = ['done', 'stopped', 'answer', 'question', 'plan'].includes(
-      row.agent_attention
-    );
     const delegated =
       delegation_tail_states.get(id)?.sessions.values() ??
       attempt.delegation_sessions;
     const children =
       deps.workerSessionObservations?.get(workspace, id)?.codex_children ??
       attempt.codex_children;
-    if (
-      [...delegated, ...children].some((child) => child.status === 'running')
-    ) {
+    return ![...delegated, ...children].some(
+      (child) => child.status === 'running'
+    );
+  }
+
+  /**
+   * Raw pane markers can be empty at startup and between tool calls. Only
+   * positive end-of-turn observations start the idle clock.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  function idleActivityAt(workspace, attempt, row) {
+    if (!row || !idleHubPane(workspace, attempt, row)) {
       return null;
     }
+    const id = attempt.attempt_id;
+    const dir = hubAttemptDirectory(workspace, id);
+    const marked = ['done', 'stopped', 'answer', 'question', 'plan'].includes(
+      row.agent_attention
+    );
     if (!ownsClaudeTurn(attempt)) {
       const turn = readHubRecord(dir, 'activity.json', id);
       if (turn && turn.session_id !== attempt.session_id) {
@@ -15760,6 +15794,206 @@ export function createScheduler(deps) {
       }
     });
     return idle;
+  }
+
+  /** @typedef {import('../../app/protocol.js').WorkerAttemptPrRecheckResult} PrRecheckResult */
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {import('./tmux-launcher.js').PaneRow|null} [observed_row]
+   * @returns {Promise<PrRecheckResult>}
+   */
+  async function recheckResumedPr(workspace, attempt_id, observed_row) {
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    /** @returns {{ attempt: Attempt }|PrRecheckResult} */
+    function current() {
+      const queue = deps.store.snapshot(workspace);
+      const attempt = Object.hasOwn(queue.attempts, attempt_id)
+        ? queue.attempts[attempt_id]
+        : null;
+      if (!attempt) {
+        return { status: 'out_of_scope', reason: 'attempt_not_found' };
+      }
+      if (!ownsClaudeTurn(attempt) || attempt.quickfix_lane) {
+        return { status: 'out_of_scope', reason: 'not_recoverable' };
+      }
+      if (attempt.withdrawn) {
+        return { status: 'out_of_scope', reason: 'attempt_withdrawn' };
+      }
+      const owner = readHubRecord(dir, 'owner.json', attempt_id);
+      const request = readHubRecord(dir, 'stop.json', attempt_id);
+      const same_request =
+        request?.evidence?.kind === 'pr' && matchesHubBootstrap(request, owner);
+      if (attempt.status === 'done' && same_request) {
+        return { status: 'already_handled', reason: 'settled' };
+      }
+      if (attempt.status !== 'running') {
+        return { status: 'out_of_scope', reason: 'attempt_not_running' };
+      }
+      const facts = laneHoldFacts(queue);
+      const record =
+        queue.interactive_sessions[attempt.bead_id + ':' + SESSION_LANE_KIND];
+      if (
+        facts.latest_implementation.get(attempt.bead_id) !== attempt ||
+        facts.resumed_ids.has(attempt_id) ||
+        (record && record.attempt_id !== attempt_id) ||
+        (owner &&
+          (owner.bead_id !== attempt.bead_id ||
+            owner.pane_id !== attempt.interactive?.pane_id))
+      ) {
+        return { status: 'out_of_scope', reason: 'owner_unconfirmed' };
+      }
+      if (
+        attempt.control ||
+        attempt.hub_close_intent ||
+        discardActive(queue, attempt)
+      ) {
+        return { status: 'out_of_scope', reason: 'other_operation' };
+      }
+      if (same_request) {
+        return { status: 'already_handled', reason: 'stop_requested' };
+      }
+      if (
+        request ||
+        readHubRecord(dir, 'exit.json', attempt_id) ||
+        readHubRecord(dir, 'gone.json', attempt_id) ||
+        settling.has(attempt_id)
+      ) {
+        return { status: 'out_of_scope', reason: 'other_operation' };
+      }
+      if (
+        attempt.hub_phase !== 'live' ||
+        claimed.has(attempt.bead_id) ||
+        launching_children.has(attempt_id)
+      ) {
+        return { status: 'unconfirmed', reason: 'startup_pending' };
+      }
+      return { attempt };
+    }
+
+    /**
+     * @param {Attempt} attempt
+     * @param {import('./tmux-launcher.js').PaneRow|null} row
+     */
+    function idleKey(attempt, row) {
+      const session_id = attempt.session_id;
+      const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
+      if (
+        !session_id ||
+        row?.session_id !== session_id ||
+        (conversation && conversation.session_id !== session_id) ||
+        !idleHubPane(workspace, attempt, row)
+      ) {
+        return null;
+      }
+      /** @type {{key:string|null}} */
+      const idle = { key: null };
+      readSessionLaneMessage(attempt, session_id, workspace, (turn) => {
+        idle.key = turn?.resumed?.idle_key ?? null;
+      });
+      return idle.key;
+    }
+
+    try {
+      const initial = current();
+      if (!('attempt' in initial)) {
+        return initial;
+      }
+      let row = observed_row;
+      if (row === undefined) {
+        const listing = await deps.interactiveLauncher?.listPanesExtended(
+          SESSION_LANE_PANE_MARKER,
+          true
+        );
+        if (!listing?.ok) {
+          return { status: 'lookup_failed', reason: 'pane_lookup_failed' };
+        }
+        row = sessionLaneWindowRow(listing.rows, initial.attempt);
+        if (
+          !row &&
+          listing.rows.some(
+            (pane) => pane.pane === initial.attempt.interactive?.pane_id
+          )
+        ) {
+          return { status: 'out_of_scope', reason: 'owner_unconfirmed' };
+        }
+      }
+      const observed = current();
+      if (!('attempt' in observed)) {
+        return observed;
+      }
+      const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
+      const idle_key = idleKey(observed.attempt, row);
+      if (!idle_key || !Number.isFinite(original_owner?.bootstrap_started_at)) {
+        return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
+      }
+      const evidence = await readHubEvidence(workspace, observed.attempt, true);
+      if (!evidence) {
+        return { status: 'unconfirmed', reason: 'pr_unconfirmed' };
+      }
+      const live = current();
+      if (!('attempt' in live)) {
+        return live;
+      }
+      const verified = await readHubEvidence(workspace, live.attempt, true);
+      if (
+        verified?.kind !== 'pr' ||
+        verified.identity !== evidence.identity ||
+        !sameDeliveryTarget(verified.target, evidence.target)
+      ) {
+        return { status: 'unconfirmed', reason: 'pr_unconfirmed' };
+      }
+      const listing = await deps.interactiveLauncher?.listPanesExtended(
+        SESSION_LANE_PANE_MARKER,
+        true
+      );
+      if (!listing?.ok) {
+        return { status: 'lookup_failed', reason: 'pane_lookup_failed' };
+      }
+      const latest = current();
+      if (!('attempt' in latest)) {
+        return latest;
+      }
+      const owner = readHubRecord(dir, 'owner.json', attempt_id);
+      if (
+        !matchesHubBootstrap(owner, original_owner) ||
+        latest.attempt.session_id !== observed.attempt.session_id ||
+        latest.attempt.repo !== live.attempt.repo ||
+        latest.attempt.target_base !== live.attempt.target_base
+      ) {
+        return { status: 'out_of_scope', reason: 'owner_unconfirmed' };
+      }
+      if (
+        idleKey(
+          latest.attempt,
+          sessionLaneWindowRow(listing.rows, latest.attempt)
+        ) !== idle_key
+      ) {
+        return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
+      }
+      const accepted = reserveHubStop(dir, {
+        ...owner,
+        recovered_pr: true,
+        evidence: verified
+      });
+      return accepted
+        ? { status: 'accepted', reason: null }
+        : { status: 'already_handled', reason: 'stop_requested' };
+    } catch (err) {
+      log('hub PR recheck failed for %s: %o', attempt_id, err);
+      return { status: 'lookup_failed', reason: 'recheck_failed' };
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function recheckAttemptPr(workspace, attempt_id) {
+    return withInteractiveLock(workspace, () =>
+      recheckResumedPr(workspace, attempt_id)
+    );
   }
 
   /**
@@ -15804,6 +16038,9 @@ export function createScheduler(deps) {
     }
     if (idleActivityAt(workspace, a, row) == null) {
       endIdle(a);
+      if (row && ownsClaudeTurn(a) && !a.quickfix_lane) {
+        await recheckResumedPr(workspace, attempt_id, row);
+      }
       return;
     }
     const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
@@ -15878,7 +16115,7 @@ export function createScheduler(deps) {
     ) {
       return;
     }
-    writeHubRecord(dir, 'stop.json', { ...owner, evidence: verified });
+    reserveHubStop(dir, { ...owner, evidence: verified });
     endIdle(latest);
   }
 
@@ -31072,6 +31309,7 @@ export function createScheduler(deps) {
     },
     tick,
     recheckExecAccount,
+    recheckAttemptPr,
     disposeStaleResidue,
     stop,
     stopReviewSessionProcess,

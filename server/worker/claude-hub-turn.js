@@ -13,7 +13,8 @@ export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무�
  *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, ancestors:Set<string>,
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
  *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
- *   foreign_notification:boolean}} TurnState
+ *   foreign_notification:boolean, resumed_at_offset:number|null,
+ *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean}} TurnState
  * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
  */
 
@@ -62,6 +63,28 @@ function contentText(content) {
         .map((/** @type {any} */ part) => part.text)
         .join('\n')
     : '';
+}
+
+/**
+ * Provider-supplied user records (tool results, summaries, and local command
+ * output) do not establish that a person resumed the attempt.
+ *
+ * @param {any} record
+ * @param {string} text
+ * @param {any[]} results
+ */
+function isHumanInput(record, text, results) {
+  return (
+    !results.length &&
+    !record.isMeta &&
+    !record.isCompactSummary &&
+    !record.isVisibleInTranscriptOnly &&
+    (!record.origin || record.origin.kind === 'human') &&
+    !!text.trim() &&
+    !/^\s*<(?:local-command-|command-name>|task-notification>|system-reminder>)/.test(
+      text
+    )
+  );
 }
 
 /**
@@ -187,7 +210,12 @@ export function readClaudeTurn(file, binding) {
     tip: null,
     last_final_end: launch.offset,
     evidence_end: launch.offset,
-    foreign_notification: false
+    foreign_notification: false,
+    resumed_at_offset: null,
+    original_provider_error: null,
+    initial_turn_ended: false,
+    queued_inputs: [],
+    accepts_duration: false
   };
   const tools = state.tools;
   // Do not retain a partly updated cursor after malformed or incomplete data.
@@ -240,6 +268,35 @@ export function readClaudeTurn(file, binding) {
       const content = message?.content;
       const text = contentText(content);
       const attachment = record.attachment;
+      if (
+        state.resumed_at_offset !== null &&
+        record.type === 'queue-operation' &&
+        record.operation === 'enqueue' &&
+        !notice
+      ) {
+        state.queued_inputs.push(
+          record.content === undefined
+            ? { anonymous: true, delivering: false }
+            : { text: contentText(record.content) }
+        );
+      } else if (
+        state.queued_inputs[0] &&
+        'anonymous' in state.queued_inputs[0] &&
+        record.type === 'queue-operation' &&
+        record.operation === 'dequeue'
+      ) {
+        state.queued_inputs[0].delivering = true;
+      } else if (
+        state.queued_inputs[0] &&
+        'anonymous' in state.queued_inputs[0] &&
+        state.queued_inputs[0].delivering &&
+        record.type === 'user' &&
+        record.isMeta &&
+        record.origin?.kind === 'auto-continuation'
+      ) {
+        state.queued_inputs.shift();
+        state.answer = null;
+      }
       if (notice && state.active) {
         const launch_id = state.tasks.get(notice.task_id);
         if (
@@ -264,7 +321,11 @@ export function readClaudeTurn(file, binding) {
           }
           if (!state.pending) {
             state.background_since = null;
-            if (!state.answer || !terminalResultOf(state.answer.text)) {
+            if (
+              state.resumed_at_offset !== null ||
+              !state.answer ||
+              !terminalResultOf(state.answer.text)
+            ) {
               state.answer = null;
             }
           }
@@ -339,6 +400,41 @@ export function readClaudeTurn(file, binding) {
         } else if (record.isMeta && !record.isCompactSummary) {
           // Other hooks can supply context on this same turn.
           return;
+        } else if (
+          state.anchored &&
+          state.initial_turn_ended &&
+          !notice &&
+          isHumanInput(record, text, results) &&
+          at >= launch.launched_at
+        ) {
+          if (state.resumed_at_offset === null) {
+            state.original_provider_error = state.provider_error;
+          }
+          state.resumed_at_offset = end;
+          state.active = true;
+          state.foreign_notification = false;
+          const queued = state.queued_inputs.findIndex(
+            (input) => 'text' in input && input.text === text
+          );
+          if (queued >= 0) {
+            state.queued_inputs.splice(queued, 1);
+          } else if (
+            state.queued_inputs[0] &&
+            'anonymous' in state.queued_inputs[0] &&
+            state.queued_inputs[0].delivering
+          ) {
+            state.queued_inputs.shift();
+          }
+          state.activity_at = Math.max(state.activity_at, at);
+          state.ancestors.clear();
+          if (record.uuid) {
+            state.ancestors.add(record.uuid);
+            state.tip = record.uuid;
+          }
+        } else if (state.resumed_at_offset !== null) {
+          // An ambiguous user record invalidates the idle observation without
+          // erasing background work whose completion has not been observed.
+          state.active = false;
         } else {
           state.active =
             !state.anchored &&
@@ -367,25 +463,46 @@ export function readClaudeTurn(file, binding) {
         record.subtype === 'turn_duration' &&
         parent_matches &&
         !tools.size &&
-        at >= Math.max(state.activity_at, launch.launched_at) &&
-        Number.isSafeInteger(record.pendingBackgroundAgentCount) &&
-        record.pendingBackgroundAgentCount > 0
+        at >= Math.max(state.activity_at, launch.launched_at)
       ) {
-        markBackgroundWait(
-          state,
-          Math.max(
-            record.pendingBackgroundAgentCount + state.shells.size,
-            state.tasks.size
-          ),
-          at,
-          end
-        );
+        state.initial_turn_ended = true;
+        if (
+          Number.isSafeInteger(record.pendingBackgroundAgentCount) &&
+          record.pendingBackgroundAgentCount > 0
+        ) {
+          markBackgroundWait(
+            state,
+            Math.max(
+              record.pendingBackgroundAgentCount + state.shells.size,
+              state.tasks.size
+            ),
+            at,
+            end
+          );
+        }
+        if (
+          state.resumed_at_offset !== null &&
+          state.answer &&
+          state.accepts_duration
+        ) {
+          state.answer.complete = true;
+          state.last_final_end = state.answer.end;
+        }
       }
-      if (record.type === 'result' && state.answer) {
-        state.answer.complete =
-          record.subtype === 'success' &&
-          !record.is_error &&
-          record.result === state.answer.text;
+      if (record.type === 'result') {
+        const success = record.subtype === 'success' && !record.is_error;
+        if (state.answer) {
+          state.answer.complete =
+            success && record.result === state.answer.text;
+          state.initial_turn_ended ||= state.answer.complete;
+        }
+        if (!success && state.resumed_at_offset !== null) {
+          state.accepts_duration = false;
+          state.provider_error =
+            typeof record.result === 'string'
+              ? record.result
+              : 'provider_error';
+        }
         return;
       }
       if (record.type !== 'assistant') {
@@ -414,19 +531,25 @@ export function readClaudeTurn(file, binding) {
         }
       }
       if (text.trim() && !tools.size && message?.stop_reason !== 'tool_use') {
+        state.accepts_duration = message?.stop_reason == null;
         state.answer = {
           text,
           at,
           end,
           complete: ['end_turn', 'stop_sequence'].includes(message.stop_reason)
         };
-        if (state.answer.complete && snapshots.length) {
+        if (
+          (state.answer.complete || state.resumed_at_offset !== null) &&
+          snapshots.length
+        ) {
           const digest = answerDigest(text);
           for (const snapshot of snapshots) {
             if (
               (snapshot.end === end ||
                 (snapshot.end === null &&
                   snapshot.offset >= state.last_final_end &&
+                  snapshot.offset >=
+                    (state.resumed_at_offset ?? launch.offset) &&
                   snapshot.offset < end)) &&
               snapshot.digest === digest
             ) {
@@ -451,6 +574,7 @@ export function readClaudeTurn(file, binding) {
         }
         if (state.answer.complete) {
           state.last_final_end = end;
+          state.initial_turn_ended = true;
         }
       }
     },
@@ -483,10 +607,25 @@ export function readClaudeTurn(file, binding) {
     state
   });
   const last = state.answer;
+  const resumed = state.resumed_at_offset !== null;
+  const active = state.active && !state.foreign_notification;
+  const snapshot_stat = resumed ? fs.statSync(file) : stat;
+  const resumed_idle =
+    resumed &&
+    active &&
+    last?.complete &&
+    !state.queued_inputs.length &&
+    !tools.size &&
+    !state.tasks.size &&
+    state.background_since === null &&
+    !state.provider_error &&
+    snapshot_stat.ino === stat.ino &&
+    snapshot_stat.size === stat.size &&
+    snapshot_stat.mtimeMs === stat.mtimeMs;
   return {
     reservation,
     offset: stat.size,
-    background_since: state.active ? state.background_since : null,
+    background_since: !resumed && state.active ? state.background_since : null,
     wake_queued_at:
       state.pending > 0 && state.queued.size >= state.pending
         ? Math.max(...state.queued.values())
@@ -495,15 +634,36 @@ export function readClaudeTurn(file, binding) {
     // A resumed conversation can still list a task from before the launch offset.
     resumed_task_ids: launch.offset > 0 ? [...state.tasks.keys()] : null,
     pending_launch: state.tasks.size > 0,
-    active: state.active && !state.foreign_notification,
+    active: !resumed && active,
     feedback: state.feedback,
     activity_at: state.activity_at,
     tool_running: tools.size > 0,
-    provider_error: state.provider_error,
+    provider_error: resumed
+      ? state.original_provider_error
+      : state.provider_error,
     answer:
+      !resumed &&
       last?.complete &&
       (!reservation || state.feedback || last.end >= reservation.end)
         ? last
-        : null
+        : null,
+    resumed: resumed
+      ? {
+          active,
+          answer: last,
+          background_since: state.background_since,
+          provider_error: state.provider_error,
+          idle_key: resumed_idle
+            ? JSON.stringify([
+                stat.ino,
+                stat.size,
+                stat.mtimeMs,
+                state.resumed_at_offset,
+                last.end,
+                stops
+              ])
+            : null
+        }
+      : null
   };
 }

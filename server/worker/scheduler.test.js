@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDepartureStore } from '../active-login-return-store.js';
@@ -47722,6 +47730,283 @@ describe('session lane (UI-lbm5)', () => {
       env.clock.at = 2000;
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
+
+    /** @param {string} [scenario] */
+    async function humanPrWindow(scenario) {
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'human-pr.jsonl');
+      const pr_url = 'https://github.com/o/r/pull/4';
+      const sha = 'a'.repeat(40);
+      const config = { S1: { model: 'opus', metadata: { pr_url } } };
+      let event_at = 1300;
+      const transcript = {
+        readLastAssistantMessage,
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file,
+          last_event_at: event_at
+        })
+      };
+      const env = await automaticWindow({ config, extra: transcript });
+      const session_id = 'claude-thread';
+      env.pane.session_id = session_id;
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { session_id }
+      });
+      const task_prompt = env.launchInput().runner_settings.task_prompt;
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt,
+        offset: 0,
+        launched_at: 1000
+      });
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        fs.appendFileSync(
+          file,
+          JSON.stringify({
+            timestamp: new Date(event_at++).toISOString(),
+            sessionId: session_id,
+            ...record
+          }) + '\n'
+        );
+      }
+      /** @param {string} text */
+      function answer(text) {
+        append({
+          type: 'assistant',
+          message: { content: text, stop_reason: 'end_turn' }
+        });
+      }
+      append({ type: 'user', message: { content: task_prompt } });
+      answer('이 창에서 계속할 수 있습니다');
+      append({ type: 'user', message: { content: '제가 PR을 올립니다' } });
+      append({
+        type: 'assistant',
+        message: {
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', name: 'Bash', id: 'publish' }]
+        }
+      });
+      if (scenario !== 'tool') {
+        append({
+          type: 'user',
+          message: {
+            content: [{ type: 'tool_result', tool_use_id: 'publish' }]
+          },
+          ...(scenario === 'background'
+            ? { toolUseResult: { backgroundTaskId: 'bg-shell' } }
+            : {})
+        });
+        answer('PR을 기록했습니다');
+      }
+      if (scenario === 'incomplete') {
+        fs.appendFileSync(file, '{');
+      }
+      if (scenario === 'provider-error') {
+        append({
+          type: 'assistant',
+          isApiErrorMessage: true,
+          message: { content: 'Service overloaded' }
+        });
+      }
+      if (scenario === 'child') {
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: {
+            codex_children: [
+              {
+                thread_id: 'live-child',
+                parent_thread_id: session_id,
+                status: 'running',
+                launch_id: null,
+                agent_path: null,
+                model: null,
+                effort: null,
+                started_at: 1400,
+                completed_at: null,
+                last_event_at: 1400,
+                usage: null
+              }
+            ]
+          }
+        });
+      }
+      fs.writeFileSync(
+        pushLogPath(WS, env.attempt_id),
+        JSON.stringify({
+          remote_ref: 'refs/heads/S1',
+          local_oid: sha,
+          remote_oid: '0'.repeat(40)
+        }) + '\n'
+      );
+      await env.bd.setStatus('S1', 'resolved');
+      const head = {
+        number: 4,
+        url: pr_url,
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: 'S1',
+        base_ref: scenario === 'wrong-base' ? 'other' : 'main',
+        head_sha: scenario === 'wrong-head' ? 'b'.repeat(40) : sha
+      };
+      const prDetail = vi.fn(async () => ({
+        state: /** @type {const} */ ('ok'),
+        data:
+          scenario === 'different-url' ? { ...head, url: pr_url + '2' } : head
+      }));
+      const gh = {
+        prDetail,
+        openPrForBranch: vi.fn(async () => ({ state: 'ok', data: head })),
+        repoSlug: async () => 'o/r'
+      };
+      // Adopt the live window in a new scheduler with the real verifier.
+      /** @param {ReturnType<typeof laneEnv>['bd']} bd */
+      function verifier(bd) {
+        return createVerifier({ gh: /** @type {any} */ (gh), bd });
+      }
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      function restart(store) {
+        const adopted = laneEnv({
+          config,
+          extra: { ...transcript, store, verify: verifier(env.bd) }
+        });
+        adopted.panes.rows = env.panes.rows;
+        adopted.clock.at = env.clock.at;
+        vi.spyOn(adopted.bd, 'readIssue').mockImplementation(env.bd.readIssue);
+        return adopted;
+      }
+      return { ...env, append, gh, prDetail, pr_url, restart };
+    }
+
+    test('settles a human-resumed PR once after automatic and manual rechecks overlap and the server restarts', async () => {
+      const env = await humanPrWindow();
+      const adopted = env.restart(env.store);
+      const automatic = adopted.scheduler.reconcileInteractiveSessions(WS);
+      const manual = adopted.scheduler.recheckAttemptPr(WS, env.attempt_id);
+
+      await automatic;
+      expect(await manual).toMatchObject({ status: 'already_handled' });
+      const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+      expect(stop?.evidence.identity).toBe(env.pr_url + '@' + 'a'.repeat(40));
+      expect(adopted.laneAttempt('S1').status).toBe('running');
+      const restarted = env.restart(createQueueStore());
+      expect(
+        await restarted.scheduler.recheckAttemptPr(WS, env.attempt_id)
+      ).toMatchObject({ status: 'already_handled' });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toEqual(stop);
+      writeHubRecord(env.dir, 'exit.json', {
+        ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
+        code: null
+      });
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(restarted.laneAttempt('S1').status).toBe('done');
+      expect(
+        restarted.store.snapshot(WS).pr_wait.map((entry) => entry.bead_id)
+      ).toEqual(['S1']);
+      expect(env.gh.openPrForBranch).not.toHaveBeenCalled();
+    });
+
+    test('reports a retryable PR lookup failure and accepts a later manual recheck', async () => {
+      const env = await humanPrWindow();
+      const adopted = env.restart(env.store);
+      env.prDetail.mockRejectedValueOnce(new Error('GitHub unavailable'));
+
+      expect(
+        await adopted.scheduler.recheckAttemptPr(WS, env.attempt_id)
+      ).toMatchObject({ status: 'lookup_failed' });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        await adopted.scheduler.recheckAttemptPr(WS, env.attempt_id)
+      ).toEqual({ status: 'accepted', reason: null });
+      expect(adopted.laneAttempt('S1').status).toBe('running');
+      expect(adopted.store.snapshot(WS).pr_wait).toEqual([]);
+    });
+
+    test.each([
+      ['failed', 'attempt_not_running'],
+      ['stopped', 'attempt_not_running'],
+      ['withdrawn', 'attempt_withdrawn'],
+      ['replaced-owner', 'owner_unconfirmed'],
+      ['missing', 'attempt_not_found']
+    ])(
+      'refuses a manual PR recheck for %s without changing the queue',
+      async (scenario, reason) => {
+        const env = await humanPrWindow();
+        const adopted = env.restart(env.store);
+        const attempt_id = scenario === 'missing' ? 'missing' : env.attempt_id;
+        if (scenario === 'replaced-owner') {
+          env.pane.attempt_id = 'other';
+        } else if (scenario !== 'missing') {
+          adopted.store.updateAttempt(WS, {
+            attempt_id,
+            patch:
+              scenario === 'withdrawn'
+                ? {
+                    status: 'paused',
+                    withdrawn: {
+                      at: 2000,
+                      from_status: 'running',
+                      from_cause: null
+                    }
+                  }
+                : { status: scenario === 'failed' ? 'failed' : 'stopped' }
+          });
+        }
+        const before = adopted.store.snapshot(WS);
+
+        const result = await adopted.scheduler.recheckAttemptPr(WS, attempt_id);
+
+        expect(result).toEqual({ status: 'out_of_scope', reason });
+        expect(adopted.store.snapshot(WS)).toEqual(before);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      }
+    );
+
+    test.each([
+      'tool',
+      'background',
+      'child',
+      'incomplete',
+      'different-url',
+      'new-input',
+      'provider-error',
+      'wrong-base',
+      'wrong-head'
+    ])('keeps the resumed window open when observing %s', async (scenario) => {
+      const env = await humanPrWindow(scenario);
+      const adopted = env.restart(env.store);
+      if (scenario === 'new-input') {
+        const original = env.prDetail.getMockImplementation();
+        if (!original) {
+          throw new Error('Missing PR lookup fixture');
+        }
+        env.prDetail.mockImplementationOnce(async () => {
+          env.append({
+            type: 'user',
+            message: { content: '다시 확인해 주세요' }
+          });
+          return original();
+        });
+      }
+
+      await adopted.scheduler.reconcileInteractiveSessions(WS);
+      const result = await adopted.scheduler.recheckAttemptPr(
+        WS,
+        env.attempt_id
+      );
+
+      expect(result).toMatchObject({ status: 'unconfirmed' });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(adopted.laneAttempt('S1').status).toBe('running');
+    });
 
     test.each([
       ['codex', '파킹 · 이전 질문', 0],

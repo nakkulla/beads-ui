@@ -67,6 +67,11 @@ function turn() {
   return readClaudeTurn(file, { dir, attempt_id, session_id });
 }
 
+/** @param {string} text */
+function resume(text) {
+  append({ type: 'user', message: { content: text } });
+}
+
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-stop-'));
   file = path.join(dir, 'transcript.jsonl');
@@ -146,6 +151,117 @@ test('leaves a completed explanation in the window without a correction prompt',
 
   expect(stop('먼저 기록한 설명', [])).toBeNull();
   expect(turn()?.reservation).toBeNull();
+});
+
+test('observes a completed human turn after its tool and inherited background task finish', () => {
+  answer(waiting);
+  resume('사람이 PR을 확인합니다');
+  append({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', name: 'Read', id: 'read-one' }]
+    }
+  });
+  append({
+    type: 'user',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'read-one' }] }
+  });
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    tool_use_id: 'bash-one',
+    status: 'completed'
+  });
+  answer('PR 확인을 끝냈습니다');
+
+  const observed = turn();
+
+  expect(observed?.resumed?.idle_key).toEqual(expect.any(String));
+  expect(observed?.answer).toBeNull();
+});
+
+test('keeps a resumed turn active while a new human input is queued', () => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('사람이 작업을 이어갑니다');
+  answer('확인을 끝냈습니다');
+
+  append({
+    type: 'queue-operation',
+    operation: 'enqueue',
+    content: '한 번 더 확인해 주세요'
+  });
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
+});
+
+test('waits for the answer after a queued automatic continuation of a human turn', () => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('작업을 이어갑니다');
+  answer('첫 답');
+  append({ type: 'queue-operation', operation: 'enqueue' });
+  append({ type: 'queue-operation', operation: 'dequeue' });
+  append({
+    type: 'user',
+    isMeta: true,
+    origin: { kind: 'auto-continuation' },
+    message: { content: 'continue' }
+  });
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
+  answer('최종 답');
+  expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
+});
+
+test('keeps the window while a second queued human input awaits delivery', () => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('재개');
+  answer('완료');
+  for (const content of ['첫 요청', '둘째 요청']) {
+    append({ type: 'queue-operation', operation: 'enqueue', content });
+  }
+  resume('첫 요청');
+  answer('첫 답');
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
+  resume('둘째 요청');
+  answer('둘째 답');
+  expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
+});
+
+test('keeps a resumed turn active when its Stop hook reports an untracked background task', () => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('사람이 작업을 이어갑니다');
+  answer('확인을 끝냈습니다');
+
+  stop('확인을 끝냈습니다', [{ ...task, id: 'later-task' }]);
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
 });
 test('does not apply an old duration to a later answer on the same attempt', () => {
   append({

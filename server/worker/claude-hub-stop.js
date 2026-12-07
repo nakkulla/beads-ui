@@ -28,10 +28,11 @@ function observeBackgroundTasks(input) {
     session_id: input.session_id
   };
   const turn = readClaudeTurn(input.transcript_path, binding);
-  const reply = turn?.answer;
+  const live = turn?.resumed ?? turn;
+  const reply = live?.answer;
   const text = input.last_assistant_message?.trim();
-  if (turn?.active && Array.isArray(input.background_tasks)) {
-    const resumed_tasks = turn.resumed_task_ids;
+  if (turn && live?.active && Array.isArray(input.background_tasks)) {
+    const resumed_tasks = turn.resumed ? null : turn.resumed_task_ids;
     const ids = input.background_tasks
       .filter(
         (/** @type {any} */ task) =>
@@ -42,7 +43,7 @@ function observeBackgroundTasks(input) {
       .map((/** @type {any} */ task) => task.id);
     if (
       ids.length ||
-      (turn.background_since !== null &&
+      (live.background_since !== null &&
         text &&
         (reply?.text.trim() !== text ||
           (reply && reply.end > turn.evidence_end)))

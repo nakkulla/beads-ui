@@ -124,7 +124,7 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  *   sleep?: (ms: number) => Promise<void>,
  *   retry_delay_ms?: number
  * }} deps
- * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
+ * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[], recorded_pr?: string } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
  */
 export function createVerifier(deps) {
   const retries =
@@ -449,7 +449,7 @@ export function createVerifier(deps) {
   }
 
   return {
-    /** @param {{ repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[] } & import('./hub-delivery.js').DeliveryContext} input */
+    /** @param {Parameters<ReturnType<typeof createVerifier>['observePushedPr']>[0]} input */
     async observePushedPr({
       repo,
       bead_id,
@@ -457,9 +457,17 @@ export function createVerifier(deps) {
       pushes,
       initial_delivery,
       started_at,
-      expected_target
+      expected_target,
+      recorded_pr
     }) {
       const pins = await readPins(repo, bead_id);
+      if (
+        recorded_pr !== undefined &&
+        !pins.ok &&
+        pins.reason === 'bd_read_failed'
+      ) {
+        throw new Error(pins.reason);
+      }
       if (!pins.ok || (!pins.foreign && !pushes.length)) {
         return null;
       }
@@ -476,6 +484,9 @@ export function createVerifier(deps) {
         ? repositorySlugOf(foreign.repo)
         : await deps.gh.repoSlug(repo);
       if (!slug) {
+        if (recorded_pr !== undefined) {
+          throw new Error('origin_unresolvable');
+        }
         return null;
       }
       const base = pins.foreign?.base ?? target_base;
@@ -496,7 +507,7 @@ export function createVerifier(deps) {
               push.remote_oid !== pr.head_sha)
         );
       }
-      if (!pins.foreign) {
+      if (!pins.foreign && recorded_pr === undefined) {
         const branch = await deps.gh.openPrForBranch(
           repo,
           branchForBead(bead_id)
@@ -508,13 +519,17 @@ export function createVerifier(deps) {
           return branch.data.url + '@' + branch.data.head_sha;
         }
       }
-      const recorded = await deps.bd.readMetadata(bead_id, 'pr_url');
+      const recorded =
+        recorded_pr ?? (await deps.bd.readMetadata(bead_id, 'pr_url'));
       const parsed = parsePrUrlStrict(recorded);
       if (!parsed || parsed.slug.toLowerCase() !== slug.toLowerCase()) {
         return null;
       }
       const client = pins.foreign ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
       const detail = await client?.prDetail(repo, parsed.number);
+      if (recorded_pr !== undefined && (!detail || detail.state === 'error')) {
+        throw new Error(detail?.reason ?? 'foreign_slug_unsupported');
+      }
       if (
         detail?.state !== 'ok' ||
         detail.data.url !== recorded ||
