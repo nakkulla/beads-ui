@@ -15,8 +15,14 @@ export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무�
  * @param {any[]} raw
  * @param {string} session_id
  * @param {number} started_at
+ * @param {number} observed_at
  */
-export function claudeStreamAccountRefusal(raw, session_id, started_at) {
+export function claudeStreamAccountRefusal(
+  raw,
+  session_id,
+  started_at,
+  observed_at
+) {
   const start = raw
     .map((event) => event?.type === 'system' && event.subtype === 'init')
     .lastIndexOf(true);
@@ -36,7 +42,8 @@ export function claudeStreamAccountRefusal(raw, session_id, started_at) {
   const last = turn
     .filter((event) => event.type === 'assistant' || event.type === 'user')
     .at(-1);
-  const at = Date.parse(last?.timestamp);
+  const at =
+    last?.timestamp === undefined ? observed_at : Date.parse(last.timestamp);
   const result = turn.filter((event) => event.type === 'result').at(-1);
   return last?.type === 'assistant' &&
     last.isApiErrorMessage === true &&

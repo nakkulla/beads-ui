@@ -128,7 +128,8 @@
  * limit switch child and does not consume that cap. `provider_wait` continues
  * an unheld recovery wait and uses recovery's same-cause repeat count instead.
  * @property {string|null} resume_refused - Diagnostic from a refused continuation.
- * @property {boolean} [claude_refusal_notified] - A durable Discord handoff receipt.
+ * @property {boolean} [claude_refusal_notified] - A durable final Discord handoff receipt.
+ * @property {boolean} [claude_refusal_wait_notified] - A durable ownership wait notice.
  * @property {string|null} auto_resume_refused - Why the recovery resume was
  * turned away (`worktree_missing` and the like). Kept on the attempt because
  * recovery deletes the target the receipt came from before the resume runs.
@@ -988,6 +989,7 @@
  * @property {string} [switched_from]
  * @property {string} [held_account] - The account a marked wait receipt's
  * attempt was waiting on.
+ * @property {true} [account_removed] - The old account was absent from its runner's catalog.
  */
 /**
  * @typedef {Object} RepoOperationMigrationResult
@@ -5071,6 +5073,9 @@ export function makeAttempt(fields) {
     ...(fields.claude_refusal_notified === true
       ? { claude_refusal_notified: true }
       : {}),
+    ...(fields.claude_refusal_wait_notified === true
+      ? { claude_refusal_wait_notified: true }
+      : {}),
     auto_resume_refused:
       typeof fields.auto_resume_refused === 'string' &&
       fields.auto_resume_refused.length > 0
@@ -6366,6 +6371,12 @@ function normalizeAutoResumePending(value) {
             : {}),
         ...(typeof entry.switched_from === 'string'
           ? { switched_from: entry.switched_from }
+          : {}),
+        ...(entry.account_removed === true &&
+        entry.account === null &&
+        entry.kind === 'provider_outage' &&
+        !wait_marked
+          ? { account_removed: /** @type {const} */ (true) }
           : {})
       });
     }
@@ -13008,20 +13019,22 @@ export function createQueueStore(options = {}) {
           }
           recovered_attempt_ids.push(attempt_id);
           const roster = listed[member.runner];
+          const account_removed =
+            member.cross_runner !== true &&
+            member.account !== null &&
+            Array.isArray(roster) &&
+            !roster.includes(member.account);
+          /** @type {AutoResumePending} */
           const receipt = {
             attempt_id,
             generation,
-            // A cross-runner member's account belongs to its leaf's runner, so
-            // its resume resolves its own runner's account afresh (UI-gggh
-            // §3.3) — an override of the target runner's key would be refused.
+            // A cross-runner member's account belongs to the leaf's runner.
             account:
-              member.cross_runner === true ||
-              (member.account !== null &&
-                Array.isArray(roster) &&
-                !roster.includes(member.account))
+              member.cross_runner === true || account_removed
                 ? null
                 : member.account,
-            kind: /** @type {const} */ ('provider_outage')
+            kind: 'provider_outage',
+            ...(account_removed ? { account_removed: true } : {})
           };
           if (
             !next.auto_resume_pending.some(

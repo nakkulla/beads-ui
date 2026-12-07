@@ -2869,7 +2869,8 @@ describe('worker/queue-store provider hold', () => {
         attempt_id: 'att-1',
         generation: held.generation,
         account: null,
-        kind: 'provider_outage'
+        kind: 'provider_outage',
+        account_removed: true
       }
     ]);
   });
