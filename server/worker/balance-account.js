@@ -8,7 +8,8 @@
  */
 import {
   selectCodexSwitchCandidate,
-  windowsHaveRoom
+  windowsHaveRoom,
+  workspaceIdOf
 } from './codex-switch-candidate.js';
 
 export const BALANCE_MIN_DELTA_PCT = 5;
@@ -40,7 +41,7 @@ function weeklyWindow(account, now) {
  *
  * @param {{runner:ActiveRunner, settings:ActiveSwitchSettings, current:string|null,
  * accounts:BalanceAccount[], now:number, last:BalanceSelection|null, launch:boolean,
- * held?:Iterable<string>, excluded?:Iterable<string>, exclude_same_workspace?:boolean,
+ * held?:Iterable<string>, excluded?:Iterable<string>, held_credit_workspaces?:Iterable<string>,
  * credit?:CreditLedger|null}} input
  * @returns {{ reason: BalanceReason, candidates: BalanceCandidate[] }}
  */
@@ -72,6 +73,7 @@ export function chooseBalanceAccounts(input) {
   }
   const held = new Set(input.held);
   const excluded = new Set(input.excluded);
+  const held_credit_workspaces = new Set(input.held_credit_workspaces);
   const ranked = settings.accounts.flatMap((key, index) => {
     const [account, duplicate] = accounts.filter((row) => row.key === key);
     const weekly = weeklyWindow(account, now);
@@ -100,14 +102,12 @@ export function chooseBalanceAccounts(input) {
         excluded_accounts: excluded,
         policy: settings,
         kind: 'balance',
-        credit: input.credit,
-        exclude_same_workspace: input.exclude_same_workspace
+        credit: input.credit
       });
       if (
         decision.decision !== 'switch' ||
-        (key === current &&
-          input.exclude_same_workspace &&
-          decision.credit_mode)
+        (decision.credit_mode &&
+          held_credit_workspaces.has(workspaceIdOf(key) ?? ''))
       ) {
         return [];
       }

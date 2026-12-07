@@ -207,11 +207,32 @@ test('uses the shared workspace hold rules for paid and basic candidates', () =>
     current,
     accounts,
     credit,
-    exclude_same_workspace: true,
+    held_credit_workspaces: ['workspace'],
     settings: { ...INPUT.settings, accounts: [current, basic, paid] }
   });
 
   expect(outcome.candidates.map(({ key }) => key)).toEqual([basic]);
+});
+
+test('excludes a paid candidate in a held inactive workspace', () => {
+  const current = 'u1::ws-a';
+  const paid = 'u3::ws-b';
+  const accounts = [account(current, 35), { ...PAID, key: paid }];
+  const credit = {
+    settingsOf: () => ({ allow_credits: true, daily_cap: 10 }),
+    consumedToday: () => 0
+  };
+
+  const outcome = chooseBalanceAccounts({
+    ...INPUT,
+    current,
+    accounts,
+    credit,
+    held_credit_workspaces: ['ws-b'],
+    settings: { ...INPUT.settings, accounts: [paid] }
+  });
+
+  expect(outcome.candidates).toEqual([]);
 });
 
 test('skips a legacy Claude profile for an isolated launch', () => {

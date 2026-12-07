@@ -136,8 +136,7 @@ import { observeCodexEffort as defaultObserveCodexEffort } from './codex-effort-
 import {
   WINDOW_LIMIT_PCT,
   selectCodexSwitchCandidate,
-  windowsHaveRoom,
-  workspaceIdOf
+  windowsHaveRoom
 } from './codex-switch-candidate.js';
 import {
   classifyHoldLink,
@@ -5588,7 +5587,6 @@ export function createScheduler(deps) {
     if (global.runner_held || local.runner_held || local.unresolved_hold) {
       return { reason: 'held', candidates: [] };
     }
-    const credit_workspace = workspaceIdOf(listed.active_key) ?? '';
     return chooseBalanceAccounts({
       runner,
       accounts: listed.accounts,
@@ -5600,9 +5598,10 @@ export function createScheduler(deps) {
       credit: deps.codexCredit,
       held: new Set([...global.held, ...local.held]),
       excluded,
-      exclude_same_workspace:
-        global.held_credit_workspaces.has(credit_workspace) ||
-        local.held_credit_workspaces.has(credit_workspace)
+      held_credit_workspaces: new Set([
+        ...global.held_credit_workspaces,
+        ...local.held_credit_workspaces
+      ])
     });
   }
 

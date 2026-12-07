@@ -377,9 +377,7 @@ export async function evaluateActiveBalance(input) {
         last: limitPolicySettingsStore().balanceSelection(runner),
         launch: false,
         held: occupancy.held,
-        exclude_same_workspace: occupancy.held_credit_workspaces.has(
-          workspaceIdOf(observed.active_key) ?? ''
-        ),
+        held_credit_workspaces: occupancy.held_credit_workspaces,
         credit: input.credit
       });
       const target = outcome.candidates.find(({ number }) =>

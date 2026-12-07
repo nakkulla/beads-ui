@@ -116,7 +116,11 @@ import { accountDisplayName } from '../app/utils/account-display-name.js';
 import { returnHintOf } from '../app/utils/active-login-return.js';
 import { createDepartureStore } from './active-login-return-store.js';
 import { balanceEnabled } from './worker/balance-account.js';
-import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
+import {
+  selectCodexSwitchCandidate,
+  workspaceIdOf
+} from './worker/codex-switch-candidate.js';
+import { providerTargetScope } from './worker/provider-holds.js';
 import { reachesSwitchThreshold } from './worker/usage-switch-policy.js';
 
 // The return-hint wording is shared with the app's status lines (UI-32oq §4.4).
@@ -141,6 +145,31 @@ function collectHeldAccounts(queue, into) {
       }
     }
   }
+}
+
+/**
+ * @param {any[]} queues
+ */
+function creditHoldsOf(queues) {
+  /** @type {Set<string>} */
+  const held_accounts = new Set();
+  /** @type {Set<string>} */
+  const held_credit_workspaces = new Set();
+  for (const queue of queues) {
+    collectHeldAccounts(queue, held_accounts);
+    for (const target of queue?.provider_hold?.codex?.targets || []) {
+      if (
+        target?.limit_kind === 'workspace_credits' &&
+        providerTargetScope(target) === 'account'
+      ) {
+        const workspace = workspaceIdOf(target.account);
+        if (workspace !== null) {
+          held_credit_workspaces.add(workspace);
+        }
+      }
+    }
+  }
+  return { held_accounts, held_credit_workspaces };
 }
 
 /**
@@ -335,14 +364,15 @@ export function createActiveReturn(rules, deps) {
    * running attempt that blocks any switch.
    *
    * @param {any[]} accounts
+   * @param {any[]} [queues]
    * @returns {{ block: string|null, in_use: Set<string>, held: Set<string> }}
    */
-  function scanQueues(accounts) {
+  function scanQueues(accounts, queues = readQueues()) {
     /** @type {Set<string>} */
     const in_use = new Set();
     /** @type {Set<string>} */
     const held = new Set();
-    for (const queue of readQueues()) {
+    for (const queue of queues) {
       for (const attempt of Object.values(queue?.attempts || {})) {
         const record = /** @type {any} */ (attempt);
         if (record?.status !== 'running') {
@@ -396,19 +426,29 @@ export function createActiveReturn(rules, deps) {
     const triggered = triggeredWindowsOf(active, settings).filter(
       (window) => !balancing || window.pct >= exhausted_pct
     );
-    const credits_remain =
+    /** @type {ReturnType<typeof readQueues> | undefined} */
+    let queues;
+    let credits_remain = false;
+    if (
       balancing &&
       provider === 'codex' &&
       triggered.length > 0 &&
-      deps.balanceCredit &&
-      selectCodexSwitchCandidate({
-        accounts: [active],
-        allowed: [active.key],
-        current_account: null,
-        kind: 'balance',
-        policy: settings,
-        credit: deps.balanceCredit
-      }).decision === 'switch';
+      deps.balanceCredit
+    ) {
+      queues = readQueues();
+      const { held_accounts, held_credit_workspaces } = creditHoldsOf(queues);
+      credits_remain =
+        !held_credit_workspaces.has(workspaceIdOf(active.key) ?? '') &&
+        selectCodexSwitchCandidate({
+          accounts: [active],
+          allowed: [active.key],
+          current_account: null,
+          held_accounts,
+          kind: 'balance',
+          policy: settings,
+          credit: deps.balanceCredit
+        }).decision === 'switch';
+    }
     const exhausted = credits_remain ? [] : triggered;
     const returning =
       !balancing &&
@@ -427,7 +467,7 @@ export function createActiveReturn(rules, deps) {
     ) {
       return { kind: 'none', reason: 'active_not_allowed', forget };
     }
-    const scan = scanQueues(list.accounts);
+    const scan = scanQueues(list.accounts, queues);
     if (scan.block !== null) {
       return { kind: 'none', reason: scan.block, forget };
     }

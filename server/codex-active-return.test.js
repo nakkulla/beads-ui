@@ -1083,6 +1083,40 @@ describe('return to the default (UI-32oq §4.2)', () => {
     expect(harness.switchAccount).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ['the active account is held', { kind: 'usage_limit', account: K3 }],
+    [
+      'its workspace credits are held',
+      {
+        kind: 'usage_limit',
+        limit_kind: 'workspace_credits',
+        account: 'user-4::ws-b'
+      }
+    ]
+  ])(
+    'recovers an exhausted paid active account when %s',
+    async (_hold, target) => {
+      const harness = makeHarness({
+        settings: settingsOf([K1, K3], { balance_enabled: true }),
+        balanceCredit: {
+          settingsOf: () => ({ allow_credits: true, daily_cap: 100 }),
+          consumedToday: () => 0
+        },
+        workspaces: [
+          { key: BEADS_UI, queue: queueOf() },
+          {
+            key: TRAIN_BOT,
+            queue: queueOf({ provider_hold: { codex: { targets: [target] } } })
+          }
+        ]
+      });
+
+      await harness.pass.observe(harness.state.cached);
+
+      expect(harness.switchAccount).toHaveBeenCalledExactlyOnceWith(1);
+    }
+  );
+
   test('resumes default return after balance mode is turned off', async () => {
     const harness = makeHarness({
       accounts: onTargetDefaultReset(),
