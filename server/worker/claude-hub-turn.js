@@ -14,7 +14,7 @@ export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무�
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
  *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
- *   original_provider_error:string|null, initial_turn_ended:boolean, queued_input:'anonymous'|'delivering'|'input'|null, accepts_duration:boolean}} TurnState
+ *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean}} TurnState
  * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
  */
 
@@ -214,7 +214,7 @@ export function readClaudeTurn(file, binding) {
     resumed_at_offset: null,
     original_provider_error: null,
     initial_turn_ended: false,
-    queued_input: null,
+    queued_inputs: [],
     accepts_duration: false
   };
   const tools = state.tools;
@@ -274,23 +274,27 @@ export function readClaudeTurn(file, binding) {
         record.operation === 'enqueue' &&
         !notice
       ) {
-        state.queued_input =
-          record.content === undefined && state.queued_input === null
-            ? 'anonymous'
-            : 'input';
+        state.queued_inputs.push(
+          record.content === undefined
+            ? { anonymous: true, delivering: false }
+            : { text: contentText(record.content) }
+        );
       } else if (
-        state.queued_input === 'anonymous' &&
+        state.queued_inputs[0] &&
+        'anonymous' in state.queued_inputs[0] &&
         record.type === 'queue-operation' &&
         record.operation === 'dequeue'
       ) {
-        state.queued_input = 'delivering';
+        state.queued_inputs[0].delivering = true;
       } else if (
-        state.queued_input === 'delivering' &&
+        state.queued_inputs[0] &&
+        'anonymous' in state.queued_inputs[0] &&
+        state.queued_inputs[0].delivering &&
         record.type === 'user' &&
         record.isMeta &&
         record.origin?.kind === 'auto-continuation'
       ) {
-        state.queued_input = null;
+        state.queued_inputs.shift();
         state.answer = null;
       }
       if (notice && state.active) {
@@ -409,7 +413,18 @@ export function readClaudeTurn(file, binding) {
           state.resumed_at_offset = end;
           state.active = true;
           state.foreign_notification = false;
-          state.queued_input = null;
+          const queued = state.queued_inputs.findIndex(
+            (input) => 'text' in input && input.text === text
+          );
+          if (queued >= 0) {
+            state.queued_inputs.splice(queued, 1);
+          } else if (
+            state.queued_inputs[0] &&
+            'anonymous' in state.queued_inputs[0] &&
+            state.queued_inputs[0].delivering
+          ) {
+            state.queued_inputs.shift();
+          }
           state.activity_at = Math.max(state.activity_at, at);
           state.ancestors.clear();
           if (record.uuid) {
@@ -599,7 +614,7 @@ export function readClaudeTurn(file, binding) {
     resumed &&
     active &&
     last?.complete &&
-    !state.queued_input &&
+    !state.queued_inputs.length &&
     !tools.size &&
     !state.tasks.size &&
     state.background_since === null &&

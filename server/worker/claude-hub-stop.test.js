@@ -226,6 +226,28 @@ test('waits for the answer after a queued automatic continuation of a human turn
   expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
 });
 
+test('keeps the window while a second queued human input awaits delivery', () => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('재개');
+  answer('완료');
+  for (const content of ['첫 요청', '둘째 요청']) {
+    append({ type: 'queue-operation', operation: 'enqueue', content });
+  }
+  resume('첫 요청');
+  answer('첫 답');
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
+  resume('둘째 요청');
+  answer('둘째 답');
+  expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
+});
+
 test('keeps a resumed turn active when its Stop hook reports an untracked background task', () => {
   append({
     type: 'system',
