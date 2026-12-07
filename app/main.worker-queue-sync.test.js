@@ -14,6 +14,7 @@ function setupShell() {
       <div id="workspace-picker"></div>
       <nav id="top-nav"></nav>
       <div id="header-loading" hidden></div>
+      <button id="display-settings-btn" type="button"></button>
     </header>
     <main id="app"></main>
   `;
@@ -429,4 +430,37 @@ test('requests summary format on both queue channels with issue detail open', as
     'subscribe-worker-queue',
     expect.objectContaining({ format: 'summary' })
   ]);
+});
+
+test('requests summary queue subscriptions when settings and issue detail are open', async () => {
+  CLIENT = makeClient({ current: '/repo-a' });
+  window.location.hash = '#/adr?issue=W1';
+  bootstrap(setupShell());
+  await settle();
+  const settings = /** @type {HTMLButtonElement} */ (
+    document.getElementById('display-settings-btn')
+  );
+  settings.click();
+  await settle();
+  CLIENT.send.mockClear();
+
+  CLIENT.emitConn('reconnecting');
+  CLIENT.emitConn('open');
+  await settle();
+
+  expect(document.querySelector('#settings-dialog[open]')).not.toBeNull();
+  expect(document.querySelector('#detail-panel:not([hidden])')).not.toBeNull();
+  const subscriptions = CLIENT.send.mock.calls.filter(
+    (/** @type {[string, any]} */ [type]) =>
+      type === 'subscribe-monitor-pipeline' || type === 'subscribe-worker-queue'
+  );
+  expect(subscriptions).toEqual(
+    expect.arrayContaining([
+      [
+        'subscribe-monitor-pipeline',
+        expect.objectContaining({ format: 'summary' })
+      ],
+      ['subscribe-worker-queue', expect.objectContaining({ format: 'summary' })]
+    ])
+  );
 });

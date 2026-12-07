@@ -57,7 +57,10 @@ export function createCardHistory(store, changed) {
               type="button"
               class="op-btn"
               ?disabled=${detail.loading}
-              @click=${() => subscription?.more('events')}
+              @click=${(/** @type {MouseEvent} */ ev) => {
+                ev.stopPropagation();
+                subscription?.more('events');
+              }}
             >
               더 보기
             </button>`
@@ -66,7 +69,10 @@ export function createCardHistory(store, changed) {
           ? html`<button
               type="button"
               class="op-btn"
-              @click=${() => subscription?.retry()}
+              @click=${(/** @type {MouseEvent} */ ev) => {
+                ev.stopPropagation();
+                subscription?.retry();
+              }}
             >
               이력 조회 재시도
             </button>`

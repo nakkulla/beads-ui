@@ -5,9 +5,10 @@ import {
   splitWorkerQueue
 } from '../../app/data/keyed-patch.js';
 import { isMessageType } from '../../app/protocol.js';
+import { providerUsageBadges } from '../../app/utils/token-usage.js';
 import { crossRepoTokenTotal } from '../../app/views/monitor/usage.js';
 import { buildLanes } from '../../app/views/worker/lane-model.js';
-import { createKeyedFrameNormalizer } from './keyed-frames-fixture.js';
+import { prWaitRowsOf } from '../../app/views/worker/pr-wait-row.js';
 import { pushKeyed, pushQueueFrames } from './push-patch.js';
 
 /** @import { KeyedSubscriber } from './push-patch.js' */
@@ -249,7 +250,7 @@ function historicalQueue(revision, body_size) {
 
 /**
  * @param {'worker-queue'|'monitor-pipeline'} channel
- * @param {ReturnType<typeof historicalQueue>} queue
+ * @param {{ root_dir: string } & Record<string, unknown>} queue
  */
 function bodyOf(channel, queue) {
   return channel === 'worker-queue'
@@ -300,28 +301,101 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
   }
 );
 
-test('preserves the completed card badges and cross-repo usage in both formats', () => {
-  const legacy = fixture();
-  const summary = fixture();
-  summary.sub.summary = true;
-  const normalize = createKeyedFrameNormalizer();
-  /** @param {any} frame */
-  const cardsOf = (frame) => {
-    const lanes = buildLanes(frame.payload.workspaces);
-    return {
-      done: lanes.done.map((card) => ({ ...card, usage: null })),
-      total: crossRepoTokenTotal(lanes.done)
+test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
+  'preserves %s card lanes, actions, and usage in the first summary frame',
+  (channel) => {
+    const legacy = fixture();
+    const summary = fixture();
+    summary.sub.summary = true;
+    const queue = historicalQueue(1, 16);
+    const active = [
+      ['UI-2', 'running'],
+      ['UI-3', 'paused'],
+      ['UI-4', 'failed']
+    ];
+    const pr_wait = [{ bead_id: 'UI-5' }, { bead_id: 'UI-6' }];
+    const entries = [
+      ...active.map(([bead_id, status]) => ({ bead_id, status })),
+      ...pr_wait.map(({ bead_id }) => ({ bead_id, status: 'done' }))
+    ];
+    const snapshot = {
+      ...queue,
+      queue: [{ bead_id: 'UI-7' }, { bead_id: 'UI-8' }],
+      pr_wait,
+      attempts: {
+        ...queue.attempts,
+        ...Object.fromEntries(
+          entries.map(({ bead_id, status }, i) => [
+            `${bead_id}-impl`,
+            {
+              attempt_id: `${bead_id}-impl`,
+              bead_id,
+              kind: 'implementation',
+              status,
+              started_at: i + 300,
+              runner: 'claude',
+              usage: {
+                input_tokens: 10 + i,
+                output_tokens: 2,
+                total_cost_usd: 1
+              }
+            }
+          ])
+        )
+      }
     };
-  };
+    /** @param {import('../../app/views/worker/lane-model.js').LaneItem} card */
+    const laneCard = ({ usage, ...card }) => ({
+      ...card,
+      usage_badges: providerUsageBadges(usage ?? null)
+    });
+    /** @param {any} frame */
+    const cardsOf = ({ payload }) => {
+      const workspace =
+        channel === 'worker-queue' ? payload.queue : payload.workspaces[0];
+      const model = buildLanes([workspace], payload.workspaces_state);
+      const root_dir = workspace.root_dir;
+      const rows = prWaitRowsOf({
+        root_dir,
+        queue: workspace,
+        model,
+        group: model.groups_by_root.get(root_dir) ?? null,
+        isPending: () => false,
+        dependencyChipsOf: () => null
+      });
+      return {
+        running: model.running.map(laneCard),
+        queue: model.queue.map(laneCard),
+        pr_wait: rows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          status: row.completion_badge,
+          merge: row.merge_action,
+          cancel: row.cancel_action,
+          shelve: row.shelve_action,
+          usage_badges: providerUsageBadges(row.usage)
+        })),
+        done: model.done.map(laneCard),
+        total: crossRepoTokenTotal(model.done)
+      };
+    };
 
-  pushQueueFrames(
-    [legacy.sub, summary.sub],
-    'monitor-pipeline',
-    bodyOf('monitor-pipeline', historicalQueue(1, 16))
-  );
-  const reconstructed = JSON.parse(
-    normalize(JSON.stringify(summary.frames[0]))
-  );
+    pushQueueFrames(
+      [legacy.sub, summary.sub],
+      channel,
+      bodyOf(channel, snapshot)
+    );
+    const expected = cardsOf(legacy.frames[0]);
+    const actual = cardsOf(summary.frames[0]);
 
-  expect(cardsOf(reconstructed)).toEqual(cardsOf(legacy.frames[0]));
-});
+    expect(expected.running.map((card) => card.run_state).sort()).toEqual([
+      'failed',
+      'paused',
+      'running'
+    ]);
+    expect(expected.queue.map((card) => card.id)).toEqual(['UI-7', 'UI-8']);
+    expect(expected.pr_wait.map((card) => card.id)).toEqual(['UI-5', 'UI-6']);
+    expect(expected.pr_wait[0].usage_badges).not.toHaveLength(0);
+    expect(actual).toEqual(expected);
+  }
+);

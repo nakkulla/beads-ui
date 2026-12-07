@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  sumAttemptUsage,
+  summarizeUsage
+} from '../../app/utils/token-usage.js';
 import { kvGetJson, runBdJsonProjected } from '../bd.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { registerWorkspace } from '../registry-watcher.js';
@@ -17,6 +21,7 @@ import {
   prewarmIssuePrefix
 } from '../worker/foreign-blocker-status.js';
 import { createResolveSession } from '../worker/resolve-session.js';
+import { runtimeCatalog } from '../worker/runner/index.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
   __resetScopeCacheForTest,
@@ -24,6 +29,7 @@ import {
   createScopeCache
 } from '../worker/scope-cache.js';
 import { createWorkerSessionObservationStore } from '../worker/session-observation.js';
+import { attemptRecordPath, queueFilePath } from '../worker/state-paths.js';
 import {
   __resetWorkspaceSnapshotRuntimeForTest,
   __setWorkspaceSnapshotCoordinatorFactoryForTest,
@@ -35,6 +41,7 @@ import {
   decorateQueue,
   detachBeadDetails,
   handleBeadDetail,
+  handleGetBeadTimeline,
   handleWorkerAttemptRecheckPr,
   handleWorkerAttemptResume,
   handleWorkerAttemptRetryNow,
@@ -1592,5 +1599,79 @@ test('returns a direct historical attempt alongside a paged union and a full usa
     expect(reply.usage.providers.claude.subtotal).toBe(85);
   } finally {
     detachBeadDetails(ws);
+  }
+});
+
+test('matches legacy timeline usage across current and transferred attempts', async () => {
+  const workspace = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'bdui-detail-union-')
+  );
+  const bead_id = 'UI-detail';
+  const archive = Array.from({ length: 21 }, (_, i) => ({
+    attempt_id: `attempt-${i}`,
+    bead_id,
+    runner: 'claude',
+    status: 'done',
+    started_at: i,
+    usage: { input_tokens: 2, output_tokens: 1, total_cost_usd: 0.5 }
+  }));
+  const current = {
+    ...archive[0],
+    usage: { input_tokens: 12, output_tokens: 1, total_cost_usd: 1 }
+  };
+  const queue_file = queueFilePath(workspace);
+  const send = vi.fn();
+  const ws = /** @type {any} */ ({ send, readyState: 1, OPEN: 1 });
+  try {
+    registerWorkspace({
+      path: workspace,
+      database: path.join(workspace, '.beads/db')
+    });
+    fs.mkdirSync(path.dirname(queue_file), { recursive: true });
+    fs.writeFileSync(
+      queue_file,
+      JSON.stringify({ attempts: { [current.attempt_id]: current } })
+    );
+    for (const row of archive) {
+      const file = attemptRecordPath(workspace, bead_id, row.attempt_id);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(row));
+    }
+    const target = { root_dir: workspace, bead_id };
+    await handleGetBeadTimeline(ws, {
+      id: 'legacy',
+      type: 'get-bead-timeline',
+      payload: target
+    });
+    const legacy = JSON.parse(send.mock.calls[0][0]).payload;
+    /** @type {Array<{ attempt_id: string, usage: {input_tokens: number} }>} */
+    const attempts = legacy.attempts;
+    const expected = summarizeUsage(
+      sumAttemptUsage(
+        Object.fromEntries(attempts.map((row) => [row.attempt_id, row])),
+        bead_id,
+        runtimeCatalog()
+      )
+    );
+
+    await handleBeadDetail(ws, {
+      id: 'summary',
+      type: 'subscribe-bead-detail',
+      payload: { ...target, id: 'detail' }
+    });
+    const detail = JSON.parse(send.mock.calls[1][0]).payload;
+
+    expect(attempts).toHaveLength(21);
+    expect(
+      attempts.find((row) => row.attempt_id === current.attempt_id)?.usage
+        .input_tokens
+    ).toBe(12);
+    expect(detail.attempts.items).toHaveLength(20);
+    expect(detail.usage.providers.claude.subtotal).toBe(73);
+    expect(detail.usage).toEqual(expected);
+  } finally {
+    detachBeadDetails(ws);
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(path.dirname(queue_file), { recursive: true, force: true });
   }
 });

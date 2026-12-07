@@ -1716,6 +1716,7 @@ export function prWaitRowsOf(input) {
   const group = input.group || null;
   const merge = group ? group.merge : EMPTY_MERGE;
   const attempts = objectOf(q.attempts);
+  const attempt_summary = objectOf(q.attempt_summary);
   const impl_attempts = /** @type {any[]} */ (
     Object.values(attempts).filter(isImplementationAttempt)
   );
@@ -1816,11 +1817,13 @@ export function prWaitRowsOf(input) {
         item?.title || bead_titles[e.bead_id] || e.bead_id,
         pr_obs,
         cleanup_failed[e.bead_id] || null,
-        sumAttemptUsage(
-          attempts,
-          e.bead_id,
-          /** @type {any} */ (group)?.runner_catalog || null
-        ),
+        Object.hasOwn(attempt_summary, e.bead_id)
+          ? attempt_summary[e.bead_id].usage
+          : sumAttemptUsage(
+              attempts,
+              e.bead_id,
+              /** @type {any} */ (group)?.runner_catalog || null
+            ),
         // The server's own progress wins; the local pending only covers the
         // window before the first snapshot carrying it arrives.
         pr_activity[e.bead_id] ||
