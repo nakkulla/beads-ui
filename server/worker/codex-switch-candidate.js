@@ -110,7 +110,7 @@ function hasSpendableCredits(account) {
  * limit, drop accounts sharing the current account's workspace id from the
  * credit pass only: windows are per account, the credit balance is shared.
  * @param {Partial<SwitchPreferences>} [input.policy] - Candidate order and preemptive thresholds.
- * @param {'reactive'|'preempt'} [input.kind] - `preempt` never uses credits.
+ * @param {'reactive'|'preempt'|'balance'} [input.kind] - `preempt` never uses credits.
  * @param {CreditLedger|null} [input.credit] - Credit settings and today's
  * consumption; absent means every account's credits are off.
  * @returns {CodexSwitchDecision}
@@ -159,7 +159,9 @@ export function selectCodexSwitchCandidate(input) {
   const windowed = ordered.find((account) =>
     windowsHaveRoom(
       account,
-      input.kind === 'preempt' ? input.policy : undefined
+      input.kind === 'preempt' || input.kind === 'balance'
+        ? input.policy
+        : undefined
     )
   );
   if (windowed) {

@@ -120,6 +120,72 @@ afterEach(() => {
   }
 });
 
+test('shows saved balance settings alongside independent runner defaults', async () => {
+  const { host } = await mount({
+    codex: entry(true, {
+      balance_enabled: true,
+      balance_min_delta_pct: 9,
+      balance_cooldown_minutes: 15
+    })
+  });
+
+  const group = el(host, '[data-limit-balance-settings="codex"]');
+  const toggle = /** @type {HTMLInputElement} */ (
+    group.querySelector('input[type=checkbox]')
+  );
+
+  expect(toggle.checked).toBe(true);
+  expect(
+    Array.from(
+      group.querySelectorAll('input[type=number]'),
+      (input) => /** @type {HTMLInputElement} */ (input).value
+    )
+  ).toEqual(['9', '15']);
+  expect(
+    /** @type {HTMLInputElement} */ (
+      el(host, '[data-limit-balance="claude"] input')
+    ).checked
+  ).toBe(false);
+});
+
+test('saves a runner balance toggle', async () => {
+  const { host, calls } = await mount();
+  const checkbox = /** @type {HTMLInputElement} */ (
+    el(host, '[data-limit-balance="agy"] input')
+  );
+
+  checkbox.click();
+  await settle();
+
+  expect(calls).toContainEqual([
+    'limit-policy-settings-set',
+    {
+      expected_revision: 5,
+      runners: { agy: { balance_enabled: true } }
+    }
+  ]);
+});
+
+test('saves a runner balance cooldown', async () => {
+  const { host, calls } = await mount();
+  const fields = host.querySelectorAll(
+    '[data-limit-balance-settings="codex"] input[type=number]'
+  );
+  const cooldown = /** @type {HTMLInputElement} */ (fields[1]);
+
+  cooldown.value = '15';
+  cooldown.dispatchEvent(new Event('change', { bubbles: true }));
+  await settle();
+
+  expect(calls).toContainEqual([
+    'limit-policy-settings-set',
+    {
+      expected_revision: 5,
+      runners: { codex: { balance_cooldown_minutes: 15 } }
+    }
+  ]);
+});
+
 describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
   test.each(['claude', 'codex', 'agy'])(
     'orders the %s active login rows like the Worker account tab',

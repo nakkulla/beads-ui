@@ -22,12 +22,16 @@
  * @property {number|null} [preempt_5h_pct]
  * @property {number|null} [preempt_weekly_pct]
  * @property {'listed'|'weekly'} [candidate_order]
+ * @property {boolean} [balance_enabled]
+ * @property {number} [balance_min_delta_pct]
+ * @property {number} [balance_cooldown_minutes]
  * @typedef {import('../utils/active-login-return.js').DepartureRecord} DepartureRecord
  * @typedef {Record<LimitPolicyRunner, DepartureRecord|null>} DepartureRecords
  * @typedef {Object} LimitPolicySettingsState
  * @property {number} revision
  * @property {Record<LimitPolicyRunner, LimitPolicyEntry> & {agy?: LimitPolicyEntry}} runners
  * @property {Partial<DepartureRecords>} [departures]
+ * @property {Partial<Record<LimitPolicyRunner|'agy', { last_selection: {account:string, at:number}|null, decision:{reason:string, account:string|null, credit_mode:boolean, scope:'login'|'launch'}|null }>>} [balance_status]
  */
 import { parseDepartureRecord } from '../utils/active-login-return.js';
 
@@ -137,6 +141,9 @@ export function limitPolicyStateOf(payload) {
   const codex = departureStateOf(payload, 'codex');
   return {
     revision: payload.revision,
+    ...(payload.balance_status
+      ? { balance_status: payload.balance_status }
+      : {}),
     runners: {
       ...payload.runners,
       agy: payload.runners.agy ?? {

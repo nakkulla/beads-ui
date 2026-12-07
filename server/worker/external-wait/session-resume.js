@@ -33,7 +33,10 @@ import {
   externalConversationReason,
   fillConversationEntry
 } from '../direction-inquiry.js';
-import { resolveSessionLaunchOptions } from '../session-launch-accounts.js';
+import {
+  launchWithSessionAccounts,
+  resolveSessionLaunchOptions
+} from '../session-launch-accounts.js';
 import { qualifySessionFork, sessionResumeCommand } from '../session-ref.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import { externalWaitCompletionPrompt } from './completion-prompt.js';
@@ -530,22 +533,28 @@ export function createExternalWaitSessionResume(deps) {
       };
     });
     const tmux_session = deps.tmuxSession();
-    const outcome = await deps.launcher.launch({
-      ...(await resolveSessionLaunchOptions(
-        deps.resolveSessionAccounts,
-        workspace,
-        record.bead_id,
-        provider
-      )),
-      marker: EXTERNAL_RESUME_PANE_MARKER,
-      key: record.bead_id,
-      tmux_session,
-      window_name: record.bead_id,
-      cwd: record.worktree,
-      commandArgs: ['--resume', session_id, prompt],
-      runner: 'claude',
-      placement: 'user'
-    });
+    const accounts = await resolveSessionLaunchOptions(
+      deps.resolveSessionAccounts,
+      workspace,
+      record.bead_id,
+      provider
+    );
+    const outcome = await launchWithSessionAccounts(
+      accounts,
+      provider,
+      (options) =>
+        deps.launcher.launch({
+          ...options,
+          marker: EXTERNAL_RESUME_PANE_MARKER,
+          key: record.bead_id,
+          tmux_session,
+          window_name: record.bead_id,
+          cwd: record.worktree,
+          commandArgs: ['--resume', session_id, prompt],
+          runner: 'claude',
+          placement: 'user'
+        })
+    );
     if (outcome.session === 'not_launched') {
       recordFailure(workspace, record, outcome.reason, session_id);
       return notLaunched(outcome.reason, { command });

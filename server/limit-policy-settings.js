@@ -42,13 +42,18 @@
  * @property {number|null} preempt_5h_pct - Five-hour trigger, or null.
  * @property {number|null} preempt_weekly_pct - Weekly trigger, or null.
  * @property {CandidateOrder} candidate_order - Ranking within the eligible candidates.
+ * @property {boolean} [balance_enabled]
+ * @property {number} [balance_min_delta_pct]
+ * @property {number} [balance_cooldown_minutes]
+ * @typedef {{ account: string, at: number }} BalanceSelection
+ * @typedef {Partial<Record<ActiveRunner, BalanceSelection>>} BalanceSelections
  * @typedef {Object} LimitPolicySnapshot
  * @property {number} revision
  * @property {Record<ActiveRunner, ActiveSwitchSettings>} runners
  * @typedef {'conflict'|'invalid_value'} LimitPolicyErrorCode
  * @typedef {{ ok: true, snapshot: LimitPolicySnapshot }
  *   | { ok: false, code: LimitPolicyErrorCode, runner?: string, message: string, snapshot: LimitPolicySnapshot }} LimitPolicySetResult
- * @typedef {{ revision: number, runners: Record<ActiveRunner, ActiveSwitchSettings>, rebind_pending: LimitPolicyRunner[], legacy: boolean }} LimitPolicyState
+ * @typedef {{ revision: number, runners: Record<ActiveRunner, ActiveSwitchSettings>, rebind_pending: LimitPolicyRunner[], balance_selections?: BalanceSelections, legacy: boolean }} LimitPolicyState
  */
 import nodeFs from 'node:fs';
 import path from 'node:path';
@@ -60,6 +65,10 @@ export const LIMIT_POLICY_RUNNERS = Object.freeze(['claude', 'codex']);
 const ACTIVE_RUNNERS = [...LIMIT_POLICY_RUNNERS, 'agy'];
 
 const ACTIVE_FIELDS = ['auto_switch', 'default_account', 'accounts'];
+const BALANCE_NUMERIC_FIELDS = /** @type {const} */ ([
+  ['balance_min_delta_pct', 100],
+  ['balance_cooldown_minutes', 1440]
+]);
 const THRESHOLD_FIELDS = /** @type {const} */ ([
   'preempt_5h_pct',
   'preempt_weekly_pct'
@@ -67,6 +76,8 @@ const THRESHOLD_FIELDS = /** @type {const} */ ([
 const SWITCH_SETTINGS_FIELDS = [
   ...ACTIVE_FIELDS,
   ...THRESHOLD_FIELDS,
+  'balance_enabled',
+  ...BALANCE_NUMERIC_FIELDS.map(([field]) => field),
   'candidate_order',
   'preempt_pct'
 ];
@@ -266,6 +277,24 @@ function switchSettingsPatchError(patch, agy = false) {
     return 'auto_switch must be a boolean';
   }
   if (
+    'balance_enabled' in patch &&
+    typeof patch.balance_enabled !== 'boolean'
+  ) {
+    return 'balance_enabled must be a boolean';
+  }
+  for (const [field, max] of BALANCE_NUMERIC_FIELDS) {
+    const value = patch[field];
+    if (
+      field in patch &&
+      (typeof value !== 'number' ||
+        !Number.isInteger(value) ||
+        value < 0 ||
+        value > max)
+    ) {
+      return `${field} must be an integer between 0 and ${max}`;
+    }
+  }
+  if (
     'default_account' in patch &&
     patch.default_account !== null &&
     !isAccountKey(patch.default_account)
@@ -341,6 +370,15 @@ function normalizeSwitchSettings(value, agy = false) {
   const keys = normalizeAccountKeys(value.accounts);
   return {
     auto_switch: value.auto_switch === true,
+    ...(typeof value.balance_enabled === 'boolean'
+      ? { balance_enabled: value.balance_enabled }
+      : {}),
+    ...(typeof value.balance_min_delta_pct === 'number'
+      ? { balance_min_delta_pct: value.balance_min_delta_pct }
+      : {}),
+    ...(typeof value.balance_cooldown_minutes === 'number'
+      ? { balance_cooldown_minutes: value.balance_cooldown_minutes }
+      : {}),
     default_account: isAccountKey(value.default_account)
       ? agy
         ? value.default_account.toLowerCase()
@@ -349,6 +387,31 @@ function normalizeSwitchSettings(value, agy = false) {
     accounts: agy ? [...new Set(keys.map((key) => key.toLowerCase()))] : keys,
     ...normalizeSwitchPreferences(value)
   };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {BalanceSelections|undefined}
+ */
+function normalizeBalanceSelections(value) {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  /** @type {BalanceSelections} */
+  const selections = {};
+  for (const runner of ACTIVE_RUNNERS) {
+    const entry = value[runner];
+    if (
+      isRecord(entry) &&
+      isAccountKey(entry.account) &&
+      typeof entry.at === 'number' &&
+      Number.isSafeInteger(entry.at) &&
+      entry.at >= 0
+    ) {
+      selections[runner] = { account: entry.account, at: entry.at };
+    }
+  }
+  return selections;
 }
 
 /**
@@ -556,6 +619,7 @@ export function createLimitPolicySettingsStore(options = {}) {
     cache = {
       revision: raw.revision,
       runners,
+      balance_selections: normalizeBalanceSelections(raw.balance_selections),
       rebind_pending: legacy
         ? legacy_global
         : normalizeRebindPending(raw.rebind_pending),
@@ -588,6 +652,7 @@ export function createLimitPolicySettingsStore(options = {}) {
         {
           revision: state.revision,
           runners: state.runners,
+          balance_selections: state.balance_selections,
           rebind_pending: state.rebind_pending
         },
         null,
@@ -613,6 +678,36 @@ export function createLimitPolicySettingsStore(options = {}) {
 
   return {
     snapshot,
+
+    /** @param {ActiveRunner} runner */
+    balanceSelection(runner) {
+      const selection = ensureLoaded().balance_selections?.[runner];
+      return selection ? { ...selection } : null;
+    },
+
+    /**
+     * @param {ActiveRunner} runner
+     * @param {BalanceSelection} selection
+     */
+    recordBalanceSelection(runner, selection) {
+      const state = ensureLoaded();
+      const next = {
+        ...state,
+        balance_selections: {
+          ...state.balance_selections,
+          [runner]: { ...selection }
+        },
+        legacy: false
+      };
+      try {
+        persist(next);
+      } catch (err) {
+        warn(
+          `limit-policy-settings: balance selection persistence failed (${String(err)})`
+        );
+      }
+      cache = next;
+    },
 
     /**
      * One runner's current settings (a copy).
@@ -748,11 +843,13 @@ export function createLimitPolicySettingsStore(options = {}) {
       const previous = snapshot();
       const revision = state.revision + 1;
       persist({
+        ...state,
         revision,
         runners: next,
         rebind_pending: state.rebind_pending
       });
       cache = {
+        ...state,
         revision,
         runners: next,
         rebind_pending: state.rebind_pending,

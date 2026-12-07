@@ -1,6 +1,19 @@
 import { describe, expect, test, vi } from 'vitest';
 import { createDepartureStore } from '../active-login-return-store.js';
-import { createAgyActiveAccount } from './agy-active-account.js';
+import {
+  agyBalanceWindows,
+  createAgyActiveAccount
+} from './agy-active-account.js';
+
+test('does not compare Gemini usage to a Claude model', () => {
+  const buckets = [
+    { group: 'Gemini Models', window: 'weekly', remaining_fraction: 0.9 }
+  ];
+
+  const windows = agyBalanceWindows(buckets, 'claude-sonnet');
+
+  expect(windows).toEqual([]);
+});
 
 /** @param {string} name */
 function slot(name) {

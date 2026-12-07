@@ -219,15 +219,16 @@ export function createWorkerRuntime() {
    * @param {string} workspace
    * @param {string|null} bead_id
    * @param {string} runner
+   * @param {boolean} [balance]
    */
-  async function resolveSessionAccounts(workspace, bead_id, runner) {
-    return (
-      session_account_resolvers.get(path.resolve(workspace))?.(
-        workspace,
-        bead_id,
-        runner
-      ) ?? null
-    );
+  async function resolveSessionAccounts(workspace, bead_id, runner, balance) {
+    const resolve = session_account_resolvers.get(path.resolve(workspace));
+    if (!resolve) {
+      return null;
+    }
+    return balance
+      ? resolve(workspace, bead_id, runner, true)
+      : resolve(workspace, bead_id, runner);
   }
   /**
    * Resolve current settings only when no recorded session owns the provider.

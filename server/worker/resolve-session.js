@@ -63,7 +63,10 @@ import {
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { sessionInquiryIdOf } from './session-inquiry/contract.js';
-import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
+import {
+  launchWithSessionAccounts,
+  resolveSessionLaunchOptions
+} from './session-launch-accounts.js';
 import {
   codexSessionDirectory,
   isSafeSessionId,
@@ -1688,20 +1691,26 @@ export function createResolveSession(deps) {
         deps.resolveSessionAccounts,
         input.workspace,
         input.bead_id,
-        runner
-      );
-      const outcome = await launcher.launch({
-        ...accounts,
-        ...(review_env ? { env: { ...accounts.env, ...review_env } } : {}),
-        marker: RESOLVE_PANE_MARKER,
-        key: input.bead_id,
-        tmux_session: tmuxSessionName(),
-        window_name: `resolve-${input.bead_id}`,
-        cwd,
-        commandArgs: command_args,
         runner,
-        placement: input.placement === 'inquiry' ? 'inquiry' : 'user'
-      });
+        session_id === null
+      );
+      const outcome = await launchWithSessionAccounts(
+        accounts,
+        runner,
+        (options) =>
+          launcher.launch({
+            ...options,
+            ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
+            marker: RESOLVE_PANE_MARKER,
+            key: input.bead_id,
+            tmux_session: tmuxSessionName(),
+            window_name: `resolve-${input.bead_id}`,
+            cwd,
+            commandArgs: command_args,
+            runner,
+            placement: input.placement === 'inquiry' ? 'inquiry' : 'user'
+          })
+      );
       if (outcome.session === 'launched') {
         recordLaunch(input.workspace, input.bead_id, {
           provider: runner,
@@ -1833,24 +1842,31 @@ export function createResolveSession(deps) {
         checkout
       });
       const launch_session_id = runner === 'claude' ? randomUUID() : null;
-      const outcome = await launcher.launch({
-        ...(await resolveSessionLaunchOptions(
-          deps.resolveSessionAccounts,
-          input.workspace,
-          null,
-          runner
-        )),
-        marker: RESOLVE_PANE_MARKER,
-        key: row_key,
-        tmux_session: tmuxSessionName(),
-        // A colon would split the window target (`session:window`) and the
-        // pane listing's fixed fields, so the window name uses a dash.
-        window_name: `resolve-repo-op-${input.operation_id.slice(0, 12)}`,
-        cwd: checkout,
-        commandArgs: freshArgs(runner, launch_session_id, prompt),
+      const accounts = await resolveSessionLaunchOptions(
+        deps.resolveSessionAccounts,
+        input.workspace,
+        null,
         runner,
-        placement: input.placement === 'inquiry' ? 'inquiry' : 'user'
-      });
+        true
+      );
+      const outcome = await launchWithSessionAccounts(
+        accounts,
+        runner,
+        (options) =>
+          launcher.launch({
+            ...options,
+            marker: RESOLVE_PANE_MARKER,
+            key: row_key,
+            tmux_session: tmuxSessionName(),
+            // A colon would split the window target (`session:window`) and the
+            // pane listing's fixed fields, so the window name uses a dash.
+            window_name: `resolve-repo-op-${input.operation_id.slice(0, 12)}`,
+            cwd: checkout,
+            commandArgs: freshArgs(runner, launch_session_id, prompt),
+            runner,
+            placement: input.placement === 'inquiry' ? 'inquiry' : 'user'
+          })
+      );
       if (outcome.session === 'launched') {
         recordLaunch(input.workspace, row_key, {
           provider: runner,

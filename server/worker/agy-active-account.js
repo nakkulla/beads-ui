@@ -10,8 +10,11 @@
  */
 import { activeLoginReturnStore } from '../active-login-return-store.js';
 import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
+import { limitPolicySettingsStore } from '../limit-policy-settings.js';
 import {
+  agyActivityBusy,
   listAgyAccounts,
+  peekAgySlots,
   runAgyCredentialChange,
   runAgySwitch
 } from '../routes/agy-usage.js';
@@ -22,6 +25,14 @@ import {
   agySlotKey,
   agyUsageBuckets
 } from './agy-model-list.js';
+import { AGY_HOLD_ACCOUNT, AGY_QUOTA_CACHE_MS } from './agy-model-list.js';
+import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
+import {
+  balanceStartPending,
+  registeredBalanceOccupancy,
+  reportBalance,
+  withBalanceRunner
+} from './balance-runtime.js';
 import {
   orderSwitchCandidates,
   reachesSwitchThreshold
@@ -226,13 +237,16 @@ export function createAgyActiveAccount(deps) {
     const triggered = windows.filter(
       (w) =>
         (w.key === '5h' || w.key === '7d') &&
-        reachesSwitchThreshold(w, settings)
+        (balanceEnabled(settings)
+          ? w.pct >= 100
+          : reachesSwitchThreshold(w, settings))
     );
     /** @type {AgyAuthSlot|undefined} */
     let target;
     const ids = model ? [model] : [];
     let returning = false;
     if (
+      !balanceEnabled(settings) &&
       record &&
       home &&
       record.model &&
@@ -468,6 +482,186 @@ export const agyActiveAccount = createAgyActiveAccount({
   now: Date.now,
   log: console.warn
 });
+
+/** @type {string|null} */
+let last_balance_model = null;
+
+/** @param {string} model */
+export function rememberAgyBalanceModel(model) {
+  const models = agyModelList();
+  if (models.ready() && models.names().includes(model)) {
+    last_balance_model = model;
+  }
+}
+
+/**
+ * @param {unknown} buckets
+ * @param {string} model
+ */
+export function agyBalanceWindows(buckets, model) {
+  const claude_gpt = /^(claude|gpt)[.-]/i.test(model);
+  if (!claude_gpt && !/^gemini[.-]/i.test(model)) {
+    return [];
+  }
+  return agyPolicyWindows(buckets).flatMap((window) => {
+    const other = window.key.startsWith('Claude·GPT ');
+    return other === claude_gpt
+      ? [{ ...window, key: window.key.replace('Claude·GPT ', '') }]
+      : [];
+  });
+}
+
+/**
+ * Compare agy's saved snapshots for an observed model without touching its
+ * quota or model refresh APIs. Credential change retains the agy-auth lock.
+ *
+ * @param {string|null} requested_model
+ * @param {{launch?:boolean, reservation?:symbol, busy?:()=>boolean, serialized?:boolean}} [options]
+ */
+export async function evaluateAgyBalance(requested_model, options = {}) {
+  if (!balanceEnabled(activeSwitchSettingsOf('agy'))) {
+    return;
+  }
+  async function run() {
+    const model =
+      requested_model ?? (options.launch ? null : last_balance_model);
+    const models = agyModelList();
+    /** @param {import('./balance-account.js').BalanceReason} reason
+     * @param {import('./balance-account.js').BalanceCandidate} [applied]
+     */
+    function publish(reason, applied) {
+      reportBalance(
+        'agy',
+        {
+          reason,
+          account: applied?.key ?? null,
+          credit_mode: false,
+          scope: options.launch ? 'launch' : 'login'
+        },
+        applied
+      );
+    }
+    function assess() {
+      const settings = activeSwitchSettingsOf('agy');
+      const occupancy = registeredBalanceOccupancy('agy');
+      if (!balanceEnabled(settings)) {
+        return { reason: /** @type {const} */ ('off') };
+      }
+      if (
+        occupancy.busy ||
+        options.busy?.() ||
+        balanceStartPending('agy', options.reservation)
+      ) {
+        return { reason: /** @type {const} */ ('occupied') };
+      }
+      if (
+        occupancy.runner_held ||
+        occupancy.unresolved_hold ||
+        occupancy.held.has(AGY_HOLD_ACCOUNT)
+      ) {
+        return { reason: /** @type {const} */ ('held') };
+      }
+      const slots = peekAgySlots();
+      const active = activeAgySlot(slots);
+      const usage = models.usage();
+      if (
+        !model ||
+        !active ||
+        !models.isActive(active) ||
+        !models.supports(active, model)
+      ) {
+        return { reason: /** @type {const} */ ('model_unknown') };
+      }
+      last_balance_model = model;
+      if (
+        !slots.ok ||
+        !slots.capabilities.switch ||
+        slots.checkpoint ||
+        !usage ||
+        usage.identity !== agySlotKey(active) ||
+        Date.now() - usage.read_at >= AGY_QUOTA_CACHE_MS
+      ) {
+        return { reason: /** @type {const} */ ('active_usage_unknown') };
+      }
+      const accounts = slots.slots.flatMap((slot, number) => {
+        const email = agyEmail(slot.account);
+        if (!email || !models.supports(slot, model)) {
+          return [];
+        }
+        const windows = agyBalanceWindows(
+          slot.name === active.name
+            ? agyUsageBuckets(usage.groups)
+            : slot.usage_at
+              ? slot.usage
+              : [],
+          model
+        );
+        return [{ key: email, email, number, status: 'ok', windows }];
+      });
+      const outcome = chooseBalanceAccounts({
+        runner: 'agy',
+        settings,
+        accounts,
+        current: agyEmail(active.account),
+        now: Date.now(),
+        last: limitPolicySettingsStore().balanceSelection('agy'),
+        launch: false,
+        held: occupancy.held
+      });
+      const target = outcome.candidates[0];
+      return {
+        reason: outcome.reason,
+        target,
+        slot: target?.number == null ? null : slots.slots[target.number]
+      };
+    }
+    const first = assess();
+    if (!first.target || !first.slot || !model) {
+      publish(first.reason);
+      return;
+    }
+    if (await agyActivityBusy()) {
+      publish('occupied');
+      return;
+    }
+    const { target, slot } = first;
+    let matched = false;
+    const result = await runAgyCredentialChange(async () => {
+      // agy-auth list reads the saved slot file. Recheck its identities
+      // after taking the credential lock; a quota read is unnecessary.
+      const listed = await listAgyAccounts();
+      if (!listed.ok) {
+        return { ok: false, error: 'switch_failed' };
+      }
+      const confirmed = assess();
+      if (
+        confirmed.target?.key !== target.key ||
+        agySlotKey(confirmed.slot ?? undefined) !== agySlotKey(slot)
+      ) {
+        return { ok: false, error: confirmed.reason };
+      }
+      const answer = await runAgySwitch(slot.name);
+      matched =
+        answer.ok &&
+        answer.active === slot.name &&
+        agyEmail(answer.account) === target.key;
+      return answer;
+    });
+    if (result.ok && matched) {
+      publish('lower_weekly_usage', target);
+    } else {
+      const reason = result.error;
+      publish(
+        reason === 'busy'
+          ? 'occupied'
+          : reason === 'occupied' || reason === 'held' || reason === 'off'
+            ? reason
+            : 'switch_failed'
+      );
+    }
+  }
+  await (options.serialized ? run() : withBalanceRunner('agy', run));
+}
 
 /**
  * @param {string} id

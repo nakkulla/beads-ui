@@ -1886,6 +1886,23 @@ pricing ignore it. State lives in `$XDG_STATE_HOME/bdui/model-visibility.json`.
 allowed destinations. `departures` carries the read-only active-login return
 records.
 
+Each runner accepts three optional balance settings. `balance_enabled` is a
+boolean and defaults to `false`. `balance_min_delta_pct` is an integer from 0 to
+100 and defaults to 5 percentage points. `balance_cooldown_minutes` is an
+integer from 0 to 1440 and defaults to 10 minutes. Balance decisions require
+`auto_switch` and `balance_enabled`.
+
+An optional `balance_status` object contains read-only entries keyed by runner.
+Each entry has `last_selection` (`null` or `{ account, at }`, with `at` in Unix
+milliseconds) and `decision` (`null` or
+`{ reason, account, credit_mode, scope }`). `scope` is `login` or `launch`.
+`account` is null when the current login was kept. Reasons are
+`lower_weekly_usage`, `reuse`, `active_usage_unknown`, `active_not_allowed`,
+`cooldown`, `small_delta`, `no_candidate`, `occupied`, `held`, `switch_failed`,
+`isolation_unavailable`, `model_unknown`, and `off`. Status updates leave the
+settings revision unchanged. Only an applied new selection updates
+`last_selection`, which survives a server restart.
+
 `limit-policy-settings-set` takes `{ expected_revision, runners }`, with a
 partial entry for each runner being changed. A reply carries `ok` and the
 current `snapshot`. A rejected write also carries `code` (`conflict` or

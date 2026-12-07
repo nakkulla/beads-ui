@@ -70,9 +70,17 @@ import {
   freshLaunchSettings,
   getConversationSettings
 } from '../conversation-settings.js';
-import { normalizeProviderLimitPolicyEntry } from '../limit-policy-settings.js';
+import {
+  activeSwitchSettingsOf,
+  limitPolicySettingsStore,
+  normalizeProviderLimitPolicyEntry
+} from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
-import { resolveCswapPath as defaultResolveCswapPath } from '../routes/claude-usage.js';
+import {
+  resolveCswapPath as defaultResolveCswapPath,
+  peekClaudeAccounts
+} from '../routes/claude-usage.js';
+import { peekCodexAccounts } from '../routes/codex-usage.js';
 import {
   onTimingSettingsChanged,
   timingLadder,
@@ -82,7 +90,11 @@ import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
 } from '../workspace-accounts.js';
-import { agyPolicyWindows } from './agy-active-account.js';
+import {
+  agyPolicyWindows,
+  evaluateAgyBalance,
+  rememberAgyBalanceModel
+} from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
   agyCredentialChangeActive,
@@ -92,6 +104,15 @@ import {
 } from './agy-model-list.js';
 import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
+import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
+import {
+  balanceRunnerPending,
+  inspectBalanceQueues,
+  registeredBalanceOccupancy,
+  reportBalance,
+  reserveBalanceStart,
+  withBalanceRunner
+} from './balance-runtime.js';
 import { observeBaseDrift } from './base-drift.js';
 import {
   observeClaudeEffort as defaultObserveClaudeEffort,
@@ -1014,6 +1035,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(key: string) => string} [codexAccountHomeDir]
  * @property {string} [codexRoot]
  * @property {import('./codex-switch-candidate.js').CreditLedger} [codexCredit]
+ * @property {(runner:'claude'|'codex') => import('./balance-runtime.js').BalanceObservation} [peekBalanceAccounts]
  * The server-global Codex credit settings and today's consumption (UI-9y1k
  * §4.3). Absent wiring reads as every account's credits off, so a Codex
  * switch then uses window headroom alone.
@@ -1991,11 +2013,15 @@ export function createScheduler(deps) {
         );
         return resolved.ok ? resolved.exec.runner : null;
       },
-      resolveSessionAccounts: (root, bead_id, runner) =>
+      resolveSessionAccounts: (root, bead_id, runner, balance) =>
         followup && root !== workspace
-          ? (deps.resolveForeignSessionAccounts?.(root, bead_id, runner) ??
-            Promise.resolve(null))
-          : resolveSessionAccounts(root, bead_id, runner),
+          ? (deps.resolveForeignSessionAccounts?.(
+              root,
+              bead_id,
+              runner,
+              balance
+            ) ?? Promise.resolve(null))
+          : resolveSessionAccounts(root, bead_id, runner, balance),
       now,
       onDraftDeferred: armSpecDraftWake,
       onDraftSettled: ({ root, bead_id }) => {
@@ -2366,6 +2392,7 @@ export function createScheduler(deps) {
    * @typedef {{
    *   release: () => void,
    *   handoff: () => void,
+   *   balance: ReturnType<typeof reserveBalanceStart>,
    *   revalidate: (input: LaneLaunchInput) => ({ ok: true, lease: LaneLaunchLease }|{ ok: false, reason: string })
    * }} LaneLaunchLease
    */
@@ -4845,9 +4872,15 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} runner
    * @param {{ accounts: { claude: string|null, codex: string|null }, account_sources: AccountSources }} resolved
+   * @param {boolean} [fresh]
    * @returns {Promise<{ from: string, to: string, window: string, pct: number, held?: boolean }|null>}
    */
-  async function applyPreemptSwitch(workspace, runner, resolved) {
+  async function applyPreemptSwitch(
+    workspace,
+    runner,
+    resolved,
+    fresh = false
+  ) {
     if (runner !== 'claude' && runner !== 'codex') {
       return null;
     }
@@ -4882,7 +4915,7 @@ export function createScheduler(deps) {
       (/** @type {any} */ account) => account?.key === current
     );
     const windows = Array.isArray(row?.windows) ? row.windows : [];
-    const fresh = providerLimitPolicyOf(workspace, runner);
+    const policy_now = providerLimitPolicyOf(workspace, runner);
     const exhausted_pct =
       runner === 'codex' ? CODEX_EXHAUSTED_WINDOW_PCT : WINDOW_LIMIT_PCT;
     const exhausted = windows.find(
@@ -4898,11 +4931,17 @@ export function createScheduler(deps) {
           runner
         ]?.targets?.some((/** @type {any} */ target) => target.kind === 'usage_limit' && target.account === current) ===
       true;
+    const balancing =
+      fresh &&
+      resolved.accounts[runner] === null &&
+      balanceEnabled(activeSwitchSettingsOf(runner));
     const trigger =
       exhausted ??
-      windows.find((/** @type {any} */ window) =>
-        reachesSwitchThreshold(window, fresh, Infinity)
-      );
+      (balancing
+        ? undefined
+        : windows.find((/** @type {any} */ window) =>
+            reachesSwitchThreshold(window, policy_now, Infinity)
+          ));
     if (!trigger && !held) {
       return null;
     }
@@ -4917,7 +4956,7 @@ export function createScheduler(deps) {
     }
     if (
       JSON.stringify(providerLimitPolicyOf(workspace, runner)) !==
-      JSON.stringify(fresh)
+      JSON.stringify(policy_now)
     ) {
       return null;
     }
@@ -5230,6 +5269,9 @@ export function createScheduler(deps) {
       return AGY_CREDENTIAL_CHANGE;
     }
     const id = agyLaunchModel(model);
+    if (id && !deps.agyModels) {
+      rememberAgyBalanceModel(id);
+    }
     return id !== null && models.names().includes(id)
       ? null
       : AGY_MODEL_UNLISTED;
@@ -5383,46 +5425,52 @@ export function createScheduler(deps) {
    * @param {{ claude: string|null, codex: string|null }} accounts
    * @param {string} runner_name
    * @param {boolean} [pin_active]
+   * @param {boolean} [observed_balance_account]
    */
   async function resolveLaunchAccounts(
     accounts,
     runner_name,
-    pin_active = false
+    pin_active = false,
+    observed_balance_account = false
   ) {
     /** @type {{ claude_account: string|null, codex_account: string|null, claude_source?: 'active_login', cswap_path?: string, env?: Record<string, string> }} */
     const applied = { claude_account: null, codex_account: null };
     if (runner_name === 'claude' && (accounts.claude !== null || pin_active)) {
-      if (!deps.accountCatalog) {
-        return {
-          ok: false,
-          reason: 'claude_account_list_unavailable',
-          provider: 'claude'
-        };
+      /** @type {string|null|undefined} */
+      let email = accounts.claude;
+      if (!observed_balance_account) {
+        if (!deps.accountCatalog) {
+          return {
+            ok: false,
+            reason: 'claude_account_list_unavailable',
+            provider: 'claude'
+          };
+        }
+        let claude;
+        try {
+          claude =
+            accounts.claude === null
+              ? await deps.accountCatalog.activeClaude?.({ fresh: true })
+              : await deps.accountCatalog.resolveClaude(accounts.claude);
+        } catch {
+          return {
+            ok: false,
+            reason: 'claude_account_list_unavailable',
+            provider: 'claude'
+          };
+        }
+        if (!claude) {
+          return {
+            ok: false,
+            reason: 'claude_account_list_unavailable',
+            provider: 'claude'
+          };
+        }
+        if (!claude.ok) {
+          return { ...claude, provider: 'claude' };
+        }
+        email = accounts.claude ?? claude.account?.email;
       }
-      let claude;
-      try {
-        claude =
-          accounts.claude === null
-            ? await deps.accountCatalog.activeClaude?.({ fresh: true })
-            : await deps.accountCatalog.resolveClaude(accounts.claude);
-      } catch {
-        return {
-          ok: false,
-          reason: 'claude_account_list_unavailable',
-          provider: 'claude'
-        };
-      }
-      if (!claude) {
-        return {
-          ok: false,
-          reason: 'claude_account_list_unavailable',
-          provider: 'claude'
-        };
-      }
-      if (!claude.ok) {
-        return { ...claude, provider: 'claude' };
-      }
-      const email = accounts.claude ?? claude.account?.email;
       if (typeof email !== 'string' || email.trim().length === 0) {
         return {
           ok: false,
@@ -5442,25 +5490,27 @@ export function createScheduler(deps) {
     }
 
     if (accounts.codex !== null) {
-      if (!deps.accountCatalog) {
-        return {
-          ok: false,
-          reason: 'codex_account_list_unavailable',
-          provider: 'codex'
-        };
-      }
-      let codex;
-      try {
-        codex = await deps.accountCatalog.resolveCodex(accounts.codex);
-      } catch {
-        return {
-          ok: false,
-          reason: 'codex_account_list_unavailable',
-          provider: 'codex'
-        };
-      }
-      if (!codex.ok) {
-        return { ...codex, provider: 'codex' };
+      if (!observed_balance_account || runner_name !== 'codex') {
+        if (!deps.accountCatalog) {
+          return {
+            ok: false,
+            reason: 'codex_account_list_unavailable',
+            provider: 'codex'
+          };
+        }
+        let codex;
+        try {
+          codex = await deps.accountCatalog.resolveCodex(accounts.codex);
+        } catch {
+          return {
+            ok: false,
+            reason: 'codex_account_list_unavailable',
+            provider: 'codex'
+          };
+        }
+        if (!codex.ok) {
+          return { ...codex, provider: 'codex' };
+        }
       }
       const home_dir = deps.homeDir || os.homedir();
       const process_codex_root = process.env.CODEX_HOME;
@@ -5499,15 +5549,116 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {'claude'|'codex'} runner
+   * @param {{claude:string|null, codex:string|null}} accounts
+   */
+  async function prepareBalancedAccounts(workspace, runner, accounts) {
+    if (
+      accounts[runner] !== null ||
+      !balanceEnabled(activeSwitchSettingsOf(runner))
+    ) {
+      return null;
+    }
+    /** @type {Set<string>} */
+    const tried = new Set();
+    let outcome = assessLaunchBalance(workspace, runner, tried);
+    while (outcome.candidates.length > 0) {
+      const candidate = outcome.candidates[0];
+      const selected = { ...accounts, [runner]: candidate.key };
+      const prepared = await resolveLaunchAccounts(
+        selected,
+        runner,
+        false,
+        true
+      );
+      const current = assessLaunchBalance(workspace, runner, tried);
+      if (prepared.ok && current.candidates[0]?.key === candidate.key) {
+        return {
+          prepared,
+          candidate: current.candidates[0],
+          accounts: selected
+        };
+      }
+      tried.add(candidate.key);
+      outcome = assessLaunchBalance(workspace, runner, tried);
+    }
+    if (outcome.reason !== 'off') {
+      reportBalance(runner, {
+        reason:
+          tried.size && outcome.reason === 'no_candidate'
+            ? 'isolation_unavailable'
+            : outcome.reason,
+        account: null,
+        credit_mode: false,
+        scope: 'launch'
+      });
+    }
+    return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {'claude'|'codex'} runner
+   * @param {Iterable<string>} [excluded]
+   * @returns {ReturnType<typeof chooseBalanceAccounts>}
+   */
+  function assessLaunchBalance(workspace, runner, excluded) {
+    const settings = activeSwitchSettingsOf(runner);
+    if (!balanceEnabled(settings)) {
+      return { reason: 'off', candidates: [] };
+    }
+    const listed = deps.peekBalanceAccounts
+      ? deps.peekBalanceAccounts(runner)
+      : runner === 'claude'
+        ? peekClaudeAccounts()
+        : peekCodexAccounts();
+    if (!listed.ok) {
+      return { reason: 'active_usage_unknown', candidates: [] };
+    }
+    const global = registeredBalanceOccupancy(runner);
+    const local = inspectBalanceQueues(
+      runner,
+      [{ key: workspace, queue: deps.store.snapshot(workspace) }],
+      () => false
+    );
+    if (global.runner_held || local.runner_held || local.unresolved_hold) {
+      return { reason: 'held', candidates: [] };
+    }
+    return chooseBalanceAccounts({
+      runner,
+      accounts: listed.accounts,
+      current: listed.active_key,
+      now: now(),
+      settings,
+      last: limitPolicySettingsStore().balanceSelection(runner),
+      launch: true,
+      credit: deps.codexCredit,
+      held: new Set([...global.held, ...local.held]),
+      excluded,
+      held_credit_workspaces: new Set([
+        ...global.held_credit_workspaces,
+        ...local.held_credit_workspaces
+      ])
+    });
+  }
+
+  /**
    * Re-resolve current account pins and provider switches for a conversation.
    * Account lookup failures leave the conversation on the active login.
    *
    * @param {string} workspace
    * @param {string|null} bead_id
    * @param {string} runner
+   * @param {boolean} [balance]
    * @returns {Promise<import('./session-launch-accounts.js').SessionAccounts|null>}
    */
-  async function resolveSessionAccounts(workspace, bead_id, runner) {
+  async function resolveSessionAccounts(
+    workspace,
+    bead_id,
+    runner,
+    balance = false
+  ) {
     try {
       const snap =
         bead_id === null
@@ -5521,7 +5672,17 @@ export function createScheduler(deps) {
       if (!resolved.ok) {
         return null;
       }
-      await applyPreemptSwitch(workspace, runner, resolved);
+      await applyPreemptSwitch(workspace, runner, resolved, balance);
+      if (balance && (runner === 'claude' || runner === 'codex')) {
+        const choice = await prepareBalancedAccounts(
+          workspace,
+          runner,
+          resolved.accounts
+        );
+        if (choice) {
+          return { ...choice.prepared, balance: choice.candidate };
+        }
+      }
       const accounts = await resolveLaunchAccounts(resolved.accounts, runner);
       return accounts.ok ? accounts : null;
     } catch (err) {
@@ -7259,6 +7420,7 @@ export function createScheduler(deps) {
       lineage_id: input.lineage_id,
       serial_lane_id: input.serial_lane_id
     });
+    const balance = reserveBalanceStart(null);
     let held = true;
     /** Release the pre-record reservation exactly once. */
     function release() {
@@ -7266,6 +7428,7 @@ export function createScheduler(deps) {
         return;
       }
       held = false;
+      balance.release();
       coordinator.launches.delete(token);
     }
     /**
@@ -7289,7 +7452,7 @@ export function createScheduler(deps) {
       launch.serial_lane_id = next_input.serial_lane_id;
       return { ok: true, lease };
     }
-    const lease = { release, handoff: release, revalidate };
+    const lease = { release, handoff: release, revalidate, balance };
     return { ok: true, lease };
   }
 
@@ -20007,6 +20170,13 @@ export function createScheduler(deps) {
       // owns the model→runner map, so a bead asking for `sol` dispatches through
       // codex without anyone setting a runner key (§C-2).
       const runner_name = exec.runner;
+      if (
+        runner_name === 'agy' ||
+        runner_name === 'claude' ||
+        runner_name === 'codex'
+      ) {
+        reservation.balance.setRunner(runner_name);
+      }
 
       // §3.4: a live `[지금 시작]` click skips the provider gate FOR THIS ROW
       // alone, the same exception manual resume already is. The judgment reads
@@ -20023,12 +20193,23 @@ export function createScheduler(deps) {
       const preempt = await applyPreemptSwitch(
         workspace,
         runner_name,
-        resolved_exec
+        resolved_exec,
+        !stale_context
       );
       // The timeline entry belongs to the LAUNCH, not to this decision: a row
       // the gate below turns away is rescheduled, and recording here would
       // append one unexecuted switch per scheduling pass.
       const agy_model = exec.orchestration_model ?? null;
+      if (
+        runner_name === 'agy' &&
+        !stale_context &&
+        balanceEnabled(activeSwitchSettingsOf('agy'))
+      ) {
+        await evaluateAgyBalance(agyLaunchModel(agy_model), {
+          launch: true,
+          reservation: reservation.balance.id
+        });
+      }
       const agy_before =
         runner_name === 'agy' ? await agyListRefusal(agy_model) : null;
       if (agy_before !== null) {
@@ -20039,7 +20220,7 @@ export function createScheduler(deps) {
       // The start-now bypass skips the standing holds, never the agy quota:
       // an exhausted Gemini bucket fails the run however it was started.
       /** @type {ProviderGateVerdict} */
-      const provider_gate = !start_now_bypass
+      let provider_gate = !start_now_bypass
         ? await providerDispatchHeld(
             workspace,
             runner_name,
@@ -20049,6 +20230,38 @@ export function createScheduler(deps) {
         : runner_name === 'agy'
           ? await agyQuotaVerdict(workspace, agy_model)
           : { held: false };
+      let balance_gate = false;
+      const balance_runner =
+        runner_name === 'claude'
+          ? 'claude'
+          : runner_name === 'codex'
+            ? 'codex'
+            : null;
+      if (
+        provider_gate.held &&
+        !provider_gate.unresolved &&
+        !stale_context &&
+        balance_runner !== null &&
+        resolved_exec.accounts[balance_runner] === null &&
+        balanceEnabled(activeSwitchSettingsOf(balance_runner))
+      ) {
+        const alternate = assessLaunchBalance(workspace, balance_runner)
+          .candidates[0];
+        if (alternate) {
+          const alternative_gate = await providerHoldVerdict(
+            workspace,
+            balance_runner,
+            {
+              ...resolved_exec.accounts,
+              [balance_runner]: alternate.key
+            }
+          );
+          if (!alternative_gate.held) {
+            balance_gate = true;
+            provider_gate = alternative_gate;
+          }
+        }
+      }
       if (provider_gate.held) {
         const { runner, kind, account, unresolved } = provider_gate;
         recordSkipReason(workspace, bead_id, 'provider_gate', {
@@ -20674,6 +20887,7 @@ export function createScheduler(deps) {
         speed: exec.orchestration_speed ?? 'default',
         accounts: resolved_exec.accounts,
         account_sources: resolved_exec.account_sources,
+        ...(balance_gate ? { balance_gate } : {}),
         ...(preempt ? { preempt } : {}),
         agy_credential_generation: agy_generation,
         quickfix_lane,
@@ -21949,6 +22163,7 @@ export function createScheduler(deps) {
         outcome.session === 'not_launched' ? outcome.reason : 'already_running'
       );
     }
+    input.on_balance_applied?.();
     const window = {
       pane_id: outcome.pane_id,
       tmux_session: outcome.tmux_session,
@@ -22120,7 +22335,8 @@ export function createScheduler(deps) {
    *   quickfix_lane?: boolean,
    *   session_lane?: boolean,
    *   attempt_facts?: import('./attempt-facts.js').AttemptFacts|null,
-   *   agy_credential_generation?: number|null
+   *   agy_credential_generation?: number|null,
+   *   balance_gate?: boolean
    * }} input
    * `agy_credential_generation` is the agy credential-change generation the
    * dispatch gate read; a launch whose generation moved since is refused,
@@ -22136,6 +22352,99 @@ export function createScheduler(deps) {
    * a session is running when none is.
    */
   async function launchSession(input) {
+    const runner = input.runner_name;
+    if (runner !== 'claude' && runner !== 'codex' && runner !== 'agy') {
+      return launchPreparedSession(input);
+    }
+    const reservation = reserveBalanceStart(runner);
+    try {
+      if (
+        !input.balance_gate &&
+        !balanceEnabled(activeSwitchSettingsOf(runner)) &&
+        !balanceRunnerPending(runner)
+      ) {
+        return await launchPreparedSession(input);
+      }
+      return await withBalanceRunner(runner, async () => {
+        if (
+          runner === 'agy' ||
+          input.resume_session_id ||
+          input.fork_session ||
+          (input.launch_kind !== 'dispatch' && input.launch_kind !== 'review')
+        ) {
+          return launchPreparedSession(input);
+        }
+        const choice = await prepareBalancedAccounts(
+          input.workspace,
+          runner,
+          input.accounts
+        );
+        if (input.balance_gate && !choice) {
+          const gate = await providerHoldVerdict(
+            input.workspace,
+            runner,
+            input.accounts
+          );
+          if (gate.held) {
+            await finalizeLaunchRefusal(input, 'provider_gate', false);
+            return { ok: false, reason: 'provider_gate' };
+          }
+        }
+        if (!choice) {
+          return launchPreparedSession(input);
+        }
+        let applied = false;
+        return launchPreparedSession({
+          ...input,
+          accounts: choice.accounts,
+          account_settings: choice.prepared,
+          on_balance_applied: () => {
+            if (!applied) {
+              applied = true;
+              recordAppliedBalance(runner, choice.candidate, input);
+            }
+          }
+        });
+      });
+    } finally {
+      reservation.release();
+    }
+  }
+
+  /**
+   * @param {'claude'|'codex'} runner
+   * @param {import('./balance-account.js').BalanceCandidate} candidate
+   * @param {{bead_id:string,attempt_id:string}} input
+   */
+  function recordAppliedBalance(runner, candidate, input) {
+    reportBalance(
+      runner,
+      {
+        reason: candidate.reused ? 'reuse' : 'lower_weekly_usage',
+        account: candidate.key,
+        credit_mode: candidate.credit_mode,
+        scope: 'launch'
+      },
+      candidate,
+      now()
+    );
+    appendTimeline({
+      bead_id: input.bead_id,
+      attempt_id: input.attempt_id,
+      kind: 'account_preempt',
+      seq: 'balance',
+      summary: `균형 모드 계정 ${candidate.key}${candidate.credit_mode ? ' · 크레딧 사용' : ''}`
+    });
+  }
+
+  /**
+   * @param {Parameters<typeof launchSession>[0] & {
+   *   account_settings?: Awaited<ReturnType<typeof resolveLaunchAccounts>>,
+   *   on_balance_applied?: () => void
+   * }} input
+   * @returns {Promise<{ok:boolean,reason?:string}>}
+   */
+  async function launchPreparedSession(input) {
     const existing = hubOwner(
       deps.store.snapshot(input.workspace),
       input.bead_id
@@ -22353,11 +22662,13 @@ export function createScheduler(deps) {
       attempt_id,
       patch: { claude_account: null, codex_account: null }
     });
-    const account_settings = await resolveLaunchAccounts(
-      accounts,
-      runner_name,
-      !(input.launch_kind === 'conflict' && resume_session_id)
-    );
+    const account_settings =
+      input.account_settings ??
+      (await resolveLaunchAccounts(
+        accounts,
+        runner_name,
+        !(input.launch_kind === 'conflict' && resume_session_id)
+      ));
     if (!account_settings.ok) {
       await finalizeLaunchRefusal(
         input,
@@ -22544,6 +22855,9 @@ export function createScheduler(deps) {
       const reason = verdict?.reason || 'spawn_failed';
       await finalizeLaunchRefusal(input, reason, false);
       return { ok: false, reason };
+    }
+    if (handle.pid !== null) {
+      input.on_balance_applied?.();
     }
 
     // Fill the runtime snapshot now that the process exists (spec §5.2). The

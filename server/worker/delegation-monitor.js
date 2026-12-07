@@ -799,7 +799,7 @@ function parseStream(bytes, attempt_id, launch_id, from_offset) {
 /**
  * @param {string} workspace
  * @param {string} attempt_id
- * @param {{ fs?: typeof import('node:fs'), known_sessions?: unknown, from_offsets?: unknown }} [options]
+ * @param {{ fs?: typeof import('node:fs'), known_sessions?: unknown, from_offsets?: unknown, directory?: string }} [options]
  * @returns {{ sessions: import('./queue-store.js').DelegationSession[], streams: DelegationStreamProjection[], warnings: string[] }}
  */
 export function readAttemptDelegationStreams(
@@ -808,7 +808,7 @@ export function readAttemptDelegationStreams(
   options = {}
 ) {
   const file_system = options.fs || fs;
-  const dir = delegationMonitorDir(workspace, attempt_id);
+  const dir = options.directory ?? delegationMonitorDir(workspace, attempt_id);
   const directory = validateDirectory(dir, file_system);
   if (!directory.ok) {
     if (directory.reason !== 'directory_unreadable') {
