@@ -2,6 +2,7 @@
 scope:
   - server/worker/
   - server/ws/
+  - app/protocol.js
   - app/protocol.md
 ---
 
@@ -18,7 +19,7 @@ UI-rnymx. 사람이 같은 창에서 작업을 이어서 PR을 올리고 Bead를
 - 새 사용자 입력은 최초 지시에 묶인 Claude 턴의 귀속을 해제하고, 이때 자동 결과 관찰은 PR 조회 전에 반환한다 — server/worker/claude-hub-turn.js:343, server/worker/scheduler.js:15744,15805.
 - 같은 저장소의 기존 검사기는 이번 시도가 푸시한 브랜치와 커밋을 원격 PR에 대조한다. PR 주소만 기록돼 있으면 부족하다 — server/worker/scheduler.js:15674, server/worker/verify.js:453.
 - 종료 요청 전 결과와 소유권을 재확인하고 실제 창 종료를 관찰해야 정산한다 — server/worker/scheduler.js:15847,15437,9448.
-- 미확인: 사례 PR #785가 기존 검사기의 push 증거를 충족하는지 — 이슈에 기록된 증거는 Bead 상태와 PR 주소·상태까지다.
+- 사례 시도의 pushes.jsonl에는 refs/heads/dotfiles-3r8u1 신규 게시가 기록돼 있다. 해당 local_oid와 대상 main인 OPEN PR #785의 head는 92969ebe1640e7b24d8b81f8f6c61d2c8f597443로 일치한다 — 시도별 guardHookDir에서 pushes.jsonl 읽기 및 `gh pr view 785 --repo nakkulla/dotfiles --json headRefOid,headRefName,baseRefName,state,url`.
 
 ## 자동 확인과 수동 요청
 
@@ -34,17 +35,17 @@ Worker WebSocket에 `worker-attempt-recheck-pr` 요청을 추가한다. 기존 W
 
 ## 검증
 
-- `server/worker/claude-hub-turn.test.js`와 `server/worker/scheduler.test.js`에 최초 지시 → 사람 입력 → 도구 완료 → 턴 종료 사례를 추가한다. 현재는 사람 입력 뒤 PR 검사에 도달하지 않는다. 수정 뒤에는 같은 시도의 PR이 한 번 등록되고 직렬 자리가 해제된다.
+- `server/worker/claude-hub-stop.test.js`와 `server/worker/scheduler.test.js`에 최초 지시 → 사람 입력 → 도구 완료 → 턴 종료 사례를 추가한다. 현재는 사람 입력 뒤 PR 검사에 도달하지 않는다. 수정 뒤에는 같은 시도의 PR이 한 번 등록되고 직렬 자리가 해제된다.
 - 같은 시험에서 최근 입력 뒤 도구·자식·백그라운드 작업이 진행 중이거나 전사가 불완전한 경우와 확인 도중 새 입력이 온 경우를 검증한다. 보존 조건은 종료 요청 0회다.
-- 수동 요청과 자동 검사를 겹쳐 실행하고 종료 요청 직후 서버를 재시작한다. 새 요청이 없는 현재 버전에서 실패하는 시험이다. 성공 조건은 접수와 정산의 구별, 종료 의도 하나, PR 대기 항목 하나다.
-- 수동 요청을 이미 실패·중지·철회된 시도, 다른 소유자의 창과 존재하지 않는 시도에 보낸다. 상태와 점유가 유지되고 사유가 반환돼야 한다. 현재 버전에는 요청 핸들러가 없다.
+- `server/worker/scheduler.test.js`에서 수동 요청과 자동 검사를 겹쳐 실행하고 종료 요청 직후 서버를 재시작한다. 새 요청이 없는 현재 버전에서 실패하는 시험이다. 성공 조건은 접수와 정산의 구별, 종료 의도 하나, PR 대기 항목 하나다.
+- `server/ws/worker-handlers.test.js`에서 수동 요청을 이미 실패·중지·철회된 시도, 다른 소유자의 창과 존재하지 않는 시도에 보낸다. 상태와 점유가 유지되고 사유가 반환돼야 한다. 현재 버전에는 요청 핸들러가 없다.
 - 보존 검사로 기존 PR head·base·저장소·push 불일치, 조회 실패, 실행 중 작업, 비PR 결과의 테스트를 실행한다. 추가로 기록된 PR과 확인한 URL이 다른 경우 자동·수동 모두 상태를 유지하는지 검증한다.
 
 ## 착지 뒤 확인
 
-1. 배포 담당자가 저장소 배포 절차로 새 버전을 올리고 공유 서비스의 실행 경로·포트·HTTP 응답을 확인한다.
-2. Worker의 첫 관찰 뒤 검증 담당자가 `dotfiles-3r8u1-1796608113289-5`의 정산 기록, PR #785의 PR 대기 진입 이력, 직렬 자리 해제를 확인한다. 자동 회수와 수동 회수 중 어느 경로가 처리했는지 기록한다.
-3. 자동 회수가 확인되지 않고 유휴 시도가 남아 있으면 같은 시도에 새 API로 재확인해 응답과 처리 결과를 기록한다. 증거가 부족하면 부족한 항목과 자동 검증 미통과를 보고한다. 이 검증에서 창 중지·직접 닫기·queue.json 수동 편집은 금지한다.
+1. 머지 커밋의 `repo-ops/config.toml`에 선언된 배포 절차로 새 버전을 올리고 공유 서비스의 실행 경로·포트·HTTP 응답을 확인한다.
+2. 구현 세션은 완료 보고서의 남은 검증에 시도 ID, PR, 배포 커밋 확인 방법과 아래 절차를 남긴다. 이 이슈의 Telegram 인계를 받은 Hermes가 배포 후 dotfiles 큐를 읽어 `dotfiles-3r8u1-1796608113289-5`의 정산 기록, PR #785의 PR 대기 진입 이력, 직렬 자리 해제를 확인하고 같은 스레드에 결과를 돌려준다. 이력이 확인되면 추가 조작 없이 자동 회수로 기록한다.
+3. 자동 회수 이력이 없고 동일 시도가 유휴·running이면 Hermes가 dotfiles workspace 연결에서 `worker-attempt-recheck-pr`를 payload `{"attempt_id":"dotfiles-3r8u1-1796608113289-5"}`로 한 번 요청한다. 접수·처리 중·완료 응답이면 다시 조회해 실제 전이와 자리 해제를 확인한다. 이미 자동으로 전이한 경우와 수동 요청으로 전이한 경우를 구분한다. 근거 부족·대상 제외·조회 실패 또는 기대 전이 누락이면 응답 사유와 남은 상태를 보고서와 Telegram에 남긴다. 실사용 검증은 미통과로 남고 기존 머지·배포 정산 절차는 따른다. 창 중지·직접 닫기·queue.json 수동 편집은 금지한다.
 
 검증이 끊기면 배포 커밋과 해당 시도의 종료 요청·정산 이력을 먼저 읽고 남은 관찰부터 재개한다.
 
