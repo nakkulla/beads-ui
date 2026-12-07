@@ -188,7 +188,7 @@ export function scanLines(file, offset, limit, consume, after_boundary) {
 
 /**
  * @param {string} file
- * @param {{dir: string, attempt_id: string, session_id: string}} binding
+ * @param {{dir: string, attempt_id: string, session_id: string, claude_account?: string|null}} binding
  */
 export function readClaudeTurn(file, binding) {
   const { dir, attempt_id, session_id } = binding;
@@ -592,7 +592,9 @@ export function readClaudeTurn(file, binding) {
       state.answer = null;
       if (record.isApiErrorMessage) {
         state.provider_error = text || 'provider_error';
+        // Legacy shared-login windows have no proven account for a handoff.
         state.account_refusal =
+          binding.claude_account &&
           record.isApiErrorMessage === true &&
           record.apiError === STORED_LOGIN_REFUSED &&
           record.sessionId === session_id &&

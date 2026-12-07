@@ -9105,6 +9105,7 @@ export function createScheduler(deps) {
             !isProviderUsageLimitDetail(outage?.outage.detail) &&
             failed?.transport === 'headless' &&
             failed.runner === 'claude' &&
+            failed.claude_account &&
             failed.session_id &&
             failed.started_at != null &&
             failed.status === 'running' &&
@@ -11312,6 +11313,7 @@ export function createScheduler(deps) {
               claude_turn: {
                 dir: hubAttemptDirectory(workspace, attempt.attempt_id),
                 attempt_id: attempt.attempt_id,
+                claude_account: attempt.claude_account,
                 session_id
               },
               observe_turn

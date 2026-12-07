@@ -48179,6 +48179,34 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
+    test('leaves an existing unpinned Worker and its refusal untouched on restart', async () => {
+      const env = await graceWindow();
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: {
+          claude_account: null,
+          account_sources: { claude: null, codex: null }
+        }
+      });
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'stored_login_refused',
+        message: { role: 'assistant', content: 'refused' }
+      });
+      const restarted = env.restart();
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(restarted.store.snapshot(WS).attempts[env.attempt_id].status).toBe(
+        'running'
+      );
+      expect(
+        restarted.pushes.filter(([event]) => event === 'accountRefused')
+      ).toEqual([]);
+    });
+
     test('waits for the refused attempt to release its worktree before handing it off', async () => {
       const env = await graceWindow();
       env.append({
