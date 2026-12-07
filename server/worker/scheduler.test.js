@@ -47709,7 +47709,12 @@ describe('session lane (UI-lbm5)', () => {
       const env = laneEnv({ config: { S1: { model: 'sol' } }, ...input });
       seedQueue(env.store, ['S1']);
       await env.scheduler.tick(WS);
-      const a = env.laneAttempt('S1');
+      const a = Object.values(env.store.snapshot(WS).attempts).find(
+        (attempt) => attempt.bead_id === 'S1' && attempt.status === 'running'
+      );
+      if (!a) {
+        throw new Error('Missing automatic hub attempt');
+      }
       const dir = hubAttemptDirectory(WS, a.attempt_id);
       fs.mkdirSync(dir, { recursive: true });
       const pane = env.panes.rows[0];
@@ -47730,6 +47735,771 @@ describe('session lane (UI-lbm5)', () => {
       env.clock.at = 2000;
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
+
+    const GRACE_SOURCE = 'source@example.com';
+    const GRACE_TARGET = 'target@example.com';
+    const PROVIDER_WAIT = '대기 · recovery:provider';
+    const HANDOFF = {
+      hub_account_handoff: true,
+      exec_override: { claude_account: GRACE_TARGET }
+    };
+
+    /** @param {string} [policy] */
+    async function graceWindow(policy = 'switch') {
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        group.mockRestore();
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'claude-grace.jsonl');
+      const worktree_path = path.join(tmp_state, 'S1');
+      fs.mkdirSync(worktree_path);
+      const head = { oid: 'a'.repeat(40) };
+      const accounts = [GRACE_SOURCE, GRACE_TARGET].map((email, index) => ({
+        key: email,
+        email,
+        status: 'ok',
+        windows: [
+          { key: '5h', pct: index === 0 || policy === 'unavailable' ? 100 : 10 }
+        ]
+      }));
+      const config = {
+        S1: {
+          model: 'opus',
+          ...(policy === 'unknown' ? {} : { claude_account: GRACE_SOURCE })
+        }
+      };
+      const extra = {
+        ...accountDeps(),
+        worktree: {
+          pathFor: () => worktree_path,
+          add: vi.fn(async () => ({
+            path: worktree_path,
+            branch: 'S1',
+            base_oid: 'base-S1'
+          }))
+        },
+        accountCatalog: {
+          ...accountDeps().accountCatalog,
+          listClaude: async () => ({ ok: true, accounts }),
+          readClaude: async (/** @type {string} */ email) => ({
+            ok: true,
+            account: accounts.find((row) => row.email === email)
+          })
+        },
+        gitRun: async (/** @type {string[]} */ args) => {
+          if (args.includes('--abbrev-ref')) {
+            return { code: 0, stdout: 'S1\n' };
+          }
+          return { code: 0, stdout: args[0] === 'rev-parse' ? head.oid : '' };
+        },
+        readLastAssistantMessage,
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file,
+          last_event_at: 1900
+        })
+      };
+      const store = makeQueueStore();
+      if (policy === 'capped') {
+        store.appendAttempt(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          attempt: {
+            attempt_id: 'previous-recovery',
+            bead_id: 'S1',
+            status: 'stopped',
+            finished_at: 750,
+            started_at: 700,
+            auto_resume_kind: 'provider_outage'
+          }
+        });
+      }
+      const env = await automaticWindow({ config, extra: { ...extra, store } });
+      env.store.setProviderLimitPolicy(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        runner: 'claude',
+        patch: {
+          mode: policy === 'wait' || policy === 'capped' ? 'wait' : 'switch',
+          accounts: [GRACE_SOURCE, GRACE_TARGET]
+        }
+      });
+      const session_id = 'claude-thread';
+      env.pane.session_id = session_id;
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { session_id }
+      });
+      const task_prompt = env.launchInput().runner_settings.task_prompt;
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt,
+        offset: 0,
+        launched_at: 1000
+      });
+      let at = 1400;
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        fs.appendFileSync(
+          file,
+          JSON.stringify({
+            sessionId: session_id,
+            timestamp: new Date(at++).toISOString(),
+            ...record
+          }) + '\n'
+        );
+      }
+      /** @param {string} [note] */
+      function grace(note = 'wrap_up') {
+        append({
+          type: 'user',
+          isMeta: true,
+          turnCompanion: true,
+          usageLimitNote: note,
+          version: '2.1.337',
+          message: {
+            role: 'user',
+            content:
+              note === 'wrap_up'
+                ? '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]'
+                : "[Earlier usage-limit notes no longer apply. Continue working normally. Don't mention this to the user.]"
+          }
+        });
+      }
+      /**
+       * @param {string} [line]
+       * @param {string|null} [stop_reason]
+       */
+      function answer(line = PROVIDER_WAIT, stop_reason = 'end_turn') {
+        append({
+          type: 'assistant',
+          message: {
+            role: 'assistant',
+            stop_reason,
+            content: [{ type: 'text', text: line }]
+          }
+        });
+      }
+      /**
+       * @param {string} id
+       * @param {Record<string, any>} [receipt]
+       * @param {string} [content]
+       */
+      function tool(id, receipt = {}, content = 'ok') {
+        append({
+          type: 'assistant',
+          message: {
+            stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', name: 'Bash', id }]
+          }
+        });
+        append({
+          type: 'user',
+          message: {
+            content: [{ type: 'tool_result', tool_use_id: id, content }]
+          },
+          toolUseResult: receipt
+        });
+      }
+      /** @param {boolean} [released] */
+      function exit(released = true) {
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', { ...owner, code: 0 });
+        if (released) {
+          env.panes.rows = [];
+          writeHubRecord(env.dir, 'released.json', owner);
+        }
+      }
+      function restart() {
+        const restarted = laneEnv({
+          config,
+          first_hub_pane: 20,
+          extra: { ...extra, store: createQueueStore() }
+        });
+        restarted.panes.rows = env.panes.rows;
+        restarted.clock.at = env.clock.at;
+        return restarted;
+      }
+      append({ type: 'user', message: { role: 'user', content: task_prompt } });
+      return {
+        ...env,
+        accounts,
+        config,
+        head,
+        worktree_path,
+        append,
+        grace,
+        answer,
+        tool,
+        exit,
+        restart
+      };
+    }
+
+    test('switches an idle Claude after the same work turn declares provider wait during grace', async () => {
+      const env = await graceWindow();
+      env.answer('백그라운드 작업을 기다립니다');
+      env.tool('prepare');
+      env.grace();
+      env.tool('record-wait');
+      env.answer();
+      env.head.oid = 'b'.repeat(40);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)
+      ).not.toBeNull();
+      expect(env.store.snapshot(WS).provider_hold).toEqual({});
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.provider_hold.claude.targets).toMatchObject([
+        {
+          account: GRACE_SOURCE,
+          detail: 'early_provider_wait',
+          resets_at: null
+        }
+      ]);
+      expect(
+        Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toMatchObject([
+        {
+          status: 'running',
+          claude_account: GRACE_TARGET,
+          head_oid: env.head.oid
+        }
+      ]);
+      expect(env.launcher.launch.mock.calls[1]?.[0]).toMatchObject({
+        cwd: env.worktree_path
+      });
+      expect(env.worktree.add).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      'warning only',
+      'answer only',
+      'quotation',
+      'previous turn',
+      'release',
+      'new activity',
+      'background',
+      'incomplete'
+    ])('preserves the Claude window with %s', async (scenario) => {
+      const env = await graceWindow();
+      if (scenario !== 'answer only') {
+        env.grace();
+      }
+      if (scenario === 'previous turn') {
+        env.answer('첫 턴 완료');
+        env.append({ type: 'user', message: { content: '이어서 진행하자' } });
+      }
+      if (scenario === 'background') {
+        env.tool('background', { backgroundTaskId: 'bg-task' });
+      }
+      if (scenario !== 'warning only') {
+        env.answer(
+          scenario === 'quotation' ? '> ' + PROVIDER_WAIT : PROVIDER_WAIT,
+          scenario === 'incomplete' ? null : 'end_turn'
+        );
+      }
+      if (scenario === 'release') {
+        env.grace('release');
+      }
+      if (scenario === 'new activity') {
+        env.append({
+          type: 'queue-operation',
+          operation: 'enqueue',
+          content: '이어서 진행하자'
+        });
+      }
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
+    });
+
+    test.each(['codex_runner_bridge', 'agy_runner', 'claude'])(
+      'keeps the %s rejection attribution during grace',
+      async (transport) => {
+        const env = await graceWindow('wait');
+        env.grace();
+        if (transport === 'claude') {
+          env.append({
+            type: 'rate_limit_event',
+            rate_limit_info: { status: 'rejected', resetsAt: 2300 }
+          });
+        } else {
+          env.tool(
+            'leaf',
+            {},
+            JSON.stringify({
+              terminal: true,
+              live: false,
+              bridge_result: {
+                transport,
+                launch_id: 'leaf',
+                error_code: 'usage_limit',
+                requested_model: 'gpt-6.2-sol',
+                account_number: 99
+              }
+            })
+          );
+        }
+        env.answer();
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).not.toBeNull();
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        const hold = env.store.snapshot(WS).provider_hold.claude;
+        if (transport === 'claude') {
+          expect(hold.targets).toMatchObject([
+            { account: GRACE_SOURCE, detail: 'usage_limit', resets_at: 2300000 }
+          ]);
+        } else {
+          expect(hold).toBeUndefined();
+          expect(env.laneAttempt('S1').cause).toBe('session_recovery_wait');
+        }
+      }
+    );
+
+    test.each(['catalog recovery', 'enabling switching'])(
+      'switches a held early wait after %s',
+      async (trigger) => {
+        const env = await graceWindow(
+          trigger === 'catalog recovery' ? 'unavailable' : 'wait'
+        );
+        env.grace();
+        env.answer();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        const held = env.store.snapshot(WS);
+        expect(held.provider_hold.claude.targets).toMatchObject([
+          {
+            account: GRACE_SOURCE,
+            detail: 'early_provider_wait',
+            resets_at: null
+          }
+        ]);
+        expect(Object.values(held.attempts)).toHaveLength(1);
+
+        if (trigger === 'catalog recovery') {
+          env.accounts[1].windows[0].pct = 10;
+        } else {
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: held.revision,
+            runner: 'claude',
+            patch: { mode: 'switch' }
+          });
+        }
+        await env.scheduler.reevaluateProviderSwitches(WS);
+        await env.scheduler.reevaluateProviderSwitches(WS);
+
+        const queue = env.store.snapshot(WS);
+        expect(
+          Object.values(queue.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toMatchObject([
+          {
+            status: 'running',
+            claude_account: GRACE_TARGET,
+            auto_resume_kind: 'account_switch'
+          }
+        ]);
+        expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
+      }
+    );
+
+    test('follows the new pinned account while an early wait is held', async () => {
+      const env = await graceWindow('wait');
+      env.grace();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      env.config.S1.claude_account = GRACE_TARGET;
+      await env.scheduler.reevaluateProviderSwitches(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(
+        Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toMatchObject([
+        {
+          status: 'running',
+          claude_account: GRACE_TARGET,
+          auto_resume_kind: 'account_switch'
+        }
+      ]);
+      expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+        env.worktree_path
+      );
+    });
+
+    test.each(['wait', 'unavailable', 'unknown'])(
+      'retains the early wait under %s policy until account recovery',
+      async (policy) => {
+        const env = await graceWindow(policy);
+        env.grace();
+        env.answer();
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        const queue = env.store.snapshot(WS);
+        expect(env.laneAttempt('S1').cause).toBe(
+          'provider_outage:early_provider_wait'
+        );
+        const hold = queue.provider_hold.claude;
+        expect(hold.targets).toMatchObject([
+          {
+            account: policy === 'unknown' ? null : GRACE_SOURCE,
+            resets_at: null
+          }
+        ]);
+        expect(Object.values(queue.attempts)).toHaveLength(1);
+        if (policy === 'unknown') {
+          env.config.S1.claude_account = GRACE_TARGET;
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: queue.revision,
+            runner: 'claude',
+            patch: { mode: 'wait' }
+          });
+          await env.scheduler.reevaluateProviderSwitches(WS);
+          await env.scheduler.consumeProviderAutoResume(WS);
+
+          const observed = env.store.snapshot(WS);
+          expect(Object.values(observed.attempts)).toHaveLength(1);
+          expect(observed.provider_hold.claude.targets).toMatchObject([
+            { account: null, detail: 'early_provider_wait' }
+          ]);
+          return;
+        }
+        env.accounts[0].windows[0].pct = 10;
+        const recovered = recoverTarget(
+          env.store,
+          WS,
+          {
+            runner: 'claude',
+            generation: hold.generation,
+            kind: hold.targets[0].kind,
+            model: hold.targets[0].model,
+            account: hold.targets[0].account
+          },
+          { claude: env.accounts.map((row) => row.key) }
+        );
+        await env.scheduler.consumeProviderAutoResume(WS);
+
+        if (policy === 'wait') {
+          expect(recovered.pending).toMatchObject([
+            {
+              account: null,
+              origin: 'wait_release',
+              held_account: GRACE_SOURCE
+            }
+          ]);
+        }
+        const resumed = env.store.snapshot(WS);
+        expect(
+          Object.values(resumed.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toMatchObject([{ claude_account: GRACE_SOURCE, status: 'running' }]);
+        expect(resumed.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
+      }
+    );
+
+    test('stops retrying the early wait at the existing no-progress cap', async () => {
+      const env = await graceWindow('capped');
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: {
+          auto_resume_kind: 'provider_outage',
+          resumed_from: 'previous-recovery'
+        }
+      });
+      env.grace();
+      env.answer();
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const hold = env.store.snapshot(WS).provider_hold.claude;
+      expect(hold).toBeDefined();
+      const recovered = recoverTarget(
+        env.store,
+        WS,
+        {
+          runner: 'claude',
+          generation: hold.generation,
+          kind: 'usage_limit',
+          model: 'opus',
+          account: GRACE_SOURCE
+        },
+        { claude: [GRACE_SOURCE] }
+      );
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(recovered.pending).toMatchObject([
+        { account: null, origin: 'wait_release', held_account: GRACE_SOURCE }
+      ]);
+      expect(
+        Object.values(env.store.snapshot(WS).attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toEqual([]);
+      expect(
+        env.store.snapshot(WS).attempts[env.attempt_id].auto_resume_refused
+      ).toBe('no_progress');
+    });
+
+    test.each([
+      'after exit',
+      'after successor registration',
+      'before opening the pane'
+    ])(
+      'recovers a single preserved manual continuation on restart %s',
+      async (checkpoint) => {
+        const env = await graceWindow('wait');
+        env.grace();
+        env.answer();
+        env.grace('release');
+        env.head.oid = 'b'.repeat(40);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).not.toBeNull();
+        expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
+        env.exit();
+        let prerecord = null;
+        if (checkpoint !== 'after exit') {
+          let interrupt = () => {};
+          const interrupted = new Promise((resolve) => {
+            interrupt = () => resolve(undefined);
+          });
+          const setMetadata = env.bd.setMetadata.bind(env.bd);
+          if (checkpoint === 'after successor registration') {
+            vi.spyOn(env.bd, 'setMetadata').mockImplementation(
+              async (bead_id, key, value) => {
+                if (key === 'workflow_mode' && value === 'fast_track') {
+                  interrupt();
+                  return new Promise(() => {});
+                }
+                return setMetadata(bead_id, key, value);
+              }
+            );
+          } else {
+            env.launcher.launch.mockImplementationOnce(async () => {
+              interrupt();
+              return new Promise(() => {});
+            });
+          }
+          await Promise.race([
+            interrupted,
+            env.scheduler.reconcileInteractiveSessions(WS).then(() => {
+              throw new Error(
+                'Continuation did not reach the restart checkpoint'
+              );
+            })
+          ]);
+          prerecord = Object.values(env.store.snapshot(WS).attempts).find(
+            (a) => a.resumed_from === env.attempt_id
+          );
+          expect(prerecord?.status).toBe('running');
+          expect(prerecord?.interactive?.pane_id).toBeUndefined();
+          expect(env.panes.rows).toEqual([]);
+        }
+        const restarted = env.restart();
+        await restarted.scheduler.reconcile(WS);
+        const replay = await restarted.scheduler.resume(
+          WS,
+          env.attempt_id,
+          HANDOFF
+        );
+
+        const queue = restarted.store.snapshot(WS);
+        expect(queue.provider_hold).toEqual({});
+        expect(
+          Object.values(queue.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toMatchObject([
+          {
+            attempt_id: replay.attempt_id,
+            status: 'running',
+            hub_phase: 'live',
+            claude_account: GRACE_TARGET,
+            head_oid: env.head.oid
+          }
+        ]);
+        if (prerecord) {
+          expect(replay.attempt_id).toBe(prerecord.attempt_id);
+        }
+        expect(restarted.panes.rows.map((row) => row.attempt_id)).toEqual([
+          replay.attempt_id
+        ]);
+        expect(restarted.launcher.launch).toHaveBeenCalledTimes(1);
+        expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
+        expect(queue.attempts[env.attempt_id].hub_phase).toBe('closed');
+      }
+    );
+
+    test('reopens the registered successor after an interrupted grace account switch', async () => {
+      const env = await graceWindow();
+      env.grace();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      /** @type {import('./queue-store.js').Attempt|undefined} */
+      let checkpoint;
+      env.launcher.launch.mockImplementationOnce(async () => {
+        checkpoint = Object.values(env.store.snapshot(WS).attempts).find(
+          (attempt) => attempt.resumed_from === env.attempt_id
+        );
+        throw new Error('Interrupted before opening the pane');
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(checkpoint?.hub_phase).toBe('opening');
+      if (!checkpoint) {
+        throw new Error('Grace continuation was not registered');
+      }
+      env.store.updateAttempt(WS, {
+        attempt_id: checkpoint.attempt_id,
+        patch: checkpoint
+      });
+      const restarted = env.restart();
+
+      await restarted.scheduler.reconcile(WS);
+
+      const queue = restarted.store.snapshot(WS);
+      expect(
+        Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toMatchObject([
+        {
+          attempt_id: checkpoint.attempt_id,
+          status: 'running',
+          hub_phase: 'live',
+          claude_account: GRACE_TARGET,
+          auto_resume_kind: 'account_switch'
+        }
+      ]);
+      expect(restarted.panes.rows.map((row) => row.attempt_id)).toEqual([
+        checkpoint.attempt_id
+      ]);
+      expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+        env.worktree_path
+      );
+    });
+
+    test('preserves a successor whose pane request may have reached the launcher', async () => {
+      const env = await graceWindow();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
+      env.exit();
+      env.launcher.launch.mockImplementationOnce(async (launch) => {
+        fs.mkdirSync(launch.attempt_dir, { recursive: true });
+        writeHubRecord(launch.attempt_dir, 'command.json', {
+          attempt_id: launch.attempt_id,
+          bead_id: 'S1'
+        });
+        throw new Error('Interrupted after reserving the pane command');
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const child = Object.values(env.store.snapshot(WS).attempts).find(
+        (attempt) => attempt.resumed_from === env.attempt_id
+      );
+      if (!child) {
+        throw new Error('Manual continuation was not registered');
+      }
+      env.store.updateAttempt(WS, {
+        attempt_id: child.attempt_id,
+        patch: { hub_phase: 'opening' }
+      });
+      const restarted = env.restart();
+
+      await restarted.scheduler.reconcile(WS);
+
+      const queue = restarted.store.snapshot(WS);
+      expect(restarted.launcher.launch).not.toHaveBeenCalled();
+      expect(queue.attempts[child.attempt_id].hub_phase).toBe('recovery_wait');
+    });
+
+    test('refuses a manual continuation after the Claude turn becomes active again', async () => {
+      const env = await graceWindow();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.pane.agent_running = '1';
+
+      const result = await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
+
+      expect(result).toMatchObject({ ok: false, reason: 'idle_unconfirmed' });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    test('preserves the checkout when the stopped Claude window remains present', async () => {
+      const env = await graceWindow();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
+      env.exit(false);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const result = await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
+
+      expect(result).toMatchObject({ ok: false, reason: 'hub_window_closing' });
+      expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
+    });
+
+    test('shares one stop and successor between a grace observation and manual click', async () => {
+      const env = await graceWindow();
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { result_unconfirmed_since: 2000 }
+      });
+      env.grace();
+      env.answer();
+
+      await Promise.all([
+        env.scheduler.reconcileInteractiveSessions(WS),
+        env.scheduler.resume(WS, env.attempt_id, HANDOFF)
+      ]);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const attempts = Object.values(env.store.snapshot(WS).attempts);
+      expect(
+        attempts.filter(
+          (a) => a.resumed_from === env.attempt_id && a.status === 'running'
+        )
+      ).toHaveLength(1);
+      expect(env.worktree.add).toHaveBeenCalledTimes(1);
+    });
 
     /** @param {string} [scenario] */
     async function humanPrWindow(scenario) {

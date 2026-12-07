@@ -2874,6 +2874,21 @@ describe('공급자 보류 타일의 자동 재개 거절 재료 (stall-reconcil
     };
   }
 
+  test('keeps an early wait in the usage-limit lane after its hold is released', () => {
+    const attempts = refusedAttempt();
+    attempts.t1.cause = 'provider_outage:early_provider_wait';
+    attempts.t1.auto_resume_refused = 'no_progress';
+
+    const map = activeByBead(attempts, new Map());
+
+    const hold = map.get('A-1')?.hold;
+    expect(hold).toMatchObject({
+      kind: 'usage_limit',
+      detail: 'early_provider_wait'
+    });
+    expect(hold?.resets_at).toBeUndefined();
+  });
+
   test('carries the refusal kind, next time and reason without an active hold', () => {
     const map = activeByBead(refusedAttempt(), new Map());
 

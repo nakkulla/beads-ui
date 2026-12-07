@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readHubRecord } from './hub-attempt.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
+import { hubProviderLimit } from './runner/provider-outage.js';
 import { terminalResultOf } from './runner/session.js';
 
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
@@ -14,7 +15,8 @@ export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무�
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
  *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
- *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean}} TurnState
+ *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean,
+ *   grace_offset:number|null, limit:ReturnType<typeof hubProviderLimit>}} TurnState
  * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
  */
 
@@ -215,7 +217,9 @@ export function readClaudeTurn(file, binding) {
     original_provider_error: null,
     initial_turn_ended: false,
     queued_inputs: [],
-    accepts_duration: false
+    accepts_duration: false,
+    grace_offset: null,
+    limit: null
   };
   const tools = state.tools;
   // Do not retain a partly updated cursor after malformed or incomplete data.
@@ -256,6 +260,7 @@ export function readClaudeTurn(file, binding) {
         state.ancestors.size &&
         !state.ancestors.has(record.parentUuid) &&
         !notice &&
+        !(record.type === 'user' && record.isMeta && record.turnCompanion) &&
         (record.type === 'assistant' || record.type === 'user')
       ) {
         state.active = false;
@@ -269,7 +274,7 @@ export function readClaudeTurn(file, binding) {
       const text = contentText(content);
       const attachment = record.attachment;
       if (
-        state.resumed_at_offset !== null &&
+        state.anchored &&
         record.type === 'queue-operation' &&
         record.operation === 'enqueue' &&
         !notice
@@ -398,7 +403,17 @@ export function readClaudeTurn(file, binding) {
           }
           state.activity_at = Math.max(state.activity_at, at || 0);
         } else if (record.isMeta && !record.isCompactSummary) {
-          // Other hooks can supply context on this same turn.
+          if (record.usageLimitNote === 'release') {
+            state.grace_offset = null;
+          } else if (
+            record.usageLimitNote === 'wrap_up' &&
+            state.active &&
+            !state.answer?.complete &&
+            Number.isFinite(at) &&
+            at >= launch.launched_at
+          ) {
+            state.grace_offset = end;
+          }
           return;
         } else if (
           state.anchored &&
@@ -452,11 +467,27 @@ export function readClaudeTurn(file, binding) {
           state.pending = 0;
           state.background_since = null;
         }
+        if (!results.length) {
+          state.grace_offset = null;
+          state.limit = null;
+        } else if (state.active) {
+          const limit = hubProviderLimit([record]);
+          if (limit) {
+            state.limit = limit;
+          }
+        }
         state.answer = null;
         return;
       }
       if (!state.active) {
         return;
+      }
+      if (
+        record.type === 'rate_limit_event' &&
+        state.limit !== 'unattributed_leaf' &&
+        !state.limit?.leaf
+      ) {
+        state.limit = hubProviderLimit([record]) ?? state.limit;
       }
       if (
         record.type === 'system' &&
@@ -507,6 +538,9 @@ export function readClaudeTurn(file, binding) {
       }
       if (record.type !== 'assistant') {
         return;
+      }
+      if (state.answer?.complete && state.grace_offset !== null) {
+        state.grace_offset = null;
       }
       state.answer = null;
       if (record.isApiErrorMessage) {
@@ -609,9 +643,8 @@ export function readClaudeTurn(file, binding) {
   const last = state.answer;
   const resumed = state.resumed_at_offset !== null;
   const active = state.active && !state.foreign_notification;
-  const snapshot_stat = resumed ? fs.statSync(file) : stat;
-  const resumed_idle =
-    resumed &&
+  const snapshot_stat = last?.complete ? fs.statSync(file) : stat;
+  const complete_idle =
     active &&
     last?.complete &&
     !state.queued_inputs.length &&
@@ -622,6 +655,27 @@ export function readClaudeTurn(file, binding) {
     snapshot_stat.ino === stat.ino &&
     snapshot_stat.size === stat.size &&
     snapshot_stat.mtimeMs === stat.mtimeMs;
+  const idle_key = complete_idle
+    ? JSON.stringify([
+        stat.ino,
+        stat.size,
+        stat.mtimeMs,
+        state.resumed_at_offset,
+        last.end,
+        stops
+      ])
+    : null;
+  const terminal = terminalResultOf(last?.text);
+  const grace_wait =
+    !resumed &&
+    idle_key !== null &&
+    state.grace_offset !== null &&
+    last &&
+    state.grace_offset < last.end &&
+    terminal?.kind === 'recovery_wait' &&
+    terminal.reason === 'provider'
+      ? { limit: state.limit }
+      : null;
   return {
     reservation,
     offset: stat.size,
@@ -638,6 +692,8 @@ export function readClaudeTurn(file, binding) {
     feedback: state.feedback,
     activity_at: state.activity_at,
     tool_running: tools.size > 0,
+    idle_key,
+    grace_wait,
     provider_error: resumed
       ? state.original_provider_error
       : state.provider_error,
@@ -653,16 +709,7 @@ export function readClaudeTurn(file, binding) {
           answer: last,
           background_since: state.background_since,
           provider_error: state.provider_error,
-          idle_key: resumed_idle
-            ? JSON.stringify([
-                stat.ino,
-                stat.size,
-                stat.mtimeMs,
-                state.resumed_at_offset,
-                last.end,
-                stops
-              ])
-            : null
+          idle_key
         }
       : null
   };

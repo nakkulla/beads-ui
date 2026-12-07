@@ -69,7 +69,12 @@ const {
 } = await import('../../../server/workspace-snapshot-runtime.js');
 const { buildMonitorPipeline, buildMonitorWorkspacesState } =
   await import('../../../server/ws/monitor-handlers.js');
-const { decorateQueue } = await import('../../../server/ws/worker-handlers.js');
+const {
+  decorateQueue,
+  __setWorkerAccountCatalogForTest,
+  __refreshWorkerAccountCatalogForTest,
+  __resetWorkerQueueForTest
+} = await import('../../../server/ws/worker-handlers.js');
 const { SESSION_FINISH_SENT } =
   await import('../../../server/ws/worker-handlers.session-finish.js');
 const { createMonitorPipelineStore } =
@@ -860,6 +865,54 @@ function cardsByBead(mount) {
   }
   return cards;
 }
+
+test.each(['claude', 'codex', 'agy'])(
+  'projects the same unconfirmed %s hub continuation in both tabs',
+  async (runner) => {
+    const source = 'source@example.com';
+    const alternate = 'alternate@example.com';
+    __setWorkerAccountCatalogForTest({
+      listClaude: async () => ({
+        ok: true,
+        accounts: [source, alternate].map((email) => ({
+          email,
+          status: 'ok',
+          windows: [{ key: '5h', pct: 20 }]
+        }))
+      })
+    });
+    teardown.push(__resetWorkerQueueForTest);
+    await __refreshWorkerAccountCatalogForTest();
+    const raw = rawQueue();
+    const attempt_id = 'att-r1';
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        [attempt_id]: {
+          ...raw.attempts[attempt_id],
+          runner,
+          transport: 'hub',
+          hub_phase: 'live',
+          exec: 'worker',
+          claude_account: source,
+          result_unconfirmed_since: NOW - 1000,
+          interactive: { pane_id: 'w1:p7' }
+        }
+      }
+    });
+
+    const buttons = [worker, monitor].map((mount) =>
+      cardsByBead(mount)
+        .get('R-1')
+        ?.querySelector('button.rtile__handoff')
+        ?.getAttribute('data-attempt-id')
+    );
+
+    expect(buttons).toEqual(
+      runner === 'claude' ? [attempt_id, attempt_id] : [undefined, undefined]
+    );
+  }
+);
 
 beforeEach(() => {
   workerTransport.mockClear();

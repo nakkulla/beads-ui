@@ -118,6 +118,11 @@ import {
   previewDefer,
   previewRevive
 } from '../worker/bead-defer.js';
+import {
+  HUB_ACCOUNT_HANDOFF,
+  canChooseClaudeHubAccount,
+  claudeHubHandoffAccounts
+} from '../worker/claude-hub-continuation.js';
 import { implActorOf } from '../worker/compare-projection.js';
 import {
   COMPLETION_PHASES,
@@ -169,6 +174,7 @@ import {
   MANUAL_MERGE_CONTINUATION,
   TERMINAL_ATTEMPT_STATUSES,
   beadHoldsHandoffReservation,
+  laneHoldFacts,
   orderLaneByBlocks
 } from '../worker/queue-store.js';
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
@@ -2826,6 +2832,7 @@ function attemptLegs(attempt, delegation_sessions) {
  */
 export function attemptsWithUsage(queue, workspace_key, options = {}) {
   const attempts = /** @type {Record<string, any>} */ (queue.attempts || {});
+  const handoff_facts = laneHoldFacts({ attempts });
   /** @type {ReturnType<typeof import('../worker/usage-store.js').createUsageStore>|null} */
   let store = null;
   /** @type {ReturnType<typeof import('../worker/session-log.js').createSessionLog>|null} */
@@ -2980,6 +2987,48 @@ export function attemptsWithUsage(queue, workspace_key, options = {}) {
     }
     if (typeof last_event_at === 'number') {
       projected = { ...projected, last_event_at };
+    }
+    if (
+      canChooseClaudeHubAccount(attempt) &&
+      handoff_facts.latest_implementation.get(attempt.bead_id) === attempt &&
+      !handoff_facts.resumed_ids.has(attempt_id)
+    ) {
+      const holds = /** @type {any} */ (queue.provider_hold);
+      const accounts = claudeHubHandoffAccounts(
+        attempt,
+        claude_account_catalog ?? [],
+        holds?.claude
+      );
+      if (accounts.length) {
+        projected = { ...projected, hub_handoff_accounts: accounts };
+      }
+    }
+    if (attempt?.resume_refused?.startsWith(`${HUB_ACCOUNT_HANDOFF}:`)) {
+      const reason = attempt.resume_refused.slice(
+        HUB_ACCOUNT_HANDOFF.length + 1
+      );
+      const sentences = /** @type {Record<string, string>} */ ({
+        hub_runner_stopping: 'Claude 창을 닫는 중',
+        hub_window_closing:
+          '이어가기 거절 · 이전 창의 종료를 확인할 수 없습니다',
+        hub_window_unconfirmed:
+          '이어가기 거절 · 이전 창의 종료를 확인할 수 없습니다',
+        idle_unconfirmed:
+          '이어가기 거절 · Claude 창의 유휴 상태를 확인할 수 없습니다',
+        claude_account_unavailable:
+          '이어가기 거절 · 선택한 계정을 사용할 수 없습니다'
+      });
+      projected = {
+        ...projected,
+        last_activity: {
+          kind: 'status',
+          text: sentences[reason] ?? `이어가기 거절 · ${reason}`,
+          at:
+            attempt.finished_at ??
+            attempt.result_unconfirmed_since ??
+            attempt.started_at
+        }
+      };
     }
     out[attempt_id] = projected;
   }
@@ -7384,6 +7433,20 @@ export async function handleWorkerAttemptResume(ws, req) {
   }
   /** @type {{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
   let result = { ok: false, reason: 'no_attachment' };
+  if (
+    p.hub_account_handoff !== undefined &&
+    (p.hub_account_handoff !== true ||
+      !exec_override?.claude_account ||
+      Object.keys(exec_override).length !== 1 ||
+      (p.continuation != null && p.continuation !== 'auto'))
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'invalid hub account handoff')
+      )
+    );
+    return;
+  }
   try {
     const attempt = current.attempts?.[p.attempt_id];
     result =
@@ -7395,7 +7458,10 @@ export async function handleWorkerAttemptResume(ws, req) {
             continuation: p.continuation,
             decision_token: p.decision_token,
             instructions,
-            exec_override
+            exec_override,
+            ...(p.hub_account_handoff === true
+              ? { hub_account_handoff: true }
+              : {})
           });
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
