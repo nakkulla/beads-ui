@@ -45,6 +45,9 @@
  * @import { RunnerHandle, RunnerVerdict } from './runner/session.js'
  * @import { WorktreeObservation, WorktreeSummary } from './worktree.js'
  * @import { WaitRecord } from './external-wait/store.js'
+ * @import { AgyReviewInput, AgyReviewRecovery } from './queue-store.js'
+ * @import { AgyReviewLimit, ProviderOutage } from './runner/provider-outage.js'
+ * @typedef {{ outage: ProviderOutage, account: string|null, target?: { runner: string, model: string, limit_kind?: string }, agy_review?: AgyReviewRecovery }} RecoveryHold
  */
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
@@ -76,6 +79,7 @@ import {
   normalizeProviderLimitPolicyEntry
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
+import { listAgyAccounts } from '../routes/agy-usage.js';
 import {
   resolveCswapPath as defaultResolveCswapPath,
   peekClaudeAccounts
@@ -91,12 +95,17 @@ import {
   normalizeWorkspaceAccounts
 } from '../workspace-accounts.js';
 import {
+  agyActiveAccount,
   agyPolicyWindows,
+  agySlotDigest,
   evaluateAgyBalance,
-  rememberAgyBalanceModel
+  matchingAgySlots,
+  rememberAgyBalanceModel,
+  verifyAgyReviewAccount
 } from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
+  activeAgySlot,
   agyCredentialChangeActive,
   agyCredentialGeneration,
   agyModelList,
@@ -218,7 +227,7 @@ import {
 import { resolvePrRef } from './pr-poller.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
-import { providerTargetScope } from './provider-holds.js';
+import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
 import { dueRetries, earliestRetryAt } from './queue-hold.js';
 import { discoverQueueStates } from './queue-state-discovery.js';
 import {
@@ -287,6 +296,8 @@ import {
 } from './runner/index.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
 import {
+  agyReviewRetryOutcome,
+  classifyProviderRecoveryOutage,
   hasClaudePrelaunchLoginFailure,
   hubProviderLimit
 } from './runner/provider-outage.js';
@@ -1244,6 +1255,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * The agy model list and pre-run quota read (agy-runtime §3.2-§3.3); the
  * process-wide reader when absent.
  * @property {ReturnType<typeof import('./agy-active-account.js').createAgyActiveAccount>} [agyPolicy]
+ * @property {typeof listAgyAccounts} [listAgyReviewSlots]
+ * @property {typeof verifyAgyReviewAccount} [verifyAgyReviewAccount]
  * The agy-auth slots and the switch an exhausted Gemini quota tries before it
  * holds (agy-runtime §3.5). No auto-switch when absent.
  */
@@ -3718,7 +3731,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {RunnerVerdict|null} verdict
-   * @returns {Promise<{ outage: { detail: string, message: string, scope: 'provider'|'account', resets_at: number|null }, account: string|null, target?: { runner: string, model: string, limit_kind?: string } }|null>}
+   * @returns {Promise<RecoveryHold|null>}
    */
   async function providerRecoveryOutageFor(workspace, attempt_id, verdict) {
     if (
@@ -3751,11 +3764,214 @@ export function createScheduler(deps) {
    * @param {import('./runner/provider-outage.js').ProviderRecoveryOutage} outage
    */
   async function resolveRecoveryHold(attempt, outage) {
-    if (outage.leaf) {
+    if (outage.leaf?.runner === 'agy') {
+      return agyReviewHold(attempt, outage, outage.leaf);
+    }
+    if (outage.leaf?.runner === 'codex') {
       return leafLimitHold(outage, outage.leaf);
     }
     const account = await providerAccountContext(attempt);
     return { outage, account: account.account };
+  }
+
+  /** @param {{ packet_file: string, packet_sha256: string }} input */
+  function readAgyReviewPacket(input) {
+    /** @type {number|undefined} */
+    let fd;
+    try {
+      fd = nodeFs.openSync(
+        input.packet_file,
+        nodeFs.constants.O_RDONLY |
+          nodeFs.constants.O_NOFOLLOW |
+          nodeFs.constants.O_NONBLOCK
+      );
+      const stat = nodeFs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+        return null;
+      }
+      const data = Buffer.alloc(stat.size + 1);
+      const bytes = nodeFs.readSync(fd, data);
+      if (bytes !== stat.size) {
+        return null;
+      }
+      const packet = data.subarray(0, bytes);
+      return createHash('sha256').update(packet).digest('hex') ===
+        input.packet_sha256
+        ? packet.toString('utf8')
+        : null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        nodeFs.closeSync(fd);
+      }
+    }
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {string} base
+   * @param {string} head
+   */
+  async function agyReviewFingerprint(attempt, base, head) {
+    if (!attempt.repo || !deps.gitRun || !deps.worktree.observeOwnedByBead) {
+      return null;
+    }
+    try {
+      const owned = await deps.worktree.observeOwnedByBead({
+        repo: attempt.repo,
+        bead_id: attempt.bead_id
+      });
+      if (
+        !owned.ok ||
+        !owned.path ||
+        owned.branch !== branchForBead(attempt.bead_id) ||
+        !owned.head_sha
+      ) {
+        return null;
+      }
+      if (owned.head_sha !== head) {
+        return 'changed';
+      }
+      const [clean, diff] = await Promise.all([
+        deps.gitRun(['diff', '--quiet', '--no-ext-diff', 'HEAD', '--'], {
+          cwd: owned.path
+        }),
+        deps.gitRun(
+          [
+            'diff',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--binary',
+            base,
+            head,
+            '--'
+          ],
+          { cwd: owned.path }
+        )
+      ]);
+      return clean.code === 1
+        ? 'changed'
+        : clean.code === 0 && diff.code === 0
+          ? createHash('sha256').update(diff.stdout).digest('hex')
+          : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {AgyReviewLimit['request']} request
+   * @returns {Promise<AgyReviewInput|null>}
+   */
+  async function agyReviewInput(attempt, request) {
+    if (
+      !request?.packet_file ||
+      !request.packet_sha256 ||
+      !deps.gitRun ||
+      !attempt.base_oid ||
+      !/^[a-f0-9]{40}$/.test(attempt.base_oid) ||
+      !/-(?:impl|implementation)-review-/.test(request.launch_id)
+    ) {
+      return null;
+    }
+    const { cwd, packet_file, packet_sha256 } = request;
+    const packet = readAgyReviewPacket({ packet_file, packet_sha256 });
+    const base = attempt.base_oid;
+    if (
+      !packet ||
+      packet.split(/\r?\n/, 1)[0] !==
+        `Agy-Packet: mode=review launch-id=${request.launch_id}` ||
+      !packet.includes(base)
+    ) {
+      return null;
+    }
+    try {
+      let head = request.checkout_head;
+      if (head === null) {
+        const reviewed = await deps.gitRun(['rev-parse', 'HEAD'], { cwd });
+        head = reviewed.code === 0 ? reviewed.stdout.trim() : null;
+      }
+      if (!head || !/^[a-f0-9]{40}$/.test(head) || !packet.includes(head)) {
+        return null;
+      }
+      const diff_sha256 = await agyReviewFingerprint(attempt, base, head);
+      return diff_sha256 && diff_sha256 !== 'changed'
+        ? { cwd, packet_file, packet_sha256, head, base, diff_sha256 }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {ProviderOutage} outage
+   * @param {AgyReviewLimit} limit
+   * @returns {Promise<RecoveryHold>}
+   */
+  async function agyReviewHold(attempt, outage, limit) {
+    const review = /** @type {AgyReviewRecovery} */ ({
+      stage: 'implementation_review',
+      state: 'unconfirmed',
+      reason: null,
+      launch_id: limit.launch_id,
+      model: limit.requested_model,
+      session_id: attempt.session_id,
+      account_key: limit.account_key,
+      limit_kind: limit.limit_kind,
+      resets_at: outage.resets_at,
+      input: null,
+      reservation: null
+    });
+    const result = {
+      outage,
+      account: /** @type {string|null} */ (null),
+      agy_review: review
+    };
+    if (!limit.request) {
+      review.reason = 'review_request_unconfirmed';
+      return result;
+    }
+    if (!limit.account_key) {
+      review.reason = 'slot_key_missing';
+      return result;
+    }
+    let matches = null;
+    try {
+      matches = matchingAgySlots(
+        await (deps.listAgyReviewSlots ?? listAgyAccounts)(),
+        limit.account_key
+      );
+    } catch {
+      // An unreadable list cannot establish slot identity.
+    }
+    if (matches?.length !== 1) {
+      review.reason =
+        matches === null
+          ? 'slot_list_unavailable'
+          : matches.length === 0
+            ? 'slot_missing'
+            : 'slot_ambiguous';
+      return result;
+    }
+    review.input = await agyReviewInput(attempt, limit.request);
+    review.reason = !attempt.session_id
+      ? 'prior_session_unavailable'
+      : !review.input
+        ? 'review_input_unavailable'
+        : null;
+    review.state = 'held';
+    return {
+      ...result,
+      account: limit.account_key,
+      target: {
+        runner: 'agy',
+        model: limit.request.model,
+        ...(limit.limit_kind === null ? {} : { limit_kind: limit.limit_kind })
+      }
+    };
   }
 
   /**
@@ -5127,11 +5343,26 @@ export function createScheduler(deps) {
    * @returns {Promise<ProviderGateVerdict>}
    */
   async function providerDispatchHeld(workspace, runner, accounts, model) {
-    const verdict = await providerHoldVerdict(workspace, runner, accounts);
+    const verdict = await providerHoldVerdict(
+      workspace,
+      runner,
+      accounts,
+      model
+    );
     if (verdict.held || runner !== 'agy') {
       return verdict;
     }
-    return agyQuotaVerdict(workspace, model ?? null);
+    const quota = await agyQuotaVerdict(workspace, model ?? null);
+    if (quota.held) {
+      return quota;
+    }
+    const confirmed = await providerHoldVerdict(
+      workspace,
+      runner,
+      accounts,
+      model
+    );
+    return confirmed.held ? confirmed : quota;
   }
 
   /**
@@ -5141,15 +5372,16 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} runner
    * @param {{ claude: string|null, codex: string|null }} accounts
+   * @param {string|null} [model]
    * @returns {Promise<ProviderGateVerdict>}
    */
-  async function providerHoldVerdict(workspace, runner, accounts) {
+  async function providerHoldVerdict(workspace, runner, accounts, model) {
     const hold = deps.store.snapshot(workspace).provider_hold?.[runner];
     if (!hold || !Array.isArray(hold.targets) || hold.targets.length === 0) {
       return { held: false };
     }
     deps.providerHealth?.sync(workspace);
-    /** @type {Array<{ kind: 'outage'|'usage_limit', detail?: string, account: string|null }>} */
+    /** @type {import('./queue-store.js').ProviderTarget[]} */
     const targets = hold.targets;
     const outage = targets.find(
       (target) => providerTargetScope(target) === 'runner'
@@ -5179,6 +5411,42 @@ export function createScheduler(deps) {
     );
     if (account_targets.length === 0) {
       return { held: false };
+    }
+    if (runner === 'agy') {
+      const model_id = agyLaunchModel(model);
+      const scoped = account_targets.filter(
+        (target) =>
+          isAgyReviewTarget(runner, target) && target.model === model_id
+      );
+      if (
+        scoped.length &&
+        !account_targets.some((target) => target.account === AGY_HOLD_ACCOUNT)
+      ) {
+        let key = null;
+        try {
+          const listed = await (deps.listAgyReviewSlots ?? listAgyAccounts)();
+          const digest = agySlotDigest(activeAgySlot(listed));
+          if (
+            digest &&
+            listed.ok &&
+            !listed.checkpoint &&
+            matchingAgySlots(listed, digest)?.length === 1
+          ) {
+            key = digest;
+          }
+        } catch {
+          // A slot-specific hold requires a positive identification.
+        }
+        if (!key || scoped.some((target) => target.account === key)) {
+          return {
+            held: true,
+            runner,
+            kind: 'usage_limit',
+            account: key,
+            unresolved: key === null
+          };
+        }
+      }
     }
     /** @type {string|null} */
     let account =
@@ -8638,7 +8906,7 @@ export function createScheduler(deps) {
    * @param {string} attempt_id
    * @param {string} bead_id
    * @param {string|null} prior
-   * @param {{ outage: { detail: string, message: string, scope: 'provider'|'account', resets_at: number|null }, account: string|null, target?: { runner: string, model: string, limit_kind?: string } }} classified
+   * @param {RecoveryHold} classified
    * @param {{ settled?: boolean }} [options]
    */
   async function holdAttempt(
@@ -8651,6 +8919,31 @@ export function createScheduler(deps) {
   ) {
     const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
     if (!attempt || typeof attempt.runner !== 'string') {
+      return;
+    }
+    const review = classified.agy_review;
+    if (review?.state === 'unconfirmed') {
+      const detail = {
+        reason_token: 'provider',
+        message: classified.outage.message,
+        resets_at: review.resets_at,
+        agy_review: review
+      };
+      if (options.settled) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { cause_detail: { ...attempt.cause_detail, ...detail } }
+        });
+      } else {
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          'session_recovery_wait',
+          detail
+        );
+      }
       return;
     }
     const target_runner = classified.target?.runner ?? attempt.runner;
@@ -8705,9 +8998,12 @@ export function createScheduler(deps) {
     if (
       (options.settled === true &&
         (!held_attempt ||
-          !leafLimitSweepCandidate(current, {
-            ...held_attempt,
-            provider_leaf_checked_at: undefined
+          !providerWaitResumeCandidate(current, held_attempt, {
+            claimed,
+            resume_in_flight,
+            running,
+            settling,
+            read_leaf_evidence: true
           }))) ||
       (held_attempt?.status === 'paused' &&
         held_attempt.cause?.startsWith('provider_outage:') &&
@@ -8726,7 +9022,8 @@ export function createScheduler(deps) {
           kind: 'provider_outage',
           message: outage.message,
           summary,
-          resets_at: outage.resets_at
+          resets_at: outage.resets_at,
+          ...(review ? { agy_review: review } : {})
         },
         finished_at: now(),
         ...(stop_oid === null ? {} : { stop_head_oid: stop_oid }),
@@ -9235,11 +9532,24 @@ export function createScheduler(deps) {
       if (!verdict.success) {
         if (!verdict.blocked) {
           const failed = deps.store.snapshot(workspace).attempts[attempt_id];
-          const limit = provider_continuation
-            ? provider_continuation.limit
-            : hub_evidence === null && failed?.runner === 'claude'
-              ? hubProviderLimit(verdict.raw)
-              : null;
+          const observed_limit =
+            failed?.runner === 'claude' ? hubProviderLimit(verdict.raw) : null;
+          const observed_agy =
+            observed_limit === 'unattributed_leaf'
+              ? classifyProviderRecoveryOutage({ raw: verdict.raw })
+              : observed_limit;
+          const agy_limit =
+            observed_agy?.leaf?.runner === 'agy' ? observed_agy : null;
+          const limit =
+            agy_limit ??
+            (provider_continuation
+              ? provider_continuation.limit === 'unattributed_leaf' &&
+                verdict.raw.length > 1
+                ? observed_limit
+                : provider_continuation.limit
+              : hub_evidence === null
+                ? observed_limit
+                : null);
           const native_outage = provider_continuation
             ? null
             : await providerOutageFor(
@@ -9249,10 +9559,14 @@ export function createScheduler(deps) {
                 false
               );
           const outage =
-            native_outage ??
+            (agy_limit
+              ? await resolveRecoveryHold(failed, agy_limit)
+              : native_outage) ??
             (limit && limit !== 'unattributed_leaf'
               ? await resolveRecoveryHold(failed, limit)
-              : provider_continuation && !limit
+              : provider_continuation &&
+                  !limit &&
+                  provider_continuation.limit !== 'unattributed_leaf'
                 ? {
                     outage: {
                       detail: EARLY_PROVIDER_WAIT,
@@ -9284,7 +9598,26 @@ export function createScheduler(deps) {
               bead_id,
               prior,
               'session_recovery_wait',
-              { reason_token: 'provider' },
+              {
+                reason_token: 'provider',
+                ...(limit === 'unattributed_leaf'
+                  ? {
+                      agy_review: {
+                        stage: 'implementation_review',
+                        state: 'unconfirmed',
+                        reason: 'review_request_unconfirmed',
+                        launch_id: null,
+                        model: null,
+                        session_id: failed?.session_id ?? null,
+                        account_key: null,
+                        limit_kind: null,
+                        resets_at: null,
+                        input: null,
+                        reservation: null
+                      }
+                    }
+                  : {})
+              },
               { verdict }
             );
           }
@@ -11716,20 +12049,35 @@ export function createScheduler(deps) {
     ) {
       return;
     }
+    const persisted_limit =
+      !persisted_verdict?.success &&
+      attempt.runner === 'claude' &&
+      persisted_raw
+        ? hubProviderLimit(persisted_raw)
+        : null;
+    const agy_limit =
+      persisted_limit &&
+      persisted_limit !== 'unattributed_leaf' &&
+      persisted_limit.leaf?.runner === 'agy'
+        ? persisted_limit
+        : null;
+    const recovery_outage = await providerRecoveryOutageFor(
+      workspace,
+      attempt_id,
+      persisted_verdict
+    );
     const outage =
       persisted_raw === null
         ? null
-        : ((await providerOutageFor(
+        : ((agy_limit ? await resolveRecoveryHold(attempt, agy_limit) : null) ??
+          (recovery_outage?.agy_review ? recovery_outage : null) ??
+          (await providerOutageFor(
             workspace,
             attempt_id,
             persisted_raw,
             false
           )) ??
-          (await providerRecoveryOutageFor(
-            workspace,
-            attempt_id,
-            persisted_verdict
-          )));
+          recovery_outage);
     if (
       !persisted_verdict?.success &&
       !persisted_verdict?.blocked &&
@@ -12467,6 +12815,7 @@ export function createScheduler(deps) {
       }
       reclassifyPreservedFailures(workspace);
       await holdWaitingLeafLimits(workspace);
+      reconcileConsumedAgyReviews(workspace);
       await settleStaleWorkerClaims(workspace);
       await settleExternalWaitReservations(workspace);
       await reconcileInteractiveSessions(workspace);
@@ -19752,15 +20101,37 @@ export function createScheduler(deps) {
   }
 
   /**
-   * The retroactive leaf judgment reads each eligible wait only once.
+   * Previously scanned Claude waits still need the agy-aware judgment once.
    *
    * @param {any} q
    * @param {any} attempt
    * @returns {boolean}
    */
   function leafLimitSweepCandidate(q, attempt) {
+    const review = attempt.cause_detail?.agy_review;
+    if (review) {
+      return (
+        review.state === 'unconfirmed' &&
+        [
+          'review_request_unconfirmed',
+          'slot_key_missing',
+          'slot_list_unavailable',
+          'slot_missing',
+          'slot_ambiguous'
+        ].includes(review.reason) &&
+        providerWaitResumeCandidate(q, attempt, {
+          claimed,
+          resume_in_flight,
+          running,
+          settling,
+          read_leaf_evidence: true
+        })
+      );
+    }
     return (
-      typeof attempt.provider_leaf_checked_at !== 'number' &&
+      (typeof attempt.provider_leaf_checked_at !== 'number' ||
+        (attempt.runner === 'claude' &&
+          !attempt.provider_agy_review_checked)) &&
       unheldProviderWaitCandidate(q, attempt)
     );
   }
@@ -19860,8 +20231,8 @@ export function createScheduler(deps) {
    * The one-shot retroactive judgment of provider recovery waits recorded
    * before their leaf evidence could hold them (UI-gggh §3.4). Each candidate's
    * persisted log goes through the same classifier and resolution as a live
-   * end; a resolved limit holds the row, and every judged row keeps a marker
-   * so its log is never read again.
+   * end. Legacy markers keep the Codex judgment, while Claude's agy review
+   * evidence gets its own judgment.
    *
    * @param {string} workspace
    */
@@ -19877,20 +20248,38 @@ export function createScheduler(deps) {
         if (raw === null) {
           continue;
         }
-        // The marker lands before the judgment, so a failure partway cannot
-        // turn the next pass into another read of the same log.
-        const marked = deps.store.updateAttempt(workspace, {
-          attempt_id,
-          patch: { provider_leaf_checked_at: now() }
-        });
-        if (!marked.ok) {
+        const previous = typeof attempt.provider_leaf_checked_at === 'number';
+        const verdict = persistedRunnerVerdict(attempt, raw);
+        const limit =
+          attempt.runner === 'claude'
+            ? verdict?.success === true
+              ? classifyProviderRecoveryOutage({ raw })
+              : hubProviderLimit(raw)
+            : null;
+        const agy_limit =
+          limit && limit !== 'unattributed_leaf' && limit.leaf?.runner === 'agy'
+            ? limit
+            : null;
+        if (
+          !agy_limit &&
+          !deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              provider_leaf_checked_at:
+                attempt.provider_leaf_checked_at ?? now(),
+              ...(attempt.runner === 'claude'
+                ? { provider_agy_review_checked: true }
+                : {})
+            }
+          }).ok
+        ) {
           continue;
         }
-        const classified = await providerRecoveryOutageFor(
-          workspace,
-          attempt_id,
-          persistedRunnerVerdict(attempt, raw)
-        );
+        const classified = agy_limit
+          ? await resolveRecoveryHold(attempt, agy_limit)
+          : previous
+            ? null
+            : await providerRecoveryOutageFor(workspace, attempt_id, verdict);
         // The account read above is async: the row must still be the same
         // unheld wait, by the same exclusions, before it is held.
         const fresh = deps.store.snapshot(workspace);
@@ -19898,7 +20287,13 @@ export function createScheduler(deps) {
         if (
           !classified ||
           !current ||
-          !unheldProviderWaitCandidate(fresh, current)
+          !providerWaitResumeCandidate(fresh, current, {
+            claimed,
+            resume_in_flight,
+            running,
+            settling,
+            read_leaf_evidence: true
+          })
         ) {
           continue;
         }
@@ -19914,6 +20309,287 @@ export function createScheduler(deps) {
       } catch (err) {
         log('leaf limit sweep failed for %s: %o', attempt_id, err);
       }
+    }
+  }
+
+  /**
+   * @param {Attempt} prior
+   * @param {AgyReviewRecovery} review
+   */
+  async function checkAgyReviewInput(prior, review) {
+    const { input, session_id } = review;
+    if (
+      !session_id ||
+      prior.session_id !== session_id ||
+      !transcriptPresent('claude', session_id, prior)
+    ) {
+      return 'prior_session_unavailable';
+    }
+    if (!input || !readAgyReviewPacket(input)) {
+      return 'review_input_unavailable';
+    }
+    try {
+      const [receipt, stats] = await Promise.all([
+        deps.bd.readMetadata(prior.bead_id, 'impl_review'),
+        deps.bd.readMetadata(prior.bead_id, 'impl_review_stats')
+      ]);
+      if (
+        (typeof receipt === 'string' &&
+          /^[\w.-]+@/.test(receipt) &&
+          receipt.endsWith('@' + input.head)) ||
+        (typeof stats === 'string' &&
+          /:(?:APPROVE|REVISE)@/.test(stats) &&
+          stats.endsWith('@' + input.head))
+      ) {
+        return 'review_completed';
+      }
+    } catch {
+      return 'review_receipt_unavailable';
+    }
+    const hash = await agyReviewFingerprint(prior, input.base, input.head);
+    return hash === null
+      ? 'review_target_unconfirmed'
+      : hash !== input.diff_sha256
+        ? 'review_target_changed'
+        : null;
+  }
+
+  /**
+   * @param {Attempt} prior
+   * @param {AgyReviewRecovery} review
+   * @param {string} reason
+   * @param {string} workspace
+   * @param {boolean} [unstarted]
+   */
+  function endAgyReviewReservation(
+    prior,
+    review,
+    reason,
+    workspace,
+    unstarted = false
+  ) {
+    deps.store.updateAgyReviewRecovery(workspace, prior.attempt_id, review, {
+      ...review,
+      state:
+        reason === 'review_completed'
+          ? 'completed'
+          : reason === 'review_target_changed'
+            ? 'discarded'
+            : 'unconfirmed',
+      reason,
+      reservation:
+        review.state === 'consuming' && !unstarted ? review.reservation : null
+    });
+    notifyChanged(workspace);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {{ prior: Attempt, review: AgyReviewRecovery }} launch
+   * @param {string} cause
+   */
+  function rollbackUnstartedAgyReview(workspace, attempt_id, launch, cause) {
+    const { prior, review } = launch;
+    const child = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (
+      child &&
+      (child.resumed_from !== prior.attempt_id ||
+        !deps.store.rollbackUnstartedAttempt(workspace, attempt_id).ok)
+    ) {
+      return;
+    }
+    const consuming = { ...review, state: /** @type {const} */ ('consuming') };
+    if (
+      cause.startsWith('review_') ||
+      cause === 'prior_session_unavailable' ||
+      cause === 'base_landing_detected'
+    ) {
+      endAgyReviewReservation(prior, consuming, cause, workspace, true);
+    } else {
+      deps.store.updateAgyReviewRecovery(
+        workspace,
+        prior.attempt_id,
+        consuming,
+        review
+      );
+    }
+  }
+
+  /** @param {string} workspace */
+  async function resumeAgyReviewReservations(workspace) {
+    const q = deps.store.snapshot(workspace);
+    /** @type {string[]} */
+    const resumed = [];
+    for (const prior of latestImplementationSources(q.attempts).values()) {
+      const { attempt_id } = prior;
+      const review = q.attempts[attempt_id]?.cause_detail?.agy_review;
+      if (
+        review?.state !== 'reserved' ||
+        !review.reservation ||
+        resume_in_flight.has(attempt_id) ||
+        settling.has(attempt_id) ||
+        q.auto_advance !== true ||
+        !work_recovery_policy.workRecoveryReady()
+      ) {
+        continue;
+      }
+      resume_in_flight.add(attempt_id);
+      try {
+        const attempt = q.attempts[attempt_id];
+        const problem = await checkAgyReviewInput(attempt, review);
+        if (problem) {
+          endAgyReviewReservation(attempt, review, problem, workspace);
+          continue;
+        }
+        const { reservation, model } = review;
+        if (!model || !review.account_key || !review.input) {
+          endAgyReviewReservation(
+            attempt,
+            review,
+            'review_input_unavailable',
+            workspace
+          );
+          continue;
+        }
+        const verified = deps.verifyAgyReviewAccount ?? verifyAgyReviewAccount;
+        const generation = await verified(
+          reservation.account,
+          model,
+          review.account_key
+        );
+        if (generation === null) {
+          const holds = deps.store.providerHolds;
+          const outcome = await (
+            deps.agyPolicy ?? agyActiveAccount
+          ).probeReview(
+            {
+              account: review.account_key,
+              model,
+              resets_at: review.resets_at,
+              ...(review.limit_kind === null
+                ? {}
+                : { limit_kind: review.limit_kind })
+            },
+            {
+              alternate: true,
+              busy: () => agyReviewExecutionBusy(workspace, attempt_id),
+              held: (account) =>
+                Boolean(
+                  holds.findBy({
+                    runner: 'agy',
+                    kind: 'usage_limit',
+                    account,
+                    model
+                  })
+                )
+            }
+          );
+          if (outcome.state === 'absent' || outcome.state === 'ambiguous') {
+            endAgyReviewReservation(
+              attempt,
+              review,
+              'slot_identity_changed',
+              workspace
+            );
+          } else if (outcome.state === 'ready') {
+            deps.store.updateAgyReviewRecovery(workspace, attempt_id, review, {
+              ...review,
+              reservation: { ...reservation, account: outcome.account }
+            });
+          }
+          continue;
+        }
+        const result = await resume(workspace, attempt_id, {
+          continuation: 'prior_attempt',
+          provider_auto_resume: true,
+          provider_receipt_resume: true,
+          auto_resume_kind: 'provider_outage',
+          agy_review: { review, generation }
+        });
+        if (result.ok) {
+          resumed.push(attempt.bead_id);
+        } else {
+          log(
+            'agy review continuation refused for %s: %s',
+            attempt_id,
+            result.reason
+          );
+        }
+      } catch (err) {
+        log('agy review continuation failed for %s: %o', attempt_id, err);
+      } finally {
+        resume_in_flight.delete(attempt_id);
+      }
+    }
+    return resumed;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function agyReviewExecutionBusy(workspace, attempt_id) {
+    const queues = discoverQueueStates();
+    const local = deps.store.snapshot(workspace);
+    return (
+      agyCredentialChangeActive() ||
+      !queues.complete ||
+      [local, ...queues.states.map(({ raw }) => raw)].some((queue) =>
+        Object.values(queue?.attempts || {}).some(
+          (attempt) =>
+            attempt.attempt_id !== attempt_id &&
+            attempt.status === 'running' &&
+            (attempt.runner === 'agy' ||
+              (typeof attempt.resumed_from === 'string' &&
+                queue.attempts[attempt.resumed_from]?.cause_detail?.agy_review
+                  ?.state === 'consuming') ||
+              attempt.delegation_sessions?.some(
+                (/** @type {any} */ child) =>
+                  child.status === 'running' &&
+                  child.forwarded?.runtime === 'agy'
+              ))
+        )
+      ) ||
+      registeredBalanceOccupancy('agy').busy
+    );
+  }
+
+  /** @param {string} workspace */
+  function reconcileConsumedAgyReviews(workspace) {
+    const q = deps.store.snapshot(workspace);
+    for (const prior of Object.values(q.attempts)) {
+      const review = prior.cause_detail?.agy_review;
+      if (
+        review?.state !== 'consuming' ||
+        !review.reservation ||
+        !review.model ||
+        resume_in_flight.has(prior.attempt_id)
+      ) {
+        continue;
+      }
+      const child = Object.values(q.attempts).find(
+        (attempt) => attempt.resumed_from === prior.attempt_id
+      );
+      if (child && (child.status === 'running' || child.status === 'pending')) {
+        continue;
+      }
+      const raw = child
+        ? persistedSessionRaw(workspace, child.attempt_id, child)
+        : null;
+      const outcome = raw
+        ? agyReviewRetryOutcome(raw, review.reservation.launch_id, review.model)
+        : 'unknown';
+      endAgyReviewReservation(
+        prior,
+        review,
+        outcome === 'completed'
+          ? 'review_completed'
+          : outcome === 'failed'
+            ? 'review_retry_failed'
+            : 'review_retry_outcome_unknown',
+        workspace
+      );
     }
   }
 
@@ -22041,6 +22717,9 @@ export function createScheduler(deps) {
     /** @type {import('./tmux-launcher.js').LaunchOutcome} */
     let outcome;
     try {
+      if (input.agy_review_launch) {
+        input.agy_review_launch.requested = true;
+      }
       outcome = await launcher.launch({
         marker: SESSION_LANE_PANE_MARKER,
         key: bead_id,
@@ -22336,6 +23015,7 @@ export function createScheduler(deps) {
    *   session_lane?: boolean,
    *   attempt_facts?: import('./attempt-facts.js').AttemptFacts|null,
    *   agy_credential_generation?: number|null,
+   *   agy_review_launch?: { prior: Attempt, review: AgyReviewRecovery, requested: boolean },
    *   balance_gate?: boolean
    * }} input
    * `agy_credential_generation` is the agy credential-change generation the
@@ -22826,6 +23506,9 @@ export function createScheduler(deps) {
         await finalizeLaunchRefusal(input, 'attempt_prerecord_failed', false);
         return { ok: false, reason: 'attempt_prerecord_failed' };
       }
+      if (input.agy_review_launch) {
+        input.agy_review_launch.requested = true;
+      }
       handle = runner.spawn(spawnBead, wt_path, settings);
       if (release_launch) {
         observeClaudeLaunch(handle, release_launch);
@@ -23302,6 +23985,10 @@ export function createScheduler(deps) {
   ) {
     const window_wait =
       input.defer_prior_window === true && cause === PRIOR_WINDOW_ACTIVE;
+    // Once either launcher has been called, an absent process or pane is
+    // insufficient evidence that the delegated review never ran.
+    const agy_prelaunch =
+      input.agy_review_launch && !input.agy_review_launch.requested;
     removeGuardHook(input.workspace, input.attempt_id);
     usage_receipts.removeEmptyUsageReceiptInbox(
       input.workspace,
@@ -23332,6 +24019,7 @@ export function createScheduler(deps) {
     // then the review path would write its own settlement over that record.
     if (
       !window_wait &&
+      !agy_prelaunch &&
       !input.failure_resume &&
       !childLaunchCancelled(input.workspace, input.attempt_id) &&
       !reviewSessionOf(input.workspace, input.attempt_id)
@@ -23368,9 +24056,17 @@ export function createScheduler(deps) {
         attempt_id: input.attempt_id
       });
     }
+    if (agy_prelaunch) {
+      rollbackUnstartedAgyReview(
+        input.workspace,
+        input.attempt_id,
+        input.agy_review_launch,
+        cause
+      );
+    }
     if (window_wait) {
       const { workspace, attempt_id, bead_id } = input;
-      if (!childLaunchCancelled(workspace, attempt_id)) {
+      if (!agy_prelaunch && !childLaunchCancelled(workspace, attempt_id)) {
         deps.store.rollbackUnstartedAttempt(workspace, attempt_id);
       }
       waitForPriorWindow(workspace, bead_id);
@@ -24610,7 +25306,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -24654,6 +25350,17 @@ export function createScheduler(deps) {
     }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts ? q.attempts[attempt_id] : null;
+    const agy_review = continuation.agy_review;
+    if (
+      prior?.cause_detail?.agy_review &&
+      (!agy_review || agy_review.review.state !== 'reserved') &&
+      (continuation.job_retry_authorized !== true ||
+        continuation.provider_auto_resume === true ||
+        !!continuation.retry ||
+        !!continuation.failure_resume)
+    ) {
+      return { ok: false, reason: 'agy_review_recovery_wait' };
+    }
     const relaunch_child_id = continuation.relaunch_child_id;
     if (
       relaunch_child_id &&
@@ -25158,6 +25865,16 @@ export function createScheduler(deps) {
      * @param {any} resolved
      */
     const prompt = (_attempt_id, resolved) => {
+      if (agy_review) {
+        const review = agy_review.review;
+        return [
+          `기존 Claude 세션에서 아래 구현 리뷰만 재개한다. 완료된 구현이나 다른 리뷰를 다시 실행하지 마라.`,
+          `원래 호출 ID ${review.launch_id}, 검토 커밋 ${review.input?.head}, 비교 기준 ${review.input?.base}, 변경 지문 ${review.input?.diff_sha256}, 요청 모델 ${review.model}.`,
+          `원본 리뷰 패킷 ${JSON.stringify(review.input?.packet_file)}의 SHA-256 ${review.input?.packet_sha256}를 확인하라. 새 실행의 Launch ID는 ${review.reservation?.launch_id}다.`,
+          `기존 패킷의 첫 줄에 있는 launch-id만 새 ID로 바꾸고 새 패킷의 해시를 사용하라. 같은 커밋의 검토용 체크아웃을 만들고 같은 모델의 agy-runner 리뷰를 한 번만 요청하라.`,
+          `agy-auth account-key --json 결과가 예약한 계정 키 ${review.reservation?.account}와 다르거나, 대상이 바뀌었거나, 이 리뷰가 이미 끝났으면 실행하지 말고 대기하라. 실행 여부가 불명확하면 새 호출을 만들지 말고 예약된 호출을 조회하라.`
+        ].join('\n');
+      }
       const base_prompt = resumePrompt(
         bead_id,
         continuation.auto_resume_kind === 'provider_wait'
@@ -25185,6 +25902,7 @@ export function createScheduler(deps) {
     };
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
+      ...(agy_review ? { agy_review } : {}),
       ...(tool_fix_id
         ? {
             before_launch: () => {
@@ -25628,7 +26346,7 @@ export function createScheduler(deps) {
   async function consumeProviderAutoResume(workspace, credential_only = false) {
     const snapshot = deps.store.snapshot(workspace);
     /** @type {string[]} */
-    const resumed_beads = [];
+    const resumed_beads = await resumeAgyReviewReservations(workspace);
     /** @type {string[]} */
     const refusals = [];
     /** @type {string[]} */
@@ -25641,7 +26359,7 @@ export function createScheduler(deps) {
     const deferred_attempt_ids = [];
     /** @type {{ layer?: Promise<import('../workspace-accounts.js').WorkspaceAccountsLayer>, logins?: Map<string, Promise<string|null>> }} */
     const wait_reads = {};
-    let consumed = false;
+    let consumed = resumed_beads.length > 0;
     for (const pending of snapshot.auto_resume_pending || []) {
       const current = deps.store.snapshot(workspace);
       const prior = current.attempts[pending.attempt_id];
@@ -27984,7 +28702,12 @@ export function createScheduler(deps) {
             continuation.accounts,
             agy_model
           )
-        : await agyQuotaVerdict(workspace, agy_model);
+        : await providerDispatchHeld(
+            workspace,
+            'agy',
+            continuation.accounts,
+            agy_model
+          );
       if (provider.held) {
         // An agy quota read outside the external-wait return is the hold an
         // ordinary rung reports as `provider_gate`: it waits, never spends
@@ -28100,6 +28823,9 @@ export function createScheduler(deps) {
     const bead_id = prior.bead_id;
     const repo = typeof prior.repo === 'string' ? prior.repo : '';
     const attempt_id = prior.attempt_id;
+    const agy_review_launch = options.agy_review
+      ? { prior, review: options.agy_review.review, requested: false }
+      : null;
     /** @type {import('./queue-store.js').AttemptFailureResumeReservation|undefined} */
     const failure_resume = options.failure_resume;
     const {
@@ -28177,6 +28903,24 @@ export function createScheduler(deps) {
     }
     const serial_lease = serial_launch.lease;
     const receipt_baseline = await captureReceiptBaseline(bead_id);
+    if (options.agy_review) {
+      const { review, generation } = options.agy_review;
+      const problem = await checkAgyReviewInput(prior, review);
+      if (problem) {
+        endAgyReviewReservation(prior, review, problem, workspace);
+        serial_lease.release();
+        return { ok: false, reason: problem };
+      }
+      if (
+        continuation_mode !== 'session' ||
+        runner_name !== 'claude' ||
+        generation !== agyCredentialGeneration() ||
+        agyReviewExecutionBusy(workspace, attempt_id)
+      ) {
+        serial_lease.release();
+        return { ok: false, reason: 'agy_review_launch_unconfirmed' };
+      }
+    }
     const revalidated = await revalidateContinuationForAttempt(
       workspace,
       prior,
@@ -28395,6 +29139,25 @@ export function createScheduler(deps) {
         serial_lease.release();
         return { ok: false, reason: 'guard_hook_install_failed' };
       }
+      if (agy_review_launch) {
+        const { review } = agy_review_launch;
+        const current = deps.store.snapshot(workspace);
+        if (
+          current.revision !== continuation.expected_revision ||
+          !current.auto_advance ||
+          options.agy_review.generation !== agyCredentialGeneration() ||
+          agyReviewExecutionBusy(workspace, attempt_id) ||
+          !deps.store.updateAgyReviewRecovery(workspace, attempt_id, review, {
+            ...review,
+            state: 'consuming'
+          }).ok
+        ) {
+          removeGuardHook(workspace, new_attempt_id);
+          return { ok: false, reason: 'agy_review_launch_unconfirmed' };
+        }
+        continuation.expected_revision =
+          deps.store.snapshot(workspace).revision;
+      }
       if (
         recovery_child
           ? recovery_child.transport === 'hub' &&
@@ -28418,6 +29181,14 @@ export function createScheduler(deps) {
       ) {
         serial_lease.release();
         removeGuardHook(workspace, new_attempt_id);
+        if (agy_review_launch) {
+          rollbackUnstartedAgyReview(
+            workspace,
+            new_attempt_id,
+            agy_review_launch,
+            'attempt_prerecord_failed'
+          );
+        }
         claimed.delete(bead_id);
         notifyChanged(workspace);
         return { ok: false, reason: 'attempt_prerecord_failed' };
@@ -28431,9 +29202,28 @@ export function createScheduler(deps) {
       (await settleBaseDrift(workspace, attempt_id));
     if (childLaunchCancelled(workspace, new_attempt_id) && !failure_resume) {
       removeGuardHook(workspace, new_attempt_id);
+      if (agy_review_launch) {
+        rollbackUnstartedAgyReview(
+          workspace,
+          new_attempt_id,
+          agy_review_launch,
+          'resume_cancelled'
+        );
+        notifyChanged(workspace);
+      }
       return { ok: false, reason: 'resume_cancelled' };
     }
     if (parent_landed) {
+      if (agy_review_launch) {
+        removeGuardHook(workspace, new_attempt_id);
+        rollbackUnstartedAgyReview(
+          workspace,
+          new_attempt_id,
+          agy_review_launch,
+          'base_landing_detected'
+        );
+        return { ok: false, reason: 'base_landing_detected' };
+      }
       if (failure_resume) {
         removeGuardHook(workspace, new_attempt_id);
         return { ok: false, reason: 'base_landing_detected' };
@@ -28502,6 +29292,21 @@ export function createScheduler(deps) {
 
     const stamped = await stampWorkerWorkflowMode(bead_id);
     if (!failure_resume && childLaunchCancelled(workspace, new_attempt_id)) {
+      if (agy_review_launch) {
+        await finalizeLaunchRefusal(
+          {
+            workspace,
+            attempt_id: new_attempt_id,
+            bead_id,
+            prior_wf,
+            stamped_keys,
+            agy_review_launch
+          },
+          'resume_cancelled',
+          false
+        );
+        return { ok: false, reason: 'resume_cancelled' };
+      }
       if (stamped.ok) {
         await restoreRelaunchWorkflowMode();
       }
@@ -28517,7 +29322,7 @@ export function createScheduler(deps) {
           stamped.thrown.error
         );
       }
-      if (failure_resume) {
+      if (failure_resume || agy_review_launch) {
         await finalizeLaunchRefusal(
           {
             workspace,
@@ -28525,7 +29330,8 @@ export function createScheduler(deps) {
             bead_id,
             prior_wf,
             stamped_keys,
-            failure_resume
+            failure_resume,
+            agy_review_launch
           },
           'workflow_mode_record_failed',
           false
@@ -28567,13 +29373,15 @@ export function createScheduler(deps) {
       if (owned.ok) {
         wt_path = owned.path;
       } else {
-        const decision = await missingRelaunchDecision(
-          workspace,
-          new_attempt_id,
-          bead_id,
-          options,
-          owned.reason
-        );
+        const decision = agy_review_launch
+          ? 'review_target_unconfirmed'
+          : await missingRelaunchDecision(
+              workspace,
+              new_attempt_id,
+              bead_id,
+              options,
+              owned.reason
+            );
         if (decision === 'fresh') {
           wt_path = repo;
           resume_session_id = null;
@@ -28592,10 +29400,11 @@ export function createScheduler(deps) {
             repo,
             prior_wf,
             stamped_keys,
-            failure_resume
+            failure_resume,
+            agy_review_launch
           };
           await finalizeLaunchRefusal(refusal_input, decision, true);
-          if (!failure_resume) {
+          if (!failure_resume && !agy_review_launch) {
             await reportCompletionSettlement(workspace, new_attempt_id, null);
           }
           return { ok: false, reason: decision };
@@ -28609,7 +29418,7 @@ export function createScheduler(deps) {
     // not an implementation, so the implementation script lines would mislead
     // it; it keeps no card.
     const relaunch_facts =
-      options.disposition || wt_path.length === 0
+      options.disposition || options.agy_review || wt_path.length === 0
         ? null
         : await collectRelaunchFacts({
             workspace,
@@ -28672,6 +29481,7 @@ export function createScheduler(deps) {
       },
       verify_worktree: true,
       defer_prior_window: options.defer_prior_window,
+      agy_review_launch,
       ...(failure_resume
         ? {
             failure_resume,
@@ -28680,43 +29490,76 @@ export function createScheduler(deps) {
             before_spawn_sync: () =>
               failureResumeLaunchFence(workspace, prior, failure_resume, true)
           }
-        : options.hub_account_refusal === true
+        : options.agy_review
           ? {
               before_spawn: async () => {
-                const owner = await claudeRefusalOwner(workspace, prior);
-                if (
-                  owner === 'retry_pane_lookup' ||
-                  owner === 'worktree_still_owned'
-                ) {
-                  return PRIOR_WINDOW_ACTIVE;
+                const { review, generation } = options.agy_review;
+                const problem = await checkAgyReviewInput(prior, review);
+                if (problem) {
+                  return problem;
                 }
-                if (owner) {
-                  return owner;
+                if (resume_session_id !== review.session_id) {
+                  return 'prior_session_unavailable';
                 }
-                const target = await claudeRefusalTarget(workspace, prior);
-                return 'reason' in target
-                  ? target.reason
-                  : target.account !== accounts.claude
-                    ? 'claude_account_unavailable'
-                    : null;
-              },
-              before_spawn_sync: () => {
-                const queue = deps.store.snapshot(workspace);
-                const current = queue.attempts[attempt_id];
-                const policy = providerLimitPolicyOf(workspace, 'claude');
-                return current?.status === 'paused' &&
-                  current.cause === STORED_LOGIN_REFUSED &&
-                  (current.transport === 'headless' ||
-                    current.hub_phase === 'closed') &&
-                  !current.withdrawn &&
-                  !discardActive(queue, current) &&
-                  policy.mode === 'switch' &&
-                  policy.accounts.includes(accounts.claude)
+                return (await (
+                  deps.verifyAgyReviewAccount ?? verifyAgyReviewAccount
+                )(
+                  review.reservation.account,
+                  review.model,
+                  review.account_key
+                )) === generation
                   ? null
-                  : 'continuation_source_stale';
-              }
+                  : 'agy_review_account_changed';
+              },
+              before_spawn_sync: () =>
+                options.agy_review.generation === agyCredentialGeneration() &&
+                !deps.store.providerHolds.findBy({
+                  runner: 'agy',
+                  kind: 'usage_limit',
+                  model: options.agy_review.review.model,
+                  account: options.agy_review.review.reservation.account
+                }) &&
+                !agyReviewExecutionBusy(workspace, new_attempt_id)
+                  ? null
+                  : 'agy_review_account_changed'
             }
-          : {}),
+          : options.hub_account_refusal === true
+            ? {
+                before_spawn: async () => {
+                  const owner = await claudeRefusalOwner(workspace, prior);
+                  if (
+                    owner === 'retry_pane_lookup' ||
+                    owner === 'worktree_still_owned'
+                  ) {
+                    return PRIOR_WINDOW_ACTIVE;
+                  }
+                  if (owner) {
+                    return owner;
+                  }
+                  const target = await claudeRefusalTarget(workspace, prior);
+                  return 'reason' in target
+                    ? target.reason
+                    : target.account !== accounts.claude
+                      ? 'claude_account_unavailable'
+                      : null;
+                },
+                before_spawn_sync: () => {
+                  const queue = deps.store.snapshot(workspace);
+                  const current = queue.attempts[attempt_id];
+                  const policy = providerLimitPolicyOf(workspace, 'claude');
+                  return current?.status === 'paused' &&
+                    current.cause === STORED_LOGIN_REFUSED &&
+                    (current.transport === 'headless' ||
+                      current.hub_phase === 'closed') &&
+                    !current.withdrawn &&
+                    !discardActive(queue, current) &&
+                    policy.mode === 'switch' &&
+                    policy.accounts.includes(accounts.claude)
+                    ? null
+                    : 'continuation_source_stale';
+                }
+              }
+            : {}),
       resume_session_id,
       ...(options.fork_session === true ? { fork_session: true } : {}),
       disposition: options.disposition ?? null,
@@ -28748,6 +29591,14 @@ export function createScheduler(deps) {
     }
     let launched = await launchSession(launch_input);
     if (!launched.ok && launched.reason === 'worktree_missing') {
+      if (agy_review_launch) {
+        await finalizeLaunchRefusal(
+          launch_input,
+          'review_target_unconfirmed',
+          true
+        );
+        return { ok: false, reason: 'review_target_unconfirmed' };
+      }
       const decision = await missingRelaunchDecision(
         workspace,
         new_attempt_id,
@@ -28782,6 +29633,10 @@ export function createScheduler(deps) {
         return launched;
       }
       if (launched.reason === 'resume_cancelled') {
+        if (agy_review_launch && !agy_review_launch.requested) {
+          await finalizeLaunchRefusal(launch_input, launched.reason, false);
+          return launched;
+        }
         if (!failure_resume) {
           await restoreRelaunchWorkflowMode();
         }

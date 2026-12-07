@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
@@ -41,6 +48,112 @@ afterEach(() => {
   vi.unstubAllEnvs();
   fs.rmSync(tmp_state, { recursive: true, force: true });
 });
+
+const AGY_A = 'a'.repeat(64);
+const AGY_B = 'b'.repeat(64);
+const AGY_REVIEW_MODEL = 'gemini-4-neon-high';
+
+/** @param {typeof import('./agy-active-account.js').agyActiveAccount.probeReview} probeAgyReview */
+async function agyHealth(probeAgyReview) {
+  const store = createQueueStore({ now: () => NOW });
+  const health = createProviderHealth({
+    store,
+    probeAgyReview,
+    accountCatalog: {},
+    now: () => NOW,
+    setTimeoutImpl: () => ({ unref() {} }),
+    clearTimeoutImpl: () => {}
+  });
+  for (const attempt_id of ['one', 'two']) {
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id, bead_id: attempt_id, runner: 'claude' }
+    });
+    store.holdProviderAttempt(WS, {
+      attempt_id,
+      runner: 'agy',
+      cross_runner: true,
+      target: {
+        account: AGY_A,
+        kind: 'usage_limit',
+        model: AGY_REVIEW_MODEL,
+        last_error: 'usage_limit',
+        detail: 'usage_limit',
+        resets_at: NOW,
+        attempt_ids: [attempt_id],
+        rearm_count: 0
+      },
+      patch: {
+        status: 'paused',
+        cause: 'provider_outage:usage_limit',
+        cause_detail: {
+          agy_review: {
+            state: 'held',
+            stage: 'implementation_review',
+            reason: null,
+            account_key: AGY_A,
+            session_id: 'session-' + attempt_id,
+            model: AGY_REVIEW_MODEL,
+            resets_at: NOW,
+            launch_id: attempt_id,
+            limit_kind: 'gemini-individual',
+            reservation: null,
+            input: {
+              cwd: '/review',
+              packet_file: '/packet',
+              packet_sha256: AGY_A,
+              base: '1'.repeat(40),
+              head: '2'.repeat(40),
+              diff_sha256: AGY_B
+            }
+          }
+        }
+      }
+    });
+  }
+  await health.start(WS);
+  onTestFinished(() => health.stop(WS));
+  return { store, health };
+}
+
+test('reserves only one agy parent on a passing alternate probe and keeps the source hold', async () => {
+  const env = await agyHealth(async (_, { busy }) =>
+    busy() ? { state: 'waiting' } : { state: 'ready', account: AGY_B }
+  );
+
+  env.health.probeNow('agy');
+  await new Promise(setImmediate);
+  env.health.probeNow('agy');
+  await new Promise(setImmediate);
+
+  const q = env.store.snapshot(WS);
+  expect(q.provider_hold.agy.targets[0]).toMatchObject({
+    account: AGY_A,
+    attempt_ids: ['two']
+  });
+  expect(q.attempts.one.cause_detail?.agy_review).toMatchObject({
+    state: 'reserved',
+    reservation: { account: AGY_B }
+  });
+});
+
+test.each(/** @type {const} */ (['absent', 'waiting', 'ambiguous']))(
+  'distinguishes an agy roster judgment of %s',
+  async (state) => {
+    const env = await agyHealth(async () => ({ state }));
+
+    env.health.probeNow('agy');
+    await new Promise(setImmediate);
+
+    const q = env.store.snapshot(WS);
+    expect(env.store.providerHolds.holds().agy?.targets?.length ?? 0).toBe(
+      state === 'absent' ? 0 : 1
+    );
+    expect(q.attempts.one.cause_detail?.agy_review?.state).toBe(
+      state === 'waiting' ? 'held' : 'unconfirmed'
+    );
+  }
+);
 
 /** @param {number|null} [resets_at] */
 function usageLimit(resets_at = null) {

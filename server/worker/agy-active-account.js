@@ -7,7 +7,10 @@
  * @import { AgyUsageWindow } from './agy-model-list.js'
  * @typedef {'switched'|'deferred'|'none'} SwitchVerdict
  * @typedef {{ok:boolean,error?:string,active?:unknown,account?:unknown,usage?:unknown}} SwitchResult
+ * @typedef {{ account: string, model: string, resets_at: number|null, limit_kind?: string }} ReviewLimit
+ * @typedef {{ held: (key: string) => boolean, busy: () => boolean, alternate: boolean }} ReviewProbeOptions
  */
+import { createHash } from 'node:crypto';
 import { activeLoginReturnStore } from '../active-login-return-store.js';
 import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
@@ -20,6 +23,8 @@ import {
 } from '../routes/agy-usage.js';
 import {
   activeAgySlot,
+  agyCredentialChangeActive,
+  agyCredentialGeneration,
   agyEmail,
   agyModelList,
   agySlotKey,
@@ -71,6 +76,22 @@ export function agyPolicyWindows(buckets) {
     });
   }
   return windows;
+}
+
+/** @param {AgyAuthSlot|undefined} slot */
+export function agySlotDigest(slot) {
+  const key = agySlotKey(slot);
+  return key === null ? null : createHash('sha256').update(key).digest('hex');
+}
+
+/**
+ * @param {AgyAuthListWithCheckpoint} list
+ * @param {string} digest
+ */
+export function matchingAgySlots(list, digest) {
+  return list.ok
+    ? list.slots.filter((slot) => agySlotDigest(slot) === digest)
+    : null;
 }
 
 /**
@@ -167,9 +188,16 @@ export function createAgyActiveAccount(deps) {
    * @param {AgyUsageWindow[]} windows
    * @param {()=>boolean} [busy]
    * @param {string|null} [source_key]
+   * @param {{ failed: AgyAuthSlot, eligible: (slot: AgyAuthSlot) => boolean }} [review]
    * @returns {Promise<SwitchVerdict>}
    */
-  async function decide(model, windows, busy = () => false, source_key) {
+  async function decide(
+    model,
+    windows,
+    busy = () => false,
+    source_key,
+    review
+  ) {
     const settings = deps.settings();
     let record = departures.get('agy');
     if (
@@ -231,7 +259,7 @@ export function createAgyActiveAccount(deps) {
         pending = null;
       }
     }
-    if (deps.isSource && model && !deps.isSource(from)) {
+    if (!review && deps.isSource && model && !deps.isSource(from)) {
       return 'deferred';
     }
     const triggered = windows.filter(
@@ -246,6 +274,7 @@ export function createAgyActiveAccount(deps) {
     const ids = model ? [model] : [];
     let returning = false;
     if (
+      !review &&
       !balanceEnabled(settings) &&
       record &&
       home &&
@@ -283,14 +312,21 @@ export function createAgyActiveAccount(deps) {
       }
       return selectAgyCandidate({
         settings,
-        from: /** @type {string} */ (email),
+        from: /** @type {string} */ (
+          review ? agyEmail(review.failed.account) : email
+        ),
         model,
         triggered,
         slots,
         reserved_default: record?.default_account ?? null,
         supports: (slot, id) => {
           const { key, stamp } = observation(slot, id);
-          return rejected.get(key) !== stamp && deps.supports(slot, id);
+          return (
+            (!review ||
+              (agySlotKey(slot) !== from_key && review.eligible(slot))) &&
+            rejected.get(key) !== stamp &&
+            deps.supports(slot, id)
+          );
         }
       });
     }
@@ -416,20 +452,126 @@ export function createAgyActiveAccount(deps) {
    * @param {AgyUsageWindow[]} windows
    * @param {()=>boolean} [busy]
    * @param {string|null} [source_key]
+   * @param {{ failed: AgyAuthSlot, eligible: (slot: AgyAuthSlot) => boolean }} [review]
    * @returns {Promise<SwitchVerdict>}
    */
-  async function evaluate(model, windows, busy, source_key) {
+  async function evaluate(model, windows, busy, source_key, review) {
     if (evaluating) {
       return 'deferred';
     }
     evaluating = true;
     try {
-      return await decide(model, windows, busy, source_key);
+      return await decide(model, windows, busy, source_key, review);
     } finally {
       evaluating = false;
     }
   }
-  return { evaluate };
+  /**
+   * @param {ReviewLimit} limit
+   * @param {ReviewProbeOptions} options
+   * @returns {Promise<{ state: 'absent'|'ambiguous'|'waiting' }|{ state: 'ready', account: string }>}
+   */
+  async function probeReview(limit, options) {
+    const waiting = /** @type {const} */ ({ state: 'waiting' });
+    const listed = await deps.list();
+    const matches = matchingAgySlots(listed, limit.account);
+    if (matches === null) {
+      return waiting;
+    }
+    if (matches.length !== 1) {
+      return { state: matches.length === 0 ? 'absent' : 'ambiguous' };
+    }
+    if (
+      (listed.ok && listed.checkpoint) ||
+      evaluating ||
+      options.busy() ||
+      (limit.limit_kind === 'gemini-individual' &&
+        (limit.resets_at === null || limit.resets_at > deps.now()))
+    ) {
+      return waiting;
+    }
+    const from = activeAgySlot(listed);
+    const from_key = agySlotKey(from);
+    const account = agySlotDigest(from);
+    if (
+      !from ||
+      !from_key ||
+      !account ||
+      matchingAgySlots(listed, account)?.length !== 1
+    ) {
+      return waiting;
+    }
+    const settings = deps.settings();
+    /** @param {AgyAuthSlot} slot */
+    function eligible(slot) {
+      const key = agySlotDigest(slot);
+      return key !== null && !options.held(key);
+    }
+    const email = agyEmail(from.account);
+    const allowed =
+      options.alternate &&
+      settings.auto_switch &&
+      email !== null &&
+      settings.accounts.includes(email) &&
+      eligible(from);
+    if (
+      (account === limit.account || allowed) &&
+      (await deps.verify(from, [limit.model], settings))
+    ) {
+      const fresh = await deps.list();
+      if (
+        fresh.ok &&
+        !fresh.checkpoint &&
+        !options.busy() &&
+        agySlotDigest(activeAgySlot(fresh)) === account &&
+        matchingAgySlots(fresh, limit.account)?.length === 1 &&
+        matchingAgySlots(fresh, account)?.length === 1 &&
+        JSON.stringify(deps.settings()) === JSON.stringify(settings)
+      ) {
+        return { state: 'ready', account };
+      }
+      return waiting;
+    }
+    if (!options.alternate || options.busy()) {
+      return waiting;
+    }
+    const switched = await evaluate(
+      limit.model,
+      [
+        {
+          key: limit.limit_kind?.includes('weekly') ? '7d' : '5h',
+          pct: 100,
+          resetsAt:
+            limit.resets_at === null
+              ? null
+              : new Date(limit.resets_at).toISOString()
+        }
+      ],
+      options.busy,
+      from_key,
+      {
+        failed: matches[0],
+        eligible: (slot) =>
+          agySlotDigest(slot) !== limit.account && eligible(slot)
+      }
+    );
+    if (switched !== 'switched' || options.busy()) {
+      return waiting;
+    }
+    const fresh = await deps.list();
+    const slot = activeAgySlot(fresh);
+    const key = agySlotDigest(slot);
+    return slot &&
+      key &&
+      key !== limit.account &&
+      matchingAgySlots(fresh, limit.account)?.length === 1 &&
+      matchingAgySlots(fresh, key)?.length === 1 &&
+      eligible(slot)
+      ? { state: 'ready', account: key }
+      : waiting;
+  }
+
+  return { evaluate, probeReview };
 }
 
 /**
@@ -462,6 +604,32 @@ export async function verifyAgyModels(
     ids.every((id) => models.names().includes(id)) &&
     hasRoom(relevant, settings)
   );
+}
+
+/**
+ * @param {string} key
+ * @param {string} model
+ * @param {string} failed_key
+ */
+export async function verifyAgyReviewAccount(key, model, failed_key) {
+  const generation = agyCredentialGeneration();
+  const listed = await listAgyAccounts();
+  const slot = activeAgySlot(listed);
+  const settings = activeSwitchSettingsOf('agy');
+  return slot &&
+    listed.ok &&
+    !listed.checkpoint &&
+    agySlotDigest(slot) === key &&
+    matchingAgySlots(listed, key)?.length === 1 &&
+    matchingAgySlots(listed, failed_key)?.length === 1 &&
+    (key === failed_key ||
+      (settings.auto_switch &&
+        settings.accounts.includes(agyEmail(slot.account) ?? ''))) &&
+    (await verifyAgyModels([model], settings, slot)) &&
+    !agyCredentialChangeActive() &&
+    generation === agyCredentialGeneration()
+    ? generation
+    : null;
 }
 
 export const agyActiveAccount = createAgyActiveAccount({

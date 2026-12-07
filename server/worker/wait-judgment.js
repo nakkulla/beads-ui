@@ -134,7 +134,7 @@ const LIVE_ANSWER_SESSION_TITLE =
  *
  * @param {Record<string, any>} q
  * @param {Record<string, any>} attempt
- * @param {{ claimed?: Set<string>, resume_in_flight?: Set<string>, running?: Map<string, any>, settling?: Set<string> }} [runtime]
+ * @param {{ claimed?: Set<string>, resume_in_flight?: Set<string>, running?: Map<string, any>, settling?: Set<string>, read_leaf_evidence?: boolean }} [runtime]
  * @returns {boolean}
  */
 export function providerWaitResumeCandidate(q, attempt, runtime = {}) {
@@ -143,6 +143,8 @@ export function providerWaitResumeCandidate(q, attempt, runtime = {}) {
     attempt.status === 'waiting' &&
     attempt.cause === 'session_recovery_wait' &&
     attempt.cause_detail?.recovery?.reason === 'provider' &&
+    (runtime.read_leaf_evidence === true ||
+      !attempt.cause_detail?.agy_review) &&
     !attempt.withdrawn &&
     attempt.dismissed_at == null &&
     latestImplementationSources(q.attempts || {}).get(bead_id)?.attempt_id ===
