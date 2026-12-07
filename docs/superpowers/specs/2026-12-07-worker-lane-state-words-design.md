@@ -1,6 +1,7 @@
 ---
 scope:
   - app/views/worker/lanes.js
+  - app/views/worker/wait-vocabulary.js
   - app/views/worker/tile-resolve.js
   - app/views/worker/repo-ops-timeline.js
   - server/worker/wait-judgment.js
@@ -31,8 +32,11 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 
 - 세션 배지의 말은 한 함수가 창 상태와 대화 상태에서 고른다. 대화가 없으면 `작업 중`·`질문 대기`·`한도 대기`·`턴 종료`, 대화가 있으면 `대화 중`·`답 대기`·`대화에서 마무리 중`이다. 대화에서는 질문·한도·답을 읽은 유휴가 모두 `답 대기`다 — app/views/worker/lanes.js:1914
 - 문의 행의 상태 말은 `답 대기`·`보류`·`닫힘`이다 — app/views/worker/repo-ops-timeline.js:291
-- 대기 사유 글 하나가 `답 대기 — …`로 시작한다 — server/worker/wait-judgment.js:442
-- 마무리 알림의 머리말은 `🙋 대화에서 마무리`이고, 되돌리기 도움말 세 곳이 `이 대화에서 마무리`를 글자로 쓴다 — server/worker/notify.js:111, app/views/worker/tile-resolve.js:342, app/views/worker/tile-resolve.js:434, app/views/worker/tile-resolve.js:437
+- 대기 사유 글 하나가 `답 대기 — …`로 시작한다. 대화 판정은 한도(`limit`)도 답 대기(`answer`)로 묶어 같은 사유를 붙인다 — server/worker/wait-judgment.js:320, server/worker/wait-judgment.js:442, server/worker/wait-judgment.js:539
+- 배지 함수는 직접 마무리(`takeover`) 결과를 창 상태보다 먼저 본다. 직접 마무리한 창도 계속 관찰되므로 한도와 직접 마무리가 함께 참일 수 있다 — app/views/worker/lanes.js:1917, server/worker/scheduler.js:17018
+- 서버는 사이드바의 답 대기(`answer`)와 중단(`stopped`)도 유휴(`idle`)로 넘긴다. 대화가 없는 창에서는 그 둘이 `턴 종료`로 보인다 — server/worker/scheduler.js:1811, app/views/worker/lanes.js:1941
+- 현행 ADR UI-ts1p9가 승계한 UI-sk2kj 고정 판본이 배지 `대화에서 마무리 중`과 알림 머리말 `🙋 대화에서 마무리`를 정한다 — docs/adr/UI-ts1p9-automatic-hub-result-evidence.md:22
+- 대화 알림 제목은 `↪ Worker가 이어감`(인계 뒤 대화 복귀와 재개 알림 두 경로가 같이 씀)과 `🙋 대화에서 마무리`이고 — server/worker/notify.js:109, server/worker/notify.js:711, server/worker/notify.js:889 — 되돌리기 도움말 세 곳이 `이 대화에서 마무리`를 글자로 쓴다 — server/worker/notify.js:111, app/views/worker/tile-resolve.js:342, app/views/worker/tile-resolve.js:434, app/views/worker/tile-resolve.js:437
 - `확인 필요`는 이미 화면에서 "세션이 사용자 답변이나 원인 확인을 요청하고 멈춤"을 뜻하는 말로 쓰인다. 멈춘 실행, 사람이 필요한 PR 단계, 점유 표시, 알림 머리말이 모두 사람의 확인을 기다린다는 같은 뜻이다 — app/views/worker/wait-vocabulary.js:121
 - `확인 필요`가 값으로 저장되는 곳은 `failure_class: '확인 필요'` 하나이고, 서버에 이 글자를 비교하는 코드는 없다 — `git grep -n "'확인 필요'" origin/main -- server ':!*.test.js'`, app/protocol.md:534
 - 화면에 `구현완료`·`plan 승인`을 세션 배지로 쓰는 곳은 없다 — `git grep -c '구현완료' origin/main -- app server`가 0건이다
@@ -46,14 +50,17 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 | 세션 배지(대화 없음) | 사용량 한도 | `한도 대기` | `한도` |
 | 세션 배지(대화 있음) | 질문, 또는 답을 읽은 유휴 | `답 대기` | `확인 필요` |
 | 세션 배지(대화 있음) | 사용량 한도 | `답 대기` | `한도` |
-| 세션 배지(대화 있음) | 결과가 직접 마무리 | `대화에서 마무리 중` | `직접 마무리 중` |
+| 세션 배지(대화 있음) | 결과가 직접 마무리(지금 한도가 아닐 때) | `대화에서 마무리 중` | `직접 마무리 중` |
 | 문의 행 상태 | 답을 기다림 | `답 대기` | `확인 필요` |
 | 대기 사유 글 | 대화 답을 기다림 | `답 대기 — …` | `확인 필요 — …` |
+| 대기 사유 글 | 대화 창이 사용량 한도 | `답 대기 — …` | `한도 — 한도가 풀리거나 계정을 바꾸면 이어짐` |
+| 인계 알림 제목 | 인계 뒤 대화 복귀·재개 | `↪ Worker가 이어감` | `↪ 인계` |
 | 마무리 알림 머리말 | 직접 마무리로 끝남 | `🙋 대화에서 마무리` | `🙋 직접 마무리` |
 | 되돌리기 도움말 세 곳 | 직접 마무리한 행 | `이 대화에서 마무리한 …`, `이 대화에서 마무리 중 — …` | `직접 마무리한 …`, `직접 마무리 중 — …` |
 
 그대로 두는 말:
-- `작업 중`, `대화 중`, `턴 종료` — 사이드바는 이 상태에 이름표를 붙이지 않는다. 화면은 경과 시간을 함께 보여 주므로 말이 필요하다.
+- `작업 중`, `대화 중`, `턴 종료` — 사이드바는 실행 중과 그냥 끝난 턴에 이름표를 붙이지 않는다. 화면은 경과 시간을 함께 보여 주므로 말이 필요하다. 사이드바의 `확인 필요`(글 질문)와 `중단`도 화면에는 `턴 종료`로 보인다(아래 관찰).
+- `↪ 자동 진행` 알림 제목, 알림 본문의 결과 첫 줄, 저장된 타임라인 요약.
 - 문의 행의 `보류`·`닫힘` — 결과 줄의 `보류`와 같은 말이다.
 - 이미 `확인 필요`인 곳 전부.
 
@@ -61,19 +68,30 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 
 결정: `failure_class: '확인 필요'`는 저장값으로 보고 바꾸지 않는다 — 저장된 기록과 `app/protocol.md`가 그 글자를 쓰고, 화면에 보이는 뜻도 위와 같다.
 
-결정: 대화가 있는 창의 한도 상태를 `답 대기`에서 `한도`로 가른다 — 사이드바가 그 창을 `한도`로 부르고, 사람이 할 일(기다리거나 계정을 바꾼다)이 답하기와 다르다.
+결정: 대화가 있는 창의 한도 상태를 `답 대기`에서 `한도`로 가른다 — 사이드바가 그 창을 `한도`로 부르고, 사람이 할 일(기다리거나 계정을 바꾼다)이 답하기와 다르다. 배지와 상세 대기 사유를 함께 가른다. 서버의 대화 판정 값(`answer`)과 버튼 동작은 바꾸지 않고, 표시할 사유만 창 상태가 `limit`일 때 한도 안내로 고른다.
+
+결정: 배지 우선순위는 시작 화면 대기 > 지금 한도 > 직접 마무리 > 그 밖의 상태다 — 시작 화면 표시는 지금 순서를 지키고, 한도는 사람이 지금 할 일이 있으므로 직접 마무리보다 앞선다. 한도가 풀린 뒤 결과가 여전히 직접 마무리면 `직접 마무리 중`으로 돌아간다.
 
 ## 수용 기준과 검증
 
 시험은 `npx vitest run --reporter=dot <파일>`로 돌린다.
 
-1. 세션 배지가 표의 조건마다 바꾼 뒤의 말을 낸다. 대화가 있는 창의 한도 상태는 `한도`다 — `app/views/worker/lanes.test.js`. 지금은 옛 말을 내 실패한다.
-2. 문의 행 상태, 대기 사유 글, 마무리 알림 머리말, 되돌리기 도움말이 새 말이다 — `app/views/worker/repo-ops-timeline.test.js`, `server/worker/wait-judgment.test.js`, `server/worker/notify.test.js`, `app/views/worker/tile-resolve.test.js`. 지금은 옛 말이라 실패한다.
+1. 세션 배지가 표의 조건마다 바꾼 뒤의 말을 낸다. 대화가 있는 창의 한도 상태는 `한도`다. 직접 마무리와 한도가 함께 참이면 `한도`, 한도가 풀리면 `직접 마무리 중`이다. 시작 화면 대기는 지금처럼 가장 앞선다 — `app/views/worker/lanes.test.js`. 지금은 옛 말을 내 실패한다.
+2. 문의 행 상태, 대기 사유 글(답 대기와 한도를 같은 입력으로 배지와 함께 대조), 마무리 알림 머리말, 인계 알림 제목(대화 복귀와 재개 두 경로), 되돌리기 도움말이 새 말이다. 판정 값과 버튼은 그대로다 — `app/views/worker/repo-ops-timeline.test.js`, `server/worker/wait-judgment.test.js`, `server/worker/notify.test.js`, `app/views/worker/tile-resolve.test.js`. 지금은 옛 말이라 실패한다.
 3. `app/`과 `server/`의 화면·알림 글에 `질문 대기`·`한도 대기`·`답 대기`·`대화에서 마무리`가 남지 않는다 — `git grep -n '질문 대기\|한도 대기\|답 대기\|대화에서 마무리' -- app server ':!*.test.js'`가 결과 줄 옛 말머리(`interactive-progress.js`)와 옛 형식 진입 안내문 사본(`direction-inquiry.js`, `session-resume.js`), 주석만 낸다.
 4. 저장값과 판독은 그대로다. `turn_state`, `conversation.result.kind`, `failure_class`, 결과 줄 판독 사례가 바뀌지 않는다 — 기존 `scheduler.test.js`·`interactive-progress.test.js`·`queue-store.test.js`가 그대로 통과한다(보존 확인).
 5. 글자를 고정한 다른 시험(`card-parity.test.js`, `running-grid.test.js` 등)을 새 말로 고쳐 전체 시험이 통과한다 — `npx vitest run --reporter=dot`.
 
+## 착지 뒤 확인
+
+1. 배포 — 저장소 `[deploy]` 스크립트(`repo-ops/config.toml`의 `[deploy]`가 빌드·재시작·실행 판본 확인을 한다). UI-sw8k4가 착지한 뒤에 착지한다(선행 간선). 확인: 서버 상태 확인 주소가 답하는 실행 커밋이 이 착지 커밋이다.
+2. 화면 — Worker. 확인: 작업 레인에서 대화가 있는 창의 배지가 `확인 필요`·`한도`·`직접 마무리 중` 가운데 상태에 맞는 말로 보이고 `답 대기`가 없다.
+
+중단 뒤 다시 시작할 곳: 1이 실패하면 배포 기록의 실패 단계부터 다시 돌린다. 2에서 옛 말이 보이면 실행 커밋부터 확인한다.
+
 ## 경계·후속
+
+- 관찰: 대화가 없는 창에서 사이드바가 `확인 필요`(글 질문)나 `중단`으로 부르는 상태를 화면은 `턴 종료`로 보인다 — 서버가 두 상태를 `idle`로 넘겨 화면이 가를 수 없다. plan 승인과 같은 예외이고, 값을 나누는 일은 이 작업의 범위가 아니다.
 
 - 관찰: plan 승인을 기다리는 창은 사이드바가 `plan 승인`, 화면이 `확인 필요`로 부른다 — 서버가 질문과 plan 승인을 한 값(`question`)으로 받아 화면이 가를 수 없다. 값을 나누는 일은 이 작업의 범위가 아니다.
 
@@ -83,4 +101,4 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 ## 결정 (ADR 후보)
 
 - 전제: dotfiles ADR dotfiles-9036c — 결과 종류와 표시 이름을 나눈다. 화면의 `직접 마무리`는 결과 종류 takeover의 기본 표시 이름을 따른 고정 글자이고, 계정 설정을 읽지 않는다.
-- 없음 — 화면 글자 대응표는 이 스펙과 코드의 한 함수에서 읽히고, 되돌리기는 글자 되돌리기로 끝난다.
+- 작업 레인 배지와 대화 알림 제목은 결과 종류의 기본 표시 이름(`인계`·`직접 마무리`·`보류`)과 사이드바 이름표(`확인 필요`·`한도`)를 쓴다. 승계된 UI-sk2kj 고정 판본이 정한 `대화에서 마무리 중`·`🙋 대화에서 마무리`를 뒤집으므로 그 조항을 담은 현행 ADR을 대체한다. UI-sw8k4가 먼저 착지해 UI-ts1p9의 승계 조항을 새 ADR로 다시 적었으면 그 ADR이 대체 대상이다. 되돌리려면 배지 함수, 대기 사유, 알림 제목, 도움말과 글자를 고정한 시험을 함께 바꿔야 한다. 같은 상태를 사이드바와 화면이 왜 같은 말로 부르는지, 왜 `답 대기`가 사라졌는지는 이 맥락 없이 알기 어렵다. 화면만의 말을 유지하는 대안은 사용자가 같은 창을 두 이름으로 읽게 해 밀렸다. 어휘 대응이 dotfiles 사이드바·결과 줄과 beads-ui 화면에 걸쳐 한 줄로 둘 주인이 없다. `summary`: "작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다." → ADR, supersede UI-ts1p9
