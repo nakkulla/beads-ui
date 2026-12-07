@@ -1181,6 +1181,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `prior_session_unavailable`), then answers only after the durable control AND
   the parent's whole settlement chain finished. A non-boolean value is
   `bad_request`.
+- `worker-attempt-recheck-pr` payload `{ attempt_id, root_dir? }`. Checks
+  whether a running automatic Claude attempt has finished the latest human turn
+  and published the PR recorded on its resolved Bead. The reply
+  `{ attempt_id, status, reason }` reports `accepted` once the stop is recorded,
+  `already_handled` for a prior request or settlement, `unconfirmed` for missing
+  idle or PR evidence, `out_of_scope` for ineligible attempts or other owners,
+  and `lookup_failed` for retryable lookup errors. Settlement occurs after the
+  owned runner exits.
 - `worker-attempt-withdraw` payload: `{ attempt_id }` — ✕ Worker에서 내리기
   (2026-10-01 stall-reconcile D7). One durable request: a live runner is ended
   (the ⏸ durable control, which needs only the recorded process identity, so an

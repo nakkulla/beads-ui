@@ -80,6 +80,7 @@ import {
   pauseWorkerAttempt,
   probeProviderNow,
   readBeadTimeline,
+  recheckWorkerAttemptPr,
   reevaluateWorkerProviderSwitches,
   refreshWorkerExternalPrs,
   refreshWorkerWaitReasons,
@@ -6782,6 +6783,28 @@ export async function handleWorkerAttemptPause(ws, req) {
   if (result.ok) {
     fanout(key, queue);
   }
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerAttemptRecheckPr(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.attempt_id !== 'string' || !p.attempt_id.trim()) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'payload requires { attempt_id: string }')
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const result = await recheckWorkerAttemptPr(key, p.attempt_id);
+  ws.send(JSON.stringify(makeOk(req, { attempt_id: p.attempt_id, ...result })));
 }
 
 /**

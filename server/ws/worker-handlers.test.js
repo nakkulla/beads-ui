@@ -33,6 +33,7 @@ import { setConnWorkspace } from './context.js';
 import {
   attemptsWithUsage,
   decorateQueue,
+  handleWorkerAttemptRecheckPr,
   handleWorkerAttemptResume,
   handleWorkerAttemptRetryNow,
   handleWorkerAttemptWithdraw,
@@ -868,6 +869,44 @@ describe('worker attempt route refusal', () => {
       expect(snapshot).toHaveBeenCalledOnce();
     }
   );
+});
+
+describe('worker attempt PR recheck', () => {
+  test.each([
+    ['failed', 'attempt_not_running'],
+    ['stopped', 'attempt_not_running'],
+    ['withdrawn', 'attempt_withdrawn'],
+    ['replaced-owner', 'owner_unconfirmed'],
+    ['missing', 'attempt_not_found']
+  ])('returns the PR recheck refusal for %s', async (attempt_id, reason) => {
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    const recheckAttemptPr = vi.fn(async () => ({
+      status: 'out_of_scope',
+      reason
+    }));
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({ scheduler: { recheckAttemptPr } })
+    );
+    const store = getWorkerRuntime().queueStore;
+    const before = store.snapshot(WS);
+
+    await handleWorkerAttemptRecheckPr(socket, {
+      id: 'recheck',
+      type: 'worker-attempt-recheck-pr',
+      payload: { attempt_id }
+    });
+
+    expect(recheckAttemptPr).toHaveBeenCalledExactlyOnceWith(WS, attempt_id);
+    expect(socket.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toEqual({
+      attempt_id,
+      status: 'out_of_scope',
+      reason
+    });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
 });
 
 describe('decorateQueue bead_plan_groups (UI-ruwu §1)', () => {

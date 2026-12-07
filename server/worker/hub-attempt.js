@@ -26,6 +26,28 @@ export function writeHubRecord(dir, file, record) {
 }
 
 /**
+ * Publish a complete stop receipt without replacing an existing request.
+ *
+ * @param {string} dir
+ * @param {any} record
+ */
+export function reserveHubStop(dir, record) {
+  const tmp = path.join(dir, randomUUID());
+  fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
+  try {
+    fs.linkSync(tmp, path.join(dir, 'stop.json'));
+    return true;
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') {
+      throw err;
+    }
+    return false;
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+}
+
+/**
  * @param {string} dir
  * @param {string} file
  * @param {string} attempt_id

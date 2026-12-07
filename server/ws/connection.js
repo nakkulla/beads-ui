@@ -137,6 +137,7 @@ import {
   handleUnsubscribeSessionLog,
   handleUnsubscribeWorkerQueue,
   handleWorkerAttemptPause,
+  handleWorkerAttemptRecheckPr,
   handleWorkerAttemptResume,
   handleWorkerAttemptRetryNow,
   handleWorkerAttemptStop,
@@ -765,6 +766,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-attempt-pause':
       await handleWorkerAttemptPause(ws, req);
+      return;
+    case 'worker-attempt-recheck-pr':
+      await handleWorkerAttemptRecheckPr(ws, req);
       return;
     case 'worker-attempt-withdraw':
       await handleWorkerAttemptWithdraw(ws, req);
