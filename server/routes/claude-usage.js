@@ -544,6 +544,26 @@ export async function listAccounts(options = {}) {
   };
 }
 
+/** @param {() => number} [now] */
+export function peekClaudeAccounts(now = Date.now) {
+  if (
+    !cached_payload ||
+    now() >= cache_expires_at ||
+    !Array.isArray(cached_payload.accounts)
+  ) {
+    return {
+      ok: /** @type {const} */ (false),
+      error: 'claude_account_list_unavailable'
+    };
+  }
+  const accounts = cached_payload.accounts;
+  return {
+    ok: /** @type {const} */ (true),
+    accounts,
+    active_key: accounts.find((account) => account.active)?.key ?? null
+  };
+}
+
 /**
  * List normalized Claude accounts straight from cswap, past the route cache
  * and without writing it — the confirm stage of the active-account return

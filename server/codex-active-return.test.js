@@ -140,7 +140,7 @@ function repoPolicyOf(mode, accounts) {
 }
 
 /**
- * @param {Partial<{ accounts: UsageAccount[], fresh: UsageAccount[], settings: ActiveSwitchSettings, workspaces: Array<{ key: string, queue?: any, throws?: boolean }>, locked: boolean, record: DepartureRecord, departures: DepartureStore, now: number }>} [overrides]
+ * @param {Partial<{ accounts: UsageAccount[], fresh: UsageAccount[], settings: ActiveSwitchSettings, workspaces: Array<{ key: string, queue?: any, throws?: boolean }>, locked: boolean, record: DepartureRecord, departures: DepartureStore, now: number, balanceCredit: import('./worker/codex-switch-candidate.js').CreditLedger }>} [overrides]
  */
 function makeHarness(overrides = {}) {
   const accounts = overrides.accounts ?? commonAccounts();
@@ -177,6 +177,7 @@ function makeHarness(overrides = {}) {
   const pass = createCodexActiveReturn({
     listAccounts,
     listAccountsFresh,
+    balanceCredit: overrides.balanceCredit,
     settingsOf: settingsOfRunner,
     departures,
     now: () => state.now,
@@ -1068,6 +1069,40 @@ describe('departure record (UI-32oq §4.2)', () => {
 });
 
 describe('return to the default (UI-32oq §4.2)', () => {
+  test('keeps an eligible paid active account in balance mode', async () => {
+    const harness = makeHarness({
+      settings: settingsOf([K1, K3], { balance_enabled: true }),
+      balanceCredit: {
+        settingsOf: () => ({ allow_credits: true, daily_cap: 100 }),
+        consumedToday: () => 0
+      }
+    });
+
+    await harness.pass.observe(harness.state.cached);
+
+    expect(harness.switchAccount).not.toHaveBeenCalled();
+  });
+
+  test('resumes default return after balance mode is turned off', async () => {
+    const harness = makeHarness({
+      accounts: onTargetDefaultReset(),
+      settings: defaultSettings({ balance_enabled: true }),
+      record: departedTo(K2),
+      now: AFTER_5H_RESET
+    });
+
+    await harness.pass.observe(harness.state.cached);
+    const calls_while_enabled = harness.listAccountsFresh.mock.calls.length;
+    harness.state.settings = {
+      ...harness.state.settings,
+      balance_enabled: false
+    };
+    await harness.pass.observe(harness.state.cached);
+
+    expect(calls_while_enabled).toBe(0);
+    expect(harness.switchAccount.mock.calls).toEqual([[1]]);
+  });
+
   test('returns to a default outside the target list while the active account is below the trigger', async () => {
     const harness = makeHarness({
       accounts: onTargetDefaultReset(),

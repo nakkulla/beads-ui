@@ -30,7 +30,10 @@ import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
-import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
+import {
+  launchWithSessionAccounts,
+  resolveSessionLaunchOptions
+} from './session-launch-accounts.js';
 import { SessionReviewReply } from './session-review.js';
 import { resolveTargetBase } from './target-base.js';
 import {
@@ -845,7 +848,8 @@ export function createSpecAuthoring(deps) {
       deps.resolveSessionAccounts,
       root,
       bead_id,
-      runner
+      runner,
+      true
     );
     const block = target.followup
       ? fillFollowupSpecAuthoringEntry({
@@ -865,24 +869,29 @@ export function createSpecAuthoring(deps) {
     const tmux_session =
       (deps.getConfig || getConfig)()?.worker_direction_inquiry?.tmux_session ||
       DEFAULT_INQUIRY_TMUX_SESSION;
-    const outcome = await launcher.launch({
-      ...accounts,
-      ...(review_env ? { env: { ...accounts.env, ...review_env } } : {}),
-      marker: SPEC_AUTHORING_PANE_MARKER,
-      key: bead_id,
-      tmux_session,
-      window_name: bead_id,
-      cwd: root,
+    const outcome = await launchWithSessionAccounts(
+      accounts,
       runner,
-      placement: automatic ? 'inquiry' : 'user',
-      // agy takes its first input through `-i` and, like codex, names its own
-      // session id, read later (agy-runtime §3.6).
-      commandArgs: session_id
-        ? ['--session-id', session_id, block]
-        : runner === 'agy'
-          ? agyConversationArgs({ prompt: block })
-          : [block]
-    });
+      (options) =>
+        launcher.launch({
+          ...options,
+          ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
+          marker: SPEC_AUTHORING_PANE_MARKER,
+          key: bead_id,
+          tmux_session,
+          window_name: bead_id,
+          cwd: root,
+          runner,
+          placement: automatic ? 'inquiry' : 'user',
+          // agy takes its first input through `-i` and, like codex, names its own
+          // session id, read later (agy-runtime §3.6).
+          commandArgs: session_id
+            ? ['--session-id', session_id, block]
+            : runner === 'agy'
+              ? agyConversationArgs({ prompt: block })
+              : [block]
+        })
+    );
     if (outcome.session === 'launched') {
       const at = now();
       deps.store.recordInteractiveSession(root, {

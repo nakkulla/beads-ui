@@ -100,6 +100,8 @@
  * @property {number} [interval_ms] - Timer period.
  * @property {(fn: () => void, ms: number) => any} [setInterval]
  * @property {(handle: any) => void} [clearInterval]
+ * @property {() => void} [balanceAfterTick]
+ * @property {import('./worker/codex-switch-candidate.js').CreditLedger} [balanceCredit]
  * @typedef {Omit<ActiveReturnDeps, 'acquireLock'|'releaseLock'|'isLocked'> & {
  *   acquireLock: (provider: 'codex') => boolean,
  *   releaseLock: (provider: 'codex') => void,
@@ -113,6 +115,8 @@
 import { accountDisplayName } from '../app/utils/account-display-name.js';
 import { returnHintOf } from '../app/utils/active-login-return.js';
 import { createDepartureStore } from './active-login-return-store.js';
+import { balanceEnabled } from './worker/balance-account.js';
+import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
 import { reachesSwitchThreshold } from './worker/usage-switch-policy.js';
 
 // The return-hint wording is shared with the app's status lines (UI-32oq §4.4).
@@ -388,9 +392,28 @@ export function createActiveReturn(rules, deps) {
       (active.key === settings.default_account ||
         active.key !== backed.to_account);
     const record = forget ? null : backed;
-    const exhausted = triggeredWindowsOf(active, settings);
+    const balancing = balanceEnabled(settings);
+    const triggered = triggeredWindowsOf(active, settings).filter(
+      (window) => !balancing || window.pct >= exhausted_pct
+    );
+    const credits_remain =
+      balancing &&
+      provider === 'codex' &&
+      triggered.length > 0 &&
+      deps.balanceCredit &&
+      selectCodexSwitchCandidate({
+        accounts: [active],
+        allowed: [active.key],
+        current_account: null,
+        kind: 'balance',
+        policy: settings,
+        credit: deps.balanceCredit
+      }).decision === 'switch';
+    const exhausted = credits_remain ? [] : triggered;
     const returning =
-      record !== null && returnDue(record, list.accounts, settings, !locked);
+      !balancing &&
+      record !== null &&
+      returnDue(record, list.accounts, settings, !locked);
     if (exhausted.length === 0 && !returning) {
       return { kind: 'clear', forget };
     }
@@ -489,7 +512,7 @@ export function createActiveReturn(rules, deps) {
   }
 
   function tick() {
-    void evaluateNow();
+    void evaluateNow().then(() => deps.balanceAfterTick?.());
   }
 
   /**
@@ -633,7 +656,10 @@ export function createActiveReturn(rules, deps) {
     }
     const first = judge(list, false);
     settle(first);
-    if (!acts(first)) {
+    if (
+      !acts(first) ||
+      (balanceEnabled(deps.settingsOf(provider)) && first.kind !== 'switch')
+    ) {
       return;
     }
     if (!deps.acquireLock(provider)) {

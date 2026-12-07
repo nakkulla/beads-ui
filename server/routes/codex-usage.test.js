@@ -11,8 +11,26 @@ import {
   listAccounts,
   listAccountsFresh,
   normalizeCodexUsage,
+  peekCodexAccounts,
   subscribeCreditObservations
 } from './codex-usage.js';
+
+test('peeks valid usage and lets it expire without starting another lookup', async () => {
+  const clock = 1_786_334_358_000;
+  const runCodexAuth = vi.fn().mockResolvedValue({
+    code: 0,
+    stdout: JSON.stringify(usageSnapshot()),
+    stderr: ''
+  });
+  await listAccounts({ runCodexAuth, now: () => clock });
+
+  const valid = peekCodexAccounts(() => clock + 179_999);
+  const expired = peekCodexAccounts(() => clock + 180_000);
+
+  expect(valid.ok).toBe(true);
+  expect(expired.ok).toBe(false);
+  expect(runCodexAuth).toHaveBeenCalledTimes(1);
+});
 
 /**
  * @typedef {EventEmitter & { stdout: PassThrough, stderr: PassThrough, kill: import('vitest').Mock<(signal: NodeJS.Signals) => boolean> }} TestChild

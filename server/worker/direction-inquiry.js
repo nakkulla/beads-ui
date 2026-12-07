@@ -46,7 +46,10 @@ import {
 } from './process-controller.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
-import { resolveSessionLaunchOptions } from './session-launch-accounts.js';
+import {
+  launchWithSessionAccounts,
+  resolveSessionLaunchOptions
+} from './session-launch-accounts.js';
 import { qualifyAttemptSession } from './session-ref.js';
 import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
@@ -717,7 +720,8 @@ export function createDirectionInquiry(deps) {
       deps.resolveSessionAccounts,
       workspace,
       bead_id,
-      target.runner
+      target.runner,
+      target.session_id === null
     );
     const review_env = review
       ? await review(
@@ -823,20 +827,23 @@ export function createDirectionInquiry(deps) {
       const cwd = worktree_present ? worktree : checkout;
       // Both open in the inquiry session; only a click selects the window
       // (UI-1fss §4.4).
-      const launched = await launcher.launch({
-        ...account_options,
-        ...(review_env
-          ? { env: { ...account_options.env, ...review_env } }
-          : {}),
-        marker: PANE_MARKER,
-        key: bead_id,
-        tmux_session: config.tmux_session,
-        window_name: bead_id,
-        cwd,
-        commandArgs: command_args,
-        runner: target.runner,
-        placement: automatic ? 'inquiry' : 'user'
-      });
+      const launched = await launchWithSessionAccounts(
+        account_options,
+        target.runner,
+        (options) =>
+          launcher.launch({
+            ...options,
+            ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
+            marker: PANE_MARKER,
+            key: bead_id,
+            tmux_session: config.tmux_session,
+            window_name: bead_id,
+            cwd,
+            commandArgs: command_args,
+            runner: target.runner,
+            placement: automatic ? 'inquiry' : 'user'
+          })
+      );
       if (launched.session === 'launched') {
         let recorded = true;
         try {

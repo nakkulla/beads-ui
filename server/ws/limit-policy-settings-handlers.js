@@ -28,7 +28,8 @@
  * @import { RequestEnvelope } from '../../app/protocol.js'
  * @import { LimitPolicyRunner, LimitPolicySnapshot } from '../limit-policy-settings.js'
  * @import { DepartureRecord, DepartureStore } from '../active-login-return-store.js'
- * @typedef {LimitPolicySnapshot & { departures: Record<LimitPolicyRunner, DepartureRecord|null> }} LimitPolicyChannelSnapshot
+ * @import { ActiveRunner } from '../limit-policy-settings.js'
+ * @typedef {LimitPolicySnapshot & { departures: Record<LimitPolicyRunner, DepartureRecord|null>, balance_status?: Partial<Record<ActiveRunner, NonNullable<ReturnType<typeof balanceStatusOf>>>> }} LimitPolicyChannelSnapshot
  */
 import path from 'node:path';
 import { makeError, makeOk } from '../../app/protocol.js';
@@ -38,6 +39,10 @@ import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { listAgyAccounts } from '../routes/agy-usage.js';
 import { agyEmail } from '../worker/agy-model-list.js';
 import { reevaluateWorkerProviderSwitches } from '../worker/attach.js';
+import {
+  balanceStatusOf,
+  onBalanceStatusChanged
+} from '../worker/balance-runtime.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import { log } from './context.js';
 import { fanout as fanoutWorkerQueue } from './worker-handlers.js';
@@ -78,7 +83,17 @@ function channelSnapshot(snapshot) {
   for (const runner of RUNNERS) {
     departures[runner] = departureOf(runner);
   }
-  return { ...snapshot, departures };
+  const balance_status = Object.fromEntries(
+    /** @type {const} */ (['claude', 'codex', 'agy']).flatMap((runner) => {
+      const status = balanceStatusOf(runner);
+      return status === null ? [] : [[runner, status]];
+    })
+  );
+  return {
+    ...snapshot,
+    departures,
+    ...(Object.keys(balance_status).length ? { balance_status } : {})
+  };
 }
 
 /**
@@ -133,6 +148,12 @@ function fanout(snapshot) {
  */
 export function bindDepartureBroadcast(departures) {
   return departures.onChange(() => {
+    fanout(limitPolicySettingsStore().snapshot());
+  });
+}
+
+export function bindBalanceBroadcast() {
+  return onBalanceStatusChanged(() => {
     fanout(limitPolicySettingsStore().snapshot());
   });
 }

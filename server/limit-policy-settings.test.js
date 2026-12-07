@@ -581,3 +581,55 @@ describe('writing the settings', () => {
     expect(seen).toEqual([[false, true]]);
   });
 });
+
+test('persists balance settings independently for each runner', () => {
+  const store = makeStore();
+
+  const result = store.set({
+    expected_revision: 0,
+    runners: {
+      codex: {
+        balance_enabled: true,
+        balance_min_delta_pct: 8,
+        balance_cooldown_minutes: 12
+      }
+    }
+  });
+
+  expect(result.ok).toBe(true);
+  expect(makeStore().runner('codex')).toMatchObject({
+    balance_enabled: true,
+    balance_min_delta_pct: 8,
+    balance_cooldown_minutes: 12
+  });
+  expect(makeStore().runner('claude').balance_enabled ?? false).toBe(false);
+  expect(makeStore().runner('agy').balance_enabled ?? false).toBe(false);
+});
+
+test.each([
+  { balance_enabled: 'true' },
+  { balance_min_delta_pct: -1 },
+  { balance_min_delta_pct: 101 },
+  { balance_cooldown_minutes: 1.5 },
+  { balance_cooldown_minutes: 1441 }
+])('rejects invalid balance settings %j', (patch) => {
+  const store = makeStore();
+
+  const result = store.set({ expected_revision: 0, runners: { codex: patch } });
+
+  expect(result).toMatchObject({ ok: false, code: 'invalid_value' });
+  expect(store.snapshot().revision).toBe(0);
+});
+
+test('preserves the last balance selection after restart and a policy write', () => {
+  const store = makeStore();
+  store.recordBalanceSelection('codex', { account: 'other', at: 1000 });
+
+  store.set({
+    expected_revision: 0,
+    runners: { claude: { balance_enabled: false } }
+  });
+  const recovered = makeStore().balanceSelection('codex');
+
+  expect(recovered).toEqual({ account: 'other', at: 1000 });
+});

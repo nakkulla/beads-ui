@@ -9,7 +9,10 @@ import {
 } from './automation-schedule.js';
 import { createClaudeActiveReturn } from './claude-active-return.js';
 import { printServerUrl } from './cli/daemon.js';
-import { createCodexActiveReturn } from './codex-active-return.js';
+import {
+  ACTIVE_RETURN_INTERVAL_MS,
+  createCodexActiveReturn
+} from './codex-active-return.js';
 import {
   codexCreditStore,
   createCodexCreditPoller
@@ -41,25 +44,35 @@ import {
 import {
   invalidateCache as invalidateClaudeUsageCache,
   listAccounts as listClaudeAccounts,
-  listAccountsFresh as listClaudeAccountsFresh
+  listAccountsFresh as listClaudeAccountsFresh,
+  peekClaudeAccounts
 } from './routes/claude-usage.js';
 import {
   invalidateCache as invalidateCodexUsageCache,
   listAccounts as listCodexAccounts,
   listAccountsFresh as listCodexAccountsFresh,
+  peekCodexAccounts,
   subscribeAccountListObservations,
   subscribeCreditObservations
 } from './routes/codex-usage.js';
 import { publishRuntimeIdentity } from './runtime-startup.js';
 import { onTimingSettingsChanged, timingSeconds } from './timing-settings.js';
 import { watchDb } from './watcher.js';
-import { agyActiveAccount } from './worker/agy-active-account.js';
+import {
+  agyActiveAccount,
+  evaluateAgyBalance
+} from './worker/agy-active-account.js';
 import { agyModelList } from './worker/agy-model-list.js';
 import {
   initWorkerRuntime,
   probeProviderAfterLogin,
   tickWorkerQueue
 } from './worker/attach.js';
+import { balanceEnabled } from './worker/balance-account.js';
+import {
+  evaluateActiveBalance,
+  registeredBalanceOccupancy
+} from './worker/balance-runtime.js';
 import { codexModelList } from './worker/codex-model-list.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
 import { visibleWorkspaceRoots } from './worker/foreign-blocker-status.js';
@@ -78,6 +91,7 @@ import { notifyAutoPoolCatalogChanged } from './ws/auto-pool-handlers.js';
 import { bindAutomationSchedule } from './ws/automation-schedule-handlers.js';
 import { broadcastImplPresets } from './ws/exec-preset-handlers.js';
 import {
+  bindBalanceBroadcast,
   bindDepartureBroadcast,
   resumeLimitPolicyRebind
 } from './ws/limit-policy-settings-handlers.js';
@@ -294,6 +308,7 @@ const active_login_departures = activeLoginReturnStore();
 // A record created, followed or cleared reaches the settings channel's
 // subscribers, whose status lines name the return (UI-32oq §4.4).
 bindDepartureBroadcast(active_login_departures);
+bindBalanceBroadcast();
 
 // Codex active-account return (UI-tyc2 §4, UI-32oq §4.2): every parsed
 // codex-auth list is judged. While Codex's auto switch is on, an active
@@ -303,6 +318,7 @@ bindDepartureBroadcast(active_login_departures);
 const codex_switch_notifier = createNotifier({ getConfig });
 const run_codex_switch = createAccountSwitchRunner({ provider: 'codex' });
 const codex_active_return = createCodexActiveReturn({
+  balanceCredit: codexCreditStore(),
   listAccounts: () => listCodexAccounts(),
   listAccountsFresh: () => listCodexAccountsFresh(),
   settingsOf: (provider) => activeSwitchSettingsOf(provider),
@@ -349,6 +365,7 @@ const run_claude_switch = createAccountSwitchRunner({ provider: 'claude' });
 const claude_active_return = createClaudeActiveReturn({
   listAccounts: () => listClaudeAccounts(),
   listAccountsFresh: () => listClaudeAccountsFresh(),
+  balanceAfterTick: () => checkActiveBalance('claude'),
   settingsOf: (provider) => activeSwitchSettingsOf(provider),
   departures: active_login_departures,
   listWorkspaces: () =>
@@ -375,27 +392,111 @@ const claude_active_return = createClaudeActiveReturn({
 });
 claude_active_return.start();
 
+/**
+ * @param {'claude'|'codex'} runner
+ */
+function checkActiveBalance(runner) {
+  const read = runner === 'claude' ? peekClaudeAccounts : peekCodexAccounts;
+  void evaluateActiveBalance({
+    runner,
+    settings: () => activeSwitchSettingsOf(runner),
+    observe: () => read(),
+    inspect: () => registeredBalanceOccupancy(runner),
+    acquire: () => acquireSwitchLock(runner),
+    release: () => releaseSwitchLock(runner),
+    apply: async ({ number }) => {
+      const result = await performAccountSwitch({
+        provider: runner,
+        account_number: /** @type {number} */ (number),
+        runSwitch: runner === 'claude' ? run_claude_switch : run_codex_switch,
+        invalidateUsageCache:
+          runner === 'claude'
+            ? invalidateClaudeUsageCache
+            : invalidateCodexUsageCache
+      });
+      return {
+        ok:
+          result.ok &&
+          result.output.switched &&
+          (result.output.to === null || result.output.to.number === number)
+      };
+    },
+    credit: codexCreditStore()
+  }).catch((err) => log('%s balance pass failed: %o', runner, err));
+}
+setInterval(() => {
+  checkActiveBalance('codex');
+}, ACTIVE_RETURN_INTERVAL_MS).unref();
+
 // A settings write hands both passes one judgment at once: the Codex timer is
 // idle until a trigger, and a changed default or a switch turned off ends a
 // departure record at the top of the next pass (UI-32oq §4.2 rule 5).
 function checkAgyReturn() {
-  if (activeLoginReturnStore().get('agy')) {
+  if (balanceEnabled(activeSwitchSettingsOf('agy'))) {
+    void evaluateAgyBalance(null).catch((err) =>
+      log('agy balance failed: %o', err)
+    );
+  } else if (activeLoginReturnStore().get('agy')) {
     void agyActiveAccount
       .evaluate(null, [])
       .catch((err) => log('agy return failed: %o', err));
   }
 }
-setInterval(checkAgyReturn, 60_000).unref();
+setInterval(checkAgyReturn, ACTIVE_RETURN_INTERVAL_MS).unref();
 checkAgyReturn();
 onLimitPolicySettingsChanged((next, previous) => {
-  if (
-    JSON.stringify(next.runners.agy) !== JSON.stringify(previous.runners.agy)
-  ) {
-    checkAgyReturn();
-    probeProviderAfterLogin('agy');
+  const balance_fields = /** @type {const} */ ([
+    'balance_enabled',
+    'balance_min_delta_pct',
+    'balance_cooldown_minutes'
+  ]);
+  const runners = /** @type {const} */ (['claude', 'codex', 'agy']);
+  const balance_edit = runners.some((runner) =>
+    balance_fields.some(
+      (field) => next.runners[runner][field] !== previous.runners[runner][field]
+    )
+  );
+  const regular_fields = /** @type {const} */ ([
+    'auto_switch',
+    'default_account',
+    'accounts',
+    'preempt_5h_pct',
+    'preempt_weekly_pct',
+    'candidate_order'
+  ]);
+  /** @param {import('./limit-policy-settings.js').ActiveRunner} runner */
+  function regularChanged(runner) {
+    return regular_fields.some(
+      (field) =>
+        JSON.stringify(next.runners[runner][field]) !==
+        JSON.stringify(previous.runners[runner][field])
+    );
   }
-  void codex_active_return.evaluateNow();
-  void claude_active_return.evaluateNow();
+  const agy_changed =
+    JSON.stringify(next.runners.agy) !== JSON.stringify(previous.runners.agy);
+  if (agy_changed || !balance_edit) {
+    checkAgyReturn();
+    if (regularChanged('agy')) {
+      probeProviderAfterLogin('agy');
+    }
+  }
+  for (const runner of /** @type {const} */ (['codex', 'claude'])) {
+    const settings = next.runners[runner];
+    const prior = previous.runners[runner];
+    if (balanceEnabled(settings)) {
+      if (JSON.stringify(settings) !== JSON.stringify(prior)) {
+        checkActiveBalance(runner);
+      }
+    } else if (
+      !balance_edit ||
+      balanceEnabled(prior) ||
+      regularChanged(runner)
+    ) {
+      const pass =
+        runner === 'codex' ? codex_active_return : claude_active_return;
+      void pass.evaluateNow();
+    }
+  }
 });
 
 watchRegistry(

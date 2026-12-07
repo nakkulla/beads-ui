@@ -21,7 +21,8 @@ import { createExecPresetStore } from '../exec-preset-store.js';
 import {
   __resetLimitPolicySettingsForTest,
   __setLimitPolicySettingsForTest,
-  activeSwitchSettingsOf
+  activeSwitchSettingsOf,
+  limitPolicySettingsStore
 } from '../limit-policy-settings.js';
 import {
   __resetTimingSettingsForTest,
@@ -2351,6 +2352,7 @@ function setup(opts) {
       .readLastAssistantMessage,
     acquireClaudeLaunch: async () => () => {},
     accountCatalog: opts.accountCatalog,
+    peekBalanceAccounts: /** @type {any} */ (opts).peekBalanceAccounts,
     // Absent by default: no recent Claude switch, so an accountless attempt's
     // error settles on the active account.
     recentClaudeSwitch: /** @type {any} */ (opts).recentClaudeSwitch,
@@ -20860,6 +20862,92 @@ describe('scheduler Codex hook-load judgment (UI-zoig §3.4)', () => {
 });
 
 describe('scheduler launch account pins', () => {
+  test.each(/** @type {const} */ (['codex', 'claude']))(
+    'keeps the open %s run on its account when a new run balances',
+    async (runner) => {
+      __resetLimitPolicySettingsForTest();
+      onTestFinished(__resetLimitPolicySettingsForTest);
+      const active =
+        runner === 'codex' ? 'active-codex' : 'active@example.test';
+      const legacy = 'legacy@example.test';
+      const chosen =
+        runner === 'codex' ? 'balanced-codex' : 'balanced@example.test';
+      __setLimitPolicySettingsForTest({
+        [runner]: {
+          auto_switch: true,
+          balance_enabled: true,
+          default_account: active,
+          accounts: [legacy, chosen]
+        }
+      });
+      const deps = accountDeps({
+        peekBalanceAccounts: () => ({
+          ok: true,
+          active_key: active,
+          accounts: [
+            {
+              key: active,
+              email: active,
+              status: 'ok',
+              sessionLoginOwn: true,
+              windows: [{ key: '7d', pct: 35, resetsAt: null }]
+            },
+            ...(runner === 'claude'
+              ? [
+                  {
+                    key: legacy,
+                    email: legacy,
+                    status: 'ok',
+                    sessionLoginOwn: false,
+                    windows: [{ key: '7d', pct: 5, resetsAt: null }]
+                  }
+                ]
+              : []),
+            {
+              key: chosen,
+              email: chosen,
+              status: 'ok',
+              sessionLoginOwn: true,
+              windows: [{ key: '7d', pct: 10, resetsAt: null }]
+            }
+          ]
+        })
+      });
+      const model = runner === 'codex' ? 'sol' : 'sonnet';
+      const env = setup({
+        ...deps,
+        slots: 2,
+        config: { B1: { model, [runner + '_account']: active }, B2: { model } }
+      });
+      seedQueue(env.store, ['B1']);
+      await env.scheduler.tick(WS);
+      const initial = env.runner.settingsFor('B1');
+      const before =
+        runner === 'codex' ? initial.env.CODEX_HOME : initial.claude_account;
+      seedQueue(env.store, ['B2']);
+
+      await env.scheduler.tick(WS);
+
+      const independent = env.runner.settingsFor('B2');
+      expect(
+        runner === 'codex' ? initial.env.CODEX_HOME : initial.claude_account
+      ).toBe(before);
+      expect(independent).toMatchObject(
+        runner === 'codex'
+          ? { env: { CODEX_HOME: `/state/codex-homes/${chosen}` } }
+          : { claude_account: chosen, cswap_path: '/opt/bin/cswap' }
+      );
+      expect(limitPolicySettingsStore().balanceSelection(runner)?.account).toBe(
+        chosen
+      );
+      expect(
+        runner === 'codex'
+          ? deps.accountCatalog.resolveCodex
+          : deps.accountCatalog.resolveClaude
+      ).toHaveBeenCalledExactlyOnceWith(active);
+    }
+  );
+
   test.each([null, 'codex-key'])(
     'delivers a private guard HOME to Codex (account=%s)',
     async (account) => {
@@ -46880,6 +46968,68 @@ describe('session lane (UI-lbm5)', () => {
       );
       expect(hook).toContain(`guard_push_log='${pushLogPath(WS, attempt_id)}'`);
     });
+
+    test.each(/** @type {const} */ (['claude', 'codex']))(
+      'passes a balanced %s login only to the new managed window',
+      async (runner) => {
+        __resetLimitPolicySettingsForTest();
+        onTestFinished(__resetLimitPolicySettingsForTest);
+        const active = 'active@example.test';
+        const standby = 'standby@example.test';
+        const model = runner === 'claude' ? 'sonnet' : 'sol';
+        __setLimitPolicySettingsForTest({
+          [runner]: {
+            auto_switch: true,
+            balance_enabled: true,
+            default_account: active,
+            accounts: [standby]
+          }
+        });
+        const env = laneEnv({
+          config: {
+            S1: {
+              labels: ['worker-ineligible'],
+              model,
+              [runner + '_account']: active
+            },
+            S2: { labels: ['worker-ineligible'], model }
+          },
+          slots: 2,
+          extra: accountDeps({
+            peekBalanceAccounts: () => ({
+              ok: true,
+              active_key: active,
+              accounts: [active, standby].map((key, index) => ({
+                key,
+                email: key,
+                status: 'ok',
+                sessionLoginOwn: true,
+                windows: [
+                  { key: '7d', pct: index === 0 ? 35 : 10, resetsAt: null }
+                ]
+              }))
+            })
+          })
+        });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        seedQueue(env.store, ['S2']);
+
+        await env.scheduler.tick(WS);
+
+        expect(
+          env.launcher.launch.mock.calls.map(([launch]) =>
+            runner === 'claude' ? launch.wrapper.args : launch.env.CODEX_HOME
+          )
+        ).toEqual(
+          [active, standby].map((account) =>
+            runner === 'claude'
+              ? ['run', account, '--share-history', '--']
+              : `/state/codex-homes/${account}`
+          )
+        );
+      }
+    );
 
     test('wraps a pinned claude account in cswap run', async () => {
       const env = laneEnv({

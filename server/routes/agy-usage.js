@@ -22,6 +22,7 @@ import { runShell } from '../bd.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import {
   activeAgySlot,
+  agyCredentialGeneration,
   agyEmail,
   agyModelList,
   agySlotKey,
@@ -76,6 +77,8 @@ let in_flight = null;
 // Bumped by `invalidateCache()`; a read started under an older generation
 // never lands, so a post-switch answer cannot show the old account.
 let cache_generation = 0;
+/** @type {{list:AgyAuthListWithCheckpoint, expires_at:number}|null} */
+let observed_slots = null;
 /** @type {string|null} */
 let cache_identity = null;
 let catalog_signature = '';
@@ -191,17 +194,30 @@ export function parseAgyAuthList(text) {
  */
 export async function listAgyAccounts(options = {}) {
   const run = options.run || runAgyAuth;
+  const generation = agyCredentialGeneration();
+  let list = /** @type {AgyAuthListWithCheckpoint} */ ({ ok: false });
   try {
     const result = await run(['list', '--json'], {
       timeout_ms: AGY_AUTH_LIST_TIMEOUT_MS
     });
-    if (result.code !== 0) {
-      return { ok: false };
+    if (result.code === 0) {
+      list = parseAgyAuthList(result.stdout);
     }
-    return parseAgyAuthList(result.stdout);
   } catch {
-    return { ok: false };
+    // A failed read invalidates the observed slot list for this generation.
   }
+  if (!options.run && generation === agyCredentialGeneration()) {
+    observed_slots = list.ok
+      ? { list, expires_at: Date.now() + CACHE_TTL_MS }
+      : null;
+  }
+  return list;
+}
+
+export function peekAgySlots() {
+  return observed_slots && Date.now() < observed_slots.expires_at
+    ? observed_slots.list
+    : { ok: /** @type {const} */ (false) };
 }
 
 /**
@@ -630,6 +646,7 @@ export async function runAgyCredentialChange(
     deps.end();
   }
   if (result.ok) {
+    observed_slots = null;
     deps.invalidateModels();
     deps.invalidateUsage();
   }

@@ -20,7 +20,10 @@
  *     they change something, so a steady row never moves the queue revision.
  */
 import { debug } from '../../logging.js';
-import { resolveSessionLaunchOptions } from '../session-launch-accounts.js';
+import {
+  launchWithSessionAccounts,
+  resolveSessionLaunchOptions
+} from '../session-launch-accounts.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import {
   REF_ABSENT_REASON,
@@ -182,24 +185,33 @@ export function createSessionInquiryRuntime(deps) {
    *
    * @param {SessionInquiry} row
    * @param {'inquiry'|'user'} placement
-   * @param {Pick<import('../tmux-launcher.js').LaunchInput, 'env'|'wrapper'>} account_options
+   * @param {import('../session-launch-accounts.js').ManagedAccountOptions} account_options
    * @returns {Promise<InquiryResumeOutcome>}
    */
   async function resume(row, placement, account_options) {
     const row_key = sessionInquiryRowKey(row.id);
-    const outcome = await deps.launcher.launch({
-      ...account_options,
-      marker: EXTERNAL_RESUME_PANE_MARKER,
-      key: row_key,
-      tmux_session: deps.tmuxSession(),
-      window_name: `inquiry-${row.id.slice(3, 11)}`,
-      cwd: row.cwd,
-      commandArgs: ['--resume', row.session_id, sessionInquiryFirstInput(row)],
-      runner: 'claude',
-      placement,
-      // The resumed session keeps its own model and effort (UI-gske §3.2).
-      conversation_flags: false
-    });
+    const outcome = await launchWithSessionAccounts(
+      account_options,
+      'claude',
+      (options) =>
+        deps.launcher.launch({
+          ...options,
+          marker: EXTERNAL_RESUME_PANE_MARKER,
+          key: row_key,
+          tmux_session: deps.tmuxSession(),
+          window_name: `inquiry-${row.id.slice(3, 11)}`,
+          cwd: row.cwd,
+          commandArgs: [
+            '--resume',
+            row.session_id,
+            sessionInquiryFirstInput(row)
+          ],
+          runner: 'claude',
+          placement,
+          // The resumed session keeps its own model and effort (UI-gske §3.2).
+          conversation_flags: false
+        })
+    );
     if (outcome.session === 'launched') {
       const at = now();
       try {

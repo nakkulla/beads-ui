@@ -1437,9 +1437,15 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     },
     store: runtime.queueStore,
     workspace: workspace_root,
-    resolveForeignSessionAccounts: async (root, bead_id, runner) =>
-      runtime.session_account_resolvers.get(root)?.(root, bead_id, runner) ??
-      null,
+    resolveForeignSessionAccounts: async (root, bead_id, runner, balance) => {
+      const resolve = runtime.session_account_resolvers.get(root);
+      if (!resolve) {
+        return null;
+      }
+      return balance
+        ? resolve(root, bead_id, runner, true)
+        : resolve(root, bead_id, runner);
+    },
     interactiveLauncher: runtime.interactiveLauncher,
     interactiveTmuxSession: () => interactiveTmuxSessionName(getConfig, log),
     externalWait: {

@@ -709,6 +709,16 @@ export async function listAccounts(options = {}) {
   return accountListOf(payload);
 }
 
+/** @param {() => number} [now] */
+export function peekCodexAccounts(now = Date.now) {
+  return cached_payload && now() < cache_expires_at
+    ? accountListOf(cached_payload)
+    : {
+        ok: /** @type {const} */ (false),
+        error: 'codex_account_list_unavailable'
+      };
+}
+
 /**
  * @param {CodexUsagePayload} payload
  * @returns {{ ok: true, accounts: UsageAccount[], active_key: string|null }|{ ok: false, error: string }}
