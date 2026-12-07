@@ -128,6 +128,7 @@
  * limit switch child and does not consume that cap. `provider_wait` continues
  * an unheld recovery wait and uses recovery's same-cause repeat count instead.
  * @property {string|null} resume_refused - Diagnostic from a refused continuation.
+ * @property {boolean} [claude_refusal_notified] - A durable Discord handoff receipt.
  * @property {string|null} auto_resume_refused - Why the recovery resume was
  * turned away (`worktree_missing` and the like). Kept on the attempt because
  * recovery deletes the target the receipt came from before the resume runs.
@@ -913,7 +914,7 @@
  * run once and never again.
  */
 /**
- * @typedef {'bead'|'workspace_default'|'outage_switch'|'preempt_switch'|'live_switch'|null} AccountSourceValue
+ * @typedef {'bead'|'workspace_default'|'active_login'|'override'|'outage_switch'|'preempt_switch'|'live_switch'|null} AccountSourceValue
  */
 /**
  * @typedef {{ reason: 'account_preempt', from: string, to: string, window: string, pct: number }} AccountPreemptIntent
@@ -5067,6 +5068,9 @@ export function makeAttempt(fields) {
       fields.resume_refused.length > 0
         ? fields.resume_refused
         : null,
+    ...(fields.claude_refusal_notified === true
+      ? { claude_refusal_notified: true }
+      : {}),
     auto_resume_refused:
       typeof fields.auto_resume_refused === 'string' &&
       fields.auto_resume_refused.length > 0
@@ -6066,6 +6070,8 @@ function normalizeRepoOperationMigration(value) {
 const ACCOUNT_SOURCE_VALUES = new Set([
   'bead',
   'workspace_default',
+  'active_login',
+  'override',
   'outage_switch',
   'preempt_switch',
   'live_switch'
@@ -6429,7 +6435,7 @@ export function providerNoProgressResumeCount(attempts, attempt) {
  * @param {Attempt} attempt
  * @returns {boolean}
  */
-function providerAutoResumeCapped(attempts, attempt) {
+export function providerAutoResumeCapped(attempts, attempt) {
   return (
     providerNoProgressResumeCount(attempts, attempt) >=
     PROVIDER_AUTO_RESUME_NO_PROGRESS_CAP

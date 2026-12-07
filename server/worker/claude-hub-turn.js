@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { STORED_LOGIN_REFUSED } from './claude-hub-continuation.js';
 import { readHubRecord } from './hub-attempt.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
 import { hubProviderLimit } from './runner/provider-outage.js';
@@ -9,9 +10,48 @@ import { terminalResultOf } from './runner/session.js';
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
 
 /**
+ * In print mode the current launch owns the stream after the matching init.
+ *
+ * @param {any[]} raw
+ * @param {string} session_id
+ * @param {number} started_at
+ */
+export function claudeStreamAccountRefusal(raw, session_id, started_at) {
+  const start = raw
+    .map((event) => event?.type === 'system' && event.subtype === 'init')
+    .lastIndexOf(true);
+  if (start < 0 || raw[start].session_id !== session_id) {
+    return null;
+  }
+  const turn = raw
+    .slice(start + 1)
+    .filter(
+      (event) =>
+        event &&
+        !event.isSidechain &&
+        event.parent_tool_use_id == null &&
+        event.parentToolUseId == null &&
+        (event.sessionId ?? event.session_id) === session_id
+    );
+  const last = turn
+    .filter((event) => event.type === 'assistant' || event.type === 'user')
+    .at(-1);
+  const at = Date.parse(last?.timestamp);
+  const result = turn.filter((event) => event.type === 'result').at(-1);
+  return last?.type === 'assistant' &&
+    last.isApiErrorMessage === true &&
+    last.apiError === STORED_LOGIN_REFUSED &&
+    at >= started_at &&
+    !(result?.subtype === 'success' && result.is_error !== true) &&
+    !hubProviderLimit(turn)
+    ? at
+    : null;
+}
+
+/**
  * @typedef {{ text:string, at:number, end:number, complete:boolean }} TurnAnswer
  * @typedef {{anchored:boolean, active:boolean, feedback:boolean, activity_at:number,
- *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, ancestors:Set<string>,
+ *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, account_refusal:{at:number,end:number}|null, ancestors:Set<string>,
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
  *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
@@ -201,6 +241,7 @@ export function readClaudeTurn(file, binding) {
     tools: new Set(),
     answer: null,
     provider_error: null,
+    account_refusal: null,
     ancestors: new Set(),
     launches: new Map(),
     tasks: new Map(),
@@ -374,6 +415,9 @@ export function readClaudeTurn(file, binding) {
         return;
       }
       if (record.type === 'user') {
+        if (!record.isMeta || record.isCompactSummary) {
+          state.account_refusal = null;
+        }
         const results = Array.isArray(content)
           ? content.filter((block) => block?.type === 'tool_result')
           : [];
@@ -522,6 +566,9 @@ export function readClaudeTurn(file, binding) {
       }
       if (record.type === 'result') {
         const success = record.subtype === 'success' && !record.is_error;
+        if (success) {
+          state.account_refusal = null;
+        }
         if (state.answer) {
           state.answer.complete =
             success && record.result === state.answer.text;
@@ -545,6 +592,14 @@ export function readClaudeTurn(file, binding) {
       state.answer = null;
       if (record.isApiErrorMessage) {
         state.provider_error = text || 'provider_error';
+        state.account_refusal =
+          record.isApiErrorMessage === true &&
+          record.apiError === STORED_LOGIN_REFUSED &&
+          record.sessionId === session_id &&
+          parent_matches &&
+          at >= Math.max(state.activity_at, launch.launched_at)
+            ? { at, end }
+            : null;
         return;
       }
       if (
@@ -555,6 +610,7 @@ export function readClaudeTurn(file, binding) {
         return;
       }
       state.provider_error = null;
+      state.account_refusal = null;
       state.activity_at = Math.max(state.activity_at, at);
       for (const block of Array.isArray(content) ? content : []) {
         if (block?.type === 'tool_use') {
@@ -643,7 +699,12 @@ export function readClaudeTurn(file, binding) {
   const last = state.answer;
   const resumed = state.resumed_at_offset !== null;
   const active = state.active && !state.foreign_notification;
-  const snapshot_stat = last?.complete ? fs.statSync(file) : stat;
+  const snapshot_stat =
+    last?.complete || state.account_refusal ? fs.statSync(file) : stat;
+  const unchanged =
+    snapshot_stat.ino === stat.ino &&
+    snapshot_stat.size === stat.size &&
+    snapshot_stat.mtimeMs === stat.mtimeMs;
   const complete_idle =
     active &&
     last?.complete &&
@@ -652,9 +713,7 @@ export function readClaudeTurn(file, binding) {
     !state.tasks.size &&
     state.background_since === null &&
     !state.provider_error &&
-    snapshot_stat.ino === stat.ino &&
-    snapshot_stat.size === stat.size &&
-    snapshot_stat.mtimeMs === stat.mtimeMs;
+    unchanged;
   const idle_key = complete_idle
     ? JSON.stringify([
         stat.ino,
@@ -676,6 +735,27 @@ export function readClaudeTurn(file, binding) {
     terminal.reason === 'provider'
       ? { limit: state.limit }
       : null;
+  const account_refusal =
+    !resumed &&
+    active &&
+    !state.limit &&
+    !state.queued_inputs.length &&
+    !tools.size &&
+    !state.tasks.size &&
+    state.background_since === null &&
+    unchanged &&
+    state.account_refusal
+      ? {
+          at: state.account_refusal.at,
+          key: JSON.stringify([
+            stat.ino,
+            stat.size,
+            stat.mtimeMs,
+            state.account_refusal.end,
+            stops
+          ])
+        }
+      : null;
   return {
     reservation,
     offset: stat.size,
@@ -694,6 +774,7 @@ export function readClaudeTurn(file, binding) {
     tool_running: tools.size > 0,
     idle_key,
     grace_wait,
+    account_refusal,
     provider_error: resumed
       ? state.original_provider_error
       : state.provider_error,

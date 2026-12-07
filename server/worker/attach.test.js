@@ -10,6 +10,7 @@ import {
   normalizeBdReadyRows
 } from '../bd-json.js';
 import { notifyAccountSwitched } from '../routes/account-switch.js';
+import * as claudeUsage from '../routes/claude-usage.js';
 import { attemptsWithUsage } from '../ws/worker-handlers.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
@@ -40,6 +41,7 @@ import {
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import { recordRepoOpsDisplay } from './repo-ops-display.js';
+import { fixtureAccounts } from './runner/fixture-accounts.js';
 import { makeFixtureSpawn } from './runner/fixture-spawn.js';
 import {
   createWorkerRuntime as buildWorkerRuntime,
@@ -1990,6 +1992,10 @@ describe('worker/attach construction + live loop (F1)', () => {
   });
 
   test('toggle→tick dispatches via the real runner with the PR-submit preamble injected (fake spawn)', async () => {
+    const accounts = fixtureAccounts();
+    vi.spyOn(claudeUsage, 'resolveCswapPath').mockImplementation(
+      accounts.resolveCswapPath
+    );
     const runtime = createWorkerRuntime();
     const spawn_impl = makeFixtureSpawn({
       file: path.join(FIXTURES, 'claude-success.jsonl')
@@ -2000,6 +2006,7 @@ describe('worker/attach construction + live loop (F1)', () => {
       worktree: fakeWorktree,
       verify: okVerify,
       // This test probes the spawn/preamble wiring, not the admission gate.
+      accountCatalog: accounts.accountCatalog,
       admission: { validate: async () => ({ ok: true }) },
       // …nor the base declaration: the temp workspace is not a git repo, so the
       // real resolver would refuse the dispatch before it reaches spawn.
@@ -2019,7 +2026,7 @@ describe('worker/attach construction + live loop (F1)', () => {
 
     await waitFor(() => spawn_impl.captured.calls.length > 0);
     const call = spawn_impl.captured.calls[0];
-    expect(call.command).toBe('claude');
+    expect(call.command).toBe('/fixture/cswap');
     // The always-on PR-submit directive reached the SYSTEM channel (UI-rxp3 §2)…
     const system_prompt =
       call.args[call.args.indexOf('--append-system-prompt') + 1];

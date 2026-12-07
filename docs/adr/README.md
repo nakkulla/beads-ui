@@ -5,7 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
-| UI-61u6i | [Claude 유예 경고 뒤 멈춘 자동 구현 창의 계정 전환 인계](UI-61u6i-claude-grace-worker-continuation.md) | 2026-12-07 | 자동 구현 창은 같은 턴의 Claude 유예 경고 뒤 공급자 대기와 유휴를 확인하면 작업 사본을 반납한 뒤 계정 전환으로 이어간다 |
+| UI-9k9kg | [Claude Worker 시작 계정과 로그인 거부 인계](UI-9k9kg-worker-launch-account-and-refusal-handoff.md) | 2026-12-08 | 계정 거부로 멈춘 Worker는 원래 작업 사본을 반납한 뒤 허용된 계정의 새 세션으로 이어간다 |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
 | UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |

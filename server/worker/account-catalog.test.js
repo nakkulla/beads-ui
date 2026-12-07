@@ -139,6 +139,28 @@ describe('worker/account-catalog', () => {
     });
   });
 
+  test('reads a changed Claude login at launch even while the cached account remains available', async () => {
+    const previous = { key: 'a@example.com', email: 'a@example.com' };
+    const current = { key: 'b@example.com', email: 'b@example.com' };
+    const catalog = createAccountCatalog({
+      listClaude: async () => ({
+        ok: true,
+        accounts: [previous, current],
+        active_key: previous.key
+      }),
+      listClaudeFresh: async () => ({
+        ok: true,
+        accounts: [previous, current],
+        active_key: current.key
+      }),
+      listCodex: async () => ({ ok: true, accounts: [], active_key: null })
+    });
+
+    const result = await catalog.activeClaude({ fresh: true });
+
+    expect(result).toEqual({ ok: true, account: current });
+  });
+
   test('resolves one Codex key', async () => {
     const account = { key: 'acct-1', email: 'a@example.com' };
     const catalog = catalogWith(

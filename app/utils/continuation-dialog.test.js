@@ -40,6 +40,27 @@ describe('chooseContinuation', () => {
     ).click();
   });
 
+  test.each([
+    [
+      'prior_claude_account_unrecorded',
+      '이전 Claude 세션의 계정을 확인할 수 없습니다'
+    ],
+    [
+      'claude_refusal_requires_fresh_session',
+      'Claude 로그인 거부로 이전 세션이 멈췄습니다'
+    ]
+  ])('offers a fresh session for %s', async (reason, title) => {
+    const choice = chooseContinuation({ reason, prior_available: false });
+    const dialog = /** @type {HTMLDialogElement} */ (
+      document.querySelector('dialog')
+    );
+
+    dialog.querySelectorAll('button')[1].click();
+
+    await expect(choice).resolves.toBe('fresh_current');
+    expect(dialog.querySelector('h2')?.textContent).toBe(title);
+  });
+
   test('returns the prior-session choice', async () => {
     const choice = chooseContinuation({
       prior_available: true,

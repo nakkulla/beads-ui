@@ -49,6 +49,33 @@ afterEach(async () => {
 });
 
 test.each([false, true])(
+  'references the selected auth file through the attempt HOME (account=%s)',
+  async (account) => {
+    const paths = await fixture();
+    const shared_auth = path.join(paths.codex_root, 'auth.json');
+    await fs.writeFile(shared_auth, '{"fixture":"shared"}');
+    await fs.writeFile(paths.auth_file, '{"fixture":"account"}');
+    const base_home = account ? paths.home_dir : paths.codex_root;
+    if (account) {
+      expect((await prepareCodexAccountHome(paths.input)).ok).toBe(true);
+    }
+
+    const result = await prepareCodexGuardHome({
+      base_home,
+      home_dir: path.join(paths.root, 'attempt'),
+      hook_path: path.join(paths.root, 'pre-tool-use')
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(await fs.realpath(path.join(result.home_dir, 'auth.json'))).toBe(
+        await fs.realpath(account ? paths.auth_file : shared_auth)
+      );
+    }
+  }
+);
+
+test.each([false, true])(
   'preserves existing hooks and trust in an attempt HOME (account=%s)',
   async (account) => {
     const paths = await fixture();
