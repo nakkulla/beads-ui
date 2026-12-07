@@ -23,9 +23,9 @@ scope:
 
 - 두 채널에 동시에 접속해 첫 JSON을 UTF-8 바이트로 세면 monitor 4,306,557 B, worker 2,177,310 B다. 실행 기록 값이 합계의 65%다 — 공유 서버 배포 ede1108b, /ws 두 구독의 첫 snapshot 측정.
 - 현재 화면·상세·설정 상태에 따라 구독 조합이 달라진다 — app/main.js:774.
-- 상세 패널은 열 때 get-bead-timeline으로 전체 이벤트와 현재·이관 실행 합집합을 받고 같은 ID는 현재 큐 값을 우선한다 — app/protocol.md:1601, app/views/detail-panel/index.js:796.
+- 상세 패널은 열 때 get-bead-timeline으로 전체 이벤트와 현재·이관 실행 합집합을 받고 같은 ID는 현재 큐 값을 우선한다 — app/protocol.md:1610, app/views/detail-panel/index.js:796.
 - 첫 전체 응답 다음에는 순번이 붙은 변경분을 보내며 순번 누락 시 다시 구독한다 — app/protocol.md:174.
-- 사용량 세 요청을 함께 기다린 뒤 기존 결과가 있는 제공자만 그린다. 첫 오류와 정상 빈 응답 모두 칸이 빠질 수 있다 — app/views/usage-meter.js:2611, app/views/usage-meter.js:2690, app/views/usage-meter.js:2709.
+- 사용량 세 요청을 함께 기다린 뒤 기존 결과가 있는 제공자만 그린다. 첫 오류와 정상 빈 응답 모두 칸이 빠질 수 있다 — app/views/usage-meter.js:2657, app/views/usage-meter.js:2736, app/views/usage-meter.js:2755.
 - 미확인: 당시 Safari에서 첫 조회가 실패했는지, 느린 구간이 전송·파싱·렌더 중 어디였는지 — 당시 기기 타이밍과 오류 기록이 없다.
 
 ## 첫 화면과 상세
