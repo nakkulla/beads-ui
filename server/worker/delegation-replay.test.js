@@ -371,6 +371,34 @@ describe('worker delegation replay + monitor (UI-2mpn §5.4)', () => {
     ).toEqual([[LAUNCH_BACKGROUND, 'done']]);
   });
 
+  test.each([false, true])(
+    'closes a queued delegation and preserves a preceding receipt (%s)',
+    (with_receipt) => {
+      const lines = backgroundFixtureLines();
+      const before_end = lines.slice(
+        0,
+        lines.findIndex((line) => line.subtype === 'task_notification')
+      );
+      const queued = {
+        type: 'queue-operation',
+        operation: 'enqueue',
+        content: `<task-notification><task-id>agt_7d21ba90ff</task-id><tool-use-id>${LAUNCH_BACKGROUND}</tool-use-id><status>completed</status></task-notification>`
+      };
+
+      const store = replayInto([
+        ...(with_receipt ? lines : before_end),
+        queued,
+        queued
+      ]);
+      const result = store.get(WS, 'att-1');
+
+      expect(result.sessions.map((s) => s.status)).toEqual(['done']);
+      expect(result.legs.map((leg) => leg.usage)).toEqual(
+        with_receipt ? [{ total_tokens: 219570 }] : []
+      );
+    }
+  );
+
   test('writes one total-only receipt for the replayed background launch', () => {
     const store = replayInto(backgroundFixtureLines());
 

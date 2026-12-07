@@ -708,8 +708,7 @@ export function readClaudeTurn(file, binding) {
   const last = state.answer;
   const resumed = state.resumed_at_offset !== null;
   const active = state.active && !state.foreign_notification;
-  const snapshot_stat =
-    last?.complete || state.account_refusal ? fs.statSync(file) : stat;
+  const snapshot_stat = fs.statSync(file);
   const unchanged =
     snapshot_stat.ino === stat.ino &&
     snapshot_stat.size === stat.size &&
@@ -734,6 +733,17 @@ export function readClaudeTurn(file, binding) {
       ])
     : null;
   const terminal = terminalResultOf(last?.text);
+  // A verified PR can settle at an idle pane while background work is
+  // outstanding. A newly submitted human prompt still owns the window.
+  const pr_idle_key =
+    active &&
+    !state.queued_inputs.length &&
+    !tools.size &&
+    !state.provider_error &&
+    state.resumed_at_offset !== stat.size &&
+    unchanged
+      ? JSON.stringify([stat.ino, stat.size, stat.mtimeMs, stops])
+      : null;
   const grace_wait =
     !resumed &&
     idle_key !== null &&
@@ -781,6 +791,7 @@ export function readClaudeTurn(file, binding) {
     feedback: state.feedback,
     activity_at: state.activity_at,
     tool_running: tools.size > 0,
+    pr_idle_key,
     idle_key,
     grace_wait,
     account_refusal,

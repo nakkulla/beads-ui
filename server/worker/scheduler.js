@@ -16588,7 +16588,7 @@ export function createScheduler(deps) {
       /** @type {{key:string|null}} */
       const idle = { key: null };
       readSessionLaneMessage(attempt, session_id, workspace, (turn) => {
-        idle.key = turn?.resumed?.idle_key ?? null;
+        idle.key = turn?.pr_idle_key ?? null;
       });
       return idle.key;
     }

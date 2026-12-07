@@ -49835,7 +49835,12 @@ describe('session lane (UI-lbm5)', () => {
       const file = path.join(tmp_state, 'human-pr.jsonl');
       const pr_url = 'https://github.com/o/r/pull/4';
       const sha = 'a'.repeat(40);
-      const config = { S1: { model: 'opus', metadata: { pr_url } } };
+      const config = {
+        S1: {
+          model: 'opus',
+          metadata: scenario === 'missing-url' ? {} : { pr_url }
+        }
+      };
       let event_at = 1300;
       const transcript = {
         readLastAssistantMessage,
@@ -49880,7 +49885,9 @@ describe('session lane (UI-lbm5)', () => {
       }
       append({ type: 'user', message: { content: task_prompt } });
       answer('이 창에서 계속할 수 있습니다');
-      append({ type: 'user', message: { content: '제가 PR을 올립니다' } });
+      if (scenario !== 'initial-background') {
+        append({ type: 'user', message: { content: '제가 PR을 올립니다' } });
+      }
       append({
         type: 'assistant',
         message: {
@@ -49894,11 +49901,13 @@ describe('session lane (UI-lbm5)', () => {
           message: {
             content: [{ type: 'tool_result', tool_use_id: 'publish' }]
           },
-          ...(scenario === 'background'
+          ...(scenario === 'background' || scenario === 'initial-background'
             ? { toolUseResult: { backgroundTaskId: 'bg-shell' } }
             : {})
         });
-        answer('PR을 기록했습니다');
+        if (scenario !== 'initial-background') {
+          answer('PR을 기록했습니다');
+        }
       }
       if (scenario === 'incomplete') {
         fs.appendFileSync(file, '{');
@@ -49940,7 +49949,13 @@ describe('session lane (UI-lbm5)', () => {
           remote_oid: '0'.repeat(40)
         }) + '\n'
       );
-      await env.bd.setStatus('S1', 'resolved');
+      await env.bd.setStatus(
+        'S1',
+        scenario === 'unresolved' ? 'in_progress' : 'resolved'
+      );
+      if (scenario === 'busy-pane') {
+        env.pane.agent_running = '1';
+      }
       const head = {
         number: 4,
         url: pr_url,
@@ -49980,35 +49995,40 @@ describe('session lane (UI-lbm5)', () => {
       return { ...env, append, gh, prDetail, pr_url, restart };
     }
 
-    test('settles a human-resumed PR once after automatic and manual rechecks overlap and the server restarts', async () => {
-      const env = await humanPrWindow();
-      const adopted = env.restart(env.store);
-      const automatic = adopted.scheduler.reconcileInteractiveSessions(WS);
-      const manual = adopted.scheduler.recheckAttemptPr(WS, env.attempt_id);
+    test.each(['resumed', 'background', 'initial-background'])(
+      'settles a recorded PR once after restart with %s activity',
+      async (scenario) => {
+        const env = await humanPrWindow(scenario);
+        const adopted = env.restart(env.store);
+        const automatic = adopted.scheduler.reconcileInteractiveSessions(WS);
+        const manual = adopted.scheduler.recheckAttemptPr(WS, env.attempt_id);
 
-      await automatic;
-      expect(await manual).toMatchObject({ status: 'already_handled' });
-      const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
-      expect(stop?.evidence.identity).toBe(env.pr_url + '@' + 'a'.repeat(40));
-      expect(adopted.laneAttempt('S1').status).toBe('running');
-      const restarted = env.restart(createQueueStore());
-      expect(
-        await restarted.scheduler.recheckAttemptPr(WS, env.attempt_id)
-      ).toMatchObject({ status: 'already_handled' });
-      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toEqual(stop);
-      writeHubRecord(env.dir, 'exit.json', {
-        ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
-        code: null
-      });
-      await restarted.scheduler.reconcileInteractiveSessions(WS);
-      await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await automatic;
+        expect(await manual).toMatchObject({ status: 'already_handled' });
+        const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+        expect(stop?.evidence.identity).toBe(env.pr_url + '@' + 'a'.repeat(40));
+        expect(adopted.laneAttempt('S1').status).toBe('running');
+        const restarted = env.restart(createQueueStore());
+        expect(
+          await restarted.scheduler.recheckAttemptPr(WS, env.attempt_id)
+        ).toMatchObject({ status: 'already_handled' });
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toEqual(
+          stop
+        );
+        writeHubRecord(env.dir, 'exit.json', {
+          ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
+          code: null
+        });
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
 
-      expect(restarted.laneAttempt('S1').status).toBe('done');
-      expect(
-        restarted.store.snapshot(WS).pr_wait.map((entry) => entry.bead_id)
-      ).toEqual(['S1']);
-      expect(env.gh.openPrForBranch).not.toHaveBeenCalled();
-    });
+        expect(restarted.laneAttempt('S1').status).toBe('done');
+        expect(
+          restarted.store.snapshot(WS).pr_wait.map((entry) => entry.bead_id)
+        ).toEqual(['S1']);
+        expect(env.gh.openPrForBranch).not.toHaveBeenCalled();
+      }
+    );
 
     test('reports a retryable PR lookup failure and accepts a later manual recheck', async () => {
       const env = await humanPrWindow();
@@ -50068,10 +50088,12 @@ describe('session lane (UI-lbm5)', () => {
 
     test.each([
       'tool',
-      'background',
       'child',
       'incomplete',
       'different-url',
+      'missing-url',
+      'unresolved',
+      'busy-pane',
       'new-input',
       'provider-error',
       'wrong-base',

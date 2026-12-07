@@ -1747,6 +1747,18 @@ describe('runner/claude liftDelegation (UI-2mpn §5.1)', () => {
     expect(liftDelegation(raw)).toBe(null);
   });
 
+  test('ignores a queued delegation notification with a nonterminal status', () => {
+    const raw = transcriptNotificationLine({ status: 'running' });
+
+    expect(
+      liftDelegation({
+        type: 'queue-operation',
+        operation: 'enqueue',
+        content: raw.attachment.prompt
+      })
+    ).toBeNull();
+  });
+
   test('returns null for a non-object line', () => {
     expect(liftDelegation('nope')).toBe(null);
   });

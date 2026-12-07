@@ -327,7 +327,9 @@ export function createDelegationStore() {
       // never overwrites the four-field close that beat it there.
       if (
         lifted.source === 'notification' &&
-        entry.closed_by.get(lifted.launch_id) === 'tool_result'
+        (entry.closed_by.get(lifted.launch_id) === 'tool_result' ||
+          (entry.closed_by.has(lifted.launch_id) &&
+            lifted.total_tokens === null))
       ) {
         return false;
       }

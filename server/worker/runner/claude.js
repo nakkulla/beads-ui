@@ -472,27 +472,29 @@ export function liftDelegation(raw) {
       at: null
     };
   }
-  // The interactive project transcript records the same termination as a
-  // queued `task-notification` command instead of a `system` line. Only this
-  // line carries the launch id, task id, status, token total and a timestamp
-  // together; its `queue-operation` twin needs enqueue/remove pairing and the
-  // peer hand-back `user` line names no launch id.
+  // Some interactive sessions only record the enqueue, without the richer
+  // attachment normally emitted when the notification is delivered.
+  const enqueued =
+    raw.type === 'queue-operation' && raw.operation === 'enqueue';
   if (
-    raw.type === 'attachment' &&
-    raw.attachment &&
-    typeof raw.attachment === 'object' &&
-    raw.attachment.type === 'queued_command' &&
-    raw.attachment.commandMode === 'task-notification'
+    enqueued ||
+    (raw.type === 'attachment' &&
+      raw.attachment?.type === 'queued_command' &&
+      raw.attachment.commandMode === 'task-notification')
   ) {
     const notification = claudeTaskNotification(raw);
     const launch_id = notification?.launch_id;
-    if (!launch_id) {
+    if (
+      !launch_id ||
+      (enqueued &&
+        (!notification.task_id ||
+          !['completed', 'failed', 'stopped', 'killed'].includes(
+            notification.status
+          )))
+    ) {
       return null;
     }
-    const notified_usage =
-      raw.attachment.usage && typeof raw.attachment.usage === 'object'
-        ? raw.attachment.usage
-        : {};
+    const notified_usage = raw.attachment?.usage ?? {};
     return {
       kind: 'end',
       source: 'notification',
