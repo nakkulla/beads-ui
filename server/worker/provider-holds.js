@@ -40,7 +40,7 @@ const log = debug('worker:provider-holds');
  * @property {number|null} resets_at
  * @property {number} rearm_count
  * @property {number|null} next_probe_at
- * @property {string} [limit_kind] - A delegated Codex leaf's bridge limit kind
+ * @property {string} [limit_kind] - A delegated leaf's bridge limit kind
  * (UI-3ozw); absent when no observation named one.
  */
 /**
@@ -70,8 +70,7 @@ const log = debug('worker:provider-holds');
  * @property {string|null} [switch_ready_account]
  * @property {true} [cross_runner] - The attempt runs on another runner than
  * the target's: a session whose delegated leaf hit this account's limit
- * (UI-gggh §3.3). Such a member never switches nor follows a wait, carries no
- * switch state, and resumes on its own runner's account rules.
+ * (UI-gggh §3.3). The member carries no switch state for the parent's runner.
  */
 /**
  * @typedef {Object} ProjectedProviderTarget
@@ -138,6 +137,23 @@ export function providerTargetScope(target) {
   return target.detail === 'credential' && typeof target.account === 'string'
     ? 'account'
     : 'runner';
+}
+
+/** @param {unknown} value */
+export function isAgySlotDigest(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+/**
+ * @param {string} runner
+ * @param {{ kind: string, account: string|null }} target
+ */
+export function isAgyReviewTarget(runner, target) {
+  return (
+    runner === 'agy' &&
+    target.kind === 'usage_limit' &&
+    isAgySlotDigest(target.account)
+  );
 }
 
 /**

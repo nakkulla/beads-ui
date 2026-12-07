@@ -55,7 +55,9 @@
  * read failed and on every stop recorded before the field existed.
  * @property {number} [provider_leaf_checked_at] - When the one-shot sweep
  * judged this provider recovery wait against its persisted log (UI-gggh
- * §3.4). Present only after that judgment, so the sweep never re-reads it.
+ * §3.4). Legacy markers predate agy review evidence.
+ * @property {true} [provider_agy_review_checked] - A legacy wait was also
+ * checked for an agy review result.
  * @property {number|null} started_at - Epoch ms the session started.
  * @property {number|null} pid - OS process id of the runner.
  * @property {{ pid: number, pgid: number, started_at: number }|null} process_identity -
@@ -142,7 +144,7 @@
  * attempt off the Worker with ✕ (2026-10-01 stall-reconcile D7): the work is
  * kept, the attempt is settled `paused`, and no automatic continuation may
  * touch it again. Absent on every attempt nobody withdrew.
- * @property {{ reason?: string, command?: string|null, summary?: string|null, [k: string]: unknown }|null} cause_detail -
+ * @property {{ reason?: string, command?: string|null, summary?: string|null, agy_review?: AgyReviewRecovery, [k: string]: unknown }|null} cause_detail -
  * What the fail-closed path actually caught, when the cause alone cannot say
  * it (UI-2o4z §2): the caught `reason` plus the simple command it matched
  * (`command` null for an interactive-question blocker). Every fail-closed path
@@ -442,6 +444,21 @@
  * @property {string|null} head_sha - Head the review was bound to.
  * @property {string|null} log_path - The session log file the log view reads.
  * The transcript is NOT copied into the queue.
+ */
+/**
+ * @typedef {{ cwd: string, packet_file: string, packet_sha256: string, head: string, base: string, diff_sha256: string }} AgyReviewInput
+ * @typedef {Object} AgyReviewRecovery
+ * @property {'implementation_review'} stage
+ * @property {'held'|'unconfirmed'|'reserved'|'consuming'|'completed'|'discarded'} state
+ * @property {string|null} reason
+ * @property {string|null} launch_id
+ * @property {string|null} model
+ * @property {string|null} session_id
+ * @property {string|null} account_key
+ * @property {string|null} limit_kind
+ * @property {number|null} resets_at
+ * @property {AgyReviewInput|null} input
+ * @property {{ account: string, launch_id: string }|null} reservation
  */
 /**
  * One completed nested provider receipt. Two providers share the shape and no
@@ -4996,6 +5013,9 @@ export function makeAttempt(fields) {
     ...(typeof fields.provider_leaf_checked_at === 'number' &&
     Number.isFinite(fields.provider_leaf_checked_at)
       ? { provider_leaf_checked_at: fields.provider_leaf_checked_at }
+      : {}),
+    ...(fields.provider_agy_review_checked === true
+      ? { provider_agy_review_checked: true }
       : {}),
     started_at: fields.started_at ?? null,
     pid: fields.pid ?? null,
@@ -12868,6 +12888,132 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {ProviderTargetLocation} source
+     */
+    agyReviewMembers(workspace, source) {
+      const q = ensureLoaded(workspace);
+      if (load_failures.has(keyFor(workspace))) {
+        return [];
+      }
+      return Object.keys(q.provider_hold_members).filter(
+        (attempt_id) =>
+          q.provider_hold_members[attempt_id].runner === 'agy' &&
+          q.provider_hold_members[attempt_id].target_id ===
+            source.target.target_id &&
+          q.provider_hold_members[attempt_id].cross_runner === true &&
+          q.attempts[attempt_id]?.cause_detail?.agy_review?.state === 'held' &&
+          heldLimitLeaf(q, attempt_id)
+      );
+    },
+
+    /**
+     * Move only the selected parent from the hold into a durable reservation.
+     *
+     * @param {string} workspace
+     * @param {{ attempt_id: string, source: ProviderTargetLocation, account: string|null, reason?: string }} input
+     */
+    settleAgyReviewMember(workspace, { attempt_id, source, account, reason }) {
+      return applyUnconditional(workspace, (next) => {
+        const attempt = next.attempts[attempt_id];
+        const member = next.provider_hold_members[attempt_id];
+        const review = attempt?.cause_detail?.agy_review;
+        if (
+          !review ||
+          review.state !== 'held' ||
+          !member?.cross_runner ||
+          member.runner !== 'agy' ||
+          source.runner !== 'agy' ||
+          member.target_id !== source.target.target_id ||
+          member.account !== source.target.account ||
+          review.model !== source.target.model ||
+          !isDeepStrictEqual(provider_holds.find(member.target_id), source)
+        ) {
+          return false;
+        }
+        if (
+          account !== null &&
+          (!heldLimitLeaf(next, attempt_id) ||
+            (account !== member.account &&
+              provider_holds.findBy({
+                runner: 'agy',
+                kind: 'usage_limit',
+                account,
+                model: source.target.model
+              })))
+        ) {
+          return false;
+        }
+        const refused =
+          reason ??
+          review.reason ??
+          (providerAutoResumeCapped(next.attempts, attempt)
+            ? 'no_progress'
+            : null);
+        const reservation =
+          account && !refused && review.input && review.session_id
+            ? { account, launch_id: `agy-impl-review-retry-${randomUUID()}` }
+            : null;
+        delete next.provider_hold_members[attempt_id];
+        next.attempts[attempt_id] = makeAttempt({
+          ...attempt,
+          status: reservation ? 'paused' : 'waiting',
+          cause: reservation ? attempt.cause : 'session_recovery_wait',
+          cause_detail: {
+            ...attempt.cause_detail,
+            ...(!reservation
+              ? { recovery: { reason: 'provider', disposition: 'wait' } }
+              : {}),
+            agy_review: {
+              ...review,
+              state: reservation ? 'reserved' : 'unconfirmed',
+              reason: reservation
+                ? null
+                : (refused ?? 'review_input_unavailable'),
+              reservation
+            }
+          }
+        });
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} attempt_id
+     * @param {AgyReviewRecovery} expected
+     * @param {AgyReviewRecovery} replacement
+     */
+    updateAgyReviewRecovery(workspace, attempt_id, expected, replacement) {
+      return applyUnconditional(workspace, (next) => {
+        const attempt = next.attempts[attempt_id];
+        if (
+          !attempt ||
+          !isDeepStrictEqual(attempt.cause_detail?.agy_review, expected) ||
+          (replacement.state === 'consuming' &&
+            !heldLimitLeaf(next, attempt_id))
+        ) {
+          return false;
+        }
+        const unconfirmed = replacement.state === 'unconfirmed';
+        next.attempts[attempt_id] = makeAttempt({
+          ...attempt,
+          ...(unconfirmed
+            ? { status: 'waiting', cause: 'session_recovery_wait' }
+            : {}),
+          cause_detail: {
+            ...attempt.cause_detail,
+            ...(unconfirmed
+              ? { recovery: { reason: 'provider', disposition: 'wait' } }
+              : {}),
+            agy_review: replacement
+          }
+        });
+        return true;
+      });
+    },
+
+    /**
      * Membership settlement (UI-3v1h §5.4): every membership of this workspace
      * whose global target no longer exists is a released hold. Each one is
      * judged by the rule a per-repository release used — paused,
@@ -12967,6 +13113,25 @@ export function createQueueStore(options = {}) {
           released_runners.add(member.runner);
           changed = true;
           const attempt = next.attempts[attempt_id];
+          const review = attempt?.cause_detail?.agy_review;
+          if (member.runner === 'agy' && member.cross_runner && review) {
+            next.attempts[attempt_id] = makeAttempt({
+              ...attempt,
+              status: 'waiting',
+              cause: 'session_recovery_wait',
+              cause_detail: {
+                ...attempt.cause_detail,
+                recovery: { reason: 'provider', disposition: 'wait' },
+                agy_review: {
+                  ...review,
+                  state: 'unconfirmed',
+                  reason: review.reason ?? 'slot_hold_unavailable',
+                  reservation: null
+                }
+              }
+            });
+            continue;
+          }
           if (
             !attempt ||
             attempt.status !== 'paused' ||

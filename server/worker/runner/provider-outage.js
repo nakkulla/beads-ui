@@ -86,7 +86,9 @@ const MONTHS = {
  */
 
 /**
- * @typedef {ProviderOutage & { leaf?: CodexLeafLimit }} ProviderRecoveryOutage
+ * @typedef {{ launch_id: string, model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null }} AgyReviewRequest
+ * @typedef {{ runner: 'agy', launch_id: string|null, requested_model: string|null, account_key: string|null, limit_kind: string|null, request: AgyReviewRequest|null }} AgyReviewLimit
+ * @typedef {ProviderOutage & { leaf?: CodexLeafLimit|AgyReviewLimit }} ProviderRecoveryOutage
  */
 
 /**
@@ -577,6 +579,252 @@ function bridgeEnvelope(item) {
   }
 }
 
+/** @param {unknown} value */
+function agyResetTime(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const parts =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(
+      value
+    );
+  const date = parts && Date.parse(parts[1]);
+  const time = Date.parse(value);
+  return typeof date === 'number' &&
+    Number.isFinite(date) &&
+    new Date(date).toISOString().slice(0, 10) === parts?.[1] &&
+    Number.isFinite(time)
+    ? time
+    : null;
+}
+
+/** @param {string} value */
+function unquotePath(value) {
+  return value.startsWith('"') || value.startsWith("'")
+    ? value.slice(1, -1)
+    : value;
+}
+
+/**
+ * Index the parent tool calls and outer run IDs. A reconcile result inherits
+ * the original request only through an earlier, paired outer envelope.
+ *
+ * @param {any[]} raw
+ */
+function agyReviewEvents(raw) {
+  /** @type {Map<string, {request: AgyReviewRequest|null, run_id?: string}>} */
+  const calls = new Map();
+  /** @type {Map<string, AgyReviewRequest>} */
+  const runs = new Map();
+  /** @type {Map<string, { launch_id: string, head: string }>} */
+  const checkout_calls = new Map();
+  /** @type {Map<string, string>} */
+  const checkouts = new Map();
+  /** @type {AgyReviewRequest|null} */
+  let current = null;
+  /** @type {{ index: number, source: AgyReviewRequest|null, request: AgyReviewRequest|null, manifest: any }[]} */
+  const results = [];
+  for (const [index, event] of raw.entries()) {
+    if (
+      event?.parent_tool_use_id != null ||
+      event?.parentToolUseId != null ||
+      event?.isSidechain === true ||
+      !Array.isArray(event?.message?.content)
+    ) {
+      continue;
+    }
+    for (const item of event.message.content) {
+      if (
+        event.type === 'assistant' &&
+        item?.type === 'tool_use' &&
+        typeof item.id === 'string'
+      ) {
+        if (
+          item.name !== 'Agent' ||
+          item.input?.subagent_type !== 'agy-runner' ||
+          typeof item.input.prompt !== 'string'
+        ) {
+          calls.set(item.id, { request: null });
+          const command = item.name === 'Bash' ? item.input?.command : null;
+          const checkout =
+            typeof command === 'string' &&
+            command.includes('review-worktree.py')
+              ? /(?:^|\/| )review-worktree\.py["']? create --repo (?:"[^"]+"|'[^']+'|[^\s;&|]+) --launch-id ["']?([\w.:-]+)["']? --sha ["']?([a-f0-9]{40})["']?(?:\s|$)/.exec(
+                  command
+                )
+              : null;
+          if (checkout) {
+            checkout_calls.set(item.id, {
+              launch_id: checkout[1],
+              head: checkout[2]
+            });
+          }
+          continue;
+        }
+        const line = item.input.prompt.split('\n', 1)[0].trimEnd();
+        const launch =
+          /^Launch: --launch-id ([A-Za-z0-9][\w.:-]*) --cwd ("\/[^"]+"|'\/[^']+'|\/\S+) --mode review --model ([A-Za-z0-9][\w.-]*)(?: (.*))?$/.exec(
+            line
+          );
+        const run_id = /^Reconcile: --reconcile ([\w-]+)$/.exec(line)?.[1];
+        if (launch) {
+          const packet =
+            /(?:^| )--packet-file ("\/[^"]+"|'\/[^']+'|\/\S+) --packet-sha256 ([a-f0-9]{64})(?: |$)/.exec(
+              launch[4] ?? ''
+            );
+          const cwd = unquotePath(launch[2]);
+          const request = {
+            launch_id: launch[1],
+            cwd,
+            model: launch[3],
+            packet_file: packet ? unquotePath(packet[1]) : null,
+            packet_sha256: packet?.[2] ?? null,
+            checkout_head:
+              checkouts.get(JSON.stringify([launch[1], cwd])) ?? null
+          };
+          current = request;
+          calls.set(item.id, { request });
+        } else {
+          calls.set(item.id, {
+            request: run_id ? (runs.get(run_id) ?? null) : null,
+            run_id
+          });
+        }
+        continue;
+      }
+      if (event.type !== 'user') {
+        continue;
+      }
+      const checkout = checkout_calls.get(item?.tool_use_id);
+      if (item?.type === 'tool_result' && checkout && !item.is_error) {
+        const output = toolResultText(item)?.trim().split('\n').at(-1);
+        if (
+          output?.startsWith('/') &&
+          output.endsWith('/.review/' + checkout.launch_id)
+        ) {
+          checkouts.set(
+            JSON.stringify([checkout.launch_id, output]),
+            checkout.head
+          );
+        }
+      }
+      const envelope = bridgeEnvelope(item);
+      const manifest = envelope?.bridge_result;
+      const call = calls.get(item?.tool_use_id);
+      const requested = call?.request;
+      if (call && !requested) {
+        continue;
+      }
+      const outer_matches =
+        requested &&
+        (envelope?.launch_id === undefined ||
+          envelope.launch_id === requested.launch_id) &&
+        (!call?.run_id || envelope?.run_id === call.run_id);
+      if (
+        outer_matches &&
+        envelope?.launch_id === requested.launch_id &&
+        typeof envelope.run_id === 'string'
+      ) {
+        runs.set(envelope.run_id, requested);
+      }
+      if (
+        envelope?.terminal !== true ||
+        envelope.live !== false ||
+        manifest?.transport !== 'agy_runner' ||
+        manifest.mode !== 'review'
+      ) {
+        continue;
+      }
+      const request =
+        outer_matches &&
+        manifest.launch_id === requested.launch_id &&
+        manifest.requested_model === requested.model
+          ? requested
+          : null;
+      if (
+        (requested && requested !== current) ||
+        (!requested && current && current.launch_id !== manifest.launch_id)
+      ) {
+        continue;
+      }
+      results.push({ index, source: requested ?? null, request, manifest });
+    }
+  }
+  return { current, results };
+}
+
+/**
+ * @param {any[]} raw
+ * @param {number} start
+ * @param {number} end
+ */
+function currentAgyReviewLimit(raw, start, end) {
+  const { current, results } = agyReviewEvents(raw);
+  const result = results
+    .reverse()
+    .find(
+      ({ index, source, manifest }) =>
+        index >= start &&
+        index < end &&
+        (source
+          ? source === current
+          : !current || manifest.launch_id === current.launch_id)
+    );
+  if (!result || result.manifest.error_code !== 'usage_limit') {
+    return null;
+  }
+  const { index, request, manifest } = result;
+  return {
+    index,
+    outage: {
+      detail: 'usage_limit',
+      scope: /** @type {const} */ ('account'),
+      message: 'agy_runner review usage_limit',
+      resets_at: agyResetTime(manifest.reset_time),
+      leaf: {
+        runner: /** @type {const} */ ('agy'),
+        launch_id:
+          typeof manifest.launch_id === 'string' ? manifest.launch_id : null,
+        requested_model:
+          typeof manifest.requested_model === 'string'
+            ? manifest.requested_model
+            : null,
+        account_key:
+          typeof manifest.account_key === 'string' &&
+          /^[a-f0-9]{64}$/.test(manifest.account_key)
+            ? manifest.account_key
+            : null,
+        limit_kind:
+          typeof manifest.limit_kind === 'string' && manifest.limit_kind
+            ? manifest.limit_kind
+            : null,
+        request
+      }
+    }
+  };
+}
+
+/**
+ * @param {any[]} raw
+ * @param {string} launch_id
+ * @param {string} model
+ */
+export function agyReviewRetryOutcome(raw, launch_id, model) {
+  const result = agyReviewEvents(raw)
+    .results.reverse()
+    .find(
+      ({ request }) =>
+        request?.launch_id === launch_id && request.model === model
+    );
+  return result
+    ? result.manifest.error_code === null &&
+      result.manifest.actual_model === model &&
+      ['APPROVE', 'REVISE'].includes(result.manifest.structured_output?.verdict)
+      ? 'completed'
+      : 'failed'
+    : 'unknown';
+}
+
 /**
  * Read one codex-runner bridge manifest that ended on `usage_limit` (UI-gggh
  * §3.1). Only a tool_result body that parses WHOLE as a JSON object whose
@@ -671,7 +919,11 @@ function leafLimitOf(event) {
  */
 export function classifyProviderRecoveryOutage(ctx) {
   const raw = Array.isArray(ctx.raw) ? ctx.raw : [];
+  const agy = currentAgyReviewLimit(raw, 0, raw.length);
   for (let index = raw.length - 1; index >= 0; index -= 1) {
+    if (agy?.index === index) {
+      return agy.outage;
+    }
     const event = raw[index];
     const leaf = leafLimitOf(event);
     if (leaf) {
@@ -717,27 +969,17 @@ export function hubProviderLimit(raw) {
   if (raw[end - 1]?.type === 'result') {
     end -= 1;
   }
-  for (
-    let index = end - 1;
-    index >= 0 && raw[index]?.type !== 'result';
-    index--
-  ) {
+  let start = end;
+  while (start > 0 && raw[start - 1]?.type !== 'result') {
+    start--;
+  }
+  const agy = currentAgyReviewLimit(raw, start, end);
+  for (let index = end - 1; index >= start; index--) {
     const event = raw[index];
-    if (event?.type === 'user' && Array.isArray(event.message?.content)) {
-      for (const item of event.message.content) {
-        const envelope = bridgeEnvelope(item);
-        const manifest = envelope?.bridge_result;
-        if (
-          envelope?.terminal === true &&
-          envelope.live === false &&
-          manifest?.transport === 'agy_runner' &&
-          manifest.error_code === 'usage_limit' &&
-          typeof manifest.launch_id === 'string' &&
-          manifest.launch_id.length > 0
-        ) {
-          return 'unattributed_leaf';
-        }
-      }
+    if (agy?.index === index) {
+      return raw.length === 1 && !agy.outage.leaf.request
+        ? 'unattributed_leaf'
+        : agy.outage;
     }
     const found = classifyProviderRecoveryOutage({ raw: [event] });
     if (found) {

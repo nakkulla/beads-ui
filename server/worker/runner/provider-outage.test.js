@@ -1,8 +1,183 @@
 import { describe, expect, test } from 'vitest';
 import {
   classifyProviderOutage,
-  classifyProviderRecoveryOutage
+  classifyProviderRecoveryOutage,
+  hubProviderLimit
 } from './provider-outage.js';
+
+const AGY_ACCOUNT =
+  '581b9b1d298a4b40973c4697b1e492a1408a1b57b75cd49a874806fc495b5b70';
+const AGY_MODEL = 'gemini-4-neon-high';
+
+/**
+ * @param {Record<string, unknown>} [result]
+ * @param {Record<string, unknown>} [outer]
+ * @returns {any[]}
+ */
+function agyReview(result = {}, outer = {}) {
+  return [
+    {
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'review-agent',
+            name: 'Agent',
+            input: {
+              subagent_type: 'agy-runner',
+              prompt:
+                'Launch: --launch-id bead-impl-review-1 --cwd /work/bead --mode review --model ' +
+                AGY_MODEL
+            }
+          }
+        ]
+      }
+    },
+    {
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'review-agent',
+            content: JSON.stringify({
+              terminal: true,
+              live: false,
+              bridge_result: {
+                transport: 'agy_runner',
+                mode: 'review',
+                launch_id: 'bead-impl-review-1',
+                requested_model: AGY_MODEL,
+                error_code: 'usage_limit',
+                account_key: AGY_ACCOUNT,
+                reset_time: '2026-12-06T01:00:00Z',
+                ...result
+              },
+              ...outer
+            })
+          }
+        ]
+      }
+    }
+  ];
+}
+
+test('attributes an agy pre-launch rejection to the matching review request', () => {
+  const raw = agyReview();
+
+  const limit = hubProviderLimit(raw);
+
+  expect(limit).toMatchObject({
+    resets_at: Date.parse('2026-12-06T01:00:00Z'),
+    leaf: {
+      runner: 'agy',
+      account_key: AGY_ACCOUNT,
+      requested_model: AGY_MODEL
+    }
+  });
+});
+
+test.each([
+  ['launch_id', 'different-launch'],
+  ['requested_model', 'different-model']
+])('keeps a mismatched %s unconfirmed', (field, value) => {
+  const raw = agyReview({ [field]: value });
+
+  const result = classifyProviderRecoveryOutage({ raw });
+
+  expect(result?.leaf).toMatchObject({ runner: 'agy', request: null });
+});
+
+test.each([
+  [{ mode: 'implement' }, {}],
+  [{ error_code: 'permission_denied' }, {}],
+  [{ error_code: 'generic_failure' }, {}],
+  [{}, { live: true }],
+  [{}, { bridge_result: null }]
+])(
+  'ignores an unrelated or nonterminal agy result %j %j',
+  (manifest, envelope) => {
+    const raw = agyReview(manifest, envelope);
+
+    const result = classifyProviderRecoveryOutage({ raw });
+
+    expect(result).toBeNull();
+  }
+);
+
+test('ignores a quoted agy limit', () => {
+  const raw = agyReview();
+  const item = raw[1].message.content[0];
+  item.content = 'The tool returned: ' + item.content;
+
+  const result = classifyProviderRecoveryOutage({ raw });
+
+  expect(result).toBeNull();
+});
+
+test('preserves a known reset when an older result has no account key', () => {
+  const raw = agyReview({ account_key: undefined });
+
+  const result = classifyProviderRecoveryOutage({ raw });
+
+  expect(result).toMatchObject({
+    resets_at: Date.parse('2026-12-06T01:00:00Z'),
+    leaf: { runner: 'agy', account_key: null }
+  });
+});
+
+test('reads the final result of a reconcile through the original outer run', () => {
+  const start = agyReview(
+    {},
+    {
+      run_id: 'run-1',
+      launch_id: 'bead-impl-review-1',
+      live: true,
+      terminal: false,
+      bridge_result: null
+    }
+  );
+  const [, final] = agyReview({}, { run_id: 'run-1' });
+  final.message.content[0].tool_use_id = 'reconcile-agent';
+  const raw = [
+    ...start,
+    {
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'reconcile-agent',
+            name: 'Agent',
+            input: {
+              subagent_type: 'agy-runner',
+              prompt: 'Reconcile: --reconcile run-1'
+            }
+          }
+        ]
+      }
+    },
+    final
+  ];
+
+  const result = classifyProviderRecoveryOutage({ raw });
+
+  expect(result?.leaf).toMatchObject({
+    request: { launch_id: 'bead-impl-review-1' }
+  });
+});
+
+test('ignores a prior rejection after the same review succeeds', () => {
+  const raw = [
+    ...agyReview(),
+    ...agyReview({ error_code: null, actual_model: AGY_MODEL })
+  ];
+
+  const result = classifyProviderRecoveryOutage({ raw });
+
+  expect(result).toBeNull();
+});
 
 /**
  * Build one terminal Claude result event with safe defaults.
@@ -513,7 +688,9 @@ describe('runner/provider-outage codex leaf limit evidence (UI-gggh)', () => {
 
     const result = classifyProviderRecoveryOutage({ raw });
 
-    expect(result?.leaf?.account_number).toBe(2);
+    expect(result?.leaf?.runner === 'codex' && result.leaf.account_number).toBe(
+      2
+    );
   });
 
   test('keeps invalid manifest identity fields null', () => {

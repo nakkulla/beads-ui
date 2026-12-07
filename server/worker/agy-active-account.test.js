@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { createDepartureStore } from '../active-login-return-store.js';
 import {
   agyBalanceWindows,
+  agySlotDigest,
   createAgyActiveAccount
 } from './agy-active-account.js';
 
@@ -33,6 +34,64 @@ function slot(name) {
     ]
   };
 }
+
+test('matches the bridge account key for a stored slot generation', () => {
+  const saved = { ...slot('first'), account: 'FIRST@example.test' };
+
+  const key = agySlotDigest(saved);
+
+  expect(key).toBe(
+    '581b9b1d298a4b40973c4697b1e492a1408a1b57b75cd49a874806fc495b5b70'
+  );
+});
+
+test('waits for the announced reset of an individual limit', async () => {
+  const h = setup();
+  const key = /** @type {string} */ (agySlotDigest(h.slots[0]));
+
+  const result = await h.policy.probeReview(
+    {
+      account: key,
+      model: 'neon',
+      limit_kind: 'gemini-individual',
+      resets_at: h.deps.now() + 1000
+    },
+    { held: () => false, busy: () => false, alternate: true }
+  );
+
+  expect(result).toEqual({ state: 'waiting' });
+  expect(h.switchTo).not.toHaveBeenCalled();
+});
+
+test.each([false, true])(
+  'checks model support and active review occupancy before switching (busy=%s)',
+  async (busy) => {
+    const h = setup();
+    const policy = createAgyActiveAccount(
+      /** @type {any} */ ({
+        ...h.deps,
+        verify: async (/** @type {any} */ active) => active.name !== 'main'
+      })
+    );
+    const key = /** @type {string} */ (agySlotDigest(h.slots[0]));
+
+    const answer = await policy.probeReview(
+      {
+        account: key,
+        model: 'neon',
+        resets_at: h.deps.now() - 1
+      },
+      { alternate: true, held: () => false, busy: () => busy }
+    );
+
+    expect(answer).toEqual(
+      busy
+        ? { state: 'waiting' }
+        : { state: 'ready', account: agySlotDigest(h.slots[2]) }
+    );
+    expect(h.list.active).toBe(busy ? 'main' : 'limited');
+  }
+);
 function setup() {
   const slots = ['main', 'starter', 'limited', 'spare'].map(slot);
   const list = {

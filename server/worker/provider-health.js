@@ -25,13 +25,15 @@ import { codexCreditStore } from '../codex-credit-store.js';
 import { resolveCswapPath as defaultResolveCswapPath } from '../routes/claude-usage.js';
 import { listAccountsFresh } from '../routes/codex-usage.js';
 import { timingLadder, timingSeconds } from '../timing-settings.js';
+import { agyActiveAccount } from './agy-active-account.js';
 import { agyModelList } from './agy-model-list.js';
+import { registeredBalanceOccupancy } from './balance-runtime.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome
 } from './codex-account-home.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
-import { providerTargetScope } from './provider-holds.js';
+import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
 import { acquireClaudeLaunch } from './runner/claude.js';
 import { adapterSpec, runtimeCatalog } from './runner/index.js';
 import {
@@ -293,6 +295,7 @@ function decodeCodexProbe(stdout) {
  *   homeDir?: string,
  *   catalog?: ReturnType<typeof runtimeCatalog>,
  *   confirmAgyModel?: (model:string)=>Promise<boolean>,
+ *   probeAgyReview?: typeof agyActiveAccount.probeReview,
  *   agyQuota?: () => Promise<AgyQuota>,
  *   now?: () => number,
  *   setTimeoutImpl?: (fn: () => void, delay: number) => any,
@@ -927,7 +930,7 @@ export function createProviderHealth(deps) {
     const existing = timers.get(key);
     const can_cap =
       deadline === undefined &&
-      runner === 'codex' &&
+      (runner === 'codex' || isAgyReviewTarget(runner, target)) &&
       target.kind === 'usage_limit' &&
       failures === 0;
     if (
@@ -952,7 +955,11 @@ export function createProviderHealth(deps) {
     // Shorten that timer only when the cap would advance its deadline.
     if (can_cap) {
       const cap_at = scheduled_at + usageUnknownResetMs();
-      if (next_probe_at > cap_at && crossCandidateWorkspaces(target).size > 0) {
+      if (
+        next_probe_at > cap_at &&
+        (isAgyReviewTarget(runner, target) ||
+          crossCandidateWorkspaces(target).size > 0)
+      ) {
         next_probe_at = cap_at;
       }
     }
@@ -1567,6 +1574,10 @@ export function createProviderHealth(deps) {
     /** @type {Awaited<ReturnType<typeof probeTarget>>} */
     let result;
     try {
+      if (isAgyReviewTarget(runner, live_target)) {
+        await runAgyReviewProbe(located);
+        return;
+      }
       if (await accountAbsent(runner, live_target.account)) {
         await releaseTarget(
           runner,
@@ -1617,6 +1628,23 @@ export function createProviderHealth(deps) {
       }
     } finally {
       in_flight.delete(probe_key);
+      if (
+        isAgyReviewTarget(runner, live_target) &&
+        active_workspaces.size > 0
+      ) {
+        const standing = holds.find(live_target.target_id);
+        if (standing) {
+          scheduleTarget(
+            runner,
+            generation,
+            since,
+            standing.target,
+            0,
+            now() + usageUnknownResetMs()
+          );
+        }
+        sync();
+      }
       if (candidate_deadline !== null && active_workspaces.size > 0) {
         const current = holds.find(live_target.target_id);
         if (current?.target.kind === 'usage_limit') {
@@ -1705,6 +1733,138 @@ export function createProviderHealth(deps) {
       return;
     }
     scheduleTarget(runner, generation, since, live_target, failures + 1);
+  }
+
+  /** @param {ProviderTargetLocation} source */
+  async function runAgyReviewProbe(source) {
+    const { target } = source;
+    if (target.account === null) {
+      return;
+    }
+    const workspaces = [...active_workspaces];
+    /** @param {string} key */
+    const held = (key) =>
+      Boolean(
+        holds.findBy({
+          runner: 'agy',
+          account: key,
+          kind: 'usage_limit',
+          model: target.model
+        })
+      );
+    const busy = () => {
+      for (const [workspace] of workspaces) {
+        const queue = deps.store.snapshot(workspace);
+        if (
+          Object.values(queue.attempts).some(
+            (attempt) =>
+              attempt.cause_detail?.agy_review?.state === 'reserved' ||
+              (attempt.status === 'running' &&
+                (attempt.runner === 'agy' ||
+                  queue.attempts[attempt.resumed_from]?.cause_detail?.agy_review
+                    ?.state === 'consuming' ||
+                  attempt.delegation_sessions.some(
+                    (
+                      /** @type {import('./queue-store.js').DelegationSession} */ session
+                    ) =>
+                      session.status === 'running' &&
+                      session.forwarded?.runtime === 'agy'
+                  )))
+          )
+        ) {
+          return true;
+        }
+      }
+      return !deps.probeAgyReview && registeredBalanceOccupancy('agy').busy;
+    };
+    const alternate = workspaces.some(([workspace]) =>
+      deps.store
+        .agyReviewMembers(workspace, source)
+        .some((/** @type {string} */ id) => {
+          const review =
+            deps.store.snapshot(workspace).attempts[id]?.cause_detail
+              ?.agy_review;
+          return review?.input && review.session_id && !review.reason;
+        })
+    );
+    try {
+      const outcome = await (
+        deps.probeAgyReview ?? agyActiveAccount.probeReview
+      )({ ...target, account: target.account }, { busy, held, alternate });
+      if (
+        outcome.state === 'waiting' ||
+        (outcome.state === 'ready' && busy())
+      ) {
+        return;
+      }
+      const account = outcome.state === 'ready' ? outcome.account : null;
+      const partial = account !== null && account !== target.account;
+      const reason =
+        outcome.state === 'absent'
+          ? 'slot_removed_or_reregistered'
+          : outcome.state === 'ambiguous'
+            ? 'slot_ambiguous'
+            : undefined;
+      /** @type {string[]} */
+      const settled = [];
+      for (const [workspace, attachment] of workspaces) {
+        if (active_workspaces.get(workspace) !== attachment) {
+          continue;
+        }
+        for (const attempt_id of deps.store.agyReviewMembers(
+          workspace,
+          source
+        )) {
+          const review =
+            deps.store.snapshot(workspace).attempts[attempt_id]?.cause_detail
+              ?.agy_review;
+          if (
+            partial &&
+            (!review?.input || !review.session_id || review.reason)
+          ) {
+            continue;
+          }
+          const result = deps.store.settleAgyReviewMember(workspace, {
+            attempt_id,
+            source,
+            account,
+            reason
+          });
+          if (result.ok) {
+            settled.push(workspace);
+            if (partial) {
+              break;
+            }
+          }
+        }
+        if (partial && settled.length > 0) {
+          break;
+        }
+      }
+      if (!partial && outcome.state !== 'ambiguous') {
+        // Queue writes come first. A crash can leave a probeable target, but
+        // it cannot erase the distinction between a recovery and slot removal.
+        const unsettled = [...active_workspaces.keys()].some(
+          (workspace) =>
+            deps.store.agyReviewMembers(workspace, source).length > 0
+        );
+        if (!unsettled) {
+          await releaseTarget(
+            'agy',
+            source.generation,
+            source.since,
+            target,
+            account === null ? 'account_absent' : 'recovered'
+          );
+          return;
+        }
+      }
+      for (const workspace of new Set(settled)) {
+        await hooksFor(workspace).onPending?.(workspace);
+      }
+    } catch (err) {
+      log('agy review probe failed: %o', err);
+    }
   }
 
   /**
