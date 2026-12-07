@@ -5,6 +5,21 @@ import { providerTargetScope } from './provider-holds.js';
 export const EARLY_PROVIDER_WAIT = 'early_provider_wait';
 export const HUB_ACCOUNT_HANDOFF = 'hub_account_handoff';
 
+/** @param {unknown} detail */
+export function isProviderUsageLimitDetail(detail) {
+  return detail === 'usage_limit' || detail === EARLY_PROVIDER_WAIT;
+}
+
+/** @param {unknown} cause */
+export function isProviderUsageLimitCause(cause) {
+  const prefix = 'provider_outage:';
+  return (
+    typeof cause === 'string' &&
+    cause.startsWith(prefix) &&
+    isProviderUsageLimitDetail(cause.slice(prefix.length))
+  );
+}
+
 /**
  * @typedef {NonNullable<ReturnType<typeof import('./runner/provider-outage.js').hubProviderLimit>>} HubProviderLimit
  * @typedef {{ kind: 'provider', limit: HubProviderLimit|null, account: string|null }} ProviderContinuation

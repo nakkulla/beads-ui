@@ -188,6 +188,14 @@ describe('failureText', () => {
     );
   });
 
+  test('labels an early wait as a usage hold without a reset clock', () => {
+    const cause = 'provider_outage:early_provider_wait';
+
+    const label = failureText(cause, { resets_at: null });
+
+    expect(label).toBe('계정 사용 한도로 보류');
+  });
+
   test.each([
     ['session_hard_stop:failure', '세션이 실패를 보고하고 종료'],
     ['session_hard_stop:environment', '세션이 환경 오류를 보고하고 종료'],

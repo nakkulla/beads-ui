@@ -81,7 +81,7 @@ import {
   applyCandidateSort,
   normalizeCandidateSort
 } from './candidate-sort.js';
-import { recoveryWaitSentence } from './failure-labels.js';
+import { EARLY_PROVIDER_WAIT, recoveryWaitSentence } from './failure-labels.js';
 import {
   autoSwitchText,
   providerHoldBadgeText,
@@ -1751,7 +1751,9 @@ function providerHoldProjection(attempt, input) {
       : autoResumeRefusalOf(attempt);
   return {
     kind:
-      target?.kind === 'usage_limit' || detail === 'usage_limit'
+      target?.kind === 'usage_limit' ||
+      detail === 'usage_limit' ||
+      detail === EARLY_PROVIDER_WAIT
         ? 'usage_limit'
         : 'outage',
     detail,

@@ -102,7 +102,9 @@ import {
   HUB_ACCOUNT_HANDOFF,
   automaticImplementationHub,
   canChooseClaudeHubAccount,
-  claudeHubHandoffAccounts
+  claudeHubHandoffAccounts,
+  isProviderUsageLimitCause,
+  isProviderUsageLimitDetail
 } from './claude-hub-continuation.js';
 import {
   codexAccountAuthFile,
@@ -2912,7 +2914,7 @@ export function createScheduler(deps) {
               ).targets.filter(
                 (target) =>
                   target.kind === 'usage_limit' &&
-                  target.detail === 'usage_limit' &&
+                  isProviderUsageLimitDetail(target.detail) &&
                   target.account !== null &&
                   target.auto_switch === 'none'
               );
@@ -2935,7 +2937,7 @@ export function createScheduler(deps) {
                   current.provider_hold_members?.[attempt_id]?.cross_runner !==
                     true &&
                   attempt?.status === 'paused' &&
-                  attempt.cause === 'provider_outage:usage_limit' &&
+                  isProviderUsageLimitCause(attempt.cause) &&
                   !attempt.withdrawn &&
                   typeof attempt.dismissed_at !== 'number' &&
                   !Object.values(current.attempts).some(
@@ -8473,8 +8475,7 @@ export function createScheduler(deps) {
       0,
       200
     );
-    const usage_limit =
-      outage.detail === 'usage_limit' || outage.detail === EARLY_PROVIDER_WAIT;
+    const usage_limit = isProviderUsageLimitDetail(outage.detail);
     const target_kind =
       usage_limit || outage.detail === 'access_disabled'
         ? 'usage_limit'
@@ -24912,9 +24913,7 @@ export function createScheduler(deps) {
           provider_auto_resume: true,
           provider_receipt_resume: true,
           resolve_provider_account:
-            !credential_recovery &&
-            !early_wait_recovery &&
-            pending.account === null,
+            !credential_recovery && pending.account === null,
           auto_resume_kind: resume_kind,
           auto_resume_origin:
             wait || pending.origin === 'live_preempt'
@@ -24937,8 +24936,8 @@ export function createScheduler(deps) {
         if (!prior) {
           result = { ok: false, reason: 'attempt_not_found' };
         } else if (
-          (credential_recovery || early_wait_recovery) &&
-          pending.account === null
+          pending.account === null &&
+          (credential_recovery || (early_wait_recovery && wait === null))
         ) {
           result = { ok: false, reason: 'prior_session_unavailable' };
         } else if (prior.status === 'waiting' && prior.cause_detail?.recovery) {

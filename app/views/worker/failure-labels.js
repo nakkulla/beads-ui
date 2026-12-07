@@ -26,6 +26,8 @@ import {
 } from '../../utils/failure-sentences.js';
 import { formatElapsed } from './lanes.js';
 
+export const EARLY_PROVIDER_WAIT = 'early_provider_wait';
+
 /**
  * @param {unknown} reason
  * @returns {string|null}
@@ -42,6 +44,7 @@ export function recoveryWaitSentence(reason) {
 /** Provider-hold detail → display sentence. */
 /** @type {Record<string, string>} */
 const PROVIDER_OUTAGE_SENTENCES = {
+  [EARLY_PROVIDER_WAIT]: '계정 사용 한도로 보류',
   overloaded_529: 'Claude API 과부하(529)로 보류',
   rate_limited_429: 'Claude API 요청 한도(429)로 보류'
 };

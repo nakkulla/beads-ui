@@ -47926,6 +47926,7 @@ describe('session lane (UI-lbm5)', () => {
       return {
         ...env,
         accounts,
+        config,
         head,
         worktree_path,
         append,
@@ -48072,6 +48073,85 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
+    test.each(['catalog recovery', 'enabling switching'])(
+      'switches a held early wait after %s',
+      async (trigger) => {
+        const env = await graceWindow(
+          trigger === 'catalog recovery' ? 'unavailable' : 'wait'
+        );
+        env.grace();
+        env.answer();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        const held = env.store.snapshot(WS);
+        expect(held.provider_hold.claude.targets).toMatchObject([
+          {
+            account: GRACE_SOURCE,
+            detail: 'early_provider_wait',
+            resets_at: null
+          }
+        ]);
+        expect(Object.values(held.attempts)).toHaveLength(1);
+
+        if (trigger === 'catalog recovery') {
+          env.accounts[1].windows[0].pct = 10;
+        } else {
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: held.revision,
+            runner: 'claude',
+            patch: { mode: 'switch' }
+          });
+        }
+        await env.scheduler.reevaluateProviderSwitches(WS);
+        await env.scheduler.reevaluateProviderSwitches(WS);
+
+        const queue = env.store.snapshot(WS);
+        expect(
+          Object.values(queue.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toMatchObject([
+          {
+            status: 'running',
+            claude_account: GRACE_TARGET,
+            auto_resume_kind: 'account_switch'
+          }
+        ]);
+        expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
+      }
+    );
+
+    test('follows the new pinned account while an early wait is held', async () => {
+      const env = await graceWindow('wait');
+      env.grace();
+      env.answer();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      env.config.S1.claude_account = GRACE_TARGET;
+      await env.scheduler.reevaluateProviderSwitches(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(
+        Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toMatchObject([
+        {
+          status: 'running',
+          claude_account: GRACE_TARGET,
+          auto_resume_kind: 'account_switch'
+        }
+      ]);
+      expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+        env.worktree_path
+      );
+    });
+
     test.each(['wait', 'unavailable', 'unknown'])(
       'retains the early wait under %s policy until account recovery',
       async (policy) => {
@@ -48096,10 +48176,24 @@ describe('session lane (UI-lbm5)', () => {
         ]);
         expect(Object.values(queue.attempts)).toHaveLength(1);
         if (policy === 'unknown') {
+          env.config.S1.claude_account = GRACE_TARGET;
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: queue.revision,
+            runner: 'claude',
+            patch: { mode: 'wait' }
+          });
+          await env.scheduler.reevaluateProviderSwitches(WS);
+          await env.scheduler.consumeProviderAutoResume(WS);
+
+          const observed = env.store.snapshot(WS);
+          expect(Object.values(observed.attempts)).toHaveLength(1);
+          expect(observed.provider_hold.claude.targets).toMatchObject([
+            { account: null, detail: 'early_provider_wait' }
+          ]);
           return;
         }
         env.accounts[0].windows[0].pct = 10;
-        recoverTarget(
+        const recovered = recoverTarget(
           env.store,
           WS,
           {
@@ -48113,11 +48207,24 @@ describe('session lane (UI-lbm5)', () => {
         );
         await env.scheduler.consumeProviderAutoResume(WS);
 
+        if (policy === 'wait') {
+          expect(recovered.pending).toMatchObject([
+            {
+              account: null,
+              origin: 'wait_release',
+              held_account: GRACE_SOURCE
+            }
+          ]);
+        }
+        const resumed = env.store.snapshot(WS);
         expect(
-          Object.values(env.store.snapshot(WS).attempts).filter(
+          Object.values(resumed.attempts).filter(
             (a) => a.resumed_from === env.attempt_id
           )
         ).toMatchObject([{ claude_account: GRACE_SOURCE, status: 'running' }]);
+        expect(resumed.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
       }
     );
 
@@ -48138,7 +48245,7 @@ describe('session lane (UI-lbm5)', () => {
       await env.scheduler.reconcileInteractiveSessions(WS);
       const hold = env.store.snapshot(WS).provider_hold.claude;
       expect(hold).toBeDefined();
-      recoverTarget(
+      const recovered = recoverTarget(
         env.store,
         WS,
         {
@@ -48152,6 +48259,9 @@ describe('session lane (UI-lbm5)', () => {
       );
       await env.scheduler.consumeProviderAutoResume(WS);
 
+      expect(recovered.pending).toMatchObject([
+        { account: null, origin: 'wait_release', held_account: GRACE_SOURCE }
+      ]);
       expect(
         Object.values(env.store.snapshot(WS).attempts).filter(
           (a) => a.resumed_from === env.attempt_id

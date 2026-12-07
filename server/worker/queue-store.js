@@ -1472,6 +1472,10 @@ import {
 import { debug } from '../logging.js';
 import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
+import {
+  isProviderUsageLimitCause,
+  isProviderUsageLimitDetail
+} from './claude-hub-continuation.js';
 import { normalizeCodexChildren } from './codex-children/normalize.js';
 import { observeCodexChildren } from './codex-children/reader.js';
 // The `needs_human` vocabulary is the KERNEL's (UI-5ym8 §7), so the store
@@ -8239,8 +8243,8 @@ export function createQueueStore(options = {}) {
 
   /**
    * Whether one attempt is a still-paused usage-limit leaf its hold may move
-   * on (the `switchHeldProviderAttempts` rule, UI-np4t §4.1): paused on
-   * `provider_outage:usage_limit`, neither withdrawn nor dismissed, no resumed
+   * on (the `switchHeldProviderAttempts` rule, UI-np4t §4.1): paused on an
+   * account limit hold, neither withdrawn nor dismissed, no resumed
    * child, no discard running, and no receipt pending unless `receipt_ok`
    * says the caller's own receipt is the one.
    *
@@ -8254,7 +8258,7 @@ export function createQueueStore(options = {}) {
     return Boolean(
       attempt &&
       attempt.status === 'paused' &&
-      attempt.cause === 'provider_outage:usage_limit' &&
+      isProviderUsageLimitCause(attempt.cause) &&
       !attempt.withdrawn &&
       typeof attempt.dismissed_at !== 'number' &&
       (receipt_ok ||
@@ -12534,7 +12538,7 @@ export function createQueueStore(options = {}) {
           (typeof input.target_id !== 'string' &&
             located.generation !== input.generation) ||
           located.target.kind !== 'usage_limit' ||
-          located.target.detail !== 'usage_limit' ||
+          !isProviderUsageLimitDetail(located.target.detail) ||
           located.target.model !== input.model ||
           located.target.account !== input.account ||
           policy?.mode !== 'switch' ||
