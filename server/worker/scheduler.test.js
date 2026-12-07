@@ -2350,7 +2350,20 @@ function setup(opts) {
     readLastAssistantMessage: /** @type {any} */ (opts)
       .readLastAssistantMessage,
     acquireClaudeLaunch: async () => () => {},
-    accountCatalog: opts.accountCatalog,
+    accountCatalog: {
+      activeClaude: async () => ({
+        ok: true,
+        account: {
+          key: 'active@example.com',
+          email: 'active@example.com'
+        }
+      }),
+      resolveClaude: async (/** @type {string} */ email) => ({
+        ok: true,
+        account: { key: email, email }
+      }),
+      ...opts.accountCatalog
+    },
     // Absent by default: no recent Claude switch, so an accountless attempt's
     // error settles on the active account.
     recentClaudeSwitch: /** @type {any} */ (opts).recentClaudeSwitch,
@@ -2362,7 +2375,7 @@ function setup(opts) {
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
     kvGet: opts.kvGet,
-    resolveCswapPath: opts.resolveCswapPath,
+    resolveCswapPath: opts.resolveCswapPath || (() => '/bin/cswap'),
     prepareCodexAccountHome: opts.prepareCodexAccountHome,
     prepareCodexGuardHome:
       /** @type {any} */ (opts).prepareCodexGuardHome ||
@@ -10961,6 +10974,7 @@ describe('scheduler route change refusal', () => {
         runner: 'claude',
         model: 'opus',
         effort: 'high',
+        claude_account: 'active@example.com',
         session_id: 'sid-route',
         quickfix_lane: true,
         cause: 'quickfix_landing_failed:delivery_unproven:push_log_absent',
@@ -12056,6 +12070,7 @@ describe('scheduler provider hold and recovery', () => {
       ...accounts,
       accountCatalog: {
         ...accounts.accountCatalog,
+        activeClaude: async () => ({ ok: true, account: rows[0] }),
         listClaude: list,
         listCodex: list
       }
@@ -12377,10 +12392,16 @@ describe('scheduler provider hold and recovery', () => {
       config: { B1: {} },
       slots: 1,
       accountCatalog: {
-        activeClaude: vi.fn(async () => ({
-          ok: false,
-          reason: 'claude_account_list_unavailable'
-        })),
+        activeClaude: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            account: { email: 'legacy@example.com' }
+          })
+          .mockImplementation(async () => ({
+            ok: false,
+            reason: 'claude_account_list_unavailable'
+          })),
         listClaude
       }
     });
@@ -12388,6 +12409,10 @@ describe('scheduler provider hold and recovery', () => {
     seedQueue(env.store, ['B1']);
     await env.scheduler.tick(WS);
 
+    env.store.updateAttempt(WS, {
+      attempt_id: 'B1-1000-1',
+      patch: { claude_account: null }
+    });
     listClaude.mockClear();
     env.runner.finish('B1', {
       success: false,
@@ -13523,7 +13548,7 @@ describe('scheduler provider hold and recovery', () => {
       );
       expect(child).toMatchObject({
         runner: 'claude',
-        claude_account: 'current@example.com',
+        claude_account: 'hot@example.com',
         codex_account: null,
         auto_resume_kind: 'provider_outage'
       });
@@ -14404,6 +14429,7 @@ describe('scheduler provider hold and recovery', () => {
       session_id: 'session-1',
       base_oid: 'base-B1',
       target_base: 'main',
+      claude_account: 'held@example.com',
       exec_values: resumableExecValues()
     });
     const held = registerProviderHold(
@@ -14475,6 +14501,59 @@ describe('scheduler provider hold and recovery', () => {
     });
     expect(env.store.snapshot(WS).provider_hold).toEqual({});
   });
+
+  test.each(['original@example.com', null])(
+    'does not borrow the new active login after an accountless provider hold (%s)',
+    async (claude_account) => {
+      const deps = accountDeps();
+      const email = 'new-active@example.com';
+      deps.accountCatalog.activeClaude = vi.fn(async () => ({
+        ok: true,
+        account: { key: email, email }
+      }));
+      const env = setup({ config: { B1: {} }, ...deps });
+      seedProviderAttempt(env.store, 'held-1', 'B1', {
+        effort: 'high',
+        speed: 'default',
+        session_id: 'session-1',
+        base_oid: 'base-B1',
+        target_base: 'main',
+        claude_account,
+        account_sources: { claude: 'active_login', codex: null },
+        exec_values: resumableExecValues()
+      });
+      const held = registerProviderHold(env.store, 'held-1', 'outage', null);
+      recoverTarget(env.store, WS, {
+        runner: 'claude',
+        generation: held.generation,
+        kind: 'outage',
+        model: 'opus',
+        account: null
+      });
+
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      const queue = env.store.snapshot(WS);
+      const child = Object.values(queue.attempts).find(
+        (attempt) => attempt.resumed_from === 'held-1'
+      );
+      if (claude_account) {
+        expect(child).toMatchObject({
+          claude_account,
+          account_sources: { claude: 'active_login' }
+        });
+        expect(env.runner.settingsFor('B1').resume_session_id).toBe(
+          'session-1'
+        );
+      } else {
+        expect(child).toBeUndefined();
+        expect(queue.attempts['held-1']).toMatchObject({
+          auto_resume_refused: 'prior_claude_account_unrecorded'
+        });
+      }
+      expect(deps.accountCatalog.activeClaude).not.toHaveBeenCalled();
+    }
+  );
 
   test('refuses provider auto resume for a conversation-stop recovery wait', async () => {
     const env = setup({ config: { B1: {} }, slots: 1 });
@@ -16293,8 +16372,8 @@ describe('scheduler provider hold and recovery', () => {
 
     const attempt = env.store.snapshot(WS).attempts['B1-1000-1'];
     expect(attempt).toMatchObject({
-      claude_account: null,
-      account_sources: { claude: null, codex: null }
+      claude_account: 'hot@example.com',
+      account_sources: { claude: 'active_login', codex: null }
     });
     expect(attempt.account_switched_from ?? null).toBeNull();
   });
@@ -16319,8 +16398,8 @@ describe('scheduler provider hold and recovery', () => {
 
     const attempt = env.store.snapshot(WS).attempts['B1-1000-1'];
     expect(attempt).toMatchObject({
-      claude_account: null,
-      account_sources: { claude: null, codex: null }
+      claude_account: 'hot@example.com',
+      account_sources: { claude: 'active_login', codex: null }
     });
     expect(attempt.account_switched_from ?? null).toBeNull();
   });
@@ -16391,8 +16470,8 @@ describe('scheduler provider hold and recovery', () => {
     await env.scheduler.tick(WS);
 
     expect(env.store.snapshot(WS).attempts['B1-1000-1']).toMatchObject({
-      claude_account: null,
-      account_sources: { claude: null, codex: null }
+      claude_account: 'hot@example.com',
+      account_sources: { claude: 'active_login', codex: null }
     });
   });
 
@@ -16418,6 +16497,7 @@ describe('scheduler provider hold and recovery', () => {
       session_id: 'session-1',
       base_oid: 'base-B1',
       target_base: 'main',
+      claude_account: 'held@example.com',
       exec_values
     });
     const held = registerProviderHold(
@@ -17056,8 +17136,8 @@ describe('scheduler provider hold and recovery', () => {
 
       const child = childOfHeld(env);
       expect(child).toMatchObject({
-        claude_account: null,
-        account_sources: { claude: null, codex: null },
+        claude_account: UNIST,
+        account_sources: { claude: 'active_login', codex: null },
         auto_resume_kind: 'account_switch'
       });
       expect(child?.account_switched_from ?? null).toBeNull();
@@ -17259,7 +17339,7 @@ describe('scheduler provider hold and recovery', () => {
       expect(outcome.refusals).toEqual([]);
       expect(childOfHeld(env)).toMatchObject({
         continuation_choice: 'prior_attempt',
-        claude_account: null,
+        claude_account: HANMAIL,
         auto_resume_kind: 'provider_outage'
       });
     });
@@ -19446,7 +19526,15 @@ describe('scheduler dispatch through the REAL createRunner (spawn-literal wiring
     seedQueue(env.store, ['S1']);
     await env.scheduler.tick(WS);
     expect(spawn_impl.captured.calls.length).toBe(1);
-    expect(spawn_impl.captured.calls[0].command).toBe('claude');
+    const call = spawn_impl.captured.calls[0];
+    expect(call.command).toBe('/bin/cswap');
+    expect(call.args.slice(0, 5)).toEqual([
+      'run',
+      'active@example.com',
+      '--share-history',
+      '--',
+      '-p'
+    ]);
     await flush();
   });
 
@@ -20859,7 +20947,61 @@ describe('scheduler Codex hook-load judgment (UI-zoig §3.4)', () => {
   });
 });
 
+const CLAUDE_REFUSAL_STREAM = fs.readFileSync(
+  new URL('./__fixtures__/claude-stored-login-refused.jsonl', import.meta.url),
+  'utf8'
+);
+
 describe('scheduler launch account pins', () => {
+  test('records and notifies a headless login refusal without holding the account', async () => {
+    const notify = { accountRefused: vi.fn() };
+    const group = vi
+      .spyOn(processController, 'processGroupAlive')
+      .mockReturnValue(false);
+    onTestFinished(() => group.mockRestore());
+    const env = setup({ config: { B1: {} }, notify });
+    seedQueue(env.store, ['B1']);
+    await env.scheduler.tick(WS);
+    env.runner.eventsFor('B1').emit('session_id', 'headless-session');
+
+    env.runner.finish('B1', {
+      success: false,
+      reason: 'is_error',
+      raw: CLAUDE_REFUSAL_STREAM.trimEnd()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+    });
+    await flush();
+
+    const queue = env.store.snapshot(WS);
+    expect(queue.attempts['B1-1000-1']).toMatchObject({
+      cause: 'stored_login_refused',
+      cause_detail: { at: 1000 }
+    });
+    expect(queue.provider_hold).toEqual({});
+    expect(notify.accountRefused).toHaveBeenCalledTimes(1);
+  });
+  test('pins an unconfigured Claude worker to the active launch account', async () => {
+    const deps = accountDeps();
+    const email = 'active-at-launch@example.com';
+    deps.accountCatalog.activeClaude = vi.fn(async () => ({
+      ok: true,
+      account: { key: email, email }
+    }));
+    const env = setup({ config: { B1: {} }, ...deps });
+    seedQueue(env.store, ['B1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor('B1')).toMatchObject({
+      claude_account: email,
+      cswap_path: '/opt/bin/cswap'
+    });
+    expect(env.store.snapshot(WS).attempts['B1-1000-1']).toMatchObject({
+      claude_account: email,
+      account_sources: { claude: 'active_login' }
+    });
+  });
   test.each([null, 'codex-key'])(
     'delivers a private guard HOME to Codex (account=%s)',
     async (account) => {
@@ -21095,7 +21237,7 @@ describe('scheduler workspace account defaults (UI-d3cb §5)', () => {
     });
   });
 
-  test('injects no account env when neither layer names one', async () => {
+  test('selects the active Claude account when neither layer names one', async () => {
     const deps = accountDeps();
     const env = setup({
       config: { B1: {} },
@@ -21109,9 +21251,11 @@ describe('scheduler workspace account defaults (UI-d3cb §5)', () => {
 
     expect(deps.accountCatalog.resolveClaude).not.toHaveBeenCalled();
     expect(deps.accountCatalog.resolveCodex).not.toHaveBeenCalled();
-    expect(env.runner.settingsFor('B1')).not.toHaveProperty('claude_account');
+    expect(env.runner.settingsFor('B1').claude_account).toBe(
+      'active@example.com'
+    );
     expect(env.store.snapshot(WS).attempts['B1-1000-1']).toMatchObject({
-      claude_account: null,
+      claude_account: 'active@example.com',
       codex_account: null
     });
   });
@@ -21235,11 +21379,47 @@ describe('scheduler resume (spec §1)', () => {
       model: 'opus',
       effort: 'high',
       session_id: 'sid-abc',
+      claude_account: 'prior@example.com',
+      account_sources: { claude: 'active_login', codex: null },
       workflow_mode_prior: null,
       cause: 'verify_failed:base_not_ancestor',
       ...over
     };
   }
+
+  test('resumes a Claude session on its recorded launch account after the login changed', async () => {
+    const env = setup({
+      config: { B1: {} },
+      slots: 1,
+      resolveSessionFile: () => ({ locality: 'local', file: '/transcript' })
+    });
+    seedAttempt(env.store, 'r1', resumablePrior());
+
+    const result = await env.scheduler.resume(WS, 'r1');
+
+    expect(result.ok).toBe(true);
+    expect(env.runner.settingsFor('B1')).toMatchObject({
+      resume_session_id: 'sid-abc',
+      claude_account: 'prior@example.com'
+    });
+  });
+
+  test('holds a legacy Claude session resume when its original account is unknown', async () => {
+    const env = setup({ config: { B1: {} }, slots: 1 });
+    seedAttempt(
+      env.store,
+      'r1',
+      resumablePrior({ claude_account: null, account_sources: null })
+    );
+
+    const result = await env.scheduler.resume(WS, 'r1');
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'prior_claude_account_unrecorded'
+    });
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
 
   /**
    * @param {() => void} [onBranchTip]
@@ -22514,7 +22694,7 @@ describe('scheduler resume (spec §1)', () => {
     expect(substitute).toBeUndefined();
   });
 
-  test('applies current snapshot pins on a prior_session relaunch', async () => {
+  test('keeps the original Claude account and applies the current Codex pin on prior_session', async () => {
     const deps = accountDeps();
     const env = setup({
       config: {
@@ -22541,13 +22721,13 @@ describe('scheduler resume (spec §1)', () => {
     expect(result.ok).toBe(true);
     expect(env.runner.settingsFor('B1')).toMatchObject({
       resume_session_id: 'sid-abc',
-      claude_account: 'current@example.com',
+      claude_account: 'prior@example.com',
       env: { CODEX_HOME: '/state/codex-homes/current-codex' }
     });
     expect(
       env.store.snapshot(WS).attempts[String(result.attempt_id)]
     ).toMatchObject({
-      claude_account: 'current@example.com',
+      claude_account: 'prior@example.com',
       codex_account: 'current-codex'
     });
   });
@@ -22609,7 +22789,10 @@ describe('scheduler resume (spec §1)', () => {
     seedAttempt(
       env.store,
       'account-pinned',
-      resumablePrior({ base_drift: { skipped: 'test' } })
+      resumablePrior({
+        claude_account: 'pinned@example.com',
+        base_drift: { skipped: 'test' }
+      })
     );
 
     const result = await env.scheduler.resume(WS, 'account-pinned', {
@@ -26307,6 +26490,7 @@ describe('scheduler REVISE disposition dispatch (UI-hs11 §3.3)', () => {
         runner: 'claude',
         model: 'opus',
         speed: 'fast',
+        claude_account: 'active@example.com',
         session_id: 'sid-park',
         workflow_mode_prior: null,
         finished_at: 50,
@@ -26540,6 +26724,7 @@ describe('scheduler REVISE disposition completion (UI-hs11 §3.3)', () => {
         spec_review_stale: true,
         repo: '/repo',
         target_base: 'main',
+        claude_account: 'active@example.com',
         session_id: 'sid-park',
         workflow_mode_prior: null,
         finished_at: 50
@@ -26590,7 +26775,7 @@ describe('scheduler REVISE disposition completion (UI-hs11 §3.3)', () => {
       generation: held.generation,
       kind: 'outage',
       model: 'opus',
-      account: null
+      account: held.targets[0].account
     });
     await env.scheduler.consumeProviderAutoResume(WS);
 
@@ -31512,6 +31697,90 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
     return setup({ config, probePid: () => probe, ...extra });
   }
 
+  test('recovers a persisted headless login refusal once after restart', async () => {
+    const source = 'source@example.com';
+    const target = 'target@example.com';
+    const accounts = [source, target].map((email) => ({
+      email,
+      key: email,
+      status: 'ok',
+      windows: [{ key: '5h', pct: email === source ? 100 : 10 }]
+    }));
+    const group = vi
+      .spyOn(processController, 'processGroupAlive')
+      .mockReturnValue(false);
+    onTestFinished(() => group.mockRestore());
+    const log_path = beadSessionLogPath(WS, 'UI-1', 'att-1');
+    fs.mkdirSync(path.dirname(log_path), { recursive: true });
+    fs.writeFileSync(
+      log_path,
+      CLAUDE_REFUSAL_STREAM.split('\n').slice(0, 2).join('\n') + '\n'
+    );
+    const store = makeQueueStore();
+    seedDetachedAttempt(store, {
+      transport: 'headless',
+      runner: 'claude',
+      model: 'opus',
+      effort: 'high',
+      speed: 'default',
+      exec_values: {
+        ...Object.fromEntries(EXEC_SETTING_KEYS.map((key) => [key, null])),
+        orchestration_model: 'opus',
+        orchestration_effort: 'high'
+      },
+      claude_account: source,
+      session_id: 'headless-session',
+      process_identity: { pid: 4242, pgid: 4242, started_at: 1000 },
+      base_oid: 'base-UI-1',
+      target_base: 'main',
+      log_path
+    });
+    store.setProviderLimitPolicy(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      runner: 'claude',
+      patch: { mode: 'switch', accounts: [source, target] }
+    });
+    const accountRefused = vi.fn(() => {
+      expect(store.snapshot(WS).attempts['att-1']).toMatchObject({
+        status: 'paused',
+        cause: 'stored_login_refused',
+        cause_detail: { at: 2000 }
+      });
+    });
+    const env = reconcileEnv(
+      { alive: false, started_at: null },
+      { 'UI-1': {} },
+      {
+        store: createQueueStore(),
+        now: () => 2000,
+        sessionLog: createSessionLog(),
+        notify: { accountRefused },
+        accountCatalog: { listClaude: async () => ({ ok: true, accounts }) }
+      }
+    );
+
+    await env.scheduler.reconcile(WS);
+    await env.scheduler.reconcile(WS);
+
+    const queue = env.store.snapshot(WS);
+    expect(queue.attempts['att-1']).toMatchObject({
+      status: 'paused',
+      cause: 'stored_login_refused',
+      cause_detail: { at: 2000 },
+      resume_refused: null,
+      worker_claim: null
+    });
+    expect(accountRefused).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'switched' })
+    );
+    expect(
+      Object.values(queue.attempts).filter(
+        (attempt) => attempt.resumed_from === 'att-1'
+      )
+    ).toMatchObject([{ claude_account: target, continuation_mode: 'fresh' }]);
+    expect(env.runner.settingsFor('UI-1').resume_session_id).toBeUndefined();
+  });
+
   test('leaves a live attempt whose PID start time matches untouched', async () => {
     const env = reconcileEnv({ alive: true, started_at: 1000 });
     seedDetachedAttempt(env.store);
@@ -33081,6 +33350,7 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
       runner: 'claude',
       model: 'opus',
       effort: 'high',
+      claude_account: 'active@example.com',
       session_id: 'sid-abc',
       workflow_mode_prior: null,
       cause: 'verify_failed:pr_missing',
@@ -34168,6 +34438,7 @@ describe('scheduler lane launch reservation releases (UI-nrut phase 1 → UI-04v
         repo: '/repo',
         target_base: 'main',
         runner: 'claude',
+        claude_account: 'active@example.com',
         session_id: 'resume-session'
       }
     });
@@ -34201,6 +34472,7 @@ describe('scheduler lane launch reservation releases (UI-nrut phase 1 → UI-04v
         repo: '/repo',
         target_base: 'main',
         runner: 'claude',
+        claude_account: 'active@example.com',
         session_id: 'revise-session',
         spec_review_stale: true
       }
@@ -36351,6 +36623,7 @@ describe('worker/scheduler post-hoc base invariant (UI-8mvc §3, UI-1xcd §4)', 
         target_base: 'main',
         base_oid: 'base-B1',
         runner: 'claude',
+        claude_account: 'active@example.com',
         session_id: 'sid-park',
         workflow_mode_prior: null
       }
@@ -36649,6 +36922,7 @@ describe('scheduler prompt recording (UI-rxp3 §3)', () => {
       runner: 'claude',
       model: 'opus',
       effort: 'high',
+      claude_account: 'active@example.com',
       session_id: 'sid-abc',
       workflow_mode_prior: null,
       ...over
@@ -37770,6 +38044,7 @@ describe('스케줄러 직렬 레인 뮤텍스 (UI-04vo seam B)', () => {
         repo: '/repo',
         target_base: 'main',
         runner: 'claude',
+        claude_account: 'active@example.com',
         session_id: 'session-lane',
         serial_lane_id: 's2'
       }
@@ -37971,6 +38246,7 @@ describe('스케줄러 레인 상속 (UI-blx2 §3.5)', () => {
         runner: 'claude',
         model: 'opus',
         effort: 'high',
+        claude_account: 'active@example.com',
         session_id: 'sid-f1'
       }
     });
@@ -43064,6 +43340,7 @@ describe('worker 하네스 축소 (2026-09-09 spec D1·D2·D3·D5b)', () => {
           runner: 'claude',
           model: 'opus',
           effort: 'high',
+          claude_account: 'active@example.com',
           session_id: 'sid-abc',
           workflow_mode_prior: null,
           cause: 'session_failed:is_error'
@@ -43380,6 +43657,7 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       runner: 'claude',
       model: 'opus',
       effort: 'high',
+      claude_account: 'active@example.com',
       session_id: 'session-1',
       quickfix_lane: true,
       finished_at: 900,
@@ -44233,6 +44511,7 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
         status: 'paused',
         cause: 'provider_outage:usage_limit',
         session_id: 'sid-conversation',
+        claude_account: 'hot@example.com',
         effort: 'high',
         exec_values: {
           ...Object.fromEntries(EXEC_SETTING_KEYS.map((key) => [key, null])),
@@ -45481,6 +45760,7 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
       });
       seedAttempt(env.store, 'kept', 'B1', {
         status: 'paused',
+        claude_account: 'active@example.com',
         session_id: 'sid-kept',
         head_oid: 'a'.repeat(40),
         base_oid: 'b'.repeat(40),
@@ -45605,6 +45885,7 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
         const env = withdrawEnv();
         seedAttempt(env.store, 'kept', 'B1', {
           status: 'paused',
+          claude_account: 'active@example.com',
           session_id: 'sid-kept'
         });
         await env.scheduler.withdraw(WS, 'kept');
@@ -47744,6 +48025,64 @@ describe('session lane (UI-lbm5)', () => {
       exec_override: { claude_account: GRACE_TARGET }
     };
 
+    test('keeps the active login selected before an automatic hub window opens', async () => {
+      let email = GRACE_SOURCE;
+      const activeClaude = vi.fn(async () => ({
+        ok: true,
+        account: { key: email, email }
+      }));
+      const env = await automaticWindow({
+        config: { S1: { model: 'opus' } },
+        extra: { accountCatalog: { activeClaude } }
+      });
+
+      email = GRACE_TARGET;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(activeClaude).toHaveBeenCalledExactlyOnceWith({ fresh: true });
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+      expect(env.launchInput().wrapper).toEqual({
+        executable: '/bin/cswap',
+        args: []
+      });
+      expect(env.launchInput().commandArgs.slice(0, 4)).toEqual([
+        'run',
+        GRACE_SOURCE,
+        '--share-history',
+        '--'
+      ]);
+      expect(env.store.snapshot(WS).attempts[env.attempt_id]).toMatchObject({
+        claude_account: GRACE_SOURCE,
+        account_sources: { claude: 'active_login' }
+      });
+    });
+
+    test('holds an automatic hub launch when the active login cannot be identified', async () => {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const env = laneEnv({
+        config: { S1: {} },
+        extra: {
+          accountCatalog: {
+            activeClaude: async () => ({
+              ok: false,
+              reason: 'claude_active_account_unavailable'
+            })
+          }
+        }
+      });
+      seedQueue(env.store, ['S1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(Object.values(env.store.snapshot(WS).attempts)).toMatchObject([
+        { cause: 'claude_active_account_unavailable', claude_account: null }
+      ]);
+    });
+
     /** @param {string} [policy] */
     async function graceWindow(policy = 'switch') {
       const group = vi
@@ -47906,7 +48245,11 @@ describe('session lane (UI-lbm5)', () => {
       /** @param {boolean} [released] */
       function exit(released = true) {
         const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
-        writeHubRecord(env.dir, 'exit.json', { ...owner, code: 0 });
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          code: 0,
+          at: env.clock.at
+        });
         if (released) {
           env.panes.rows = [];
           writeHubRecord(env.dir, 'released.json', owner);
@@ -47979,6 +48322,254 @@ describe('session lane (UI-lbm5)', () => {
         cwd: env.worktree_path
       });
       expect(env.worktree.add).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ['switch', true, null],
+      ['wait', false, 'automatic_switch_disabled'],
+      ['unavailable', false, 'claude_account_unavailable']
+    ])(
+      'recovers a structured login refusal under the %s policy',
+      async (policy, switched, waiting_reason) => {
+        const env = await graceWindow(policy);
+        env.append({
+          type: 'assistant',
+          timestamp: '2026-12-07T14:51:53.695Z',
+          isApiErrorMessage: true,
+          apiError: 'stored_login_refused',
+          message: { role: 'assistant', content: 'Local test refusal' }
+        });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).not.toBeNull();
+        env.exit();
+        const restarted = env.restart();
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+        const queue = restarted.store.snapshot(WS);
+        expect(queue.provider_hold).toEqual({});
+        expect(queue.attempts[env.attempt_id]).toMatchObject({
+          status: 'paused',
+          cause: 'stored_login_refused',
+          claude_account: GRACE_SOURCE
+        });
+        const children = Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        );
+        expect(children).toHaveLength(switched ? 1 : 0);
+        if (switched) {
+          expect(children[0]).toMatchObject({
+            claude_account: GRACE_TARGET,
+            continuation_mode: 'fresh'
+          });
+          expect(children[0].session_id).not.toBe('claude-thread');
+          expect(restarted.launchInput().cwd).toBe(env.worktree_path);
+        }
+        expect(
+          restarted.pushes.filter(([event]) => event === 'accountRefused')
+        ).toEqual([
+          [
+            'accountRefused',
+            expect.objectContaining({
+              bead_id: 'S1',
+              outcome: waiting_reason ?? 'switched'
+            })
+          ]
+        ]);
+      }
+    );
+
+    test('leaves an existing unpinned Worker and its refusal untouched on restart', async () => {
+      const env = await graceWindow();
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: {
+          claude_account: null,
+          account_sources: { claude: null, codex: null }
+        }
+      });
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'stored_login_refused',
+        message: { role: 'assistant', content: 'refused' }
+      });
+      const restarted = env.restart();
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(restarted.store.snapshot(WS).attempts[env.attempt_id].status).toBe(
+        'running'
+      );
+      expect(
+        restarted.pushes.filter(([event]) => event === 'accountRefused')
+      ).toEqual([]);
+    });
+
+    test('waits for the refused attempt to release its worktree before handing it off', async () => {
+      const env = await graceWindow();
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'stored_login_refused',
+        message: { role: 'assistant', content: 'refused' }
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.panes.ok = false;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.panes.ok = true;
+      env.exit(false);
+
+      const restarted = env.restart();
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'release.json', env.attempt_id)
+      ).not.toBeNull();
+      expect(Object.values(restarted.store.snapshot(WS).attempts)).toHaveLength(
+        1
+      );
+      expect(
+        [...env.pushes, ...restarted.pushes].filter(
+          ([event]) => event === 'accountRefused'
+        )
+      ).toEqual([]);
+      env.exit();
+      restarted.panes.rows = [];
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      const next = Object.values(restarted.store.snapshot(WS).attempts).filter(
+        (attempt) => attempt.resumed_from === env.attempt_id
+      );
+      expect(next).toHaveLength(1);
+      expect(next[0].continuation_mode).toBe('fresh');
+      expect(
+        restarted.store.snapshot(WS).attempts[env.attempt_id]
+      ).toMatchObject({ status: 'paused', cause: 'stored_login_refused' });
+      expect(
+        restarted.pushes.filter(([event]) => event === 'accountRefused')
+      ).toEqual([
+        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
+      ]);
+    });
+
+    test('records a prolonged worktree wait and sends the switch outcome after restart', async () => {
+      const env = await graceWindow();
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'stored_login_refused'
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit(false);
+      /** @type {(string|null)[]} */
+      const observed = [];
+      const update = env.store.updateAttempt.bind(env.store);
+      vi.spyOn(env.store, 'updateAttempt').mockImplementation(
+        (workspace, input) => {
+          if (input.patch.claude_refusal_wait_notified) {
+            observed.push(
+              env.store.snapshot(workspace).attempts[env.attempt_id].cause
+            );
+          }
+          return update(workspace, input);
+        }
+      );
+      env.clock.at += 10_001;
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const restarted = env.restart();
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      restarted.panes.rows = [];
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(observed).toEqual(['stored_login_refused']);
+      expect(
+        [...env.pushes, ...restarted.pushes].filter(
+          ([event]) => event === 'accountRefused'
+        )
+      ).toEqual([
+        [
+          'accountRefused',
+          expect.objectContaining({ outcome: 'worktree_still_owned' })
+        ],
+        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
+      ]);
+    });
+
+    test('retries a refusal handoff when the final pane lookup fails before spawn', async () => {
+      const env = await graceWindow();
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'stored_login_refused'
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      const list = env.launcher.listPanesExtended.getMockImplementation();
+      let refused = false;
+      env.launcher.listPanesExtended.mockImplementation(async (marker) => {
+        if (
+          !refused &&
+          marker === SESSION_LANE_PANE_MARKER &&
+          Object.values(env.store.snapshot(WS).attempts).some(
+            (attempt) => attempt.resumed_from === env.attempt_id
+          )
+        ) {
+          refused = true;
+          return { ok: false, error: 'listing unavailable' };
+        }
+        return list?.(marker) ?? { ok: true, rows: [] };
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(refused).toBe(true);
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+      expect(
+        env.pushes.filter(([event]) => event === 'accountRefused')
+      ).toEqual([]);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+      expect(
+        env.pushes.filter(([event]) => event === 'accountRefused')
+      ).toEqual([
+        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
+      ]);
+    });
+
+    test.each([
+      'another session',
+      'sidechain',
+      'later activity',
+      'quoted text'
+    ])('ignores a refusal from %s', async (scenario) => {
+      const env = await graceWindow();
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: scenario !== 'quoted text',
+        apiError:
+          scenario === 'quoted text' ? undefined : 'stored_login_refused',
+        isSidechain: scenario === 'sidechain',
+        ...(scenario === 'another session' ? { sessionId: 'other' } : {}),
+        message: { role: 'assistant', content: 'stored_login_refused' }
+      });
+      if (scenario === 'later activity') {
+        env.answer('작업을 재개했습니다.');
+      }
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
     });
 
     test.each([
@@ -48156,6 +48747,12 @@ describe('session lane (UI-lbm5)', () => {
       'retains the early wait under %s policy until account recovery',
       async (policy) => {
         const env = await graceWindow(policy);
+        if (policy === 'unknown') {
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { claude_account: null }
+          });
+        }
         env.grace();
         env.answer();
 
@@ -51250,6 +51847,13 @@ describe('settling an error right after a Claude switch', () => {
     });
     seedQueue(env.store, ['B1']);
     await env.scheduler.tick(WS);
+    if (!options.pinned) {
+      // A pre-pinning attempt has no durable launch identity.
+      env.store.updateAttempt(WS, {
+        attempt_id: `B1-${NOW}-1`,
+        patch: { claude_account: null }
+      });
+    }
 
     env.runner.finish('B1', {
       success: false,

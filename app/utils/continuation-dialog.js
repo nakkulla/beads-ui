@@ -18,8 +18,16 @@ export function chooseContinuation(mismatch, doc = document) {
   const copy = doc.createElement('p');
   const actions = doc.createElement('div');
   actions.className = 'op-dialog__actions';
-  title.textContent = '실행 provider가 변경되었습니다';
-  copy.textContent = `${formatAttemptTuple(mismatch.prior || {}) || '이전 설정'} → ${formatAttemptTuple(mismatch.current || {}) || '현재 설정'}`;
+  if (mismatch.reason === 'prior_claude_account_unrecorded') {
+    title.textContent = '이전 Claude 세션의 계정을 확인할 수 없습니다';
+    copy.textContent = '같은 작업 사본에서 새 세션으로 이어갈 수 있습니다.';
+  } else if (mismatch.reason === 'claude_refusal_requires_fresh_session') {
+    title.textContent = 'Claude 로그인 거부로 이전 세션이 멈췄습니다';
+    copy.textContent = '같은 작업 사본에서 새 세션으로 이어갈 수 있습니다.';
+  } else {
+    title.textContent = '실행 provider가 변경되었습니다';
+    copy.textContent = `${formatAttemptTuple(mismatch.prior || {}) || '이전 설정'} → ${formatAttemptTuple(mismatch.current || {}) || '현재 설정'}`;
+  }
   prior.type = 'button';
   prior.className = 'op-btn';
   prior.textContent = '기존 session 이어하기';
