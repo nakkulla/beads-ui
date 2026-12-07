@@ -7,6 +7,7 @@ import { createExternalWaitService } from './external-wait/service.js';
 import { createExternalWaitStore } from './external-wait/store.js';
 import { resolveExecSettings } from './policy.js';
 import { createQueueStore } from './queue-store.js';
+import { fixtureAccounts } from './runner/fixture-accounts.js';
 import { createScheduler } from './scheduler.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from './tmux-launcher.js';
 
@@ -87,6 +88,7 @@ function fixture(options = {}) {
     effort: 'high',
     speed: 'default',
     session_id: 'prior-session',
+    claude_account: 'worker@example.test',
     head_oid: 'b'.repeat(40),
     base_oid: 'a'.repeat(40),
     status: 'waiting',
@@ -209,6 +211,7 @@ function fixture(options = {}) {
     )
   };
   const scheduler = createScheduler({
+    ...fixtureAccounts(),
     store,
     externalWait,
     bd,
@@ -281,6 +284,7 @@ function heldAccountFixture(options = {}) {
   ];
   const env = fixture({
     ...options,
+    prior: { claude_account: 'held@example.com', ...options.prior },
     deps: {
       kvGet: vi.fn(async () => ({
         ok: true,

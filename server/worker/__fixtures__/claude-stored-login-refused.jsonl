@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"headless-session"}
+{"type":"assistant","session_id":"headless-session","parent_tool_use_id":null,"isApiErrorMessage":true,"apiError":"stored_login_refused","message":{"role":"assistant","content":[{"type":"text","text":"Stored login refused"}]}}
+{"type":"result","subtype":"success","is_error":true,"session_id":"headless-session","result":"Stored login refused"}

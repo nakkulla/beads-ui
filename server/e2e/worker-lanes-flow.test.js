@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { fixtureAccounts } from '../worker/runner/fixture-accounts.js';
 import { makeFixtureSpawn } from '../worker/runner/fixture-spawn.js';
 import { createRunner } from '../worker/runner/index.js';
 import { createWorkerRuntime } from '../worker/runtime.js';
@@ -106,6 +107,7 @@ function buildSystem(opts = {}) {
   const runtime = createWorkerRuntime();
   const bd = makeFakeBd(opts.config || {});
   const scheduler = createScheduler({
+    ...fixtureAccounts(),
     // 대기 진입 유예(§3.3)는 이 흐름의 축이 아니다. 배치와 같은 순간에 tick하는
     // e2e가 20초를 실제로 기다릴 수는 없으므로, 스케줄러 시계를 유예만큼 앞세워
     // 이미 유예가 끝난 대기 행으로 흐름을 본다. 유예 자체의 판정은

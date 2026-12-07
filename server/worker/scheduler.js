@@ -121,12 +121,14 @@ import {
 import {
   EARLY_PROVIDER_WAIT,
   HUB_ACCOUNT_HANDOFF,
+  STORED_LOGIN_REFUSED,
   automaticImplementationHub,
   canChooseClaudeHubAccount,
   claudeHubHandoffAccounts,
   isProviderUsageLimitCause,
   isProviderUsageLimitDetail
 } from './claude-hub-continuation.js';
+import { claudeStreamAccountRefusal } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -229,6 +231,7 @@ import {
   heldSerialLaneOf,
   holdsHandoffReservation,
   laneHoldFacts,
+  providerAutoResumeCapped,
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -1019,7 +1022,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * without it either.
  * @property {(runner_name: string) => { name: string, spawn: (bead: any, workspace: string, settings: any) => RunnerHandle }} makeRunner
  * @property {typeof acquireClaudeLaunch} [acquireClaudeLaunch]
- * @property {{ resolveClaude: (email: string) => Promise<any>, resolveCodex: (key: string) => Promise<any>, readClaude?: (email: string) => Promise<any>, activeClaude?: () => Promise<any>, listClaude?: () => Promise<any>, listCodex?: () => Promise<any> }} [accountCatalog]
+ * @property {{ resolveClaude: (email: string) => Promise<any>, resolveCodex: (key: string) => Promise<any>, readClaude?: (email: string) => Promise<any>, activeClaude?: (options?: {fresh?: boolean}) => Promise<any>, listClaude?: () => Promise<any>, listCodex?: () => Promise<any> }} [accountCatalog]
  * @property {() => { from: { number: number, email: string|null }|null, to: { number: number, email: string|null }, at: number }|null} [recentClaudeSwitch]
  * The last Claude switch that moved the active login (UI-btp3 §4.1). An
  * accountless Claude attempt's error settled within
@@ -1191,6 +1194,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   conversationResumed?: (i: any) => void,
  *   conversationConfirm?: (i: import('./notify.js').ConversationConfirmInput) => Promise<boolean>,
  *   providerHoldEntered?: (i: any) => void,
+ *   accountRefused?: (i: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => void|Promise<void>,
  *   providerRecovered?: (i: any) => void,
  *   providerAutoResumeDisarmed?: (i: any) => void,
  *   providerLivePreempt?: (i: any) => void,
@@ -2570,7 +2574,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -2582,7 +2586,9 @@ export function createScheduler(deps) {
       return;
     }
     try {
-      deps.notify[event](input);
+      Promise.resolve(deps.notify[event](input)).catch((err) => {
+        log('worker notify %s failed: %o', event, err);
+      });
     } catch (err) {
       log('worker notify %s failed: %o', event, err);
     }
@@ -2652,14 +2658,11 @@ export function createScheduler(deps) {
       return { account: null, row: null };
     }
     try {
-      if (
-        typeof attempt.claude_account === 'string' &&
-        typeof deps.accountCatalog.readClaude === 'function'
-      ) {
-        const result = await deps.accountCatalog.readClaude(
+      if (typeof attempt.claude_account === 'string') {
+        const result = await deps.accountCatalog.readClaude?.(
           attempt.claude_account
         );
-        return result.ok
+        return result?.ok
           ? { account: result.account.email, row: result.account }
           : { account: attempt.claude_account, row: null };
       }
@@ -2676,7 +2679,7 @@ export function createScheduler(deps) {
     } catch {
       // Catalog failure is represented as account:null and never broadens proof.
     }
-    return { account: null, row: null };
+    return { account: attempt.claude_account ?? null, row: null };
   }
 
   /**
@@ -3339,7 +3342,9 @@ export function createScheduler(deps) {
    * @param {any} prior
    */
   function resumeHandoffBlock(workspace, prior) {
-    const header = `이 작업은 공급자 장애/한도로 중단된 ${prior.runner || 'unknown'} 세션의 연속이다. 같은 워크트리에 부분 작업이 남아 있을 수 있다.`;
+    const refusal = prior.cause === STORED_LOGIN_REFUSED;
+    const reason = refusal ? '로그인 거부' : '공급자 장애/한도';
+    const header = `이 작업은 ${reason}로 중단된 ${prior.runner || 'unknown'} 세션의 연속이다. 같은 워크트리에 부분 작업이 남아 있을 수 있다.`;
     const instruction =
       '먼저 `git status`와 `git diff`로 워크트리의 실제 상태를 확인한 뒤, 이미 끝난 작업을 반복하지 말고 남은 작업을 이어서 진행하라.';
     const prefix = `${header}\n\n진행 요약:\n`;
@@ -3348,9 +3353,12 @@ export function createScheduler(deps) {
       0,
       RESUME_HANDOFF_MAX_CHARS - prefix.length - suffix.length
     );
-    const summary =
-      recentAssistantText(workspace, prior).slice(-available) ||
-      '원 세션의 assistant 텍스트를 읽을 수 없음.';
+    const summary = refusal
+      ? prior.stop_head_oid
+        ? `중단 때 확인한 브랜치 커밋: ${prior.stop_head_oid}`
+        : '중단 시점의 브랜치 커밋을 확인할 수 없음.'
+      : recentAssistantText(workspace, prior).slice(-available) ||
+        '원 세션의 assistant 텍스트를 읽을 수 없음.';
     return `${prefix}${summary}${suffix}`.slice(0, RESUME_HANDOFF_MAX_CHARS);
   }
 
@@ -5416,16 +5424,20 @@ export function createScheduler(deps) {
    *
    * @param {{ claude: string|null, codex: string|null }} accounts
    * @param {string} runner_name
+   * @param {boolean} [pin_active]
    * @param {boolean} [observed_balance_account]
    */
   async function resolveLaunchAccounts(
     accounts,
     runner_name,
+    pin_active = false,
     observed_balance_account = false
   ) {
-    /** @type {{ claude_account: string|null, codex_account: string|null, cswap_path?: string, env?: Record<string, string> }} */
+    /** @type {{ claude_account: string|null, codex_account: string|null, claude_source?: 'active_login', cswap_path?: string, env?: Record<string, string> }} */
     const applied = { claude_account: null, codex_account: null };
-    if (accounts.claude !== null && runner_name === 'claude') {
+    if (runner_name === 'claude' && (accounts.claude !== null || pin_active)) {
+      /** @type {string|null|undefined} */
+      let email = accounts.claude;
       if (!observed_balance_account) {
         if (!deps.accountCatalog) {
           return {
@@ -5436,8 +5448,18 @@ export function createScheduler(deps) {
         }
         let claude;
         try {
-          claude = await deps.accountCatalog.resolveClaude(accounts.claude);
+          claude =
+            accounts.claude === null
+              ? await deps.accountCatalog.activeClaude?.({ fresh: true })
+              : await deps.accountCatalog.resolveClaude(accounts.claude);
         } catch {
+          return {
+            ok: false,
+            reason: 'claude_account_list_unavailable',
+            provider: 'claude'
+          };
+        }
+        if (!claude) {
           return {
             ok: false,
             reason: 'claude_account_list_unavailable',
@@ -5447,13 +5469,24 @@ export function createScheduler(deps) {
         if (!claude.ok) {
           return { ...claude, provider: 'claude' };
         }
+        email = accounts.claude ?? claude.account?.email;
+      }
+      if (typeof email !== 'string' || email.trim().length === 0) {
+        return {
+          ok: false,
+          reason: 'claude_active_account_unavailable',
+          provider: 'claude'
+        };
       }
       const cswap_path = (deps.resolveCswapPath || defaultResolveCswapPath)();
       if (!cswap_path) {
         return { ok: false, reason: 'cswap_unavailable', provider: 'claude' };
       }
-      applied.claude_account = accounts.claude;
+      applied.claude_account = email;
       applied.cswap_path = cswap_path;
+      if (accounts.claude === null) {
+        applied.claude_source = 'active_login';
+      }
     }
 
     if (accounts.codex !== null) {
@@ -5533,7 +5566,12 @@ export function createScheduler(deps) {
     while (outcome.candidates.length > 0) {
       const candidate = outcome.candidates[0];
       const selected = { ...accounts, [runner]: candidate.key };
-      const prepared = await resolveLaunchAccounts(selected, runner, true);
+      const prepared = await resolveLaunchAccounts(
+        selected,
+        runner,
+        false,
+        true
+      );
       const current = assessLaunchBalance(workspace, runner, tried);
       if (prepared.ok && current.candidates[0]?.key === candidate.key) {
         return {
@@ -9225,6 +9263,18 @@ export function createScheduler(deps) {
                     account: provider_continuation.account
                   }
                 : null);
+          if (
+            !limit &&
+            !isProviderUsageLimitDetail(outage?.outage.detail) &&
+            (await settleHeadlessClaudeRefusal(
+              workspace,
+              attempt_id,
+              verdict.raw,
+              verdict.exit
+            ))
+          ) {
+            return;
+          }
           if (outage) {
             await holdAttempt(workspace, attempt_id, bead_id, prior, outage);
           } else if (limit) {
@@ -11409,6 +11459,7 @@ export function createScheduler(deps) {
               claude_turn: {
                 dir: hubAttemptDirectory(workspace, attempt.attempt_id),
                 attempt_id: attempt.attempt_id,
+                claude_account: attempt.claude_account,
                 session_id
               },
               observe_turn
@@ -11679,6 +11730,19 @@ export function createScheduler(deps) {
             attempt_id,
             persisted_verdict
           )));
+    if (
+      !persisted_verdict?.success &&
+      !persisted_verdict?.blocked &&
+      !isProviderUsageLimitDetail(outage?.outage.detail) &&
+      (await settleHeadlessClaudeRefusal(
+        workspace,
+        attempt_id,
+        persisted_raw,
+        persisted_verdict?.exit ?? null
+      ))
+    ) {
+      return;
+    }
     if (outage) {
       if (kind) {
         releaseDisposition(bead_id);
@@ -15391,7 +15455,7 @@ export function createScheduler(deps) {
     const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
     /** @type {import('./claude-hub-continuation.js').HubContinuation|null} */
-    const continuation =
+    let continuation =
       ownsClaudeTurn(attempt) &&
       requested?.evidence?.kind === 'claude_continuation' &&
       matchesHubBootstrap(requested, owner)
@@ -15484,6 +15548,8 @@ export function createScheduler(deps) {
           attempt_id,
           patch: {
             hub_phase: 'live',
+            started_at:
+              attempt.started_at ?? owner?.bootstrap_started_at ?? now(),
             interactive: { ...attempt.interactive, ...window },
             session_id: sid
           }
@@ -15535,22 +15601,28 @@ export function createScheduler(deps) {
     }
     const bound = ownsClaudeTurn(attempt);
     let provider_error = null;
-    if (bound && attempt.status === 'running' && owner?.bead_id === bead_id) {
+    if (bound && attempt.status === 'running') {
       /** @type {{turn: ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>}} */
       const observation = { turn: null };
       readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
         observation.turn = turn;
       });
       const turn = observation.turn;
+      const owned =
+        owner?.bead_id === bead_id &&
+        owner.pane_id === attempt.interactive?.pane_id &&
+        Number.isFinite(owner.bootstrap_started_at);
       const reservation =
         turn?.reservation ?? readHubRecord(dir, 'correction.json', attempt_id);
 
       if (
+        owned &&
         !exit &&
         rows &&
         !row &&
         owner.pane_id === attempt.interactive?.pane_id &&
         (turn?.answer ||
+          turn?.account_refusal ||
           continuation ||
           (requested?.recovered_pr && matchesHubBootstrap(requested, owner)) ||
           reservation ||
@@ -15588,6 +15660,28 @@ export function createScheduler(deps) {
           return;
         }
       }
+      if (
+        owned &&
+        !requested &&
+        !exit?.verdict?.blocked &&
+        exit &&
+        matchesHubBootstrap(exit, owner) &&
+        turn?.account_refusal
+      ) {
+        const refusal = {
+          kind: /** @type {const} */ ('account_refusal'),
+          at: turn.account_refusal.at
+        };
+        if (
+          reserveHubStop(dir, {
+            ...owner,
+            evidence: { kind: 'claude_continuation' },
+            continuation: refusal
+          })
+        ) {
+          continuation = refusal;
+        }
+      }
       provider_error = requested?.recovered_pr
         ? turn?.resumed?.provider_error
         : turn?.provider_error;
@@ -15611,16 +15705,6 @@ export function createScheduler(deps) {
         return;
       }
       const closed = await closeOwnedHubWindow(workspace, attempt);
-      if (!closed.ok) {
-        if (continuation.kind === 'manual') {
-          recordHubHandoffRefusal(
-            workspace,
-            attempt_id,
-            closed.reason ?? 'hub_window_unconfirmed'
-          );
-        }
-        return;
-      }
       const queue = deps.store.snapshot(workspace);
       attempt = queue.attempts[attempt_id];
       if (
@@ -15632,13 +15716,50 @@ export function createScheduler(deps) {
       ) {
         return;
       }
-      if (continuation.kind === 'manual' && !exit.verdict?.blocked) {
-        await finishManualHubHandoff(
-          workspace,
-          attempt,
-          continuation,
-          exit.code
-        );
+      if (!closed.ok) {
+        if (continuation.kind === 'manual') {
+          recordHubHandoffRefusal(
+            workspace,
+            attempt_id,
+            closed.reason ?? 'hub_window_unconfirmed'
+          );
+        }
+        if (
+          continuation.kind === 'account_refusal' &&
+          !exit.verdict?.blocked &&
+          !attempt.claude_refusal_wait_notified &&
+          rows &&
+          (row || !readHubRecord(dir, 'released.json', attempt_id)) &&
+          Number.isFinite(exit.at) &&
+          now() - exit.at >= SESSION_LANE_CLOSE_GRACE_MS
+        ) {
+          // The runner exited, but its hub still owns the worktree.
+          const stopped = deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              cause: STORED_LOGIN_REFUSED,
+              cause_detail: {
+                reason: STORED_LOGIN_REFUSED,
+                at: continuation.at
+              },
+              finished_at: exit.at,
+              exit: exit.code
+            }
+          });
+          if (stopped.ok) {
+            notifyChanged(workspace);
+            notifyClaudeAccountRefusal(
+              workspace,
+              attempt,
+              'worktree_still_owned',
+              true
+            );
+          }
+        }
+        return;
+      }
+      if (continuation.kind !== 'provider' && !exit.verdict?.blocked) {
+        await finishClaudeHandoff(workspace, attempt, continuation, exit.code);
         return;
       }
     }
@@ -15945,8 +16066,9 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {boolean} [allow_limit_marker]
    */
-  function idleHubPane(workspace, attempt, row) {
+  function idleHubPane(workspace, attempt, row, allow_limit_marker = false) {
     const id = attempt.attempt_id;
     const dir = hubAttemptDirectory(workspace, id);
     const owner = readHubRecord(dir, 'owner.json', id);
@@ -15962,7 +16084,7 @@ export function createScheduler(deps) {
         row.session_id !== attempt.session_id) ||
       row.agent_running !== '' ||
       row.running_known === false ||
-      row.agent_attention === 'limit'
+      (row.agent_attention === 'limit' && !allow_limit_marker)
     ) {
       return false;
     }
@@ -16263,7 +16385,8 @@ export function createScheduler(deps) {
     if (!a) {
       return;
     }
-    if (idleActivityAt(workspace, a, row) == null) {
+    const grace = claudeContinuationIdle(workspace, a, row);
+    if (!grace?.refusal && idleActivityAt(workspace, a, row) == null) {
       endIdle(a);
       if (row && ownsClaudeTurn(a) && !a.quickfix_lane) {
         await recheckResumedPr(workspace, attempt_id, row);
@@ -16271,13 +16394,24 @@ export function createScheduler(deps) {
       return;
     }
     const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
-    const grace = claudeContinuationIdle(workspace, a, row);
     const evidence = await readHubEvidence(workspace, a);
     const live = current();
     if (!live) {
       return;
     }
     if (!evidence) {
+      if (grace?.refusal) {
+        const refused = await reserveClaudeHubContinuation(
+          workspace,
+          a,
+          grace,
+          { kind: 'account_refusal', at: grace.refusal.at }
+        );
+        if (refused === null) {
+          endIdle(live);
+        }
+        return;
+      }
       if (grace?.wait) {
         const refused = await reserveClaudeHubContinuation(
           workspace,
@@ -16377,7 +16511,7 @@ export function createScheduler(deps) {
       !ownsClaudeTurn(attempt) ||
       !attempt.session_id ||
       row?.session_id !== attempt.session_id ||
-      !idleHubPane(workspace, attempt, row)
+      !idleHubPane(workspace, attempt, row, true)
     ) {
       return null;
     }
@@ -16394,14 +16528,18 @@ export function createScheduler(deps) {
     ) {
       return null;
     }
-    /** @type {{ key: string|null, at: number, wait: NonNullable<ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>>['grace_wait'] }} */
-    const idle = { key: null, at: 0, wait: null };
+    /** @typedef {NonNullable<ReturnType<typeof import('./claude-hub-turn.js').readClaudeTurn>>} Turn */
+    /** @type {{ key: string|null, at: number, wait: Turn['grace_wait'], refusal: Turn['account_refusal'] }} */
+    const idle = { key: null, at: 0, wait: null, refusal: null };
     readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
-      idle.key = turn?.idle_key ?? null;
+      idle.key = turn?.idle_key ?? turn?.account_refusal?.key ?? null;
       idle.at = turn?.activity_at ?? 0;
       idle.wait = turn?.grace_wait ?? null;
+      idle.refusal = turn?.account_refusal ?? null;
     });
-    return idle.key ? { ...idle, owner } : null;
+    return idle.key && (row.agent_attention !== 'limit' || idle.refusal)
+      ? { ...idle, owner }
+      : null;
   }
 
   /**
@@ -16491,7 +16629,11 @@ export function createScheduler(deps) {
       ) {
         return 'worktree_missing';
       }
-    } else if (!checked.wait) {
+    } else if (
+      continuation.kind === 'account_refusal'
+        ? checked.refusal?.at !== continuation.at
+        : !checked.wait
+    ) {
       return 'idle_unconfirmed';
     }
     return reserveHubStop(dir, {
@@ -16622,11 +16764,59 @@ export function createScheduler(deps) {
 
   /**
    * @param {string} workspace
-   * @param {Attempt} attempt
-   * @param {import('./claude-hub-continuation.js').ManualContinuation} continuation
+   * @param {string} attempt_id
+   * @param {any[]|null} raw
    * @param {number|null} exit_code
    */
-  async function finishManualHubHandoff(
+  async function settleHeadlessClaudeRefusal(
+    workspace,
+    attempt_id,
+    raw,
+    exit_code
+  ) {
+    const queue = deps.store.snapshot(workspace);
+    const attempt = queue.attempts[attempt_id];
+    if (
+      !raw ||
+      attempt?.transport !== 'headless' ||
+      attempt.runner !== 'claude' ||
+      !attempt.claude_account ||
+      !attempt.session_id ||
+      attempt.started_at == null ||
+      attempt.status !== 'running' ||
+      attempt.control ||
+      attempt.withdrawn ||
+      !isOrdinaryImplementationAttempt(attempt) ||
+      discardActive(queue, attempt) ||
+      latestImplementationAttempt(queue, attempt.bead_id) !== attempt
+    ) {
+      return false;
+    }
+    const at = claudeStreamAccountRefusal(
+      raw,
+      attempt.session_id,
+      attempt.started_at,
+      now()
+    );
+    if (at === null) {
+      return false;
+    }
+    await finishClaudeHandoff(
+      workspace,
+      attempt,
+      { kind: 'account_refusal', at },
+      exit_code
+    );
+    return true;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./claude-hub-continuation.js').ManualContinuation|import('./claude-hub-continuation.js').AccountRefusalContinuation} continuation
+   * @param {number|null} exit_code
+   */
+  async function finishClaudeHandoff(
     workspace,
     attempt,
     continuation,
@@ -16634,11 +16824,15 @@ export function createScheduler(deps) {
   ) {
     const { attempt_id, bead_id } = attempt;
     const prior = attempt.workflow_mode_prior ?? null;
+    const owns_settling_fence = !settling.has(attempt_id);
     settling.add(attempt_id);
     try {
       deps.sessionMonitors?.stop(workspace, attempt_id);
       running.delete(attempt_id);
-      if (await settleBaseDrift(workspace, attempt_id)) {
+      if (
+        attempt.transport === 'hub' &&
+        (await settleBaseDrift(workspace, attempt_id))
+      ) {
         await failAttempt(
           workspace,
           attempt_id,
@@ -16652,12 +16846,24 @@ export function createScheduler(deps) {
       await revertStamps(workspace, attempt_id, { bead_id, prior });
       await releaseBeadClaim(bead_id, { workspace, attempt_id });
       removeGuardHook(workspace, attempt_id);
+      const refusal = continuation.kind === 'account_refusal';
+      const stop_oid =
+        refusal && attempt.repo ? await branchTip(attempt.repo, bead_id) : null;
       const saved = deps.store.updateAttempt(workspace, {
         attempt_id,
         patch: {
           status: 'paused',
-          cause: HUB_ACCOUNT_HANDOFF,
-          finished_at: now(),
+          cause: refusal ? STORED_LOGIN_REFUSED : HUB_ACCOUNT_HANDOFF,
+          ...(refusal
+            ? {
+                cause_detail: {
+                  reason: STORED_LOGIN_REFUSED,
+                  at: continuation.at
+                },
+                ...(stop_oid === null ? {} : { stop_head_oid: stop_oid })
+              }
+            : {}),
+          finished_at: attempt.finished_at ?? now(),
           exit: exit_code,
           resume_refused: null,
           result_unconfirmed_since: null,
@@ -16668,14 +16874,275 @@ export function createScheduler(deps) {
         return;
       }
       notifyChanged(workspace);
-      await resumeManualHubHandoff(
-        workspace,
-        saved.queue.attempts[attempt_id],
-        continuation
-      );
+      if (continuation.kind === 'manual') {
+        await resumeManualHubHandoff(
+          workspace,
+          saved.queue.attempts[attempt_id],
+          continuation
+        );
+      } else {
+        await resumeClaudeAccountRefusal(
+          workspace,
+          saved.queue.attempts[attempt_id]
+        );
+      }
     } finally {
-      settling.delete(attempt_id);
+      if (owns_settling_fence) {
+        settling.delete(attempt_id);
+      }
     }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} outcome
+   * @param {boolean} [waiting]
+   */
+  function notifyClaudeAccountRefusal(
+    workspace,
+    attempt,
+    outcome,
+    waiting = false
+  ) {
+    const current = deps.store.snapshot(workspace).attempts[attempt.attempt_id];
+    const receipt = waiting
+      ? 'claude_refusal_wait_notified'
+      : 'claude_refusal_notified';
+    if (
+      current?.cause !== STORED_LOGIN_REFUSED ||
+      current.claude_refusal_notified ||
+      current[receipt] ||
+      !deps.store.updateAttempt(workspace, {
+        attempt_id: current.attempt_id,
+        patch: { [receipt]: true }
+      }).ok
+    ) {
+      return;
+    }
+    notifyLifecycle('accountRefused', {
+      bead_id: current.bead_id,
+      attempt_id: current.attempt_id,
+      outcome,
+      repo: current.repo
+    });
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @returns {Promise<{ account: string }|{ reason: string }>}
+   */
+  async function claudeRefusalTarget(workspace, attempt) {
+    const catalog = await providerSwitchAccounts('claude');
+    const queue = deps.store.snapshot(workspace);
+    const policy = providerLimitPolicyOf(workspace, 'claude');
+    if (policy.mode !== 'switch') {
+      return { reason: 'automatic_switch_disabled' };
+    }
+    if (!attempt.claude_account) {
+      return { reason: 'original_account_unconfirmed' };
+    }
+    if (providerAutoResumeCapped(queue.attempts, attempt)) {
+      return { reason: 'auto_resume_cap' };
+    }
+    const seen = new Set();
+    let cursor = attempt;
+    while (cursor?.resumed_from && !seen.has(cursor.attempt_id)) {
+      seen.add(cursor.attempt_id);
+      const ancestor = queue.attempts[cursor.resumed_from];
+      if (ancestor?.cause === STORED_LOGIN_REFUSED && cursor.auto_resume_kind) {
+        return { reason: 'auto_resume_cap' };
+      }
+      if (!cursor.auto_resume_kind) {
+        break;
+      }
+      cursor = ancestor;
+    }
+    const available = claudeHubHandoffAccounts(
+      attempt,
+      catalog,
+      queue.provider_hold.claude
+    );
+    const candidate = await selectProviderSwitchAccount(
+      workspace,
+      'claude',
+      attempt.claude_account,
+      {
+        catalog_accounts: catalog.filter(
+          (row) =>
+            row.key === row.email &&
+            available.includes(row.email) &&
+            catalog.filter((other) => other.email === row.email).length === 1
+        )
+      }
+    );
+    return candidate
+      ? { account: candidate }
+      : { reason: 'claude_account_unavailable' };
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function claudeRefusalOwner(workspace, attempt) {
+    const listed = await deps.interactiveLauncher
+      ?.listPanesExtended(SESSION_LANE_PANE_MARKER, true)
+      .catch(() => null);
+    const queue = deps.store.snapshot(workspace);
+    const worktree =
+      attempt.repo && deps.worktree.pathFor?.(attempt.repo, attempt.bead_id);
+    if (
+      !worktree ||
+      (attempt.transport === 'hub' && !deps.interactiveLauncher)
+    ) {
+      return 'hub_owner_unconfirmed';
+    }
+    if (deps.interactiveLauncher && !listed?.ok) {
+      return 'retry_pane_lookup';
+    }
+    if (attempt.transport === 'headless') {
+      const pgid = attempt.process_identity?.pgid;
+      if (typeof pgid !== 'number' || processGroupAlive(pgid) !== false) {
+        return 'worktree_still_owned';
+      }
+    }
+    if (
+      (listed?.ok &&
+        listed.rows.some(
+          (row) =>
+            row.dead === '0' &&
+            (row.key === attempt.bead_id || row.cwd === worktree)
+        )) ||
+      Object.values(queue.interactive_sessions).some(
+        (session) =>
+          session.bead_id === attempt.bead_id || session.cwd === worktree
+      )
+    ) {
+      return 'worktree_still_owned';
+    }
+    return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} source
+   * @param {Attempt|undefined} child
+   */
+  function notifyClaudeRefusalChild(workspace, source, child) {
+    if (child?.auto_resume_kind !== 'account_switch') {
+      return;
+    }
+    if (
+      child.hub_phase === 'live' ||
+      (child.transport === 'headless' && child.pid)
+    ) {
+      notifyClaudeAccountRefusal(workspace, source, 'switched');
+    } else if (child.status !== 'running') {
+      notifyClaudeAccountRefusal(
+        workspace,
+        source,
+        child.cause ?? 'hub_window_unconfirmed'
+      );
+    } else if (
+      child.hub_phase === 'recovery_wait' &&
+      child.hub_recovery_reason &&
+      child.hub_recovery_reason !== 'listing_unavailable'
+    ) {
+      notifyClaudeAccountRefusal(
+        workspace,
+        source,
+        'hub_window_unconfirmed',
+        true
+      );
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} [relaunch_child_id]
+   */
+  async function resumeClaudeAccountRefusal(
+    workspace,
+    attempt,
+    relaunch_child_id
+  ) {
+    const { attempt_id, bead_id } = attempt;
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    if (
+      current?.status !== 'paused' ||
+      current.cause !== STORED_LOGIN_REFUSED ||
+      (current.transport !== 'headless' && current.hub_phase !== 'closed') ||
+      current.withdrawn ||
+      discardActive(queue, current)
+    ) {
+      return;
+    }
+    const child = Object.values(queue.attempts).find(
+      (row) => row.resumed_from === attempt_id
+    );
+    if (child && !relaunch_child_id) {
+      if (interruptedClaudeHubRelaunch(workspace, queue, child)) {
+        return;
+      }
+      notifyClaudeRefusalChild(workspace, current, child);
+      return;
+    }
+    if (
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !==
+      (relaunch_child_id ?? attempt_id)
+    ) {
+      return;
+    }
+    /** @param {string} reason */
+    function wait(reason) {
+      const saved = deps.store.recordAttemptDiagnostic(workspace, {
+        attempt_id,
+        patch: { resume_refused: reason }
+      });
+      if (saved.ok) {
+        notifyChanged(workspace);
+        notifyClaudeAccountRefusal(workspace, current, reason);
+      }
+    }
+    const owner_refused = await claudeRefusalOwner(workspace, current);
+    if (owner_refused) {
+      if (owner_refused !== 'retry_pane_lookup') {
+        notifyClaudeAccountRefusal(workspace, current, owner_refused, true);
+      }
+      return;
+    }
+    const target = await claudeRefusalTarget(workspace, current);
+    if ('reason' in target) {
+      wait(target.reason);
+      return;
+    }
+    if (relaunch_child_id && child?.claude_account !== target.account) {
+      wait('claude_account_unavailable');
+      return;
+    }
+    const resumed = await resumeAttempt(workspace, attempt_id, {
+      hub_account_refusal: true,
+      relaunch_child_id,
+      defer_prior_window: true,
+      provider_auto_resume: true,
+      auto_resume_kind: 'account_switch',
+      exec_override: { claude_account: target.account },
+      account_switched_from: current.claude_account ?? undefined
+    });
+    if (!resumed.ok) {
+      if (resumed.reason !== PRIOR_WINDOW_ACTIVE) {
+        wait(resumed.reason ?? 'continuation_failed');
+      }
+      return;
+    }
+    const launched = resumed.attempt_id
+      ? deps.store.snapshot(workspace).attempts[resumed.attempt_id]
+      : undefined;
+    notifyClaudeRefusalChild(workspace, current, launched);
   }
 
   /**
@@ -16733,12 +17200,16 @@ export function createScheduler(deps) {
       (handoff.kind === 'manual'
         ? source.cause !== HUB_ACCOUNT_HANDOFF ||
           child.claude_account !== handoff.account
-        : handoff.kind !== 'provider' ||
-          !source.cause?.startsWith('provider_outage:') ||
-          !child.claude_account ||
-          !['provider_outage', 'account_switch'].includes(
-            child.auto_resume_kind ?? ''
-          ))
+        : handoff.kind === 'account_refusal'
+          ? source.cause !== STORED_LOGIN_REFUSED ||
+            child.auto_resume_kind !== 'account_switch' ||
+            child.continuation_mode !== 'fresh' ||
+            !child.claude_account
+          : !source.cause?.startsWith('provider_outage:') ||
+            !child.claude_account ||
+            !['provider_outage', 'account_switch'].includes(
+              child.auto_resume_kind ?? ''
+            ))
     ) {
       return null;
     }
@@ -16776,6 +17247,10 @@ export function createScheduler(deps) {
       return;
     }
     const { source, handoff } = interrupted;
+    if (handoff.kind === 'account_refusal') {
+      await resumeClaudeAccountRefusal(workspace, source, child.attempt_id);
+      return;
+    }
     if (handoff.kind === 'manual') {
       await resumeManualHubHandoff(
         workspace,
@@ -17346,6 +17821,20 @@ export function createScheduler(deps) {
       }
     }
     sweepLandingDeployFailures(workspace);
+    for (const attempt of Object.values(
+      deps.store.snapshot(workspace).attempts
+    )) {
+      if (
+        attempt.transport === 'headless' &&
+        attempt.status === 'paused' &&
+        attempt.cause === STORED_LOGIN_REFUSED &&
+        attempt.resume_refused === null &&
+        !claimed.has(attempt.bead_id) &&
+        !settling.has(attempt.attempt_id)
+      ) {
+        await resumeClaudeAccountRefusal(workspace, attempt);
+      }
+    }
     const launcher = deps.interactiveLauncher;
     if (!launcher) {
       return;
@@ -17365,7 +17854,9 @@ export function createScheduler(deps) {
           attempt.hub_phase === 'closed' &&
           (attempt.status === 'running' ||
             (attempt.status === 'paused' &&
-              attempt.cause === HUB_ACCOUNT_HANDOFF &&
+              [HUB_ACCOUNT_HANDOFF, STORED_LOGIN_REFUSED].includes(
+                attempt.cause ?? ''
+              ) &&
               attempt.resume_refused === null)))
     );
     const [
@@ -17405,6 +17896,12 @@ export function createScheduler(deps) {
             interrupted,
             session_lane_panes.ok ? session_lane_panes.rows : null
           );
+        } else if (
+          attempt.status === 'paused' &&
+          attempt.cause === STORED_LOGIN_REFUSED &&
+          attempt.hub_phase === 'closed'
+        ) {
+          await resumeClaudeAccountRefusal(workspace, attempt);
         } else if (
           attempt.status === 'paused' &&
           attempt.cause === HUB_ACCOUNT_HANDOFF &&
@@ -21334,7 +21831,11 @@ export function createScheduler(deps) {
     });
     const account_settings =
       input.account_settings ??
-      (await resolveLaunchAccounts(accounts, runner_name));
+      (await resolveLaunchAccounts(
+        accounts,
+        runner_name,
+        !(input.launch_kind === 'conflict' && input.resume_session_id)
+      ));
     if (!account_settings.ok) {
       await finalizeLaunchRefusal(
         input,
@@ -21514,7 +22015,10 @@ export function createScheduler(deps) {
       session_id,
       claude_account: account_settings.claude_account,
       codex_account: account_settings.codex_account,
-      account_sources,
+      account_sources: {
+        ...account_sources,
+        claude: account_settings.claude_source ?? account_sources.claude
+      },
       ...(input.automatic_settings?.log_path
         ? { log_path: input.automatic_settings.log_path }
         : {}),
@@ -21524,7 +22028,12 @@ export function createScheduler(deps) {
       owned &&
       !deps.store.updateAttempt(workspace, {
         attempt_id,
-        patch: { ...facts, transport: 'hub', hub_phase: 'opening' }
+        patch: {
+          ...facts,
+          started_at: null,
+          transport: 'hub',
+          hub_phase: 'opening'
+        }
       }).ok
     ) {
       return refuse('reservation_failed');
@@ -22155,7 +22664,11 @@ export function createScheduler(deps) {
     });
     const account_settings =
       input.account_settings ??
-      (await resolveLaunchAccounts(accounts, runner_name));
+      (await resolveLaunchAccounts(
+        accounts,
+        runner_name,
+        !(input.launch_kind === 'conflict' && resume_session_id)
+      ));
     if (!account_settings.ok) {
       await finalizeLaunchRefusal(
         input,
@@ -22296,6 +22809,23 @@ export function createScheduler(deps) {
         claimed.delete(bead_id);
         return { ok: false, reason: 'resume_cancelled' };
       }
+      if (
+        account_settings.claude_account &&
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            claude_account: account_settings.claude_account,
+            account_sources: {
+              ...account_sources,
+              claude: account_settings.claude_source ?? account_sources.claude
+            }
+          }
+        }).ok
+      ) {
+        release_launch?.();
+        await finalizeLaunchRefusal(input, 'attempt_prerecord_failed', false);
+        return { ok: false, reason: 'attempt_prerecord_failed' };
+      }
       handle = runner.spawn(spawnBead, wt_path, settings);
       if (release_launch) {
         observeClaudeLaunch(handle, release_launch);
@@ -22317,7 +22847,10 @@ export function createScheduler(deps) {
       await finalizeLaunchRefusal(input, spawn_failure, false);
       return { ok: false, reason: spawn_failure };
     }
-    if (input.before_spawn && handle.pid === null) {
+    if (
+      handle.pid === null &&
+      (input.before_spawn || account_settings.claude_account)
+    ) {
       const verdict = await handle.done.catch(() => null);
       const reason = verdict?.reason || 'spawn_failed';
       await finalizeLaunchRefusal(input, reason, false);
@@ -22355,7 +22888,10 @@ export function createScheduler(deps) {
         speed,
         claude_account: account_settings.claude_account,
         codex_account: account_settings.codex_account,
-        account_sources,
+        account_sources: {
+          ...account_sources,
+          claude: account_settings.claude_source ?? account_sources.claude
+        },
         ...(input.preempt ? { account_switched_from: input.preempt.from } : {}),
         // Keep the spawn's guard verdict for restart recovery; the server's
         // environment cannot stand in for the child's probe.
@@ -24074,7 +24610,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, relaunch_child_id?: string }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -24132,6 +24668,22 @@ export function createScheduler(deps) {
       !continuation.hub_account_handoff
     ) {
       return { ok: false, reason: 'other_operation' };
+    }
+    if (
+      prior?.cause === STORED_LOGIN_REFUSED &&
+      !continuation.hub_account_refusal &&
+      continuation.continuation === 'fresh_current'
+    ) {
+      const owner_refused = await claudeRefusalOwner(workspace, prior);
+      if (owner_refused) {
+        return {
+          ok: false,
+          reason:
+            owner_refused === 'retry_pane_lookup'
+              ? 'hub_owner_unconfirmed'
+              : owner_refused
+        };
+      }
     }
     const self_repair_retry =
       continuation.self_repair_retry === true &&
@@ -24682,6 +25234,7 @@ export function createScheduler(deps) {
       exec_override: continuation.exec_override,
       account_switched_from: continuation.account_switched_from,
       hub_account_handoff: continuation.hub_account_handoff,
+      hub_account_refusal: continuation.hub_account_refusal,
       resume_fallback: continuation.resume_fallback,
       bead_snapshot: snap
     });
@@ -24704,6 +25257,12 @@ export function createScheduler(deps) {
       if (cleared && cleared.ok) {
         notifyChanged(workspace);
       }
+    } else if (result.reason === 'prior_claude_account_unrecorded') {
+      deps.store.recordAttemptDiagnostic(workspace, {
+        attempt_id,
+        patch: { resume_refused: result.reason }
+      });
+      notifyChanged(workspace);
     }
     return result;
   }
@@ -25216,6 +25775,13 @@ export function createScheduler(deps) {
         // (UI-np4t §4.3), so it does not hand its source over as a switch.
         const resume_switched_from =
           wait?.verdict === 'changed' ? null : switched_from;
+        const keep_claude_account =
+          prior?.runner === 'claude' &&
+          !!prior.session_id &&
+          !credential_recovery &&
+          !wait &&
+          resume_kind !== 'account_switch' &&
+          pending.account_removed !== true;
         const options = {
           continuation: /** @type {'auto'|'prior_attempt'} */ (
             locked ? 'prior_attempt' : 'auto'
@@ -25223,7 +25789,9 @@ export function createScheduler(deps) {
           provider_auto_resume: true,
           provider_receipt_resume: true,
           resolve_provider_account:
-            !credential_recovery && pending.account === null,
+            !credential_recovery &&
+            !keep_claude_account &&
+            pending.account === null,
           auto_resume_kind: resume_kind,
           auto_resume_origin:
             wait || pending.origin === 'live_preempt'
@@ -25233,6 +25801,7 @@ export function createScheduler(deps) {
             ? { credential_account: pending.account }
             : {}),
           ...(!credential_recovery &&
+          !keep_claude_account &&
           pending.account !== null &&
           (!locked || resume_kind === 'account_switch')
             ? { exec_override: { [account_override_key]: pending.account } }
@@ -26522,8 +27091,14 @@ export function createScheduler(deps) {
       model: launch_model,
       effort: launch_effort,
       speed: launch_speed,
-      accounts: resolved_exec.accounts,
-      account_sources: resolved_exec.account_sources,
+      accounts:
+        resume && runner_name === 'claude' && !prior_attempt?.claude_account
+          ? { ...resolved_exec.accounts, claude: null }
+          : resolved_exec.accounts,
+      account_sources:
+        resume && runner_name === 'claude' && !prior_attempt?.claude_account
+          ? { ...resolved_exec.account_sources, claude: null }
+          : resolved_exec.account_sources,
       prior_wf: prior,
       stamped_keys,
       wt_path: conflict_wt_path,
@@ -26896,6 +27471,14 @@ export function createScheduler(deps) {
             ? 'live_switch'
             : 'outage_switch'
       };
+    } else if (
+      !provider_auto_resume &&
+      typeof options.exec_override?.claude_account === 'string'
+    ) {
+      resolved.account_sources = {
+        ...resolved.account_sources,
+        claude: 'override'
+      };
     }
     const prior_runner = recorded_prior_runner ?? resolved.exec.runner;
     const requested_decision = options.continuation || 'auto';
@@ -26954,10 +27537,32 @@ export function createScheduler(deps) {
             ? 'fresh_current'
             : 'auto'
           : requested_decision;
+    const login_refusal =
+      prior.cause === STORED_LOGIN_REFUSED &&
+      options.hub_account_refusal !== true;
+    const unknown_claude_account =
+      prior.runner === 'claude' &&
+      !prior.claude_account &&
+      options.fork_session !== true &&
+      !options.conflict_resolution &&
+      has_session &&
+      !account_switch &&
+      !wait_receipt &&
+      !return_switched_account &&
+      !credential_recovery &&
+      options.resolve_provider_account !== true &&
+      options.hub_account_handoff !== true &&
+      typeof options.exec_override?.claude_account !== 'string';
+    const fresh_reason = login_refusal
+      ? 'claude_refusal_requires_fresh_session'
+      : unknown_claude_account
+        ? 'prior_claude_account_unrecorded'
+        : null;
     const mismatch = () => ({
-      reason: 'runner_mismatch',
+      reason: fresh_reason ?? 'runner_mismatch',
       continuation_required: true,
       prior_available:
+        fresh_reason === null &&
         options.resume !== false &&
         prior_exec_complete &&
         prior_runner_available &&
@@ -26977,6 +27582,19 @@ export function createScheduler(deps) {
       },
       decision_token
     });
+    if (
+      fresh_reason &&
+      decision !== 'fresh_current' &&
+      options.resume !== false
+    ) {
+      return {
+        ok: false,
+        reason: fresh_reason,
+        ...(!provider_auto_resume && !ladder_retry
+          ? { continuation_mismatch: mismatch() }
+          : {})
+      };
+    }
     if (decision === 'auto' && runner_mismatch) {
       return {
         ok: false,
@@ -27044,7 +27662,31 @@ export function createScheduler(deps) {
           claude: prior.claude_account ?? null,
           codex: prior.codex_account ?? null
         }
-      : resolved.accounts;
+      : { ...resolved.accounts };
+    const keep_claude_session_account =
+      runner_name === 'claude' &&
+      prior.runner === 'claude' &&
+      options.fork_session !== true &&
+      has_session &&
+      decision !== 'fresh_current' &&
+      options.revalidating_continuation_mode !== 'fresh' &&
+      options.resume !== false &&
+      options.hub_account_handoff !== true &&
+      options.hub_account_refusal !== true &&
+      !credential_recovery &&
+      !account_switch &&
+      !wait_receipt &&
+      !return_switched_account &&
+      options.resolve_provider_account !== true &&
+      typeof options.exec_override?.claude_account !== 'string';
+    const resolved_claude_source = resolved.account_sources.claude;
+    if (keep_claude_session_account) {
+      launch_accounts.claude = prior.claude_account ?? null;
+      resolved.account_sources = {
+        ...resolved.account_sources,
+        claude: prior.account_sources?.claude ?? null
+      };
+    }
     if (
       cross_runner_resume &&
       (!recordedTupleValid(
@@ -27086,13 +27728,16 @@ export function createScheduler(deps) {
     };
     // A credential recovery resumes on the account that was just signed in
     // again, so no threshold may move it elsewhere.
-    const preempt =
-      credential_recovery ||
-      options.relaunch_child_id ||
-      options.hub_account_handoff === true ||
-      prior.cause === `provider_outage:${EARLY_PROVIDER_WAIT}`
-        ? null
-        : await applyPreemptSwitch(workspace, runner_name, launch_target);
+    const preempt_allowed =
+      !credential_recovery &&
+      !options.relaunch_child_id &&
+      options.hub_account_handoff !== true &&
+      options.hub_account_refusal !== true &&
+      prior.cause !== `provider_outage:${EARLY_PROVIDER_WAIT}`;
+    let preempt =
+      preempt_allowed && !keep_claude_session_account
+        ? await applyPreemptSwitch(workspace, runner_name, launch_target)
+        : null;
     resolved.account_sources = launch_target.account_sources;
     if (options.capture_restore === false) {
       return {
@@ -27128,6 +27773,7 @@ export function createScheduler(deps) {
     }
     let continuation_mode =
       decision === 'fresh_current' ||
+      options.hub_account_refusal === true ||
       options.resume === false ||
       restart_before_session
         ? 'fresh'
@@ -27162,10 +27808,22 @@ export function createScheduler(deps) {
         reason: 'transcript_missing',
         session_id: prior.session_id
       };
+      if (keep_claude_session_account) {
+        launch_accounts.claude = resolved.accounts.claude;
+        launch_target.account_sources = {
+          ...launch_target.account_sources,
+          claude: resolved_claude_source
+        };
+        preempt = preempt_allowed
+          ? await applyPreemptSwitch(workspace, runner_name, launch_target)
+          : null;
+        resolved.account_sources = launch_target.account_sources;
+      }
     }
     const needs_handoff =
       (runner_mismatch && !use_prior && continuation_mode === 'fresh') ||
       resume_fallback !== null ||
+      (continuation_mode === 'fresh' && prior.cause === STORED_LOGIN_REFUSED) ||
       (explicit_fresh_current &&
         typeof prior.cause === 'string' &&
         prior.cause.startsWith('provider_outage:'));
@@ -27236,7 +27894,8 @@ export function createScheduler(deps) {
     const latest = await resolveContinuationForAttempt(workspace, live_prior, {
       ...options,
       bead_snapshot: null,
-      capture_restore: false
+      capture_restore: false,
+      revalidating_continuation_mode: continuation.continuation_mode
     });
     if (!latest.ok) {
       return latest;
@@ -27292,7 +27951,8 @@ export function createScheduler(deps) {
     if (
       options.credential_account !== undefined ||
       options.relaunch_child_id ||
-      options.hub_account_handoff === true
+      options.hub_account_handoff === true ||
+      options.hub_account_refusal === true
     ) {
       const gate = await providerDispatchHeld(
         workspace,
@@ -28020,7 +28680,43 @@ export function createScheduler(deps) {
             before_spawn_sync: () =>
               failureResumeLaunchFence(workspace, prior, failure_resume, true)
           }
-        : {}),
+        : options.hub_account_refusal === true
+          ? {
+              before_spawn: async () => {
+                const owner = await claudeRefusalOwner(workspace, prior);
+                if (
+                  owner === 'retry_pane_lookup' ||
+                  owner === 'worktree_still_owned'
+                ) {
+                  return PRIOR_WINDOW_ACTIVE;
+                }
+                if (owner) {
+                  return owner;
+                }
+                const target = await claudeRefusalTarget(workspace, prior);
+                return 'reason' in target
+                  ? target.reason
+                  : target.account !== accounts.claude
+                    ? 'claude_account_unavailable'
+                    : null;
+              },
+              before_spawn_sync: () => {
+                const queue = deps.store.snapshot(workspace);
+                const current = queue.attempts[attempt_id];
+                const policy = providerLimitPolicyOf(workspace, 'claude');
+                return current?.status === 'paused' &&
+                  current.cause === STORED_LOGIN_REFUSED &&
+                  (current.transport === 'headless' ||
+                    current.hub_phase === 'closed') &&
+                  !current.withdrawn &&
+                  !discardActive(queue, current) &&
+                  policy.mode === 'switch' &&
+                  policy.accounts.includes(accounts.claude)
+                  ? null
+                  : 'continuation_source_stale';
+              }
+            }
+          : {}),
       resume_session_id,
       ...(options.fork_session === true ? { fork_session: true } : {}),
       disposition: options.disposition ?? null,
@@ -28079,6 +28775,12 @@ export function createScheduler(deps) {
       }
     }
     if (!launched.ok) {
+      if (
+        launched.reason === PRIOR_WINDOW_ACTIVE &&
+        options.hub_account_refusal
+      ) {
+        return launched;
+      }
       if (launched.reason === 'resume_cancelled') {
         if (!failure_resume) {
           await restoreRelaunchWorkflowMode();

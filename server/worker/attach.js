@@ -46,6 +46,7 @@ import {
 } from '../routes/account-switch.js';
 import {
   listAccounts as listClaudeAccounts,
+  listAccountsFresh as listClaudeAccountsFresh,
   resolveCswapPath
 } from '../routes/claude-usage.js';
 import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
@@ -1371,6 +1372,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.accountCatalog ||
     createAccountCatalog({
       listClaude: listClaudeAccounts,
+      listClaudeFresh: listClaudeAccountsFresh,
       listCodex: listCodexAccounts
     });
 

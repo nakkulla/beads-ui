@@ -7,9 +7,13 @@
 /**
  * Build the launch-time account resolver over the cached usage catalogs.
  *
- * @param {{ listClaude: () => Promise<AccountList>, listCodex: () => Promise<AccountList> }} deps
+ * @param {{ listClaude: () => Promise<AccountList>, listClaudeFresh?: () => Promise<AccountList>, listCodex: () => Promise<AccountList> }} deps
  */
-export function createAccountCatalog({ listClaude, listCodex }) {
+export function createAccountCatalog({
+  listClaude,
+  listClaudeFresh = listClaude,
+  listCodex
+}) {
   /** @type {Set<CatalogObserver>} */
   const claude_observers = new Set();
   /** @type {Set<CatalogObserver>} */
@@ -82,10 +86,11 @@ export function createAccountCatalog({ listClaude, listCodex }) {
     /**
      * Read the active Claude row, including usage windows used by outage classification.
      *
+     * @param {{fresh?: boolean}} [options]
      * @returns {Promise<{ ok: true, account: Account }|{ ok: false, reason: string }>}
      */
-    async activeClaude() {
-      const listed = await listClaude();
+    async activeClaude({ fresh = false } = {}) {
+      const listed = await (fresh ? listClaudeFresh : listClaude)();
       if (!listed.ok) {
         return { ok: false, reason: 'claude_account_list_unavailable' };
       }
@@ -95,7 +100,12 @@ export function createAccountCatalog({ listClaude, listCodex }) {
       const matches = listed.accounts.filter(
         (candidate) => candidate.key === listed.active_key
       );
-      if (matches.length !== 1) {
+      if (
+        matches.length !== 1 ||
+        !matches[0].email ||
+        listed.accounts.filter((row) => row.email === matches[0].email)
+          .length !== 1
+      ) {
         return { ok: false, reason: 'claude_active_account_unavailable' };
       }
       return { ok: true, account: matches[0] };

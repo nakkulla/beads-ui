@@ -120,6 +120,10 @@ import {
  * @property {{ owner: string, slot: string, email: string } | null} agy_relogin
  * @property {number} trust_enters - Enter presses sent to the agy workspace
  * trust screen.
+ * @property {number} method_ups - Up presses sent to the agy login method menu.
+ * @property {boolean} method_entered - Google OAuth was chosen on the agy login
+ * method menu; it is chosen at most once, so a slow redraw cannot send a
+ * second Enter into the code prompt.
  * @property {boolean} logout_sent - The agy `/logout` command went to a pane
  * that opened signed in; it is sent at most once.
  */
@@ -210,6 +214,8 @@ const MIRRORED_CLAUDE_ENV = [
 export const AGY_URL_DEADLINE_MS = 30_000;
 export const AGY_HEADER_DEADLINE_MS = 60_000;
 const AGY_TRUST_ENTER_LIMIT = 3;
+// Cursor moves the login method menu may take to reach Google OAuth.
+const AGY_METHOD_UP_LIMIT = 2;
 // `agy-auth exec-locked` exits 75 when it cannot take the agy lock.
 const AGY_BUSY_STATUS = 75;
 const AGY_SLOT_NAME_MAX = 64;
@@ -219,6 +225,9 @@ const AGY_HEADER_RE =
   /(?:^|\s)([^\s@()]+@[^\s@()]+\.[^\s@()]+)\s+\(([^()\n]+)\)\s*$/;
 const AGY_TRUST_RE = /Do you trust the contents of this project\?/;
 const AGY_SIGNED_OUT_RE = /You are currently not signed in/;
+const AGY_METHOD_MENU_RE = /Select login method/;
+const AGY_METHOD_OAUTH_RE = /Google OAuth/;
+const AGY_METHOD_CURSOR_RE = /^\s*>\s*\d+\.\s*(.*)$/m;
 const AGY_CODE_PROMPT_RE = /Enter the authorization code/;
 const AGY_BUSY_RE = /agy-auth: busy:/;
 
@@ -2029,6 +2038,52 @@ export function createAccountLoginManager(options = {}) {
   }
 
   /**
+   * Whether ANSI-free text shows the agy login method menu, which agy shows
+   * before its sign-in link.
+   *
+   * @param {string} text
+   * @returns {boolean}
+   */
+  function isAgyMethodMenu(text) {
+    return AGY_METHOD_MENU_RE.test(text) && AGY_METHOD_OAUTH_RE.test(text);
+  }
+
+  /**
+   * Choose Google OAuth on the agy login method menu: Enter once the cursor is
+   * on it, else Up to move the cursor there for the next poll. A menu whose
+   * cursor line cannot be read gets no key and runs out the link deadline.
+   *
+   * @param {LoginSession} session
+   * @param {string} text - ANSI-free capture showing the menu.
+   */
+  async function chooseAgyLoginMethod(session, text) {
+    if (session.method_entered) {
+      return;
+    }
+    const cursor = text.match(AGY_METHOD_CURSOR_RE);
+    /** @type {string|null} */
+    let key = null;
+    if (!cursor) {
+      return;
+    }
+    if (AGY_METHOD_OAUTH_RE.test(cursor[1])) {
+      session.method_entered = true;
+      key = 'Enter';
+    } else if (session.method_ups < AGY_METHOD_UP_LIMIT) {
+      session.method_ups += 1;
+      key = 'Up';
+    }
+    if (key) {
+      await runTmux([
+        'send-keys',
+        '-t',
+        /** @type {string} */ (session.pane_id),
+        key
+      ]);
+    }
+  }
+
+  /**
    * The signed-in account a capture shows once the login screen is gone, or
    * null while the screen still asks for a sign-in.
    *
@@ -2055,7 +2110,8 @@ export function createAccountLoginManager(options = {}) {
 
   /**
    * One poll of the agy login pane. A live pane answers the workspace trust
-   * screen, logs a signed-in account out once, shows the sign-in link, and —
+   * screen, logs a signed-in account out once, chooses Google OAuth on the
+   * login method menu, shows the sign-in link, and —
    * once the code went in — waits for the signed-in header line with the
    * login screen gone; a dead pane is `busy` when `exec-locked` could not
    * take the lock, else an incomplete login.
@@ -2112,7 +2168,10 @@ export function createAccountLoginManager(options = {}) {
     if (session.state !== 'starting') {
       return false;
     }
-    if (signed_in) {
+    const text = stripAnsi(screen);
+    // A header left above the menu after `/logout` is not a sign-in.
+    const method_menu = isAgyMethodMenu(text);
+    if (signed_in && !method_menu) {
       if (!session.logout_sent) {
         if (
           session.mode === 'add' &&
@@ -2132,8 +2191,12 @@ export function createAccountLoginManager(options = {}) {
       log('login %s agy awaiting_user', session.id);
       return false;
     }
+    if (method_menu) {
+      await chooseAgyLoginMethod(session, text);
+      return false;
+    }
     if (
-      AGY_TRUST_RE.test(stripAnsi(screen)) &&
+      AGY_TRUST_RE.test(text) &&
       session.trust_enters < AGY_TRUST_ENTER_LIMIT
     ) {
       session.trust_enters += 1;
@@ -2610,6 +2673,8 @@ export function createAccountLoginManager(options = {}) {
       agy_held: false,
       agy_relogin: null,
       trust_enters: 0,
+      method_ups: 0,
+      method_entered: false,
       logout_sent: false
     };
     return session;

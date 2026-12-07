@@ -9,6 +9,7 @@ import {
   endAgyCredentialChange
 } from '../worker/agy-model-list.js';
 import {
+  AGY_URL_DEADLINE_MS,
   LOCK_RETRY_LIMIT,
   LOCK_RETRY_MS,
   LOGIN_TIMEOUT_MS,
@@ -2543,6 +2544,24 @@ const AGY_TRUST_SCREEN = [
   '  No, exit',
   '↑/↓ Navigate · enter Confirm'
 ].join('\n');
+// The login method menu agy 1.5.14 shows before its sign-in link.
+const AGY_METHOD_MENU_LINES = [
+  'Select login method:',
+  '> 1. Google OAuth',
+  '  2. Use a Google Cloud project',
+  '↑/↓ Navigate · enter Select'
+];
+const AGY_METHOD_SCREEN = [
+  'Welcome to the Antigravity CLI. You are currently not signed in.',
+  ...AGY_METHOD_MENU_LINES
+].join('\n');
+const AGY_METHOD_SECOND_SCREEN = [
+  'Welcome to the Antigravity CLI. You are currently not signed in.',
+  'Select login method:',
+  '  1. Google OAuth',
+  '> 2. Use a Google Cloud project',
+  '↑/↓ Navigate · enter Select'
+].join('\n');
 const AGY_HEADER_SCREEN = [
   '     ▀▀▀▀▀▀       new@gmail.test (Google AI Pro)',
   '',
@@ -2942,6 +2961,53 @@ describe('agy login window', () => {
     expect(h.tmux.calls).toContainEqual(['send-keys', '-t', '%1', 'Enter']);
   });
 
+  test('selects Google OAuth on the login method menu with Enter', async () => {
+    const h = agyHarness();
+    await h.manager.start({ provider: 'agy', mode: 'add' });
+    await drain();
+
+    h.tmux.state.screen = AGY_METHOD_SCREEN;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.tmux.calls).toContainEqual(['send-keys', '-t', '%1', 'Enter']);
+  });
+
+  test('moves the login method cursor up to Google OAuth before Enter', async () => {
+    const h = agyHarness();
+    await h.manager.start({ provider: 'agy', mode: 'add' });
+    await drain();
+
+    h.tmux.state.screen = AGY_METHOD_SECOND_SCREEN;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const keys = h.tmux.calls.filter((args) => args[0] === 'send-keys');
+    expect(keys).toEqual([['send-keys', '-t', '%1', 'Up']]);
+  });
+
+  test('sends one Enter while the login method menu stays on screen', async () => {
+    const h = agyHarness();
+    await h.manager.start({ provider: 'agy', mode: 'add' });
+    await drain();
+
+    h.tmux.state.screen = AGY_METHOD_SCREEN;
+    await vi.advanceTimersByTimeAsync(AGY_URL_DEADLINE_MS);
+
+    const keys = h.tmux.calls.filter((args) => args[0] === 'send-keys');
+    expect(keys).toEqual([['send-keys', '-t', '%1', 'Enter']]);
+  });
+
+  test('sends no key to a login method menu without a readable cursor line', async () => {
+    const h = agyHarness();
+    await h.manager.start({ provider: 'agy', mode: 'add' });
+    await drain();
+
+    h.tmux.state.screen = AGY_METHOD_SCREEN.replace('> 1.', '❯ 1.');
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    const keys = h.tmux.calls.filter((args) => args[0] === 'send-keys');
+    expect(keys).toEqual([]);
+  });
+
   test('captures only the visible screen of the login pane', async () => {
     const h = agyHarness();
 
@@ -3062,6 +3128,26 @@ describe('agy login over a signed-in account', () => {
       state: 'awaiting_user',
       url: AGY_URL
     });
+  });
+
+  test('selects Google OAuth on a login method menu shown under the old header', async () => {
+    const h = agyHarness();
+    await startSignedIn(h, { mode: 'relogin', number: 1 });
+    const after_logout = h.tmux.calls.length;
+
+    h.tmux.state.screen = [
+      AGY_SIGNED_IN_SCREEN,
+      '> /logout',
+      ...AGY_METHOD_MENU_LINES
+    ].join('\n');
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.tmux.calls.slice(after_logout)).toContainEqual([
+      'send-keys',
+      '-t',
+      '%1',
+      'Enter'
+    ]);
   });
 
   test('waits for the link a full deadline counted from the logout', async () => {

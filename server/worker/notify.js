@@ -73,6 +73,20 @@ const TITLE = {
   github_head_unreadable: `${SENDER} ⏸️ GitHub 확인 실패 보류`
 };
 
+const CLAUDE_REFUSAL_WAIT = new Map([
+  ['automatic_switch_disabled', '자동 계정 전환이 꺼져 있습니다.'],
+  ['original_account_unconfirmed', '이전 세션의 계정을 확인할 수 없습니다.'],
+  ['auto_resume_cap', '자동 재개 한도에 도달했습니다.'],
+  ['claude_account_unavailable', '전환이 허용된 가용 계정이 없습니다.'],
+  ['hub_owner_unconfirmed', '작업 창의 소유자를 확인할 수 없습니다.'],
+  ['hub_window_unconfirmed', '새 세션의 시작을 확인할 수 없습니다.'],
+  ['hub_window_closing', '이전 창의 작업 사본 반납을 기다립니다.'],
+  ['worktree_still_owned', '이전 창의 작업 사본 반납을 기다립니다.'],
+  ['worktree_missing', '기존 작업 사본을 찾을 수 없습니다.'],
+  ['provider_gate', '전환할 공급자 계정이 보류되어 있습니다.'],
+  ['cswap_unavailable', 'Claude 계정 실행에 필요한 cswap을 찾을 수 없습니다.']
+]);
+
 /**
  * The headline of a terminal failure push (UI-jbl1 §3.2): one `🙋 확인 필요`
  * transition shared with the conversation stop, with the failure class as its
@@ -521,6 +535,7 @@ function failureConversationLine(conversation) {
  *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }) => Promise<void>,
  *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, cross_candidate_probe?: boolean, repo?: string|null }) => Promise<void>,
+ *   accountRefused: (input: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => Promise<void>,
  *   conditionWaitEntered: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void>,
  *   githubHold: (input: { bead_id: string, reason: string, since: number, wait_point?: string|null, failure_class?: string|null, pr_url?: string|null, repo?: string|null }) => Promise<void>,
  *   providerRecovered: (input: { bead_id: string, runner: string, duration_ms: number, resumed_beads?: string[], refusal?: string|null, switched_from?: string|null, switched_to?: string|null, candidate_accounts?: string[], repo?: string|null }) => Promise<void>,
@@ -593,8 +608,9 @@ export function createNotifier(deps) {
    *
    * @param {string[]} cmd
    * @param {string} message
+   * @param {boolean} [log_exit]
    */
-  function send(cmd, message) {
+  function send(cmd, message, log_exit = false) {
     try {
       const child = spawnImpl(cmd[0], [...cmd.slice(1), message], {
         stdio: 'ignore',
@@ -605,6 +621,19 @@ export function createNotifier(deps) {
         child.on('error', (/** @type {any} */ err) => {
           log('notify spawn error: %o', err);
         });
+        if (log_exit) {
+          child.on(
+            'exit',
+            (
+              /** @type {number|null} */ code,
+              /** @type {string|null} */ signal
+            ) => {
+              if (code !== 0) {
+                log('notify exited unsuccessfully: %s %s', code, signal);
+              }
+            }
+          );
+        }
       }
       if (child && typeof child.unref === 'function') {
         child.unref();
@@ -1145,6 +1174,30 @@ export function createNotifier(deps) {
         send(cmd, lines.join('\n'));
       } catch (err) {
         log('providerHoldEntered failed: %o', err);
+      }
+    },
+
+    async accountRefused(input) {
+      try {
+        const cmd = resolveCmd();
+        if (!cmd) {
+          return;
+        }
+        const lines = [
+          headline(`${SENDER} ⏸️ Claude 로그인 거부`, input.bead_id, null),
+          `시도: ${input.attempt_id}`,
+          input.outcome === 'switched'
+            ? '계정 전환 뒤 같은 작업 사본에서 새 세션을 시작했습니다.'
+            : (CLAUDE_REFUSAL_WAIT.get(input.outcome) ??
+              '자동 전환이 중단됐습니다. Worker에서 시도 상태를 확인해 주세요.')
+        ];
+        const repo = repoLabel(input.repo);
+        if (repo) {
+          lines.push(`리포: ${repo}`);
+        }
+        send(cmd, lines.join('\n'), true);
+      } catch (err) {
+        log('accountRefused failed: %o', err);
       }
     },
 

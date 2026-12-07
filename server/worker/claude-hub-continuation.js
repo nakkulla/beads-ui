@@ -4,6 +4,7 @@ import { providerTargetScope } from './provider-holds.js';
 
 export const EARLY_PROVIDER_WAIT = 'early_provider_wait';
 export const HUB_ACCOUNT_HANDOFF = 'hub_account_handoff';
+export const STORED_LOGIN_REFUSED = 'stored_login_refused';
 
 /** @param {unknown} detail */
 export function isProviderUsageLimitDetail(detail) {
@@ -24,7 +25,8 @@ export function isProviderUsageLimitCause(cause) {
  * @typedef {NonNullable<ReturnType<typeof import('./runner/provider-outage.js').hubProviderLimit>>} HubProviderLimit
  * @typedef {{ kind: 'provider', limit: HubProviderLimit|null, account: string|null }} ProviderContinuation
  * @typedef {{ kind: 'manual', account: string, instructions?: string }} ManualContinuation
- * @typedef {ProviderContinuation|ManualContinuation} HubContinuation
+ * @typedef {{ kind: 'account_refusal', at: number }} AccountRefusalContinuation
+ * @typedef {ProviderContinuation|ManualContinuation|AccountRefusalContinuation} HubContinuation
  */
 
 /** @param {any} attempt */
