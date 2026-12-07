@@ -20359,8 +20359,15 @@ export function createScheduler(deps) {
    * @param {AgyReviewRecovery} review
    * @param {string} reason
    * @param {string} workspace
+   * @param {boolean} [unstarted]
    */
-  function endAgyReviewReservation(prior, review, reason, workspace) {
+  function endAgyReviewReservation(
+    prior,
+    review,
+    reason,
+    workspace,
+    unstarted = false
+  ) {
     deps.store.updateAgyReviewRecovery(workspace, prior.attempt_id, review, {
       ...review,
       state:
@@ -20370,9 +20377,43 @@ export function createScheduler(deps) {
             ? 'discarded'
             : 'unconfirmed',
       reason,
-      reservation: review.state === 'consuming' ? review.reservation : null
+      reservation:
+        review.state === 'consuming' && !unstarted ? review.reservation : null
     });
     notifyChanged(workspace);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {{ prior: Attempt, review: AgyReviewRecovery }} launch
+   * @param {string} cause
+   */
+  function rollbackUnstartedAgyReview(workspace, attempt_id, launch, cause) {
+    const { prior, review } = launch;
+    const child = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (
+      child &&
+      (child.resumed_from !== prior.attempt_id ||
+        !deps.store.rollbackUnstartedAttempt(workspace, attempt_id).ok)
+    ) {
+      return;
+    }
+    const consuming = { ...review, state: /** @type {const} */ ('consuming') };
+    if (
+      cause.startsWith('review_') ||
+      cause === 'prior_session_unavailable' ||
+      cause === 'base_landing_detected'
+    ) {
+      endAgyReviewReservation(prior, consuming, cause, workspace, true);
+    } else {
+      deps.store.updateAgyReviewRecovery(
+        workspace,
+        prior.attempt_id,
+        consuming,
+        review
+      );
+    }
   }
 
   /** @param {string} workspace */
@@ -20500,13 +20541,17 @@ export function createScheduler(deps) {
             attempt.attempt_id !== attempt_id &&
             attempt.status === 'running' &&
             (attempt.runner === 'agy' ||
+              (typeof attempt.resumed_from === 'string' &&
+                queue.attempts[attempt.resumed_from]?.cause_detail?.agy_review
+                  ?.state === 'consuming') ||
               attempt.delegation_sessions?.some(
                 (/** @type {any} */ child) =>
                   child.status === 'running' &&
                   child.forwarded?.runtime === 'agy'
               ))
         )
-      )
+      ) ||
+      registeredBalanceOccupancy('agy').busy
     );
   }
 
@@ -22672,6 +22717,9 @@ export function createScheduler(deps) {
     /** @type {import('./tmux-launcher.js').LaunchOutcome} */
     let outcome;
     try {
+      if (input.agy_review_launch) {
+        input.agy_review_launch.requested = true;
+      }
       outcome = await launcher.launch({
         marker: SESSION_LANE_PANE_MARKER,
         key: bead_id,
@@ -22967,6 +23015,7 @@ export function createScheduler(deps) {
    *   session_lane?: boolean,
    *   attempt_facts?: import('./attempt-facts.js').AttemptFacts|null,
    *   agy_credential_generation?: number|null,
+   *   agy_review_launch?: { prior: Attempt, review: AgyReviewRecovery, requested: boolean },
    *   balance_gate?: boolean
    * }} input
    * `agy_credential_generation` is the agy credential-change generation the
@@ -23457,6 +23506,9 @@ export function createScheduler(deps) {
         await finalizeLaunchRefusal(input, 'attempt_prerecord_failed', false);
         return { ok: false, reason: 'attempt_prerecord_failed' };
       }
+      if (input.agy_review_launch) {
+        input.agy_review_launch.requested = true;
+      }
       handle = runner.spawn(spawnBead, wt_path, settings);
       if (release_launch) {
         observeClaudeLaunch(handle, release_launch);
@@ -23933,6 +23985,10 @@ export function createScheduler(deps) {
   ) {
     const window_wait =
       input.defer_prior_window === true && cause === PRIOR_WINDOW_ACTIVE;
+    // Once either launcher has been called, an absent process or pane is
+    // insufficient evidence that the delegated review never ran.
+    const agy_prelaunch =
+      input.agy_review_launch && !input.agy_review_launch.requested;
     removeGuardHook(input.workspace, input.attempt_id);
     usage_receipts.removeEmptyUsageReceiptInbox(
       input.workspace,
@@ -23963,6 +24019,7 @@ export function createScheduler(deps) {
     // then the review path would write its own settlement over that record.
     if (
       !window_wait &&
+      !agy_prelaunch &&
       !input.failure_resume &&
       !childLaunchCancelled(input.workspace, input.attempt_id) &&
       !reviewSessionOf(input.workspace, input.attempt_id)
@@ -23999,9 +24056,17 @@ export function createScheduler(deps) {
         attempt_id: input.attempt_id
       });
     }
+    if (agy_prelaunch) {
+      rollbackUnstartedAgyReview(
+        input.workspace,
+        input.attempt_id,
+        input.agy_review_launch,
+        cause
+      );
+    }
     if (window_wait) {
       const { workspace, attempt_id, bead_id } = input;
-      if (!childLaunchCancelled(workspace, attempt_id)) {
+      if (!agy_prelaunch && !childLaunchCancelled(workspace, attempt_id)) {
         deps.store.rollbackUnstartedAttempt(workspace, attempt_id);
       }
       waitForPriorWindow(workspace, bead_id);
@@ -25288,7 +25353,11 @@ export function createScheduler(deps) {
     const agy_review = continuation.agy_review;
     if (
       prior?.cause_detail?.agy_review &&
-      (!agy_review || agy_review.review.state !== 'reserved')
+      (!agy_review || agy_review.review.state !== 'reserved') &&
+      (continuation.job_retry_authorized !== true ||
+        continuation.provider_auto_resume === true ||
+        !!continuation.retry ||
+        !!continuation.failure_resume)
     ) {
       return { ok: false, reason: 'agy_review_recovery_wait' };
     }
@@ -28754,6 +28823,9 @@ export function createScheduler(deps) {
     const bead_id = prior.bead_id;
     const repo = typeof prior.repo === 'string' ? prior.repo : '';
     const attempt_id = prior.attempt_id;
+    const agy_review_launch = options.agy_review
+      ? { prior, review: options.agy_review.review, requested: false }
+      : null;
     /** @type {import('./queue-store.js').AttemptFailureResumeReservation|undefined} */
     const failure_resume = options.failure_resume;
     const {
@@ -28917,24 +28989,6 @@ export function createScheduler(deps) {
         revalidated.expected_revision = q.revision;
       }
     }
-    if (options.agy_review) {
-      const { review, generation } = options.agy_review;
-      const q = deps.store.snapshot(workspace);
-      if (
-        q.revision !== revalidated.expected_revision ||
-        !q.auto_advance ||
-        generation !== agyCredentialGeneration() ||
-        agyReviewExecutionBusy(workspace, attempt_id) ||
-        !deps.store.updateAgyReviewRecovery(workspace, attempt_id, review, {
-          ...review,
-          state: 'consuming'
-        }).ok
-      ) {
-        serial_lease.release();
-        return { ok: false, reason: 'agy_review_launch_unconfirmed' };
-      }
-      revalidated.expected_revision = deps.store.snapshot(workspace).revision;
-    }
     // Same window: a ✕ recorded while an AUTOMATIC continuation — a provider
     // auto-resume receipt or a retry rung — was under way took the attempt
     // off the Worker (2026-10-01 stall-reconcile D7), so that continuation
@@ -29085,6 +29139,25 @@ export function createScheduler(deps) {
         serial_lease.release();
         return { ok: false, reason: 'guard_hook_install_failed' };
       }
+      if (agy_review_launch) {
+        const { review } = agy_review_launch;
+        const current = deps.store.snapshot(workspace);
+        if (
+          current.revision !== continuation.expected_revision ||
+          !current.auto_advance ||
+          options.agy_review.generation !== agyCredentialGeneration() ||
+          agyReviewExecutionBusy(workspace, attempt_id) ||
+          !deps.store.updateAgyReviewRecovery(workspace, attempt_id, review, {
+            ...review,
+            state: 'consuming'
+          }).ok
+        ) {
+          removeGuardHook(workspace, new_attempt_id);
+          return { ok: false, reason: 'agy_review_launch_unconfirmed' };
+        }
+        continuation.expected_revision =
+          deps.store.snapshot(workspace).revision;
+      }
       if (
         recovery_child
           ? recovery_child.transport === 'hub' &&
@@ -29108,6 +29181,14 @@ export function createScheduler(deps) {
       ) {
         serial_lease.release();
         removeGuardHook(workspace, new_attempt_id);
+        if (agy_review_launch) {
+          rollbackUnstartedAgyReview(
+            workspace,
+            new_attempt_id,
+            agy_review_launch,
+            'attempt_prerecord_failed'
+          );
+        }
         claimed.delete(bead_id);
         notifyChanged(workspace);
         return { ok: false, reason: 'attempt_prerecord_failed' };
@@ -29121,9 +29202,28 @@ export function createScheduler(deps) {
       (await settleBaseDrift(workspace, attempt_id));
     if (childLaunchCancelled(workspace, new_attempt_id) && !failure_resume) {
       removeGuardHook(workspace, new_attempt_id);
+      if (agy_review_launch) {
+        rollbackUnstartedAgyReview(
+          workspace,
+          new_attempt_id,
+          agy_review_launch,
+          'resume_cancelled'
+        );
+        notifyChanged(workspace);
+      }
       return { ok: false, reason: 'resume_cancelled' };
     }
     if (parent_landed) {
+      if (agy_review_launch) {
+        removeGuardHook(workspace, new_attempt_id);
+        rollbackUnstartedAgyReview(
+          workspace,
+          new_attempt_id,
+          agy_review_launch,
+          'base_landing_detected'
+        );
+        return { ok: false, reason: 'base_landing_detected' };
+      }
       if (failure_resume) {
         removeGuardHook(workspace, new_attempt_id);
         return { ok: false, reason: 'base_landing_detected' };
@@ -29192,6 +29292,21 @@ export function createScheduler(deps) {
 
     const stamped = await stampWorkerWorkflowMode(bead_id);
     if (!failure_resume && childLaunchCancelled(workspace, new_attempt_id)) {
+      if (agy_review_launch) {
+        await finalizeLaunchRefusal(
+          {
+            workspace,
+            attempt_id: new_attempt_id,
+            bead_id,
+            prior_wf,
+            stamped_keys,
+            agy_review_launch
+          },
+          'resume_cancelled',
+          false
+        );
+        return { ok: false, reason: 'resume_cancelled' };
+      }
       if (stamped.ok) {
         await restoreRelaunchWorkflowMode();
       }
@@ -29207,7 +29322,7 @@ export function createScheduler(deps) {
           stamped.thrown.error
         );
       }
-      if (failure_resume) {
+      if (failure_resume || agy_review_launch) {
         await finalizeLaunchRefusal(
           {
             workspace,
@@ -29215,7 +29330,8 @@ export function createScheduler(deps) {
             bead_id,
             prior_wf,
             stamped_keys,
-            failure_resume
+            failure_resume,
+            agy_review_launch
           },
           'workflow_mode_record_failed',
           false
@@ -29257,13 +29373,15 @@ export function createScheduler(deps) {
       if (owned.ok) {
         wt_path = owned.path;
       } else {
-        const decision = await missingRelaunchDecision(
-          workspace,
-          new_attempt_id,
-          bead_id,
-          options,
-          owned.reason
-        );
+        const decision = agy_review_launch
+          ? 'review_target_unconfirmed'
+          : await missingRelaunchDecision(
+              workspace,
+              new_attempt_id,
+              bead_id,
+              options,
+              owned.reason
+            );
         if (decision === 'fresh') {
           wt_path = repo;
           resume_session_id = null;
@@ -29282,10 +29400,11 @@ export function createScheduler(deps) {
             repo,
             prior_wf,
             stamped_keys,
-            failure_resume
+            failure_resume,
+            agy_review_launch
           };
           await finalizeLaunchRefusal(refusal_input, decision, true);
-          if (!failure_resume) {
+          if (!failure_resume && !agy_review_launch) {
             await reportCompletionSettlement(workspace, new_attempt_id, null);
           }
           return { ok: false, reason: decision };
@@ -29362,6 +29481,7 @@ export function createScheduler(deps) {
       },
       verify_worktree: true,
       defer_prior_window: options.defer_prior_window,
+      agy_review_launch,
       ...(failure_resume
         ? {
             failure_resume,
@@ -29378,14 +29498,16 @@ export function createScheduler(deps) {
                 if (problem) {
                   return problem;
                 }
-                return resume_session_id === review.session_id &&
-                  (await (
-                    deps.verifyAgyReviewAccount ?? verifyAgyReviewAccount
-                  )(
-                    review.reservation.account,
-                    review.model,
-                    review.account_key
-                  )) === generation
+                if (resume_session_id !== review.session_id) {
+                  return 'prior_session_unavailable';
+                }
+                return (await (
+                  deps.verifyAgyReviewAccount ?? verifyAgyReviewAccount
+                )(
+                  review.reservation.account,
+                  review.model,
+                  review.account_key
+                )) === generation
                   ? null
                   : 'agy_review_account_changed';
               },
@@ -29469,6 +29591,14 @@ export function createScheduler(deps) {
     }
     let launched = await launchSession(launch_input);
     if (!launched.ok && launched.reason === 'worktree_missing') {
+      if (agy_review_launch) {
+        await finalizeLaunchRefusal(
+          launch_input,
+          'review_target_unconfirmed',
+          true
+        );
+        return { ok: false, reason: 'review_target_unconfirmed' };
+      }
       const decision = await missingRelaunchDecision(
         workspace,
         new_attempt_id,
@@ -29503,6 +29633,10 @@ export function createScheduler(deps) {
         return launched;
       }
       if (launched.reason === 'resume_cancelled') {
+        if (agy_review_launch && !agy_review_launch.requested) {
+          await finalizeLaunchRefusal(launch_input, launched.reason, false);
+          return launched;
+        }
         if (!failure_resume) {
           await restoreRelaunchWorkflowMode();
         }

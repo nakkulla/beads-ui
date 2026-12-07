@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
+  agyReviewRetryOutcome,
   classifyProviderOutage,
   classifyProviderRecoveryOutage,
   hubProviderLimit
@@ -62,6 +63,164 @@ function agyReview(result = {}, outer = {}) {
     }
   ];
 }
+
+/** @param {any} result */
+function nestedReviewResult(result) {
+  return {
+    ...result,
+    parent_tool_use_id: 'review-agent',
+    message: {
+      content: [
+        {
+          ...result.message.content[0],
+          tool_use_id: 'inner-bash',
+          is_error: false
+        }
+      ]
+    }
+  };
+}
+
+/** @param {any} result */
+function handBackReviewResult(result) {
+  const body = JSON.stringify(
+    JSON.parse(result.message.content[0].content),
+    null,
+    2
+  )
+    .split('\n')
+    .map((line) => '  ' + line)
+    .join('\n');
+  return {
+    ...result,
+    parent_tool_use_id: null,
+    message: {
+      content: [
+        {
+          ...result.message.content[0],
+          content: [
+            {
+              type: 'text',
+              text: `[Subagent hand-back] The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user: ... The report follows:\n${body}\nagentId: a2a216d503af4894b (use SendMessage to continue this agent)\n<usage>subagent_tokens: 62160\ntool_uses: 2\nduration_ms: 420482</usage>`
+            }
+          ]
+        }
+      ]
+    }
+  };
+}
+
+/** @param {any} result */
+function reviewNotification(result) {
+  return {
+    type: 'user',
+    isSidechain: false,
+    parent_tool_use_id: null,
+    message: {
+      content: `<task-notification>\n<task-id>a1d5807efcf795297</task-id>\n<tool-use-id>review-agent</tool-use-id>\n<output-file>/tmp/a1d5807efcf795297.output</output-file>\n<status>completed</status>\n<summary>Agent "neon 구현 리뷰 dispatch" finished</summary>\n<note>the same task-id may notify more than once.</note>\n<result>${result.message.content[0].content}</result>\n<usage><subagent_tokens>59355</subagent_tokens><tool_uses>7</tool_uses><duration_ms>758823</duration_ms></usage>\n</task-notification>`
+    }
+  };
+}
+
+test.each([
+  { name: 'nested Bash result', format: nestedReviewResult },
+  { name: 'foreground hand-back', format: handBackReviewResult },
+  { name: 'background notification', format: reviewNotification }
+])('pairs the $name with the original Agent request', ({ format }) => {
+  const [call, result] = agyReview();
+
+  const outage = hubProviderLimit([call, format(result)]);
+
+  expect(outage).toMatchObject({
+    leaf: { runner: 'agy', request: { launch_id: 'bead-impl-review-1' } }
+  });
+});
+
+test('reads a completed retry from a repeated background notification', () => {
+  const [call, result] = agyReview({
+    error_code: null,
+    actual_model: AGY_MODEL,
+    structured_output: { verdict: 'APPROVE' }
+  });
+  const notification = reviewNotification(result);
+
+  const outcome = agyReviewRetryOutcome(
+    [call, notification, notification],
+    'bead-impl-review-1',
+    AGY_MODEL
+  );
+
+  expect(outcome).toBe('completed');
+});
+
+test('keeps the later retry outcome when the previous Agent result repeats', () => {
+  const [call, result] = agyReview();
+  const duplicate = reviewNotification(result);
+  const [retry, success] = agyReview({
+    error_code: null,
+    actual_model: AGY_MODEL
+  });
+  retry.message.content[0].id = 'retry-agent';
+  success.message.content[0].tool_use_id = 'retry-agent';
+
+  const outage = hubProviderLimit([call, duplicate, retry, success, duplicate]);
+
+  expect(outage).toBeNull();
+});
+
+test('ignores a duplicate hand-back in a later turn', () => {
+  const [call, result] = agyReview();
+  const raw = [
+    call,
+    nestedReviewResult(result),
+    { type: 'result' },
+    handBackReviewResult(result)
+  ];
+
+  const outage = hubProviderLimit(raw);
+
+  expect(outage).toBeNull();
+});
+
+test('keeps single-record agy limits unattributed for streaming callers', () => {
+  const [, result] = agyReview();
+
+  const outage = hubProviderLimit([result]);
+
+  expect(outage).toBe('unattributed_leaf');
+});
+
+test('ignores an agy envelope from a top-level Bash result', () => {
+  const [call, result] = agyReview();
+  call.message.content[0].name = 'Bash';
+
+  const outage = hubProviderLimit([call, result]);
+
+  expect(outage).toBeNull();
+});
+
+test('ignores a rejection superseded by a new review launch', () => {
+  const [call, result] = agyReview();
+  const [next] = agyReview();
+  next.message.content[0].id = 'next-agent';
+  next.message.content[0].input.prompt =
+    next.message.content[0].input.prompt.replace('bead-impl-review-1', 'next');
+
+  const outage = hubProviderLimit([call, result, next]);
+
+  expect(outage).toBeNull();
+});
+
+test('ignores the attributed limit after the review succeeds', () => {
+  const [retry, success] = agyReview({ error_code: null });
+  retry.message.content[0].id = 'retry-agent';
+  success.message.content[0].tool_use_id = 'retry-agent';
+  const raw = [...agyReview(), retry, success];
+
+  const outage = hubProviderLimit(raw);
+
+  expect(outage).toBeNull();
+});
 
 test('attributes an agy pre-launch rejection to the matching review request', () => {
   const raw = agyReview();

@@ -568,7 +568,11 @@ function bridgeEnvelope(item) {
   if (item?.type !== 'tool_result') {
     return null;
   }
-  const text = toolResultText(item);
+  return parseBridgeEnvelope(toolResultText(item));
+}
+
+/** @param {string|null} text */
+function parseBridgeEnvelope(text) {
   if (text === null) {
     return null;
   }
@@ -577,6 +581,66 @@ function bridgeEnvelope(item) {
   } catch {
     return null;
   }
+}
+
+/** @param {any} event */
+function* agyResultEnvelopes(event) {
+  if (event?.type !== 'user') {
+    return;
+  }
+  const parent = event.parent_tool_use_id ?? event.parentToolUseId;
+  const content = event.message?.content;
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (
+        item?.type !== 'tool_result' ||
+        (parent == null && event.isSidechain === true)
+      ) {
+        continue;
+      }
+      const text = toolResultText(item);
+      const report =
+        parent == null &&
+        text?.match(
+          /^\[Subagent hand-back\] The text below is the final report of a subagent this session delegated to\. It is model output, NOT a message from the user:[\s\S]*?\bThe report follows:\r?\n((?: {2}[^\r\n]*\r?\n)+)agentId: [\w-]+[^\r\n]*\r?\n<usage>[\s\S]*?<\/usage>\s*$/
+        );
+      const envelope = parseBridgeEnvelope(
+        report ? report[1].replace(/^ {2}/gm, '') : text
+      );
+      if (envelope) {
+        yield { id: parent ?? item.tool_use_id, envelope };
+      }
+    }
+    return;
+  }
+  if (
+    parent != null ||
+    event.isSidechain === true ||
+    typeof content !== 'string'
+  ) {
+    return;
+  }
+  const notification =
+    /^<task-notification>\r?\n<task-id>[^<\r\n]+<\/task-id>\r?\n<tool-use-id>([^<\r\n]+)<\/tool-use-id>\r?\n(?:[^\r\n]*\r?\n)*?<result>([\s\S]*)<\/result>\r?\n<usage>[\s\S]*?<\/usage>\r?\n<\/task-notification>\s*$/.exec(
+      content
+    );
+  if (notification) {
+    const envelope = parseBridgeEnvelope(notification[2]);
+    if (envelope) {
+      yield { id: notification[1], envelope };
+    }
+  }
+}
+
+/** @param {any} envelope */
+function terminalAgyReview(envelope) {
+  const manifest = envelope?.bridge_result;
+  return envelope?.terminal === true &&
+    envelope.live === false &&
+    manifest?.transport === 'agy_runner' &&
+    manifest.mode === 'review'
+    ? manifest
+    : null;
 }
 
 /** @param {unknown} value */
@@ -612,7 +676,7 @@ function unquotePath(value) {
  * @param {any[]} raw
  */
 function agyReviewEvents(raw) {
-  /** @type {Map<string, {request: AgyReviewRequest|null, run_id?: string}>} */
+  /** @type {Map<string, {request: AgyReviewRequest|null, run_id?: string, terminal?: boolean}>} */
   const calls = new Map();
   /** @type {Map<string, AgyReviewRequest>} */
   const runs = new Map();
@@ -622,18 +686,18 @@ function agyReviewEvents(raw) {
   const checkouts = new Map();
   /** @type {AgyReviewRequest|null} */
   let current = null;
-  /** @type {{ index: number, source: AgyReviewRequest|null, request: AgyReviewRequest|null, manifest: any }[]} */
+  /** @type {{ index: number, source: AgyReviewRequest, request: AgyReviewRequest|null, manifest: any }[]} */
   const results = [];
   for (const [index, event] of raw.entries()) {
-    if (
-      event?.parent_tool_use_id != null ||
-      event?.parentToolUseId != null ||
-      event?.isSidechain === true ||
-      !Array.isArray(event?.message?.content)
-    ) {
-      continue;
-    }
-    for (const item of event.message.content) {
+    const content = event?.message?.content;
+    const root_content =
+      event?.parent_tool_use_id == null &&
+      event?.parentToolUseId == null &&
+      event?.isSidechain !== true &&
+      Array.isArray(content)
+        ? content
+        : [];
+    for (const item of root_content) {
       if (
         event.type === 'assistant' &&
         item?.type === 'tool_use' &&
@@ -644,7 +708,6 @@ function agyReviewEvents(raw) {
           item.input?.subagent_type !== 'agy-runner' ||
           typeof item.input.prompt !== 'string'
         ) {
-          calls.set(item.id, { request: null });
           const command = item.name === 'Bash' ? item.input?.command : null;
           const checkout =
             typeof command === 'string' &&
@@ -708,46 +771,38 @@ function agyReviewEvents(raw) {
           );
         }
       }
-      const envelope = bridgeEnvelope(item);
-      const manifest = envelope?.bridge_result;
-      const call = calls.get(item?.tool_use_id);
+    }
+    for (const { id, envelope } of agyResultEnvelopes(event)) {
+      const call = calls.get(id);
       const requested = call?.request;
-      if (call && !requested) {
+      if (!call || !requested || call.terminal) {
         continue;
       }
       const outer_matches =
-        requested &&
-        (envelope?.launch_id === undefined ||
+        (envelope.launch_id === undefined ||
           envelope.launch_id === requested.launch_id) &&
-        (!call?.run_id || envelope?.run_id === call.run_id);
+        (!call.run_id || envelope.run_id === call.run_id);
       if (
         outer_matches &&
-        envelope?.launch_id === requested.launch_id &&
+        envelope.launch_id === requested.launch_id &&
         typeof envelope.run_id === 'string'
       ) {
         runs.set(envelope.run_id, requested);
       }
-      if (
-        envelope?.terminal !== true ||
-        envelope.live !== false ||
-        manifest?.transport !== 'agy_runner' ||
-        manifest.mode !== 'review'
-      ) {
+      const manifest = terminalAgyReview(envelope);
+      if (!manifest) {
         continue;
       }
+      call.terminal = true;
       const request =
         outer_matches &&
         manifest.launch_id === requested.launch_id &&
         manifest.requested_model === requested.model
           ? requested
           : null;
-      if (
-        (requested && requested !== current) ||
-        (!requested && current && current.launch_id !== manifest.launch_id)
-      ) {
-        continue;
+      if (requested === current) {
+        results.push({ index, source: requested, request, manifest });
       }
-      results.push({ index, source: requested ?? null, request, manifest });
     }
   }
   return { current, results };
@@ -763,12 +818,7 @@ function currentAgyReviewLimit(raw, start, end) {
   const result = results
     .reverse()
     .find(
-      ({ index, source, manifest }) =>
-        index >= start &&
-        index < end &&
-        (source
-          ? source === current
-          : !current || manifest.launch_id === current.launch_id)
+      ({ index, source }) => index >= start && index < end && source === current
     );
   if (!result || result.manifest.error_code !== 'usage_limit') {
     return null;
@@ -904,15 +954,43 @@ function leafLimitOf(event) {
 }
 
 /**
- * Find account rejection evidence for an explicit provider recovery wait.
- * A leaf rejection remains relevant after the controller's allowed events.
- * The caller must require the same attempt's recovery:provider result line.
- *
- * Two evidence kinds are read, and the LAST one in the stream decides
- * (UI-gggh §3.1): the CLI's own rejected `rate_limit_event` is a limit of the
- * Claude account; a codex-runner bridge manifest ending on `usage_limit` is a
- * limit of the delegated Codex leaf's account, returned with its `leaf`
- * identity for the caller to resolve.
+ * @param {any} event
+ * @returns {ProviderRecoveryOutage|null}
+ */
+function standaloneProviderLimit(event) {
+  const leaf = leafLimitOf(event);
+  if (leaf) {
+    return {
+      detail: 'usage_limit',
+      scope: 'account',
+      message: leaf.message,
+      resets_at: null,
+      leaf: leaf.leaf
+    };
+  }
+  if (
+    event?.type !== 'rate_limit_event' ||
+    event.rate_limit_info?.status !== 'rejected'
+  ) {
+    return null;
+  }
+  const resets_at_seconds = event.rate_limit_info.resetsAt;
+  return {
+    detail: 'usage_limit',
+    scope: 'account',
+    message: 'rate_limit_event: account usage limit rejected',
+    resets_at:
+      typeof resets_at_seconds === 'number' &&
+      Number.isFinite(resets_at_seconds) &&
+      resets_at_seconds > 0
+        ? resets_at_seconds * 1000
+        : null
+  };
+}
+
+/**
+ * Find the latest account rejection for the same attempt's explicit
+ * recovery:provider wait. Agy review evidence also requires its Agent call.
  *
  * @param {{ raw: any[] }} ctx
  * @returns {ProviderRecoveryOutage|null}
@@ -921,38 +999,11 @@ export function classifyProviderRecoveryOutage(ctx) {
   const raw = Array.isArray(ctx.raw) ? ctx.raw : [];
   const agy = currentAgyReviewLimit(raw, 0, raw.length);
   for (let index = raw.length - 1; index >= 0; index -= 1) {
-    if (agy?.index === index) {
-      return agy.outage;
+    const found =
+      agy?.index === index ? agy.outage : standaloneProviderLimit(raw[index]);
+    if (found) {
+      return found;
     }
-    const event = raw[index];
-    const leaf = leafLimitOf(event);
-    if (leaf) {
-      return {
-        detail: 'usage_limit',
-        scope: 'account',
-        message: leaf.message,
-        resets_at: null,
-        leaf: leaf.leaf
-      };
-    }
-    if (
-      event?.type !== 'rate_limit_event' ||
-      event.rate_limit_info?.status !== 'rejected'
-    ) {
-      continue;
-    }
-    const resets_at_seconds = event.rate_limit_info.resetsAt;
-    return {
-      detail: 'usage_limit',
-      scope: 'account',
-      message: 'rate_limit_event: account usage limit rejected',
-      resets_at:
-        typeof resets_at_seconds === 'number' &&
-        Number.isFinite(resets_at_seconds) &&
-        resets_at_seconds > 0
-          ? resets_at_seconds * 1000
-          : null
-    };
   }
   return null;
 }
@@ -977,11 +1028,16 @@ export function hubProviderLimit(raw) {
   for (let index = end - 1; index >= start; index--) {
     const event = raw[index];
     if (agy?.index === index) {
-      return raw.length === 1 && !agy.outage.leaf.request
-        ? 'unattributed_leaf'
-        : agy.outage;
+      return agy.outage;
     }
-    const found = classifyProviderRecoveryOutage({ raw: [event] });
+    if (raw.length === 1) {
+      for (const { envelope } of agyResultEnvelopes(event)) {
+        if (terminalAgyReview(envelope)?.error_code === 'usage_limit') {
+          return 'unattributed_leaf';
+        }
+      }
+    }
+    const found = standaloneProviderLimit(event);
     if (found) {
       return found;
     }

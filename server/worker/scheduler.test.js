@@ -13097,9 +13097,12 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {string|null|undefined} account_key
    * @param {string} [packet_args]
+   * @param {'plain'|'hand-back'|'nested'|'notification'} [format]
+   * @returns {any[]}
    */
-  function agyLimitRaw(account_key, packet_args = '') {
-    return [
+  function agyLimitRaw(account_key, packet_args = '', format = 'plain') {
+    /** @type {any[]} */
+    const raw = [
       {
         type: 'assistant',
         message: {
@@ -13141,6 +13144,69 @@ describe('scheduler provider hold and recovery', () => {
         }
       }
     ];
+    const [call, result] = raw;
+    const item = result.message.content[0];
+    const body = item.content;
+    if (format === 'hand-back') {
+      return [
+        call,
+        {
+          type: 'user',
+          parent_tool_use_id: null,
+          message: {
+            content: [
+              {
+                ...item,
+                content: [
+                  {
+                    type: 'text',
+                    text: `[Subagent hand-back] The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user: ... The report follows:\n  ${body}\nagentId: a2a216d503af4894b (use SendMessage to continue this agent)\n<usage>subagent_tokens: 62160\ntool_uses: 2\nduration_ms: 420482</usage>`
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ];
+    }
+    if (format === 'nested') {
+      return [
+        call,
+        {
+          type: 'user',
+          parent_tool_use_id: 'parent-agent',
+          message: {
+            content: [{ ...item, tool_use_id: 'inner-bash', is_error: false }]
+          }
+        }
+      ];
+    }
+    if (format === 'notification') {
+      return [
+        call,
+        {
+          type: 'user',
+          message: {
+            content: [
+              {
+                ...item,
+                content:
+                  'Async agent launched successfully.\nagentId: a1d5807efcf795297'
+              }
+            ]
+          }
+        },
+        {
+          type: 'user',
+          isSidechain: false,
+          parent_tool_use_id: null,
+          message: {
+            content: `<task-notification>\n<task-id>a1d5807efcf795297</task-id>\n<tool-use-id>parent-agent</tool-use-id>\n<output-file>/tmp/a1d5807efcf795297.output</output-file>\n<status>completed</status>\n<summary>Agent "neon 구현 리뷰 dispatch" finished</summary>\n<note>the same task-id may notify more than once.</note>\n<result>${body}</result>\n<usage><subagent_tokens>59355</subagent_tokens><tool_uses>7</tool_uses><duration_ms>758823</duration_ms></usage>\n</task-notification>`
+          }
+        }
+      ];
+    }
+    return raw;
   }
 
   /**
@@ -13168,7 +13234,13 @@ describe('scheduler provider hold and recovery', () => {
           : slot_match === 'missing'
             ? undefined
             : AGY_KEY,
-        ` --timeout-seconds 1800 --packet-file ${packet_file} --packet-sha256 ${packet_sha256}`
+        ` --timeout-seconds 1800 --packet-file ${packet_file} --packet-sha256 ${packet_sha256}`,
+        /** @type {const} */ ({
+          failed: 'hand-back',
+          reported: 'plain',
+          dead: 'nested',
+          historical: 'notification'
+        })[source]
       ),
       {
         type: 'result',
@@ -13219,7 +13291,10 @@ describe('scheduler provider hold and recovery', () => {
               slots: slot_match === 'duplicate' ? [slot, { ...slot }] : [slot]
             }
       ),
-      verifyAgyReviewAccount: vi.fn(async () => agyCredentialGeneration())
+      verifyAgyReviewAccount: vi.fn(
+        /** @returns {Promise<number|null>} */
+        async () => agyCredentialGeneration()
+      )
     };
     const env = setup(opts);
     let id = 'agy-recovery-parent';
@@ -13312,6 +13387,229 @@ describe('scheduler provider hold and recovery', () => {
     });
     expect(q.provider_hold.agy).toBeUndefined();
   });
+
+  /** @param {Awaited<ReturnType<typeof agyRecoveryFixture>>} env */
+  function reserveAgyReview(env) {
+    const target = env.store.providerHolds.findBy({
+      runner: 'agy',
+      model: AGY_MODEL,
+      account: AGY_KEY,
+      kind: 'usage_limit'
+    });
+    const reserved = env.store.settleAgyReviewMember(WS, {
+      attempt_id: env.id,
+      source: /** @type {any} */ (target),
+      account: 'd'.repeat(64)
+    });
+    env.store.setAutoAdvance(WS, true);
+    const review = reserved.queue.attempts[env.id].cause_detail?.agy_review;
+    if (review?.state !== 'reserved') {
+      throw new Error('review reservation missing');
+    }
+    return review;
+  }
+
+  test.each(/** @type {const} */ (['async', 'sync']))(
+    'restores the reservation after the %s pre-spawn account check refuses',
+    async (check) => {
+      const env = await agyRecoveryFixture('reported', 'valid');
+      const review = reserveAgyReview(env);
+      const generation = agyCredentialGeneration();
+      env.opts.verifyAgyReviewAccount.mockResolvedValueOnce(generation);
+      env.opts.verifyAgyReviewAccount.mockImplementationOnce(async () => {
+        if (check === 'async') {
+          return generation + 1;
+        }
+        beginAgyCredentialChange();
+        endAgyCredentialChange();
+        return generation;
+      });
+
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      const q = env.store.snapshot(WS);
+      expect(Object.keys(q.attempts)).toEqual([env.id]);
+      expect(q.attempts[env.id].cause_detail?.agy_review).toEqual(review);
+      expect(env.runner.spawnOrder).toEqual(['B1']);
+    }
+  );
+
+  test('discards the reservation when the review target changes during preparation', async () => {
+    const env = await agyRecoveryFixture('reported', 'valid');
+    reserveAgyReview(env);
+    const appendAttempt = env.store.appendAttempt.bind(env.store);
+    vi.spyOn(env.store, 'appendAttempt').mockImplementationOnce((...args) => {
+      env.clock.head = 'e'.repeat(40);
+      return appendAttempt(...args);
+    });
+
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    const q = env.store.snapshot(WS);
+    expect(Object.keys(q.attempts)).toEqual([env.id]);
+    expect(q.attempts[env.id].cause_detail?.agy_review).toMatchObject({
+      state: 'discarded',
+      reason: 'review_target_changed',
+      reservation: null
+    });
+  });
+
+  test('reprobes and launches the same review once after a pre-spawn account refusal', async () => {
+    const env = await agyRecoveryFixture('reported', 'valid');
+    const review = reserveAgyReview(env);
+    const alternate = 'e'.repeat(64);
+    const probeReview = vi.fn(async () => ({
+      state: 'ready',
+      account: alternate
+    }));
+    env.clock.now += 1;
+    const cold = setup({
+      ...env.opts,
+      store: env.store,
+      ...{ agyPolicy: { probeReview } }
+    });
+    const verify = env.opts.verifyAgyReviewAccount;
+    verify
+      .mockResolvedValueOnce(agyCredentialGeneration())
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+
+    await cold.scheduler.consumeProviderAutoResume(WS);
+    await cold.scheduler.consumeProviderAutoResume(WS);
+    await cold.scheduler.consumeProviderAutoResume(WS);
+    await cold.scheduler.consumeProviderAutoResume(WS);
+
+    expect(probeReview).toHaveBeenCalledOnce();
+    expect(cold.runner.spawnOrder).toEqual(['B1']);
+    expect(cold.runner.settingsFor('B1').resume_session_id).toBe(
+      'agy-review-session'
+    );
+    expect(
+      cold.store.snapshot(WS).attempts[env.id].cause_detail?.agy_review
+    ).toMatchObject({
+      model: AGY_MODEL,
+      state: 'consuming',
+      reservation: {
+        launch_id: review.reservation?.launch_id,
+        account: alternate
+      }
+    });
+  });
+
+  test('keeps the reservation when prerecording the review child fails', async () => {
+    const env = await agyRecoveryFixture('reported', 'valid');
+    const review = reserveAgyReview(env);
+    const appendAttempt = vi
+      .spyOn(env.store, 'appendAttempt')
+      .mockImplementationOnce(() => {
+        throw new Error('prerecord unavailable');
+      });
+
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    const q = env.store.snapshot(WS);
+    expect(appendAttempt).toHaveBeenCalledOnce();
+    expect(Object.keys(q.attempts)).toEqual([env.id]);
+    expect(q.attempts[env.id].cause_detail?.agy_review).toEqual(review);
+  });
+
+  test.each(/** @type {const} */ (['unconfirmed', 'discarded']))(
+    'allows an authorized manual resume of a %s agy review',
+    async (state) => {
+      const env = await agyRecoveryFixture(
+        'reported',
+        state === 'unconfirmed' ? 'missing' : 'valid'
+      );
+      if (state === 'discarded') {
+        reserveAgyReview(env);
+        env.clock.head = 'e'.repeat(40);
+        await env.scheduler.consumeProviderAutoResume(WS);
+      }
+
+      const result = await env.scheduler.resume(WS, env.id, {
+        job_retry_authorized: true
+      });
+
+      expect(result).toMatchObject({ ok: true });
+    }
+  );
+
+  test('blocks an automatic resume of an unconfirmed agy review', async () => {
+    const env = await agyRecoveryFixture('reported', 'missing');
+
+    const result = await env.scheduler.resume(WS, env.id, {
+      provider_auto_resume: true
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'agy_review_recovery_wait' });
+  });
+
+  test.each(/** @type {const} */ (['consuming', 'delegated']))(
+    'defers account reprobe during another %s agy review',
+    async (occupancy) => {
+      const env = await agyRecoveryFixture('reported', 'valid');
+      const review = reserveAgyReview(env);
+      seedProviderAttempt(env.store, 'other-parent', 'B2', {
+        status: 'waiting',
+        cause_detail:
+          occupancy === 'consuming'
+            ? { agy_review: { ...review, state: 'consuming' } }
+            : null
+      });
+      seedProviderAttempt(env.store, 'other-child', 'B2', {
+        resumed_from: 'other-parent',
+        ...(occupancy === 'delegated'
+          ? {
+              delegation_sessions: [
+                {
+                  launch_id: 'other-agent',
+                  provider: 'claude',
+                  role: 'subagent',
+                  agent_type: 'agy-runner',
+                  model: 'sonnet',
+                  effort: null,
+                  session_id: 'other-run',
+                  turn_id: 'other-turn',
+                  status: 'running',
+                  started_at: 1000,
+                  last_event_at: 1000,
+                  completed_at: null,
+                  forwarded: {
+                    runtime: 'agy',
+                    launch_id: 'other-review',
+                    model: AGY_MODEL
+                  }
+                }
+              ]
+            }
+          : {})
+      });
+      env.opts.verifyAgyReviewAccount.mockResolvedValue(null);
+      const switchAccount = vi.fn();
+      const probeReview = vi.fn(
+        async (
+          /** @type {unknown} */ _target,
+          /** @type {{ busy: () => boolean }} */ { busy }
+        ) => {
+          if (busy()) {
+            return { state: 'waiting' };
+          }
+          switchAccount();
+          return { state: 'ready', account: 'e'.repeat(64) };
+        }
+      );
+      const cold = setup({
+        ...env.opts,
+        store: env.store,
+        ...{ agyPolicy: { probeReview } }
+      });
+
+      await cold.scheduler.consumeProviderAutoResume(WS);
+
+      expect(probeReview).toHaveBeenCalledOnce();
+      expect(switchAccount).not.toHaveBeenCalled();
+    }
+  );
 
   test.each([
     'ready',
