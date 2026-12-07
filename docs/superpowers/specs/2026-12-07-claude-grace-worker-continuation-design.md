@@ -17,9 +17,9 @@ Claude 자동 구현 창에 유예 경고가 와도 작업 중이면 계속 둔�
 ## 검증된 전제
 
 - 사례의 Claude Code 2.1.337 기록에 02:11:06Z 내부 경고(wrap_up), 02:11:22Z 공급자 대기 답변, 02:35:10Z 경고 해제(release)가 순서대로 있다 — UI-61u6i 본문에 적힌 세션 JSONL의 usageLimitNote와 답변 첫 줄 조회.
-- 자동 창은 유휴 상태에서 확인 가능한 결과가 없으면 창을 유지하고 5분 뒤 한 번 알린다 — server/worker/scheduler.js:15597, server/worker/scheduler.js:15768, docs/adr/UI-ts1p9-automatic-hub-result-evidence.md:18.
-- 명시적 공급자 대기 분류기는 성공·비차단 결과를 요구한다. 실패 종료한 Claude 창의 보조 분류기는 마지막 턴의 실제 거절과 하위 실행 근거를 본다 — server/worker/scheduler.js:3685, server/worker/scheduler.js:9037, server/worker/runner/provider-outage.js:672, server/worker/runner/provider-outage.js:715.
-- 계정 보류에는 기존 대체 계정 선택 경로가 있다. 실행 중인 시도는 일반 재개 요청에서 거절된다 — server/worker/scheduler.js:8444, server/worker/scheduler.js:22997.
+- 자동 창은 유휴 상태에서 확인 가능한 결과가 없으면 창을 유지하고 5분 뒤 한 번 알린다 — server/worker/scheduler.js:15604, server/worker/scheduler.js:16002, docs/adr/UI-ts1p9-automatic-hub-result-evidence.md:18.
+- 명시적 공급자 대기 분류기는 성공·비차단 결과를 요구한다. 실패 종료한 Claude 창의 보조 분류기는 마지막 턴의 실제 거절과 하위 실행 근거를 본다 — server/worker/scheduler.js:3688, server/worker/scheduler.js:9040, server/worker/runner/provider-outage.js:672, server/worker/runner/provider-outage.js:715.
+- 계정 보류에는 기존 대체 계정 선택 경로가 있다. 실행 중인 시도는 일반 재개 요청에서 거절된다 — server/worker/scheduler.js:8447, server/worker/scheduler.js:23234.
 
 공개 비교 근거로 Anthropic SDK는 allowed_warning과 rejected를 구분한다. 아래 조기 대기 규칙은 Worker가 현재 작업의 정지를 확인하는 예외다. [공식 SDK의 RateLimitInfo](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/types.py)
 
