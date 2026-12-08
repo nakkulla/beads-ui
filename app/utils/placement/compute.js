@@ -804,16 +804,17 @@ function computePass(input, retained, omitted) {
   // A direct blocker of an incumbent must be able to start even if the
   // incumbent holds its lane until that blocker finishes (UI-ey6v).
   const predecessors = new Set(
-    chosen.filter(
-      (id) =>
-        !waiting.includes(id) &&
-        (lines_by_candidate.get(id) || []).some(
-          (line) =>
-            line.basis === 'blocks' &&
-            line.relation === 'c_first' &&
-            (waiting.includes(line.other) || isOccupant(line.other))
-        )
-    )
+    chosen.filter((id) => {
+      const is_waiting = waiting.includes(id);
+      return (lines_by_candidate.get(id) || []).some(
+        (line) =>
+          line.basis === 'blocks' &&
+          line.relation === 'c_first' &&
+          (is_waiting
+            ? preview && mode === 'replan' && isOccupant(line.other)
+            : waiting.includes(line.other) || isOccupant(line.other))
+      );
+    })
   );
   /** @type {Map<string, string>} */
   const parent = new Map(chosen.map((id) => [id, id]));
@@ -857,7 +858,11 @@ function computePass(input, retained, omitted) {
       }
       if (line.side === 'chosen') {
         join(c, line.other);
-      } else if (line.side === 'member' && line.basis !== 'blocks') {
+      } else if (
+        !preview &&
+        line.side === 'member' &&
+        line.basis !== 'blocks'
+      ) {
         const first = sharing.get(line.other);
         if (first) {
           join(c, first);
@@ -973,27 +978,31 @@ function computePass(input, retained, omitted) {
       return home || 'parallel';
     }
     const choices = serial.length === 0 ? [] : SERIAL_IDS.filter(canAppendTo);
-    /** @param {PlacementLane} lane */
-    const coverage = (lane) =>
-      new Set(
-        constraints
-          .filter(
-            ({ line }) =>
-              line.other_lane === lane &&
-              (line.basis !== 'blocks' ||
-                !constraints.some(({ line }) => line.basis !== 'blocks'))
-          )
-          .map(({ line }) => line.other)
-      ).size;
-    /** @param {PlacementLane} lane */
-    const load = (lane) => loadOf(lane) + (hidden_load.get(lane) || 0);
+    const ranked = choices.map((lane) => {
+      /** @type {Set<string>} */
+      const advisory = new Set();
+      /** @type {Set<string>} */
+      const required = new Set();
+      for (const { line } of constraints) {
+        if (line.other_lane === lane) {
+          (line.basis === 'blocks' ? required : advisory).add(line.other);
+        }
+      }
+      return {
+        lane,
+        advisory: advisory.size,
+        required: required.size,
+        load: loadOf(lane) + (hidden_load.get(lane) || 0)
+      };
+    });
     return (
-      choices.sort(
+      ranked.sort(
         (a, b) =>
-          coverage(b) - coverage(a) ||
-          load(a) - load(b) ||
-          serialLaneNumber(a) - serialLaneNumber(b)
-      )[0] || 'parallel'
+          b.advisory - a.advisory ||
+          b.required - a.required ||
+          a.load - b.load ||
+          serialLaneNumber(a.lane) - serialLaneNumber(b.lane)
+      )[0]?.lane || 'parallel'
     );
   };
 
@@ -1262,17 +1271,21 @@ function computePass(input, retained, omitted) {
     const alreadyRunning = (id, other) =>
       (retained_ids.has(id) && isOccupant(other)) ||
       (retained_ids.has(other) && isOccupant(id));
-    /**
-     * @param {string} id
-     * @param {string} next
-     */
-    const mustPrecede = (id, next) =>
-      !alreadyRunning(id, next) &&
-      (preview ? blocksBefore(id, next) : kindOf(id, next) === 'c_first');
     for (const [lane, all_entries] of lanes) {
       if (!all_entries.some((id) => pins[id])) {
         continue;
       }
+      // The blocks edge governs execution in parallel, even when an occupant
+      // still has a fixed waiting row.
+      /**
+       * @param {string} id
+       * @param {string} next
+       */
+      const mustPrecede = (id, next) =>
+        !alreadyRunning(id, next) &&
+        (preview
+          ? (lane !== 'parallel' || !isOccupant(next)) && blocksBefore(id, next)
+          : kindOf(id, next) === 'c_first');
       const entries = all_entries.filter((id) => !predecessors.has(id));
       const remaining = new Set(entries);
       /** @type {string[]} */
@@ -1421,16 +1434,25 @@ function computePass(input, retained, omitted) {
             (same_serial || first.index === -1) &&
             second.index > first.index;
       if (line.basis === 'blocks') {
+        const predecessor_lane =
+          preferred_first === a ? first.lane : second.lane;
         if (
           line.relation === 'conflict' ||
-          (reversed && !predecessors.has(preferred_first || ''))
+          (reversed && predecessor_lane !== 'parallel')
         ) {
           blocked = true;
-          excluded.push({
-            id: a,
-            other: b,
-            reason: '필수 선행 관계를 지킬 수 없습니다'
-          });
+          if (
+            !excluded.some(
+              ({ id, other }) =>
+                (id === a && other === b) || (id === b && other === a)
+            )
+          ) {
+            excluded.push({
+              id: a,
+              other: b,
+              reason: '필수 선행 관계를 지킬 수 없습니다'
+            });
+          }
         }
         continue;
       }

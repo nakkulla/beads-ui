@@ -1503,6 +1503,116 @@ describe('queue placement modes', () => {
     expect(result.blocked).toBe(false);
   });
 
+  test('keeps a waiting prerequisite parallel while its successor occupies a serial lane', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        queue: entries(['W']),
+        lane_states: { s1: { occupied_by: ['R'] } },
+        pr_wait: entries(['R'])
+      }),
+      chosen: [],
+      pairs: [memberBlocks('W', 'R')]
+    });
+
+    expect(result).toMatchObject({
+      blocked: false,
+      layout: { parallel: ['W'] }
+    });
+  });
+
+  test('honors a parallel pin for a prerequisite while its successor occupies the lane', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        queue: entries(['R', 'W']),
+        attempts: Object.fromEntries([attempt('R', 'running')])
+      }),
+      chosen: [],
+      pins: { W: { lane: 'parallel', index: 1 } },
+      pairs: [memberBlocks('W', 'R')]
+    });
+
+    expect(result).toMatchObject({
+      blocked: false,
+      layout: { parallel: ['R', 'W'] }
+    });
+  });
+
+  test('blocks a prerequisite pinned behind the successor occupying its serial lane', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        serial_lanes: [{ id: 's1', entries: entries(['W']) }],
+        lane_states: { s1: { occupied_by: ['R'] } },
+        pr_wait: entries(['R'])
+      }),
+      chosen: [],
+      pins: { W: { lane: 's1', index: 0 } },
+      pairs: [memberBlocks('W', 'R')]
+    });
+
+    expect(result.blocked).toBe(true);
+  });
+
+  test.each(/** @type {const} */ (['append', 'replan']))(
+    'places candidates behind their own serial partners despite a shared occupant in %s',
+    (mode) => {
+      const result = plan({
+        mode,
+        queue: queueOf({
+          serial_lanes: [
+            { id: 's1', entries: entries(['S-1']) },
+            { id: 's2', entries: entries(['S-2']) }
+          ],
+          pr_wait: entries(['R'])
+        }),
+        chosen: ['C-1', 'C-2'],
+        pins: {
+          'S-1': { lane: 's1', index: 0 },
+          'S-2': { lane: 's2', index: 0 }
+        },
+        pairs: [
+          rel('C-1', 'S-1', 'conflict'),
+          rel('C-1', 'R', 'conflict'),
+          rel('C-2', 'S-2', 'conflict'),
+          rel('C-2', 'R', 'conflict')
+        ]
+      });
+
+      expect(result.layout).toMatchObject({
+        s1: ['S-1', 'C-1'],
+        s2: ['S-2', 'C-2']
+      });
+    }
+  );
+
+  test.each(/** @type {const} */ (['append', 'replan']))(
+    'uses the existing serial lane of a required predecessor despite a parallel conflict in %s',
+    (mode) => {
+      const result = plan({
+        mode,
+        queue: queueOf({
+          serial_lanes: [
+            { id: 's1', entries: entries(['S-1']) },
+            { id: 's2', entries: entries(['S-2']) }
+          ],
+          pr_wait: entries(['R'])
+        }),
+        pins: {
+          'S-1': { lane: 's1', index: 0 },
+          'S-2': { lane: 's2', index: 0 }
+        },
+        pairs: [memberBlocks('S-1', 'C-1'), rel('C-1', 'R', 'conflict')]
+      });
+
+      expect(result).toMatchObject({
+        lane_count: 2,
+        layout: { s1: ['S-1', 'C-1'] }
+      });
+    }
+  );
+
   test('uses foundation between priority and display rank', () => {
     const result = plan({
       chosen: ['A', 'B', 'C'],
@@ -1514,7 +1624,7 @@ describe('queue placement modes', () => {
     expect(result.layout.parallel).toEqual(['C', 'B', 'A']);
   });
 
-  test('blocks a required predecessor behind a pinned first row', () => {
+  test('reports one required order violation behind a pinned first row', () => {
     const result = plan({
       mode: 'replan',
       queue: queueOf({
@@ -1525,7 +1635,12 @@ describe('queue placement modes', () => {
       pairs: [memberBlocks('Y', 'X')]
     });
 
-    expect(result.blocked).toBe(true);
+    expect(result).toMatchObject({
+      blocked: true,
+      excluded: [
+        { id: 'X', other: 'Y', reason: '고정 순번과 필수 관계가 충돌합니다' }
+      ]
+    });
   });
 
   test('keeps two manually pinned seats with one warning on each card', () => {
