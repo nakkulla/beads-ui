@@ -1747,6 +1747,32 @@ describe('runner/claude liftDelegation (UI-2mpn §5.1)', () => {
     expect(liftDelegation(raw)).toBe(null);
   });
 
+  test('lifts a dated notification end from a delivered user message', () => {
+    const { attachment } = transcriptNotificationLine({ status: 'completed' });
+    const raw = {
+      type: 'user',
+      origin: { kind: 'task-notification', producer: 'session-task' },
+      timestamp: '2026-12-08T16:28:04.752Z',
+      message: { role: 'user', content: attachment.prompt }
+    };
+
+    const lifted = liftDelegation(raw);
+
+    expect(lifted).toEqual({
+      kind: 'end',
+      source: 'notification',
+      launch_id: 'toolu_012ZVqhPDyiedsAVxBJoGZQe',
+      is_error: false,
+      result_status: 'completed',
+      agent_id: 'ab79adc9c0591c7b1',
+      agent_type: null,
+      model: null,
+      usage: null,
+      total_tokens: null,
+      at: Date.parse('2026-12-08T16:28:04.752Z')
+    });
+  });
+
   test('ignores a queued delegation notification with a nonterminal status', () => {
     const raw = transcriptNotificationLine({ status: 'running' });
 

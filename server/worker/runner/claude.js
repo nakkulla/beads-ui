@@ -472,12 +472,13 @@ export function liftDelegation(raw) {
       at: null
     };
   }
-  // Some interactive sessions only record the enqueue, without the richer
-  // attachment normally emitted when the notification is delivered.
-  const enqueued =
-    raw.type === 'queue-operation' && raw.operation === 'enqueue';
+  // Session-lane logs retain the delivered user message when the richer
+  // attachment and enqueue are absent.
+  const queued_or_delivered =
+    (raw.type === 'queue-operation' && raw.operation === 'enqueue') ||
+    (raw.type === 'user' && raw.origin?.kind === 'task-notification');
   if (
-    enqueued ||
+    queued_or_delivered ||
     (raw.type === 'attachment' &&
       raw.attachment?.type === 'queued_command' &&
       raw.attachment.commandMode === 'task-notification')
@@ -486,7 +487,7 @@ export function liftDelegation(raw) {
     const launch_id = notification?.launch_id;
     if (
       !launch_id ||
-      (enqueued &&
+      (queued_or_delivered &&
         (!notification.task_id ||
           !['completed', 'failed', 'stopped', 'killed'].includes(
             notification.status
@@ -494,7 +495,9 @@ export function liftDelegation(raw) {
     ) {
       return null;
     }
-    const notified_usage = raw.attachment?.usage ?? {};
+    const notified_total = queued_or_delivered
+      ? null
+      : raw.attachment.usage?.totalTokens;
     return {
       kind: 'end',
       source: 'notification',
@@ -506,9 +509,8 @@ export function liftDelegation(raw) {
       model: null,
       usage: null,
       total_tokens:
-        Number.isInteger(notified_usage.totalTokens) &&
-        notified_usage.totalTokens >= 0
-          ? notified_usage.totalTokens
+        Number.isInteger(notified_total) && notified_total >= 0
+          ? notified_total
           : null,
       at
     };
