@@ -51990,6 +51990,90 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
+    /**
+     * An idle automatic window whose Bead shows the stale park cleared.
+     *
+     * @param {boolean} parked_parent - Whether a stale-parked parent exists.
+     */
+    async function handbackWindow(parked_parent) {
+      const verify = {
+        observePushedPr: vi.fn(async () => null),
+        verifyPrSubmitted: vi.fn(async () => ({
+          ok: false,
+          reason: 'no_pr',
+          pr_url: null,
+          bead_status: 'open',
+          awaiting_user: null
+        }))
+      };
+      const env = await automaticWindow({ extra: { verify } });
+      // An integer-like id sorts ahead of the running child in the attempt
+      // map, as the real parent precedes the child it was resumed into.
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: { attempt_id: '1', bead_id: 'S1' }
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: '1',
+        patch: {
+          status: parked_parent ? 'parked' : 'failed',
+          awaiting_user_present: parked_parent,
+          cause_detail: { awaiting_user: 'spec_review_stale:revise' }
+        }
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: {
+          resumed_from: '1',
+          conversation_return: { line: '인계 · 설계 개정', source: 'button' },
+          hub_initial_wait: {
+            awaiting_user: 'spec_review_stale:revise',
+            blockers: []
+          }
+        }
+      });
+      vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+        id: 'S1',
+        status: 'open',
+        dependencies: [],
+        metadata: { spec_review: 'self@' + 'b'.repeat(40) }
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      return env;
+    }
+
+    test('settles a hub conversation-return child that republished its stale spec', async () => {
+      try {
+        const env = await handbackWindow(true);
+
+        writeHubRecord(env.dir, 'exit.json', {
+          ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
+          code: null
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(env.store.snapshot(WS).attempts[env.attempt_id]).toMatchObject({
+          status: 'superseded',
+          cause_detail: {
+            conversation_handback: { parent_attempt_id: '1' }
+          }
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    test('keeps a conversation-return child open without a stale-parked parent', async () => {
+      try {
+        const env = await handbackWindow(false);
+
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     test.each([
       'owner',
       'resumed',

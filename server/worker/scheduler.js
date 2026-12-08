@@ -9333,6 +9333,18 @@ export function createScheduler(deps) {
     ) {
       return null;
     }
+    return staleParkParentOf(workspace, attempt_id);
+  }
+
+  /**
+   * The unresumed stale park a conversation-return child was launched from,
+   * or null.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id - The conversation-return child.
+   * @returns {any} The parked parent record, or null.
+   */
+  function staleParkParentOf(workspace, attempt_id) {
     const attempts = deps.store.snapshot(workspace).attempts || {};
     const child = attempts[attempt_id];
     if (!child?.conversation_return || typeof child.resumed_from !== 'string') {
@@ -10110,7 +10122,7 @@ export function createScheduler(deps) {
             repo: snap.repo
           });
         }
-      } else if (hub_evidence) {
+      } else if (hub_evidence && hub_evidence.kind !== 'handback') {
         await failAttempt(
           workspace,
           attempt_id,
@@ -16599,6 +16611,27 @@ export function createScheduler(deps) {
       if (!pins.ok) {
         return null;
       }
+      // A conversation-return child that republished its stale artifact ends
+      // with the park cleared and no delivery (UI-nuwy §3.4 step 2). It is
+      // read last so an observed delivery always wins.
+      const initial_wait = attempt.hub_initial_wait?.awaiting_user ?? '';
+      const handback_receipt =
+        issue.metadata?.[
+          initial_wait === 'plan_approval_stale:revise'
+            ? 'plan_approval'
+            : 'spec_review'
+        ];
+      const handback =
+        !recorded_only &&
+        !attempt.quickfix_lane &&
+        issue.status === 'open' &&
+        STALE_PARK_REASONS.has(initial_wait) &&
+        !String(issue.metadata?.awaiting_user ?? '').trim() &&
+        typeof handback_receipt === 'string' &&
+        handback_receipt.trim() &&
+        staleParkParentOf(workspace, attempt_id)
+          ? { kind: 'handback', identity: handback_receipt.trim() }
+          : null;
       const context = {
         // Older running attempts have no pre-launch snapshot. Their checkout's
         // dated push can still bind publication, just as for a pin added later.
@@ -16632,7 +16665,7 @@ export function createScheduler(deps) {
         throw new Error('hub_push_log_unconfirmed');
       }
       if (!pins.foreign && (!pushes?.ok || !pushes.entries.length)) {
-        return null;
+        return handback;
       }
       if (strict && !deps.verify.observePushedPr) {
         throw new Error('hub_pr_lookup_unavailable');
@@ -16649,7 +16682,7 @@ export function createScheduler(deps) {
       return pr &&
         (!recorded_only || pr.slice(0, pr.lastIndexOf('@')) === recorded_pr)
         ? { kind: 'pr', identity: pr, target: pins.foreign }
-        : null;
+        : handback;
     } catch (err) {
       if (strict || recorded_only) {
         throw err;
@@ -18167,9 +18200,15 @@ export function createScheduler(deps) {
     if (
       !evidence ||
       !evidence.identity ||
-      !['pr', 'push', 'no_change', 'blocks', 'external', 'parked'].includes(
-        evidence.kind
-      )
+      ![
+        'pr',
+        'push',
+        'no_change',
+        'blocks',
+        'external',
+        'parked',
+        'handback'
+      ].includes(evidence.kind)
     ) {
       return null;
     }
