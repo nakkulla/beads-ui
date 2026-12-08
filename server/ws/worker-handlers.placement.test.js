@@ -13,6 +13,7 @@ import {
   createPlacementService
 } from '../placement/service.js';
 import * as workerAttach from '../worker/attach.js';
+import { createQueueStore } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
   __resetWorkspaceSnapshotRuntimeForTest,
@@ -23,6 +24,7 @@ import { setConnWorkspace } from './context.js';
 import {
   decorateQueue,
   handleWorkerPlacementRejudge,
+  handleWorkerQueuePlaceBundle,
   handleWorkerQueueReplan
 } from './worker-handlers.js';
 
@@ -39,6 +41,8 @@ const SECRET_BODY = '공개하지 않는 본문';
 let dir;
 /** @type {ReturnType<typeof createPairCache>|null} */
 let installed_cache = null;
+/** @type {ReturnType<typeof createQueueStore>|null} */
+let original_store = null;
 
 /**
  * @param {string} id
@@ -186,6 +190,10 @@ afterEach(async () => {
   installed_cache = null;
   __setPlacementServiceForTest(null);
   __resetWorkspaceSnapshotRuntimeForTest();
+  if (original_store) {
+    getWorkerRuntime().queueStore = original_store;
+    original_store = null;
+  }
   fs.rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -456,49 +464,107 @@ test('rejects a stale replan without entering the queue mutation', async () => {
   expect(write).not.toHaveBeenCalled();
 });
 
-test('admits and stores only candidates present in the previewed layout', async () => {
+/**
+ * @param {'append'|'replan'} mode
+ */
+function conflictQueue(mode) {
   installService([
     ['A', 'R', 'conflict'],
-    ['A', 'B'],
-    ['B', 'R']
+    ['A', 'S'],
+    ['A', 'B', 'conflict'],
+    ['B', 'R'],
+    ['B', 'S']
   ]);
-  seedSnapshot(['A', 'B', 'R']);
-  mockCandidates([candidateRow('A'), candidateRow('B')]);
+  seedSnapshot(['A', 'B', 'R', 'S']);
+  const runtime = getWorkerRuntime();
+  original_store = runtime.queueStore;
+  const queue_file = path.join(dir, 'queue.json');
   const queue = {
     ...queueWith([]),
-    serial_lane_count: 1,
-    pr_wait: [{ bead_id: 'R', added_at: 1 }]
+    serial_lane_count: 2,
+    serial_lanes: [
+      {
+        id: 's1',
+        entries: mode === 'append' ? [{ bead_id: 'S', added_at: 1 }] : []
+      },
+      { id: 's2', entries: [] }
+    ],
+    pr_wait: [
+      { bead_id: 'R', added_at: 1 },
+      ...(mode === 'replan'
+        ? [{ bead_id: 'S', added_at: 1, serial_lane_id: 's1' }]
+        : [])
+    ]
   };
-  const store = getWorkerRuntime().queueStore;
-  vi.spyOn(store, 'snapshot').mockReturnValue(/** @type {any} */ (queue));
-  const write = vi.spyOn(store, 'replan').mockReturnValue({
-    ok: true,
-    conflict: false,
-    queue: /** @type {any} */ (queue)
+  fs.writeFileSync(queue_file, JSON.stringify(queue));
+  const store = createQueueStore({ filePathFor: () => queue_file });
+  runtime.queueStore = store;
+  mockCandidates([candidateRow('A'), candidateRow('B')]);
+  vi.spyOn(workerAttach, 'tickWorkerQueue').mockImplementation(async () => {});
+  vi.spyOn(workerAttach, 'checkWorkerQueueAdmission').mockResolvedValue({
+    ok: true
   });
-  const admission = vi
-    .spyOn(workerAttach, 'checkWorkerQueueAdmission')
-    .mockResolvedValue({ ok: true });
+  return store;
+}
+
+test('applies a warned replan as one queue revision', async () => {
+  const store = conflictQueue('replan');
+  const before = store.snapshot(WS);
   const socket = /** @type {any} */ ({ send: vi.fn() });
   setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
 
   await handleWorkerQueueReplan(socket, {
-    id: 'partial-selection',
+    id: 'warned-replan',
     type: 'worker-queue-replan',
     payload: {
-      expected_revision: 1,
+      expected_revision: before.revision,
       chosen: ['A', 'B'],
       unchecked: [],
       display_order: ['A', 'B'],
       pins: {},
-      layout: { parallel: ['B'], s1: [] }
+      layout: { parallel: [], s1: [], s2: ['A', 'B'] }
     }
   });
 
-  expect(admission.mock.calls).toEqual([[WS, 'B']]);
-  expect(write).toHaveBeenCalledWith(
-    WS,
-    expect.objectContaining({ added: ['B'] })
-  );
   expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(true);
+  const after = store.snapshot(WS);
+  expect(after.revision).toBe(before.revision + 1);
+  expect(after.serial_lanes[1].entries.map((row) => row.bead_id)).toEqual([
+    'A',
+    'B'
+  ]);
 });
+
+test.each([
+  ['s2', true],
+  ['s1', false]
+])(
+  'validates the warned append bundle in %s before storing it',
+  async (lane, applied) => {
+    const store = conflictQueue('append');
+    const before = store.snapshot(WS);
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+    await handleWorkerQueuePlaceBundle(socket, {
+      id: 'warned-append',
+      type: 'worker-queue-place-bundle',
+      payload: {
+        expected_revision: before.revision,
+        lane,
+        binds: [],
+        steps: ['A', 'B'].map((bead_id, index) => ({ bead_id, index })),
+        append_preview: { chosen: ['A', 'B'], display_order: ['A', 'B'] }
+      }
+    });
+
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(
+      applied
+    );
+    expect(
+      store
+        .snapshot(WS)
+        .serial_lanes.map((row) => row.entries.map((entry) => entry.bead_id))
+    ).toEqual([['S'], applied ? ['A', 'B'] : []]);
+  }
+);

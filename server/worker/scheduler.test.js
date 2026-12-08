@@ -43,6 +43,7 @@ import {
 } from './agy-model-list.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
+import { normalizeDelegationSessions } from './delegation-monitor.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
@@ -39736,6 +39737,54 @@ describe('scheduler delegation monitor wiring', () => {
     );
   });
 
+  test('settles an unchanged stale launch once a later turn on its thread is tailed', async () => {
+    vi.useFakeTimers();
+    try {
+      const delegationMonitor = fakeDelegationMonitor({
+        normalizeDelegationSessions: vi.fn(normalizeDelegationSessions)
+      });
+      const stale = {
+        launch_id: 'unit-01-codex-01',
+        provider: 'codex',
+        role: 'implementation',
+        model: 'gpt-5.6-sol',
+        effort: null,
+        session_id: 'thread-1',
+        turn_id: 'turn-1',
+        status: 'running',
+        started_at: 1_000,
+        completed_at: null,
+        last_event_at: 5_000
+      };
+      const repair = {
+        ...stale,
+        launch_id: 'unit-01-r1',
+        turn_id: 'turn-2',
+        started_at: 9_000,
+        last_event_at: 9_000
+      };
+      delegationMonitor.readAttemptDelegationStreams
+        .mockReturnValueOnce({ sessions: [stale], streams: [], warnings: [] })
+        .mockReturnValueOnce({ sessions: [repair], streams: [], warnings: [] });
+      const env = setup({ config: { S1: {} }, slots: 1, delegationMonitor });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+
+      await vi.advanceTimersByTimeAsync(6_000);
+
+      const known =
+        delegationMonitor.readAttemptDelegationStreams.mock.lastCall[2]
+          .known_sessions;
+      expect(known).toContainEqual({
+        ...stale,
+        status: 'done',
+        completed_at: new Date(5_000).toISOString()
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('publishes running delegation events and fans out summary changes', async () => {
     vi.useFakeTimers();
     try {
@@ -49319,8 +49368,11 @@ describe('session lane (UI-lbm5)', () => {
       ]);
     });
 
-    /** @param {string} [policy] */
-    async function graceWindow(policy = 'switch') {
+    /**
+     * @param {string} [policy]
+     * @param {boolean} [persisted_log]
+     */
+    async function graceWindow(policy = 'switch', persisted_log = false) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -49370,6 +49422,9 @@ describe('session lane (UI-lbm5)', () => {
           }
           return { code: 0, stdout: args[0] === 'rev-parse' ? head.oid : '' };
         },
+        ...(persisted_log
+          ? { sessionLog: createSessionLog({ pathFor: () => file }) }
+          : {}),
         readLastAssistantMessage,
         resolveSessionFile: () => ({
           locality: 'local',
@@ -49404,7 +49459,7 @@ describe('session lane (UI-lbm5)', () => {
       env.pane.session_id = session_id;
       env.store.updateAttempt(WS, {
         attempt_id: env.attempt_id,
-        patch: { session_id }
+        patch: { session_id, ...(persisted_log ? { log_path: file } : {}) }
       });
       const task_prompt = env.launchInput().runner_settings.task_prompt;
       writeHubRecord(env.dir, 'turn.json', {
@@ -49517,6 +49572,487 @@ describe('session lane (UI-lbm5)', () => {
         restart
       };
     }
+
+    /** @param {'codex'|'agy'} runner */
+    async function resultWindow(runner) {
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        group.mockRestore();
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'result-transcript.jsonl');
+      const env = await automaticWindow({
+        extra: {
+          readLastAssistantMessage,
+          resolveSessionFile: () => ({
+            locality: 'local',
+            file,
+            last_event_at: 1900
+          })
+        }
+      });
+      const session_id = 'result-thread';
+      const task_prompt = env.launchInput().commandArgs.at(-1);
+      Object.assign(env.pane, { session_id, agent_runtime: runner });
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { runner, session_id }
+      });
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt,
+        launched_at: 1000,
+        offset: 0
+      });
+      let at = 1200;
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        const timestamp = new Date(at++).toISOString();
+        fs.appendFileSync(
+          file,
+          JSON.stringify({ timestamp, created_at: timestamp, ...record }) + '\n'
+        );
+      }
+      /**
+       * @param {string} type
+       * @param {Record<string, any>} [fields]
+       */
+      function event(type, fields = {}) {
+        append({
+          type: 'event_msg',
+          payload: { type, turn_id: 'turn1', ...fields }
+        });
+      }
+      /**
+       * @param {string} line
+       * @param {string} [boundary]
+       */
+      function answer(line, boundary = 'task_complete') {
+        if (runner === 'codex') {
+          append({
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              phase: 'final_answer',
+              content: [{ type: 'output_text', text: line }]
+            }
+          });
+          event(boundary, { last_agent_message: line });
+        } else {
+          append({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            source: 'MODEL',
+            content: line,
+            tool_calls: []
+          });
+        }
+      }
+      function exit() {
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          code: null,
+          at: env.clock.at
+        });
+        writeHubRecord(env.dir, 'released.json', owner);
+        env.panes.rows = [];
+      }
+      if (runner === 'codex') {
+        event('task_started');
+        append({
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: task_prompt }]
+          }
+        });
+      } else {
+        append({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          content: task_prompt
+        });
+      }
+      return { ...env, append, event, answer, exit };
+    }
+
+    test.each(
+      /** @type {const} */ ([
+        ['claude', '실패 · 확인 실패', 'session_failed:reported_failure'],
+        ['codex', '환경 · 권한 오류', 'session_hard_stop:environment'],
+        ['agy', PROVIDER_WAIT, 'session_recovery_wait']
+      ])
+    )('자동 창을 결과 줄로 정산한다 (%s)', async (runner, line, cause) => {
+      const env =
+        runner === 'claude' ? await graceWindow() : await resultWindow(runner);
+      env.answer(line);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.clock.at += 30_000;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence
+      ).toMatchObject({
+        kind: 'result_line',
+        line
+      });
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').cause).toBe(cause);
+    });
+
+    test.each([
+      ['성공 줄', '성공 · PR #1', 'task_complete'],
+      ['진행 안내', '진행 상황을 확인합니다', 'task_complete'],
+      ['인용', '다음 예시는 실패 · 원인 설명입니다', 'task_complete'],
+      ['중단된 턴', '실패 · 작업 중단', 'turn_aborted']
+    ])(
+      '%s가 있는 Codex 자동 창을 유지한다',
+      async (_scenario, line, boundary) => {
+        const env = await resultWindow('codex');
+        env.answer(line, boundary);
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      }
+    );
+
+    test('agy의 마지막 답이 바뀌면 30초를 다시 센다', async () => {
+      const env = await resultWindow('agy');
+      env.answer('실패 · 첫 답');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.clock.at += 29_000;
+      env.answer('실패 · 바뀐 답');
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.clock.at += 1_000;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    /** @param {Awaited<ReturnType<typeof graceWindow>>} env */
+    function rejectClaudeTurn(env) {
+      env.tool('subagent', { isAsync: true, agentId: 'child-one' }, 'running', {
+        name: 'Agent'
+      });
+      env.append({
+        type: 'user',
+        origin: { kind: 'task-notification', producer: 'session-task' },
+        message: {
+          role: 'user',
+          content:
+            '<task-notification><task-id>child-one</task-id><status>failed</status></task-notification>'
+        }
+      });
+      env.append({
+        type: 'assistant',
+        isApiErrorMessage: true,
+        apiError: 'usage_limit_reached',
+        apiErrorParams: {
+          rate_limit_info: {
+            status: 'rejected',
+            resetsAt: 1796727600,
+            rateLimitType: 'seven_day'
+          }
+        },
+        message: {
+          role: 'assistant',
+          model: '<synthetic>',
+          content: [{ type: 'text', text: 'Usage limit reached' }]
+        }
+      });
+      env.pane.agent_attention = 'limit';
+    }
+
+    /** @param {Awaited<ReturnType<typeof graceWindow>>} env */
+    function rejectAgyReview(env) {
+      env.tool(
+        'delegated-limit',
+        {},
+        JSON.stringify({
+          terminal: true,
+          live: false,
+          bridge_result: {
+            transport: 'agy_runner',
+            mode: 'review',
+            launch_id: 'delegated-limit',
+            requested_model: 'gemini-3.1-pro',
+            error_code: 'usage_limit'
+          }
+        }),
+        {
+          name: 'Agent',
+          input: {
+            subagent_type: 'agy-runner',
+            prompt:
+              'Launch: --launch-id delegated-limit --cwd /review --mode review --model gemini-3.1-pro'
+          }
+        }
+      );
+    }
+
+    test('살아 있는 Claude 창의 거절을 보류로 보낸다', async () => {
+      const env = await graceWindow();
+      rejectClaudeTurn(env);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.provider_hold.claude.targets).toMatchObject([
+        {
+          account: GRACE_SOURCE,
+          detail: 'usage_limit',
+          resets_at: 1796727600000
+        }
+      ]);
+      expect(
+        Object.values(queue.attempts).filter(
+          (a) => a.resumed_from === env.attempt_id
+        )
+      ).toMatchObject([
+        { claude_account: GRACE_TARGET, auto_resume_kind: 'account_switch' }
+      ]);
+    });
+
+    test('Claude 거절 뒤 들어온 사람 입력을 닫기 전에 확인한다', async () => {
+      const env = await graceWindow();
+      rejectClaudeTurn(env);
+      const read_issue = env.bd.readIssue.bind(env.bd);
+      vi.spyOn(env.bd, 'readIssue').mockImplementationOnce(async (id) => {
+        env.append({
+          type: 'user',
+          message: { role: 'user', content: '계속 진행해 주세요' }
+        });
+        return read_issue(id);
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
+    });
+
+    test('사람이 이어받은 Claude 창을 공급자 거절 뒤에도 열어 둔다', async () => {
+      const env = await graceWindow('wait');
+      env.answer('첫 작업을 마쳤습니다');
+      env.append({
+        type: 'user',
+        message: { role: 'user', content: '다음 작업을 진행해 주세요' }
+      });
+      rejectClaudeTurn(env);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('사람이 이어받은 Codex 창을 공급자 거절 뒤에도 열어 둔다', async () => {
+      const env = await resultWindow('codex');
+      env.answer('첫 작업을 마쳤습니다');
+      const turn_id = 'turn2';
+      env.event('task_started', { turn_id });
+      env.event('user_message', {
+        turn_id,
+        message: '다음 작업을 진행해 주세요'
+      });
+      env.event('error', {
+        turn_id,
+        message: 'Your workspace is out of credits.'
+      });
+      env.event('turn_aborted', { turn_id, reason: 'failed' });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.codex?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('사람이 이어받은 agy 창을 실패 결과 뒤에도 열어 둔다', async () => {
+      const env = await resultWindow('agy');
+      env.answer('첫 작업을 마쳤습니다');
+      env.append({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        content: '다음 작업을 진행해 주세요'
+      });
+      env.append({
+        event: 'result',
+        result: { status: 'ERROR', error: 'Request failed' }
+      });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.agy?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('하위 agy 한도 뒤의 Claude 거절을 상위 계정 보류로 정산한다', async () => {
+      const env = await graceWindow('wait', true);
+      rejectAgyReview(env);
+      rejectClaudeTurn(env);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+      ).toMatchObject([
+        {
+          account: GRACE_SOURCE,
+          detail: 'usage_limit',
+          resets_at: 1796727600000,
+          attempt_ids: [env.attempt_id]
+        }
+      ]);
+    });
+
+    test('살아 있는 Codex 창의 거절을 보류로 보낸다', async () => {
+      const env = await resultWindow('codex');
+      env.event('error', { message: 'Your workspace is out of credits.' });
+      env.event('turn_aborted', { reason: 'failed' });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').cause).toBe('provider_outage:usage_limit');
+    });
+
+    test('살아 있는 agy 창의 실패 결과를 종료 판정으로 보낸다', async () => {
+      const env = await resultWindow('agy');
+      env.append({
+        event: 'result',
+        result: { status: 'ERROR', error: 'Request failed' }
+      });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').cause).toBe('session_failed:turn_failed');
+    });
+
+    test.each([false, true])(
+      '종료 훅이 이어 붙인 턴의 공급자 대기를 정산한다 (경고 해제 %s)',
+      async (released) => {
+        const env = await graceWindow();
+        env.grace();
+        env.answer();
+        env.append({
+          type: 'user',
+          isMeta: true,
+          message: {
+            content:
+              'Stop hook feedback:\n작업 상태에 맞는 결과 줄로 마무리해 주세요'
+          }
+        });
+        env.tool('finish');
+        if (released) {
+          env.grace('release');
+        }
+        env.answer();
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).not.toBeNull();
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        const queue = env.store.snapshot(WS);
+        expect(queue.attempts[env.attempt_id].cause).toBe(
+          released
+            ? 'session_recovery_wait'
+            : 'provider_outage:early_provider_wait'
+        );
+        expect(queue.provider_hold.claude?.targets ?? []).toHaveLength(
+          released ? 0 : 1
+        );
+        expect(
+          Object.values(queue.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toHaveLength(released ? 0 : 1);
+      }
+    );
+
+    test.each(['닫기 요청 직후', '창 종료 직후'])(
+      '%s 재시작해 같은 실패 줄을 한 번 정산한다',
+      async (checkpoint) => {
+        const env = await graceWindow('wait');
+        env.answer('실패 · 정산할 답');
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        const request = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+        expect(request?.evidence).toMatchObject({
+          kind: 'result_line',
+          line: '실패 · 정산할 답'
+        });
+        if (checkpoint === '창 종료 직후') {
+          env.exit();
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { hub_phase: 'closed' }
+          });
+        }
+        const restarted = env.restart();
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        if (checkpoint === '닫기 요청 직후') {
+          expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toEqual(
+            request
+          );
+          env.exit();
+          restarted.panes.rows = [];
+        }
+
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        const settled = restarted.store.snapshot(WS).attempts[env.attempt_id];
+        restarted.clock.at++;
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(settled.cause).toBe('session_failed:reported_failure');
+        expect(restarted.store.snapshot(WS).attempts[env.attempt_id]).toEqual(
+          settled
+        );
+      }
+    );
 
     test('switches an idle Claude after the same work turn declares provider wait during grace', async () => {
       const env = await graceWindow();
@@ -49811,18 +50347,14 @@ describe('session lane (UI-lbm5)', () => {
 
     test.each([
       'warning only',
-      'answer only',
       'quotation',
       'previous turn',
-      'release',
       'new activity',
       'background',
       'incomplete'
     ])('preserves the Claude window with %s', async (scenario) => {
       const env = await graceWindow();
-      if (scenario !== 'answer only') {
-        env.grace();
-      }
+      env.grace();
       if (scenario === 'previous turn') {
         env.answer('첫 턴 완료');
         env.append({ type: 'user', message: { content: '이어서 진행하자' } });
@@ -49835,9 +50367,6 @@ describe('session lane (UI-lbm5)', () => {
           scenario === 'quotation' ? '> ' + PROVIDER_WAIT : PROVIDER_WAIT,
           scenario === 'incomplete' ? null : 'end_turn'
         );
-      }
-      if (scenario === 'release') {
-        env.grace('release');
       }
       if (scenario === 'new activity') {
         env.append({
@@ -49911,6 +50440,108 @@ describe('session lane (UI-lbm5)', () => {
         }
       }
     );
+
+    test.each([
+      ['Codex', 'codex_runner_bridge'],
+      ['agy', 'agy_runner']
+    ])(
+      '하위 %s 한도가 기록된 자동 Claude 창을 상위 계정 보류 없이 정산한다',
+      async (runner, transport) => {
+        const env = await graceWindow('wait');
+        env.tool(
+          'delegated-limit',
+          {},
+          JSON.stringify({
+            terminal: true,
+            live: false,
+            bridge_result: {
+              transport,
+              launch_id: 'delegated-limit',
+              error_code: 'usage_limit',
+              ...(runner === 'Codex'
+                ? {
+                    requested_model: 'gpt-6.2-sol',
+                    account_number: 99,
+                    limit_kind: 'workspace_credits'
+                  }
+                : { mode: 'review', requested_model: 'gemini-3.1-pro' })
+            }
+          }),
+          runner === 'agy'
+            ? {
+                name: 'Agent',
+                input: {
+                  subagent_type: 'agy-runner',
+                  prompt:
+                    'Launch: --launch-id delegated-limit --cwd /review --mode review --model gemini-3.1-pro'
+                }
+              }
+            : {}
+        );
+        env.answer();
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        const queue = env.store.snapshot(WS);
+        expect(queue.provider_hold.claude?.targets ?? []).toHaveLength(0);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).toMatchObject({
+          evidence: {
+            kind: 'result_line',
+            line: PROVIDER_WAIT,
+            limit:
+              runner === 'Codex'
+                ? { detail: 'usage_limit', leaf: { runner: 'codex' } }
+                : 'unattributed_leaf'
+          }
+        });
+        expect(queue.attempts[env.attempt_id]).toMatchObject({
+          status: 'waiting',
+          cause: 'session_recovery_wait'
+        });
+      }
+    );
+
+    test('하위 agy 한도를 기록한 창을 기존 Claude 계정 보류와 별개로 복구 대기에 둔다', async () => {
+      const env = await graceWindow('wait');
+      const prior_id = 'other-held';
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: { attempt_id: prior_id, bead_id: 'S2' }
+      });
+      env.store.holdProviderAttempt(WS, {
+        attempt_id: prior_id,
+        runner: 'claude',
+        patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: GRACE_SOURCE,
+          detail: 'usage_limit',
+          last_error: 'Usage limit reached',
+          resets_at: 1796727600000,
+          rearm_count: 0,
+          attempt_ids: []
+        }
+      });
+      rejectAgyReview(env);
+      env.answer();
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.attempts[env.attempt_id].cause).toBe(
+        'session_recovery_wait'
+      );
+      expect(queue.provider_hold.claude?.targets).toMatchObject([
+        { account: GRACE_SOURCE, attempt_ids: [prior_id] }
+      ]);
+    });
 
     test.each(['catalog recovery', 'enabling switching'])(
       'switches a held early wait after %s',
@@ -50126,7 +50757,7 @@ describe('session lane (UI-lbm5)', () => {
       async (checkpoint) => {
         const env = await graceWindow('wait');
         env.grace();
-        env.answer();
+        env.answer('작업을 마쳤습니다');
         env.grace('release');
         env.head.oid = 'b'.repeat(40);
         await env.scheduler.reconcileInteractiveSessions(WS);
@@ -50263,7 +50894,7 @@ describe('session lane (UI-lbm5)', () => {
 
     test('preserves a successor whose pane request may have reached the launcher', async () => {
       const env = await graceWindow();
-      env.answer();
+      env.answer('작업을 마쳤습니다');
       await env.scheduler.reconcileInteractiveSessions(WS);
       await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
       env.exit();
@@ -50297,7 +50928,7 @@ describe('session lane (UI-lbm5)', () => {
 
     test('refuses a manual continuation after the Claude turn becomes active again', async () => {
       const env = await graceWindow();
-      env.answer();
+      env.answer('작업을 마쳤습니다');
       await env.scheduler.reconcileInteractiveSessions(WS);
       env.pane.agent_running = '1';
 
@@ -50309,7 +50940,7 @@ describe('session lane (UI-lbm5)', () => {
 
     test('preserves the checkout when the stopped Claude window remains present', async () => {
       const env = await graceWindow();
-      env.answer();
+      env.answer('작업을 마쳤습니다');
       await env.scheduler.reconcileInteractiveSessions(WS);
       await env.scheduler.resume(WS, env.attempt_id, HANDOFF);
       env.exit(false);
@@ -50404,7 +51035,9 @@ describe('session lane (UI-lbm5)', () => {
       }
       append({ type: 'user', message: { content: task_prompt } });
       answer('이 창에서 계속할 수 있습니다');
-      if (scenario !== 'initial-background') {
+      if (scenario === 'lookup-error') {
+        answer('실패 · 근거 조회 중단');
+      } else if (scenario !== 'initial-background') {
         append({ type: 'user', message: { content: '제가 PR을 올립니다' } });
       }
       append({
@@ -50424,9 +51057,12 @@ describe('session lane (UI-lbm5)', () => {
             ? { toolUseResult: { backgroundTaskId: 'bg-shell' } }
             : {})
         });
-        if (scenario !== 'initial-background') {
+        if (scenario !== 'initial-background' && scenario !== 'lookup-error') {
           answer('PR을 기록했습니다');
         }
+      }
+      if (scenario === 'lookup-error') {
+        answer('실패 · 근거 조회 중단');
       }
       if (scenario === 'incomplete') {
         fs.appendFileSync(file, '{');
@@ -50492,7 +51128,13 @@ describe('session lane (UI-lbm5)', () => {
       }));
       const gh = {
         prDetail,
-        openPrForBranch: vi.fn(async () => ({ state: 'ok', data: head })),
+        openPrForBranch: vi.fn(
+          async () =>
+            /** @type {import('./gh.js').GhResult<typeof head>} */ ({
+              state: 'ok',
+              data: head
+            })
+        ),
         repoSlug: async () => 'o/r'
       };
       // Adopt the live window in a new scheduler with the real verifier.
@@ -50513,6 +51155,45 @@ describe('session lane (UI-lbm5)', () => {
       }
       return { ...env, append, gh, prDetail, pr_url, restart };
     }
+
+    test.each(['Bead', 'PR'])(
+      '근거 조회 실패에서는 결과 줄로 닫지 않는다 (%s)',
+      async (lookup) => {
+        const env = await humanPrWindow('lookup-error');
+        const live = env.restart(env.store);
+        if (lookup === 'Bead') {
+          vi.mocked(live.bd.readIssue).mockRejectedValueOnce(
+            new Error('Bead unavailable')
+          );
+        } else {
+          env.gh.openPrForBranch.mockResolvedValueOnce({
+            state: 'error',
+            reason: 'GitHub unavailable'
+          });
+        }
+
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+        ).toBe('pr');
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          code: null,
+          at: live.clock.at
+        });
+        writeHubRecord(env.dir, 'released.json', owner);
+        live.panes.rows = [];
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        await live.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(
+          live.store.snapshot(WS).pr_wait.map((entry) => entry.bead_id)
+        ).toEqual(['S1']);
+      }
+    );
 
     test.each(['resumed', 'background', 'initial-background'])(
       'settles a recorded PR once after restart with %s activity',
@@ -50811,7 +51492,7 @@ describe('session lane (UI-lbm5)', () => {
     });
 
     test.each(['claude', 'agy'])(
-      'leaves %s progress and result-looking turns open',
+      'leaves %s progress and unconfirmed success open',
       async (runner) => {
         try {
           const file = path.join(tmp_state, 'hub-transcript.jsonl');
@@ -50851,11 +51532,7 @@ describe('session lane (UI-lbm5)', () => {
               message: { content: task_prompt }
             }) + '\n'
           );
-          for (const line of [
-            '진행 상황을 확인합니다',
-            '성공 · PR #1',
-            '환경 · 권한 확인'
-          ]) {
+          for (const line of ['진행 상황을 확인합니다', '성공 · PR #1']) {
             fs.appendFileSync(
               file,
               JSON.stringify(

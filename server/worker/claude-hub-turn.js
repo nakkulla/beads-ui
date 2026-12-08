@@ -4,7 +4,10 @@ import path from 'node:path';
 import { STORED_LOGIN_REFUSED } from './claude-hub-continuation.js';
 import { readHubRecord } from './hub-attempt.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
-import { hubProviderLimit } from './runner/provider-outage.js';
+import {
+  claudeUsageRejection,
+  hubProviderLimit
+} from './runner/provider-outage.js';
 import { terminalResultOf } from './runner/session.js';
 
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
@@ -63,7 +66,8 @@ export function claudeStreamAccountRefusal(
  *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
  *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean,
- *   grace_offset:number|null, limit:ReturnType<typeof hubProviderLimit>}} TurnState
+ *   grace_offset:number|null, limit:ReturnType<typeof hubProviderLimit>,
+ *   rejection:{outage:NonNullable<ReturnType<typeof claudeUsageRejection>>,end:number}|null}} TurnState
  * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
  */
 
@@ -267,7 +271,8 @@ export function readClaudeTurn(file, binding) {
     queued_inputs: [],
     accepts_duration: false,
     grace_offset: null,
-    limit: null
+    limit: null,
+    rejection: null
   };
   const tools = state.tools;
   // Do not retain a partly updated cursor after malformed or incomplete data.
@@ -321,6 +326,7 @@ export function readClaudeTurn(file, binding) {
       const content = message?.content;
       const text = contentText(content);
       const attachment = record.attachment;
+      const rejection = claudeUsageRejection(record);
       if (
         state.anchored &&
         record.type === 'queue-operation' &&
@@ -394,6 +400,7 @@ export function readClaudeTurn(file, binding) {
       }
       if (
         state.foreign_notification &&
+        !rejection &&
         (record.type !== 'user' ||
           record.isMeta ||
           (Array.isArray(content) &&
@@ -403,19 +410,24 @@ export function readClaudeTurn(file, binding) {
       }
       if (
         state.active &&
-        reservation &&
-        end > reservation.end &&
         ((attachment?.type === 'hook_blocking_error' &&
-          attachment.hookEvent === 'Stop' &&
-          attachment.blockingError?.blockingError === CORRECTION_PROMPT) ||
+          attachment.hookEvent === 'Stop') ||
           (record.type === 'user' &&
             record.isMeta === true &&
-            text === 'Stop hook feedback:\n' + CORRECTION_PROMPT))
+            (record.rowSource === 'hook' ||
+              text.startsWith('Stop hook feedback:\n'))))
       ) {
-        state.feedback = true;
-        if (record.uuid) {
-          state.ancestors.clear();
-          state.ancestors.add(record.uuid);
+        if (
+          reservation &&
+          end > reservation.end &&
+          (attachment?.blockingError?.blockingError === CORRECTION_PROMPT ||
+            text === 'Stop hook feedback:\n' + CORRECTION_PROMPT)
+        ) {
+          state.feedback = true;
+          if (record.uuid) {
+            state.ancestors.clear();
+            state.ancestors.add(record.uuid);
+          }
         }
         state.activity_at = Math.max(state.activity_at, at || 0);
         state.answer = null;
@@ -428,6 +440,11 @@ export function readClaudeTurn(file, binding) {
         const results = Array.isArray(content)
           ? content.filter((block) => block?.type === 'tool_result')
           : [];
+        if (!notice && isHumanInput(record, text, results)) {
+          state.grace_offset = null;
+          state.limit = null;
+          state.rejection = null;
+        }
         if (results.length > 0 && state.active) {
           for (const result of results) {
             const tool = state.launches.get(result.tool_use_id);
@@ -459,7 +476,6 @@ export function readClaudeTurn(file, binding) {
           } else if (
             record.usageLimitNote === 'wrap_up' &&
             state.active &&
-            !state.answer?.complete &&
             Number.isFinite(at) &&
             at >= launch.launched_at
           ) {
@@ -518,10 +534,7 @@ export function readClaudeTurn(file, binding) {
           state.pending = 0;
           state.background_since = null;
         }
-        if (!results.length) {
-          state.grace_offset = null;
-          state.limit = null;
-        } else if (state.active) {
+        if (results.length && state.active) {
           const limit = hubProviderLimit([record]);
           if (limit) {
             state.limit = limit;
@@ -575,6 +588,7 @@ export function readClaudeTurn(file, binding) {
         const success = record.subtype === 'success' && !record.is_error;
         if (success) {
           state.account_refusal = null;
+          state.rejection = null;
         }
         if (state.answer) {
           state.answer.complete =
@@ -593,12 +607,21 @@ export function readClaudeTurn(file, binding) {
       if (record.type !== 'assistant') {
         return;
       }
-      if (state.answer?.complete && state.grace_offset !== null) {
-        state.grace_offset = null;
-      }
       state.answer = null;
       if (record.isApiErrorMessage) {
         state.provider_error = text || 'provider_error';
+        state.rejection =
+          rejection &&
+          (record.sessionId ?? record.session_id) === session_id &&
+          parent_matches &&
+          at >= Math.max(state.activity_at, launch.launched_at)
+            ? { outage: rejection, end }
+            : null;
+        if (state.rejection) {
+          state.foreign_notification = false;
+          state.initial_turn_ended = true;
+          state.limit = state.rejection.outage;
+        }
         // Legacy shared-login windows have no proven account for a handoff.
         state.account_refusal =
           binding.claude_account &&
@@ -620,6 +643,7 @@ export function readClaudeTurn(file, binding) {
       }
       state.provider_error = null;
       state.account_refusal = null;
+      state.rejection = null;
       state.activity_at = Math.max(state.activity_at, at);
       for (const block of Array.isArray(content) ? content : []) {
         if (block?.type === 'tool_use') {
@@ -713,15 +737,14 @@ export function readClaudeTurn(file, binding) {
     snapshot_stat.ino === stat.ino &&
     snapshot_stat.size === stat.size &&
     snapshot_stat.mtimeMs === stat.mtimeMs;
-  const complete_idle =
+  const quiescent =
     active &&
-    last?.complete &&
     !state.queued_inputs.length &&
     !tools.size &&
     !state.tasks.size &&
     state.background_since === null &&
-    !state.provider_error &&
     unchanged;
+  const complete_idle = quiescent && last?.complete && !state.provider_error;
   const idle_key = complete_idle
     ? JSON.stringify([
         stat.ino,
@@ -794,6 +817,20 @@ export function readClaudeTurn(file, binding) {
     pr_idle_key,
     idle_key,
     grace_wait,
+    limit: state.limit,
+    rejection:
+      !resumed && quiescent && state.rejection
+        ? {
+            outage: state.rejection.outage,
+            key: JSON.stringify([
+              stat.ino,
+              stat.size,
+              stat.mtimeMs,
+              state.rejection.end,
+              stops
+            ])
+          }
+        : null,
     account_refusal,
     provider_error: resumed
       ? state.original_provider_error

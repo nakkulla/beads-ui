@@ -2,8 +2,8 @@
  * 모니터 탭 전체 배치안 (UI-hf8v §3.2–§3.5, 레포 묶음 배치 UI-5cmo §3.3·§3.5).
  *
  * 대기 레인 머리의 `[전체 배치안 · N개 레포]`가 열면, 대기 열의 레포 묶음마다 그 레포
- * 계획의 미리보기 카드가 포함 체크와 함께 레인 안 실제 자리에 끼이고(공유
- * `interleavePreview`), 카드가 없는 후보 줄이 묶음 맨 아래에 선다(UI-golv). 적용 대상
+ * 계획의 미리보기 카드가 포함 체크와 함께 레인 안 자리에 끼인다(공유
+ * `interleavePreview`). 적용 대상
  * 체크·`[이 레포만 적용]`·결과 줄은 묶음 머리 바로 아래 줄에 선다. 대기 본문 맨
  * 아래에는 요약 줄이 붙는다. 카드와 줄의 재료와 그리기는 Worker 탭과 같은 공유
  * 함수(`fullPlacementPlan`·`interleavePreview`·`placementPlanLines`)가 소유하고, 이
@@ -26,7 +26,9 @@ import {
 } from '../../utils/relative-time.js';
 import {
   PLACEMENT_LABELS,
+  candidatePlacementStatus,
   fullPlacementPlan,
+  fullPlacementPreview,
   hasReplanRows,
   latestJudgedAt,
   placementApplyCount,
@@ -36,8 +38,8 @@ import {
   placementStateWord,
   placementStopReason,
   placementTitleOf,
-  previewablePlan,
-  requestPlacementPreview
+  requestPlacementPreview,
+  rerenderPlacementCheck
 } from '../worker/placement.js';
 
 /**
@@ -340,6 +342,7 @@ export function createMonitorPlacementPanel(options) {
                 shown,
                 queue: options.queueOf(root_dir),
                 recompute: placementRecompute(order),
+                validate_preview: true,
                 adopt: (queue) => adoptQueue(root_dir, queue),
                 snapshot: () => options.queueOf(root_dir)
               });
@@ -425,7 +428,7 @@ export function createMonitorPlacementPanel(options) {
   /**
    * The result line of a repository the panel applied (UI-hf8v §3.4), in its
    * repo group head, and for a stopped one `[이 레포 배치안 다시 보기]`, which
-   * clears the line and the checks and draws the cards again on the latest
+   * clears the line and draws the cards again on the latest
    * queue. A repository with a result line draws no cards and no rows.
    *
    * @param {MonitorPlacementRepo} repo
@@ -454,7 +457,7 @@ export function createMonitorPlacementPanel(options) {
             class="op-btn mon-plan__review"
             data-root-dir=${repo.root_dir}
             ?disabled=${applying !== null}
-            title="결과 줄과 체크를 지우고 최신 큐로 다시 계산한 배치안을 봅니다"
+            title="현재 체크를 유지하고 최신 큐에서 남은 배치안을 봅니다"
           >
             이 레포 배치안 다시 보기
           </button>`
@@ -506,7 +509,8 @@ export function createMonitorPlacementPanel(options) {
       </label>
       ${on ? '' : html`<span class="mon-plan__off">적용 대상에서 뺌</span>`}
       <span class="mon-plan__count"
-        >추천 ${material.ready.length} / ${material.rows.length}</span
+        >추천 ${material.ready.length} /
+        ${Object.keys(material.status).length}</span
       >
       ${progress
         ? html`<span class="mon-plan__progress"
@@ -548,12 +552,7 @@ export function createMonitorPlacementPanel(options) {
       return '';
     }
     const material = planOf(repo.root_dir);
-    const lines = placementPlanLines(material, {
-      titleOf: titleOf(repo.root_dir),
-      busy: applying !== null,
-      notice: null,
-      root_dir: repo.root_dir
-    });
+    const lines = placementPlanLines(material.plan, null);
     if (material.ready.length === 0) {
       return html`<details
         class="mon-plan__repo mon-plan__repo--folded"
@@ -561,7 +560,7 @@ export function createMonitorPlacementPanel(options) {
       >
         <summary class="mon-plan__fold">
           배치안 · 추천할 후보 없음 —
-          ${foldedStateCounts(material.status, material.rows)}
+          ${foldedStateCounts(material.status, Object.keys(material.status))}
         </summary>
         ${lines}
       </details>`;
@@ -687,7 +686,7 @@ export function createMonitorPlacementPanel(options) {
      * without placement material and for one that already holds a result line.
      *
      * @param {string} root_dir
-     * @returns {PlacementPlan|null}
+     * @returns {import('../worker/placement.js').PreviewPlan|null}
      */
     previewPlan(root_dir) {
       if (!open || results.has(root_dir)) {
@@ -697,7 +696,18 @@ export function createMonitorPlacementPanel(options) {
       if (!status || typeof status !== 'object') {
         return null;
       }
-      return previewablePlan(planOf(root_dir).plan);
+      return fullPlacementPreview(planOf(root_dir));
+    },
+    /**
+     * @param {string} root_dir
+     * @param {string} id
+     */
+    candidateStatus(root_dir, id) {
+      return open && !results.has(root_dir)
+        ? candidatePlacementStatus(
+            options.queueOf(root_dir)?.placement_status?.[id]
+          )
+        : '';
     },
     /**
      * The card title of a Bead in one repository's plan — the same words the
@@ -880,9 +890,6 @@ export function createMonitorPlacementPanel(options) {
         const root_dir = review.dataset.rootDir || '';
         if (root_dir && !review.disabled) {
           results.delete(root_dir);
-          if (mode === 'append') {
-            checks.delete(root_dir);
-          }
           requestRender();
         }
         return true;
@@ -926,7 +933,7 @@ export function createMonitorPlacementPanel(options) {
       const id = box.dataset.beadId || '';
       if (root_dir && id) {
         checksOf(root_dir).set(id, box.checked);
-        requestRender();
+        rerenderPlacementCheck(box, requestRender);
       }
       return true;
     },

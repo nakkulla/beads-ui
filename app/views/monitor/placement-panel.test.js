@@ -321,7 +321,7 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
     }).toEqual({ after_header: true, starts: true, named: false });
   });
 
-  test('moves an unchecked card to the 빠진 후보 row at the bottom of its own repo group (UI-golv)', () => {
+  test('keeps an unchecked reference card in its own repository lane', () => {
     const { mount } = setup([
       repo('A', 'repo-a', WS_A),
       repo('B', 'repo-b', WS_B)
@@ -335,18 +335,54 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
       false
     );
 
-    const block = /** @type {HTMLElement} */ (
-      card(mount, WS_A).querySelector('.mon-plan__repo')
-    );
     expect({
-      card: card(mount, WS_A).querySelector('[data-preview-id="A-1"]'),
-      left: Array.from(
-        block.querySelectorAll('.worker-plan__left .worker-plan__row'),
-        (row) => row.getAttribute('data-plan-id')
+      reference: card(mount, WS_A).querySelector(
+        '[data-preview-id="A-1"].worker-card--reference input:checked'
       ),
-      last: block.parentElement?.lastElementChild === block,
-      other: card(mount, WS_B).querySelector('.mon-plan__repo')
-    }).toEqual({ card: null, left: ['A-1'], last: true, other: null });
+      count: card(mount, WS_A).querySelectorAll('.worker-card--reference')
+        .length,
+      other: card(mount, WS_B)
+        .querySelector('input[data-bead-id="B-1"]:checked')
+        ?.getAttribute('data-bead-id')
+    }).toEqual({ reference: null, count: 1, other: 'B-1' });
+  });
+
+  test('keeps a warning and the reference-only new lane within one repository', () => {
+    const { mount } = setup([
+      repo('A', 'repo-a', WS_A, {
+        lane_states: { s1: { occupied_by: ['A-S'] } },
+        placement_relations: Object.fromEntries([rel('A-1', 'A-P', 'conflict')])
+      }),
+      repo('B', 'repo-b', WS_B)
+    ]);
+    click(mount, '.mon-plan__open');
+
+    const checkbox = card(mount, WS_A).querySelector('.worker-plan__include');
+    setInclude(checkbox, false);
+
+    const reference = card(mount, WS_A).querySelector(
+      '.worker-card--reference'
+    );
+    expect(
+      reference
+        ?.closest('.worker-pane')
+        ?.querySelector('.worker-pane__title')
+        ?.textContent?.trim()
+    ).toBe('직렬 2');
+    expect(
+      text(reference?.querySelector('.worker-plan__warn') || null)
+    ).toContain('A-P');
+    expect(card(mount, WS_A).querySelector('.worker-plan__growth')).toBeNull();
+    expect(
+      card(mount, WS_B).querySelector('.worker-card--reference')
+    ).toBeNull();
+    setInclude(reference?.querySelector('input') || null, true);
+    expect(
+      card(mount, WS_A).querySelectorAll('[data-preview-id="A-1"]')
+    ).toHaveLength(1);
+    expect(
+      card(mount, WS_A).querySelector('.worker-plan__growth')
+    ).not.toBeNull();
   });
 
   test('draws no panel frame at the top of the queue body', () => {
@@ -786,7 +822,8 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
           lane: 'parallel',
           index: 1,
           root_dir: WS_B,
-          expected_revision: 5
+          expected_revision: 5,
+          append_preview: { chosen: ['B-1'], display_order: ['B-1'] }
         }
       ]
     ]);
@@ -829,7 +866,8 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
         lane: 'parallel',
         index: 1,
         root_dir: WS_B,
-        expected_revision: 9
+        expected_revision: 9,
+        append_preview: { chosen: ['B-1'], display_order: ['B-1'] }
       }
     ]);
     expect(

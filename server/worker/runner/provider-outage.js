@@ -71,6 +71,7 @@ const MONTHS = {
  * @property {string} message
  * @property {'provider'|'account'} scope
  * @property {number|null} resets_at
+ * @property {string} [rate_limit_type]
  */
 
 /**
@@ -968,17 +969,43 @@ function standaloneProviderLimit(event) {
       leaf: leaf.leaf
     };
   }
-  if (
-    event?.type !== 'rate_limit_event' ||
-    event.rate_limit_info?.status !== 'rejected'
-  ) {
-    return null;
-  }
-  const resets_at_seconds = event.rate_limit_info.resetsAt;
+  return event?.type === 'rate_limit_event' &&
+    event.rate_limit_info?.status === 'rejected'
+    ? usageRejection(
+        event.rate_limit_info,
+        'rate_limit_event: account usage limit rejected'
+      )
+    : null;
+}
+
+/**
+ * @param {any} event
+ * @returns {ProviderOutage|null}
+ */
+export function claudeUsageRejection(event) {
+  const info = event?.apiErrorParams?.rate_limit_info;
+  return event?.type === 'assistant' &&
+    event.isApiErrorMessage === true &&
+    event.message?.model === '<synthetic>' &&
+    (event.apiError === 'usage_limit_reached' || info?.status === 'rejected')
+    ? usageRejection(info)
+    : null;
+}
+
+/**
+ * @param {any} info
+ * @param {string} [message]
+ * @returns {ProviderOutage}
+ */
+function usageRejection(info, message = 'Claude account usage limit rejected') {
+  const resets_at_seconds = info?.resetsAt;
   return {
     detail: 'usage_limit',
     scope: 'account',
-    message: 'rate_limit_event: account usage limit rejected',
+    message,
+    ...(typeof info?.rateLimitType === 'string'
+      ? { rate_limit_type: info.rateLimitType }
+      : {}),
     resets_at:
       typeof resets_at_seconds === 'number' &&
       Number.isFinite(resets_at_seconds) &&
