@@ -44,7 +44,7 @@ Worker가 대화를 열 때 "새 형식을 읽을 수 있다"는 표식과 그 �
 - 대화 결과는 마지막 답의 첫 줄을 말머리 여섯 개와 `수정 대기 ·`·`자동 진행 ·`에 맞춰 읽는다 — server/worker/interactive-progress.js:29, server/worker/interactive-progress.js:73, server/worker/scheduler.js:17084
 - 마지막 답은 기록 파일 끝 64KiB에서만 읽고, 첫 줄과 400자로 줄인 발췌만 남긴다. 발췌는 줄바꿈을 지운다. 세션·턴 정보는 읽는 과정에서 버린다 — server/worker/interactive-progress.js:13, server/worker/interactive-progress.js:19, server/worker/interactive-progress.js:208, server/worker/session-ref-transcript.js:155
 - 답이 끝난 것으로 보는 조건은 허브가 알려 주는 창 상태가 실행 중이 아니고 마지막 답이 있는 것이다. 같은 답을 다시 처리하지 않는 열쇠는 답의 시각이다 — server/worker/scheduler.js:17070
-- 진단 JSON이 붙는 보류 답은 발췌에서 첫 줄 길이만큼 잘라낸 나머지가 `{`로 시작하는지로 가린다 — `git grep -n 'excerpt.slice' origin/main -- server/worker/scheduler.js`
+- 진단 JSON이 붙는 보류 답은 발췌에서 첫 줄 길이만큼 잘라낸 나머지가 `{`로 시작하는지로 가린다 — `git grep -nF 'excerpt?.slice' origin/main -- server/worker/scheduler.js`
 - 대화는 설치된 `session-hub open`으로 열고, 환경 변수는 `--env K=V`로 넘긴다. 실패 해결의 두 경로(Bead 행, 저장소 작업 행) 모두 계정 실행 옵션의 환경을 넘길 수 있고, Bead 실패 경로는 리뷰 환경을 더한다 — server/worker/tmux-launcher.js:244, server/worker/tmux-launcher.js:1172, server/worker/resolve-session.js:1693, server/worker/resolve-session.js:1836, server/worker/session-launch-accounts.js:15
 - 행 식별자는 Bead ID이거나 `repo-op:<operation_id>`다 — server/worker/resolve-session.js:178
 - 세션에 보내는 진입 안내문은 dotfiles 안내문을 손으로 옮긴 사본이고 끝 다섯 줄이 결과 줄 예시다. 원본은 dotfiles workflow 스킬의 `references/worker-conversation-entry.md`이고, 결과 줄 지침의 주인 조회(`python3 scripts/instruction-find.py "결과 줄"`, dotfiles에서 실행)가 그 파일을 낸다. 실패 대화에 덧붙는 글도 `워커가 이어감`을 글자로 쓴다 — server/worker/direction-inquiry.js:154, server/worker/direction-inquiry.js:165, server/worker/resolve-session.js:197
@@ -54,7 +54,7 @@ Worker가 대화를 열 때 "새 형식을 읽을 수 있다"는 표식과 그 �
 - Codex 에이전트 메시지는 `commentary`와 `final_answer` 두 단계가 같은 꼴로 투영되고, 인계를 확정하면 스케줄러가 곧바로 창을 닫는다 — server/worker/session-ref-transcript.test.js:194, server/worker/scheduler.js:17272
 - 같은 답을 걸러내는 비교는 두 곳이다. 처리 시각 이하의 답을 건너뛰는 곳과, 시각·첫 줄·발췌가 같으면 갱신을 생략하는 곳이다 — server/worker/scheduler.js:17075, server/worker/scheduler.js:17594
 - 외부 작업 완료 대화는 창을 열기 전에 재개 예약을 쓰고, 서버가 다시 뜨면 발견한 창으로 대화 기록을 다시 만든다 — server/worker/external-wait/session-resume.js:522, server/worker/external-wait/session-resume.js:637
-- 현행 ADR UI-ts1p9는 UI-sk2kj의 그 밖의 결정을 고정 판본으로 승계하고, 그 판본은 첫 줄의 말머리 여섯 개로 대화 결과 종류를 정한다 — docs/adr/UI-ts1p9-automatic-hub-result-evidence.md:22
+- UI-sk2kj의 그 밖의 결정은 고정 판본으로 UI-ts1p9 → UI-61u6i를 거쳐 현행 ADR UI-9k9kg(UI-61u6i 고정 판본의 결과 확인 후 창 종료·카드 조작·공유 배포 조항)와 UI-slzta(UI-egxdn의 결정 전체, 곧 UI-61u6i가 승계한 UI-ts1p9 조항 전체)가 승계하고, 그 판본은 첫 줄의 말머리 여섯 개로 대화 결과 종류를 정한다 — docs/adr/UI-9k9kg-worker-launch-account-and-refusal-handoff.md, docs/adr/UI-slzta-delegated-agy-review-recovery.md, `git show 17afd266:docs/adr/UI-ts1p9-automatic-hub-result-evidence.md`
 - dotfiles 계약은 `generated/contracts/`의 바이트 사본과 출처 기록으로 들여온다. 지금 네 개가 있고 `common-settings`는 없다 — package.json:67, `ls generated/contracts`
 
 ## 대화를 열 때
@@ -135,4 +135,4 @@ dotfiles-tgr4y가 착지한 커밋의 `docs/contracts/common-settings.json`과 `
 
 - 전제: ADR UI-jlov — dotfiles 계약 파일을 실행 중에 dotfiles에서 읽지 않는다. 계약과 예시는 `generated/contracts/`의 고정 사본으로 들여오고, 설치본 명령은 실행해서 그 출력만 쓴다(지원 버전 조회).
 - 전제: dotfiles ADR dotfiles-9036c — 대화 종료는 세션과 턴에 연결된 결과 종류로 판정하고, 양쪽이 지원할 때만 대화별로 켠다. 이 스펙은 그 결정의 보드 쪽 적용이다.
-- 표식을 넘겨 연 대화의 결과는 둘째 줄 기록으로만 판정하고 첫 줄 글자로 추정하지 않으며, 표식 없이 연 대화와 저장된 기록은 말머리로 계속 읽는다. 대화의 형식은 열 때 정해 대화 기록에 적는다. 되돌리려면 열기 경로, 판독, 진입 안내문 사본, 저장된 대화 기록의 형식 값, dotfiles 발행기를 함께 맞춰야 한다. 같은 `인계 ·` 첫 줄이 어떤 대화에서는 결과이고 어떤 대화에서는 아닌 이유는 이 맥락 없이 알기 어렵다. 기록이 없으면 말머리로 대신 읽는 대안은 사용자가 표시 이름을 바꾸거나 두 종류에 같은 이름을 쓰면 잘못 판정하고, dotfiles 계약이 금지한다. 판정 규칙이 스케줄러, 판독 모듈, 열기 경로에 걸쳐 한 줄로 둘 주인이 없다. 현행 UI-ts1p9가 고정 판본으로 승계한 말머리 판독 조항과 적용 범위가 겹치므로 그 ADR을 대체한다. 착지 때 새 ADR은 말머리 판독을 옛 형식 대화로 한정하고, UI-ts1p9 자체의 결정(자동 구현 창의 결과 근거)과 그 밖의 승계 조항은 바꾸지 않은 채 짧은 ADR로 다시 적는다. `summary`: "Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다." → ADR, supersede UI-ts1p9
+- 표식을 넘겨 연 대화의 결과는 둘째 줄 기록으로만 판정하고 첫 줄 글자로 추정하지 않으며, 표식 없이 연 대화와 저장된 기록은 말머리로 계속 읽는다. 대화의 형식은 열 때 정해 대화 기록에 적는다. 되돌리려면 열기 경로, 판독, 진입 안내문 사본, 저장된 대화 기록의 형식 값, dotfiles 발행기를 함께 맞춰야 한다. 같은 `인계 ·` 첫 줄이 어떤 대화에서는 결과이고 어떤 대화에서는 아닌 이유는 이 맥락 없이 알기 어렵다. 기록이 없으면 말머리로 대신 읽는 대안은 사용자가 표시 이름을 바꾸거나 두 종류에 같은 이름을 쓰면 잘못 판정하고, dotfiles 계약이 금지한다. 판정 규칙이 스케줄러, 판독 모듈, 열기 경로에 걸쳐 한 줄로 둘 주인이 없다. 현행 UI-9k9kg와 UI-slzta가 고정 판본으로 승계한 말머리 판독 조항과 적용 범위가 겹치므로 두 ADR을 대체한다. 착지 때 새 ADR은 말머리 판독을 옛 형식 대화로 한정하고, UI-9k9kg와 UI-slzta 자체의 결정과 그 밖의 승계 조항은 바꾸지 않은 채 고정 판본 링크로 짧은 ADR에 다시 적는다. `summary`: "Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다." → ADR, supersede UI-9k9kg·UI-slzta
