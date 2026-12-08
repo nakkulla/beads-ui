@@ -441,7 +441,9 @@ const OPERATION_RECOVERY_RELEASE = {
 const INQUIRY_WAITING_MESSAGE =
   '대화 세션이 답을 기다림 — Discord 스레드 또는 대화 세션 창에서 답';
 const CONVERSATION_WAITING_MESSAGE =
-  '답 대기 — Discord 스레드 또는 대화 세션 창에서 답';
+  '확인 필요 — Discord 스레드 또는 대화 세션 창에서 답';
+const CONVERSATION_LIMIT_MESSAGE =
+  '한도 — 한도가 풀리거나 계정을 바꾸면 이어짐';
 
 /** The `[워커로 이어가기]` op for a conversation-stop wait (UI-nuwy §3.6). */
 export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
@@ -542,7 +544,10 @@ function judgeStalledSession(result, queue, bead_id, attempt) {
     result.verdict = 'action_required';
     result.verdict_reason = {
       code: 'decision',
-      message: CONVERSATION_WAITING_MESSAGE
+      message:
+        inquiry.turn_state === 'limit'
+          ? CONVERSATION_LIMIT_MESSAGE
+          : CONVERSATION_WAITING_MESSAGE
     };
     liveAnswerAction(result, attempt_id);
     handoffAction(result, attempt_id);

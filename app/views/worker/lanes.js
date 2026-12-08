@@ -1790,10 +1790,10 @@ function shownStartupWait(view) {
 
 /**
  * The turn-state tail of an interactive session badge (UI-ri8n §3.3):
- * `작업 중 <경과>` · `질문 대기` · `한도 대기` · `턴 종료 <경과>`. A
+ * `작업 중 <경과>` · `확인 필요` · `한도` · `턴 종료 <경과>`. A
  * same-session conversation (UI-nuwy §3.8) reads its server record instead:
- * `대화 중 <경과>` · `답 대기` · `대화에서 마무리 중`. A window still on a
- * startup screen reads `시작 화면 대기 <경과>` (UI-e5cq §3.5). A null
+ * `대화 중 <경과>` · `확인 필요` · `한도` · `직접 마무리 중`. A window
+ * still on a startup screen reads `시작 화면 대기 <경과>` (UI-e5cq §3.5). A null
  * `turn_state` draws nothing (fail-quiet).
  *
  * @param {import('./lane-model.js').InteractiveSessionView} view
@@ -1842,10 +1842,13 @@ function interactiveTurnTailTemplate(view, now) {
  * @returns {{ word: string, timed: boolean }}
  */
 function interactiveTurnWord(view) {
+  if (view.turn_state === 'limit') {
+    return { word: '한도', timed: false };
+  }
   const conversation = view.conversation;
   if (conversation) {
     if (conversation.result?.kind === 'takeover') {
-      return { word: '대화에서 마무리 중', timed: false };
+      return { word: '직접 마무리 중', timed: false };
     }
     if (view.turn_state === 'running') {
       return { word: '대화 중', timed: true };
@@ -1853,10 +1856,9 @@ function interactiveTurnWord(view) {
     return {
       word:
         view.turn_state === 'question' ||
-        view.turn_state === 'limit' ||
         (view.turn_state === 'idle' &&
           typeof conversation.processed_message_at === 'number')
-          ? '답 대기'
+          ? '확인 필요'
           : '',
       timed: false
     };
@@ -1865,9 +1867,7 @@ function interactiveTurnWord(view) {
     case 'running':
       return { word: '작업 중', timed: true };
     case 'question':
-      return { word: '질문 대기', timed: false };
-    case 'limit':
-      return { word: '한도 대기', timed: false };
+      return { word: '확인 필요', timed: false };
     case 'idle':
       return { word: '턴 종료', timed: true };
     default:
@@ -2067,9 +2067,8 @@ const STARTUP_WAIT_TOOLTIP = '대화 세션 창에서 선택해야 세션이 시
 
 /**
  * The slot-3 conversation line of a running session-lane tile (UI-lbm5
- * §4.6), drawn by the same turn words a same-session conversation uses:
- * `대화 중 <경과>` or `답 대기`, then the last answer. No live window draws
- * nothing (fail-quiet).
+ * §4.6) shows the same turn words as the badge, then the last answer.
+ * Draws nothing without a live window.
  *
  * @param {import('./lane-model.js').InteractiveSessionView[]|undefined} views
  * @param {number} [now]

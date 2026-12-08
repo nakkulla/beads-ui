@@ -294,7 +294,7 @@ function holdsConversationOutcome(interactive_sessions) {
 
 /**
  * The live takeover conversation the server marked `handback_allowed`
- * (UI-3713 §3.3): it ended in `이 대화에서 마무리`, holds no handoff, and
+ * (UI-3713 §3.3): it ended in `직접 마무리`, holds no handoff, and
  * its Bead was last read `open`. The renderer never reads the Bead status;
  * this flag alone decides. Null when none stands.
  *
@@ -339,7 +339,7 @@ function projectedAction(item, op, kind) {
 
 /** The tooltip of a takeover row's `[워커로 이어가기]` (UI-3713 §3.3). */
 const HANDBACK_TITLE =
-  '이 대화에서 마무리한 행을 Worker로 넘깁니다 — 대화 창을 닫고 Worker가 이 행을 잇습니다';
+  '직접 마무리한 행을 Worker로 넘깁니다 — 대화 창을 닫고 Worker가 이 행을 잇습니다';
 
 /**
  * The `[워커로 이어가기]` of an item, if any: the server-projected action
@@ -443,10 +443,9 @@ const PAUSE_RESUME_TITLES = Object.freeze({
   handoff:
     '대화가 답을 기다리는 중 — 대화 창을 닫고 Worker가 같은 세션을 이어갑니다',
   handback:
-    '이 대화에서 마무리한 일시정지 행을 Worker로 되돌립니다 — 대화 창을 닫고 Worker가 같은 세션을 이어갑니다',
+    '직접 마무리한 일시정지 행을 Worker로 되돌립니다 — 대화 창을 닫고 Worker가 같은 세션을 이어갑니다',
   turn: '대화가 턴을 진행 중 — 세션의 답을 기다린 뒤 Worker로 넘길 수 있습니다',
-  takeover:
-    '이 대화에서 마무리 중 — Bead가 open이 아니라 Worker로 되돌릴 수 없습니다',
+  takeover: '직접 마무리 중 — Bead가 open이 아니라 Worker로 되돌릴 수 없습니다',
   reserved:
     'Worker로 넘기는 중 — 대화 창이 닫히면 Worker가 같은 세션을 이어갑니다',
   closing: '대화 창을 정리하는 중 — 정리되면 다시 재개할 수 있습니다',
@@ -510,7 +509,7 @@ function pauseResumeFields(item, handoff, handoff_pending) {
         : PAUSE_RESUME_TITLES.closing
     };
   }
-  // A `이 대화에서 마무리` window that closed (§3.4): `▶ 재개` is the
+  // A `직접 마무리` window that closed (§3.4): `▶ 재개` is the
   // handback while the server last read the Bead `open`, else disabled.
   if (item.paused_handback === 'allowed') {
     return {
