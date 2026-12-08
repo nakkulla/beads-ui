@@ -481,13 +481,7 @@ export function createAgyActiveAccount(deps) {
     if (matches.length !== 1) {
       return { state: matches.length === 0 ? 'absent' : 'ambiguous' };
     }
-    if (
-      (listed.ok && listed.checkpoint) ||
-      evaluating ||
-      options.busy() ||
-      (limit.limit_kind === 'gemini-individual' &&
-        (limit.resets_at === null || limit.resets_at > deps.now()))
-    ) {
+    if ((listed.ok && listed.checkpoint) || evaluating || options.busy()) {
       return waiting;
     }
     const from = activeAgySlot(listed);
@@ -514,10 +508,12 @@ export function createAgyActiveAccount(deps) {
       email !== null &&
       settings.accounts.includes(email) &&
       eligible(from);
-    if (
-      (account === limit.account || allowed) &&
-      (await deps.verify(from, [limit.model], settings))
-    ) {
+    const awaiting_individual_reset =
+      limit.limit_kind === 'gemini-individual' &&
+      (limit.resets_at === null || limit.resets_at > deps.now());
+    const can_verify =
+      account === limit.account ? !awaiting_individual_reset : allowed;
+    if (can_verify && (await deps.verify(from, [limit.model], settings))) {
       const fresh = await deps.list();
       if (
         fresh.ok &&

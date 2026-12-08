@@ -13729,8 +13729,9 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {'failed'|'reported'|'dead'|'historical'} source
    * @param {'valid'|'missing'|'duplicate'|'wrong'|'unreadable'} slot_match
+   * @param {{providerHoldEntered: ReturnType<typeof vi.fn>}} [notify]
    */
-  async function agyRecoveryFixture(source, slot_match) {
+  async function agyRecoveryFixture(source, slot_match, notify) {
     const slot = {
       name: 'first',
       account: 'FIRST@example.test',
@@ -13769,6 +13770,7 @@ describe('scheduler provider hold and recovery', () => {
     const clock = { head: reviewed_head, now: 1000 };
     const opts = {
       config: { B1: { repo: '/repo', claude_account: 'parent@example.test' } },
+      notify,
       now: () => clock.now,
       sessionLog: createSessionLog(),
       probePid: () => ({ alive: false, started_at: null }),
@@ -13880,6 +13882,28 @@ describe('scheduler provider hold and recovery', () => {
     });
     expect(q.provider_hold.claude).toBeUndefined();
   });
+
+  test.each([
+    [true, ['spare@example.test'], true],
+    [false, ['spare@example.test'], undefined],
+    [true, [], undefined]
+  ])(
+    'announces agy review candidate probing with auto-switch=%s and accounts=%j',
+    async (auto_switch, accounts, expected) => {
+      const providerHoldEntered = vi.fn();
+      __setLimitPolicySettingsForTest({ agy: { auto_switch, accounts } });
+      onTestFinished(__resetLimitPolicySettingsForTest);
+
+      await agyRecoveryFixture('reported', 'valid', { providerHoldEntered });
+
+      expect(providerHoldEntered).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ runner: 'agy', cross_runner: true })
+      );
+      expect(providerHoldEntered.mock.calls[0][0].cross_candidate_probe).toBe(
+        expected
+      );
+    }
+  );
 
   test.each(
     /** @type {const} */ ([

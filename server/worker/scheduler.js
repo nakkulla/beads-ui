@@ -9142,13 +9142,17 @@ export function createScheduler(deps) {
       const saved_codex_policy = normalizeProviderLimitPolicyEntry(
         saved.queue?.provider_limit_policy?.codex
       );
+      const agy_settings =
+        target_runner === 'agy' ? activeSwitchSettingsOf('agy') : null;
       const cross_candidate_probe =
         cross_runner &&
         usage_limit &&
-        target_runner === 'codex' &&
         typeof saved.target_id === 'string' &&
-        saved_codex_policy.mode === 'switch' &&
-        saved_codex_policy.accounts.length > 0;
+        ((target_runner === 'codex' &&
+          saved_codex_policy.mode === 'switch' &&
+          saved_codex_policy.accounts.length > 0) ||
+          (agy_settings?.auto_switch === true &&
+            agy_settings.accounts.length > 0));
       const [account_name] = await accountNamesFor(target_runner, [
         classified.account
       ]);

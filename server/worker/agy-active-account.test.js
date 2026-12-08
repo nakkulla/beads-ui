@@ -45,7 +45,7 @@ test('matches the bridge account key for a stored slot generation', () => {
   );
 });
 
-test('waits for the announced reset of an individual limit', async () => {
+test('switches to a verified alternate before an individual limit resets', async () => {
   const h = setup();
   const key = /** @type {string} */ (agySlotDigest(h.slots[0]));
 
@@ -59,9 +59,36 @@ test('waits for the announced reset of an individual limit', async () => {
     { held: () => false, busy: () => false, alternate: true }
   );
 
-  expect(result).toEqual({ state: 'waiting' });
-  expect(h.switchTo).not.toHaveBeenCalled();
+  expect(result).toEqual({
+    state: 'ready',
+    account: agySlotDigest(h.slots[2])
+  });
+  expect(h.switchTo).toHaveBeenCalledExactlyOnceWith('limited');
 });
+
+test.each(['alternate disabled', 'no eligible alternate'])(
+  'keeps the failed account waiting before reset with %s',
+  async (mode) => {
+    const h = setup();
+    const alternate = mode === 'no eligible alternate';
+    if (alternate) {
+      h.settings.accounts = [h.slots[0].account];
+    }
+
+    const result = await h.policy.probeReview(
+      {
+        account: /** @type {string} */ (agySlotDigest(h.slots[0])),
+        model: 'neon',
+        limit_kind: 'gemini-individual',
+        resets_at: h.deps.now() + 1000
+      },
+      { held: () => false, busy: () => false, alternate }
+    );
+
+    expect(result).toEqual({ state: 'waiting' });
+    expect(h.switchTo).not.toHaveBeenCalled();
+  }
+);
 
 test.each([false, true])(
   'checks model support and active review occupancy before switching (busy=%s)',
