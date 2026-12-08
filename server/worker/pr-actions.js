@@ -1719,7 +1719,8 @@ export function createPrActions(deps) {
           gitRun: deps.gitRun
         });
         if (
-          !declaration.ok ||
+          !declaration ||
+          declaration.ok === false ||
           declaration.verify?.script !== basis.script_path ||
           declaration.verify?.blob_sha !== basis.script_blob_sha
         ) {

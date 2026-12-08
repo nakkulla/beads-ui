@@ -7428,11 +7428,19 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
           : {}),
         repoOperations: repo_operations,
         resolveRepoOps: async () => ({
-          ok: true,
-          verify: {
-            script: VERIFY_SCRIPT_PATH,
-            blob_sha: 'd'.repeat(40)
-          }
+          base: 'main',
+          verify:
+            condition === 'missing'
+              ? null
+              : {
+                  script: VERIFY_SCRIPT_PATH,
+                  timeout_ms: 1000,
+                  object_type: 'blob',
+                  mode: '100755',
+                  blob_sha: 'd'.repeat(40)
+                },
+          deploy: null,
+          config_blob_sha: condition === 'missing' ? null : 'e'.repeat(40)
         }),
         details: [
           prOf({
@@ -7455,6 +7463,101 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
       expect(repo_operations.ensureVerify).not.toHaveBeenCalled();
     }
   );
+
+  test('passes auto reverify with a matching declaration and a fresh success receipt', async () => {
+    const base_sha = 'a'.repeat(40);
+    const head_sha = 'b'.repeat(40);
+    const script_blob_sha = 'c'.repeat(40);
+    const candidate_tree_sha = 'd'.repeat(40);
+    const granted_at = 10;
+    const operation_id = 'verify-fresh';
+    const pr = prOf({ head_sha });
+    const real = seedStore();
+    const repo_operations = failedVerifyOperations();
+    repo_operations.ensureVerify.mockResolvedValue({
+      ok: true,
+      operation_id,
+      timeout_ms: 1000
+    });
+    repo_operations.waitForTerminal.mockResolvedValue({
+      operation_id,
+      effective_base_sha: base_sha,
+      head_sha,
+      candidate_tree_sha,
+      script_object_type: 'blob',
+      script_mode: '100755',
+      script_blob_sha,
+      ok: true,
+      reason: 'succeeded',
+      state: 'succeeded',
+      at: 12
+    });
+    const snapshot = {
+      ...real.snapshot(WS),
+      auto_merge: true,
+      merge_queue: [
+        {
+          bead_id: BEAD,
+          authority: {
+            id: 'auto-1',
+            source: 'auto_reverify',
+            requested_head_sha: head_sha,
+            target_base: 'main',
+            granted_at,
+            reverify_base_sha: base_sha,
+            reverify: {
+              pr_url: pr.url,
+              head_sha,
+              operation_id: 'verify-one',
+              script_path: VERIFY_SCRIPT_PATH,
+              script_blob_sha,
+              comparisons: ['compare-one']
+            }
+          }
+        }
+      ],
+      repo_operations: {
+        [operation_id]: {
+          state: 'succeeded',
+          requested_at: 11,
+          script_path: VERIFY_SCRIPT_PATH,
+          script_blob_sha
+        }
+      }
+    };
+    const env = makeActions({
+      store: { ...real, snapshot: () => snapshot },
+      details: [pr],
+      repoOperations: repo_operations,
+      resolveRepoOps: async () => ({
+        base: 'main',
+        verify: {
+          script: VERIFY_SCRIPT_PATH,
+          timeout_ms: 1000,
+          object_type: 'blob',
+          mode: '100755',
+          blob_sha: script_blob_sha
+        },
+        deploy: null,
+        config_blob_sha: 'e'.repeat(40)
+      })
+    });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      verdict: { enabled: true },
+      evidence: { verify: { operation_id, ok: true } }
+    });
+    expect(repo_operations.ensureVerify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        head_sha,
+        base_sha,
+        retry_requested_at: granted_at
+      })
+    );
+  });
 
   test('refuses queue enrolment when the exit reads a moved head', async () => {
     const { url } = prOf();
