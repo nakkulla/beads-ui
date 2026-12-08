@@ -1879,7 +1879,7 @@ function interactiveTurnTailTemplate(view, now) {
  * The word of {@link interactiveTurnTail}, and whether the turn's elapsed
  * follows it.
  *
- * @param {import('./lane-model.js').InteractiveSessionView} view
+ * @param {Pick<import('./lane-model.js').InteractiveSessionView, 'turn_state'|'conversation'>} view
  * @returns {{ word: string, timed: boolean }}
  */
 function interactiveTurnWord(view) {
@@ -1920,7 +1920,7 @@ function interactiveTurnWord(view) {
  * How long the turn has been in its state, `formatElapsedSince` without its
  * running suffix (`3분`); empty without material.
  *
- * @param {import('./lane-model.js').InteractiveSessionView} view
+ * @param {Pick<import('./lane-model.js').InteractiveSessionView, 'turn_state_since'>} view
  * @param {number} now
  * @returns {string}
  */
@@ -2056,7 +2056,7 @@ function discordLinkButton(url) {
  * `sessionLaneDiscordTemplate` instead. A failed tile passes `pending: false`:
  * its detail box already says the thread is on its way (UI-lx9o §4.1).
  *
- * @param {import('./lane-model.js').InteractiveSessionView[]|undefined} views
+ * @param {Pick<import('./lane-model.js').InteractiveSessionView, 'kind'|'state'|'closing'|'discord_url'|'discord_pending'>[]|undefined} views
  * @param {{ pending?: boolean }} [options] - `pending: false` drops the
  * disabled button.
  * @returns {import('lit-html').TemplateResult|''}
@@ -2117,39 +2117,43 @@ const STARTUP_WAIT_TOOLTIP = '대화 세션 창에서 선택해야 세션이 시
  */
 export function sessionLaneProgressTemplate(views, now = Date.now()) {
   const view = liveSessionLaneView(views);
-  if (!view) {
-    return '';
-  }
-  // A window of either runner still on a startup screen (UI-ahzh §3.4,
-  // UI-e5cq §3.5): the wait leads the line, timed from the screen's own
-  // `since`.
+  return view ? conversationProgressTemplate(view, now) : '';
+}
+
+/**
+ * @param {import('./tile-resolve.js').SpecAuthoringSession} view
+ * @param {number} now
+ * @param {string} [spec_label]
+ */
+function conversationProgressTemplate(view, now, spec_label) {
   const startup = normalizeStartupWait(view.startup_wait);
-  if (startup) {
-    const word = `시작 화면 대기 · ${STARTUP_WAIT_LABELS[startup.kind]}`;
-    const wait =
-      timeSpan(startup.since, 'dur', now, { pre: `${word} ` }) || word;
-    return html`<div
-      class="rtile__activity rtile__activity--session rtile__activity--session-lane"
-      title=${STARTUP_WAIT_TOOLTIP}
-    >
-      <span class="rtile__activity-text">▤ ${wait}</span>
-    </div>`;
-  }
   const { word, timed } = interactiveTurnWord(view);
-  const tail =
-    timed && turnElapsed(view, now)
-      ? timeSpan(view.turn_state_since, 'dur', now, { pre: `${word} ` })
-      : word;
-  const message = view.last_message?.text || '';
-  if (!tail && !message) {
+  const status = startup
+    ? `${STARTUP_WAIT_WORD} · ${STARTUP_WAIT_LABELS[startup.kind]}`
+    : word;
+  const since = startup
+    ? startup.since
+    : timed && turnElapsed(view, now)
+      ? view.turn_state_since
+      : null;
+  const tail = timeSpan(since, 'dur', now, { pre: `${status} ` }) || status;
+  const message = startup ? '' : view.last_message?.text || '';
+  if (!tail && !message && !spec_label) {
     return '';
   }
+  const prefix = spec_label
+    ? `▤ ${spec_label}${tail || message ? ' · ' : ''}`
+    : '▤ ';
   return html`<div
-    class="rtile__activity rtile__activity--session rtile__activity--session-lane"
+    class="rtile__activity rtile__activity--session ${spec_label
+      ? 'worker-spec-authoring-progress'
+      : 'rtile__activity--session-lane'}"
+    title=${ifDefined(startup ? STARTUP_WAIT_TOOLTIP : undefined)}
   >
     <span class="rtile__activity-text"
-      >▤ ${tail}${tail && message ? ' · ' : ''}${message}</span
+      >${prefix}${tail}${tail && message ? ' · ' : ''}${message}</span
     >
+    ${spec_label ? interactiveSessionDiscordTemplate([view]) : ''}
   </div>`;
 }
 
@@ -2211,23 +2215,59 @@ export function resolveSessionButton(item, cls) {
 /**
  * Shared slot-6 action for a blocker and every original it blocks.
  *
- * @param {{ spec_authoring_actions?: any[] }} item
+ * @param {{ spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[] }} item
  */
 export function specAuthoringActionsTemplate(item) {
-  return (item.spec_authoring_actions || []).map(
-    (action) =>
-      html`<button
-        type="button"
-        class="op-btn worker-spec-authoring"
-        data-bead-id=${action.bead_id}
-        data-root-dir=${action.root_dir}
-        data-expected-revision=${action.expected_revision}
-        ?disabled=${action.live}
-        title=${`${action.bead_id} — ${action.live ? '열린 대화에서 답을 기다립니다' : '저장소 루트에서 새 스펙 작성 대화를 엽니다'}`}
-      >
-        ${action.live ? '대화 중' : '스펙 작성 세션'}
-      </button>`
+  const launches = (item.spec_authoring_actions || []).filter(
+    (action) => !action.session
   );
+  return launches.length
+    ? launches.map(
+        (action) =>
+          html`<button
+            type="button"
+            class="op-btn worker-spec-authoring"
+            data-bead-id=${action.bead_id}
+            data-root-dir=${action.root_dir}
+            data-expected-revision=${action.expected_revision}
+            ?disabled=${action.live}
+            title=${`${action.bead_id} — ${action.live ? '열린 대화에서 답을 기다립니다' : '저장소 루트에서 새 스펙 작성 대화를 엽니다'}`}
+          >
+            ${action.live ? '대화 중' : '스펙 작성 세션'}
+          </button>`
+      )
+    : '';
+}
+
+/** @param {{ spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[] }} item
+ * @param {number} [now]
+ */
+export function specAuthoringProgressTemplate(item, now = Date.now()) {
+  return (item.spec_authoring_actions || []).map((action) =>
+    action.session
+      ? conversationProgressTemplate(
+          action.session,
+          now,
+          action.self ? '스펙 작성' : `${action.bead_id} 스펙 작성`
+        )
+      : ''
+  );
+}
+
+/**
+ * @param {{ interactive_sessions?: import('./lane-model.js').InteractiveSessionView[], spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[] }} item
+ * @param {{ pending?: boolean }} [options]
+ */
+export function cardConversationDiscordTemplate(item, options) {
+  const self_progress = item.spec_authoring_actions?.some(
+    (action) => action.self && action.session
+  );
+  const views = self_progress
+    ? item.interactive_sessions?.filter(
+        (view) => view.kind !== 'spec_authoring'
+      )
+    : item.interactive_sessions;
+  return interactiveSessionDiscordTemplate(views, options);
 }
 
 /**
@@ -2272,7 +2312,7 @@ export function interactiveSessionClosingTemplate(views) {
 /**
  * @typedef {Object} MiniItem
  * @property {string} [spec_authoring_state]
- * @property {any[]} [spec_authoring_actions]
+ * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
  * @property {import('./lane-model.js').InteractiveSessionView[]} [interactive_sessions]
  * @property {import('./lane-model.js').LaneOrigin} [lane_origin]
  * @property {string} id - Bead id.
@@ -4343,9 +4383,7 @@ export function miniRow(item, options = {}) {
     item.interactive_sessions
   );
   // 슬롯 1 조작의 `↗ Discord` (UI-vviq): 머리줄 오른쪽 조작 묶음 앞에 선다.
-  const interactive_discord = interactiveSessionDiscordTemplate(
-    item.interactive_sessions
-  );
+  const interactive_discord = cardConversationDiscordTemplate(item);
   if (
     item.lane === 'done' &&
     item.done_layout === 'three_line' &&
@@ -4737,8 +4775,9 @@ export function miniRow(item, options = {}) {
     : card
       ? ''
       : external.actions;
+  const spec_authoring_launches = specAuthoringActionsTemplate(item);
   const has_foot = !!(
-    item.spec_authoring_actions?.length ||
+    spec_authoring_launches ||
     external_foot_el ||
     merging ||
     item.merge_action ||
@@ -4820,9 +4859,11 @@ export function miniRow(item, options = {}) {
           <div class="worker-mini__body">${title_el}</div>
           ${wait_lines.body}${interactiveProgressLineTemplate(
             item.interactive_sessions
+          )}${specAuthoringProgressTemplate(
+            item
           )}${deps_el}${coords_el}${run_el}${has_foot
             ? html`<div class="worker-mini__foot">
-                ${merge_step_el}${specAuthoringActionsTemplate(item)}
+                ${merge_step_el}${spec_authoring_launches}
                 <span class="worker-mini__actions"
                   >${session_before(
                     'external'
@@ -5604,9 +5645,8 @@ export function candidateCard(item, place_menu = null, options = {}) {
     : '';
   const is_deferred = options.variant === 'deferred';
   const revive = is_deferred && options.revive === true;
-  const head_discord = interactiveSessionDiscordTemplate(
-    item.interactive_sessions
-  );
+  const head_discord = cardConversationDiscordTemplate(item);
+  const spec_authoring_launches = specAuthoringActionsTemplate(item);
   // Observation-only rows (UI-8881) are refused here as well as by the
   // projection, so the card cannot become placeable through a caller that
   // forgot the conjunction.
@@ -5738,7 +5778,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? html`<div class="worker-card__reason">
           ${item.followup_placement.reason}
         </div>`
-      : ''}${external.body}${deps_el}${options.placement_status || ''}
+      : ''}${external.body}${specAuthoringProgressTemplate(
+      item
+    )}${deps_el}${options.placement_status || ''}
     ${plan_el || route_el || from_el
       ? html`<div class="worker-chips worker-chips--coords">
           ${plan_el}${route_el}${from_el}${plan_open
@@ -5761,7 +5803,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
               ? ''
               : ' worker-card__foot--actions-only'}"
           >
-            ${cancel_followup}${specAuthoringActionsTemplate(item)}${item.reason
+            ${cancel_followup}${spec_authoring_launches}${item.reason
               ? html`<span class="worker-card__reason">${item.reason}</span>`
               : ''}${external.badge
               ? html`${external_session_el}${external.actions}`
@@ -5782,7 +5824,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
             ? ''
             : ' worker-card__foot--actions-only'}"
         >
-          ${cancel_followup}${specAuthoringActionsTemplate(item)}${menu_open
+          ${cancel_followup}${spec_authoring_launches}${menu_open
             ? html`<div class="worker-card__place-menu">
                 ${placeMenuList(place_menu.lanes, item.id)}
                 <button

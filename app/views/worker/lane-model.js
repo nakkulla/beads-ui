@@ -5416,7 +5416,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
     const workspace = list.find((entry) => entry.root_dir === item.root_dir);
     const targets =
       /** @type {any} */ (workspace)?.spec_authoring?.[item.id] || [];
-    Object.assign(item, specAuthoringFields(targets));
+    Object.assign(item, specAuthoringFields(targets, item));
     const self = targets.find(
       (/** @type {any} */ entry) =>
         entry.bead_id === item.id && entry.root_dir === item.root_dir

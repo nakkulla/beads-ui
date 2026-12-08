@@ -52,6 +52,7 @@ import { autoResumeRefusalBadge } from './gate-labels.js';
 import {
   attributeChipsTemplate,
   attributePopoverOpen,
+  cardConversationDiscordTemplate,
   cardExternalWaitLabels,
   creationSourceChipsTemplate,
   dependencyChipsTemplate,
@@ -61,7 +62,6 @@ import {
   interactiveProgressLineTemplate,
   interactiveSessionBadgesTemplate,
   interactiveSessionClosingTemplate,
-  interactiveSessionDiscordTemplate,
   laneOriginChipTemplate,
   legendLinkTemplate,
   planChipTemplate,
@@ -73,6 +73,7 @@ import {
   sessionLaneProgressTemplate,
   specAuthoringActionsTemplate,
   specAuthoringChips,
+  specAuthoringProgressTemplate,
   timesMeta,
   waitDetailParts,
   waitReasonLines,
@@ -92,7 +93,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} RunningTile
- * @property {any[]} [spec_authoring_actions]
+ * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
  * @property {import('./tile-resolve.js').SessionFinishAction} [finish_action] - The `[마무리]` decision (`sessionFinishFields`).
  * @property {string} bead_id
  * @property {import('./lane-model.js').InteractiveSessionView[]} [interactive_sessions]
@@ -2162,6 +2163,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 자체가 §3.1이 우선한다고 정한 상태 표현이라 이 그리드의 어떤 타일도 중립이
   // 아니다. `data-route`는 칩과 같은 분류를 실어 두 표면이 어긋나지 않게 한다.
   const route_tone = routeCardTone(tile.workflow, false);
+  const spec_authoring_launches = specAuthoringActionsTemplate(tile);
   return html`<div
     class="rtile${sel ? ' rtile--sel' : ''}${paused
       ? ' rtile--paused'
@@ -2209,7 +2211,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       <div class="rtile__hd-actions">
         ${interactiveSessionClosingTemplate(
           tile.interactive_sessions
-        )}${interactiveSessionDiscordTemplate(tile.interactive_sessions, {
+        )}${cardConversationDiscordTemplate(tile, {
           pending: !failure_tile
         })}
         ${wait_lines.map((line) => line.actions)}${session
@@ -2283,7 +2285,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? failureCauseTemplate(failure, tile.status)
       : wait_body_lines.body}${parked || waiting || paused
       ? interactiveProgressLineTemplate(tile.interactive_sessions, now)
-      : ''}${external_wait
+      : ''}${specAuthoringProgressTemplate(tile, now)}${external_wait
       ? // 세션 소유 외부 대기 타일 (UI-l48z §4.1): 활동 줄 없이 4a·4b·5 재료와
         // 슬롯 6 조작만 싣는다.
         html`${monitor_relations}${tile_meta}${external_foot ||
@@ -2354,10 +2356,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? pair_foot
       : ''}${tile.finish_action
       ? html`<div class="rtile__foot">${sessionFinishButton(tile, now)}</div>`
-      : ''}${tile.spec_authoring_actions?.length
-      ? html`<div class="rtile__foot">
-          ${specAuthoringActionsTemplate(tile)}
-        </div>`
+      : ''}${spec_authoring_launches
+      ? html`<div class="rtile__foot">${spec_authoring_launches}</div>`
       : ''}${refusal_times || wait_body_lines.times}${failure_tile
       ? failureDetailTemplate(
           failure,

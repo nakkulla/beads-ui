@@ -11,19 +11,30 @@ export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
  */
 export const SESSION_CONTINUE_OP = 'worker-resolve-in-session';
 
+/** @typedef {Pick<import('./lane-model.js').InteractiveSessionView, 'kind'|'state'|'closing'|'turn_state'|'turn_state_since'|'last_message'|'startup_wait'|'conversation'|'discord_url'|'discord_pending'>} SpecAuthoringSession */
+/** @typedef {{ bead_id: string, root_dir: string, expected_revision: number, live: boolean, self: boolean, session: SpecAuthoringSession|null }} SpecAuthoringAction */
+
 /**
  * Project spec-authoring actions once for all card variants and both tabs.
  *
  * @param {any[]} targets
- * @returns {{ spec_authoring_actions: any[] }}
+ * @param {{ id: string, root_dir: string }} item
+ * @returns {{ spec_authoring_actions: SpecAuthoringAction[] }}
  */
-export function specAuthoringFields(targets) {
+export function specAuthoringFields(targets, item) {
   return {
     spec_authoring_actions: targets.map((target) => ({
       bead_id: target.bead_id,
       root_dir: target.root_dir,
       expected_revision: target.expected_revision,
-      live: hasLiveConversation(target.interactive_sessions)
+      live:
+        target.launch_blocked ??
+        hasLiveConversation(target.interactive_sessions),
+      self: target.bead_id === item.id && target.root_dir === item.root_dir,
+      session:
+        target.state === 'spec_needed'
+          ? (target.interactive_session ?? null)
+          : null
     }))
   };
 }

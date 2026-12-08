@@ -1477,9 +1477,16 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
-  test('shows a live spec conversation on both original cards without another launch action', async () => {
+  test('shows matching spec progress and one Discord link on the original and prerequisite cards', async () => {
     const blocker = 'P-spec';
     const original = 'P-original';
+    const url = 'https://discord.com/channels/101/202';
+    vi.spyOn(
+      getWorkerRuntime().interactiveLauncher,
+      'readBridgeThreads'
+    ).mockReturnValue(
+      /** @type {any} */ (new Map([['draft-session', { url }]]))
+    );
     extra_rows = [
       row(blocker, { metadata: { route: 'spec_backed' } }),
       row(original)
@@ -1500,24 +1507,137 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
           provider: 'claude',
           state: 'live',
           settled_at: null,
+          session_id: 'draft-session',
           pane_id: '%1',
           tmux_session: 'inquiry',
           tmux_window: blocker,
-          launched_at: NOW
+          launched_at: NOW - 180_000,
+          turn_state: 'running',
+          turn_state_since: NOW - 120_000,
+          last_message: { text: '범위를 확인했습니다.', at: NOW - 60_000 }
         }
       }
     });
 
-    for (const mount of [worker, monitor]) {
-      const button = /** @type {HTMLButtonElement} */ (
-        cardsByBead(mount)
-          .get(original)
-          ?.querySelector('.worker-spec-authoring')
-      );
-      expect(button.textContent?.trim()).toBe('대화 중');
-      expect(button.disabled).toBe(true);
+    for (const id of [original, blocker]) {
+      const rows = [worker, monitor].map((mount) => {
+        const card = cardsByBead(mount).get(id);
+        const progress = card?.querySelector('.worker-spec-authoring-progress');
+        expect(card?.querySelector('.worker-spec-authoring')).toBeNull();
+        expect(
+          card?.querySelectorAll('.interactive-session-discord')
+        ).toHaveLength(1);
+        expect(progress?.querySelector('a')?.getAttribute('href')).toBe(url);
+        expect(progress?.textContent).toContain('작업 중 2분');
+        expect(progress?.textContent).toContain('범위를 확인했습니다.');
+        if (id === original) {
+          expect(progress?.textContent).toContain(blocker);
+        }
+        return progress?.textContent;
+      });
+      expect(rows[0]).toBe(rows[1]);
     }
   });
+
+  test.each([true, false])(
+    'pairs each prerequisite with its own progress and thread when the bridge is %s',
+    async (bridge_active) => {
+      const original = 'P-original';
+      const drafting = 'P-drafting';
+      const startup = 'P-startup';
+      const ids = [drafting, startup];
+      const url = 'https://discord.com/channels/101/202';
+      const launcher = getWorkerRuntime().interactiveLauncher;
+      vi.spyOn(launcher, 'bridgeActive').mockReturnValue(bridge_active);
+      vi.spyOn(launcher, 'readBridgeThreads').mockReturnValue(
+        /** @type {any} */ (
+          new Map([
+            ['draft-session', { url }],
+            ['inquiry-session', { url: 'https://discord.com/channels/101/303' }]
+          ])
+        )
+      );
+      extra_rows = [
+        row(original),
+        ...ids.map((id) => row(id, { metadata: { route: 'spec_backed' } }))
+      ];
+      const window = {
+        kind: 'spec_authoring',
+        provider: 'codex',
+        state: 'live',
+        settled_at: null,
+        pane_id: '%1',
+        tmux_session: 'inquiry',
+        launched_at: NOW - 180_000
+      };
+
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        queue: [{ bead_id: original, added_at: NOW }],
+        admission: {
+          [original]: {
+            reason: 'prerequisite_unmet',
+            blockers: ids.map((id) => ({ id, rig: null, status: 'open' }))
+          }
+        },
+        interactive_sessions: {
+          [`${drafting}:spec_authoring`]: {
+            ...window,
+            bead_id: drafting,
+            tmux_window: drafting,
+            session_id: 'draft-session',
+            turn_state: 'question',
+            last_message: { text: '범위를 골라 주세요.', at: NOW - 50_000 }
+          },
+          [`${startup}:inquiry`]: {
+            ...window,
+            bead_id: startup,
+            tmux_window: 'other',
+            kind: 'inquiry',
+            session_id: 'inquiry-session'
+          },
+          [`${startup}:spec_authoring`]: {
+            ...window,
+            bead_id: startup,
+            tmux_window: startup,
+            startup_wait: {
+              kind: 'trust',
+              fingerprint: 'trust-screen',
+              since: NOW - 60_000
+            }
+          }
+        }
+      });
+
+      const progress = [worker, monitor].map((mount) =>
+        Array.from(
+          cardsByBead(mount)
+            .get(original)
+            ?.querySelectorAll('.worker-spec-authoring-progress') || [],
+          (line) => ({
+            text: line.textContent?.replace(/\s+/g, ' ').trim(),
+            url: line.querySelector('a')?.getAttribute('href') ?? null,
+            pending:
+              line.querySelector('button[disabled]')?.textContent?.trim() ??
+              null
+          })
+        )
+      );
+      expect(progress[0]).toEqual([
+        {
+          text: `▤ ${drafting} 스펙 작성 · 확인 필요 · 범위를 골라 주세요. ↗ Discord`,
+          url,
+          pending: null
+        },
+        {
+          text: `▤ ${startup} 스펙 작성 · 시작 화면 대기 · 폴더 신뢰 1분${bridge_active ? ' Discord 준비 중' : ''}`,
+          url: null,
+          pending: bridge_active ? 'Discord 준비 중' : null
+        }
+      ]);
+      expect(progress[1]).toEqual(progress[0]);
+    }
+  );
+
   test('projects parallel running occupants before waiting rows without changing drop coordinates', async () => {
     const raw = rawQueue();
     raw.attempts['att-r1'].serial_lane_id = null;

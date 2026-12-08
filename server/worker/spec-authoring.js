@@ -46,6 +46,9 @@ import {
 /** @typedef {{ issue: any, queue: any, ready: boolean|null, root: string|null }} AuthoringInput */
 /** @typedef {Pick<import('./queue-store.js').Attempt, 'attempt_id'|'bead_id'|'repo'|'started_at'|'finished_at'>} SourceAttempt */
 /** @typedef {{ issue: any, originals: SpecEvidence[], followup?: { sources: string[], attempt?: SourceAttempt } }} AuthoringTarget */
+/** @typedef {import('./queue-store.js').InteractiveSession} InteractiveSession */
+/** @typedef {{discord_url: string|null, discord_pending: boolean}} DiscordFields */
+/** @typedef {(session: InteractiveSession) => DiscordFields} SessionDiscord */
 /** @type {Set<string>} Reservations shared by auto triggers and clicks. */
 const in_flight = new Set();
 const repair_locks = createLockManager();
@@ -443,7 +446,7 @@ export function specDraftInProgress(issue, now_ms) {
  * Live projections are derived from observed issue rows and dependency proofs;
  * absence of a row or its owner yields no badge or button.
  *
- * @param {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, ready: (root: string, id: string) => boolean|null, owner: (workspace: string, blocker: any) => string|null, followups?: Iterable<any> }} input
+ * @param {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, ready: (root: string, id: string) => boolean|null, owner: (workspace: string, blocker: any) => string|null, followups?: Iterable<any>, sessionDiscord?: SessionDiscord }} input
  * @returns {Record<string, any[]>}
  */
 export function projectSpecAuthoring(input) {
@@ -469,7 +472,12 @@ export function projectSpecAuthoring(input) {
           continue;
         }
         const target = {
-          ...projectTarget(owner, blocker.id, target_queue),
+          ...projectTarget(
+            owner,
+            blocker.id,
+            target_queue,
+            input.sessionDiscord
+          ),
           state
         };
         const add = (/** @type {string} */ id) => {
@@ -518,15 +526,35 @@ export function projectSpecAuthoring(input) {
  * @param {string} root
  * @param {string} bead_id
  * @param {import('./queue-store.js').Queue} queue
+ * @param {SessionDiscord} [sessionDiscord]
  */
-function projectTarget(root, bead_id, queue) {
+function projectTarget(root, bead_id, queue, sessionDiscord) {
+  const live = Object.values(queue.interactive_sessions || {}).filter(
+    (session) =>
+      session.bead_id === bead_id &&
+      session.state === 'live' &&
+      session.settled_at == null
+  );
+  const window = live.find((session) => session.kind === 'spec_authoring');
   return {
     bead_id,
     root_dir: root,
     expected_revision: queue.revision,
-    interactive_sessions: Object.values(
-      queue.interactive_sessions || {}
-    ).filter((session) => session.bead_id === bead_id)
+    launch_blocked: live.length > 0,
+    interactive_session: window
+      ? {
+          kind: window.kind,
+          state: window.state,
+          closing: false,
+          turn_state: window.turn_state ?? null,
+          turn_state_since: window.turn_state_since ?? null,
+          last_message: window.last_message
+            ? { text: window.last_message.text, at: window.last_message.at }
+            : null,
+          startup_wait: window.startup_wait,
+          ...sessionDiscord?.(window)
+        }
+      : null
   };
 }
 

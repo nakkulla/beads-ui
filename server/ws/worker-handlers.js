@@ -229,6 +229,7 @@ import {
 import {
   createSpecAuthoring,
   projectSpecAuthoring,
+  specAuthoringEvidence,
   specAuthoringRoots
 } from '../worker/spec-authoring.js';
 import { codexSessionsRoot } from '../worker/state-paths.js';
@@ -4084,20 +4085,18 @@ export function decorateQueue(
     }
     return bridge_active;
   };
+  /** @param {Record<string, any>} record */
+  const sessionDiscord = (record) => {
+    const discord_url = threads?.get(record.session_id)?.url || null;
+    return {
+      discord_url,
+      discord_pending: discord_url === null && discordPending(record)
+    };
+  };
   public_queue.interactive_sessions = Object.fromEntries(
     Object.entries(
       /** @type {Record<string, any>} */ (overlaid.interactive_sessions || {})
-    ).map(([key, record]) => {
-      const discord_url = threads?.get(record.session_id)?.url || null;
-      return [
-        key,
-        {
-          ...record,
-          discord_url,
-          discord_pending: discord_url === null && discordPending(record)
-        }
-      ];
-    })
+    ).map(([key, record]) => [key, { ...record, ...sessionDiscord(record) }])
   );
   // 실제 구현 주체는 내부 필드 제거 전에 파생한다 (UI-ys18 §5.1): trimming이
   // `receipt_check`를 지운 뒤에는 어떤 종료 attempt도 `missing`으로만 읽힌다.
@@ -4279,7 +4278,8 @@ export function decorateQueue(
     workspace: workspace_key,
     roots: specAuthoringRoots(),
     snapshot: (root) =>
-      root === workspace_key ? queue : queueStore().snapshot(root),
+      root === workspace_key ? overlaid : queueStore().snapshot(root),
+    sessionDiscord,
     issue: (root, id) => peekWorkspaceSnapshot(root)?.id_index.get(id),
     followups: specAuthoringFollowupsFor(workspace_key),
     ready: (root, id) => {
@@ -4509,6 +4509,28 @@ onQueueChanged((workspace) => {
     fanout(workspace, queueStore().snapshot(workspace));
   } catch (err) {
     log('queue-changed fanout failed for %s: %o', workspace, err);
+  }
+  // Foreign draft progress changes the waiting card without moving its queue revision.
+  for (const [root, subscribers] of SUBSCRIBERS) {
+    if (root === workspace || subscribers.size === 0) {
+      continue;
+    }
+    try {
+      const queue = queueStore().snapshot(root);
+      const ids = new Set(
+        specAuthoringEvidence(root, queue).flatMap(({ blockers }) =>
+          blockers.filter((blocker) => blocker.rig).map((blocker) => blocker.id)
+        )
+      );
+      if (
+        ids.size > 0 &&
+        Object.values(ownerRootsForBlockerIds(ids, root)).includes(workspace)
+      ) {
+        fanout(root, queue);
+      }
+    } catch (err) {
+      log('foreign spec authoring fanout failed for %s: %o', root, err);
+    }
   }
 });
 
