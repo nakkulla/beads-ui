@@ -156,6 +156,7 @@ export function recommendPlacement(workspace, bead_ids) {
       }
     }
     const plan = computePlacement({
+      policy: 'automatic',
       queue,
       relations: queue.placement_relations,
       display_order: candidates,

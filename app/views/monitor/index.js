@@ -96,7 +96,11 @@ import {
   shelvedSectionTemplate,
   waitLaneTemplate
 } from '../worker/lanes.js';
-import { interleavePreview, planTargetsLane } from '../worker/placement.js';
+import {
+  interleavePreview,
+  planTargetsLane,
+  previewSerialLaneIds
+} from '../worker/placement.js';
 import {
   createPlanSkipMemory,
   placePlanFromPopup,
@@ -1820,6 +1824,10 @@ export function createMonitorView(mount_element, options) {
         },
         placeMenuFor(item),
         {
+          placement_status: placement_panel.candidateStatus(
+            item.root_dir,
+            item.id
+          ),
           onOpenDoc: openDoc
             ? (/** @type {Event} */ _ev, /** @type {any} */ doc) =>
                 openDoc(doc, item.root_dir)
@@ -1979,7 +1987,7 @@ export function createMonitorView(mount_element, options) {
    *
    * @param {LaneQueueGroup} group
    * @param {MonitorSerialSublane} lane
-   * @param {import('../../utils/placement/compute.js').PlacementPlan|null} plan
+   * @param {import('../worker/placement.js').PreviewPlan|null} plan
    * @param {(id: string) => string} titleOf
    * @param {import('../worker/placement.js').PreviewInclude|null} include
    * @returns {import('../worker/lanes.js').WaitSerialLane}
@@ -2030,12 +2038,15 @@ export function createMonitorView(mount_element, options) {
           }
         : {}),
       cycle: lane.cycle,
-      drop: {
-        drop: 'repo-serial',
-        root_dir: group.root_dir,
-        lane_id: lane.id,
-        lane_length: String(lane.raw_length)
-      },
+      drop:
+        lane.index + 1 > (plan?.configured_lane_count ?? Infinity)
+          ? undefined
+          : {
+              drop: 'repo-serial',
+              root_dir: group.root_dir,
+              lane_id: lane.id,
+              lane_length: String(lane.raw_length)
+            },
       ...(cross_wait.length > 0
         ? {
             after: html`${cross_wait.map(
@@ -2132,7 +2143,22 @@ export function createMonitorView(mount_element, options) {
     const plan = placement_panel.previewPlan(root_dir);
     const titleOf = placement_panel.titleOf(root_dir);
     const include = placement_panel.previewInclude(root_dir);
-    const serial = group.configured_serial || group.sublanes.serial;
+    const serial = [...(group.configured_serial || group.sublanes.serial)];
+    for (const id of previewSerialLaneIds(plan)) {
+      if (!serial.some((lane) => lane.id === id)) {
+        serial.push({
+          id,
+          index: Number(id.slice(1)) - 1,
+          items: [],
+          occupied_by: [],
+          occupants: [],
+          cycle: false,
+          corrections: 0,
+          raw_length: 0
+        });
+      }
+    }
+    serial.sort((a, b) => a.index - b.index);
     const waiting =
       group.sublanes.parallel.length +
       (group.parallel_occupants || []).length +

@@ -490,7 +490,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -500,6 +500,19 @@ export async function placeBeadInQueue(
   submitted = false
 ) {
   const { bead_id } = input;
+  if (
+    input.matches_preview &&
+    !queueStore().placementRevisionMatches(
+      workspace_key,
+      input.expected_revision
+    )
+  ) {
+    return {
+      applied: false,
+      conflict: true,
+      queue: queueStore().snapshot(workspace_key)
+    };
+  }
   if (submitted) {
     const prior =
       queueStore().snapshot(workspace_key).followup_requests[bead_id];
@@ -619,17 +632,17 @@ export async function placeBeadInQueue(
     typeof input.lane === 'string' && /^s[1-5]$/.test(input.lane)
       ? input.lane
       : undefined;
+  const before = queueStore().snapshot(workspace_key);
+  if (input.matches_preview && !input.matches_preview(before)) {
+    return { applied: false, conflict: true, queue: before };
+  }
   let result = queueStore().place(workspace_key, {
     expected_revision: input.expected_revision,
     bead_id,
     lane: place_lane,
     index: typeof input.index === 'number' ? input.index : undefined,
-    blocks_edges: laneBlocksEdges(
-      workspace_key,
-      queueStore().snapshot(workspace_key),
-      place_lane,
-      bead_id
-    )
+    append_only: !!input.matches_preview,
+    blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
   });
   if (!result.ok) {
     return {

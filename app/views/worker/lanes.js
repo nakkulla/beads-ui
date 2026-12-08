@@ -5547,7 +5547,7 @@ export const SESSION_TOGGLE_HINT = '누르면 세션 레인 ↔ Worker 전환';
  *
  * @param {MiniItem} item
  * @param {PlaceMenu|null} [place_menu]
- * @param {{ onOpenDoc?: import('../stepper.js').OpenDocHandler, variant?: 'deferred', revive?: boolean, chipPresets?: import('../../utils/chip-preset-binding.js').ChipPresetContext|null, recommend?: import('./placement.js').RecommendSlot|null }} [options]
+ * @param {{ onOpenDoc?: import('../stepper.js').OpenDocHandler, variant?: 'deferred', revive?: boolean, chipPresets?: import('../../utils/chip-preset-binding.js').ChipPresetContext|null, recommend?: import('./placement.js').RecommendSlot|null, placement_status?: import('lit-html').TemplateResult|'' }} [options]
  * @returns {import('lit-html').TemplateResult}
  */
 export function candidateCard(item, place_menu = null, options = {}) {
@@ -5697,7 +5697,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? html`<div class="worker-card__reason">
           ${item.followup_placement.reason}
         </div>`
-      : ''}${external.body}${deps_el}
+      : ''}${external.body}${deps_el}${options.placement_status || ''}
     ${plan_el || route_el || from_el
       ? html`<div class="worker-chips worker-chips--coords">
           ${plan_el}${route_el}${from_el}${plan_open
@@ -5838,7 +5838,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
  * `recommend` is the Worker tab's `[추천 배치]` material per candidate (UI-izba
  * §4.7); a pane without it draws candidate cards exactly as before.
  *
- * @param {{ id: string, lane: 'candidate'|'queue'|'running'|'pr_wait'|'done'|'s1'|'s2'|'s3'|'s4'|'s5', title: string, items: MiniItem[], count?: number, src?: boolean, empty?: string, body?: import('lit-html').TemplateResult, controls?: import('lit-html').TemplateResult, header_control?: import('lit-html').TemplateResult|string, header_row?: import('lit-html').TemplateResult, shelf?: import('lit-html').TemplateResult, live?: boolean, collapsible?: boolean, collapsed?: boolean, preview?: string, place_menu?: PlaceMenu|null, onOpenDoc?: import('../stepper.js').OpenDocHandler, recommend?: (item: MiniItem) => import('./placement.js').RecommendSlot|null }} pane
+ * @param {{ id: string, lane: 'candidate'|'queue'|'running'|'pr_wait'|'done'|'s1'|'s2'|'s3'|'s4'|'s5', title: string, items: MiniItem[], count?: number, src?: boolean, empty?: string, body?: import('lit-html').TemplateResult, controls?: import('lit-html').TemplateResult, header_control?: import('lit-html').TemplateResult|string, header_row?: import('lit-html').TemplateResult, shelf?: import('lit-html').TemplateResult, live?: boolean, collapsible?: boolean, collapsed?: boolean, preview?: string, place_menu?: PlaceMenu|null, onOpenDoc?: import('../stepper.js').OpenDocHandler, recommend?: (item: MiniItem) => import('./placement.js').RecommendSlot|null, placement_status?: (item: MiniItem) => import('lit-html').TemplateResult|'' }} pane
  * @returns {import('lit-html').TemplateResult}
  */
 export function paneTemplate(pane) {
@@ -5897,6 +5897,7 @@ export function paneTemplate(pane) {
                     pane.lane === 'candidate'
                       ? candidateCard(it, pane.place_menu, {
                           onOpenDoc: pane.onOpenDoc,
+                          placement_status: pane.placement_status?.(it),
                           ...(pane.recommend
                             ? { recommend: pane.recommend(it) }
                             : {})

@@ -68,7 +68,7 @@ import { occupancyReader } from './occupancy.js';
  * lane to move or bind it into.
  *
  * @typedef {'occupied_other_lane'|'predecessor'|'waits_in_lane'|'lane_occupied'|'discard_active'|'not_holdable'|'no_serial_lane'} UncoveredReason
- * @typedef {'order_cycle'|'order_unsatisfiable'|'uncovered'|'blocks_reordered'|'predecessor_parallel'} PlacementWarningCode
+ * @typedef {'order_cycle'|'order_unsatisfiable'|'uncovered'|'blocks_reordered'|'predecessor_parallel'|'concurrent'|'recommended_order'} PlacementWarningCode
  * @typedef {{ code: PlacementWarningCode, other?: string, other_lane?: PlacementLane, reason?: UncoveredReason }} PlacementWarning
  */
 
@@ -156,6 +156,7 @@ import { occupancyReader } from './occupancy.js';
  * @property {boolean} [awaiting_judgments]
  * @property {PlacementIssue[]} [excluded]
  * @property {PlacementIssue[]} [retained]
+ * @property {Record<string, PlacementWarning[]>} [pinned_warnings]
  * @property {Record<string,{lane:PlacementLane,index:number}>} [pins]
  * @property {number} revision - The snapshot revision the plan was computed on.
  * @property {PlannedPlacement[]} order - Apply order.
@@ -181,6 +182,7 @@ import { occupancyReader } from './occupancy.js';
  * @property {Record<string, number>} [priority] - Candidate priority (0..4) by
  * id, the base order's first key; an id without a number sorts after 4.
  * @property {'append'|'replan'} [mode]
+ * @property {'automatic'} [policy] - Preserve the legacy recommendation policy for callers without a preview.
  * @property {Record<string,{lane:PlacementLane,index:number}>} [pins]
  * @property {Iterable<string>} [foundation]
  * @property {Iterable<string>} chosen - Candidates to place.
@@ -589,6 +591,7 @@ export function computePlacement(input) {
  * @returns {PlacementPlan|{waiting:boolean,issue:PlacementIssue}}
  */
 function computePass(input, retained, omitted) {
+  const preview = input.policy !== 'automatic';
   const queue = objectOf(input.queue);
   const relations = /** @type {Record<string, PlacementRelation>} */ (
     objectOf(input.relations)
@@ -775,19 +778,43 @@ function computePass(input, retained, omitted) {
    */
   const kindOf = (c, x) => relationBetween(relations, c, x)?.relation ?? null;
 
+  /**
+   * @param {string} first
+   * @param {string} next
+   */
+  const blocksBefore = (first, next) => {
+    const line = relationBetween(relations, first, next);
+    return (
+      line?.basis === 'blocks' &&
+      (line.relation === 'c_first' || line.relation === 'conflict')
+    );
+  };
+  /**
+   * @param {string} first
+   * @param {string} next
+   */
+  const recommendsBefore = (first, next) => {
+    const kind = kindOf(first, next);
+    return (
+      kind === 'c_first' ||
+      (kind !== 'x_first' && prefersFirst(relations, first, next))
+    );
+  };
+
   // A direct blocker of an incumbent must be able to start even if the
   // incumbent holds its lane until that blocker finishes (UI-ey6v).
   const predecessors = new Set(
-    chosen.filter(
-      (id) =>
-        !waiting.includes(id) &&
-        (lines_by_candidate.get(id) || []).some(
-          (line) =>
-            line.basis === 'blocks' &&
-            line.relation === 'c_first' &&
-            (waiting.includes(line.other) || isOccupant(line.other))
-        )
-    )
+    chosen.filter((id) => {
+      const is_waiting = waiting.includes(id);
+      return (lines_by_candidate.get(id) || []).some(
+        (line) =>
+          line.basis === 'blocks' &&
+          line.relation === 'c_first' &&
+          (is_waiting
+            ? preview && mode === 'replan' && isOccupant(line.other)
+            : waiting.includes(line.other) || isOccupant(line.other))
+      );
+    })
   );
   /** @type {Map<string, string>} */
   const parent = new Map(chosen.map((id) => [id, id]));
@@ -815,9 +842,14 @@ function computePass(input, retained, omitted) {
   };
   /** @type {Map<string,string>} */
   const sharing = new Map();
+  const can_bundle =
+    !preview ||
+    mode !== 'append' ||
+    (serial.length > 0 && SERIAL_IDS.some(canAppendTo));
   for (const c of chosen) {
     for (const line of lines_by_candidate.get(c) || []) {
       if (
+        !can_bundle ||
         predecessors.has(c) ||
         predecessors.has(line.other) ||
         !CONSTRAINTS.has(line.relation)
@@ -826,7 +858,11 @@ function computePass(input, retained, omitted) {
       }
       if (line.side === 'chosen') {
         join(c, line.other);
-      } else if (line.side === 'member' && line.basis !== 'blocks') {
+      } else if (
+        !preview &&
+        line.side === 'member' &&
+        line.basis !== 'blocks'
+      ) {
         const first = sharing.get(line.other);
         if (first) {
           join(c, first);
@@ -902,6 +938,74 @@ function computePass(input, retained, omitted) {
     return best;
   };
 
+  /**
+   * The store's blocks correction must leave the incumbent prefix unchanged.
+   *
+   * @param {PlacementLane} lane
+   */
+  function canAppendTo(lane) {
+    if (mode !== 'append' || lane === 'parallel') {
+      return true;
+    }
+    const existing = lanes.get(lane) || [];
+    const edges = existing.flatMap((blocker) =>
+      existing
+        .filter((blockee) => blocksBefore(blocker, blockee))
+        .map((blockee) => ({ blocker, blockee }))
+    );
+    const correction = orderLaneByBlocks(existing, edges);
+    return (
+      correction.cycle || correction.order.every((id, i) => id === existing[i])
+    );
+  }
+
+  /**
+   * @param {Array<{id: string, line: RelationLine}>} constraints
+   * @param {boolean} serial_needed
+   * @param {PlacementLane|undefined} home
+   * @returns {PlacementLane}
+   */
+  const previewLaneOf = (constraints, serial_needed, home) => {
+    if (!constraints.length && !serial_needed && (!home || canAppendTo(home))) {
+      return home || 'parallel';
+    }
+    if (
+      !serial_needed &&
+      constraints.every(
+        ({ line }) => line.basis === 'blocks' && line.other_lane === 'parallel'
+      )
+    ) {
+      return home || 'parallel';
+    }
+    const choices = serial.length === 0 ? [] : SERIAL_IDS.filter(canAppendTo);
+    const ranked = choices.map((lane) => {
+      /** @type {Set<string>} */
+      const advisory = new Set();
+      /** @type {Set<string>} */
+      const required = new Set();
+      for (const { line } of constraints) {
+        if (line.other_lane === lane) {
+          (line.basis === 'blocks' ? required : advisory).add(line.other);
+        }
+      }
+      return {
+        lane,
+        advisory: advisory.size,
+        required: required.size,
+        load: loadOf(lane) + (hidden_load.get(lane) || 0)
+      };
+    });
+    return (
+      ranked.sort(
+        (a, b) =>
+          b.advisory - a.advisory ||
+          b.required - a.required ||
+          a.load - b.load ||
+          serialLaneNumber(a.lane) - serialLaneNumber(b.lane)
+      )[0]?.lane || 'parallel'
+    );
+  };
+
   /** @type {PlannedPlacement[]} */
   const order = [];
   /** @type {PlannedBundle[]} */
@@ -930,12 +1034,14 @@ function computePass(input, retained, omitted) {
     )?.[0];
     const lane = predecessor
       ? 'parallel'
-      : anchor?.line.other_lane ||
-        (serial_needed
-          ? home && home !== 'parallel'
-            ? home
-            : emptiestSerial()
-          : home || 'parallel');
+      : preview
+        ? previewLaneOf(constraints, serial_needed, home)
+        : anchor?.line.other_lane ||
+          (serial_needed
+            ? home && home !== 'parallel'
+              ? home
+              : emptiestSerial()
+            : home || 'parallel');
     const unsafe = constraints.find(({ line }) => {
       const same = lane === line.other_lane;
       if (
@@ -947,6 +1053,7 @@ function computePass(input, retained, omitted) {
       return line.basis !== 'blocks' && (!same || lane === 'parallel');
     });
     if (
+      !preview &&
       !predecessor &&
       (unsafe || (members.length > 1 && lane === 'parallel'))
     ) {
@@ -998,7 +1105,7 @@ function computePass(input, retained, omitted) {
       }
       continue;
     }
-    if (mode === 'append' && lane !== 'parallel') {
+    if (!preview && mode === 'append' && lane !== 'parallel') {
       const existing = lanes.get(lane) || [];
       const edges = Object.values(relations)
         .filter(
@@ -1035,8 +1142,9 @@ function computePass(input, retained, omitted) {
     }
     const sorted = softOrder(
       members,
-      (u, v) => kindOf(u, v) === 'c_first',
-      (u, v) => prefersFirst(relations, u, v)
+      (u, v) => (preview ? blocksBefore(u, v) : kindOf(u, v) === 'c_first'),
+      (u, v) =>
+        preview ? recommendsBefore(u, v) : prefersFirst(relations, u, v)
     );
     const bundle_index = planned_bundles.length;
     const entries = lanes.get(lane) || [];
@@ -1071,7 +1179,7 @@ function computePass(input, retained, omitted) {
       const constraint_lines = lines.filter(
         (line) => line.side !== 'outside' && CONSTRAINTS.has(line.relation)
       );
-      if (predecessor) {
+      if (predecessor && !preview) {
         for (const line of constraint_lines) {
           if (line.basis !== 'blocks') {
             warnings.push({
@@ -1127,6 +1235,33 @@ function computePass(input, retained, omitted) {
     }
   }
   if (mode === 'replan') {
+    if (preview) {
+      // The old prefix supplies any seats still needed to keep a fixed index.
+      // Its movable members can stay while their preferred partners move.
+      const placed = new Map(order.map((item) => [item.id, item]));
+      for (const [lane, prior] of original) {
+        const entries = /** @type {string[]} */ (lanes.get(lane));
+        const minimum = Math.max(
+          0,
+          ...prior.map((id) => (pins[id]?.index ?? -1) + 1)
+        );
+        for (const id of prior.slice(0, minimum)) {
+          if (entries.length >= minimum) {
+            break;
+          }
+          const item = placed.get(id);
+          if (!item || item.lane === lane) {
+            continue;
+          }
+          const from = lanes.get(item.lane);
+          if (from) {
+            from.splice(from.indexOf(id), 1);
+          }
+          entries.push(id);
+          item.lane = lane;
+        }
+      }
+    }
     // A retained wait cannot precede a partner that has already started,
     // even when that partner still has a waiting row.
     /**
@@ -1136,16 +1271,21 @@ function computePass(input, retained, omitted) {
     const alreadyRunning = (id, other) =>
       (retained_ids.has(id) && isOccupant(other)) ||
       (retained_ids.has(other) && isOccupant(id));
-    /**
-     * @param {string} id
-     * @param {string} next
-     */
-    const mustPrecede = (id, next) =>
-      !alreadyRunning(id, next) && kindOf(id, next) === 'c_first';
     for (const [lane, all_entries] of lanes) {
       if (!all_entries.some((id) => pins[id])) {
         continue;
       }
+      // The blocks edge governs execution in parallel, even when an occupant
+      // still has a fixed waiting row.
+      /**
+       * @param {string} id
+       * @param {string} next
+       */
+      const mustPrecede = (id, next) =>
+        !alreadyRunning(id, next) &&
+        (preview
+          ? (lane !== 'parallel' || !isOccupant(next)) && blocksBefore(id, next)
+          : kindOf(id, next) === 'c_first');
       const entries = all_entries.filter((id) => !predecessors.has(id));
       const remaining = new Set(entries);
       /** @type {string[]} */
@@ -1179,8 +1319,19 @@ function computePass(input, retained, omitted) {
             (fixed ? id === fixed : !pins[id]) &&
             ![...remaining].some((x) => mustPrecede(x, id))
         );
+        /** @param {string} id */
+        const reversals = (id) =>
+          entries.filter(
+            (other) =>
+              pins[other] &&
+              (at < pins[other].index
+                ? recommendsBefore(other, id)
+                : at > pins[other].index && recommendsBefore(id, other))
+          ).length;
         available.sort(
-          (x, y) => Number(deadlines.get(x)) - Number(deadlines.get(y))
+          (x, y) =>
+            Number(deadlines.get(x)) - Number(deadlines.get(y)) ||
+            (preview ? reversals(x) - reversals(y) : 0)
         );
         if (!available.length) {
           const id = fixed || [...remaining][0];
@@ -1220,6 +1371,7 @@ function computePass(input, retained, omitted) {
         }
         const line = relationBetween(relations, id, other);
         if (
+          !preview &&
           line &&
           CONSTRAINTS.has(line.relation) &&
           line.basis !== 'blocks' &&
@@ -1250,10 +1402,96 @@ function computePass(input, retained, omitted) {
     }
   }
 
+  /** @type {Record<string, PlacementWarning[]>} */
+  const pinned_warnings = {};
+  if (preview) {
+    const placed = new Map(order.map((item) => [item.id, item]));
+    for (const raw of Object.values(relations)) {
+      const { a, b } = raw;
+      if (
+        ![a, b].some((id) => placed.has(id) || Object.hasOwn(user_pins, id))
+      ) {
+        continue;
+      }
+      const first = locate(a);
+      const second = locate(b);
+      const line = relationBetween(relations, a, b);
+      if (!first || !second || !line) {
+        continue;
+      }
+      const same_serial =
+        first.lane === second.lane && first.lane !== 'parallel';
+      const preferred_first =
+        line.relation === 'c_first'
+          ? a
+          : line.relation === 'x_first'
+            ? b
+            : line.prefer_first;
+      const reversed =
+        preferred_first === a
+          ? (same_serial || second.index === -1) && first.index > second.index
+          : preferred_first === b &&
+            (same_serial || first.index === -1) &&
+            second.index > first.index;
+      if (line.basis === 'blocks') {
+        const predecessor_lane =
+          preferred_first === a ? first.lane : second.lane;
+        if (
+          line.relation === 'conflict' ||
+          (reversed && predecessor_lane !== 'parallel')
+        ) {
+          blocked = true;
+          if (
+            !excluded.some(
+              ({ id, other }) =>
+                (id === a && other === b) || (id === b && other === a)
+            )
+          ) {
+            excluded.push({
+              id: a,
+              other: b,
+              reason: '필수 선행 관계를 지킬 수 없습니다'
+            });
+          }
+        }
+        continue;
+      }
+      if (!reversed && (same_serial || !CONSTRAINTS.has(line.relation))) {
+        continue;
+      }
+      for (const [id, other, other_lane] of [
+        /** @type {const} */ ([a, b, second.lane]),
+        /** @type {const} */ ([b, a, first.lane])
+      ]) {
+        const item = placed.get(id);
+        const warnings =
+          item?.warnings ||
+          (Object.hasOwn(user_pins, id) ? (pinned_warnings[id] ||= []) : null);
+        if (!warnings || warnings.some((warning) => warning.other === other)) {
+          continue;
+        }
+        /** @type {PlacementWarningCode} */
+        const code = reversed
+          ? 'recommended_order'
+          : predecessors.has(id)
+            ? 'predecessor_parallel'
+            : 'concurrent';
+        warnings.push({ code, other, other_lane });
+      }
+    }
+  }
+
   const highest_lane = Math.max(
     serial.length,
-    ...[...lanes.keys()].map(serialLaneNumber)
+    ...[...lanes]
+      .filter(([, entries]) => entries.length > 0)
+      .map(([lane]) => serialLaneNumber(lane))
   );
+  for (const lane of lanes.keys()) {
+    if (serialLaneNumber(lane) > highest_lane) {
+      lanes.delete(lane);
+    }
+  }
   for (let n = serial.length + 1; n <= highest_lane; n++) {
     const lane = SERIAL_IDS[n - 1];
     if (!lanes.has(lane)) {
@@ -1269,6 +1507,7 @@ function computePass(input, retained, omitted) {
     pins,
     excluded,
     retained,
+    pinned_warnings,
     blocked,
     revision: typeof queue.revision === 'number' ? queue.revision : 0,
     order,

@@ -347,16 +347,15 @@ test('names both placement modes and the separate judgment refresh', () => {
   ]);
 });
 
-test('excludes an unchecked new candidate from the replan preview', () => {
+test('keeps an unchecked new candidate as a reference in the replan preview', () => {
   const { mount } = mountView(vi.fn());
   click(mount.querySelector('.worker-plan__replan'));
 
   uncheck(mount, 'RD-1');
 
-  expect(mount.querySelector('[data-preview-id="RD-1"]')).toBeNull();
   expect(
     mount.querySelector(
-      '.worker-plan__left [data-plan-id="RD-1"] input:not(:checked)'
+      '[data-preview-id="RD-1"].worker-card--reference input:not(:checked)'
     )
   ).not.toBeNull();
 });
@@ -377,7 +376,7 @@ test('refreshes judgments for the open replan without applying it', async () => 
   expect(queueStore.get()).toBe(before);
 });
 
-test('keeps replan applicable while explaining a retained row and an omitted candidate', () => {
+test('keeps replan applicable with warnings on the affected preview cards', () => {
   const { mount } = mountView(
     vi.fn(),
     queueOf({
@@ -395,8 +394,11 @@ test('keeps replan applicable while explaining a retained row and an omitted can
   click(mount.querySelector('.worker-plan__replan'));
 
   const section = mount.querySelector('.worker-plan');
-  expect(section?.textContent).toContain('P-1 · 현재 위치 유지 · R');
-  expect(section?.textContent).toContain('RD-1 · R');
+  for (const id of ['P-1', 'RD-1']) {
+    expect(
+      previewCard(mount, id).querySelector('.worker-plan__warn')?.textContent
+    ).toContain('R');
+  }
   expect(
     section?.querySelector('button.worker-plan__apply:enabled')
   ).not.toBeNull();
@@ -482,7 +484,13 @@ describe('a lone candidate without a counterpart (UI-gmww)', () => {
     expect(transport.mock.calls).toEqual([
       [
         'worker-queue-place',
-        { bead_id: 'RD-1', lane: 'parallel', index: 0, expected_revision: 5 }
+        {
+          bead_id: 'RD-1',
+          lane: 'parallel',
+          index: 0,
+          expected_revision: 5,
+          append_preview: expect.objectContaining({ chosen: ['RD-1'] })
+        }
       ]
     ]);
   });
@@ -721,7 +729,7 @@ describe('전체 배치안', () => {
     ]);
   });
 
-  test('shows a candidate that is not ready as a 판정 전 row it cannot select', () => {
+  test('keeps a candidate waiting for judgment out of the slots', () => {
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -734,15 +742,7 @@ describe('전체 배치안', () => {
 
     click(mount.querySelector('.worker-plan__open'));
 
-    const row = /** @type {HTMLElement} */ (
-      mount.querySelector('.worker-plan__row[data-plan-id="RD-3"]')
-    );
-    expect(row.textContent).toContain('판정 전');
-    expect(
-      /** @type {HTMLInputElement} */ (
-        row.querySelector('.worker-plan__include')
-      ).disabled
-    ).toBe(true);
+    expect(mount.querySelector('[data-preview-id="RD-3"]')).toBeNull();
   });
 
   test('recomputes the plan when a checkbox changes', () => {
@@ -758,7 +758,11 @@ describe('전체 배치안', () => {
     expect(
       mount.querySelector('.worker-plan__apply')?.textContent?.trim()
     ).toBe('전체 적용 (1)');
-    expect(mount.querySelectorAll('.worker-card--preview')).toHaveLength(1);
+    expect(
+      mount.querySelectorAll(
+        '.worker-card--preview:not(.worker-card--reference)'
+      )
+    ).toHaveLength(1);
   });
 
   test('continues checked rows after repeated conflicts keep the place unchanged', async () => {
@@ -803,11 +807,35 @@ describe('전체 배치안', () => {
     click(mount.querySelector('.worker-plan__apply'));
     await flush();
 
-    expect(transport.mock.calls.map((call) => call[1])).toEqual([
-      { bead_id: 'RD-1', lane: 's2', index: 2, expected_revision: 5 },
-      { bead_id: 'RD-3', lane: 'parallel', index: 1, expected_revision: 6 },
-      { bead_id: 'RD-3', lane: 'parallel', index: 1, expected_revision: 7 },
-      { bead_id: 'RD-3', lane: 'parallel', index: 1, expected_revision: 8 }
+    expect(transport.mock.calls.map((call) => call[1])).toMatchObject([
+      {
+        bead_id: 'RD-1',
+        lane: 's2',
+        index: 2,
+        expected_revision: 5,
+        append_preview: { chosen: ['RD-1', 'RD-3'] }
+      },
+      {
+        bead_id: 'RD-3',
+        lane: 'parallel',
+        index: 1,
+        expected_revision: 6,
+        append_preview: { chosen: ['RD-3'] }
+      },
+      {
+        bead_id: 'RD-3',
+        lane: 'parallel',
+        index: 1,
+        expected_revision: 7,
+        append_preview: { chosen: ['RD-3'] }
+      },
+      {
+        bead_id: 'RD-3',
+        lane: 'parallel',
+        index: 1,
+        expected_revision: 8,
+        append_preview: { chosen: ['RD-3'] }
+      }
     ]);
   });
 
@@ -1010,12 +1038,10 @@ describe('전체 배치안 explanations', () => {
 
     uncheck(mount, 'RD-3');
 
-    expect(
-      mount.querySelector('.worker-plan__row[data-plan-id="RD-3"]')?.textContent
-    ).toContain('P-1');
+    expect(previewCard(mount, 'RD-3').textContent).toContain('P-1');
   });
 
-  test('draws no dotted card for a row the reader unchecks', () => {
+  test('counts only checked cards in the placement sequence', () => {
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -1031,9 +1057,11 @@ describe('전체 배치안 explanations', () => {
     uncheck(mount, 'RD-3');
 
     expect(
-      Array.from(mount.querySelectorAll('.worker-card--preview')).map((card) =>
-        card.getAttribute('data-preview-id')
-      )
+      Array.from(
+        mount.querySelectorAll(
+          '.worker-card--preview:not(.worker-card--reference)'
+        )
+      ).map((card) => card.getAttribute('data-preview-id'))
     ).toEqual(['RD-1']);
   });
 });
@@ -1140,43 +1168,38 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     ).toBeNull();
   });
 
-  test('moves an unchecked candidate from its dotted card to the 빠진 후보 row', () => {
+  test('keeps an unchecked candidate as a reference card in its lane', () => {
     const { mount } = mountView(vi.fn());
     click(mount.querySelector('.worker-plan__open'));
 
     uncheck(mount, 'RD-1');
 
-    expect({
-      card: mount.querySelector('[data-preview-id="RD-1"]'),
-      left: Array.from(
-        mount.querySelectorAll('.worker-plan__left .worker-plan__row'),
-        (row) => [
-          row.getAttribute('data-plan-id'),
-          /** @type {HTMLInputElement} */ (
-            row.querySelector('.worker-plan__include')
-          ).checked
-        ]
-      )
-    }).toEqual({ card: null, left: [['RD-1', false]] });
+    const card = previewCard(mount, 'RD-1');
+    expect(card.classList.contains('worker-card--reference')).toBe(true);
+    expect(card.querySelector('.worker-card__preview-no')).toBeNull();
+    expect(card.querySelector('input')?.checked).toBe(false);
+    expect(mount.querySelector('.worker-plan__left')).toBeNull();
   });
 
-  test('brings the dotted card back when the 빠진 후보 box is checked again', () => {
+  test('includes a reference card when its box is checked again', () => {
     const { mount } = mountView(vi.fn());
     click(mount.querySelector('.worker-plan__open'));
     uncheck(mount, 'RD-1');
     const box = /** @type {HTMLInputElement} */ (
-      mount.querySelector(
-        '.worker-plan__left .worker-plan__include[data-bead-id="RD-1"]'
-      )
+      mount.querySelector('[data-preview-id="RD-1"] .worker-plan__include')
     );
 
+    box.focus();
     box.checked = true;
     box.dispatchEvent(new Event('change', { bubbles: true }));
 
     expect({
-      card: Boolean(mount.querySelector('[data-preview-id="RD-1"]')),
-      left: mount.querySelector('.worker-plan__left')
-    }).toEqual({ card: true, left: null });
+      card: mount.querySelectorAll('[data-preview-id="RD-1"]').length,
+      reference: mount.querySelector('.worker-card--reference')
+    }).toEqual({ card: 1, reference: null });
+    expect(document.activeElement).toBe(
+      previewCard(mount, 'RD-1').querySelector('input')
+    );
   });
 
   test('keeps the box of the next dotted card on after the one before it is unchecked', () => {
@@ -1203,7 +1226,7 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     ).toBe(true);
   });
 
-  test('names the state after 판정 전 on a 빠진 후보 row not judged yet', () => {
+  test('names the judgment state on the original candidate card', () => {
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -1217,17 +1240,13 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     click(mount.querySelector('.worker-plan__open'));
 
     expect(
-      Array.from(
-        planRow(mount, 'RD-3').children,
-        (child) => `${child.className} ${child.textContent?.trim()}`
-      )
-    ).toEqual([
-      expect.stringMatching(/^worker-plan__row-hd RD-3\s+RD-3 title$/),
-      'worker-plan__line worker-plan__state 판정 전 · jev 판정 중'
-    ]);
+      mount
+        .querySelector('.worker-card[data-bead-id="RD-3"] .worker-plan__state')
+        ?.textContent?.trim()
+    ).toBe('판정 전 · jev 판정 중');
   });
 
-  test('names the parallel conflict partner beside the excluded candidate', () => {
+  test('names the parallel conflict partner in the candidate slot', () => {
     const { mount } = mountView(
       vi.fn(),
       queueOf({
@@ -1242,10 +1261,10 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
 
     click(mount.querySelector('.worker-plan__open'));
 
-    expect(mount.querySelector('.worker-plan__warn')?.textContent).toContain(
-      'P-1'
-    );
-    expect(mount.querySelector('[data-preview-id="RD-3"]')).toBeNull();
+    expect(
+      previewCard(mount, 'RD-3').querySelector('.worker-plan__warn')
+        ?.textContent
+    ).toContain('P-1');
   });
 
   test('draws no 빠진 후보 row while every candidate has a dotted card', () => {
@@ -1278,19 +1297,6 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
 function previewCard(mount, id) {
   return /** @type {HTMLElement} */ (
     mount.querySelector(`.worker-card--preview[data-preview-id="${id}"]`)
-  );
-}
-
-/**
- * One cardless full-plan row under the lanes.
- *
- * @param {HTMLElement} mount
- * @param {string} id
- * @returns {HTMLElement}
- */
-function planRow(mount, id) {
-  return /** @type {HTMLElement} */ (
-    mount.querySelector(`.worker-plan__row[data-plan-id="${id}"]`)
   );
 }
 
@@ -1519,7 +1525,8 @@ describe('position and reason wording (UI-lsr4 §3.4)', () => {
             { bead_id: 'RD-1', index: 0 },
             { bead_id: 'RD-3', index: 1 }
           ],
-          expected_revision: 5
+          expected_revision: 5,
+          append_preview: expect.objectContaining({ chosen: ['RD-1', 'RD-3'] })
         }
       ]
     ]);
@@ -1585,15 +1592,22 @@ describe('new serial lane (UI-lsr4 §3.3)', () => {
     ).toBe('적용하면 직렬 레인을 2개에서 3개로 늘립니다');
   });
 
-  test('draws no dotted card for a place in a new lane', () => {
+  test('draws new-lane slots for both candidates', () => {
     const { mount } = mountView(vi.fn(), busyQueue());
 
     click(mount.querySelector('.worker-plan__open'));
 
-    expect(mount.querySelectorAll('.worker-card--preview').length).toBe(0);
+    const card = previewCard(mount, 'RD-1');
+    expect(
+      card
+        .closest('.worker-pane')
+        ?.querySelector('.worker-pane__title')
+        ?.textContent?.trim()
+    ).toBe('직렬 3');
+    expect(mount.querySelectorAll('.worker-card--preview')).toHaveLength(2);
   });
 
-  test('lists the new-lane candidates in the display order when the apply order differs (UI-golv)', () => {
+  test('lists the new-lane candidates in apply order when display order differs', () => {
     const [key, relation] = rel('RD-1', 'RD-3', 'conflict');
     const { mount } = mountView(vi.fn(), {
       ...busyQueue(),
@@ -1605,43 +1619,38 @@ describe('new serial lane (UI-lsr4 §3.3)', () => {
     click(mount.querySelector('.worker-plan__open'));
 
     expect(
-      Array.from(
-        mount.querySelectorAll('.worker-plan__growth-group .worker-plan__row'),
-        (row) => [
-          row.getAttribute('data-plan-id'),
-          row
-            .querySelector('.worker-plan__row-hd + .worker-plan__line')
-            ?.textContent?.trim()
-        ]
-      )
+      Array.from(mount.querySelectorAll('.worker-card--preview'), (row) => [
+        row.getAttribute('data-preview-id'),
+        row.querySelector('.worker-card__preview-no')?.textContent?.trim()
+      ])
     ).toEqual([
-      ['RD-1', '직렬 3(새 레인) · #2 — RD-3 뒤'],
-      ['RD-3', '직렬 3(새 레인) · #1 — 맨 앞']
+      ['RD-3', '#1'],
+      ['RD-1', '#2']
     ]);
   });
 
-  test('puts the new-lane candidates on the growth line with their boxes on (UI-golv)', () => {
-    const { mount } = mountView(vi.fn(), busyQueue());
+  test('retains an empty new lane for reference cards without requesting growth', () => {
+    const send = vi.fn();
+    const { mount } = mountView(send, busyQueue());
 
     click(mount.querySelector('.worker-plan__open'));
+    uncheck(mount, 'RD-1');
+    uncheck(mount, 'RD-3');
 
     expect(
-      Array.from(
-        mount.querySelectorAll('.worker-plan__growth-group .worker-plan__row'),
-        (row) => [
-          row.getAttribute('data-plan-id'),
-          /** @type {HTMLInputElement} */ (
-            row.querySelector('.worker-plan__include')
-          ).checked,
-          row
-            .querySelector('.worker-plan__row-hd + .worker-plan__line')
-            ?.textContent?.trim()
-        ]
-      )
+      Array.from(mount.querySelectorAll('.worker-card--reference'), (row) => [
+        row.getAttribute('data-preview-id'),
+        /** @type {HTMLInputElement} */ (
+          row.querySelector('.worker-plan__include')
+        ).checked
+      ])
     ).toEqual([
-      ['RD-1', true, '직렬 3(새 레인) · #1 — 맨 앞'],
-      ['RD-3', true, '직렬 3(새 레인) · #2 — RD-1 뒤']
+      ['RD-1', false],
+      ['RD-3', false]
     ]);
+    expect(mount.querySelector('.worker-plan__growth')).toBeNull();
+    expect(mount.querySelector('.worker-plan__apply:disabled')).not.toBeNull();
+    expect(send.mock.calls).toEqual([]);
   });
 
   test('grows the lanes before [전체 적용] puts a bundle in a new lane', async () => {
@@ -1698,7 +1707,8 @@ describe('new serial lane (UI-lsr4 §3.3)', () => {
             { bead_id: 'RD-1', index: 0 },
             { bead_id: 'RD-3', index: 1 }
           ],
-          expected_revision: 6
+          expected_revision: 6,
+          append_preview: expect.objectContaining({ chosen: ['RD-1', 'RD-3'] })
         }
       ]
     ]);

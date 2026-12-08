@@ -40,8 +40,10 @@ import {
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
 import { githubReasonText } from '../../app/utils/github-wait.js';
+import { bundlePayload } from '../../app/utils/placement/apply.js';
 import {
   computePlacement,
+  isLonePlace,
   movablePositions,
   waitingLayout
 } from '../../app/utils/placement/compute.js';
@@ -5887,6 +5889,75 @@ function revisionOf(payload) {
 }
 
 /**
+ * Recalculate the selected preview after admission, on the snapshot
+ * the queue write is about to use. Manual and REST placements have no preview.
+ *
+ * @param {string} workspace
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {any} payload
+ * @param {ReturnType<typeof placeBundleShapeOf>} [shape]
+ */
+function matchesAppendPreview(workspace, snapshot, payload, shape = null) {
+  const preview = payload.append_preview;
+  if (
+    !Array.isArray(preview?.chosen) ||
+    !preview.chosen.every(
+      (/** @type {unknown} */ id) => typeof id === 'string'
+    ) ||
+    new Set(preview.chosen).size !== preview.chosen.length ||
+    !Array.isArray(preview.display_order) ||
+    !preview.display_order.every(
+      (/** @type {unknown} */ id) => typeof id === 'string'
+    )
+  ) {
+    return false;
+  }
+  const queue = /** @type {any} */ (decorateQueue(workspace, snapshot));
+  const status = queue.placement_status;
+  if (
+    !status ||
+    preview.chosen.some(
+      (/** @type {string} */ id) =>
+        !['ready', 'fixed_only', 'no_counterpart'].includes(status[id]?.state)
+    )
+  ) {
+    return false;
+  }
+  const plan = computePlacement({
+    queue,
+    relations: queue.placement_relations,
+    display_order: preview.display_order,
+    chosen: preview.chosen,
+    priority: placementPriority(workspace, snapshot)
+  });
+  const expected = plan.by_id[shape ? shape.steps[0].bead_id : payload.bead_id];
+  if (plan.blocked || !expected || expected.lane !== payload.lane) {
+    return false;
+  }
+  if (!shape) {
+    return isLonePlace(expected) && expected.index === payload.index;
+  }
+  const bundle = bundlePayload(expected, plan.revision, '');
+  return (
+    !isLonePlace(expected) &&
+    canonicalJson(bundle.binds) === canonicalJson(shape.binds) &&
+    canonicalJson(bundle.steps) === canonicalJson(shape.steps)
+  );
+}
+
+/**
+ * @param {string} workspace
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ */
+function placementPriority(workspace, snapshot) {
+  return Object.fromEntries(
+    runnableRows(workspace, snapshot)
+      .filter((row) => Number.isInteger(row.priority))
+      .map((row) => [row.bead_id, row.priority])
+  );
+}
+
+/**
  * Handle `worker-queue-place`. Payload:
  * `{ bead_id, lane?: 'parallel'|'s1'..'s5', index?, expected_revision }`
  * (UI-04vo §5). New entry and cross-lane move share this op — the store
@@ -5920,6 +5991,13 @@ export async function handleWorkerQueuePlace(ws, req) {
     bead_id: p.bead_id,
     lane: typeof p.lane === 'string' ? p.lane : undefined,
     index: typeof p.index === 'number' ? p.index : undefined,
+    ...(p.append_preview === undefined
+      ? {}
+      : {
+          matches_preview: (
+            /** @type {import('../worker/queue-store.js').Queue} */ queue
+          ) => matchesAppendPreview(key, queue, p)
+        }),
     expected_revision: revisionOf(p)
   });
   if (typeof outcome.admission_reason === 'string') {
@@ -6018,8 +6096,9 @@ export async function handleWorkerQueuePlacePlan(ws, req) {
  * steps: [{ bead_id, index }] }`.
  *
  * One 묶음 of the placement plan in one store CAS: bind at most one lane-less
- * occupant, then move or add the steps in order. The lane and steps are the
- * client's; the server judges no lane. Reply: `{ applied, conflict, queue }`
+ * occupant, then move or add the steps in order. With `append_preview`, check
+ * the chosen candidates and the resulting lane and steps again before writing.
+ * Reply: `{ applied, conflict, queue }`
  * plus `reason` (store refusal) or `admission_reason` + `bead_id` (a step the
  * admission refused; nothing written). A write fans out once.
  *
@@ -6061,6 +6140,13 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
     lane: p.lane,
     binds: shape.binds,
     steps: shape.steps,
+    ...(p.append_preview === undefined
+      ? {}
+      : {
+          matches_preview: (
+            /** @type {import('../worker/queue-store.js').Queue} */ queue
+          ) => matchesAppendPreview(key, queue, p, shape)
+        }),
     expected_revision: revisionOf(p)
   });
   ws.send(
@@ -6253,6 +6339,7 @@ export async function handleWorkerQueueReplan(ws, req) {
     relations: queue.placement_relations,
     chosen: p.chosen,
     display_order: p.display_order,
+    priority: placementPriority(key, queue),
     pins: p.pins
   });
   if (plan.blocked || canonicalJson(plan.layout) !== canonicalJson(p.layout)) {

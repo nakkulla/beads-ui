@@ -587,6 +587,8 @@ export function placementWarningText(warning) {
       return '⚠ blocks 정렬이 자리를 옮겨 선후 조건이 어긋납니다';
     case 'predecessor_parallel':
       return `⚠ 선행이라 병렬에 둠 — ${warning.other}와 동시에 돌 수 있음`;
+    case 'recommended_order':
+      return `⚠ ${warning.other}와 권장 실행 순서가 뒤바뀜`;
     default: {
       const head = `⚠ ${warning.other}(${placeLaneLabel(
         warning.other_lane || 'parallel'
@@ -760,16 +762,22 @@ export function placementOrderOf(candidates) {
  * `recompute` input of `sendPlacementBatch`.
  *
  * @param {PlacementOrder} order
+ * @param {'automatic'} [policy]
  * @returns {(queue: any, chosen: string[]) => PlacementPlan}
  */
-export function placementRecompute(order) {
+export function placementRecompute(order, policy) {
   return (queue, chosen) =>
     computePlacement({
       queue,
+      policy,
       relations: queue?.placement_relations,
       display_order: order.display_order,
       priority: order.priority,
-      chosen
+      chosen: queue?.placement_status
+        ? chosen.filter((id) =>
+            isRecommendableState(queue.placement_status[id]?.state)
+          )
+        : chosen
     });
 }
 
@@ -783,8 +791,6 @@ export function placementRecompute(order) {
  * @property {PlacementPlan} base - The plan of every recommendable candidate.
  * @property {string[]} ready - The recommendable candidates.
  * @property {Set<string>} checked
- * @property {string[]} rows - Every candidate with a status entry, in the
- * candidate display order (unknown ids last, by id).
  */
 
 export const PLACEMENT_LABELS = {
@@ -839,13 +845,8 @@ export function requestPlacementPreview(
 }
 
 /**
- * The full plan of one snapshot: every recommendable candidate (`ready`,
- * `fixed_only`, `no_counterpart`) starts checked — warnings and low-confidence rows included,
- * since the cards and rows show them and a person presses the apply button — the
- * reader's `checks` override that, and the plan itself is computed with the
- * checked set only. `base` is the plan of every recommendable candidate: an
- * unchecked row still shows its reasons and warnings from it. The Worker tab
- * and the monitor's repo groups both read the full plan from this.
+ * The checked candidates form the applied plan. The all-ready plan provides
+ * positions and warnings for unchecked candidates' reference cards.
  *
  * @param {any} queue - One repository's `worker-queue` snapshot.
  * @param {PlacementOrder} order - That repository's candidate order material
@@ -891,17 +892,6 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
     }
     return plan;
   };
-  const display_order = order.display_order;
-  const rows = [
-    ...new Set([...Object.keys(status), ...Object.keys(waiting)])
-  ].sort((a, b) => {
-    const ra = display_order.indexOf(a);
-    const rb = display_order.indexOf(b);
-    if (ra !== rb) {
-      return (ra < 0 ? Infinity : ra) - (rb < 0 ? Infinity : rb);
-    }
-    return a < b ? -1 : 1;
-  });
   const plan = planOn([...checked]);
   return {
     status: {
@@ -911,8 +901,7 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
     plan,
     base: checked.size === ready.length ? plan : planOn(ready),
     ready,
-    checked,
-    rows
+    checked
   };
 }
 
@@ -926,9 +915,7 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
  */
 
 /**
- * The include checkbox of the full plan, on a dotted card and on a
- * cardless row alike. `live` keeps a reused input in step with the plan:
- * unchecking one card removes it, and lit may hand its input to the next card.
+ * `live` keeps the native checkbox in step when lit reuses its input.
  *
  * @param {string} id
  * @param {boolean} checked
@@ -949,6 +936,29 @@ function includeBoxTemplate(id, checked, disabled, root_dir) {
 }
 
 /**
+ * A changed plan can move the checkbox into a different lane.
+ *
+ * @param {HTMLInputElement} box
+ * @param {() => void} render
+ */
+export function rerenderPlacementCheck(box, render) {
+  const root = box.ownerDocument;
+  const had_focus = root.activeElement === box;
+  const { beadId, rootDir } = box.dataset;
+  render();
+  if (had_focus) {
+    const inputs = /** @type {NodeListOf<HTMLInputElement>} */ (
+      root.querySelectorAll('.worker-plan__include')
+    );
+    const next = Array.from(inputs).find(
+      (input) =>
+        input.dataset.beadId === beadId && input.dataset.rootDir === rootDir
+    );
+    next?.focus();
+  }
+}
+
+/**
  * Warning lines of one candidate, drawn in its card's slot 4b or under its
  * cardless row.
  *
@@ -965,158 +975,50 @@ function warningLines(warnings) {
 }
 
 /**
- * One cardless candidate row under the lanes: checkbox, id and title, then
- * small lines — the place of a new-lane candidate, `판정 전 · <state>` of one
- * not judged yet, and the warnings.
- *
- * @param {string} id
- * @param {{ checked: boolean, ready: boolean, state: string, position: string, warnings: PlacementWarning[] }} row
- * @param {{ titleOf: (id: string) => string, busy: boolean, root_dir?: string }} view
- * @returns {import('lit-html').TemplateResult}
+ * @param {PlacementStatus|undefined} status
  */
-function planRowTemplate(id, row, view) {
-  return html`<div
-    class="worker-plan__row${row.ready ? '' : ' worker-plan__row--pending'}"
-    data-plan-id=${id}
-  >
-    <div class="worker-plan__row-hd">
-      ${includeBoxTemplate(
-        id,
-        row.checked,
-        !row.ready || view.busy,
-        view.root_dir
-      )}
-      <span class="worker-plan__id">${id}</span>
-      <span class="worker-plan__title">${view.titleOf(id)}</span>
-    </div>
-    ${row.position
-      ? html`<div class="worker-plan__line">${row.position}</div>`
-      : ''}
-    ${!row.ready
-      ? html`<div class="worker-plan__line worker-plan__state">
-          판정 전 · ${row.state}
-        </div>`
-      : ''}${warningLines(row.warnings)}
-  </div>`;
+export function candidatePlacementStatus(status) {
+  return status && !isRecommendableState(status.state)
+    ? html`<div class="worker-plan__line worker-plan__state">
+        판정 전 · ${recommendButtonState(status).title}
+      </div>`
+    : '';
 }
 
 /**
- * The lines of one repository's full plan under its lanes (UI-golv): the
- * include choice lives on the dotted cards in the lanes, so only a candidate
- * without a card gets a row here. A place in a new serial lane rides on the
- * lane-growth line with its checkbox, position and warnings; every other
- * candidate without a card — unchecked, not judged yet, or dropped by the
- * plan — is a `빠진 후보` row, an unchecked one keeping the warnings of the
- * all-ready plan. Then the repository's stop notice. Every candidate row of
- * the material is drawn exactly once, as a card or as a row. The Worker
- * tab's `planTemplate` and the monitor's repository block both draw it, so
- * the two tabs show the same rows for the same repository state. `root_dir`,
- * when given, rides on each checkbox so a page with several repositories
- * knows whose row changed. Empty when there is nothing to say.
- *
- * @param {FullPlacementPlan} material
- * @param {{ titleOf: (id: string) => string, busy: boolean, notice: string|null, root_dir?: string }} view
+ * @param {PlacementPlan} plan
+ * @param {string} id
+ */
+function placementIssues(plan, id) {
+  return (plan.excluded || [])
+    .filter((issue) => issue.id === id || issue.other === id)
+    .map((issue) => {
+      const other = issue.id === id ? issue.other : issue.id;
+      return html`<div class="worker-plan__line worker-plan__warn">
+        ${other === id ? '' : `${other} · `}${issue.reason}
+      </div>`;
+    });
+}
+
+/**
+ * @param {PlacementPlan} plan
+ * @param {string|null} notice
  * @returns {import('lit-html').TemplateResult|''}
  */
-export function placementPlanLines(material, view) {
-  const { status, plan, base, checked, rows } = material;
-  const carded = new Set(previewablePlan(plan).order.map((item) => item.id));
-  // Rows keep the display order; the plan's apply order lives in each row's
-  // place line.
-  const fresh = rows
-    .filter((id) => !carded.has(id) && plan.by_id[id])
-    .map((id) => plan.by_id[id]);
-  const fresh_ids = new Set(fresh.map((item) => item.id));
-  const left = rows.filter(
-    (id) =>
-      !carded.has(id) &&
-      !fresh_ids.has(id) &&
-      !(plan.mode === 'replan' && plan.pins?.[id])
-  );
+export function placementPlanLines(plan, notice) {
   const growth = laneGrowthText(plan);
-  const conflicts = plan.excluded || [];
-  const retained = plan.retained || [];
-  if (
-    !plan.blocked &&
-    !plan.awaiting_judgments &&
-    !retained.length &&
-    !conflicts.length &&
-    !growth &&
-    fresh.length === 0 &&
-    left.length === 0 &&
-    !view.notice
-  ) {
+  if (!plan.awaiting_judgments && !growth && !notice) {
     return '';
   }
-  return html`${conflicts.map(
-    (item) =>
-      html`<div class="worker-plan__warn">
-        ${item.id} · ${item.other} — ${item.reason}
-      </div>`
-  )}
-  ${retained.map(
-    (item) =>
-      html`<div class="worker-plan__warn">
-        ${item.id} · 현재 위치 유지 · ${item.other} — ${item.reason}
-      </div>`
-  )}
-  ${plan.awaiting_judgments
+  return html`${plan.awaiting_judgments
     ? html`<div class="worker-plan__notice">
         대기 항목의 판정 결과를 확인해야 적용할 수 있습니다
       </div>`
     : ''}
-  ${growth || fresh.length > 0
-    ? html`<div class="worker-plan__group worker-plan__growth-group">
-        ${growth
-          ? html`<div class="worker-plan__notice worker-plan__growth">
-              ${growth}
-            </div>`
-          : ''}
-        ${fresh.map((item) =>
-          planRowTemplate(
-            item.id,
-            {
-              checked: true,
-              ready: true,
-              state: '',
-              position: placementPositionText(item, plan.configured_lane_count),
-              warnings: item.warnings
-            },
-            view
-          )
-        )}
-      </div>`
+  ${growth
+    ? html`<div class="worker-plan__notice worker-plan__growth">${growth}</div>`
     : ''}
-  ${left.length > 0
-    ? html`<div class="worker-plan__group worker-plan__left">
-        <div class="worker-plan__label">빠진 후보</div>
-        ${left.map((id) => {
-          const ready = isRecommendableState(status[id]?.state);
-          // An unchecked ready row keeps the warnings of the all-ready plan,
-          // so the reader sees why it was left out.
-          const explained =
-            plan.by_id[id] || (ready ? base.by_id[id] : undefined);
-          return planRowTemplate(
-            id,
-            {
-              checked: ready && checked.has(id),
-              ready,
-              state: ready ? '' : recommendButtonState(status[id]).title,
-              position:
-                (
-                  plan.excluded?.find((row) => row.id === id) ||
-                  base.excluded?.find((row) => row.id === id)
-                )?.other || '',
-              warnings: explained ? explained.warnings : []
-            },
-            view
-          );
-        })}
-      </div>`
-    : ''}
-  ${view.notice
-    ? html`<div class="worker-plan__notice">${view.notice}</div>`
-    : ''}`;
+  ${notice ? html`<div class="worker-plan__notice">${notice}</div>` : ''}`;
 }
 
 /**
@@ -1205,30 +1107,49 @@ export function recommendBoxTemplate(placement, state) {
  * One dotted preview card (§4.7): number, id, title. An overlay, not a lane
  * member — no `data-bead-id`, no drag coordinates. While the full plan is open
  * (`include`) the card also carries the include checkbox at the left end of
- * its slot-1 line, before `#N`, and its warning lines in slot 4b (UI-golv): a
- * card stands only for a checked candidate, so its box is always on, and
- * turning it off recomputes the plan without that candidate.
+ * its slot-1 line and warnings in slot 4b. A reference card shows its
+ * unchecked state in place of the apply number.
  *
  * @param {PlannedPlacement} placement
  * @param {string} title
  * @param {PreviewInclude|null} [include]
+ * @param {boolean} [reference]
+ * @param {import('lit-html').TemplateResult[]} [issues]
  * @returns {import('lit-html').TemplateResult}
  */
-export function previewCardTemplate(placement, title, include = null) {
+export function previewCardTemplate(
+  placement,
+  title,
+  include = null,
+  reference = false,
+  issues = []
+) {
   return html`<div
-    class="worker-card worker-card--static worker-card--preview"
+    class="worker-card worker-card--static worker-card--preview${reference
+      ? ' worker-card--reference'
+      : ''}"
     data-preview-id=${placement.id}
-    aria-label=${`추천 자리 ${placement.number}: ${placement.id}`}
   >
     <div class="worker-card__head">
       ${include
-        ? includeBoxTemplate(placement.id, true, include.busy, include.root_dir)
+        ? includeBoxTemplate(
+            placement.id,
+            !reference,
+            include.busy,
+            include.root_dir
+          )
         : ''}
-      <span class="worker-card__preview-no">#${placement.number}</span>
+      ${reference
+        ? html`<span class="worker-plan__state worker-plan__line"
+            >적용 제외</span
+          >`
+        : html`<span class="worker-card__preview-no"
+            >#${placement.number}</span
+          >`}
       <span class="worker-card__preview-id">${placement.id}</span>
     </div>
     ${title ? html`<div class="worker-card__title">${title}</div>` : ''}
-    ${include ? warningLines(placement.warnings) : ''}
+    ${include ? warningLines(placement.warnings) : ''}${issues}
   </div>`;
 }
 
@@ -1268,39 +1189,60 @@ export function movedCardTemplate(step, title) {
  *
  * @param {Array<{ id: string, template: import('lit-html').TemplateResult }>} rows
  * @param {PlacementLane} lane
- * @param {PlacementPlan|null} plan
+ * @param {PreviewPlan|null} plan
  * @param {(id: string) => string} titleOf
  * @param {PreviewInclude|null} [include] - Given while the full plan is open:
  * the candidates' cards carry the include checkbox (moved cards never do).
  * @returns {import('lit-html').TemplateResult[]}
  */
 export function interleavePreview(rows, lane, plan, titleOf, include = null) {
+  if (!plan) {
+    return rows.map((row) => row.template);
+  }
   /** @type {Map<string, import('lit-html').TemplateResult>} */
   const previews = new Map();
-  for (const item of plan ? plan.order : []) {
+  for (const item of plan.order) {
     if (item.lane !== lane) {
       continue;
     }
-    previews.set(item.id, previewCardTemplate(item, titleOf(item.id), include));
+    previews.set(
+      item.id,
+      previewCardTemplate(
+        item,
+        titleOf(item.id),
+        include,
+        false,
+        placementIssues(plan, item.id)
+      )
+    );
     for (const step of item.bundle_steps) {
       if (step.kind === 'move' && !previews.has(step.id)) {
         previews.set(step.id, movedCardTemplate(step, titleOf(step.id)));
       }
     }
   }
-  // Every bundle, a new lane's included: the moved card is not drawn there,
-  // but its own card still keeps its place here.
+  const layout = [...(plan.layout[lane] || [])];
+  const references = (plan.reference || [])
+    .filter((item) => item.lane === lane)
+    .sort((a, b) => a.final_index - b.final_index);
+  for (const item of references) {
+    previews.set(
+      item.id,
+      previewCardTemplate(item, titleOf(item.id), include, true)
+    );
+    layout.splice(item.final_index, 0, item.id);
+  }
   /** @type {Set<string>} */
   const moved_out = new Set(
-    (plan ? plan.bundles : []).flatMap((bundle) =>
+    plan.bundles.flatMap((bundle) =>
       bundle.steps
         .filter((step) => step.kind === 'move' && step.from_lane === lane)
         .map((step) => step.id)
     )
   );
-  if (plan?.mode === 'replan') {
+  if (plan.mode === 'replan') {
     const by_id = new Map(rows.map((row) => [row.id, row.template]));
-    const layout = plan.layout[lane] || [];
+    const members = new Set(Object.values(plan.layout).flat());
     return [
       ...layout.flatMap((id) => {
         const preview = previews.get(id);
@@ -1311,31 +1253,32 @@ export function interleavePreview(rows, lane, plan, titleOf, include = null) {
         if (!row) {
           return [];
         }
+        const pinned = plan.user_pins?.[id];
+        const warnings = warningLines(plan.pinned_warnings?.[id] || []);
+        const issues = placementIssues(plan, id);
         return [
-          include &&
-          (plan.user_pins?.[id] ||
-            plan.retained?.some((item) => item.id === id))
+          include && (pinned || warnings.length || issues.length)
             ? html`<div>
-                ${includeBoxTemplate(
-                  id,
-                  !plan.user_pins?.[id],
-                  include.busy,
-                  include.root_dir
-                )}
-                고정 ${row}
+                ${pinned
+                  ? html`${includeBoxTemplate(
+                      id,
+                      false,
+                      include.busy,
+                      include.root_dir
+                    )}
+                    고정`
+                  : ''}
+                ${row}${warnings}${issues}
               </div>`
             : row
         ];
       }),
-      ...rows
-        .filter((row) => !Object.values(plan.layout).flat().includes(row.id))
-        .map((row) => row.template)
+      ...rows.filter((row) => !members.has(row.id)).map((row) => row.template)
     ];
   }
-  if (!plan || previews.size === 0) {
+  if (previews.size === 0) {
     return rows.map((row) => row.template);
   }
-  const layout = [...(plan.layout[lane] || [])];
   /** @type {string|null} */
   let previous = null;
   for (const row of rows) {
@@ -1395,33 +1338,40 @@ export function placementTitleOf(candidates, queue) {
   };
 }
 
-/**
- * The plan whose dotted cards a waiting lane draws: a place in a lane beyond
- * the configured count draws no dotted card, since that lane does not exist
- * until `[적용]` grows the count (UI-lsr4 §3.3) and the growth line's row with
- * `(새 레인)` says so instead. Both tabs read their preview through it.
- *
- * @param {PlacementPlan} plan
- * @returns {PlacementPlan}
- */
-export function previewablePlan(plan) {
+/** @typedef {PlacementPlan & {reference?: PlannedPlacement[]}} PreviewPlan */
+
+/** @param {FullPlacementPlan} material */
+export function fullPlacementPreview({ plan, base, checked }) {
   return {
     ...plan,
-    order: plan.order.filter(
-      (item) => serialLaneNumber(item.lane) <= plan.configured_lane_count
+    reference: base.order.filter(
+      (item) => !checked.has(item.id) && !plan.pins?.[item.id]
     )
   };
+}
+
+/** @param {PreviewPlan|null} plan */
+export function previewSerialLaneIds(plan) {
+  return [
+    ...new Set(
+      [...(plan?.order || []), ...(plan?.reference || [])].flatMap(
+        ({ lane }) => (lane === 'parallel' ? [] : [lane])
+      )
+    )
+  ].sort();
 }
 
 /**
  * Whether the plan draws a dotted card in this lane.
  *
- * @param {PlacementPlan|null} plan
+ * @param {PreviewPlan|null} plan
  * @param {PlacementLane} lane
  * @returns {boolean}
  */
 export function planTargetsLane(plan, lane) {
-  return !!plan && plan.order.some((item) => item.lane === lane);
+  return [...(plan?.order || []), ...(plan?.reference || [])].some(
+    (item) => item.lane === lane
+  );
 }
 
 /**
@@ -1499,7 +1449,7 @@ export function createPlacementPreview(options) {
    * @returns {PlacementPlan}
    */
   function planOn(queue, chosen) {
-    return placementRecompute(orderNow())(queue, chosen);
+    return placementRecompute(orderNow(), 'automatic')(queue, chosen);
   }
 
   /**
@@ -1531,16 +1481,24 @@ export function createPlacementPreview(options) {
   }
 
   /**
-   * The plan whose dotted cards the waiting lanes draw now (`previewablePlan`).
-   *
-   * @returns {PlacementPlan|null}
+   * @returns {PreviewPlan|null}
    */
   function activePlan() {
     if (!statusMap()) {
       return null;
     }
-    const plan = full_open ? fullPlanOn(getQueue()).plan : openPlan();
-    return plan ? previewablePlan(plan) : null;
+    if (full_open) {
+      return fullPlacementPreview(fullPlanOn(getQueue()));
+    }
+    const plan = openPlan();
+    return plan
+      ? {
+          ...plan,
+          order: plan.order.filter(
+            (item) => serialLaneNumber(item.lane) <= plan.configured_lane_count
+          )
+        }
+      : null;
   }
 
   /**
@@ -1552,7 +1510,7 @@ export function createPlacementPreview(options) {
   async function applyOne(id) {
     const queue = getQueue();
     // The order the shown place was computed with recomputes every reply.
-    const recompute = placementRecompute(orderNow());
+    const recompute = placementRecompute(orderNow(), 'automatic');
     const placement = recompute(queue, [id]).by_id[id];
     if (!transport || !placement || busy) {
       return;
@@ -1612,6 +1570,7 @@ export function createPlacementPreview(options) {
             shown,
             queue,
             recompute: placementRecompute(order),
+            validate_preview: true,
             adopt: (next) => adopt(next, root_dir),
             snapshot: getQueue
           });
@@ -1703,7 +1662,7 @@ export function createPlacementPreview(options) {
      *
      * @param {Array<{ id: string, template: import('lit-html').TemplateResult }>} rows
      * @param {PlacementLane} lane
-     * @param {PlacementPlan|null} plan
+     * @param {PreviewPlan|null} plan
      * @returns {import('lit-html').TemplateResult[]}
      */
     laneRows(rows, lane, plan) {
@@ -1716,6 +1675,10 @@ export function createPlacementPreview(options) {
       );
     },
     activePlan,
+    /** @param {string} id */
+    candidateStatus(id) {
+      return full_open ? candidatePlacementStatus(statusMap()?.[id]) : '';
+    },
     /**
      * Waiting column header controls (§4.7): `[전체 배치안]`·`[↻ 다시 판정]` and
      * the latest judged-at time. Nothing without placement material.
@@ -1792,8 +1755,7 @@ export function createPlacementPreview(options) {
       </span>`;
     },
     /**
-     * The full plan's cardless rows, notice and actions below the waiting
-     * column (UI-golv), or nothing while closed.
+     * The full plan's notices and actions below the waiting column.
      *
      * @returns {import('lit-html').TemplateResult|string}
      */
@@ -1806,11 +1768,7 @@ export function createPlacementPreview(options) {
       const { plan } = material;
       displayed = plan;
       return html`<section class="worker-plan">
-        ${placementPlanLines(material, {
-          titleOf,
-          busy,
-          notice: plan_notice
-        })}
+        ${placementPlanLines(plan, plan_notice)}
         <div class="worker-plan__actions">
           <button
             type="button"
@@ -1946,7 +1904,7 @@ export function createPlacementPreview(options) {
       if (id) {
         checks.set(id, box.checked);
         plan_notice = null;
-        requestRender();
+        rerenderPlacementCheck(box, requestRender);
       }
       return true;
     },
