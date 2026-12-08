@@ -375,3 +375,60 @@ test('keeps an agent counted at turn end after a separate shell completes', () =
 
   expect(turn()?.background_since).toEqual(expect.any(Number));
 });
+
+const shell_done =
+  '<task-notification><task-id>shell-one</task-id><tool-use-id>bash-one</tool-use-id><status>completed</status></task-notification>';
+
+function rejectUsage() {
+  append({
+    type: 'assistant',
+    isApiErrorMessage: true,
+    apiError: 'usage_limit_reached',
+    apiErrorParams: {
+      rate_limit_info: {
+        status: 'rejected',
+        resetsAt: 1796767200,
+        rateLimitType: 'five_hour'
+      }
+    },
+    message: {
+      role: 'assistant',
+      model: '<synthetic>',
+      content: [{ type: 'text', text: 'Usage limit reached' }]
+    }
+  });
+}
+
+test('settles a usage-limit rejection after its shell notice leaves the queue undelivered', () => {
+  append({
+    type: 'queue-operation',
+    operation: 'enqueue',
+    content: shell_done
+  });
+  append({ type: 'queue-operation', operation: 'remove', content: shell_done });
+
+  rejectUsage();
+
+  expect(turn()?.rejection?.outage).toMatchObject({ detail: 'usage_limit' });
+});
+
+test('settles a usage-limit rejection whose remaining shell has queued its completion notice', () => {
+  rejectUsage();
+
+  append({
+    type: 'queue-operation',
+    operation: 'enqueue',
+    content: shell_done
+  });
+
+  expect(turn()?.rejection?.outage).toMatchObject({ detail: 'usage_limit' });
+});
+
+test('keeps waiting on a usage-limit rejection while its shell has not reported completion', () => {
+  rejectUsage();
+
+  const observed = turn();
+
+  expect(observed?.limit).toMatchObject({ detail: 'usage_limit' });
+  expect(observed?.rejection).toBeNull();
+});

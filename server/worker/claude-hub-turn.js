@@ -289,7 +289,13 @@ export function readClaudeTurn(file, binding) {
         return;
       }
       const at = Date.parse(record.timestamp);
-      const notice = claudeTaskNotification(record);
+      // A notice removed from the queue was folded into a later request instead
+      // of arriving as its own user record; its task has still finished.
+      const removed =
+        record.type === 'queue-operation' && record.operation === 'remove';
+      const notice = claudeTaskNotification(
+        removed ? { ...record, operation: 'enqueue' } : record
+      );
       const parent_matches =
         !record.parentUuid || !state.tip || record.parentUuid === state.tip;
       if (
@@ -364,7 +370,7 @@ export function readClaudeTurn(file, binding) {
           (!notice.launch_id || !launch_id || notice.launch_id === launch_id) &&
           ['completed', 'failed', 'stopped', 'killed'].includes(notice.status)
         ) {
-          if (record.type === 'queue-operation') {
+          if (record.type === 'queue-operation' && !removed) {
             if (!state.queued.has(notice.task_id) && Number.isFinite(at)) {
               state.queued.set(notice.task_id, at);
             }
@@ -744,6 +750,16 @@ export function readClaudeTurn(file, binding) {
     !state.tasks.size &&
     state.background_since === null &&
     unchanged;
+  // A rejected turn cannot deliver a queued notice, so each remaining task
+  // that has queued its completion notice no longer holds the window.
+  const rejection_settled =
+    quiescent ||
+    (active &&
+      !state.queued_inputs.length &&
+      !tools.size &&
+      state.pending <= state.tasks.size &&
+      [...state.tasks.keys()].every((id) => state.queued.has(id)) &&
+      unchanged);
   const complete_idle = quiescent && last?.complete && !state.provider_error;
   const idle_key = complete_idle
     ? JSON.stringify([
@@ -819,7 +835,7 @@ export function readClaudeTurn(file, binding) {
     grace_wait,
     limit: state.limit,
     rejection:
-      !resumed && quiescent && state.rejection
+      !resumed && rejection_settled && state.rejection
         ? {
             outage: state.rejection.outage,
             key: JSON.stringify([
