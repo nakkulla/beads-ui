@@ -21,7 +21,7 @@ dotfiles 사이드바 이름표와 결과 줄은 같은 대화 세션 상태를 
 
 작업 레인 세션 배지, 대화 대기 사유, 대화 알림 제목, 결과 도움말은 사이드바 이름표(`확인 필요`·`한도`)와 결과 종류의 기본 표시 이름(`인계`·`직접 마무리`)을 고정 글자로 쓴다. 계정 설정의 표시 이름은 읽지 않는다. 배지 우선순위는 시작 화면 대기 > 지금 한도 > 직접 마무리 > 그 밖이다. 대화가 사용량 한도에 걸린 대기 사유는 표시에서만 `한도`로 고르고, 판정 값과 버튼은 그대로 둔다. 저장된 값(`turn_state`, 결과 종류, `failure_class`)과 옛 결과 줄 말머리 판독은 바꾸지 않는다.
 
-규칙은 `app/views/worker/lanes.js`의 `interactiveTurnWord`, `server/worker/wait-judgment.js`의 대기 사유, `server/worker/notify.js`의 `CONVERSATION_TITLE`, `app/views/worker/tile-resolve.js`의 도움말, `app/views/worker/repo-ops-timeline.js`의 문의 상태 말이 맡는다. 이 ADR은 UI-sw8k4-2·UI-sw8k4-3이 승계한 화면 어휘 조항만 뒤집고, 두 ADR의 나머지 결정은 ADR UI-xy9xl-2·UI-xy9xl-3이 승계한다.
+규칙은 `app/views/worker/lanes.js`의 `interactiveTurnWord`, `server/worker/wait-judgment.js`의 대기 사유, `server/worker/notify.js`의 `CONVERSATION_TITLE`, `app/views/worker/tile-resolve.js`의 도움말, `app/views/worker/repo-ops-timeline.js`의 문의 상태 말이 맡는다. 이 ADR은 UI-sw8k4-2·UI-sw8k4-3이 승계한 화면 어휘 조항만 뒤집고, 두 ADR의 나머지 결정은 ADR UI-83wd가 승계한다.
 
 ## Consequences
 
