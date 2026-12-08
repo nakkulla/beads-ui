@@ -89,6 +89,17 @@ export function mergeCardStepView(step, label) {
   };
 }
 
+/** @param {{ label: string, index: number, total: number, percent: number, failed?: boolean }} step */
+export function mergeCardStepTemplate(step) {
+  return html`<span
+    class="merge-step${step.failed ? ' merge-step--failed' : ''}"
+    style=${`--progress: ${step.percent}%`}
+    >${step.label}${step.index > 0
+      ? html` <span class="merge-step__n">${step.index}/${step.total}</span>`
+      : ''}</span
+  >`;
+}
+
 /**
  * Project a merge step onto what a row draws: its Korean label, its position in
  * the sequence, and how far along the bar is.

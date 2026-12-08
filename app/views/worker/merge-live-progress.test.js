@@ -1,0 +1,359 @@
+import { nothing, render } from 'lit-html';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  mergeLiveProgressContent,
+  mergeLiveProgressTemplate,
+  setMergeLiveViewActive
+} from './merge-live-progress.js';
+import { createMergeLogPoller } from './merge-log-poller.js';
+
+/**
+ * @import { MergeLogSummary } from './merge-log-poller.js';
+ * @import { MergeOperation } from './pr-wait-progress.js';
+ */
+
+const NOW = 2_000_000;
+const PROGRESS = {
+  label: '배포 중',
+  index: 4,
+  total: 6,
+  percent: 67,
+  operation: {
+    state: 'running',
+    id: 'op',
+    started_at: NOW - 180_000,
+    requested_at: NOW - 240_000,
+    path: '/logs/op.log',
+    retried: false
+  }
+};
+
+/** @type {MergeLogSummary} */
+const SUMMARY = {
+  status: 'running',
+  attempt: { started_at: NOW - 180_000, id: 'a', offset: 0 },
+  line: 'vite building for production',
+  output_at: NOW - 5000,
+  step: { name: '번들 생성', index: 2, total: 5 },
+  typical_ms: 240_000
+};
+
+/** @type {HTMLDivElement} */
+let mount;
+
+beforeEach(() => {
+  mount = document.createElement('div');
+  document.body.append(mount);
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+});
+
+afterEach(() => {
+  render(nothing, mount);
+  mount.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+/**
+ * @param {Partial<MergeLogSummary>|null} summary
+ * @param {Partial<MergeOperation>} [operation]
+ * @param {boolean} [delayed]
+ */
+function draw(summary, operation = {}, delayed = false) {
+  render(
+    mergeLiveProgressContent(
+      { ...PROGRESS, operation: { ...PROGRESS.operation, ...operation } },
+      '/repo',
+      { summary: summary && { ...SUMMARY, ...summary }, delayed },
+      NOW
+    ),
+    mount
+  );
+}
+
+describe('merge progress card', () => {
+  test('places the substep between the phase and the running clock', () => {
+    draw({ attempt: { id: 'a', offset: 0, started_at: NOW - 192_000 } });
+
+    expect(
+      Array.from(mount.querySelectorAll('.merge-live__stage > span')).map(
+        (element) => element.textContent.trim()
+      )
+    ).toEqual(['배포 중 4/6', '·', '번들 생성', '2/5', '·', '3분 12초째']);
+  });
+
+  test('omits a missing substep', () => {
+    draw({ step: null });
+
+    expect(mount.querySelector('.merge-live__stage-name')).toBeNull();
+  });
+
+  test('omits the clock when the operation has no start time', () => {
+    draw(null, { started_at: null });
+
+    expect(
+      mount.querySelector('.merge-live__stage')?.textContent
+    ).not.toContain('째');
+  });
+
+  test('counts queued time from the request without polling for output', () => {
+    draw(null, { state: 'queued', requested_at: NOW - 61_000 });
+
+    expect(mount.querySelector('.merge-live__stage')?.textContent).toContain(
+      '1분 1초째'
+    );
+    expect(mount.querySelector('.merge-live__output')).toBeNull();
+  });
+
+  test.each([
+    [5, '5초'],
+    [59, '59초'],
+    [60, '1분'],
+    [121, '2분']
+  ])(
+    'formats %s seconds of output age with a full accessible label',
+    (seconds, label) => {
+      draw({ output_at: NOW - seconds * 1000 });
+
+      const element = mount.querySelector('.merge-live__log-badge');
+      expect(element?.textContent).toBe(label);
+      expect(element?.getAttribute('aria-label')).toBe(
+        `마지막 출력 ${label} 전`
+      );
+      expect(element?.getAttribute('title')).toBe(`마지막 출력 ${label} 전`);
+    }
+  );
+
+  test.each([
+    [false, '출력 대기', '첫 출력 대기'],
+    [true, '조회 지연', '로그 조회 지연']
+  ])(
+    'describes the empty output state (delayed=%s)',
+    (delayed, text, label) => {
+      draw(null, {}, delayed);
+
+      const element = mount.querySelector('.merge-live__log-badge');
+      expect(element?.textContent).toBe(text);
+      expect(element?.getAttribute('aria-label')).toBe(label);
+      expect(element?.getAttribute('title')).toBe(label);
+    }
+  );
+
+  test('retains the output and its age alongside the delay badge', () => {
+    draw({}, {}, true);
+
+    expect(mount.querySelector('.merge-live__line')?.textContent).toBe(
+      'vite building for production'
+    );
+    expect(
+      Array.from(mount.querySelectorAll('.merge-live__log-badge')).map(
+        (element) => element.textContent
+      )
+    ).toEqual(['5초', '조회 지연']);
+  });
+
+  test('shows the estimate using the median duration', () => {
+    draw({});
+
+    const bar = mount.querySelector('[role=progressbar]');
+    expect(bar?.getAttribute('aria-valuenow')).toBe('75');
+    expect(bar?.getAttribute('title')).toBe(
+      '최근 성공 실행의 중앙값으로 어림한 진행'
+    );
+    expect(bar?.getAttribute('aria-label')).toBe(bar?.getAttribute('title'));
+    expect(mount.querySelector('.merge-live__estimate')?.textContent).toContain(
+      '평소 4분 중 3분 · 약 75%'
+    );
+  });
+
+  test('caps an overdue estimate at one hundred percent', () => {
+    draw({ typical_ms: 120_000 });
+
+    expect(
+      mount.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')
+    ).toBe('100');
+    expect(mount.querySelector('.merge-live__estimate')?.textContent).toContain(
+      '평소 2분 · 평소보다 오래 걸림'
+    );
+  });
+
+  test.each([
+    ['running', null],
+    ['queued', 240_000],
+    ['retry_pending', 240_000]
+  ])('omits the estimate for %s with median %s', (state, typical_ms) => {
+    draw({ typical_ms }, { state });
+
+    expect(mount.querySelector('[role=progressbar]')).toBeNull();
+  });
+});
+
+/** @param {Partial<MergeLogSummary>} [patch] */
+function summaryResponse(patch = {}) {
+  return new Response(JSON.stringify({ ok: true, ...SUMMARY, ...patch }));
+}
+
+describe('live summary updates', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.stubGlobal('IntersectionObserver', undefined);
+  });
+
+  test('resets the age when polling returns the same line with a new time', async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(summaryResponse())
+      .mockResolvedValueOnce(summaryResponse({ output_at: NOW + 3000 }));
+    vi.stubGlobal('fetch', get);
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(mount.querySelector('.merge-live__log-badge')?.textContent).toBe(
+      '0초'
+    );
+  });
+
+  test('clears the delay badge on the first successful poll after a failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(summaryResponse())
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce(summaryResponse())
+    );
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).toContain('조회 지연');
+
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(mount.textContent).not.toContain('조회 지연');
+  });
+
+  test('discards a late response from the previous invocation of the same operation', async () => {
+    /** @type {(response: Response) => void} */
+    let finish_first = () => {};
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish_first = resolve;
+            })
+        )
+        .mockResolvedValueOnce(summaryResponse({ line: 'new invocation' }))
+    );
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    render(
+      mergeLiveProgressTemplate(
+        { ...PROGRESS, operation: { ...PROGRESS.operation, retried: true } },
+        '/repo'
+      ),
+      mount
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    finish_first(summaryResponse({ line: 'stale invocation' }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mount.querySelector('.merge-live__line')?.textContent).toBe(
+      'new invocation'
+    );
+  });
+
+  test('stops updates on card removal even when a response arrives afterward', async () => {
+    /** @type {(response: Response) => void} */
+    let finish = () => {};
+    const get = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    vi.stubGlobal('fetch', get);
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    render(nothing, mount);
+    finish(summaryResponse());
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(mount.querySelector('.merge-live')).toBeNull();
+  });
+
+  test('stops polling when the server observes the execution end', async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(summaryResponse({ status: 'ended' }));
+    vi.stubGlobal('fetch', get);
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(mount.querySelector('.merge-live__output')).toBeNull();
+  });
+
+  test('stops requests in a paused board tab', async () => {
+    const get = vi.fn().mockResolvedValueOnce(summaryResponse());
+    vi.stubGlobal('fetch', get);
+    render(mergeLiveProgressTemplate(PROGRESS, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    setMergeLiveViewActive(mount, false);
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  test('skips a subscription outside the viewport and stops when the page is hidden', async () => {
+    const get = vi.fn().mockResolvedValueOnce(summaryResponse());
+    vi.stubGlobal('fetch', get);
+    const poller = createMergeLogPoller();
+    const offscreen = poller.subscribe('/repo', 'offscreen', '1', () => {});
+    const onscreen = poller.subscribe('/repo', 'onscreen', '1', () => {});
+    onscreen.setVisible(true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(6000);
+    offscreen.unsubscribe();
+    onscreen.unsubscribe();
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0]?.[0]).toContain('id=onscreen');
+  });
+
+  test('shares matching lookups and starts the fifth operation after a slot frees', async () => {
+    /** @type {Array<(response: Response) => void>} */
+    const finish = [];
+    const get = vi.fn(() => new Promise((resolve) => finish.push(resolve)));
+    vi.stubGlobal('fetch', get);
+    const poller = createMergeLogPoller();
+    const subscriptions = ['one', 'one', 'two', 'three', 'four', 'five'].map(
+      (id) => poller.subscribe('/repo', id, '1', () => {})
+    );
+
+    for (const subscription of subscriptions) {
+      subscription.setVisible(true);
+    }
+    const first_count = get.mock.calls.length;
+    finish[0](summaryResponse());
+    await vi.advanceTimersByTimeAsync(0);
+    for (const subscription of subscriptions) {
+      subscription.unsubscribe();
+    }
+
+    expect(first_count).toBe(4);
+    expect(get).toHaveBeenCalledTimes(5);
+  });
+});

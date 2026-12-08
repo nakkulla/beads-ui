@@ -20,6 +20,7 @@ import {
 } from '../worker/completion-log-path.js';
 import { SUMMARY_MAX_CHARS } from '../worker/failure-class.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
+import { createRepoOperationLiveLog } from '../worker/repo-operation-live-log.js';
 import {
   parseRepoOperationLog,
   stripAnsi
@@ -203,6 +204,7 @@ export function createRepoOpsLogHandler(deps = {}) {
     deps.observation ||
     ((/** @type {string} */ workspace, /** @type {string} */ bead_id) =>
       getWorkerRuntime().prObservations.get(workspace, bead_id));
+  const live_log = createRepoOperationLiveLog();
 
   return function repoOpsLogHandler(request, response) {
     response.set('Cache-Control', 'no-store');
@@ -212,11 +214,13 @@ export function createRepoOpsLogHandler(deps = {}) {
         : '';
     const source = request.query.source;
     const id = request.query.id;
+    const summary_mode = request.query.view === 'summary';
     if (
       !workspace ||
       !path.isAbsolute(workspace) ||
       typeof source !== 'string' ||
       !SOURCES.has(source) ||
+      (summary_mode && source !== 'operation') ||
       typeof id !== 'string' ||
       id.length === 0 ||
       id.length > MAX_ID_LENGTH
@@ -249,6 +253,8 @@ export function createRepoOpsLogHandler(deps = {}) {
       sendError(response, 404, 'not_found');
       return;
     }
+    const history = plainObject(queue.repo_operations) || {};
+    live_log.reconcile(resolved_workspace, history);
     const located = locateLog(
       queue,
       /** @type {'operation'|'cleanup'|'completion'} */ (source),
@@ -275,6 +281,24 @@ export function createRepoOpsLogHandler(deps = {}) {
       ])
     ) {
       sendError(response, 403, 'forbidden');
+      return;
+    }
+
+    if (summary_mode) {
+      const record = recordOf(queue, 'repo_operations', id);
+      if (!record || (record.kind !== 'verify' && record.kind !== 'deploy')) {
+        sendError(response, 404, 'not_found');
+        return;
+      }
+      try {
+        response
+          .status(200)
+          .json(
+            live_log.read(resolved_workspace, real_path, id, record, history)
+          );
+      } catch {
+        sendError(response, 404, 'unreadable');
+      }
       return;
     }
 

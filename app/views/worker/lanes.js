@@ -53,7 +53,11 @@ import {
 } from './gate-labels.js';
 import { queueGraceMs, routeChipValue } from './lane-model.js';
 import { logPathTemplate } from './log-path.js';
-import { cleanupStepperTemplate } from './merge-steps.js';
+import { mergeLiveProgressTemplate } from './merge-live-progress.js';
+import {
+  cleanupStepperTemplate,
+  mergeCardStepTemplate
+} from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
 import { waitResolutionLine } from './tile-resolve.js';
@@ -2440,7 +2444,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {boolean} [revise_enabled] - Whether the two disposition buttons
  * may be clicked; false while a disposition click of this row is in flight.
  * @property {string} [revise_title] - Tooltip carrying the findings summary.
- * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean }|null} [merge_step] -
+ * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean, operation?: import('./pr-wait-progress.js').MergeOperation }|null} [merge_step] -
  * The merge's current step, when one is running (UI-raqh §4).
  * @property {{ step: string, label: string, summary: string }|null} [cleanup_stopped]
  * @property {string} [merge_title] - Tooltip: what the click is based on, or
@@ -4562,22 +4566,12 @@ export function miniRow(item, options = {}) {
             >${usage_label}</span
           >`
         : '';
-  const merge_step_el = merging
-    ? // The one place this board raises its voice (UI-raqh §4): a merge is
-      // irreversible and minutes long, so the row itself becomes the gauge —
-      // side rail, bottom progress line, step name and n/total. No spinner: the
-      // stage counter says more than a spinner can. The total comes from the
-      // current merge-progress projection.
-      html`<span
-        class="merge-step${merging.failed ? ' merge-step--failed' : ''}"
-        style=${`--progress: ${merging.percent}%`}
-        >${merging.label}${merging.index > 0
-          ? html`<span class="merge-step__n"
-              >${merging.index}/${merging.total}</span
-            >`
-          : ''}</span
-      >`
-    : '';
+  const live_merge =
+    merging?.operation && !done_row
+      ? mergeLiveProgressTemplate(merging, item.root_dir)
+      : '';
+  const merge_step_el =
+    merging && !live_merge ? mergeCardStepTemplate(merging) : '';
   // 외부 PR 행의 [머지]는 대상 저장소 이름을 라벨에 싣는다 (UI-k467 §3.8).
   // `.op-btn`은 줄바꿈하지 않으므로 그 라벨은 말줄임 변형으로 자른다.
   const merge_el = item.merge_action
@@ -4781,7 +4775,7 @@ export function miniRow(item, options = {}) {
   const has_foot = !!(
     spec_authoring_launches ||
     external_foot_el ||
-    merging ||
+    merge_step_el ||
     item.merge_action ||
     item.cancel_action ||
     item.shelve_action ||
@@ -4870,7 +4864,7 @@ export function miniRow(item, options = {}) {
                   ? html`<div>${item.cleanup_stopped.summary}</div>`
                   : ''}
               </div>`
-            : ''}${wait_lines.body}${interactiveProgressLineTemplate(
+            : ''}${live_merge}${wait_lines.body}${interactiveProgressLineTemplate(
             item.interactive_sessions
           )}${specAuthoringProgressTemplate(
             item

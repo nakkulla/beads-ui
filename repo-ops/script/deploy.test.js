@@ -258,6 +258,30 @@ function calls(env) {
 }
 
 describe('repo-ops/script/deploy', () => {
+  test('reports the five locked deploy stages in order', () => {
+    const env = fixture();
+
+    const result = run(env);
+
+    expect(result.stdout.match(/^repo-ops deploy: step .*$/gm)).toEqual([
+      'repo-ops deploy: step 1/5: 의존성 설치',
+      'repo-ops deploy: step 2/5: 번들 생성',
+      'repo-ops deploy: step 3/5: Git 훅 설치',
+      'repo-ops deploy: step 4/5: 서비스 재시작',
+      'repo-ops deploy: step 5/5: 상태 확인'
+    ]);
+  });
+
+  test('stops reporting steps when the restart fails', () => {
+    const env = fixture({ restart_body: 'exit 2' });
+
+    const result = run(env);
+
+    expect(result.stdout.match(/^repo-ops deploy: step .*$/gm)?.at(-1)).toBe(
+      'repo-ops deploy: step 4/5: 서비스 재시작'
+    );
+  });
+
   test('runs install, build, restart and health readback in order', () => {
     const env = fixture();
 

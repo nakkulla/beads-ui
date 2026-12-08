@@ -115,6 +115,7 @@ import {
   tokenChipTemplate,
   waitBody
 } from './lanes.js';
+import { setMergeLiveViewActive } from './merge-live-progress.js';
 import {
   createPlacementPreview,
   placeMenuLanes,
@@ -4671,6 +4672,7 @@ export function createWorkerView(mount_element, options = {}) {
 
   return {
     load() {
+      setMergeLiveViewActive(mount_element, true);
       adapter.ensureSessionDefaults();
       startTick();
       doRender();
@@ -4685,6 +4687,7 @@ export function createWorkerView(mount_element, options = {}) {
      * 다시 그리며 타이머는 그때 한 번만 붙는다.
      */
     pause() {
+      setMergeLiveViewActive(mount_element, false);
       card_history.close();
       open_failure_detail = null;
       stopGraceTimer();
@@ -4728,6 +4731,7 @@ export function createWorkerView(mount_element, options = {}) {
       } catch {
         /* ignore */
       }
+      render(html``, lanes_el);
       render(html``, mount_element);
     }
   };

@@ -9,12 +9,13 @@ import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import {
+  liveLogTimesPath,
   parseRepoOperationLog,
   scanBoundaryLines,
   stripBoundaryLines
 } from './repo-operation-log.js';
 import { createRepoOperationRunner } from './repo-operation-runner.js';
-import { repoOperationMarkerPath } from './state-paths.js';
+import { repoOperationLogDir, repoOperationMarkerPath } from './state-paths.js';
 
 // These tests spawn REAL node processes and wait for the marker a detached
 // grandchild writes after its own sleep. One test costs ~1s on an idle machine,
@@ -79,7 +80,143 @@ async function eventually(check, timeout_ms = PROCESS_WAIT_MS) {
   check();
 }
 
+/**
+ * @param {string|null} code
+ * @param {string} [id]
+ */
+async function launchScript(code, id = 'live') {
+  const script = path.join(root, 'live.cjs');
+  if (code !== null) {
+    fs.writeFileSync(script, `#!${process.execPath}\n${code}\n`, {
+      mode: 0o755
+    });
+  }
+  const runner = createRepoOperationRunner({
+    processController: {
+      capture: () => ({
+        ok: true,
+        identity: { pid: 1, pgid: 1, started_at: 1 }
+      }),
+      probe: () => ({ state: 'owned' }),
+      signal: () => ({ ok: true, state: 'owned' }),
+      terminate: async () => ({ ok: true, state: 'gone', forced: false })
+    }
+  });
+  const started = await runner.start({
+    workspace: root,
+    operation_id: id,
+    attempt_id: 'one',
+    script_path: script,
+    cwd: root,
+    target_sha: 'a'.repeat(40),
+    target_base: 'main',
+    timeout_ms: SCRIPT_BUDGET_MS
+  });
+  if (!started.ok || typeof started.log_path !== 'string') {
+    throw new Error('runner did not start');
+  }
+  const log = started.log_path;
+  return {
+    log,
+    marker: () => runner.readMarker(root, id, 'one'),
+    times: () => JSON.parse(fs.readFileSync(liveLogTimesPath(log), 'utf8'))
+  };
+}
+
 describe('RepoOperation runner', () => {
+  test('records a new output time when the same line is written again', async () => {
+    const gate = path.join(root, 'continue');
+    const run = await launchScript(`const fs = require('node:fs');
+console.log('repeat');
+const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { clearInterval(timer); console.error('repeat'); } }, 20);`);
+
+    await eventually(() =>
+      expect(run.times().output.deploy?.at).toBeGreaterThan(0)
+    );
+    const first = run.times().output.deploy.at;
+    fs.writeFileSync(gate, '');
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    expect(run.times().output.deploy.at).toBeGreaterThan(first);
+  });
+
+  test('keeps the last ordinary output time across empty, ANSI and step lines', async () => {
+    const run = await launchScript(`console.log('first');
+setTimeout(() => console.log('\\n\\x1b[31m\\x1b[0m\\nrepo-ops deploy: step 1/5: 설치'), 120);`);
+
+    await eventually(() =>
+      expect(run.times().output.deploy?.at).toBeGreaterThan(0)
+    );
+    const first = run.times().output.deploy;
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    expect(run.times().output.deploy).toEqual(first);
+    expect(run.times().output.deploy.offset).toBe(run.times().body_offset + 6);
+  });
+
+  test('copies stdout and stderr bytes in write order before settling a nonzero exit', async () => {
+    const run = await launchScript(`const { writeSync } = require('node:fs');
+writeSync(1, 'stdout\\n'); writeSync(2, 'stderr\\n'); writeSync(1, Buffer.from([255, 195, 169])); process.exitCode = 7;`);
+
+    await eventually(() => expect(run.marker()?.exit_code).toBe(7));
+    const bytes = fs.readFileSync(run.log);
+
+    expect(stripBoundaryLines(bytes)).toEqual(
+      Buffer.concat([
+        Buffer.from('stdout\nstderr\n'),
+        Buffer.from([255, 195, 169])
+      ])
+    );
+    expect(scanBoundaryLines(bytes).at(-1)?.end).toBe(bytes.length);
+  });
+
+  test('settles at script exit while a descendant still owns stdout', async () => {
+    const gate = path.join(root, 'release-descendant');
+    const descendant = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { console.log('descendant output'); clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 8000).unref();`;
+    const run =
+      await launchScript(`require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }).unref();
+console.log('before exit');`);
+
+    try {
+      await eventually(() => expect(run.marker()?.exit_code).toBe(0), 3000);
+    } finally {
+      fs.writeFileSync(gate, '');
+    }
+
+    expect(
+      parseRepoOperationLog(fs.readFileSync(run.log)).attempts[0]?.lines
+    ).toContain('before exit');
+    await eventually(() =>
+      expect(fs.readFileSync(run.log, 'utf8')).toMatch(
+        /"event":"end"[^\n]+\ndescendant output\n$/
+      )
+    );
+  });
+
+  test('keeps copying output when the timestamp publication fails', async () => {
+    const log_path = path.join(repoOperationLogDir(root), 'live.log');
+    fs.mkdirSync(liveLogTimesPath(log_path), { recursive: true });
+
+    const run = await launchScript(
+      "console.log('still runs'); console.error('still writes');"
+    );
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    expect(stripBoundaryLines(fs.readFileSync(run.log)).toString()).toBe(
+      'still runs\nstill writes\n'
+    );
+  });
+
+  test('preserves the spawn failure record and diagnostic', async () => {
+    const run = await launchScript(null);
+
+    await eventually(() => expect(run.marker()?.exit_code).toBe(-2));
+
+    expect(stripBoundaryLines(fs.readFileSync(run.log)).toString()).toBe(
+      'repo operation spawn failed\n'
+    );
+  });
+
   test('runs shell-free with a pinned environment and writes an atomic terminal marker', async () => {
     const script = path.join(root, 'script.js');
     fs.writeFileSync(

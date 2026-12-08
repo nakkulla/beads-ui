@@ -183,6 +183,30 @@ function porcelain(repo) {
 }
 
 describe('repo-ops/script/verify', () => {
+  test('reports the five verify stages in order', () => {
+    const env = fixture();
+
+    const result = run(env);
+
+    expect(result.stdout.match(/^repo-ops verify: step .*$/gm)).toEqual([
+      'repo-ops verify: step 1/5: ADR 확인',
+      'repo-ops verify: step 2/5: 의존성 설치',
+      'repo-ops verify: step 3/5: 타입 검사',
+      'repo-ops verify: step 4/5: 번들 생성',
+      'repo-ops verify: step 5/5: 테스트'
+    ]);
+  });
+
+  test('stops reporting steps when the build fails', () => {
+    const env = fixture({ npm_body: 'if [ "$2" = build ]; then exit 2; fi' });
+
+    const result = run(env);
+
+    expect(result.stdout.match(/^repo-ops verify: step .*$/gm)?.at(-1)).toBe(
+      'repo-ops verify: step 4/5: 번들 생성'
+    );
+  });
+
   test('runs install, type check, build and tests in order', () => {
     const env = fixture();
 
