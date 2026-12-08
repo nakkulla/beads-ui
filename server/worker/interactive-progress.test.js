@@ -1,12 +1,20 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import results from '../../generated/contracts/common-settings-result-cases.json' with { type: 'json' };
+import turns from '../../generated/contracts/common-settings-turn-cases.json' with { type: 'json' };
 import {
   PROGRESS_TAIL_BYTES,
   parseConversationResult,
   readLastAssistantMessage
 } from './interactive-progress.js';
+import {
+  negotiatedResultFormat,
+  readResultRecord,
+  resultTurn
+} from './result-record.js';
 
 describe('parseConversationResult', () => {
   test('reads the fix Bead from a self-repair result', () => {
@@ -277,4 +285,55 @@ describe('readLastAssistantMessage', () => {
 
     expect(result).toBeNull();
   });
+});
+
+test('hides the record from the saved excerpt before clipping', () => {
+  const file = transcriptFile(
+    claudeAssistant('보류 · 확인\n@workflow-result {"v":1}\n본문')
+  );
+
+  const message = readLastAssistantMessage({ provider: 'claude', file });
+
+  expect(message?.excerpt).toBe('보류 · 확인 본문');
+});
+
+test.each(results.cases)('reads contract example $name', (example) => {
+  const context = { ...results.opening_context, ...example.open };
+  const format = negotiatedResultFormat(context);
+  /** @type {Record<string, import('./result-record.js').ConfirmedRecord>} */
+  const confirmed = {};
+
+  const outcomes = example.observations.map((observation) => {
+    if ('context_update' in observation) {
+      Object.assign(context, observation.context_update);
+    }
+    const read = readResultRecord(
+      observation.message,
+      context,
+      format,
+      confirmed,
+      (value) => createHash('sha256').update(value).digest('hex')
+    );
+    if (read.confirmation) {
+      confirmed[read.confirmation.binding] = read.confirmation.record;
+    }
+    return read.outcome;
+  });
+
+  expect(outcomes).toEqual(
+    example.observations.map((observation) => observation.expected)
+  );
+});
+
+test.each(turns)('binds the answer to its turn in $name', (example) => {
+  const runtime = /** @type {'claude'|'codex'|'agy'} */ (example.runtime);
+
+  const answer = resultTurn(
+    runtime,
+    example.entries,
+    example.answer_index,
+    example.text
+  );
+
+  expect(answer).toEqual(example.expected);
 });

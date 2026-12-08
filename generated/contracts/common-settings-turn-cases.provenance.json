@@ -1,0 +1,8 @@
+{
+  "source_repo": "dotfiles",
+  "source_path": "tests/fixtures/common-settings/turn-cases.json",
+  "source_commit": "4787dc823ca9af699105c8875c8e1a2d9d849bb7",
+  "source_blob_sha": "fd14751933e4a3d2a41379b05ea303508345ef55",
+  "sha256": "842cb24f92ec593edc6e940affe5aa588bef6f5a6b6297cb8205bedc69eae16d",
+  "bytes": 12118
+}

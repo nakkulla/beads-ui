@@ -220,6 +220,7 @@ function normalizePollIntervalSeconds(value) {
  *   },
  *   poll_interval_seconds: number,
  *   worker_notify: { enabled: boolean, cmd: string[] },
+ *   worker_result_record?: boolean,
  *   worker_direction_inquiry: { enabled: boolean, tmux_session: string },
  *   runner_overrides: Record<string, unknown>
  * }}
@@ -257,6 +258,7 @@ function readRuntimeConfig(config_path) {
         parsed?.poll_interval_seconds
       ),
       worker_notify: normalizeWorkerNotify(parsed),
+      worker_result_record: parsed?.worker?.result_record !== false,
       worker_direction_inquiry: normalizeDirectionInquiry(parsed),
       runner_overrides: readRunnerOverrides(parsed)
     };
@@ -279,6 +281,7 @@ function readRuntimeConfig(config_path) {
       },
       poll_interval_seconds: DEFAULT_POLL_INTERVAL_SECONDS,
       worker_notify: { enabled: false, cmd: DEFAULT_NOTIFY_CMD.slice() },
+      worker_result_record: true,
       worker_direction_inquiry: {
         enabled: false,
         tmux_session: DEFAULT_INQUIRY_TMUX_SESSION
@@ -313,6 +316,7 @@ export const readRuntimeConfigForTest = readRuntimeConfig;
  *   },
  *   poll_interval_seconds: number,
  *   worker_notify: { enabled: boolean, cmd: string[] },
+ *   worker_result_record?: boolean,
  *   worker_direction_inquiry: { enabled: boolean, tmux_session: string },
  *   runner_overrides: Record<string, unknown>
  * }}

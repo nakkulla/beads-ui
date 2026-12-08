@@ -1,0 +1,8 @@
+{
+  "source_repo": "dotfiles",
+  "source_path": "tests/fixtures/common-settings/result-cases.json",
+  "source_commit": "4787dc823ca9af699105c8875c8e1a2d9d849bb7",
+  "source_blob_sha": "6d249172b214ab9d3f4697acd8b358d1bc031119",
+  "sha256": "0d170c238b254a9b420934b81737bdc8f69a7ac7b12e55a93d2234535060aa0e",
+  "bytes": 31651
+}

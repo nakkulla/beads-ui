@@ -6,8 +6,16 @@
  * transcript drawer uses, which keeps "what counts as an assistant message"
  * in one place for both providers.
  */
+import { createHash } from 'node:crypto';
 import nodeFs from 'node:fs';
 import { readClaudeTurn } from './claude-hub-turn.js';
+import {
+  codexResultText,
+  hideResultRecord,
+  looksLikeResultLine,
+  readResultRecord,
+  resultTurn
+} from './result-record.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
 export const PROGRESS_TAIL_BYTES = 64 * 1024;
@@ -193,6 +201,106 @@ function lineTimestamp(line, event) {
 }
 
 /**
+ * @typedef {{session: string, row: string, confirmed: Record<string, import('./result-record.js').ConfirmedRecord>}} ResultContext
+ */
+
+/**
+ * @param {string} value
+ */
+function digest(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+/**
+ * @param {'claude'|'codex'|'agy'} provider
+ * @param {string[]} lines
+ * @param {ResultContext} context
+ * @returns {(import('./queue-store.js').InteractiveLastMessage & {first_line: string, excerpt: string})|null}
+ */
+function readRecordedAnswer(provider, lines, context) {
+  const transcript = createSessionRefTranscript(provider);
+  const entries = lines.map((line) => {
+    try {
+      const raw = JSON.parse(line);
+      return isObject(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  });
+  const metadata = entries.find((entry) => entry.type === 'session_meta');
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    const payload = isObject(entry.payload) ? entry.payload : {};
+    const event =
+      provider === 'codex'
+        ? null
+        : transcript
+            .project(lines[index])
+            .find((item) => assistantText(item) !== null);
+    const text =
+      provider === 'codex'
+        ? entry.type === 'response_item' &&
+          payload.type === 'message' &&
+          payload.role === 'assistant'
+          ? codexResultText(payload.content)
+          : null
+        : assistantText(event);
+    const head = text === null ? null : firstLine(text);
+    if (text === null || head === null) {
+      continue;
+    }
+    const { turn, final } = resultTurn(provider, entries, index, text);
+    const session_value =
+      provider === 'codex'
+        ? isObject(metadata?.payload)
+          ? metadata.payload.id
+          : null
+        : provider === 'claude'
+          ? entry.sessionId
+          : (entry.conversation_id ?? context.session);
+    const session = typeof session_value === 'string' ? session_value : null;
+    // Offsets in the append-only transcript distinguish equal replies in one turn.
+    const event_id = digest(JSON.stringify([index, entry.uuid ?? null, text]));
+    const read = readResultRecord(
+      {
+        text,
+        role: 'assistant',
+        final,
+        complete: true,
+        session,
+        turn,
+        row: context.row,
+        event_id
+      },
+      { session: context.session, turn, row: context.row },
+      'v1',
+      context.confirmed,
+      digest
+    );
+    const hidden = hideResultRecord(text);
+    return {
+      text: cut(head, PROGRESS_MESSAGE_MAX_CHARS),
+      first_line: head,
+      at: lineTimestamp(lines[index], event),
+      excerpt: cut(
+        hidden.replace(/\s+/g, ' ').trim(),
+        PROGRESS_EXCERPT_MAX_CHARS
+      ),
+      result_evidence: {
+        ...read,
+        identity: digest(JSON.stringify([event_id, final, session, turn])),
+        body:
+          read.outcome.status === 'confirmed' && read.outcome.kind === 'hold'
+            ? text.split(/\r?\n/).slice(2).join('\n').trim()
+            : '',
+        missing_result_line: looksLikeResultLine(head)
+      }
+    };
+  }
+  return null;
+}
+
+/**
  * Read the last assistant message from a transcript tail; null when the tail
  * carries none or the file cannot be read. `text` is the first non-empty line
  * cut to 160 code points (the card's progress line), `first_line` the same
@@ -202,8 +310,8 @@ function lineTimestamp(line, event) {
  * With completed_turn_only, a Claude hub may act only on the current turn's
  * final text. The default keeps the latest display excerpt across turns.
  *
- * @param {{ provider: 'claude'|'codex'|'agy', file: string, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
- * @returns {{ text: string, at: number|null, first_line: string, excerpt: string }|null}
+ * @param {{ provider: 'claude'|'codex'|'agy', file: string, result_context?: ResultContext, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
+ * @returns {(import('./queue-store.js').InteractiveLastMessage & {first_line: string, excerpt: string})|null}
  */
 export function readLastAssistantMessage(input) {
   if (input.claude_turn) {
@@ -217,7 +325,7 @@ export function readLastAssistantMessage(input) {
           first_line: head,
           at: answer.at,
           excerpt: cut(
-            answer.text.replace(/\s+/g, ' ').trim(),
+            hideResultRecord(answer.text).replace(/\s+/g, ' ').trim(),
             PROGRESS_EXCERPT_MAX_CHARS
           )
         }
@@ -226,7 +334,9 @@ export function readLastAssistantMessage(input) {
   const file_system = input.fs || nodeFs;
   const size = file_system.statSync(input.file).size;
   const floor = Math.max(0, input.since_offset || 0);
-  const start = Math.max(floor, size - PROGRESS_TAIL_BYTES);
+  const start = input.result_context
+    ? 0
+    : Math.max(floor, size - PROGRESS_TAIL_BYTES);
   if (start >= size) {
     return null;
   }
@@ -238,6 +348,9 @@ export function readLastAssistantMessage(input) {
     file_system.closeSync(fd);
   }
   const lines = buffer.toString('utf8').split('\n');
+  if (input.result_context) {
+    return readRecordedAnswer(input.provider, lines, input.result_context);
+  }
   // A tail cut starts inside a record; that fragment is not a line of its
   // own. `since_offset` is the caller's line boundary and is kept whole.
   if (start > floor) {
@@ -280,7 +393,7 @@ export function readLastAssistantMessage(input) {
           at: lineTimestamp(line, event),
           first_line: head,
           excerpt: cut(
-            text.replace(/\s+/g, ' ').trim(),
+            hideResultRecord(text).replace(/\s+/g, ' ').trim(),
             PROGRESS_EXCERPT_MAX_CHARS
           )
         };

@@ -2166,3 +2166,36 @@ describe('transcript drawer 게이트 알약 (UI-2dbn §4.3)', () => {
     ).toBe('REVISE');
   });
 });
+
+test.each([
+  ['assistant', assistantText('결과\n@workflow-result {"v":1}'), '.sv__as'],
+  [
+    'result',
+    { ...RESULT_EVENT, result: '결과\n@workflow-result {"v":1}' },
+    '.sv__result-body'
+  ]
+])('hides the record from the rendered %s text', (_kind, event, selector) => {
+  const drawer = drawerOver('record-line', [event]);
+
+  drawer.open({ attempt_id: 'record-line' });
+
+  expect(mount.querySelector(selector)?.textContent?.trim()).toBe('결과');
+});
+
+test('hides the record when the publisher tool output expands', () => {
+  const drawer = drawerOver('record-tool', [
+    toolWith('result-publisher', 'Bash', {
+      command: 'workflow-result.py hold'
+    }),
+    resultWith('result-publisher', '결과\n@workflow-result {"v":1}\n본문')
+  ]);
+  drawer.open({ attempt_id: 'record-tool' });
+
+  mount
+    .querySelector('.sv__tool')
+    ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+  const output = mount.querySelector('.sv__tool-expand')?.textContent;
+  expect(output).toContain('본문');
+  expect(output).not.toContain('@workflow-result');
+});

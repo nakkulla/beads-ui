@@ -6,10 +6,12 @@ import { describe, expect, test } from 'vitest';
 import {
   buildAttemptFacts,
   buildScriptCalls,
+  conversationResultFormat,
   extractWorkerPitfalls,
   resolveDotfilesRoot,
   resolveReviewerPreset,
   resolveSelectorInputs,
+  resultPublisherPath,
   shellQuote,
   workflowReferencePath,
   workflowScriptDir
@@ -1059,5 +1061,48 @@ describe('worker/attempt-facts collection (spec D1)', () => {
     });
 
     expect(facts.reviewer_preset).toBeNull();
+  });
+});
+
+test('resolves the Antigravity publisher in its installed workflow skill', () => {
+  const publisher = resultPublisherPath('agy', HOME);
+
+  expect(publisher).toBe(
+    path.join(
+      HOME,
+      '.gemini',
+      'config',
+      'skills',
+      'workflow',
+      'scripts',
+      'workflow-result.py'
+    )
+  );
+});
+
+test('negotiates version 1 from an Antigravity-only installation', async ({
+  onTestFinished
+}) => {
+  const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-publisher-'));
+  onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+  const scripts = path.join(home_dir, '.gemini/config/skills/workflow/scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(
+    path.join(scripts, 'workflow-result.py'),
+    `import sys
+assert sys.argv[1:] == ["--capabilities"]
+print('{"result_record_versions":[1]}')`
+  );
+
+  const format = await conversationResultFormat({
+    runner: 'agy',
+    row: 'UI-one',
+    home_dir,
+    getConfig: () => ({})
+  });
+
+  expect(format).toEqual({
+    result_record_version: 1,
+    result_record_row: 'UI-one'
   });
 });

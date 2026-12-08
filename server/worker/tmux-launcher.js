@@ -6,6 +6,7 @@
  * multiplexer, so nothing here names one. beads-ui retains conversation
  * arguments, placement policy, bridge observation and reconciliation controls.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +24,7 @@ import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
 import { runtimeCatalog } from './runner/index.js';
+import { workspaceStateDir } from './state-paths.js';
 
 const default_log = debug('worker:tmux-launcher');
 
@@ -186,7 +188,7 @@ const EXIT_WAIT_S = 10;
  *
  * @typedef {{ session: 'launched', placement: LaunchPlacement, tmux_session: string, tmux_window: string, pane_id: string, mux: string, codex_project_untrusted?: boolean }
  *   | { session: 'already_running', placement?: LaunchPlacement, tmux_session?: string, tmux_window?: string, pane_id?: string, mux?: string }
- *   | { session: 'not_launched', reason: string }} LaunchOutcome
+ *   | { session: 'not_launched', reason: string, opening_uncertain?: boolean }} LaunchOutcome
  */
 
 /**
@@ -240,6 +242,7 @@ const EXIT_WAIT_S = 10;
  * @property {boolean} [conversation_flags] - Default true; `false` launches
  * without the conversation settings' model/effort flags, for a resume whose
  * session keeps its own.
+ * @property {() => ((outcome?: LaunchOutcome) => void)|undefined} [beforeOpen]
  * @property {Record<string, string>} [env] - Extra variables the window
  * starts with, passed as `session-hub open --env K=V` (UI-lbm5 §4.3). A
  * `CODEX_HOME` here is also the home the codex project trust is written to.
@@ -248,6 +251,107 @@ const EXIT_WAIT_S = 10;
  * --share-history --`): the wrapper starts the runner, so its args are
  * followed directly by the runner's own arguments without its executable.
  */
+
+const active_conversation_openings = new Set();
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ */
+function conversationOpeningFile(workspace, key) {
+  const id = createHash('sha256').update(key).digest('hex');
+  return path.join(
+    workspaceStateDir(workspace),
+    'conversation-openings',
+    id + '.json'
+  );
+}
+
+/**
+ * @param {string} workspace
+ * @param {Record<string, unknown>} record
+ * @param {number|null} version
+ * @returns {((outcome?: LaunchOutcome) => void)|undefined}
+ */
+export function reserveConversationOpening(workspace, record, version) {
+  const key = `${record.bead_id}:${record.kind}`;
+  if (version !== 1) {
+    clearConversationOpening(workspace, key);
+    return undefined;
+  }
+  const file = conversationOpeningFile(workspace, key);
+  const temporary = file + '.' + randomUUID();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(record), {
+      mode: 0o600,
+      flag: 'wx'
+    });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+  active_conversation_openings.add(file);
+  return (outcome) => {
+    try {
+      if (
+        outcome?.session === 'already_running' ||
+        (outcome?.session === 'not_launched' &&
+          !uncertainConversationOpening(outcome))
+      ) {
+        clearConversationOpening(workspace, key);
+      }
+    } finally {
+      active_conversation_openings.delete(file);
+    }
+  };
+}
+
+/** @param {string} reason */
+function uncertainOpenRefusal(reason) {
+  return /timeout|timed_out|session_hub_(unavailable|invalid_response)/.test(
+    reason
+  );
+}
+
+/** @param {LaunchOutcome} outcome */
+export function uncertainConversationOpening(outcome) {
+  return (
+    outcome.session === 'not_launched' &&
+    (outcome.opening_uncertain ??
+      (outcome.reason === 'open_unconfirmed' ||
+        uncertainOpenRefusal(outcome.reason)))
+  );
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ * @returns {Record<string, any>|'pending'|null}
+ */
+export function recoverConversationOpening(workspace, key) {
+  const file = conversationOpeningFile(workspace, key);
+  if (active_conversation_openings.has(file)) {
+    return 'pending';
+  }
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+      return null;
+    }
+    return 'pending';
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ */
+export function clearConversationOpening(workspace, key) {
+  fs.rmSync(conversationOpeningFile(workspace, key), { force: true });
+}
 
 /**
  * Quote one value for the shell line a window command is shown as. Everything
@@ -1040,7 +1144,26 @@ export function createTmuxLauncher(deps = {}) {
     }
     in_flight.add(reservation);
     try {
-      return await launchLocked(input);
+      /** @type {((outcome?: LaunchOutcome) => void)|undefined} */
+      let release_opening;
+      /** @type {LaunchOutcome|undefined} */
+      let outcome;
+      try {
+        outcome = await launchLocked(input, () => {
+          release_opening = input.beforeOpen?.();
+        });
+        return outcome;
+      } finally {
+        try {
+          release_opening?.(outcome);
+        } catch (error) {
+          log(
+            'conversation opening cleanup failed for %s: %o',
+            input.key,
+            error
+          );
+        }
+      }
     } finally {
       in_flight.delete(reservation);
     }
@@ -1050,9 +1173,10 @@ export function createTmuxLauncher(deps = {}) {
    * The launch itself, run under the reservation above.
    *
    * @param {LaunchInput} input
+   * @param {() => void} beforeOpen
    * @returns {Promise<LaunchOutcome>}
    */
-  async function launchLocked(input) {
+  async function launchLocked(input, beforeOpen) {
     const found = await focusRunning(input);
     if (!found.ok) {
       return {
@@ -1155,6 +1279,12 @@ export function createTmuxLauncher(deps = {}) {
         input.attempt_id
       ];
     }
+    try {
+      beforeOpen();
+    } catch (err) {
+      log('conversation opening reservation failed for %s: %o', input.key, err);
+      return { session: 'not_launched', reason: 'reservation_failed' };
+    }
     const opened = await hubChecked([
       'open',
       '--cwd',
@@ -1175,11 +1305,7 @@ export function createTmuxLauncher(deps = {}) {
       ...argv
     ]);
     if (!opened.ok) {
-      const uncertain =
-        input.attempt_id &&
-        /timeout|timed_out|session_hub_(unavailable|invalid_response)/.test(
-          opened.error
-        );
+      const uncertain = input.attempt_id && uncertainOpenRefusal(opened.error);
       if (input.attempt_dir && input.attempt_id && !uncertain) {
         fs.rmSync(path.join(input.attempt_dir, 'command.json'), {
           force: true
@@ -1215,7 +1341,10 @@ export function createTmuxLauncher(deps = {}) {
     if (!confirmed.ok) {
       return {
         session: 'not_launched',
-        reason: input.attempt_id ? 'open_unconfirmed' : confirmed.error
+        reason: input.attempt_id ? 'open_unconfirmed' : confirmed.error,
+        ...(!input.attempt_id
+          ? { opening_uncertain: value.status === 'launched' }
+          : {})
       };
     }
     if (confirmed.value.alive === 'dead') {
@@ -1227,7 +1356,10 @@ export function createTmuxLauncher(deps = {}) {
     if (confirmed.value.alive !== 'alive') {
       return {
         session: 'not_launched',
-        reason: input.attempt_id ? 'open_unconfirmed' : 'mux_unavailable'
+        reason: input.attempt_id ? 'open_unconfirmed' : 'mux_unavailable',
+        ...(!input.attempt_id
+          ? { opening_uncertain: value.status === 'launched' }
+          : {})
       };
     }
     /** @type {LaunchPlacement} */

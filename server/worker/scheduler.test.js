@@ -1344,6 +1344,56 @@ beforeEach(() => {
   process.env.XDG_STATE_HOME = tmp_state;
 });
 
+/**
+ * @param {{location: {locality: string, file: string, last_event_at: number}}} transcript
+ * @param {Record<string, unknown>[]} entries
+ * @param {number} [mtime]
+ */
+function writeResultTranscript(transcript, entries, mtime = 950) {
+  const file = path.join(tmp_state, 'conversation-result.jsonl');
+  fs.writeFileSync(
+    file,
+    entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n'
+  );
+  transcript.location = { locality: 'local', file, last_event_at: mtime };
+}
+
+/**
+ * @param {string} text
+ * @param {string} [turn]
+ * @param {string} [session]
+ */
+function claudeResultTurn(text, turn = 'turn-A', session = 'fork-session') {
+  return [
+    { type: 'user', promptId: turn, sessionId: session },
+    {
+      type: 'assistant',
+      sessionId: session,
+      timestamp: new Date(900).toISOString(),
+      message: {
+        role: 'assistant',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text }]
+      }
+    }
+  ];
+}
+
+/** @param {Record<string, unknown>} [patch] */
+function resultWire(patch = {}) {
+  return (
+    '@workflow-result ' +
+    JSON.stringify({
+      v: 1,
+      kind: 'takeover',
+      target: 'F-one',
+      session: 'fork-session',
+      turn: 'turn-A',
+      ...patch
+    })
+  );
+}
+
 describe('scheduler execution profile recording', () => {
   test.each([
     [
@@ -4977,6 +5027,62 @@ describe('same-session conversation return (UI-nuwy)', () => {
   const PARK_VALUE = 'impl_review_conflict:design';
   const STALE_VALUE = 'plan_approval_stale:revise';
 
+  test('stores the complete diagnosis after a recorded hold', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    env.store.updateAttempt(WS, {
+      attempt_id: prior.attempt_id,
+      patch: {
+        cause_detail: {
+          ...prior.cause_detail,
+          tool_failure: {
+            attempt_id: prior.attempt_id,
+            record: 1
+          }
+        }
+      }
+    });
+    openConversation(env, prior, {
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        result_record_version: 1,
+        result_record_row: 'UI-one'
+      }
+    });
+    const diagnosis = {
+      attempt: prior.attempt_id,
+      record: 1,
+      repo: WS,
+      file: 'src/guard.js',
+      symbol: 'checkDependency',
+      action: 'bd dep add',
+      signal: 'guard invariant failed',
+      reason: '반복 진단 '.repeat(100)
+    };
+    const wire = resultWire({
+      kind: 'hold',
+      target: 'UI-one',
+      session: 'session-original'
+    });
+    writeResultTranscript(
+      env.transcript,
+      claudeResultTurn(
+        `수리 보류 · 진단 기록\n${wire}\n${JSON.stringify(diagnosis)}`,
+        'turn-A',
+        'session-original'
+      )
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(
+      env.store.snapshot(WS).attempts[prior.attempt_id].cause_detail
+        ?.repair_diagnosis
+    ).toEqual({ ...diagnosis, at: 900 });
+  });
+
   test('accepts a fix wait only from a no-progress stop conversation', async () => {
     const env = conversationEnv();
     const prior = await stopForConversation(env);
@@ -5395,7 +5501,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
   }
 
   /**
-   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any }} [options]
+   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -5474,7 +5580,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       resolveSessionFile: () => transcript.location,
       ...{
         interactiveLauncher: launcher,
-        readLastAssistantMessage: reader,
+        readLastAssistantMessage: options.transcript_reader ?? reader,
         toolRepairIO: options.toolRepairIO
       }
     });
@@ -7034,7 +7140,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
    * extra snapshot material layered on), one `resolve` pane, a transcript the
    * test moves, and the three Worker exits as spies.
    *
-   * @param {{ patch?: () => Record<string, any>, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any }} [options]
+   * @param {{ patch?: () => Record<string, any>, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function failureEnv(options = {}) {
     let at = 1000;
@@ -7099,6 +7205,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       attemptFailed: vi.fn(),
       prWaitEntered: vi.fn(),
       conversationTakeover: vi.fn(),
+      conversationConfirm: vi.fn(),
       conversationResumed: vi.fn(),
       ...(options.needsHuman ? { needsHuman: options.needsHuman } : {})
     };
@@ -7113,7 +7220,8 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       resolveSessionFile: () => transcript.location,
       ...{
         interactiveLauncher: launcher,
-        readLastAssistantMessage: () => message.current,
+        readLastAssistantMessage:
+          options.transcript_reader ?? (() => message.current),
         conversationExits: exits,
         ...(options.failureConversation
           ? { failureConversation: options.failureConversation }
@@ -9645,6 +9753,417 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     expect(env.exits.retryCleanup).not.toHaveBeenCalled();
     expect(env.real.snapshot(WS).cleanup_failed[BEAD]).toBeDefined();
     expect(record(env)).toBeUndefined();
+  });
+
+  test('waits for a final record and then confirms the same turn', async ({
+    onTestFinished
+  }) => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'scheduler-result-')
+    );
+    onTestFinished(() =>
+      fs.rmSync(directory, { recursive: true, force: true })
+    );
+    const file = path.join(directory, 'session.jsonl');
+    openFailureConversation(env, {
+      conversation: {
+        stop: '실패',
+        result_record_version: 1,
+        result_record_row: 'F-one'
+      }
+    });
+    const update = (/** @type {string} */ reason, /** @type {number} */ at) => {
+      const text =
+        '수정 대기 · 사용자 결정\n@workflow-result ' +
+        JSON.stringify({
+          v: 1,
+          kind: 'handoff',
+          target: 'F-one',
+          session: 'fork-session',
+          turn: 'turn-A'
+        });
+      fs.writeFileSync(
+        file,
+        [
+          { type: 'user', promptId: 'turn-A' },
+          {
+            type: 'assistant',
+            sessionId: 'fork-session',
+            timestamp: new Date(900).toISOString(),
+            message: { stop_reason: reason, content: [{ type: 'text', text }] }
+          }
+        ]
+          .map((row) => JSON.stringify(row))
+          .join('\n')
+      );
+      env.transcript.location = { locality: 'local', file, last_event_at: at };
+    };
+
+    update('tool_use', 950);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+
+    update('end_turn', 960);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.timeline.append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: '대화 결과 · 수정 대기 · 사용자 결정'
+      })
+    );
+  });
+
+  test('defers a handwritten result once while waiting for a new turn', async ({
+    onTestFinished
+  }) => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'scheduler-defer-')
+    );
+    onTestFinished(() =>
+      fs.rmSync(directory, { recursive: true, force: true })
+    );
+    const file = path.join(directory, 'session.jsonl');
+    openFailureConversation(env, {
+      conversation: {
+        stop: '실패',
+        result_record_version: 1,
+        result_record_row: BEAD
+      }
+    });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'fork-session',
+        timestamp: new Date(900).toISOString(),
+        message: {
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '인계 · 사용자 결정' }]
+        }
+      })
+    );
+    env.transcript.location = { locality: 'local', file, last_event_at: 950 };
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    env.transcript.location.last_event_at = 960;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sentence: '대화 결과 보류 · 기록 줄 없음'
+      })
+    );
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  const FORMAT = { result_record_version: 1, result_record_row: 'F-one' };
+
+  /** @param {ReturnType<typeof failureEnv>} env */
+  function openRecordedFailure(env) {
+    openFailureConversation(env, { conversation: { stop: '실패', ...FORMAT } });
+  }
+
+  /**
+   * @param {ReturnType<typeof failureEnv>} env
+   * @returns {string[]} summaries of result timeline rows only
+   */
+  function resultRows(env) {
+    return env.timeline.append.mock.calls
+      .map(([entry]) => String(entry?.summary ?? ''))
+      .filter((summary) => summary.startsWith('대화 결과'));
+  }
+
+  test('hands a recorded takeover to the open conversation', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const line = '사용자 선택 · 직접 처리';
+    writeResultTranscript(
+      env.transcript,
+      claudeResultTurn(line + '\n' + resultWire())
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation).toMatchObject({
+      result: { kind: 'takeover', line },
+      handback_allowed: true
+    });
+    expect(env.notify.conversationTakeover).toHaveBeenCalledOnce();
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    expect(env.timeline.append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: '대화 결과 · ' + line
+      })
+    );
+  });
+
+  test('closes a recorded hold while preserving the failed row', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const line = '사용자 선택 · 다음에 처리';
+    writeResultTranscript(
+      env.transcript,
+      claudeResultTurn(line + '\n' + resultWire({ kind: 'hold' }))
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation?.result).toMatchObject({
+      kind: 'hold',
+      line
+    });
+    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+    expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+    expect(env.real.snapshot(WS).cleanup_failed[BEAD]).toBeDefined();
+    expect(env.timeline.append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: '대화 결과 · ' + line
+      })
+    );
+  });
+
+  test('keeps an ordinary recorded-format reply quiet', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    writeResultTranscript(
+      env.transcript,
+      claudeResultTurn('어떤 방법으로 진행할까요?')
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation?.result).toBeNull();
+    expect(resultRows(env)).toEqual([]);
+    expect(env.notify.conversationConfirm).not.toHaveBeenCalled();
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    {
+      record: resultWire({ session: 'elsewhere' }),
+      reason: '기록의 세션이 이 대화의 세션과 다름'
+    },
+    {
+      record: resultWire({ turn: 'elsewhere' }),
+      reason: '기록의 턴이 이 답의 턴과 다름'
+    },
+    {
+      record: resultWire({ target: 'F-other' }),
+      reason: '기록의 행이 이 대화의 행과 다름'
+    },
+    { record: resultWire() + '\n' + resultWire(), reason: '두 번째 결과 기록' },
+    { record: '@workflow-result {', reason: '기록 형식 오류' }
+  ])('defers $reason once per transcript event', async (scenario) => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const entries = claudeResultTurn(
+      '수정 대기 · UI-fix — job defect\n' + scenario.record
+    );
+    writeResultTranscript(env.transcript, entries);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    writeResultTranscript(env.transcript, entries, 960);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    const summary = '대화 결과 보류 · ' + scenario.reason;
+    expect(resultRows(env)).toEqual([summary]);
+    expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ sentence: summary })
+    );
+    expect(env.real.snapshot(WS).fix_waits[BEAD]).toBeUndefined();
+    expect(record(env)?.conversation?.result).toBeNull();
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test('confirms the next turn after deferring a mismatched record', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const first = claudeResultTurn(
+      '결정 · 잘못된 턴\n' + resultWire({ turn: 'wrong' })
+    );
+    writeResultTranscript(env.transcript, first);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    const line = '결정 · 새 턴의 승인';
+    writeResultTranscript(
+      env.transcript,
+      [
+        ...first,
+        ...claudeResultTurn(
+          line + '\n' + resultWire({ turn: 'turn-B', kind: 'hold' }),
+          'turn-B'
+        )
+      ],
+      960
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation?.result).toMatchObject({
+      kind: 'hold',
+      line
+    });
+    expect(env.notify.conversationConfirm).toHaveBeenCalledOnce();
+    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+  });
+
+  test('delegates an unmarked fix wait to the existing handler', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    writeResultTranscript(
+      env.transcript,
+      claudeResultTurn('수정 대기 · UI-fix — job defect')
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.real.snapshot(WS).fix_waits[BEAD]).toMatchObject({
+      bead_id: 'UI-fix',
+      state: 'waiting'
+    });
+  });
+
+  test('delegates an unmarked automatic proceed to the existing handler', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const line = '자동 진행 · 정리 배포 재실행 — 되돌리기: 이전 커밋 재배포';
+    writeResultTranscript(env.transcript, claudeResultTurn(line));
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.timeline.append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: '자동 진행 거절 · opened_failure_missing'
+      })
+    );
+  });
+
+  test('settles only a completed Codex final answer after commentary', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    env.pane.agent_runtime = 'codex';
+    openFailureConversation(env, {
+      provider: 'codex',
+      conversation: { stop: '실패', ...FORMAT }
+    });
+    const line = '결정 · 기록 확정';
+    const text = line + '\n' + resultWire({ kind: 'handoff' });
+    const event = (/** @type {string} */ type) => ({
+      type: 'event_msg',
+      payload: { type, turn_id: 'turn-A' }
+    });
+    const message = (/** @type {string} */ phase) => ({
+      type: 'response_item',
+      timestamp: new Date(900).toISOString(),
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        phase,
+        content: [{ type: 'output_text', text }]
+      }
+    });
+    const interim = [
+      { type: 'session_meta', payload: { id: 'fork-session' } },
+      event('task_started'),
+      message('commentary')
+    ];
+    writeResultTranscript(env.transcript, interim);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
+    expect(resultRows(env)).toEqual([]);
+
+    writeResultTranscript(
+      env.transcript,
+      [...interim, message('final_answer')],
+      960
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
+    writeResultTranscript(
+      env.transcript,
+      [...interim, message('final_answer'), event('task_complete')],
+      970
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation?.result).toMatchObject({
+      kind: 'handoff',
+      line
+    });
+    expect(env.launcher.killWindow).toHaveBeenCalledOnce();
+  });
+
+  test('detects conflicting records with the same timestamp and displayed text', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const line = '결정 · 동일한 표시';
+    const first = claudeResultTurn(line + '\n' + resultWire());
+    writeResultTranscript(env.transcript, first);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    const second = claudeResultTurn(
+      line + '\n' + resultWire({ kind: 'handoff' })
+    );
+    writeResultTranscript(env.transcript, [...first, second[1]], 960);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)?.conversation?.result).toMatchObject({
+      kind: 'takeover',
+      line
+    });
+    expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sentence: '대화 결과 보류 · 앞선 결과 기록과 충돌'
+      })
+    );
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test('reuses an observed takeover without notifying again', async () => {
+    const reader = vi.fn(readLastAssistantMessage);
+    const env = failureEnv({ transcript_reader: reader });
+    openRecordedFailure(env);
+    const entries = claudeResultTurn('결정 · 직접 처리\n' + resultWire());
+    writeResultTranscript(env.transcript, entries);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    writeResultTranscript(env.transcript, entries, 960);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(
+      reader.mock.results.at(-1)?.value?.result_evidence?.outcome
+    ).toMatchObject({
+      status: 'reused',
+      kind: 'takeover'
+    });
+    expect(env.notify.conversationTakeover).toHaveBeenCalledOnce();
+    expect(env.notify.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test('keeps a processed deferral quiet when the queue is reloaded', async () => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    openRecordedFailure(env);
+    const entries = claudeResultTurn(
+      '결정 · 잘못된 행\n' + resultWire({ target: 'F-other' })
+    );
+    writeResultTranscript(env.transcript, entries);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.notify.conversationConfirm).toHaveBeenCalledOnce();
+    const saved = record(env)?.conversation?.processed_result_identity;
+    const restarted = failureEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+
+    writeResultTranscript(restarted.transcript, entries, 960);
+    await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(saved).toBeTruthy();
+    expect(record(restarted)?.conversation?.processed_result_identity).toBe(
+      saved
+    );
+    expect(restarted.notify.conversationConfirm).not.toHaveBeenCalled();
+    expect(restarted.timeline.append).not.toHaveBeenCalled();
   });
 
   test('settles a pre-contract resolve record by the old rules', async () => {

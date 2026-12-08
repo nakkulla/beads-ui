@@ -446,14 +446,14 @@ describe('session-hub interactive launch', () => {
   );
 
   test.each([
-    ['dead', 'launch_failed:exited'],
-    ['unknown', 'mux_unavailable']
-  ])('keeps hub liveness %s distinct', async (alive, reason) => {
+    ['dead', { reason: 'launch_failed:exited' }],
+    ['unknown', { reason: 'mux_unavailable', opening_uncertain: true }]
+  ])('keeps hub liveness %s distinct', async (alive, expected) => {
     const { launcher } = makeHub({ alive });
 
     const result = await launcher.launch(INPUT);
 
-    expect(result).toEqual({ session: 'not_launched', reason });
+    expect(result).toEqual({ session: 'not_launched', ...expected });
   });
 
   test.each([

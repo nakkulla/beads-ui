@@ -1,0 +1,802 @@
+{
+  "opening_context": {
+    "result_record_version": 1,
+    "guard_versions": [1],
+    "row": "dotfiles-9036c",
+    "session": "session-A",
+    "turn": "turn-1"
+  },
+  "cases": [
+    {
+      "name": "confirmed handoff",
+      "format": "v1",
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "같은 표시 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "같은 표시 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "confirmed takeover",
+      "format": "v1",
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "producer_kind": "takeover",
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "같은 표시 · 결정\n@workflow-result {\"v\":1,\"kind\":\"takeover\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "takeover", "display": "같은 표시 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "confirmed hold",
+      "format": "v1",
+      "open": {"row": "repo-op:e2db57db27bc39f82a8a5653"},
+      "observations": [
+        {
+          "producer_kind": "hold",
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "repo-op:e2db57db27bc39f82a8a5653", "event_id": "event-1",
+            "text": "보류 · 결정\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"repo-op:e2db57db27bc39f82a8a5653\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "hold", "display": "보류 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "literal prefix-like label",
+      "format": "v1",
+      "labels": {"hold": "@workflow-result 계속"},
+      "observations": [
+        {
+          "producer_kind": "hold",
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "@workflow-result 계속 · 결정\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "hold", "display": "@workflow-result 계속 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "other role",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "user", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "not_final_assistant", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "nonfinal assistant",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": false, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "not_final_assistant", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "transcript session differs",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-B", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "session_mismatch", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "transcript turn differs",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-2", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "turn_mismatch", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "transcript row differs",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-05750", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "target_mismatch", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "incomplete transcript with intact record line",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": false,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "truncated", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "record session differs",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-B\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "session_mismatch", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "record turn differs",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-2\"}"
+          },
+          "expected": {"status": "deferred", "reason": "turn_mismatch", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "record names another row",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"repo-op:e2db57db27bc39f82a8a5653\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "target_mismatch", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "unknown kind",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"finish\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "unsupported_kind", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "missing kind",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "missing_kind", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "boolean version",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":true,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "unsupported version",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":2,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "unsupported_version", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "turn must be a string",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":2}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "malformed target",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"repo-op:\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_target", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "truncated first line",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": false,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "deferred", "reason": "truncated", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "record missing from full transcript",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "deferred", "reason": "missing_record", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "record on wrong line",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c\n\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "missing_record", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "second record in same assistant message",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "second_record", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "two JSON objects on one record line",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"} {}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "record must be an object",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "보류 · 결정\n@workflow-result []"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "보류 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "same event observed again, then distinct duplicate",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "워커가 이어감 · 결정"}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "reused", "kind": "handoff", "display": "워커가 이어감 · 결정"}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-2",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "second_record", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "contradictory second event",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "워커가 이어감 · 결정"}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-2",
+            "text": "보류 · 결정\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "deferred", "reason": "conflicting_record", "display": "보류 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "a new turn may confirm a new result",
+      "format": "v1",
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "워커가 이어감 · 결정"}
+        },
+        {
+          "context_update": {"turn": "turn-2"},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-2", "row": "dotfiles-9036c", "event_id": "event-2",
+            "text": "보류 · 결정\n@workflow-result {\"v\":1,\"kind\":\"hold\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-2\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "hold", "display": "보류 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "v1 stays pinned when guard capability changes",
+      "format": "v1",
+      "observations": [
+        {
+          "context_update": {"guard_versions": []},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "워커가 이어감 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 워커가 이어감 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "워커가 이어감 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "워커가 이어감 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 인계 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 이 대화에서 마무리 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "이 대화에서 마무리 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "takeover", "display": "이 대화에서 마무리 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 인수 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인수 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "takeover", "display": "인수 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 나중에 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "나중에 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "hold", "display": "나중에 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy 보류 ·",
+      "format": "legacy",
+      "open": {"result_record_version": null},
+      "labels": {"handoff": "같은 표시", "takeover": "같은 표시"},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "보류 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "hold", "display": "보류 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "board does not advertise v1",
+      "format": "legacy",
+      "open": {"result_record_version": 2},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "guard does not advertise v1",
+      "format": "legacy",
+      "open": {"guard_versions": []},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "row absent at negotiation",
+      "format": "legacy",
+      "open": {"row": null},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": null, "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "legacy stays pinned after upgrade",
+      "format": "legacy",
+      "open": {"guard_versions": []},
+      "observations": [
+        {
+          "context_update": {"guard_versions": [1]},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · dotfiles-9036c"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "separately owned legacy result 수정 대기",
+      "format": "legacy",
+      "open": {"guard_versions": []},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "수정 대기 · dotfiles-9036c"
+          },
+          "expected": {"status": "unhandled", "display": "수정 대기 · dotfiles-9036c"}
+        }
+      ]
+    },
+    {
+      "name": "separately owned legacy result 자동 진행",
+      "format": "legacy",
+      "open": {"guard_versions": []},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "자동 진행 · 재시도 — 되돌리기: 취소"
+          },
+          "expected": {"status": "unhandled", "display": "자동 진행 · 재시도 — 되돌리기: 취소"}
+        }
+      ]
+    },
+  {
+      "name": "수정 대기 confirmed",
+      "format": "v1",
+      "labels": {
+        "handoff": "수정 대기"
+      },
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "수정 대기 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {
+            "status": "confirmed",
+            "display": "수정 대기 · 결정",
+            "kind": "handoff"
+          }
+        }
+      ]
+    },
+    {
+      "name": "수정 대기 invalid_record",
+      "format": "v1",
+      "labels": {
+        "handoff": "수정 대기"
+      },
+      "observations": [
+        {
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "수정 대기 · 결정\n@workflow-result {"
+          },
+          "expected": {
+            "status": "deferred",
+            "display": "수정 대기 · 결정",
+            "reason": "invalid_record"
+          }
+        }
+      ]
+    },
+    {
+      "name": "수정 대기 unhandled",
+      "format": "v1",
+      "labels": {
+        "handoff": "수정 대기"
+      },
+      "observations": [
+        {
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "수정 대기 · 결정"
+          },
+          "expected": {
+            "status": "unhandled",
+            "display": "수정 대기 · 결정"
+          }
+        }
+      ]
+    },
+    {
+      "name": "자동 진행 confirmed",
+      "format": "v1",
+      "labels": {
+        "handoff": "자동 진행"
+      },
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "자동 진행 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\"}"
+          },
+          "expected": {
+            "status": "confirmed",
+            "display": "자동 진행 · 결정",
+            "kind": "handoff"
+          }
+        }
+      ]
+    },
+    {
+      "name": "자동 진행 invalid_record",
+      "format": "v1",
+      "labels": {
+        "handoff": "자동 진행"
+      },
+      "observations": [
+        {
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "자동 진행 · 결정\n@workflow-result {"
+          },
+          "expected": {
+            "status": "deferred",
+            "display": "자동 진행 · 결정",
+            "reason": "invalid_record"
+          }
+        }
+      ]
+    },
+    {
+      "name": "자동 진행 unhandled",
+      "format": "v1",
+      "labels": {
+        "handoff": "자동 진행"
+      },
+      "observations": [
+        {
+          "message": {
+            "role": "assistant",
+            "final": true,
+            "complete": true,
+            "session": "session-A",
+            "turn": "turn-1",
+            "row": "dotfiles-9036c",
+            "event_id": "event-1",
+            "text": "자동 진행 · 결정"
+          },
+          "expected": {
+            "status": "unhandled",
+            "display": "자동 진행 · 결정"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import { conversationLaunchFlags } from '../conversation-settings.js';
 import { CONVERSATION_ENTRY_BLOCK } from './direction-inquiry.js';
@@ -10,6 +18,7 @@ import {
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
 import {
+  LANDING_FAILURE_EXIT_LINE,
   autoProceedBasis,
   autoProceedClosureStop,
   buildFailureEntry,
@@ -225,7 +234,7 @@ const FLAG_CATALOG = {
 };
 
 /**
- * @param {{ resolveSessionAccounts?: import('./session-launch-accounts.js').ResolveSessionAccounts, tmux?: ReturnType<typeof makeHub>, metadata?: any, present?: boolean, readIssue?: any, codex?: boolean, sessionRefFs?: any, resolveRunner?: (runner: string) => string|null, currentRunner?: () => 'claude'|'codex'|'agy'|null, store?: import('./resolve-session.js').ResolveSessionDeps['store'], existsSync?: (file_path: string) => boolean, settings?: Partial<import('../conversation-settings.js').ConversationSettingValues> }} [input]
+ * @param {{ publisherHome?: string, resolveSessionAccounts?: import('./session-launch-accounts.js').ResolveSessionAccounts, tmux?: ReturnType<typeof makeHub>, metadata?: any, present?: boolean, readIssue?: any, codex?: boolean, sessionRefFs?: any, resolveRunner?: (runner: string) => string|null, currentRunner?: () => 'claude'|'codex'|'agy'|null, store?: import('./resolve-session.js').ResolveSessionDeps['store'], existsSync?: (file_path: string) => boolean, settings?: Partial<import('../conversation-settings.js').ConversationSettingValues> }} [input]
  */
 function makeLauncher(input = {}) {
   // Each test states the settings it is about; the default keeps every
@@ -258,7 +267,7 @@ function makeLauncher(input = {}) {
       conversationLaunchFlags(runner, settings, FLAG_CATALOG),
     agyModels: AGY_MODELS,
     sessionRefOptions: {
-      home_dir: HOME,
+      home_dir: input.publisherHome ?? HOME,
       hostname: HOST,
       fs: /** @type {any} */ (
         input.sessionRefFs ??
@@ -1314,6 +1323,8 @@ describe('createResolveSession (UI-jw27 §4)', () => {
       exit_requested_at: null,
       defer_since: null,
       conversation: {
+        result_record_row: BEAD,
+        result_record_version: null,
         stop: '실패 배포 실패 · deploy_script_failure',
         wait_id: null,
         processed_message_at: null,
@@ -2878,4 +2889,84 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       expect(failureSituation(input.failure)).toContain(line);
     });
   });
+});
+
+test.each([false, true])(
+  'pins failure conversation format on repository row %s',
+  async (repo_operation) => {
+    const publisherHome = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'resolve-result-')
+    );
+    onTestFinished(() =>
+      fs.rmSync(publisherHome, { recursive: true, force: true })
+    );
+    vi.stubEnv('XDG_STATE_HOME', publisherHome);
+    const scripts = path.join(
+      publisherHome,
+      '.claude',
+      'skills',
+      'workflow',
+      'scripts'
+    );
+    fs.mkdirSync(scripts, { recursive: true });
+    fs.writeFileSync(
+      path.join(scripts, 'workflow-result.py'),
+      `print('{"result_record_versions":[1]}')`
+    );
+    const recordInteractiveSession = vi.fn();
+    const { resolver, tmux } = makeLauncher({
+      publisherHome,
+      store: { recordInteractiveSession }
+    });
+    const failure = {
+      failure_class: '배포 실패',
+      reason: 'deploy_failed',
+      stage: null,
+      detail: null
+    };
+    const row = repo_operation ? 'repo-op:op-1' : BEAD;
+
+    if (repo_operation) {
+      await resolver.resolveRepoOperation({
+        workspace: REPO,
+        operation_id: 'op-1',
+        failure
+      });
+    } else {
+      await resolver.resolve({ workspace: REPO, bead_id: BEAD, failure });
+    }
+
+    expect(tmux.calls.find((call) => call[0] === 'open')).toEqual(
+      expect.arrayContaining([
+        'WORKFLOW_RESULT_RECORD_VERSION=1',
+        `WORKFLOW_RESULT_ROW=${row}`
+      ])
+    );
+    expect(recordInteractiveSession).toHaveBeenCalledWith(
+      REPO,
+      expect.objectContaining({
+        conversation: expect.objectContaining({
+          result_record_version: 1,
+          result_record_row: row
+        })
+      })
+    );
+  }
+);
+
+test('references a published handoff in the landing failure instruction', () => {
+  const failure = { ...FAILURE, detail: LANDING_FAILURE_EXIT_LINE };
+
+  const entry = buildFailureEntry({
+    runtime: 'claude',
+    failure,
+    worktree: null,
+    checkout: REPO,
+    result_record_version: 1
+  });
+
+  expect(entry).toContain(
+    'handoff를 발행하면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행한다'
+  );
+  expect(entry).not.toContain(LANDING_FAILURE_EXIT_LINE);
 });

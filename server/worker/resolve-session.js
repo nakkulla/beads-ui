@@ -37,6 +37,7 @@ import {
   getConversationSettings
 } from '../conversation-settings.js';
 import { debug } from '../logging.js';
+import { conversationResultFormat } from './attempt-facts.js';
 import {
   CLEANUP_INTERRUPTION_NOTIFY_LABEL,
   PRE_MERGE_HOLD_NOTIFY_LABEL,
@@ -60,6 +61,7 @@ import {
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
+import { resultRecordEnv } from './result-record.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { sessionInquiryIdOf } from './session-inquiry/contract.js';
@@ -72,6 +74,10 @@ import {
   isSafeSessionId,
   qualifyInteractiveForkSource
 } from './session-ref.js';
+import {
+  clearConversationOpening,
+  reserveConversationOpening
+} from './tmux-launcher.js';
 import {
   RESOLVE_PANE_MARKER,
   createTmuxLauncher,
@@ -1091,17 +1097,27 @@ export function failureSituation(failure) {
  * row's worktree (`(없음)` when there is none) and the checkout. The retired
  * beads-ui prompt (`buildResolvePrompt`) said no more than the block does.
  *
- * @param {{ runtime: import('./attempt-facts.js').ConversationRuntime, failure: ResolveFailureContext, worktree: string|null, checkout: string }} input
+ * @param {{ runtime: import('./attempt-facts.js').ConversationRuntime, failure: ResolveFailureContext, worktree: string|null, checkout: string, result_record_version?: number|null, home_dir?: string }} input
  * @returns {string}
  */
 export function buildFailureEntry(input) {
-  const entry = fillConversationEntry({
-    runtime: input.runtime,
-    reason: failureConversationReason(input.failure),
-    situation: failureSituation(input.failure),
-    worktree: input.worktree,
-    checkout: input.checkout
-  });
+  const entry = fillConversationEntry(
+    {
+      runtime: input.runtime,
+      reason: failureConversationReason(input.failure),
+      situation:
+        input.result_record_version === 1
+          ? failureSituation(input.failure).replace(
+              LANDING_FAILURE_EXIT_LINE,
+              'handoff를 발행하면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행한다'
+            )
+          : failureSituation(input.failure),
+      result_record_version: input.result_record_version,
+      worktree: input.worktree,
+      checkout: input.checkout
+    },
+    input.result_record_version === 1 ? input.home_dir : undefined
+  );
   const takeover = input.failure.takeover;
   if (takeover) {
     return `${entry}\n\n${takeoverCleanupRules(takeover)}`;
@@ -1302,7 +1318,7 @@ export function failedDiscardOperation(queue, bead_id) {
  * @property {(runner: string) => string|null} [resolveRunner]
  * @property {(file_path: string) => { mtimeMs: number }} [statFile]
  * @property {() => number} [now]
- * @property {{ recordInteractiveSession: (workspace: string, record: any) => void, recordTimelineEvent?: (workspace: string, input: import('./bead-timeline.js').TimelineAppendInput) => void }} [store]
+ * @property {{ recordInteractiveSession: (workspace: string, record: any) => ({ok: boolean}|void), recordTimelineEvent?: (workspace: string, input: import('./bead-timeline.js').TimelineAppendInput) => void }} [store]
  * @property {(...args: any[]) => void} [log]
  * @property {string} [heartbeatPath]
  * @property {{ home_dir?: string, hostname?: string, fs?: any, now?: () => number }} [sessionRefOptions]
@@ -1445,12 +1461,13 @@ export function createResolveSession(deps) {
    */
   function recordLaunch(workspace, row_key, record) {
     try {
-      const launched_at = deps.now ? deps.now() : Date.now();
+      const launched_at =
+        record.launched_at ?? (deps.now ? deps.now() : Date.now());
       if (!deps.store) {
         log('interactive session store unavailable for %s', row_key);
         return;
       }
-      deps.store.recordInteractiveSession(workspace, {
+      const stored = deps.store.recordInteractiveSession(workspace, {
         bead_id: row_key,
         kind: 'resolve',
         ...record,
@@ -1462,6 +1479,12 @@ export function createResolveSession(deps) {
         exit_requested_at: null,
         defer_since: null
       });
+      if (
+        stored?.ok !== false &&
+        record.conversation?.result_record_version === 1
+      ) {
+        clearConversationOpening(workspace, `${row_key}:resolve`);
+      }
     } catch (err) {
       log('interactive session record failed for %s: %o', row_key, err);
     }
@@ -1670,7 +1693,15 @@ export function createResolveSession(deps) {
             checkout)
           : checkout;
       const row_worktree = path.join(checkout, '.worktrees', input.bead_id);
+      const result_format = await conversationResultFormat({
+        runner,
+        row: input.bead_id,
+        getConfig: deps.getConfig,
+        home_dir: deps.sessionRefOptions?.home_dir
+      });
       const prompt = buildFailureEntry({
+        ...result_format,
+        home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
         failure: input.failure,
         worktree: Object.hasOwn(input.failure, 'worktree')
@@ -1694,13 +1725,49 @@ export function createResolveSession(deps) {
         runner,
         session_id === null
       );
+      const opened_at = deps.now ? deps.now() : Date.now();
+      const launch_record = {
+        provider: runner,
+        session_id: launch_session_id,
+        session_id_source: launch_session_id === null ? null : 'launch',
+        mode: session_id === null ? 'fresh' : 'fork',
+        source,
+        forked_from: session_id,
+        fallback_reason,
+        attempt_id: input.attempt?.attempt_id ?? null,
+        failure_class: input.failure.failure_class,
+        cwd,
+        conversation: {
+          ...newConversation(input.failure, input.verify_hold ?? null),
+          ...result_format
+        }
+      };
       const outcome = await launchWithSessionAccounts(
         accounts,
         runner,
         (options) =>
           launcher.launch({
             ...options,
-            ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
+            ...(review_env || result_format.result_record_version === 1
+              ? {
+                  env: {
+                    ...options.env,
+                    ...review_env,
+                    ...resultRecordEnv(result_format)
+                  }
+                }
+              : {}),
+            beforeOpen: () =>
+              reserveConversationOpening(
+                input.workspace,
+                {
+                  ...launch_record,
+                  bead_id: input.bead_id,
+                  kind: 'resolve',
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: RESOLVE_PANE_MARKER,
             key: input.bead_id,
             tmux_session: tmuxSessionName(),
@@ -1713,24 +1780,14 @@ export function createResolveSession(deps) {
       );
       if (outcome.session === 'launched') {
         recordLaunch(input.workspace, input.bead_id, {
-          provider: runner,
-          session_id: launch_session_id,
-          session_id_source: launch_session_id === null ? null : 'launch',
-          mode: session_id === null ? 'fresh' : 'fork',
-          source,
-          forked_from: session_id,
-          fallback_reason,
-          attempt_id: input.attempt?.attempt_id ?? null,
-          failure_class: input.failure.failure_class,
+          ...launch_record,
+          ...(result_format.result_record_version === 1
+            ? { launched_at: opened_at }
+            : {}),
           tmux_session: outcome.tmux_session,
           tmux_window: outcome.tmux_window,
           pane_id: outcome.pane_id,
           mux: outcome.mux,
-          cwd,
-          conversation: newConversation(
-            input.failure,
-            input.verify_hold ?? null
-          ),
           ...(typeof outcome.codex_project_untrusted === 'boolean'
             ? { codex_project_untrusted: outcome.codex_project_untrusted }
             : {})
@@ -1835,7 +1892,15 @@ export function createResolveSession(deps) {
           session_id: null
         });
       }
+      const result_format = await conversationResultFormat({
+        runner,
+        row: row_key,
+        getConfig: deps.getConfig,
+        home_dir: deps.sessionRefOptions?.home_dir
+      });
       const prompt = buildFailureEntry({
+        ...result_format,
+        home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
         failure: input.failure,
         worktree: null,
@@ -1849,12 +1914,40 @@ export function createResolveSession(deps) {
         runner,
         true
       );
+      const opened_at = deps.now ? deps.now() : Date.now();
+      const launch_record = {
+        provider: runner,
+        session_id: launch_session_id,
+        session_id_source: launch_session_id === null ? null : 'launch',
+        mode: 'fresh',
+        source: 'fresh',
+        forked_from: null,
+        fallback_reason: 'repo_operation',
+        attempt_id: null,
+        failure_class: input.failure.failure_class,
+        cwd: checkout,
+        conversation: { ...newConversation(input.failure), ...result_format }
+      };
       const outcome = await launchWithSessionAccounts(
         accounts,
         runner,
         (options) =>
           launcher.launch({
             ...options,
+            ...(result_format.result_record_version === 1
+              ? { env: { ...options.env, ...resultRecordEnv(result_format) } }
+              : {}),
+            beforeOpen: () =>
+              reserveConversationOpening(
+                input.workspace,
+                {
+                  ...launch_record,
+                  bead_id: row_key,
+                  kind: 'resolve',
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: RESOLVE_PANE_MARKER,
             key: row_key,
             tmux_session: tmuxSessionName(),
@@ -1869,21 +1962,14 @@ export function createResolveSession(deps) {
       );
       if (outcome.session === 'launched') {
         recordLaunch(input.workspace, row_key, {
-          provider: runner,
-          session_id: launch_session_id,
-          session_id_source: launch_session_id === null ? null : 'launch',
-          mode: 'fresh',
-          source: 'fresh',
-          forked_from: null,
-          fallback_reason: 'repo_operation',
-          attempt_id: null,
-          failure_class: input.failure.failure_class,
+          ...launch_record,
+          ...(result_format.result_record_version === 1
+            ? { launched_at: opened_at }
+            : {}),
           tmux_session: outcome.tmux_session,
           tmux_window: outcome.tmux_window,
           pane_id: outcome.pane_id,
           mux: outcome.mux,
-          cwd: checkout,
-          conversation: newConversation(input.failure),
           ...(typeof outcome.codex_project_untrusted === 'boolean'
             ? { codex_project_untrusted: outcome.codex_project_untrusted }
             : {})

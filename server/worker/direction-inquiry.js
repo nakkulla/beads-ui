@@ -39,11 +39,16 @@ import {
   getConversationSettings
 } from '../conversation-settings.js';
 import { debug } from '../logging.js';
+import {
+  conversationResultFormat,
+  resultPublisherPath
+} from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
 import {
   DEFAULT_START_TOLERANCE_MS,
   observeProcessIdentity
 } from './process-controller.js';
+import { resultRecordEnv } from './result-record.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import {
@@ -53,6 +58,10 @@ import {
 import { qualifyAttemptSession } from './session-ref.js';
 import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
+import {
+  clearConversationOpening,
+  reserveConversationOpening
+} from './tmux-launcher.js';
 // The tmux launch primitives are shared with the failure conversation
 // (`resolve-session.js`, UI-jw27 §4). The marker option and the entry block
 // stay this module's; the other two launchers fill the same block.
@@ -221,7 +230,7 @@ export function externalConversationReason(wait_id) {
  * slots are told apart by their line prefix. The three launchers share this
  * one filler (UI-18a5 §3.3).
  *
- * @param {{ runtime: ConversationRuntime, reason: string|null, situation: string|null, worktree: string|null, checkout: string|null }} input
+ * @param {{ runtime: ConversationRuntime, reason: string|null, situation: string|null, worktree: string|null, checkout: string|null, result_record_version?: number|null }} input
  * @param {string} [home_dir]
  * @returns {string}
  */
@@ -249,10 +258,15 @@ export function fillConversationEntry(input, home_dir) {
       .join('|'),
     'g'
   );
-  return CONVERSATION_ENTRY_BLOCK.replace(
-    pattern,
-    (slot) => values.get(slot) ?? slot
-  );
+  const block =
+    input.result_record_version === 1
+      ? CONVERSATION_ENTRY_BLOCK.replace(
+          /워커가 이어감 ·.*\n이 대화에서 마무리 ·.*\n나중에 ·.*/,
+          () =>
+            `python3 "${resultPublisherPath(input.runtime, home_dir)}" <handoff|takeover|hold> "<한 줄>"`
+        )
+      : CONVERSATION_ENTRY_BLOCK;
+  return block.replace(pattern, (slot) => values.get(slot) ?? slot);
 }
 
 /**
@@ -772,35 +786,49 @@ export function createDirectionInquiry(deps) {
           stop
         };
       }
-      const reason = stopConversationReason(stop);
-      const block = fillConversationEntry({
-        runtime: target.runner,
-        reason,
-        situation:
-          [
-            sentence,
-            attempt.cause_detail?.tool_failure
-              ? [
-                  '현재 시도의 도구 실패를 읽기로 진단한다. 정상 권한 거절, 인증·한도, 근거 부족이면 기존 문의로 둔다. 이 대화에서는 수리 Bead나 간선을 쓰지 않는다.',
-                  '기록 ' +
-                    attempt.cause_detail.tool_failure.record +
-                    ' (0부터, ' +
-                    (attempt.log_path || attempt_id) +
-                    ')과 소유 저장소의 코드를 확인한다.',
-                  '코드 결함이면 기존 나중에 결과 줄 아래에 짧은 JSON 한 줄로 진단을 남긴다. attempt=' +
-                    attempt_id +
-                    ', record=기록 번호, repo=등록 저장소 절대 경로, file=상대 경로, symbol=코드 식별자, action=인자를 제외한 도구 동작, signal=오류 출력의 고유 문구, reason=정상 거절과 구별한 원인. 같은 수리가 있으면 existing=그 ID. 전체 400자 이내.'
-                ].join('\n')
-              : '',
-            recovery?.self_repair_exhausted
-              ? `자가 수리: 소진 — ${recovery.self_repair_exhausted}`
-              : ''
-          ]
-            .filter(Boolean)
-            .join('\n') || null,
-        worktree,
-        checkout
+      const result_format = await conversationResultFormat({
+        runner: target.runner,
+        row: bead_id,
+        getConfig: deps.getConfig,
+        home_dir: deps.sessionRefOptions?.home_dir
       });
+      const reason = stopConversationReason(stop);
+      const block = fillConversationEntry(
+        {
+          ...result_format,
+          runtime: target.runner,
+          reason,
+          situation:
+            [
+              sentence,
+              attempt.cause_detail?.tool_failure
+                ? [
+                    '현재 시도의 도구 실패를 읽기로 진단한다. 정상 권한 거절, 인증·한도, 근거 부족이면 기존 문의로 둔다. 이 대화에서는 수리 Bead나 간선을 쓰지 않는다.',
+                    '기록 ' +
+                      attempt.cause_detail.tool_failure.record +
+                      ' (0부터, ' +
+                      (attempt.log_path || attempt_id) +
+                      ')과 소유 저장소의 코드를 확인한다.',
+                    (result_format.result_record_version === 1
+                      ? '코드 결함이면 hold 발행기 출력 아래에 짧은 JSON 한 줄로 진단을 남긴다. attempt='
+                      : '코드 결함이면 기존 나중에 결과 줄 아래에 짧은 JSON 한 줄로 진단을 남긴다. attempt=') +
+                      attempt_id +
+                      ', record=기록 번호, repo=등록 저장소 절대 경로, file=상대 경로, symbol=코드 식별자, action=인자를 제외한 도구 동작, signal=오류 출력의 고유 문구, reason=정상 거절과 구별한 원인. 같은 수리가 있으면 existing=그 ID. 전체 400자 이내.'
+                  ].join('\n')
+                : '',
+              recovery?.self_repair_exhausted
+                ? `자가 수리: 소진 — ${recovery.self_repair_exhausted}`
+                : ''
+            ]
+              .filter(Boolean)
+              .join('\n') || null,
+          worktree,
+          checkout
+        },
+        result_format.result_record_version === 1
+          ? deps.sessionRefOptions?.home_dir
+          : undefined
+      );
       const launch_session_id =
         target.session_id === null && target.runner === 'claude'
           ? randomUUID()
@@ -825,6 +853,31 @@ export function createDirectionInquiry(deps) {
                 ]
               : [block];
       const cwd = worktree_present ? worktree : checkout;
+      const conversation = {
+        ...result_format,
+        stop: reason ?? ABSENT,
+        wait_id: null,
+        processed_message_at: null,
+        message_excerpt: null,
+        result: null,
+        handoff: null,
+        takeover_notified_at: null
+      };
+      const opened_at = deps.now ? deps.now() : Date.now();
+      const launch_record = {
+        bead_id,
+        kind: 'inquiry',
+        provider: target.runner,
+        session_id: target.session_id ?? launch_session_id,
+        session_id_source:
+          (target.session_id ?? launch_session_id) === null ? null : 'launch',
+        mode: target.session_id === null ? 'fresh' : 'resume',
+        source: target.source,
+        fallback_reason: target.fallback_reason,
+        attempt_id: attempt_id || null,
+        cwd,
+        conversation
+      };
       // Both open in the inquiry session; only a click selects the window
       // (UI-1fss §4.4).
       const launched = await launchWithSessionAccounts(
@@ -833,7 +886,24 @@ export function createDirectionInquiry(deps) {
         (options) =>
           launcher.launch({
             ...options,
-            ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
+            ...(review_env || result_format.result_record_version === 1
+              ? {
+                  env: {
+                    ...options.env,
+                    ...review_env,
+                    ...resultRecordEnv(result_format)
+                  }
+                }
+              : {}),
+            beforeOpen: () =>
+              reserveConversationOpening(
+                workspace,
+                {
+                  ...launch_record,
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: PANE_MARKER,
             key: bead_id,
             tmux_session: config.tmux_session,
@@ -847,20 +917,16 @@ export function createDirectionInquiry(deps) {
       if (launched.session === 'launched') {
         let recorded = true;
         try {
-          const launched_at = deps.now ? deps.now() : Date.now();
-          const session_id = target.session_id ?? launch_session_id;
+          const launched_at =
+            result_format.result_record_version === 1
+              ? opened_at
+              : deps.now
+                ? deps.now()
+                : Date.now();
           if (deps.store) {
             const stored = deps.store.recordInteractiveSession(workspace, {
-              bead_id,
-              kind: 'inquiry',
-              provider: target.runner,
-              session_id,
-              session_id_source: session_id === null ? null : 'launch',
-              mode: target.session_id === null ? 'fresh' : 'resume',
-              source: target.source,
+              ...launch_record,
               forked_from: null,
-              fallback_reason: target.fallback_reason,
-              attempt_id: attempt_id || null,
               failure_class: null,
               tmux_session: launched.tmux_session,
               tmux_window: launched.tmux_window,
@@ -876,18 +942,12 @@ export function createDirectionInquiry(deps) {
               defer_since: null,
               ...(typeof launched.codex_project_untrusted === 'boolean'
                 ? { codex_project_untrusted: launched.codex_project_untrusted }
-                : {}),
-              conversation: {
-                stop: reason ?? ABSENT,
-                wait_id: null,
-                processed_message_at: null,
-                message_excerpt: null,
-                result: null,
-                handoff: null,
-                takeover_notified_at: null
-              }
+                : {})
             });
             recorded = stored?.ok !== false;
+            if (recorded && result_format.result_record_version === 1) {
+              clearConversationOpening(workspace, `${bead_id}:inquiry`);
+            }
           } else {
             log('interactive session store unavailable for %s', bead_id);
           }

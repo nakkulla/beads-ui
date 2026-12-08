@@ -530,6 +530,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   characters; `at` is epoch ms or `null`), and `last_message_read_at` (the
   transcript mtime the last read saw). An older server omits all four; a missing
   field renders nothing.
+- A Worker conversation pins `conversation.result_record_version` and
+  `conversation.result_record_row` when it opens. Version `1` requires a record
+  on the second line of the completed assistant answer. The server compares the
+  record with the conversation's session, transcript turn, and row. Missing or
+  null versions use the legacy result prefixes. The last message excerpt and
+  transcript drawer hide the record line.
+
 - The `worker-resolve-in-session` response includes `source` identifying the
   fork origin: `attempt`, `session_ref`, or `fresh` (`null` when the launch
   response has no source). `mode` and `fallback_reason` retain their existing

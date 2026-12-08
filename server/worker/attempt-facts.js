@@ -21,6 +21,8 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { catalogModelId } from '../../app/utils/execution-defaults.js';
+import { runShell } from '../bd.js';
+import { negotiatedResultFormat } from './result-record.js';
 
 /**
  * @typedef {(args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} FactsGitRunner
@@ -92,16 +94,19 @@ export const ABSENT_VALUE = '없음';
 
 /**
  * Absolute path of the installed `workflow` skill for one runner. Both
- * runtimes install the same skill from the same dotfiles checkout, so the
- * Codex runner reads its own `~/.codex/skills/workflow` (UI-wi12) instead of
- * depending on a Claude install that a Codex-only host does not have.
+ * runtimes and Antigravity install the same skill under their own directories.
  *
  * @param {string} home_dir
- * @param {string} [runner] - `claude` (default) or `codex`.
+ * @param {string} [runner] - `claude` (default), `codex` or `agy`.
  * @returns {string}
  */
 export function workflowSkillRoot(home_dir, runner) {
-  const runtime_dir = runner === 'codex' ? '.codex' : '.claude';
+  const runtime_dir =
+    runner === 'agy'
+      ? path.join('.gemini', 'config')
+      : runner === 'codex'
+        ? '.codex'
+        : '.claude';
   return path.join(home_dir, runtime_dir, 'skills', 'workflow');
 }
 
@@ -122,7 +127,7 @@ export function workflowReferencePath(
   const roots = {
     claude: workflowSkillRoot(home_dir, 'claude'),
     codex: workflowSkillRoot(home_dir, 'codex'),
-    agy: path.join(home_dir, '.gemini', 'config', 'skills', 'workflow')
+    agy: workflowSkillRoot(home_dir, 'agy')
   };
   const reference = path.join('references', file_name);
   for (const root of new Set([roots[runtime], ...Object.values(roots)])) {
@@ -138,11 +143,55 @@ export function workflowReferencePath(
  * Absolute path of the installed `workflow` skill's script directory.
  *
  * @param {string} home_dir
- * @param {string} [runner] - `claude` (default) or `codex`.
+ * @param {string} [runner] - `claude` (default), `codex` or `agy`.
  * @returns {string}
  */
 export function workflowScriptDir(home_dir, runner) {
   return path.join(workflowSkillRoot(home_dir, runner), 'scripts');
+}
+
+/** @param {ConversationRuntime} runner
+ * @param {string} [home_dir]
+ */
+export function resultPublisherPath(runner, home_dir = os.homedir()) {
+  return path.join(workflowScriptDir(home_dir, runner), 'workflow-result.py');
+}
+
+/**
+ * @param {{runner: ConversationRuntime, row: string, getConfig: () => {worker_result_record?: boolean}, home_dir?: string}} input
+ * @returns {Promise<import('./result-record.js').ResultFormat>}
+ */
+export async function conversationResultFormat(input) {
+  const legacy = { result_record_version: null, result_record_row: input.row };
+  try {
+    if (input.getConfig().worker_result_record === false) {
+      return legacy;
+    }
+    const publisher = resultPublisherPath(input.runner, input.home_dir);
+    if (!nodeFs.existsSync(publisher)) {
+      return legacy;
+    }
+    const result = await runShell('python3', [publisher, '--capabilities'], {
+      timeout_ms: 1500
+    });
+    if (result.code === 0) {
+      const versions = JSON.parse(result.stdout)?.result_record_versions;
+      if (
+        Array.isArray(versions) &&
+        versions.every(Number.isInteger) &&
+        negotiatedResultFormat({
+          result_record_version: 1,
+          guard_versions: versions,
+          row: input.row
+        }) === 'v1'
+      ) {
+        return { ...legacy, result_record_version: 1 };
+      }
+    }
+  } catch {
+    return legacy;
+  }
+  return legacy;
 }
 
 /**
