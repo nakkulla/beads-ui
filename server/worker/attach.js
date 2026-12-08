@@ -4790,6 +4790,7 @@ export function __resetWorkerAttachmentsForTest() {
     att.runtime?.session_account_resolvers?.delete(workspace);
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
+    att.discardCoordinator?.stop?.();
     try {
       att.prPoller?.stop();
     } catch {

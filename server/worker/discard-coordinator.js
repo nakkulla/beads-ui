@@ -16,6 +16,7 @@ import {
   foreignTargetFromMetadata,
   parsePrUrlStrict
 } from './foreign-target.js';
+import { hubWindowPending } from './hub-attempt.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { resolvePrRef } from './pr-poller.js';
 import { archiveDiscardSource } from './recovery-archive.js';
@@ -24,6 +25,19 @@ import { staleResidueIntact } from './stale-work.js';
 import { discardRevertWorktreeDir } from './state-paths.js';
 
 const default_log = debug('worker:discard');
+const HUB_CLOSE_WAIT_MS = 60_000;
+const HUB_CLOSE_POLL_MS = 5_000;
+
+/**
+ * @param {number} started_at
+ */
+function startHubCloseWait(started_at) {
+  return {
+    started_at,
+    deadline_at: started_at + HUB_CLOSE_WAIT_MS,
+    stage: null
+  };
+}
 
 const DISCARDABLE_ATTEMPT_STATUSES = new Set([
   'running',
@@ -45,12 +59,15 @@ const DISCARDABLE_ATTEMPT_STATUSES = new Set([
 ]);
 
 /**
- * @param {{ workspace: string, repo: string, store: any, gh: any, bd: any, worktree: any, gitRun: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>, scheduler: any, archive: any, processController: any, sessionLog: any, revertBuilder?: any, verifyRevert?: (input: any) => Promise<any>, rollbackBaseSync?: (refs: any) => Promise<any>, rollbackVerify?: (bead_id: string, base_sha: string) => Promise<any>, external?: { get: (workspace: string, bead_id: string) => any }, actionInFlight?: (bead_id: string) => boolean, makeOperationId?: () => string, now?: () => number, notifyChanged?: (workspace: string) => void, notify?: { needsHuman: (input: any) => Promise<void> }|null, failureConversation?: { launchForBead: (input: { workspace: string, repo: string|null, bead_id: string }) => Promise<any> }|null, log?: (...args: any[]) => void }} deps
- * @param {{ resolveBase?: (options?: { force?: boolean }) => Promise<{ ok: boolean, base?: string|null, base_oid?: string|null, step?: string }> }} [options]
+ * @param {{ workspace: string, repo: string, store: any, gh: any, bd: any, worktree: any, gitRun: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>, scheduler: any, archive: any, processController: any, sessionLog: any, revertBuilder?: any, verifyRevert?: (input: any) => Promise<any>, rollbackBaseSync?: (refs: any) => Promise<any>, rollbackVerify?: (bead_id: string, base_sha: string) => Promise<any>, external?: { get: (workspace: string, bead_id: string) => any }, actionInFlight?: (bead_id: string) => boolean, makeOperationId?: () => string, now?: () => number, setTimer?: (callback: () => void, delay_ms: number) => ReturnType<typeof setTimeout>, clearTimer?: (timer: ReturnType<typeof setTimeout>) => void, notifyChanged?: (workspace: string) => void, notify?: { needsHuman: (input: any) => Promise<void> }|null, failureConversation?: { launchForBead: (input: { workspace: string, repo: string|null, bead_id: string }) => Promise<any> }|null, log?: (...args: any[]) => void }} deps
+ * @param {{ hubClosePollMs?: number, resolveBase?: (options?: { force?: boolean }) => Promise<{ ok: boolean, base?: string|null, base_oid?: string|null, step?: string }> }} [options]
  */
 export function createDiscardCoordinator(deps, options = {}) {
   const resolve_base = options.resolveBase;
   const now = deps.now || (() => Date.now());
+  const setTimer = deps.setTimer || setTimeout;
+  const clearTimer = deps.clearTimer || clearTimeout;
+  const hub_close_poll_ms = options.hubClosePollMs ?? HUB_CLOSE_POLL_MS;
   const makeOperationId =
     deps.makeOperationId ||
     (() => `discard-${now()}-${Math.random().toString(16).slice(2, 10)}`);
@@ -66,6 +83,9 @@ export function createDiscardCoordinator(deps, options = {}) {
     deps.revertBuilder || createRevertBuilder({ gitRun: deps.gitRun });
   /** @type {Map<string, Promise<any>>} */
   const driving = new Map();
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const hub_close_timers = new Map();
+  let stopped = false;
 
   /**
    * The scheduler's session ownership refusal for one Bead (UI-68r5 §3.4),
@@ -194,6 +214,64 @@ export function createDiscardCoordinator(deps, options = {}) {
     }
     notifyChanged(deps.workspace);
     return result.queue.discard_operations[operation.operation_id];
+  }
+
+  /**
+   * @param {string} operation_id
+   */
+  function clearHubCloseTimer(operation_id) {
+    const timer = hub_close_timers.get(operation_id);
+    if (timer !== undefined) {
+      clearTimer(timer);
+      hub_close_timers.delete(operation_id);
+    }
+  }
+
+  function stop() {
+    stopped = true;
+    for (const operation_id of hub_close_timers.keys()) {
+      clearHubCloseTimer(operation_id);
+    }
+  }
+
+  /**
+   * @param {any} operation
+   * @param {'runner_stopping'|'window_closing'} stage
+   * @param {number} started_at
+   */
+  function waitForHubClose(operation, stage, started_at) {
+    const { operation_id, phase } = operation;
+    const saved_wait = operation.receipts?.hub_close_wait;
+    const wait = { ...(saved_wait ?? startHubCloseWait(started_at)), stage };
+    const observed_at = now();
+    if (
+      saved_wait?.stage !== stage &&
+      !advance(operation, phase, { receipts: { hub_close_wait: wait } })
+    ) {
+      return fail(operation, 'hub_close_wait_persist_failed');
+    }
+    if (observed_at >= wait.deadline_at) {
+      return fail(
+        operation,
+        stage === 'runner_stopping'
+          ? 'hub_close_timeout_runner'
+          : 'hub_close_timeout_window'
+      );
+    }
+    if (!stopped) {
+      const timer = setTimer(
+        () => {
+          hub_close_timers.delete(operation_id);
+          return drive(operation_id).catch((err) => {
+            log('hub close observation failed for %s: %o', operation_id, err);
+          });
+        },
+        Math.max(0, Math.min(hub_close_poll_ms, wait.deadline_at - now()))
+      );
+      timer.unref?.();
+      hub_close_timers.set(operation_id, timer);
+    }
+    return { ok: true, operation_id, pending: 'hub_close_wait', phase };
   }
 
   /**
@@ -881,6 +959,20 @@ export function createDiscardCoordinator(deps, options = {}) {
       }
     }
     if (operation.attempt_id) {
+      const attempt = deps.store.snapshot(deps.workspace).attempts?.[
+        operation.attempt_id
+      ];
+      // Persist the clock before the scheduler can write stop.json or
+      // release.json, so a crash during that first request keeps the deadline.
+      if (
+        !operation.receipts?.hub_close_wait &&
+        hubWindowPending(attempt) &&
+        !advance(operation, operation.phase, {
+          receipts: { hub_close_wait: startHubCloseWait(now()) }
+        })
+      ) {
+        return { ok: false, reason: 'hub_close_wait_persist_failed' };
+      }
       // 정산 전 status는 `captureSource`가 포착한 것을 넘긴다 (2026-08-29
       // held-tile-discard §4.2): 이 단계는 `runner_terminated`가 저장되기 전에
       // 죽으면 recovery가 다시 돌리는데, 그때 attempt 레코드는 이미 `discarded`라
@@ -2499,8 +2591,23 @@ export function createDiscardCoordinator(deps, options = {}) {
         };
       }
       if (operation.phase === 'backup_verified') {
+        const started_at = now();
         const result = await terminateRunner(operation);
         if (!result.ok) {
+          if (
+            result.reason === 'hub_runner_stopping' ||
+            result.reason === 'hub_window_closing'
+          ) {
+            const stage =
+              result.reason === 'hub_runner_stopping'
+                ? 'runner_stopping'
+                : 'window_closing';
+            return waitForHubClose(
+              operationOf(operation_id),
+              stage,
+              started_at
+            );
+          }
           return fail(operation, result.reason);
         }
         if (!advance(operation, 'runner_terminated')) {
@@ -2585,7 +2692,12 @@ export function createDiscardCoordinator(deps, options = {}) {
     if (active) {
       return active;
     }
-    const running = driveOperation(operation_id)
+    clearHubCloseTimer(operation_id);
+    if (operationOf(operation_id)?.last_error) {
+      return driveOperation(operation_id);
+    }
+    const running = Promise.resolve()
+      .then(() => driveOperation(operation_id))
       .catch(() => {
         const operation = operationOf(operation_id);
         return operation
@@ -2884,13 +2996,19 @@ export function createDiscardCoordinator(deps, options = {}) {
     if (owner_refusal !== null) {
       return { ok: false, reason: owner_refusal };
     }
-    if (operation.last_error) {
-      const cleared = deps.store.advanceDiscardOperation(deps.workspace, {
-        operation_id,
-        expected_phase: operation.phase,
-        next_phase: operation.phase
-      });
-      if (!cleared.ok) {
+    const active = driving.get(operation_id);
+    if (active) {
+      return active;
+    }
+    const current = operationOf(operation_id);
+    if (!discardOperationActive(current)) {
+      return { ok: false, reason: 'operation_not_retryable' };
+    }
+    if (current.last_error) {
+      const patch = current.receipts?.hub_close_wait
+        ? { receipts: { hub_close_wait: null } }
+        : {};
+      if (!advance(current, current.phase, patch)) {
         return { ok: false, reason: 'retry_persist_failed' };
       }
     }
@@ -2969,6 +3087,7 @@ export function createDiscardCoordinator(deps, options = {}) {
     backupFreshResidue,
     recoverFences,
     recover,
+    stop,
     retry,
     abandon,
     drive,

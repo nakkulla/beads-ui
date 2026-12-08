@@ -46,7 +46,7 @@ afterEach(() => {
 });
 
 /**
- * @param {{ foreign?: boolean, foreignRepo?: string, foreignPrUrl?: string, attemptless?: boolean, externalRow?: any, prState?: string, closeRace?: boolean, closeReturnsError?: boolean, remoteAutoDeleteOnClose?: boolean, remoteChangesAfterClose?: boolean, worktreeChangesAfterArchive?: boolean, sourceAbsent?: boolean, localRefSha?: string, remoteRefSha?: string, attemptHeadSha?: string, fetchedPrHeadSha?: string, lsRemoteErrorAt?: number, actionInFlight?: () => boolean, schedulerCanDiscard?: boolean, processController?: any, revertBuilder?: any, verifyRevert?: any, rollbackBaseSync?: any, rollbackVerify?: any, gitRun?: any, phaseChildren?: Record<string, any>[], newChildAfterArchive?: Record<string, any>, parentAuthorityChangesAfterArchive?: boolean, partialDeleteOnce?: boolean, readbackFindFailsOnce?: boolean, sessionLog?: any, notify?: any, failureConversation?: any, makeOperationId?: () => string }} [options]
+ * @param {{ foreign?: boolean, foreignRepo?: string, foreignPrUrl?: string, attemptless?: boolean, externalRow?: any, prState?: string, closeRace?: boolean, closeReturnsError?: boolean, remoteAutoDeleteOnClose?: boolean, remoteChangesAfterClose?: boolean, worktreeChangesAfterArchive?: boolean, sourceAbsent?: boolean, localRefSha?: string, remoteRefSha?: string, attemptHeadSha?: string, fetchedPrHeadSha?: string, lsRemoteErrorAt?: number, actionInFlight?: () => boolean, schedulerCanDiscard?: boolean, processController?: any, revertBuilder?: any, verifyRevert?: any, rollbackBaseSync?: any, rollbackVerify?: any, gitRun?: any, phaseChildren?: Record<string, any>[], newChildAfterArchive?: Record<string, any>, parentAuthorityChangesAfterArchive?: boolean, partialDeleteOnce?: boolean, readbackFindFailsOnce?: boolean, sessionLog?: any, notify?: any, failureConversation?: any, makeOperationId?: () => string, hubWithoutPr?: boolean }} [options]
  */
 function setup(options = {}) {
   const store = createQueueStore({ now: () => 100 });
@@ -64,17 +64,33 @@ function setup(options = {}) {
         base_oid: 'base-sha',
         head_oid: options.attemptHeadSha || HEAD_SHA,
         session_id: 'sid-1',
-        verify_result: {
-          pr_number: 304,
-          pr_url: 'https://github.com/acme/repo/pull/304'
-        }
+        verify_result: options.hubWithoutPr
+          ? null
+          : { pr_number: 304, pr_url: 'https://github.com/acme/repo/pull/304' }
       }
     });
-    store.moveToPrWait(workspace, {
-      bead_id: 'UI-1',
-      attempt_id: 'att-1',
-      patch: { status: 'done', finished_at: 90 }
-    });
+    if (options.hubWithoutPr) {
+      store.updateAttempt(workspace, {
+        attempt_id: 'att-1',
+        patch: {
+          status: 'running',
+          exec: 'session',
+          transport: 'hub',
+          hub_phase: 'live',
+          interactive: {
+            pane_id: 'w1:p7',
+            tmux_session: 's',
+            tmux_window: 'UI-1'
+          }
+        }
+      });
+    } else {
+      store.moveToPrWait(workspace, {
+        bead_id: 'UI-1',
+        attempt_id: 'att-1',
+        patch: { status: 'done', finished_at: 90 }
+      });
+    }
   }
   /** @type {string[]} */
   const calls = [];
@@ -86,7 +102,7 @@ function setup(options = {}) {
   let worktree_present = !options.sourceAbsent;
   let worktree_observations = 0;
   let ls_remote_calls = 0;
-  let bead_status = 'resolved';
+  let bead_status = options.hubWithoutPr ? 'in_progress' : 'resolved';
   /** @type {Record<string, any>[]} */
   let phase_children = [...(options.phaseChildren || [])];
   let partial_delete_pending = options.partialDeleteOnce === true;
@@ -107,7 +123,12 @@ function setup(options = {}) {
     }
   });
   /** @type {string|null} */
-  let pr_url = 'https://github.com/acme/repo/pull/304';
+  let pr_url = options.hubWithoutPr
+    ? null
+    : 'https://github.com/acme/repo/pull/304';
+  if (options.hubWithoutPr) {
+    delete parent_issue.metadata.pr_url;
+  }
   const gh = {
     prDetail: vi.fn(async () => {
       calls.push(`gh:detail:${pr_state}`);
@@ -333,7 +354,10 @@ function setup(options = {}) {
     canDiscardAttempt: vi.fn(() => options.schedulerCanDiscard ?? true),
     fenceDiscardAttempt: vi.fn(() => true),
     unfenceDiscardAttempt: vi.fn(() => true),
-    finalizeDiscardAttempt: vi.fn(async () => ({ ok: true })),
+    finalizeDiscardAttempt: vi.fn(
+      /** @returns {Promise<{ok: boolean, reason?: string}>} */
+      async () => ({ ok: true })
+    ),
     tick: vi.fn(async () => {})
   };
   const archive = {
@@ -367,39 +391,45 @@ function setup(options = {}) {
     })
   };
   const notifyChanged = vi.fn();
-  const coordinator = createDiscardCoordinator({
-    workspace,
-    repo: '/repo',
-    store,
-    gh,
-    bd,
-    worktree,
-    gitRun,
-    scheduler,
-    archive,
-    processController: options.processController || {},
-    notify: options.notify,
-    failureConversation: options.failureConversation,
-    sessionLog: options.sessionLog || { pathFor: () => '/state/session.jsonl' },
-    revertBuilder: options.revertBuilder,
-    verifyRevert: options.verifyRevert,
-    actionInFlight: options.actionInFlight,
-    rollbackBaseSync:
-      options.rollbackBaseSync ||
-      vi.fn(async () => ({ ok: true, sha: 'base-sha' })),
-    rollbackVerify: options.rollbackVerify || vi.fn(async () => ({ ok: true })),
-    makeOperationId: options.makeOperationId || (() => 'discard-1'),
-    now: () => 300,
-    notifyChanged,
-    ...(options.externalRow
-      ? {
-          external: {
-            get: (/** @type {string} */ _ws, /** @type {string} */ id) =>
-              id === 'UI-1' ? options.externalRow : null
+  /** @param {Partial<Parameters<typeof createDiscardCoordinator>[0]>} [overrides] */
+  const createCoordinator = (overrides = {}) =>
+    createDiscardCoordinator({
+      workspace,
+      repo: '/repo',
+      store,
+      gh,
+      bd,
+      worktree,
+      gitRun,
+      scheduler,
+      archive,
+      processController: options.processController || {},
+      notify: options.notify,
+      failureConversation: options.failureConversation,
+      sessionLog: options.sessionLog || {
+        pathFor: () => '/state/session.jsonl'
+      },
+      revertBuilder: options.revertBuilder,
+      verifyRevert: options.verifyRevert,
+      actionInFlight: options.actionInFlight,
+      rollbackBaseSync:
+        options.rollbackBaseSync ||
+        vi.fn(async () => ({ ok: true, sha: 'base-sha' })),
+      rollbackVerify:
+        options.rollbackVerify || vi.fn(async () => ({ ok: true })),
+      makeOperationId: options.makeOperationId || (() => 'discard-1'),
+      now: () => 300,
+      notifyChanged,
+      ...(options.externalRow
+        ? {
+            external: {
+              get: (/** @type {string} */ _ws, /** @type {string} */ id) =>
+                id === 'UI-1' ? options.externalRow : null
+            }
           }
-        }
-      : {})
-  });
+        : {}),
+      ...overrides
+    });
   return {
     store,
     calls,
@@ -409,10 +439,349 @@ function setup(options = {}) {
     gitRun,
     scheduler,
     archive,
-    coordinator,
+    coordinator: createCoordinator(),
+    createCoordinator,
     notifyChanged
   };
 }
+
+describe('hub discard waiting without a PR', () => {
+  const START = 1_000;
+  const stages = [
+    ['hub_runner_stopping', 'hub_close_timeout_runner'],
+    ['hub_window_closing', 'hub_close_timeout_window']
+  ];
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(START);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** @param {string} reason */
+  function setupHub(reason) {
+    const needsHuman = vi.fn(async () => {});
+    const env = setup({ hubWithoutPr: true, notify: { needsHuman } });
+    const finalize = env.scheduler.finalizeDiscardAttempt;
+    finalize.mockResolvedValue({ ok: false, reason });
+    const clock = {
+      now: Date.now,
+      setTimer: setTimeout,
+      clearTimer: clearTimeout
+    };
+    let store = env.store;
+    const coordinator = env.createCoordinator(clock);
+    const operation = () =>
+      store.snapshot(workspace).discard_operations['discard-1'];
+    const discard = () =>
+      coordinator.discard({
+        bead_id: 'UI-1',
+        attempt_id: 'att-1',
+        expected_revision: store.snapshot(workspace).revision
+      });
+    const restart = () => {
+      coordinator.stop();
+      store = createQueueStore({ now: Date.now });
+      return env.createCoordinator({ ...clock, store });
+    };
+    return {
+      ...env,
+      coordinator,
+      finalize,
+      needsHuman,
+      operation,
+      discard,
+      restart
+    };
+  }
+
+  test('continues the same discard through both hub stages on its own timer', async () => {
+    const env = setupHub('hub_runner_stopping');
+
+    const result = await env.discard();
+
+    expect(result).toEqual({
+      ok: true,
+      operation_id: 'discard-1',
+      pending: 'hub_close_wait',
+      phase: 'backup_verified'
+    });
+    expect(env.operation()).toMatchObject({
+      source_snapshot: { pr: null },
+      last_error: null,
+      receipts: {
+        hub_close_wait: {
+          stage: 'runner_stopping',
+          started_at: START,
+          deadline_at: START + 60_000
+        }
+      }
+    });
+
+    env.finalize.mockResolvedValue({ ok: false, reason: 'hub_window_closing' });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(env.operation()).toMatchObject({
+      phase: 'backup_verified',
+      receipts: {
+        hub_close_wait: {
+          stage: 'window_closing',
+          started_at: START,
+          deadline_at: START + 60_000
+        }
+      }
+    });
+    expect(env.store.snapshot(workspace).attempts['att-1']?.status).toBe(
+      'running'
+    );
+    expect(env.archive.create).toHaveBeenCalledTimes(1);
+    expect(env.needsHuman).not.toHaveBeenCalled();
+    expect(env.worktree.removeByBranch).not.toHaveBeenCalled();
+    expect(env.calls.some((call) => call.startsWith('git:push'))).toBe(false);
+
+    env.finalize.mockResolvedValue({ ok: true });
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(env.operation()).toMatchObject({
+      operation_id: 'discard-1',
+      phase: 'done'
+    });
+    expect(env.archive.create).toHaveBeenCalledTimes(1);
+    expect(env.needsHuman).not.toHaveBeenCalled();
+    expect(env.gh.prDetail).not.toHaveBeenCalled();
+    expect(env.gh.closePr).not.toHaveBeenCalled();
+    expect(env.worktree.removeByBranch).toHaveBeenCalledTimes(1);
+    expect(
+      env.calls.filter((call) => call.startsWith('git:push'))
+    ).toHaveLength(1);
+    expect(env.finalize).toHaveBeenCalledTimes(3);
+  });
+
+  test('persists the deadline before requesting hub shutdown', async () => {
+    const env = setupHub('hub_runner_stopping');
+    const readWait = vi.fn(() => env.operation()?.receipts.hub_close_wait);
+    env.finalize.mockImplementation(async () => {
+      readWait();
+      return { ok: false, reason: 'hub_runner_stopping' };
+    });
+
+    await env.discard();
+
+    expect(readWait).toHaveReturnedWith(
+      expect.objectContaining({
+        started_at: START,
+        deadline_at: START + 60_000
+      })
+    );
+  });
+
+  test.each(stages)(
+    'fails %s at the original deadline after a mid-wait restart',
+    async (pending, timeout) => {
+      const env = setupHub(pending);
+
+      await env.discard();
+      await vi.advanceTimersByTimeAsync(22_000);
+      const restarted = env.restart();
+      expect(vi.getTimerCount()).toBe(0);
+      await restarted.recover();
+      await vi.advanceTimersByTimeAsync(37_999);
+
+      expect(env.operation()).toMatchObject({
+        phase: 'backup_verified',
+        last_error: null
+      });
+      expect(env.needsHuman).not.toHaveBeenCalled();
+      expect(env.worktree.removeByBranch).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      const expired = env.operation();
+      await restarted.observeBead('UI-1');
+      await restarted.recover();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(expired).toMatchObject({
+        phase: 'backup_verified',
+        last_error: timeout
+      });
+      expect(env.needsHuman).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ reason: timeout })
+      );
+      expect(env.archive.create).toHaveBeenCalledTimes(1);
+      expect(env.worktree.removeByBranch).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
+
+  test.each(stages)(
+    'completes %s when the window disappears at 60 seconds',
+    async (pending) => {
+      const env = setupHub(pending);
+
+      await env.discard();
+      await vi.advanceTimersByTimeAsync(59_999);
+      const before_deadline = env.operation();
+      env.finalize.mockResolvedValue({ ok: true });
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(before_deadline).toMatchObject({
+        phase: 'backup_verified',
+        last_error: null
+      });
+      expect(env.operation()).toMatchObject({
+        phase: 'done',
+        last_error: null
+      });
+      expect(env.needsHuman).not.toHaveBeenCalled();
+      expect(env.worktree.removeByBranch).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test.each(stages)(
+    'checks expired %s immediately on restart before failing',
+    async (pending, timeout) => {
+      const env = setupHub(pending);
+
+      await env.discard();
+      vi.setSystemTime(START + 61_000);
+      await env.restart().recover();
+
+      expect(env.finalize).toHaveBeenCalledTimes(2);
+      expect(env.operation()).toMatchObject({
+        phase: 'backup_verified',
+        last_error: timeout
+      });
+      expect(env.needsHuman).toHaveBeenCalledTimes(1);
+      expect(env.worktree.removeByBranch).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
+
+  test.each(stages)(
+    'completes expired %s when recovery finds the window gone',
+    async (pending) => {
+      const env = setupHub(pending);
+
+      await env.discard();
+      vi.setSystemTime(START + 61_000);
+      env.finalize.mockResolvedValue({ ok: true });
+      await env.restart().recover();
+
+      expect(env.operation()).toMatchObject({
+        phase: 'done',
+        last_error: null
+      });
+      expect(env.archive.create).toHaveBeenCalledTimes(1);
+      expect(env.worktree.removeByBranch).toHaveBeenCalledTimes(1);
+      expect(env.needsHuman).not.toHaveBeenCalled();
+    }
+  );
+
+  test('reports the stage seen at the deadline when the runner has just exited', async () => {
+    const env = setupHub('hub_runner_stopping');
+
+    await env.discard();
+    await vi.advanceTimersByTimeAsync(59_999);
+    env.finalize.mockResolvedValue({ ok: false, reason: 'hub_window_closing' });
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(env.operation()).toMatchObject({
+      last_error: 'hub_close_timeout_window',
+      receipts: { hub_close_wait: { stage: 'window_closing' } }
+    });
+  });
+
+  test('shares one fresh wait and the verified backup across duplicate retry clicks', async () => {
+    const env = setupHub('hub_window_closing');
+
+    await env.discard();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const backup = env.operation()?.backup;
+    const retried_at = Date.now();
+    const retried = await Promise.all([
+      env.coordinator.retry('discard-1'),
+      env.coordinator.retry('discard-1')
+    ]);
+
+    for (const result of retried) {
+      expect(result).toMatchObject({
+        operation_id: 'discard-1',
+        pending: 'hub_close_wait'
+      });
+    }
+    expect(env.operation()).toMatchObject({
+      backup,
+      last_error: null,
+      receipts: {
+        hub_close_wait: {
+          started_at: retried_at,
+          deadline_at: retried_at + 60_000
+        }
+      }
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    env.finalize.mockResolvedValue({ ok: true });
+    env.finalize.mockClear();
+    await Promise.all([
+      env.coordinator.observeBead('UI-1'),
+      env.coordinator.observeBead('UI-1')
+    ]);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(env.operation()).toMatchObject({
+      operation_id: 'discard-1',
+      phase: 'done',
+      backup
+    });
+    expect(env.archive.create).toHaveBeenCalledTimes(1);
+    expect(env.finalize).toHaveBeenCalledTimes(1);
+    expect(env.worktree.removeByBranch).toHaveBeenCalledTimes(1);
+    expect(env.needsHuman).toHaveBeenCalledTimes(1);
+  });
+
+  test('fails immediately when hub ownership cannot be confirmed', async () => {
+    const env = setupHub('hub_owner_unconfirmed');
+
+    const result = await env.discard();
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'hub_owner_unconfirmed'
+    });
+    expect(env.needsHuman).toHaveBeenCalledTimes(1);
+    expect(env.worktree.removeByBranch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('leaves a legacy persisted failure idle on restart', async () => {
+    const env = setupHub('hub_owner_unconfirmed');
+    await env.discard();
+    env.store.advanceDiscardOperation(workspace, {
+      operation_id: 'discard-1',
+      expected_phase: 'backup_verified',
+      next_phase: 'backup_verified',
+      patch: { receipts: { hub_close_wait: null } }
+    });
+    env.store.failDiscardOperation(workspace, {
+      operation_id: 'discard-1',
+      expected_phase: 'backup_verified',
+      reason: 'hub_runner_stopping'
+    });
+    env.finalize.mockClear();
+    env.needsHuman.mockClear();
+
+    await env.restart().recover();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(env.finalize).not.toHaveBeenCalled();
+    expect(env.needsHuman).not.toHaveBeenCalled();
+    expect(env.operation()?.last_error).toBe('hub_runner_stopping');
+  });
+});
 
 describe('interactive discard settlement', () => {
   test.each([
