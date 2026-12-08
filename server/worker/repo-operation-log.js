@@ -15,6 +15,7 @@
  * prefix followed by text, CRLF output, invalid UTF-8 — is script output and is
  * never touched.
  */
+import { sanitizeOutput } from './output-sanitize.js';
 
 /** The fixed prefix of a boundary line, before its JSON payload. */
 export const BOUNDARY_PREFIX = '##repo-ops## ';
@@ -94,6 +95,27 @@ function boundaryPayload(buffer, from, to) {
 }
 
 /**
+ * @param {Buffer} buffer
+ * @param {number} from
+ * @param {number} to
+ */
+export function boundaryOnLine(buffer, from, to) {
+  if (
+    to - from <= PREFIX_BYTES.length ||
+    buffer.compare(
+      PREFIX_BYTES,
+      0,
+      PREFIX_BYTES.length,
+      from,
+      from + PREFIX_BYTES.length
+    ) !== 0
+  ) {
+    return null;
+  }
+  return boundaryPayload(buffer, from + PREFIX_BYTES.length, to);
+}
+
+/**
  * Every boundary line of a log, in file order.
  *
  * @param {Buffer} buffer
@@ -107,30 +129,15 @@ export function scanBoundaryLines(buffer) {
     const newline = buffer.indexOf(NEWLINE, line_start);
     const content_end = newline === -1 ? buffer.length : newline;
     const line_end = newline === -1 ? buffer.length : newline + 1;
-    if (
-      content_end - line_start > PREFIX_BYTES.length &&
-      buffer.compare(
-        PREFIX_BYTES,
-        0,
-        PREFIX_BYTES.length,
-        line_start,
-        line_start + PREFIX_BYTES.length
-      ) === 0
-    ) {
-      const payload = boundaryPayload(
-        buffer,
-        line_start + PREFIX_BYTES.length,
-        content_end
-      );
-      if (payload) {
-        found.push({
-          start: line_start,
-          end: line_end,
-          event: /** @type {'start'|'end'} */ (payload.event),
-          payload,
-          sep: payload.sep === true
-        });
-      }
+    const payload = boundaryOnLine(buffer, line_start, content_end);
+    if (payload) {
+      found.push({
+        start: line_start,
+        end: line_end,
+        event: /** @type {'start'|'end'} */ (payload.event),
+        payload,
+        sep: payload.sep === true
+      });
     }
     line_start = line_end;
   }
@@ -250,6 +257,180 @@ const ANSI_PATTERN = new RegExp(
  */
 export function stripAnsi(line) {
   return line.replace(ANSI_PATTERN, '');
+}
+
+/** @typedef {'verify'|'deploy'} LiveOperationKind */
+/** @typedef {{ kind: LiveOperationKind, index: number, total: number, name: string }} LiveLogStep */
+/** @typedef {{ offset: number, at: number }} OutputTime */
+/** @typedef {{ pid: number, started_at: number, start_offset: number, body_offset: number, output: Partial<Record<LiveOperationKind, OutputTime>> }} LiveLogTimes */
+
+const STEP_LINE =
+  /^repo-ops (verify|deploy): step ([1-9][0-9]?)\/([1-9][0-9]?): (\S.*)$/;
+const SECRET_BLOCK = /-----BEGIN\b.*PRIVATE KEY|PRIVATE KEY-----/i;
+const SECRET_FIELD =
+  /\b(?:pass(?:word)?|secret|token|api[_-]?key)["']?\s*[:=]\s*/i;
+const MAX_LIVE_LINE_BYTES = 64 * 1024;
+const LIVE_CONTROL_BYTES = /[\p{Cc}\p{Cf}]/gu;
+
+/** @param {string} log_path */
+export function liveLogTimesPath(log_path) {
+  return `${log_path}.live.json`;
+}
+
+/**
+ * @param {string} value
+ * @param {number} max_chars
+ */
+function shorten(value, max_chars) {
+  const chars = Array.from(value);
+  return chars.length > max_chars
+    ? `${chars.slice(0, max_chars - 1).join('')}…`
+    : value;
+}
+
+/**
+ * @param {string} text
+ * @param {string} quote
+ */
+function closesQuote(text, quote) {
+  let escaped = false;
+  for (const character of text) {
+    if (!escaped && character === quote) {
+      return true;
+    }
+    escaped = !escaped && character === '\\';
+  }
+  return false;
+}
+
+/**
+ * Consume complete lines without decoding partial UTF-8 or showing a cut
+ * credential. Offsets tie the displayed bytes to the runner's clock even
+ * when two identical lines are written consecutively.
+ *
+ * @param {number} offset
+ * @param {(line: {offset: number, text?: string, step?: LiveLogStep, boundary?: Record<string, unknown>}) => void} onLine
+ */
+export function createLiveLogLines(offset, onLine) {
+  let pending = Buffer.alloc(0);
+  let uncertain = false;
+  let private_key = false;
+  let quote = '';
+  let scalar_indent = -1;
+  let continuation = false;
+
+  /** @param {Buffer} bytes */
+  function line(bytes) {
+    const boundary = boundaryOnLine(bytes, 0, bytes.length);
+    if (boundary) {
+      onLine({ offset, boundary });
+      return;
+    }
+    if (uncertain) {
+      return;
+    }
+
+    const raw = stripAnsi(bytes.toString('utf8')).replace(/\r$/, '');
+    const text = raw.replace(LIVE_CONTROL_BYTES, '').trim();
+    if (private_key || SECRET_BLOCK.test(text)) {
+      private_key = !/-----END[^-]*PRIVATE KEY-----/i.test(text);
+      return;
+    }
+    if (quote) {
+      if (closesQuote(text, quote)) {
+        quote = '';
+      }
+      return;
+    }
+    if (!text || raw.includes(ESC)) {
+      return;
+    }
+    const match = STEP_LINE.exec(raw);
+    /** @param {string} safe */
+    function emit(safe) {
+      if (match && Number(match[2]) <= Number(match[3])) {
+        const name = safe.slice(raw.length - match[4].length).trim();
+        if (name) {
+          onLine({
+            offset,
+            text: shorten(safe, 240),
+            step: {
+              kind: /** @type {LiveOperationKind} */ (match[1]),
+              index: Number(match[2]),
+              total: Number(match[3]),
+              name: shorten(name, 40)
+            }
+          });
+        }
+        return;
+      }
+      onLine({ offset, text: shorten(safe, 240) });
+    }
+    const indent = raw.length - raw.trimStart().length;
+    if (scalar_indent >= 0) {
+      if (indent > scalar_indent) {
+        return;
+      }
+      scalar_indent = -1;
+    }
+    if (continuation) {
+      continuation = text.endsWith('\\');
+      return;
+    }
+    const credential = SECRET_FIELD.exec(text);
+    if (credential) {
+      const value = text.slice(credential.index + credential[0].length);
+      if (/^[|>][+-]?$/.test(value)) {
+        scalar_indent = indent;
+        return;
+      }
+      if (/^["']/.test(value)) {
+        quote = closesQuote(value.slice(1), value[0]) ? '' : value[0];
+        emit(`${sanitizeOutput(text.slice(0, credential.index))}[redacted]`);
+        return;
+      }
+      continuation = value === '' || value.endsWith('\\');
+    } else {
+      continuation = /\bBearer$/i.test(text);
+    }
+    if (continuation) {
+      return;
+    }
+    emit(sanitizeOutput(text));
+  }
+
+  /** @param {Buffer} bytes */
+  function accept(bytes) {
+    let from = 0;
+    while (from < bytes.length) {
+      const newline = bytes.indexOf(NEWLINE, from);
+      const to = newline === -1 ? bytes.length : newline;
+      const part = bytes.subarray(from, to);
+      if (pending.length + part.length > MAX_LIVE_LINE_BYTES) {
+        uncertain = true;
+        pending = Buffer.alloc(0);
+      } else {
+        pending = Buffer.concat([pending, part]);
+      }
+      const end = newline === -1 ? to : to + 1;
+      offset += end - from;
+      if (newline !== -1) {
+        line(pending);
+        pending = Buffer.alloc(0);
+      }
+      from = end;
+    }
+  }
+
+  return {
+    accept,
+    finish() {
+      if (pending.length > 0) {
+        line(pending);
+        pending = Buffer.alloc(0);
+      }
+    }
+  };
 }
 
 /**

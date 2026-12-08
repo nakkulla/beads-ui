@@ -97,6 +97,7 @@ import {
   shelvedSectionTemplate,
   waitLaneTemplate
 } from '../worker/lanes.js';
+import { setMergeLiveViewActive } from '../worker/merge-live-progress.js';
 import {
   interleavePreview,
   planTargetsLane,
@@ -4294,6 +4295,7 @@ export function createMonitorView(mount_element, options) {
 
   return {
     load() {
+      setMergeLiveViewActive(mount_element, true);
       log('load');
       if (tick_timer === null) {
         tick_timer = setInterval(() => {
@@ -4307,6 +4309,7 @@ export function createMonitorView(mount_element, options) {
       open_failure_detail = null;
     },
     pause() {
+      setMergeLiveViewActive(mount_element, false);
       card_history.close();
       open_failure_detail = null;
       stopTick();
@@ -4362,6 +4365,7 @@ export function createMonitorView(mount_element, options) {
         /** @type {any} */ (onDocumentKeyDown)
       );
       chip_popover.detach();
+      render(html``, console_el);
       mount_element.replaceChildren();
     }
   };

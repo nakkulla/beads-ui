@@ -1,6 +1,11 @@
 import { providerClock } from './gate-labels.js';
 import { mergeCardStepView } from './merge-steps.js';
 
+/**
+ * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
+ * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, operation?: MergeOperation }} PrWaitProgress
+ */
+
 const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
 const TERMINAL_OPERATION_STATES = new Set(['failed', 'succeeded']);
 
@@ -129,7 +134,7 @@ function compareOperations(left, right) {
 /**
  * @param {Record<string, any>} operation
  * @param {boolean} [force_failure]
- * @returns {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean }|null}
+ * @returns {PrWaitProgress|null}
  */
 function operationProgress(operation, force_failure = false) {
   const step = operation.kind;
@@ -140,11 +145,39 @@ function operationProgress(operation, force_failure = false) {
     return null;
   }
   const projected = mergeCardStepView(step, `${name} ${suffix}`);
+  const active = ACTIVE_OPERATION_STATES.has(state);
+  const retry_at =
+    state === 'retry_pending' ? providerClock(operation.next_retry_at) : '';
   return projected
     ? {
         ...projected,
-        active: ACTIVE_OPERATION_STATES.has(state),
-        failed: state === 'failed'
+        label: retry_at
+          ? `${projected.label} · 다음 ${retry_at}`
+          : projected.label,
+        active,
+        failed: state === 'failed',
+        ...(active
+          ? {
+              operation: {
+                state,
+                id:
+                  typeof operation.operation_id === 'string'
+                    ? operation.operation_id
+                    : null,
+                started_at: Number.isFinite(operation.started_at)
+                  ? operation.started_at
+                  : null,
+                requested_at: Number.isFinite(operation.requested_at)
+                  ? operation.requested_at
+                  : null,
+                path:
+                  typeof operation.log_path === 'string'
+                    ? operation.log_path
+                    : null,
+                retried: operation.retry?.status === 'consumed'
+              }
+            }
+          : {})
       }
     : null;
 }
@@ -165,7 +198,7 @@ function transientStep(merge_progress) {
  * Project the current post-merge card state from exact public snapshot facts.
  *
  * @param {{ bead_id?: unknown, merge_sha?: unknown, cleanup_cursor?: unknown, merge_progress?: unknown, cleanup_failed?: unknown, repo_operations?: unknown }} input
- * @returns {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean }|null}
+ * @returns {PrWaitProgress|null}
  */
 export function prWaitProgress(input) {
   if (!input || typeof input.bead_id !== 'string') {

@@ -80,6 +80,8 @@ import {
   waitStatusBadge
 } from './lanes.js';
 import { logPathTemplate } from './log-path.js';
+import { mergeLiveProgressTemplate } from './merge-live-progress.js';
+import { mergeCardStepTemplate } from './merge-steps.js';
 import {
   SESSION_OPEN_BLOCKED,
   liveConversationResolution,
@@ -176,7 +178,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {string|null} [base_exception] - `→ <target_base>` when this
  * attempt targets a base other than the workspace's declared one (UI-j6wa §3);
  * null on a match and on either side being unknown.
- * @property {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean }} [landing] - Worker-owned
+ * @property {import('./pr-wait-progress.js').PrWaitProgress} [landing] - Worker-owned
  * quick_fix landing progress projected by `prWaitProgress`; absent omits the
  * line (fail-quiet).
  * @property {any} [discard] - Shared durable discard UI projection.
@@ -2329,17 +2331,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 : ''}
               ${landing
                 ? html`<div class="rtile__landing">
-                    <span
-                      class="merge-step${landing.failed
-                        ? ' merge-step--failed'
-                        : ''}"
-                      style=${`--progress: ${landing.percent}%`}
-                      >${landing.label}${landing.index > 0
-                        ? html`<span class="merge-step__n"
-                            >${landing.index}/${landing.total}</span
-                          >`
-                        : ''}</span
-                    >
+                    ${landing.operation
+                      ? mergeLiveProgressTemplate(landing, tile.root_dir)
+                      : mergeCardStepTemplate(landing)}
                   </div>`
                 : ''}
               ${monitor_relations} ${tile_meta}

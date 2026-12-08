@@ -161,11 +161,14 @@ read_head() {
 start_head="$(read_head)" || fail "cannot read start HEAD"
 [ "$start_head" = "$REPO_OPS_TARGET_SHA" ] || fail "start HEAD differs from REPO_OPS_TARGET_SHA"
 
+printf '%s\n' 'repo-ops deploy: step 1/5: 의존성 설치'
 npm ci || fail "npm ci failed"
+printf '%s\n' 'repo-ops deploy: step 2/5: 번들 생성'
 npm run build || fail "npm run build failed"
 
 # Write the shared setting only after bd has installed both required shims.
 # A relative hooksPath would be resolved separately in each worktree.
+printf '%s\n' 'repo-ops deploy: step 3/5: Git 훅 설치'
 python3 -I - "$marker_common_dir" "$repo_root" <<'PY'
 import os
 from pathlib import Path
@@ -246,6 +249,7 @@ trap finish_marker EXIT
 # The restart kills the server this operation was launched from. The one-shot
 # executor is detached precisely so it outlives that and still records the exit
 # code and log marker below.
+printf '%s\n' 'repo-ops deploy: step 4/5: 서비스 재시작'
 bdui-shared restart || fail "bdui-shared restart failed"
 
 # Health identity is the whole success condition: the live process must report
@@ -382,6 +386,7 @@ probe_reason="unreachable"
 probe_instance=""
 probe_warning=""
 pinned_instance_id=""
+printf '%s\n' 'repo-ops deploy: step 5/5: 상태 확인'
 while [ "$attempt" -lt "$HEALTH_ATTEMPTS" ]; do
     probe_output="$(health_probe)" || probe_output="unreachable"
     probe_reason="${probe_output%% *}"

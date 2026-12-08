@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
-import { formatBoundaryLine } from '../worker/repo-operation-log.js';
+import {
+  formatBoundaryLine,
+  liveLogTimesPath
+} from '../worker/repo-operation-log.js';
 import {
   __resetWorkerRuntimeForTest,
   getWorkerRuntime
@@ -63,14 +66,16 @@ function writeLog(dir, name, content) {
 
 /**
  * @param {Record<string, string>} query
- * @param {{ workspaces?: string[] }} [options]
+ * @param {{ workspaces?: string[], handler?: ReturnType<typeof createRepoOpsLogHandler> }} [options]
  * @returns {{ status: number, body: any, cache_control: string|null }}
  */
 function request(query, options = {}) {
-  const handler = createRepoOpsLogHandler({
-    workspaces: () => options.workspaces || [workspace],
-    snapshot: () => queue
-  });
+  const handler =
+    options.handler ||
+    createRepoOpsLogHandler({
+      workspaces: () => options.workspaces || [workspace],
+      snapshot: () => queue
+    });
   let status = 200;
   /** @type {any} */
   let body = null;
@@ -106,6 +111,240 @@ function request(query, options = {}) {
 function boundary(payload) {
   return formatBoundaryLine(payload, false);
 }
+
+/** @param {string} output */
+function liveOperation(output = '') {
+  const start = boundary({ event: 'start', attempt_id: 'same', at: 1000 });
+  const log_path = writeLog(
+    repoOperationLogDir(workspace),
+    'live.log',
+    start + output
+  );
+  queue.repo_operations.live = {
+    attempt_id: 'same',
+    log_path,
+    state: 'running',
+    kind: 'deploy',
+    repo_id: 'here',
+    started_at: 1010
+  };
+  const handler = createRepoOpsLogHandler({
+    workspaces: () => [workspace],
+    snapshot: () => queue
+  });
+  return {
+    log_path,
+    start,
+    read: () =>
+      request(
+        { workspace, id: 'live', source: 'operation', view: 'summary' },
+        { handler }
+      )
+  };
+}
+
+describe('GET /api/repo-ops-log card summary', () => {
+  test('returns output from the current attempt without borrowing its boundary clock', () => {
+    const live = liveOperation('결과 하나\n');
+
+    const result = live.read();
+
+    expect(result).toMatchObject({
+      status: 200,
+      body: {
+        attempt: { started_at: 1000 },
+        line: '결과 하나',
+        output_at: null
+      }
+    });
+  });
+
+  test('updates the recorded time when identical output is appended', () => {
+    const live = liveOperation('same\n');
+    const end = Buffer.byteLength(live.start + 'same\n');
+    const time_file = liveLogTimesPath(live.log_path);
+    const times = {
+      pid: 100,
+      started_at: 1000,
+      start_offset: 0,
+      body_offset: Buffer.byteLength(live.start)
+    };
+    fs.writeFileSync(
+      time_file,
+      JSON.stringify({
+        ...times,
+        output: { deploy: { offset: end, at: 5000 } }
+      })
+    );
+
+    const first = live.read().body;
+    fs.appendFileSync(live.log_path, 'same\n');
+    fs.writeFileSync(
+      time_file,
+      JSON.stringify({
+        ...times,
+        output: { deploy: { offset: end + 5, at: 8000 } }
+      })
+    );
+    const second = live.read().body;
+
+    expect(
+      [first, second].map(({ line, output_at }) => [line, output_at])
+    ).toEqual([
+      ['same', 5000],
+      ['same', 8000]
+    ]);
+  });
+
+  test('resets display state for a retry using the same attempt id', () => {
+    const live = liveOperation('repo-ops deploy: step 1/5: 설치\nold output\n');
+    const first = live.read().body;
+    fs.appendFileSync(
+      live.log_path,
+      boundary({ event: 'end', attempt_id: 'same', at: 1600 }) +
+        boundary({ event: 'start', attempt_id: 'same', at: 2000 })
+    );
+    queue.repo_operations.live.retry = { consumed_key: ['a', 'b', 'c'] };
+
+    const second = live.read().body;
+
+    expect(first).toMatchObject({ line: 'old output', step: { index: 1 } });
+    expect(second).toMatchObject({
+      attempt: { started_at: 2000 },
+      line: null,
+      output_at: null,
+      step: null
+    });
+  });
+
+  test('redacts a credential completed across two reads', () => {
+    const live = liveOperation('normal\nBearer ');
+    const first = live.read().body;
+
+    fs.appendFileSync(live.log_path, 'sensitive-value-12345\n');
+    const second = live.read().body;
+
+    expect([first.line, second.line]).toEqual(['normal', '[redacted]']);
+  });
+
+  test('suppresses text inside a multiline private key across polls', () => {
+    const live = liveOperation('safe\n-----BEGIN PRIVATE KEY-----\n');
+    live.read();
+
+    fs.appendFileSync(live.log_path, 'privateKeyBody\n');
+    const result = live.read();
+
+    expect(result.body.line).toBe('safe');
+  });
+
+  test('reads only appended bytes and retains the step above long output', () => {
+    const live = liveOperation(
+      'repo-ops deploy: step 2/5: 번들 생성\n' + 'test output\n'.repeat(100_000)
+    );
+    live.read();
+    const read_sync = vi.spyOn(fs, 'readSync');
+
+    fs.appendFileSync(live.log_path, 'newest\n');
+    const result = live.read();
+
+    expect(read_sync.mock.calls.map(([, buffer]) => buffer.byteLength)).toEqual(
+      [7]
+    );
+    expect(result.body).toMatchObject({
+      line: 'newest',
+      step: { name: '번들 생성', index: 2, total: 5 }
+    });
+  });
+
+  test.each([
+    'repo-ops verify: step 3/5: 다른 종류',
+    'repo-ops deploy: step 4/3: 범위 초과',
+    'repo-ops deploy: step 0/5: 시작 번호 오류',
+    'repo-ops deploy: step 5/100: 전체 수도 범위 초과',
+    ' repo-ops deploy: step 4/5: 앞에 공백'
+  ])('treats %s as ordinary output', (line) => {
+    const live = liveOperation(`${line}\n`);
+
+    const result = live.read();
+
+    expect(result.body).toMatchObject({ line: line.trim(), step: null });
+  });
+
+  test('redacts and clips a long stage name', () => {
+    const live = liveOperation(
+      `repo-ops deploy: step 3/5: token=example123 ${'글'.repeat(50)}\n`
+    );
+
+    const result = live.read();
+
+    expect(result.body.step.name).toBe(`[redacted] ${'글'.repeat(28)}…`);
+  });
+
+  test('withholds a log outside the workspace log roots in summary mode', () => {
+    const log_path = writeLog(tmp, 'elsewhere.log', 'outside');
+    queue.repo_operations.live = { log_path, state: 'running', kind: 'deploy' };
+
+    const result = request({
+      workspace,
+      id: 'live',
+      source: 'operation',
+      view: 'summary'
+    });
+
+    expect(result).toMatchObject({
+      status: 403,
+      body: { ok: false, error: 'forbidden' }
+    });
+  });
+
+  test.each([
+    [[], null],
+    [[240_000], 240_000],
+    [[40, 9, 20, 10], 15],
+    [[500, 50, 30, 20, 10, 5], 20]
+  ])(
+    'takes the median of the latest valid successful runs (%j)',
+    (durations, median) => {
+      const live = liveOperation();
+      /** @type {Record<string, any>} */
+      const ordinary = { repo_id: 'here', kind: 'deploy', state: 'succeeded' };
+      durations.forEach((duration, index) => {
+        const finished_at = 500_000 + index * 1000;
+        queue.repo_operations[`success-${index}`] = {
+          ...ordinary,
+          started_at: finished_at - duration,
+          finished_at
+        };
+      });
+      Object.assign(queue.repo_operations, {
+        failed: {
+          ...ordinary,
+          state: 'failed',
+          started_at: 1,
+          finished_at: 999_999
+        },
+        missing: { ...ordinary, started_at: null, finished_at: 999_999 },
+        reversed: { ...ordinary, started_at: 999_999, finished_at: 999_999 },
+        foreign: {
+          ...ordinary,
+          repo_id: 'elsewhere',
+          started_at: 1,
+          finished_at: 999_999
+        },
+        verify: {
+          ...ordinary,
+          kind: 'verify',
+          started_at: 1,
+          finished_at: 999_999
+        }
+      });
+
+      const result = live.read();
+
+      expect(result.body.typical_ms).toBe(median);
+    }
+  );
+});
 
 /**
  * A needs_human completion intent for root `R-1`.

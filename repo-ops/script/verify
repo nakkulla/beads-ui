@@ -169,14 +169,19 @@ $verify_warnings"
 # The ADR index is generated and can drift silently; a retired ADR can also
 # leave a stale `(ADR NNNN)` pointer in AGENTS.md. Catch both before merge,
 # before paying the install cost.
+printf '%s\n' 'repo-ops verify: step 1/5: ADR 확인'
 consistency_check adr-index "ADR index drift check" "$ADR_INDEX_INPUTS" \
     python3 "$HOME/.claude/skills/adr/scripts/adr-index.py" --dir "$repo_root/docs/adr" --check
 consistency_check adr-cite "stale ADR guidance citation check" "$ADR_CITE_INPUTS" \
     python3 "$HOME/.claude/skills/adr/scripts/adr-cite-check.py" --repo "$repo_root"
 
+printf '%s\n' 'repo-ops verify: step 2/5: 의존성 설치'
 npm ci || fail "npm ci failed"
+printf '%s\n' 'repo-ops verify: step 3/5: 타입 검사'
 npm run tsc || fail "npm run tsc failed"
+printf '%s\n' 'repo-ops verify: step 4/5: 번들 생성'
 npm run build || fail "npm run build failed"
+printf '%s\n' 'repo-ops verify: step 5/5: 테스트'
 npm test || fail "npm test failed"
 
 notify_warnings

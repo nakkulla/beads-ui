@@ -6385,6 +6385,47 @@ summary.repo-ops-log-viewer__attempt-head {
   color: var(--accent-warn);
 }
 
+.merge-live {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-muted);
+  font-size: var(--fs-caption);
+}
+
+.merge-live__stage,
+.merge-live__output,
+.merge-live__estimate {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--sp-4);
+  white-space: nowrap;
+}
+
+.merge-live__stage-name,
+.merge-live__line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.merge-live__stage > :not(.merge-live__stage-name),
+.merge-live__log-badge,
+.merge-live__open {
+  flex: none;
+}
+
+.merge-live__open {
+  margin-inline-start: auto;
+}
+
+.merge-live__estimate > .worker-plan__progress-track {
+  flex: 1;
+  min-width: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .worker-mini--merging::after {
     transition: none;

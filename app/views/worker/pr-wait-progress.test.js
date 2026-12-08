@@ -50,7 +50,15 @@ describe('prWaitProgress', () => {
       total: 6,
       percent: 67,
       active: true,
-      failed: false
+      failed: false,
+      operation: {
+        state: 'running',
+        id: 'op-1',
+        started_at: null,
+        requested_at: 10,
+        path: null,
+        retried: false
+      }
     });
   });
 

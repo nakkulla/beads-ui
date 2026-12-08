@@ -103,6 +103,11 @@ beads-ui의 지금 색·글꼴은 그대로 두고, 조작(버튼·입력·선�
 | `.ui-select--bare`  | `<select>`                   | 화살표 없는 선택: 여백 `0 6px`, `background-image: none`. 색은 정하지 않는다                                                               |
 | `.ui-chip`          | 칩 요소(`<span>`·`<button>`) | 높이 18/22, 여백 0 7px, 글자 11px, 모서리 9px. 색은 정하지 않는다                                                                          |
 
+배치 판정과 머지 카드의 진행 막대는 `styles.css`의
+`.worker-plan__progress-track`·`.worker-plan__progress-fill`을 함께 쓴다. 높이는
+`--sp-6`, 모서리는 `--r-10`, 채움색은 `--stage-plan-dim`이다. 머지 카드는 남는
+폭에 막대를 배치하고 추정의 근거를 접근성 이름으로 제공한다.
+
 쓰는 법:
 
 - 새 조작은 부품으로만 그린다. 버튼은 `.op-btn`(+ 변형), 입력은 `.ui-input`,

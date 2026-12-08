@@ -1048,6 +1048,84 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('shows identical live progress and opens the same operation log on both tabs', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const merge_sha = 'a'.repeat(40);
+    const started_at = NOW - 180_000;
+    const log_path = path.join(tmp_root, 'deploy.log');
+    const fetch_log = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const query = new URL(String(input), 'http://localhost').searchParams;
+        if (query.get('view') === 'summary') {
+          return Response.json({
+            ok: true,
+            status: 'running',
+            attempt: { id: 'attempt-1', started_at, offset: 0 },
+            line: 'vite building for production',
+            output_at: NOW - 5000,
+            step: { name: '번들 생성', index: 2, total: 5 },
+            typical_ms: 240_000
+          });
+        }
+        return Response.json({
+          ok: true,
+          path: log_path,
+          running: false,
+          attempts: [],
+          preamble: []
+        });
+      });
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      pr_wait: rawQueue().pr_wait.map(
+        (/** @type {Record<string, any>} */ row) =>
+          row.bead_id === 'W-1'
+            ? { ...row, merge_sha, cleanup_cursor: 'repo_operations' }
+            : row
+      ),
+      repo_operations: {
+        'deploy-live': {
+          schema: 1,
+          kind: 'deploy',
+          state: 'running',
+          target_sha: merge_sha,
+          subjects: [{ bead_id: 'W-1', merged_sha: merge_sha }],
+          started_at,
+          log_path
+        }
+      }
+    });
+    await vi.waitFor(() =>
+      expect(worker.querySelector('.merge-live__line')?.textContent).toBe(
+        'vite building for production'
+      )
+    );
+    const cards = [worker, monitor].map((mount) =>
+      cardsByBead(mount).get('W-1')
+    );
+    const controls = cards.map(
+      (card) =>
+        /** @type {HTMLButtonElement} */ (
+          card?.querySelector('.merge-live__open')
+        )
+    );
+    controls.forEach((control) => control.click());
+
+    expect(cards[1]?.querySelector('.merge-live')?.textContent).toBe(
+      cards[0]?.querySelector('.merge-live')?.textContent
+    );
+    expect(
+      cards[0]?.querySelector('.merge-live__estimate')?.textContent
+    ).toContain('평소 4분 중 3분 · 약 75%');
+    expect(
+      fetch_log.mock.calls
+        .map(([input]) => new URL(String(input), 'http://localhost'))
+        .filter((url) => url.pathname === '/api/repo-ops-log')
+        .map((url) => url.searchParams.get('id'))
+    ).toEqual(['deploy-live', 'deploy-live', 'deploy-live']);
+  });
+
   test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
     const merge_sha = 'a'.repeat(40);
     const { worker, monitor } = await drawBothTabs(undefined, {

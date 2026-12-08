@@ -1954,6 +1954,7 @@ export function prWaitRowsOf(input) {
       };
       return {
         ...row,
+        ...(row.merge_step?.operation ? { root_dir } : {}),
         // 완료 실패 로그의 팝업 재료 (UI-i8cy §5.5): 서버가 같은 고르기 함수로
         // 경로를 다시 찾으므로 요청은 저장소·출처·루트 id만 싣는다. 두 탭이 이
         // 공유 투영에서 같은 재료를 얻고, 경로가 없으면 재료도 없다.
