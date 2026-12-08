@@ -217,6 +217,55 @@ describe('GET /api/repo-ops-log card summary', () => {
     });
   });
 
+  test('keeps a retry running while only the earlier end boundary exists', () => {
+    const live = liveOperation(
+      'old output\n' + boundary({ event: 'end', attempt_id: 'same', at: 1600 })
+    );
+
+    const result = live.read().body;
+
+    expect(result).toMatchObject({
+      status: 'running',
+      attempt: null,
+      line: null
+    });
+  });
+
+  test('picks up a retry whose start boundary arrives after the first poll', () => {
+    const live = liveOperation(
+      'old output\n' + boundary({ event: 'end', attempt_id: 'same', at: 1600 })
+    );
+    live.read();
+
+    fs.appendFileSync(
+      live.log_path,
+      boundary({ event: 'start', attempt_id: 'same', at: 2000 }) +
+        'new output\n'
+    );
+    const result = live.read().body;
+
+    expect(result).toMatchObject({
+      status: 'running',
+      attempt: { started_at: 2000 },
+      line: 'new output'
+    });
+  });
+
+  test('picks up a start boundary written after a poll of the empty log', () => {
+    const live = liveOperation();
+    fs.writeFileSync(live.log_path, '');
+    live.read();
+
+    fs.appendFileSync(live.log_path, live.start + 'first output\n');
+    const result = live.read().body;
+
+    expect(result).toMatchObject({
+      status: 'running',
+      attempt: { started_at: 1000 },
+      line: 'first output'
+    });
+  });
+
   test('redacts a credential completed across two reads', () => {
     const live = liveOperation('normal\nBearer ');
     const first = live.read().body;

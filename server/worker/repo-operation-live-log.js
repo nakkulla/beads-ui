@@ -290,25 +290,29 @@ export function createRepoOperationLiveLog() {
       }
       if (!entry) {
         const boundary = lastBoundary(fd, stat.size, checkpoint);
+        // The queue marks an invocation running before its runner writes the
+        // start boundary. Until that boundary exists the log holds nothing of
+        // this invocation, and an `ended` answer would stop the card polling.
         if (
-          boundary?.event === 'end' ||
-          (boundary &&
-            boundary.payload.attempt_id !== (record.attempt_id ?? null))
+          boundary?.event !== 'start' ||
+          boundary.payload.attempt_id !== (record.attempt_id ?? null)
         ) {
-          return empty;
+          return {
+            ...empty,
+            status: 'running',
+            typical_ms: typicalRepoOperationMs(history, id, record)
+          };
         }
         const { cursor, startLines } = createCursor(key, stat, kind);
-        if (boundary) {
-          cursor.start = boundary.start;
-          cursor.started_at = Number.isFinite(boundary.payload.at)
-            ? Number(boundary.payload.at)
+        cursor.start = boundary.start;
+        cursor.started_at = Number.isFinite(boundary.payload.at)
+          ? Number(boundary.payload.at)
+          : null;
+        cursor.attempt_id =
+          typeof boundary.payload.attempt_id === 'string'
+            ? boundary.payload.attempt_id
             : null;
-          cursor.attempt_id =
-            typeof boundary.payload.attempt_id === 'string'
-              ? boundary.payload.attempt_id
-              : null;
-          cursor.position = boundary.end;
-        }
+        cursor.position = boundary.end;
         entry = { cursor, lines: startLines(cursor.position) };
         entries.set(id, entry);
         workspaces.set(workspace, entries);
