@@ -206,11 +206,7 @@ try {
       resumed && spec.settings.session_id === spec.settings.resume_session_id
         ? fs.statSync(resumed).size
         : 0;
-    if (
-      spec.settings.task_prompt &&
-      spec.runner === 'claude' &&
-      !spec.stream_job
-    ) {
+    if (spec.settings.task_prompt && !spec.stream_job) {
       writeHubRecord(dir, 'turn.json', {
         attempt_id,
         session_id: spec.settings.session_id,

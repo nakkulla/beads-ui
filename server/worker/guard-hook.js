@@ -638,7 +638,7 @@ export function install(input, options = {}) {
  * append-only evidence written by a shell, and one truncated tail must not
  * discard the lines before it.
  *
- * @param {{ workspace: string, attempt_id: string }} input
+ * @param {{ workspace: string, attempt_id: string, strict?: boolean }} input
  * @param {{ fs?: typeof import('node:fs') }} [options]
  * @returns {{ ok: true, entries: Record<string, unknown>[] } | { ok: false, reason: 'absent' }}
  */
@@ -651,6 +651,12 @@ export function readPushLog(input, options = {}) {
       fs.readFileSync(pushLogPath(input.workspace, input.attempt_id), 'utf8')
     );
   } catch (err) {
+    if (
+      input.strict &&
+      /** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT'
+    ) {
+      throw err;
+    }
     log('guard hook push-log unreadable for %s: %o', input.attempt_id, err);
     return { ok: false, reason: 'absent' };
   }
@@ -665,8 +671,13 @@ export function readPushLog(input, options = {}) {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         entries.push(parsed);
+      } else if (input.strict) {
+        throw new Error('invalid_push_log_entry');
       }
-    } catch {
+    } catch (err) {
+      if (input.strict) {
+        throw err;
+      }
       // A partially written tail line: skip it, keep the rest.
     }
   }

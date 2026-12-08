@@ -279,7 +279,7 @@ function cleanupBackupReceipt(value) {
  *     reconcileJob?: (operation_id: string) => Promise<any>,
  *     waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any>
  *   }|null,
- *   readPushLog?: (input: { attempt_id: string }) => { ok: true, entries: Record<string, unknown>[] } | { ok: false, reason: string },
+ *   readPushLog?: (input: { attempt_id: string, strict?: boolean }) => { ok: true, entries: Record<string, unknown>[] } | { ok: false, reason: string },
  *   checkProtectedPaths?: (input: { paths: string[], rig: string }) => Promise<{ ok: true, protected: string[] }|{ ok: false, reason: string }>,
  *   timeline?: { append: (input: any) => unknown },
  *   notifier?: { quickfixLanded: (input: any) => Promise<void> }|null,
@@ -1929,10 +1929,13 @@ export function createQuickfixLanding(deps) {
    * Check the actual remote without moving a ref or releasing the claim.
    * A pre-push hook alone also records pushes the remote subsequently rejected.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string } & import('./hub-delivery.js').DeliveryContext} input
+   * @param {{ attempt_id: string, bead_id: string, target_base: string, strict?: boolean } & import('./hub-delivery.js').DeliveryContext} input
    */
   async function observeDelivery(input) {
     const pins = await readForeignLanding(input.bead_id);
+    if (input.strict && !pins.ok && pins.reason === 'bd_read_failed') {
+      throw new Error(pins.reason);
+    }
     if (
       !pins.ok ||
       (input.expected_target !== undefined &&
@@ -1944,6 +1947,9 @@ export function createQuickfixLanding(deps) {
     }
     const receipt = await readReceipt(input.bead_id);
     if (!receipt.ok) {
+      if (input.strict && receipt.reason === 'bd_read_failed') {
+        throw new Error(receipt.reason);
+      }
       return null;
     }
     const sha = receipt.sha.toLowerCase();
@@ -1959,11 +1965,15 @@ export function createQuickfixLanding(deps) {
         branch: pins.foreign.base,
         sha,
         fresh: input.initial_delivery?.receipt_sha !== sha,
-        quickfix: true
+        quickfix: true,
+        strict: input.strict
       });
       return published ? sha : null;
     }
-    const read = deps.readPushLog?.({ attempt_id: input.attempt_id });
+    const read = deps.readPushLog?.({
+      attempt_id: input.attempt_id,
+      strict: input.strict
+    });
     const ref = 'refs/heads/' + input.target_base;
     const push = read?.ok
       ? read.entries.filter((entry) => entry.remote_ref === ref).at(-1)
@@ -1972,8 +1982,18 @@ export function createQuickfixLanding(deps) {
       return null;
     }
     const tip = await remoteRef(deps.gitRun, repo, 'origin', ref);
+    if (input.strict && !tip) {
+      throw new Error('remote_ref_unconfirmed');
+    }
     return tip?.sha &&
-      (await remoteContains(deps.gitRun, repo, 'origin', sha, tip.sha))
+      (await remoteContains(
+        deps.gitRun,
+        repo,
+        'origin',
+        sha,
+        tip.sha,
+        input.strict
+      ))
       ? sha
       : null;
   }

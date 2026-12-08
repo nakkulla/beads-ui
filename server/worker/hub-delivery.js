@@ -53,8 +53,16 @@ export async function remoteRef(gitRun, cwd, remote, ref) {
  * @param {string} remote
  * @param {string} ancestor
  * @param {string} tip
+ * @param {boolean} [strict]
  */
-export async function remoteContains(gitRun, cwd, remote, ancestor, tip) {
+export async function remoteContains(
+  gitRun,
+  cwd,
+  remote,
+  ancestor,
+  tip,
+  strict = false
+) {
   if (!SHA.test(ancestor) || !SHA.test(tip)) {
     return false;
   }
@@ -76,13 +84,20 @@ export async function remoteContains(gitRun, cwd, remote, ancestor, tip) {
       { cwd }
     );
     if (fetched.code !== 0) {
+      if (strict) {
+        throw new Error('remote_fetch_failed');
+      }
       return false;
     }
   }
-  return (
-    (await gitRun(['merge-base', '--is-ancestor', ancestor, tip], { cwd }))
-      .code === 0
+  const ancestry = await gitRun(
+    ['merge-base', '--is-ancestor', ancestor, tip],
+    { cwd }
   );
+  if (strict && ancestry.code !== 0 && ancestry.code !== 1) {
+    throw new Error('remote_ancestry_unconfirmed');
+  }
+  return ancestry.code === 0;
 }
 
 /**
@@ -180,7 +195,7 @@ async function pushedSince(gitRun, cwd, remote, branch, sha, started_at) {
  * The rig guard never sees these pushes. Bind the recorded Bead result to an
  * actual change on the pinned checkout's own remote branch.
  *
- * @param {{ gitRun: GitRun, foreign: ForeignPins, initial?: InitialDelivery, started_at?: number|null, branch:string, sha:string, fresh:boolean, quickfix:boolean, merged_pr?:number|null }} input
+ * @param {{ gitRun: GitRun, foreign: ForeignPins, initial?: InitialDelivery, started_at?: number|null, branch:string, sha:string, fresh:boolean, quickfix:boolean, merged_pr?:number|null, strict?:boolean }} input
  */
 export async function foreignPublication({
   gitRun,
@@ -191,7 +206,8 @@ export async function foreignPublication({
   sha,
   fresh,
   quickfix,
-  merged_pr
+  merged_pr,
+  strict = false
 }) {
   if (
     !initial ||
@@ -204,6 +220,9 @@ export async function foreignPublication({
     match: quickfix ? 'exact' : 'repository'
   });
   if (!bound.ok) {
+    if (strict) {
+      throw new Error(bound.reason);
+    }
     return false;
   }
   const remote = bound.remote;
@@ -217,10 +236,13 @@ export async function foreignPublication({
       'refs/pull/' + merged_pr + '/head'
     );
   }
+  if (strict && !tip) {
+    throw new Error('remote_ref_unconfirmed');
+  }
   if (
     !tip?.sha ||
     (quickfix
-      ? !(await remoteContains(gitRun, cwd, remote, sha, tip.sha))
+      ? !(await remoteContains(gitRun, cwd, remote, sha, tip.sha, strict))
       : tip.sha !== sha)
   ) {
     return false;
@@ -236,7 +258,14 @@ export async function foreignPublication({
     if (
       quickfix &&
       (!initial.before ||
-        !(await remoteContains(gitRun, cwd, remote, initial.before, sha)))
+        !(await remoteContains(
+          gitRun,
+          cwd,
+          remote,
+          initial.before,
+          sha,
+          strict
+        )))
     ) {
       return false;
     }
