@@ -1023,7 +1023,6 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {Pick<typeof default_work_recovery_policy, 'workRecoveryReady'|'workRecoveryClassification'|'workRecoveryReadinessEnv'|'recoveryResultLineReasons'>} [workRecoveryPolicy]
  * @property {any} store - Queue store (queue-store.js).
  * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
- * @property {import('./session-launch-accounts.js').ResolveSessionAccounts} [resolveForeignSessionAccounts]
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
  * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
  * The Worker exits a failure conversation's `인계` runs (UI-18a5 §3.4): the
@@ -1907,7 +1906,6 @@ export function interactiveTurnState(running, attention) {
  * @param {SchedulerDeps} deps
  * @returns {{
  *   commentsIdle: () => Promise<void>,
- *   resolveSessionAccounts: import('./session-launch-accounts.js').ResolveSessionAccounts,
  *   tick: (workspace: string) => Promise<void>,
  *   recheckExecAccount: (workspace: string, bead_id: string) => Promise<void>,
  *   recheckAttemptPr: (workspace: string, attempt_id: string) => Promise<import('../../app/protocol.js').WorkerAttemptPrRecheckResult>,
@@ -2043,15 +2041,6 @@ export function createScheduler(deps) {
         );
         return resolved.ok ? resolved.exec.runner : null;
       },
-      resolveSessionAccounts: (root, bead_id, runner, balance) =>
-        followup && root !== workspace
-          ? (deps.resolveForeignSessionAccounts?.(
-              root,
-              bead_id,
-              runner,
-              balance
-            ) ?? Promise.resolve(null))
-          : resolveSessionAccounts(root, bead_id, runner, balance),
       now,
       onDraftDeferred: armSpecDraftWake,
       onDraftSettled: ({ root, bead_id }) => {
@@ -2122,7 +2111,6 @@ export function createScheduler(deps) {
     }
     external_wait_session_resume ||= createExternalWaitSessionResume({
       launcher,
-      resolveSessionAccounts,
       externalWait: store,
       recordInteractiveSession: (workspace, record) =>
         deps.store.recordInteractiveSession(workspace, record),
@@ -5980,54 +5968,6 @@ export function createScheduler(deps) {
         ...local.held_credit_workspaces
       ])
     });
-  }
-
-  /**
-   * Re-resolve current account pins and provider switches for a conversation.
-   * Account lookup failures leave the conversation on the active login.
-   *
-   * @param {string} workspace
-   * @param {string|null} bead_id
-   * @param {string} runner
-   * @param {boolean} [balance]
-   * @returns {Promise<import('./session-launch-accounts.js').SessionAccounts|null>}
-   */
-  async function resolveSessionAccounts(
-    workspace,
-    bead_id,
-    runner,
-    balance = false
-  ) {
-    try {
-      const snap =
-        bead_id === null
-          ? /** @type {BeadSnapshot} */ ({})
-          : await deps.bd.snapshotBead(bead_id);
-      const resolved = resolveDispatchSettings(
-        workspace,
-        snap,
-        await readWorkspaceAccountsLayer(workspace)
-      );
-      if (!resolved.ok) {
-        return null;
-      }
-      await applyPreemptSwitch(workspace, runner, resolved, balance);
-      if (balance && (runner === 'claude' || runner === 'codex')) {
-        const choice = await prepareBalancedAccounts(
-          workspace,
-          runner,
-          resolved.accounts
-        );
-        if (choice) {
-          return { ...choice.prepared, balance: choice.candidate };
-        }
-      }
-      const accounts = await resolveLaunchAccounts(resolved.accounts, runner);
-      return accounts.ok ? accounts : null;
-    } catch (err) {
-      log('conversation account resolution failed for %s: %o', bead_id, err);
-      return null;
-    }
   }
 
   /**
@@ -34535,7 +34475,6 @@ export function createScheduler(deps) {
     reevaluateProviderSwitches,
     livePreemptPass,
     preemptRunningAttempt,
-    resolveSessionAccounts,
     holdAttempt,
     resolveConflict,
     dispatchExternalConflict,

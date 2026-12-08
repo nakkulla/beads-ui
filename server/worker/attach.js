@@ -1460,15 +1460,6 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     },
     store: runtime.queueStore,
     workspace: workspace_root,
-    resolveForeignSessionAccounts: async (root, bead_id, runner, balance) => {
-      const resolve = runtime.session_account_resolvers.get(root);
-      if (!resolve) {
-        return null;
-      }
-      return balance
-        ? resolve(root, bead_id, runner, true)
-        : resolve(root, bead_id, runner);
-    },
     interactiveLauncher: runtime.interactiveLauncher,
     interactiveTmuxSession: () => interactiveTmuxSessionName(getConfig, log),
     externalWait: {
@@ -1834,7 +1825,6 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   const sessionInquiry =
     options.sessionInquiry ||
     createSessionInquiryRuntime({
-      resolveSessionAccounts: scheduler.resolveSessionAccounts,
       workspace: keyFor(workspace_root),
       store: runtime.queueStore,
       launcher: runtime.interactiveLauncher,
@@ -2813,10 +2803,6 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
   });
 
-  runtime.session_account_resolvers?.set(
-    keyFor(workspace_root),
-    scheduler.resolveSessionAccounts
-  );
   return {
     runtime,
     scheduler,
@@ -4814,8 +4800,7 @@ export function __setUnattachedAdmissionCheckForTest(reader) {
  * that built it.
  */
 export function __resetWorkerAttachmentsForTest() {
-  for (const [workspace, att] of ATTACHMENTS) {
-    att.runtime?.session_account_resolvers?.delete(workspace);
+  for (const att of ATTACHMENTS.values()) {
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
     att.discardCoordinator?.stop?.();

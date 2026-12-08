@@ -9733,9 +9733,7 @@ export async function handleWorkerSpecAuthoringSession(ws, req) {
         issue
       );
       return resolved.ok ? resolved.exec.runner : null;
-    },
-    resolveSessionAccounts: async (root, id, runner) =>
-      runtime.session_account_resolvers.get(root)?.(root, id, runner) ?? null
+    }
   });
   let result;
   try {

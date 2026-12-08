@@ -52,7 +52,7 @@ function writeRegistry(name, entry) {
 }
 
 /**
- * @param {{ resolveSessionAccounts?: import('../session-launch-accounts.js').ResolveSessionAccounts, record?: Record<string, any>, launch?: any, focus?: any, panes?: any, locate?: any, run?: any, unset?: any, sessionsDir?: string }} [options]
+ * @param {{ resolveSessionAccounts?: () => Promise<import('../session-launch-accounts.js').SessionAccounts>, record?: Record<string, any>, launch?: any, focus?: any, panes?: any, locate?: any, run?: any, unset?: any, sessionsDir?: string }} [options]
  */
 function fixture(options = {}) {
   /** @type {any} */
@@ -144,7 +144,7 @@ function fixture(options = {}) {
     )
   );
   const resumer = createExternalWaitSessionResume({
-    resolveSessionAccounts: options.resolveSessionAccounts,
+    ...{ resolveSessionAccounts: options.resolveSessionAccounts },
     launcher,
     externalWait,
     recordInteractiveSession,
@@ -175,49 +175,24 @@ function fixture(options = {}) {
 }
 
 describe('session resume qualification', () => {
-  test('resumes with the current Bead account wrapper', async () => {
+  test('resumes on the active login despite a Bead account setting', async () => {
     const resolveSessionAccounts = vi.fn(async () => ({
       claude_account: 'repo@example.com',
-      cswap_path: '/bin/cswap'
+      cswap_path: '/bin/cswap',
+      env: { CLAUDE_CONFIG_DIR: '/state/account-home' }
     }));
     const env = fixture({ resolveSessionAccounts });
 
-    await env.resume();
+    const result = await env.resume();
 
-    expect(resolveSessionAccounts).toHaveBeenCalledWith(WS, 'B1', 'claude');
-    expect(env.launcher.launch).toHaveBeenCalledWith(
-      expect.objectContaining({
-        wrapper: {
-          executable: '/bin/cswap',
-          args: ['run', 'repo@example.com', '--share-history', '--']
-        }
-      })
+    expect(result.session).toBe('launched');
+    expect(env.launcher.launch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ wrapper: expect.anything() })
+    );
+    expect(env.launcher.launch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ env: expect.anything() })
     );
   });
-
-  test.each(['unset', 'failed'])(
-    'retains the active login when the account is %s',
-    async (state) => {
-      const env = fixture({
-        resolveSessionAccounts: async () => {
-          if (state === 'failed') {
-            throw new Error('lookup failed');
-          }
-          return null;
-        }
-      });
-
-      const result = await env.resume();
-
-      expect(result.session).toBe('launched');
-      expect(env.launcher.launch).toHaveBeenCalledWith(
-        expect.not.objectContaining({ env: expect.anything() })
-      );
-      expect(env.launcher.launch).toHaveBeenCalledWith(
-        expect.not.objectContaining({ wrapper: expect.anything() })
-      );
-    }
-  );
 
   test.each([
     ['', 'no_session_ref'],

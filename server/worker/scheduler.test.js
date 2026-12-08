@@ -12243,153 +12243,6 @@ describe('scheduler provider hold and recovery', () => {
     expect(env.runner.spawnOrder).toEqual([]);
   });
 
-  test('re-reads conversation account defaults and keeps the Bead pin first', async () => {
-    let account = 'repo@example.com';
-    const env = setup({
-      config: { B1: {}, B2: { claude_account: 'pinned@example.com' } },
-      kvGet: async () => ({
-        ok: true,
-        value: { schema: 1, claude_account: account }
-      }),
-      ...accountDeps()
-    });
-
-    const first = await env.scheduler.resolveSessionAccounts(
-      WS,
-      'B1',
-      'claude'
-    );
-    account = 'changed@example.com';
-    const second = await env.scheduler.resolveSessionAccounts(
-      WS,
-      'B1',
-      'claude'
-    );
-    const pinned = await env.scheduler.resolveSessionAccounts(
-      WS,
-      'B2',
-      'claude'
-    );
-    const beadless = await env.scheduler.resolveSessionAccounts(
-      WS,
-      null,
-      'claude'
-    );
-
-    expect([
-      first?.claude_account,
-      second?.claude_account,
-      pinned?.claude_account,
-      beadless?.claude_account
-    ]).toEqual([
-      'repo@example.com',
-      'changed@example.com',
-      'pinned@example.com',
-      'changed@example.com'
-    ]);
-    expect(env.runner.spawnOrder).toEqual([]);
-    expect(env.bd.calls).toEqual([]);
-  });
-
-  test('prepares the current Codex account HOME for a conversation', async () => {
-    const env = setup({
-      config: { B1: { codex_account: 'codex-02' } },
-      ...accountDeps()
-    });
-
-    const accounts = await env.scheduler.resolveSessionAccounts(
-      WS,
-      'B1',
-      'codex'
-    );
-
-    expect(accounts?.env).toEqual({
-      CODEX_HOME: '/state/codex-homes/codex-02'
-    });
-  });
-
-  test.each(['unusable-kv', 'missing-account', 'bd-failure'])(
-    'falls back to active login for conversation account failure %s',
-    async (failure) => {
-      const env = setup({
-        config: {
-          B1: {
-            claude_account: 'missing@example.com',
-            throwOnSnapshotAt: failure === 'bd-failure' ? 'all' : undefined
-          }
-        },
-        ...accountDeps(),
-        ...(failure === 'unusable-kv'
-          ? { kvGet: async () => ({ ok: false }) }
-          : {}),
-        ...(failure === 'missing-account'
-          ? {
-              accountCatalog: {
-                resolveClaude: async () => ({ ok: false, reason: 'not_found' })
-              }
-            }
-          : {})
-      });
-
-      const result = await env.scheduler.resolveSessionAccounts(
-        WS,
-        'B1',
-        'claude'
-      );
-
-      expect(result).toBeNull();
-    }
-  );
-
-  test('switches a conversation away from the currently usage-held account', async () => {
-    const rows = ['held@example.com', 'ready@example.com'].map((key) => ({
-      key,
-      email: key,
-      status: 'ok',
-      windows: [
-        { key: '5h', pct: key.startsWith('held') ? 100 : 20, resetsAt: null }
-      ]
-    }));
-    const deps = accountDeps();
-    const env = setup({
-      config: { B1: { claude_account: rows[0].key } },
-      ...deps,
-      accountCatalog: {
-        ...deps.accountCatalog,
-        listClaude: async () => ({
-          ok: true,
-          accounts: rows,
-          active_key: rows[0].key
-        }),
-        readClaude: async (/** @type {string} */ email) => ({
-          ok: true,
-          account: rows.find((row) => row.key === email)
-        })
-      }
-    });
-    allowSwitchAccounts(
-      env.store,
-      'claude',
-      rows.map((row) => row.key)
-    );
-    seedProviderAttempt(env.store, 'held-conversation', 'H1');
-    registerProviderHold(
-      env.store,
-      'held-conversation',
-      'usage_limit',
-      rows[0].key
-    );
-
-    const result = await env.scheduler.resolveSessionAccounts(
-      WS,
-      'B1',
-      'claude'
-    );
-
-    expect(result?.claude_account).toBe(rows[1].key);
-    expect(env.bd.calls).toEqual([]);
-  });
-
   test('routes a live Claude outage to provider hold without queue failure state', async () => {
     const providerHealth = { sync: vi.fn() };
     const env = setup({
@@ -42568,9 +42421,13 @@ describe('scheduler prerequisite wait (선행 대기 계층 §4)', () => {
      * The real spec authoring over the fake bd, with S9 a draft written four
      * minutes ago and the clock a test can move.
      *
-     * @param {{ enabled?: boolean }} [opts]
+     * @param {{ enabled?: boolean, runner?: 'claude'|'codex', pinned?: boolean }} [opts]
      */
-    function draftEnv({ enabled = true } = {}) {
+    function draftEnv({
+      enabled = true,
+      runner = 'claude',
+      pinned = false
+    } = {}) {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const clock = { now: DRAFT_UPDATED_MS + 4 * 60_000 };
       const launcher = {
@@ -42587,8 +42444,21 @@ describe('scheduler prerequisite wait (선행 대기 계층 §4)', () => {
       const config = waitingConfig([{ dependency_type: 'blocks', id: 'S9' }], {
         ready: false
       });
+      if (pinned) {
+        config.S9.claude_account = 'pinned@example.com';
+        config.S9.codex_account = 'pinned-codex';
+      }
       const env = setup(
         /** @type {any} */ ({
+          ...accountDeps(),
+          kvGet: async () => ({
+            ok: true,
+            value: {
+              schema: 1,
+              claude_account: 'repo@example.com',
+              codex_account: 'repo-codex'
+            }
+          }),
           config,
           slots: 1,
           now: () => clock.now,
@@ -42618,7 +42488,7 @@ describe('scheduler prerequisite wait (선행 대기 계층 §4)', () => {
               worker_direction_inquiry: { enabled, tmux_session: 'inquiry' }
             }),
             conversationSettings: /** @type {any} */ (
-              () => ({ fresh_runtime: 'inherit' })
+              () => ({ fresh_runtime: runner })
             ),
             existsSync: () => true
           })
@@ -42670,6 +42540,28 @@ describe('scheduler prerequisite wait (선행 대기 계층 §4)', () => {
         { session: 'launched' }
       );
     });
+
+    test.each(
+      /** @type {const} */ ([
+        ['claude', true],
+        ['claude', false],
+        ['codex', true],
+        ['codex', false]
+      ])
+    )(
+      'opens the %s spec conversation on the active login with pinned=%s',
+      async (runner, pinned) => {
+        const h = draftEnv({ runner, pinned });
+        h.clock.now = DRAFT_LIMIT_MS;
+
+        await h.env.scheduler.tick(WS);
+
+        const input = h.launcher.launch.mock.calls[0][0];
+        expect(input).toMatchObject({ runner, key: 'S9' });
+        expect(input).not.toHaveProperty('wrapper');
+        expect(input).not.toHaveProperty('env.CODEX_HOME');
+      }
+    );
 
     test('keeps the wake-up waiting before the idle limit', async () => {
       const h = draftEnv();

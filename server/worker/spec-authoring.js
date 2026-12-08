@@ -30,10 +30,7 @@ import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
-import {
-  launchWithSessionAccounts,
-  resolveSessionLaunchOptions
-} from './session-launch-accounts.js';
+import { launchOnActiveLogin } from './session-launch-accounts.js';
 import { SessionReviewReply } from './session-review.js';
 import { resolveTargetBase } from './target-base.js';
 import {
@@ -707,7 +704,6 @@ async function readFollowupCandidates(root, started_at) {
  *   listRoots?: () => string[], getConfig?: () => any,
  *   autoLaunchEnabled?: (config_enabled: boolean) => boolean,
  *   currentRunner?: (root: string, issue: any) => string|null,
- *   resolveSessionAccounts?: import('./session-launch-accounts.js').ResolveSessionAccounts,
  *   conversationSettings?: typeof getConversationSettings,
  *   existsSync?: (file: string) => boolean, now?: () => number,
  *   onDraftDeferred?: (input: { workspace: string, root: string, blocker: any, until_ms: number }) => void,
@@ -872,13 +868,6 @@ export function createSpecAuthoring(deps) {
       return refused(UNKNOWN_RUNNER);
     }
     const review_env = review ? await review(runner, 'fresh') : null;
-    const accounts = await resolveSessionLaunchOptions(
-      deps.resolveSessionAccounts,
-      root,
-      bead_id,
-      runner,
-      true
-    );
     const block = target.followup
       ? fillFollowupSpecAuthoringEntry({
           runtime: runner,
@@ -898,28 +887,24 @@ export function createSpecAuthoring(deps) {
     const tmux_session =
       (deps.getConfig || getConfig)()?.worker_direction_inquiry?.tmux_session ||
       DEFAULT_INQUIRY_TMUX_SESSION;
-    const outcome = await launchWithSessionAccounts(
-      accounts,
-      runner,
-      (options) =>
-        launcher.launch({
-          ...options,
-          ...(review_env ? { env: { ...options.env, ...review_env } } : {}),
-          marker: SPEC_AUTHORING_PANE_MARKER,
-          key: bead_id,
-          tmux_session,
-          window_name: bead_id,
-          cwd: root,
-          runner,
-          placement: automatic ? 'inquiry' : 'user',
-          // agy takes its first input through `-i` and, like codex, names its own
-          // session id, read later (agy-runtime §3.6).
-          commandArgs: session_id
-            ? ['--session-id', session_id, block]
-            : runner === 'agy'
-              ? agyConversationArgs({ prompt: block })
-              : [block]
-        })
+    const outcome = await launchOnActiveLogin(runner, () =>
+      launcher.launch({
+        ...(review_env ? { env: review_env } : {}),
+        marker: SPEC_AUTHORING_PANE_MARKER,
+        key: bead_id,
+        tmux_session,
+        window_name: bead_id,
+        cwd: root,
+        runner,
+        placement: automatic ? 'inquiry' : 'user',
+        // agy takes its first input through `-i` and, like codex, names its own
+        // session id, read later (agy-runtime §3.6).
+        commandArgs: session_id
+          ? ['--session-id', session_id, block]
+          : runner === 'agy'
+            ? agyConversationArgs({ prompt: block })
+            : [block]
+      })
     );
     if (outcome.session === 'launched') {
       const at = now();

@@ -236,7 +236,7 @@ const FLAG_CATALOG = {
 };
 
 /**
- * @param {{ publisherHome?: string, resolveSessionAccounts?: import('./session-launch-accounts.js').ResolveSessionAccounts, tmux?: ReturnType<typeof makeHub>, metadata?: any, present?: boolean, readIssue?: any, codex?: boolean, sessionRefFs?: any, resolveRunner?: (runner: string) => string|null, currentRunner?: () => 'claude'|'codex'|'agy'|null, store?: import('./resolve-session.js').ResolveSessionDeps['store'], existsSync?: (file_path: string) => boolean, settings?: Partial<import('../conversation-settings.js').ConversationSettingValues> }} [input]
+ * @param {{ publisherHome?: string, resolveSessionAccounts?: () => Promise<import('./session-launch-accounts.js').SessionAccounts>, tmux?: ReturnType<typeof makeHub>, metadata?: any, present?: boolean, readIssue?: any, codex?: boolean, sessionRefFs?: any, resolveRunner?: (runner: string) => string|null, currentRunner?: () => 'claude'|'codex'|'agy'|null, store?: import('./resolve-session.js').ResolveSessionDeps['store'], existsSync?: (file_path: string) => boolean, settings?: Partial<import('../conversation-settings.js').ConversationSettingValues> }} [input]
  */
 function makeLauncher(input = {}) {
   // Each test states the settings it is about; the default keeps every
@@ -244,7 +244,7 @@ function makeLauncher(input = {}) {
   const settings = { ...INHERIT_SETTINGS, ...(input.settings ?? {}) };
   const tmux = input.tmux ?? makeHub();
   const resolver = createResolveSession({
-    resolveSessionAccounts: input.resolveSessionAccounts,
+    ...{ resolveSessionAccounts: input.resolveSessionAccounts },
     getConfig: () => ({ worker_direction_inquiry: { enabled: false } }),
     existsSync: input.existsSync ?? (() => false),
     bd: {
@@ -1169,11 +1169,12 @@ describe('createResolveSession (UI-jw27 §4)', () => {
   });
 
   test.each(['bead', 'repo-operation'])(
-    'launches the %s conversation through its current Claude account',
+    'launches the %s Claude conversation on the active login',
     async (kind) => {
       const resolveSessionAccounts = vi.fn(async () => ({
         claude_account: 'repo@example.com',
-        cswap_path: '/bin/cswap'
+        cswap_path: '/bin/cswap',
+        env: { CLAUDE_CONFIG_DIR: '/state/account-home' }
       }));
       const { resolver, tmux } = makeLauncher({ resolveSessionAccounts });
 
@@ -1191,19 +1192,15 @@ describe('createResolveSession (UI-jw27 §4)', () => {
         });
       }
 
-      expect(resolveSessionAccounts).toHaveBeenCalledWith(
-        REPO,
-        kind === 'bead' ? BEAD : null,
-        'claude'
-      );
-      expect(hubCommand(tmux.calls)).toContain(
-        "'/bin/cswap' 'run' 'repo@example.com' '--share-history' '--' '--allow-dangerously-skip-permissions' '--permission-mode' 'bypassPermissions' '--no-chrome' '--session-id'"
+      expect(hubCommand(tmux.calls)).toContain("exec '/usr/local/bin/claude'");
+      expect(tmux.calls.find((call) => call[0] === 'open')).not.toContain(
+        'CLAUDE_CONFIG_DIR=/state/account-home'
       );
     }
   );
 
   test.each(['bead', 'repo-operation'])(
-    'launches the %s conversation in its current Codex HOME',
+    'launches the %s Codex conversation without the configured account HOME',
     async (kind) => {
       const account_home = path.join(codex_home, 'repo-account');
       const resolveSessionAccounts = vi.fn(async () => ({
@@ -1228,51 +1225,8 @@ describe('createResolveSession (UI-jw27 §4)', () => {
         });
       }
 
-      expect(resolveSessionAccounts).toHaveBeenCalledWith(
-        REPO,
-        kind === 'bead' ? BEAD : null,
-        'codex'
-      );
-      expect(tmux.calls.find((call) => call[0] === 'open')).toContain(
-        `CODEX_HOME=${account_home}`
-      );
-    }
-  );
-
-  test.each([
-    ['bead', 'unset'],
-    ['bead', 'failed'],
-    ['repo-operation', 'unset'],
-    ['repo-operation', 'failed']
-  ])(
-    'retains the active login when the %s account is %s',
-    async (kind, state) => {
-      const { resolver, tmux } = makeLauncher({
-        resolveSessionAccounts: async () => {
-          if (state === 'failed') {
-            throw new Error('lookup failed');
-          }
-          return null;
-        }
-      });
-
-      const result =
-        kind === 'bead'
-          ? await resolver.resolve({
-              workspace: REPO,
-              bead_id: BEAD,
-              failure: FAILURE
-            })
-          : await resolver.resolveRepoOperation({
-              workspace: REPO,
-              operation_id: 'op-1',
-              failure: FAILURE
-            });
-
-      expect(result.launched).toBe(true);
-      expect(hubCommand(tmux.calls)).toContain("exec '/usr/local/bin/claude'");
       expect(tmux.calls.find((call) => call[0] === 'open')).not.toContain(
-        '--env'
+        `CODEX_HOME=${account_home}`
       );
     }
   );

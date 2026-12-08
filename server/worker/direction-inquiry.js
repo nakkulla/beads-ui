@@ -51,10 +51,7 @@ import {
 import { resultRecordEnv } from './result-record.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
-import {
-  launchWithSessionAccounts,
-  resolveSessionLaunchOptions
-} from './session-launch-accounts.js';
+import { launchOnActiveLogin } from './session-launch-accounts.js';
 import { qualifyAttemptSession } from './session-ref.js';
 import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
@@ -345,7 +342,6 @@ export { shellQuote };
 
 /**
  * @typedef {Object} DirectionInquiryDeps
- * @property {import('./session-launch-accounts.js').ResolveSessionAccounts} [resolveSessionAccounts]
  * @property {() => any} getConfig - Runtime config accessor (server/config.js).
  * @property {{ readIssue: (workspace: string, bead_id: string) => Promise<any> }} bd
  * @property {{ conversationConfirm?: (input: any) => Promise<unknown>|unknown }} notifier
@@ -732,13 +728,6 @@ export function createDirectionInquiry(deps) {
         };
       }
     }
-    const account_options = await resolveSessionLaunchOptions(
-      deps.resolveSessionAccounts,
-      workspace,
-      bead_id,
-      target.runner,
-      target.session_id === null
-    );
     const review_env = review
       ? await review(
           target.session_id === null ? target.runner : null,
@@ -882,39 +871,34 @@ export function createDirectionInquiry(deps) {
       };
       // Both open in the inquiry session; only a click selects the window
       // (UI-1fss §4.4).
-      const launched = await launchWithSessionAccounts(
-        account_options,
-        target.runner,
-        (options) =>
-          launcher.launch({
-            ...options,
-            ...(review_env || result_format.result_record_version === 1
-              ? {
-                  env: {
-                    ...options.env,
-                    ...review_env,
-                    ...resultRecordEnv(result_format)
-                  }
+      const launched = await launchOnActiveLogin(target.runner, () =>
+        launcher.launch({
+          ...(review_env || result_format.result_record_version === 1
+            ? {
+                env: {
+                  ...review_env,
+                  ...resultRecordEnv(result_format)
                 }
-              : {}),
-            beforeOpen: () =>
-              reserveConversationOpening(
-                workspace,
-                {
-                  ...launch_record,
-                  launched_at: opened_at
-                },
-                result_format.result_record_version
-              ),
-            marker: PANE_MARKER,
-            key: bead_id,
-            tmux_session: config.tmux_session,
-            window_name: bead_id,
-            cwd,
-            commandArgs: command_args,
-            runner: target.runner,
-            placement: automatic ? 'inquiry' : 'user'
-          })
+              }
+            : {}),
+          beforeOpen: () =>
+            reserveConversationOpening(
+              workspace,
+              {
+                ...launch_record,
+                launched_at: opened_at
+              },
+              result_format.result_record_version
+            ),
+          marker: PANE_MARKER,
+          key: bead_id,
+          tmux_session: config.tmux_session,
+          window_name: bead_id,
+          cwd,
+          commandArgs: command_args,
+          runner: target.runner,
+          placement: automatic ? 'inquiry' : 'user'
+        })
       );
       if (launched.session === 'launched') {
         let recorded = true;

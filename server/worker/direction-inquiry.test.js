@@ -252,7 +252,7 @@ const INHERIT_SETTINGS = {
  *
  * @param {{
  *   tmux?: ReturnType<typeof makeHub>,
- *   resolveSessionAccounts?: import('./session-launch-accounts.js').ResolveSessionAccounts,
+ *   resolveSessionAccounts?: () => Promise<import('./session-launch-accounts.js').SessionAccounts>,
  *   enabled?: boolean,
  *   readIssue?: any,
  *   statFile?: any,
@@ -279,7 +279,7 @@ function makeInquiry(over = {}) {
     over.resolveClaude || (() => '/opt/homebrew/bin/claude');
   const conversationConfirm = vi.fn(async () => true);
   const inquiry = createDirectionInquiry({
-    resolveSessionAccounts: over.resolveSessionAccounts,
+    ...{ resolveSessionAccounts: over.resolveSessionAccounts },
     getConfig: () => ({
       worker_result_record: over.resultRecordEnabled,
       worker_direction_inquiry: {
@@ -1251,10 +1251,11 @@ describe('direction-inquiry confirm notification', () => {
 });
 
 describe('direction-inquiry click', () => {
-  test('wraps the resumed Claude session with its current account', async () => {
+  test('resumes Claude on the active login despite an account setting', async () => {
     const resolveSessionAccounts = vi.fn(async () => ({
       claude_account: 'repo@example.com',
-      cswap_path: '/bin/cswap'
+      cswap_path: '/bin/cswap',
+      env: { CLAUDE_CONFIG_DIR: '/state/account-home' }
     }));
     const { inquiry, tmux } = makeInquiry({
       resolveSessionAccounts,
@@ -1264,13 +1265,13 @@ describe('direction-inquiry click', () => {
 
     await inquiry.launchForClick(parkedInput());
 
-    expect(resolveSessionAccounts).toHaveBeenCalledWith('/ws', BEAD, 'claude');
-    expect(tmux.wrapper()).toContain(
-      "'/bin/cswap' 'run' 'repo@example.com' '--share-history' '--' '--allow-dangerously-skip-permissions' '--permission-mode' 'bypassPermissions' '--no-chrome' '--resume' 'claude-sid'"
+    expect(tmux.wrapper()).toContain("exec '/opt/homebrew/bin/claude'");
+    expect(tmux.calls.find((call) => call[0] === 'open')).not.toContain(
+      'CLAUDE_CONFIG_DIR=/state/account-home'
     );
   });
 
-  test('resumes Codex with the current account HOME', async () => {
+  test('resumes Codex without the configured account HOME', async () => {
     const account_home = path.join(codex_home, 'repo-account');
     const { inquiry, tmux } = makeInquiry({
       resolveSessionAccounts: async () => ({
@@ -1280,34 +1281,10 @@ describe('direction-inquiry click', () => {
 
     await inquiry.launchForClick(parkedInput());
 
-    expect(tmux.calls.find((call) => call[0] === 'open')).toContain(
+    expect(tmux.calls.find((call) => call[0] === 'open')).not.toContain(
       `CODEX_HOME=${account_home}`
     );
   });
-
-  test.each(['unset', 'failed'])(
-    'retains the active login when the account is %s',
-    async (state) => {
-      const { inquiry, tmux } = makeInquiry({
-        tmux: makeHub({
-          panes_seq: [[], [], [['bdui-inquiry', '%9', BEAD, '0']]]
-        }),
-        readAttempt: async () =>
-          attempt({ runner: 'claude', session_id: 'claude-sid' }),
-        resolveSessionAccounts: async () => {
-          if (state === 'failed') {
-            throw new Error('lookup failed');
-          }
-          return null;
-        }
-      });
-
-      const result = await inquiry.launchForClick(parkedInput());
-
-      expect(result.launched).toBe(true);
-      expect(tmux.wrapper()).toContain("exec '/opt/homebrew/bin/claude'");
-    }
-  );
 
   test('launches from a click while automatic launch is disabled', async () => {
     const tmux = makeHub({

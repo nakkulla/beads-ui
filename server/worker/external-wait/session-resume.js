@@ -36,10 +36,7 @@ import {
   fillConversationEntry
 } from '../direction-inquiry.js';
 import { resultRecordEnv } from '../result-record.js';
-import {
-  launchWithSessionAccounts,
-  resolveSessionLaunchOptions
-} from '../session-launch-accounts.js';
+import { launchOnActiveLogin } from '../session-launch-accounts.js';
 import { qualifySessionFork, sessionResumeCommand } from '../session-ref.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
@@ -124,7 +121,6 @@ export function externalConversationEntry(
 
 /**
  * @typedef {Object} SessionResumeDeps
- * @property {import('../session-launch-accounts.js').ResolveSessionAccounts} [resolveSessionAccounts]
  * @property {Pick<ReturnType<typeof import('../tmux-launcher.js').createTmuxLauncher>, 'launch'|'focusRunning'|'listPanesExtended'|'locateSession'|'bridgeActive'>} launcher
  * @property {{ get: (workspace: string, wait_id: string) => WaitRecord|null, update: (workspace: string, wait_id: string, mutate: (record: WaitRecord) => void) => unknown }} externalWait
  * @property {(workspace: string, record: Record<string, unknown>) => unknown} recordInteractiveSession
@@ -591,30 +587,20 @@ export function createExternalWaitSessionResume(deps) {
       };
     });
     const tmux_session = deps.tmuxSession();
-    const accounts = await resolveSessionLaunchOptions(
-      deps.resolveSessionAccounts,
-      workspace,
-      record.bead_id,
-      provider
-    );
-    const outcome = await launchWithSessionAccounts(
-      accounts,
-      provider,
-      (options) =>
-        deps.launcher.launch({
-          ...options,
-          ...(result_format.result_record_version === 1
-            ? { env: { ...options.env, ...resultRecordEnv(result_format) } }
-            : {}),
-          marker: EXTERNAL_RESUME_PANE_MARKER,
-          key: record.bead_id,
-          tmux_session,
-          window_name: record.bead_id,
-          cwd: record.worktree,
-          commandArgs: ['--resume', session_id, prompt],
-          runner: 'claude',
-          placement: 'user'
-        })
+    const outcome = await launchOnActiveLogin(provider, () =>
+      deps.launcher.launch({
+        ...(result_format.result_record_version === 1
+          ? { env: resultRecordEnv(result_format) }
+          : {}),
+        marker: EXTERNAL_RESUME_PANE_MARKER,
+        key: record.bead_id,
+        tmux_session,
+        window_name: record.bead_id,
+        cwd: record.worktree,
+        commandArgs: ['--resume', session_id, prompt],
+        runner: 'claude',
+        placement: 'user'
+      })
     );
     if (outcome.session === 'not_launched') {
       if (uncertainConversationOpening(outcome)) {

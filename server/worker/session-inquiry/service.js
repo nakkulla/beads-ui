@@ -20,10 +20,7 @@
  *     they change something, so a steady row never moves the queue revision.
  */
 import { debug } from '../../logging.js';
-import {
-  launchWithSessionAccounts,
-  resolveSessionLaunchOptions
-} from '../session-launch-accounts.js';
+import { launchOnActiveLogin } from '../session-launch-accounts.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import {
   REF_ABSENT_REASON,
@@ -55,7 +52,6 @@ export const OWNER_UNVERIFIED_MESSAGE =
 
 /**
  * @typedef {Object} SessionInquiryDeps
- * @property {import('../session-launch-accounts.js').ResolveSessionAccounts} [resolveSessionAccounts]
  * @property {string} workspace
  * @property {{
  *   snapshot: (workspace: string) => any,
@@ -185,32 +181,27 @@ export function createSessionInquiryRuntime(deps) {
    *
    * @param {SessionInquiry} row
    * @param {'inquiry'|'user'} placement
-   * @param {import('../session-launch-accounts.js').ManagedAccountOptions} account_options
    * @returns {Promise<InquiryResumeOutcome>}
    */
-  async function resume(row, placement, account_options) {
+  async function resume(row, placement) {
     const row_key = sessionInquiryRowKey(row.id);
-    const outcome = await launchWithSessionAccounts(
-      account_options,
-      'claude',
-      (options) =>
-        deps.launcher.launch({
-          ...options,
-          marker: EXTERNAL_RESUME_PANE_MARKER,
-          key: row_key,
-          tmux_session: deps.tmuxSession(),
-          window_name: `inquiry-${row.id.slice(3, 11)}`,
-          cwd: row.cwd,
-          commandArgs: [
-            '--resume',
-            row.session_id,
-            sessionInquiryFirstInput(row)
-          ],
-          runner: 'claude',
-          placement,
-          // The resumed session keeps its own model and effort (UI-gske §3.2).
-          conversation_flags: false
-        })
+    const outcome = await launchOnActiveLogin('claude', () =>
+      deps.launcher.launch({
+        marker: EXTERNAL_RESUME_PANE_MARKER,
+        key: row_key,
+        tmux_session: deps.tmuxSession(),
+        window_name: `inquiry-${row.id.slice(3, 11)}`,
+        cwd: row.cwd,
+        commandArgs: [
+          '--resume',
+          row.session_id,
+          sessionInquiryFirstInput(row)
+        ],
+        runner: 'claude',
+        placement,
+        // The resumed session keeps its own model and effort (UI-gske §3.2).
+        conversation_flags: false
+      })
     );
     if (outcome.session === 'launched') {
       const at = now();
@@ -308,15 +299,6 @@ export function createSessionInquiryRuntime(deps) {
     }
     const liveness = await deps.ownerLiveness('claude', row.session_id);
     recordLiveness(row, liveness);
-    const account_options =
-      liveness.state === 'dead'
-        ? await resolveSessionLaunchOptions(
-            deps.resolveSessionAccounts,
-            deps.workspace,
-            null,
-            'claude'
-          )
-        : {};
     const current = rowOf(row.id);
     const session_id = row.session_id;
     if (
@@ -352,7 +334,7 @@ export function createSessionInquiryRuntime(deps) {
     }
     deps.notifyChanged(deps.workspace);
     try {
-      const outcome = await resume(current, 'inquiry', account_options);
+      const outcome = await resume(current, 'inquiry');
       if (outcome.session === 'not_launched') {
         log(
           'automatic session-inquiry resume not launched for %s: %s',
@@ -432,15 +414,6 @@ export function createSessionInquiryRuntime(deps) {
       }
       const command = `claude --resume ${row.session_id}`;
       const liveness = await deps.ownerLiveness('claude', row.session_id);
-      const account_options =
-        liveness.state === 'dead'
-          ? await resolveSessionLaunchOptions(
-              deps.resolveSessionAccounts,
-              deps.workspace,
-              null,
-              'claude'
-            )
-          : {};
       // The liveness verdict is about the session id checked; a row closed or
       // re-registered meanwhile is not the row this verdict may act on.
       const latest = rowOf(id);
@@ -476,7 +449,7 @@ export function createSessionInquiryRuntime(deps) {
           command
         });
       }
-      return resume(latest, 'user', account_options);
+      return resume(latest, 'user');
     },
 
     /**
