@@ -6,6 +6,7 @@
  * multiplexer, so nothing here names one. beads-ui retains conversation
  * arguments, placement policy, bridge observation and reconciliation controls.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +24,7 @@ import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
 import { runtimeCatalog } from './runner/index.js';
+import { workspaceStateDir } from './state-paths.js';
 
 const default_log = debug('worker:tmux-launcher');
 
@@ -240,6 +242,7 @@ const EXIT_WAIT_S = 10;
  * @property {boolean} [conversation_flags] - Default true; `false` launches
  * without the conversation settings' model/effort flags, for a resume whose
  * session keeps its own.
+ * @property {() => (() => void)|undefined} [beforeOpen]
  * @property {Record<string, string>} [env] - Extra variables the window
  * starts with, passed as `session-hub open --env K=V` (UI-lbm5 §4.3). A
  * `CODEX_HOME` here is also the home the codex project trust is written to.
@@ -248,6 +251,77 @@ const EXIT_WAIT_S = 10;
  * --share-history --`): the wrapper starts the runner, so its args are
  * followed directly by the runner's own arguments without its executable.
  */
+
+const active_conversation_openings = new Set();
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ */
+function conversationOpeningFile(workspace, key) {
+  const id = createHash('sha256').update(key).digest('hex');
+  return path.join(
+    workspaceStateDir(workspace),
+    'conversation-openings',
+    id + '.json'
+  );
+}
+
+/**
+ * @param {string} workspace
+ * @param {Record<string, unknown>} record
+ * @returns {() => void}
+ */
+export function reserveConversationOpening(workspace, record) {
+  const file = conversationOpeningFile(
+    workspace,
+    `${record.bead_id}:${record.kind}`
+  );
+  const temporary = file + '.' + randomUUID();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(record), {
+      mode: 0o600,
+      flag: 'wx'
+    });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+  active_conversation_openings.add(file);
+  return () => {
+    active_conversation_openings.delete(file);
+  };
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ * @returns {Record<string, any>|'pending'|null}
+ */
+export function recoverConversationOpening(workspace, key) {
+  const file = conversationOpeningFile(workspace, key);
+  if (active_conversation_openings.has(file)) {
+    return 'pending';
+  }
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+      return null;
+    }
+    return 'pending';
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} key
+ */
+export function clearConversationOpening(workspace, key) {
+  fs.rmSync(conversationOpeningFile(workspace, key), { force: true });
+}
 
 /**
  * Quote one value for the shell line a window command is shown as. Everything
@@ -1040,7 +1114,15 @@ export function createTmuxLauncher(deps = {}) {
     }
     in_flight.add(reservation);
     try {
-      return await launchLocked(input);
+      /** @type {(() => void)|undefined} */
+      let release_opening;
+      try {
+        return await launchLocked(input, () => {
+          release_opening = input.beforeOpen?.();
+        });
+      } finally {
+        release_opening?.();
+      }
     } finally {
       in_flight.delete(reservation);
     }
@@ -1050,9 +1132,10 @@ export function createTmuxLauncher(deps = {}) {
    * The launch itself, run under the reservation above.
    *
    * @param {LaunchInput} input
+   * @param {() => void} beforeOpen
    * @returns {Promise<LaunchOutcome>}
    */
-  async function launchLocked(input) {
+  async function launchLocked(input, beforeOpen) {
     const found = await focusRunning(input);
     if (!found.ok) {
       return {
@@ -1154,6 +1237,12 @@ export function createTmuxLauncher(deps = {}) {
         input.attempt_dir,
         input.attempt_id
       ];
+    }
+    try {
+      beforeOpen();
+    } catch (err) {
+      log('conversation opening reservation failed for %s: %o', input.key, err);
+      return { session: 'not_launched', reason: 'reservation_failed' };
     }
     const opened = await hubChecked([
       'open',

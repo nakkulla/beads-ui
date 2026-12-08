@@ -2,7 +2,15 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import {
   CONVERSATION_ENTRY_BLOCK,
@@ -252,6 +260,7 @@ const INHERIT_SETTINGS = {
  *   readAttempt?: any,
  *   store?: import('./direction-inquiry.js').DirectionInquiryDeps['store'],
  *   sessionRefOptions?: any,
+ *   resultRecordEnabled?: boolean,
  *   observeProcess?: any,
  *   existsSync?: (file_path: string) => boolean,
  *   now?: () => number,
@@ -270,6 +279,7 @@ function makeInquiry(over = {}) {
   const inquiry = createDirectionInquiry({
     resolveSessionAccounts: over.resolveSessionAccounts,
     getConfig: () => ({
+      worker_result_record: over.resultRecordEnabled,
       worker_direction_inquiry: {
         enabled: over.enabled !== false,
         tmux_session: 'bdui-inquiry'
@@ -733,6 +743,8 @@ describe('direction-inquiry same-session launch', () => {
         launched_at: 2000,
         state: 'live',
         conversation: {
+          result_record_version: null,
+          result_record_row: BEAD,
           stop: `멈춤 awaiting_user=${AWAITING}`,
           wait_id: null,
           processed_message_at: null,
@@ -1980,3 +1992,71 @@ test('passes a fresh inquiry answer only to the opened window', async () => {
     'WORKFLOW_SESSION_REVIEW=' + answer
   );
 });
+
+test('fills the negotiated result publisher command in the conversation entry', () => {
+  const block = fillConversationEntry(
+    {
+      runtime: 'codex',
+      reason: '멈춤 paused',
+      situation: null,
+      worktree: null,
+      checkout: null,
+      result_record_version: 1
+    },
+    '/test-home'
+  );
+
+  expect(block.split('\n').slice(-3)[0]).toBe(
+    'python3 "/test-home/.codex/skills/workflow/scripts/workflow-result.py" <handoff|takeover|hold> "<한 줄>"'
+  );
+});
+
+test.each([true, false])(
+  'pins inquiry format with capability available and setting %s',
+  async (enabled) => {
+    const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inquiry-result-'));
+    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    vi.stubEnv('XDG_STATE_HOME', home_dir);
+    const scripts = path.join(
+      home_dir,
+      '.codex',
+      'skills',
+      'workflow',
+      'scripts'
+    );
+    fs.mkdirSync(scripts, { recursive: true });
+    fs.writeFileSync(
+      path.join(scripts, 'workflow-result.py'),
+      `print('{"result_record_versions":[1]}')`
+    );
+    const tmux = launchingHub();
+    const recordInteractiveSession = vi.fn();
+    const { inquiry } = makeInquiry({
+      tmux,
+      store: { recordInteractiveSession },
+      resultRecordEnabled: enabled,
+      sessionRefOptions: { ...SESSION_OPTIONS, home_dir }
+    });
+
+    await inquiry.onParkedAttempt(recoveryInput());
+
+    const env =
+      tmux.calls
+        .find((call) => call[0] === 'open')
+        ?.filter((_arg, index, args) => args[index - 1] === '--env') ?? [];
+    expect(env.filter((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toEqual(
+      enabled
+        ? ['WORKFLOW_RESULT_RECORD_VERSION=1', `WORKFLOW_RESULT_ROW=${BEAD}`]
+        : []
+    );
+    expect(recordInteractiveSession).toHaveBeenCalledWith(
+      '/ws',
+      expect.objectContaining({
+        conversation: expect.objectContaining({
+          result_record_version: enabled ? 1 : null,
+          result_record_row: BEAD
+        })
+      })
+    );
+  }
+);

@@ -1,0 +1,357 @@
+import catalog from '../../generated/contracts/common-settings.json' with { type: 'json' };
+
+const RECORD = catalog.result_record;
+export const RESULT_RECORD_VERSION = RECORD.version;
+const SPECIAL_PREFIXES = ['수정 대기 ·', '자동 진행 ·'];
+const TARGET_PATTERNS = Object.values(RECORD.target_patterns).map(
+  (pattern) => new RegExp(pattern)
+);
+
+export const RESULT_DEFER_TEXT = {
+  not_final_assistant: '최종 답 아님',
+  session_mismatch: '기록의 세션이 이 대화의 세션과 다름',
+  turn_mismatch: '기록의 턴이 이 답의 턴과 다름',
+  target_mismatch: '기록의 행이 이 대화의 행과 다름',
+  truncated: '답 전체를 읽지 못함',
+  missing_record: '기록 줄 없음',
+  invalid_record: '기록 형식 오류',
+  unsupported_version: '지원하지 않는 기록 버전',
+  missing_kind: '결과 종류 없음',
+  unsupported_kind: '지원하지 않는 결과 종류',
+  invalid_target: '기록의 행 식별자 형식 오류',
+  second_record: '두 번째 결과 기록',
+  conflicting_record: '앞선 결과 기록과 충돌'
+};
+
+/** @typedef {'handoff'|'takeover'|'hold'} ResultKind */
+/** @typedef {keyof typeof RESULT_DEFER_TEXT} DeferReason */
+/** @typedef {{status: 'confirmed'|'reused', kind: ResultKind, display: string} | {status: 'deferred', reason: DeferReason, display: string} | {status: 'unhandled', display: string}} ResultRead */
+/** @typedef {{session: string|null, turn: string|null, row: string|null}} ResultBinding */
+/** @typedef {{result_record_version: number|null, result_record_row: string}} ResultFormat */
+/** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string}} ConfirmedRecord */
+/** @typedef {{outcome: ResultRead, identity: string, body: string, missing_result_line: boolean, confirmation?: {binding: string, record: ConfirmedRecord}}} ResultEvidence */
+
+/**
+ * @param {{result_record_version: number|null, guard_versions?: number[], row: string|null}} context
+ * @returns {'v1'|'legacy'}
+ */
+export function negotiatedResultFormat(context) {
+  return context.result_record_version === RESULT_RECORD_VERSION &&
+    context.guard_versions?.includes(RESULT_RECORD_VERSION) &&
+    context.row
+    ? 'v1'
+    : 'legacy';
+}
+
+/** @param {ResultFormat} format */
+export function resultRecordEnv(format) {
+  if (format.result_record_version !== RESULT_RECORD_VERSION) {
+    return {};
+  }
+  return {
+    [RECORD.negotiation.version_environment]: String(RESULT_RECORD_VERSION),
+    [RECORD.negotiation.row_environment]: format.result_record_row
+  };
+}
+
+/** @param {string} text */
+export function hideResultRecord(text) {
+  const lines = text.split('\n');
+  const first = lines.findIndex((line) => line.trim().length > 0);
+  if (first >= 0 && lines[first + 1]?.startsWith(RECORD.prefix)) {
+    lines.splice(first + 1, 1);
+    return lines.join('\n');
+  }
+  return text;
+}
+
+/** @param {string} display */
+export function looksLikeResultLine(display) {
+  return [...Object.keys(catalog.legacy_prefixes), '직접 마무리 ·'].some(
+    (prefix) => display.trim().startsWith(prefix)
+  );
+}
+
+/**
+ * @param {any} payload
+ * @param {ResultBinding} context
+ * @returns {DeferReason|null}
+ */
+function recordError(payload, context) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return 'invalid_record';
+  }
+  if (!Object.hasOwn(payload, 'kind')) {
+    return 'missing_kind';
+  }
+  if (!RECORD.kinds.includes(payload.kind)) {
+    return 'unsupported_kind';
+  }
+  for (const [field, type] of Object.entries(RECORD.fields)) {
+    if (
+      type === 'integer'
+        ? !Number.isInteger(payload[field])
+        : typeof payload[field] !== type
+    ) {
+      return 'invalid_record';
+    }
+  }
+  if (payload.v !== RESULT_RECORD_VERSION) {
+    return 'unsupported_version';
+  }
+  if (
+    !TARGET_PATTERNS.some(
+      (pattern) => pattern.exec(payload.target)?.[0] === payload.target
+    )
+  ) {
+    return 'invalid_target';
+  }
+  if (!context.session || payload.session !== context.session) {
+    return 'session_mismatch';
+  }
+  if (!context.turn || payload.turn !== context.turn) {
+    return 'turn_mismatch';
+  }
+  return payload.target === context.row ? null : 'target_mismatch';
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    return `{${Object.entries(value)
+      .sort(([a], [b]) => (a < b ? -1 : Number(a > b)))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * @param {ResultBinding & {text: string, role: string, final: boolean, complete: boolean, event_id: string}} message
+ * @param {ResultBinding} context
+ * @param {'v1'|'legacy'} format
+ * @param {Record<string, ConfirmedRecord>} confirmed
+ * @param {(value: string) => string} digest
+ * @returns {{outcome: ResultRead, confirmation?: ResultEvidence['confirmation']}}
+ */
+export function readResultRecord(message, context, format, confirmed, digest) {
+  const lines = message.text.split(/\r?\n/);
+  const display = lines[0];
+  /**
+   * @param {DeferReason} reason
+   * @returns {{outcome: ResultRead}}
+   */
+  const defer = (reason) => ({
+    outcome: { status: 'deferred', reason, display }
+  });
+  if (!message.complete) {
+    return defer('truncated');
+  }
+  if (message.role !== 'assistant' || !message.final) {
+    return defer('not_final_assistant');
+  }
+  if (format === 'legacy') {
+    const first = lines.find((line) => line.trim()) ?? '';
+    for (const [prefix, kind] of Object.entries(catalog.legacy_prefixes)) {
+      if (first.trim().startsWith(prefix)) {
+        return {
+          outcome: {
+            status: 'confirmed',
+            kind: /** @type {ResultKind} */ (kind),
+            display: first
+          }
+        };
+      }
+    }
+    return { outcome: { status: 'unhandled', display: first } };
+  }
+  if (message.session !== context.session) {
+    return defer('session_mismatch');
+  }
+  if (message.turn !== context.turn) {
+    return defer('turn_mismatch');
+  }
+  if (message.row !== context.row) {
+    return defer('target_mismatch');
+  }
+  if (!lines[1]?.startsWith(RECORD.prefix)) {
+    const first = lines.find((line) => line.trim()) ?? '';
+    return SPECIAL_PREFIXES.some((prefix) => first.trim().startsWith(prefix))
+      ? { outcome: { status: 'unhandled', display: first } }
+      : defer('missing_record');
+  }
+  if (lines.slice(2).some((line) => line.startsWith(RECORD.prefix))) {
+    return defer('second_record');
+  }
+  let payload;
+  try {
+    payload = JSON.parse(lines[1].slice(RECORD.prefix.length));
+  } catch {
+    return defer('invalid_record');
+  }
+  const reason = recordError(payload, context);
+  if (reason) {
+    return defer(reason);
+  }
+  const binding = JSON.stringify([context.session, context.turn, context.row]);
+  const signature = digest(canonicalJson(payload));
+  const previous = confirmed[binding];
+  if (previous) {
+    if (previous.digest !== signature) {
+      return defer('conflicting_record');
+    }
+    if (previous.event_id !== message.event_id) {
+      return defer('second_record');
+    }
+    return {
+      outcome: {
+        status: 'reused',
+        kind: previous.kind,
+        display: previous.display
+      }
+    };
+  }
+  return {
+    outcome: { status: 'confirmed', kind: payload.kind, display },
+    confirmation: {
+      binding,
+      record: {
+        event_id: message.event_id,
+        digest: signature,
+        kind: payload.kind,
+        display
+      }
+    }
+  };
+}
+
+/** @param {unknown} value */
+function turnString(value) {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * @param {unknown} content
+ * @returns {string|null}
+ */
+export function codexResultText(content) {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (
+    !Array.isArray(content) ||
+    content.length === 0 ||
+    !content.every((block) => typeof block?.text === 'string')
+  ) {
+    return null;
+  }
+  return content.map((block) => block.text).join('\n');
+}
+
+/** @param {any} entry */
+function codexEvent(entry) {
+  return entry.type === 'event_msg' ? entry.payload : null;
+}
+
+/**
+ * @param {'claude'|'codex'|'agy'} runtime
+ * @param {any[]} entries
+ * @param {number} index
+ * @param {string} text
+ */
+export function resultTurn(runtime, entries, index, text) {
+  const entry = entries[index];
+  if (runtime === 'claude') {
+    const opener = entries
+      .slice(0, index)
+      .reverse()
+      .find((item) => item.type === 'user' && !item.isSidechain);
+    return {
+      turn: turnString(opener?.promptId),
+      final:
+        entry.type === 'assistant' &&
+        !entry.isSidechain &&
+        ['end_turn', 'stop_sequence'].includes(entry.message?.stop_reason)
+    };
+  }
+  if (runtime === 'agy') {
+    const opener = entries
+      .slice(0, index)
+      .reverse()
+      .find((item) => item.type === 'USER_INPUT');
+    const step = opener?.step_index;
+    const next = entries
+      .slice(index + 1)
+      .find(
+        (item) => item.type === 'USER_INPUT' || item.type === 'PLANNER_RESPONSE'
+      );
+    return {
+      turn: Number.isInteger(step) && step >= 0 ? String(step) : null,
+      final:
+        entry.type === 'PLANNER_RESPONSE' &&
+        entry.status === 'DONE' &&
+        (entry.tool_calls == null ||
+          (Array.isArray(entry.tool_calls) && entry.tool_calls.length === 0)) &&
+        next?.type !== 'PLANNER_RESPONSE'
+    };
+  }
+  let start = index - 1;
+  while (
+    start >= 0 &&
+    !['task_started', 'task_complete', 'turn_aborted'].includes(
+      codexEvent(entries[start])?.type
+    )
+  ) {
+    start -= 1;
+  }
+  const turn =
+    start >= 0 && codexEvent(entries[start])?.type === 'task_started'
+      ? turnString(codexEvent(entries[start]).turn_id)
+      : null;
+  if (
+    turn === null ||
+    entry.type !== 'response_item' ||
+    entry.payload?.type !== 'message' ||
+    entry.payload.role !== 'assistant'
+  ) {
+    return { turn, final: false };
+  }
+  const end = entries.findIndex(
+    (item, pos) =>
+      pos > start &&
+      ['task_started', 'task_complete', 'turn_aborted'].includes(
+        codexEvent(item)?.type
+      )
+  );
+  const completion = end > index ? codexEvent(entries[end]) : null;
+  if (completion?.type !== 'task_complete' || completion.turn_id !== turn) {
+    return { turn, final: false };
+  }
+  const replies = entries
+    .slice(start + 1, end)
+    .filter(
+      (item) =>
+        item.type === 'response_item' &&
+        item.payload?.type === 'message' &&
+        item.payload.role === 'assistant'
+    );
+  const explicit = replies.some(
+    (item) => item.payload.phase === 'final_answer'
+  );
+  const final = explicit
+    ? entry.payload.phase === 'final_answer'
+    : completion.last_agent_message === text &&
+      replies.reverse().find((item) => {
+        if (item.payload.phase != null) {
+          return false;
+        }
+        return codexResultText(item.payload.content) === text;
+      }) === entry;
+  return { turn, final };
+}

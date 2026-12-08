@@ -275,6 +275,7 @@ import {
   landingDeployFailure,
   repoOperationIdOf
 } from './resolve-session.js';
+import { RESULT_DEFER_TEXT } from './result-record.js';
 import { foreignReviewPromptSection } from './review-session.js';
 import {
   acquireClaudeLaunch,
@@ -346,6 +347,10 @@ import {
   codexAccountHomeDir as defaultCodexAccountHomeDir,
   queueFilePath
 } from './state-paths.js';
+import {
+  clearConversationOpening,
+  recoverConversationOpening
+} from './tmux-launcher.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
   INQUIRY_PANE_MARKER,
@@ -18948,16 +18953,74 @@ export function createScheduler(deps) {
       }
       const message = record.last_message;
       const message_at = message.at ?? message.event_at ?? null;
+      const recorded = conversation.result_record_version === 1;
+      const evidence = message.result_evidence;
       if (
         message_at === null ||
         message_at <= record.launched_at ||
-        (conversation.processed_message_at !== null &&
-          message_at <= conversation.processed_message_at)
+        (recorded
+          ? !evidence ||
+            evidence.identity === conversation.processed_result_identity
+          : conversation.processed_message_at !== null &&
+            message_at <= conversation.processed_message_at)
+      ) {
+        return;
+      }
+      const outcome = recorded ? evidence?.outcome : null;
+      if (
+        outcome?.status === 'reused' ||
+        (outcome?.status === 'deferred' &&
+          outcome.reason === 'not_final_assistant')
       ) {
         return;
       }
       const at = now();
-      const read = parseConversationResult(message.first_line ?? message.text);
+      /** @type {import('./queue-store.js').ConversationState} */
+      const processed = {
+        ...conversation,
+        processed_message_at: message_at,
+        ...(evidence ? { processed_result_identity: evidence.identity } : {}),
+        message_excerpt: message.excerpt ?? message.text
+      };
+      if (
+        outcome?.status === 'deferred' &&
+        (outcome.reason !== 'missing_record' || evidence?.missing_result_line)
+      ) {
+        if (
+          !patchInteractiveRecord(workspace, key, record, {
+            conversation: processed
+          })
+        ) {
+          return;
+        }
+        const summary = `대화 결과 보류 · ${RESULT_DEFER_TEXT[outcome.reason]}`;
+        appendTimeline({
+          bead_id: record.bead_id,
+          ...(record.attempt_id ? { attempt_id: record.attempt_id } : {}),
+          kind: 'interactive_session',
+          seq: `${record.kind}:${record.launched_at}:result_deferred:${evidence?.identity}`,
+          summary
+        });
+        notifyLifecycle('conversationConfirm', {
+          bead_id: record.bead_id,
+          ...(repoOperationIdOf(record.bead_id) !== null
+            ? { title: FAILURE_HANDOFF_ROWS.repo_operation }
+            : {}),
+          stop: conversation.stop,
+          sentence: summary,
+          session: 'already_running',
+          tmux_session: record.tmux_session,
+          tmux_window: record.tmux_window,
+          repo: workspace
+        });
+        return;
+      }
+      const read =
+        outcome?.status === 'confirmed'
+          ? { kind: outcome.kind, line: outcome.display, bead_id: undefined }
+          : !recorded || outcome?.status === 'unhandled'
+            ? parseConversationResult(message.first_line ?? message.text)
+            : null;
       if (
         read?.kind === 'hold' &&
         !reopenable &&
@@ -18966,7 +19029,9 @@ export function createScheduler(deps) {
         typeof message_at === 'number' &&
         currentToolFailure(workspace, record.attempt_id)
       ) {
-        const body = message.excerpt?.slice(read.line.length).trim();
+        const body = recorded
+          ? evidence?.body
+          : message.excerpt?.slice(read.line.length).trim();
         if (body?.startsWith('{')) {
           try {
             const diagnosis = JSON.parse(body);
@@ -19098,11 +19163,14 @@ export function createScheduler(deps) {
         }
       }
       /** @type {import('./queue-store.js').ConversationState} */
-      const next = {
-        ...conversation,
-        processed_message_at: message_at,
-        message_excerpt: message.excerpt ?? message.text
-      };
+      const next = { ...processed };
+      if (recorded && evidence?.confirmation) {
+        const { binding, record: confirmed } = evidence.confirmation;
+        next.confirmed_results = {
+          ...conversation.confirmed_results,
+          [binding]: confirmed
+        };
+      }
       if (parsed) {
         next.result = { kind: parsed.kind, line: parsed.line, at };
       }
@@ -19141,7 +19209,7 @@ export function createScheduler(deps) {
           bead_id: record.bead_id,
           ...(record.attempt_id ? { attempt_id: record.attempt_id } : {}),
           kind: 'interactive_session',
-          seq: `${record.kind}:${record.launched_at}:${parsed.kind}`,
+          seq: `${record.kind}:${record.launched_at}:${parsed.kind}${evidence ? ':' + evidence.identity : ''}`,
           summary: `대화 결과 · ${parsed.line}`
         });
       }
@@ -19184,6 +19252,9 @@ export function createScheduler(deps) {
       const processed = {
         ...conversation,
         processed_message_at: message_at,
+        ...(message.result_evidence
+          ? { processed_result_identity: message.result_evidence.identity }
+          : {}),
         message_excerpt: message.excerpt ?? message.text
       };
       const verdict = await autoProceedVerdict(workspace, record);
@@ -19462,7 +19533,17 @@ export function createScheduler(deps) {
         }
         const message = reader({
           provider: record.provider,
-          file: location.file
+          file: location.file,
+          ...(record.conversation?.result_record_version === 1 &&
+          record.conversation.result_record_row
+            ? {
+                result_context: {
+                  session: session_id,
+                  row: record.conversation.result_record_row,
+                  confirmed: record.conversation.confirmed_results ?? {}
+                }
+              }
+            : {})
         });
         if (message === null) {
           return { last_message_read_at: location.last_event_at };
@@ -19474,6 +19555,8 @@ export function createScheduler(deps) {
           previous !== null &&
           message.at === previous.at &&
           message.text === previous.text &&
+          message.result_evidence?.identity ===
+            previous.result_evidence?.identity &&
           (!record.conversation ||
             ((message.first_line ?? message.text) === previous.first_line &&
               (message.excerpt ?? message.text) === previous.excerpt))
@@ -19498,7 +19581,10 @@ export function createScheduler(deps) {
                 at: message.at,
                 first_line: message.first_line ?? message.text,
                 excerpt: message.excerpt ?? message.text,
-                event_at: location.last_event_at
+                event_at: location.last_event_at,
+                ...(message.result_evidence
+                  ? { result_evidence: message.result_evidence }
+                  : {})
               }
             : { text: message.text, at: message.at }
         };
@@ -19925,19 +20011,28 @@ export function createScheduler(deps) {
         ) {
           continue;
         }
+        const opening =
+          kind === 'resolve' || kind === 'inquiry'
+            ? recoverConversationOpening(workspace, key)
+            : null;
+        if (opening === 'pending') {
+          continue;
+        }
         const result = deps.store.recordInteractiveSession(workspace, {
+          ...opening,
           bead_id: pane.key,
           kind,
           provider:
-            pane.agent_runtime === 'codex' || pane.agent_runtime === 'agy'
+            opening?.provider ??
+            (pane.agent_runtime === 'codex' || pane.agent_runtime === 'agy'
               ? pane.agent_runtime
-              : 'claude',
+              : 'claude'),
           pane_id: pane.pane,
           tmux_session: pane.session,
           tmux_window: pane.window,
           mux: muxOf(pane.mux),
           cwd: pane.cwd,
-          launched_at: now(),
+          launched_at: opening?.launched_at ?? now(),
           state: 'live',
           source: 'recovered',
           ...(lane_attempt
@@ -19949,6 +20044,13 @@ export function createScheduler(deps) {
             : {})
         });
         if (result.ok) {
+          if (opening) {
+            try {
+              clearConversationOpening(workspace, key);
+            } catch (error) {
+              log('cannot clear conversation opening for %s: %o', key, error);
+            }
+          }
           notifyChanged(workspace);
         }
       }

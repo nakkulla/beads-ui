@@ -21,6 +21,8 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { catalogModelId } from '../../app/utils/execution-defaults.js';
+import { runShell } from '../bd.js';
+import { negotiatedResultFormat } from './result-record.js';
 
 /**
  * @typedef {(args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} FactsGitRunner
@@ -143,6 +145,50 @@ export function workflowReferencePath(
  */
 export function workflowScriptDir(home_dir, runner) {
   return path.join(workflowSkillRoot(home_dir, runner), 'scripts');
+}
+
+/** @param {ConversationRuntime} runner
+ * @param {string} [home_dir]
+ */
+export function resultPublisherPath(runner, home_dir = os.homedir()) {
+  return path.join(workflowScriptDir(home_dir, runner), 'workflow-result.py');
+}
+
+/**
+ * @param {{runner: ConversationRuntime, row: string, getConfig: () => {worker_result_record?: boolean}, home_dir?: string}} input
+ * @returns {Promise<import('./result-record.js').ResultFormat>}
+ */
+export async function conversationResultFormat(input) {
+  const legacy = { result_record_version: null, result_record_row: input.row };
+  try {
+    if (input.getConfig().worker_result_record === false) {
+      return legacy;
+    }
+    const publisher = resultPublisherPath(input.runner, input.home_dir);
+    if (!nodeFs.existsSync(publisher)) {
+      return legacy;
+    }
+    const result = await runShell('python3', [publisher, '--capabilities'], {
+      timeout_ms: 1500
+    });
+    if (result.code === 0) {
+      const versions = JSON.parse(result.stdout)?.result_record_versions;
+      if (
+        Array.isArray(versions) &&
+        versions.every(Number.isInteger) &&
+        negotiatedResultFormat({
+          result_record_version: 1,
+          guard_versions: versions,
+          row: input.row
+        }) === 'v1'
+      ) {
+        return { ...legacy, result_record_version: 1 };
+      }
+    }
+  } catch {
+    return legacy;
+  }
+  return legacy;
 }
 
 /**

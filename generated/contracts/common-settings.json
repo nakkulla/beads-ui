@@ -1,0 +1,163 @@
+{
+  "settings": {
+    "path": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json",
+    "encoding": "UTF-8",
+    "storage": "Dotted catalog paths address nested JSON objects.",
+    "scope": "Account-wide timing and display preferences. Model and execution choices edited on the board keep their repository-specific precedence. Credentials, permissions, service addresses, repository settings and protocol kinds belong to their existing owners.",
+    "keys": {
+      "hub.close_delay_seconds": {
+        "purpose": "Wait before closing the pane. Zero skips only the wait. Always run the pre-close checks.",
+        "type": "integer",
+        "default": 60,
+        "allowed": {"minimum": 0, "maximum": 600, "unit": "seconds"},
+        "readers": ["session_hub.cleanup"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      },
+      "hub.cleanup_ask_offsets_seconds": {
+        "purpose": "Ask about idle windows at these offsets from the completed turn.",
+        "type": "integer_list",
+        "default": [600, 3600, 7200, 14400, 28800, 57600],
+        "allowed": {"minimum": 1, "maximum": 86400, "unit": "seconds", "strictly_increasing": true},
+        "readers": ["session_hub.cleanup"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      },
+      "hub.cleanup_ask_repeat_seconds": {
+        "purpose": "Wait this long between questions after the last cleanup offset.",
+        "type": "integer",
+        "default": 86400,
+        "allowed": {"minimum": 1, "maximum": 604800, "unit": "seconds"},
+        "readers": ["session_hub.cleanup"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      },
+      "display.result_labels.handoff": {
+        "purpose": "Display text for a confirmed handoff and the existing herdr handoff mark, including ordinary sessions.",
+        "type": "string",
+        "default": "인계",
+        "allowed": {"rule": "single_line_label"},
+        "readers": ["result_publisher", "agent_pane_state.py"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      },
+      "display.result_labels.takeover": {
+        "purpose": "Display text for a confirmed takeover on the result line.",
+        "type": "string",
+        "default": "직접 마무리",
+        "allowed": {"rule": "single_line_label"},
+        "readers": ["result_publisher"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      },
+      "display.result_labels.hold": {
+        "purpose": "Display text for a confirmed hold on the result line.",
+        "type": "string",
+        "default": "보류",
+        "allowed": {"rule": "single_line_label"},
+        "readers": ["result_publisher"],
+        "edit_location": {"file": "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/settings.json", "board": false},
+        "legacy_keys": []
+      }
+    },
+    "read": {
+      "output": ["values", "warnings"],
+      "examples": "Fixture values use dotted catalog paths to compare all effective leaves. Warnings may be compared in any order.",
+      "warning_fields": ["path", "reason"],
+      "root_path": "$",
+      "warning_reasons": {
+        "unreadable": "The file cannot be read.",
+        "invalid_json": "The file cannot be decoded as UTF-8 JSON.",
+        "expected_object": "The root or a parent is not an object. Warn once at that path and default its descendants.",
+        "wrong_type": "The value has the wrong type, including a boolean for integer seconds.",
+        "out_of_range": "The integer is outside the inclusive bounds.",
+        "not_increasing": "A list of seconds must be strictly increasing.",
+        "blank_label": "The string is empty or consists entirely of whitespace. Report this reason first for an all-whitespace control or line break.",
+        "multiline_or_control": "The string contains a line break or control character."
+      },
+      "single_line_label": {
+        "blank": "Reject empty and whitespace-only strings.",
+        "forbidden_unicode_categories": ["Cc", "Zl", "Zp"],
+        "display": "Preserve accepted text literally, including surrounding spaces."
+      },
+      "missing_file_or_key": "Use defaults without a warning.",
+      "file_error": "Use all defaults and report one warning at the root.",
+      "key_error": "Use only the affected default and warn at the key path. Independent keys keep their values.",
+      "write_back": false,
+      "migration": "When moving a general setting, list its old file and key and its consumers here. Consult a valid old value only if the new key is absent.",
+      "excluded_legacy_keys": ["AGENT_HANDOFF_CLOSE_DELAY_SECONDS"]
+    }
+  },
+  "result_record": {
+    "version": 1,
+    "prefix": "@workflow-result ",
+    "fields": {"v": "integer", "kind": "string", "target": "string", "session": "string", "turn": "string"},
+    "kinds": ["handoff", "takeover", "hold"],
+    "target_patterns": {
+      "bead": "^[A-Za-z][A-Za-z0-9_-]*-[a-z0-9]+(?:\\.[0-9]+)*$",
+      "repo_operation": "^repo-op:\\S+$"
+    },
+    "target_validation": "Full match, followed by exact equality to the opened row. The operation ID is opaque.",
+    "negotiation": {
+      "board_version_key": "result_record_version",
+      "version_environment": "WORKFLOW_RESULT_RECORD_VERSION",
+      "row_environment": "WORKFLOW_RESULT_ROW",
+      "capabilities": {
+        "publisher": ["workflow-result.py", "--capabilities"],
+        "guard": ["bd_write_guard.py", "--result-record-versions"],
+        "guard_path": "BD_WRITE_CHECK exported by the installed bd launcher",
+        "response_field": "result_record_versions",
+        "response_type": "integer_list",
+        "rule": "Return the intersection with the installed guard; return an empty list when it is absent or cannot answer."
+      },
+      "guard_support_required": true,
+      "row_required": true,
+      "fallback": "legacy",
+      "fixed_at": "conversation_open",
+      "rule": "Use v1 only when the board supplies integer 1 and a row identifier and the dotfiles guard supports v1. Otherwise producers and readers keep the legacy format for this conversation."
+    },
+    "production": {
+      "publisher": "The session result publisher emits the record after confirming the closing decision.",
+      "role": "assistant",
+      "final": true,
+      "display_line": 1,
+      "record_line": 2,
+      "label_key_prefix": "display.result_labels.",
+      "layout": "One final assistant message. The first line is <label> · <summary>. The summary is nonblank and follows the single_line_label character rules. The second begins with the fixed prefix and contains one JSON object.",
+      "turn_source": {
+        "claude": "Nearest preceding user entry promptId, including isMeta and tool results; skip isSidechain.",
+        "codex": "The enclosing task_started and task_complete turn_id.",
+        "agy": "Nearest preceding USER_INPUT step_index as a decimal string.",
+        "unavailable": "The publisher emits nothing and exits 1; the reader defers with turn_mismatch when the final answer is known."
+      },
+      "final_answer": {
+        "claude": "Assistant message.stop_reason is end_turn or stop_sequence.",
+        "codex": "In a completed turn, assistant phase final_answer, or if absent, the last matching assistant message for task_complete.last_agent_message.",
+        "agy": "Last PLANNER_RESPONSE before the next USER_INPUT or transcript end, with status DONE and no tool calls."
+      },
+      "display": "Keep the record line in the transcript and hide it in screen and notification adapters. Display labels grant no approval or authority to close a pane."
+    },
+    "reading": {
+      "bind": "Read the full message. Check actual final assistant role, transcript session, turn and row against execution context, then check the record against that binding.",
+      "kind_source": "Read the second-line record before considering special handlers. Preserve the whole first line for display. Without the record prefix, delegate 수정 대기 · and 자동 진행 · to their existing handlers (unhandled).",
+      "missing_record": "A final answer with no record or special result still awaits the user's answer. Other deferrals are distinct.",
+      "hide": "Always remove only a prefixed record line immediately after the first nonblank line, before clipping. Preserve the transcript.",
+      "duplicates": "Defer a second record in the message or a second result event for the same session, turn and row. Defer a conflicting record. Reuse the processed outcome for the same confirmed transcript event on re-observation.",
+      "fixture_identity": "event_id denotes stable transcript event identity in the examples. It is metadata outside the wire object."
+    },
+    "defer_reasons": [
+      "not_final_assistant", "session_mismatch", "turn_mismatch", "target_mismatch",
+      "truncated", "missing_record", "invalid_record", "unsupported_version",
+      "missing_kind", "unsupported_kind", "invalid_target", "second_record", "conflicting_record"
+    ]
+  },
+  "legacy_prefixes": {
+    "워커가 이어감 ·": "handoff",
+    "인계 ·": "handoff",
+    "이 대화에서 마무리 ·": "takeover",
+    "인수 ·": "takeover",
+    "나중에 ·": "hold",
+    "보류 ·": "hold"
+  },
+  "legacy_reading": "Match the first nonempty line against the six prefixes and keep the saved wording. Independent result conventions such as 수정 대기 · and 자동 진행 · stay with their existing handlers."
+}

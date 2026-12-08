@@ -24,6 +24,7 @@
  * bundle whose summary a past bundle collapses to (see {@link blocksOf}).
  */
 import { html, render } from 'lit-html';
+import { hideResultRecord } from '../../../server/worker/result-record.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { renderMarkdown } from '../../utils/markdown.js';
 import { formatRelativeTime } from '../../utils/relative-time.js';
@@ -915,7 +916,7 @@ export function createTranscriptDrawer(mount_element, options = {}) {
         <div class="sv__result-head">${line.success ? '✓ 완료' : '✗ 실패'}</div>
         ${line.text
           ? html`<div class="sv__result-body">
-              ${renderMarkdown(line.text)}
+              ${renderMarkdown(hideResultRecord(line.text))}
             </div>`
           : ''}
       </div>`;
@@ -1006,8 +1007,10 @@ export function createTranscriptDrawer(mount_element, options = {}) {
             ? html`<span class="sv__diff-del">−${line.removed}</span>`
             : ''}
           ${line.result
-            ? html`<span class="sv__tool-out" title=${line.result}
-                >${line.result}</span
+            ? html`<span
+                class="sv__tool-out"
+                title=${hideResultRecord(line.result)}
+                >${hideResultRecord(line.result)}</span
               >`
             : ''}
         </span>
@@ -1018,7 +1021,9 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     }
     // assistant — session output is untrusted, and renderMarkdown sanitizes
     // through DOMPurify before it reaches the DOM.
-    return html`<div class="sv__as">${renderMarkdown(line.text || '')}</div>`;
+    return html`<div class="sv__as">
+      ${renderMarkdown(hideResultRecord(line.text || ''))}
+    </div>`;
   }
 
   /**
@@ -1049,7 +1054,9 @@ export function createTranscriptDrawer(mount_element, options = {}) {
         ? line.output
         : '';
     return html`${call}${output
-      ? html`<span class="sv__tool-expand-label">출력</span>${output}`
+      ? html`<span class="sv__tool-expand-label">출력</span>${hideResultRecord(
+            output
+          )}`
       : ''}`;
   }
 

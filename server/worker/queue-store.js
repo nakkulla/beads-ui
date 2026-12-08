@@ -653,6 +653,7 @@
  * by the conversation observation (UI-nuwy §3.3).
  *
  * @typedef {Object} InteractiveLastMessage
+ * @property {import('./result-record.js').ResultEvidence} [result_evidence]
  * @property {string} text
  * @property {number|null} at
  * @property {string|null} [excerpt]
@@ -703,6 +704,10 @@
  * @property {string|null} wait_id - The external wait an 외부 작업 완료
  * conversation reopened; null for the other two kinds.
  * @property {number|null} processed_message_at
+ * @property {number|null} [result_record_version]
+ * @property {string} [result_record_row]
+ * @property {string} [processed_result_identity]
+ * @property {Record<string, import('./result-record.js').ConfirmedRecord>} [confirmed_results]
  * @property {string|null} message_excerpt
  * @property {{ kind: ConversationResultKind, line: string, at: number }|null} result
  * @property {ConversationHandoff|null} handoff
@@ -4307,6 +4312,16 @@ function normalizeLastMessage(raw) {
   if (Object.hasOwn(raw, 'event_at')) {
     message.event_at = finiteOrNull(raw.event_at);
   }
+  if (
+    isRecord(raw.result_evidence) &&
+    typeof raw.result_evidence.identity === 'string' &&
+    isRecord(raw.result_evidence.outcome)
+  ) {
+    message.result_evidence =
+      /** @type {import('./result-record.js').ResultEvidence} */ (
+        /** @type {unknown} */ (raw.result_evidence)
+      );
+  }
   return message;
 }
 
@@ -4394,6 +4409,25 @@ function normalizeConversation(raw) {
     ...(raw.early_diagnosis === true ? { early_diagnosis: true } : {}),
     wait_id: stringOrNullValue(raw.wait_id),
     processed_message_at: finiteOrNull(raw.processed_message_at),
+    ...(typeof raw.result_record_row === 'string' && raw.result_record_row
+      ? {
+          result_record_row: raw.result_record_row,
+          result_record_version: raw.result_record_version === 1 ? 1 : null
+        }
+      : {}),
+    ...(typeof raw.processed_result_identity === 'string'
+      ? {
+          processed_result_identity: raw.processed_result_identity
+        }
+      : {}),
+    ...(isRecord(raw.confirmed_results)
+      ? {
+          confirmed_results:
+            /** @type {Record<string, import('./result-record.js').ConfirmedRecord>} */ (
+              raw.confirmed_results
+            )
+        }
+      : {}),
     message_excerpt: stringOrNullValue(raw.message_excerpt),
     result,
     handoff,

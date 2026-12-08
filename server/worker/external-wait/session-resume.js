@@ -28,11 +28,14 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runShell } from '../../bd.js';
+import { getConfig } from '../../config.js';
 import { debug } from '../../logging.js';
+import { conversationResultFormat } from '../attempt-facts.js';
 import {
   externalConversationReason,
   fillConversationEntry
 } from '../direction-inquiry.js';
+import { resultRecordEnv } from '../result-record.js';
 import {
   launchWithSessionAccounts,
   resolveSessionLaunchOptions
@@ -65,16 +68,34 @@ export const EXTERNAL_CONVERSATION_LEAD =
  *
  * @param {WaitRecord} record
  * @param {'claude'|'codex'} provider
+ * @param {number|null} [result_record_version]
+ * @param {string} [home_dir]
  * @returns {string}
  */
-export function externalConversationEntry(record, provider) {
-  return fillConversationEntry({
-    runtime: provider,
-    reason: externalConversationReason(record.wait_id),
-    situation: `${EXTERNAL_CONVERSATION_LEAD}\n${externalWaitCompletionPrompt(record)}`,
-    worktree: record.worktree || null,
-    checkout: record.root_dir || null
-  });
+export function externalConversationEntry(
+  record,
+  provider,
+  result_record_version,
+  home_dir
+) {
+  const lead =
+    result_record_version === 1
+      ? EXTERNAL_CONVERSATION_LEAD.replace(
+          '`이 대화에서 마무리` 뒤',
+          'takeover 결과를 발행하기로 결정한 뒤'
+        )
+      : EXTERNAL_CONVERSATION_LEAD;
+  return fillConversationEntry(
+    {
+      runtime: provider,
+      reason: externalConversationReason(record.wait_id),
+      result_record_version,
+      situation: `${lead}\n${externalWaitCompletionPrompt(record)}`,
+      worktree: record.worktree || null,
+      checkout: record.root_dir || null
+    },
+    result_record_version === 1 ? home_dir : undefined
+  );
 }
 
 /**
@@ -297,15 +318,14 @@ export function createExternalWaitSessionResume(deps) {
    */
   async function settleLaunch(workspace, record, evidence) {
     const at = now();
-    deps.externalWait.update(workspace, record.wait_id, (current) => {
-      if (current.resume) {
-        current.resume.launched_at ||= new Date(at).toISOString();
-      }
-    });
-    const session_id = record.resume?.session_id ?? null;
+    const reservation =
+      /** @type {(WaitRecord['resume'] & Partial<import('../result-record.js').ResultFormat>)|null} */ (
+        record.resume
+      );
+    const session_id = reservation?.session_id ?? null;
     if (evidence.pane) {
       try {
-        deps.recordInteractiveSession(workspace, {
+        const stored = deps.recordInteractiveSession(workspace, {
           bead_id: record.bead_id,
           kind: 'external_resume',
           provider: 'claude',
@@ -322,7 +342,9 @@ export function createExternalWaitSessionResume(deps) {
           pane_id: evidence.pane.pane_id,
           mux: evidence.pane.mux,
           cwd: record.worktree,
-          launched_at: at,
+          launched_at: reservation?.reserved_at
+            ? Date.parse(reservation.reserved_at)
+            : at,
           last_seen_alive_at: at,
           settled_at: null,
           settled_by: null,
@@ -330,6 +352,13 @@ export function createExternalWaitSessionResume(deps) {
           exit_requested_at: null,
           defer_since: null,
           conversation: {
+            ...(reservation?.result_record_row
+              ? {
+                  result_record_version:
+                    reservation.result_record_version ?? null,
+                  result_record_row: reservation.result_record_row
+                }
+              : {}),
             stop: externalConversationReason(record.wait_id),
             wait_id: record.wait_id,
             processed_message_at: null,
@@ -339,14 +368,25 @@ export function createExternalWaitSessionResume(deps) {
             takeover_notified_at: null
           }
         });
+        if (isRecord(stored) && stored.ok === false) {
+          throw new Error('interactive session record refused');
+        }
       } catch (err) {
         log(
           'interactive session record failed for %s: %o',
           record.bead_id,
           err
         );
+        if (reservation?.result_record_row) {
+          throw err;
+        }
       }
     }
+    deps.externalWait.update(workspace, record.wait_id, (current) => {
+      if (current.resume) {
+        current.resume.launched_at ||= new Date(at).toISOString();
+      }
+    });
     await deps.unsetExternalWait(record.bead_id);
     deps.externalWait.update(workspace, record.wait_id, (current) => {
       current.stage = 'resumed';
@@ -521,9 +561,22 @@ export function createExternalWaitSessionResume(deps) {
       recordFailure(workspace, record, 'worktree_missing', session_id);
       return notLaunched('worktree_missing');
     }
-    const prompt = externalConversationEntry(record, provider);
+    const home_dir = deps.sessionRefOptions?.home_dir;
+    const result_format = await conversationResultFormat({
+      runner: provider,
+      row: record.bead_id,
+      getConfig,
+      home_dir
+    });
+    const prompt = externalConversationEntry(
+      record,
+      provider,
+      result_format.result_record_version,
+      home_dir
+    );
     deps.externalWait.update(workspace, record.wait_id, (current) => {
       current.resume = {
+        ...result_format,
         mode: 'session',
         attempt_id: null,
         reserved_at: new Date(now()).toISOString(),
@@ -545,6 +598,9 @@ export function createExternalWaitSessionResume(deps) {
       (options) =>
         deps.launcher.launch({
           ...options,
+          ...(result_format.result_record_version === 1
+            ? { env: { ...options.env, ...resultRecordEnv(result_format) } }
+            : {}),
           marker: EXTERNAL_RESUME_PANE_MARKER,
           key: record.bead_id,
           tmux_session,

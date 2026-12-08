@@ -5,6 +5,7 @@
  * proves the runtime graph closes inside it.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +22,12 @@ const REQUIRED_ENTRIES = [
   'app/protocol.js',
   'server/index.js',
   // Read with fs at runtime (server/worker/*), invisible to the import walk.
+  'generated/contracts/common-settings.json',
+  'generated/contracts/common-settings.provenance.json',
+  'generated/contracts/common-settings-result-cases.json',
+  'generated/contracts/common-settings-result-cases.provenance.json',
+  'generated/contracts/common-settings-turn-cases.json',
+  'generated/contracts/common-settings-turn-cases.provenance.json',
   'generated/contracts/execution-defaults.json',
   'generated/contracts/execution-defaults.provenance.json',
   'generated/contracts/quick-fix-handoff.json',
@@ -233,3 +240,45 @@ describe('published package file set', () => {
     expect(absent).toEqual([]);
   });
 });
+
+test.each([
+  [
+    'common-settings',
+    'docs/contracts/common-settings.json',
+    '15039fac23ebb511f7c516b7d4e3f0c6ccfa1f0e'
+  ],
+  [
+    'common-settings-result-cases',
+    'tests/fixtures/common-settings/result-cases.json',
+    '6d249172b214ab9d3f4697acd8b358d1bc031119'
+  ],
+  [
+    'common-settings-turn-cases',
+    'tests/fixtures/common-settings/turn-cases.json',
+    'fd14751933e4a3d2a41379b05ea303508345ef55'
+  ]
+])(
+  'matches the pinned dotfiles artifact %s',
+  (name, source_path, source_blob_sha) => {
+    const base = path.join(REPO_ROOT, 'generated/contracts', name);
+    const content = readFileSync(base + '.json');
+    const provenance = JSON.parse(
+      readFileSync(base + '.provenance.json', 'utf8')
+    );
+
+    const blob = createHash('sha1')
+      .update(`blob ${content.length}\0`)
+      .update(content)
+      .digest('hex');
+
+    expect(blob).toBe(source_blob_sha);
+    expect(provenance).toEqual({
+      source_repo: 'dotfiles',
+      source_path,
+      source_commit: '4787dc823ca9af699105c8875c8e1a2d9d849bb7',
+      source_blob_sha,
+      sha256: createHash('sha256').update(content).digest('hex'),
+      bytes: content.length
+    });
+  }
+);

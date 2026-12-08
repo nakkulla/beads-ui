@@ -7034,7 +7034,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
    * extra snapshot material layered on), one `resolve` pane, a transcript the
    * test moves, and the three Worker exits as spies.
    *
-   * @param {{ patch?: () => Record<string, any>, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any }} [options]
+   * @param {{ patch?: () => Record<string, any>, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function failureEnv(options = {}) {
     let at = 1000;
@@ -7099,6 +7099,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       attemptFailed: vi.fn(),
       prWaitEntered: vi.fn(),
       conversationTakeover: vi.fn(),
+      conversationConfirm: vi.fn(),
       conversationResumed: vi.fn(),
       ...(options.needsHuman ? { needsHuman: options.needsHuman } : {})
     };
@@ -7113,7 +7114,8 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       resolveSessionFile: () => transcript.location,
       ...{
         interactiveLauncher: launcher,
-        readLastAssistantMessage: () => message.current,
+        readLastAssistantMessage:
+          options.transcript_reader ?? (() => message.current),
         conversationExits: exits,
         ...(options.failureConversation
           ? { failureConversation: options.failureConversation }
@@ -9645,6 +9647,110 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     expect(env.exits.retryCleanup).not.toHaveBeenCalled();
     expect(env.real.snapshot(WS).cleanup_failed[BEAD]).toBeDefined();
     expect(record(env)).toBeUndefined();
+  });
+
+  test('waits for a final record and then confirms the same turn', async ({
+    onTestFinished
+  }) => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'scheduler-result-')
+    );
+    onTestFinished(() =>
+      fs.rmSync(directory, { recursive: true, force: true })
+    );
+    const file = path.join(directory, 'session.jsonl');
+    openFailureConversation(env, {
+      conversation: {
+        stop: '실패',
+        result_record_version: 1,
+        result_record_row: 'F-one'
+      }
+    });
+    const update = (/** @type {string} */ reason, /** @type {number} */ at) => {
+      const text =
+        '수정 대기 · 사용자 결정\n@workflow-result ' +
+        JSON.stringify({
+          v: 1,
+          kind: 'handoff',
+          target: 'F-one',
+          session: 'fork-session',
+          turn: 'turn-A'
+        });
+      fs.writeFileSync(
+        file,
+        [
+          { type: 'user', promptId: 'turn-A' },
+          {
+            type: 'assistant',
+            sessionId: 'fork-session',
+            timestamp: new Date(900).toISOString(),
+            message: { stop_reason: reason, content: [{ type: 'text', text }] }
+          }
+        ]
+          .map((row) => JSON.stringify(row))
+          .join('\n')
+      );
+      env.transcript.location = { locality: 'local', file, last_event_at: at };
+    };
+
+    update('tool_use', 950);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+
+    update('end_turn', 960);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.timeline.append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: '대화 결과 · 수정 대기 · 사용자 결정'
+      })
+    );
+  });
+
+  test('defers a handwritten result once while waiting for a new turn', async ({
+    onTestFinished
+  }) => {
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'scheduler-defer-')
+    );
+    onTestFinished(() =>
+      fs.rmSync(directory, { recursive: true, force: true })
+    );
+    const file = path.join(directory, 'session.jsonl');
+    openFailureConversation(env, {
+      conversation: {
+        stop: '실패',
+        result_record_version: 1,
+        result_record_row: BEAD
+      }
+    });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'fork-session',
+        timestamp: new Date(900).toISOString(),
+        message: {
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '인계 · 사용자 결정' }]
+        }
+      })
+    );
+    env.transcript.location = { locality: 'local', file, last_event_at: 950 };
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    env.transcript.location.last_event_at = 960;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sentence: '대화 결과 보류 · 기록 줄 없음'
+      })
+    );
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
   });
 
   test('settles a pre-contract resolve record by the old rules', async () => {
