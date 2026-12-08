@@ -9,6 +9,7 @@ scope:
   - app/views/worker/pr-wait-row.js
   - app/views/worker/lane-model.js
   - generated/contracts/quick-fix-handoff.json
+  - generated/contracts/quick-fix-handoff.provenance.json
 ---
 
 # 리뷰 영수증 없는 PR의 자동 self 리뷰와 큐 비정지 (UI-wgnb)
@@ -81,8 +82,11 @@ scope:
 - 리뷰 세션 지시문은 "구현 리뷰 1회, REVISE면 단일 패스 수정"이고 절차의 정본은
   dotfiles 계약이다 — `server/worker/review-session.js:128`, dotfiles
   `docs/contracts/workflow-contract.md:154`
-- 클릭과 자동 dispatch는 같은 세션 선택(마지막 `claude:` 세션 재개, 안 되면 새 세션)을
-  쓴다 — `server/worker/review-session.js:89`, `server/worker/review-session.js:474`,
+- 클릭과 자동 dispatch는 같은 세션 선택을 쓴다. Bead `session_ref`의 마지막 유효
+  항목이 이 머신에서 재개할 수 있는 Claude·Codex 세션이면 재개하고, 아니면 새 세션이다.
+  새 세션의 러너는 기록된 공급자를 따르되 마지막 항목이 agy·hermes이거나 기록이 없으면
+  현재 실행 설정을 따른다 — `server/worker/session-ref.js:417`,
+  `server/worker/session-ref.js:563`, `server/worker/review-session.js:89`, `server/worker/review-session.js:474`,
   `server/worker/review-session.js:542`
 - 자동 머지가 켜진 저장소에서 완료 의도 씨앗이 없는 행 중 핀 있는 외부 PR 행만 완료
   의도 없이 등록된다 — `server/worker/auto-merge.js:193`
@@ -92,6 +96,17 @@ scope:
   `queue.json`의 attempt 기록
 - 미확인: 그 클릭이 원 세션을 재개하지 않고 새 세션을 고른 사유 — 선택 사유는 저장되지
   않는다
+- 핀 사본 로더는 provenance 파일의 바이트 수·SHA-256·blob SHA를 사본과 대조하고
+  어긋나면 `unsupported`로 읽는다 — `server/worker/quick-fix-handoff.js:175`,
+  `server/worker/quick-fix-handoff.js:367`
+- driver는 완료 root에서 멈춘 뒤 그 항목이나 intent가 사라지거나 `merging`이 될 때만
+  다시 돌고, 보류 재판정 깨움은 큐에 보류가 이미 있을 때만 선다 —
+  `server/worker/merge-queue.js:3744`, `server/worker/merge-queue.js:3783`
+- 리뷰 세션의 `current` 정산은 보류와 claim을 지우고 완료 의도의 대기는 그대로 둔다.
+  Bead를 읽지 못한 게이트는 `invalid` 사유와 `authority_unreadable`을 함께 낸다 —
+  `server/worker/queue-store.js:16068`, `server/worker/pr-actions.js:1182`
+- 완료 의도 없는 경로도 authority가 있는 보류 행에서 자동 dispatch를 부른다 —
+  `server/worker/merge-queue.js:1251`
 - 계약 키 `manual_merge_continuation.auto_review_dispatch`의 핀 사본이 이 저장소에
   있다 — `generated/contracts/quick-fix-handoff.json:368`
 - 2b999ed3 배포 뒤 dotfiles-l5gfa는 `hold: null`, `review_dispatch: null`, intent
@@ -108,7 +123,11 @@ scope:
 그 head의 1회를 쓴다. `spec_id_missing`도 넣지 않는다. 보관된 행과 외부 충돌 행을 빼는
 기존 필터는 이 판정보다 앞에 그대로 선다.
 
-후보는 리뷰 보류로 들어왔다는 표시를 달고 자동 등록 쓰기까지 간다(§4.4가 읽는다).
+리뷰 보류 후보의 자동 등록은 큐 항목에 두 가지를 남긴다. 리뷰 보류로 들어왔다는
+표시와 그때 관측한 head다(§4.4가 읽는다). 그리고 그 항목은 항상 관측 head와 base에
+묶인 자동 authority를 받는다. 완료 의도가 이미 남아 있는 root를 다시 넣을 때도 같다.
+지금은 그 복원이 세션 PR 행에만 authority를 줘서, 일반 Worker PR 행은 자동
+dispatch의 authority 조건에서 떨어진다.
 
 결정: 넓힌 판정은 자동 머지가 켜진 저장소의 자동 등록에만 쓴다 — 꺼진 저장소의
 `[일괄 머지]`와 레인 등록은 지금의 집합을 그대로 쓴다. 그 클릭은 "지금 머지할 수 있는
@@ -126,8 +145,16 @@ root를 완료 의도 없는 리뷰 보류 행과 똑같이 다룬다.
 - 큐 항목에 보류를 쓴다. 사유는 그 대기의 가장 최근 게이트 사유, head는 지금 관측된
   PR head다.
 - 그 root를 이번 pass에서만 건너뛴다. drain을 멈추지 않는다.
-- §3의 다섯 조건으로 자동 dispatch를 판정한다. 관측 head를 읽지 못하면 보류만 쓰고
-  dispatch하지 않는다.
+- dispatch 전에 그 head의 게이트를 새로 읽는다. 대기에 적힌 옛 사유로 dispatch하지
+  않는다. 새 판정이 리뷰 영수증 missing·stale·invalid이면 그 사유로 §3의 다섯 조건을
+  판정한다. 새 판정이 통과이면 dispatch하지 않고 대기의 재판정(§4.3)을 일으킨다. Bead나
+  head를 읽지 못한 판정이면 보류만 두고 claim을 쓰지 않는다. 리뷰 세션의 `current`
+  정산이 메타데이터 이벤트보다 먼저 driver를 깨워도 같은 head에 두 번째 리뷰가 뜨지
+  않는 것은 이 순서 때문이다.
+
+root가 `gating`에 있어 driver가 그 root에서 멈춘 동안 조정기가 그 root를 리뷰 사유
+대기로 옮기면, 그 전환이 driver를 다시 돌게 한다. 뒤 행이 없고 추가 클릭이나 등록이
+없어도 첫 보류와 dispatch 판정이 일어나야 한다.
 
 조정기도 같은 상태의 root를 판정한 뒤 pass를 끝내지 않고 다음 root로 간다. 두 곳이
 같은 술어를 쓴다. 한쪽만 바꾸면 뒤 행의 intent가 `gating`에서 `merging`으로 가지 못해
@@ -152,11 +179,14 @@ root가 리뷰 보류 대기를 벗어나면 driver는 그 항목의 보류를 �
 
 ### 4.4 취소한 head의 기억
 
-리뷰 보류 중인 항목(리뷰 영수증 사유의 보류가 있거나 claim이 있는 항목)을 사람이
+리뷰 보류 항목(§4.1의 표시가 있거나, 리뷰 영수증 사유의 보류나 claim이 있는 항목)을
+사람이
 `[취소]`하거나 `[일괄 머지 중단]`으로 비우면, 그 head는 자동 등록에서 빠진다.
 
 - 같은 head: 자동 등록이 그 행을 다시 넣지 않는다. 출구는 `[리뷰 후 머지]`다.
-- 새 head가 그 뒤에 관측되면 기억이 풀리고 새 lineage로 1회를 받는다.
+- 새 head가 그 뒤에 관측되면 기억이 풀리고 새 lineage로 1회를 받는다. 다시 등록되는
+  항목은 §4.1대로 자동 authority를 받으므로 일반 Worker PR 행도 실제로 dispatch된다.
+- 등록 직후 첫 보류가 쓰이기 전에 취소해도 §4.1의 표시와 head로 기억한다.
 - 클릭(`[리뷰 후 머지]`·`[머지]`)은 기억을 지운다.
 - 행이 PR 대기에서 사라지면 기억도 지운다.
 - 기억은 리뷰 보류 후보에만 적용된다. 클릭 없이 영수증이 current가 되면 그 행은
@@ -180,14 +210,19 @@ root가 리뷰 보류 대기를 벗어나면 driver는 그 항목의 보류를 �
 - 자동 트리거는 재개할 세션을 고르지 않는다.
 - 두 트리거의 지시문에서 "REVISE면 단일 패스"를 계약의 새 문구(수리 뒤 재점검 반복)에
   맞춘다. 지시문은 사실과 금지만 싣고 절차를 다시 쓰지 않는다.
-- 계약 핀 사본을 dotfiles 착지 뒤의 판본으로 다시 받는다.
+- 계약 핀 사본과 그 provenance 파일을 dotfiles 착지 커밋의 판본으로 함께 다시 받는다.
+
+결정: 새 세션과 self 리뷰는 자동 트리거 전부에 적용한다 — §4.1이 등록에서 뺀 행(자동
+머지가 꺼진 저장소의 행, 핀 있는 외부 PR 행)도 사람이 큐에 넣은 뒤 리뷰 보류가 되면
+기존 경로로 자동 dispatch를 받고, 그때도 같은 모양이다. 계약의 자동 dispatch 조항이
+하나이고 사용자 결정 2가 자동 리뷰 전체를 가리킨다. §4.1의 제외는 등록 집합의
+제외이지 세션 모양의 제외가 아니다.
 
 결정: 자동 dispatch는 항상 새 세션에서 돈다. 원 세션을 재개하지 않는다 —
 dotfiles-l5gfa에서 원 세션의 자체 재확인은 통과였고 새 세션이 같은 수정의 결함을
-찾았다. 자기 판정을 이미 내린 세션에 다시 묻는 것은 점검이 아니다. 러너는 Bead에
-기록된 세션의 공급자를 따르고 기록이 없으면 현재 실행 설정을 따른다(지금의 새 세션
-대체 규칙과 같다). 클릭 트리거의 세션 선택(마지막 `claude:` 세션 재개, 없으면 새
-세션)은 그대로다.
+찾았다. 자기 판정을 이미 내린 세션에 다시 묻는 것은 점검이 아니다. 러너는 지금의
+새 세션 대체 규칙을 그대로 쓴다(§3). 클릭 트리거의 세션 선택(재개할 수 있는 마지막
+Claude·Codex 세션, 없으면 새 세션)은 그대로다.
 
 금지 목록(머지·PR 상태 변경·base push·큐 편집), 완료 판정, 슬롯 fence는 바뀌지
 않는다.
@@ -248,15 +283,32 @@ dotfiles-l5gfa에서 원 세션의 자체 재확인은 통과였고 새 세션�
 10. 리뷰 사유 대기 root가 §4.6의 문구를 내고 다른 메타데이터 대기는 `정정 대기`를
     낸다 — `app/views/worker/pr-wait-row.test.js`, attempt 배지는
     `app/views/worker/lane-model.test.js`. 지금은 `정정 대기`와 `리뷰 · 자동`이다.
-11. 핀 사본이 dotfiles 판본과 같다 — 기존 cross-runtime 핀 시험, 보존 확인.
+11. 핀 사본이 dotfiles 판본과 같고 실제 로더가 그 사본을 `supported: true`로 읽는다 —
+    기존 cross-runtime 핀 시험과 `server/worker/quick-fix-handoff.test.js`. 사본만 바꾸고
+    provenance를 두면 로더 시험이 실패한다.
 12. 재개할 수 있는 세션 기록이 있는 Bead에서도 자동 트리거는 재개 세션 없이
-    dispatch하고 클릭 트리거는 재개한다 — `server/worker/review-session.test.js`. 지금은
-    두 트리거가 같은 세션 선택을 쓴다.
+    dispatch하고 클릭 트리거는 재개한다. 재개할 수 있는 Claude 기록과 Codex 기록 둘 다
+    본다 — `server/worker/review-session.test.js`. 지금은 두 트리거가 같은 세션 선택을
+    쓴다.
 13. 자동 머지가 꺼진 저장소의 등록과 핀 있는 외부 PR 행은 리뷰 보류 행을 넣지
     않는다 — `server/worker/auto-merge.test.js`. 판정을 넓힌 뒤에도 지켜져야 하는 보존
     확인이고, 넓히기만 하면 실패한다.
 
 전체 묶음: `npm run tsc`, `npm run lint`, `npx vitest run --reporter=dot`.
+
+14. PR 하나가 `gating`에서 driver를 멈춘 뒤 조정기가 리뷰 사유 대기로 옮기면, 추가
+    클릭이나 등록 없이 보류가 쓰이고 자동 리뷰가 시작된다 — 통합 시험. 지금은 driver가
+    깨어나지 않는다.
+15. 리뷰 세션의 `current` 정산이 메타데이터 이벤트보다 먼저 driver를 깨워도 두 번째
+    dispatch가 없고, Bead를 읽지 못한 게이트 판정에서는 claim이 쓰이지 않는다 — 통합
+    시험. 지금은 완료 경로에 이 판정이 없다.
+16. 등록 직후 첫 보류 전에 취소한 행이 같은 head로 다시 등록되지 않고, 취소 뒤 새
+    head에서 일반 Worker PR 행이 자동 authority로 등록되어 리뷰가 한 번 시작된다 —
+    `server/worker/queue-store.test.js`와 통합 시험. 지금은 다시 등록되고, 복원된 일반
+    행에는 authority가 없다.
+17. 사람이 넣은 완료 의도 없는 행(자동 머지가 꺼진 저장소, 핀 있는 외부 PR)이 리뷰
+    보류가 되어 받는 자동 dispatch도 새 세션 self 리뷰 지시문을 쓴다 —
+    `server/worker/review-session.test.js`. 지금은 재개와 일반 리뷰 지시다.
 
 ## 6. 착지 뒤 확인
 
@@ -304,5 +356,5 @@ dotfiles-l5gfa에서 원 세션의 자체 재확인은 통과였고 새 세션�
   후보 판정이 그 행을 넣지 않아 등록 뒤에 사유가 생긴 경우에만 난다.
 - 관찰: 자동 머지가 켜진 저장소에서 리뷰 보류가 아닌 자동 등록 행의 `[취소]`는 다음
   scan에 다시 등록된다 — 기존 동작이고 이 스펙은 바꾸지 않는다.
-- 관찰: 핀 있는 외부 PR 행의 리뷰 보류는 계속 `[리뷰 후 머지]`를 기다린다 — §4.1
-  결정으로 뺐다.
+- 관찰: 핀 있는 외부 PR 행은 자동 등록되지 않으므로 사람이 큐에 넣기 전에는 계속
+  `[리뷰 후 머지]`를 기다린다 — §4.1 결정으로 뺐다.
