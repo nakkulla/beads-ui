@@ -961,7 +961,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       computePlacement({ queue, relations, display_order, chosen });
   }
 
-  test('sends no writes for a candidate requiring a bind and move', async () => {
+  test('refuses a preview whose candidate cannot be admitted on the reply', async () => {
     const relations = Object.fromEntries([
       conflict('C-1', 'P-1'),
       conflict('C-1', 'R-1')
@@ -971,11 +971,13 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       queue: [{ bead_id: 'P-1', added_at: 1 }],
       attempts: Object.fromEntries([running('R-1')])
     });
-    const transport = vi
-      .fn()
-      .mockResolvedValue({ applied: true, conflict: false, queue: null });
+    const transport = vi.fn().mockResolvedValue({
+      applied: false,
+      conflict: false,
+      admission_reason: 'ineligible'
+    });
 
-    await sendPlacementBatch({
+    const result = await sendPlacementBatch({
       transport,
       root_dir: '/repo',
       shown: recompute(start, ['C-1']).order,
@@ -985,10 +987,10 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       snapshot: () => start
     });
 
-    expect(transport).not.toHaveBeenCalled();
+    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'refused' });
   });
 
-  test('appends the safe candidate while preserving the two conflicting partners', async () => {
+  test('appends warned candidates once and preserves the two conflicting partners', async () => {
     const display_order = ['C-1', 'C-2', 'C-3'];
     const relations = Object.fromEntries([
       conflict('C-1', 'P-1'),
@@ -1017,15 +1019,26 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       queue: start,
       recompute,
       adopt: () => {},
-      snapshot: () => latest
+      snapshot: () => latest,
+      validate_preview: true
     });
 
-    expect(result).toEqual({ placed: ['C-3'], stopped: null });
+    expect(result).toEqual({ placed: ['C-1', 'C-2', 'C-3'], stopped: null });
     expect(latest.queue.map((/** @type {any} */ row) => row.bead_id)).toEqual([
       'P-1',
       'R-1',
       'C-3'
     ]);
+    expect(
+      latest.serial_lanes
+        .slice(1)
+        .map((/** @type {any} */ lane) =>
+          lane.entries.map((/** @type {any} */ row) => row.bead_id)
+        )
+    ).toEqual([['C-1'], ['C-2']]);
+    expect(transport.mock.calls[0][1]).toMatchObject({
+      append_preview: { chosen: display_order, display_order }
+    });
   });
 
   test('stops as moved without sending when the partner started before its bundle', async () => {

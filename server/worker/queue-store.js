@@ -10068,7 +10068,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[] }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -10104,7 +10104,22 @@ export function createQueueStore(options = {}) {
         if (hasActiveDiscardOperation(next, bead_id)) {
           return false;
         }
-        if (waitingLaneEntries(next, lane) === null) {
+        const previous = waitingLaneEntries(next, lane);
+        if (previous === null) {
+          return false;
+        }
+        const expected = input.append_only
+          ? [...previous.map((row) => row.bead_id), bead_id]
+          : null;
+        if (
+          expected &&
+          (index !== previous.length ||
+            activeBeadIds(next).has(bead_id) ||
+            next.queue.some((row) => row.bead_id === bead_id) ||
+            next.serial_lanes.some((serial) =>
+              serial.entries.some((row) => row.bead_id === bead_id)
+            ))
+        ) {
           return false;
         }
         removeFromLanes(next, bead_id);
@@ -10122,6 +10137,14 @@ export function createQueueStore(options = {}) {
           serialLaneIndex(lane) === null ? null : String(lane)
         );
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (
+          expected &&
+          waitingLaneEntries(next, lane)?.some(
+            (row, i) => row.bead_id !== expected[i]
+          )
+        ) {
+          return false;
+        }
         settleFollowup(next, bead_id, 'consumed');
         if (request) {
           request.recovered_seat =
@@ -10482,7 +10505,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[] }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -10520,6 +10543,24 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const member_ids = [...binds, ...steps.map((step) => step.bead_id)];
+        const previous = next.serial_lanes[index].entries;
+        const expected = input.append_only
+          ? [...previous.map((row) => row.bead_id), ...member_ids]
+          : null;
+        if (
+          expected &&
+          (binds.length > 0 ||
+            steps.some((step, i) => step.index !== previous.length + i) ||
+            [
+              next.queue,
+              ...next.serial_lanes.map((serial) => serial.entries)
+            ].some((rows) =>
+              rows.some((row) => member_ids.includes(row.bead_id))
+            ))
+        ) {
+          reason = 'append_changed';
+          return false;
+        }
         if (new Set(member_ids).size !== member_ids.length) {
           reason = 'duplicate_member';
           return false;
@@ -10619,6 +10660,15 @@ export function createQueueStore(options = {}) {
           rebindLineageLane(next, step.bead_id, lane_id);
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (
+          expected &&
+          next.serial_lanes[index].entries.some(
+            (row, i) => row.bead_id !== expected[i]
+          )
+        ) {
+          reason = 'append_changed';
+          return false;
+        }
         if (bound_row !== null) {
           target.entries.unshift(bound_row);
         }

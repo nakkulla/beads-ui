@@ -5,9 +5,10 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
-| UI-sw8k4-3 | [agy 위임 리뷰 한도의 계정 귀속과 부모별 재개](UI-sw8k4-3-delegated-agy-review-recovery.md) | 2026-12-08 | agy 위임 리뷰의 한도는 실패 계정에 귀속하고 다른 계정이 검증되면 해당 부모만 재개한다 |
 | UI-sw8k4-2 | [Claude Worker 시작 계정과 로그인 거부 인계](UI-sw8k4-2-worker-launch-account-handoff.md) | 2026-12-08 | 계정 거부로 멈춘 Worker는 원래 작업 사본을 반납한 뒤 허용된 계정의 새 세션으로 이어간다 |
 | UI-sw8k4 | [Worker 대화 결과의 형식 고정과 둘째 줄 기록 판정](UI-sw8k4-conversation-result-record-format.md) | 2026-12-08 | Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다. |
+| UI-db973-2 | [agy 위임 리뷰 한도의 계정 귀속과 부모별 재개](UI-db973-2-delegated-agy-review-recovery.md) | 2026-12-08 | agy 위임 리뷰의 한도는 실패 계정에 귀속하고 다른 계정이 검증되면 해당 부모만 재개한다 |
+| UI-db973 | [충돌 후보의 레인 배치와 슬롯 선택](UI-db973-placement-conflict-selection.md) | 2026-12-08 | Worker와 모니터는 충돌 후보를 레인에 두고 카드에 경고하며 슬롯의 체크로 적용 여부를 정한다. |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
 | UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |

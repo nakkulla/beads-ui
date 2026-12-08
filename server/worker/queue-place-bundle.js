@@ -31,6 +31,7 @@ const log = debug('worker:queue-place-bundle');
  * move or add, in order; `index` counts the lane's rows at that moment without
  * the bound bead's own row.
  * @property {number} expected_revision
+ * @property {(queue: Queue) => boolean} [matches_preview]
  */
 
 /**
@@ -184,17 +185,17 @@ export async function placeBundleInQueue(workspace_key, input) {
     added.push({ id: step.bead_id, admission });
   }
   const incoming = [...binds, ...steps.map((step) => step.bead_id)];
-  const blocks_edges = laneBlocksEdges(
-    workspace_key,
-    queueStore().snapshot(workspace_key),
-    lane,
-    incoming
-  );
+  const current = queueStore().snapshot(workspace_key);
+  if (input.matches_preview && !input.matches_preview(current)) {
+    return { applied: false, conflict: true, queue: current };
+  }
+  const blocks_edges = laneBlocksEdges(workspace_key, current, lane, incoming);
   const result = queueStore().placeBundle(workspace_key, {
     expected_revision,
     lane,
     binds,
     steps,
+    append_only: !!input.matches_preview,
     blocks_edges
   });
   if (!result.ok) {

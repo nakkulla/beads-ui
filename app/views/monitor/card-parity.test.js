@@ -2456,8 +2456,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
   });
 
   /**
-   * Every include checkbox of the full plan (UI-golv), on a dotted card or a
-   * cardless row, as where it stands, its Bead, its words and its state.
+   * The Bead and checkbox state on each preview card.
    *
    * @param {Element} root
    * @returns {Array<Record<string, unknown>>}
@@ -2466,14 +2465,14 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     return Array.from(root.querySelectorAll('.worker-plan__include')).map(
       (node) => {
         const box = /** @type {HTMLInputElement} */ (node);
-        const holder = box.closest('.worker-card--preview, .worker-plan__row');
+        const holder = box.closest('.worker-card--preview');
         return {
           id: box.getAttribute('data-bead-id'),
           on_card: holder?.classList.contains('worker-card--preview'),
           text: (holder?.textContent || '').replace(/\s+/g, ' ').trim(),
           checked: box.checked,
           disabled: box.disabled,
-          dim: holder?.classList.contains('worker-plan__row--pending')
+          reference: holder?.classList.contains('worker-card--reference')
         };
       }
     );
@@ -2489,7 +2488,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     );
   }
 
-  test('draws the same include checkboxes on the cards and rows of both tabs (UI-golv)', async () => {
+  test('draws the same preview checkboxes and pending candidate status on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs(undefined, {
       placement_status: {
         'C-1': { state: 'ready', done: 1, total: 1 },
@@ -2505,8 +2504,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
       /** @type {Element} */ (worker.querySelector('#worker-pane-queue'))
     );
     expect(worker_boxes.map((box) => [box.id, box.on_card])).toEqual([
-      ['C-1', true],
-      ['C-2', false]
+      ['C-1', true]
     ]);
     expect(
       planIncludes(
@@ -2517,6 +2515,16 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
         )
       )
     ).toEqual(worker_boxes);
+    expect(
+      [worker, monitor].map((mount) =>
+        mount
+          .querySelector('.worker-card[data-bead-id="C-2"] .worker-plan__state')
+          ?.textContent?.trim()
+      )
+    ).toEqual([
+      '판정 전 · jev 판정 중 (1쌍 중 0쌍 완료)',
+      '판정 전 · jev 판정 중 (1쌍 중 0쌍 완료)'
+    ]);
   });
 
   /**
@@ -2581,7 +2589,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     );
     expect(worker_lanes).toEqual([
       ['R-1', 'S-1', 'Q-1', 'E-1', 'preview:C-2'],
-      []
+      ['preview:C-1']
     ]);
     expect(
       lanes.map(([, selector]) => laneSequence(monitor, selector))

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { computePlacement } from '../../app/utils/placement/compute.js';
 import { __setPlacementServiceForTest } from '../placement/service.js';
 import { placementPairKey } from '../placement/wire.js';
 import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
@@ -280,4 +281,39 @@ test('recommends the next candidate when the others would need a running occupan
     request: { endpoint: '/place', body: { bead_id: 'UI-c' } }
   });
   expect(result).not.toHaveProperty('warnings');
+});
+
+test('reserves conflict slots for a human preview while automatic recommendation stays unavailable', () => {
+  const ids = ['UI-a', 'UI-b'];
+  const relations = Object.fromEntries([
+    [placementPairKey('UI-a', 'UI-b'), conflict('UI-a', 'UI-b')],
+    ...ids.map((id) => [placementPairKey(id, 'UI-r'), conflict(id, 'UI-r')])
+  ]);
+  projectStatuses({ 'UI-a': FIXED, 'UI-b': FIXED }, relations);
+  const store = getWorkerRuntime().queueStore;
+  const queue = {
+    ...store.snapshot(WORKSPACE),
+    serial_lane_count: 2,
+    serial_lanes: [
+      { id: 's1', entries: [{ bead_id: 'UI-s', added_at: 1 }] },
+      { id: 's2', entries: [] }
+    ],
+    pr_wait: [{ bead_id: 'UI-r', added_at: 1 }]
+  };
+  vi.spyOn(store, 'snapshot').mockReturnValue(/** @type {any} */ (queue));
+
+  const preview = computePlacement({
+    queue: decorateQueue(WORKSPACE, queue),
+    relations,
+    display_order: ids,
+    chosen: ids
+  });
+  const automatic = recommendPlacement(WORKSPACE, ids);
+
+  expect(preview.layout.s2).toEqual(ids);
+  expect(automatic).toMatchObject({
+    state: 'unavailable',
+    reason: 'no_placeable_candidate'
+  });
+  expect(automatic).not.toHaveProperty('request');
 });

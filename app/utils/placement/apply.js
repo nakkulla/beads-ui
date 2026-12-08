@@ -260,6 +260,7 @@ async function growSerialLanes(input) {
  * @param {number} [input.lane_count] - The plan's `lane_count`.
  * @param {(queue: any) => PlacementPlan} input.recompute
  * @param {(queue: any) => void} input.adopt
+ * @param {{chosen: string[], display_order: string[]}} [input.append_preview]
  * @returns {Promise<PlacementSendResult>}
  */
 export async function sendPlacement(input) {
@@ -288,18 +289,19 @@ export async function sendPlacement(input) {
   }
   for (let retries = 0; retries <= MAX_CONFLICT_RETRIES; retries += 1) {
     const lone = isLonePlace(placement);
+    const payload = lone
+      ? placePayload(placement, revision, root_dir)
+      : bundlePayload(placement, revision, root_dir);
+    if (input.append_preview) {
+      payload.append_preview = input.append_preview;
+    }
     /** @type {any} */
     let response;
     try {
-      response = lone
-        ? await transport(
-            'worker-queue-place',
-            placePayload(placement, revision, root_dir)
-          )
-        : await transport(
-            'worker-queue-place-bundle',
-            bundlePayload(placement, revision, root_dir)
-          );
+      response = await transport(
+        lone ? 'worker-queue-place' : 'worker-queue-place-bundle',
+        payload
+      );
     } catch (error) {
       if (!lone && isUnknownType(error)) {
         return { status: 'unsupported' };
@@ -316,9 +318,11 @@ export async function sendPlacement(input) {
       return { status: 'refused', reason: refusalReason(response) };
     }
     const next_queue = response.queue;
-    const next = next_queue
-      ? recompute(next_queue).by_id[placement.id] || null
-      : null;
+    const next_plan = next_queue ? recompute(next_queue) : null;
+    const next =
+      next_plan && !next_plan.blocked
+        ? next_plan.by_id[placement.id] || null
+        : null;
     if (!next || !sameBundle(placement, next)) {
       return { status: 'moved', placement: next, queue: next_queue };
     }
@@ -359,6 +363,7 @@ export async function sendPlacement(input) {
  * @param {(queue: any) => void} input.adopt
  * @param {() => any} input.snapshot - The latest snapshot, read when a reply
  * carries no queue.
+ * @param {boolean} [input.validate_preview]
  * @returns {Promise<PlacementBatchResult>}
  */
 export async function sendPlacementBatch(input) {
@@ -376,7 +381,7 @@ export async function sendPlacementBatch(input) {
     const remaining = shown.slice(at).map((item) => item.id);
     const now_plan = recompute(queue, remaining);
     const now = now_plan.by_id[row.id] || null;
-    if (!now || !sameBundle(row, now)) {
+    if (now_plan.blocked || !now || !sameBundle(row, now)) {
       return {
         placed,
         stopped: {
@@ -394,6 +399,14 @@ export async function sendPlacementBatch(input) {
       configured_lane_count: now_plan.configured_lane_count,
       lane_count: now_plan.lane_count,
       recompute: (next_queue) => recompute(next_queue, remaining),
+      ...(input.validate_preview
+        ? {
+            append_preview: {
+              chosen: remaining,
+              display_order: now_plan.display_order || []
+            }
+          }
+        : {}),
       adopt
     });
     if (result.status !== 'applied') {

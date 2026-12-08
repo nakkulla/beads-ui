@@ -173,7 +173,7 @@ describe('computePlacement bundles', () => {
     expect(result.order.map((item) => item.id)).toEqual(['C-2', 'C-1']);
   });
 
-  test('keeps display order and warns order_cycle on a cycle in a bundle', () => {
+  test('keeps display order and warns on the reversed pair in a recommendation cycle', () => {
     const result = plan({
       chosen: ['C-1', 'C-2', 'C-3'],
       pairs: [
@@ -186,7 +186,7 @@ describe('computePlacement bundles', () => {
     expect(result.order.map((item) => item.id)).toEqual(['C-1', 'C-2', 'C-3']);
     expect(
       result.order.map((item) => item.warnings.map((warning) => warning.code))
-    ).toEqual([['order_cycle'], ['order_cycle'], ['order_cycle']]);
+    ).toEqual([['recommended_order'], [], ['recommended_order']]);
   });
 
   test('puts two conflicting candidates of an empty queue in one serial lane in apply order', () => {
@@ -295,7 +295,7 @@ describe('computePlacement lane rules', () => {
     });
   });
 
-  test('excludes an append that would insert ahead of a waiting row', () => {
+  test('warns when appending reverses the recommended order against a waiting row', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2']) },
@@ -305,13 +305,13 @@ describe('computePlacement lane rules', () => {
 
     const result = plan({ queue, pairs: [rel('C-1', 'S-2', 'c_first')] });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'S-2' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.layout.s1).toEqual(['S-1', 'S-2', 'C-1']);
+    expect(result.by_id['C-1'].warnings).toEqual([
+      { code: 'recommended_order', other: 'S-2', other_lane: 's1' }
+    ]);
   });
 
-  test('excludes a candidate anchored in two different serial lanes', () => {
+  test('chooses the lane that can wait for the most conflict partners', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1']) },
@@ -328,10 +328,10 @@ describe('computePlacement lane rules', () => {
       ]
     });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'T-1' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.layout.s2).toEqual(['T-1', 'T-2', 'C-1']);
+    expect(result.by_id['C-1'].warnings).toEqual([
+      { code: 'concurrent', other: 'S-1', other_lane: 's1' }
+    ]);
   });
 
   test('keeps a conflicting parallel partner in its current position', () => {
@@ -339,13 +339,14 @@ describe('computePlacement lane rules', () => {
 
     const result = plan({ queue, pairs: [rel('C-1', 'P-1', 'conflict')] });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'P-1' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.layout.parallel).toEqual(['P-1']);
+    expect(result.by_id['C-1']).toMatchObject({
+      lane: 's1',
+      warnings: [{ code: 'concurrent', other: 'P-1', other_lane: 'parallel' }]
+    });
   });
 
-  test('excludes a candidate whose in-lane bounds cross', () => {
+  test('keeps a candidate whose recommended in-lane bounds cross', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2']) },
@@ -358,13 +359,13 @@ describe('computePlacement lane rules', () => {
       pairs: [rel('C-1', 'S-1', 'c_first'), rel('C-1', 'S-2', 'x_first')]
     });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'S-1' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.layout.s1).toEqual(['S-1', 'S-2', 'C-1']);
+    expect(
+      result.by_id['C-1'].warnings.map((warning) => warning.other)
+    ).toEqual(['S-1']);
   });
 
-  test('excludes an insertion that would disturb the existing blocks order', () => {
+  test('chooses another lane when appending here would disturb the existing blocks order', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1', 'S-2', 'S-3']) },
@@ -386,10 +387,8 @@ describe('computePlacement lane rules', () => {
       ]
     });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'S-3' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.layout.s1).toEqual(['S-1', 'S-2', 'S-3']);
+    expect(result.layout.s2).toEqual(['C-1']);
   });
 
   test('reads an occupying lineage from lane_states as standing in its serial lane', () => {
@@ -440,10 +439,10 @@ describe('computePlacement lane rules', () => {
 
     const result = plan({ queue, pairs: [rel('C-1', 'R-1', 'conflict')] });
 
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-1', other: 'R-1' })
-    );
-    expect(result.order).toEqual([]);
+    expect(result.by_id['C-1']).toMatchObject({
+      lane: 's1',
+      warnings: [{ code: 'concurrent', other: 'R-1', other_lane: 'parallel' }]
+    });
   });
 
   test('skips a shelved pr_wait entry as an occupant', () => {
@@ -877,7 +876,7 @@ describe('computePlacement predecessors (UI-ey6v §3.4)', () => {
     });
 
     expect(result.by_id['C-1'].warnings).toEqual([
-      { code: 'predecessor_parallel', other: 'C-2' }
+      { code: 'predecessor_parallel', other: 'C-2', other_lane: 'parallel' }
     ]);
   });
 
@@ -936,7 +935,7 @@ describe('computePlacement predecessors (UI-ey6v §3.4)', () => {
     ]);
   });
 
-  test('leaves a lone partner of a predecessor in the parallel lane without a warning', () => {
+  test('warns a lone partner of a predecessor that they may run together', () => {
     const result = plan({
       queue: busyQueue(),
       chosen: ['C-1', 'C-2'],
@@ -945,7 +944,7 @@ describe('computePlacement predecessors (UI-ey6v §3.4)', () => {
 
     expect(result.by_id['C-2']).toMatchObject({
       lane: 'parallel',
-      warnings: []
+      warnings: [{ code: 'concurrent', other: 'C-1', other_lane: 'parallel' }]
     });
   });
 
@@ -993,7 +992,7 @@ describe('immovable partners', () => {
     expect(result.layout.parallel).toEqual(['R', 'S', 'C-1']);
   });
 
-  test('blocks a user pin that conflicts with a parallel occupant', () => {
+  test('warns about a user pin that conflicts with a parallel occupant', () => {
     const queue = queueOf({
       queue: entries(['R', 'W']),
       attempts: Object.fromEntries([attempt('R', 'running')])
@@ -1006,15 +1005,13 @@ describe('immovable partners', () => {
       pairs: [rel('R', 'W', 'conflict')]
     });
 
-    expect(result.blocked).toBe(true);
-    expect(result.excluded).toContainEqual({
-      id: 'R',
-      other: 'W',
-      reason: '고정한 두 항목이 동시에 실행될 수 있습니다'
-    });
+    expect(result.blocked).toBe(false);
+    expect(result.pinned_warnings?.W).toEqual([
+      { code: 'concurrent', other: 'R', other_lane: 'parallel' }
+    ]);
   });
 
-  test('retains an unsafe waiting row at its original index during replan', () => {
+  test('offers a slot with a warning for a movable waiting row', () => {
     const queue = queueOf({
       queue: entries(['P', 'W', 'R']),
       attempts: Object.fromEntries([attempt('R', 'running')])
@@ -1027,17 +1024,14 @@ describe('immovable partners', () => {
     });
 
     expect(result.blocked).toBe(false);
-    expect(result.layout.parallel?.[1]).toBe('W');
+    expect(result.layout.s1).toEqual(['W']);
     expect(result.order.map((row) => row.id)).toContain('C-1');
-    expect(result.retained).toContainEqual({
-      id: 'W',
-      other: 'R',
-      reason: expect.any(String)
-    });
-    expect(result.excluded).toEqual([]);
+    expect(result.by_id.W.warnings).toEqual([
+      { code: 'concurrent', other: 'R', other_lane: 'parallel' }
+    ]);
   });
 
-  test('leaves an unsafe new candidate out while replanning the rest', () => {
+  test('keeps the flagged new candidate while replanning its partner', () => {
     const result = plan({
       mode: 'replan',
       queue: queueOf({ pr_wait: entries(['R']) }),
@@ -1046,17 +1040,13 @@ describe('immovable partners', () => {
     });
 
     expect(result.blocked).toBe(false);
-    expect(result.order.map((row) => row.id)).toEqual(['C-2']);
-    expect(result.excluded).toEqual([
-      {
-        id: 'C-1',
-        other: 'R',
-        reason: expect.any(String)
-      }
+    expect(result.layout.s1).toEqual(['C-1', 'C-2']);
+    expect(result.by_id['C-1'].warnings).toEqual([
+      { code: 'concurrent', other: 'R', other_lane: 'parallel' }
     ]);
   });
 
-  test('retains a waiting row behind an already running mandatory successor', () => {
+  test('warns about a waiting row behind an already running recommended successor', () => {
     const queue = queueOf({
       queue: entries(['R', 'W']),
       attempts: Object.fromEntries([attempt('R', 'running')])
@@ -1069,10 +1059,12 @@ describe('immovable partners', () => {
     });
 
     expect(result.blocked).toBe(false);
-    expect(result.layout.parallel).toEqual(['R', 'W', 'C-1']);
-    expect(result.retained).toContainEqual(
-      expect.objectContaining({ id: 'W', other: 'R' })
-    );
+    expect(result.layout.parallel).toEqual(['R', 'C-1']);
+    expect(result.by_id.W.warnings).toContainEqual({
+      code: 'recommended_order',
+      other: 'R',
+      other_lane: 'parallel'
+    });
   });
 
   test('replans around a direct blocks predecessor reserved for the parallel tail', () => {
@@ -1087,7 +1079,7 @@ describe('immovable partners', () => {
     expect(result.layout.parallel?.at(-1)).toBe('C-1');
     expect(result.bundles.at(-1)?.members).toEqual(['C-1']);
     expect(result.by_id['C-1'].warnings).toEqual([
-      { code: 'predecessor_parallel', other: 'C-2' }
+      { code: 'predecessor_parallel', other: 'C-2', other_lane: 'parallel' }
     ]);
   });
 
@@ -1123,7 +1115,7 @@ describe('immovable partners', () => {
     expect(result.layout.parallel).toEqual([]);
   });
 
-  test('omits a candidate whose partners occupy different serial lanes', () => {
+  test('warns about the other occupant when both partners cannot share a lane', () => {
     const queue = queueOf({
       lane_states: { s1: { occupied_by: ['X'] }, s2: { occupied_by: ['Y'] } }
     });
@@ -1135,12 +1127,15 @@ describe('immovable partners', () => {
     });
 
     expect(result.blocked).toBe(false);
-    expect(result.order).toEqual([]);
+    expect(result.by_id['C-1']).toMatchObject({
+      lane: 's1',
+      warnings: [{ code: 'concurrent', other: 'Y', other_lane: 's2' }]
+    });
   });
 });
 
 describe('sameBundle', () => {
-  test('tells a bundle whose partner turned from a move into a bind apart', () => {
+  test('keeps the same place when a parallel conflict partner starts', () => {
     const waiting = plan({
       queue: queueOf({ queue: entries(['P-1']) }),
       pairs: [rel('C-1', 'P-1', 'conflict')]
@@ -1153,7 +1148,7 @@ describe('sameBundle', () => {
       pairs: [rel('C-1', 'P-1', 'conflict')]
     });
 
-    expect(sameBundle(waiting.by_id['C-1'], started.by_id['C-1'])).toBe(false);
+    expect(sameBundle(waiting.by_id['C-1'], started.by_id['C-1'])).toBe(true);
   });
 });
 
@@ -1205,7 +1200,9 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
       'C-3',
       'C-4'
     ]);
-    expect(result.order.flatMap((item) => item.warnings)).toEqual([]);
+    expect(result.by_id['C-2'].warnings).toEqual([
+      { code: 'recommended_order', other: 'C-4', other_lane: 's1' }
+    ]);
   });
 
   test('finds the preference cycles again among the units still left', () => {
@@ -1235,7 +1232,7 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
     ]);
   });
 
-  test('omits an upper-bounded candidate and keeps its independently placeable partner', () => {
+  test('keeps both partners and warns about the reversed recommendation', () => {
     const queue = queueOf({
       serial_lanes: [
         { id: 's1', entries: entries(['S-1']) },
@@ -1253,11 +1250,10 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
       ]
     });
 
-    expect(result.order.map((row) => row.id)).toEqual(['C-1']);
-    expect(result.excluded).toContainEqual(
-      expect.objectContaining({ id: 'C-2', other: 'S-1' })
-    );
-    expect(result.order.flatMap((item) => item.warnings)).toEqual([]);
+    expect(result.layout.s1).toEqual(['S-1', 'C-1', 'C-2']);
+    expect(result.by_id['C-2'].warnings).toEqual([
+      { code: 'recommended_order', other: 'S-1', other_lane: 's1' }
+    ]);
   });
 
   test('lets the priority beat the display order without a preference', () => {
@@ -1282,21 +1278,18 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
     expect(result.order.map((item) => item.id)).toEqual(['C-2', 'C-1']);
   });
 
-  test('keeps a mandatory cycle in base order with order_cycle', () => {
+  test('blocks a real prerequisite cycle', () => {
     const result = plan({
       chosen: ['C-1', 'C-2', 'C-3'],
       priority: { 'C-3': 0 },
       pairs: [
-        rel('C-1', 'C-2', 'c_first'),
-        rel('C-2', 'C-3', 'c_first'),
-        rel('C-3', 'C-1', 'c_first')
+        memberBlocks('C-1', 'C-2'),
+        memberBlocks('C-2', 'C-3'),
+        memberBlocks('C-3', 'C-1')
       ]
     });
 
-    expect(result.order.map((item) => item.id)).toEqual(['C-3', 'C-1', 'C-2']);
-    expect(
-      result.order.map((item) => item.warnings.map((warning) => warning.code))
-    ).toEqual([['order_cycle'], ['order_cycle'], ['order_cycle']]);
+    expect(result.blocked).toBe(true);
   });
 
   test('lets a mandatory order beat a preference', () => {
@@ -1421,7 +1414,7 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
       lane: 's1',
       index: 1,
       before: 'S-1',
-      warnings: []
+      warnings: [{ code: 'recommended_order', other: 'S-1', other_lane: 's1' }]
     });
   });
 
@@ -1457,15 +1450,39 @@ describe('computePlacement order slots (UI-unf5 §3.4–§3.7)', () => {
 });
 
 describe('queue placement modes', () => {
+  test.each(['append', 'replan'])(
+    'keeps a conflict and its required successor in the %s preview',
+    (mode) => {
+      const result = plan({
+        mode: /** @type {'append'|'replan'} */ (mode),
+        queue: queueOf({
+          pr_wait: entries(['R']),
+          lane_states: { s1: { occupied_by: ['S'] } }
+        }),
+        chosen: ['C-1', 'C-2'],
+        pairs: [rel('C-1', 'R', 'conflict'), memberBlocks('C-1', 'C-2')]
+      });
+
+      expect(result.layout.s2).toEqual(['C-1', 'C-2']);
+      expect(result.by_id['C-1'].warnings).toEqual([
+        expect.objectContaining({ other: 'R', code: 'concurrent' })
+      ]);
+    }
+  );
+
   test.each(['waiting', 'occupied'])(
-    'leaves a candidate out for a parallel %s partner',
+    'keeps the previous automatic policy for a parallel %s partner',
     (kind) => {
       const queue =
         kind === 'waiting'
           ? queueOf({ queue: entries(['X']) })
           : queueOf({ pr_wait: entries(['X']) });
 
-      const result = plan({ queue, pairs: [rel('C-1', 'X', 'conflict')] });
+      const result = plan({
+        queue,
+        policy: 'automatic',
+        pairs: [rel('C-1', 'X', 'conflict')]
+      });
 
       expect(result.order).toEqual([]);
       expect(result.excluded).toContainEqual(
@@ -1505,9 +1522,90 @@ describe('queue placement modes', () => {
       }),
       chosen: [],
       pins: { X: { lane: 's1', index: 0 } },
-      pairs: [rel('Y', 'X', 'c_first')]
+      pairs: [memberBlocks('Y', 'X')]
     });
 
     expect(result.blocked).toBe(true);
   });
+
+  test('keeps two manually pinned seats with one warning on each card', () => {
+    const pins = {
+      X: { lane: /** @type {const} */ ('s1'), index: 0 },
+      Y: { lane: /** @type {const} */ ('s2'), index: 0 }
+    };
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        serial_lanes: [
+          { id: 's1', entries: entries(['X']) },
+          { id: 's2', entries: entries(['Y']) }
+        ]
+      }),
+      pins,
+      pairs: [rel('X', 'Y', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(false);
+    expect(result.layout).toMatchObject({ s1: ['X'], s2: ['Y'] });
+    expect(result.pinned_warnings).toEqual({
+      X: [{ code: 'concurrent', other: 'Y', other_lane: 's2' }],
+      Y: [{ code: 'concurrent', other: 'X', other_lane: 's1' }]
+    });
+  });
+
+  test('fills the preceding seat needed to keep a row pinned', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        serial_lanes: [
+          { id: 's1', entries: entries(['X', 'Y']) },
+          { id: 's2', entries: [] }
+        ],
+        lane_states: { s2: { occupied_by: ['R'] } }
+      }),
+      chosen: [],
+      pins: { Y: { lane: 's1', index: 1 } },
+      pairs: [rel('X', 'R', 'conflict')]
+    });
+
+    expect(result.blocked).toBe(false);
+    expect(result.layout.s1).toEqual(['X', 'Y']);
+    expect(result.by_id.X.warnings).toEqual([
+      { code: 'concurrent', other: 'R', other_lane: 's2' }
+    ]);
+  });
+
+  test.each(['append', 'replan'])(
+    'uses the shortest allowed lane when all five lanes are full in %s',
+    (mode) => {
+      const serial_lanes = [2, 1, 1, 2, 2].map((count, index) => ({
+        id: `s${index + 1}`,
+        entries: entries(
+          Array.from({ length: count }, (_, i) => `S${index + 1}-${i + 1}`)
+        )
+      }));
+      const pins = Object.fromEntries(
+        serial_lanes.flatMap((lane) =>
+          lane.entries.map((entry, index) => [
+            entry.bead_id,
+            { lane: lane.id, index }
+          ])
+        )
+      );
+
+      const result = plan({
+        mode: /** @type {'append'|'replan'} */ (mode),
+        queue: queueOf({
+          serial_lane_count: 5,
+          serial_lanes,
+          pr_wait: entries(['R'])
+        }),
+        pins: /** @type {any} */ (pins),
+        pairs: [rel('C-1', 'R', 'conflict')]
+      });
+
+      expect(result.layout.s2).toEqual(['S2-1', 'C-1']);
+      expect(result.lane_count).toBe(5);
+    }
+  );
 });

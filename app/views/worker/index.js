@@ -117,7 +117,8 @@ import {
 import {
   createPlacementPreview,
   placeMenuLanes,
-  planTargetsLane
+  planTargetsLane,
+  previewSerialLaneIds
 } from './placement.js';
 import {
   createPlanSkipMemory,
@@ -2124,7 +2125,7 @@ export function createWorkerView(mount_element, options = {}) {
    * stand.
    *
    * @param {LaneModel} m
-   * @param {import('../../utils/placement/compute.js').PlacementPlan|null} plan
+   * @param {import('./placement.js').PreviewPlan|null} plan
    * @returns {ReturnType<typeof serialLanes>}
    */
   function previewSerialLanes(m, plan) {
@@ -2133,17 +2134,14 @@ export function createWorkerView(mount_element, options = {}) {
       return lanes;
     }
     const shown = new Set(lanes.map((lane) => lane.id));
-    for (const item of plan.order) {
-      if (item.lane === 'parallel' || shown.has(item.lane)) {
+    for (const lane of previewSerialLaneIds(plan)) {
+      if (shown.has(lane)) {
         continue;
       }
-      shown.add(item.lane);
       lanes.push({
-        id: item.lane,
-        index: Number(item.lane.slice(1)),
-        raw_length: (plan.layout[item.lane] || []).filter(
-          (id) => !plan.by_id[id]
-        ).length,
+        id: lane,
+        index: Number(lane.slice(1)),
+        raw_length: 0,
         ghosts: [],
         items: [],
         occupied: false,
@@ -2899,12 +2897,16 @@ export function createWorkerView(mount_element, options = {}) {
           badge: lane.badge,
           held: lane.occupied,
           cycle: lane.cycle,
-          drop: {
-            drop: 'repo-serial',
-            root_dir,
-            lane_id: lane.id,
-            lane_length: String(lane.raw_length)
-          }
+          drop:
+            Number(lane.id.slice(1)) >
+            (preview_plan?.configured_lane_count ?? Infinity)
+              ? undefined
+              : {
+                  drop: 'repo-serial',
+                  root_dir,
+                  lane_id: lane.id,
+                  lane_length: String(lane.raw_length)
+                }
         })),
         collapsed: collapse.isAreaCollapsed('serial')
       }
@@ -2980,6 +2982,8 @@ export function createWorkerView(mount_element, options = {}) {
       place_menu: currentPlaceMenu(candidates),
       // `[추천 배치]`는 Worker 탭만 단다 (UI-izba 사용자 결정 6).
       recommend: (/** @type {any} */ it) => placement_preview.cardSlot(it),
+      placement_status: (/** @type {any} */ it) =>
+        placement_preview.candidateStatus(it.id),
       // Worker candidates always belong to the selected workspace, so the
       // viewer keeps its default workspace.
       onOpenDoc: openDoc
