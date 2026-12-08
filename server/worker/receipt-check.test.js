@@ -418,15 +418,33 @@ describe('receipt-check baseline deltas', () => {
     impl_dispatch: null
   };
 
-  test('names the five keys a dispatch snapshots', () => {
+  test('names the receipt keys a dispatch snapshots', () => {
     expect(RECEIPT_BASELINE_KEYS).toEqual([
       'exec_receipt',
       'impl_entry',
       'plan_approval',
       'workflow_mode_source',
-      'impl_dispatch'
+      'impl_dispatch',
+      'authoring_decision_v1'
     ]);
   });
+
+  test.each([undefined, 'changed', { version: 'authoring-v1' }])(
+    'reports a Worker attempt changing its authoring decision to %j',
+    async (value) => {
+      const result = await run(
+        { exec_receipt: DELEGATED_OK, authoring_decision_v1: value },
+        { baseline: { ...EMPTY_BASELINE, authoring_decision_v1: 'original' } }
+      );
+
+      expect(result.violations).toEqual([
+        {
+          code: 'approval_forged',
+          detail: 'authoring_decision_v1 changed after dispatch'
+        }
+      ]);
+    }
+  );
 
   test('reports an impl_entry that appeared during an unattended attempt', async () => {
     const result = await run(

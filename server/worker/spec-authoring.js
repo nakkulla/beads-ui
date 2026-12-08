@@ -884,6 +884,7 @@ export function createSpecAuthoring(deps) {
           runtime: runner,
           bead_id,
           sources: target.followup.sources,
+          automatic,
           attempt: target.followup.attempt?.attempt_id,
           worktree: target.followup.attempt
             ? preservedWorktree(
@@ -922,12 +923,24 @@ export function createSpecAuthoring(deps) {
     );
     if (outcome.session === 'launched') {
       const at = now();
+      const source = target.followup
+        ? (target.followup.attempt?.bead_id ?? target.followup.sources[0])
+        : target.originals[0]?.bead_id;
       deps.store.recordInteractiveSession(root, {
         bead_id,
         kind: 'spec_authoring',
         provider: runner,
         session_id,
         session_id_source: session_id ? 'launch' : null,
+        ...(source
+          ? {
+              authoring: {
+                source,
+                kind: target.followup ? 'followup' : 'prerequisite',
+                origin: automatic ? 'automatic' : 'click'
+              }
+            }
+          : {}),
         mode: 'fresh',
         source: 'fresh',
         forked_from: null,

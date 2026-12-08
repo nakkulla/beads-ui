@@ -597,6 +597,7 @@
  * @property {'launch'|'pane_option'|'hub_list'|null} session_id_source - How
  * the id was learned: the launch itself, a codex pane option, or the agy
  * conversation the hub lists for the pane (UI-ufgo Phase 4).
+ * @property {AuthoringOrigin} [authoring] - Opening facts supplied by the authoring launcher.
  * @property {'fork'|'fresh'|'resume'|null} mode
  * @property {'attempt'|'session_ref'|'fresh'|'recovered'|null} source
  * @property {string|null} forked_from
@@ -765,6 +766,8 @@
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
+ * @property {Record<string, AuthoringOpening>} authoring_openings
+ * @property {Record<string, AuthoringVerification>} authoring_placements - Verified placement per bead.
  * @property {Record<string, FixWait>} fix_waits - Durable self-repair attempts, including exhausted identities.
  * @property {Record<string, AutoProceedUse>} auto_proceed_used - Failure
  * fingerprints a `자동 진행` line already used, keyed by fingerprint
@@ -1504,6 +1507,14 @@ import {
 import { debug } from '../logging.js';
 import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
+import {
+  AUTHORING_VERSION,
+  authoringId,
+  authoringOpening,
+  authoringOrigin,
+  authoringVerification
+} from './authoring-evidence.js';
+/** @import { AuthoringOpening, AuthoringOrigin, AuthoringVerification } from './authoring-evidence.js' */
 import {
   isProviderUsageLimitCause,
   isProviderUsageLimitDetail
@@ -3233,6 +3244,8 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'external_wait_feedback',
   'spec_authoring_launches',
   'followup_spec_authoring_launches',
+  'authoring_openings',
+  'authoring_placements',
   'session_inquiries',
   'merge_policy',
   'drift_policy',
@@ -3311,6 +3324,8 @@ function emptyQueue() {
     external_wait_feedback: {},
     spec_authoring_launches: {},
     followup_spec_authoring_launches: {},
+    authoring_openings: {},
+    authoring_placements: {},
     session_inquiries: {},
     repo_ops_opt_out: { verify: false, deploy: false },
     repo_operations: {},
@@ -4848,6 +4863,8 @@ function normalizeInteractiveSessions(raw) {
         ? value[key]
         : null;
     const bead_id = String(value.bead_id);
+    const authoring =
+      value.kind === 'spec_authoring' ? authoringOrigin(value.authoring) : null;
     const startup_wait = normalizeStartupWait(value.startup_wait);
     const startup_passed_at = numberOrNull('startup_passed_at');
     const startup_unseen_notified_at = numberOrNull(
@@ -4927,6 +4944,7 @@ function normalizeInteractiveSessions(raw) {
       last_message: normalizeLastMessage(value.last_message),
       last_message_read_at: numberOrNull('last_message_read_at'),
       conversation: normalizeConversation(value.conversation),
+      ...(authoring ? { authoring } : {}),
       ...(startup_wait ? { startup_wait } : {}),
       ...(startup_passed_at === null ? {} : { startup_passed_at }),
       ...(startup_advance_count > 0 ? { startup_advance_count } : {}),
@@ -4942,6 +4960,35 @@ function normalizeInteractiveSessions(raw) {
     };
   }
   return sessions;
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} root
+ * @param {InteractiveSession} record
+ */
+function recordAuthoringOpening(queue, root, record) {
+  if (!record.authoring || record.session_id === null) {
+    return true;
+  }
+  const opening = authoringOpening({
+    ...record.authoring,
+    version: AUTHORING_VERSION,
+    session: record.session_id,
+    root,
+    target: record.bead_id
+  });
+  if (!opening) {
+    return false;
+  }
+  if (Object.hasOwn(queue.authoring_openings, opening.session)) {
+    return isDeepStrictEqual(
+      queue.authoring_openings[opening.session],
+      opening
+    );
+  }
+  queue.authoring_openings[opening.session] = opening;
+  return true;
 }
 
 /**
@@ -7097,6 +7144,22 @@ function normalizeQueue(raw) {
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
+  q.authoring_openings = Object.fromEntries(
+    Object.entries(
+      isRecord(raw.authoring_openings) ? raw.authoring_openings : {}
+    ).flatMap(([session, value]) => {
+      const opening = authoringOpening(value);
+      return opening?.session === session ? [[session, opening]] : [];
+    })
+  );
+  q.authoring_placements = Object.fromEntries(
+    Object.entries(
+      isRecord(raw.authoring_placements) ? raw.authoring_placements : {}
+    ).flatMap(([bead_id, value]) => {
+      const proof = authoringVerification(value);
+      return authoringId(bead_id) && proof ? [[bead_id, proof]] : [];
+    })
+  );
   for (const [bead_id, value] of Object.entries(
     isRecord(raw.fix_waits) ? raw.fix_waits : {}
   )) {
@@ -7332,8 +7395,9 @@ function activeBeadIds(q, facts = laneHoldFacts(q)) {
  *
  * @param {Queue} q
  * @param {string} bead_id
+ * @param {boolean} [preserve_authoring] - True for a move within the same placement.
  */
-function removeFromLanes(q, bead_id) {
+function removeFromLanes(q, bead_id, preserve_authoring = false) {
   q.queue = q.queue.filter((e) => e.bead_id !== bead_id);
   for (const lane of q.serial_lanes) {
     lane.entries = lane.entries.filter((e) => e.bead_id !== bead_id);
@@ -7348,6 +7412,9 @@ function removeFromLanes(q, bead_id) {
   // The shelf goes with every lane exit too (UI-sd12 §3.1). The ONE caller that
   // must keep it — a `pr_wait` re-entry — restores it itself (`moveToPrWait`).
   delete q.merge_shelved[bead_id];
+  if (!preserve_authoring) {
+    delete q.authoring_placements[bead_id];
+  }
 }
 
 /**
@@ -9622,6 +9689,11 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        for (const record of Object.values(records)) {
+          if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
+            return false;
+          }
+        }
         Object.assign(next.interactive_sessions, records);
         // A new conversation answers the last refusal (UI-18a5 §3.4): the
         // card names only the refusal of the conversation it came from.
@@ -9906,9 +9978,19 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const record = normalizeInteractiveSessions({
-          record: { ...current, ...patch }
+          record: { ...current, ...patch, authoring: current.authoring }
         })[key];
         if (!record) {
+          return false;
+        }
+        if (
+          current.session_id !== null &&
+          current.authoring &&
+          current.session_id !== record.session_id
+        ) {
+          return false;
+        }
+        if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
           return false;
         }
         next.interactive_sessions[key] = record;
@@ -10361,12 +10443,13 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
       const { expected_revision, bead_id, lane, index } = input;
-      return applyPlacement(workspace, expected_revision, (next) => {
+      const writePlacement = input.authoring ? applyMutation : applyPlacement;
+      return writePlacement(workspace, expected_revision, (next) => {
         const request = Object.hasOwn(next.followup_requests, bead_id)
           ? next.followup_requests[bead_id]
           : null;
@@ -10415,7 +10498,12 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
-        removeFromLanes(next, bead_id);
+        const already_waiting =
+          next.queue.some((row) => row.bead_id === bead_id) ||
+          next.serial_lanes.some((serial) =>
+            serial.entries.some((row) => row.bead_id === bead_id)
+          );
+        removeFromLanes(next, bead_id, already_waiting);
         const arr = /** @type {QueueEntry[]} */ (
           waitingLaneEntries(next, lane)
         );
@@ -10448,6 +10536,9 @@ export function createQueueStore(options = {}) {
               (row) => row.bead_id === bead_id
             )
           };
+        }
+        if (input.authoring) {
+          next.authoring_placements[bead_id] = input.authoring;
         }
         return true;
       });
@@ -10683,7 +10774,7 @@ export function createQueueStore(options = {}) {
         }
         const added_at = now();
         for (const bead_id of ordered_bead_ids) {
-          removeFromLanes(next, bead_id);
+          removeFromLanes(next, bead_id, true);
           settleFollowup(next, bead_id, 'consumed');
         }
         const target = next.serial_lanes[index];
@@ -10798,14 +10889,15 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
       const { expected_revision, lane } = input;
       /** @type {string|null} */
       let reason = null;
-      const result = applyPlacement(workspace, expected_revision, (next) => {
+      const writePlacement = input.authoring ? applyMutation : applyPlacement;
+      const result = writePlacement(workspace, expected_revision, (next) => {
         const index = serialLaneIndex(lane);
         if (index === null || index >= next.serial_lane_count) {
           reason = 'lane_invalid';
@@ -10942,8 +11034,18 @@ export function createQueueStore(options = {}) {
         }
         const added_at = now();
         const target = next.serial_lanes[index];
+        const already_waiting = new Set(
+          [
+            ...next.queue,
+            ...next.serial_lanes.flatMap((serial) => serial.entries)
+          ].map((row) => row.bead_id)
+        );
         for (const step of steps) {
-          removeFromLanes(next, step.bead_id);
+          removeFromLanes(
+            next,
+            step.bead_id,
+            already_waiting.has(step.bead_id)
+          );
           settleFollowup(next, step.bead_id, 'consumed');
           target.entries.splice(
             clampIndex(step.index, target.entries.length),
@@ -10951,6 +11053,9 @@ export function createQueueStore(options = {}) {
             makeQueueEntry(step.bead_id, added_at)
           );
           rebindLineageLane(next, step.bead_id, lane_id);
+          if (input.authoring && !already_waiting.has(step.bead_id)) {
+            next.authoring_placements[step.bead_id] = input.authoring;
+          }
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
         if (
@@ -14528,7 +14633,7 @@ export function createQueueStore(options = {}) {
         // keeps a shelved bead out of `merge_queue`, so the restore below never
         // brings a shelved item back.
         const shelf = next.merge_shelved[bead_id] || null;
-        removeFromLanes(next, bead_id);
+        removeFromLanes(next, bead_id, true);
         if (shelf) {
           next.merge_shelved[bead_id] = shelf;
         }
@@ -14593,7 +14698,7 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
-        removeFromLanes(next, bead_id);
+        removeFromLanes(next, bead_id, true);
         const entry = makeQueueEntry(bead_id, now());
         entry.pr_url = pr_url;
         entry.head_ref = head_ref;
@@ -14760,6 +14865,7 @@ export function createQueueStore(options = {}) {
           (entry) => !removed_ids.has(entry.bead_id)
         );
         for (const bead_id of removed_ids) {
+          delete next.authoring_placements[bead_id];
           if (next.completion_intents[bead_id]?.phase === 'completed') {
             delete next.completion_intents[bead_id];
           }
@@ -17457,7 +17563,7 @@ export function createQueueStore(options = {}) {
           if (!lane || !entry) {
             continue;
           }
-          removeFromLanes(next, bead_id);
+          removeFromLanes(next, bead_id, true);
           next.queue.push(entry);
           rebindLineageLane(next, bead_id, null);
           moved.push({ bead_id, lane_id: lane.id });

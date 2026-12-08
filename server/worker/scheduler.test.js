@@ -40310,7 +40310,7 @@ describe('scheduler delegation monitor wiring', () => {
 describe('scheduler receipt observation (UI-bu6d §2/§3/§5)', () => {
   const RECEIPT_SHA = 'a'.repeat(40);
 
-  test('snapshots the five receipt-authority keys before the first write', async () => {
+  test('snapshots receipt-authority keys before the first write', async () => {
     const env = setup({
       config: {
         S1: {
@@ -40333,7 +40333,8 @@ describe('scheduler receipt observation (UI-bu6d §2/§3/§5)', () => {
       impl_entry: null,
       plan_approval: null,
       workflow_mode_source: null,
-      impl_dispatch: 'delegated'
+      impl_dispatch: 'delegated',
+      authoring_decision_v1: null
     });
   });
 

@@ -63,6 +63,7 @@ import { createAccountCatalog } from './account-catalog.js';
 import { validateAdmission } from './admission.js';
 import { agyActiveAccount, confirmAgyModel } from './agy-active-account.js';
 import { resolveDotfilesRoot, resolveWorkflowPython } from './attempt-facts.js';
+import { queuedAuthoringVerification } from './authoring-placement.js';
 import { createAutoAdvanceRestoreController } from './auto-advance-restore.js';
 import { createAutoMerge } from './auto-merge.js';
 import { createBaseSync } from './base-sync.js';
@@ -706,6 +707,7 @@ export function createLiveBd(config) {
       const resolved = await config.resolveBase();
 
       return {
+        bead_id,
         ready,
         ...(include_issue ? { placement_issue: issue } : {}),
         blocked,
@@ -1099,17 +1101,33 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     /**
      * @param {import('./scheduler.js').BeadSnapshot} snap
      * @param {string} [base]
-     * @param {{ allow_external_wait_resume?: boolean, allow_conversation_return?: boolean }} [resume_options]
+     * @param {{ allow_external_wait_resume?: boolean, allow_conversation_return?: boolean, check_queued_authoring?: boolean }} [resume_options]
      */
-    validate(snap, base, resume_options = {}) {
+    async validate(snap, base, resume_options = {}) {
       // An unresolvable declaration is refused BEFORE any git probe: the base is
       // what every later check is asked about, so there is nothing to ask
       // (worker-base-scope-alignment §1 — no fallback).
       if (snap.base_unresolved) {
-        return Promise.resolve({
+        return {
           ok: false,
           reason: /** @type {any} */ (snap.base_unresolved)
-        });
+        };
+      }
+      const base_ref = base || snap.base_oid || snap.target_base;
+      const proof =
+        snap.bead_id && resume_options.check_queued_authoring !== false
+          ? await queuedAuthoringVerification(
+              workspace_root,
+              runtime.queueStore.snapshot(workspace_root),
+              snap.bead_id,
+              base_ref
+            )
+          : null;
+      if (proof === false) {
+        return {
+          ok: false,
+          reason: /** @type {const} */ ('authoring_verification_invalid')
+        };
       }
       return validateAdmission({
         allow_external_wait_resume:
@@ -1122,7 +1140,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         // The FETCHED remote tip, not the local branch name: a local `<base>`
         // that is stale would otherwise pass admission against a commit the
         // remote left behind.
-        base: base || snap.base_oid || snap.target_base,
+        base: base_ref,
         // Refusals name the attempt's BRANCH even when the check runs against a
         // pinned base_oid — a SHA cannot tell the operator the base is wrong.
         base_label: snap.target_base,
@@ -1162,7 +1180,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       } catch {
         return { ok: false, reason: 'git_error' };
       }
-      const result = await this.validate(snap);
+      // Admission before a placement must not inherit the previous seat's authority.
+      const result = await this.validate(snap, undefined, {
+        check_queued_authoring: false
+      });
       return include_issue
         ? { ...result, issue: snap.placement_issue }
         : result;

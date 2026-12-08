@@ -71,7 +71,7 @@ describeCrossRuntime('dotfiles draft_in_progress contract parity', () => {
 });
 
 const FOLLOWUP_DIGEST =
-  '7a022d4f250da84e59715e5e2a7963f2d12f2539db79cbc5431a2485e527a803';
+  '500cd81416b0fab0a0fb97857777c3df697fa57c7fce4f677a44f27356256822';
 
 test('pins the follow-up entry block bytes from the landed dotfiles contract', () => {
   const digest = createHash('sha256')
@@ -79,4 +79,104 @@ test('pins the follow-up entry block bytes from the landed dotfiles contract', (
     .digest('hex');
 
   expect(digest).toBe(FOLLOWUP_DIGEST);
+});
+
+const HOOKS = path.join(DOTFILES_ROOT, 'src/shared/hooks');
+const WORKER_VERIFIER = path.resolve(
+  'server/worker/verify-authoring-placement.py'
+);
+const VERIFY_PLAN = String.raw`
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import worker_placement
+
+verify = runpy.run_path(sys.argv[2])["verify"]
+
+with TemporaryDirectory() as root:
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    spec, plan = Path(root) / "spec.md", Path(root) / "plan.md"
+    spec.write_text("reviewed spec")
+    plan.write_text("reviewed plan")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "reviewed")
+    artifact = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", artifact)
+    spec_review = "opus@" + artifact
+    plan_review = "opus@" + hashlib.sha256(plan.read_bytes()).hexdigest()[:12]
+    opening = dict(version="authoring-v1", session="open-1", root=root, target="UI-first",
+                   source="other-origin", kind="prerequisite", origin="automatic")
+    decision = dict(version="authoring-v1", session="open-1", root=root, target="UI-first",
+                    source="other-origin", route="full_plan", artifact=artifact,
+                    review=dict(spec_review=spec_review, plan_review=plan_review),
+                    members=[dict(root=root, id=key, scope="Phase " + str(index))
+                             for index, key in enumerate(("UI-first", "UI-second"), 1)],
+                    decisions=[dict(chosen="go", alternatives=[], evidence="review")])
+    metadata = dict(route="full_plan", spec_review=spec_review, plan_review=plan_review,
+                    plan_path="plan.md", authoring_decision_v1=json.dumps(decision))
+    beads = {key: dict(id=key, spec_id="spec.md", metadata=dict(metadata))
+             for key in ("UI-first", "UI-second")}
+
+    def check(members, placed=(), continuing=False, source=opening, base=artifact):
+        return verify(dict(root=root, opening=source, members=members, placed=placed,
+                           continuing=continuing, base=base))
+
+    with patch.object(worker_placement, "placement_bead", side_effect=lambda key, *_: beads.get(key, {})), \
+         patch.object(worker_placement, "shared_prerequisite_blocks", return_value=True), \
+         patch.object(worker_placement, "authoring_plan_registered", return_value=True):
+        first = check(["UI-first"])
+        second = check(["UI-second"], ["UI-first"])
+        plan.write_text("new plan")
+        git("add", "plan.md")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "changed")
+        changed = git("rev-parse", "HEAD")
+        result = {
+            "first": bool(first),
+            "second": second == first,
+            "out_of_order": bool(check(["UI-second"])),
+            "resume": check(["UI-second"], continuing=True) == first,
+            "moved": bool(check(["UI-second"], continuing=True, base=changed)),
+            "click": bool(check(["UI-first"], source=dict(opening, origin="click"))),
+        }
+        beads["UI-second"]["metadata"]["authoring_decision_v1"] += " "
+        result["copied_member"] = bool(check(["UI-second"], continuing=True))
+        print(json.dumps(result))
+`;
+
+describeCrossRuntime('authoring placement contract parity', () => {
+  test('checks the ordered plan and reviewed bytes again when a member resumes', () => {
+    const run = spawnSync(
+      /** @type {string} */ (PYTHON),
+      ['-B', '-c', VERIFY_PLAN, HOOKS, WORKER_VERIFIER],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_SYSTEM: '/dev/null'
+        }
+      }
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({
+      first: true,
+      second: true,
+      out_of_order: false,
+      resume: true,
+      moved: false,
+      click: false,
+      copied_member: false
+    });
+  });
 });

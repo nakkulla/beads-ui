@@ -9,6 +9,7 @@
  *
  * @import { Queue, FollowupRequest } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
+ * @import { AuthoringVerification } from './authoring-evidence.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { planGroupForPath } from '../list-adapters.js';
@@ -490,7 +491,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: AuthoringVerification }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -641,6 +642,7 @@ export async function placeBeadInQueue(
     bead_id,
     lane: place_lane,
     index: typeof input.index === 'number' ? input.index : undefined,
+    authoring: input.authoring,
     append_only: !!input.matches_preview,
     blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
   });

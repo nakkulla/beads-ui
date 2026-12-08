@@ -8,16 +8,16 @@ fail() {
 
 # Step classes follow the repo-onboarding skill's `references/repo-ops-steps.md`.
 # Git hook installation and its readback are blocking deployment steps.
-# Every step blocks except the health readback's bd workspace probe
-# (`bd_workspace_probe_red`): it reports an external workspace this deploy did
-# not change, so it is a warning. The remaining bd diagnostics prove the newly
-# deployed code can read what bd emits and still block, as do the source SHA,
+# The bd workspace probe (`bd_workspace_probe_red`) and the independently
+# installed dotfiles compatibility check are warnings. The remaining diagnostics
+# prove the newly deployed code can read what bd emits and still block, as do the source SHA,
 # source repo and instance identity checks. A warning prints one
-# `repo-ops deploy: warn:` line, keeps exit 0, and the run sends one Discord
-# notification at the end. NOTIFY_SECONDS is a constant the Worker never
+# `repo-ops deploy: warn:` line and keeps exit 0. The run sends warnings and
+# the authoring compatibility result in one notification. NOTIFY_SECONDS is a constant the Worker never
 # overrides; only tests and manual runs set the variable.
 NOTIFY_SECONDS="${REPO_OPS_DEPLOY_NOTIFY_SECONDS:-10}"
 deploy_warnings=''
+authoring_compat_result=''
 
 warn() {
     warn_step="$1"
@@ -29,19 +29,8 @@ warn() {
     return 0
 }
 
-# One notification for the whole run, through the installed tool outside the
-# deploy checkout, in its own process group under a wall-clock limit; past it
-# the whole group is killed and the exit is 124. A missing tool or a failed send
-# is itself a warning line.
-notify_warnings() {
-    [ -n "$deploy_warnings" ] || return 0
-    notify_tool="${HOME:-}/bin/discord"
-    if [ -z "${HOME:-}" ] || [ ! -x "$notify_tool" ]; then
-        warn notify "cannot run $notify_tool: not an installed executable"
-        return 0
-    fi
-    notify_body="target $REPO_OPS_TARGET_SHA
-$deploy_warnings"
+# Limit the whole process group so a grandchild cannot keep output open.
+run_limited() {
     python3 -I -c '
 import os
 import signal
@@ -63,8 +52,28 @@ except subprocess.TimeoutExpired:
     proc.wait()
     sys.exit(124)
 sys.exit(code if code >= 0 else 128 - code)
-' "$NOTIFY_SECONDS" "$notify_tool" --channel ops -c yellow \
-        -t "⚠️ repo-ops deploy 경고 · beads-ui" "$notify_body" && notify_rc=0 || notify_rc=$?
+' "$@"
+}
+
+# One notification for the whole run through the installed tool.
+notify_deploy_result() {
+    [ -n "$deploy_warnings$authoring_compat_result" ] || return 0
+    notify_tool="${HOME:-}/bin/discord"
+    if [ -z "${HOME:-}" ] || [ ! -x "$notify_tool" ]; then
+        warn notify "cannot run $notify_tool: not an installed executable"
+        return 0
+    fi
+    notify_color=green
+    notify_title='repo-ops deploy · beads-ui'
+    if [ -n "$deploy_warnings" ]; then
+        notify_color=yellow
+        notify_title='⚠️ repo-ops deploy 경고 · beads-ui'
+    fi
+    notify_body="target $REPO_OPS_TARGET_SHA${authoring_compat_result:+
+$authoring_compat_result}${deploy_warnings:+
+$deploy_warnings}"
+    run_limited "$NOTIFY_SECONDS" "$notify_tool" --channel ops -c "$notify_color" \
+        -t "$notify_title" "$notify_body" && notify_rc=0 || notify_rc=$?
     if [ "$notify_rc" -eq 124 ]; then
         warn notify "$notify_tool timed out after ${NOTIFY_SECONDS}s"
     elif [ "$notify_rc" -ne 0 ]; then
@@ -417,6 +426,39 @@ done
 [ "$probe_reason" = "ok" ] || fail "runtime health readback failed: $probe_reason"
 marker_instance_id="$pinned_instance_id"
 
+opening_url="$(node --input-type=module - "$health_url" "$repo_root" "$REPO_OPS_TARGET_SHA" <<'JS'
+const [, , health, root, sha] = process.argv;
+const endpoint = new URL('/api/worker/authoring-opening', health);
+const probe = new URL(endpoint);
+probe.searchParams.set('root_dir', root);
+probe.searchParams.set('session', 'repo-ops-deploy-probe');
+const response = await fetch(probe, { signal: AbortSignal.timeout(2000) });
+const body = await response.json();
+if (!response.ok || body.version !== 'authoring-v1' || body.revision !== sha) {
+  process.exit(1);
+}
+console.log(endpoint.href);
+JS
+)" || fail "authoring opening readback failed for $REPO_OPS_TARGET_SHA"
+
+dotfiles_root=''
+if [ -n "${HOME:-}" ]; then
+    dotfiles_root="$(git -C "$HOME/.codex/skills/workflow" rev-parse --show-toplevel 2>/dev/null ||
+        git -C "$HOME/.claude/skills/workflow" rev-parse --show-toplevel 2>/dev/null || true)"
+fi
+if [ -z "$dotfiles_root" ] || [ ! -f "$dotfiles_root/scripts/check-authoring-compat.py" ]; then
+    warn authoring_compat "호환 대기: dotfiles authoring-v1 검증 도구를 찾을 수 없어 배치는 사람 확인을 따른다"
+elif ! dotfiles_sha="$(git -C "$dotfiles_root" rev-parse HEAD)"; then
+    warn authoring_compat "dotfiles HEAD를 확인할 수 없음"
+elif authoring_compat_result="$(REPO_OPS_BEADS_UI_AUTHORING_URL="$opening_url" run_limited 30 python3 -B \
+        "$dotfiles_root/scripts/check-authoring-compat.py" --dotfiles "$dotfiles_sha" --probe "$repo_root" 2>&1)"; then
+    printf '%s\n' "$authoring_compat_result"
+else
+    compat_rc=$?
+    warn authoring_compat "${authoring_compat_result:-호환 검사 종료 코드 $compat_rc}"
+    authoring_compat_result=''
+fi
+
 end_head="$(read_head)" || fail "cannot read end HEAD"
 [ "$end_head" = "$REPO_OPS_TARGET_SHA" ] || fail "end HEAD differs from REPO_OPS_TARGET_SHA"
 end_status="$(git -C "$repo_root" status --porcelain --untracked-files=all)" || fail "cannot read end worktree status"
@@ -429,6 +471,6 @@ case "$probe_warning" in
     bd_workspace_probe_red) warn bd_workspace_probe "health readback reports bd_workspace_probe_red" ;;
     *) warn health_readback "health readback reports $probe_warning" ;;
 esac
-notify_warnings
+notify_deploy_result
 
 printf 'repo-ops deploy ok: base=%s target=%s\n' "$REPO_OPS_TARGET_BASE" "$REPO_OPS_TARGET_SHA"

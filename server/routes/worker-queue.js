@@ -13,6 +13,13 @@ import {
   announceWorkerSessionInquiry,
   workerAttached
 } from '../worker/attach.js';
+import {
+  AUTHORING_DEPLOY_PROBE,
+  AUTHORING_VERSION,
+  authoringId,
+  authoringVerification
+} from '../worker/authoring-evidence.js';
+import { verifyAuthoringPlacement } from '../worker/authoring-placement.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
 import { recommendPlacement } from '../worker/placement-recommend.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
@@ -171,6 +178,75 @@ function projectPrWait(queue) {
 }
 
 /**
+ * @param {Request} req
+ * @param {Response} res
+ * @param {string|null} revision
+ */
+export function workerAuthoringOpeningHandler(req, res, revision) {
+  res.set('Cache-Control', 'no-store');
+  const { root_dir, session } = req.query;
+  if (
+    session === AUTHORING_DEPLOY_PROBE &&
+    typeof root_dir === 'string' &&
+    path.isAbsolute(root_dir)
+  ) {
+    res.status(200).json({ version: AUTHORING_VERSION, revision });
+    return;
+  }
+  const root = workspaceKeyOf(root_dir);
+  if (root === null || typeof session !== 'string' || !authoringId(session)) {
+    res.status(400).json({ ok: false, error: 'bad_request' });
+    return;
+  }
+  const { authoring_openings } = getWorkerRuntime().queueStore.snapshot(root);
+  const opening = authoring_openings[session];
+  if (opening?.root !== root || opening.session !== session) {
+    res.status(404).json({ ok: false, error: 'opening_not_found' });
+    return;
+  }
+  res.status(200).json(opening);
+}
+
+/**
+ * @param {string} root
+ * @param {unknown} raw
+ * @param {number} revision
+ * @param {string[]} members
+ * @param {Response} res
+ */
+async function checkAuthoringPlacement(root, raw, revision, members, res) {
+  const proof = authoringVerification(raw);
+  const queue = getWorkerRuntime().queueStore.snapshot(root);
+  if (queue.revision !== revision) {
+    res.json({
+      ok: true,
+      applied: false,
+      conflict: true,
+      revision: queue.revision
+    });
+    return null;
+  }
+  const placed = [
+    ...projectLanes(queue).flatMap((lane) => lane.entries),
+    ...projectRunning(queue),
+    ...projectPrWait(queue)
+  ].map((row) => row.bead_id);
+  if (
+    !proof ||
+    !(await verifyAuthoringPlacement(root, queue, proof, members, { placed }))
+  ) {
+    res.json({
+      ok: true,
+      applied: false,
+      conflict: false,
+      reason: 'authoring_verification_invalid'
+    });
+    return null;
+  }
+  return proof;
+}
+
+/**
  * GET /api/worker/queue?root_dir=<abs>
  *
  * Projects the queue snapshot a session needs to choose a lane: the waiting
@@ -257,17 +333,31 @@ export async function workerQueuePlaceHandler(req, res) {
     res.status(400).json({ ok: false, error: 'bad_request' });
     return;
   }
+  res.set('Cache-Control', 'no-store');
+  const automatic = Object.hasOwn(body, 'authoring_verification');
+  const proof = automatic
+    ? await checkAuthoringPlacement(
+        workspace_key,
+        body.authoring_verification,
+        body.expected_revision,
+        [body.bead_id],
+        res
+      )
+    : null;
+  if (automatic && !proof) {
+    return;
+  }
   const outcome = await placeBeadInQueue(
     workspace_key,
     {
       bead_id: body.bead_id,
       lane: body.lane,
       index: body.index,
-      expected_revision: body.expected_revision
+      expected_revision: body.expected_revision,
+      ...(proof ? { authoring: proof } : {})
     },
-    true
+    !automatic
   );
-  res.set('Cache-Control', 'no-store');
   if (typeof outcome.admission_reason === 'string') {
     res.status(200).json({
       ok: true,
@@ -328,13 +418,27 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     res.status(400).json({ ok: false, error: 'bad_request' });
     return;
   }
+  res.set('Cache-Control', 'no-store');
+  const automatic = Object.hasOwn(body, 'authoring_verification');
+  const proof = automatic
+    ? await checkAuthoringPlacement(
+        workspace_key,
+        body.authoring_verification,
+        body.expected_revision,
+        shape.steps.map((step) => step.bead_id),
+        res
+      )
+    : null;
+  if (automatic && !proof) {
+    return;
+  }
   const outcome = await placeBundleInQueue(workspace_key, {
     lane: body.lane,
     binds: shape.binds,
     steps: shape.steps,
-    expected_revision: body.expected_revision
+    expected_revision: body.expected_revision,
+    ...(proof ? { authoring: proof } : {})
   });
-  res.set('Cache-Control', 'no-store');
   if (typeof outcome.admission_reason === 'string') {
     res.status(200).json({
       ok: true,

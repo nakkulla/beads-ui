@@ -197,6 +197,26 @@ function seedCollections() {
     followup_spec_authoring_launches: {
       FOLLOWUP: { at: 2, session: 'not_launched', reason: 'disabled' }
     },
+    authoring_openings: {
+      'authoring-session': {
+        version: 'authoring-v1',
+        session: 'authoring-session',
+        root: WS,
+        target: 'QUEUED',
+        source: 'SOURCE',
+        kind: 'prerequisite',
+        origin: 'automatic'
+      }
+    },
+    authoring_placements: {
+      QUEUED: {
+        version: 'authoring-v1',
+        session: 'authoring-session',
+        target: 'QUEUED',
+        artifact: SHA,
+        decision_sha256: 'd'.repeat(64)
+      }
+    },
     session_inquiries: {
       'si-012345abcdef': {
         repo: WS,

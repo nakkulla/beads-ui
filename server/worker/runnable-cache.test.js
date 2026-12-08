@@ -2235,6 +2235,16 @@ const PLAN_REVIEW_FIXTURES = [
     approved: false
   },
   {
+    name: 'automatic decision metadata with a reviewed plan',
+    metadata: {
+      plan_review: `codex@${'b'.repeat(12)}`,
+      authoring_decision_v1: '{"version":"authoring-v1"}'
+    },
+    plan_state: 'authored',
+    review_state: null,
+    approved: false
+  },
+  {
     name: 'plan with no receipts',
     metadata: {},
     plan_state: 'none',

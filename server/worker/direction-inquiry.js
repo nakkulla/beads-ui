@@ -134,13 +134,14 @@ export const FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK = [
   '- 출처 Bead 목록: <출처 Bead ID 목록 | (없음)>',
   '- 출처 attempt: <출처 attempt ID | (없음)>',
   '- 출처 보존 워크트리: <경로 | (없음)>',
+  '- 열린 경로: <자동 | 클릭>',
   '',
   '절차: <이 파일의 설치 경로>의 `### 후속 스펙 작성 대화 절차`를 파일 읽기 도구로 읽고 따른다.',
   '금지: 출처 Bead의 상태·클레임·Worker 대기열 자리·보존 워크트리를 바꾸지 않는다.'
 ].join('\n');
 
 /**
- * @param {{ runtime: ConversationRuntime, bead_id: string, sources: string[], attempt?: string, worktree?: string|null }} input
+ * @param {{ runtime: ConversationRuntime, bead_id: string, sources: string[], attempt?: string, worktree?: string|null, automatic?: boolean }} input
  * @param {string} [home_dir]
  */
 export function fillFollowupSpecAuthoringEntry(input, home_dir) {
@@ -150,6 +151,7 @@ export function fillFollowupSpecAuthoringEntry(input, home_dir) {
     '<출처 Bead ID 목록 | (없음)>': input.sources.join(', ') || ABSENT,
     '<출처 attempt ID | (없음)>': input.attempt || ABSENT,
     '<경로 | (없음)>': input.worktree || ABSENT,
+    '<자동 | 클릭>': input.automatic === true ? '자동' : '클릭',
     [SLOT_REFERENCE]: workflowReferencePath(
       input.runtime,
       SPEC_AUTHORING_REFERENCE,

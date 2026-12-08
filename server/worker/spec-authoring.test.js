@@ -355,8 +355,33 @@ describe('follow-up spec authoring', () => {
       expect(launch.commandArgs[0]).toContain(
         `- 출처 보존 워크트리: ${ROOT}/.worktrees/UI-origin`
       );
+      expect(launch.commandArgs[0]).toContain('- 열린 경로: 자동');
     }
   );
+
+  test('retains the automatic opening after the follow-up window ends', async () => {
+    const h = followup();
+    await h.authoring.observeFollowups(ROOT, source);
+    h.store.updateInteractiveSession(other, `${B}:spec_authoring`, {
+      session_id: 'hub-session',
+      session_id_source: 'pane_option'
+    });
+
+    h.store.removeInteractiveSession(other, `${B}:spec_authoring`);
+    const restarted = createQueueStore();
+
+    expect(
+      restarted.snapshot(other).authoring_openings?.['hub-session']
+    ).toEqual({
+      version: 'authoring-v1',
+      session: 'hub-session',
+      root: other,
+      target: B,
+      source: source.bead_id,
+      kind: 'followup',
+      origin: 'automatic'
+    });
+  });
 
   test.each([
     ['before the window', { created_at: new Date(start - 1).toISOString() }],

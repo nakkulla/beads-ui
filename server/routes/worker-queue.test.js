@@ -44,11 +44,19 @@ vi.mock('../workspace-snapshot-runtime.js', () => ({
   __setWorkspaceSnapshotCoordinatorFactoryForTest: () => {}
 }));
 
+const verifyAuthoringPlacement = vi.hoisted(() => vi.fn());
+vi.mock('../worker/authoring-placement.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  verifyAuthoringPlacement
+}));
+
 const { createApp } = await import('../app.js');
 const { registerWorkspace } = await import('../registry-watcher.js');
 const {
+  __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
-  __setUnattachedAdmissionCheckForTest
+  __setUnattachedAdmissionCheckForTest,
+  createWorkerAttachment
 } = await import('../worker/attach.js');
 const {
   __resetWorkerRuntimeForTest,
@@ -88,6 +96,7 @@ beforeEach(async () => {
   }));
   __resetWorkerQueueForTest();
   __setUnattachedAdmissionCheckForTest(async () => ({ ok: true }));
+  verifyAuthoringPlacement.mockReset().mockResolvedValue(false);
 
   const app = createApp({
     host: '127.0.0.1',
@@ -362,6 +371,54 @@ async function getQueue(query) {
   };
 }
 
+test('reads a Worker-owned opening without treating a copied session as an opening', async () => {
+  const store = getWorkerRuntime().queueStore;
+  const session = 'session-authoring';
+  store.recordInteractiveSession(workspace, {
+    kind: 'spec_authoring',
+    provider: 'claude',
+    session_id: session,
+    session_id_source: 'launch',
+    bead_id: 'UI-target',
+    pane_id: '%1',
+    tmux_session: 'test',
+    tmux_window: '1',
+    state: 'live',
+    launched_at: 1,
+    authoring: {
+      source: 'UI-source',
+      kind: 'prerequisite',
+      origin: 'automatic'
+    }
+  });
+  const read = (/** @type {string} */ id) =>
+    fetch(
+      `${base_url}/api/worker/authoring-opening?${new URLSearchParams({ root_dir: workspace, session: id })}`
+    );
+
+  const opened = await read(session);
+  const copied = await read('session-copy');
+
+  expect(await opened.json()).toMatchObject({
+    version: 'authoring-v1',
+    session,
+    root: workspace,
+    target: 'UI-target',
+    source: 'UI-source',
+    origin: 'automatic'
+  });
+  expect(copied.status).toBe(404);
+});
+
+/** @type {import('../worker/authoring-evidence.js').AuthoringVerification} */
+const AUTHORING_PROOF = {
+  version: 'authoring-v1',
+  session: 'session-authoring',
+  target: 'UI-target',
+  artifact: 'a'.repeat(40),
+  decision_sha256: 'b'.repeat(64)
+};
+
 /**
  * @param {Record<string, unknown>} body
  * @returns {Promise<{ status: number, body: any }>}
@@ -377,6 +434,80 @@ async function postPlace(body) {
     body: await response.json().catch(() => null)
   };
 }
+
+test.each([true, false])(
+  'seats an automatic request only after verification resolves to %s',
+  async (accepted) => {
+    const store = getWorkerRuntime().queueStore;
+    verifyAuthoringPlacement.mockResolvedValueOnce(accepted);
+
+    const result = await postPlace({
+      root_dir: workspace,
+      bead_id: 'UI-target',
+      expected_revision: store.snapshot(workspace).revision,
+      authoring_verification: AUTHORING_PROOF
+    });
+
+    expect(result.body).toMatchObject(
+      accepted
+        ? { applied: true }
+        : { applied: false, reason: 'authoring_verification_invalid' }
+    );
+    __resetWorkerRuntimeForTest();
+    const queue = getWorkerRuntime().queueStore.snapshot(workspace);
+    expect(queue.authoring_placements).toEqual(
+      accepted ? { 'UI-target': AUTHORING_PROOF } : {}
+    );
+    expect(queue.queue.map((row) => row.bead_id)).toEqual(
+      accepted ? ['UI-target'] : []
+    );
+  }
+);
+
+test('places a bead manually after a previous automatic seat was retired', async () => {
+  const bead_id = AUTHORING_PROOF.target;
+  seedQueueFile({ authoring_placements: { [bead_id]: AUTHORING_PROOF } });
+  const attachment = createWorkerAttachment(workspace, {
+    bd: {
+      snapshotBead: async () => ({
+        bead_id,
+        route: 'quick_fix',
+        description: '현재 수동 배치 판본',
+        target_base: 'main'
+      })
+    },
+    gh: { checkAvailability: async () => ({ state: 'ok' }) }
+  });
+  vi.spyOn(attachment.scheduler, 'tick').mockResolvedValue(undefined);
+  __registerWorkerAttachmentForTest(workspace, attachment);
+  const store = getWorkerRuntime().queueStore;
+
+  const result = await postPlace({
+    root_dir: workspace,
+    bead_id,
+    expected_revision: store.snapshot(workspace).revision
+  });
+
+  expect(result.body).toMatchObject({ applied: true });
+  expect(store.snapshot(workspace).authoring_placements).not.toHaveProperty(
+    bead_id
+  );
+});
+
+test('drops automatic placement evidence when a queued bead completes', () => {
+  const bead_id = AUTHORING_PROOF.target;
+  const store = getWorkerRuntime().queueStore;
+  store.place(workspace, {
+    bead_id,
+    expected_revision: store.snapshot(workspace).revision,
+    authoring: AUTHORING_PROOF
+  });
+
+  const finished = store.moveToDone(workspace, { bead_id });
+
+  expect(finished.ok).toBe(true);
+  expect(finished.queue.authoring_placements).not.toHaveProperty(bead_id);
+});
 
 /**
  * @param {Record<string, unknown>} body

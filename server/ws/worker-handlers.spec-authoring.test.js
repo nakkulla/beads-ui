@@ -385,7 +385,7 @@ describe('non-blocking follow-up click', () => {
     expect(prompt).toContain('- 출처 Bead 목록: UI-source');
     expect(prompt).not.toContain('UI-blocker');
     expect(prompt).toContain('- 출처 attempt: (없음)');
-    expect(prompt).not.toContain('열린 경로');
+    expect(prompt).toContain('- 열린 경로: 클릭');
   });
 
   test('refuses a follow-up whose row now has a live conversation', async () => {

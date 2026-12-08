@@ -99,6 +99,7 @@ beforeEach(() => {
   marker_path = path.join(repo, '.worktrees', '.repo-ops-deploy.restart.json');
   restart_snapshot_path = path.join(root, 'marker-at-restart.json');
   installStub('npm', 'exit 0');
+  installStub('discord', 'exit 0');
   installStub(
     'bdui-shared',
     `cp "${marker_path}" "${restart_snapshot_path}" 2>/dev/null || true`
@@ -144,11 +145,19 @@ function healthyBody(instance_id) {
 
 /**
  * @param {(index: number) => unknown} responder - Null answers 503.
+ * @param {string} [authoring_sha]
  * @returns {Promise<string>} The health URL to hand the script.
  */
-async function startHealthServer(responder) {
+async function startHealthServer(responder, authoring_sha = target_sha) {
   let index = 0;
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/worker/authoring-opening?')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ version: 'authoring-v1', revision: authoring_sha })
+      );
+      return;
+    }
     const body = responder(index);
     index += 1;
     if (body === null) {
@@ -185,6 +194,7 @@ function runDeploy(health_url, options = {}) {
       cwd: repo,
       env: {
         ...FIXTURE_ENV,
+        HOME: root,
         PATH: `${bin}${path.delimiter}${FIXTURE_ENV.PATH}`,
         REPO_OPS_TARGET_SHA: target_sha,
         REPO_OPS_TARGET_BASE: 'main',
@@ -217,6 +227,18 @@ function readMarker(file) {
 }
 
 describe('repo-ops/script/deploy restart marker', () => {
+  test('refuses an authoring endpoint serving a different revision', async () => {
+    const health_url = await startHealthServer(
+      () => healthyBody(INSTANCE_ID),
+      'b'.repeat(40)
+    );
+
+    const result = await runDeploy(health_url);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('authoring opening readback failed');
+  });
+
   test('writes the start marker before the restart returns', async () => {
     const health_url = await startHealthServer(() => healthyBody(INSTANCE_ID));
 

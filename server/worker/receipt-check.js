@@ -23,6 +23,7 @@ import {
   parseExecReceipt,
   parsePlannedExecutionUnits
 } from '../workflow-enrich.js';
+import { AUTHORING_DECISION_KEY } from './authoring-evidence.js';
 
 /**
  * The fixed `main:` reason tokens (contract L52–L54). The series is CLOSED —
@@ -124,7 +125,8 @@ export const RECEIPT_BASELINE_KEYS = [
   'impl_entry',
   'plan_approval',
   'workflow_mode_source',
-  'impl_dispatch'
+  'impl_dispatch',
+  AUTHORING_DECISION_KEY
 ];
 
 /**
@@ -141,7 +143,8 @@ export const RECEIPT_METADATA_KEYS = [
   'unit_plan',
   'impl_entry',
   'plan_approval',
-  'workflow_mode_source'
+  'workflow_mode_source',
+  AUTHORING_DECISION_KEY
 ];
 
 /**
@@ -823,6 +826,16 @@ export async function checkReceipts(input) {
           detail: `${key} ${delta.from ?? '(absent)'} -> ${delta.to ?? '(absent)'}`
         });
       }
+    }
+    if (
+      Object.hasOwn(baseline, AUTHORING_DECISION_KEY) &&
+      (metadata[AUTHORING_DECISION_KEY] ?? null) !==
+        baseline[AUTHORING_DECISION_KEY]
+    ) {
+      violations.push({
+        code: 'approval_forged',
+        detail: `${AUTHORING_DECISION_KEY} changed after dispatch`
+      });
     }
     const dispatch = baselineDelta(metadata, baseline, 'impl_dispatch');
     if (dispatch.changed) {

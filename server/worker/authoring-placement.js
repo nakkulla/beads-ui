@@ -1,0 +1,106 @@
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { runShell } from '../bd.js';
+import { debug } from '../logging.js';
+import { resolveDotfilesRoot, resolveWorkflowPython } from './attempt-facts.js';
+import { authoringVerification } from './authoring-evidence.js';
+
+/** @import { AuthoringVerification } from './authoring-evidence.js' */
+/** @import { Queue } from './queue-store.js' */
+
+const log = debug('worker:authoring-placement');
+const verifier = fileURLToPath(
+  new URL('./verify-authoring-placement.py', import.meta.url)
+);
+
+/**
+ * Verify a guard receipt against the opened window and the current reviewed
+ * artifact before seating or starting the authorized members.
+ *
+ * @param {string} root
+ * @param {Queue} queue
+ * @param {AuthoringVerification} proof
+ * @param {string[]} members
+ * @param {{ placed?: string[], base?: string, continuing?: boolean }} [context]
+ */
+export async function verifyAuthoringPlacement(
+  root,
+  queue,
+  proof,
+  members,
+  context = {}
+) {
+  const opening = queue.authoring_openings[proof.session];
+  if (
+    opening?.origin !== 'automatic' ||
+    opening.root !== root ||
+    opening.target !== proof.target
+  ) {
+    return false;
+  }
+  const dotfiles = await resolveDotfilesRoot({
+    homeDir: os.homedir(),
+    runner: 'codex',
+    run: (args, options) =>
+      runShell('git', args, { ...options, timeout_ms: 1500 })
+  });
+  if (!dotfiles) {
+    return false;
+  }
+  const result = await runShell(
+    resolveWorkflowPython(dotfiles) || 'python3',
+    ['-B', verifier, path.join(dotfiles, 'src', 'shared', 'hooks')],
+    {
+      cwd: root,
+      timeout_ms: 10_000,
+      input: JSON.stringify({
+        root,
+        opening,
+        members,
+        placed: context.placed || [],
+        base: context.base || null,
+        continuing: context.continuing === true
+      })
+    }
+  );
+  if (result.code !== 0) {
+    log(
+      'cannot verify %s/%s via the workflow placement predicate (exit %s)',
+      root,
+      proof.target,
+      result.code
+    );
+    return false;
+  }
+  try {
+    return isDeepStrictEqual(
+      authoringVerification(JSON.parse(result.stdout)),
+      proof
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {string} root
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {string} base
+ * @returns {Promise<AuthoringVerification|null|false>} null for ordinary placements.
+ */
+export async function queuedAuthoringVerification(root, queue, bead_id, base) {
+  if (!Object.hasOwn(queue.authoring_placements, bead_id)) {
+    return null;
+  }
+  const proof = queue.authoring_placements[bead_id];
+  return proof &&
+    (await verifyAuthoringPlacement(root, queue, proof, [bead_id], {
+      base,
+      continuing: true
+    }))
+    ? proof
+    : false;
+}

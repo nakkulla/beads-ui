@@ -92,10 +92,10 @@ function git(repo, ...args) {
 
 /**
  * A repo whose HEAD is a real commit, plus a fake bin directory whose `npm`,
- * `bdui-shared` and `node` stand in for the real ones. `node` is only shadowed
- * for the health probe, so the fake forwards everything else to the real one.
+ * `bdui-shared` and `node` stand in for the real ones. The fixture supplies
+ * both runtime readbacks and an installed dotfiles compatibility checker.
  *
- * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string }} [options]
+ * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string, compat_output?: string }} [options]
  */
 function fixture(options = {}) {
   const root = fs.realpathSync(
@@ -149,12 +149,18 @@ esac
     `#!/bin/sh\nprintf 'bdui-shared %s\\n' "$*" >> "$CALL_LOG"\n${options.restart_body || ''}\n`,
     'utf8'
   );
-  // The health probe is the only `node` the script runs; the fake answers with
-  // the canned verdict instead of doing a real fetch.
   const health = options.health ?? `ok ${STUB_INSTANCE_ID}`;
   fs.writeFileSync(
     path.join(root, 'node'),
-    `#!/bin/sh\nprintf 'node health\\n' >> "$CALL_LOG"\nprintf '%s' '${health}'\n`,
+    `#!/bin/sh
+if [ "$2" = "-" ]; then
+  printf 'node authoring\\n' >> "$CALL_LOG"
+  printf '%s' 'http://127.0.0.1:3000/api/worker/authoring-opening'
+else
+  printf 'node health\\n' >> "$CALL_LOG"
+  printf '%s' '${health}'
+fi
+`,
     'utf8'
   );
   for (const name of ['bd', 'npm', 'bdui-shared', 'node']) {
@@ -170,6 +176,29 @@ esac
     'utf8'
   );
   fs.symlinkSync(TOOL_LAUNCHER, path.join(home, 'bin', 'discord'));
+  const workflow = path.join(home, '.codex', 'skills', 'workflow');
+  fs.mkdirSync(workflow, { recursive: true });
+  const dotfiles = path.join(home, '.codex');
+  git(dotfiles, 'init', '-q', '--initial-branch=main');
+  git(
+    dotfiles,
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'user.name=Test User',
+    'commit',
+    '-qm',
+    'fixture',
+    '--allow-empty'
+  );
+  fs.mkdirSync(path.join(dotfiles, 'scripts'));
+  fs.writeFileSync(
+    path.join(dotfiles, 'scripts', 'check-authoring-compat.py'),
+    'import os\nassert os.environ["REPO_OPS_BEADS_UI_AUTHORING_URL"].endswith("/api/worker/authoring-opening")\n' +
+      (options.compat_output
+        ? `print(${JSON.stringify(options.compat_output)})\n`
+        : '')
+  );
 
   return { root, repo, sha, bin, log, home };
 }
@@ -292,7 +321,8 @@ describe('repo-ops/script/deploy', () => {
       'npm ci',
       'npm run build',
       'bdui-shared restart',
-      'node health'
+      'node health',
+      'node authoring'
     ]);
     expect(result.stdout).toContain('repo-ops deploy ok');
   });
@@ -415,6 +445,7 @@ describe('repo-ops/script/deploy', () => {
       'npm run build',
       'bdui-shared restart',
       'node health',
+      'node authoring',
       'discord --channel ops'
     ]);
   });
@@ -445,12 +476,26 @@ describe('repo-ops/script/deploy', () => {
     expect(Date.now() - started).toBeLessThan(15_000);
   });
 
-  test('sends no notification when the deploy has no warning', () => {
+  test('sends no notification without warnings or a compatibility result', () => {
     const env = fixture();
 
     run(env);
 
     expect(calls(env)).not.toContain('discord --channel ops');
+  });
+
+  test('includes the service revisions and compatibility verdict in the deploy notification', () => {
+    const report =
+      'authoring-compat: dotfiles=ac88b2a7 beads-ui=authoring-v1/bb6ab6ad auto=pass click=human copy=human report=1';
+    const env = fixture({
+      compat_output: report,
+      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+    });
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(calls(env)).toContain(report);
   });
 
   test('fails when the live runtime lacks bd consumer format support', () => {

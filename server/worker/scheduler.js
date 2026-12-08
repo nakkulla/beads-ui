@@ -115,6 +115,7 @@ import {
 } from './agy-model-list.js';
 import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
+import { queuedAuthoringVerification } from './authoring-placement.js';
 import { readAutomaticHubTurn } from './automatic-hub-turn.js';
 import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
 import {
@@ -932,6 +933,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
 
 /**
  * @typedef {Object} BeadSnapshot
+ * @property {string} [bead_id] - Identity of the Bead observed by the live adapter.
  * @property {Record<string,any>} [placement_issue]
  * @property {boolean} ready - Runnable now.
  * @property {boolean} blocked - Blocked by unmet dependencies.
@@ -28610,6 +28612,15 @@ export function createScheduler(deps) {
       } catch {
         return { ok: false, reason: 'bd_snapshot_failed' };
       }
+    }
+    const authoring = await queuedAuthoringVerification(
+      workspace,
+      deps.store.snapshot(workspace),
+      bead_id,
+      bead_snapshot.base_oid || bead_snapshot.target_base
+    );
+    if (authoring === false) {
+      return { ok: false, reason: 'authoring_verification_invalid' };
     }
     if (
       isPrerequisiteWaitAttempt(prior) &&

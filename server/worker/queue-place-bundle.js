@@ -13,6 +13,7 @@
  *
  * @import { Queue } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
+ * @import { AuthoringVerification } from './authoring-evidence.js'
  */
 import { debug } from '../logging.js';
 // Import cycle accepted for the same reason `queue-place.js` accepts it: both
@@ -32,6 +33,7 @@ const log = debug('worker:queue-place-bundle');
  * the bound bead's own row.
  * @property {number} expected_revision
  * @property {(queue: Queue) => boolean} [matches_preview]
+ * @property {AuthoringVerification} [authoring]
  */
 
 /**
@@ -195,6 +197,7 @@ export async function placeBundleInQueue(workspace_key, input) {
     lane,
     binds,
     steps,
+    authoring: input.authoring,
     append_only: !!input.matches_preview,
     blocks_edges
   });
