@@ -40,6 +40,8 @@ scope:
 
 ## 검증
 
+- 카드 없이 자동 배치 요청을 만드는 단건 추천 API는 기존 추천 기준을 쓴다. 화면용 계산에서 충돌 후보를 남겨도 기존 추천에서 후보 전체가 제외되던 입력의 응답은 `unavailable / no_placeable_candidate`이고 적용 요청은 없다. 기존에 추천 가능했던 묶음의 요청과 경고도 보존한다. 같은 충돌 입력으로 화면은 슬롯을 반환하고 단건 API는 기존 응답을 반환하는지 `server/worker/placement-recommend.test.js`와 계산 시험에서 대조한다. 이는 사용자 선택이 없는 자동 호출까지 화면의 새 규칙이 번지는 것을 막는 보존 검사다.
+
 - 계산 시험에서 점유 상대 하나와 후보 둘, 선행 후보를 기다리는 후속, 빈 레인 유무를 두 모드로 확인한다. 현재 제외되는 후보도 결과에 한 번씩 있고 충돌 상대가 맞아야 한다. 고정 자리의 권장 충돌은 적용 가능하고 실제 필수 순서 위반은 차단되는지 나란히 확인한다. `app/utils/placement/compute.test.js`
 - 두 화면 시험에서 슬롯 체크 해제 → 흐린 카드 → 다시 체크를 거치며 카드 수, 경고, 적용 대상, 레인 증설과 모니터 저장소 격리를 확인한다. 현재 시험은 체크 해제 시 아래 목록으로 이동할 것을 요구한다. `app/views/worker/placement-preview.test.js`, `app/views/monitor/placement-panel.test.js`
 - 적용 시험에서 두 모드의 실제 요청과 서버 응답을 대조한다. 경고가 있는 후보도 큐에 한 번만 들어가야 한다. 오래된 큐 판본 거부, 이어 배치의 기존 대기 순서, 전체 재배치의 원자적 적용은 보존 검사다. `app/utils/placement/apply.test.js`, `server/ws/worker-handlers.placement.test.js`
