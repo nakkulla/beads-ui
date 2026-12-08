@@ -5433,7 +5433,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
 
     expect(
       tile.querySelector('.rtile__activity--session-lane')?.textContent
-    ).toContain('답 대기 · 어느 쪽으로 갈까요?');
+    ).toContain('확인 필요 · 어느 쪽으로 갈까요?');
   });
 
   test.each([{ session_id: null }, { attempt_id: 'old-attempt' }])(

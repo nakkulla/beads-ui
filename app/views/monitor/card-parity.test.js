@@ -2991,7 +2991,7 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
         .trim()
     );
 
-    expect(lines[0]).toContain('답 대기 · 어느 쪽으로 갈까요?');
+    expect(lines[0]).toContain('확인 필요 · 어느 쪽으로 갈까요?');
     expect(lines[1]).toBe(lines[0]);
   });
 

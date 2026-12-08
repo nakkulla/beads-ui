@@ -245,6 +245,29 @@ describe('conversation badge startup wait tail (UI-e5cq)', () => {
     ).toBe('▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 시작 화면 대기 4분');
   });
 
+  test('shows the startup wait ahead of a limited takeover conversation', () => {
+    const view = interactiveView({
+      turn_state: 'limit',
+      conversation: {
+        processed_message_at: STARTED,
+        result: { kind: 'takeover' }
+      },
+      startup_wait: LOGIN_WAIT
+    });
+
+    render(
+      interactiveSessionBadgesTemplate([view], {
+        bead_id: 'UI-x1',
+        now: STARTED + 4 * MINUTE
+      }),
+      mount
+    );
+
+    expect(
+      mount.querySelector('.interactive-session-badge')?.textContent?.trim()
+    ).toBe('▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 시작 화면 대기 4분');
+  });
+
   test('names the startup screen in the badge title', () => {
     const view = interactiveView({ startup_wait: LOGIN_WAIT });
 
@@ -534,8 +557,8 @@ describe('inquiry session live card (UI-ri8n)', () => {
 
   test.each([
     ['running', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 작업 중 8분'],
-    ['question', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 질문 대기'],
-    ['limit', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 한도 대기'],
+    ['question', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 확인 필요'],
+    ['limit', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 한도'],
     ['idle', '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1 · 턴 종료 8분'],
     [null, '▤ 대화 세션 · bdui-inquiry:resolve-UI-x1']
   ])('renders the %s turn tail on the badge', (turn_state, label) => {
@@ -557,9 +580,12 @@ describe('inquiry session live card (UI-ri8n)', () => {
 
   test.each([
     ['running', null, null, '대화 중 8분'],
-    ['idle', 5, null, '답 대기'],
-    ['question', null, null, '답 대기'],
-    ['running', 5, 'takeover', '대화에서 마무리 중']
+    ['idle', 5, null, '확인 필요'],
+    ['question', null, null, '확인 필요'],
+    ['limit', null, null, '한도'],
+    ['limit', 5, 'takeover', '한도'],
+    ['idle', 5, 'takeover', '직접 마무리 중'],
+    ['running', 5, 'takeover', '직접 마무리 중']
   ])(
     'renders a %s conversation turn with processed %s and result %s as %s',
     (turn_state, processed_message_at, result_kind, tail) => {
@@ -751,7 +777,7 @@ describe('inquiry session live card (UI-ri8n)', () => {
 
     const text = mount.querySelector('.wait-verdict')?.textContent || '';
     expect(text).toContain('대화 세션이 답을 기다림');
-    expect(text).toContain('대화 세션 bdui-inquiry:resolve-UI-x1 · 질문 대기');
+    expect(text).toContain('대화 세션 bdui-inquiry:resolve-UI-x1 · 확인 필요');
   });
 
   test('draws no resolve button on a recovery row without resolve_action', () => {
@@ -9414,7 +9440,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
           waitReason({
             kind: 'recovery',
             verdict: 'action_required',
-            verdict_reason: { code: 'decision', message: '답 대기' },
+            verdict_reason: { code: 'decision', message: '확인 필요' },
             resolution: RESOLUTION
           })
         ],

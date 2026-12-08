@@ -1460,7 +1460,7 @@ describe('session-inquiry drawer row (UI-gske §3.4)', () => {
     expect(text).toContain('보관한 묶음을 다시 적용할까요?');
     expect(text).toContain('설정 변경 — 충돌 (경로 2개)');
     expect(text).toContain('관련 Bead UI-a · UI-b');
-    expect(text).toContain('답 대기 · 세션 11111111 (종료됨)');
+    expect(text).toContain('확인 필요 · 세션 11111111 (종료됨)');
   });
 
   test('draws the Discord link and the resume button as an op-btn', () => {

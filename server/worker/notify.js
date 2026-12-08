@@ -120,9 +120,9 @@ const FAILURE_CONVERSATION_FALLBACK = '대화를 열지 못함 — [세션에서
  */
 const CONVERSATION_TITLE = {
   confirm: '🙋 확인 필요',
-  resumed: '↪ Worker가 이어감',
+  resumed: '↪ 인계',
   auto_proceed: '↪ 자동 진행',
-  takeover: '🙋 대화에서 마무리'
+  takeover: '🙋 직접 마무리'
 };
 
 /**
@@ -902,7 +902,7 @@ export function createNotifier(deps) {
         'Worker는 정산만 관찰'
       ]);
     },
-    // The `↪ Worker가 이어감` push of a handoff that runs a row's exit rather
+    // The `↪ 인계` push of a handoff that runs a row's exit rather
     // than resuming an attempt (UI-18a5 §3.4): headline, decision, then what
     // ran. It does not look at the conversation kind — the scheduler sends it
     // once, when the exit started. A `자동 진행` exit (UI-19sj §3.6) has its
