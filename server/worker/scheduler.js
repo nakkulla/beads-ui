@@ -3775,7 +3775,7 @@ export function createScheduler(deps) {
       // A limit from a delegated leaf is never evidence against the parent.
       return resolveRecoveryHold(attempt, outage);
     }
-    if (!hub_line) {
+    if (!hub_line || outage === 'unattributed_leaf') {
       return null;
     }
     const { account } = await providerAccountContext(attempt);
@@ -3797,7 +3797,7 @@ export function createScheduler(deps) {
         account
       };
     }
-    return hub_line.grace && outage !== 'unattributed_leaf'
+    return hub_line.grace
       ? {
           outage: {
             detail: EARLY_PROVIDER_WAIT,
@@ -9618,7 +9618,7 @@ export function createScheduler(deps) {
                   false
                 );
           const outage =
-            (agy_limit
+            (agy_limit && !rejected?.outage
               ? await resolveRecoveryHold(failed, agy_limit)
               : native_outage) ??
             (limit && limit !== 'unattributed_leaf'

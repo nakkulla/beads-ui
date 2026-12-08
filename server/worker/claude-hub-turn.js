@@ -819,7 +819,7 @@ export function readClaudeTurn(file, binding) {
     grace_wait,
     limit: state.limit,
     rejection:
-      quiescent && state.rejection
+      !resumed && quiescent && state.rejection
         ? {
             outage: state.rejection.outage,
             key: JSON.stringify([

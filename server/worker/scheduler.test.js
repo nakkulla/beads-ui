@@ -49319,8 +49319,11 @@ describe('session lane (UI-lbm5)', () => {
       ]);
     });
 
-    /** @param {string} [policy] */
-    async function graceWindow(policy = 'switch') {
+    /**
+     * @param {string} [policy]
+     * @param {boolean} [persisted_log]
+     */
+    async function graceWindow(policy = 'switch', persisted_log = false) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -49370,6 +49373,9 @@ describe('session lane (UI-lbm5)', () => {
           }
           return { code: 0, stdout: args[0] === 'rev-parse' ? head.oid : '' };
         },
+        ...(persisted_log
+          ? { sessionLog: createSessionLog({ pathFor: () => file }) }
+          : {}),
         readLastAssistantMessage,
         resolveSessionFile: () => ({
           locality: 'local',
@@ -49404,7 +49410,7 @@ describe('session lane (UI-lbm5)', () => {
       env.pane.session_id = session_id;
       env.store.updateAttempt(WS, {
         attempt_id: env.attempt_id,
-        patch: { session_id }
+        patch: { session_id, ...(persisted_log ? { log_path: file } : {}) }
       });
       const task_prompt = env.launchInput().runner_settings.task_prompt;
       writeHubRecord(env.dir, 'turn.json', {
@@ -49719,6 +49725,33 @@ describe('session lane (UI-lbm5)', () => {
       env.pane.agent_attention = 'limit';
     }
 
+    /** @param {Awaited<ReturnType<typeof graceWindow>>} env */
+    function rejectAgyReview(env) {
+      env.tool(
+        'delegated-limit',
+        {},
+        JSON.stringify({
+          terminal: true,
+          live: false,
+          bridge_result: {
+            transport: 'agy_runner',
+            mode: 'review',
+            launch_id: 'delegated-limit',
+            requested_model: 'gemini-3.1-pro',
+            error_code: 'usage_limit'
+          }
+        }),
+        {
+          name: 'Agent',
+          input: {
+            subagent_type: 'agy-runner',
+            prompt:
+              'Launch: --launch-id delegated-limit --cwd /review --mode review --model gemini-3.1-pro'
+          }
+        }
+      );
+    }
+
     test('살아 있는 Claude 창의 거절을 보류로 보낸다', async () => {
       const env = await graceWindow();
       rejectClaudeTurn(env);
@@ -49764,6 +49797,94 @@ describe('session lane (UI-lbm5)', () => {
 
       expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
       expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
+    });
+
+    test('사람이 이어받은 Claude 창을 공급자 거절 뒤에도 열어 둔다', async () => {
+      const env = await graceWindow('wait');
+      env.answer('첫 작업을 마쳤습니다');
+      env.append({
+        type: 'user',
+        message: { role: 'user', content: '다음 작업을 진행해 주세요' }
+      });
+      rejectClaudeTurn(env);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('사람이 이어받은 Codex 창을 공급자 거절 뒤에도 열어 둔다', async () => {
+      const env = await resultWindow('codex');
+      env.answer('첫 작업을 마쳤습니다');
+      const turn_id = 'turn2';
+      env.event('task_started', { turn_id });
+      env.event('user_message', {
+        turn_id,
+        message: '다음 작업을 진행해 주세요'
+      });
+      env.event('error', {
+        turn_id,
+        message: 'Your workspace is out of credits.'
+      });
+      env.event('turn_aborted', { turn_id, reason: 'failed' });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.codex?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('사람이 이어받은 agy 창을 실패 결과 뒤에도 열어 둔다', async () => {
+      const env = await resultWindow('agy');
+      env.answer('첫 작업을 마쳤습니다');
+      env.append({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        content: '다음 작업을 진행해 주세요'
+      });
+      env.append({
+        event: 'result',
+        result: { status: 'ERROR', error: 'Request failed' }
+      });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(
+        env.store.snapshot(WS).provider_hold.agy?.targets ?? []
+      ).toHaveLength(0);
+    });
+
+    test('하위 agy 한도 뒤의 Claude 거절을 상위 계정 보류로 정산한다', async () => {
+      const env = await graceWindow('wait', true);
+      rejectAgyReview(env);
+      rejectClaudeTurn(env);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+      ).toMatchObject([
+        {
+          account: GRACE_SOURCE,
+          detail: 'usage_limit',
+          resets_at: 1796727600000,
+          attempt_ids: [env.attempt_id]
+        }
+      ]);
     });
 
     test('살아 있는 Codex 창의 거절을 보류로 보낸다', async () => {
@@ -50334,6 +50455,44 @@ describe('session lane (UI-lbm5)', () => {
         });
       }
     );
+
+    test('하위 agy 한도를 기록한 창을 기존 Claude 계정 보류와 별개로 복구 대기에 둔다', async () => {
+      const env = await graceWindow('wait');
+      const prior_id = 'other-held';
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: { attempt_id: prior_id, bead_id: 'S2' }
+      });
+      env.store.holdProviderAttempt(WS, {
+        attempt_id: prior_id,
+        runner: 'claude',
+        patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: GRACE_SOURCE,
+          detail: 'usage_limit',
+          last_error: 'Usage limit reached',
+          resets_at: 1796727600000,
+          rearm_count: 0,
+          attempt_ids: []
+        }
+      });
+      rejectAgyReview(env);
+      env.answer();
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.attempts[env.attempt_id].cause).toBe(
+        'session_recovery_wait'
+      );
+      expect(queue.provider_hold.claude?.targets).toMatchObject([
+        { account: GRACE_SOURCE, attempt_ids: [prior_id] }
+      ]);
+    });
 
     test.each(['catalog recovery', 'enabling switching'])(
       'switches a held early wait after %s',

@@ -130,9 +130,10 @@ function codexTurn(records, task_prompt) {
     ? {
         line: complete && !human ? terminalResultLineOf(answer) : null,
         limit,
-        refusal: refusal
-          ? { reason: 'is_error', summary: refusal.message, outage: refusal }
-          : null
+        refusal:
+          !human && refusal
+            ? { reason: 'is_error', summary: refusal.message, outage: refusal }
+            : null
       }
     : null;
 }
@@ -171,7 +172,7 @@ function agyTurn(records, task_prompt) {
     ? {
         line: !human ? terminalResultLineOf(answer) : null,
         limit: null,
-        refusal: failure
+        refusal: !human ? failure : null
       }
     : null;
 }
