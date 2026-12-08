@@ -22,6 +22,19 @@ import { isCleanupResolutionFailure } from './resolution-ladder.js';
 import { getWorkerRuntime } from './runtime.js';
 
 /**
+ * The receipt holds a row is queued WITH (UI-5sdo). Narrower than the driver's
+ * own hold set on purpose: `review_receipt_undetermined` is re-taken by the
+ * next observation, and no review writes a `spec_id`.
+ *
+ * @type {Set<string>}
+ */
+const REVIEW_HOLD_CANDIDATE_REASONS = new Set([
+  'review_receipt_missing',
+  'review_receipt_stale',
+  'review_receipt_invalid'
+]);
+
+/**
  * The `[verify]` policy one observation is gated by. A pinned foreign PR's
  * policy is the fetched `foreign_base` tip's declaration its observation
  * recorded (UI-k467 §3.5), never the workspace's.
@@ -284,8 +297,15 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
     if (external && conflicting) {
       continue;
     }
+    // A receipt hold is queued, not merged (UI-5sdo): the driver holds it at
+    // its turn and that hold is the only place the once-per-head review
+    // dispatch starts, so a row left out here waits for a click forever.
+    const review_hold =
+      gate.tier === 'review' &&
+      REVIEW_HOLD_CANDIDATE_REASONS.has(String(gate.reason));
     const eligible =
       gate.enabled === true ||
+      review_hold ||
       (conflicting &&
         !external &&
         verify_policy.declaration_state !== 'invalid') ||

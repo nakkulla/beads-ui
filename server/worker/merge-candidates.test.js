@@ -448,7 +448,58 @@ describe('worker/merge-candidates — completion repair intake', () => {
     ]);
   });
 
-  test('excludes a clean row whose implementation review is stale', () => {
+  // UI-5sdo: the queue's once-per-head review dispatch starts only for a QUEUED
+  // row, so a row that arrives without a usable receipt has to be a candidate.
+  test.each(
+    /** @type {Array<{ name: string, review_receipt?: { state: import('./merge-gate.js').CurrentState, head_sha: string } }>} */ ([
+      { name: 'missing' },
+      {
+        name: 'stale',
+        review_receipt: { state: 'stale', head_sha: 'a'.repeat(40) }
+      },
+      {
+        name: 'invalid',
+        review_receipt: { state: 'invalid', head_sha: 'a'.repeat(40) }
+      }
+    ])
+  )(
+    'takes a clean row whose implementation review is $name',
+    ({ review_receipt }) => {
+      const runtime = getWorkerRuntime();
+      runtime.prObservations.record(WS, 'UI-1', {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: 'UI-1',
+          head_sha: 'a'.repeat(40),
+          base_ref: 'main'
+        },
+        ...(review_receipt ? { review_receipt } : {})
+      });
+
+      const result = mergeQueueCandidates(
+        WS,
+        {
+          pr_wait: [{ bead_id: 'UI-1' }],
+          attempts: {},
+          cleanup_failed: {}
+        },
+        verifyPolicy('absent')
+      );
+
+      expect(result).toEqual([{ bead_id: 'UI-1', external: false }]);
+    }
+  );
+
+  test.each(
+    /** @type {Array<import('./merge-gate.js').CurrentState>} */ ([
+      'undetermined',
+      'spec_id_missing'
+    ])
+  )('excludes a clean row whose implementation review is %s', (state) => {
     const runtime = getWorkerRuntime();
     runtime.prObservations.record(WS, 'UI-1', {
       pr: {
@@ -461,7 +512,7 @@ describe('worker/merge-candidates — completion repair intake', () => {
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'stale', head_sha: 'a'.repeat(40) }
+      review_receipt: { state, head_sha: 'a'.repeat(40) }
     });
 
     const result = mergeQueueCandidates(
