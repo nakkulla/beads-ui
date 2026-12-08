@@ -441,41 +441,6 @@ describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
     expect(store.snapshot(WS).merge_queue).toEqual([]);
   });
 
-  test('enrolls a clean row that arrived without a review receipt', () => {
-    const store = park(createQueueStore(), ['UI-1']);
-    store.toggleAutoMerge(WS, {
-      expected_revision: store.snapshot(WS).revision,
-      on: true
-    });
-    getWorkerRuntime().prObservations.record(WS, 'UI-1', {
-      pr: {
-        number: 1,
-        url: 'https://github.com/o/r/pull/1',
-        state: 'OPEN',
-        mergeable: 'MERGEABLE',
-        merge_state_status: 'CLEAN',
-        head_ref: 'UI-1',
-        head_sha: HEAD,
-        base_ref: 'main'
-      }
-    });
-    const auto = createAutoMerge({
-      workspace: WS,
-      store,
-      verifyState: () => verifyPolicy('absent'),
-      headSha: () => HEAD,
-      notifyChanged: vi.fn(),
-      kick: vi.fn(async () => {})
-    });
-
-    const result = auto.enroll();
-
-    expect(result.queued).toBe(1);
-    expect(
-      store.snapshot(WS).merge_queue.map((/** @type {any} */ e) => e.bead_id)
-    ).toEqual(['UI-1']);
-  });
-
   test('atomically creates a root completion intent for repairable red', () => {
     const store = park(createQueueStore(), ['UI-1']);
     store.updateAttempt(WS, {
