@@ -244,6 +244,36 @@ describe('review-session — session selection (UI-d7fy §5.2)', () => {
 });
 
 describe('review-session — prompt (UI-d7fy §5.3)', () => {
+  test.each(['click', 'auto'])('bounds repair lineage for %s', (trigger) => {
+    const prompt = reviewSessionPrompt({
+      bead_id: 'UI-1',
+      trigger: /** @type {'click'|'auto'} */ (trigger),
+      pr_url: null,
+      head_ref: 'UI-1',
+      head_sha: CLICK_HEAD,
+      impl_review: null,
+      gate_reason: 'review_receipt_missing',
+      attempt_id: 'review:1'
+    });
+
+    expect(prompt).toMatch(/최대 3회.*영수증 없이 종료/);
+  });
+
+  test('leaves the reviewer selection to the click contract', () => {
+    const prompt = reviewSessionPrompt({
+      bead_id: 'UI-1',
+      trigger: 'click',
+      pr_url: null,
+      head_ref: 'UI-1',
+      head_sha: CLICK_HEAD,
+      impl_review: null,
+      gate_reason: 'review_receipt_missing',
+      attempt_id: 'review:1'
+    });
+
+    expect(prompt).not.toMatch(/self 리뷰|impl_review=self@|외부 리뷰어/);
+  });
+
   test('carries the observed facts and the four prohibitions', () => {
     const prompt = reviewSessionPrompt({
       bead_id: 'UI-1',
@@ -617,12 +647,17 @@ describe('review-session — the automatic dispatch (2026-08-28 §4.1)', () => {
    *
    * @param {string} [head_sha]
    * @param {string} [reason]
+   * @param {boolean} [external]
    */
-  function heldStore(head_sha = CLICK_HEAD, reason = 'review_receipt_missing') {
+  function heldStore(
+    head_sha = CLICK_HEAD,
+    reason = 'review_receipt_missing',
+    external = false
+  ) {
     const store = prWaitStore();
     store.enqueueMergeManual(WS, {
       expected_revision: store.snapshot(WS).revision,
-      entries: [{ bead_id: 'UI-1', head_sha, target_base: 'main' }]
+      entries: [{ bead_id: 'UI-1', head_sha, target_base: 'main', external }]
     });
     store.setMergeHold(WS, {
       bead_id: 'UI-1',
@@ -717,26 +752,95 @@ describe('review-session — the automatic dispatch (2026-08-28 §4.1)', () => {
     });
   });
 
-  test('resumes the recorded session exactly as the click does', async () => {
-    plantClaudeTranscript('sess-claude');
-    const store = heldStore();
-    const { review, dispatchReviewSession } = coordinator({
-      store,
-      metadata: { session_ref: `claude:sess-claude@${os.hostname()}` }
-    });
+  /** @type {Array<[string, (session_id: string) => void]>} */
+  const transcripts = [
+    ['claude', plantClaudeTranscript],
+    ['codex', plantCodexRollout]
+  ];
 
-    await auto(review);
+  test.each(transcripts)(
+    'opens a fresh %s review despite a resumable transcript',
+    async (runner, plant) => {
+      const session_id = `sess-${runner}`;
+      plant(session_id);
+      const store = heldStore();
+      const { review, dispatchReviewSession } = coordinator({
+        store,
+        metadata: { session_ref: `${runner}:${session_id}@${os.hostname()}` }
+      });
 
-    expect(dispatchReviewSession).toHaveBeenCalledWith(
-      WS,
-      expect.objectContaining({
-        bead_id: 'UI-1',
-        attempt_id: 'review:1',
-        resume_session_id: 'sess-claude',
-        head_ref: 'UI-1'
-      })
-    );
-  });
+      await auto(review);
+
+      expect(dispatchReviewSession).toHaveBeenCalledWith(
+        WS,
+        expect.objectContaining({
+          resume_session_id: null,
+          resume_runner: runner
+        })
+      );
+    }
+  );
+
+  test.each(transcripts)(
+    'resumes a %s transcript on click',
+    async (runner, plant) => {
+      const session_id = `sess-${runner}`;
+      plant(session_id);
+      const { review, store, dispatchReviewSession } = coordinator({
+        metadata: { session_ref: `${runner}:${session_id}@${os.hostname()}` }
+      });
+
+      await click(review, store);
+
+      expect(dispatchReviewSession).toHaveBeenCalledWith(
+        WS,
+        expect.objectContaining({
+          resume_session_id: session_id,
+          resume_runner: runner
+        })
+      );
+    }
+  );
+
+  test.each([
+    { context: 'automatic merge disabled', external: false, auto_merge: false },
+    { context: 'pinned foreign PR', external: true, auto_merge: true }
+  ])(
+    'dispatches fresh self review for a manual row with $context',
+    async ({ external, auto_merge }) => {
+      plantClaudeTranscript('sess-claude');
+      const store = heldStore(CLICK_HEAD, 'review_receipt_missing', external);
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on: auto_merge
+      });
+      const { review, dispatchReviewSession } = coordinator({
+        store,
+        metadata: {
+          session_ref: `claude:sess-claude@${os.hostname()}`,
+          ...(external
+            ? {
+                foreign_repo: 'https://github.com/o/foreign',
+                foreign_path: '/tmp/example-workspace/foreign',
+                foreign_base: 'main',
+                pr_url: 'https://github.com/o/foreign/pull/9'
+              }
+            : {})
+        }
+      });
+
+      await auto(review);
+
+      expect(store.snapshot(WS).completion_intents['UI-1']).toBeUndefined();
+      expect(dispatchReviewSession).toHaveBeenCalledWith(
+        WS,
+        expect.objectContaining({
+          resume_session_id: null,
+          prompt: expect.stringContaining('impl_review=self@<head>')
+        })
+      );
+    }
+  );
 
   test('tells the session the queue authorized it, not a person', async () => {
     const store = heldStore();
@@ -748,9 +852,20 @@ describe('review-session — the automatic dispatch (2026-08-28 §4.1)', () => {
     expect(prompt).toContain('머지 큐가 durable `review_dispatch` claim으로');
     expect(prompt).toContain('사람의 클릭은 없었다');
     expect(prompt).not.toContain('`[리뷰 후 머지]` 클릭이 이 세션을 인가했다');
-    // Everything else is the shared prompt.
     expect(prompt).toContain('머지는 beads-ui 큐가 소유한다');
     expect(prompt).toContain('review_receipt_missing');
+  });
+
+  test('assigns self review and forbids an external reviewer on automatic dispatch', async () => {
+    const { review, dispatchReviewSession } = coordinator({
+      store: heldStore()
+    });
+
+    await auto(review);
+
+    expect(dispatchReviewSession.mock.calls[0][1].prompt).toMatch(
+      /self 리뷰.*외부 리뷰어.*띄우지.*impl_review=self@<head>/
+    );
   });
 });
 

@@ -4171,7 +4171,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         discard: discardProjection(discard_operations, bead_id, {
           merge_queued: true
         }),
-        badges: [review.origin === 'auto' ? '리뷰 · 자동' : '리뷰'],
+        badges: [review.origin === 'auto' ? 'self 리뷰 · 자동' : '리뷰'],
         alert: false
       });
     }

@@ -111,16 +111,8 @@ export function selectReviewSession(metadata, options = {}) {
 /**
  * The review session's task prompt (§5.3).
  *
- * It carries FACTS and PROHIBITIONS only. The procedure — how a review is run,
- * how `REVISE` findings are disposed of, what an exact-delta self-review is —
- * belongs to the workflow contract, and restating it here would create a second
- * copy free to drift from the one the session actually follows.
- *
- * The ONE sentence the two triggers do not share is the authorization: the
- * session is told, truthfully, what let it in (2026-08-28 auto-review-dispatch
- * spec §4.1). It is never told which authority the row carries — the session
- * has no use for that, and naming it would invite it to reason about the merge
- * it is forbidden to perform.
+ * The workflow contract owns the review and repair procedure. The prompt
+ * identifies the applicable trigger, scope and limits of that procedure.
  *
  * @param {{ bead_id: string, trigger: 'click'|'auto', pr_url: string|null, head_ref: string|null, head_sha: string, impl_review: string|null, gate_reason: string, attempt_id: string }} input
  * @returns {string}
@@ -141,11 +133,14 @@ export function reviewSessionPrompt(input) {
       `- attempt id: ${input.attempt_id}`
     ].join('\n'),
     [
-      '지시 — 리뷰 lineage만 수행한다 (절차는 workflow 계약 "Worker manual merge continuation" 소유):',
-      '1. 이 PR의 구현 리뷰를 1회 수행한다.',
-      '2. APPROVE면 `impl_review` 영수증을 쓰고 `bd show <id> --json`으로 readback한 뒤 종료한다.',
-      '3. REVISE면 계약의 단일 패스 규칙대로 finding을 전부 처분하고 일괄 수정한 뒤 exact-delta self-review를 하고, 그다음 `impl_review` 영수증을 쓰고 readback한 뒤 종료한다.',
-      `4. 수정 커밋·push는 PR head 브랜치(${input.head_ref || '해당 PR의 head'})에만 한다.`
+      '이 PR의 구현 리뷰 절차와 영수증 기록은 workflow 계약 "Worker manual merge continuation"을 따른다.',
+      ...(input.trigger === 'auto'
+        ? [
+            '새 세션에서 self 리뷰를 한다. 리뷰어 선택을 실행하지 않고 외부 리뷰어를 띄우지 않는다. 통과하면 `impl_review=self@<head>`를 쓴다 (`auto_review_session`).'
+          ]
+        : []),
+      'REVISE 뒤 수정과 재점검은 계약의 `review_lineage_repair`에 따라 한 세션에서 최대 3회 반복한다. 세 번째 수정과 재점검 뒤에도 차단 지적이 남으면 영수증 없이 종료한다.',
+      `수정 커밋·push는 PR head 브랜치(${input.head_ref || '해당 PR의 head'})에만 한다.`
     ].join('\n'),
     [
       '금지:',
@@ -397,11 +392,8 @@ export function createReviewSession(deps) {
    * Launch the session an already-committed attempt stands for, and settle it
    * when the launch is refused.
    *
-   * SHARED by the click and the automatic dispatch (2026-08-28
-   * auto-review-dispatch spec §4.1). The two triggers differ in ONE thing —
-   * the store op that committed the attempt — so everything after that write
-   * is this function, and the prompt's authorization sentence is the only
-   * place the difference reaches the session.
+   * Shared by the click and automatic dispatch after each trigger commits
+   * its attempt and chooses how the session starts.
    *
    * Every launch refusal is one settlement: a `bead_running`, a
    * `bd_snapshot_failed`, a missing worktree and a spawn error are not told
@@ -539,9 +531,11 @@ export function createReviewSession(deps) {
         return { ok: false, reason: 'authority_missing' };
       }
       const metadata = await readMetadata(bead_id);
-      const selection = selectReviewSession(metadata, {
-        ...(deps.homeDir ? { home_dir: deps.homeDir } : {})
-      });
+      const selection = {
+        resume_session_id: null,
+        resume_runner: recordedSessionProvider(metadata),
+        session_source: /** @type {const} */ ('fresh')
+      };
       const attempt_id = makeAttemptId(bead_id);
       const claimed = deps.store.claimAutoReviewDispatch(workspace, {
         bead_id,

@@ -714,9 +714,11 @@ export function receiptBadgeCodes(summary) {
  * @returns {{ label: string, title: string, live: boolean, alert: boolean }|null}
  */
 export function prStatusBadge(input) {
+  const review_cancelled = input.auto_skip === 'review_hold_cancelled';
+  const cancelled_title = '취소한 커밋이라 자동 리뷰를 다시 띄우지 않습니다';
   const failure_title = input.queue_failure
     ? `머지 실패 원문: ${input.queue_failure}`
-    : input.auto_skip
+    : input.auto_skip && !review_cancelled
       ? `자동 제외 원문: ${input.auto_skip}`
       : '';
   /**
@@ -839,7 +841,10 @@ export function prStatusBadge(input) {
   if (input.gate?.reason === 'base_behind') {
     return badge('base 갱신 필요', { alert: true });
   }
-  if (REVIEW_AFTER_MERGE_GATE_REASONS.has(input.gate?.reason)) {
+  const review_reason = [input.review_hold_reason, input.gate?.reason].find(
+    (reason) => REVIEW_AFTER_MERGE_GATE_REASONS.has(reason)
+  );
+  if (review_reason) {
     // Head movement alone no longer lands here: the receipt is ancestry-bound,
     // so a base-sync merge or a queue base update keeps reading current
     // (UI-vzyh §2). What is left is abnormal — no receipt at all, a receipt the
@@ -848,11 +853,11 @@ export function prStatusBadge(input) {
     // 보류다 (UI-qksl §4 1번): 리뷰 세션이 head에 정확히 쓴 새 영수증은 probe
     // 없이 판정되므로, 지속적 probe 오류의 출구도 리뷰 lineage다.
     const hold_title =
-      input.gate.reason === 'review_receipt_stale'
+      review_reason === 'review_receipt_stale'
         ? '리뷰 영수증이 현재 head의 조상이 아닙니다 — 히스토리 재작성·브랜치 리셋 복구 경로입니다. [리뷰 후 머지]가 이 보류의 출구입니다'
-        : input.gate.reason === 'review_receipt_invalid'
+        : review_reason === 'review_receipt_invalid'
           ? '리뷰 영수증 기록이 성립하지 않습니다 — [리뷰 후 머지]가 이 보류의 출구입니다'
-          : input.gate.reason === 'review_receipt_undetermined'
+          : review_reason === 'review_receipt_undetermined'
             ? '리뷰 영수증의 ancestry probe를 완료하지 못했습니다 — [리뷰 후 머지]가 이 보류의 출구입니다'
             : '리뷰 영수증이 없습니다 — [리뷰 후 머지]가 이 보류의 출구입니다';
     // §5.4의 종료 사유는 게이트 뱃지 옆 텍스트다. 실행 중인 세션이 우선한다 —
@@ -860,7 +865,7 @@ export function prStatusBadge(input) {
     if (input.review_session?.active === true) {
       return badge(
         input.review_session.origin === 'auto'
-          ? '최종 변경 리뷰 필요 · 자동 리뷰 세션 실행 중'
+          ? '최종 변경 리뷰 필요 · 자동 self 리뷰 실행 중'
           : '최종 변경 리뷰 필요 · 리뷰 세션 실행 중',
         {
           title: `${hold_title}\n리뷰 세션이 실행 중입니다 — 끝나면 영수증을 다시 판정합니다`,
@@ -872,9 +877,17 @@ export function prStatusBadge(input) {
     // 일이므로 지난 실패보다 앞이다 — 큐가 스스로 띄울 것이고, 클릭은 그 대기를
     // 건너뛴다.
     if (input.auto_review_wait === 'slot') {
-      return badge('최종 변경 리뷰 필요 · 리뷰 세션 슬롯 대기', {
+      return badge('최종 변경 리뷰 필요 · self 리뷰 슬롯 대기', {
         title: `${hold_title}\n실행 슬롯이 비면 자동으로 리뷰 세션을 띄웁니다. 지금 클릭하면 즉시 띄웁니다`,
         live: true
+      });
+    }
+    // 사람이 취소한 head는 큐가 다시 띄우지 않는다 (UI-wgnb §4.4). 게이트가
+    // 리뷰 보류일 때만 말한다 — 영수증이 current가 된 행에 남은 기록은 이유가 아니다.
+    if (review_cancelled) {
+      return badge('최종 변경 리뷰 필요', {
+        title: cancelled_title,
+        alert: true
       });
     }
     if (input.review_session?.failure) {
@@ -885,7 +898,7 @@ export function prStatusBadge(input) {
         input.review_dispatch?.state === 'exhausted' &&
         input.review_session.origin === 'auto';
       return badge(
-        `최종 변경 리뷰 필요 · ${auto_exhausted ? '자동 리뷰 1회 소진 · ' : ''}${reviewSessionFailureText(input.review_session.failure)}`,
+        `최종 변경 리뷰 필요 · ${auto_exhausted ? '자동 self 리뷰 소진 · ' : ''}${reviewSessionFailureText(input.review_session.failure)}`,
         {
           title: `${hold_title}\n직전 리뷰 세션 종료 사유: ${input.review_session.failure}`,
           alert: true
@@ -934,7 +947,7 @@ export function prStatusBadge(input) {
       alert: true
     });
   }
-  if (input.auto_skip) {
+  if (input.auto_skip && !review_cancelled) {
     return badge(`자동 제외 — ${mergeFailureText(input.auto_skip)}`, {
       title: exclusionTitle(input.auto_skip),
       alert: true
@@ -1033,9 +1046,8 @@ export function prStatusBadge(input) {
  * still there (UI-w0hi §3/§4), server-observed per external row. Defaults true
  * so a durable row — which carries no such field — is unaffected.
  * @param {string|null} [auto_skip] - Why the automatic enroller is passing this
- * row over (UI-yk55 §3.4), or null when it is not. Only ever non-null while the
- * mode is ON: with it off the record is not the reason the row is standing
- * still, and a badge saying otherwise would be a lie.
+ * row over (UI-yk55 §3.4), or null. A review cancellation applies to the
+ * recorded head even when automatic merge is off.
  * @param {string|null} [base_exception] - `→ <target_base>` when the attempt
  * behind this row targets a base other than the declared one (UI-j6wa §3).
  * @param {import('../../data/worker-queue-store.js').CompletionStatus|null} [completion] - Bounded root completion status;
@@ -1139,7 +1151,16 @@ function prWaitRow(
   const resolution = resolutionView(
     merge_queue ? merge_queue.resolution : null
   );
-  const auto_resolution = autoResolutionBadge(completion);
+  const metadata_wait_reason =
+    completion?.phase === 'waiting_metadata'
+      ? completion.auto_resolution?.origin_reason
+      : null;
+  const waiting_for_review =
+    typeof metadata_wait_reason === 'string' &&
+    REVIEW_AFTER_MERGE_GATE_REASONS.has(metadata_wait_reason);
+  const auto_resolution = waiting_for_review
+    ? null
+    : autoResolutionBadge(completion);
   const recovery = completionView(completion, auto_resolution);
   const authority = (merge_queue && merge_queue.authority) || null;
   // 큐가 이 head에 쓴 자동 리뷰 dispatch claim과 그 앞의 슬롯 대기 (UI-qksl §3.1).
@@ -1376,6 +1397,9 @@ function prWaitRow(
     queue_active,
     queue_position: merge_queue ? merge_queue.position : 0,
     review_session,
+    review_hold_reason: waiting_for_review
+      ? metadata_wait_reason
+      : merge_queue?.hold?.reason,
     review_dispatch,
     auto_review_wait,
     activity: conflict_badge ? null : (active && active.activity) || null
@@ -1601,7 +1625,7 @@ function prWaitRow(
                             ? 'base를 자동 갱신한 뒤 머지합니다'
                             : review_session.active === true
                               ? review_session.origin === 'auto'
-                                ? '자동 리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
+                                ? '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
                                 : '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
                               : gate?.reason === 'review_receipt_missing'
                                 ? '리뷰 영수증 없음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 리뷰만 수행시키고, 영수증이 최종 head에 유효해지면 큐가 머지합니다'
@@ -1853,6 +1877,9 @@ export function prWaitRowsOf(input) {
   return (Array.isArray(q.pr_wait) ? q.pr_wait : []).map(
     (/** @type {any} */ e) => {
       const item = item_by_id.get(e.bead_id);
+      const skip_reason = auto_excluded.has(e.bead_id)
+        ? auto_merge_skips[e.bead_id]?.reason || ''
+        : null;
       const pr_row = prWaitRow(
         e.bead_id,
         item?.title || bead_titles[e.bead_id] || e.bead_id,
@@ -1901,10 +1928,8 @@ export function prWaitRowsOf(input) {
         // Also overlay-only (UI-w0hi §3): a durable row has no field here and
         // must keep the pre-existing behaviour, so absence reads as present.
         e.wt_present !== false,
-        // 자동 모드가 꺼져 있으면 제외 기록은 이 행이 서 있는 이유가 아니다
-        // (UI-yk55 §3.4).
-        q.auto_merge === true && auto_excluded.has(e.bead_id)
-          ? auto_merge_skips[e.bead_id]?.reason || ''
+        q.auto_merge === true || skip_reason === 'review_hold_cancelled'
+          ? skip_reason
           : null,
         baseException(
           group ? group.declared_base : null,
