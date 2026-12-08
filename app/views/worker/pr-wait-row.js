@@ -9,6 +9,7 @@
  * 덧씌운다 — 줄의 칩·배지·버튼을 다시 조립하지 않는다.
  */
 import { html } from 'lit-html';
+import { completionMetadataWaitReason } from '../../../server/worker/completion-wait-reason.js';
 import {
   isImplementationAttempt,
   latestImplementationAttempts
@@ -432,10 +433,10 @@ export function autoResolutionBadge(completion) {
       // slot: the same badge answers "why is this row stopped", and the generic
       // 「정정 대기」 hid the one thing a person needed — which receipt code
       // (spec §5.1). No `alert`, because nothing is asked of them yet.
+      const wait_reason = completionMetadataWaitReason(completion);
       const receipt_code =
-        typeof resolution.origin_reason === 'string' &&
-        resolution.origin_reason.startsWith('receipt_unbacked:')
-          ? resolution.origin_reason.slice('receipt_unbacked:'.length)
+        wait_reason !== null && wait_reason.startsWith('receipt_unbacked:')
+          ? wait_reason.slice('receipt_unbacked:'.length)
           : null;
       if (receipt_code !== null) {
         return {
@@ -1151,12 +1152,9 @@ function prWaitRow(
   const resolution = resolutionView(
     merge_queue ? merge_queue.resolution : null
   );
-  const metadata_wait_reason =
-    completion?.phase === 'waiting_metadata'
-      ? completion.auto_resolution?.origin_reason
-      : null;
+  const metadata_wait_reason = completionMetadataWaitReason(completion);
   const waiting_for_review =
-    typeof metadata_wait_reason === 'string' &&
+    metadata_wait_reason !== null &&
     REVIEW_AFTER_MERGE_GATE_REASONS.has(metadata_wait_reason);
   const auto_resolution = waiting_for_review
     ? null

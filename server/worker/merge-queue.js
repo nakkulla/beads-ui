@@ -1292,6 +1292,24 @@ export function createMergeQueue(deps) {
   }
 
   /**
+   * Whether a readable, non-review gate verdict is one the `gating` phase owns:
+   * a merged PR, a conflict, or anything about verify. Mergeability the gate
+   * could not tell yet is not, and keeps the wait it interrupted.
+   *
+   * @param {any} verdict
+   * @returns {boolean}
+   */
+  function gateLeftReviewWait(verdict) {
+    const reason = verdict?.reason;
+    return (
+      verdict?.tier === 'merged' ||
+      verdict?.base_badge === '충돌' ||
+      verdict?.tier === 'verify' ||
+      (typeof reason === 'string' && reason.startsWith('verify_'))
+    );
+  }
+
+  /**
    * @param {string} bead_id
    * @param {import('./queue-store.js').CompletionIntent} intent
    */
@@ -1350,6 +1368,34 @@ export function createMergeQueue(deps) {
       }
       if (REVIEW_HOLD_REASONS.has(fresh_reason)) {
         writeHold(bead_id, fresh_reason, observed_head, null);
+        return;
+      }
+      // The gate moved past review. Holding for review now would name a wait
+      // nobody can end, so the root goes back to the owner of its new verdict.
+      if (
+        fresh_reason === 'spec_id_missing' ||
+        (typeof fresh_reason === 'string' &&
+          fresh_reason.startsWith('receipt_unbacked:'))
+      ) {
+        const recorded = deps.store.updateCompletionAutoResolution(workspace, {
+          root_bead_id: bead_id,
+          patch: { last_error: fresh_reason }
+        });
+        releaseHold(bead_id);
+        if (recorded.ok) {
+          notify();
+        }
+        return;
+      }
+      if (gateLeftReviewWait(gated.verdict)) {
+        const resumed = deps.store.clearCompletionAutoResolution(workspace, {
+          root_bead_id: bead_id,
+          phase: 'gating'
+        });
+        releaseHold(bead_id);
+        if (resumed.ok) {
+          notify();
+        }
         return;
       }
     }

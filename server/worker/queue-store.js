@@ -1518,6 +1518,11 @@ import { observeCodexChildren } from './codex-children/reader.js';
 // only because neither side touches the other's bindings at module-evaluation
 // time. Nothing here may move a use of this import to the top level.
 import { migrateStoredNeedsHumanReason } from './completion-intent.js';
+import {
+  AUTO_REVIEW_HOLD_REASONS,
+  REVIEW_HOLD_REASONS,
+  completionReviewWaitReason
+} from './completion-wait-reason.js';
 import { TRANSIENT_ADMISSION_REASONS } from './continuation-refusal.js';
 import {
   finalizeDelegationSessions,
@@ -3632,35 +3637,12 @@ function normalizeResolutionWait(value) {
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
-export const AUTO_REVIEW_HOLD_REASONS = new Set([
-  'review_receipt_missing',
-  'review_receipt_stale',
-  'review_receipt_invalid'
-]);
-export const REVIEW_HOLD_REASONS = new Set([
-  ...AUTO_REVIEW_HOLD_REASONS,
-  'review_receipt_undetermined'
-]);
+export {
+  AUTO_REVIEW_HOLD_REASONS,
+  REVIEW_HOLD_REASONS,
+  completionReviewWaitReason
+};
 export const REVIEW_HOLD_CANCELLED = 'review_hold_cancelled';
-
-/**
- * @param {CompletionIntent|null|undefined} intent
- * @returns {string|null}
- */
-export function completionReviewWaitReason(intent) {
-  const resolution = intent?.auto_resolution;
-  if (
-    intent?.phase !== 'waiting_metadata' ||
-    resolution?.class !== 'metadata_watch' ||
-    !REVIEW_HOLD_REASONS.has(resolution.origin_reason)
-  ) {
-    return null;
-  }
-  const latest = resolution.last_error;
-  return latest && REVIEW_HOLD_REASONS.has(latest)
-    ? latest
-    : resolution.origin_reason;
-}
 
 /**
  * Whether this bead already has a `review_session` lineage in flight (UI-d7fy

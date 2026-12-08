@@ -3894,6 +3894,8 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       observe('UI-next', MANUAL_HEAD, 'current');
     }
     let unreadable = false;
+    /** @type {Record<string, unknown>|null} */
+    let root_verdict = null;
     const completionGate = vi.fn(async (/** @type {string} */ id) => {
       const pr = observations.get(WS, id)?.pr;
       if (!pr) {
@@ -3915,11 +3917,14 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
           base_sha,
           merged_sha: null
         },
-        verdict: {
-          enabled: state === 'current',
-          tier: state === 'current' ? 'eligible' : 'review',
-          reason: state === 'current' ? null : `review_receipt_${state}`
-        }
+        verdict:
+          root_verdict && id === bead_id
+            ? root_verdict
+            : {
+                enabled: state === 'current',
+                tier: state === 'current' ? 'eligible' : 'review',
+                reason: state === 'current' ? null : `review_receipt_${state}`
+              }
       };
     });
     const startAuto = fakeStartAuto(store, {
@@ -3985,6 +3990,10 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       notifyChanged,
       setUnreadable() {
         unreadable = true;
+      },
+      /** @param {Record<string, unknown>} verdict */
+      setRootVerdict(verdict) {
+        root_verdict = verdict;
       }
     };
   }
@@ -4054,6 +4063,82 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       'review_receipt_missing'
     );
     expect(run.startAuto).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    {
+      name: 'a conflict',
+      verdict: {
+        enabled: false,
+        tier: 'mergeability',
+        base_badge: '충돌',
+        reason: 'merge_conflicting'
+      }
+    },
+    {
+      name: 'a failed verify',
+      verdict: { enabled: false, tier: 'verify', reason: 'verify_cmd_failed' }
+    },
+    {
+      name: 'a merged PR',
+      verdict: { enabled: false, tier: 'merged', reason: null }
+    }
+  ])(
+    'returns a review-waiting root to gating when the fresh gate reports $name',
+    async ({ verdict }) => {
+      const run = completionReviewHarness();
+      await run.coordinator.reconcile();
+      await run.mq.kick();
+      run.setRootVerdict(verdict);
+
+      await run.mq.kick();
+
+      expect(run.store.snapshot(WS).completion_intents[run.bead_id].phase).toBe(
+        'gating'
+      );
+      expect(run.store.snapshot(WS).merge_queue[0].hold).toBeUndefined();
+    }
+  );
+
+  test('records a missing spec id over a review wait without holding for review', async () => {
+    const run = completionReviewHarness();
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    run.setRootVerdict({
+      enabled: false,
+      tier: 'review',
+      reason: 'spec_id_missing'
+    });
+
+    await run.mq.kick();
+
+    expect(
+      run.store.snapshot(WS).completion_intents[run.bead_id].auto_resolution
+    ).toMatchObject({
+      origin_reason: 'review_receipt_missing',
+      last_error: 'spec_id_missing'
+    });
+    expect(run.store.snapshot(WS).merge_queue[0].hold).toBeUndefined();
+  });
+
+  test('keeps the review hold while the fresh gate cannot tell mergeability', async () => {
+    const run = completionReviewHarness();
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    run.setRootVerdict({
+      enabled: false,
+      tier: 'mergeability',
+      reason: 'mergeability_unknown'
+    });
+
+    await run.mq.kick();
+
+    expect(run.store.snapshot(WS).completion_intents[run.bead_id].phase).toBe(
+      'waiting_metadata'
+    );
+    expect(run.store.snapshot(WS).merge_queue[0].hold?.reason).toBe(
+      'review_receipt_missing'
+    );
   });
 
   test('dispatches the latest review verdict once per observed head', async () => {

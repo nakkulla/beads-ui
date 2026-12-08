@@ -13,7 +13,6 @@ import {
 import { notifyAccountSwitched } from '../routes/account-switch.js';
 import * as claudeUsage from '../routes/claude-usage.js';
 import { attemptsWithUsage } from '../ws/worker-handlers.js';
-import { createAccountCatalog } from './account-catalog.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
   RECORD_RETENTION_INTERVAL_SECONDS,
@@ -1557,15 +1556,6 @@ describe('worker/attach construction + live loop (F1)', () => {
   });
 
   test('dispatches waiting work through scheduler handoff after restoration', async () => {
-    const email = 'restore-worker@example.test';
-    const account_catalog = createAccountCatalog({
-      listClaude: async () => ({
-        ok: true,
-        active_key: email,
-        accounts: [{ key: email, email }]
-      }),
-      listCodex: async () => ({ ok: true, active_key: null, accounts: [] })
-    });
     const source_sha = 'a'.repeat(40);
     const root_sha = 'b'.repeat(40);
     const previous_store = createQueueStore({ now: () => 100 });
@@ -1620,7 +1610,6 @@ describe('worker/attach construction + live loop (F1)', () => {
       admission: { validate: async () => ({ ok: true }) },
       resolveBase: okBase('main'),
       kvGet: noAccountDefaults,
-      accountCatalog: account_catalog,
       gitRun: async (args) =>
         args[0] === 'rev-list'
           ? { code: 0, stdout: `${root_sha}\n`, stderr: '' }
@@ -1650,14 +1639,7 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
     const restore_ready = await controller.afterReconcileLocked(WS);
     if (restore_ready) {
-      const resolve_cswap = vi
-        .spyOn(claudeUsage, 'resolveCswapPath')
-        .mockReturnValue('/fixture/cswap');
-      try {
-        await controller.restoreAll();
-      } finally {
-        resolve_cswap.mockRestore();
-      }
+      await controller.restoreAll();
     }
 
     expect(runtime.queueStore.snapshot(WS).auto_advance).toBe(true);

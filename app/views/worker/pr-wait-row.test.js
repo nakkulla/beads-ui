@@ -434,6 +434,32 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   });
 
   test.each([
+    ['spec_id_missing', '정정 대기'],
+    ['receipt_unbacked:impl_review', '영수증 대기 — impl_review']
+  ])(
+    'labels a review wait that moved on to %s by its latest verdict',
+    (last_error, label) => {
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          completion_status: {
+            'A-1': {
+              phase: 'waiting_metadata',
+              auto_resolution: {
+                class: 'metadata_watch',
+                origin_reason: 'review_receipt_missing',
+                last_error
+              }
+            }
+          }
+        })
+      );
+
+      expect(badgeText(row)).toBe(label);
+    }
+  );
+
+  test.each([
     { auto_merge: true, head_sha: 'h1', cancelled: true },
     { auto_merge: false, head_sha: 'h1', cancelled: true },
     { auto_merge: true, head_sha: 'h2', cancelled: false }
