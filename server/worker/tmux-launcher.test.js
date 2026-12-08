@@ -20,6 +20,8 @@ import {
   createTmuxLauncher,
   defaultResolveRunner,
   muxOf,
+  recoverConversationOpening,
+  reserveConversationOpening,
   withLaunchFlags
 } from './tmux-launcher.js';
 
@@ -2316,5 +2318,75 @@ describe('tmux-launcher agy conversations (UI-ufgo Phase 4)', () => {
     const found = await launcher.agySessionId('%9');
 
     expect(found).toEqual({ ok: true, session_id: null });
+  });
+});
+
+/**
+ * @param {Parameters<typeof hubReply>[0]} reply
+ * @param {number} [code]
+ */
+function reservedLaunch(reply, code) {
+  const runSessionHub = vi.fn(async (/** @type {string[]} */ args) => {
+    if (args[0] === 'find') {
+      return hubReply({ found: false });
+    }
+    if (args[0] === 'alive') {
+      return hubReply({ alive: 'alive' });
+    }
+    return hubReply(reply, code);
+  });
+  const launcher = createTmuxLauncher({
+    runSessionHub,
+    resolveRunner: () => '/usr/bin/true'
+  });
+  return launcher.launch({
+    marker: INQUIRY_PANE_MARKER,
+    key: 'UI-opening',
+    tmux_session: 'inquiry',
+    window_name: 'UI-opening',
+    cwd: test_dir,
+    commandArgs: [],
+    beforeOpen: () =>
+      reserveConversationOpening(
+        test_dir,
+        {
+          bead_id: 'UI-opening',
+          kind: 'inquiry',
+          conversation: { result_record_version: 1 }
+        },
+        1
+      )
+  });
+}
+
+test('discards the reservation after a definite open refusal', async () => {
+  vi.stubEnv('XDG_STATE_HOME', test_dir);
+
+  await reservedLaunch({ code: 'start_failed' }, 1);
+
+  expect(recoverConversationOpening(test_dir, 'UI-opening:inquiry')).toBeNull();
+});
+
+test('discards this reservation when open finds a concurrent window', async () => {
+  vi.stubEnv('XDG_STATE_HOME', test_dir);
+
+  await reservedLaunch({
+    status: 'exists',
+    tmux_session: 'inquiry',
+    pane: '%7'
+  });
+
+  expect(recoverConversationOpening(test_dir, 'UI-opening:inquiry')).toBeNull();
+});
+
+test('retains this reservation when open times out', async () => {
+  vi.stubEnv('XDG_STATE_HOME', test_dir);
+
+  await reservedLaunch({ code: 'timed_out' }, 1);
+
+  expect(
+    recoverConversationOpening(test_dir, 'UI-opening:inquiry')
+  ).toMatchObject({
+    conversation: { result_record_version: 1 }
   });
 });

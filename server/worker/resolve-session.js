@@ -1758,14 +1758,16 @@ export function createResolveSession(deps) {
                 }
               : {}),
             beforeOpen: () =>
-              result_format.result_record_version === 1
-                ? reserveConversationOpening(input.workspace, {
-                    ...launch_record,
-                    bead_id: input.bead_id,
-                    kind: 'resolve',
-                    launched_at: opened_at
-                  })
-                : undefined,
+              reserveConversationOpening(
+                input.workspace,
+                {
+                  ...launch_record,
+                  bead_id: input.bead_id,
+                  kind: 'resolve',
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: RESOLVE_PANE_MARKER,
             key: input.bead_id,
             tmux_session: tmuxSessionName(),
@@ -1936,14 +1938,16 @@ export function createResolveSession(deps) {
               ? { env: { ...options.env, ...resultRecordEnv(result_format) } }
               : {}),
             beforeOpen: () =>
-              result_format.result_record_version === 1
-                ? reserveConversationOpening(input.workspace, {
-                    ...launch_record,
-                    bead_id: row_key,
-                    kind: 'resolve',
-                    launched_at: opened_at
-                  })
-                : undefined,
+              reserveConversationOpening(
+                input.workspace,
+                {
+                  ...launch_record,
+                  bead_id: row_key,
+                  kind: 'resolve',
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: RESOLVE_PANE_MARKER,
             key: row_key,
             tmux_session: tmuxSessionName(),

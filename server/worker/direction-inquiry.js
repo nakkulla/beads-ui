@@ -896,12 +896,14 @@ export function createDirectionInquiry(deps) {
                 }
               : {}),
             beforeOpen: () =>
-              result_format.result_record_version === 1
-                ? reserveConversationOpening(workspace, {
-                    ...launch_record,
-                    launched_at: opened_at
-                  })
-                : undefined,
+              reserveConversationOpening(
+                workspace,
+                {
+                  ...launch_record,
+                  launched_at: opened_at
+                },
+                result_format.result_record_version
+              ),
             marker: PANE_MARKER,
             key: bead_id,
             tmux_session: config.tmux_session,

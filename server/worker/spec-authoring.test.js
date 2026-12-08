@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { hubReply } from '../../test/session-hub.js';
 import { createQueueStore } from './queue-store.js';
 import { manualReviewGate } from './session-review.js';
 import {
@@ -13,7 +14,10 @@ import {
   specDraftInProgress,
   specDraftLimitAt
 } from './spec-authoring.js';
-import { SPEC_AUTHORING_PANE_MARKER } from './tmux-launcher.js';
+import {
+  SPEC_AUTHORING_PANE_MARKER,
+  createTmuxLauncher
+} from './tmux-launcher.js';
 
 const ROOT = '/tmp/spec-authoring-rig';
 const B = 'UI-spec';
@@ -1413,4 +1417,40 @@ describe('spec card projections', () => {
     ]);
     expect(projection[O]).toEqual(projection[B]);
   });
+});
+
+test('opens spec authoring without conversation result environment variables', async () => {
+  const runSessionHub = vi.fn(async (/** @type {string[]} */ args) => {
+    switch (args[0]) {
+      case 'windows':
+        return hubReply({ windows: [] });
+      case 'find':
+        return hubReply({ found: false });
+      case 'alive':
+        return hubReply({ alive: 'alive' });
+      case 'open':
+        return hubReply({
+          status: 'launched',
+          tmux_session: 'inquiry',
+          pane: '%7'
+        });
+      default:
+        return hubReply({ focused: true });
+    }
+  });
+  const launcher = createTmuxLauncher({
+    runSessionHub,
+    resolveRunner: () => '/usr/bin/true'
+  });
+  const env = fixture({ launcher, currentRunner: () => 'claude' });
+
+  await env.authoring.launchForClick({ workspace: ROOT, bead_id: B });
+
+  const open = runSessionHub.mock.calls.find(
+    ([args]) => args[0] === 'open'
+  )?.[0];
+  expect(open).toBeDefined();
+  expect(
+    open?.some((arg) => /^WORKFLOW_RESULT_(RECORD_VERSION|ROW)=/.test(arg))
+  ).toBe(false);
 });

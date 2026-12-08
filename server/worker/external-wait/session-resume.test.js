@@ -6,7 +6,8 @@ import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import { externalWaitCompletionPrompt } from './completion-prompt.js';
 import {
   EXTERNAL_CONVERSATION_LEAD,
-  createExternalWaitSessionResume
+  createExternalWaitSessionResume,
+  externalConversationEntry
 } from './session-resume.js';
 
 const WS = '/repo';
@@ -894,6 +895,70 @@ test('recovers the format reserved before opening an external wait conversation'
         result_record_version: 1,
         result_record_row: 'B1'
       })
+    })
+  );
+});
+
+test('references a published takeover in the external wait entry', () => {
+  const env = fixture();
+
+  const entry = externalConversationEntry(env.recordOf(), 'claude', 1, root);
+
+  expect(entry).toContain('takeover 결과를 발행하기로 결정한 뒤');
+  expect(entry).not.toContain('이 대화에서 마무리');
+});
+
+/** Install a version 1 publisher for the fixture's Claude home. */
+function installExternalPublisher() {
+  const scripts = path.join(root, '.claude/skills/workflow/scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(
+    path.join(scripts, 'workflow-result.py'),
+    `print('{"result_record_versions":[1]}')`
+  );
+}
+
+test('keeps the external wait reservation available after an uncertain open', async () => {
+  installExternalPublisher();
+  const env = fixture({
+    launch: { session: 'not_launched', reason: 'launch_failed:timed_out' }
+  });
+
+  await env.resume();
+
+  expect(env.recordOf().resume).toMatchObject({
+    error: null,
+    launched_at: null,
+    result_record_version: 1
+  });
+});
+
+test('keeps a legacy external window when a new version 1 open finds it', async () => {
+  installExternalPublisher();
+  const env = fixture({
+    launch: { session: 'already_running' },
+    panes: {
+      ok: true,
+      rows: [
+        {
+          session: 'dev',
+          window: 'B1',
+          pane: '%7',
+          dead: '0',
+          cwd: '/wt',
+          agent_runtime: 'claude',
+          key: 'B1'
+        }
+      ]
+    }
+  });
+
+  await env.resume();
+
+  expect(env.recordInteractiveSession).toHaveBeenCalledWith(
+    WS,
+    expect.objectContaining({
+      conversation: expect.not.objectContaining({ result_record_version: 1 })
     })
   );
 });

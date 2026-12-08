@@ -25,6 +25,7 @@ import {
   shellQuote,
   stopConversationReason
 } from './direction-inquiry.js';
+import { recoverConversationOpening } from './tmux-launcher.js';
 
 /**
  * Digest of the fenced `text` block in dotfiles
@@ -2006,6 +2007,7 @@ test('fills the negotiated result publisher command in the conversation entry', 
     '/test-home'
   );
 
+  expect(block).not.toMatch(/^(워커가 이어감|이 대화에서 마무리|나중에) ·/m);
   expect(block.split('\n').slice(-3)[0]).toBe(
     'python3 "/test-home/.codex/skills/workflow/scripts/workflow-result.py" <handoff|takeover|hold> "<한 줄>"'
   );
@@ -2060,3 +2062,88 @@ test.each([true, false])(
     );
   }
 );
+
+/** @param {string} program */
+function inquiryPublisher(program) {
+  const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inquiry-publisher-'));
+  onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+  vi.stubEnv('XDG_STATE_HOME', home_dir);
+  const scripts = path.join(home_dir, '.codex/skills/workflow/scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'workflow-result.py'), program);
+  return { ...SESSION_OPTIONS, home_dir };
+}
+
+test.each([
+  ['a nonzero exit', 'raise SystemExit(2)'],
+  ['an empty capability list', `print('{"result_record_versions":[]}')`],
+  ['invalid JSON', `print('invalid JSON')`]
+])(
+  'opens in legacy format when the publisher returns %s',
+  async (_reason, program) => {
+    const tmux = launchingHub();
+    const recordInteractiveSession = vi.fn();
+    const { inquiry } = makeInquiry({
+      tmux,
+      sessionRefOptions: inquiryPublisher(program),
+      store: { recordInteractiveSession }
+    });
+
+    await inquiry.onParkedAttempt(recoveryInput());
+
+    const args = tmux.calls.find((call) => call[0] === 'open') ?? [];
+    expect(args.some((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toBe(false);
+    expect(recordInteractiveSession).toHaveBeenCalledWith(
+      '/ws',
+      expect.objectContaining({
+        conversation: expect.objectContaining({
+          result_record_version: null,
+          result_record_row: BEAD
+        })
+      })
+    );
+  }
+);
+
+test('recovers no version 1 reservation after reopening a timed-out inquiry in legacy format', async () => {
+  const sessionRefOptions = inquiryPublisher(
+    `print('{"result_record_versions":[1]}')`
+  );
+  const timed_out = makeInquiry({
+    tmux: makeHub({ open_error: 'timed_out' }),
+    sessionRefOptions
+  });
+  await timed_out.inquiry.onParkedAttempt(recoveryInput());
+  expect(recoverConversationOpening('/ws', `${BEAD}:inquiry`)).toMatchObject({
+    conversation: { result_record_version: 1 }
+  });
+  const tmux = launchingHub();
+  const legacy = makeInquiry({
+    tmux,
+    sessionRefOptions,
+    resultRecordEnabled: false
+  });
+
+  await legacy.inquiry.onParkedAttempt(recoveryInput());
+
+  const args = tmux.calls.find((call) => call[0] === 'open') ?? [];
+  expect(args.some((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toBe(false);
+  expect(recoverConversationOpening('/ws', `${BEAD}:inquiry`)).toBeNull();
+});
+
+test('directs tool failure diagnosis below the publisher output', async () => {
+  const tmux = launchingHub();
+  const { inquiry } = makeInquiry({
+    tmux,
+    sessionRefOptions: inquiryPublisher(
+      `print('{"result_record_versions":[1]}')`
+    ),
+    readAttempt: async () =>
+      attempt({ cause_detail: { tool_failure: { record: 2 } } })
+  });
+
+  await inquiry.onParkedAttempt(recoveryInput());
+
+  expect(tmux.wrapper()).toContain('hold 발행기 출력 아래');
+  expect(tmux.wrapper()).not.toContain('기존 나중에 결과 줄 아래');
+});

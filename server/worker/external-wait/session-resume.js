@@ -41,7 +41,10 @@ import {
   resolveSessionLaunchOptions
 } from '../session-launch-accounts.js';
 import { qualifySessionFork, sessionResumeCommand } from '../session-ref.js';
-import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
+import {
+  EXTERNAL_RESUME_PANE_MARKER,
+  uncertainConversationOpening
+} from '../tmux-launcher.js';
 import { externalWaitCompletionPrompt } from './completion-prompt.js';
 
 const default_log = debug('worker:external-wait-session-resume');
@@ -574,6 +577,8 @@ export function createExternalWaitSessionResume(deps) {
       result_format.result_record_version,
       home_dir
     );
+    const previous =
+      deps.externalWait.get(workspace, record.wait_id)?.resume ?? null;
     deps.externalWait.update(workspace, record.wait_id, (current) => {
       current.resume = {
         ...result_format,
@@ -612,8 +617,28 @@ export function createExternalWaitSessionResume(deps) {
         })
     );
     if (outcome.session === 'not_launched') {
-      recordFailure(workspace, record, outcome.reason, session_id);
+      if (uncertainConversationOpening(outcome)) {
+        deps.notifyChanged(workspace);
+      } else {
+        recordFailure(workspace, record, outcome.reason, session_id);
+      }
       return notLaunched(outcome.reason, { command });
+    }
+    if (outcome.session === 'already_running') {
+      // Preserve the existing window's format across a concurrent open.
+      deps.externalWait.update(workspace, record.wait_id, (current) => {
+        current.resume =
+          previous?.mode === 'session' && previous.error === null
+            ? previous
+            : {
+                mode: 'session',
+                attempt_id: null,
+                reserved_at: null,
+                launched_at: null,
+                session_id,
+                error: null
+              };
+      });
     }
     /** @type {{ tmux_session: string, tmux_window: string, pane_id: string, mux?: string }|null} */
     let pane = null;

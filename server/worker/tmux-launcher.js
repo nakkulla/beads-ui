@@ -188,7 +188,7 @@ const EXIT_WAIT_S = 10;
  *
  * @typedef {{ session: 'launched', placement: LaunchPlacement, tmux_session: string, tmux_window: string, pane_id: string, mux: string, codex_project_untrusted?: boolean }
  *   | { session: 'already_running', placement?: LaunchPlacement, tmux_session?: string, tmux_window?: string, pane_id?: string, mux?: string }
- *   | { session: 'not_launched', reason: string }} LaunchOutcome
+ *   | { session: 'not_launched', reason: string, opening_uncertain?: boolean }} LaunchOutcome
  */
 
 /**
@@ -242,7 +242,7 @@ const EXIT_WAIT_S = 10;
  * @property {boolean} [conversation_flags] - Default true; `false` launches
  * without the conversation settings' model/effort flags, for a resume whose
  * session keeps its own.
- * @property {() => (() => void)|undefined} [beforeOpen]
+ * @property {() => ((outcome?: LaunchOutcome) => void)|undefined} [beforeOpen]
  * @property {Record<string, string>} [env] - Extra variables the window
  * starts with, passed as `session-hub open --env K=V` (UI-lbm5 §4.3). A
  * `CODEX_HOME` here is also the home the codex project trust is written to.
@@ -270,13 +270,16 @@ function conversationOpeningFile(workspace, key) {
 /**
  * @param {string} workspace
  * @param {Record<string, unknown>} record
- * @returns {() => void}
+ * @param {number|null} version
+ * @returns {((outcome?: LaunchOutcome) => void)|undefined}
  */
-export function reserveConversationOpening(workspace, record) {
-  const file = conversationOpeningFile(
-    workspace,
-    `${record.bead_id}:${record.kind}`
-  );
+export function reserveConversationOpening(workspace, record, version) {
+  const key = `${record.bead_id}:${record.kind}`;
+  if (version !== 1) {
+    clearConversationOpening(workspace, key);
+    return undefined;
+  }
+  const file = conversationOpeningFile(workspace, key);
   const temporary = file + '.' + randomUUID();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   try {
@@ -290,9 +293,36 @@ export function reserveConversationOpening(workspace, record) {
     throw error;
   }
   active_conversation_openings.add(file);
-  return () => {
-    active_conversation_openings.delete(file);
+  return (outcome) => {
+    try {
+      if (
+        outcome?.session === 'already_running' ||
+        (outcome?.session === 'not_launched' &&
+          !uncertainConversationOpening(outcome))
+      ) {
+        clearConversationOpening(workspace, key);
+      }
+    } finally {
+      active_conversation_openings.delete(file);
+    }
   };
+}
+
+/** @param {string} reason */
+function uncertainOpenRefusal(reason) {
+  return /timeout|timed_out|session_hub_(unavailable|invalid_response)/.test(
+    reason
+  );
+}
+
+/** @param {LaunchOutcome} outcome */
+export function uncertainConversationOpening(outcome) {
+  return (
+    outcome.session === 'not_launched' &&
+    (outcome.opening_uncertain ??
+      (outcome.reason === 'open_unconfirmed' ||
+        uncertainOpenRefusal(outcome.reason)))
+  );
 }
 
 /**
@@ -1114,14 +1144,25 @@ export function createTmuxLauncher(deps = {}) {
     }
     in_flight.add(reservation);
     try {
-      /** @type {(() => void)|undefined} */
+      /** @type {((outcome?: LaunchOutcome) => void)|undefined} */
       let release_opening;
+      /** @type {LaunchOutcome|undefined} */
+      let outcome;
       try {
-        return await launchLocked(input, () => {
+        outcome = await launchLocked(input, () => {
           release_opening = input.beforeOpen?.();
         });
+        return outcome;
       } finally {
-        release_opening?.();
+        try {
+          release_opening?.(outcome);
+        } catch (error) {
+          log(
+            'conversation opening cleanup failed for %s: %o',
+            input.key,
+            error
+          );
+        }
       }
     } finally {
       in_flight.delete(reservation);
@@ -1264,11 +1305,7 @@ export function createTmuxLauncher(deps = {}) {
       ...argv
     ]);
     if (!opened.ok) {
-      const uncertain =
-        input.attempt_id &&
-        /timeout|timed_out|session_hub_(unavailable|invalid_response)/.test(
-          opened.error
-        );
+      const uncertain = input.attempt_id && uncertainOpenRefusal(opened.error);
       if (input.attempt_dir && input.attempt_id && !uncertain) {
         fs.rmSync(path.join(input.attempt_dir, 'command.json'), {
           force: true
@@ -1304,7 +1341,10 @@ export function createTmuxLauncher(deps = {}) {
     if (!confirmed.ok) {
       return {
         session: 'not_launched',
-        reason: input.attempt_id ? 'open_unconfirmed' : confirmed.error
+        reason: input.attempt_id ? 'open_unconfirmed' : confirmed.error,
+        ...(!input.attempt_id
+          ? { opening_uncertain: value.status === 'launched' }
+          : {})
       };
     }
     if (confirmed.value.alive === 'dead') {
@@ -1316,7 +1356,10 @@ export function createTmuxLauncher(deps = {}) {
     if (confirmed.value.alive !== 'alive') {
       return {
         session: 'not_launched',
-        reason: input.attempt_id ? 'open_unconfirmed' : 'mux_unavailable'
+        reason: input.attempt_id ? 'open_unconfirmed' : 'mux_unavailable',
+        ...(!input.attempt_id
+          ? { opening_uncertain: value.status === 'launched' }
+          : {})
       };
     }
     /** @type {LaunchPlacement} */

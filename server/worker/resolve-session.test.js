@@ -18,6 +18,7 @@ import {
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
 import {
+  LANDING_FAILURE_EXIT_LINE,
   autoProceedBasis,
   autoProceedClosureStop,
   buildFailureEntry,
@@ -2952,3 +2953,20 @@ test.each([false, true])(
     );
   }
 );
+
+test('references a published handoff in the landing failure instruction', () => {
+  const failure = { ...FAILURE, detail: LANDING_FAILURE_EXIT_LINE };
+
+  const entry = buildFailureEntry({
+    runtime: 'claude',
+    failure,
+    worktree: null,
+    checkout: REPO,
+    result_record_version: 1
+  });
+
+  expect(entry).toContain(
+    'handoff를 발행하면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행한다'
+  );
+  expect(entry).not.toContain(LANDING_FAILURE_EXIT_LINE);
+});

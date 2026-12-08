@@ -310,7 +310,6 @@ function readRecordedAnswer(provider, lines, context) {
  * With completed_turn_only, a Claude hub may act only on the current turn's
  * final text. The default keeps the latest display excerpt across turns.
  *
- *
  * @param {{ provider: 'claude'|'codex'|'agy', file: string, result_context?: ResultContext, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
  * @returns {(import('./queue-store.js').InteractiveLastMessage & {first_line: string, excerpt: string})|null}
  */

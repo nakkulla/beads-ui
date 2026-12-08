@@ -94,16 +94,19 @@ export const ABSENT_VALUE = '없음';
 
 /**
  * Absolute path of the installed `workflow` skill for one runner. Both
- * runtimes install the same skill from the same dotfiles checkout, so the
- * Codex runner reads its own `~/.codex/skills/workflow` (UI-wi12) instead of
- * depending on a Claude install that a Codex-only host does not have.
+ * runtimes and Antigravity install the same skill under their own directories.
  *
  * @param {string} home_dir
- * @param {string} [runner] - `claude` (default) or `codex`.
+ * @param {string} [runner] - `claude` (default), `codex` or `agy`.
  * @returns {string}
  */
 export function workflowSkillRoot(home_dir, runner) {
-  const runtime_dir = runner === 'codex' ? '.codex' : '.claude';
+  const runtime_dir =
+    runner === 'agy'
+      ? path.join('.gemini', 'config')
+      : runner === 'codex'
+        ? '.codex'
+        : '.claude';
   return path.join(home_dir, runtime_dir, 'skills', 'workflow');
 }
 
@@ -124,7 +127,7 @@ export function workflowReferencePath(
   const roots = {
     claude: workflowSkillRoot(home_dir, 'claude'),
     codex: workflowSkillRoot(home_dir, 'codex'),
-    agy: path.join(home_dir, '.gemini', 'config', 'skills', 'workflow')
+    agy: workflowSkillRoot(home_dir, 'agy')
   };
   const reference = path.join('references', file_name);
   for (const root of new Set([roots[runtime], ...Object.values(roots)])) {
@@ -140,7 +143,7 @@ export function workflowReferencePath(
  * Absolute path of the installed `workflow` skill's script directory.
  *
  * @param {string} home_dir
- * @param {string} [runner] - `claude` (default) or `codex`.
+ * @param {string} [runner] - `claude` (default), `codex` or `agy`.
  * @returns {string}
  */
 export function workflowScriptDir(home_dir, runner) {
