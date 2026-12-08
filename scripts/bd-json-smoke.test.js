@@ -1,9 +1,10 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   INHERITED_OVERRIDES,
   SHARED_DOLT_PORT,
@@ -24,7 +25,7 @@ let temp_roots = [];
 
 afterEach(() => {
   for (const root of temp_roots) {
-    rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
   temp_roots = [];
 });

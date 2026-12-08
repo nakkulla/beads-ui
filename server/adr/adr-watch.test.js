@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAdrWatch } from './adr-watch.js';
 
 /**
@@ -100,7 +101,7 @@ beforeEach(() => {
 afterEach(() => {
   watch_instance?.close();
   vi.useRealTimers();
-  fs.rmSync(root_dir, { recursive: true, force: true });
+  removeTempDir(root_dir);
 });
 
 describe('fingerprint comparison', () => {

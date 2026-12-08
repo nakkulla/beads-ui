@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   DECLARATION_PATH,
   UNDECLARED_BASE,
@@ -19,7 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
   try {
-    fs.rmSync(repo, { recursive: true, force: true });
+    removeTempDir(repo);
   } catch {
     /* ignore */
   }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { writeAttemptPrompts } from '../worker/attempt-prompts.js';
 import { attemptPromptPath, attemptRecordPath } from '../worker/state-paths.js';
 
@@ -57,7 +58,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

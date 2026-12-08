@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { acquireDeployLock } from './deploy-lock.js';
 
 // Waits on REAL child processes (git, node, python), so wall time here is
@@ -34,7 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 describe('worker/deploy-lock', () => {

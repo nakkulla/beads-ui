@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { __resetExternalWaitSettingsForTest } from './external-wait-settings.js';
 import {
   __resetExternalWaitSettingsChannelForTest,
@@ -91,7 +92,7 @@ afterEach(() => {
   __resetRegistriesForTest();
   __resetExternalWaitSettingsChannelForTest();
   __resetExternalWaitSettingsForTest();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('ws external-wait settings channel (UI-qbgj §3.6)', () => {

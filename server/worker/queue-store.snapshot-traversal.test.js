@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { buildMonitorPipeline } from '../ws/monitor-handlers.js';
 import { decorateQueue } from '../ws/worker-handlers.js';
 import { createLockManager } from './locks.js';
@@ -42,7 +43,7 @@ afterEach(() => {
   __resetWorkerRuntimeForTest();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /** Seed durable collection rows, then let the real store normalize and freeze. */

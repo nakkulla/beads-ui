@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { formatBoundaryLine } from '../worker/repo-operation-log.js';
 import {
   __resetWorkerRuntimeForTest,
@@ -43,7 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWorkerRuntimeForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp, { recursive: true, force: true });
+  removeTempDir(tmp);
 });
 
 /**

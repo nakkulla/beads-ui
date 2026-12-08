@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   getAvailableWorkspaces,
   readRegistry,
@@ -18,7 +19,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  fs.rmSync(home, { recursive: true, force: true });
+  removeTempDir(home);
 });
 
 /**

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createKeyedFrameNormalizer } from './keyed-frames-fixture.js';
 
 vi.mock('../registry-watcher.js', async (importOriginal) => {
@@ -146,7 +147,7 @@ afterEach(() => {
   getWorkerRuntime().directionInquiry = original_direction_inquiry;
   handlers.__resetWorkerQueueForTest();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { MESSAGE_TYPES } from '../../app/protocol.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest
@@ -60,7 +61,7 @@ afterEach(() => {
   __resetWorkerQueueForTest();
   __resetWorkerAttachmentsForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('worker provider limit policy handler', () => {

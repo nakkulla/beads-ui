@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { discoverQueueStates } from './queue-state-discovery.js';
 
 /** @type {string} */
@@ -12,7 +13,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 describe('queue state discovery', () => {

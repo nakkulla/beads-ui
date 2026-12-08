@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   EXTERNAL_WAIT_SETTINGS_FIELDS,
   createExternalWaitSettingsStore
@@ -41,7 +42,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 describe('external-wait settings reads (UI-qbgj §3.6)', () => {

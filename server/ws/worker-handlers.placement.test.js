@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   createJevClient,
   createJevKeySource
@@ -194,7 +195,7 @@ afterEach(async () => {
     getWorkerRuntime().queueStore = original_store;
     original_store = null;
   }
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
   vi.restoreAllMocks();
 });
 

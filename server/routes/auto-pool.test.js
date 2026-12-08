@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __setAutoPoolStoreForTest,
   createAutoPoolStore
@@ -78,7 +79,7 @@ beforeEach(() => {
 afterEach(() => {
   __setAutoPoolStoreForTest(null);
   __resetAutoPoolForTest();
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 describe('GET /api/auto-pool', () => {

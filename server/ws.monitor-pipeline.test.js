@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { MESSAGE_TYPES } from '../app/protocol.js';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import * as registry from './registry-watcher.js';
 import { sharedVisibleWorkspacesStore } from './visible-workspaces-store.js';
 import { __resetWorkerAttachmentsForTest } from './worker/attach.js';
@@ -96,7 +97,7 @@ afterEach(() => {
   __resetMonitorPipelineForTest();
   __resetWorkerAttachmentsForTest();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

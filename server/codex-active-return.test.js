@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { createDepartureStore } from './active-login-return-store.js';
 import {
   ACTIVE_RETURN_INTERVAL_MS,
@@ -1734,7 +1735,7 @@ describe('departure record across a restart', () => {
 
       expect(after.switchAccount.mock.calls).toEqual([[1]]);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   });
 });

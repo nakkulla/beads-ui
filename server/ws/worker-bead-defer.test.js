@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 vi.mock('../bd.js', async (importOriginal) => {
   /** @type {any} */
@@ -339,7 +340,7 @@ afterEach(() => {
   vi.mocked(runBdJsonProjected).mockReset();
   vi.mocked(runBd).mockReset();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

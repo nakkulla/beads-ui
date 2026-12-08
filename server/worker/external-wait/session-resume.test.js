@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { EXTERNAL_RESUME_PANE_MARKER } from '../tmux-launcher.js';
 import { externalWaitCompletionPrompt } from './completion-prompt.js';
 import {
@@ -36,7 +37,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(root, 'wt'), { recursive: true });
 });
 afterEach(() => {
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /**

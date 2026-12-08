@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createQueueStore } from './queue-store.js';
 import {
   REPO_OPERATION_MIGRATION_VERSION,
@@ -33,7 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { createTailReader } from './tail-reader.js';
 
 /** @type {string} */
@@ -16,7 +17,7 @@ beforeEach(() => {
 
 afterEach(() => {
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   } catch {
     /* ignore */
   }

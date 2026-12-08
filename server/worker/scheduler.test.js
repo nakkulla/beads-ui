@@ -15,6 +15,7 @@ import {
   vi
 } from 'vitest';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDepartureStore } from '../active-login-return-store.js';
 import * as conversationSettings from '../conversation-settings.js';
@@ -1812,7 +1813,7 @@ describe('scheduler retired cleanup diagnosis compatibility (UI-ckgr)', () => {
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }
@@ -8435,7 +8436,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
 
       expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
     } finally {
-      fs.rmSync(rig, { recursive: true, force: true });
+      removeTempDir(rig);
     }
   });
 
@@ -9763,9 +9764,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     const directory = fs.mkdtempSync(
       path.join(os.tmpdir(), 'scheduler-result-')
     );
-    onTestFinished(() =>
-      fs.rmSync(directory, { recursive: true, force: true })
-    );
+    onTestFinished(() => removeTempDir(directory));
     const file = path.join(directory, 'session.jsonl');
     openFailureConversation(env, {
       conversation: {
@@ -9823,9 +9822,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     const directory = fs.mkdtempSync(
       path.join(os.tmpdir(), 'scheduler-defer-')
     );
-    onTestFinished(() =>
-      fs.rmSync(directory, { recursive: true, force: true })
-    );
+    onTestFinished(() => removeTempDir(directory));
     const file = path.join(directory, 'session.jsonl');
     openFailureConversation(env, {
       conversation: {
@@ -53318,7 +53315,7 @@ describe('session lane (UI-lbm5)', () => {
       for (const [name, value] of Object.entries(saved_git_config)) {
         process.env[name] = value;
       }
-      fs.rmSync(git_tmp, { recursive: true, force: true });
+      removeTempDir(git_tmp);
     });
 
     /**

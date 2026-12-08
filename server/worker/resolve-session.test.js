@@ -10,6 +10,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import { conversationLaunchFlags } from '../conversation-settings.js';
 import { CONVERSATION_ENTRY_BLOCK } from './direction-inquiry.js';
@@ -45,7 +46,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
-  fs.rmSync(codex_home, { recursive: true, force: true });
+  removeTempDir(codex_home);
 });
 
 /**
@@ -2897,9 +2898,7 @@ test.each([false, true])(
     const publisherHome = fs.mkdtempSync(
       path.join(os.tmpdir(), 'resolve-result-')
     );
-    onTestFinished(() =>
-      fs.rmSync(publisherHome, { recursive: true, force: true })
-    );
+    onTestFinished(() => removeTempDir(publisherHome));
     vi.stubEnv('XDG_STATE_HOME', publisherHome);
     const scripts = path.join(
       publisherHome,

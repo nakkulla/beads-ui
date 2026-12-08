@@ -7,6 +7,7 @@ import {
   PROBLEM_KEYS,
   normalizeProblemCriteria
 } from '../../app/utils/compare-problem-criteria.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import {
@@ -3667,7 +3668,7 @@ describe('worker/compare-projection collection', () => {
         }
       } finally {
         runtime_spy.mockRestore();
-        fs.rmSync(tmp_dir, { recursive: true, force: true });
+        removeTempDir(tmp_dir);
       }
     }
   );

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { createApp } from './app.js';
 import { __resetWorkerRuntimeForTest } from './worker/runtime.js';
 
@@ -18,7 +19,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWorkerRuntimeForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createApp } from '../app.js';
 import {
   __resetLimitPolicySettingsForTest,
@@ -130,7 +131,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
   __resetLimitPolicySettingsForTest();
 });
 

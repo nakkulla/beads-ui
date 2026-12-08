@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply, renamedHubFields } from '../../test/session-hub.js';
 import {
   readHubRecord,
@@ -158,7 +159,7 @@ describe('conversation model/effort flags', () => {
           child.kill('SIGKILL');
           await closed;
         }
-        fs.rmSync(root, { recursive: true, force: true });
+        removeTempDir(root);
       }
     }
   );
@@ -196,7 +197,7 @@ describe('conversation model/effort flags', () => {
         'BDUI_ATTEMPT_ID=a1'
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   });
 

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import results from '../../generated/contracts/common-settings-result-cases.json' with { type: 'json' };
 import turns from '../../generated/contracts/common-settings-turn-cases.json' with { type: 'json' };
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   PROGRESS_TAIL_BYTES,
   parseConversationResult,
@@ -87,7 +88,7 @@ const roots = [];
 
 afterEach(() => {
   for (const root of roots.splice(0)) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { AGY_HOLD_ACCOUNT } from './agy-model-list.js';
 import { createProviderHealth, usageResetGraceMs } from './provider-health.js';
 import {
@@ -22,7 +23,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   entryFor,
   getBdBin,
@@ -64,7 +65,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const dir of temp_dirs.splice(0)) {
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     } catch {
       // ignore cleanup errors
     }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   CREDIT_POLL_INTERVAL_MS,
   DEFAULT_DAILY_CAP,
@@ -91,7 +92,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 describe('codex credit settings (UI-9y1k §4.3)', () => {

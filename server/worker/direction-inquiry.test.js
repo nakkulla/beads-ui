@@ -11,6 +11,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import {
   CONVERSATION_ENTRY_BLOCK,
@@ -49,7 +50,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllEnvs();
-  fs.rmSync(codex_home, { recursive: true, force: true });
+  removeTempDir(codex_home);
 });
 
 /**
@@ -376,9 +377,7 @@ describe('direction-inquiry entry block', () => {
       const home_dir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'entry-reference-')
       );
-      onTestFinished(() =>
-        fs.rmSync(home_dir, { recursive: true, force: true })
-      );
+      onTestFinished(() => removeTempDir(home_dir));
       const installed = path.join(home_dir, reference);
       fs.mkdirSync(path.dirname(installed), { recursive: true });
       fs.writeFileSync(installed, '');
@@ -405,7 +404,7 @@ describe('direction-inquiry entry block', () => {
     onTestFinished
   }) => {
     const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'entry-reference-'));
-    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    onTestFinished(() => removeTempDir(home_dir));
 
     const block = fillFollowupSpecAuthoringEntry(
       { runtime: 'agy', bead_id: 'UI-x1', sources: [] },
@@ -2017,7 +2016,7 @@ test.each([true, false])(
   'pins inquiry format with capability available and setting %s',
   async (enabled) => {
     const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inquiry-result-'));
-    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    onTestFinished(() => removeTempDir(home_dir));
     vi.stubEnv('XDG_STATE_HOME', home_dir);
     const scripts = path.join(
       home_dir,
@@ -2066,7 +2065,7 @@ test.each([true, false])(
 /** @param {string} program */
 function inquiryPublisher(program) {
   const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inquiry-publisher-'));
-  onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+  onTestFinished(() => removeTempDir(home_dir));
   vi.stubEnv('XDG_STATE_HOME', home_dir);
   const scripts = path.join(home_dir, '.codex/skills/workflow/scripts');
   fs.mkdirSync(scripts, { recursive: true });

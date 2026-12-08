@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { repairHandoffDescription } from './operation-recovery.js';
 import {
   QUICK_FIX_HANDOFF_PATH,
@@ -88,7 +89,7 @@ describeCrossRuntime('dotfiles check-quick-fix-handoff parity', () => {
   });
 
   afterAll(() => {
-    fs.rmSync(tmp_dir, { recursive: true, force: true });
+    removeTempDir(tmp_dir);
   });
 
   test.each(CASES.map((entry, index) => [entry.name, entry, index]))(
@@ -188,7 +189,7 @@ describeCrossRuntime('repair handoff body parity', () => {
   });
 
   afterAll(() => {
-    fs.rmSync(parity_tmp_dir, { recursive: true, force: true });
+    removeTempDir(parity_tmp_dir);
   });
 
   test('repairHandoffDescription output clears the canonical checker', () => {

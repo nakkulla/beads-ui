@@ -11,6 +11,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 const WS = '/tmp/example-workspace/project-a';
 const HOST = os.hostname();
@@ -181,18 +182,15 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  fs.rmSync(path.join(home_dir, '.claude'), { recursive: true, force: true });
-  fs.rmSync(path.join(home_dir, 'state'), { recursive: true, force: true });
-  fs.rmSync(path.join(home_dir, '.hermes'), { recursive: true, force: true });
-  fs.rmSync(path.join(home_dir, '.gemini'), { recursive: true, force: true });
-  fs.rmSync(path.join(home_dir, 'codex-default'), {
-    recursive: true,
-    force: true
-  });
+  removeTempDir(path.join(home_dir, '.claude'));
+  removeTempDir(path.join(home_dir, 'state'));
+  removeTempDir(path.join(home_dir, '.hermes'));
+  removeTempDir(path.join(home_dir, '.gemini'));
+  removeTempDir(path.join(home_dir, 'codex-default'));
 });
 
 afterAll(() => {
-  fs.rmSync(home_dir, { recursive: true, force: true });
+  removeTempDir(home_dir);
   if (original_home === undefined) {
     delete process.env.HOME;
   } else {

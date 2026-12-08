@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { __resetConfigWarningsForTest, getConfig } from './config.js';
 
 /** @type {string[]} */
@@ -36,7 +37,7 @@ afterEach(() => {
   delete process.env.BDUI_FRONTEND_MODE;
   delete process.env.BDUI_CONFIG_PATH;
   for (const dir of temp_dirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   __resetDisplayPolicyForTest,
   __resetRegistriesForTest,
@@ -99,7 +100,7 @@ afterEach(() => {
   __resetRegistriesForTest();
   __resetDisplayPolicyForTest();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }
@@ -261,7 +262,7 @@ describe('ws display-policy channel', () => {
     await send(sock, 's1', 'subscribe-display-policy', { id: 'dp' });
     // Make the state dir unwritable by turning it into a file.
     const dir = path.join(tmp_state, 'bdui');
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
     fs.writeFileSync(dir, 'not a directory');
 
     await send(sock, 'm1', 'display-policy-set', {

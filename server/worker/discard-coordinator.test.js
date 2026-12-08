@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { createNotifier } from './notify.js';
 import { createQueueStore } from './queue-store.js';
@@ -42,7 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp, { recursive: true, force: true });
+  removeTempDir(tmp);
 });
 
 /**

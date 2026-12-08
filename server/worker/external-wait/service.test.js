@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { createExternalWaitObserver } from './observer.js';
 import { createExternalWaitService } from './service.js';
 import { createExternalWaitStore } from './store.js';
@@ -70,7 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 test('exhausts three hold turns and detaches the fourth without observing', async () => {

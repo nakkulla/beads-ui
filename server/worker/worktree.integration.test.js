@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createLockManager } from './locks.js';
 import { createRecoveryArchive } from './recovery-archive.js';
 import { discardBackupRootDir } from './state-paths.js';
@@ -203,8 +204,8 @@ test.each([
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   try {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(state_home, { recursive: true, force: true });
+    removeTempDir(repo);
+    removeTempDir(state_home);
   } catch {
     /* ignore */
   }
@@ -445,7 +446,7 @@ describe('worker/worktree (real git)', () => {
       sha: head
     });
     // Directory removed behind git's back: the registration survives.
-    fs.rmSync(first.path, { recursive: true, force: true });
+    removeTempDir(first.path);
 
     const second = await wt.addDetached({
       repo,
@@ -919,7 +920,7 @@ describe('worker/worktree (real git)', () => {
       reason: 'submodule_state'
     });
     expect(fs.existsSync(created.path)).toBe(true);
-    fs.rmSync(child, { recursive: true, force: true });
+    removeTempDir(child);
   });
 
   test('removeIfDiscardable preserves an unsupported special file', async () => {
@@ -1204,7 +1205,7 @@ describe('worker/worktree (real git)', () => {
         })
       ).toBe('recover-intermediate\n');
     } finally {
-      fs.rmSync(recovery, { recursive: true, force: true });
+      removeTempDir(recovery);
     }
   });
 
@@ -1452,19 +1453,13 @@ describe('worker/worktree (real git)', () => {
     });
     const created = await wt.add({ repo, bead_id: 'UI-1', base });
     git(['rm', '-q', '--cached', 'vendor/child'], created.path);
-    fs.rmSync(path.join(created.path, 'vendor/child'), {
-      recursive: true,
-      force: true
-    });
+    removeTempDir(path.join(created.path, 'vendor/child'));
     fs.mkdirSync(path.join(created.path, 'vendor'), { recursive: true });
     fs.writeFileSync(path.join(created.path, 'vendor/child'), 'plain\n');
     git(['add', 'vendor/child'], created.path);
     git(['commit', '-q', '-m', 'replace gitlink'], created.path);
     git(['rm', '-q', '--cached', 'vendor/child'], repo);
-    fs.rmSync(path.join(repo, 'vendor/child'), {
-      recursive: true,
-      force: true
-    });
+    removeTempDir(path.join(repo, 'vendor/child'));
     fs.mkdirSync(path.join(repo, 'vendor'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'vendor/child'), 'plain\n');
     git(['add', 'vendor/child'], repo);
@@ -1849,7 +1844,7 @@ describe('worker/worktree (real git)', () => {
     });
     // The registration outlives the directory and keeps holding the branch —
     // the state `fs.existsSync` reports as "already cleaned up".
-    fs.rmSync(created.path, { recursive: true, force: true });
+    removeTempDir(created.path);
 
     const result = await wt.removeByBranch({ repo, branch: 'UI-1' });
 
@@ -1975,7 +1970,7 @@ describe('worker/worktree restore (real git)', () => {
 
   afterEach(() => {
     try {
-      fs.rmSync(origin, { recursive: true, force: true });
+      removeTempDir(origin);
     } catch {
       /* ignore */
     }

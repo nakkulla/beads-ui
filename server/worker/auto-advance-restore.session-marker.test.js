@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAutoAdvanceRestoreController } from './auto-advance-restore.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
@@ -25,7 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_root, { recursive: true, force: true });
+  removeTempDir(tmp_root);
 });
 
 /**

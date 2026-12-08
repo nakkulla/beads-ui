@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createLockManager } from './locks.js';
 import { resolveTargetBase } from './target-base.js';
 import { createWorktreeManager } from './worktree.js';
@@ -87,7 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   try {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTempDir(tmp);
   } catch {
     /* ignore */
   }

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { createApp } from './app.js';
 
 /**
@@ -69,7 +70,7 @@ function appDir(options = {}) {
 
 afterEach(() => {
   for (const root of temporary_roots.splice(0)) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });
 

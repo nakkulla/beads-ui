@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createRevertBuilder } from './revert-builder.js';
 
 // This file drives REAL child processes (git, a shell, node), so its wall time
@@ -121,7 +122,7 @@ describe('worker/revert-builder', () => {
     expect(fs.readFileSync(path.join(worktree, 'file.txt'), 'utf8')).toBe(
       'base\n'
     );
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('rejects a same-path squash whose landed binary delta differs from the PR range', async () => {
@@ -178,7 +179,7 @@ describe('worker/revert-builder', () => {
 
     expect(result).toEqual({ ok: false, reason: 'rebase_range_unproven' });
     expect(fs.existsSync(worktree)).toBe(false);
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('fetches and verifies the pinned pull ref before raw source OID fallback', async () => {
@@ -348,7 +349,7 @@ describe('worker/revert-builder', () => {
     expect(fs.readFileSync(path.join(worktree, 'main.txt'), 'utf8')).toBe(
       'main\n'
     );
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('reverse-applies a proven merge delta in a real git worktree', async () => {
@@ -406,7 +407,7 @@ describe('worker/revert-builder', () => {
     expect(fs.readFileSync(path.join(worktree, 'file.txt'), 'utf8')).toBe(
       'base\n'
     );
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('proves a merge commit first-parent delta and reverse-applies its binary patch', async () => {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createIncrementalCodexChildObserver } from './codex-children/reader.js';
 import { createQueueStore } from './queue-store.js';
 import { createTailReader } from './runner/tail-reader.js';
@@ -187,7 +188,7 @@ describe('terminal transcript folding', () => {
     } finally {
       home.mockRestore();
       vi.unstubAllEnvs();
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   });
 
@@ -296,7 +297,7 @@ describe('terminal transcript folding', () => {
       ).toBe(3);
     } finally {
       vi.unstubAllEnvs();
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   });
 
@@ -342,7 +343,7 @@ describe('terminal transcript folding', () => {
       });
       expect(result.patch.usage_segments).toHaveLength(1);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   });
 
@@ -405,7 +406,7 @@ describe('terminal transcript folding', () => {
       { runner: 'claude', session_id: 'terminal-session' },
       { file }
     );
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
 
     expect(
       result.patch.usage_legs.find(
@@ -478,7 +479,7 @@ describe('historical observation retention', () => {
   afterEach(() => {
     store.clear();
     vi.useRealTimers();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('retains ended observations without rereading after the TTL', async () => {
@@ -688,7 +689,7 @@ describe('worker/session-observation', () => {
       expect(readSnapshot.mock.calls.map(([file]) => file)).toEqual([child]);
     } finally {
       observer.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   });
 
@@ -1303,7 +1304,7 @@ describe('worker/session-observation', () => {
     store.reconcile('/workspace', []);
 
     expect(stop).toHaveBeenCalledTimes(1);
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
 
   test('detaches an old reader when one card switches session reference', () => {
@@ -1339,7 +1340,7 @@ describe('worker/session-observation', () => {
     expect(store.readerCount()).toBe(1);
     expect(readers.get(first).reader.stop).toHaveBeenCalledTimes(1);
     expect(store.get('/workspace', 'A')?.session_id).toBe('b');
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
 
   test('reads one snapshot for simultaneous consumers and no snapshot on append', () => {
@@ -1375,7 +1376,7 @@ describe('worker/session-observation', () => {
 
     expect(readSnapshot).toHaveBeenCalledTimes(1);
     expect(store.readerCount()).toBe(1);
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
 
   test('rebuilds observation from an atomically replaced actual file', () => {
@@ -1409,7 +1410,7 @@ describe('worker/session-observation', () => {
       usage: { input_tokens: 3 }
     });
     store.clear();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
 
   test('tracks Claude message models and every Agent block separately', () => {
@@ -1697,7 +1698,7 @@ describe('worker/session-observation', () => {
         ({ reader }) => reader.stop.mock.calls.length === 1
       )
     ).toBe(true);
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
     vi.useRealTimers();
   });
 
@@ -1795,7 +1796,7 @@ describe('worker/session-observation', () => {
       'response_conflict'
     );
     store.clear();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   });
 
   test('applies each direct record once and coalesces append notifications', () => {
@@ -1860,7 +1861,7 @@ describe('worker/session-observation', () => {
     vi.advanceTimersByTime(3000);
     expect(onChange).toHaveBeenCalledTimes(1);
     store.clear();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
     vi.useRealTimers();
   });
 
@@ -2017,7 +2018,7 @@ describe('worker/session-observation', () => {
       ])
     ).toEqual([['gpt-5.6-sol', 100]]);
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('single-flights an ended attempt and releases its temporary reader', async () => {
@@ -2064,7 +2065,7 @@ describe('worker/session-observation', () => {
     store.releaseHistorical('/workspace');
     expect(store.get('/workspace', 'a-history')).toBeNull();
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('keeps stored usage when a historical rollout has no complete usage record', async () => {
@@ -2097,7 +2098,7 @@ describe('worker/session-observation', () => {
       codex_children: [{ thread_id: 'stored-child' }]
     });
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('merges historical children by thread without erasing missing stored usage', async () => {
@@ -2179,7 +2180,7 @@ describe('worker/session-observation', () => {
       usage_partial_reasons: expect.arrayContaining(['usage_missing'])
     });
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('does not expire a historical value after a live observer takes ownership', async () => {
@@ -2226,7 +2227,7 @@ describe('worker/session-observation', () => {
     });
     store.clear();
     vi.useRealTimers();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('excludes a response claimed by both root and child owners', async () => {
@@ -2361,7 +2362,7 @@ describe('worker/session-observation', () => {
         .usage_partial_reasons
     ).toContain('response_conflict');
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('memoizes a missing rollout and prevents late cache resurrection', async () => {
@@ -2386,7 +2387,7 @@ describe('worker/session-observation', () => {
     expect(await completed).toBeNull();
     expect(store.prepareHistorical('/workspace', attempt)).toBeNull();
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('releases only the pending historical workspace', async () => {
@@ -2418,6 +2419,6 @@ describe('worker/session-observation', () => {
     expect(store.prepareHistorical('/workspace-second', second)).toBeNull();
     expect(store.prepareHistorical('/workspace-first', first)).not.toBeNull();
     store.clear();
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 });

@@ -13,6 +13,7 @@ import {
   vi
 } from 'vitest';
 import { builtinEnvironments } from 'vitest/environments';
+import { removeTempDir } from '../../../test/remove-temp-dir.js';
 
 vi.mock('../../../server/bd.js', async (importOriginal) => {
   /** @type {any} */
@@ -949,7 +950,7 @@ afterEach(() => {
   resetWorkspaceSnapshotRuntime();
   delete process.env.XDG_STATE_HOME;
   delete process.env.BDUI_CONFIG_PATH;
-  fs.rmSync(tmp_root, { recursive: true, force: true });
+  removeTempDir(tmp_root);
 });
 
 /**

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubAttemptDirectory, writeHubRecord } from './hub-attempt.js';
 import { createQueueStore } from './queue-store.js';
 import {
@@ -146,6 +147,6 @@ test('excludes only the two confirmed Worker stops from their lineage across per
       createQueueStore().snapshot(repo).attempts['A-4'].retry?.attempts
     ).toBe(2);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });

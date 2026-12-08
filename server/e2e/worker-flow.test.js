@@ -28,6 +28,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { providerClock } from '../../app/views/worker/gate-labels.js';
 import { buildLanes } from '../../app/views/worker/lane-model.js';
 import { prWaitProgress } from '../../app/views/worker/pr-wait-progress.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { validateAdmission } from '../worker/admission.js';
 import { createAutoMerge } from '../worker/auto-merge.js';
 import {
@@ -422,7 +423,7 @@ afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   for (const dir of [tmp_state, repo_dir, origin_dir]) {
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     } catch {
       /* ignore */
     }

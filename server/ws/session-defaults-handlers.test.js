@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { commonSet, resolveWorkerUrl } from '../worker-url.js';
 import { createExecPresetCoordinator } from '../worker/exec-preset-coordinator.js';
@@ -127,7 +128,7 @@ afterEach(() => {
   } else {
     process.env.XDG_STATE_HOME = original_state_home;
   }
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
   vi.restoreAllMocks();
 });
 

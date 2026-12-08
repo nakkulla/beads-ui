@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   buildAttemptFacts,
   buildScriptCalls,
@@ -42,9 +43,7 @@ describe('workflow reference lookup', () => {
       const home_dir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'workflow-reference-')
       );
-      onTestFinished(() =>
-        fs.rmSync(home_dir, { recursive: true, force: true })
-      );
+      onTestFinished(() => removeTempDir(home_dir));
       const file = 'worker-conversation-entry.md';
       for (const install of [
         '.claude/skills/workflow',
@@ -68,7 +67,7 @@ describe('workflow reference lookup', () => {
     const home_dir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'workflow-reference-')
     );
-    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    onTestFinished(() => removeTempDir(home_dir));
     const file = 'spec-authoring-conversation.md';
     const references = path.join(home_dir, '.codex/skills/workflow/references');
     fs.mkdirSync(references, { recursive: true });
@@ -85,7 +84,7 @@ describe('workflow reference lookup', () => {
     const home_dir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'workflow-reference-')
     );
-    onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+    onTestFinished(() => removeTempDir(home_dir));
     const file = 'spec-authoring-conversation.md';
 
     const result = workflowReferencePath('claude', file, home_dir);
@@ -788,7 +787,7 @@ describe('worker/attempt-facts collection (spec D1)', () => {
         ].join('\n')
       );
     } finally {
-      fs.rmSync(home_dir, { recursive: true, force: true });
+      removeTempDir(home_dir);
     }
   });
 
@@ -1084,7 +1083,7 @@ test('negotiates version 1 from an Antigravity-only installation', async ({
   onTestFinished
 }) => {
   const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-publisher-'));
-  onTestFinished(() => fs.rmSync(home_dir, { recursive: true, force: true }));
+  onTestFinished(() => removeTempDir(home_dir));
   const scripts = path.join(home_dir, '.gemini/config/skills/workflow/scripts');
   fs.mkdirSync(scripts, { recursive: true });
   fs.writeFileSync(

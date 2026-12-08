@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
   limitPolicySettingsStore
@@ -25,7 +26,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetLimitPolicySettingsForTest();
   vi.unstubAllEnvs();
-  fs.rmSync(directory, { recursive: true, force: true });
+  removeTempDir(directory);
 });
 
 function harness() {

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { registerWorkspace } from './registry-watcher.js';
 import {
   __resetRegistriesForTest,
@@ -79,7 +80,7 @@ afterEach(() => {
   __resetRegistriesForTest();
   __resetVisibleWorkspacesForTest();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

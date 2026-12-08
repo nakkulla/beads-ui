@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createCallLog } from './call-log.js';
 import { createPairCache } from './pair-cache.js';
 import { CACHE_UNUSED_TTL_MS } from './question.js';
@@ -14,7 +15,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
 });
 
 const ANSWER = /** @type {const} */ ({

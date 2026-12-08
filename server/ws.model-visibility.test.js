@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   __resetModelVisibilityForTest,
   __resetRegistriesForTest,
@@ -77,7 +78,7 @@ afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   __resetRegistriesForTest();
   __resetModelVisibilityForTest();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('ws model-visibility channel', () => {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
@@ -58,7 +59,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /**

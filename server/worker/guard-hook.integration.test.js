@@ -11,6 +11,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   envFor,
   guardInvokedMarkerPath,
@@ -40,7 +41,7 @@ fs.writeFileSync(
 );
 
 afterAll(() => {
-  fs.rmSync(HOOK_BIN, { recursive: true, force: true });
+  removeTempDir(HOOK_BIN);
 });
 
 /** @type {string} */
@@ -203,7 +204,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   try {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTempDir(tmp);
   } catch {
     /* ignore */
   }

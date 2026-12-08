@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 
 // Waits on REAL child processes (git, node, python), so wall time here is
 // process startup under the load the parallel suite creates, not product work.
@@ -19,7 +20,7 @@ const CHECKER_NAME = ['check', 'repo', 'deploy', 'provider', 'retired.js'].join(
 
 afterEach(() => {
   for (const repo of temporary_repos.splice(0)) {
-    fs.rmSync(repo, { recursive: true, force: true });
+    removeTempDir(repo);
   }
 });
 

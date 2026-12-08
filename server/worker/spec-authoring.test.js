@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createQueueStore } from './queue-store.js';
 import { manualReviewGate } from './session-review.js';
@@ -139,7 +140,7 @@ afterEach(() => {
   } else {
     process.env.XDG_STATE_HOME = prior_state;
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
+  removeTempDir(tmp);
 });
 
 /** @param {Record<string, any>} [patch] */

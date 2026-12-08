@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   REVIEW_STATS_KEYS,
   _clearStaleCache,
@@ -134,7 +135,7 @@ afterEach(() => {
   while (tmp_dirs.length > 0) {
     const dir = tmp_dirs.pop();
     if (dir) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   }
 });

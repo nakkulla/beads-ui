@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import agy_fixture from './__fixtures__/agy-result-usage.json' with { type: 'json' };
 import { usageReceiptInboxDir } from './state-paths.js';
 import {
@@ -18,7 +19,7 @@ const ORIGINAL_XDG_STATE_HOME = process.env.XDG_STATE_HOME;
 
 afterEach(() => {
   for (const root of temp_roots.splice(0)) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
   if (ORIGINAL_XDG_STATE_HOME === undefined) {
     delete process.env.XDG_STATE_HOME;

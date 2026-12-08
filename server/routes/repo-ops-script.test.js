@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { registerWorkspace } from '../registry-watcher.js';
 import {
   __registerWorkerAttachmentForTest,
@@ -217,7 +218,7 @@ beforeAll(() => {
 
 afterAll(() => {
   __resetWorkerAttachmentsForTest();
-  fs.rmSync(workspace, { recursive: true, force: true });
+  removeTempDir(workspace);
 });
 
 describe('GET /api/repo-ops-script', () => {
@@ -291,7 +292,7 @@ describe('GET /api/repo-ops-script', () => {
         body: { ok: false, error: 'forbidden' }
       });
     } finally {
-      fs.rmSync(other, { recursive: true, force: true });
+      removeTempDir(other);
     }
   });
 

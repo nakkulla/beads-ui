@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createApp } from '../app.js';
 import { registerWorkspace } from '../registry-watcher.js';
 
@@ -34,7 +35,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  fs.rmSync(workspace, { recursive: true, force: true });
+  removeTempDir(workspace);
 });
 
 /**
@@ -130,7 +131,7 @@ describe('GET /api/doc', () => {
       );
       expect(status).toBe(403);
     } finally {
-      fs.rmSync(other, { recursive: true, force: true });
+      removeTempDir(other);
     }
   });
 });

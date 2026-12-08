@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { registerWorkspace } from '../registry-watcher.js';
 import { recoverSubmittedPlacements } from '../worker/queue-place.js';
 import {
@@ -52,7 +53,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWorkerRuntimeForTest();
   vi.unstubAllEnvs();
-  fs.rmSync(workspace, { recursive: true, force: true });
+  removeTempDir(workspace);
 });
 
 /** @param {string} [source_workspace] */

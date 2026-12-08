@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExternalWaitService } from './external-wait/service.js';
 import { createExternalWaitStore } from './external-wait/store.js';
 import { resolveExecSettings } from './policy.js';
@@ -23,7 +24,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllEnvs();
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /** @param {Record<string, any>} [options] */

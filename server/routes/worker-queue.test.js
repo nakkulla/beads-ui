@@ -20,6 +20,7 @@ import {
   vi
 } from 'vitest';
 import { placePayload } from '../../app/utils/placement/apply.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { __setPlacementServiceForTest } from '../placement/service.js';
 import { createKeyedFrameNormalizer } from '../ws/keyed-frames-fixture.js';
 
@@ -115,7 +116,7 @@ afterEach(async () => {
   __resetWorkerAttachmentsForTest();
   __resetWorkerRuntimeForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

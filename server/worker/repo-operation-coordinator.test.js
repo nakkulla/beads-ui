@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { failureIncidentLines } from './failure-incident-lines.js';
 import { writeForeignCandidateOwner } from './foreign-target.js';
@@ -49,7 +50,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /**
@@ -7073,7 +7074,7 @@ describe('foreign verify candidate location (UI-k467 §3.5)', () => {
       store.snapshot(root).repo_operations[String(result.operation_id)]
     );
     expect(path.dirname(operation.deploy_worktree)).toBe(os.tmpdir());
-    fs.rmSync(operation.deploy_worktree, { recursive: true, force: true });
+    removeTempDir(operation.deploy_worktree);
   });
 
   test('gives a foreign candidate a different operation id than an identical workspace one', async () => {
@@ -7105,10 +7106,7 @@ describe('foreign verify candidate location (UI-k467 §3.5)', () => {
       operations[String(foreign.operation_id)].target_tree
     );
     expect(foreign.operation_id).not.toBe(local.operation_id);
-    fs.rmSync(operations[String(local.operation_id)].deploy_worktree, {
-      recursive: true,
-      force: true
-    });
+    removeTempDir(operations[String(local.operation_id)].deploy_worktree);
   });
 
   test('removes the candidate when its run settles', async () => {

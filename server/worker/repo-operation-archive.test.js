@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { overlayExternalPrWait } from '../ws/external-pr-overlay.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
@@ -39,7 +40,7 @@ afterEach(() => {
   } else {
     process.env.XDG_STATE_HOME = saved_state_home;
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /**

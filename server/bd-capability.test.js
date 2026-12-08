@@ -1,13 +1,8 @@
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   activeBdProtocolFailures,
   bdHealthSnapshot,
@@ -107,7 +102,7 @@ beforeEach(() => {
 afterEach(() => {
   resetBdCapabilityState();
   for (const root of temp_roots) {
-    rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
   temp_roots = [];
 });

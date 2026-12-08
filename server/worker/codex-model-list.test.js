@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __setCodexModelListForTest,
   codexNameTable,
@@ -67,7 +68,7 @@ beforeEach(() => {
 afterEach(() => {
   __setCodexModelListForTest(null);
   __resetRuntimeCatalogForTest();
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 /**

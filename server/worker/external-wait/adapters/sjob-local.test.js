@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, test } from 'vitest';
+import { removeTempDir } from '../../../../test/remove-temp-dir.js';
 import { observeSjobLocalJob } from './sjob-local.js';
 
 const execFileAsync = promisify(execFile);
@@ -20,7 +21,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeTempDir(dir);
 });
 
 /**

@@ -11,6 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // This file drives REAL child processes (git, a shell, node), so its wall time
 // is process startup, not product work. Measured against the whole suite running
@@ -110,7 +111,7 @@ afterEach(async () => {
     await new Promise((resolve) => health_server?.close(() => resolve(null)));
     health_server = null;
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 /**

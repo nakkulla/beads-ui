@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAgyModelList } from '../worker/agy-model-list.js';
 import { resolveCatalog } from '../worker/runner-catalog.js';
 import { runtimeCatalog } from '../worker/runner/index.js';
@@ -23,7 +24,7 @@ beforeEach(() => {
 afterEach(() => {
   handlers.__resetModelVisibilityForTest();
   vi.unstubAllEnvs();
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 function subscribe() {

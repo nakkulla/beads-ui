@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { prepareWorktreeContainer } from './worktree-container.js';
 
 /** @type {string} */
@@ -12,7 +13,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(repo, { recursive: true, force: true });
+  removeTempDir(repo);
 });
 
 describe('worker/worktree-container', () => {
@@ -81,7 +82,7 @@ describe('worker/worktree-container', () => {
       expect(result.realpath).toBe(fs.realpathSync(target));
       expect(fs.readlinkSync(container)).toBe(target);
     } finally {
-      fs.rmSync(target, { recursive: true, force: true });
+      removeTempDir(target);
     }
   });
 

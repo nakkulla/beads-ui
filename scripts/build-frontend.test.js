@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   createBuildOptions,
   normalizeSourceMapFile,
@@ -17,7 +18,7 @@ const temp_roots_for_gzip = [];
 
 afterEach(() => {
   for (const root of temp_roots_for_gzip.splice(0)) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });
 
@@ -41,7 +42,7 @@ const temporary_roots = [];
 
 afterEach(() => {
   for (const root of temporary_roots.splice(0)) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { ensureDelegationMonitorDir } from '../worker/delegation-monitor.js';
 import {
   attemptRecordPath,
@@ -364,7 +365,7 @@ describe('worker session-log delegation subscription', () => {
       detachSessionLog(socket);
     } finally {
       delete process.env.XDG_STATE_HOME;
-      fs.rmSync(tmp_state, { recursive: true, force: true });
+      removeTempDir(tmp_state);
     }
   });
 
@@ -654,7 +655,7 @@ describe('session-log viewer read resolution (record-timeline-retention §4)', (
       detachSessionLog(socket);
     } finally {
       delete process.env.XDG_STATE_HOME;
-      fs.rmSync(tmp_state, { recursive: true, force: true });
+      removeTempDir(tmp_state);
     }
   });
 });

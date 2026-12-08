@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import * as policy from './policy.js';
 import { resolveExecSettings } from './policy.js';
 import { resolveCatalog } from './runner-catalog.js';
@@ -605,7 +606,7 @@ describe('worker/policy runner derivation from the model catalog', () => {
 
 describe('worker/policy default catalog = runtime catalog (impl review finding 1)', () => {
   test('resolves a config-added model without an injected catalog', async () => {
-    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const { __resetRuntimeCatalogForTest } = await import('./runner/index.js');
@@ -634,7 +635,7 @@ describe('worker/policy default catalog = runtime catalog (impl review finding 1
         process.env.BDUI_CONFIG_PATH = prev;
       }
       __resetRuntimeCatalogForTest();
-      rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   });
 });

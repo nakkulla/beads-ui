@@ -10,6 +10,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { handleRestart, handleStart, handleStop } from './commands.js';
 import * as daemon from './daemon.js';
 
@@ -125,9 +126,9 @@ afterAll(() => {
   }
 
   try {
-    fs.rmSync(tmp_runtime_dir, { recursive: true, force: true });
-    fs.rmSync(tmp_state_home, { recursive: true, force: true });
-    fs.rmSync(tmp_config_home, { recursive: true, force: true });
+    removeTempDir(tmp_runtime_dir);
+    removeTempDir(tmp_state_home);
+    removeTempDir(tmp_config_home);
   } catch {
     // ignore
   }

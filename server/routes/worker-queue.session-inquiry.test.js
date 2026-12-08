@@ -16,6 +16,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 vi.mock('../workspace-snapshot-runtime.js', () => ({
   requestWorkspaceSnapshot: async () => ({ ok: false }),
@@ -85,7 +86,7 @@ afterEach(async () => {
   __resetWorkerAttachmentsForTest();
   __resetWorkerRuntimeForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 /**

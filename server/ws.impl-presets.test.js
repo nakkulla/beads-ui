@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { MESSAGE_TYPES } from '../app/protocol.js';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { attachWsServer, handleMessage } from './ws.js';
 import {
   __resetImplPresetsForTest,
@@ -64,7 +65,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   __resetImplPresetsForTest();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('ws impl-preset channel', () => {

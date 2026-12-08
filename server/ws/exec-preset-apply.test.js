@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { MESSAGE_TYPES } from '../../app/protocol.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   APPLIED_EXEC_PRESET_KEY,
   BEAD_PIN_KEYS,
@@ -170,7 +171,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   __resetImplPresetsForTest();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('global preset identity recording', () => {

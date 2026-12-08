@@ -11,6 +11,7 @@ import {
   test,
   vi
 } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
@@ -46,7 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetTimingSettingsForTest();
   vi.unstubAllEnvs();
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 const AGY_A = 'a'.repeat(64);

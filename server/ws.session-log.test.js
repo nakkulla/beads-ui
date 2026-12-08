@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { getWorkerRuntime } from './worker/runtime.js';
 import { sessionLogPath } from './worker/state-paths.js';
 import {
@@ -97,7 +98,7 @@ afterEach(() => {
   __resetRegistriesForTest();
   __resetWorkerQueueForTest();
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

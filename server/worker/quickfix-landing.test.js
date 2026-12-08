@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { createQueueStore } from './queue-store.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
@@ -37,7 +38,7 @@ afterEach(() => {
   // one from leaking a temp state root into the rest of the file.
   delete process.env.XDG_STATE_HOME;
   for (const dir of temp_dirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 

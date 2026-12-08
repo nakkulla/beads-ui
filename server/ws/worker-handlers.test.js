@@ -7,6 +7,7 @@ import {
   sumAttemptUsage,
   summarizeUsage
 } from '../../app/utils/token-usage.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { kvGetJson, runBdJsonProjected } from '../bd.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { registerWorkspace } from '../registry-watcher.js';
@@ -325,7 +326,7 @@ describe('historical usage projection', () => {
     } finally {
       unsubscribe();
       observations.clear();
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   });
 
@@ -1671,7 +1672,7 @@ test('matches legacy timeline usage across current and transferred attempts', as
     expect(detail.usage).toEqual(expected);
   } finally {
     detachBeadDetails(ws);
-    fs.rmSync(workspace, { recursive: true, force: true });
-    fs.rmSync(path.dirname(queue_file), { recursive: true, force: true });
+    removeTempDir(workspace);
+    removeTempDir(path.dirname(queue_file));
   }
 });

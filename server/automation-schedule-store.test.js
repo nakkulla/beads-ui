@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   createAutomationScheduleStore,
   parseAutomationSchedule
@@ -28,7 +29,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp_dir, { recursive: true, force: true });
+  removeTempDir(tmp_dir);
 });
 
 describe('automation schedule store (UI-c4ic3)', () => {
@@ -63,7 +64,7 @@ describe('automation schedule store (UI-c4ic3)', () => {
   test('throws a strict change it cannot write and keeps the old schedule', () => {
     const store = makeStore();
     store.update({ off_at: 5000 });
-    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    removeTempDir(path.dirname(file));
     fs.writeFileSync(path.dirname(file), 'not a directory');
 
     expect(() => store.clear({ strict: true })).toThrow(

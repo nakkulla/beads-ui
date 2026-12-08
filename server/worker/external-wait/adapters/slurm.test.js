@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../../../test/remove-temp-dir.js';
 import { SPAWNED_TIMEOUT_SECONDS, observeSlurmJob } from './slurm.js';
 
 const execFileAsync = promisify(execFile);
@@ -26,7 +27,7 @@ fs.writeFileSync(
 );
 
 afterAll(() => {
-  fs.rmSync(TOOL_BIN, { recursive: true, force: true });
+  removeTempDir(TOOL_BIN);
 });
 
 /**

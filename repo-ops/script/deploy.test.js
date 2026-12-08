@@ -12,6 +12,7 @@ import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // Every test below runs the REAL deploy script, which spawns `git`, a shell,
 // and the fake `npm`/`bdui-shared` binaries. One such run costs ~1s on an idle
@@ -59,7 +60,7 @@ fs.writeFileSync(
 );
 
 afterAll(() => {
-  fs.rmSync(TOOL_BIN, { recursive: true, force: true });
+  removeTempDir(TOOL_BIN);
 });
 
 /** @type {string[]} */
@@ -69,7 +70,7 @@ afterEach(() => {
   while (created_roots.length > 0) {
     const root = created_roots.pop();
     if (root) {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   }
 });

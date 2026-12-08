@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 /**
  * Every git child process the fill path caused, split by how it was spawned.
@@ -165,7 +166,7 @@ function headWarms(cwd) {
 
 afterAll(() => {
   for (const root of temp_roots) {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   }
 });
 

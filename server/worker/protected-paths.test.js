@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { checkProtectedPaths, collectChangedPaths } from './protected-paths.js';
 
 const OID_A = 'a'.repeat(40);
@@ -191,7 +192,7 @@ describe('checkProtectedPaths', () => {
   });
 
   afterEach(() => {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   /** @param {string} body */

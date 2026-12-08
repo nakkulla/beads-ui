@@ -15,6 +15,7 @@ import {
   ensureUsageReceiptInbox,
   readAttemptUsageReceipts
 } from '../../server/worker/usage-receipts.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   costDetailLines,
   formatCost,
@@ -1762,7 +1763,7 @@ test('projects a real agy result receipt into the agy subtotal', () => {
     } else {
       process.env.XDG_STATE_HOME = prior_state_home;
     }
-    fs.rmSync(workspace, { recursive: true, force: true });
+    removeTempDir(workspace);
   }
 });
 

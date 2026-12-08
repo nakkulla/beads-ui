@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetWorkerRuntimeForTest,
   getWorkerRuntime
@@ -38,7 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWorkerRuntimeForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 test('reorders a serial lane when a title-cache fill reveals a new blocker', () => {

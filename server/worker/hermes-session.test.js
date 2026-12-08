@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { locateHermesSession, readHermesSession } from './hermes-session.js';
 import { selectReviewSession } from './review-session.js';
 import {
@@ -47,7 +48,7 @@ afterEach(() => {
     db.close();
   }
   vi.unstubAllEnvs();
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempDir(root);
 });
 
 describe('Hermes session discovery', () => {

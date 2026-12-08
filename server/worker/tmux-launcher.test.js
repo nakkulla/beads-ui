@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { __resetConversationSettingsForTest } from '../conversation-settings.js';
 import {
@@ -906,7 +907,7 @@ afterEach(() => {
   previous_config = undefined;
   __resetRuntimeCatalogForTest();
   for (const dir of temp_dirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -1325,7 +1326,7 @@ describe('tmux-launcher conversation flags (UI-jbl1 §3.4)', () => {
     afterEach(() => {
       vi.unstubAllEnvs();
       __resetConversationSettingsForTest();
-      fs.rmSync(state_home, { recursive: true, force: true });
+      removeTempDir(state_home);
     });
 
     test('appends the stored model and effort to the launch argv', async () => {

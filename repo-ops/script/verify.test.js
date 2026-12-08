@@ -13,6 +13,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { resolveRepoOps } from '../../server/worker/repo-ops-resolver.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // This file drives REAL child processes (git, a shell, node), so its wall time
 // is process startup, not product work. Measured against the whole suite running
@@ -32,7 +33,7 @@ afterEach(() => {
   while (created_roots.length > 0) {
     const root = created_roots.pop();
     if (root) {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempDir(root);
     }
   }
 });

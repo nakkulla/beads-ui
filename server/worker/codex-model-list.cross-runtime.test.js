@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { codexNameTable } from './codex-model-list.js';
 
 // Waits on REAL child processes (python), so wall time here is process startup
@@ -78,7 +79,7 @@ describeCrossRuntime('dotfiles codex-models.py parity', () => {
   });
 
   afterAll(() => {
-    fs.rmSync(tmp_dir, { recursive: true, force: true });
+    removeTempDir(tmp_dir);
   });
 
   test.each(CASES.map((entry, index) => [entry.name, entry, index]))(

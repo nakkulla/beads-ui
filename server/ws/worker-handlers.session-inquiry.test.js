@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 const WS = '/tmp/example/session-inquiry-ws';
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -157,7 +158,7 @@ afterEach(() => {
   __resetWorkerAttachmentsForTest();
   handlers.__resetWorkerQueueForTest();
   delete process.env.XDG_STATE_HOME;
-  fs.rmSync(tmp_state, { recursive: true, force: true });
+  removeTempDir(tmp_state);
 });
 
 describe('worker-resolve-in-session session-inquiry row (UI-gske §3.3)', () => {

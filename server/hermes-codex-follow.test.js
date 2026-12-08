@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   createHermesCodexFollow,
   installHermesCodexFollow
@@ -18,7 +19,7 @@ const temp_dirs = [];
 
 afterEach(() => {
   for (const dir of temp_dirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { activeAttemptStates } from '../../app/utils/active-attempts.js';
 import { computePlacement } from '../../app/utils/placement/compute.js';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
   __setLimitPolicySettingsForTest
@@ -4127,7 +4128,7 @@ describe('worker/queue-store wait-mode account follow (UI-np4t)', () => {
 afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   try {
-    fs.rmSync(tmp_state, { recursive: true, force: true });
+    removeTempDir(tmp_state);
   } catch {
     /* ignore */
   }

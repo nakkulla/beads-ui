@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { fixtureAccounts } from '../worker/runner/fixture-accounts.js';
 import { makeFixtureSpawn } from '../worker/runner/fixture-spawn.js';
 import { createRunner } from '../worker/runner/index.js';
@@ -175,7 +176,7 @@ afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   for (const dir of [tmp_state, repo_dir]) {
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     } catch {
       /* ignore */
     }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 
 /** @type {string[]} */
 const tmps = [];
@@ -33,7 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const d of tmps.splice(0)) {
     try {
-      fs.rmSync(d, { recursive: true, force: true });
+      removeTempDir(d);
     } catch {
       // ignore cleanup errors
     }

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 const hoisted = vi.hoisted(() => ({ root: '' }));
 
@@ -639,7 +640,7 @@ describe('worker-session-finish handler wiring', () => {
     vi.restoreAllMocks();
     __resetWorkerQueueForTest();
     vi.unstubAllEnvs();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTempDir(tmp);
   });
 
   async function click() {

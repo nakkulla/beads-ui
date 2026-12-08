@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   isSafeRelativeMarkdownPath,
   resolveRealpathWithinDocs,
@@ -51,7 +52,7 @@ describe('resolveRealpathWithinDocs (symlink-aware containment)', () => {
   });
 
   afterAll(() => {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeTempDir(root);
   });
 
   test('resolves a real file inside docs/', () => {
