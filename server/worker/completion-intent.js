@@ -3714,7 +3714,8 @@ export function createCompletionActionDriver(deps) {
           root_bead_id,
           'merge_step',
           `wait:${head_sha}`,
-          wait.from_hold === true
+          updated.queue.completion_intents[root_bead_id]?.followup_wait
+            ?.from_hold === true
             ? `머지 대기 — 보류 중 후속 ${wait.links.join(', ')} 연결 · base도 검증 실패 · 착지 대기`
             : `머지 대기 — base도 검증 실패 · 후속 ${wait.links.join(', ')} 착지 대기`
         );

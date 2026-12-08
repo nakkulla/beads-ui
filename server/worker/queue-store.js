@@ -1410,6 +1410,8 @@
  * @property {number|null} deadline_at - Null until the base-only verify failed.
  * @property {'base_verifying'|'waiting'} stage
  * @property {'base_moved'|null} outcome
+ * @property {ReverifyPair} [reverify_pair] - The auto-reverify item that
+ * entered `base_verifying` before its merge-queue slot was released.
  * @property {true} [from_hold] - Entered from a verify-failure hold through a
  * linked follow-up (UI-nqbx §4.1); absent for the pre-hold wait.
  */
@@ -2318,6 +2320,10 @@ function normalizeCompletionFollowupWait(value) {
     return null;
   }
   const links = normalizeCompletionWaitLinks(value.links);
+  const reverify_pair =
+    value.stage === 'base_verifying'
+      ? normalizeReverifyPair(value.reverify_pair)
+      : null;
   return {
     head_sha: value.head_sha,
     base_sha: value.base_sha,
@@ -2334,6 +2340,7 @@ function normalizeCompletionFollowupWait(value) {
         : null,
     stage: value.stage,
     outcome: value.outcome === 'base_moved' ? 'base_moved' : null,
+    ...(reverify_pair?.head_sha === value.head_sha ? { reverify_pair } : {}),
     ...(value.from_hold === true
       ? { from_hold: /** @type {true} */ (true) }
       : {})
@@ -17006,7 +17013,10 @@ export function createQueueStore(options = {}) {
         intent.hold = normalized;
         // A wait entered from a hold announces its return to the hold once per
         // (PR, head), apart from the hold entry itself (UI-nqbx §4.3).
-        const basis = reverifyAuthority(next, root_bead_id)?.reverify;
+        const wait = intent.followup_wait;
+        const basis =
+          reverifyAuthority(next, root_bead_id)?.reverify ??
+          (wait?.stage === 'base_verifying' ? wait.reverify_pair : undefined);
         if (
           basis &&
           sameReverifyPair(
@@ -17034,7 +17044,6 @@ export function createQueueStore(options = {}) {
           noticed = true;
           reverified = true;
         }
-        const wait = intent.followup_wait;
         const pr_url = intent.subject.pr_url;
         const notices = intent.hold_exit_notices || [];
         if (
@@ -17222,7 +17231,10 @@ export function createQueueStore(options = {}) {
       const { root_bead_id, wait, resolution, expect } = input;
       return applyUnconditional(workspace, (next) => {
         const intent = next.completion_intents[root_bead_id];
-        const normalized_wait = normalizeCompletionFollowupWait(wait);
+        const normalized_wait = normalizeCompletionFollowupWait({
+          ...wait,
+          reverify_pair: undefined
+        });
         const normalized_resolution =
           normalizeCompletionAutoResolution(resolution);
         if (
@@ -17270,6 +17282,17 @@ export function createQueueStore(options = {}) {
         if (!applyCompletionPhase(intent, 'waiting_followup')) {
           return false;
         }
+        const basis = reverifyAuthority(next, root_bead_id)?.reverify;
+        if (
+          normalized_wait.stage === 'base_verifying' &&
+          basis &&
+          sameReverifyPair(intent.subject, basis)
+        ) {
+          normalized_wait.reverify_pair = {
+            pr_url: basis.pr_url,
+            head_sha: basis.head_sha
+          };
+        }
         intent.followup_wait = normalized_wait;
         intent.followup_waits = [
           ...spent,
@@ -17313,8 +17336,15 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        const reverify_pair = current.reverify_pair;
+        const joins_from_hold =
+          patch.stage === 'waiting' &&
+          reverify_pair &&
+          sameReverifyPair(intent.subject, reverify_pair) &&
+          intent.hold?.head_sha === head_sha;
         const merged = normalizeCompletionFollowupWait({
           ...current,
+          ...(joins_from_hold ? { from_hold: true } : {}),
           ...(patch.stage === undefined ? {} : { stage: patch.stage }),
           ...(patch.base_op_id === undefined
             ? {}
@@ -17327,6 +17357,13 @@ export function createQueueStore(options = {}) {
           return false;
         }
         intent.followup_wait = merged;
+        if (joins_from_hold && intent.followup_waits) {
+          intent.followup_waits = intent.followup_waits.map((pair) =>
+            sameReverifyPair(pair, reverify_pair)
+              ? { ...pair, links: merged.links }
+              : pair
+          );
+        }
         return true;
       });
     },
