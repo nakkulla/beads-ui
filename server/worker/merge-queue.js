@@ -53,6 +53,7 @@ import { timingSeconds } from '../timing-settings.js';
 import { failureTokenSummary } from './failure-class.js';
 import { foreignHandoffCauseOf } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
+import { AUTO_REVERIFY, AUTO_REVERIFY_CANCELLED } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
 
@@ -2436,6 +2437,9 @@ export function createMergeQueue(deps) {
       halted = true;
       return null;
     }
+    if (queuedEntry(queue_bead_id)?.authority?.source === AUTO_REVERIFY) {
+      return runMerge(subject_bead_id, queue_bead_id);
+    }
     if (typeof deps.probeMergeability !== 'function') {
       if (
         ready_attempt_id &&
@@ -2708,6 +2712,18 @@ export function createMergeQueue(deps) {
    * @param {any} intent
    */
   async function processCompletionItem(root_bead_id, intent) {
+    if (
+      queuedEntry(root_bead_id)?.authority?.source === AUTO_REVERIFY &&
+      snapshot()?.auto_merge !== true &&
+      intent.phase === 'merging'
+    ) {
+      await handoffCompletion(root_bead_id, intent.subject.bead_id, {
+        ok: false,
+        action: 'refused',
+        reason: `${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled`
+      });
+      return;
+    }
     if (intent.phase !== 'merging') {
       // A root whose observation stands on a GitHub hold keeps its slot and
       // yields this pass (UI-aui8 §3.3, §3.7): the completion intent's next

@@ -52,6 +52,18 @@ const RESULT_LINE_PREFIXES = [
 const AUTO_PROCEED_LINE =
   /^자동 진행 ·\s+(\S.*?)\s+—\s+되돌리기:\s*((?!—)\S.*?)(?:\s+—\s+(\S.*))?$/;
 
+const REVERIFY_CHOICE =
+  /^실패 단계 재실행 — 간헐 실패 · 대조 기록 (\S+) · 수정 Bead (\S+)$/;
+
+/**
+ * @param {string} line
+ */
+export function parseReverifyChoice(line) {
+  const chosen = AUTO_PROCEED_LINE.exec(line)?.[1] ?? '';
+  const match = REVERIFY_CHOICE.exec(chosen);
+  return match ? { comparison: match[1], fix_bead: match[2] } : null;
+}
+
 /**
  * Whether a `자동 진행 ·` line carries a chosen text and an undo value, and a
  * reason when that value is `없음` (UI-19sj §3.1).

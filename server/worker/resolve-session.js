@@ -41,6 +41,7 @@ import { conversationResultFormat } from './attempt-facts.js';
 import {
   CLEANUP_INTERRUPTION_NOTIFY_LABEL,
   PRE_MERGE_HOLD_NOTIFY_LABEL,
+  heldVerifyFailure,
   holdWaitTarget
 } from './completion-intent.js';
 import {
@@ -54,7 +55,7 @@ import {
   foreignHandoffReason
 } from './foreign-handoff.js';
 import { isImplementationSource } from './implementation-attempt.js';
-import { holdsHandoffReservation } from './queue-store.js';
+import { holdsHandoffReservation, sameReverifyPair } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   conditionWaitTipFor,
@@ -694,6 +695,8 @@ function repairFailureContext(queue, row_key, failure, repo = null) {
  * @property {string|null} [worktree] - The `구현 워크트리` a row names itself:
  * a residue disposition failure names the residue's worktree, or `(없음)`
  * (UI-68r5 §3.2). Absent means the row's `.worktrees/<bead>` when it exists.
+ * @property {import('./queue-store.js').ReverifyBasis} [reverify]
+ * @property {string[]} [reverify_logs]
  * @property {boolean} [pre_merge_wait] - The hold meets the red-base wait's
  * target conditions at open (UI-nqbx 결정 9); the `상황` carries the
  * `대기 가능: pre_merge_wait` marker.
@@ -784,14 +787,109 @@ export function resolveFailureContext(
     baseFailureContext(queue, bead_id, foreign),
     repo
   );
-  if (
-    failure?.failure_class === PRE_MERGE_HOLD_NOTIFY_LABEL &&
-    typeof repo === 'string' &&
-    holdWaitTarget(queue, bead_id, repo) !== null
-  ) {
-    return { ...failure, pre_merge_wait: true };
+  if (failure?.failure_class !== PRE_MERGE_HOLD_NOTIFY_LABEL) {
+    return failure;
   }
-  return failure;
+  const intent = queue.completion_intents?.[bead_id];
+  if (!intent?.hold || !intent.subject) {
+    return failure;
+  }
+  const pair = {
+    pr_url: intent.subject.pr_url,
+    head_sha: intent.hold.head_sha
+  };
+  const exhausted = (intent.reverify_results || []).some(
+    (/** @type {any} */ result) =>
+      sameReverifyPair(result, pair) && result.outcome !== 'merged'
+  );
+  const target =
+    typeof repo === 'string' ? heldVerifyFailure(queue, bead_id, repo) : null;
+  const reverify =
+    target && !exhausted ? reverifyContext(queue, bead_id, target) : null;
+  return {
+    ...failure,
+    ...(typeof repo === 'string' && holdWaitTarget(queue, bead_id, repo)
+      ? { pre_merge_wait: true }
+      : {}),
+    ...(exhausted ? { auto_proceed_exhausted: true } : {}),
+    ...(reverify
+      ? { reverify: reverify.basis, reverify_logs: reverify.logs }
+      : {})
+  };
+}
+
+const REVERIFY_MARKER = '재검증 가능: same_head_reverify';
+const REVERIFY_COMPARISON = '대조 기록:';
+
+/**
+ * @param {string} log_path
+ */
+function comparisonLogExists(log_path) {
+  try {
+    return fs.statSync(log_path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {any} queue
+ * @param {string} bead_id
+ * @param {{ intent: any, hold: any, operation: any }} target
+ */
+function reverifyContext(queue, bead_id, { intent, hold, operation }) {
+  const pair = { pr_url: intent.subject.pr_url, head_sha: hold.head_sha };
+  if (
+    !pair.pr_url ||
+    !operation.script_path ||
+    !operation.script_blob_sha ||
+    (intent.reverify_uses || []).some((/** @type {any} */ use) =>
+      sameReverifyPair(use, pair)
+    )
+  ) {
+    return null;
+  }
+  const logs = Object.entries(
+    /** @type {import('./queue-store.js').Queue['repo_operations']} */ (
+      queue.repo_operations
+    )
+  )
+    .filter(
+      ([, record]) =>
+        record.kind === 'verify' &&
+        record.repo_id === operation.repo_id &&
+        !(record.subjects || []).some(
+          (subject) => subject.bead_id === bead_id
+        ) &&
+        !(record.verify_head_shas || []).includes(hold.head_sha) &&
+        record.verify_head_sha !== hold.head_sha &&
+        ((record.state === 'failed' &&
+          record.failure?.code === 'script_failed') ||
+          (record.state === 'succeeded' &&
+            record.retry?.absorbed?.first_failure.code === 'script_failed')) &&
+        typeof record.log_path === 'string' &&
+        comparisonLogExists(record.log_path)
+    )
+    .sort(
+      ([, left], [, right]) =>
+        (right.finished_at ?? 0) - (left.finished_at ?? 0)
+    )
+    .slice(0, 10);
+  if (logs.length === 0) {
+    return null;
+  }
+  return {
+    basis: {
+      ...pair,
+      operation_id: hold.operation_id,
+      script_path: operation.script_path,
+      script_blob_sha: operation.script_blob_sha,
+      comparisons: logs.map(([id]) => id)
+    },
+    logs: logs.map(
+      ([id, record]) => `${REVERIFY_COMPARISON} ${id} ${record.log_path}`
+    )
+  };
 }
 
 /**
@@ -1085,6 +1183,8 @@ export function failureSituation(failure) {
       ? `자가 수리: 소진 — ${failure.self_repair_exhausted}`
       : '',
     failure.auto_proceed_exhausted ? '자동 진행: 소진 — 같은 실패 재발' : '',
+    failure.reverify ? REVERIFY_MARKER : '',
+    ...(failure.reverify_logs ?? []),
     failure.pre_merge_wait ? '대기 가능: pre_merge_wait' : ''
   ]
     .filter(Boolean)
@@ -2024,6 +2124,7 @@ function newConversation(failure, verify_hold = null) {
     handoff: null,
     takeover_notified_at: null,
     ...(verify_hold ? { verify_hold } : {}),
+    ...(failure.reverify ? { reverify: failure.reverify } : {}),
     ...(failure.auto_proceed_basis && !failure.early_diagnosis
       ? { opened_failure: failure.auto_proceed_basis }
       : {})

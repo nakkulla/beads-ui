@@ -787,6 +787,138 @@ describe('verify-failure hold conversation (UI-gske §3.5)', () => {
     ]);
   });
 
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function storeWithReverifyUse(store) {
+    const row = store.snapshot(DRIVER_WS).completion_intents['UI-root'];
+    const basis = {
+      pr_url: row.subject.pr_url ?? '',
+      head_sha: row.subject.head_sha ?? '',
+      operation_id: 'verify-one',
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: 'c'.repeat(40),
+      comparisons: ['compare-one']
+    };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-reverify-'));
+    tmp_dirs.push(dir);
+    const file = path.join(dir, 'queue.json');
+    const queue = structuredClone(store.snapshot(DRIVER_WS));
+    queue.completion_intents['UI-root'].reverify_uses = [
+      {
+        pr_url: basis.pr_url,
+        head_sha: basis.head_sha,
+        used_at: 90,
+        line: '자동 진행'
+      }
+    ];
+    fs.writeFileSync(file, JSON.stringify(queue));
+    const restarted = createQueueStore({ filePathFor: () => file });
+    return { restarted, basis };
+  }
+
+  test.each(['held', 'cancelled'])(
+    'announces the auto reverify %s outcome once',
+    async (outcome) => {
+      const conversation = makeConversation();
+      const { store, driver, hold, comment, append } = holdHarness({
+        failureConversation: conversation
+      });
+      await driveOnce(store, driver);
+      await settleLaunches();
+      const { restarted, basis } = storeWithReverifyUse(store);
+      expect(
+        restarted.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main').ok
+      ).toBe(true);
+      const next = actionDriver(restarted, {
+        prActions: { completionGate: async () => holdGate() },
+        bd: { comment },
+        notify: { hold },
+        timeline: { append },
+        failureConversation: conversation,
+        now: () => 200
+      });
+
+      if (outcome === 'held') {
+        await driveOnce(restarted, next);
+      } else {
+        await next.onMergeResult('UI-root', 'UI-root', {
+          ok: false,
+          action: 'refused',
+          reason: '자동 재검증 취소 · verify_declaration_changed'
+        });
+      }
+      await next.commentsIdle();
+      await settleLaunches();
+      expect(
+        restarted.enqueueMergeManual(DRIVER_WS, {
+          expected_revision: restarted.snapshot(DRIVER_WS).revision,
+          entries: [
+            {
+              bead_id: 'UI-root',
+              head_sha: basis.head_sha,
+              target_base: 'main'
+            }
+          ]
+        }).ok
+      ).toBe(true);
+      const third = await driveOnce(restarted, next);
+      expect(third.action?.kind).toBe('hold');
+      await settleLaunches();
+
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(comment).toHaveBeenCalledTimes(2);
+      expect(conversation.launchForBead).toHaveBeenCalledTimes(2);
+      expect(
+        restarted.snapshot(DRIVER_WS).completion_intents['UI-root']
+          .reverify_results
+      ).toMatchObject([{ outcome }]);
+      expect(append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          summary:
+            outcome === 'held'
+              ? expect.stringContaining('머지 보류')
+              : '자동 재검증 취소 · verify_declaration_changed'
+        })
+      );
+    }
+  );
+
+  test('keeps a manual rehold quiet after the reverify allowance was used without enrolment', async () => {
+    const conversation = makeConversation();
+    const { store, driver, hold, comment, append } = holdHarness({
+      failureConversation: conversation
+    });
+    await driveOnce(store, driver);
+    await settleLaunches();
+    const { restarted, basis } = storeWithReverifyUse(store);
+    const next = actionDriver(restarted, {
+      prActions: { completionGate: async () => holdGate() },
+      bd: { comment },
+      notify: { hold },
+      timeline: { append },
+      failureConversation: conversation
+    });
+    const queued = restarted.enqueueMergeManual(DRIVER_WS, {
+      expected_revision: restarted.snapshot(DRIVER_WS).revision,
+      entries: [
+        { bead_id: 'UI-root', head_sha: basis.head_sha, target_base: 'main' }
+      ]
+    });
+    expect(queued.queue.merge_queue[0]?.authority?.source).toBe('manual');
+
+    const { action } = await driveOnce(restarted, next);
+    await settleLaunches();
+
+    expect(action?.kind).toBe('hold');
+    expect(hold).toHaveBeenCalledTimes(1);
+    expect(comment).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(conversation.launchForBead).toHaveBeenCalledTimes(1);
+    expect(
+      restarted.snapshot(DRIVER_WS).completion_intents['UI-root']
+        .reverify_results
+    ).toEqual([]);
+  });
+
   test('opens nothing when the same head is held again', async () => {
     const conversation = makeConversation();
     const { store, driver } = holdHarness({
@@ -5541,6 +5673,92 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     expect(rootIntent(h).hold_launches).toMatchObject([
       { pr_url: PR_URL, head_sha: RED_HEAD }
     ]);
+  });
+
+  /**
+   * @param {Parameters<typeof waitHarness>[0]} [options]
+   */
+  async function reverifyWithLiveLink(options = {}) {
+    const initial = waitHarness({
+      issues: { 'UI-fix1': { id: 'UI-fix1', status: 'closed' } }
+    });
+    await driveOnce(initial.store, initial.driver);
+    await settle();
+    const snapshot = structuredClone(initial.store.snapshot(DRIVER_WS));
+    const basis = {
+      pr_url: PR_URL,
+      head_sha: RED_HEAD,
+      operation_id: 'verify-one',
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: 'c'.repeat(40),
+      comparisons: ['compare-one']
+    };
+    snapshot.completion_intents['UI-root'].reverify_uses = [
+      { pr_url: PR_URL, head_sha: RED_HEAD, used_at: 110, line: '자동 진행' }
+    ];
+    const file = queueFile(snapshot);
+    const store = createQueueStore({ filePathFor: () => file });
+    expect(
+      store.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main').ok
+    ).toBe(true);
+    const h = waitHarness({ ...options, store });
+    h.clock.now = 120;
+    return h;
+  }
+
+  test.each([
+    ['cannot start', null],
+    ['passes', { state: 'succeeded', reason: 'succeeded' }],
+    ['times out', { state: 'failed', reason: 'timeout' }]
+  ])(
+    'announces the reverify rehold when the base-only verify %s',
+    async (_label, verdict) => {
+      const h = await reverifyWithLiveLink({ baseVerdict: verdict });
+      if (verdict === null) {
+        h.startCompletionBaseVerify.mockRejectedValueOnce(
+          new Error('spawn failed')
+        );
+      }
+
+      await driveOnce(h.store, h.driver);
+      await settle();
+
+      expect(h.startCompletionBaseVerify).toHaveBeenCalledTimes(1);
+      expect(rootIntent(h).reverify_results).toMatchObject([
+        { outcome: 'held' }
+      ]);
+      expect(rootIntent(h).phase).toBe('holding');
+      expect(h.hold).toHaveBeenCalledTimes(1);
+      expect(h.comment).toHaveBeenCalledTimes(1);
+      expect(h.conversation.launchForBead).toHaveBeenCalledTimes(1);
+      expect(h.append).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          seq: expect.stringMatching(/^reverify-exit:/)
+        })
+      );
+    }
+  );
+
+  test('announces the ordinary wait return when the base fails after auto reverify', async () => {
+    const h = await reverifyWithLiveLink();
+    await driveOnce(h.store, h.driver);
+    const parked = rootIntent(h);
+    expect(h.hold).not.toHaveBeenCalled();
+    h.issues['UI-fix1'] = { id: 'UI-fix1', status: 'closed' };
+
+    await h.driver.onIssuesChanged();
+    await h.driver.commentsIdle();
+    await settle();
+
+    expect(parked.followup_wait).toMatchObject({
+      stage: 'waiting',
+      from_hold: true
+    });
+    expect(parked.followup_wait).not.toHaveProperty('reverify_pair');
+    expect(rootIntent(h).reverify_results).toEqual([]);
+    expect(h.hold).toHaveBeenCalledTimes(1);
+    expect(h.comment).toHaveBeenCalledTimes(1);
+    expect(h.conversation.launchForBead).toHaveBeenCalledTimes(1);
   });
 
   test('parks a red-base failure in waiting_followup while a linked follow-up is live', async () => {

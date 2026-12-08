@@ -10290,6 +10290,142 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         );
     }
 
+    const REVERIFY = {
+      pr_url: PR_URL,
+      head_sha: HEAD,
+      operation_id: 'verify-one',
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: 'c'.repeat(40),
+      comparisons: ['compare-one']
+    };
+    const REVERIFY_LINE =
+      '자동 진행 · 실패 단계 재실행 — 간헐 실패 · 대조 기록 compare-one · 수정 Bead 없음 — 되돌리기: 없음 — transient';
+
+    /**
+     * @param {Partial<typeof REVERIFY>} [patch]
+     */
+    function reverifyEnv(patch = {}) {
+      const env = failureEnv();
+      const store = env.real;
+      store.clearCleanupFailure(WS, BEAD);
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'reverify-root',
+          bead_id: BEAD,
+          target_base: 'main',
+          base_oid: BASE
+        }
+      });
+      store.moveToPrWait(WS, {
+        bead_id: BEAD,
+        attempt_id: 'reverify-root',
+        patch: { status: 'done' }
+      });
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on: true
+      });
+      const current = holdQueue().completion_intents[BEAD];
+      store.enqueueCompletionIntent(WS, {
+        root_bead_id: BEAD,
+        source_attempt_id: 'reverify-root',
+        target_base: 'main',
+        subject: /** @type {import('./queue-store.js').CompletionSubject} */ (
+          current.subject
+        )
+      });
+      store.holdCompletionIntent(WS, {
+        root_bead_id: BEAD,
+        hold: /** @type {import('./queue-store.js').CompletionHold} */ (
+          current.hold
+        )
+      });
+      openFailureConversation(env, {
+        conversation: {
+          stop: '실패 — 머지 전 검증 보류 · script_failed',
+          verify_hold: { pr_url: PR_URL, head_sha: HEAD },
+          reverify: { ...REVERIFY, ...patch }
+        }
+      });
+      env.exits.enqueueMerge.mockImplementation(
+        (
+          /** @type {string} */ ws,
+          /** @type {string} */ id,
+          /** @type {typeof REVERIFY} */ basis
+        ) => store.enqueueAutoReverify(ws, id, basis, 'main')
+      );
+      return env;
+    }
+
+    test('reserves the allowance and hands the pinned reverify to the merge exit', async () => {
+      const env = reverifyEnv();
+      say(env, REVERIFY_LINE);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(record(env).conversation?.handoff).toMatchObject({
+        source: 'auto_proceed'
+      });
+      expect(
+        env.real.snapshot(WS).completion_intents[BEAD].reverify_uses
+      ).toEqual([
+        { pr_url: PR_URL, head_sha: HEAD, used_at: 1000, line: REVERIFY_LINE }
+      ]);
+      env.panes.rows = [];
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.enqueueMerge).toHaveBeenCalledExactlyOnceWith(
+        WS,
+        BEAD,
+        REVERIFY
+      );
+      expect(env.real.snapshot(WS).merge_queue[0]?.authority).toMatchObject({
+        source: 'auto_reverify',
+        reverify: REVERIFY
+      });
+    });
+
+    test.each([
+      [
+        'reverify_line_invalid',
+        {},
+        REVERIFY_LINE.replace('간헐 실패', '다른 선택')
+      ],
+      [
+        'verify_hold_changed',
+        { operation_id: 'previous-failure' },
+        REVERIFY_LINE
+      ],
+      [
+        'reverify_comparison_unlisted',
+        {},
+        REVERIFY_LINE.replace('compare-one', 'unknown')
+      ],
+      [
+        'reverify_fix_bead_unreadable',
+        {},
+        REVERIFY_LINE.replace('수정 Bead 없음', '수정 Bead F-missing')
+      ]
+    ])('refuses reverify with %s', async (reason, patch, line) => {
+      const env = reverifyEnv(patch);
+      env.bd.readIssue = async () => {
+        throw new Error('read failed');
+      };
+      say(env, line);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.timeline.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          summary: `자동 진행 거절 · ${reason}`
+        })
+      );
+      expect(
+        env.real.snapshot(WS).completion_intents[BEAD].reverify_uses
+      ).toEqual([]);
+    });
+
     const SPENT_WAIT = {
       followup_waits: [{ pr_url: PR_URL, head_sha: HEAD, links: ['F-fix1'] }]
     };
