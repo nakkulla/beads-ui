@@ -225,7 +225,8 @@ import {
 } from './instructions-restart.js';
 import {
   readLastAssistantMessage as defaultReadLastAssistantMessage,
-  parseConversationResult
+  parseConversationResult,
+  parseReverifyChoice
 } from './interactive-progress.js';
 import { resolvePrRef } from './pr-poller.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
@@ -244,6 +245,8 @@ import {
   holdsHandoffReservation,
   laneHoldFacts,
   providerAutoResumeCapped,
+  reverifyHoldMatches,
+  sameReverifyPair,
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -1020,7 +1023,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
  * @property {import('./session-launch-accounts.js').ResolveSessionAccounts} [resolveForeignSessionAccounts]
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
- * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
+ * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
  * The Worker exits a failure conversation's `인계` runs (UI-18a5 §3.4): the
  * same cleanup retry, discard retry and `[머지]` merge-queue re-enqueue the
  * row's own buttons call, and a repo-operation row's one `[배포 실행]`
@@ -14355,6 +14358,68 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {import('./queue-store.js').InteractiveSession} record
+   * @param {string} line
+   */
+  async function reverifyVerdict(workspace, record, line) {
+    const opened = record.conversation?.reverify;
+    if (
+      !opened ||
+      record.kind !== 'resolve' ||
+      record.conversation?.early_diagnosis ||
+      record.conversation?.result?.kind === 'takeover'
+    ) {
+      return { ok: /** @type {const} */ (false), reason: 'verify_hold' };
+    }
+    const choice = parseReverifyChoice(line);
+    if (!choice) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'reverify_line_invalid'
+      };
+    }
+    const intent =
+      deps.store.snapshot(workspace).completion_intents[record.bead_id];
+    if (!reverifyHoldMatches(intent, opened)) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'verify_hold_changed'
+      };
+    }
+    if (!opened.comparisons.includes(choice.comparison)) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'reverify_comparison_unlisted'
+      };
+    }
+    if (
+      choice.fix_bead !== '없음' &&
+      !(await readFixBead(workspace, choice.fix_bead).catch(() => null))
+    ) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'reverify_fix_bead_unreadable'
+      };
+    }
+    if (
+      intent.reverify_uses?.some(
+        (/** @type {import('./queue-store.js').ReverifyUse} */ use) =>
+          sameReverifyPair(use, opened)
+      )
+    ) {
+      return { ok: /** @type {const} */ (false), reason: 'reverify_used' };
+    }
+    return {
+      ok: /** @type {const} */ (true),
+      target: failureHandoffTarget(
+        deps.store.snapshot(workspace),
+        record.bead_id
+      )
+    };
+  }
+
+  /**
    * Judge a failure conversation's `자동 진행` line (UI-19sj §3.2): a
    * 실패 conversation that is neither an early diagnosis nor a verify hold,
    * opened on a `repo_operation`·`cleanup`·`quickfix_landing` failure that is
@@ -14571,7 +14636,18 @@ export function createScheduler(deps) {
     const auto_proceed = handoff.source === 'auto_proceed';
     /** @type {string|null} */
     let expected_target_sha = null;
-    if (auto_proceed) {
+    const reverify = auto_proceed ? conversation.reverify : undefined;
+    if (
+      reverify &&
+      !reverifyHoldMatches(
+        deps.store.snapshot(workspace).completion_intents[bead_id],
+        reverify
+      )
+    ) {
+      refuseConversationHandoff(workspace, record, 'verify_hold_changed');
+      return { done: true };
+    }
+    if (auto_proceed && !reverify) {
       const pinned = conversation.opened_failure
         ? autoProceedPin(workspace, bead_id, conversation.opened_failure)
         : { ok: false, reason: 'opened_failure_missing' };
@@ -14649,13 +14725,17 @@ export function createScheduler(deps) {
                     ? await /** @type {NonNullable<typeof wired.rerunManualDeploy>} */ (
                         wired.rerunManualDeploy
                       )(workspace, ...pin)
-                    : await wired.enqueueMerge(workspace, bead_id);
+                    : await wired.enqueueMerge(
+                        workspace,
+                        bead_id,
+                        ...(reverify ? [reverify] : [])
+                      );
       } catch (err) {
         log('conversation handoff exit failed for %s: %o', bead_id, err);
         result = { ok: false, reason: 'error' };
       }
       try {
-        if (!result.ok && identityNow() === target.identity) {
+        if (!result.ok && (reverify || identityNow() === target.identity)) {
           refuseConversationHandoff(
             workspace,
             record,
@@ -19628,13 +19708,17 @@ export function createScheduler(deps) {
           : {}),
         message_excerpt: message.excerpt ?? message.text
       };
-      const verdict = await autoProceedVerdict(workspace, record);
+      const reverify = conversation.verify_hold && conversation.reverify;
+      const verdict = reverify
+        ? await reverifyVerdict(workspace, record, line)
+        : await autoProceedVerdict(workspace, record);
       /** @type {string|null} */
       let refusal = verdict.ok
         ? null
         : /** @type {{ reason: string }} */ (verdict).reason;
       if (verdict.ok) {
-        const opened = verdict.opened;
+        const target =
+          'opened' in verdict ? verdict.opened.target : verdict.target;
         /** @type {import('./queue-store.js').ConversationState} */
         const next = {
           ...processed,
@@ -19645,26 +19729,40 @@ export function createScheduler(deps) {
             source: 'auto_proceed',
             message_at,
             reserved_at: at,
-            target: opened.target,
+            target,
             started_at: null
           }
         };
         /** @type {{ ok: boolean }|undefined} */
         let reserved;
         try {
-          reserved = deps.store.reserveAutoProceed?.(
-            workspace,
-            key,
-            { pane_id: record.pane_id, launched_at: record.launched_at },
-            next,
-            opened.fingerprint,
-            {
-              row_key: record.bead_id,
-              used_at: at,
-              line,
-              repo: opened.repo
-            }
-          );
+          const expected = {
+            pane_id: record.pane_id,
+            launched_at: record.launched_at
+          };
+          reserved =
+            'opened' in verdict
+              ? deps.store.reserveAutoProceed?.(
+                  workspace,
+                  key,
+                  expected,
+                  next,
+                  verdict.opened.fingerprint,
+                  {
+                    row_key: record.bead_id,
+                    used_at: at,
+                    line,
+                    repo: verdict.opened.repo
+                  }
+                )
+              : deps.store.reserveAutoReverify(
+                  workspace,
+                  key,
+                  expected,
+                  next,
+                  at,
+                  line
+                );
         } catch (err) {
           // A store write that threw recorded nothing this pass can rely on:
           // the line is refused, never left for a later pass to take (§4).

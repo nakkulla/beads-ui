@@ -89,6 +89,7 @@ import {
   prMatchesOrigin,
   resolvePrRef
 } from './pr-poller.js';
+import { AUTO_REVERIFY_CANCELLED, reverifyAuthority } from './queue-store.js';
 import {
   checkReceipts,
   receiptDefaultsFrom,
@@ -834,6 +835,28 @@ export function createPrActions(deps) {
     return detail.state === 'ok' && detail.data.url === pr_url
       ? { pr: detail.data, reason: null }
       : { pr: null, reason: 'pr_observation_unavailable' };
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {import('./queue-store.js').ReverifyBasis} basis
+   */
+  async function enqueueAutoReverify(bead_id, basis) {
+    const { pr, reason } = await readVerifyRepairPr(bead_id, basis.pr_url);
+    if (
+      !pr ||
+      pr.state !== 'OPEN' ||
+      pr.head_sha !== basis.head_sha ||
+      !pr.base_ref
+    ) {
+      return { ok: false, reason: reason ?? 'reverify_pr_or_head_changed' };
+    }
+    return deps.store.enqueueAutoReverify(
+      workspace,
+      bead_id,
+      basis,
+      pr.base_ref
+    );
   }
 
   /**
@@ -1587,7 +1610,7 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    * @param {number} number
    * @param {import('./target-base.js').TargetBaseResult} [base_pin]
-   * @param {{ granted_at: number, head_sha: string }|null} [verify_retry] - The
+   * @param {{ granted_at: number, head_sha: string, reverify?: import('./queue-store.js').ReverifyBasis, authority_id?: string }|null} [verify_retry] - The
    * queue item's `[머지]` authority (UI-6i6ws): when it was granted on the head
    * observed here, a verify that failed before the grant runs once more.
    * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
@@ -1600,6 +1623,25 @@ export function createPrActions(deps) {
       return observed;
     }
     const pr = observed.pr;
+    const basis = verify_retry?.reverify;
+    const cancelled = (/** @type {string} */ reason) => ({
+      error: `${AUTO_REVERIFY_CANCELLED} · ${reason}`,
+      pr
+    });
+    if (basis) {
+      if (pr.url !== basis.pr_url || pr.head_sha !== basis.head_sha) {
+        return cancelled('pr_or_head_changed');
+      }
+      if (
+        pr.state !== 'MERGED' &&
+        !reverifyStillActive(bead_id, verify_retry.authority_id)
+      ) {
+        return cancelled('auto_merge_disabled_or_authority_changed');
+      }
+      if (pr.state === 'CLOSED') {
+        return cancelled('pr_closed_unmerged');
+      }
+    }
     if (pr.state === 'OPEN') {
       if (!repo_operations) {
         return { error: 'repo_operations_unavailable' };
@@ -1624,7 +1666,9 @@ export function createPrActions(deps) {
         current_target_base: true
       });
       if (!config.ok) {
-        return { error: config.code || 'repo_ops_config_invalid' };
+        return basis
+          ? cancelled('verify_declaration_unreadable')
+          : { error: config.code || 'repo_ops_config_invalid' };
       }
       const authority = await readGateAuthority(bead_id, pr.head_sha);
       const { review_receipt_state, receipt_state, authority_unreadable } =
@@ -1652,6 +1696,50 @@ export function createPrActions(deps) {
           }
         }
       );
+      if (basis) {
+        const current = reverifyAuthority(
+          deps.store.snapshot(workspace),
+          bead_id
+        );
+        if (
+          pr.base_ref !== pinned.base ||
+          pr.base_ref !== current?.target_base
+        ) {
+          return cancelled('pr_base_changed');
+        }
+        if (!preliminary.enabled) {
+          return cancelled(preliminary.reason || 'gate_blocked');
+        }
+        if (config.verify_script_path !== basis.script_path) {
+          return cancelled('verify_declaration_changed');
+        }
+        const declaration = await resolveRepoOps({
+          repo,
+          sha: pinned.base_oid,
+          gitRun: deps.gitRun
+        });
+        if (
+          !declaration.ok ||
+          declaration.verify?.script !== basis.script_path ||
+          declaration.verify?.blob_sha !== basis.script_blob_sha
+        ) {
+          return cancelled('verify_declaration_changed');
+        }
+        if (!reverifyStillActive(bead_id, verify_retry.authority_id)) {
+          return cancelled('auto_merge_disabled_or_authority_changed');
+        }
+        if (
+          current.reverify_base_sha !== pinned.base_oid &&
+          !deps.store.pinAutoReverifyBase(
+            workspace,
+            bead_id,
+            verify_retry.authority_id ?? '',
+            pinned.base_oid
+          ).ok
+        ) {
+          return cancelled('verify_base_changed');
+        }
+      }
       if (!preliminary.enabled || !config.verify_script_path) {
         return {
           pr,
@@ -1680,6 +1768,9 @@ export function createPrActions(deps) {
           ? { retry_requested_at: verify_retry.granted_at }
           : {})
       });
+      if (basis && ensured.inert) {
+        return cancelled('verify_not_run');
+      }
       if (ensured.inert) {
         return {
           pr,
@@ -1696,6 +1787,9 @@ export function createPrActions(deps) {
       const verify_wait = verifyFetchWait(ensured);
       if (verify_wait !== null) {
         return { error: GITHUB_UNREACHABLE, failure_class: verify_wait, pr };
+      }
+      if (basis && (!ensured.ok || typeof ensured.operation_id !== 'string')) {
+        return cancelled(ensured.code ?? 'verify_not_run');
       }
       if (!ensured.ok || typeof ensured.operation_id !== 'string') {
         return {
@@ -1732,6 +1826,28 @@ export function createPrActions(deps) {
           head_sha: pr.head_sha,
           timeout_ms: ensured.timeout_ms
         })) || repo_operations.verifyReceipt(ensured.operation_id, pr.head_sha);
+      if (basis) {
+        const op =
+          deps.store.snapshot(workspace).repo_operations[ensured.operation_id];
+        if (
+          !receipt ||
+          !op ||
+          ensured.operation_id === basis.operation_id ||
+          receipt.operation_id !== ensured.operation_id ||
+          receipt.head_sha !== basis.head_sha ||
+          receipt.effective_base_sha !== pinned.base_oid ||
+          op.state !== receipt.state ||
+          op.requested_at < verify_retry.granted_at ||
+          op.script_path !== basis.script_path ||
+          op.script_blob_sha !== basis.script_blob_sha ||
+          (receipt.state !== 'succeeded' && receipt.state !== 'failed')
+        ) {
+          return cancelled('verify_not_run');
+        }
+        if (!reverifyStillActive(bead_id, verify_retry.authority_id)) {
+          return cancelled('auto_merge_disabled_or_authority_changed');
+        }
+      }
       if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
         deps.observations.recordVerify(workspace, bead_id, receipt);
       }
@@ -1795,15 +1911,34 @@ export function createPrActions(deps) {
   }
 
   /**
+   * @param {string} bead_id
+   * @param {string|undefined} authority_id
+   */
+  function reverifyStillActive(bead_id, authority_id) {
+    const queue = deps.store.snapshot(workspace);
+    return (
+      queue.auto_merge === true &&
+      reverifyAuthority(queue, bead_id)?.id === authority_id
+    );
+  }
+
+  /**
    * The queue item's `[머지]` authority as a verify re-run request (UI-6i6ws).
-   * Only a `manual` source counts: an automatic enrolment is no person's
-   * click, so it adopts a failed verify like every other read.
+   * A same-head reverify carries its own scoped authority.
    *
    * @param {any} q
    * @param {string} bead_id
-   * @returns {{ granted_at: number, head_sha: string }|null}
    */
-  function manualVerifyRetry(q, bead_id) {
+  function verifyRetry(q, bead_id) {
+    const reverify = reverifyAuthority(q, bead_id);
+    if (reverify) {
+      return {
+        granted_at: reverify.granted_at,
+        head_sha: reverify.requested_head_sha,
+        reverify: reverify.reverify,
+        authority_id: reverify.id
+      };
+    }
     const entry = Array.isArray(q?.merge_queue)
       ? q.merge_queue.find(
           (/** @type {any} */ item) => item && item.bead_id === bead_id
@@ -1840,7 +1975,7 @@ export function createPrActions(deps) {
    * @returns {Promise<{ ok: true, gated: any, authority: { target_base: string, base_sha: string } }|CompletionGateRefusal>}
    */
   async function workspaceCompletionAuthority(q, bead_id, number) {
-    const verify_retry = manualVerifyRetry(q, bead_id);
+    const verify_retry = verifyRetry(q, bead_id);
     if (typeof deps.resolveBase !== 'function') {
       return { ok: false, reason: 'base_unresolved:no_resolver' };
     }
@@ -3955,7 +4090,12 @@ export function createPrActions(deps) {
     /** @type {any} */
     const observed = target
       ? await foreignGateNow(bead_id, pinned.number, target)
-      : await gateNow(bead_id, pinned.number);
+      : await gateNow(
+          bead_id,
+          pinned.number,
+          undefined,
+          reverifyAuthority(q, bead_id) ? verifyRetry(q, bead_id) : null
+        );
     if ('error' in observed) {
       // A foreign handoff still names the head and base it was judged on, so
       // a queue hold binds that identity (UI-k467 §3.7). A GitHub failure
@@ -4129,6 +4269,10 @@ export function createPrActions(deps) {
     markStep(bead_id, 'merging');
     try {
       const q = deps.store.snapshot(workspace);
+      const reverify = reverifyAuthority(q, bead_id);
+      if (reverify && !q.auto_merge) {
+        return refuse(`${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled`);
+      }
       const member = await laneMembership(q, bead_id);
       if (!member.ok) {
         return refuse(member.reason);
@@ -4173,6 +4317,9 @@ export function createPrActions(deps) {
         return refuse(foreign.reason);
       }
       const target = foreign.state === 'ok' ? foreign.target : null;
+      if (reverify && target) {
+        return refuse(`${AUTO_REVERIFY_CANCELLED} · foreign_pr`);
+      }
       const pinned = prNumberFor(target, ref);
       if (!pinned.ok) {
         return refuse(pinned.reason);
@@ -4185,7 +4332,7 @@ export function createPrActions(deps) {
             bead_id,
             pinned.number,
             undefined,
-            manualVerifyRetry(q, bead_id)
+            verifyRetry(q, bead_id)
           );
       if ('error' in first) {
         return {
@@ -4227,6 +4374,9 @@ export function createPrActions(deps) {
       // whole of the [정리] button: the poller never starts its cleanup, but it
       // may resume a nonterminal attempt this click already authorized.
       if (first.pr.state === 'MERGED') {
+        if (reverify) {
+          deps.store.recordAutoReverifyMerge(workspace, bead_id);
+        }
         if (discardActive(deps.store.snapshot(workspace), bead_id)) {
           return refuse('discard_in_progress');
         }
@@ -4326,7 +4476,8 @@ export function createPrActions(deps) {
           base_sha: first.base_sha,
           repo_operations: first.repo_operations === true,
           verify_operation_id: first.verify_operation_id || null,
-          target: first.target || null
+          target: first.target || null,
+          reverify_authority_id: reverify?.id
         }
       );
     } finally {
@@ -4446,7 +4597,7 @@ export function createPrActions(deps) {
    * @param {string} head_sha
    * @param {'merged'|'updated_and_merged'} action
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null }} [refs]
-   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, target?: import('./foreign-target.js').BoundForeignTarget|null }} [verification]
+   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, reverify_authority_id?: string, target?: import('./foreign-target.js').BoundForeignTarget|null }} [verification]
    * - `target` is a pinned foreign PR's bound checkout: the merge goes through
    * `gh pr merge --repo <pinned slug>` and the candidate freshness re-check
    * re-fetches `foreign_base` there (UI-k467 §3.4).
@@ -4479,6 +4630,14 @@ export function createPrActions(deps) {
       if (stale) {
         return stale;
       }
+    }
+    if (
+      verification.reverify_authority_id &&
+      !reverifyStillActive(bead_id, verification.reverify_authority_id)
+    ) {
+      return refuse(
+        `${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled_or_authority_changed`
+      );
     }
     if (deps.store.snapshot(workspace).completion_intents?.[bead_id]) {
       const recorded = deps.store.recordCompletionMergeHead(workspace, {
@@ -4545,6 +4704,10 @@ export function createPrActions(deps) {
         reason: 'merge_pending',
         head_sha
       };
+    }
+
+    if (verification.reverify_authority_id) {
+      deps.store.recordAutoReverifyMerge(workspace, bead_id);
     }
 
     if (
@@ -5706,6 +5869,7 @@ export function createPrActions(deps) {
     legacySessionSeed,
     sameRepositoryPr,
     readVerifyRepairPr,
+    enqueueAutoReverify,
     startCompletionBaseVerify,
     awaitCompletionBaseVerify
   };

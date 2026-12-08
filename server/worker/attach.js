@@ -1558,11 +1558,18 @@ export function createWorkerAttachment(workspace_root, options = {}) {
           : Promise.resolve({ ok: false, reason: 'no_attachment' }),
       retryDiscard: (_ws, operation_id) =>
         discardCoordinator.retry(operation_id),
-      enqueueMerge: (ws, bead_id) =>
-        enqueueWorkerManualMerge(ws, {
-          bead_id,
-          expected_revision: runtime.queueStore.snapshot(ws).revision
-        }),
+      enqueueMerge: async (ws, bead_id, reverify) => {
+        if (!reverify) {
+          return enqueueWorkerManualMerge(ws, {
+            bead_id,
+            expected_revision: runtime.queueStore.snapshot(ws).revision
+          });
+        }
+        if (!prActions) {
+          return { ok: false, reason: 'no_attachment' };
+        }
+        return prActions.enqueueAutoReverify(bead_id, reverify);
+      },
       // A repo-operation conversation's `인계` (UI-jbl1 §3.3): the SAME entry
       // as the `[배포 실행]` re-click, which reads the declaration at the
       // fetched base tip.

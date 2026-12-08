@@ -5513,6 +5513,43 @@ describe('worker/merge-queue — GitHub connection wait (UI-aui8 §3.3–§3.6)'
     });
   }
 
+  test('hands an auto reverify back to its hold when automatic merge is off', async () => {
+    const real = seedCompletionRoot([]);
+    const snapshot = structuredClone(real.snapshot(WS));
+    snapshot.auto_merge = false;
+    const row = snapshot.merge_queue.find(
+      (entry) => entry.bead_id === 'UI-root'
+    );
+    if (row?.authority) {
+      row.authority.source = 'auto_reverify';
+    } else if (row) {
+      row.authority = {
+        source: 'auto_reverify',
+        id: 'auto-1',
+        granted_at: 10,
+        requested_head_sha: HEAD,
+        target_base: 'main'
+      };
+    }
+    const store = { ...real, snapshot: () => snapshot };
+    const merge = vi.fn();
+    const onCompletionResult = vi.fn();
+    const mq = driver(store, { merge, onCompletionResult });
+
+    await mq.kick();
+
+    expect(merge).not.toHaveBeenCalled();
+    expect(onCompletionResult).toHaveBeenCalledExactlyOnceWith(
+      'UI-root',
+      'UI-root',
+      {
+        ok: false,
+        action: 'refused',
+        reason: '자동 재검증 취소 · auto_merge_disabled'
+      }
+    );
+  });
+
   test('puts a completion root on the head-unreadable hold when its merge turn never read the head', async () => {
     const store = seedCompletionRoot([]);
     const onCompletionResult = vi.fn();

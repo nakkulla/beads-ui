@@ -715,6 +715,7 @@
  * @property {boolean} [handback_allowed] - A takeover conversation with no
  * handoff may go back to the Worker: the last observed Bead status was
  * `open` (UI-3713 §3.3). Absent reads as false; only `true` is kept.
+ * @property {ReverifyBasis} [reverify]
  * @property {{ pr_url: string|null, head_sha: string }} [verify_hold] - The
  * hold a verify-failure conversation opened for (UI-nqbx §4.2); a
  * `수정 대기` line is judged against it. Absent for every other conversation.
@@ -1189,7 +1190,9 @@
 /**
  * @typedef {Object} MergeAuthority
  * @property {string} id
- * @property {'manual'|'automatic'} source
+ * @property {'manual'|'automatic'|'auto_reverify'} source
+ * @property {ReverifyBasis} [reverify]
+ * @property {string} [reverify_base_sha]
  * @property {number} granted_at
  * @property {number} [clicked_at] - When the `[머지]` click that last asked for
  * this authority ARRIVED, before its identity probe ran (UI-6i6ws). A failed
@@ -1446,6 +1449,8 @@
  * second one; absent until the first launch.
  * @property {CompletionFollowupWait} [followup_wait] - The red-base wait of the
  * current head; absent outside it.
+ * @property {ReverifyUse[]} [reverify_uses]
+ * @property {ReverifyResult[]} [reverify_results]
  * @property {CompletionFollowupWaitPair[]} [followup_waits] -
  * The (PR, head) pairs that already entered a red-base wait (contract
  * `once_per: [pr, head_sha]`). Kept apart from `followup_wait`, which a hold or
@@ -1567,6 +1572,133 @@ import {
   normalizeUsageLegs,
   readAttemptUsageReceipts
 } from './usage-receipts.js';
+
+/**
+ * @typedef {{ pr_url: string, head_sha: string }} ReverifyPair
+ * @typedef {ReverifyPair & { operation_id: string, script_path: string, script_blob_sha: string, comparisons: string[] }} ReverifyBasis
+ * @typedef {ReverifyPair & { used_at: number, line: string }} ReverifyUse
+ * @typedef {ReverifyPair & { outcome: 'held'|'cancelled'|'merged', at: number }} ReverifyResult
+ */
+
+export const AUTO_REVERIFY = 'auto_reverify';
+export const AUTO_REVERIFY_CANCELLED = '자동 재검증 취소';
+
+/**
+ * @param {{ pr_url: string|null, head_sha: string|null }} left
+ * @param {ReverifyPair} right
+ */
+export function sameReverifyPair(left, right) {
+  return left.pr_url === right.pr_url && left.head_sha === right.head_sha;
+}
+
+/**
+ * @param {CompletionIntent|undefined} intent
+ * @param {ReverifyBasis} basis
+ */
+export function reverifyHoldMatches(intent, basis) {
+  return (
+    intent?.phase === 'holding' &&
+    intent.subject.role === 'root' &&
+    sameReverifyPair(intent.subject, basis) &&
+    intent.hold?.head_sha === basis.head_sha &&
+    intent.hold.cause === 'verify_failure' &&
+    intent.hold.operation_id === basis.operation_id
+  );
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ */
+export function reverifyAuthority(queue, bead_id) {
+  const authority = queue.merge_queue.find(
+    (entry) => entry.bead_id === bead_id
+  )?.authority;
+  return authority?.source === AUTO_REVERIFY && authority.reverify
+    ? { ...authority, reverify: authority.reverify }
+    : null;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ReverifyBasis|null}
+ */
+function normalizeReverifyBasis(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.pr_url !== 'string' ||
+    !value.pr_url ||
+    !isSha(value.head_sha) ||
+    !isSha(value.script_blob_sha) ||
+    typeof value.script_path !== 'string' ||
+    !value.script_path ||
+    typeof value.operation_id !== 'string' ||
+    !value.operation_id ||
+    !Array.isArray(value.comparisons) ||
+    !value.comparisons.length ||
+    !value.comparisons.every((id) => typeof id === 'string' && id.length > 0)
+  ) {
+    return null;
+  }
+  return {
+    pr_url: value.pr_url,
+    head_sha: value.head_sha.toLowerCase(),
+    operation_id: value.operation_id,
+    script_path: value.script_path,
+    script_blob_sha: value.script_blob_sha.toLowerCase(),
+    comparisons: value.comparisons.slice(0, 10)
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ReverifyPair|null}
+ */
+function normalizeReverifyPair(value) {
+  return isRecord(value) &&
+    typeof value.pr_url === 'string' &&
+    value.pr_url &&
+    isSha(value.head_sha)
+    ? { pr_url: value.pr_url, head_sha: value.head_sha.toLowerCase() }
+    : null;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ReverifyUse[]}
+ */
+function normalizeReverifyUses(value) {
+  return Array.isArray(value)
+    ? value.flatMap((item) => {
+        const pair = normalizeReverifyPair(item);
+        const at = finiteOrNull(item?.used_at);
+        return pair && at !== null && typeof item.line === 'string'
+          ? [{ ...pair, used_at: at, line: item.line }]
+          : [];
+      })
+    : [];
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ReverifyResult[]}
+ */
+function normalizeReverifyResults(value) {
+  return Array.isArray(value)
+    ? value.flatMap((item) => {
+        const pair = normalizeReverifyPair(item);
+        const at = finiteOrNull(item?.at);
+        const outcome = item?.outcome;
+        return pair &&
+          at !== null &&
+          (outcome === 'held' ||
+            outcome === 'cancelled' ||
+            outcome === 'merged')
+          ? [{ ...pair, at, outcome }]
+          : [];
+      })
+    : [];
+}
 
 const log = debug('worker:queue-store');
 
@@ -2136,6 +2268,8 @@ function normalizeCompletionIntent(root_bead_id, value) {
     hold: normalizeCompletionHold(value.hold),
     ...(hold_launches.length > 0 ? { hold_launches } : {}),
     ...(followup_wait ? { followup_wait } : {}),
+    reverify_uses: normalizeReverifyUses(value.reverify_uses),
+    reverify_results: normalizeReverifyResults(value.reverify_results),
     ...(followup_waits.length > 0 ? { followup_waits } : {}),
     ...(hold_exit_notices.length > 0 ? { hold_exit_notices } : {}),
     ...(hold_return ? { hold_return } : {}),
@@ -3550,7 +3684,9 @@ function normalizeMergeAuthority(value) {
     !isRecord(value) ||
     typeof value.id !== 'string' ||
     value.id.length === 0 ||
-    (value.source !== 'manual' && value.source !== 'automatic') ||
+    (value.source !== 'manual' &&
+      value.source !== 'automatic' &&
+      value.source !== AUTO_REVERIFY) ||
     typeof value.granted_at !== 'number' ||
     !Number.isFinite(value.granted_at) ||
     typeof value.requested_head_sha !== 'string' ||
@@ -3568,6 +3704,16 @@ function normalizeMergeAuthority(value) {
     requested_head_sha: value.requested_head_sha.toLowerCase(),
     target_base: value.target_base
   };
+  if (authority.source === AUTO_REVERIFY) {
+    const basis = normalizeReverifyBasis(value.reverify);
+    if (!basis || basis.head_sha !== authority.requested_head_sha) {
+      return null;
+    }
+    authority.reverify = basis;
+    if (isSha(value.reverify_base_sha)) {
+      authority.reverify_base_sha = value.reverify_base_sha.toLowerCase();
+    }
+  }
   // Only the one defined provenance survives, and only by being SET: an
   // unknown or missing `via` leaves the key absent rather than writing
   // `null`, so a legacy authority round-trips byte-identical.
@@ -3797,6 +3943,13 @@ function normalizeMergeQueue(arr) {
       raw.continuation_action
     );
     const authority = normalizeMergeAuthority(raw.authority);
+    if (
+      isRecord(raw.authority) &&
+      raw.authority.source === AUTO_REVERIFY &&
+      !authority
+    ) {
+      continue;
+    }
     // A legacy `head_review` journal is read for its migration verdict only
     // (UI-d7fy §3.4/§3.8) and never round-trips.
     const hold =
@@ -4404,6 +4557,7 @@ function normalizeConversation(raw) {
         }
       : null;
   const opened_failure = normalizeOpenedFailure(raw.opened_failure);
+  const reverify = normalizeReverifyBasis(raw.reverify);
   return {
     stop: raw.stop,
     ...(raw.early_diagnosis === true ? { early_diagnosis: true } : {}),
@@ -4433,6 +4587,7 @@ function normalizeConversation(raw) {
     handoff,
     takeover_notified_at: finiteOrNull(raw.takeover_notified_at),
     ...(raw.handback_allowed === true ? { handback_allowed: true } : {}),
+    ...(reverify ? { reverify } : {}),
     ...(isRecord(raw.verify_hold) &&
     typeof raw.verify_hold.head_sha === 'string' &&
     raw.verify_hold.head_sha.length > 0
@@ -9798,6 +9953,137 @@ export function createQueueStore(options = {}) {
         next.interactive_sessions[key] = record;
         next.auto_proceed_used ||= {};
         next.auto_proceed_used[fingerprint] = normalized_use;
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} key
+     * @param {{ pane_id: string|null, launched_at: number }} expected
+     * @param {ConversationState} conversation
+     * @param {number} at
+     * @param {string} line
+     */
+    reserveAutoReverify(workspace, key, expected, conversation, at, line) {
+      return applyUnconditional(workspace, (next) => {
+        const current = next.interactive_sessions[key];
+        const basis = current?.conversation?.reverify;
+        const intent = current && next.completion_intents[current.bead_id];
+        if (
+          !current ||
+          !basis ||
+          !intent ||
+          current.pane_id !== expected.pane_id ||
+          current.launched_at !== expected.launched_at ||
+          current.conversation?.handoff ||
+          !reverifyHoldMatches(intent, basis) ||
+          intent.reverify_uses?.some((use) => sameReverifyPair(use, basis))
+        ) {
+          return false;
+        }
+        const record = normalizeInteractiveSessions({
+          record: { ...current, conversation }
+        })[key];
+        if (!record?.conversation?.handoff) {
+          return false;
+        }
+        next.interactive_sessions[key] = record;
+        intent.reverify_uses = [
+          ...(intent.reverify_uses || []),
+          { pr_url: basis.pr_url, head_sha: basis.head_sha, used_at: at, line }
+        ];
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {ReverifyBasis} basis
+     * @param {string} target_base
+     */
+    enqueueAutoReverify(workspace, bead_id, basis, target_base) {
+      return applyUnconditional(workspace, (next) => {
+        const intent = next.completion_intents[bead_id];
+        const use = intent?.reverify_uses?.find((item) =>
+          sameReverifyPair(item, basis)
+        );
+        if (
+          !intent ||
+          !use ||
+          !reverifyHoldMatches(intent, basis) ||
+          !enqueueMember(next, bead_id, intent.session_pr === true) ||
+          next.merge_queue.some((entry) => entry.bead_id === bead_id) ||
+          intent.reverify_results?.some((item) => sameReverifyPair(item, basis))
+        ) {
+          return false;
+        }
+        return insertRunnableMergeEntry(next, {
+          bead_id,
+          resolution_rounds: 0,
+          rebase_rounds: 0,
+          resolution: null,
+          authority: {
+            id: randomUUID(),
+            source: AUTO_REVERIFY,
+            granted_at: use.used_at,
+            requested_head_sha: basis.head_sha,
+            target_base,
+            reverify: basis
+          }
+        });
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} authority_id
+     * @param {string} base_sha
+     */
+    pinAutoReverifyBase(workspace, bead_id, authority_id, base_sha) {
+      return applyUnconditional(workspace, (next) => {
+        const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
+        const authority = entry?.authority;
+        if (
+          !next.auto_merge ||
+          authority?.source !== AUTO_REVERIFY ||
+          authority.id !== authority_id ||
+          authority.reverify_base_sha ||
+          !isSha(base_sha)
+        ) {
+          return false;
+        }
+        authority.reverify_base_sha = base_sha.toLowerCase();
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     */
+    recordAutoReverifyMerge(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        const basis = reverifyAuthority(next, bead_id)?.reverify;
+        const intent = next.completion_intents[bead_id];
+        if (
+          !basis ||
+          !intent ||
+          intent.reverify_results?.some((item) => sameReverifyPair(item, basis))
+        ) {
+          return false;
+        }
+        intent.reverify_results = [
+          ...(intent.reverify_results || []),
+          {
+            pr_url: basis.pr_url,
+            head_sha: basis.head_sha,
+            outcome: 'merged',
+            at: now()
+          }
+        ];
         return true;
       });
     },
@@ -16679,12 +16965,13 @@ export function createQueueStore(options = {}) {
      * Release the queue position while preserving a per-head hold claim.
      *
      * @param {string} workspace
-     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string }} input
-     * @returns {QueueOpResult}
+     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string, reverify_cancelled?: boolean }} input
+     * @returns {QueueOpResult & { reverified?: boolean }}
      */
     holdCompletionIntent(workspace, input) {
       const { root_bead_id, hold } = input;
       let noticed = false;
+      let reverified = false;
       const result = applyUnconditional(workspace, (next) => {
         const intent = next.completion_intents[root_bead_id];
         const normalized = normalizeCompletionHold(hold);
@@ -16719,6 +17006,34 @@ export function createQueueStore(options = {}) {
         intent.hold = normalized;
         // A wait entered from a hold announces its return to the hold once per
         // (PR, head), apart from the hold entry itself (UI-nqbx §4.3).
+        const basis = reverifyAuthority(next, root_bead_id)?.reverify;
+        if (
+          basis &&
+          sameReverifyPair(
+            { pr_url: intent.subject.pr_url, head_sha: normalized.head_sha },
+            basis
+          ) &&
+          !intent.reverify_results?.some((item) =>
+            sameReverifyPair(item, basis)
+          )
+        ) {
+          intent.reverify_results = [
+            ...(intent.reverify_results || []),
+            {
+              pr_url: basis.pr_url,
+              head_sha: basis.head_sha,
+              outcome: input.reverify_cancelled ? 'cancelled' : 'held',
+              at: normalized.at
+            }
+          ];
+          intent.hold_return = {
+            pr_url: basis.pr_url,
+            head_sha: basis.head_sha,
+            requested_at: normalized.at
+          };
+          noticed = true;
+          reverified = true;
+        }
         const wait = intent.followup_wait;
         const pr_url = intent.subject.pr_url;
         const notices = intent.hold_exit_notices || [];
@@ -16762,7 +17077,9 @@ export function createQueueStore(options = {}) {
         );
         return true;
       });
-      return result.ok ? { ...result, noticed } : result;
+      return result.ok
+        ? { ...result, noticed, ...(reverified ? { reverified } : {}) }
+        : result;
     },
 
     /**
@@ -17596,7 +17913,8 @@ export function createQueueStore(options = {}) {
             (e) =>
               e.bead_id === (keep || null) ||
               e.resolution !== null ||
-              e.authority?.source === 'manual'
+              e.authority?.source === 'manual' ||
+              e.authority?.source === AUTO_REVERIFY
           );
         }
         return true;

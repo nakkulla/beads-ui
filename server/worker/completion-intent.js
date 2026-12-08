@@ -41,9 +41,11 @@ import {
   writeGithubHold
 } from './merge-queue.js';
 import {
+  AUTO_REVERIFY_CANCELLED,
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
-  completionHoldReturnState
+  completionHoldReturnState,
+  reverifyAuthority
 } from './queue-store.js';
 import { RECEIPT_HOLD_RESOLUTION } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
@@ -543,18 +545,15 @@ function retriedScriptFailureIn(operation, repo_id) {
 }
 
 /**
- * The queue-only conditions under which a held root may join the red-base
- * wait through a linked follow-up (UI-nqbx §4.1 대상 조건): a verify-failure
- * hold of the current head on a base it can name, a (PR, head) pair not yet
- * spent, the hold's own operation a retried `script_failed` of this
- * workspace, and `auto_merge` on. Null when any fails.
+ * The current head is held on this workspace's retried `script_failed`
+ * verify while automatic merge is enabled.
  *
  * @param {any} queue
  * @param {string} root_bead_id
  * @param {string} repo_id - The workspace's own repo id.
  * @returns {{ intent: any, hold: any, operation: any }|null}
  */
-export function holdWaitTarget(queue, root_bead_id, repo_id) {
+export function heldVerifyFailure(queue, root_bead_id, repo_id) {
   const intent = queue?.completion_intents?.[root_bead_id];
   const hold = intent?.hold;
   if (
@@ -565,24 +564,35 @@ export function holdWaitTarget(queue, root_bead_id, repo_id) {
     hold.cause !== 'verify_failure' ||
     typeof hold.head_sha !== 'string' ||
     hold.head_sha !== intent.subject?.head_sha ||
-    typeof hold.base_sha !== 'string' ||
-    !/^[0-9a-f]{40,64}$/i.test(hold.base_sha) ||
     typeof hold.operation_id !== 'string'
-  ) {
-    return null;
-  }
-  const pr_url = intent.subject.pr_url ?? null;
-  if (
-    (intent.followup_waits || []).some(
-      (/** @type {any} */ item) =>
-        item.pr_url === pr_url && item.head_sha === hold.head_sha
-    )
   ) {
     return null;
   }
   const operation = queue.repo_operations?.[hold.operation_id];
   return retriedScriptFailureIn(operation, repo_id)
     ? { intent, hold, operation }
+    : null;
+}
+
+/**
+ * @param {any} queue
+ * @param {string} root_bead_id
+ * @param {string} repo_id
+ */
+export function holdWaitTarget(queue, root_bead_id, repo_id) {
+  const target = heldVerifyFailure(queue, root_bead_id, repo_id);
+  if (!target) {
+    return null;
+  }
+  const { intent, hold } = target;
+  const pr_url = intent.subject.pr_url ?? null;
+  return typeof hold.base_sha === 'string' &&
+    /^[0-9a-f]{40,64}$/i.test(hold.base_sha) &&
+    !(intent.followup_waits || []).some(
+      (/** @type {any} */ item) =>
+        item.pr_url === pr_url && item.head_sha === hold.head_sha
+    )
+    ? target
     : null;
 }
 
@@ -637,7 +647,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'pause'|'needs_human'|'complete'|'github_wait', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'complete'|'github_wait', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -992,6 +1002,42 @@ export function createCompletionIntentCoordinator(deps) {
         if (queue.verify_repairs?.[intent?.subject?.pr_url]?.reservation) {
           continue;
         }
+        if (reverifyAuthority(queue, root_bead_id)) {
+          if (!intent.active_op) {
+            await onAction(
+              root_bead_id,
+              {
+                kind: 'cancel_reverify',
+                reason: `${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled`
+              },
+              intent
+            );
+          }
+          continue;
+        }
+        if (
+          intent.phase === 'holding' &&
+          intent.hold_return &&
+          intent.reverify_results?.some(
+            (/** @type {any} */ item) =>
+              item.pr_url === intent.hold_return.pr_url &&
+              item.head_sha === intent.hold_return.head_sha
+          )
+        ) {
+          await onAction(root_bead_id, { kind: 'launch_hold_return' }, intent);
+          continue;
+        }
+        if (
+          intent.phase === 'holding' &&
+          intent.reverify_results?.some(
+            (/** @type {any} */ item) =>
+              item.outcome !== 'merged' &&
+              item.pr_url === intent.subject.pr_url &&
+              item.head_sha === intent.hold?.head_sha
+          )
+        ) {
+          continue;
+        }
         const action = decideCompletionAction({
           auto_merge: false,
           intent,
@@ -1046,6 +1092,24 @@ export function createCompletionIntentCoordinator(deps) {
         intent?.phase === 'waiting_metadata' || intent?.phase === 'retrying'
           ? /** @type {CompletionFact} */ ({ state: 'waiting' })
           : await observe(root_bead_id, intent, queue);
+      if (
+        reverifyAuthority(queue, root_bead_id) &&
+        (fact.state === 'undecidable' ||
+          (fact.state === 'waiting' && !intent.active_op))
+      ) {
+        const reason = ('reason' in fact && fact.reason) || 'verify_not_run';
+        await onAction(
+          root_bead_id,
+          {
+            kind: 'cancel_reverify',
+            reason: reason.startsWith(AUTO_REVERIFY_CANCELLED)
+              ? reason
+              : `${AUTO_REVERIFY_CANCELLED} · ${reason}`
+          },
+          intent
+        );
+        return;
+      }
       const action = decideCompletionAction({
         auto_merge: queue.auto_merge === true,
         intent,
@@ -2787,6 +2851,10 @@ export function createCompletionActionDriver(deps) {
     let fact = factFromGate(gated, intent);
     if (
       gated.ok === true &&
+      !(
+        fact.state === 'verify_hold' &&
+        reverifyAuthority(deps.store.snapshot(deps.workspace), root_bead_id)
+      ) &&
       (intent.subject.head_sha !== gated.subject.head_sha ||
         intent.subject.base_sha !== gated.subject.base_sha ||
         intent.subject.pr_url !== gated.subject.pr_url)
@@ -3077,7 +3145,7 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string }} HoldInput
+   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string, reverify_cancelled?: boolean }} HoldInput
    */
 
   /**
@@ -3121,7 +3189,8 @@ export function createCompletionActionDriver(deps) {
     const written = deps.store.holdCompletionIntent(deps.workspace, {
       root_bead_id,
       hold,
-      repair_attempt_id
+      repair_attempt_id,
+      reverify_cancelled: input.reverify_cancelled
     });
     if (!written.ok) {
       return;
@@ -3129,7 +3198,13 @@ export function createCompletionActionDriver(deps) {
     followup_pass_checked.delete(root_bead_id);
     notify();
     if (written.noticed === true) {
-      announceHoldExit(root_bead_id, current, queue, hold);
+      announceHoldExit(
+        root_bead_id,
+        current,
+        queue,
+        hold,
+        written.reverified === true
+      );
       return;
     }
     if (!first_hold) {
@@ -3172,6 +3247,18 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
+   * @param {string} root_bead_id
+   * @param {string} reason
+   */
+  function cancelReverify(root_bead_id, reason) {
+    const queue = deps.store.snapshot(deps.workspace);
+    const hold = queue.completion_intents[root_bead_id]?.hold;
+    if (hold && reverifyAuthority(queue, root_bead_id)) {
+      writeHold(root_bead_id, { ...hold, reason, reverify_cancelled: true });
+    }
+  }
+
+  /**
    * Announce that a wait entered from a hold went back to the hold (UI-nqbx
    * §4.3): the hold-entry bundle — timeline, comment, push — once per (PR,
    * head), claimed by the hold write itself, then the return conversation the
@@ -3181,13 +3268,16 @@ export function createCompletionActionDriver(deps) {
    * @param {any} current - The intent before the hold write.
    * @param {any} queue
    * @param {any} hold
+   * @param {boolean} reverified
    */
-  function announceHoldExit(root_bead_id, current, queue, hold) {
+  function announceHoldExit(root_bead_id, current, queue, hold, reverified) {
     recordTimeline(
       root_bead_id,
       'merge_step',
-      `hold-exit:${current.subject.pr_url ?? '-'}:${hold.head_sha}`,
-      `머지 보류 — 검증 실패 · ${hold.reason}`
+      `${reverified ? 'reverify-exit' : 'hold-exit'}:${current.subject.pr_url ?? '-'}:${hold.head_sha}`,
+      hold.reason.startsWith(AUTO_REVERIFY_CANCELLED)
+        ? hold.reason
+        : `머지 보류 — 검증 실패 · ${hold.reason}`
     );
     postCompletionComment(
       root_bead_id,
@@ -4163,6 +4253,10 @@ export function createCompletionActionDriver(deps) {
    * @param {any} intent
    */
   async function onAction(root_bead_id, action, intent) {
+    if (action.kind === 'cancel_reverify') {
+      cancelReverify(root_bead_id, action.reason ?? AUTO_REVERIFY_CANCELLED);
+      return;
+    }
     const fact = action.fact || facts.get(root_bead_id) || { state: 'waiting' };
     if (action.kind === 'github_wait') {
       holdRootOnGithub(root_bead_id, fact, intent?.subject?.head_sha);
@@ -4594,6 +4688,40 @@ export function createCompletionActionDriver(deps) {
       }
       queue = consumed.queue;
       intent = queue.completion_intents[root_bead_id];
+    }
+    if (reverifyAuthority(queue, root_bead_id)) {
+      if (merged) {
+        deps.store.recordAutoReverifyMerge(deps.workspace, root_bead_id);
+      } else if (result?.action === 'verify_blocked') {
+        const gated = await deps.prActions.completionGate(
+          subject_bead_id,
+          'root'
+        );
+        const fact = factFromGate(gated, intent);
+        if (fact.state === 'verify_hold') {
+          await onAction(root_bead_id, { kind: 'hold', fact }, intent);
+        } else if (fact.state === 'github_wait') {
+          await onAction(root_bead_id, { kind: 'github_wait', fact }, intent);
+        } else {
+          const reason = gated?.reason ?? result.reason ?? 'verify_not_run';
+          cancelReverify(
+            root_bead_id,
+            reason.startsWith(AUTO_REVERIFY_CANCELLED)
+              ? reason
+              : `${AUTO_REVERIFY_CANCELLED} · ${reason}`
+          );
+        }
+        return;
+      } else {
+        const reason = result?.reason || 'merge_refused';
+        cancelReverify(
+          root_bead_id,
+          reason.startsWith(AUTO_REVERIFY_CANCELLED)
+            ? reason
+            : `${AUTO_REVERIFY_CANCELLED} · ${reason}`
+        );
+        return;
+      }
     }
     if (moved_streak >= MOVED_CANDIDATE_LIMIT) {
       terminalize(

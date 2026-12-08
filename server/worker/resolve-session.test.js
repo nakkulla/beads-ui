@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   afterEach,
   beforeEach,
@@ -2854,6 +2855,136 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       await auto.launchForBead({ workspace: REPO, repo: REPO, bead_id: BEAD });
       return /** @type {any} */ (resolve.mock.calls[0])[0];
     }
+
+    function reverifyQueue() {
+      const queue = heldQueue();
+      Object.assign(queue.repo_operations['verify-one'], {
+        script_path: 'repo-ops/script/verify',
+        script_blob_sha: 'c'.repeat(40)
+      });
+      Object.assign(queue.repo_operations, {
+        comparison: comparisonRecord(30)
+      });
+      return queue;
+    }
+
+    /** @param {number} finished_at */
+    function comparisonRecord(finished_at) {
+      return {
+        kind: 'verify',
+        repo_id: REPO,
+        state: 'failed',
+        failure: { code: 'script_failed' },
+        subjects: [{ bead_id: 'UI-other' }],
+        verify_head_shas: ['d'.repeat(40)],
+        finished_at,
+        log_path: fileURLToPath(import.meta.url)
+      };
+    }
+
+    test.each([
+      [
+        'automatic merge is off',
+        (/** @type {any} */ q) => {
+          q.auto_merge = false;
+        }
+      ],
+      [
+        'the head moved',
+        (/** @type {any} */ q) => {
+          q.completion_intents[BEAD].subject.head_sha = 'd'.repeat(40);
+        }
+      ],
+      [
+        'the retry is unspent',
+        (/** @type {any} */ q) => {
+          q.repo_operations['verify-one'].retry.outcome = 'pending';
+        }
+      ],
+      [
+        'the allowance is spent',
+        (/** @type {any} */ q) => {
+          q.completion_intents[BEAD].reverify_uses = [
+            { pr_url: PR_URL, head_sha: HEAD }
+          ];
+        }
+      ],
+      [
+        'the comparison log disappeared',
+        (/** @type {any} */ q) => {
+          q.repo_operations.comparison.log_path += '.absent';
+        }
+      ]
+    ])('omits the reverify marker when %s', async (_label, change) => {
+      const queue = reverifyQueue();
+      const original = await openedFailure(queue);
+      expect(failureSituation(original.failure)).toContain(
+        '재검증 가능: same_head_reverify'
+      );
+      expect(failureSituation(original.failure)).toContain(
+        `대조 기록: comparison ${fileURLToPath(import.meta.url)}`
+      );
+      change(queue);
+
+      const updated = await openedFailure(queue);
+
+      expect(failureSituation(updated.failure)).not.toContain(
+        'same_head_reverify'
+      );
+    });
+
+    test('lists the ten newest comparisons on unrelated Beads and heads', async () => {
+      const queue = reverifyQueue();
+      const records = Object.fromEntries(
+        Array.from({ length: 11 }, (_, index) => [
+          `older-${index}`,
+          comparisonRecord(index)
+        ])
+      );
+      Object.assign(queue.repo_operations, records, {
+        same_bead: { ...comparisonRecord(50), subjects: [{ bead_id: BEAD }] },
+        same_head: { ...comparisonRecord(49), verify_head_shas: [HEAD] },
+        absorbed: {
+          ...comparisonRecord(48),
+          state: 'succeeded',
+          failure: null,
+          retry: { absorbed: { first_failure: { code: 'script_failed' } } }
+        }
+      });
+
+      const input = await openedFailure(queue);
+
+      expect(input.failure.reverify.comparisons).toEqual([
+        'absorbed',
+        'comparison',
+        'older-10',
+        'older-9',
+        'older-8',
+        'older-7',
+        'older-6',
+        'older-5',
+        'older-4',
+        'older-3'
+      ]);
+    });
+
+    test('marks the next held conversation as exhausted after a cancelled reverify', async () => {
+      const queue = reverifyQueue();
+      Object.assign(queue.completion_intents[BEAD], {
+        reverify_results: [
+          { pr_url: PR_URL, head_sha: HEAD, outcome: 'cancelled' }
+        ]
+      });
+
+      const input = await openedFailure(queue);
+
+      expect(failureSituation(input.failure)).toContain(
+        '자동 진행: 소진 — 같은 실패 재발'
+      );
+      expect(failureSituation(input.failure)).not.toContain(
+        'same_head_reverify'
+      );
+    });
 
     test('marks the entry situation when the hold meets the wait target', async () => {
       const input = await openedFailure(heldQueue());

@@ -787,6 +787,81 @@ describe('verify-failure hold conversation (UI-gske §3.5)', () => {
     ]);
   });
 
+  test.each(['held', 'cancelled'])(
+    'announces the auto reverify %s outcome once',
+    async (outcome) => {
+      const conversation = makeConversation();
+      const harness = holdHarness({ failureConversation: conversation });
+      const { store, driver, hold, comment, append } = harness;
+      await driveOnce(store, driver);
+      await settleLaunches();
+      const row = store.snapshot(DRIVER_WS).completion_intents['UI-root'];
+      const basis = {
+        pr_url: row.subject.pr_url ?? '',
+        head_sha: row.subject.head_sha ?? '',
+        operation_id: 'verify-one',
+        script_path: 'repo-ops/script/verify',
+        script_blob_sha: 'c'.repeat(40),
+        comparisons: ['compare-one']
+      };
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-reverify-'));
+      tmp_dirs.push(dir);
+      const file = path.join(dir, 'queue.json');
+      const queue = structuredClone(store.snapshot(DRIVER_WS));
+      queue.completion_intents['UI-root'].reverify_uses = [
+        {
+          pr_url: basis.pr_url,
+          head_sha: basis.head_sha,
+          used_at: 90,
+          line: '자동 진행'
+        }
+      ];
+      fs.writeFileSync(file, JSON.stringify(queue));
+      const restarted = createQueueStore({ filePathFor: () => file });
+      expect(
+        restarted.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main').ok
+      ).toBe(true);
+      const next = actionDriver(restarted, {
+        prActions: { completionGate: async () => holdGate() },
+        bd: { comment },
+        notify: { hold },
+        timeline: { append },
+        failureConversation: conversation,
+        now: () => 200
+      });
+
+      if (outcome === 'held') {
+        await driveOnce(restarted, next);
+      } else {
+        await next.onMergeResult('UI-root', 'UI-root', {
+          ok: false,
+          action: 'refused',
+          reason: '자동 재검증 취소 · verify_declaration_changed'
+        });
+      }
+      await next.commentsIdle();
+      await settleLaunches();
+      await driveOnce(restarted, next);
+      await settleLaunches();
+
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(comment).toHaveBeenCalledTimes(2);
+      expect(conversation.launchForBead).toHaveBeenCalledTimes(2);
+      expect(
+        restarted.snapshot(DRIVER_WS).completion_intents['UI-root']
+          .reverify_results
+      ).toMatchObject([{ outcome }]);
+      expect(append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          summary:
+            outcome === 'held'
+              ? expect.stringContaining('머지 보류')
+              : '자동 재검증 취소 · verify_declaration_changed'
+        })
+      );
+    }
+  );
+
   test('opens nothing when the same head is held again', async () => {
     const conversation = makeConversation();
     const { store, driver } = holdHarness({

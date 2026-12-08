@@ -4665,6 +4665,8 @@ describe('worker/queue-store', () => {
     const q = createQueueStore().snapshot(WS);
 
     expect(q.completion_intents['UI-root']).toEqual({
+      reverify_uses: [],
+      reverify_results: [],
       target_base: 'main',
       phase: 'gating',
       subject: {
@@ -10399,8 +10401,8 @@ describe('worker/queue-store — merge queue (UI-5v7d §1)', () => {
       /resolution_rounds: 0,\n\s*rebase_rounds: 0,/g
     );
 
-    expect(source.match(/resolution_rounds: 0,/g)).toHaveLength(8);
-    expect(created).toHaveLength(8);
+    expect(source.match(/resolution_rounds: 0,/g)).toHaveLength(9);
+    expect(created).toHaveLength(9);
   });
 });
 
@@ -19851,6 +19853,86 @@ describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
       patch: { stage: 'waiting', base_op_id: 'base-op', deadline_at: 99 }
     });
   }
+
+  test('reads empty reverify ledgers for a legacy intent', () => {
+    storeWithIntent();
+
+    const restored = createQueueStore().snapshot(WS);
+
+    expect(restored.completion_intents['UI-root']).toMatchObject({
+      reverify_uses: [],
+      reverify_results: []
+    });
+  });
+
+  test('persists a reverify allowance and its cancelled outcome', () => {
+    const store = storeWithIntent();
+    const basis = {
+      pr_url: PR_URL,
+      head_sha: HEAD,
+      operation_id: 'verify-one',
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: 'c'.repeat(40),
+      comparisons: ['compare-one']
+    };
+    store.holdCompletionIntent(WS, { root_bead_id: 'UI-root', hold });
+    store.recordInteractiveSession(WS, {
+      bead_id: 'UI-root',
+      kind: 'resolve',
+      launched_at: 5,
+      pane_id: '%1',
+      provider: 'claude',
+      state: 'live',
+      tmux_session: 'test',
+      tmux_window: 'resolve-root',
+      conversation: { stop: '검증 보류', reverify: basis }
+    });
+    const key = 'UI-root:resolve';
+    const { conversation } = store.snapshot(WS).interactive_sessions[key];
+    if (!conversation) {
+      throw new Error('missing recorded reverify conversation');
+    }
+    const line = '자동 진행';
+    const reserved = store.reserveAutoReverify(
+      WS,
+      key,
+      { pane_id: '%1', launched_at: 5 },
+      {
+        ...conversation,
+        stop: '검증 보류',
+        handoff: {
+          line,
+          source: 'auto_proceed',
+          message_at: 6,
+          reserved_at: 7,
+          target: { kind: 'verify_hold', identity: 'held' },
+          started_at: null
+        }
+      },
+      7,
+      line
+    );
+    expect(reserved.ok).toBe(true);
+    expect(store.enqueueAutoReverify(WS, 'UI-root', basis, 'main').ok).toBe(
+      true
+    );
+    expect(
+      store.holdCompletionIntent(WS, {
+        root_bead_id: 'UI-root',
+        hold: { ...hold, at: 8 },
+        reverify_cancelled: true
+      }).ok
+    ).toBe(true);
+
+    const restored = createQueueStore().snapshot(WS);
+
+    expect(restored.completion_intents['UI-root']).toMatchObject({
+      reverify_uses: [{ pr_url: PR_URL, head_sha: HEAD, used_at: 7, line }],
+      reverify_results: [
+        { pr_url: PR_URL, head_sha: HEAD, outcome: 'cancelled', at: 8 }
+      ]
+    });
+  });
 
   test('persists the wait record through a cold load', () => {
     const store = storeWithIntent();
