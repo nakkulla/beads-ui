@@ -3472,6 +3472,14 @@ summary.repo-ops-log-viewer__attempt-head {
   font-weight: 700;
 }
 
+.worker-mini .worker-step__lb {
+  font-size: var(--fs-small);
+}
+
+.worker-mini .worker-step--todo .worker-step__lb {
+  color: var(--text-muted);
+}
+
 /* ==== 설정: 저장소 작업 선언 (UI-q0uy §4.5) ==== */
 .worker-repo-ops__vd-src {
   color: var(--text-dim);

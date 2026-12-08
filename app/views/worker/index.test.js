@@ -6773,7 +6773,9 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const drawer = openTimeline(mount);
 
     expect(
-      drawer.querySelector('.worker-step--stall')?.textContent?.trim()
+      drawer
+        .querySelector('.worker-step--stall .worker-step__lb')
+        ?.textContent?.trim()
     ).toBe('브랜치 정리');
   });
 
@@ -7276,7 +7278,9 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const drawer = openTimeline(mount);
 
     expect(
-      drawer.querySelector('.worker-step--stall')?.textContent?.trim()
+      drawer
+        .querySelector('.worker-step--stall .worker-step__lb')
+        ?.textContent?.trim()
     ).toBe('머지 후 잡');
   });
 
@@ -7394,16 +7398,14 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(mount.querySelector('.worker-repo-drawer')).not.toBeNull();
   });
 
-  test('names the stopped step on the pr_wait badge', () => {
+  test('names the stopped step on the pr_wait card', () => {
     const { mount } = mountWith(
       mergedWithCleanup({ step: 'branch_cleanup', reason: 'x', at: 1 })
     );
 
     expect(
-      Array.from(mount.querySelectorAll('.worker-mini__badge')).map(
-        (el) => el.textContent
-      )
-    ).toContain('정리 멈춤 · 브랜치 정리');
+      mount.querySelector('.worker-mini__reason-line')?.textContent
+    ).toContain('정리 멈춤 · 4/5 브랜치 정리');
   });
 });
 
@@ -9538,10 +9540,10 @@ describe('merge progress — view (UI-raqh §4)', () => {
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
     expect(row.textContent?.replace(/\s+/g, '')).toContain('배포재시도대기4/6');
-    expect(row.textContent).not.toContain('정리 5단계 중');
+    expect(row.querySelector('[aria-label="정리 단계"]')).toBeNull();
   });
 
-  test('names the failed script on the resume action of an exact verify failure', () => {
+  test('shows the stopped step in place of the overall verify gauge', () => {
     const merge_sha = 'a'.repeat(40);
     const mount = mountRow(null, undefined, {
       gate: { enabled: false, tier: 'merged', gate_badge: '머지됨' },
@@ -9569,10 +9571,47 @@ describe('merge progress — view (UI-raqh §4)', () => {
     const row = /** @type {HTMLElement} */ (
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
-    expect(row.textContent?.replace(/\s+/g, '')).toContain('검증실패3/6');
-    expect(row.querySelector('.merge-step--failed')).not.toBeNull();
-    expect(row.querySelector('.worker-mini__merge')?.textContent?.trim()).toBe(
-      '정리 재시도'
+    expect(row.querySelector('.merge-step')).toBeNull();
+    expect(row.querySelector('[aria-current="step"]')?.textContent).toContain(
+      '저장소 작업'
+    );
+  });
+
+  test('omits the cause when only other merges or Beads have failed operations', () => {
+    const merge_sha = 'a'.repeat(40);
+    const mount = mountRow(null, undefined, {
+      gate: { enabled: false, tier: 'merged', gate_badge: '머지됨' },
+      pr_wait_entry: {
+        bead_id: 'RD-1',
+        added_at: 1,
+        merge_sha,
+        cleanup_cursor: 'repo_operations'
+      },
+      cleanup_failed: {
+        'RD-1': { step: 'repo_operations', reason: 'unknown_test_failure' }
+      },
+      repo_operations: [
+        {
+          operation_id: 'older-merge',
+          kind: 'deploy',
+          state: 'failed',
+          subjects: [{ bead_id: 'RD-1', merged_sha: 'b'.repeat(40) }],
+          failure: { code: 'unknown_test_failure', detail: '이전 머지의 실패' }
+        },
+        {
+          operation_id: 'other-bead',
+          kind: 'deploy',
+          state: 'failed',
+          subjects: [{ bead_id: 'RD-2', merged_sha: merge_sha }],
+          failure: { code: 'unknown_test_failure', detail: '다른 Bead의 실패' }
+        }
+      ]
+    });
+
+    const row = mount.querySelector('.worker-mini[data-bead-id="RD-1"]');
+    expect(row?.textContent).toContain('정리 멈춤 · 2/5 저장소 작업');
+    expect(row?.textContent).not.toMatch(
+      /배포 실패|이전 머지의 실패|다른 Bead의 실패/
     );
   });
 
@@ -9619,6 +9658,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     );
 
     expect(merge.disabled).toBe(false);
+    expect(merge.textContent?.trim()).toBe('정리 재시도');
   });
 
   test('explains the stalled script in the resume action tooltip', () => {

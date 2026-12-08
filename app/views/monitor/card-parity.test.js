@@ -1048,6 +1048,57 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
+    const merge_sha = 'a'.repeat(40);
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      pr_wait: rawQueue().pr_wait.map(
+        (/** @type {Record<string, any>} */ row) =>
+          row.bead_id === 'W-2'
+            ? { ...row, merge_sha, cleanup_cursor: 'repo_operations' }
+            : row
+      ),
+      cleanup_failed: {
+        'W-2': {
+          step: 'repo_operations',
+          reason: 'script_failed',
+          deploy_operation_id: 'deploy-1',
+          at: NOW
+        }
+      },
+      repo_operations: {
+        'deploy-1': {
+          schema: 1,
+          kind: 'deploy',
+          state: 'failed',
+          target_sha: merge_sha,
+          subjects: [{ bead_id: 'W-2', merged_sha: merge_sha }],
+          failure: { code: 'script_failed', detail: '서비스 재시작 시간 초과' }
+        }
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      const card = cardsByBead(mount).get('W-2');
+      expect(card?.textContent).toContain('정리 멈춤 · 2/5 저장소 작업');
+      expect(card?.textContent).toContain(
+        '배포 실패 · 서비스 재시작 시간 초과'
+      );
+      expect(card?.textContent).not.toContain('4/6');
+      expect(
+        Array.from(card?.querySelectorAll('.worker-step') || []).map((step) => [
+          step.querySelector('.worker-step__lb')?.textContent,
+          step.querySelector('.visually-hidden')?.textContent
+        ])
+      ).toEqual([
+        ['base 포함 확인', '완료'],
+        ['저장소 작업', '멈춤'],
+        ['머지 후 잡', '남음'],
+        ['브랜치 정리', '남음'],
+        ['부모 close', '남음']
+      ]);
+    }
+  });
+
   test.each([
     ['runner_stopping', '폐기 중 · 실행 종료 기다리는 중'],
     ['window_closing', '폐기 중 · 세션 창 닫는 중']

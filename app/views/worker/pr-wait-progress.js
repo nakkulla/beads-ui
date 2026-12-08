@@ -42,10 +42,6 @@ function isMergeSha(merge_sha) {
  */
 function isExactOperation(operation, bead_id, merge_sha) {
   if (
-    // kind `job` is deliberately absent: the merge card's positions are fixed
-    // (`MERGE_STEPS`) and a repository may run any number of jobs, so there is
-    // no honest `N/6` for one. Jobs report on the 저장소 작업 timeline instead.
-    !['verify', 'deploy'].includes(operation.kind) ||
     ![...ACTIVE_OPERATION_STATES, ...TERMINAL_OPERATION_STATES].includes(
       operation.state
     ) ||
@@ -61,6 +57,40 @@ function isExactOperation(operation, bead_id, merge_sha) {
       subject.bead_id === bead_id &&
       subject.merged_sha === merge_sha
   );
+}
+
+/**
+ * Find the operation that belongs to this stopped step, including jobs that
+ * have no fixed position in the merge gauge.
+ *
+ * @param {{ bead_id: string, merge_sha?: unknown, repo_operations?: unknown, cleanup_failed: { step: string, reason: string, deploy_operation_id?: string, failure_code?: string, log_path?: string } }} input
+ * @returns {Record<string, any>|null}
+ */
+export function prWaitFailedOperation(input) {
+  const { bead_id, merge_sha, repo_operations, cleanup_failed } = input;
+  if (!isMergeSha(merge_sha) || !Array.isArray(repo_operations)) {
+    return null;
+  }
+  const kinds =
+    cleanup_failed.step === 'repo_operations'
+      ? ['verify', 'deploy']
+      : cleanup_failed.step === 'post_merge_jobs'
+        ? ['job']
+        : [];
+  const operation_id = cleanup_failed.deploy_operation_id;
+  const code = cleanup_failed.failure_code || cleanup_failed.reason;
+  const matches = repo_operations.filter(
+    (operation) =>
+      operation?.state === 'failed' &&
+      kinds.includes(operation.kind) &&
+      isExactOperation(operation, bead_id, /** @type {string} */ (merge_sha)) &&
+      (operation_id
+        ? operation.operation_id === operation_id
+        : cleanup_failed.log_path
+          ? operation.log_path === cleanup_failed.log_path
+          : code && operation.failure?.code === code)
+  );
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -184,6 +214,7 @@ export function prWaitProgress(input) {
             (operation) =>
               operation &&
               typeof operation === 'object' &&
+              ['verify', 'deploy'].includes(operation.kind) &&
               isExactOperation(operation, bead_id, merge_sha)
           )
           .sort(compareOperations)

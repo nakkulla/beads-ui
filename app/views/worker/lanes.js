@@ -53,6 +53,7 @@ import {
 } from './gate-labels.js';
 import { queueGraceMs, routeChipValue } from './lane-model.js';
 import { logPathTemplate } from './log-path.js';
+import { cleanupStepperTemplate } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
 import { waitResolutionLine } from './tile-resolve.js';
@@ -2441,6 +2442,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [revise_title] - Tooltip carrying the findings summary.
  * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean }|null} [merge_step] -
  * The merge's current step, when one is running (UI-raqh §4).
+ * @property {{ step: string, label: string, summary: string }|null} [cleanup_stopped]
  * @property {string} [merge_title] - Tooltip: what the click is based on, or
  * why it is refused.
  * @property {(import('../stepper.js').WorkflowSummary & { route_source?: string, chips?: { route?: string, route_source?: string, exec_receipt?: import('../exec-format.js').ExecReceipt|null }, quick_fix_review?: { state: 'reviewed'|'stale'|'unreviewed'|'unknown', missing: string[], digest: string|null } }) | null} [workflow] - Server-enriched workflow. 실행가능 카드는 stepper와 route
@@ -4792,15 +4794,18 @@ export function miniRow(item, options = {}) {
     item.revise_action
   );
   // 작업 종류 배경은 상태 표현이 없는 행에만 붙는다 (UI-kyky §3.1): 머지 진행·
-  // 외부 세션·ghost 행은 이미 자기 배경·테두리로 상태를 말한다.
+  // 정리 멈춤·외부 세션·ghost 행은 이미 카드에 상태를 표시한다.
   const route_tone = routeCardTone(
     item.workflow,
-    !merging && item.external !== true && item.ghost !== true
+    !merging &&
+      !item.cleanup_stopped &&
+      item.external !== true &&
+      item.ghost !== true
   );
   return html`<div
     class="worker-mini${card ? ' worker-mini--card' : ''}${draggable
       ? ''
-      : ' worker-mini--static'}${item.done
+      : ' worker-mini--static'}${item.done && !item.cleanup_stopped
       ? ' worker-mini--done'
       : ''}${item.ghost ? ' worker-mini--ghost' : ''}${merging
       ? ' worker-mini--merging'
@@ -4857,7 +4862,15 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${wait_lines.body}${interactiveProgressLineTemplate(
+          ${item.cleanup_stopped
+            ? html`<div class="worker-mini__reason-line">
+                <div>${item.cleanup_stopped.label}</div>
+                ${cleanupStepperTemplate(item.cleanup_stopped.step)}
+                ${item.cleanup_stopped.summary
+                  ? html`<div>${item.cleanup_stopped.summary}</div>`
+                  : ''}
+              </div>`
+            : ''}${wait_lines.body}${interactiveProgressLineTemplate(
             item.interactive_sessions
           )}${specAuthoringProgressTemplate(
             item

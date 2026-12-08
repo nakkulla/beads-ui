@@ -13,7 +13,10 @@ import {
   isImplementationAttempt,
   latestImplementationAttempts
 } from '../../utils/active-attempts.js';
-import { FOREIGN_HANDOFF_SENTENCES } from '../../utils/failure-sentences.js';
+import {
+  FOREIGN_HANDOFF_SENTENCES,
+  reportedFailureSummary
+} from '../../utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_FAILURE_PHRASES,
@@ -28,6 +31,7 @@ import {
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { sumAttemptUsage } from '../../utils/token-usage.js';
 import { failureSentence } from './failure-labels.js';
+import { providerClock } from './gate-labels.js';
 import {
   BEAD_ATTRIBUTE_KEYS,
   baseException,
@@ -35,8 +39,17 @@ import {
   resolvesConflict
 } from './lane-model.js';
 import { discardProjection, reviewSessionRowState } from './lanes.js';
-import { cleanupStalledReason, cleanupStepLabel } from './merge-steps.js';
-import { isPrWaitCleanupActive, prWaitProgress } from './pr-wait-progress.js';
+import {
+  MERGE_STEPS,
+  cleanupStalledReason,
+  cleanupStepLabel
+} from './merge-steps.js';
+import {
+  isPrWaitCleanupActive,
+  prWaitFailedOperation,
+  prWaitProgress
+} from './pr-wait-progress.js';
+import { operationLabel } from './repo-ops-timeline.js';
 import { tileResolveFields } from './tile-resolve.js';
 
 /**
@@ -788,10 +801,10 @@ export function prStatusBadge(input) {
     });
   }
   if (input.cleanup_failed) {
-    return badge(
-      input.cleanup_label ? `정리 멈춤 · ${input.cleanup_label}` : '정리 멈춤',
-      { title: input.cleanup_failed.reason || '', alert: true }
-    );
+    return badge('머지됨', {
+      title: input.cleanup_failed.reason || '',
+      alert: true
+    });
   }
   if (input.base_exception) {
     return badge('다른 base 대상', {
@@ -995,7 +1008,7 @@ export function prStatusBadge(input) {
  * @param {string} bead_id
  * @param {string} title
  * @param {Record<string, any>} observations - Snapshot `pr_observations` map.
- * @param {{ step: string, reason: string }|null} cleanup_failed - Durable
+ * @param {{ step: string, reason: string, summary?: string, failure_code?: string, log_path?: string, deploy_operation_id?: string, retryable?: boolean, next_retry_at?: number }|null} cleanup_failed - Durable
  * post-merge cleanup failure for this bead, if any (§6).
  * @param {import('../../utils/token-usage.js').UsageRecord|import('../../utils/token-usage.js').UsageProjection|null} [usage] - Token usage of the
  * bead's last attempt (UI-raqh §1).
@@ -1171,7 +1184,7 @@ function prWaitRow(
   const enabled = !!gate && gate.enabled === true;
   // A merge in flight owns the row: both buttons go quiet until it settles, so
   // a second click cannot land on an action the server would refuse anyway.
-  const merge_step = prWaitProgress({
+  const progress = {
     bead_id,
     merge_sha: progress_input.merge_sha,
     cleanup_cursor: progress_input.cleanup_cursor,
@@ -1179,8 +1192,41 @@ function prWaitRow(
       active && active.merge_progress ? active.merge_progress : null,
     cleanup_failed,
     repo_operations: progress_input.repo_operations
-  });
+  };
+  const merge_step = prWaitProgress(progress);
   const cleanup_active = isPrWaitCleanupActive(merge_step);
+  let cleanup_stopped = null;
+  if (cleanup_failed && merge_step?.active !== true) {
+    const operation = prWaitFailedOperation({ ...progress, cleanup_failed });
+    const label = operation
+      ? MERGE_STEPS.find((step) => step.step === operation.kind)?.label ||
+        operationLabel(operation)
+      : '';
+    const code = cleanup_failed.failure_code || cleanup_failed.reason;
+    const cause =
+      reportedFailureSummary(cleanup_failed.summary, code) ||
+      reportedFailureSummary(
+        operation?.failure?.detail,
+        operation?.failure?.code
+      ) ||
+      failureSentence(code);
+    const retry_clock =
+      cleanup_failed.retryable === true
+        ? providerClock(cleanup_failed.next_retry_at)
+        : '';
+    cleanup_stopped = {
+      step: cleanup_failed.step,
+      label: cleanupStalledReason(cleanup_failed.step),
+      summary: [
+        label && `${label} 실패`,
+        cause,
+        retry_clock && `다음 재시도 ${retry_clock}`
+      ]
+        .filter(Boolean)
+        .join(' · ')
+        .replace(/\s+/g, ' ')
+    };
+  }
   // An already-merged PR whose cleanup stopped: the click re-runs the cleanup
   // from the top. Nothing retries automatically (§6), so this button is the
   // human's way back in once they have fixed whatever stopped it.
@@ -1313,16 +1359,13 @@ function prWaitRow(
     continuation_required,
     queueing,
     foreign_handoff,
-    merge_step,
+    merge_step: cleanup_stopped ? null : merge_step,
     github_hold,
     conflict_badge,
     conflict_live: resolution?.live === true || conflict_session === 'running',
     auto_resolution,
     recovery,
     cleanup_failed,
-    cleanup_label: cleanup_failed
-      ? cleanupStepLabel(cleanup_failed.step)
-      : null,
     base_exception,
     conflicting,
     gate,
@@ -1347,10 +1390,8 @@ function prWaitRow(
   const row = {
     id: bead_id,
     title: external ? html`${title}<span class="muted"> · 세션</span>` : title,
-    reason:
-      cleanup_failed && merge_step?.active !== true
-        ? cleanupStalledReason(cleanup_failed.step)
-        : 'PR 대기',
+    reason: cleanup_stopped ? '' : 'PR 대기',
+    cleanup_stopped,
     draggable: false,
     done: true,
     lane: 'pr_wait',
@@ -1459,7 +1500,7 @@ function prWaitRow(
     discard,
     discard_action: discard.action,
     failure_material,
-    merge_step,
+    merge_step: cleanup_stopped ? null : merge_step,
     discard_enabled: discard.enabled,
     discard_title: discard.title,
     // A conflicting PR keeps [머지] clickable on purpose: that click is what

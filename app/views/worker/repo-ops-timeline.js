@@ -32,7 +32,7 @@ import {
 // One template for the log path, shared with the Worker row's completion card
 // (UI-8w4t §4) so both surfaces offer the same affordance and the same toast.
 import { logPathTemplate } from './log-path.js';
-import { cleanupStepLabel, cleanupStepperView } from './merge-steps.js';
+import { cleanupStepLabel, cleanupStepperTemplate } from './merge-steps.js';
 import {
   repoOperationResolveFields,
   sessionInquiryResolveFields
@@ -708,18 +708,7 @@ function cleanupEventTemplate(event, repo = '') {
         <span class="worker-ev__what">${cleanup.bead_id} 머지 후 정리</span>
         <span class="worker-ev__st worker-ev__st--warn">멈춤</span>
       </div>
-      <ol class="worker-stepper" aria-label="정리 단계">
-        ${cleanupStepperView(cleanup.step).map(
-          (pip) =>
-            html`<li
-              class="worker-step worker-step--${pip.state}"
-              data-step=${pip.step}
-            >
-              <span class="worker-step__pip" aria-hidden="true"></span>
-              <span class="worker-step__lb">${pip.label}</span>
-            </li>`
-        )}
-      </ol>
+      ${cleanupStepperTemplate(cleanup.step)}
       ${explainTemplate(
         failureText(cleanup.reason),
         typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0

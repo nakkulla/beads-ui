@@ -1,3 +1,5 @@
+import { html } from 'lit-html';
+
 /**
  * The merge-card and cleanup-cursor vocabularies shared by the lane rows and
  * the repo-ops timeline (UI-q0uy §4.4, UI-20gk).
@@ -149,6 +151,30 @@ export function cleanupStepperView(stopped_step) {
   }));
 }
 
+const CLEANUP_STATE_LABELS = { done: '완료', stall: '멈춤', todo: '남음' };
+
+/**
+ * @param {string|null|undefined} stopped_step
+ */
+export function cleanupStepperTemplate(stopped_step) {
+  return html`<ol class="worker-stepper" aria-label="정리 단계">
+    ${cleanupStepperView(stopped_step).map(
+      (pip) =>
+        html`<li
+          class="worker-step worker-step--${pip.state}"
+          data-step=${pip.step}
+          aria-current=${pip.state === 'stall' ? 'step' : 'false'}
+        >
+          <span class="worker-step__pip" aria-hidden="true"></span>
+          <span class="worker-step__lb">${pip.label}</span>
+          <span class="visually-hidden"
+            >${CLEANUP_STATE_LABELS[pip.state]}</span
+          >
+        </li>`
+    )}
+  </ol>`;
+}
+
 /**
  * The human label for a cleanup step, or the raw token when the client does not
  * know it (fail-quiet, AGENTS.md).
@@ -183,6 +209,6 @@ export function cleanupStepPosition(step) {
 export function cleanupStalledReason(step) {
   const position = cleanupStepPosition(step);
   return position
-    ? `머지 완료 · 정리 ${position.total}단계 중 ${position.index}단계에서 멈춤`
-    : '머지됨 · 정리 미완';
+    ? `정리 멈춤 · ${position.index}/${position.total} ${cleanupStepLabel(step)}`
+    : '정리 멈춤';
 }

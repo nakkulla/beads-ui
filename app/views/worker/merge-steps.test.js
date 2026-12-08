@@ -150,13 +150,11 @@ describe('cleanupStepPosition', () => {
 describe('cleanupStalledReason', () => {
   test('says where a stopped cleanup stopped', () => {
     expect(cleanupStalledReason('repo_operations')).toBe(
-      '머지 완료 · 정리 5단계 중 2단계에서 멈춤'
+      '정리 멈춤 · 2/5 저장소 작업'
     );
   });
 
   test('keeps the plain wording for an unknown step', () => {
-    expect(cleanupStalledReason('post_merge_verify')).toBe(
-      '머지됨 · 정리 미완'
-    );
+    expect(cleanupStalledReason('post_merge_verify')).toBe('정리 멈춤');
   });
 });
