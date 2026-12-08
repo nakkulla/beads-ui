@@ -12,9 +12,9 @@ scope:
 
 ## 검증된 전제
 
-- 소유권 확인 뒤 종료 기록이 없으면 중단을 요청한다. 종료 기록이 생기면 해제를 요청하고 창이 사라졌는지 확인한다. 목록 조회 실패도 창 닫기 대기로 반환한다. — server/worker/scheduler.js:16166
-- 폐기는 창 닫기의 중간 응답도 그대로 실패로 저장한다. 저장된 오류가 있으면 같은 작업의 다음 관측과 시작 복구가 멈춘다. — server/worker/scheduler.js:30986, server/worker/discard-coordinator.js:895, server/worker/discard-coordinator.js:2501, server/worker/discard-coordinator.js:2214, server/worker/discard-coordinator.js:2831
-- 기존 수동 재시도는 오류를 지우고 같은 작업의 저장된 단계에서 이어간다. 두 탭의 공통 카드 표시 함수는 현재 백업 검증 뒤의 상태를 한 가지 문구로 표시한다. — server/worker/discard-coordinator.js:2878, app/views/worker/lanes.js:470, app/views/worker/lanes.js:619
+- 소유권 확인 뒤 종료 기록이 없으면 중단을 요청한다. 종료 기록이 생기면 해제를 요청하고 창이 사라졌는지 확인한다. 목록 조회 실패도 창 닫기 대기로 반환한다. — server/worker/scheduler.js:17753
+- 폐기는 창 닫기의 중간 응답도 그대로 실패로 저장한다. 저장된 오류가 있으면 같은 작업의 다음 관측과 시작 복구가 멈춘다. — server/worker/scheduler.js:33666, server/worker/discard-coordinator.js:895, server/worker/discard-coordinator.js:2501, server/worker/discard-coordinator.js:2214, server/worker/discard-coordinator.js:2831
+- 기존 수동 재시도는 오류를 지우고 같은 작업의 저장된 단계에서 이어간다. 두 탭의 공통 카드 표시 함수는 현재 백업 검증 뒤의 상태를 한 가지 문구로 표시한다. — server/worker/discard-coordinator.js:2878, app/views/worker/lanes.js:400, app/views/worker/lanes.js:549
 
 ## 폐기 작업의 진행
 
