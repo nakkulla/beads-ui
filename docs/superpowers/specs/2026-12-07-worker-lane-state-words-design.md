@@ -28,17 +28,17 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 
 ## 검증된 전제
 
-기준 커밋 `ddc51971fc316b87c1c2302243da8966492bb0d1`.
+기준 커밋 `ce2ff5fa4da15eac7589da22a61b29cfd59cb1ab`.
 
-- 세션 배지의 말은 한 함수가 창 상태와 대화 상태에서 고른다. 대화가 없으면 `작업 중`·`질문 대기`·`한도 대기`·`턴 종료`, 대화가 있으면 `대화 중`·`답 대기`·`대화에서 마무리 중`이다. 대화에서는 질문·한도·답을 읽은 유휴가 모두 `답 대기`다 — app/views/worker/lanes.js:1914
+- 세션 배지의 말은 한 함수가 창 상태와 대화 상태에서 고른다. 대화가 없으면 `작업 중`·`질문 대기`·`한도 대기`·`턴 종료`, 대화가 있으면 `대화 중`·`답 대기`·`대화에서 마무리 중`이다. 대화에서는 질문·한도·답을 읽은 유휴가 모두 `답 대기`다 — app/views/worker/lanes.js:1844
 - 문의 행의 상태 말은 `답 대기`·`보류`·`닫힘`이다 — app/views/worker/repo-ops-timeline.js:291
-- 대기 사유 글 하나가 `답 대기 — …`로 시작한다. 대화 판정은 한도(`limit`)도 답 대기(`answer`)로 묶어 같은 사유를 붙인다 — server/worker/wait-judgment.js:320, server/worker/wait-judgment.js:442, server/worker/wait-judgment.js:539
-- 배지 함수는 직접 마무리(`takeover`) 결과를 창 상태보다 먼저 본다. 직접 마무리한 창도 계속 관찰되므로 한도와 직접 마무리가 함께 참일 수 있다 — app/views/worker/lanes.js:1917, server/worker/scheduler.js:17018
-- 서버는 사이드바의 답 대기(`answer`)와 중단(`stopped`)도 유휴(`idle`)로 넘긴다. 대화가 없는 창에서는 그 둘이 `턴 종료`로 보인다 — server/worker/scheduler.js:1811, app/views/worker/lanes.js:1941
-- 현행 ADR UI-ts1p9가 승계한 UI-sk2kj 고정 판본이 배지 `대화에서 마무리 중`과 알림 머리말 `🙋 대화에서 마무리`를 정한다 — docs/adr/UI-ts1p9-automatic-hub-result-evidence.md:22
-- 대화 알림 제목은 `↪ Worker가 이어감`(인계 뒤 대화 복귀와 재개 알림 두 경로가 같이 씀)과 `🙋 대화에서 마무리`이고 — server/worker/notify.js:109, server/worker/notify.js:711, server/worker/notify.js:889 — 되돌리기 도움말 세 곳이 `이 대화에서 마무리`를 글자로 쓴다 — server/worker/notify.js:111, app/views/worker/tile-resolve.js:342, app/views/worker/tile-resolve.js:434, app/views/worker/tile-resolve.js:437
+- 대기 사유 글 하나가 `답 대기 — …`로 시작한다. 대화 판정은 한도(`limit`)도 답 대기(`answer`)로 묶어 같은 사유를 붙인다 — server/worker/wait-judgment.js:323, server/worker/wait-judgment.js:443, server/worker/wait-judgment.js:541
+- 배지 함수는 직접 마무리(`takeover`) 결과를 창 상태보다 먼저 본다. 직접 마무리한 창도 계속 관찰되므로 한도와 직접 마무리가 함께 참일 수 있다 — app/views/worker/lanes.js:1847, server/worker/scheduler.js:18899
+- 서버는 사이드바의 답 대기(`answer`)와 중단(`stopped`)도 유휴(`idle`)로 넘긴다. 대화가 없는 창에서는 그 둘이 `턴 종료`로 보인다 — server/worker/scheduler.js:1866, app/views/worker/lanes.js:1872
+- 배지 `대화에서 마무리 중`과 알림 머리말 `🙋 대화에서 마무리`는 UI-sk2kj 고정 판본이 정하고, 그 조항은 UI-ts1p9 → UI-61u6i 고정 판본을 거쳐 현행 ADR UI-sw8k4-2(UI-9k9kg 경유)와 UI-sw8k4-3(UI-slzta → UI-egxdn 경유)이 승계한다. UI-ts1p9는 은퇴했다 — docs/adr/UI-sw8k4-2-worker-launch-account-handoff.md:19, docs/adr/UI-sw8k4-3-delegated-agy-review-recovery.md:19
+- 대화 알림 제목은 `↪ Worker가 이어감`(인계 뒤 대화 복귀와 재개 알림 두 경로가 같이 씀)과 `🙋 대화에서 마무리`이고 — server/worker/notify.js:121, server/worker/notify.js:125, server/worker/notify.js:740, server/worker/notify.js:918 — 되돌리기 도움말 세 곳이 `이 대화에서 마무리`를 글자로 쓴다 — app/views/worker/tile-resolve.js:342, app/views/worker/tile-resolve.js:446, app/views/worker/tile-resolve.js:449
 - `확인 필요`는 이미 화면에서 "세션이 사용자 답변이나 원인 확인을 요청하고 멈춤"을 뜻하는 말로 쓰인다. 멈춘 실행, 사람이 필요한 PR 단계, 점유 표시, 알림 머리말이 모두 사람의 확인을 기다린다는 같은 뜻이다 — app/views/worker/wait-vocabulary.js:121
-- `확인 필요`가 값으로 저장되는 곳은 `failure_class: '확인 필요'` 하나이고, 서버에 이 글자를 비교하는 코드는 없다 — `git grep -n "'확인 필요'" origin/main -- server ':!*.test.js'`, app/protocol.md:534
+- `확인 필요`가 값으로 저장되는 곳은 `failure_class: '확인 필요'` 하나이고, 서버에 이 글자를 비교하는 코드는 없다 — `git grep -n "'확인 필요'" origin/main -- server ':!*.test.js'`, app/protocol.md:549
 - 화면에 `구현완료`·`plan 승인`을 세션 배지로 쓰는 곳은 없다 — `git grep -c '구현완료' origin/main -- app server`가 0건이다
 - 배지 글자를 고정한 시험이 있다 — `git grep -c '질문 대기\|한도 대기\|답 대기\|대화에서 마무리' origin/main -- '*.test.js'`
 
@@ -101,4 +101,4 @@ Bead UI-xy9xl · 2026-12-07 · 선행 UI-sw8k4
 ## 결정 (ADR 후보)
 
 - 전제: dotfiles ADR dotfiles-9036c — 결과 종류와 표시 이름을 나눈다. 화면의 `직접 마무리`는 결과 종류 takeover의 기본 표시 이름을 따른 고정 글자이고, 계정 설정을 읽지 않는다.
-- 작업 레인 배지와 대화 알림 제목은 결과 종류의 기본 표시 이름(`인계`·`직접 마무리`·`보류`)과 사이드바 이름표(`확인 필요`·`한도`)를 쓴다. 승계된 UI-sk2kj 고정 판본이 정한 `대화에서 마무리 중`·`🙋 대화에서 마무리`를 뒤집으므로 그 조항을 담은 현행 ADR을 대체한다. UI-sw8k4가 먼저 착지해 UI-ts1p9의 승계 조항을 새 ADR로 다시 적었으면 그 ADR이 대체 대상이다. 되돌리려면 배지 함수, 대기 사유, 알림 제목, 도움말과 글자를 고정한 시험을 함께 바꿔야 한다. 같은 상태를 사이드바와 화면이 왜 같은 말로 부르는지, 왜 `답 대기`가 사라졌는지는 이 맥락 없이 알기 어렵다. 화면만의 말을 유지하는 대안은 사용자가 같은 창을 두 이름으로 읽게 해 밀렸다. 어휘 대응이 dotfiles 사이드바·결과 줄과 beads-ui 화면에 걸쳐 한 줄로 둘 주인이 없다. `summary`: "작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다." → ADR, supersede UI-ts1p9
+- 작업 레인 배지와 대화 알림 제목은 결과 종류의 기본 표시 이름(`인계`·`직접 마무리`·`보류`)과 사이드바 이름표(`확인 필요`·`한도`)를 쓴다. 승계된 UI-sk2kj 고정 판본이 정한 `대화에서 마무리 중`·`🙋 대화에서 마무리`를 뒤집으므로 그 조항을 승계한 현행 ADR UI-sw8k4-2·UI-sw8k4-3을 대체하고, 두 ADR의 나머지 결정과 승계 조항은 고정 판본으로 승계한다. UI-db973이 먼저 착지해 UI-sw8k4-3을 새 ADR로 대체했으면 그 ADR이 대체 대상이다. 되돌리려면 배지 함수, 대기 사유, 알림 제목, 도움말과 글자를 고정한 시험을 함께 바꿔야 한다. 같은 상태를 사이드바와 화면이 왜 같은 말로 부르는지, 왜 `답 대기`가 사라졌는지는 이 맥락 없이 알기 어렵다. 화면만의 말을 유지하는 대안은 사용자가 같은 창을 두 이름으로 읽게 해 밀렸다. 어휘 대응이 dotfiles 사이드바·결과 줄과 beads-ui 화면에 걸쳐 한 줄로 둘 주인이 없다. `summary`: "작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다." → ADR, supersede UI-sw8k4-2·UI-sw8k4-3
