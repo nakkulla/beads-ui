@@ -43,6 +43,7 @@ import {
 } from './agy-model-list.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
+import { normalizeDelegationSessions } from './delegation-monitor.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
@@ -39734,6 +39735,54 @@ describe('scheduler delegation monitor wiring', () => {
     expect(env.runner.settingsFor('S1').env).not.toHaveProperty(
       'BDUI_CODEX_DELEGATION_MONITOR_DIR'
     );
+  });
+
+  test('settles an unchanged stale launch once a later turn on its thread is tailed', async () => {
+    vi.useFakeTimers();
+    try {
+      const delegationMonitor = fakeDelegationMonitor({
+        normalizeDelegationSessions: vi.fn(normalizeDelegationSessions)
+      });
+      const stale = {
+        launch_id: 'unit-01-codex-01',
+        provider: 'codex',
+        role: 'implementation',
+        model: 'gpt-5.6-sol',
+        effort: null,
+        session_id: 'thread-1',
+        turn_id: 'turn-1',
+        status: 'running',
+        started_at: 1_000,
+        completed_at: null,
+        last_event_at: 5_000
+      };
+      const repair = {
+        ...stale,
+        launch_id: 'unit-01-r1',
+        turn_id: 'turn-2',
+        started_at: 9_000,
+        last_event_at: 9_000
+      };
+      delegationMonitor.readAttemptDelegationStreams
+        .mockReturnValueOnce({ sessions: [stale], streams: [], warnings: [] })
+        .mockReturnValueOnce({ sessions: [repair], streams: [], warnings: [] });
+      const env = setup({ config: { S1: {} }, slots: 1, delegationMonitor });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+
+      await vi.advanceTimersByTimeAsync(6_000);
+
+      const known =
+        delegationMonitor.readAttemptDelegationStreams.mock.lastCall[2]
+          .known_sessions;
+      expect(known).toContainEqual({
+        ...stale,
+        status: 'done',
+        completed_at: new Date(5_000).toISOString()
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('publishes running delegation events and fans out summary changes', async () => {

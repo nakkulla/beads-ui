@@ -587,7 +587,46 @@ export function normalizeDelegationSessions(raw) {
       last_event_at: value.last_event_at
     });
   }
-  return out;
+  return settleSupersededTurns(out);
+}
+
+/**
+ * A Codex thread starts a turn only after the previous one ended, so a later
+ * started turn on the same thread proves an earlier `running` launch is over
+ * even when its stream lost the terminal event (UI-mwy3).
+ *
+ * @param {import('./queue-store.js').DelegationSession[]} sessions
+ * @returns {import('./queue-store.js').DelegationSession[]}
+ */
+function settleSupersededTurns(sessions) {
+  return sessions.map((session) => {
+    const { started_at, last_event_at } = session;
+    if (
+      session.provider !== 'codex' ||
+      session.status !== 'running' ||
+      started_at === null ||
+      last_event_at === null
+    ) {
+      return session;
+    }
+    const superseded = sessions.some(
+      (later) =>
+        later.provider === 'codex' &&
+        later.session_id === session.session_id &&
+        later.turn_id !== null &&
+        later.turn_id !== session.turn_id &&
+        later.started_at !== null &&
+        later.started_at > started_at
+    );
+    if (!superseded) {
+      return session;
+    }
+    return {
+      ...session,
+      status: 'done',
+      completed_at: new Date(last_event_at).toISOString()
+    };
+  });
 }
 
 /**

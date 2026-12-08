@@ -507,6 +507,98 @@ describe('delegation session summaries', () => {
   });
 });
 
+describe('superseded codex turns on one thread', () => {
+  const stale = {
+    launch_id: 'unit-01-codex-01',
+    provider: 'codex',
+    role: 'implementation',
+    model: 'gpt-5.6-sol',
+    effort: null,
+    session_id: 'thread-1',
+    turn_id: 'turn-1',
+    status: 'running',
+    started_at: 1_000,
+    completed_at: null,
+    last_event_at: 5_000
+  };
+  const repair = {
+    ...stale,
+    launch_id: 'unit-01-r1',
+    turn_id: 'turn-2',
+    status: 'done',
+    started_at: 9_000,
+    completed_at: '2026-08-18T04:30:00.000Z',
+    last_event_at: 12_000
+  };
+
+  it('settles a running session as done when a later turn on the same thread started', () => {
+    const result = normalizeDelegationSessions([stale, repair]);
+
+    expect(result[0]).toEqual({
+      ...stale,
+      status: 'done',
+      completed_at: new Date(5_000).toISOString()
+    });
+  });
+
+  it('keeps a running session without a later turn on its thread', () => {
+    const result = normalizeDelegationSessions([stale]);
+
+    expect(result).toEqual([stale]);
+  });
+
+  it('keeps a running session when the later turn is on another thread', () => {
+    const result = normalizeDelegationSessions([
+      stale,
+      { ...repair, session_id: 'thread-2' }
+    ]);
+
+    expect(result[0].status).toBe('running');
+  });
+
+  it('keeps a running session when the later launch never started a turn', () => {
+    const result = normalizeDelegationSessions([
+      stale,
+      { ...repair, turn_id: null, status: 'running', completed_at: null }
+    ]);
+
+    expect(result[0].status).toBe('running');
+  });
+
+  it('settles a stale stream through a later launch read from the monitor directory', () => {
+    writeStream('unit-01-codex-01', [
+      monitorLine('unit-01-codex-01', { type: 'session.started' }),
+      monitorLine('unit-01-codex-01', { type: 'turn.started' })
+    ]);
+    writeStream('unit-01-r1', [
+      monitorLine(
+        'unit-01-r1',
+        { type: 'session.started' },
+        { recorded_at: '2026-08-18T04:28:00.000Z' }
+      ),
+      monitorLine(
+        'unit-01-r1',
+        { type: 'turn.started' },
+        { turn_id: 'turn-2', recorded_at: '2026-08-18T04:28:00.000Z' }
+      ),
+      monitorLine(
+        'unit-01-r1',
+        { type: 'turn.completed', status: 'completed' },
+        { turn_id: 'turn-2', recorded_at: '2026-08-18T04:29:00.000Z' }
+      )
+    ]);
+
+    const result = readAttemptDelegationStreams(WORKSPACE, ATTEMPT_ID);
+
+    expect(
+      result.sessions.map((session) => [session.launch_id, session.status])
+    ).toEqual([
+      ['unit-01-codex-01', 'done'],
+      ['unit-01-r1', 'done']
+    ]);
+  });
+});
+
 describe('claude subagent session summaries (UI-2mpn §5.3)', () => {
   const codex_running = {
     launch_id: 'launch-1',

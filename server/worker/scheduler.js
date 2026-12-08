@@ -4340,6 +4340,21 @@ export function createScheduler(deps) {
           changed = delegationSummaryChanged(prior, session) || changed;
           state.sessions.set(session.launch_id, session);
         }
+        // An unchanged earlier stream is not re-read, so a later launch can
+        // settle it only across the merged set.
+        for (const session of delegation_monitor.normalizeDelegationSessions([
+          ...state.sessions.values()
+        ])) {
+          if (
+            delegationSummaryChanged(
+              state.sessions.get(session.launch_id),
+              session
+            )
+          ) {
+            changed = true;
+            state.sessions.set(session.launch_id, session);
+          }
+        }
         if (changed) {
           notifyChanged(workspace);
         }
