@@ -97,13 +97,7 @@ const DIRECT_CHILD_KILL_GRACE_MS = 1_000;
  * @returns {RunnerVerdict['terminal_result']}
  */
 export function terminalResultOf(summary) {
-  if (typeof summary !== 'string') {
-    return null;
-  }
-  const line = summary
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .find((part) => part.length > 0);
+  const line = terminalResultLineOf(summary);
   if (!line) {
     return null;
   }
@@ -137,6 +131,16 @@ export function terminalResultOf(summary) {
         candidate_sha: moved[1].toLowerCase(),
         base_sha: moved[2].toLowerCase()
       }
+    : null;
+}
+
+/** @param {unknown} summary */
+export function terminalResultLineOf(summary) {
+  return typeof summary === 'string'
+    ? (summary
+        .split(/\r?\n/)
+        .map((part) => part.trim())
+        .find(Boolean) ?? null)
     : null;
 }
 

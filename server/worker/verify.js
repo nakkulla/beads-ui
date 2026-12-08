@@ -124,7 +124,7 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  *   sleep?: (ms: number) => Promise<void>,
  *   retry_delay_ms?: number
  * }} deps
- * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[], recorded_pr?: string } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
+ * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[], recorded_pr?: string, strict?: boolean } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
  */
 export function createVerifier(deps) {
   const retries =
@@ -458,11 +458,12 @@ export function createVerifier(deps) {
       initial_delivery,
       started_at,
       expected_target,
-      recorded_pr
+      recorded_pr,
+      strict = false
     }) {
       const pins = await readPins(repo, bead_id);
       if (
-        recorded_pr !== undefined &&
+        (strict || recorded_pr !== undefined) &&
         !pins.ok &&
         pins.reason === 'bd_read_failed'
       ) {
@@ -484,7 +485,7 @@ export function createVerifier(deps) {
         ? repositorySlugOf(foreign.repo)
         : await deps.gh.repoSlug(repo);
       if (!slug) {
-        if (recorded_pr !== undefined) {
+        if (strict || recorded_pr !== undefined) {
           throw new Error('origin_unresolvable');
         }
         return null;
@@ -513,6 +514,9 @@ export function createVerifier(deps) {
           branchForBead(bead_id)
         );
         if (branch.state === 'error') {
+          if (strict) {
+            throw new Error(branch.reason);
+          }
           return null;
         }
         if (branch.state === 'ok' && matches(branch.data)) {
@@ -527,7 +531,10 @@ export function createVerifier(deps) {
       }
       const client = pins.foreign ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
       const detail = await client?.prDetail(repo, parsed.number);
-      if (recorded_pr !== undefined && (!detail || detail.state === 'error')) {
+      if (
+        (strict || recorded_pr !== undefined) &&
+        (!detail || detail.state === 'error')
+      ) {
         throw new Error(detail?.reason ?? 'foreign_slug_unsupported');
       }
       if (
@@ -554,6 +561,7 @@ export function createVerifier(deps) {
           sha,
           fresh: receipt === sha && receipt !== initial_delivery.receipt_sha,
           quickfix: false,
+          strict,
           merged_pr: detail.data.state === 'MERGED' ? detail.data.number : null
         });
         if (!published) {
