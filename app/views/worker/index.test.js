@@ -6056,10 +6056,10 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       mount.querySelector('.worker-mini__merge')
     );
     expect(button.title).toBe(
-      '자동 리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
+      '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
     );
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 자동 리뷰 세션 실행 중'
+      '최종 변경 리뷰 필요 · 자동 self 리뷰 실행 중'
     );
   });
 
@@ -6097,7 +6097,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
     expect(button.disabled).toBe(false);
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 자동 리뷰 1회 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+      '최종 변경 리뷰 필요 · 자동 self 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
   });
 
@@ -6130,7 +6130,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       })
     );
 
-    expect(mount.textContent).not.toContain('자동 리뷰 1회 소진');
+    expect(mount.textContent).not.toContain('자동 self 리뷰 소진');
     expect(mount.textContent).toContain(
       '최종 변경 리뷰 필요 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
@@ -6155,7 +6155,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
 
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 리뷰 세션 슬롯 대기'
+      '최종 변경 리뷰 필요 · self 리뷰 슬롯 대기'
     );
     expect(
       mount
