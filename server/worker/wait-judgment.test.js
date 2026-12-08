@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { isExternalWaitObservation } from '../../app/protocol.js';
+import { interactiveTurnTail } from '../../app/views/worker/lanes.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
@@ -885,7 +886,7 @@ describe('recovery wait judgment', () => {
       verdict: 'action_required',
       verdict_reason: {
         code: 'decision',
-        message: '답 대기 — Discord 스레드 또는 대화 세션 창에서 답'
+        message: '확인 필요 — Discord 스레드 또는 대화 세션 창에서 답'
       }
     });
     expect(ops(result)).toEqual([
@@ -908,6 +909,25 @@ describe('recovery wait judgment', () => {
         label: '[워커로 이어가기]',
         payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
       });
+    }
+  );
+
+  test.each([
+    ['question', '확인 필요', 'Discord 스레드 또는 대화 세션 창에서 답'],
+    ['limit', '한도', '한도가 풀리거나 계정을 바꾸면 이어짐']
+  ])(
+    'matches the wait reason to the %s conversation badge',
+    (turn_state, label, detail) => {
+      const material = conversationQueue({ turn_state });
+      const record = material.interactive_sessions['UI-consumer:inquiry'];
+
+      const result = run({ queue: material }).wait_reasons[0];
+      const badge = interactiveTurnTail(record, NOW);
+
+      expect([badge, result.verdict_reason]).toEqual([
+        label,
+        { code: 'decision', message: `${label} — ${detail}` }
+      ]);
     }
   );
 

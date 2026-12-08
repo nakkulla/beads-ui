@@ -1374,7 +1374,7 @@ describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
     await notifier.conversationTakeover({ bead_id: 'UI-1' });
 
     expect(messageOf(spawn.last())).toBe(
-      '🙋 대화에서 마무리 — UI-1\nWorker는 정산만 관찰'
+      '🙋 직접 마무리 — UI-1\nWorker는 정산만 관찰'
     );
   });
 
@@ -1396,7 +1396,7 @@ describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
 
     expect(messageOf(spawn.last())).toBe(
       [
-        '↪ Worker가 이어감 — UI-1 워커 알림',
+        '↪ 인계 — UI-1 워커 알림',
         '결정: 인계 · 범위 확장 승인',
         '실행: codex sol / high / default',
         '리포: proj'
@@ -1418,7 +1418,7 @@ describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
 
     expect(messageOf(spawn.last())).toBe(
       [
-        '↪ Worker가 이어감 — UI-1 워커 알림',
+        '↪ 인계 — UI-1 워커 알림',
         '결정: 인계 · 배포 스크립트를 고쳤다',
         '실행: 정리 재시도',
         '리포: proj'

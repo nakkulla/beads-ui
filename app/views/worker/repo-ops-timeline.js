@@ -289,7 +289,7 @@ function isOpenInquiryRow(row) {
  * @type {Record<string, string>}
  */
 const INQUIRY_STATE_WORDS = {
-  waiting: '답 대기',
+  waiting: '확인 필요',
   held: '보류',
   closed: '닫힘'
 };
