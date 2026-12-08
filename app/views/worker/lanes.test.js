@@ -3400,6 +3400,55 @@ describe('discard receipts', () => {
     expect(discardPhaseLabel('rollback_verified')).toBe('원복 배포 중');
   });
 
+  test.each([
+    ['runner_stopping', '폐기 중 · 실행 종료 기다리는 중'],
+    ['window_closing', '폐기 중 · 세션 창 닫는 중']
+  ])('shows the %s hub close stage', (stage, label) => {
+    const operations = {
+      op1: {
+        operation_id: 'op1',
+        bead_id: 'UI-x1',
+        phase: 'backup_verified',
+        hub_close_wait: { stage }
+      }
+    };
+
+    const discard = discardProjection(operations, 'UI-x1');
+
+    expect(discard.progress).toBe(label);
+  });
+
+  test.each([
+    [
+      'hub_close_timeout_runner',
+      '폐기 실패 · 1분 안에 실행 종료를 확인하지 못했습니다'
+    ],
+    [
+      'hub_close_timeout_window',
+      '폐기 실패 · 1분 안에 세션 창 닫힘을 확인하지 못했습니다'
+    ]
+  ])('shows the %s hub timeout with a manual retry', (last_error, label) => {
+    const discard = discardProjection(
+      {
+        op1: {
+          operation_id: 'op1',
+          bead_id: 'UI-x1',
+          phase: 'backup_verified',
+          last_error
+        }
+      },
+      'UI-x1'
+    );
+
+    render(discardReceiptTemplate({ discard }), mount);
+
+    expect(mount.querySelector('[role="alert"]')?.textContent).toContain(label);
+    expect(discard.title).toBe(
+      `${label} — 카드에서 같은 폐기를 다시 시도할 수 있습니다`
+    );
+    expect(discard.enabled).toBe(true);
+  });
+
   test('labels abandon variants and excludes abandoned operations', () => {
     const regular = discardProjection(
       {

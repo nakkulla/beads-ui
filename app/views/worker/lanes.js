@@ -481,6 +481,11 @@ export function discardCompletionMessage(result) {
   return parts.join(' · ');
 }
 
+const HUB_CLOSE_TIMEOUT_GUIDANCE = new Map([
+  ['hub_close_timeout_runner', '1분 안에 실행 종료를 확인하지 못했습니다'],
+  ['hub_close_timeout_window', '1분 안에 세션 창 닫힘을 확인하지 못했습니다']
+]);
+
 /**
  * Add bounded recovery guidance for known discard failures. Unknown tokens
  * remain unmodified by callers (fail-quiet).
@@ -489,6 +494,10 @@ export function discardCompletionMessage(result) {
  * @returns {string|null}
  */
 export function discardFailureGuidance(error) {
+  const timeout = HUB_CLOSE_TIMEOUT_GUIDANCE.get(error ?? '');
+  if (timeout) {
+    return timeout;
+  }
   if (error?.startsWith('orphan_gitlink_content:')) {
     const path = error.slice('orphan_gitlink_content:'.length);
     return `매핑 없는 gitlink 경로 ${path}에 내용이 있습니다 — 저장소에서 그 경로를 정리한 뒤 재시도하거나 포기하세요`;
@@ -500,6 +509,30 @@ export function discardFailureGuidance(error) {
     return '서브모듈 상태를 읽지 못했습니다 (git 오류) — 워크트리에서 git 명령을 직접 확인하세요';
   }
   return null;
+}
+
+/**
+ * @param {string} error
+ */
+function discardFailureMessage(error) {
+  const guidance = discardFailureGuidance(error);
+  if (HUB_CLOSE_TIMEOUT_GUIDANCE.has(error)) {
+    return `폐기 실패 · ${guidance}`;
+  }
+  return `폐기 실패: ${error}${guidance ? ` — ${guidance}` : ''}`;
+}
+
+/**
+ * @param {{pending?: string|null, phase?: string|null}} result
+ */
+export function discardPendingMessage(result) {
+  if (result.pending === 'hub_close_wait') {
+    return '폐기 진행 · 세션 창이 닫히기를 기다리는 중';
+  }
+  if (result.pending === 'merged_revert') {
+    return 'revert PR 대기 상태로 전환했습니다';
+  }
+  return `폐기 진행: ${result.phase || '백업 중'}`;
 }
 
 /**
@@ -546,7 +579,20 @@ export function discardProjection(operations, bead_id, input = {}) {
               : null;
   const error =
     typeof operation?.last_error === 'string' ? operation.last_error : null;
-  const progress = operation ? discardPhaseLabel(operation.phase) : null;
+  const hub_wait_stage =
+    operation?.phase === 'backup_verified' && !error
+      ? operation.hub_close_wait?.stage
+      : null;
+  const hub_close_timeout = HUB_CLOSE_TIMEOUT_GUIDANCE.has(error ?? '');
+  /** @type {string|null} */
+  let progress = null;
+  if (hub_wait_stage === 'runner_stopping') {
+    progress = '폐기 중 · 실행 종료 기다리는 중';
+  } else if (hub_wait_stage === 'window_closing') {
+    progress = '폐기 중 · 세션 창 닫는 중';
+  } else if (operation && !hub_close_timeout) {
+    progress = discardPhaseLabel(operation.phase);
+  }
   const stale_recovery = operation?.kind === 'stale_work_backup_fresh';
   const guidance = discardFailureGuidance(error);
   const confirmation =
@@ -566,11 +612,9 @@ export function discardProjection(operations, bead_id, input = {}) {
     title:
       blocked_reason ||
       (error
-        ? guidance
-          ? `폐기 실패: ${error} — ${guidance}`
-          : stale_recovery
-            ? `백업 뒤 정리 실패: ${error} — 원본과 검증 영수증을 보존한 채 재시도합니다`
-            : `폐기 실패: ${error} — Worker가 같은 폐기를 다시 시도합니다`
+        ? stale_recovery && !guidance
+          ? `백업 뒤 정리 실패: ${error} — 원본과 검증 영수증을 보존한 채 재시도합니다`
+          : `${discardFailureMessage(error)}${!guidance || hub_close_timeout ? ' — 카드에서 같은 폐기를 다시 시도할 수 있습니다' : ''}`
         : operation
           ? `${progress || '폐기 처리 중'} — 완료를 기다리세요`
           : confirmation === 'merged'
@@ -627,7 +671,6 @@ export function discardReceiptTemplate(item) {
     return '';
   }
   const operation = discard.operation;
-  const guidance = discardFailureGuidance(discard.error);
   const archive =
     operation.kind === 'stale_work_backup_fresh' && !discard.error
       ? null
@@ -638,11 +681,9 @@ export function discardReceiptTemplate(item) {
     class="worker-discard-receipt"
     role=${discard.error ? 'alert' : 'status'}
   >
-    <span>${discard.progress}</span>
+    ${discard.progress ? html`<span>${discard.progress}</span>` : ''}
     ${discard.error
-      ? html`<span
-          >폐기 실패: ${discard.error}${guidance ? ` — ${guidance}` : ''}</span
-        >`
+      ? html`<span>${discardFailureMessage(discard.error)}</span>`
       : ''}
     <code>작업: ${operation.operation_id}</code>
     ${archive

@@ -98,6 +98,7 @@ import {
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
+  discardPendingMessage,
   expandWaitSubject,
   graceRemainingMs,
   judgementPopoverOf,
@@ -1673,12 +1674,8 @@ export function createWorkerView(mount_element, options = {}) {
       showToast(`폐기 실패: ${res.reason}`, 'error', 2800);
       return;
     }
-    if (res && res.accepted && res.pending === 'merged_revert') {
-      showToast('revert PR 대기 상태로 전환했습니다', 'success', 2400);
-      return;
-    }
     if (res && res.accepted && !res.discarded) {
-      showToast(`폐기 진행: ${res.phase || '백업 중'}`, 'success', 2400);
+      showToast(discardPendingMessage(res), 'success', 2400);
       return;
     }
     if (res && !res.conflict) {

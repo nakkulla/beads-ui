@@ -1048,6 +1048,91 @@ const SHARED_BEADS = [
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
   test.each([
+    ['runner_stopping', '폐기 중 · 실행 종료 기다리는 중'],
+    ['window_closing', '폐기 중 · 세션 창 닫는 중']
+  ])(
+    'shows the %s discard stage on both running cards',
+    async (stage, label) => {
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        discard_operations: {
+          'discard-1': {
+            bead_id: 'R-1',
+            attempt_id: 'att-r1',
+            phase: 'backup_verified',
+            receipts: {
+              hub_close_wait: {
+                stage,
+                started_at: NOW,
+                deadline_at: NOW + 60_000
+              }
+            }
+          }
+        }
+      });
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get('R-1');
+        const receipt = card?.querySelector(
+          '.worker-discard-receipt[role="status"]'
+        );
+        expect(receipt?.textContent).toContain(label);
+        expect(
+          card?.querySelector('.rtile__discard')?.hasAttribute('disabled')
+        ).toBe(true);
+      }
+    }
+  );
+
+  test.each([
+    [
+      'runner_stopping',
+      'hub_close_timeout_runner',
+      '폐기 실패 · 1분 안에 실행 종료를 확인하지 못했습니다'
+    ],
+    [
+      'window_closing',
+      'hub_close_timeout_window',
+      '폐기 실패 · 1분 안에 세션 창 닫힘을 확인하지 못했습니다'
+    ]
+  ])(
+    'offers the same retry for %s timeouts on both running cards',
+    async (stage, last_error, label) => {
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        discard_operations: {
+          'discard-1': {
+            bead_id: 'R-1',
+            attempt_id: 'att-r1',
+            phase: 'backup_verified',
+            last_error,
+            receipts: {
+              hub_close_wait: {
+                stage,
+                started_at: NOW - 60_000,
+                deadline_at: NOW
+              }
+            }
+          }
+        }
+      });
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get('R-1');
+        const receipt = card?.querySelector(
+          '.worker-discard-receipt[role="alert"]'
+        );
+        const retry = card?.querySelector('.rtile__discard');
+        expect(receipt?.textContent).toContain(label);
+        expect(retry?.textContent?.trim()).toBe('워커로 이어가기');
+        expect(retry?.getAttribute('data-operation-id')).toBe('discard-1');
+        expect(retry?.hasAttribute('disabled')).toBe(false);
+        expect(retry?.getAttribute('title')).toBe(
+          `${label} — 카드에서 같은 폐기를 다시 시도할 수 있습니다`
+        );
+      }
+    }
+  );
+
+  test.each([
     ['background_wait_since', '백그라운드 작업 대기 중'],
     ['result_unconfirmed_since', '결과 미확인']
   ])('shows %s on both running cards', async (key, label) => {
