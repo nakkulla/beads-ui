@@ -824,6 +824,28 @@ function publicAdmissions(value) {
 }
 
 /**
+ * Project the hub close wait receipt the discard card reads (UI-ypmqt): only the
+ * stage and its fixed deadline, null for an absent or unknown stage.
+ *
+ * @param {any} value
+ * @returns {{ stage: 'runner_stopping'|'window_closing', started_at: number|null, deadline_at: number|null }|null}
+ */
+function publicHubCloseWait(value) {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    (value.stage !== 'runner_stopping' && value.stage !== 'window_closing')
+  ) {
+    return null;
+  }
+  return {
+    stage: value.stage,
+    started_at: Number.isFinite(value.started_at) ? value.started_at : null,
+    deadline_at: Number.isFinite(value.deadline_at) ? value.deadline_at : null
+  };
+}
+
+/**
  * Project only active discard progress. The durable operation also contains
  * source paths, Bead snapshots, session ids, and process identity that are
  * controller evidence, not a websocket contract. The verified archive path is
@@ -877,6 +899,7 @@ function publicDiscardOperations(value) {
           : null,
       original_pr: publicDiscardPr(operation.original_pr),
       revert_pr: publicDiscardPr(operation.revert_pr),
+      hub_close_wait: publicHubCloseWait(operation.receipts?.hub_close_wait),
       last_error:
         typeof operation.last_error === 'string' ? operation.last_error : null
     };

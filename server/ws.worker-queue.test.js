@@ -340,10 +340,68 @@ describe('ws worker-queue channel', () => {
           merged_sha: null
         },
         revert_pr: null,
+        hub_close_wait: null,
         last_error: null
       }
     });
     expect(JSON.stringify(snapshot.discard_operations)).not.toContain('secret');
+  });
+
+  test('projects the hub close wait stage and deadline of a discard', () => {
+    const operation = {
+      operation_id: 'waiting',
+      bead_id: 'UI-1',
+      phase: 'backup_verified',
+      receipts: {
+        hub_close_wait: {
+          stage: 'window_closing',
+          started_at: 1000,
+          deadline_at: 61000,
+          note: '/secret/receipt'
+        }
+      }
+    };
+
+    const snapshot = /** @type {any} */ (
+      decorateQueue('', {
+        revision: 1,
+        queue: [],
+        attempts: {},
+        pr_wait: [],
+        done: [],
+        discard_operations: { waiting: operation }
+      })
+    );
+
+    expect(snapshot.discard_operations.waiting.hub_close_wait).toEqual({
+      stage: 'window_closing',
+      started_at: 1000,
+      deadline_at: 61000
+    });
+  });
+
+  test('drops a hub close wait with an unknown stage', () => {
+    const operation = {
+      operation_id: 'waiting',
+      bead_id: 'UI-1',
+      phase: 'backup_verified',
+      receipts: {
+        hub_close_wait: { stage: 'other', started_at: 1, deadline_at: 2 }
+      }
+    };
+
+    const snapshot = /** @type {any} */ (
+      decorateQueue('', {
+        revision: 1,
+        queue: [],
+        attempts: {},
+        pr_wait: [],
+        done: [],
+        discard_operations: { waiting: operation }
+      })
+    );
+
+    expect(snapshot.discard_operations.waiting.hub_close_wait).toBeNull();
   });
 
   test('projects the optional durable resolution wait record', () => {
