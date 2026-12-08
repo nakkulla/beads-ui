@@ -201,6 +201,46 @@ describe('worker/merge-candidates — overlaidPrWait', () => {
 });
 
 /** @type {Array<[string, 'empty'|'ok', null|'fail', string|null]>} */
+describe('worker/merge-candidates — automatic review holds', () => {
+  test.each([
+    { state: 'missing', eligible: true },
+    { state: 'stale', eligible: true },
+    { state: 'invalid', eligible: true },
+    { state: 'undetermined', eligible: false },
+    { state: 'spec_id_missing', eligible: false }
+  ])('judges $state for automatic review enrollment', ({ state, eligible }) => {
+    const bead_id = 'UI-review';
+    const head_sha = 'a'.repeat(40);
+    getWorkerRuntime().prObservations.record(WS, bead_id, {
+      pr: {
+        number: 1,
+        url: 'https://github.com/o/r/pull/1',
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: bead_id,
+        head_sha,
+        base_ref: 'main'
+      },
+      review_receipt: {
+        state: /** @type {import('./merge-gate.js').CurrentState} */ (state),
+        head_sha
+      }
+    });
+
+    const candidates = mergeQueueCandidates(
+      WS,
+      { pr_wait: [{ bead_id }] },
+      verifyPolicy('absent'),
+      { include_review_holds: true }
+    );
+
+    expect(candidates).toEqual(
+      eligible ? [{ bead_id, external: false, review_hold: true }] : []
+    );
+  });
+});
+
 describe('worker/merge-candidates — completion repair intake', () => {
   test('excludes a session PR while a repair slot is reserved', () => {
     const bead_id = 'UI-reserved';

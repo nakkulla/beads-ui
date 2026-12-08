@@ -53,7 +53,13 @@ import { timingSeconds } from '../timing-settings.js';
 import { failureTokenSummary } from './failure-class.js';
 import { foreignHandoffCauseOf } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
-import { AUTO_REVERIFY, AUTO_REVERIFY_CANCELLED } from './queue-store.js';
+import {
+  AUTO_REVERIFY,
+  AUTO_REVERIFY_CANCELLED,
+  AUTO_REVIEW_HOLD_REASONS,
+  REVIEW_HOLD_REASONS,
+  completionReviewWaitReason
+} from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
 
@@ -533,6 +539,7 @@ export function endGithubHold(ctx, bead_id, started) {
  *   store: ReturnType<typeof import('./queue-store.js').createQueueStore>,
  *   merge: (bead_id: string, options?: { retry_failed_cleanup?: boolean }) => Promise<MergeClickResult>,
  *   probeMergeability?: (bead_id: string) => Promise<{ ok: boolean, kind: 'merged'|'closed'|'dirty'|'behind'|'clean'|'blocked', reason: string|null, head_sha: string|null, base_ref: string|null, head_ref?: string|null, external: boolean, continuation?: 'verify', failure_class?: string, wait_point?: string, head_unread?: boolean }>,
+ *   completionGate?: ReturnType<typeof import('./pr-actions.js').createPrActions>['completionGate'],
  *   dispatchConflict?: (bead_id: string, approved: { head_sha: string, base_ref: string|null, head_ref: string|null }, resolution_wait: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha: string, base_ref: string, head_ref: string }, continuation?: { continuation: 'prior_session'|'fresh_current', decision_token: Record<string, unknown> }, decided?: () => boolean) => Promise<MergeClickResult>,
  *   baseContained?: (bead_id: string, input: { base_ref: string, head_ref: string, head_sha: string }) => Promise<'contained'|'not_contained'|'unreachable'|null>,
  *   observePr: (bead_id: string) => Promise<{ state?: string|null, error?: string|null, failure_class?: string }>,
@@ -1069,30 +1076,6 @@ export function createMergeQueue(deps) {
   }
 
   /**
-   * The gate verdicts that HOLD an item instead of ending it (UI-d7fy §3.3),
-   * widened to the workflow contract's four by the 2026-08-28
-   * auto-review-dispatch spec (§4 1번).
-   *
-   * All four say the same thing — this head has no review the gate can stand
-   * on — and none of them is decided by anything the queue owns, so none of
-   * them is a failure of this item's turn. `review_receipt_invalid` used to be
-   * an ordinary refusal that dequeued the row; a malformed receipt is exactly
-   * what a review lineage rewrites, so it holds like the other three.
-   *
-   * The exit is the review lineage: the queue's own once-per-head dispatch
-   * (§4) or the `[리뷰 후 머지]` click that resumes it — never a dequeue and
-   * never a terminal `needs_human`.
-   *
-   * @type {Set<string>}
-   */
-  const HOLD_REASONS = new Set([
-    'review_receipt_missing',
-    'review_receipt_stale',
-    'review_receipt_invalid',
-    'review_receipt_undetermined'
-  ]);
-
-  /**
    * Write or refresh one item's hold.
    *
    * `auto_review_wait` is OMITTED unless a fence verdict is being stated: the
@@ -1173,7 +1156,7 @@ export function createMergeQueue(deps) {
     //    a real sha — a claim is taken ON a head, and a gate refusal that
     //    carried none cannot be told apart from any other.
     if (
-      !HOLD_REASONS.has(reason) ||
+      !REVIEW_HOLD_REASONS.has(reason) ||
       typeof raw_head_sha !== 'string' ||
       !SHA40_RE.test(raw_head_sha)
     ) {
@@ -1309,6 +1292,80 @@ export function createMergeQueue(deps) {
   }
 
   /**
+   * @param {string} bead_id
+   * @param {import('./queue-store.js').CompletionIntent} intent
+   */
+  async function holdCompletionReview(bead_id, intent) {
+    held_this_pass.add(bead_id);
+    const authority_id = queuedEntry(bead_id)?.authority?.id;
+    let gated;
+    try {
+      gated = await deps.completionGate?.(intent.subject.bead_id);
+    } catch (err) {
+      log('completion review gate failed for %s: %o', bead_id, err);
+    }
+    const current = completionIntent(bead_id);
+    const entry = queuedEntry(bead_id);
+    const reason = completionReviewWaitReason(current);
+    if (
+      stopped ||
+      !entry ||
+      !reason ||
+      entry.authority?.id !== authority_id ||
+      current.subject.pr_url !== intent.subject.pr_url ||
+      current.target_base !== intent.target_base ||
+      (entry.authority?.source === 'automatic' &&
+        snapshot()?.auto_merge !== true)
+    ) {
+      return;
+    }
+    const observed_head = gated?.subject?.head_sha;
+    const bound =
+      gated?.ok === true &&
+      gated.subject?.bead_id === intent.subject.bead_id &&
+      gated.subject.pr_url === intent.subject.pr_url &&
+      gated.target_base === intent.target_base &&
+      typeof observed_head === 'string' &&
+      SHA40_RE.test(observed_head);
+    if (bound && gated.authority_unreadable !== true) {
+      if (gated.verdict?.enabled === true) {
+        const resumed = deps.store.clearCompletionAutoResolution(workspace, {
+          root_bead_id: bead_id,
+          phase: 'gating'
+        });
+        if (resumed.ok) {
+          notify();
+        }
+        return;
+      }
+      const fresh_reason = gated.verdict?.reason;
+      if (AUTO_REVIEW_HOLD_REASONS.has(fresh_reason)) {
+        await holdEntry(
+          bead_id,
+          fresh_reason,
+          observed_head,
+          gated.head_ref ?? null
+        );
+        return;
+      }
+      if (REVIEW_HOLD_REASONS.has(fresh_reason)) {
+        writeHold(bead_id, fresh_reason, observed_head, null);
+        return;
+      }
+    }
+    writeHold(
+      bead_id,
+      reason,
+      bound
+        ? observed_head
+        : headSha(bead_id) ||
+            entry.hold?.head_sha ||
+            entry.review_enrolled_head_sha,
+      null
+    );
+  }
+
+  /**
    * Put one item on a `foreign_handoff` hold (UI-k467 §3.7). Like a review
    * hold it keeps its slot and is re-judged on the next drain — a push to the
    * PR head or a pin/PR-base fix releases it without a click — but it never
@@ -1339,7 +1396,12 @@ export function createMergeQueue(deps) {
   function hasHeldEntry() {
     const q = snapshot();
     const lane = Array.isArray(q?.merge_queue) ? q.merge_queue : [];
-    return lane.some((/** @type {any} */ entry) => !!entry.hold);
+    return lane.some(
+      (/** @type {any} */ entry) =>
+        !!entry.hold ||
+        completionReviewWaitReason(q.completion_intents?.[entry.bead_id]) !==
+          null
+    );
   }
 
   /**
@@ -2677,7 +2739,9 @@ export function createMergeQueue(deps) {
       const intent = completionIntent(root_bead_id);
       // A root the intent kept on its connection wait yields this pass, as a
       // gating root on a GitHub hold does (UI-aui8 §3.3, §3.7).
-      if (keptGithubWait(root_bead_id)) {
+      if (completionReviewWaitReason(intent)) {
+        await holdCompletionReview(root_bead_id, intent);
+      } else if (keptGithubWait(root_bead_id)) {
         held_this_pass.add(root_bead_id);
       } else {
         halted = true;
@@ -2712,6 +2776,15 @@ export function createMergeQueue(deps) {
    * @param {any} intent
    */
   async function processCompletionItem(root_bead_id, intent) {
+    if (completionReviewWaitReason(intent)) {
+      await holdCompletionReview(root_bead_id, intent);
+      return;
+    }
+    if (
+      REVIEW_HOLD_REASONS.has(queuedEntry(root_bead_id)?.hold?.reason ?? '')
+    ) {
+      releaseHold(root_bead_id);
+    }
     if (
       queuedEntry(root_bead_id)?.authority?.source === AUTO_REVERIFY &&
       snapshot()?.auto_merge !== true &&
@@ -3205,7 +3278,10 @@ export function createMergeQueue(deps) {
       // of the queue keeps draining behind it. Any other verdict means the
       // gate is no longer holding on a review, so a stale hold is released
       // before this turn decides anything else.
-      if (action === 'refused' && HOLD_REASONS.has(String(result.reason))) {
+      if (
+        action === 'refused' &&
+        REVIEW_HOLD_REASONS.has(String(result.reason))
+      ) {
         if (!settleGithub()) {
           return;
         }
@@ -3747,7 +3823,8 @@ export function createMergeQueue(deps) {
             if (
               !queuedEntry(root_bead_id) ||
               !intent ||
-              intent.phase === 'merging'
+              intent.phase === 'merging' ||
+              completionReviewWaitReason(intent)
             ) {
               halted_on_completion = null;
               void requestDrain();

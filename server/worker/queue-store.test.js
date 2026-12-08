@@ -18150,6 +18150,143 @@ describe('worker/queue-store — PR 대기 보관 (UI-sd12)', () => {
     return store;
   }
 
+  function reviewEnrollment() {
+    const bead_id = 'UI-1';
+    const store = parkedStore([bead_id]);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    /**
+     * @param {string} head_sha
+     * @param {boolean} [review_hold]
+     */
+    const enroll = (head_sha, review_hold = true) => {
+      const entry = {
+        bead_id,
+        head_sha,
+        target_base: 'main',
+        review_hold,
+        completion: {
+          source_attempt_id: 'att-UI-1',
+          target_base: 'main',
+          subject: {
+            role: /** @type {const} */ ('root'),
+            bead_id,
+            pr_url: 'https://github.com/o/r/pull/1',
+            head_sha,
+            base_sha: 'b'.repeat(40),
+            merged_sha: null
+          }
+        }
+      };
+      return store.enqueueMergeAuto(WS, { entries: [entry] });
+    };
+    /** @param {boolean} [all] */
+    const cancel = (all = false) =>
+      store.cancelMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        bead_id,
+        all
+      });
+    enroll(HEAD);
+    return { store, enroll, cancel, bead_id };
+  }
+
+  test.each([false, true])(
+    'remembers a pre-hold cancellation with bulk %s across reload',
+    (all) => {
+      const { store, cancel, enroll, bead_id } = reviewEnrollment();
+
+      store.__clearCacheForTest();
+      cancel(all);
+      enroll(HEAD);
+
+      expect(store.snapshot(WS)).toMatchObject({
+        merge_queue: [],
+        auto_merge_skips: {
+          [bead_id]: { reason: 'review_hold_cancelled', head_sha: HEAD }
+        }
+      });
+    }
+  );
+
+  test('clears the cancelled head when a green candidate is enrolled', () => {
+    const { cancel, enroll, bead_id } = reviewEnrollment();
+    expect(cancel().queue.auto_merge_skips[bead_id]).toBeDefined();
+
+    const result = enroll(HEAD, false);
+
+    expect(result.queue).toMatchObject({
+      merge_queue: [{ bead_id }],
+      auto_merge_skips: {}
+    });
+  });
+
+  test('prunes a cancelled head when its PR leaves the waiting lane', () => {
+    const { store, cancel, bead_id } = reviewEnrollment();
+    expect(cancel().queue.auto_merge_skips[bead_id]).toBeDefined();
+
+    const result = store.enqueueMergeAuto(WS, { entries: [], present_ids: [] });
+
+    expect(result.queue.auto_merge_skips).toEqual({});
+  });
+
+  test('clears the cancelled head on a manual click', () => {
+    const { store, cancel, bead_id } = reviewEnrollment();
+    expect(cancel().queue.auto_merge_skips[bead_id]).toBeDefined();
+
+    const result = store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id, head_sha: HEAD, target_base: 'main' }]
+    });
+
+    expect(result.queue).toMatchObject({
+      merge_queue: [{ bead_id, authority: { source: 'manual' } }],
+      auto_merge_skips: {}
+    });
+  });
+
+  test('records the head of a legacy review hold on cancellation', () => {
+    const { store, bead_id } = reviewEnrollment();
+    store.dequeueMerge(WS, bead_id);
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id, head_sha: HEAD, target_base: 'main' }]
+    });
+    const held_head = 'c'.repeat(40);
+    store.setMergeHold(WS, {
+      bead_id,
+      hold: { reason: 'review_receipt_stale', head_sha: held_head },
+      at: 500
+    });
+
+    const result = store.cancelMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id
+    });
+
+    expect(result.queue.auto_merge_skips[bead_id]).toMatchObject({
+      reason: 'review_hold_cancelled',
+      head_sha: held_head
+    });
+  });
+
+  test('clears automatic review enrollment when flipping auto merge off', () => {
+    const { store } = reviewEnrollment();
+
+    const result = store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: false,
+      clear_waiting: true
+    });
+
+    expect(result.queue).toMatchObject({
+      merge_queue: [],
+      auto_merge_skips: {}
+    });
+  });
+
   /**
    * @param {ReturnType<typeof createQueueStore>} store
    * @param {string} bead_id

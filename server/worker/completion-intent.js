@@ -45,6 +45,7 @@ import {
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
   completionHoldReturnState,
+  completionReviewWaitReason,
   reverifyAuthority
 } from './queue-store.js';
 import { RECEIPT_HOLD_RESOLUTION } from './receipt-check.js';
@@ -1119,10 +1120,14 @@ export function createCompletionIntentCoordinator(deps) {
       if (action) {
         await onAction(root_bead_id, action, intent);
       }
-      // A root waiting for GitHub keeps its slot and yields this pass only
-      // (UI-aui8 §3.3, §3.7): the next pass observes it again, and the
-      // completion behind it is judged now, as the merge queue merges it.
-      if (action?.kind !== 'github_wait') {
+      // Read the new phase: this action can park a gating root on review
+      // metadata, or clear an existing wait after the receipt changed.
+      if (
+        action?.kind !== 'github_wait' &&
+        !completionReviewWaitReason(
+          deps.store.snapshot(workspace).completion_intents?.[root_bead_id]
+        )
+      ) {
         return;
       }
     }
@@ -2642,6 +2647,9 @@ export function createCompletionActionDriver(deps) {
       terminalize(root_bead_id, reason, stage, failure_key, evidence);
       return;
     }
+    if (policy.class === 'metadata_watch') {
+      metadata_pass_checked.delete(root_bead_id);
+    }
     notify();
   }
 
@@ -2915,6 +2923,17 @@ export function createCompletionActionDriver(deps) {
       ) {
         return;
       }
+      // The merge driver can also re-open a review wait during this gate read.
+      const stillWaiting = () => {
+        const current = deps.store.snapshot(deps.workspace)
+          .completion_intents?.[root_bead_id];
+        return (
+          current?.phase === 'waiting_metadata' &&
+          current.auto_resolution?.origin_reason === resolution.origin_reason &&
+          current.subject.pr_url === intent.subject.pr_url &&
+          current.subject.head_sha === intent.subject.head_sha
+        );
+      };
       let gated;
       try {
         gated = await deps.prActions.completionGate(
@@ -2923,7 +2942,12 @@ export function createCompletionActionDriver(deps) {
         );
       } catch (err) {
         log('metadata check failed for %s: %o', root_bead_id, err);
-        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
+        if (stillWaiting()) {
+          recordResolutionError(root_bead_id, 'metadata_check_unreadable');
+        }
+        return;
+      }
+      if (!stillWaiting()) {
         return;
       }
       // §10: a gate that could not READ the Bead is not a verdict about it.

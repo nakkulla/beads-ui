@@ -129,6 +129,59 @@ function enroller(store, input = {}) {
 
 describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
   test.each([
+    { on: false, external: false, foreign: false, queued: 0 },
+    { on: true, external: true, foreign: true, queued: 0 },
+    { on: true, external: true, foreign: false, queued: 1 }
+  ])(
+    'enrolls $queued review holds with auto merge $on, external $external and foreign $foreign',
+    ({ on, external, foreign, queued }) => {
+      const bead_id = 'UI-review-intake';
+      const store = external
+        ? createQueueStore()
+        : park(createQueueStore(), [bead_id]);
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on
+      });
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: bead_id,
+          head_sha: HEAD,
+          base_ref: 'main'
+        },
+        review_receipt: { state: 'missing', head_sha: HEAD },
+        session_base_sha: 'b'.repeat(40),
+        foreign: foreign
+          ? {
+              slug: 'o/r',
+              repo_name: 'r',
+              base: 'main',
+              path: '/foreign',
+              handoff: null,
+              base_sha: null,
+              verify_declared: false
+            }
+          : null
+      });
+      const auto = createAutoMerge({
+        workspace: WS,
+        store,
+        lane: () => [{ bead_id, external }],
+        verifyState: () => verifyPolicy('absent')
+      });
+
+      const result = auto.enroll();
+
+      expect(result.queued).toBe(queued);
+    }
+  );
+
+  test.each([
     {
       on: true,
       observed_base: 'b'.repeat(40),

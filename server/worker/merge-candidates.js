@@ -17,6 +17,7 @@
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
+import { AUTO_REVIEW_HOLD_REASONS } from './queue-store.js';
 import { repoOpsVerifyReceiptState } from './repo-ops-display.js';
 import { isCleanupResolutionFailure } from './resolution-ladder.js';
 import { getWorkerRuntime } from './runtime.js';
@@ -213,9 +214,15 @@ export function overlaidPrWait(workspace_key, queue) {
  * @param {Record<string, unknown>} queue - The OVERLAID snapshot (external rows
  * included), i.e. what the lane actually renders.
  * @param {{ declaration_state: 'present'|'absent'|'invalid', base_sha: string|null }} verify_policy
- * @returns {Array<{ bead_id: string, external: boolean, repairable?: boolean }>}
+ * @param {{ include_review_holds?: boolean }} [options]
+ * @returns {Array<{ bead_id: string, external: boolean, repairable?: boolean, review_hold?: true }>}
  */
-export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
+export function mergeQueueCandidates(
+  workspace_key,
+  queue,
+  verify_policy,
+  options = {}
+) {
   const lane = Array.isArray(queue.pr_wait)
     ? /** @type {any[]} */ (queue.pr_wait)
     : [];
@@ -235,7 +242,7 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
   const completion_intents = /** @type {Queue['completion_intents']} */ (
     queue.completion_intents || {}
   );
-  /** @type {Array<{ bead_id: string, external: boolean, repairable?: boolean }>} */
+  /** @type {ReturnType<typeof mergeQueueCandidates>} */
   const out = [];
   for (const entry of lane) {
     const bead_id = entry && entry.bead_id;
@@ -284,6 +291,12 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
     if (external && conflicting) {
       continue;
     }
+    const review_hold =
+      options.include_review_holds === true &&
+      !record?.foreign &&
+      (!external || typeof record?.session_base_sha === 'string') &&
+      gate.reason !== null &&
+      AUTO_REVIEW_HOLD_REASONS.has(gate.reason);
     const eligible =
       gate.enabled === true ||
       (conflicting &&
@@ -295,14 +308,16 @@ export function mergeQueueCandidates(workspace_key, queue, verify_policy) {
         !record?.foreign &&
         typeof record?.session_base_sha === 'string' &&
         completion_intents[bead_id]?.session_pr === true) ||
-      repairable;
+      repairable ||
+      review_hold;
     if (!eligible) {
       continue;
     }
     out.push({
       bead_id,
       external,
-      ...(repairable ? { repairable: true } : {})
+      ...(repairable ? { repairable: true } : {}),
+      ...(review_hold ? { review_hold: true } : {})
     });
   }
   return out;

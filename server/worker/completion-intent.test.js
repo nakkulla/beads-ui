@@ -2555,6 +2555,39 @@ describe('worker/completion-intent lifecycle', () => {
     ]);
   });
 
+  test('judges the next root after rechecking a review receipt wait', async () => {
+    const root = intent({
+      phase: 'waiting_metadata',
+      auto_resolution: {
+        class: 'metadata_watch',
+        origin_reason: 'review_receipt_missing'
+      }
+    });
+    const later = intent({
+      subject: { ...intent().subject, bead_id: 'UI-later' }
+    });
+    const onAction = vi.fn();
+    const coordinator = createCompletionIntentCoordinator({
+      workspace: '/repo',
+      store: {
+        snapshot: () => ({
+          auto_merge: true,
+          merge_queue: [{ bead_id: 'UI-root' }, { bead_id: 'UI-later' }],
+          completion_intents: { 'UI-root': root, 'UI-later': later }
+        })
+      },
+      observe: async () => ({ state: 'green' }),
+      onAction
+    });
+
+    await coordinator.reconcile();
+
+    expect(onAction.mock.calls).toEqual([
+      ['UI-root', { kind: 'resume_metadata_check' }, root],
+      ['UI-later', { kind: 'merge_subject' }, later]
+    ]);
+  });
+
   test('observes the completion behind a held plain row', async () => {
     const later = intent({
       subject: { ...intent().subject, bead_id: 'UI-later' }

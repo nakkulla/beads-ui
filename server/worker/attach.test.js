@@ -13,6 +13,7 @@ import {
 import { notifyAccountSwitched } from '../routes/account-switch.js';
 import * as claudeUsage from '../routes/claude-usage.js';
 import { attemptsWithUsage } from '../ws/worker-handlers.js';
+import { createAccountCatalog } from './account-catalog.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
   RECORD_RETENTION_INTERVAL_SECONDS,
@@ -1556,6 +1557,15 @@ describe('worker/attach construction + live loop (F1)', () => {
   });
 
   test('dispatches waiting work through scheduler handoff after restoration', async () => {
+    const email = 'restore-worker@example.test';
+    const account_catalog = createAccountCatalog({
+      listClaude: async () => ({
+        ok: true,
+        active_key: email,
+        accounts: [{ key: email, email }]
+      }),
+      listCodex: async () => ({ ok: true, active_key: null, accounts: [] })
+    });
     const source_sha = 'a'.repeat(40);
     const root_sha = 'b'.repeat(40);
     const previous_store = createQueueStore({ now: () => 100 });
@@ -1610,6 +1620,7 @@ describe('worker/attach construction + live loop (F1)', () => {
       admission: { validate: async () => ({ ok: true }) },
       resolveBase: okBase('main'),
       kvGet: noAccountDefaults,
+      accountCatalog: account_catalog,
       gitRun: async (args) =>
         args[0] === 'rev-list'
           ? { code: 0, stdout: `${root_sha}\n`, stderr: '' }
@@ -1639,7 +1650,14 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
     const restore_ready = await controller.afterReconcileLocked(WS);
     if (restore_ready) {
-      await controller.restoreAll();
+      const resolve_cswap = vi
+        .spyOn(claudeUsage, 'resolveCswapPath')
+        .mockReturnValue('/fixture/cswap');
+      try {
+        await controller.restoreAll();
+      } finally {
+        resolve_cswap.mockRestore();
+      }
     }
 
     expect(runtime.queueStore.snapshot(WS).auto_advance).toBe(true);
@@ -4997,6 +5015,18 @@ describe('worker/attach external registry wiring (UI-wwby)', () => {
 
     // 연결을 빠뜨리면 모든 재충돌이 세션 라운드로 과금된다(UI-p49g §4.1).
     expect(typeof merge_queue_capture.deps.baseContained).toBe('function');
+  });
+
+  test('connects the completion gate to the merge driver', async () => {
+    const att = attachWithExternalRow(createWorkerRuntime(), 'X1');
+    const completionGate = vi
+      .spyOn(att.prActions, 'completionGate')
+      .mockResolvedValue({ ok: true, authority_unreadable: true });
+
+    const verdict = await merge_queue_capture.deps.completionGate?.('X1');
+
+    expect(completionGate).toHaveBeenCalledExactlyOnceWith('X1');
+    expect(verdict).toEqual({ ok: true, authority_unreadable: true });
   });
 
   test.each([

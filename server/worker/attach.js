@@ -2290,6 +2290,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         }),
       probeMergeability: (/** @type {string} */ bead_id) =>
         prActions.probeMergeability(bead_id),
+      completionGate: (/** @type {string} */ bead_id) =>
+        prActions.completionGate(bead_id),
       dispatchConflict: (
         /** @type {string} */ bead_id,
         /** @type {{ head_sha: string, base_ref: string|null, head_ref: string|null }} */ approved,

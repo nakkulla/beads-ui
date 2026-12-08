@@ -8,7 +8,11 @@ import {
   __setTimingOverridesForTest
 } from '../timing-settings.js';
 import { createAutoMerge } from './auto-merge.js';
-import { createCompletionIntentCoordinator } from './completion-intent.js';
+import {
+  createCompletionActionDriver,
+  createCompletionIntentCoordinator
+} from './completion-intent.js';
+import { observedHeadSha } from './merge-candidates.js';
 import { createMergeQueue } from './merge-queue.js';
 import { createPrObservationStore } from './pr-observations.js';
 import {
@@ -17,6 +21,7 @@ import {
   onQueueChanged
 } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
+import { getWorkerRuntime } from './runtime.js';
 import { queueFilePath } from './state-paths.js';
 
 /** @type {string} */
@@ -3837,6 +3842,343 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       }
     );
   }
+
+  /**
+   * Real enrollment, completion coordination and queue persistence; the PR
+   * gate, merge effect and review runner are supplied at their boundaries.
+   *
+   * @param {{ later?: boolean, enroll_review?: boolean, launch_fails?: boolean }} [input]
+   */
+  function completionReviewHarness(input = {}) {
+    const bead_id = 'UI-root';
+    const bead_ids = input.later ? [bead_id, 'UI-next'] : [bead_id];
+    const store = seed(bead_ids);
+    const base_sha = 'b'.repeat(40);
+    const observations = getWorkerRuntime().prObservations;
+    observations.prune(WS, []);
+    for (const id of bead_ids) {
+      store.dequeueMerge(WS, id);
+    }
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    /** @type {Map<string, import('./merge-gate.js').CurrentState>} */
+    const live = new Map([
+      [bead_id, 'missing'],
+      ['UI-next', 'current']
+    ]);
+    /**
+     * @param {string} id
+     * @param {string} head_sha
+     * @param {import('./merge-gate.js').CurrentState} state
+     */
+    function observe(id, head_sha, state) {
+      const number = id === bead_id ? 1 : 2;
+      observations.record(WS, id, {
+        pr: {
+          number,
+          url: `https://github.com/o/r/pull/${number}`,
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: id,
+          head_sha,
+          base_ref: 'main'
+        },
+        review_receipt: { state, head_sha }
+      });
+    }
+    observe(bead_id, MANUAL_HEAD, input.enroll_review ? 'missing' : 'current');
+    if (input.later) {
+      observe('UI-next', MANUAL_HEAD, 'current');
+    }
+    let unreadable = false;
+    const completionGate = vi.fn(async (/** @type {string} */ id) => {
+      const pr = observations.get(WS, id)?.pr;
+      if (!pr) {
+        return { ok: false, head_unread: true };
+      }
+      const authority_unreadable = unreadable && id === bead_id;
+      const state = authority_unreadable ? 'invalid' : live.get(id);
+      return {
+        ok: true,
+        authority_unreadable,
+        target_base: 'main',
+        base_sha,
+        head_ref: id,
+        subject: {
+          role: 'root',
+          bead_id: id,
+          pr_url: pr.url,
+          head_sha: pr.head_sha,
+          base_sha,
+          merged_sha: null
+        },
+        verdict: {
+          enabled: state === 'current',
+          tier: state === 'current' ? 'eligible' : 'review',
+          reason: state === 'current' ? null : `review_receipt_${state}`
+        }
+      };
+    });
+    const startAuto = fakeStartAuto(store, {
+      launch_fails: input.launch_fails
+    });
+    /** @type {Set<(workspace: string) => void>} */
+    const subscribers = new Set();
+    /** @param {(workspace: string) => void} fn */
+    const subscribeQueueChanged = (fn) => {
+      subscribers.add(fn);
+      return () => {
+        subscribers.delete(fn);
+      };
+    };
+    const notifyChanged = () => {
+      for (const fn of subscribers) {
+        fn(WS);
+      }
+    };
+    const merge = vi.fn(async (/** @type {string} */ id) => {
+      landMerge(store, id);
+      return { ok: true, action: 'merged', reason: null };
+    });
+    const mq = driver(store, {
+      merge,
+      headSha: (/** @type {string} */ id) => observedHeadSha(WS, id),
+      completionGate,
+      reviewSession: { startAuto },
+      subscribeQueueChanged,
+      notifyChanged
+    });
+    const actions = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: { completionGate },
+      notifyChanged,
+      kickMerge: () => mq.kick()
+    });
+    const coordinator = createCompletionIntentCoordinator({
+      workspace: WS,
+      store,
+      observe: actions.observe,
+      onAction: actions.onAction
+    });
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      verifyState: () => ({ declaration_state: 'absent', base_sha }),
+      notifyChanged
+    });
+    auto.enroll();
+    return {
+      bead_id,
+      store,
+      mq,
+      actions,
+      coordinator,
+      auto,
+      startAuto,
+      merge,
+      observe,
+      live,
+      notifyChanged,
+      setUnreadable() {
+        unreadable = true;
+      }
+    };
+  }
+
+  test('starts review for the first auto-enrolled root while the following root merges in one pass', async () => {
+    const run = completionReviewHarness({ later: true, enroll_review: true });
+
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+
+    expect(run.store.snapshot(WS).merge_queue).toMatchObject([
+      {
+        bead_id: run.bead_id,
+        hold: { reason: 'review_receipt_missing', head_sha: MANUAL_HEAD }
+      }
+    ]);
+    expect(run.startAuto).toHaveBeenCalledExactlyOnceWith({
+      bead_id: run.bead_id,
+      reason: 'review_receipt_missing',
+      head_sha: MANUAL_HEAD,
+      head_ref: run.bead_id
+    });
+    expect(run.store.snapshot(WS).done).toMatchObject([{ bead_id: 'UI-next' }]);
+  });
+
+  test('wakes a driver halted on gating when the root enters review wait', async () => {
+    const run = completionReviewHarness();
+    run.mq.start();
+    try {
+      await vi.waitFor(() =>
+        expect(run.mq.state().waiting?.reason).toBe('completion_waiting:gating')
+      );
+
+      await run.coordinator.reconcile();
+
+      await vi.waitFor(() => expect(run.startAuto).toHaveBeenCalledTimes(1));
+      expect(run.mq.state().waiting).toBeNull();
+    } finally {
+      run.mq.stop();
+    }
+  });
+
+  test('keeps a metadata hold when the fresh gate cannot read the Bead', async () => {
+    const run = completionReviewHarness();
+    await run.coordinator.reconcile();
+    run.setUnreadable();
+
+    await run.mq.kick();
+
+    expect(run.store.snapshot(WS).merge_queue[0]).toMatchObject({
+      hold: { reason: 'review_receipt_missing', head_sha: MANUAL_HEAD }
+    });
+    expect(
+      run.store.snapshot(WS).merge_queue[0].review_dispatch
+    ).toBeUndefined();
+    expect(run.startAuto).not.toHaveBeenCalled();
+  });
+
+  test('keeps a metadata hold when the fresh gate cannot read the head', async () => {
+    const run = completionReviewHarness();
+    await run.coordinator.reconcile();
+    getWorkerRuntime().prObservations.prune(WS, []);
+
+    await run.mq.kick();
+
+    expect(run.store.snapshot(WS).merge_queue[0].hold?.reason).toBe(
+      'review_receipt_missing'
+    );
+    expect(run.startAuto).not.toHaveBeenCalled();
+  });
+
+  test('dispatches the latest review verdict once per observed head', async () => {
+    const run = completionReviewHarness({ launch_fails: true });
+    await run.coordinator.reconcile();
+    run.live.set(run.bead_id, 'stale');
+
+    await run.mq.kick();
+    await run.mq.kick();
+    run.observe(run.bead_id, MOVED_HEAD, 'stale');
+    await run.mq.kick();
+
+    expect(run.startAuto.mock.calls).toEqual(
+      [MANUAL_HEAD, MOVED_HEAD].map((head_sha) => [
+        {
+          bead_id: run.bead_id,
+          reason: 'review_receipt_stale',
+          head_sha,
+          head_ref: run.bead_id
+        }
+      ])
+    );
+  });
+
+  test('resumes and merges after a receipt changes while retaining the old claim until merge', async () => {
+    const run = completionReviewHarness({ launch_fails: true });
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    expect(run.store.snapshot(WS).merge_queue[0].review_dispatch?.state).toBe(
+      'exhausted'
+    );
+    run.live.set(run.bead_id, 'current');
+    run.merge.mockImplementationOnce(async (id) => {
+      const entry = run.store.snapshot(WS).merge_queue[0];
+      expect(entry.hold).toBeUndefined();
+      expect(entry.review_dispatch?.head_sha).toBe(MANUAL_HEAD);
+      landMerge(run.store, id);
+      return { ok: true, action: 'merged', reason: null };
+    });
+
+    await run.actions.onIssuesChanged();
+    expect(run.store.snapshot(WS).completion_intents[run.bead_id].phase).toBe(
+      'gating'
+    );
+    await run.coordinator.reconcile();
+
+    expect(run.store.snapshot(WS).done).toMatchObject([
+      { bead_id: run.bead_id }
+    ]);
+  });
+
+  test('rechecks a settled current review on its queue event before the metadata event', async () => {
+    const run = completionReviewHarness();
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    expect(run.startAuto).toHaveBeenCalledTimes(1);
+    run.mq.start();
+    await vi.waitFor(() => expect(run.mq.isActive(run.bead_id)).toBe(false));
+    try {
+      run.live.set(run.bead_id, 'current');
+      const claim = run.store.snapshot(WS).merge_queue[0].review_dispatch;
+      const settled = run.store.settleReviewSession(WS, {
+        attempt_id: claim?.attempt_id ?? '',
+        outcome: 'current',
+        from: 'completion',
+        final_head_sha: MANUAL_HEAD
+      });
+      expect(settled.ok).toBe(true);
+      run.notifyChanged();
+
+      await vi.waitFor(() =>
+        expect(
+          run.store.snapshot(WS).completion_intents[run.bead_id].phase
+        ).toBe('gating')
+      );
+      expect(run.startAuto).toHaveBeenCalledTimes(1);
+    } finally {
+      run.mq.stop();
+    }
+  });
+
+  test('re-enrolls a cancelled Worker root with fresh authority only on a moved head', async () => {
+    const run = completionReviewHarness({ enroll_review: true });
+    expect(run.store.snapshot(WS).merge_queue[0]?.hold).toBeUndefined();
+    run.store.cancelMerge(WS, {
+      expected_revision: run.store.snapshot(WS).revision,
+      bead_id: run.bead_id
+    });
+
+    expect(run.auto.enroll().queued).toBe(0);
+    run.observe(run.bead_id, MOVED_HEAD, 'missing');
+    expect(run.auto.enroll().queued).toBe(1);
+    expect(run.store.snapshot(WS).merge_queue[0].authority).toMatchObject({
+      source: 'automatic',
+      requested_head_sha: MOVED_HEAD,
+      target_base: 'main'
+    });
+    await run.coordinator.reconcile();
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+
+    expect(run.startAuto).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ bead_id: run.bead_id, head_sha: MOVED_HEAD })
+    );
+  });
+
+  test('still halts the queue when receipt backing needs metadata correction', async () => {
+    const run = completionReviewHarness({ later: true });
+    const root = run.store.snapshot(WS).completion_intents[run.bead_id];
+    await run.actions.onAction(
+      run.bead_id,
+      {
+        kind: 'needs_human',
+        reason: 'receipt_unbacked:non_ancestor'
+      },
+      root
+    );
+
+    await run.mq.kick();
+
+    expect(run.mq.state().waiting?.reason).toBe(
+      'completion_waiting:waiting_metadata'
+    );
+    expect(run.merge).not.toHaveBeenCalled();
+  });
 
   /**
    * @param {string} reason

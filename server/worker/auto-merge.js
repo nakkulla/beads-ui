@@ -12,24 +12,10 @@
  * exact moment the state it depends on changed, and an idle workspace runs
  * nothing.
  *
- * Two things it deliberately does NOT do:
- *
- * - It never calls `merge()`. The driver remains the single caller (UI-5v7d),
- *   so every safety property of the sequential queue — one at a time, re-gate at
- *   the turn, the 2-round resolution cap, the 30-minute waits — applies to an
- *   automatically enrolled item exactly as to a clicked one.
- * - It never widens eligibility. {@link mergeQueueCandidates} is the same
- *   judgment the click uses; the only thing this adds is the exclusion filter,
- *   which can only make the set SMALLER.
- *
- * Since UI-jaua §5.4 the same pass carries a SECOND, toggle-independent step:
- * a cross lane that the user started (`▶ 진행`) has to roll through merge, and
- * this module is already the code that observes PR-wait entry. It registers
- * those armed rows through `enqueueMergeManual` — item-level authority, which
- * the global `auto_merge` toggle has never owned (UI-58w8 §1) — rather than
- * growing a driver, an authority source, or a startup signal of its own. It
- * still never calls `merge()`, and it still widens no eligibility: the gate
- * re-judges every registered item at its turn exactly as before.
+ * It never calls `merge()`. The driver remains the single caller (UI-5v7d),
+ * so every automatically enrolled item is re-gated at its turn.
+ * Automatic enrollment also accepts review holds that have a completion seed.
+ * Bulk clicks use the ordinary merge candidates.
  *
  * @import { Queue } from './queue-store.js'
  */
@@ -42,6 +28,7 @@ import {
   observedHeadSha,
   overlaidPrWait
 } from './merge-candidates.js';
+import { REVIEW_HOLD_CANCELLED } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
 
 /**
@@ -54,7 +41,7 @@ import { getWorkerRuntime } from './runtime.js';
  *   headSha?: (bead_id: string) => string|null,
  *   baseRef?: (bead_id: string) => string|null,
  *   observedAt?: (bead_id: string) => number|null,
- *   candidates?: (workspace: string, queue: Record<string, unknown>, verify_policy: { declaration_state: 'present'|'absent'|'invalid', base_sha: string|null }) => Array<{ bead_id: string, external: boolean, repairable?: boolean }>,
+ *   candidates?: typeof mergeQueueCandidates,
  *   lane?: (workspace: string, queue: Record<string, unknown>) => Array<{ bead_id: string, external: boolean }>,
  *   completionSeed?: typeof completionIntentSeed,
  *   foreignCleared?: (bead_id: string) => boolean,
@@ -105,13 +92,7 @@ export function createAutoMerge(deps) {
   /** @type {(() => void)|null} */
   let unsubscribe = null;
 
-  /**
-   * Fan the mutation out and wake the sequential driver — the two steps a bare
-   * store write does NOT do. Both enrolment paths use it, so a lane's
-   * registration reaches the driver by exactly the signal automatic enrolment
-   * already uses (UI-jaua §5.4 step 4: no new startup signal).
-   */
-  function wake() {
+  function notify() {
     if (typeof deps.notifyChanged === 'function') {
       try {
         deps.notifyChanged(workspace);
@@ -119,6 +100,10 @@ export function createAutoMerge(deps) {
         // A broken fanout must never break enrollment.
       }
     }
+  }
+
+  function wake() {
+    notify();
     if (typeof deps.kick === 'function') {
       try {
         Promise.resolve(deps.kick()).catch((err) => {
@@ -128,6 +113,24 @@ export function createAutoMerge(deps) {
         log('auto-merge kick threw for %s: %o', workspace, err);
       }
     }
+  }
+
+  /**
+   * @param {Queue} queue
+   * @param {Array<{ bead_id: string }>} rows
+   */
+  function reviewCancelObservations(queue, rows) {
+    const present = new Set(rows.map((row) => row.bead_id));
+    return Object.fromEntries(
+      Object.entries(queue.auto_merge_skips)
+        .filter(([, skip]) => skip.reason === REVIEW_HOLD_CANCELLED)
+        .map(([bead_id]) => [
+          bead_id,
+          present.has(bead_id)
+            ? { head_sha: headSha(bead_id), observed_at: observedAt(bead_id) }
+            : null
+        ])
+    );
   }
 
   /**
@@ -144,7 +147,7 @@ export function createAutoMerge(deps) {
    * @returns {{ applied: boolean, conflict: boolean, queued: number, queue: Queue }}
    */
   function enroll(input = {}) {
-    const snapshot = /** @type {any} */ (deps.store.snapshot(workspace));
+    const snapshot = deps.store.snapshot(workspace);
     const rows = lane(workspace, snapshot);
     const overlaid = {
       ...snapshot,
@@ -164,9 +167,14 @@ export function createAutoMerge(deps) {
         error: err instanceof Error ? err.message : String(err)
       };
     }
-    /** @type {Array<{ bead_id: string, external: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: NonNullable<ReturnType<typeof completionIntentSeed>> }>} */
+    /** @type {Parameters<typeof deps.store.enqueueMergeAuto>[1]['entries']} */
     const entries = [];
-    for (const c of candidates(workspace, overlaid, verify_policy)) {
+    const include_review_holds =
+      snapshot.auto_merge === true &&
+      typeof input.expected_revision !== 'number';
+    for (const c of candidates(workspace, overlaid, verify_policy, {
+      include_review_holds
+    })) {
       const head_sha = headSha(c.bead_id);
       if (!head_sha) {
         // Fail closed, the merge gate's own first rule: an unreadable head
@@ -182,20 +190,36 @@ export function createAutoMerge(deps) {
           c.external
         );
         if (completion) {
+          const target_base = c.review_hold ? baseRef(c.bead_id) : null;
+          const observed_at = c.review_hold ? observedAt(c.bead_id) : null;
+          if (
+            c.review_hold &&
+            (!include_review_holds ||
+              target_base !== completion.target_base ||
+              head_sha !== completion.subject.head_sha)
+          ) {
+            continue;
+          }
           entries.push({
             ...c,
             head_sha,
             completion,
+            ...(target_base === null ? {} : { target_base }),
+            ...(observed_at === null ? {} : { observed_at }),
             ...(foreignCleared(c.bead_id) ? { foreign_rearm: true } : {})
           });
           continue;
         }
         if (
+          c.review_hold ||
           !c.external ||
           !getWorkerRuntime().prObservations.get(workspace, c.bead_id)?.foreign
         ) {
           continue;
         }
+      }
+      if (c.review_hold) {
+        continue;
       }
       const target_base = baseRef(c.bead_id);
       const observed_at = observedAt(c.bead_id);
@@ -215,7 +239,8 @@ export function createAutoMerge(deps) {
           ? input.expected_revision
           : null,
       entries,
-      present_ids: rows.map((r) => r.bead_id)
+      present_ids: rows.map((r) => r.bead_id),
+      review_cancel_observations: reviewCancelObservations(snapshot, rows)
     });
     const after =
       result.ok && Array.isArray(result.queue.merge_queue)
@@ -233,20 +258,6 @@ export function createAutoMerge(deps) {
   }
 
   /**
-   * Register the armed cross-lane members that have reached PR wait
-   * (UI-jaua §5.4). Runs on every pass REGARDLESS of `auto_merge`, because the
-   * authority it grants is item-level and the global toggle owns automatic
-   * enrolment only (UI-58w8 §1) — the same asymmetry the merge queue already
-   * relies on.
-   *
-   * The lane overlay is deliberately not used here. `overlaidPrWait` projects
-   * rows down to `{ bead_id, external }` and mixes in registry rows that have
-   * no durable entry at all; the arm lives on the DURABLE `pr_wait` row, which
-   * is also the only kind of row a lane can ever have armed.
-   *
-   * @returns {{ applied: boolean, conflict: boolean, queued: number, queue: Queue }}
-   */
-  /**
    * One coalesced automatic pass. A `queue-changed` that arrives while a scan
    * runs — including the one the scan itself emits — marks a single re-run
    * rather than nesting.
@@ -260,9 +271,24 @@ export function createAutoMerge(deps) {
     try {
       do {
         rescan = false;
-        /** @type {any} */
         const q = deps.store.snapshot(workspace);
         if (q.auto_merge !== true) {
+          if (
+            Object.values(q.auto_merge_skips).some(
+              (skip) => skip.reason === REVIEW_HOLD_CANCELLED
+            )
+          ) {
+            const result = deps.store.enqueueMergeAuto(workspace, {
+              entries: [],
+              review_cancel_observations: reviewCancelObservations(
+                q,
+                lane(workspace, q)
+              )
+            });
+            if (result.ok) {
+              notify();
+            }
+          }
           return;
         }
         const result = enroll();
