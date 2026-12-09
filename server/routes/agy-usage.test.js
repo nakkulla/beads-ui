@@ -416,6 +416,59 @@ describe('GET /api/agy-usage', () => {
     expect(h.readUsage).toHaveBeenCalledTimes(2);
   });
 
+  test('answers the expired payload without waiting for the new read', async () => {
+    let clock = NOW;
+    const h = usageHarness({ now: () => clock });
+    await h.get();
+    clock = READ_AT + 180_000;
+    h.readUsage.mockReturnValue(new Promise(() => {}));
+
+    const res = await h.get();
+
+    expect(res.body.fetchedAt).toBe(new Date(READ_AT).toISOString());
+    expect(h.readUsage).toHaveBeenCalledTimes(2);
+  });
+
+  test('answers the background read once it lands', async () => {
+    let clock = NOW;
+    const h = usageHarness({ now: () => clock });
+    await h.get();
+    clock = READ_AT + 180_000;
+    const fresh_at = clock - 1_000;
+    h.readUsage.mockResolvedValue({
+      quota: { state: 'ok' },
+      groups: GROUPS,
+      read_at: fresh_at
+    });
+    await h.get();
+    await vi.waitFor(() => expect(h.listAccounts).toHaveBeenCalledTimes(4));
+
+    const res = await h.get();
+
+    expect(res.body.fetchedAt).toBe(new Date(fresh_at).toISOString());
+  });
+
+  test('waits for a new read instead of the expired payload after an account change', async () => {
+    let clock = NOW;
+    const h = usageHarness({ now: () => clock });
+    await h.get();
+    clock = READ_AT + 180_000;
+    const other = authList({ active: 'spare' });
+    other.slots.forEach((slot) => {
+      slot.active = slot.name === 'spare';
+    });
+    h.listAccounts.mockResolvedValue(parseAgyAuthList(JSON.stringify(other)));
+    h.readUsage.mockResolvedValue({
+      quota: { state: 'ok' },
+      groups: GROUPS,
+      read_at: clock
+    });
+
+    const res = await h.get();
+
+    expect(res.body.fetchedAt).toBe(new Date(clock).toISOString());
+  });
+
   test('keeps a failed read for 180 seconds', async () => {
     let clock = NOW;
     const h = usageHarness({ usage: null, now: () => clock });

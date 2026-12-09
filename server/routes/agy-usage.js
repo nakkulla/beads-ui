@@ -6,7 +6,8 @@
  * `accounts[]`). The active account's windows come from the pre-run quota read
  * the agy model list owns (`agy -p /usage`); every other saved slot shows the
  * observation `agy-auth list --json` stored for it. The answer is cached for
- * 180 seconds, a failure too.
+ * 180 seconds, a failure too; once expired it still answers while the next
+ * read runs, until the account or the slot list changes.
  *
  * Every credential change (login, switch, remove) runs through
  * {@link runAgyCredentialChange}: one at a time, never while an agy run or an
@@ -392,8 +393,11 @@ async function getAgyUsage(readUsage, listAccounts, now) {
   if (cached_payload && now() < cache_expires_at) {
     return cached_payload;
   }
+  // An expired payload for the same account and slot list answers at once;
+  // `agy -p /usage` takes seconds, so the new read lands for the next request.
+  const expired = cached_payload;
   if (in_flight) {
-    return in_flight;
+    return expired ?? in_flight;
   }
   const generation = cache_generation;
   const pending = readUsage()
@@ -426,7 +430,7 @@ async function getAgyUsage(readUsage, listAccounts, now) {
       in_flight = null;
     }
   });
-  return pending;
+  return expired ?? pending;
 }
 
 /**
