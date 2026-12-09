@@ -663,6 +663,7 @@ export async function __refreshWorkspaceAccountDefaultsForTest(workspace_key) {
  * @property {true} [stale]
  * @property {PublicAdmissionBlocker[]} [blockers]
  * @property {{ runner: string, kind: 'outage'|'usage_limit', account: string|null, unresolved: boolean }} [gate]
+ * @property {import('../worker/queue-store.js').PriorWindowAdmission} [window]
  */
 
 /**
@@ -799,6 +800,11 @@ function publicAdmissions(value) {
       continue;
     }
     const admission = /** @type {Record<string, unknown>} */ (raw);
+    const window = admission.window;
+    const window_proto =
+      window && typeof window === 'object'
+        ? Object.getPrototypeOf(window)
+        : undefined;
     projected[bead_id] = {
       reason:
         typeof admission.reason === 'string' ? admission.reason : 'unknown',
@@ -820,6 +826,10 @@ function publicAdmissions(value) {
         ? {
             gate: /** @type {PublicAdmission['gate']} */ (admission.gate)
           }
+        : {}),
+      ...(admission.reason === 'prior_window_active' &&
+      (window_proto === Object.prototype || window_proto === null)
+        ? { window: /** @type {PublicAdmission['window']} */ (window) }
         : {})
     };
   }

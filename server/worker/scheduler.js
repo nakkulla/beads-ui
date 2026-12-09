@@ -18596,7 +18596,7 @@ export function createScheduler(deps) {
       return at - first_seen >= HUB_RELEASE_GRACE_MS;
     }
     let released_at = released.at;
-    if (!Number.isFinite(released_at) || released_at > at) {
+    if (!Number.isFinite(released_at) || released_at <= 0 || released_at > at) {
       try {
         released_at = nodeFs.statSync(path.join(dir, 'released.json')).mtimeMs;
       } catch {
@@ -18960,7 +18960,12 @@ export function createScheduler(deps) {
         (proc.alive && proc.started_at === owner.bootstrap_started_at)
       ) {
         if (automatic) {
-          return holdUnconfirmed(proc?.ok ? 'original_alive' : 'query_failed');
+          return proc === null
+            ? holdUnconfirmed('query_failed')
+            : holdHubClose(workspace, attempt, {
+                reason: proc.ok ? 'original_alive' : 'query_failed',
+                pane_id
+              });
         }
         return { ok: false, reason: 'hub_window_closing' };
       }
@@ -22621,7 +22626,10 @@ export function createScheduler(deps) {
       const abortPreparedLaunch = async (reason) => {
         reservation?.release();
         removeGuardHook(workspace, attempt_id);
-        if (!stale_context) {
+        if (
+          !stale_context &&
+          !hubOwner(deps.store.snapshot(workspace), bead_id)
+        ) {
           try {
             await deps.worktree.remove({ repo: snap.repo, bead_id });
           } catch {

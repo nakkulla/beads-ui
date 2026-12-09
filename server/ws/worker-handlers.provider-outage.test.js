@@ -192,6 +192,44 @@ describe('worker provider limit policy handler', () => {
 });
 
 describe('worker provider queue projection', () => {
+  test('projects the delayed prior window evidence into the public queue', () => {
+    const window = {
+      cause: 'identity_missing',
+      pane_id: 'wX:pC1',
+      window_name: '이전 실행',
+      missing: ['released.json.pane_group']
+    };
+    const raw = {
+      ...getWorkerRuntime().queueStore.snapshot(WS),
+      admission: {
+        'UI-wait': { reason: 'prior_window_active', at: 1000, window }
+      }
+    };
+
+    const projected = decorateQueue(WS, raw);
+
+    expect(projected.admission).toEqual({
+      'UI-wait': { reason: 'prior_window_active', at: 1000, window }
+    });
+  });
+
+  test.each([
+    ['prior_window_active', [{ cause: 'query_failed' }]],
+    ['receipt_unreachable', { cause: 'query_failed' }]
+  ])(
+    'omits unrelated or malformed window evidence for %s',
+    (reason, window) => {
+      const raw = {
+        ...getWorkerRuntime().queueStore.snapshot(WS),
+        admission: { 'UI-wait': { reason, at: 1000, window } }
+      };
+
+      const projected = decorateQueue(WS, raw);
+
+      expect(projected.admission).toEqual({ 'UI-wait': { reason, at: 1000 } });
+    }
+  );
+
   test('projects provider-gate admissions without changing other records', () => {
     const raw = {
       ...getWorkerRuntime().queueStore.snapshot(WS),

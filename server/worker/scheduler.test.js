@@ -45717,6 +45717,28 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     });
   });
 
+  test.each(['original_alive', 'query_failed'])(
+    'records %s from the bootstrap probe while the release receipt is absent',
+    async (reason) => {
+      const { env, dir, owner, inspect } = releasedHub();
+      fs.unlinkSync(path.join(dir, 'released.json'));
+      inspect.mockReturnValue(
+        reason === 'original_alive'
+          ? { ok: true, alive: true, started_at: owner.bootstrap_started_at }
+          : { ok: false, reason: 'process_probe_failed' }
+      );
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        env.store.snapshot(WS).attempts.prior.hub_close_hold
+      ).toMatchObject({
+        reason,
+        pane_id: owner.pane_id
+      });
+    }
+  );
+
   test('keeps the revision when the same incomplete receipt is observed again', async () => {
     const { env, dir, owner, at } = releasedHub();
     writeHubRecord(dir, 'released.json', { ...owner, pane_group: undefined });
@@ -45740,6 +45762,20 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       env.store.snapshot(WS).attempts.prior.hub_close_hold
     ).toBeUndefined();
   });
+
+  test.each([0, -1])(
+    'waits ten seconds from mtime when the release time is %i',
+    async (release_at) => {
+      const { env, at, dir, owner, launcher } = releasedHub();
+      writeHubRecord(dir, 'released.json', { ...owner, at: release_at });
+      const mtime = (at.now - 9999) / 1000;
+      fs.utimesSync(path.join(dir, 'released.json'), mtime, mtime);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(launcher.herdrWindowRead).not.toHaveBeenCalled();
+    }
+  );
 
   test('uses a persisted first observation when the release mtime is in the future', async () => {
     const { env, at, dir, launcher, restart } = releasedHub();
@@ -46045,6 +46081,30 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     await env.scheduler.tick(WS);
 
     expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('preserves the worktree when final readiness and hub ownership change during launch preparation', async () => {
+    const env = returnEnv({ slots: 2 });
+    const snapshotBead = env.bd.snapshotBead.bind(env.bd);
+    vi.spyOn(env.bd, 'snapshotBead').mockImplementation(async (bead_id) => {
+      const observed = await snapshotBead(bead_id);
+      if (env.worktree.add.mock.calls.length === 0) {
+        return observed;
+      }
+      if (!env.store.snapshot(WS).attempts.prior) {
+        seedPrior(
+          env,
+          waitingPrior({ transport: 'hub', hub_phase: 'closing' })
+        );
+      }
+      return { ...observed, blocked: true };
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.worktree.add).toHaveBeenCalledTimes(1);
+    expect(env.store.snapshot(WS).admission.S1?.reason).toBe('not_ready:open');
+    expect(env.worktree.remove).not.toHaveBeenCalled();
   });
 
   test('leaves a cancelled continuation stopped after the previous window closes', async () => {
