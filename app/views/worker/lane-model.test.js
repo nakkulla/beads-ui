@@ -6412,6 +6412,28 @@ describe('lane model candidate eligibility (UI-4tud §4.2)', () => {
     expect(lanes.queue[0].reason).toBe('이전 창 정리 대기');
   });
 
+  test('shows the delayed window evidence and action on the queue row', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          queue: [{ bead_id: 'A-1' }],
+          admission: {
+            'A-1': {
+              reason: 'prior_window_active',
+              at: 300000,
+              window: { cause: 'query_failed', pane_id: 'wX:pC1' }
+            }
+          }
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.queue[0].reason).toBe(
+      '이전 창 정리 대기 · 이전 창의 상태를 조회하지 못했습니다. · wX:pC1 · Herdr 연결을 확인해 주세요.'
+    );
+  });
+
   test('keeps only the open admission blockers on the queue row chips', () => {
     const lanes = buildLanes(
       [

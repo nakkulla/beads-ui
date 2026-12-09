@@ -484,6 +484,10 @@ function startNowLifetimeMs() {
 }
 /** @type {Set<string>} */
 const resume_in_flight = new Set();
+/** @type {Set<string>} */
+const hub_close_in_flight = new Set();
+const HUB_RELEASE_GRACE_MS = 10_000;
+const PRIOR_WINDOW_DELAY_MS = 5 * 60_000;
 // A wait receipt whose account could not be resolved is judged again at most
 // once a minute (UI-np4t §4.3): every catalog observation consumes receipts,
 // and a judgment's own `bd show` wakes the bd watcher that leads to the next
@@ -1234,6 +1238,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   providerLivePreempt?: (i: any) => void,
  *   resultUnconfirmed?: (i: any) => void,
  *   startupWait?: (i: any) => void,
+ *   priorWindowDelay?: (i: { bead_id: string, repo: string, window: import('./queue-store.js').PriorWindowAdmission }) => void,
  *   startupAutoAdvance?: (i: any) => void,
  *   enabled?: () => boolean,
  *   prWaitEntered: (i: any) => void,
@@ -2603,7 +2608,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'priorWindowDelay'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -4703,11 +4708,44 @@ export function createScheduler(deps) {
     if (reason === 'base_unresolved:fetch') {
       armFetchRetry(workspace, bead_id);
     }
+    const owner =
+      reason === PRIOR_WINDOW_ACTIVE || reason === 'prerequisite_unmet'
+        ? hubOwner(deps.store.snapshot(workspace), bead_id)
+        : undefined;
+    if (owner && automaticImplementationHub(owner)) {
+      if (
+        reason === PRIOR_WINDOW_ACTIVE &&
+        owner.prior_window_refused_at === undefined
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id: owner.attempt_id,
+          patch: { prior_window_refused_at: now() }
+        });
+      } else if (
+        reason === 'prerequisite_unmet' &&
+        owner.prior_window_refused_at !== undefined
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id: owner.attempt_id,
+          patch: {
+            prior_window_refused_at: undefined,
+            prior_window_delayed_at: undefined
+          }
+        });
+      }
+    }
+    const window =
+      reason === PRIOR_WINDOW_ACTIVE &&
+      owner?.prior_window_delayed_at !== undefined &&
+      owner.hub_close_hold
+        ? priorWindowDetails(owner.hub_close_hold)
+        : null;
     const result = deps.store.recordAdmission(workspace, {
       bead_id,
       reason,
       ...(blockers ? { blockers } : {}),
-      ...(gate ? { gate } : {})
+      ...(gate ? { gate } : {}),
+      ...(window ? { window } : {})
     });
     if (result && result.ok) {
       notifyChanged(workspace);
@@ -16079,6 +16117,7 @@ export function createScheduler(deps) {
         : null;
     if (
       automatic &&
+      attempt.status === 'running' &&
       exit?.pane_id &&
       (owner?.bead_id !== bead_id ||
         (attempt.interactive?.pane_id &&
@@ -18430,21 +18469,445 @@ export function createScheduler(deps) {
     };
   }
 
+  /** @param {import('./queue-store.js').HubCloseHold} hold */
+  function priorWindowDetails(hold) {
+    const { reason, pane_id, window_name, missing } = hold;
+    return {
+      cause: reason,
+      ...(pane_id ? { pane_id } : {}),
+      ...(window_name ? { window_name } : {}),
+      ...(missing ? { missing } : {})
+    };
+  }
+
   /**
-   * The bootstrap acts on its own child handle, and exits its own pane. A
-   * missing Bead marker never authorizes closing another pane.
-   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {Omit<import('./queue-store.js').HubCloseHold, 'at'>} observation
+   */
+  function holdHubClose(workspace, attempt, observation) {
+    const { attempt_id, bead_id } = attempt;
+    const at = now();
+    const q = deps.store.snapshot(workspace);
+    const current = q.attempts[attempt_id];
+    const previous = current?.hub_close_hold;
+    const details = priorWindowDetails({ ...observation, at });
+    const changed =
+      !previous ||
+      JSON.stringify(priorWindowDetails(previous)) !== JSON.stringify(details);
+    const hold = { ...observation, at: changed ? at : previous.at };
+    const delayed =
+      q.admission[bead_id]?.reason === PRIOR_WINDOW_ACTIVE &&
+      hubOwner(q, bead_id)?.attempt_id === attempt_id &&
+      current?.prior_window_refused_at !== undefined &&
+      at - current.prior_window_refused_at >= PRIOR_WINDOW_DELAY_MS;
+    const declare = delayed && current.prior_window_delayed_at === undefined;
+    const notify =
+      delayed &&
+      current.prior_window_notified_at === undefined &&
+      typeof deps.notify?.priorWindowDelay === 'function' &&
+      (typeof deps.notify.enabled !== 'function' || deps.notify.enabled());
+    if (
+      current &&
+      (changed || declare || notify) &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          ...(changed ? { hub_close_hold: hold } : {}),
+          ...(declare ? { prior_window_delayed_at: at } : {}),
+          ...(notify ? { prior_window_notified_at: at } : {})
+        }
+      }).ok
+    ) {
+      if (delayed) {
+        recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+      }
+      if (notify) {
+        notifyLifecycle('priorWindowDelay', {
+          bead_id,
+          repo: workspace,
+          window: details
+        });
+      }
+    }
+    return { ok: false, reason: 'hub_window_closing', hold };
+  }
+
+  /**
+   * @param {Attempt} attempt
+   * @param {Record<string, any>|null} owner
+   * @param {Record<string, any>|null} exit
+   * @param {Record<string, any>|null} released
+   * @returns {{ reason: string, missing?: string[] }|null}
+   */
+  function hubCloseIdentityProblem(attempt, owner, exit, released) {
+    /** @type {string[]} */
+    const missing = [];
+    for (const [file, record] of /** @type {const} */ ([
+      ['owner.json', owner],
+      ['exit.json', exit],
+      ['released.json', released]
+    ])) {
+      if (!record) {
+        missing.push(file);
+        continue;
+      }
+      for (const key of ['bead_id', 'pane_id', 'mux', 'attempt_id']) {
+        if (typeof record[key] !== 'string' || !record[key]) {
+          missing.push(file + '.' + key);
+        }
+      }
+      for (const key of [
+        'bootstrap_pid',
+        'bootstrap_started_at',
+        'pane_group'
+      ]) {
+        if (!Number.isSafeInteger(record[key]) || record[key] <= 0) {
+          missing.push(file + '.' + key);
+        }
+      }
+    }
+    if (missing.length > 0) {
+      return { reason: 'identity_missing', missing };
+    }
+    if (
+      owner?.bead_id !== attempt.bead_id ||
+      owner.mux !== 'herdr' ||
+      (attempt.interactive?.pane_id &&
+        owner.pane_id !== attempt.interactive.pane_id) ||
+      !matchesHubBootstrap(exit, owner) ||
+      !matchesHubBootstrap(released, owner)
+    ) {
+      return { reason: 'marker_mismatch' };
+    }
+    return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} dir
+   * @param {Record<string, any>} released
+   */
+  function hubReleaseGraceElapsed(workspace, attempt, dir, released) {
+    const at = now();
+    const first_seen = attempt.hub_release_first_seen_at;
+    if (first_seen !== undefined && first_seen <= at) {
+      return at - first_seen >= HUB_RELEASE_GRACE_MS;
+    }
+    let released_at = released.at;
+    if (!Number.isFinite(released_at) || released_at > at) {
+      try {
+        released_at = nodeFs.statSync(path.join(dir, 'released.json')).mtimeMs;
+      } catch {
+        released_at = null;
+      }
+    }
+    if (!Number.isFinite(released_at) || released_at > at) {
+      deps.store.updateAttempt(workspace, {
+        attempt_id: attempt.attempt_id,
+        patch: { hub_release_first_seen_at: at }
+      });
+      return false;
+    }
+    return at - released_at >= HUB_RELEASE_GRACE_MS;
+  }
+
+  /** @param {unknown} code */
+  function hubCloseRefusal(code) {
+    switch (code) {
+      case 'state_changed':
+      case 'unsupported':
+      case 'confirmation_required':
+        return code;
+      default:
+        return 'query_failed';
+    }
+  }
+
+  /**
+   * @param {NonNullable<typeof deps.interactiveLauncher>} launcher
+   * @param {string} attempt_id
+   * @param {Record<string, any>} owner
+   */
+  async function recheckReclaimedPane(launcher, attempt_id, owner) {
+    const listed = await launcher.listPanesExtended(
+      SESSION_LANE_PANE_MARKER,
+      true
+    );
+    return (
+      listed.ok &&
+      !listed.rows.some(
+        (row) => row.dead === '0' && row.attempt_id === attempt_id
+      ) &&
+      (await launcher.paneAlive(owner.pane_id, null, true)) === 'dead' &&
+      processGroupAlive(owner.pane_group) === false
+    );
+  }
+
+  /**
+   * @param {Record<string, any>} owner
+   */
+  function originalHubProcessHold(owner) {
+    const group = processGroupAlive(owner.pane_group);
+    if (group === true) {
+      return 'original_alive';
+    }
+    const original = inspectProcess(owner.bootstrap_pid);
+    if (group !== false || !original?.ok) {
+      return 'query_failed';
+    }
+    if (original.alive && original.started_at === owner.bootstrap_started_at) {
+      return 'original_alive';
+    }
+    return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {NonNullable<typeof deps.interactiveLauncher>} launcher
+   * @param {Awaited<ReturnType<NonNullable<typeof deps.interactiveLauncher>['listPanesExtended']>>} listed
+   * @param {string} dir
+   * @param {Record<string, any>} owner
+   * @param {Record<string, any>|null} exit
+   * @param {Record<string, any>|null} released
+   */
+  async function reclaimReleasedHubPane(
+    workspace,
+    attempt,
+    launcher,
+    listed,
+    dir,
+    owner,
+    exit,
+    released
+  ) {
+    const { attempt_id } = attempt;
+    const pane_id = /** @type {string} */ (owner.pane_id);
+    const rows = listed.ok
+      ? listed.rows.filter(
+          (row) => row.dead === '0' && row.attempt_id === attempt_id
+        )
+      : [];
+    const row = rows.length === 1 && rows[0].pane === pane_id ? rows[0] : null;
+    const window = {
+      pane_id,
+      ...(row?.window ? { window_name: row.window } : {})
+    };
+    /** @param {string} reason */
+    const hold = (reason) =>
+      holdHubClose(workspace, attempt, { reason, ...window });
+    const identity = hubCloseIdentityProblem(attempt, owner, exit, released);
+    if (identity) {
+      return holdHubClose(workspace, attempt, { ...identity, ...window });
+    }
+    if (
+      !released ||
+      !hubReleaseGraceElapsed(workspace, attempt, dir, released)
+    ) {
+      return { ok: false, reason: 'hub_window_closing' };
+    }
+    const original = originalHubProcessHold(owner);
+    if (original) {
+      return hold(original);
+    }
+    if (!listed.ok) {
+      return hold('query_failed');
+    }
+    if (
+      !row ||
+      row.mux !== 'herdr' ||
+      (row.key && row.key !== attempt.bead_id)
+    ) {
+      return hold('marker_mismatch');
+    }
+    if (row.cwd) {
+      const relative_cwd = path.relative(workspace, row.cwd);
+      if (
+        !path.isAbsolute(row.cwd) ||
+        relative_cwd === '..' ||
+        relative_cwd.startsWith('..' + path.sep) ||
+        path.isAbsolute(relative_cwd)
+      ) {
+        return hold('marker_mismatch');
+      }
+    }
+    if (
+      typeof launcher.herdrWindowCapabilities !== 'function' ||
+      typeof launcher.herdrWindowRead !== 'function' ||
+      typeof launcher.herdrWindowClosePane !== 'function' ||
+      typeof launcher.terminalProcesses !== 'function'
+    ) {
+      return hold('unsupported');
+    }
+    const capabilities = await launcher.herdrWindowCapabilities();
+    if (!capabilities.ok) {
+      return hold('query_failed');
+    }
+    const { operations, run_id } = capabilities.result;
+    if (
+      !Array.isArray(operations) ||
+      !operations.includes('read') ||
+      !operations.includes('close_pane')
+    ) {
+      return hold('unsupported');
+    }
+    const read = await launcher.herdrWindowRead(pane_id);
+    if (!read.ok) {
+      return hold('query_failed');
+    }
+    const confirmGone = async () =>
+      (await recheckReclaimedPane(launcher, attempt_id, owner))
+        ? { ok: true }
+        : hold('close_unconfirmed');
+    if (read.result.code === 'target_gone') {
+      return confirmGone();
+    }
+    if (read.result.code !== 'applied') {
+      return hold(hubCloseRefusal(read.result.code));
+    }
+    const { target, panes, ticket, foreground } = read.result;
+    if (
+      typeof run_id !== 'string' ||
+      !run_id ||
+      read.result.run_id !== run_id ||
+      read.result.action !== 'close_pane' ||
+      target?.pane_id !== pane_id ||
+      !target.workspace_id ||
+      !target.tab_id ||
+      !target.terminal_id ||
+      !Number.isInteger(target.internal_pane_id) ||
+      !Array.isArray(panes) ||
+      panes.length !== 1 ||
+      panes[0]?.pane_id !== pane_id ||
+      panes[0].internal_pane_id !== target.internal_pane_id ||
+      panes[0].terminal_id !== target.terminal_id ||
+      typeof ticket !== 'string' ||
+      !ticket ||
+      !Number.isSafeInteger(read.result.content_seq)
+    ) {
+      return hold('marker_mismatch');
+    }
+    if (
+      read.result.input_gen !== 0 ||
+      read.result.pending !== false ||
+      !foreground ||
+      !Number.isSafeInteger(foreground.pgid) ||
+      foreground.pgid <= 0 ||
+      !Number.isSafeInteger(foreground.start) ||
+      foreground.start <= 0 ||
+      !Number.isSafeInteger(foreground.generation)
+    ) {
+      return hold('shell_busy');
+    }
+    const { pgid, start } = foreground;
+    if (pgid === owner.pane_group) {
+      return hold('original_alive');
+    }
+    const process = inspectProcess(pgid);
+    if (!process?.ok) {
+      return hold('query_failed');
+    }
+    if (
+      !process.alive ||
+      process.pgid !== pgid ||
+      process.started_at !== Math.floor(start / 1e6) * 1000
+    ) {
+      return hold('marker_mismatch');
+    }
+    const terminal = launcher.terminalProcesses(pgid);
+    if (!terminal.ok) {
+      return hold('query_failed');
+    }
+    if (
+      terminal.processes.length !== 1 ||
+      terminal.processes[0].pid !== pgid ||
+      terminal.processes[0].pgid !== pgid
+    ) {
+      return hold('shell_busy');
+    }
+    const before_close = originalHubProcessHold(owner);
+    if (before_close) {
+      return hold(before_close);
+    }
+    const current = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (
+      !automaticImplementationHub(current) ||
+      current.hub_phase === 'closed'
+    ) {
+      return { ok: false, reason: 'hub_window_closing' };
+    }
+    if (
+      !deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: { hub_close_sent_at: now() }
+      }).ok
+    ) {
+      return hold('query_failed');
+    }
+    const closed = await launcher.herdrWindowClosePane(pane_id, ticket);
+    if (!closed.ok) {
+      return closed.lost ? confirmGone() : hold('query_failed');
+    }
+    if (
+      closed.result.code === 'applied' ||
+      closed.result.code === 'target_gone'
+    ) {
+      return confirmGone();
+    }
+    return hold(hubCloseRefusal(closed.result.code));
+  }
+
+  /**
    * @param {string} workspace
    * @param {Attempt} attempt
    */
   async function closeOwnedHubWindow(workspace, attempt) {
+    const automatic = automaticImplementationHub(attempt);
+    if (!automatic) {
+      return closeHubWindow(workspace, attempt, false);
+    }
+    const flight = JSON.stringify([workspace, attempt.attempt_id]);
+    if (hub_close_in_flight.has(flight)) {
+      return { ok: false, reason: 'hub_window_closing' };
+    }
+    hub_close_in_flight.add(flight);
+    try {
+      const current =
+        deps.store.snapshot(workspace).attempts[attempt.attempt_id];
+      return await closeHubWindow(workspace, current ?? attempt, true);
+    } finally {
+      hub_close_in_flight.delete(flight);
+    }
+  }
+
+  /**
+   * The bootstrap acts on its own child handle, and exits its own pane.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {boolean} automatic
+   */
+  async function closeHubWindow(workspace, attempt, automatic) {
     const { attempt_id } = attempt;
     if (attempt.hub_phase === 'closed') {
       return { ok: true };
     }
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const owner = readHubRecord(dir, 'owner.json', attempt_id);
-    const automatic = automaticImplementationHub(attempt);
+    const exit_receipt = readHubRecord(dir, 'exit.json', attempt_id);
+    const exit = exit_receipt ?? readHubRecord(dir, 'gone.json', attempt_id);
+    const released = readHubRecord(dir, 'released.json', attempt_id);
+    const pane_id = attempt.interactive?.pane_id ?? owner?.pane_id;
+    /** @param {string} reason */
+    const holdUnconfirmed = (reason) =>
+      holdHubClose(workspace, attempt, {
+        ...(hubCloseIdentityProblem(attempt, owner, exit_receipt, released) ?? {
+          reason
+        }),
+        pane_id
+      });
     if (
       !owner ||
       owner.bead_id !== attempt.bead_id ||
@@ -18452,13 +18915,14 @@ export function createScheduler(deps) {
         attempt.interactive?.pane_id &&
         owner.pane_id !== attempt.interactive.pane_id)
     ) {
+      if (automatic) {
+        holdUnconfirmed('marker_mismatch');
+      }
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
-    const exit =
-      readHubRecord(dir, 'exit.json', attempt_id) ??
-      readHubRecord(dir, 'gone.json', attempt_id);
     const request = readHubRecord(dir, 'stop.json', attempt_id);
     if (automatic && exit?.pane_id && !matchesHubBootstrap(exit, owner)) {
+      holdUnconfirmed('marker_mismatch');
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
     if (!exit) {
@@ -18468,12 +18932,18 @@ export function createScheduler(deps) {
       ) {
         writeHubRecord(dir, 'stop.json', { attempt_id });
       }
+      if (automatic) {
+        holdHubClose(workspace, attempt, {
+          reason: 'identity_missing',
+          missing: ['exit.json'],
+          pane_id
+        });
+      }
       return { ok: false, reason: 'hub_runner_stopping' };
     }
     if (!readHubRecord(dir, 'release.json', attempt_id)) {
       writeHubRecord(dir, 'release.json', { attempt_id });
     }
-    const released = readHubRecord(dir, 'released.json', attempt_id);
     if (
       !released ||
       (['claude_continuation', 'result_line', 'provider_rejection'].includes(
@@ -18489,12 +18959,18 @@ export function createScheduler(deps) {
         !proc?.ok ||
         (proc.alive && proc.started_at === owner.bootstrap_started_at)
       ) {
+        if (automatic) {
+          return holdUnconfirmed(proc?.ok ? 'original_alive' : 'query_failed');
+        }
         return { ok: false, reason: 'hub_window_closing' };
       }
     }
     const launcher = deps.interactiveLauncher;
-    const pane = attempt.interactive?.pane_id ?? owner.pane_id;
+    const pane = pane_id;
     if (!launcher || !pane) {
+      if (automatic) {
+        holdUnconfirmed('unsupported');
+      }
       return { ok: false, reason: 'hub_window_unconfirmed' };
     }
     const listed = await launcher.listPanesExtended(
@@ -18511,7 +18987,22 @@ export function createScheduler(deps) {
       (typeof exit.pane_group === 'number' &&
         processGroupAlive(exit.pane_group) !== false)
     ) {
-      return { ok: false, reason: 'hub_window_closing' };
+      if (!automatic) {
+        return { ok: false, reason: 'hub_window_closing' };
+      }
+      const reclaimed = await reclaimReleasedHubPane(
+        workspace,
+        attempt,
+        launcher,
+        listed,
+        dir,
+        owner,
+        exit_receipt,
+        released
+      );
+      if (!reclaimed.ok) {
+        return reclaimed;
+      }
     }
     const key = attempt.bead_id + ':' + SESSION_LANE_KIND;
     if (
@@ -18533,6 +19024,16 @@ export function createScheduler(deps) {
         }
       }
     });
+    if (result.ok && automatic) {
+      const queue = deps.store.snapshot(workspace);
+      if (
+        queue.admission[attempt.bead_id]?.reason === PRIOR_WINDOW_ACTIVE &&
+        !hubOwner(queue, attempt.bead_id) &&
+        deps.store.clearAdmission(workspace, attempt.bead_id).ok
+      ) {
+        notifyChanged(workspace);
+      }
+    }
     return { ok: result.ok, reason: result.reason };
   }
 
@@ -22159,6 +22660,13 @@ export function createScheduler(deps) {
         return;
       }
       const final_queue = deps.store.snapshot(workspace);
+      if (!final_snap.ready || final_snap.blocked) {
+        await abortPreparedLaunch(null);
+        if (!dequeueIfClosed(workspace, bead_id, final_snap)) {
+          await recordNotReady(workspace, bead_id, final_snap);
+        }
+        return;
+      }
       if (defer_prior_window && hubOwner(final_queue, bead_id)) {
         // The old window still owns the worktree, including when it appeared
         // during preparation. Only the new launch's hook belongs to us.
@@ -22168,10 +22676,8 @@ export function createScheduler(deps) {
         return;
       }
       const final_head = serialHeadOf(final_queue, bead_id);
-      if (!final_head.ok || !final_snap.ready || final_snap.blocked) {
-        await abortPreparedLaunch(
-          final_head.ok ? 'serial_lane_not_head' : final_head.reason
-        );
+      if (!final_head.ok) {
+        await abortPreparedLaunch(final_head.reason);
         return;
       }
       const final_launch = reservation.revalidate({
@@ -26308,8 +26814,33 @@ export function createScheduler(deps) {
     }
     const bead_id = prior.bead_id;
     const repo = typeof prior.repo === 'string' ? prior.repo : '';
-    if (continuation.defer_prior_window && hubOwner(q, bead_id)) {
-      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    const window_owner = continuation.defer_prior_window
+      ? hubOwner(q, bead_id)
+      : undefined;
+    if (window_owner) {
+      if (!automaticImplementationHub(window_owner)) {
+        return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+      }
+      let snap;
+      try {
+        snap = await deps.bd.snapshotBead(bead_id);
+      } catch {
+        recordSkipReason(workspace, bead_id, 'bd_snapshot_failed');
+        return { ok: false, reason: 'bd_snapshot_failed' };
+      }
+      if (!snap.ready || snap.blocked) {
+        const prerequisite = await recordNotReady(workspace, bead_id, snap);
+        return {
+          ok: false,
+          reason: prerequisite ? 'prerequisite_unmet' : notReadyReason(snap)
+        };
+      }
+      if (hubOwner(deps.store.snapshot(workspace), bead_id)) {
+        recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+        return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+      }
+      // Resume from a fresh snapshot after the window changed during the read.
+      return resumeAttempt(workspace, attempt_id, continuation);
     }
     // Which resume a failed quick_fix landing gets is decided by the FAILURE
     // REASON, never by the settlement cursor (UI-8h1x §3.2). The same cursor
@@ -29772,6 +30303,7 @@ export function createScheduler(deps) {
       hubOwner(deps.store.snapshot(workspace), bead_id)
     ) {
       serial_lease.release();
+      recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
       return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
     }
     // The baseline and revalidation reads above await, so a bundle placement
@@ -33054,6 +33586,28 @@ export function createScheduler(deps) {
         continue;
       }
       if (closing_windows.has(entry.bead_id)) {
+        const owner = hubOwner(q, entry.bead_id);
+        if (owner && automaticImplementationHub(owner)) {
+          let snap;
+          try {
+            snap = await deps.bd.snapshotBead(entry.bead_id);
+          } catch {
+            recordSkipReason(workspace, entry.bead_id, 'bd_snapshot_failed');
+            continue;
+          }
+          if (!snap.ready || snap.blocked) {
+            if (Object.hasOwn(snap, 'awaiting_user')) {
+              recordSkipReason(workspace, entry.bead_id, 'awaiting_user');
+            } else if (!dequeueIfClosed(workspace, entry.bead_id, snap)) {
+              await recordNotReady(workspace, entry.bead_id, snap);
+            }
+            continue;
+          }
+          if (!hubOwner(deps.store.snapshot(workspace), entry.bead_id)) {
+            requestRescan();
+            continue;
+          }
+        }
         recordSkipReason(workspace, entry.bead_id, PRIOR_WINDOW_ACTIVE);
         continue;
       }

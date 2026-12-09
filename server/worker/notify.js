@@ -32,6 +32,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
+import { priorWindowDelayLines } from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_FAILURE_PHRASES,
@@ -68,6 +69,7 @@ const TITLE = {
   provider_recovered: `${SENDER} ✅ 공급자 회복`,
   provider_live_preempt: `${SENDER} 🔀 실행 중 계정 전환`,
   startup_wait: `${SENDER} ⏳ 시작 화면 대기`,
+  prior_window_delay: `${SENDER} ⏳ 이전 창 정리 대기`,
   startup_advance: `${SENDER} ⏩ 시작 화면 자동 진행`,
   provider_disarmed: `${SENDER} 🚨 자동 재개 중단`,
   hold: `${SENDER} ⏸️ 머지 보류`,
@@ -545,6 +547,7 @@ function failureConversationLine(conversation) {
  *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
  *   startupWait: (input: { bead_id: string, title?: string|null, label: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
+ *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
  *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
@@ -1390,6 +1393,27 @@ export function createNotifier(deps) {
         }
         return lines;
       });
+    },
+
+    async priorWindowDelay(input) {
+      try {
+        const cmd = resolveCmd();
+        if (!cmd) {
+          return;
+        }
+        const bead_title = await lookupTitle(input.bead_id);
+        const lines = [
+          headline(TITLE.prior_window_delay, input.bead_id, bead_title),
+          ...priorWindowDelayLines(input.window)
+        ];
+        const repo = repoLabel(input.repo);
+        if (repo) {
+          lines.push(`리포: ${repo}`);
+        }
+        send(cmd, lines.join('\n'));
+      } catch (err) {
+        log('priorWindowDelay failed: %o', err);
+      }
     },
 
     async startupWait(input) {

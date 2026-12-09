@@ -1,13 +1,15 @@
 /**
- * Interactive windows use the installed session-hub CLI for everything that
- * touches a terminal multiplexer: opening, marker lookup, liveness, screen
+ * Interactive windows use the installed session-hub CLI for opening, marker lookup, liveness, screen
  * reads, focus and closing. The hub starts a missing server and writes each
  * caller's marker before executing its runner; its configuration picks the
  * multiplexer, so nothing here names one. beads-ui retains conversation
  * arguments, placement policy, bridge observation and reconciliation controls.
+ * Automatic hub cleanup also uses Herdr's conditional pane action directly.
  */
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -553,12 +555,93 @@ function defaultLaunchFlags(runner) {
 }
 
 /**
+ * @typedef {{ ok: true, result: Record<string, any> } | { ok: false, error: 'no_server'|'timeout'|'closed'|'invalid_response', lost: boolean }} HerdrWindowReply
+ */
+
+/**
+ * @param {string} method
+ * @param {Record<string, unknown>} params
+ * @returns {Promise<HerdrWindowReply>}
+ */
+function requestHerdrWindow(method, params) {
+  const socket_path =
+    process.env.HERDR_SOCKET_PATH ||
+    path.join(
+      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+      'herdr',
+      'herdr.sock'
+    );
+  const id = randomUUID();
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socket_path);
+    let sent = false;
+    let line = '';
+    let finished = false;
+    /** @param {HerdrWindowReply} result */
+    const finish = (result) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: sent ? 'timeout' : 'no_server', lost: sent });
+    }, 5000);
+    socket.setEncoding('utf8');
+    socket.once('connect', () => {
+      sent = true;
+      socket.write(JSON.stringify({ id, method, params }) + '\n');
+    });
+    const disconnect = () => {
+      finish({ ok: false, error: sent ? 'closed' : 'no_server', lost: sent });
+    };
+    socket.once('error', disconnect);
+    socket.once('close', disconnect);
+    socket.on('data', (chunk) => {
+      line += chunk;
+      const end = line.indexOf('\n');
+      if (end === -1 && line.length <= 1024 * 1024) {
+        return;
+      }
+      if (end >= 0 && end <= 1024 * 1024) {
+        try {
+          const reply = JSON.parse(line.slice(0, end));
+          if (
+            reply?.id === id &&
+            !Object.hasOwn(reply, 'error') &&
+            reply.result &&
+            typeof reply.result === 'object' &&
+            !Array.isArray(reply.result)
+          ) {
+            finish({ ok: true, result: reply.result });
+            return;
+          }
+        } catch {
+          // A complete reply line must have a valid envelope.
+        }
+      }
+      finish({ ok: false, error: 'invalid_response', lost: false });
+    });
+  });
+}
+
+/** @param {string[]} args */
+function runTerminalPs(args) {
+  return execFileSync('ps', args, { encoding: 'utf8' });
+}
+
+/**
  * @typedef {Object} TmuxLauncherDeps
  * @property {(args: string[]) => Promise<{ code: number, stdout: string, stderr: string }>} [runSessionHub]
  * @property {() => string|null} [resolveClaude] - Legacy claude-only seam; it
  * still answers for a claude launch when `resolveRunner` is absent.
  * @property {(runner: string) => string|null} [resolveRunner]
  * @property {(file_path: string) => { mtimeMs: number }} [statFile]
+ * @property {typeof requestHerdrWindow} [herdrRequest]
+ * @property {typeof runTerminalPs} [runPs]
  * @property {() => number} [now]
  * @property {(...args: any[]) => void} [log]
  * @property {string} [heartbeatPath]
@@ -577,6 +660,8 @@ function defaultLaunchFlags(runner) {
  */
 export function createTmuxLauncher(deps = {}) {
   const log = deps.log || default_log;
+  const herdrRequest = deps.herdrRequest ?? requestHerdrWindow;
+  const runPs = deps.runPs ?? runTerminalPs;
   /**
    * Launches this process has started but not yet finished, keyed by marker and
    * key. The pane marker is written by the wrapper and is therefore not
@@ -1649,10 +1734,63 @@ export function createTmuxLauncher(deps = {}) {
     }
   }
 
+  function herdrWindowCapabilities() {
+    return herdrRequest('fork.window.capabilities', {});
+  }
+
+  /** @param {string} pane_id */
+  function herdrWindowRead(pane_id) {
+    return herdrRequest('fork.window.read', { pane_id, action: 'close_pane' });
+  }
+
+  /**
+   * @param {string} pane_id
+   * @param {string} ticket
+   */
+  function herdrWindowClosePane(pane_id, ticket) {
+    return herdrRequest('fork.window.close_pane', { pane_id, ticket });
+  }
+
+  /**
+   * @param {number} pid
+   * @returns {{ ok: true, processes: { pid: number, pgid: number, stat: string }[] } | { ok: false, reason: string }}
+   */
+  function terminalProcesses(pid) {
+    try {
+      const tty = runPs(['-o', 'tty=', '-p', String(pid)]).trim();
+      if (!tty || tty === '?' || tty === '??' || !/^[\w/]+$/.test(tty)) {
+        return { ok: false, reason: 'tty_unavailable' };
+      }
+      const output = runPs(['-t', tty, '-o', 'pid=,pgid=,stat=']).trim();
+      /** @type {{ pid: number, pgid: number, stat: string }[]} */
+      const processes = [];
+      for (const row of output.split('\n')) {
+        const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(row);
+        if (!match) {
+          return { ok: false, reason: 'ps_parse_failed' };
+        }
+        if (!match[3].startsWith('Z')) {
+          processes.push({
+            pid: Number(match[1]),
+            pgid: Number(match[2]),
+            stat: match[3]
+          });
+        }
+      }
+      return { ok: true, processes };
+    } catch {
+      return { ok: false, reason: 'ps_failed' };
+    }
+  }
+
   return {
     listPanes,
     listPanesExtended,
     paneAlive,
+    herdrWindowCapabilities,
+    herdrWindowRead,
+    herdrWindowClosePane,
+    terminalProcesses,
     probe,
     sendExit,
     killWindow,
