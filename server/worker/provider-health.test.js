@@ -5,11 +5,13 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { createDepartureStore } from '../active-login-return-store.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
 import { createAccountCatalog } from './account-catalog.js';
+import { agySlotDigest, createAgyActiveAccount } from './agy-active-account.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { OUTAGE_BACKOFF_MS, createProviderHealth } from './provider-health.js';
 import { createQueueStore } from './queue-store.js';
@@ -2673,3 +2675,139 @@ describe('server-global probes and releases (UI-3v1h §5.4)', () => {
     );
   });
 });
+
+test.each(['question', 'unmatched review'])(
+  'verifies an allowed agy account before reset for a %s member',
+  async (mode) => {
+    const store = createQueueStore({ now: () => NOW });
+    const question = mode === 'question';
+    const [failed, spare] = ['failed', 'spare'].map((name) => ({
+      name,
+      account: name + '@example.test',
+      active: name === 'failed',
+      saved_at: new Date(NOW).toISOString(),
+      usage_at: new Date(NOW).toISOString(),
+      usage: [
+        {
+          group: 'Gemini Models',
+          window: '5h',
+          reset_time: new Date(NOW + 3_600_000).toISOString(),
+          remaining_fraction: name === 'spare' ? 1 : 0
+        }
+      ]
+    }));
+    const model = 'gemini-4-neon-high';
+    const account = /** @type {string} */ (agySlotDigest(failed));
+    const list = {
+      ok: /** @type {const} */ (true),
+      active: failed.name,
+      slots: [failed, spare],
+      capabilities: { switch: true },
+      checkpoint: null
+    };
+    const policy = createAgyActiveAccount({
+      settings: () => ({
+        auto_switch: true,
+        accounts: [spare.account],
+        default_account: failed.account,
+        candidate_order: 'listed',
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null
+      }),
+      departures: createDepartureStore({ filePath: null }),
+      list: async () => /** @type {any} */ (list),
+      change: async (action) => action(),
+      switchTo: async (name) => {
+        list.active = name;
+        failed.active = false;
+        spare.active = true;
+        return {
+          ok: true,
+          active: name,
+          account: spare.account,
+          usage: spare.usage
+        };
+      },
+      supports: () => true,
+      verify: async (slot) => slot.name === spare.name,
+      now: () => NOW
+    });
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'parent',
+        bead_id: 'B1',
+        runner: 'claude',
+        session_id: 'sid'
+      }
+    });
+    store.holdProviderAttempt(WS, {
+      attempt_id: 'parent',
+      runner: 'agy',
+      cross_runner: true,
+      patch: {
+        status: question ? 'running' : 'paused',
+        cause: question ? null : 'provider_outage:usage_limit',
+        ...(question
+          ? {
+              leaf_limit_question: {
+                session_id: 'sid',
+                q: 'aaaabbbb',
+                launch: 'launch-1',
+                text: '하위 한도 질문',
+                at: NOW
+              }
+            }
+          : {}),
+        cause_detail: {
+          agy_review: {
+            stage: 'implementation_review',
+            state: 'held',
+            reason: 'review_input_unavailable',
+            session_id: 'sid',
+            launch_id: 'launch-1',
+            model,
+            account_key: account,
+            limit_kind: 'gemini-individual',
+            resets_at: NOW + 3_600_000,
+            input: null,
+            reservation: null
+          }
+        }
+      },
+      target: {
+        kind: 'usage_limit',
+        model,
+        account,
+        detail: 'usage_limit',
+        last_error: 'limit',
+        resets_at: NOW + 3_600_000,
+        limit_kind: 'gemini-individual',
+        attempt_ids: [],
+        rearm_count: 0
+      }
+    });
+    const timers = makeTimers();
+    const { health } = setup(store, timers, makeSpawn({}, 0), {
+      probeAgyReview: policy.probeReview
+    });
+    await health.start(WS);
+
+    timers.fireNext();
+    await flush();
+
+    const queue = store.snapshot(WS);
+    expect(list.active).toBe(spare.name);
+    if (question) {
+      expect(queue.attempts.parent).toMatchObject({
+        status: 'running',
+        leaf_limit_question: { ready: { account: agySlotDigest(spare) } }
+      });
+    } else {
+      expect(queue.auto_resume_pending).toMatchObject([
+        { attempt_id: 'parent', account: null }
+      ]);
+    }
+    health.stop(WS);
+  }
+);

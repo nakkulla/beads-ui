@@ -31,10 +31,7 @@ import {
   __setTimingOverridesForTest
 } from '../timing-settings.js';
 import { validateAdmission } from './admission.js';
-import {
-  createAgyActiveAccount,
-  verifyAgyModels
-} from './agy-active-account.js';
+import * as agyAccountModule from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
   __setAgyModelListForTest,
@@ -103,6 +100,7 @@ import {
 } from './scheduler.js';
 import * as sessionLane from './session-lane.js';
 import { createSessionLog, stderrPathOf } from './session-log.js';
+import { createSessionRefTranscript } from './session-ref-transcript.js';
 import * as specAuthoring from './spec-authoring.js';
 import {
   attemptPromptPath,
@@ -13719,8 +13717,16 @@ describe('scheduler provider hold and recovery', () => {
    * @param {'failed'|'reported'|'dead'|'historical'} source
    * @param {'valid'|'missing'|'duplicate'|'wrong'|'unreadable'} slot_match
    * @param {{providerHoldEntered: ReturnType<typeof vi.fn>}} [notify]
+   * @param {'unmatched'|'implement'|'codex'} [leaf_mode]
+   * @param {any[]} [recorded]
    */
-  async function agyRecoveryFixture(source, slot_match, notify) {
+  async function agyRecoveryFixture(
+    source,
+    slot_match,
+    notify,
+    leaf_mode,
+    recorded
+  ) {
     const slot = {
       name: 'first',
       account: 'FIRST@example.test',
@@ -13734,14 +13740,14 @@ describe('scheduler provider hold and recovery', () => {
     fs.writeFileSync(packet_file, packet);
     const packet_sha256 = createHash('sha256').update(packet).digest('hex');
     const summary = '대기 · recovery:provider';
-    const raw = [
+    const raw = recorded ?? [
       ...agyLimitRaw(
         slot_match === 'wrong'
           ? 'c'.repeat(64)
           : slot_match === 'missing'
             ? undefined
             : AGY_KEY,
-        ` --timeout-seconds 1800 --packet-file ${packet_file} --packet-sha256 ${packet_sha256}`,
+        ` --timeout-seconds 1800 --packet-file ${packet_file} --packet-sha256 ${leaf_mode === 'unmatched' ? 'a'.repeat(64) : packet_sha256}`,
         /** @type {const} */ ({
           failed: 'hand-back',
           reported: 'plain',
@@ -13756,9 +13762,45 @@ describe('scheduler provider hold and recovery', () => {
         result: summary
       }
     ];
+    if (leaf_mode === 'implement' || leaf_mode === 'codex') {
+      const agent = raw[0].message.content[0];
+      agent.input.prompt = agent.input.prompt.replace(
+        '--mode review',
+        '--mode implement'
+      );
+      const output = raw[1].message.content[0];
+      const envelope = JSON.parse(output.content);
+      envelope.bridge_result.mode = 'implement';
+      if (leaf_mode === 'codex') {
+        raw.splice(0, 2, {
+          type: 'item.completed',
+          item: {
+            id: 'codex-command',
+            type: 'command_execution',
+            command:
+              'python3 /tools/outer_lifecycle.py start --request-file /tmp/req.json',
+            aggregated_output: JSON.stringify({
+              ...envelope,
+              outer_transport: 'agy_runner_outer',
+              run_id: 'run-1',
+              launch_id: AGY_LAUNCH
+            })
+          }
+        });
+      } else {
+        output.content = JSON.stringify(envelope);
+      }
+    }
     const clock = { head: reviewed_head, now: 1000 };
     const opts = {
-      config: { B1: { repo: '/repo', claude_account: 'parent@example.test' } },
+      config: {
+        B1: {
+          repo: '/repo',
+          ...(leaf_mode === 'codex'
+            ? { model: 'sol' }
+            : { claude_account: 'parent@example.test' })
+        }
+      },
       notify,
       now: () => clock.now,
       sessionLog: createSessionLog(),
@@ -13872,6 +13914,49 @@ describe('scheduler provider hold and recovery', () => {
     expect(q.provider_hold.claude).toBeUndefined();
   });
 
+  test.each(['attachment', 'compacted'])(
+    'holds the agy account from a recorded Claude notification (%s)',
+    async (fixture) => {
+      const account =
+        '9a88bddc3086f55377d3eac77d1a8a2aeab59ec1426d064a013aca41a66ae057';
+      const projection = createSessionRefTranscript('claude', {
+        task_notifications: true
+      });
+      const raw = fs
+        .readFileSync(
+          new URL(
+            `./__fixtures__/claude-leaf-limit-${fixture}.jsonl`,
+            import.meta.url
+          ),
+          'utf8'
+        )
+        .trim()
+        .split('\n')
+        .flatMap(projection.project);
+      const matching = vi
+        .spyOn(agyAccountModule, 'matchingAgySlots')
+        .mockImplementation((list, key) =>
+          list.ok && key === account ? list.slots : []
+        );
+      onTestFinished(() => matching.mockRestore());
+
+      const env = await agyRecoveryFixture(
+        'reported',
+        'valid',
+        undefined,
+        undefined,
+        raw
+      );
+
+      const hold = env.store.snapshot(WS).provider_hold;
+      expect(hold.agy?.targets[0]).toMatchObject({
+        account,
+        attempt_ids: [env.id]
+      });
+      expect(hold.claude).toBeUndefined();
+    }
+  );
+
   test.each([
     [true, ['spare@example.test'], true],
     [false, ['spare@example.test'], undefined],
@@ -13938,6 +14023,41 @@ describe('scheduler provider hold and recovery', () => {
     }
     return review;
   }
+
+  test.each(/** @type {const} */ (['unmatched', 'implement', 'codex']))(
+    'resumes the parent session once after agy recovery (%s)',
+    async (mode) => {
+      const env = await agyRecoveryFixture(
+        'reported',
+        'valid',
+        undefined,
+        mode
+      );
+      const source = env.store.providerHolds.findBy({
+        runner: 'agy',
+        kind: 'usage_limit',
+        account: AGY_KEY,
+        model: AGY_MODEL
+      });
+      if (!source) {
+        throw new Error('agy hold missing');
+      }
+      env.store.settleAgyReviewMember(WS, {
+        attempt_id: env.id,
+        source,
+        account: 'd'.repeat(64)
+      });
+      env.store.setAutoAdvance(WS, true);
+
+      await env.scheduler.consumeProviderAutoResume(WS);
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+      expect(env.runner.settingsFor('B1').resume_session_id).toBe(
+        'agy-review-session'
+      );
+    }
+  );
 
   test.each(/** @type {const} */ (['async', 'sync']))(
     'restores the reservation after the %s pre-spawn account check refuses',
@@ -20813,6 +20933,32 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
     });
   });
 
+  test('holds a standalone agy limit without spending an environment retry', async () => {
+    const env = agySetup(agyModels());
+    seedQueue(env.store, ['A1']);
+    await env.scheduler.tick(WS);
+    const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+    const raw = fs
+      .readFileSync(
+        new URL('./__fixtures__/agy-quota-limit.stdout.jsonl', import.meta.url),
+        'utf8'
+      )
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+
+    env.runner.finish('A1', { success: false, reason: 'turn_failed', raw });
+    await flush();
+    await flush();
+
+    const queue = env.store.snapshot(WS);
+    expect(queue.attempts[prior.attempt_id]).toMatchObject({
+      status: 'paused',
+      cause: 'provider_outage:usage_limit',
+      retry: prior.retry
+    });
+  });
+
   test('keeps an agy row gated by the standing hold without reading the quota again', async () => {
     const models = agyModels({
       quota: async () => ({
@@ -21023,7 +21169,7 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
         }
       });
       let fraction = 1;
-      const policy = createAgyActiveAccount({
+      const policy = agyAccountModule.createAgyActiveAccount({
         settings: () => activeSwitchSettingsOf('agy'),
         departures: createDepartureStore({ filePath: null }),
         list: /** @type {any} */ (accounts.list),
@@ -21031,7 +21177,7 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
         change: (action) => action(),
         switchTo: accounts.switchTo,
         verify: (slot, ids, threshold) =>
-          verifyAgyModels(ids, threshold, slot, {
+          agyAccountModule.verifyAgyModels(ids, threshold, slot, {
             refresh: async () => models.ready(),
             confirmIdentity: async () => true,
             names: models.names,
@@ -21308,6 +21454,23 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       await env.scheduler.pause(WS, attempt_id);
       return { ...env, attempt_id };
     }
+
+    test('keeps the conversation agy opens during a resume', async () => {
+      const env = await pausedAgyEnv(agyModels());
+      const resumed = await env.scheduler.resume(WS, env.attempt_id, {
+        continuation: 'prior_session'
+      });
+
+      env.runner.eventsFor('A1').emit('session_id', 'agy-new-conversation');
+
+      expect(
+        env.store.snapshot(WS).attempts[resumed.attempt_id ?? '']
+      ).toMatchObject({
+        resumed_from: env.attempt_id,
+        session_id: 'agy-new-conversation'
+      });
+      expect(env.runner.spawnOrder).toEqual(['A1', 'A1']);
+    });
 
     test('refuses the resume once the credentials moved', async () => {
       const models = agyModels();
@@ -50727,6 +50890,277 @@ describe('session lane (UI-lbm5)', () => {
       }
       return { ...env, append, event, answer, exit };
     }
+
+    /** @param {'claude'|'codex'} runner */
+    async function leafQuestionWindow(runner) {
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        group.mockRestore();
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'leaf-question.jsonl');
+      const config = { S1: { model: runner === 'claude' ? 'opus' : 'sol' } };
+      const slot = {
+        name: 'first',
+        account: 'FIRST@example.test',
+        saved_at: '2026-12-01T00:00:00Z',
+        usage: null,
+        usage_at: null,
+        active: false
+      };
+      const extra = {
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file,
+          last_event_at: 1900
+        }),
+        sessionLog: createSessionLog({ pathFor: () => file }),
+        listAgyReviewSlots: async () => ({
+          ok: true,
+          active: null,
+          checkpoint: null,
+          capabilities: { switch: true },
+          slots: [slot]
+        })
+      };
+      const env = await automaticWindow({ config, extra });
+      const session_id = 'question-thread';
+      const q = 'dd666a12';
+      const launch = 'leaf-question-1';
+      const question = {
+        question: `계정 회복을 기다릴까요?\n한도 질문 태그: leaf_limit · S1 · q=${q} · launch=${launch}`,
+        options: [{ label: '기다리기' }]
+      };
+      const manifest = {
+        terminal: true,
+        live: false,
+        launch_id: launch,
+        outer_transport: 'agy_runner_outer',
+        run_id: 'review-run',
+        bridge_result: {
+          mode: 'implement',
+          transport: 'agy_runner',
+          launch_id: launch,
+          error_code: 'usage_limit',
+          account_key: agyAccountModule.agySlotDigest(slot),
+          requested_model: 'gemini-4-neon-high',
+          limit_kind: 'gemini-individual',
+          reset_time: '2026-12-13T02:44:10Z'
+        }
+      };
+      expect(env.launchInput().env).toMatchObject({
+        BDUI_LEAF_LIMIT_QUESTION: '1'
+      });
+      Object.assign(env.pane, {
+        session_id,
+        agent_runtime: runner,
+        agent_attention: 'question'
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { session_id, log_path: file, result_unconfirmed_since: 1000 }
+      });
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt: '작업 지시',
+        launched_at: 1000,
+        offset: 0
+      });
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        fs.appendFileSync(file, JSON.stringify(record) + '\n');
+      }
+      if (runner === 'claude') {
+        append({ type: 'user', message: { content: '작업 지시' } });
+        append({
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'leaf-agent',
+                name: 'Agent',
+                input: {
+                  subagent_type: 'agy-runner',
+                  prompt: `Launch: --launch-id ${launch} --cwd /work --mode implement --model gemini-4-neon-high`
+                }
+              }
+            ]
+          }
+        });
+        append({
+          type: 'user',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'leaf-agent',
+                content: JSON.stringify(manifest)
+              }
+            ]
+          }
+        });
+        append({
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'ask',
+                name: 'AskUserQuestion',
+                input: { questions: [question] }
+              }
+            ]
+          }
+        });
+      } else {
+        append({
+          type: 'event_msg',
+          payload: { type: 'user_message', message: '작업 지시' }
+        });
+        append({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            call_id: 'leaf-agent',
+            arguments: JSON.stringify({
+              cmd: 'python3 /tools/outer_lifecycle.py start --request-file /tmp/req.json'
+            })
+          }
+        });
+        append({
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            call_id: 'leaf-agent',
+            output: JSON.stringify(manifest)
+          }
+        });
+        append({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            call_id: 'ask',
+            name: 'request_user_input',
+            arguments: JSON.stringify({ questions: [question] })
+          }
+        });
+      }
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      function recover() {
+        const source = env.store.providerHolds.findBy({
+          runner: 'agy',
+          kind: 'usage_limit',
+          model: manifest.bridge_result.requested_model,
+          account: manifest.bridge_result.account_key
+        });
+        if (!source) {
+          throw new Error('question hold missing');
+        }
+        env.store.settleAgyReviewMember(WS, {
+          attempt_id: env.attempt_id,
+          source,
+          account: 'd'.repeat(64)
+        });
+        env.store.setAutoAdvance(WS, true);
+      }
+      function exit() {
+        const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+        writeHubRecord(env.dir, 'exit.json', {
+          ...owner,
+          code: null,
+          at: env.clock.at
+        });
+        writeHubRecord(env.dir, 'released.json', owner);
+        env.panes.rows = [];
+      }
+      function restart() {
+        const restarted = laneEnv({
+          config,
+          first_hub_pane: 20,
+          extra: { ...extra, store: createQueueStore() }
+        });
+        restarted.clock.at = env.clock.at + 1;
+        restarted.panes.rows = env.panes.rows;
+        return restarted;
+      }
+      return { ...env, append, recover, exit, restart, q, launch, session_id };
+    }
+
+    test.each(/** @type {const} */ (['claude', 'codex']))(
+      'holds the tagged %s question without closing the window',
+      async (runner) => {
+        const env = await leafQuestionWindow(runner);
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(env.laneAttempt('S1')).toMatchObject({
+          status: 'running',
+          leaf_limit_question: { q: env.q }
+        });
+        expect(env.laneAttempt('S1').result_unconfirmed_since).toBeUndefined();
+        expect(
+          env.store.snapshot(WS).provider_hold.agy?.targets[0]?.attempt_ids
+        ).toEqual([env.attempt_id]);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+        expect(
+          env.pushes.filter(([event]) => event === 'leafLimitQuestion')
+        ).toHaveLength(1);
+      }
+    );
+
+    test.each(/** @type {const} */ (['claude', 'codex']))(
+      'resumes the unanswered %s question once after the window exits',
+      async (runner) => {
+        const env = await leafQuestionWindow(runner);
+        env.recover();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(
+          readHubRecord(env.dir, 'stop.json', env.attempt_id)
+        ).toMatchObject({
+          evidence: { kind: 'leaf_limit_recovered' },
+          session_id: env.session_id,
+          q: env.q,
+          launch: env.launch
+        });
+        env.exit();
+        const restarted = env.restart();
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.consumeProviderAutoResume(WS);
+        await restarted.scheduler.consumeProviderAutoResume(WS);
+
+        expect(restarted.launcher.launch).toHaveBeenCalledTimes(1);
+        expect(restarted.launchInput().runner_settings).toMatchObject({
+          resume_session_id: env.session_id,
+          task_prompt: expect.stringMatching(
+            /^한도 회복 재개: leaf_limit · S1 · q=dd666a12 · launch=leaf-question-1\n/
+          )
+        });
+      }
+    );
+
+    test('keeps a recovered question window open after a human queues input', async () => {
+      const env = await leafQuestionWindow('claude');
+      env.recover();
+      env.append({
+        type: 'queue-operation',
+        operation: 'enqueue',
+        content: '제가 이어갈게요.'
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1')).toMatchObject({
+        status: 'running',
+        leaf_limit_question: null
+      });
+    });
 
     test.each(
       /** @type {const} */ ([

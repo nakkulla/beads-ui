@@ -59,8 +59,8 @@ import { publishRuntimeIdentity } from './runtime-startup.js';
 import { onTimingSettingsChanged, timingSeconds } from './timing-settings.js';
 import { watchDb } from './watcher.js';
 import {
-  agyActiveAccount,
-  evaluateAgyBalance
+  checkAgyActiveAccount,
+  registerAgySwitchNotifier
 } from './worker/agy-active-account.js';
 import { agyModelList } from './worker/agy-model-list.js';
 import {
@@ -316,6 +316,9 @@ bindBalanceBroadcast();
 // holds, and a login moved off the default goes back once the default reset,
 // through the manual switch's own lock and switch path.
 const codex_switch_notifier = createNotifier({ getConfig });
+registerAgySwitchNotifier((message) => {
+  codex_switch_notifier.codexCreditNotice({ channel: 'ops', message });
+});
 const run_codex_switch = createAccountSwitchRunner({ provider: 'codex' });
 const codex_active_return = createCodexActiveReturn({
   balanceCredit: codexCreditStore(),
@@ -432,15 +435,9 @@ setInterval(() => {
 // idle until a trigger, and a changed default or a switch turned off ends a
 // departure record at the top of the next pass (UI-32oq §4.2 rule 5).
 function checkAgyReturn() {
-  if (balanceEnabled(activeSwitchSettingsOf('agy'))) {
-    void evaluateAgyBalance(null).catch((err) =>
-      log('agy balance failed: %o', err)
-    );
-  } else if (activeLoginReturnStore().get('agy')) {
-    void agyActiveAccount
-      .evaluate(null, [])
-      .catch((err) => log('agy return failed: %o', err));
-  }
+  void checkAgyActiveAccount().catch((err) =>
+    log('agy return failed: %o', err)
+  );
 }
 setInterval(checkAgyReturn, ACTIVE_RETURN_INTERVAL_MS).unref();
 checkAgyReturn();

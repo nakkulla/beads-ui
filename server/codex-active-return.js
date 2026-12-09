@@ -186,6 +186,33 @@ function accountLabel(accounts, row) {
 }
 
 /**
+ * @template {{key: string, pct: number}} Window
+ * @param {Window[]} windows
+ * @param {ActiveSwitchSettings} settings
+ * @param {number} full_pct
+ */
+export function activeSwitchTriggerWindows(windows, settings, full_pct) {
+  const balancing = balanceEnabled(settings);
+  return windows.filter((window) =>
+    balancing
+      ? window.pct >= full_pct
+      : reachesSwitchThreshold(window, settings, full_pct)
+  );
+}
+
+/**
+ * @param {string} label
+ * @param {string} from
+ * @param {string} to
+ * @param {boolean} returning
+ */
+export function activeSwitchHeadline(label, from, to, returning) {
+  return returning
+    ? `↩ ${label} default 계정으로 복귀 — ${from} → ${to}`
+    : `🔁 ${label} 활성 계정 자동 전환 — ${from} → ${to}`;
+}
+
+/**
  * Create one provider's active-account return pass. `observe(list)` judges
  * one parsed account list.
  *
@@ -259,20 +286,6 @@ export function createActiveReturn(rules, deps) {
         rules.countsWindow(window) &&
         typeof window?.pct === 'number' &&
         Number.isFinite(window.pct)
-    );
-  }
-
-  /**
-   * The active account's judged windows at or above the trigger; none
-   * without window info.
-   *
-   * @param {ActiveRow} account
-   * @param {ActiveSwitchSettings} settings
-   * @returns {ActiveWindow[]}
-   */
-  function triggeredWindowsOf(account, settings) {
-    return judgedWindowsOf(account).filter((window) =>
-      reachesSwitchThreshold(window, settings, exhausted_pct)
     );
   }
 
@@ -423,8 +436,10 @@ export function createActiveReturn(rules, deps) {
         active.key !== backed.to_account);
     const record = forget ? null : backed;
     const balancing = balanceEnabled(settings);
-    const triggered = triggeredWindowsOf(active, settings).filter(
-      (window) => !balancing || window.pct >= exhausted_pct
+    const triggered = activeSwitchTriggerWindows(
+      judgedWindowsOf(active),
+      settings,
+      exhausted_pct
     );
     /** @type {ReturnType<typeof readQueues> | undefined} */
     let queues;
@@ -661,7 +676,12 @@ export function createActiveReturn(rules, deps) {
       );
       deps.notify(
         [
-          `↩ ${rules.label} default 계정으로 복귀 — ${accountLabel(accounts, from)} → ${accountLabel(accounts, to)}`,
+          activeSwitchHeadline(
+            rules.label,
+            accountLabel(accounts, from),
+            accountLabel(accounts, to),
+            true
+          ),
           rules.effect
         ].join('\n')
       );
@@ -678,7 +698,12 @@ export function createActiveReturn(rules, deps) {
     );
     deps.notify(
       [
-        `🔁 ${rules.label} 활성 계정 자동 전환 — ${accountLabel(accounts, from)} → ${accountLabel(accounts, to)}`,
+        activeSwitchHeadline(
+          rules.label,
+          accountLabel(accounts, from),
+          accountLabel(accounts, to),
+          false
+        ),
         `${windows} · ${rules.effect}`,
         ...(record === null ? [] : [returnHintOf(record)])
       ].join('\n')

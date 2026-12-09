@@ -5,7 +5,10 @@ import * as operationPolicy from './repo-operation-policy.js';
 import {
   WORK_RECOVERY_POLICY_PATH,
   WORK_RECOVERY_POLICY_PROVENANCE_PATH,
+  leafLimitQuestionPolicy,
+  leafLimitResumeLine,
   loadWorkRecoveryPolicy,
+  parseLeafLimitQuestionTag,
   recoveryResultLineReasons,
   workRecoveryClassification,
   workRecoveryPolicySchema,
@@ -298,4 +301,24 @@ describe('pinned work-recovery policy', () => {
       next: 'correct_in_session_including_fix_now'
     });
   });
+});
+
+test('reads the producer readiness signal, question tag, and resume line', () => {
+  const policy = leafLimitQuestionPolicy();
+  const parsed = parseLeafLimitQuestionTag(
+    'UI-kfu5',
+    '기다릴까요?\n한도 질문 태그: leaf_limit · UI-kfu5 · q=a91ba22a · launch=leaf-1'
+  );
+
+  expect([
+    policy?.readiness_env,
+    policy?.readiness_value,
+    parsed,
+    leafLimitResumeLine('UI-kfu5', 'a91ba22a', 'leaf-1')
+  ]).toEqual([
+    'BDUI_LEAF_LIMIT_QUESTION',
+    '1',
+    { q: 'a91ba22a', launch: 'leaf-1' },
+    '한도 회복 재개: leaf_limit · UI-kfu5 · q=a91ba22a · launch=leaf-1'
+  ]);
 });

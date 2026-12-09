@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { parseTranscript } from '../../app/utils/transcript-lines.js';
 import { createDelegationStore } from './delegation-store.js';
 import { liftDelegation } from './runner/claude.js';
+import { classifyProviderRecoveryOutage } from './runner/provider-outage.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
 test('passes the requested Codex command to the Worker guard before its output arrives', () => {
@@ -679,3 +681,30 @@ describe('agy transcript projection (UI-6o70)', () => {
     expect(result).toEqual([]);
   });
 });
+
+test.each(['attachment', 'compacted'])(
+  'preserves agy notification evidence in projected Claude records (%s)',
+  (fixture) => {
+    const adapter = createSessionRefTranscript('claude', {
+      task_notifications: true
+    });
+    const text = readFileSync(
+      new URL(
+        './__fixtures__/claude-leaf-limit-' + fixture + '.jsonl',
+        import.meta.url
+      ),
+      'utf8'
+    );
+
+    const raw = text.trim().split('\n').flatMap(adapter.project);
+
+    expect(raw.map((/** @type {any} */ event) => event.type)).toEqual(
+      expect.arrayContaining(['queue-operation', 'attachment'])
+    );
+    expect(classifyProviderRecoveryOutage({ raw })?.leaf).toMatchObject({
+      runner: 'agy',
+      account_key:
+        '9a88bddc3086f55377d3eac77d1a8a2aeab59ec1426d064a013aca41a66ae057'
+    });
+  }
+);

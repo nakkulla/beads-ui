@@ -177,6 +177,28 @@ function projectCodexResponseItem(payload, pending_commands, command_starts) {
     return [];
   }
   if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+    if (
+      command_starts &&
+      typeof payload.name === 'string' &&
+      /(?:^|__)request_user_input$/.test(payload.name) &&
+      typeof payload.arguments === 'string'
+    ) {
+      try {
+        pending_commands.set(call_id, '');
+        return [
+          {
+            type: 'item.started',
+            item: {
+              type: 'request_user_input',
+              id: call_id,
+              input: JSON.parse(payload.arguments)
+            }
+          }
+        ];
+      } catch {
+        return [];
+      }
+    }
     const command =
       payload.type === 'function_call'
         ? functionCallCommand(payload.arguments)
@@ -207,11 +229,20 @@ function projectCodexResponseItem(payload, pending_commands, command_starts) {
       return [];
     }
     pending_commands.delete(call_id);
+    if (command === '') {
+      return [
+        {
+          type: 'item.completed',
+          item: { type: 'request_user_input', id: call_id }
+        }
+      ];
+    }
     return [
       {
         type: 'item.completed',
         item: {
           type: 'command_execution',
+          ...(command_starts ? { id: call_id } : {}),
           command,
           aggregated_output: outputText(payload.output),
           status: 'completed'

@@ -12,6 +12,10 @@
  */
 import { createHash } from 'node:crypto';
 import { activeLoginReturnStore } from '../active-login-return-store.js';
+import {
+  activeSwitchHeadline,
+  activeSwitchTriggerWindows
+} from '../codex-active-return.js';
 import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
 import {
@@ -162,6 +166,7 @@ export function selectAgyCandidate({
  * identified?:()=>boolean,
  * isSource?: (slot:AgyAuthSlot)=>boolean,
  * verify: (slot:AgyAuthSlot, ids:string[], settings:ActiveSwitchSettings)=>Promise<boolean>,
+ * notify?: (message: string)=>void,
  * now: ()=>number, log?: (message:string)=>void
  * }} deps
  */
@@ -262,12 +267,10 @@ export function createAgyActiveAccount(deps) {
     if (!review && deps.isSource && model && !deps.isSource(from)) {
       return 'deferred';
     }
-    const triggered = windows.filter(
-      (w) =>
-        (w.key === '5h' || w.key === '7d') &&
-        (balanceEnabled(settings)
-          ? w.pct >= 100
-          : reachesSwitchThreshold(w, settings))
+    const triggered = activeSwitchTriggerWindows(
+      windows.filter((window) => window.key === '5h' || window.key === '7d'),
+      settings,
+      100
     );
     /** @type {AgyAuthSlot|undefined} */
     let target;
@@ -431,6 +434,7 @@ export function createAgyActiveAccount(deps) {
     if (!matched) {
       return 'deferred';
     }
+    deps.notify?.(agySwitchNotice(email, to_account, returning));
     pending = { slot: key, ids };
     const confirmed = await deps.verify(chosen, ids, settings);
     if (!confirmed || !hasRoom(agyPolicyWindows(result.usage), settings)) {
@@ -567,7 +571,32 @@ export function createAgyActiveAccount(deps) {
       : waiting;
   }
 
-  return { evaluate, probeReview };
+  /**
+   * @param {string|null} model
+   * @param {()=>boolean} busy
+   */
+  async function tick(model, busy) {
+    const settings = deps.settings();
+    if (
+      !departures.get('agy') &&
+      (!settings.auto_switch || !settings.accounts.length || !model)
+    ) {
+      return 'none';
+    }
+    if (busy()) {
+      return 'deferred';
+    }
+    const slots = await deps.list();
+    const active = activeAgySlot(slots);
+    return evaluate(
+      model,
+      agyPolicyWindows(active?.usage),
+      busy,
+      agySlotKey(active)
+    );
+  }
+
+  return { evaluate, probeReview, tick };
 }
 
 /**
@@ -628,6 +657,26 @@ export async function verifyAgyReviewAccount(key, model, failed_key) {
     : null;
 }
 
+/**
+ * @param {string} from
+ * @param {string} to
+ * @param {boolean} returning
+ */
+function agySwitchNotice(from, to, returning) {
+  return [
+    activeSwitchHeadline('agy', from, to, returning),
+    '새로 시작하는 agy 실행부터 적용'
+  ].join('\n');
+}
+
+/** @type {((message: string) => void)|null} */
+let switch_notifier = null;
+
+/** @param {(message: string) => void} notify */
+export function registerAgySwitchNotifier(notify) {
+  switch_notifier = notify;
+}
+
 export const agyActiveAccount = createAgyActiveAccount({
   settings: () => activeSwitchSettingsOf('agy'),
   departures: {
@@ -644,6 +693,7 @@ export const agyActiveAccount = createAgyActiveAccount({
   identified: () => agyModelList().identified(),
   verify: (slot, ids, settings) => verifyAgyModels(ids, settings, slot),
   now: Date.now,
+  notify: (message) => switch_notifier?.(message),
   log: console.warn
 });
 
@@ -652,9 +702,17 @@ let last_balance_model = null;
 
 /** @param {string} model */
 export function rememberAgyBalanceModel(model) {
-  const models = agyModelList();
-  if (models.ready() && models.names().includes(model)) {
-    last_balance_model = model;
+  last_balance_model = model;
+}
+
+export async function checkAgyActiveAccount() {
+  const busy = () => registeredBalanceOccupancy('agy').busy;
+  if (agyCredentialChangeActive() || busy() || (await agyActivityBusy())) {
+    return;
+  }
+  const outcome = await agyActiveAccount.tick(last_balance_model, busy);
+  if (outcome === 'none' && balanceEnabled(activeSwitchSettingsOf('agy'))) {
+    await evaluateAgyBalance(null);
   }
 }
 
@@ -789,6 +847,7 @@ export async function evaluateAgyBalance(requested_model, options = {}) {
       return;
     }
     const { target, slot } = first;
+    const from = agyEmail(activeAgySlot(peekAgySlots())?.account);
     let matched = false;
     const result = await runAgyCredentialChange(async () => {
       // agy-auth list reads the saved slot file. Recheck its identities
@@ -812,6 +871,9 @@ export async function evaluateAgyBalance(requested_model, options = {}) {
       return answer;
     });
     if (result.ok && matched) {
+      if (from && from !== target.key) {
+        switch_notifier?.(agySwitchNotice(from, target.key, false));
+      }
       publish('lower_weekly_usage', target);
     } else {
       const reason = result.error;

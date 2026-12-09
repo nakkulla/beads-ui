@@ -19783,6 +19783,106 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     return store;
   }
 
+  /** @param {boolean} question */
+  function agyRecoveryMember(question) {
+    const store = createQueueStore();
+    const account = 'a'.repeat(64);
+    const model = 'gemini-4-neon-high';
+    seedAttempt(store, 'parent', 'claude');
+    store.holdProviderAttempt(WS, {
+      attempt_id: 'parent',
+      runner: 'agy',
+      cross_runner: true,
+      patch: {
+        session_id: 'sid',
+        status: question ? 'running' : 'paused',
+        cause: question ? null : 'provider_outage:usage_limit',
+        leaf_limit_question: question
+          ? {
+              session_id: 'sid',
+              q: 'aaaabbbb',
+              launch: 'leaf-1',
+              text: '하위 한도 질문',
+              at: 1000
+            }
+          : null,
+        cause_detail: {
+          agy_review: {
+            stage: 'implementation_review',
+            state: 'held',
+            reason: 'review_input_unavailable',
+            session_id: 'sid',
+            launch_id: 'leaf-1',
+            model,
+            account_key: account,
+            limit_kind: 'gemini-individual',
+            resets_at: null,
+            input: null,
+            reservation: null
+          }
+        }
+      },
+      target: {
+        kind: 'usage_limit',
+        model,
+        account,
+        detail: 'usage_limit',
+        last_error: 'limit',
+        resets_at: null,
+        limit_kind: 'gemini-individual',
+        attempt_ids: [],
+        rearm_count: 0
+      }
+    });
+    const source = store.providerHolds.findBy({
+      runner: 'agy',
+      kind: 'usage_limit',
+      model,
+      account
+    });
+    if (!source) {
+      throw new Error('agy hold missing');
+    }
+    return { store, source, spare: 'b'.repeat(64) };
+  }
+
+  test('reserves the parent session when agy review input cannot be matched', () => {
+    const { store, source, spare } = agyRecoveryMember(false);
+
+    store.settleAgyReviewMember(WS, {
+      attempt_id: 'parent',
+      source,
+      account: spare
+    });
+
+    expect(store.snapshot(WS).auto_resume_pending).toMatchObject([
+      { attempt_id: 'parent', account: null }
+    ]);
+  });
+
+  test('includes a live question as the only member of an agy hold', () => {
+    const { store, source } = agyRecoveryMember(true);
+
+    const members = store.agyReviewMembers(WS, source);
+
+    expect(members).toEqual(['parent']);
+  });
+
+  test('records recovery of a live agy question across a cold load', () => {
+    const { store, source, spare } = agyRecoveryMember(true);
+
+    store.settleAgyReviewMember(WS, {
+      attempt_id: 'parent',
+      source,
+      account: spare
+    });
+
+    expect(createQueueStore().snapshot(WS).attempts.parent).toMatchObject({
+      status: 'running',
+      leaf_limit_question: { q: 'aaaabbbb', ready: { account: spare } }
+    });
+  });
+
   test('records a cross-runner member without its sibling switch verdict', () => {
     const store = sharedTarget();
 
