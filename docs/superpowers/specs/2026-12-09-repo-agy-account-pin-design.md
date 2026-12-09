@@ -30,7 +30,7 @@ scope:
 - 서로 다른 계정을 쓰는 agy 실행이 동시에 돈다(사용자 결정 2026-12-09).
 - 계정별 로그인은 기존 「재로그인」·「+ 계정 추가」 버튼으로 한다. 계정별 로그인 중에는 다른 계정의 agy 실행이 막히지 않는다.
 
-2026-12-09 실제 로그인 실험에서 계정별 전용 홈의 동시 실행이 확인됐다(§2). dotfiles-5q17이 남은 확인 끝에 능력 표지를 `unavailable`로 착지시키면 이 스펙은 §6의 순서 실행으로 동작한다. 그 경우 §5와 거기에 딸린 수용 기준만 `스펙 이탈`로 적고 나머지는 그대로 진행한다.
+2026-12-09 실제 로그인 실험과 dotfiles-5q17의 남은 확인에서 계정별 전용 홈의 동시 실행이 확인됐고, dotfiles-5q17은 능력 표지를 `per_account`로 착지시켰다(§2). 능력 표지가 없거나 `unavailable`인 환경에서는 이 스펙이 §6의 순서 실행으로 동작한다.
 
 비목표:
 
@@ -40,21 +40,21 @@ scope:
 
 ## 2. 검증된 전제
 
-기준 커밋 `151cccea15c218149f285252c7c94ef65bc48442`.
+기준 커밋 `5b59565e6c4ce9b50c72f721d4668a5caa1364ae`.
 
-- 저장소별 한도 정책은 Claude·Codex만 읽고 그 밖의 러너는 빈 정책을 돌려준다 — server/limit-policy-settings.js:63, server/worker/queue-store.js:8278
+- 저장소별 한도 정책은 Claude·Codex만 읽고 그 밖의 러너는 빈 정책을 돌려준다 — server/limit-policy-settings.js:63, server/worker/queue-store.js:8642
 - 서버 전체 agy 설정은 계정을 이메일로 적고 소문자로 맞춘다 — server/limit-policy-settings.js:387
 - 저장소별 계정 탭은 러너마다 같은 함수로 줄을 그린다 — app/views/settings-dialog/execution-pane.js:2313, app/views/settings-dialog/execution-pane.js:2393
 - agy 재로그인·계정 추가는 머신 잠금을 통째로 잡는 명령으로 로그인 창을 띄운다 — server/routes/account-login.js:881
 - 실행 전 사용량 확인의 보류는 계정이 아니라 「활성 계정」 한 표적에 건다 — server/worker/scheduler.js의 `AGY_HOLD_ACCOUNT`(`grep -n 'AGY_HOLD_ACCOUNT' server/worker/scheduler.js`)
 - 재로그인 중 원래 활성 자리의 복귀 기록 규칙이 있다 — docs/adr/UI-lruxt-agy-relogin-checkpoint-restore.md
 - 저장소 기본 계정 키는 Claude·Codex 둘만 받는다 — server/worker/exec-enums.js:180, server/workspace-accounts.js:141
-- agy 계정 목록 해석은 자리의 이름·계정 같은 정해진 항목만 옮긴다(새 `isolated` 항목은 지금 전달되지 않는다) — server/routes/agy-usage.js:166
-- 모델 검증은 후보가 머신의 활성 자리일 때만 통과한다 — server/worker/agy-active-account.js:599
-- 지금 회복 경로는 보류 하나에서 대체 계정 하나를 고른 뒤 묶인 시도들에 그 계정을 넘긴다 — server/worker/provider-health.js:1791, server/worker/provider-health.js:1827
+- agy 계정 목록 해석은 자리의 이름·계정 같은 정해진 항목만 옮긴다(새 `isolated` 항목은 지금 전달되지 않는다) — server/routes/agy-usage.js:167
+- 모델 검증은 후보가 머신의 활성 자리일 때만 통과한다 — server/worker/agy-active-account.js:633
+- 지금 회복 경로는 보류 하나에서 대체 계정 하나를 고른 뒤 묶인 시도들에 그 계정을 넘긴다 — server/worker/provider-health.js:1784, server/worker/provider-health.js:1811
 - 「+ 계정 추가」는 대상 계정 없이 시작하고, 서버는 로그인이 끝난 뒤에야 이메일을 받아 자리 이름을 정한다 — app/views/usage-meter.js:2599, server/routes/account-login.js:2348, server/routes/account-login.js:516
 - 2026-12-09 실험(dotfiles-5q17 스펙 §2에 기록): 임시 홈에서 로그인한 자격은 그 홈 안의 파일로만 저장되고, 화면 없는 실행이 되며, 임시 홈과 머신 로그인을 동시에 실행하면 각자 자기 계정의 사용량을 낸다. 머신 로그인은 바뀌지 않았다.
-- 미확인: 전용 홈 두 개끼리의 동시 실행과 토큰 갱신 뒤의 격리 — dotfiles-5q17 §4가 확인하고, 통과하지 못하면 능력 표지를 `unavailable`로 낸다.
+- dotfiles-5q17의 남은 확인(dotfiles `docs/agents/agy-runtime.md` 「계정별 실행」 절의 E3·E4): 서로 다른 계정의 전용 홈 두 개를 동시에 실행해 각자 자기 계정을 냈고, 한 자리의 토큰 갱신이 다른 자리의 자격과 머신 로그인을 바꾸지 않았다. 능력 표지는 `per_account`로 착지했다 — ADR dotfiles/dotfiles-5q17, dotfiles `src/shell/bin/agy-auth`의 `cmd_state`
 
 ## 3. 형제 스펙과 맞춘 약속
 
@@ -157,6 +157,7 @@ scope:
 - 전제: ADR UI-lruxt — 머신 로그인의 재로그인 복귀 기록 규칙을 그대로 따르고, 계정별 로그인에는 적용하지 않는다.
 - 전제: ADR UI-83wd — 승계된 시작 계정 기록과 하위 한도의 계정 귀속을 agy의 실행별 계정에도 같게 쓴다.
 - 전제: ADR dotfiles/dotfiles-83usw — 쉬는 agy 계정의 사용량은 마지막 관측값이다.
+- 전제: ADR dotfiles/dotfiles-5q17 — agy 실행기가 지정된 계정의 전용 홈과 잠금으로 실행하고, 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다.
 - agy 실행의 계정을 머신 로그인 하나에서 실행별 지정으로 바꾸고, 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다. ① 되돌리려면 저장소 정책, 실행 환경, 보류 표적, 로그인 버튼, dotfiles 실행 입구를 함께 바꿔야 한다. ② 같은 머신에서 agy가 저장소마다 다른 계정으로 도는 것과 준비 안 된 계정에서 실행이 멈추는 것은 맥락 없이는 놀랍다. ③ 머신 로그인을 순서대로 바꾸는 안은 동시에 돌 수 없어 사용자가 기각했고(2026-12-09), 실패 때 머신 로그인으로 대신 실행하는 안은 다른 계정의 사용량을 쓴다. ④ 규칙이 두 저장소와 설정·실행·보류에 걸쳐 있다. `summary`: "agy 실행은 저장소가 정한 계정을 실행별로 받아 계정별 홈에서 돌고, 계정 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다" → ADR
 - 계정별 실행을 쓸 수 없을 때의 순서 실행 — 능력 표지에 따른 대체 동작이고 대기 순서는 운영 세부(기본 제외)다. → ADR 아님
 - 저장소 설정과 서버 전체 설정의 우선순위 — Claude·Codex의 기존 규칙을 agy에 그대로 적용한다. → ADR 아님
