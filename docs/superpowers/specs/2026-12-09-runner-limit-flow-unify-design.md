@@ -52,7 +52,7 @@ scope:
 - 그러나 대체 계정 시도와 재개 예약은 대조된 리뷰 입력이 있는 시도에만 한다. 대조에 실패한 시도는 보류만 되고 이어지지 않는다 — server/worker/provider-health.js:1787, server/worker/queue-store.js:13038
 - 후보 전환 판정에 드는 보류 구성원은 `paused` 시도뿐이다 — server/worker/queue-store.js:8331
 - 하위 결과는 `user` 기록의 `<task-notification>` 문자열과 그 호출의 도구 결과에서만 읽는다 — server/worker/runner/provider-outage.js:625
-- 자동 창의 대화 기록을 실행 로그로 옮길 때 `user`·`assistant`·`result` 기록만 통과하고 첨부 기록은 빠진다 — server/worker/session-ref-transcript.js:27
+- 자동 창의 대화 기록을 실행 로그로 옮길 때 `user`·`assistant`·`result` 기록이 통과하고, Claude 자동 창에서는 백그라운드 작업 알림(`queued_command` 첨부 기록과 `queue-operation` 기록)도 통과한다. 다른 첨부 기록은 빠진다 — server/worker/session-ref-transcript.js:28, server/worker/session-ref-transcript.js:411, server/worker/hub-attempt-start.js:87(기준 `bd2d3951a49a29d6ce5341510ab63cb48910a1dc`, UI-w3g9 착지). 그 알림 모양을 읽는 공용 함수가 있다 — server/worker/runner/claude-task-notification.js:16
 - 2026-12-09 두 사례는 읽히는 모양이 아니었다(실행한 확인: 두 세션 기록에서 리뷰 호출 뒤 `bridge_result`가 든 기록을 찾음). UI-4kte는 세션이 실행 도구의 상태 조회 명령으로 결과를 읽었고 알림은 `queued_command` 첨부 기록으로 왔다. Cortex-1nks는 호출과 결과 사이에 대화 압축이 있었고 알림이 같은 첨부 기록으로 왔다. 같은 날 보류에 성공한 dotfiles-l5gfa는 `user` 기록의 알림 문자열이었다. 세 건 모두 호출 줄과 `account_key`는 정상이었다.
 - 질문이나 계획 승인을 기다리는 창은 결과 줄로 닫지 않는다 — server/worker/scheduler.js:16877
 - 질문 대기 창은 「결과 미확인」으로 표시된다 — server/worker/scheduler.js:16633, server/ws/worker-handlers.js:2993
@@ -118,7 +118,7 @@ scope:
 **하위 실행 결과의 판독.**
 
 - 하위 한도 결과는 세션에 도착한 모양과 무관하게 읽는다. 적어도 다음을 읽는다: 호출의 도구 결과, `user` 기록의 알림 문자열, 턴 도중에 끼어든 알림 첨부 기록(`queued_command`), 세션이 실행 도구의 상태 조회 명령으로 읽은 결과.
-- 대화 기록을 실행 로그로 옮기는 단계가 하위 한도 근거가 든 첨부 기록을 버리지 않는다. 판독은 원본 대화 기록에서 계정 보류까지 한 경로로 검증한다.
+- 대화 기록을 실행 로그로 옮기는 단계가 하위 한도 근거가 든 첨부 기록을 버리지 않는다. Claude 자동 창의 알림 첨부 기록은 이미 통과하므로(§2, UI-w3g9) 그 통과를 유지하고 판독 쪽이 그 모양을 읽는다. 판독은 원본 대화 기록에서 계정 보류까지 한 경로로 검증한다.
 - 호출과 결과 사이에 대화 압축이 있어도 같은 호출로 짝짓는다.
 - 같은 결과가 여러 모양으로 중복 도착하면 한 번으로 센다. 그 `launch`의 더 늦은 성공 결과가 있으면 한도 결과는 무효다.
 - 부모가 Codex인 세션에서도 같은 판독을 한다. Codex 부모의 하위 결과(agy 실행 도구와 Codex 실행 도구의 결과)를 읽는 회복 분류를 Codex 러너에 더한다.
@@ -171,7 +171,7 @@ scope:
 | 재개한 대화 ID가 요청과 다르면 새 세션으로 받아들이고 다시 띄우지 않는다 | `server/worker/scheduler.test.js` (비교 없음) |
 | 구현 위임 한도가 `account_key`의 계정에 귀속되고, 허용 계정 검증 뒤 부모 세션이 한 번 재개된다 | `server/worker/runner/provider-outage.test.js`, `server/worker/provider-health.test.js`, `server/worker/scheduler.test.js` (`mode` 조건에서 버려짐) |
 | 리뷰 입력 대조에 실패한 리뷰도 허용 계정 검증 뒤 부모 세션이 한 번 재개된다 | `server/worker/provider-health.test.js`, `server/worker/queue-store.test.js` (대체 계정 시도·예약 없음) |
-| UI-4kte·Cortex-1nks 원본 대화 기록에서 줄인 표본(압축 전 호출과 압축 뒤 첨부 알림, 상태 조회 결과)이 실행 로그 변환부터 계정 보류까지 통과한다 | `server/worker/session-ref-transcript.test.js`, `server/worker/runner/provider-outage.test.js`, `server/worker/scheduler.test.js` (첨부 기록이 변환에서 빠짐). 표본의 이메일·경로는 가린다 |
+| UI-4kte·Cortex-1nks 원본 대화 기록에서 줄인 표본(압축 전 호출과 압축 뒤 첨부 알림, 상태 조회 결과)이 실행 로그 변환부터 계정 보류까지 통과한다 | `server/worker/session-ref-transcript.test.js`, `server/worker/runner/provider-outage.test.js`, `server/worker/scheduler.test.js` (판독이 첨부 알림 모양과 상태 조회 결과를 읽지 않음. 변환은 UI-w3g9로 이미 통과하므로 `session-ref-transcript.test.js`는 그 통과의 보존 확인이다). 표본의 이메일·경로는 가린다 |
 | 중복 도착한 결과가 한 번으로 세어지고 더 늦은 성공이 있으면 무효다 | `server/worker/runner/provider-outage.test.js` |
 | Codex 부모 세션의 agy 하위 한도가 계정 보류에 묶인다 | `server/worker/runner/codex.test.js`, `server/worker/scheduler.test.js` (Codex에 회복 분류 없음) |
 | 태그가 있는 질문 창은 닫히지 않고 보류에 묶이며 「결과 미확인」이 아니다. Claude·Codex 각각 | `server/worker/scheduler.test.js` (묶음 없음, 미확인 표시) |
