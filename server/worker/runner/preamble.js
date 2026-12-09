@@ -248,8 +248,11 @@ export function attemptFactsDirective(facts) {
     const digest = facts.reviewer_preset.digest
       ? `, digest=${facts.reviewer_preset.digest}`
       : '';
+    const effort_source = facts.reviewer_preset.effort_source
+      ? `, effort=${facts.reviewer_preset.effort_source}`
+      : '';
     lines.push(
-      `- 리뷰어 프리셋: ${facts.reviewer_preset.token} → ${facts.reviewer_preset.model}/${facts.reviewer_preset.effort} (source=핀 사본 review.reviewers·런타임 카탈로그${digest})`
+      `- 리뷰어 프리셋: ${facts.reviewer_preset.token} → ${facts.reviewer_preset.model}/${facts.reviewer_preset.effort} (source=핀 사본 review.reviewers·런타임 카탈로그${effort_source}${digest})`
     );
   }
   lines.push('', '이미 되어 있음:', '');

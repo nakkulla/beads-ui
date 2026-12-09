@@ -951,6 +951,24 @@ describe('runner/preamble attempt facts card (spec D1)', () => {
     );
   });
 
+  test('names the layer that replaced the preset effort', () => {
+    const out = applyPreamble('작업하라', {
+      attempt_facts: facts({
+        reviewer_preset: {
+          token: 'neon',
+          model: 'neon',
+          effort: 'high',
+          effort_source: 'workspace_kv',
+          digest: 'abc123'
+        }
+      })
+    }).system_prompt;
+
+    expect(out).toContain(
+      '- 리뷰어 프리셋: neon → neon/high (source=핀 사본 review.reviewers·런타임 카탈로그, effort=workspace_kv, digest=abc123)'
+    );
+  });
+
   test('omits the reviewer preset line when the pin could not be read', () => {
     const out = applyPreamble('작업하라', {
       attempt_facts: facts({ reviewer_preset: null })

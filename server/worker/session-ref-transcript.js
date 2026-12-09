@@ -13,6 +13,7 @@
  * command that produced it.
  */
 import { debug } from '../logging.js';
+import { claudeTaskNotification } from './runner/claude-task-notification.js';
 
 const log = debug('worker:session-ref-transcript');
 
@@ -350,8 +351,12 @@ function projectAgyStep(raw) {
 /**
  * Create one subscription's transcript adapter.
  *
+ * `task_notifications` also passes the queued background-task notifications a
+ * mid-turn subagent end leaves behind, so the delegation lift can close it; the
+ * drawer and progress readers never ask for them.
+ *
  * @param {'claude'|'codex'|'hermes'|'agy'} provider
- * @param {{command_starts?:boolean}} [options]
+ * @param {{command_starts?:boolean, task_notifications?:boolean}} [options]
  * @returns {{ project: (line: string) => unknown[] }}
  */
 export function createSessionRefTranscript(provider, options = {}) {
@@ -402,6 +407,14 @@ export function createSessionRefTranscript(provider, options = {}) {
       return projectAgyStep(raw);
     }
     if (provider === 'claude') {
+      if (
+        options.task_notifications === true &&
+        raw.isSidechain !== true &&
+        (raw.type === 'queue-operation' || raw.type === 'attachment') &&
+        claudeTaskNotification(raw) !== null
+      ) {
+        return [raw];
+      }
       if (typeof raw.type !== 'string' || !CLAUDE_PASS_TYPES.has(raw.type)) {
         return [];
       }

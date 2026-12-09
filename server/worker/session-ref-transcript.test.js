@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { parseTranscript } from '../../app/utils/transcript-lines.js';
+import { createDelegationStore } from './delegation-store.js';
+import { liftDelegation } from './runner/claude.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
 test('passes the requested Codex command to the Worker guard before its output arrives', () => {
@@ -187,6 +189,104 @@ describe('claude pass filter', () => {
 
     expect(adapter.project('{not json')).toEqual([]);
     expect(adapter.project('')).toEqual([]);
+  });
+});
+
+describe('claude background task notifications (UI-w3g9)', () => {
+  const NOTICE =
+    '<task-notification>\n<task-id>agent-1</task-id>\n<tool-use-id>toolu_advisor</tool-use-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>';
+  const queued = {
+    type: 'queue-operation',
+    operation: 'enqueue',
+    timestamp: '2026-12-09T08:40:14.659Z',
+    sessionId: 's-1',
+    content: NOTICE
+  };
+  const attached = {
+    type: 'attachment',
+    timestamp: '2026-12-09T08:40:23.311Z',
+    sessionId: 's-1',
+    attachment: {
+      type: 'queued_command',
+      commandMode: 'task-notification',
+      prompt: NOTICE
+    }
+  };
+
+  test('closes a backgrounded subagent whose notification arrived mid-turn', () => {
+    const adapter = createSessionRefTranscript('claude', {
+      task_notifications: true
+    });
+    const store = createDelegationStore();
+    const lines = [
+      {
+        type: 'assistant',
+        timestamp: '2026-12-09T08:27:13.545Z',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_advisor',
+              name: 'Agent',
+              input: { subagent_type: 'advisor', model: 'opus' }
+            }
+          ]
+        }
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-09T08:27:13.644Z',
+        toolUseResult: { isAsync: true, status: 'async_launched' },
+        message: {
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_advisor' }]
+        }
+      },
+      queued,
+      attached
+    ];
+
+    for (const line of lines) {
+      for (const event of adapter.project(JSON.stringify(line))) {
+        store.apply('w', 'a', liftDelegation(event));
+      }
+    }
+
+    expect(store.get('w', 'a').sessions).toMatchObject([
+      { launch_id: 'toolu_advisor', status: 'done' }
+    ]);
+  });
+
+  test('renders no drawer line for a passed notification', () => {
+    const adapter = createSessionRefTranscript('claude', {
+      task_notifications: true
+    });
+
+    const events = [queued, attached].flatMap((line) =>
+      adapter.project(JSON.stringify(line))
+    );
+
+    expect(events).toHaveLength(2);
+    expect(parseTranscript(events)).toEqual([]);
+  });
+
+  test('keeps dropping notifications for consumers that did not ask for them', () => {
+    expect(projectOne('claude', queued)).toEqual([]);
+    expect(projectOne('claude', attached)).toEqual([]);
+  });
+
+  test('keeps dropping queue and attachment records that are not notifications', () => {
+    const adapter = createSessionRefTranscript('claude', {
+      task_notifications: true
+    });
+
+    for (const record of [
+      { type: 'queue-operation', operation: 'enqueue', content: 'next prompt' },
+      { type: 'queue-operation', operation: 'remove', content: NOTICE },
+      { type: 'attachment', attachment: { type: 'todo_reminder' } },
+      { ...attached, isSidechain: true }
+    ]) {
+      expect(adapter.project(JSON.stringify(record))).toEqual([]);
+    }
   });
 });
 

@@ -309,6 +309,74 @@ describe('worker/attempt-facts reviewer preset (spec D1)', () => {
     expect(pinned.reviewer_preset?.token).toBe('codex');
     expect(general.reviewer_preset?.token).toBe('codex');
   });
+  test('takes the reviewer effort from the selector layers before the preset', async () => {
+    const deps = {
+      homeDir: HOME,
+      fs: fakeFs({}),
+      loadDefaults: () => PINNED_DEFAULTS
+    };
+    const kv_values = {
+      impl_review_model: 'codex',
+      impl_review_effort: 'high',
+      quick_fix_impl_review_effort: 'medium'
+    };
+
+    const general = await buildAttemptFacts(factsInput({ kv_values }), deps);
+    const quick_fix = await buildAttemptFacts(
+      factsInput({ route: 'quick_fix', kv_values }),
+      deps
+    );
+    const pinned = await buildAttemptFacts(
+      factsInput({ kv_values, bead_values: { impl_review_effort: 'low' } }),
+      deps
+    );
+
+    expect(general.reviewer_preset).toMatchObject({
+      token: 'codex',
+      effort: 'high',
+      effort_source: 'workspace_kv'
+    });
+    expect(quick_fix.reviewer_preset?.effort).toBe('medium');
+    expect(pinned.reviewer_preset).toMatchObject({
+      effort: 'low',
+      effort_source: 'bead'
+    });
+  });
+
+  test('keeps the preset effort when the effort override is not a valid effort', async () => {
+    const deps = {
+      homeDir: HOME,
+      fs: fakeFs({}),
+      loadDefaults: () => PINNED_DEFAULTS
+    };
+
+    const invalid_bead = await buildAttemptFacts(
+      factsInput({
+        bead_values: { impl_review_effort: 'max' },
+        kv_values: { impl_review_effort: 'high' }
+      }),
+      deps
+    );
+    const invalid_scoped = await buildAttemptFacts(
+      factsInput({
+        route: 'quick_fix',
+        kv_values: {
+          quick_fix_impl_review_effort: 'max',
+          impl_review_effort: 'high'
+        }
+      }),
+      deps
+    );
+
+    expect(invalid_bead.reviewer_preset).toEqual({
+      token: 'codex',
+      model: 'gpt-5.6-sol',
+      effort: 'xhigh',
+      digest: 'abc123'
+    });
+    expect(invalid_scoped.reviewer_preset?.effort).toBe('high');
+  });
+
   test('falls back to the pinned default reviewer token', () => {
     expect(resolveReviewerPreset({}, PINNED_DEFAULTS)).toEqual({
       token: 'codex',

@@ -83,7 +83,8 @@ function transcript(session_id) {
  */
 function interactiveSource(file, offset, onLine) {
   const adapter = createSessionRefTranscript(spec.runner, {
-    command_starts: true
+    command_starts: true,
+    task_notifications: true
   });
   let initialized = false;
   /** @type {ReturnType<typeof createTailReader>|null} */

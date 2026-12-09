@@ -55,7 +55,7 @@ import { negotiatedResultFormat } from './result-record.js';
  * @property {{ remote: string, branch: string, sha: string }|null} remote_tip -
  * The bead branch's tip on the remote it was actually read from.
  * @property {SelectorInput[]} selector_inputs
- * @property {{ token: string, model: string, effort: string, digest: string|null }|null} reviewer_preset
+ * @property {{ token: string, model: string, effort: string, effort_source?: 'bead'|'workspace_kv', digest: string|null }|null} reviewer_preset
  * @property {string|null} bead_status
  * @property {boolean} claimed_by_worker
  * @property {ScriptCall[]} scripts
@@ -85,6 +85,9 @@ export const SELECTOR_INPUT_KEYS = Object.freeze([
   'impl_speed',
   'impl_dispatch'
 ]);
+
+/** The effort values dotfiles `review-selector.py` accepts as an override. */
+const REVIEWER_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
 
 /** Heading of the target repo's session-pitfall section (spec D7). */
 export const WORKER_PITFALLS_HEADING = '## Worker pitfalls';
@@ -300,10 +303,14 @@ export function resolveSelectorInputs(bead_values, kv_values) {
  * A token the pinned table does not name yields null: the card would otherwise
  * assert a model nothing selected. So does an unloadable pin.
  *
- * @param {{ bead?: unknown, kv?: unknown }} token_layers
+ * The effort follows dotfiles `review-selector.py`: the first valid layer in
+ * `efforts` replaces the preset's, and an invalid one ends the search unless it
+ * is marked `falls_through` (the selector's quick_fix-scoped kv key).
+ *
+ * @param {{ bead?: unknown, kv?: unknown, efforts?: ReviewerEffortLayer[] }} token_layers
  * @param {{ supported?: boolean, digest?: string|null, session?: Record<string, any>|null }|null|undefined} defaults
  * @param {Record<string, any>|null} [catalog]
- * @returns {{ token: string, model: string, effort: string, digest: string|null }|null}
+ * @returns {{ token: string, model: string, effort: string, effort_source?: 'bead'|'workspace_kv', digest: string|null }|null}
  */
 export function resolveReviewerPreset(token_layers, defaults, catalog = null) {
   if (!defaults || defaults.supported !== true || !defaults.session) {
@@ -335,12 +342,40 @@ export function resolveReviewerPreset(token_layers, defaults, catalog = null) {
   ) {
     return null;
   }
+  const override = reviewerEffortOverride(token_layers.efforts || []);
   return {
     token,
     model: catalogModelId(entry.model, null, defaults.session, catalog),
-    effort: entry.effort,
+    effort: override ? override.value : entry.effort,
+    ...(override ? { effort_source: override.source } : {}),
     digest: typeof defaults.digest === 'string' ? defaults.digest : null
   };
+}
+
+/**
+ * @typedef {{ source: 'bead'|'workspace_kv', value: unknown, falls_through?: boolean }} ReviewerEffortLayer
+ */
+
+/**
+ * @param {ReviewerEffortLayer[]} layers
+ * @returns {{ source: 'bead'|'workspace_kv', value: string }|null}
+ */
+function reviewerEffortOverride(layers) {
+  for (const layer of layers) {
+    if (layer.value === undefined || layer.value === null) {
+      continue;
+    }
+    if (
+      typeof layer.value === 'string' &&
+      REVIEWER_EFFORTS.includes(layer.value)
+    ) {
+      return { source: layer.source, value: layer.value };
+    }
+    if (!layer.falls_through) {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -671,7 +706,23 @@ export async function buildAttemptFacts(input, deps) {
         kv:
           (input.route === 'quick_fix'
             ? input.kv_values?.quick_fix_impl_review_model
-            : null) || input.kv_values?.impl_review_model
+            : null) || input.kv_values?.impl_review_model,
+        efforts: [
+          { source: 'bead', value: input.bead_values?.impl_review_effort },
+          ...(input.route === 'quick_fix'
+            ? [
+                {
+                  source: /** @type {const} */ ('workspace_kv'),
+                  value: input.kv_values?.quick_fix_impl_review_effort,
+                  falls_through: true
+                }
+              ]
+            : []),
+          {
+            source: 'workspace_kv',
+            value: input.kv_values?.impl_review_effort
+          }
+        ]
       },
       defaults,
       catalog
