@@ -2396,6 +2396,9 @@ export function interactiveSessionClosingTemplate(views) {
  * button stands right in front of it. Set by `tileResolveFields` only.
  * @property {boolean} [pair_held] - A decided conversation outcome holds the
  * pair (both halves hidden); set by `tileResolveFields` only.
+ * @property {boolean} [cleanup_retry_hint] - Draw the slot-3 hint that closing
+ * the live failure takeover window brings back [정리 재시도] (UI-8hhlc); set by
+ * `tileResolveFields` only.
  * @property {{ cleanup: boolean, cleanup_retry: boolean, completion_phase: 'needs_human'|'holding'|null }} [failure_material] -
  * A PR 대기 row's 실패 material, read by `tileResolveFields`.
  * @property {string|null} [conversation_refusal] - Why the last failure or
@@ -4871,7 +4874,11 @@ export function miniRow(item, options = {}) {
               </div>`
             : ''}${live_merge}${wait_lines.body}${interactiveProgressLineTemplate(
             item.interactive_sessions
-          )}${specAuthoringProgressTemplate(
+          )}${item.cleanup_retry_hint
+            ? html`<div class="worker-mini__reason-line">
+                대화 창을 닫으면 [정리 재시도]가 다시 나옵니다.
+              </div>`
+            : ''}${specAuthoringProgressTemplate(
             item
           )}${deps_el}${coords_el}${run_el}${has_foot
             ? html`<div class="worker-mini__foot">

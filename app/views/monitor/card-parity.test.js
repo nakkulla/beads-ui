@@ -3641,6 +3641,50 @@ describe('takeover handback on failure and external cards (UI-3713 §3.3)', () =
     };
   }
 
+  const cleanup_retry_hint = '대화 창을 닫으면 [정리 재시도]가 다시 나옵니다.';
+
+  test('shows one cleanup retry hint on each tab during a live failure takeover', async () => {
+    const patch = liveTakeoverPatch('W-2', 'resolve', false);
+
+    const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+    expect(
+      [worker, monitor].map(
+        (mount) =>
+          (cardsByBead(mount).get('W-2')?.textContent ?? '').split(
+            cleanup_retry_hint
+          ).length - 1
+      )
+    ).toEqual([1, 1]);
+  });
+
+  test('clears the cleanup retry hint on both tabs after the window closes', async () => {
+    const patch = { interactive_sessions: {} };
+
+    const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+    expect(
+      [worker, monitor].map((mount) =>
+        cardsByBead(mount).get('W-2')?.textContent?.includes(cleanup_retry_hint)
+      )
+    ).toEqual([false, false]);
+  });
+
+  test('restores cleanup retry on both tabs after the window closes', async () => {
+    const patch = { interactive_sessions: {} };
+
+    const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+    expect(
+      [worker, monitor].map((mount) =>
+        cardsByBead(mount)
+          .get('W-2')
+          ?.querySelector('.worker-mini__merge')
+          ?.textContent?.trim()
+      )
+    ).toEqual(['정리 재시도', '정리 재시도']);
+  });
+
   test.each([
     ['W-2', 'resolve', true],
     ['W-2', 'resolve', false],
