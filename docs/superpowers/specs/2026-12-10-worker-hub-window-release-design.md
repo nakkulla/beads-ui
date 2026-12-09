@@ -16,8 +16,8 @@ scope:
 
 ## 검증된 전제
 
-- Worker는 해제 응답을 기록한 뒤 시작 프로세스를 끝낸다. 정리기는 원래 창이 사라졌는지 별도로 확인한다 — server/worker/hub-attempt-start.js:319, server/worker/scheduler.js:18347
-- 선행 대기 시도도 창 정리 대상이다. 현재 점검은 닫기 실패 사유를 버리고 다음 점검에서 같은 판정을 반복한다 — server/worker/scheduler.js:16554, server/worker/hub-attempt.js:103
+- Worker는 해제 응답을 기록한 뒤 시작 프로세스를 끝낸다. 정리기는 원래 창이 사라졌는지 별도로 확인한다 — server/worker/hub-attempt-start.js:319, server/worker/scheduler.js:18440,18498–18515
+- 선행 대기 시도도 창 정리 대상이다. 현재 점검은 닫기 실패 사유를 버리고 다음 점검에서 같은 판정을 반복한다 — server/worker/scheduler.js:16557, server/worker/hub-attempt.js:103
 - 기존 강제 닫기는 표지로 대상을 찾아 닫는다. 창 이름 인수를 무시하며 조회 뒤 사용자가 입력했는지는 검사하지 않는다 — server/worker/tmux-launcher.js:851, server/worker/tmux-launcher.js:892, dotfiles src/shell/lib/session_hub/cli.py:519
 - Herdr에는 읽은 시점과 실행 시점의 대상·입력·화면 상태를 대조한 뒤 지정한 pane 하나만 닫는 기능이 있다 — herdr src/app/api/fork_conditional.rs:377, herdr src/app/api/fork_conditional/tests.rs:215
 - 18tm과 같은 시각에 띄운 11개 중 서버 인계 뒤 해제한 8개에 원래 시도 표지와 새 셸이 함께 남았다. 인계 전 해제한 3개는 닫혔다 — UI-tq32 조사 댓글, herdr-server.log:6632,6954
@@ -29,6 +29,10 @@ scope:
 2. 창이 남았으면 해제 응답 뒤 10초가 지난 첫 정기 점검에서 회수 여부를 판단한다. 같은 저장소·시도·pane과 실행 고유 표지가 일치해야 한다. 이름 일치만으로는 부족하다. 교체로 생긴 셸이 초기 상태이고 사람이 입력한 흔적, 대기 입력, 다른 실행이나 백그라운드 작업이 없음을 확인한다. 이를 확인할 수 없는 예전 기록은 수동 확인 대상으로 둔다.
 3. 닫기 직전까지 위 관찰이 유효할 때 그 pane 하나만 닫는다. Herdr의 조건부 종료를 사용해 조회 사이에 들어온 입력이나 대상 교체를 보호한다. 이 기능을 쓸 수 없거나 소유 표지가 사라지거나 상태가 달라졌으면 사유를 기록한다. 공유 탭 전체나 같은 이름의 다른 창은 닫지 않는다.
 4. 닫기 성공 응답 또는 응답 유실 뒤에도 창과 원래 그룹의 소멸을 다시 조회한다. 이를 확인한 뒤에만 창 소유를 끝내고 기존 스케줄러로 재개한다. 직접 실행 요청, 주기 점검, 서버 재시작이 겹쳐도 같은 시도에서 후속 실행은 한 번만 열린다.
+
+**종료 경로.** 자동 허브의 창에는 Worker가 Herdr에 직접 시도 표지를 기록한다(server/worker/hub-attempt-start.js:195). 회수도 이 창에 한해서 beads-ui가 담당한다. 일반 창 조작은 기존 session-hub를 사용한다. 자동 허브 전용 어댑터는 같은 로컬 Herdr 서버의 소켓에서 `fork.window.capabilities`로 지원을 확인하고 `fork.window.read`에 `pane_id`와 `action=close_pane`을 전달한다. `target`의 workspace·tab·pane·terminal, `run_id`, `input_gen`, `content_seq`, `pending`, `foreground`의 프로세스 그룹·시작·세대를 읽는다. 같은 pane의 실행 표지, 셸 PID 및 전경 프로세스, 그 터미널에 연결된 프로세스 목록을 대조한다. 교체 셸의 입력 세대가 초기값임을 증명할 수 있고 셸 외의 작업이 없을 때에만 같은 서버의 `fork.window.close_pane`에 그 pane과 일회용 `ticket`을 제출한다. 표지 중복·누락, 관측 세대 변경, 지원 불가, 확인 요구는 모두 닫기 보류 사유다. 응답 유실 뒤 같은 티켓을 재전송하지 않는다.
+
+**예전 기록.** 실행 식별자, pane, 원래 PID·시작 시각·그룹이 소유·종료·해제 응답에서 일치하면 생성 날짜와 관계없이 같은 검사에 넣는다. 해제 시각 필드가 없으면 해당 시도의 검증된 `released.json` 수정 시각부터 10초를 센다. 시각이 유효하지 않으면 최초 확인 시각을 저장하고 그때부터 10초를 센다. 신원이나 셸 초기 상태를 입증할 자료가 빠졌으면 창을 보존하고 누락된 자료를 카드에 표시한다.
 
 공개 도구도 창 수명과 그 안에서 실행한 프로그램 수명을 나누어 다룬다. tmux는 종료 시 창을 보존할지를 명시하고, Herdr 스킬은 pane과 그 안의 에이전트를 따로 조회한다. 이 설계에서는 원래 프로그램 종료와 현재 창의 소유를 모두 확인한다. [tmux 설명서](https://man.openbsd.org/OpenBSD-7.7/tmux.1#remain-on-exit) · [Herdr 스킬](https://github.com/herdrdev/herdr/blob/master/skills/herdr/SKILL.md)
 
@@ -47,7 +51,7 @@ scope:
 ## 착지 뒤 확인
 
 1. 저장소 배포 절차가 적용한 커밋과 공유 서버 HTTP 응답을 확인한다.
-2. Worker 정기 점검에서 18tm이 여전히 같은 조건이면 창 소멸·소유 해제·다른 재개 조건 충족 시 후속 실행 1회를 대조한다. 그사이 사람이 사용했거나 창이 바뀌었으면 실제 사유와 알림을 확인하고 자동 회수 재현은 격리 창으로 검증한다.
+2. Worker 정기 점검에서 18tm이 여전히 같은 조건이면 창 소멸·소유 해제·다른 재개 조건 충족 시 후속 실행 1회를 대조한다. 사람이 사용했거나 창이 바뀌었거나 예전 기록만으로 소유·셸 상태를 확인할 수 없으면 해당 사유가 카드와 알림에 나타나는지 확인한다. 이때 자동 회수는 격리 창으로 검증한다.
 3. 확인이 중단되면 저장한 시도 ID의 창 정리 상태부터 다시 읽는다.
 
 ## 결정 (ADR 후보)
