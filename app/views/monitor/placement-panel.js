@@ -33,6 +33,7 @@ import {
   hasReplanRows,
   latestJudgedAt,
   placementApplyCount,
+  placementItemOf,
   placementOrderOf,
   placementPlanLines,
   placementRecompute,
@@ -693,6 +694,16 @@ export function createMonitorPlacementPanel(options) {
      */
     titleOf(root_dir) {
       return titleOf(root_dir);
+    },
+    /**
+     * The candidate row of a Bead in one repository's plan — the chips and
+     * route ground the Worker tab's preview cards take (`placementItemOf`).
+     *
+     * @param {string} root_dir
+     * @returns {(id: string) => import('../worker/lanes.js').MiniItem|null}
+     */
+    itemOf(root_dir) {
+      return placementItemOf(options.candidatesOf(root_dir));
     },
     /**
      * The include material of one repository's preview cards while the panel

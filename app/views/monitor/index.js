@@ -2016,7 +2016,8 @@ export function createMonitorView(mount_element, options) {
           lane_id,
           plan,
           titleOf,
-          include
+          include,
+          placement_panel.itemOf(group.root_dir)
         )
       ],
       count: occupants.length + lane.items.length,
@@ -2091,7 +2092,8 @@ export function createMonitorView(mount_element, options) {
           'parallel',
           plan,
           titleOf,
-          include
+          include,
+          placement_panel.itemOf(group.root_dir)
         )
       ],
       count: occupants.length + items.length,

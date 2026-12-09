@@ -14,7 +14,7 @@
  * 켜짐·title, 근거 상자, 점선 카드와 그 포함 체크, 카드 없는 후보 줄과 그 전송이다. 자리 계산 자체는
  * `app/utils/placement/compute.js`의 순수 함수다.
  *
- * @import { PlaceMenuEntry } from './lanes.js'
+ * @import { MiniItem, PlaceMenuEntry } from './lanes.js'
  * @import { PlacementStatus } from '../../../server/placement/wire.js'
  * @import { BundleStep, PlacementLane, PlacementPlan, PlacementWarning, PlannedPlacement, RelationLine } from '../../utils/placement/compute.js'
  * @import { PlacementBatchResult } from '../../utils/placement/apply.js'
@@ -44,6 +44,12 @@ import {
 } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 import { runningLaneBeadIds } from './lane-model.js';
+import {
+  attributeChipsTemplate,
+  priorityBadgeTemplate,
+  routeCardTone,
+  routeChipTemplate
+} from './lanes.js';
 import { createPlacementRefresh } from './placement-refresh.js';
 
 /**
@@ -1110,11 +1116,18 @@ export function recommendBoxTemplate(placement, state) {
  * its slot-1 line and warnings in slot 4b. A reference card shows its
  * unchecked state in place of the apply number.
  *
+ * With the candidate's own row (`item`, UI-05qw) the card also carries the
+ * candidate card's `P n` and attribute chips in slot 1, its route chip in
+ * slot 5a and — unless it is a reference card — its route ground. The chips
+ * are display-only: the group is `inert`, so an overlay never toggles a lane
+ * or opens a popover. A missing row draws none of them (fail-quiet).
+ *
  * @param {PlannedPlacement} placement
  * @param {string} title
  * @param {PreviewInclude|null} [include]
  * @param {boolean} [reference]
  * @param {import('lit-html').TemplateResult[]} [issues]
+ * @param {MiniItem|null} [item]
  * @returns {import('lit-html').TemplateResult}
  */
 export function previewCardTemplate(
@@ -1122,13 +1135,18 @@ export function previewCardTemplate(
   title,
   include = null,
   reference = false,
-  issues = []
+  issues = [],
+  item = null
 ) {
+  const tone = routeCardTone(item ? item.workflow : undefined, !reference);
+  const attrs = item ? attributeChipsTemplate(item) : '';
+  const route_el = item ? routeChipTemplate(item.workflow) : '';
   return html`<div
     class="worker-card worker-card--static worker-card--preview${reference
       ? ' worker-card--reference'
-      : ''}"
+      : ''}${tone.tinted ? ' worker-card--route-bg' : ''}"
     data-preview-id=${placement.id}
+    data-route=${ifDefined(tone.route)}
   >
     <div class="worker-card__head">
       ${include
@@ -1146,10 +1164,17 @@ export function previewCardTemplate(
         : html`<span class="worker-card__preview-no"
             >#${placement.number}</span
           >`}
-      <span class="worker-card__preview-id">${placement.id}</span>
+      <span class="worker-card__preview-id">${placement.id}</span>${item
+        ? priorityBadgeTemplate(item.priority)
+        : ''}${attrs
+        ? html`<span class="worker-card__preview-attrs" inert>${attrs}</span>`
+        : ''}
     </div>
     ${title ? html`<div class="worker-card__title">${title}</div>` : ''}
     ${include ? warningLines(placement.warnings) : ''}${issues}
+    ${route_el
+      ? html`<div class="worker-chips worker-chips--coords">${route_el}</div>`
+      : ''}
   </div>`;
 }
 
@@ -1193,9 +1218,19 @@ export function movedCardTemplate(step, title) {
  * @param {(id: string) => string} titleOf
  * @param {PreviewInclude|null} [include] - Given while the full plan is open:
  * the candidates' cards carry the include checkbox (moved cards never do).
+ * @param {((id: string) => MiniItem|null)|null} [itemOf] - The candidate's own
+ * row a dotted card takes its chips and route ground from (UI-05qw); moved
+ * cards never do.
  * @returns {import('lit-html').TemplateResult[]}
  */
-export function interleavePreview(rows, lane, plan, titleOf, include = null) {
+export function interleavePreview(
+  rows,
+  lane,
+  plan,
+  titleOf,
+  include = null,
+  itemOf = null
+) {
   if (!plan) {
     return rows.map((row) => row.template);
   }
@@ -1212,7 +1247,8 @@ export function interleavePreview(rows, lane, plan, titleOf, include = null) {
         titleOf(item.id),
         include,
         false,
-        placementIssues(plan, item.id)
+        placementIssues(plan, item.id),
+        itemOf ? itemOf(item.id) : null
       )
     );
     for (const step of item.bundle_steps) {
@@ -1228,7 +1264,14 @@ export function interleavePreview(rows, lane, plan, titleOf, include = null) {
   for (const item of references) {
     previews.set(
       item.id,
-      previewCardTemplate(item, titleOf(item.id), include, true)
+      previewCardTemplate(
+        item,
+        titleOf(item.id),
+        include,
+        true,
+        [],
+        itemOf ? itemOf(item.id) : null
+      )
     );
     layout.splice(item.final_index, 0, item.id);
   }
@@ -1335,6 +1378,23 @@ export function placementTitleOf(candidates, queue) {
     }
     const title = titles[id];
     return typeof title === 'string' ? title : '';
+  };
+}
+
+/**
+ * The candidate row a dotted card takes its chips from (UI-05qw): the same
+ * candidate list both tabs title their cards from ({@link placementTitleOf}).
+ * An id that is not a candidate — a moved partner — has no row. Both tabs
+ * hand over their candidate lane's rows, which are `MiniItem`s; the option
+ * types only promise the id and title the cards needed before.
+ *
+ * @param {Array<{ id: string }>} candidates
+ * @returns {(id: string) => MiniItem|null}
+ */
+export function placementItemOf(candidates) {
+  return (id) => {
+    const row = candidates.find((item) => item.id === id);
+    return row ? /** @type {MiniItem} */ (row) : null;
   };
 }
 
@@ -1654,7 +1714,8 @@ export function createPlacementPreview(options) {
         lane,
         plan,
         titleOf,
-        full_open ? { busy } : null
+        full_open ? { busy } : null,
+        placementItemOf(candidates())
       );
     },
     activePlan,

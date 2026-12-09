@@ -154,13 +154,19 @@ function queueOf(over = {}) {
  * @param {any} transport
  * @param {any} [queue]
  * @param {import('./placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
+ * @param {any[]} [ready]
  */
-function mountView(transport, queue = queueOf(), subscribePlacementRefresh) {
+function mountView(
+  transport,
+  queue = queueOf(),
+  subscribePlacementRefresh,
+  ready = [readyIssue('RD-1', 1), readyIssue('RD-3', 2)]
+) {
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const queueStore = createWorkerQueueStore();
   queueStore.set(queue);
   const view = createWorkerView(mount, {
-    issueStores: issueStores([readyIssue('RD-1', 1), readyIssue('RD-3', 2)]),
+    issueStores: issueStores(ready),
     queueStore,
     transport,
     subscribePlacementRefresh
@@ -1339,7 +1345,8 @@ describe('full plan include on the dotted cards (UI-golv)', () => {
     ).toEqual([
       'worker-plan__include',
       'worker-card__preview-no',
-      'worker-card__preview-id'
+      'worker-card__preview-id',
+      'worker-pri'
     ]);
   });
 
@@ -1979,4 +1986,59 @@ test('explains why a single recommendation cannot append beside its waiting part
     'P-1'
   );
   expect(mount.querySelector('.worker-recommend__apply')).toBeNull();
+});
+
+describe('dotted card chips (UI-05qw)', () => {
+  test('shows the candidate route chip and priority on a dotted card', () => {
+    const { mount } = mountView(vi.fn());
+
+    click(mount.querySelector('.worker-plan__open'));
+
+    const card = mount.querySelector('[data-preview-id="RD-1"]');
+    expect([
+      card?.querySelector('.ctl-chip--route')?.textContent?.trim(),
+      card?.querySelector('.worker-pri')?.textContent?.trim()
+    ]).toEqual(['spec_backed', 'P1']);
+  });
+
+  test('tints a checked dotted card with its route ground', () => {
+    const { mount } = mountView(vi.fn());
+
+    click(mount.querySelector('.worker-plan__open'));
+
+    expect(
+      mount.querySelector(
+        '[data-preview-id="RD-1"].worker-card--route-bg[data-route="spec_backed"]'
+      )
+    ).not.toBeNull();
+  });
+
+  test('keeps the reference card ground untinted', () => {
+    const { mount } = mountView(vi.fn());
+    click(mount.querySelector('.worker-plan__replan'));
+
+    uncheck(mount, 'RD-1');
+
+    expect(
+      mount
+        .querySelector('[data-preview-id="RD-1"].worker-card--reference')
+        ?.classList.contains('worker-card--route-bg')
+    ).toBe(false);
+  });
+
+  test('draws the attribute chips inert', () => {
+    const ready = [
+      { ...readyIssue('RD-1', 1), labels: ['frontend'] },
+      readyIssue('RD-3', 2)
+    ];
+    const { mount } = mountView(vi.fn(), queueOf(), undefined, ready);
+
+    click(mount.querySelector('.worker-plan__open'));
+
+    expect(
+      mount
+        .querySelector('[data-preview-id="RD-1"] .worker-card__preview-attrs')
+        ?.hasAttribute('inert')
+    ).toBe(true);
+  });
 });
