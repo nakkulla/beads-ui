@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { buildLanes } from '../../app/views/worker/lane-model.js';
+import { prWaitRowsOf } from '../../app/views/worker/pr-wait-row.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetTimingSettingsForTest,
@@ -3847,7 +3849,7 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
    * Real enrollment, completion coordination and queue persistence; the PR
    * gate, merge effect and review runner are supplied at their boundaries.
    *
-   * @param {{ later?: boolean, enroll_review?: boolean, launch_fails?: boolean }} [input]
+   * @param {{ later?: boolean, enroll_review?: boolean, launch_fails?: boolean, slotBlocked?: () => boolean }} [input]
    */
   function completionReviewHarness(input = {}) {
     const bead_id = 'UI-root';
@@ -3948,20 +3950,22 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       landMerge(store, id);
       return { ok: true, action: 'merged', reason: null };
     });
-    const mq = driver(store, {
-      merge,
-      headSha: (/** @type {string} */ id) => observedHeadSha(WS, id),
-      completionGate,
-      reviewSession: { startAuto },
-      subscribeQueueChanged,
-      notifyChanged
-    });
     const actions = createCompletionActionDriver({
       workspace: WS,
       store,
       prActions: { completionGate },
       notifyChanged,
       kickMerge: () => mq.kick()
+    });
+    const mq = driver(store, {
+      merge,
+      headSha: (/** @type {string} */ id) => observedHeadSha(WS, id),
+      completionGate,
+      applyMetadataGate: actions.applyMetadataGate,
+      reviewDispatchBlocked: input.slotBlocked,
+      reviewSession: { startAuto },
+      subscribeQueueChanged,
+      notifyChanged
     });
     const coordinator = createCompletionIntentCoordinator({
       workspace: WS,
@@ -3984,6 +3988,7 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       coordinator,
       auto,
       startAuto,
+      completionGate,
       merge,
       observe,
       live,
@@ -4219,6 +4224,221 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       run.mq.stop();
     }
   });
+
+  test('rereads the gate when a review settles current during the read', async () => {
+    const run = completionReviewHarness({ enroll_review: true });
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    const claim = run.store.snapshot(WS).merge_queue[0].review_dispatch;
+    expect(claim).toBeDefined();
+    let signalRead = () => {};
+    const read_started = new Promise((resolve) => {
+      signalRead = () => resolve(undefined);
+    });
+    let releaseVerdict = () => {};
+    const return_verdict = new Promise((resolve) => {
+      releaseVerdict = () => resolve(undefined);
+    });
+    const read = run.completionGate.getMockImplementation();
+    if (!read) {
+      throw new Error('completion gate fixture missing');
+    }
+    run.completionGate.mockImplementationOnce(async (id) => {
+      const stale = await read(id);
+      signalRead();
+      await return_verdict;
+      return stale;
+    });
+    const pass = run.mq.kick();
+    await read_started;
+    run.live.set(run.bead_id, 'current');
+    const settled = run.store.settleReviewSession(WS, {
+      attempt_id: claim?.attempt_id ?? '',
+      outcome: 'current',
+      from: 'completion',
+      final_head_sha: MANUAL_HEAD
+    });
+    expect(settled.ok).toBe(true);
+    releaseVerdict();
+
+    await pass;
+
+    expect(run.startAuto).toHaveBeenCalledTimes(1);
+    expect(run.store.snapshot(WS).completion_intents[run.bead_id].phase).toBe(
+      'gating'
+    );
+  });
+
+  test.each(['dispatch', 'cancel'])(
+    'restores review enrollment when auto merge is switched back on before %s',
+    async (next_action) => {
+      let blocked = true;
+      const run = completionReviewHarness({
+        enroll_review: true,
+        slotBlocked: () => blocked
+      });
+      await run.coordinator.reconcile();
+      await run.mq.kick();
+      expect(run.store.snapshot(WS).merge_queue[0].hold?.auto_review_wait).toBe(
+        'slot'
+      );
+      run.store.toggleAutoMerge(WS, {
+        expected_revision: run.store.snapshot(WS).revision,
+        on: false,
+        clear_waiting: true
+      });
+      await run.coordinator.reconcile();
+      expect(run.store.snapshot(WS).completion_intents[run.bead_id].phase).toBe(
+        'paused'
+      );
+      run.store.toggleAutoMerge(WS, {
+        expected_revision: run.store.snapshot(WS).revision,
+        on: true
+      });
+      run.auto.enroll();
+
+      if (next_action === 'cancel') {
+        const cancelled = run.store.cancelMerge(WS, {
+          expected_revision: run.store.snapshot(WS).revision,
+          bead_id: run.bead_id
+        });
+        expect(cancelled.queue.auto_merge_skips[run.bead_id]).toMatchObject({
+          reason: 'review_hold_cancelled',
+          head_sha: MANUAL_HEAD
+        });
+      } else {
+        blocked = false;
+        await run.mq.kick();
+        expect(run.startAuto).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            bead_id: run.bead_id,
+            head_sha: MANUAL_HEAD
+          })
+        );
+      }
+    }
+  );
+
+  test.each([
+    {
+      origin: 'spec_id_missing',
+      latest: 'review_receipt_missing',
+      merges: 1,
+      badge: '최종 변경 리뷰 필요'
+    },
+    {
+      origin: 'review_receipt_missing',
+      latest: 'spec_id_missing',
+      merges: 0,
+      badge: '정정 대기'
+    }
+  ])(
+    'preserves $latest after $origin when the next metadata read fails',
+    async ({ origin, latest, merges, badge }) => {
+      const run = completionReviewHarness({ later: true, enroll_review: true });
+      const root = run.store.snapshot(WS).completion_intents[run.bead_id];
+      await run.actions.onAction(
+        run.bead_id,
+        { kind: 'needs_human', reason: origin },
+        root
+      );
+      run.setRootVerdict({ enabled: false, tier: 'review', reason: latest });
+      await run.actions.onIssuesChanged();
+      run.setUnreadable();
+      await run.actions.onIssuesChanged();
+      await prepareFollowingMerge(run);
+
+      await run.mq.kick();
+
+      const queue = run.store.snapshot(WS);
+      expect(run.merge).toHaveBeenCalledTimes(merges);
+      const projected = {
+        ...queue,
+        root_dir: WS,
+        name: 'repo',
+        completion_status: queue.completion_intents
+      };
+      const model = buildLanes([projected], [{ root_dir: WS, name: 'repo' }]);
+      const [row] = prWaitRowsOf({
+        root_dir: WS,
+        queue: projected,
+        group: model.groups_by_root.get(WS) ?? null,
+        model,
+        isPending: () => false,
+        dependencyChipsOf: () => null
+      });
+      expect(row.badges).toContain(badge);
+    }
+  );
+
+  /**
+   * @param {ReturnType<typeof completionReviewHarness>} run
+   */
+  async function prepareFollowingMerge(run) {
+    const next = run.store.snapshot(WS).completion_intents['UI-next'];
+    const actions = createCompletionActionDriver({
+      workspace: WS,
+      store: run.store,
+      prActions: { completionGate: run.completionGate }
+    });
+    await actions.onAction('UI-next', { kind: 'merge_subject' }, next);
+    expect(run.store.snapshot(WS).completion_intents['UI-next'].phase).toBe(
+      'merging'
+    );
+  }
+
+  test.each(['spec_id_missing', 'receipt_unbacked:non_ancestor'])(
+    'halts the same drain when the review wait changes to %s',
+    async (reason) => {
+      const run = completionReviewHarness({ later: true, enroll_review: true });
+      const root = run.store.snapshot(WS).completion_intents[run.bead_id];
+      await run.actions.onAction(
+        run.bead_id,
+        { kind: 'needs_human', reason: 'review_receipt_missing' },
+        root
+      );
+      await prepareFollowingMerge(run);
+      run.setRootVerdict({ enabled: false, tier: 'review', reason });
+
+      await run.mq.kick();
+
+      expect(run.merge).not.toHaveBeenCalled();
+      expect(run.mq.state().waiting?.reason).toBe(
+        'completion_waiting:waiting_metadata'
+      );
+    }
+  );
+
+  test.each([
+    {
+      tier: 'receipt',
+      reason: 'receipt_unbacked:approval_forged',
+      terminal: 'receipt_unresolvable:approval_forged'
+    },
+    {
+      tier: 'closed_unmerged',
+      reason: 'pr_closed_unmerged',
+      terminal: 'pr_closed_unmerged'
+    }
+  ])(
+    'settles $reason after the coordinator has spent its metadata pass',
+    async ({ tier, reason, terminal }) => {
+      const run = completionReviewHarness({ enroll_review: true });
+      await run.coordinator.reconcile();
+      await run.coordinator.reconcile();
+      await run.mq.kick();
+      run.setRootVerdict({ enabled: false, tier, reason });
+
+      await run.mq.kick();
+
+      const queue = run.store.snapshot(WS);
+      expect(queue.completion_intents[run.bead_id]).toMatchObject({
+        phase: 'needs_human',
+        terminal_reason: { reason: expect.stringContaining(terminal) }
+      });
+      expect(queue.merge_queue).toEqual([]);
+    }
+  );
 
   test('re-enrolls a cancelled Worker root with fresh authority only on a moved head', async () => {
     const run = completionReviewHarness({ enroll_review: true });

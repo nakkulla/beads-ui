@@ -139,7 +139,7 @@ export function reviewSessionPrompt(input) {
             '새 세션에서 self 리뷰를 한다. 리뷰어 선택을 실행하지 않고 외부 리뷰어를 띄우지 않는다. 통과하면 `impl_review=self@<head>`를 쓴다 (`auto_review_session`).'
           ]
         : []),
-      'REVISE 뒤 수정과 재점검은 계약의 `review_lineage_repair`에 따라 한 세션에서 최대 3회 반복한다. 세 번째 수정과 재점검 뒤에도 차단 지적이 남으면 영수증 없이 종료한다.',
+      'REVISE 뒤 수정과 재점검에는 계약의 `review_lineage_repair`를 적용한다.',
       `수정 커밋·push는 PR head 브랜치(${input.head_ref || '해당 PR의 head'})에만 한다.`
     ].join('\n'),
     [

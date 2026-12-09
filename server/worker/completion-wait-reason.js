@@ -25,7 +25,7 @@ export const REVIEW_HOLD_REASONS = new Set([
  * @param {unknown} reason
  * @returns {reason is string}
  */
-function isMetadataWaitVerdict(reason) {
+export function isMetadataWaitVerdict(reason) {
   return (
     typeof reason === 'string' &&
     (REVIEW_HOLD_REASONS.has(reason) ||

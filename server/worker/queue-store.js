@@ -7625,8 +7625,9 @@ export function completionHoldReturnState(queue, root_bead_id) {
  *
  * @param {Queue} next
  * @param {string} root_bead_id
+ * @param {Pick<MergeQueueEntry, 'authority'|'review_enrolled_head_sha'>} [enrollment]
  */
-function resumeCompletionIntentRecord(next, root_bead_id) {
+function resumeCompletionIntentRecord(next, root_bead_id, enrollment = {}) {
   const intent = next.completion_intents[root_bead_id];
   if (
     next.auto_merge !== true ||
@@ -7660,7 +7661,8 @@ function resumeCompletionIntentRecord(next, root_bead_id) {
       bead_id: root_bead_id,
       resolution_rounds: 0,
       rebase_rounds: 0,
-      resolution: null
+      resolution: null,
+      ...enrollment
     });
   }
   if (next.auto_merge_skips[root_bead_id]) {
@@ -17760,7 +17762,12 @@ export function createQueueStore(options = {}) {
                 observed.head_sha.toLowerCase() !== skip.head_sha &&
                 typeof observed.observed_at === 'number' &&
                 observed.observed_at >= skip.at));
-          if ((present && !present.has(bead_id)) || cancel_expired) {
+          const lane_absent =
+            present &&
+            !present.has(bead_id) &&
+            (skip.reason !== REVIEW_HOLD_CANCELLED ||
+              !next.completion_intents[bead_id]?.session_pr);
+          if (lane_absent || cancel_expired) {
             delete next.auto_merge_skips[bead_id];
             changed += 1;
           }
@@ -17861,7 +17868,16 @@ export function createQueueStore(options = {}) {
                 changed += 1;
               }
               if (existing_intent.phase === 'paused') {
-                if (!resumeCompletionIntentRecord(next, bead_id)) {
+                const enrollment = review_hold
+                  ? {
+                      ...automaticAuthorityFields(
+                        entry.head_sha,
+                        entry.target_base
+                      ),
+                      ...review_enrollment
+                    }
+                  : {};
+                if (!resumeCompletionIntentRecord(next, bead_id, enrollment)) {
                   continue;
                 }
                 changed += 1;

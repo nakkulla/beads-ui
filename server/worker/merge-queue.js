@@ -540,6 +540,7 @@ export function endGithubHold(ctx, bead_id, started) {
  *   merge: (bead_id: string, options?: { retry_failed_cleanup?: boolean }) => Promise<MergeClickResult>,
  *   probeMergeability?: (bead_id: string) => Promise<{ ok: boolean, kind: 'merged'|'closed'|'dirty'|'behind'|'clean'|'blocked', reason: string|null, head_sha: string|null, base_ref: string|null, head_ref?: string|null, external: boolean, continuation?: 'verify', failure_class?: string, wait_point?: string, head_unread?: boolean }>,
  *   completionGate?: ReturnType<typeof import('./pr-actions.js').createPrActions>['completionGate'],
+ *   applyMetadataGate?: (root_bead_id: string, intent: import('./queue-store.js').CompletionIntent, gated: any) => void,
  *   dispatchConflict?: (bead_id: string, approved: { head_sha: string, base_ref: string|null, head_ref: string|null }, resolution_wait: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha: string, base_ref: string, head_ref: string }, continuation?: { continuation: 'prior_session'|'fresh_current', decision_token: Record<string, unknown> }, decided?: () => boolean) => Promise<MergeClickResult>,
  *   baseContained?: (bead_id: string, input: { base_ref: string, head_ref: string, head_sha: string }) => Promise<'contained'|'not_contained'|'unreachable'|null>,
  *   observePr: (bead_id: string) => Promise<{ state?: string|null, error?: string|null, failure_class?: string }>,
@@ -1292,123 +1293,90 @@ export function createMergeQueue(deps) {
   }
 
   /**
-   * Whether a readable, non-review gate verdict is one the `gating` phase owns:
-   * a merged PR, a conflict, or anything about verify. Mergeability the gate
-   * could not tell yet is not, and keeps the wait it interrupted.
-   *
-   * @param {any} verdict
-   * @returns {boolean}
-   */
-  function gateLeftReviewWait(verdict) {
-    const reason = verdict?.reason;
-    return (
-      verdict?.tier === 'merged' ||
-      verdict?.base_badge === '충돌' ||
-      verdict?.tier === 'verify' ||
-      (typeof reason === 'string' && reason.startsWith('verify_'))
-    );
-  }
-
-  /**
    * @param {string} bead_id
    * @param {import('./queue-store.js').CompletionIntent} intent
    */
   async function holdCompletionReview(bead_id, intent) {
-    held_this_pass.add(bead_id);
-    const authority_id = queuedEntry(bead_id)?.authority?.id;
-    let gated;
-    try {
-      gated = await deps.completionGate?.(intent.subject.bead_id);
-    } catch (err) {
-      log('completion review gate failed for %s: %o', bead_id, err);
-    }
-    const current = completionIntent(bead_id);
-    const entry = queuedEntry(bead_id);
-    const reason = completionReviewWaitReason(current);
-    if (
-      stopped ||
-      !entry ||
-      !reason ||
-      entry.authority?.id !== authority_id ||
-      current.subject.pr_url !== intent.subject.pr_url ||
-      current.target_base !== intent.target_base ||
-      (entry.authority?.source === 'automatic' &&
-        snapshot()?.auto_merge !== true)
-    ) {
+    let entry = queuedEntry(bead_id);
+    while (!stopped && entry) {
+      const authority_id = entry.authority?.id;
+      const attempt_id = entry.review_dispatch?.attempt_id;
+      let gated;
+      try {
+        gated = await deps.completionGate?.(intent.subject.bead_id);
+      } catch (err) {
+        log('completion review gate failed for %s: %o', bead_id, err);
+      }
+      const current = completionIntent(bead_id);
+      entry = queuedEntry(bead_id);
+      let reason = completionReviewWaitReason(current);
+      if (
+        stopped ||
+        !entry ||
+        !reason ||
+        entry.authority?.id !== authority_id ||
+        current.subject.pr_url !== intent.subject.pr_url ||
+        current.target_base !== intent.target_base
+      ) {
+        return;
+      }
+      if (
+        entry.authority?.source === 'automatic' &&
+        snapshot()?.auto_merge !== true
+      ) {
+        held_this_pass.add(bead_id);
+        return;
+      }
+      // Settlement can clear the claim while retaining the authority ID.
+      if (entry.review_dispatch?.attempt_id !== attempt_id) {
+        continue;
+      }
+      const observed_head = gated?.subject?.head_sha;
+      const bound =
+        gated?.ok === true &&
+        gated.subject?.bead_id === intent.subject.bead_id &&
+        gated.subject.pr_url === intent.subject.pr_url &&
+        gated.target_base === intent.target_base &&
+        typeof observed_head === 'string' &&
+        SHA40_RE.test(observed_head);
+      if (bound && gated.authority_unreadable !== true) {
+        deps.applyMetadataGate?.(bead_id, current, gated);
+        const current_reason = completionReviewWaitReason(
+          completionIntent(bead_id)
+        );
+        if (!current_reason) {
+          if (REVIEW_HOLD_REASONS.has(entry.hold?.reason ?? '')) {
+            releaseHold(bead_id);
+          }
+          return;
+        }
+        const fresh_reason = gated.verdict?.reason;
+        if (AUTO_REVIEW_HOLD_REASONS.has(fresh_reason)) {
+          await holdEntry(
+            bead_id,
+            fresh_reason,
+            observed_head,
+            gated.head_ref ?? null
+          );
+          return;
+        }
+        reason = REVIEW_HOLD_REASONS.has(fresh_reason)
+          ? /** @type {string} */ (fresh_reason)
+          : current_reason;
+      }
+      held_this_pass.add(bead_id);
+      writeHold(
+        bead_id,
+        reason,
+        bound
+          ? observed_head
+          : headSha(bead_id) ||
+              entry.hold?.head_sha ||
+              entry.review_enrolled_head_sha,
+        null
+      );
       return;
     }
-    const observed_head = gated?.subject?.head_sha;
-    const bound =
-      gated?.ok === true &&
-      gated.subject?.bead_id === intent.subject.bead_id &&
-      gated.subject.pr_url === intent.subject.pr_url &&
-      gated.target_base === intent.target_base &&
-      typeof observed_head === 'string' &&
-      SHA40_RE.test(observed_head);
-    if (bound && gated.authority_unreadable !== true) {
-      if (gated.verdict?.enabled === true) {
-        const resumed = deps.store.clearCompletionAutoResolution(workspace, {
-          root_bead_id: bead_id,
-          phase: 'gating'
-        });
-        if (resumed.ok) {
-          notify();
-        }
-        return;
-      }
-      const fresh_reason = gated.verdict?.reason;
-      if (AUTO_REVIEW_HOLD_REASONS.has(fresh_reason)) {
-        await holdEntry(
-          bead_id,
-          fresh_reason,
-          observed_head,
-          gated.head_ref ?? null
-        );
-        return;
-      }
-      if (REVIEW_HOLD_REASONS.has(fresh_reason)) {
-        writeHold(bead_id, fresh_reason, observed_head, null);
-        return;
-      }
-      // The gate moved past review. Holding for review now would name a wait
-      // nobody can end, so the root goes back to the owner of its new verdict.
-      if (
-        fresh_reason === 'spec_id_missing' ||
-        (typeof fresh_reason === 'string' &&
-          fresh_reason.startsWith('receipt_unbacked:'))
-      ) {
-        const recorded = deps.store.updateCompletionAutoResolution(workspace, {
-          root_bead_id: bead_id,
-          patch: { last_error: fresh_reason }
-        });
-        releaseHold(bead_id);
-        if (recorded.ok) {
-          notify();
-        }
-        return;
-      }
-      if (gateLeftReviewWait(gated.verdict)) {
-        const resumed = deps.store.clearCompletionAutoResolution(workspace, {
-          root_bead_id: bead_id,
-          phase: 'gating'
-        });
-        releaseHold(bead_id);
-        if (resumed.ok) {
-          notify();
-        }
-        return;
-      }
-    }
-    writeHold(
-      bead_id,
-      reason,
-      bound
-        ? observed_head
-        : headSha(bead_id) ||
-            entry.hold?.head_sha ||
-            entry.review_enrolled_head_sha,
-      null
-    );
   }
 
   /**

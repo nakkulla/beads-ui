@@ -1,7 +1,7 @@
 {
   "source_repo": "dotfiles",
   "source_path": "generated/contracts/quick-fix-handoff.json",
-  "source_commit": "b377502c7f08cb971f3d077ff53e2d08b1032177",
+  "source_commit": "b091f13435b86a0cd45227f1f0dc638e767bddcf",
   "source_blob_sha": "b5d66e2944987141409b2ceb356a6a3a9edfdd71",
   "sha256": "ef6dc21aa8b016730003868366a43da9b063270a473b37a80750ddf69a059d0d",
   "bytes": 13334

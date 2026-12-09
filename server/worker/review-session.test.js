@@ -244,7 +244,7 @@ describe('review-session — session selection (UI-d7fy §5.2)', () => {
 });
 
 describe('review-session — prompt (UI-d7fy §5.3)', () => {
-  test.each(['click', 'auto'])('bounds repair lineage for %s', (trigger) => {
+  test.each(['click', 'auto'])('delegates repair lineage for %s', (trigger) => {
     const prompt = reviewSessionPrompt({
       bead_id: 'UI-1',
       trigger: /** @type {'click'|'auto'} */ (trigger),
@@ -256,7 +256,8 @@ describe('review-session — prompt (UI-d7fy §5.3)', () => {
       attempt_id: 'review:1'
     });
 
-    expect(prompt).toMatch(/최대 3회.*영수증 없이 종료/);
+    expect(prompt).toMatch(/수정.*재점검.*review_lineage_repair/);
+    expect(prompt).not.toMatch(/최대|세 번째|영수증 없이 종료/);
   });
 
   test('leaves the reviewer selection to the click contract', () => {

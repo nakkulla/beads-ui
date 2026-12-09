@@ -41,6 +41,7 @@ import { getWorkerRuntime } from './runtime.js';
  *   headSha?: (bead_id: string) => string|null,
  *   baseRef?: (bead_id: string) => string|null,
  *   observedAt?: (bead_id: string) => number|null,
+ *   sessionPrLeftWait?: (bead_id: string, cancelled_at: number) => boolean,
  *   candidates?: typeof mergeQueueCandidates,
  *   lane?: (workspace: string, queue: Record<string, unknown>) => Array<{ bead_id: string, external: boolean }>,
  *   completionSeed?: typeof completionIntentSeed,
@@ -121,16 +122,25 @@ export function createAutoMerge(deps) {
    */
   function reviewCancelObservations(queue, rows) {
     const present = new Set(rows.map((row) => row.bead_id));
-    return Object.fromEntries(
-      Object.entries(queue.auto_merge_skips)
-        .filter(([, skip]) => skip.reason === REVIEW_HOLD_CANCELLED)
-        .map(([bead_id]) => [
-          bead_id,
-          present.has(bead_id)
-            ? { head_sha: headSha(bead_id), observed_at: observedAt(bead_id) }
-            : null
-        ])
-    );
+    /** @type {NonNullable<Parameters<typeof deps.store.enqueueMergeAuto>[1]['review_cancel_observations']>} */
+    const observed = {};
+    for (const [bead_id, skip] of Object.entries(queue.auto_merge_skips)) {
+      if (skip.reason !== REVIEW_HOLD_CANCELLED) {
+        continue;
+      }
+      if (present.has(bead_id)) {
+        observed[bead_id] = {
+          head_sha: headSha(bead_id),
+          observed_at: observedAt(bead_id)
+        };
+      } else if (
+        !queue.completion_intents[bead_id]?.session_pr ||
+        deps.sessionPrLeftWait?.(bead_id, skip.at)
+      ) {
+        observed[bead_id] = null;
+      }
+    }
+    return observed;
   }
 
   /**

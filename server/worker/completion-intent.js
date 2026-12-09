@@ -21,6 +21,7 @@ import {
   VERIFY_CANDIDATE_MOVED
 } from '../../app/utils/github-wait.js';
 import { timingLadder } from '../timing-settings.js';
+import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import { scriptSummary } from './failure-class.js';
 import { commentHeading, logRow, summaryRow } from './failure-comment.js';
 import {
@@ -2930,11 +2931,12 @@ export function createCompletionActionDriver(deps) {
         return (
           current?.phase === 'waiting_metadata' &&
           current.auto_resolution?.origin_reason === resolution.origin_reason &&
+          current.auto_resolution?.last_error === resolution.last_error &&
           current.subject.pr_url === intent.subject.pr_url &&
           current.subject.head_sha === intent.subject.head_sha
         );
       };
-      let gated;
+      let gated = null;
       try {
         gated = await deps.prActions.completionGate(
           intent.subject.bead_id,
@@ -2942,54 +2944,70 @@ export function createCompletionActionDriver(deps) {
         );
       } catch (err) {
         log('metadata check failed for %s: %o', root_bead_id, err);
-        if (stillWaiting()) {
-          recordResolutionError(root_bead_id, 'metadata_check_unreadable');
-        }
-        return;
       }
-      if (!stillWaiting()) {
-        return;
-      }
-      // §10: a gate that could not READ the Bead is not a verdict about it.
-      // Without this, an unreachable `bd` turned every `waiting_metadata` row
-      // into `needs_human` through `review_receipt_invalid`, which the policy
-      // table classifies as human — the exact opposite of "keep the phase and
-      // wait for the next event".
-      if (gated?.authority_unreadable === true) {
-        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
-        return;
-      }
-      const fact = factFromGate(gated, intent);
-      if (fact.state === 'undecidable') {
-        const again = classifyCompletionFailure(fact.reason);
-        if (again.class === 'metadata_watch') {
-          recordResolutionError(root_bead_id, fact.reason || 'unknown');
-          return;
-        }
-        metadata_pass_checked.delete(root_bead_id);
-        settleFailure(
-          root_bead_id,
-          fact.reason || 'ownership_undecidable',
-          resolution.origin_stage,
-          fact.failure_key,
-          fact.evidence
-        );
-        return;
-      }
-      if (gated?.ok !== true) {
-        recordResolutionError(root_bead_id, gated?.reason || 'gate_unreadable');
-        return;
-      }
-      const cleared = deps.store.clearCompletionAutoResolution(deps.workspace, {
-        root_bead_id,
-        phase: 'gating'
-      });
-      if (cleared.ok) {
-        metadata_pass_checked.delete(root_bead_id);
-        notify();
+      if (stillWaiting()) {
+        applyMetadataGate(root_bead_id, intent, gated);
       }
     } finally {
       metadata_checks.delete(root_bead_id);
+    }
+  }
+
+  /**
+   * Apply an identity-checked gate result from the coordinator or merge queue.
+   *
+   * @param {string} root_bead_id
+   * @param {import('./queue-store.js').CompletionIntent} intent
+   * @param {any} gated
+   */
+  function applyMetadataGate(root_bead_id, intent, gated) {
+    const resolution = intent.auto_resolution;
+    if (
+      intent.phase !== 'waiting_metadata' ||
+      resolution?.class !== 'metadata_watch'
+    ) {
+      return;
+    }
+    if (gated?.ok !== true || gated.authority_unreadable === true) {
+      if (
+        !isMetadataWaitVerdict(resolution.last_error) &&
+        resolution.last_error !== 'metadata_check_unreadable'
+      ) {
+        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
+      }
+      return;
+    }
+    const fact = factFromGate(gated, intent);
+    if (fact.state === 'undecidable') {
+      if (fact.reason === 'mergeability_unknown') {
+        return;
+      }
+      const again = classifyCompletionFailure(fact.reason);
+      if (again.class === 'metadata_watch') {
+        if (
+          fact.reason !== (resolution.last_error ?? resolution.origin_reason)
+        ) {
+          recordResolutionError(root_bead_id, fact.reason || 'unknown');
+        }
+        return;
+      }
+      metadata_pass_checked.delete(root_bead_id);
+      settleFailure(
+        root_bead_id,
+        fact.reason || 'ownership_undecidable',
+        resolution.origin_stage,
+        fact.failure_key,
+        fact.evidence
+      );
+      return;
+    }
+    const cleared = deps.store.clearCompletionAutoResolution(deps.workspace, {
+      root_bead_id,
+      phase: 'gating'
+    });
+    if (cleared.ok) {
+      metadata_pass_checked.delete(root_bead_id);
+      notify();
     }
   }
 
@@ -4904,6 +4922,7 @@ export function createCompletionActionDriver(deps) {
     adoptLegacyTimeout,
     onAttemptSettled,
     onIssuesChanged,
+    applyMetadataGate,
     onMergeResult,
 
     /**

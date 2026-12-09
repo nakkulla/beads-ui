@@ -9,7 +9,10 @@
  * 덧씌운다 — 줄의 칩·배지·버튼을 다시 조립하지 않는다.
  */
 import { html } from 'lit-html';
-import { completionMetadataWaitReason } from '../../../server/worker/completion-wait-reason.js';
+import {
+  completionMetadataWaitReason,
+  completionReviewWaitReason
+} from '../../../server/worker/completion-wait-reason.js';
 import {
   isImplementationAttempt,
   latestImplementationAttempts
@@ -1152,13 +1155,9 @@ function prWaitRow(
   const resolution = resolutionView(
     merge_queue ? merge_queue.resolution : null
   );
-  const metadata_wait_reason = completionMetadataWaitReason(completion);
-  const waiting_for_review =
-    metadata_wait_reason !== null &&
-    REVIEW_AFTER_MERGE_GATE_REASONS.has(metadata_wait_reason);
-  const auto_resolution = waiting_for_review
-    ? null
-    : autoResolutionBadge(completion);
+  const review_wait_reason = completionReviewWaitReason(completion);
+  const auto_resolution =
+    review_wait_reason !== null ? null : autoResolutionBadge(completion);
   const recovery = completionView(completion, auto_resolution);
   const authority = (merge_queue && merge_queue.authority) || null;
   // 큐가 이 head에 쓴 자동 리뷰 dispatch claim과 그 앞의 슬롯 대기 (UI-qksl §3.1).
@@ -1395,9 +1394,7 @@ function prWaitRow(
     queue_active,
     queue_position: merge_queue ? merge_queue.position : 0,
     review_session,
-    review_hold_reason: waiting_for_review
-      ? metadata_wait_reason
-      : merge_queue?.hold?.reason,
+    review_hold_reason: review_wait_reason ?? merge_queue?.hold?.reason,
     review_dispatch,
     auto_review_wait,
     activity: conflict_badge ? null : (active && active.activity) || null
