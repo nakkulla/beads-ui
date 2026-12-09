@@ -15,6 +15,7 @@
  *   - `individual` — this bead failed; the queue keeps running.
  *   - `env`        — environment failure; this bead gets a backoff retry.
  */
+import { stripVTControlCharacters } from 'node:util';
 // The cause sentences of the landing/merge/cleanup contract tokens (spec §6
 // row 4). Imported from the dependency-free leaf under `app/utils/`, the same
 // direction `completion-intent.js` already takes: the map is pure data shared
@@ -292,7 +293,7 @@ export function scriptSummary(output, options = {}) {
   const last_line_wins = options.code === 'condition_wait';
   /** @type {string | null} */
   let last_non_empty = null;
-  for (const line of output.split(/\r?\n/)) {
+  for (const line of stripVTControlCharacters(output).split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed.length === 0) {
       continue;
