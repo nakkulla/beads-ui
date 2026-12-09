@@ -179,6 +179,8 @@ export const BEAD_APPLY_KEYS = [
 /** Worker-only per-bead account pins, intentionally outside every preset axis. */
 export const ACCOUNT_KEYS = ['claude_account', 'codex_account'];
 
+export const WORKSPACE_ACCOUNT_KEYS = [...ACCOUNT_KEYS, 'agy_account'];
+
 /**
  * The route-scoped quick_fix kv profile (dotfiles `workflow-state.yaml
  * workspace_kv_defaults.route_scoped`). Each key overrides the same-name

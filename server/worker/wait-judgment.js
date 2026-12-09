@@ -913,6 +913,25 @@ export function judgeWaitReasons(input) {
     }
     const attempt = attempts.get(bead_id);
     const record = admission[bead_id];
+    const agy_wait =
+      record?.reason ?? (attempt?.status === 'waiting' ? attempt.cause : null);
+    if (agy_wait === 'agy_account_unready' || agy_wait === 'agy_account_turn') {
+      const ready = agy_wait === 'agy_account_unready';
+      wait_reasons.push(
+        reason(
+          'recovery',
+          bead_id,
+          root_dir,
+          ready
+            ? '계정 준비 필요 · agy 계정 목록에서 재로그인'
+            : 'agy 계정 순서 대기',
+          ready
+            ? '계정 준비 상태가 확인되면 시작합니다'
+            : '앞선 실행과 세션이 끝나면 시작합니다'
+        )
+      );
+      continue;
+    }
     const recovery = attempt?.cause_detail?.recovery;
     const recovery_blockers = Array.isArray(attempt?.cause_detail?.blockers)
       ? attempt.cause_detail.blockers
@@ -1240,6 +1259,7 @@ export function judgeWaitReasons(input) {
         const account = input.account_catalog?.[target.account];
         const alias =
           line(account?.alias || account?.email) ||
+          (runner === 'agy' ? line(attempt.agy_account) : '') ||
           line(target.account).slice(0, 8);
         const plan = line(account?.plan || account?.plan_type);
         const limited_window = account?.windows?.find(

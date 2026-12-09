@@ -5,6 +5,7 @@ import { createCodexActiveReturn } from '../codex-active-return.js';
 import {
   agyBalanceWindows,
   agySlotDigest,
+  chooseIsolatedAgy,
   createAgyActiveAccount
 } from './agy-active-account.js';
 import { agySlotKey } from './agy-model-list.js';
@@ -48,6 +49,49 @@ test('matches the bridge account key for a stored slot generation', () => {
     '581b9b1d298a4b40973c4697b1e492a1408a1b57b75cd49a874806fc495b5b70'
   );
 });
+
+test.each([true, false])(
+  'chooses an inactive slot only if it lists the model (%s)',
+  async (supported) => {
+    const main = { ...slot('main'), isolated: true };
+    const spare = { ...slot('spare'), isolated: true };
+    const run = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        args[0] === 'models'
+          ? {
+              ok: true,
+              models: supported
+                ? ['gemini-4-neon-high']
+                : ['gemini-4-carbon-high']
+            }
+          : { ok: true, slot: spare }
+      )
+    }));
+
+    const selected = await chooseIsolatedAgy({
+      accounts: [spare.account],
+      slots: [main, spare],
+      model: 'gemini-4-neon-high',
+      policy: {
+        mode: 'switch',
+        accounts: [spare.account],
+        preempt_5h_pct: null,
+        preempt_weekly_pct: null,
+        candidate_order: 'listed'
+      },
+      eligible: () => true,
+      run
+    });
+
+    expect(selected).toBe(supported ? spare : null);
+    expect(run.mock.calls.map(([args]) => args)).toEqual([
+      ['usage', 'spare', '--json'],
+      ['models', 'spare', '--json']
+    ]);
+  }
+);
 
 test('switches to a verified alternate before an individual limit resets', async () => {
   const h = setup();

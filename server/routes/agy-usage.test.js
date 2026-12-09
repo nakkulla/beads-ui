@@ -178,6 +178,24 @@ afterEach(() => {
 });
 
 describe('GET /api/agy-usage', () => {
+  test('reports whether each saved slot is ready for isolated use', async () => {
+    const list = authList();
+    const h = usageHarness({
+      list: parseAgyAuthList(
+        JSON.stringify({
+          ...list,
+          slots: list.slots.map((slot) => ({ ...slot, isolated: !slot.active }))
+        })
+      )
+    });
+
+    const res = await h.get();
+
+    expect(
+      res.body.accounts.map((/** @type {any} */ row) => row.isolated)
+    ).toEqual([false, true]);
+  });
+
   test('includes restore among the agy account capabilities', async () => {
     const h = usageHarness({
       list: parseAgyAuthList(

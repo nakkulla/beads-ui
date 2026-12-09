@@ -7,6 +7,18 @@ import {
 } from './workspace-accounts.js';
 
 describe('normalizeWorkspaceAccounts state', () => {
+  test('writes and reads a lowercase agy default account', () => {
+    const patch = { agy_account: 'Spare@example.test' };
+
+    const value = mergeWorkspaceAccounts(undefined, patch);
+
+    expect(validateWorkspaceAccountsPatch(patch)).toBeNull();
+    expect(value.agy_account).toBe('spare@example.test');
+    expect(normalizeWorkspaceAccounts({ ok: true, value }).values).toEqual({
+      agy_account: 'spare@example.test'
+    });
+  });
+
   test('reads an absent key as absent', () => {
     const read = { ok: true, value: undefined };
 

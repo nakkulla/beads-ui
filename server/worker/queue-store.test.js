@@ -2002,6 +2002,43 @@ describe('worker/queue-store provider hold', () => {
     ).toBeUndefined();
   });
 
+  test('persists an agy allow list as lowercase email addresses', () => {
+    const store = createQueueStore();
+    const revision = store.snapshot(WS).revision;
+
+    store.setProviderLimitPolicy(WS, {
+      expected_revision: revision,
+      runner: 'agy',
+      patch: { accounts: ['Spare@example.test', 'spare@example.test'] }
+    });
+
+    expect(
+      createQueueStore().snapshot(WS).provider_limit_policy.agy?.accounts
+    ).toEqual(['spare@example.test']);
+  });
+
+  test('rejects a stale revision when changing agy policy mode', () => {
+    const store = createQueueStore();
+    const revision = store.snapshot(WS).revision;
+    store.setProviderLimitPolicy(WS, {
+      expected_revision: revision,
+      runner: 'agy',
+      patch: { mode: 'wait' }
+    });
+
+    const stale = store.setProviderLimitPolicy(WS, {
+      expected_revision: revision,
+      runner: 'agy',
+      patch: { mode: 'switch' }
+    });
+
+    expect(stale).toMatchObject({
+      ok: false,
+      conflict: true,
+      queue: { provider_limit_policy: { agy: { mode: 'wait' } } }
+    });
+  });
+
   // RED 3 (spec §5)
   test('merges one runner policy patch under revision CAS', () => {
     const store = createQueueStore();

@@ -49,7 +49,8 @@ import {
 import {
   accountDefaultLabel,
   accountRowLabel,
-  loadAccountCatalog
+  loadAccountCatalog,
+  policyAccountCatalog
 } from './account-catalog.js';
 import {
   appliedPresetProjected,
@@ -115,8 +116,8 @@ const QUICK_FIX_UNSUPPORTED = '서버가 quick_fix 레인을 지원하지 않습
 const PRESET_LIST_GLOBAL =
   '프리셋 목록은 서버 전역이라 저장·삭제가 모든 저장소의 목록을 바꿉니다';
 
-/** @type {ReadonlyArray<'claude'|'codex'>} */
-const RUNNERS = ['claude', 'codex'];
+/** @type {ReadonlyArray<'claude'|'codex'|'agy'>} */
+const RUNNERS = ['claude', 'codex', 'agy'];
 
 /**
  * The credit section's scope line: it writes ONE server-global value, not the
@@ -125,10 +126,11 @@ const RUNNERS = ['claude', 'codex'];
 const CREDIT_BULK_SCOPE =
   '모든 저장소에 적용(전역) — 위 저장소 선택과 무관하게 바로 저장됩니다';
 
-/** @type {ReadonlyArray<[ 'claude_account'|'codex_account', string, 'claude'|'codex' ]>} */
+/** @type {ReadonlyArray<[ 'claude_account'|'codex_account'|'agy_account', string, 'claude'|'codex'|'agy' ]>} */
 const ACCOUNT_FIELDS = [
   ['claude_account', 'Claude', 'claude'],
-  ['codex_account', 'Codex', 'codex']
+  ['codex_account', 'Codex', 'codex'],
+  ['agy_account', 'agy', 'agy']
 ];
 
 /**
@@ -254,15 +256,17 @@ export function createBulkPane(host, options) {
    */
   const edited = new Set();
 
-  /** @type {Record<'claude_account'|'codex_account', string>} */
+  /** @type {Record<'claude_account'|'codex_account'|'agy_account', string>} */
   const account_values = {
     claude_account: USE_DEFAULT,
-    codex_account: USE_DEFAULT
+    codex_account: USE_DEFAULT,
+    agy_account: USE_DEFAULT
   };
-  /** @type {Record<'claude'|'codex', RunnerForm>} */
+  /** @type {Record<'claude'|'codex'|'agy', RunnerForm>} */
   const runner_forms = {
     claude: freshRunnerForm(),
-    codex: freshRunnerForm()
+    codex: freshRunnerForm(),
+    agy: freshRunnerForm()
   };
   /** @type {AccountCatalog|null} */
   let catalog = null;
@@ -369,7 +373,7 @@ export function createBulkPane(host, options) {
   /**
    * Observe one account-layer key across the ticked repos (§6).
    *
-   * @param {'claude_account'|'codex_account'} key
+   * @param {'claude_account'|'codex_account'|'agy_account'} key
    * @returns {import('./bulk-observation.js').Observation}
    */
   function observeAccount(key) {
@@ -381,7 +385,7 @@ export function createBulkPane(host, options) {
    * not carry the projection at all.
    *
    * @param {Record<string, any>} row
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    * @returns {Record<string, any>|null}
    */
   function policyOf(row, runner) {
@@ -395,7 +399,7 @@ export function createBulkPane(host, options) {
    * Observe one scalar field of a runner's stored limit policy. The policy
    * rides on the monitor row itself, so it has no lookup state (§3).
    *
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    * @param {'mode'|'candidate_order'|ThresholdField} field
    * @returns {import('./bulk-observation.js').Observation}
    */
@@ -420,7 +424,7 @@ export function createBulkPane(host, options) {
    * match exactly (§6). The list is the switch ORDER (UI-9y1k §4.6; Claude too
    * since UI-iopp), so the same members in another order disagree too.
    *
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    */
   function observeLimitAccounts(runner) {
     return observeSet(
@@ -592,7 +596,10 @@ export function createBulkPane(host, options) {
     /** @type {import('../monitor/bulk-account-apply.js').BulkAccountEdit} */
     const edit = { values: {}, patches: {} };
     for (const [key] of ACCOUNT_FIELDS) {
-      if (holdOf(key, observeAccount(key)) !== null) {
+      if (
+        (key === 'agy_account' && !edited.has(key)) ||
+        holdOf(key, observeAccount(key)) !== null
+      ) {
         continue;
       }
       const value = account_values[key];
@@ -603,11 +610,15 @@ export function createBulkPane(host, options) {
       /** @type {Partial<import('../monitor/bulk-account-apply.js').LimitPatch>} */
       const patch = {};
       if (
+        (runner !== 'agy' || edited.has(`${runner}.mode`)) &&
         holdOf(`${runner}.mode`, observeLimitField(runner, 'mode')) === null
       ) {
         patch.mode = form.mode;
       }
-      if (holdOf(`${runner}.accounts`, observeLimitAccounts(runner)) === null) {
+      if (
+        (runner !== 'agy' || edited.has(`${runner}.accounts`)) &&
+        holdOf(`${runner}.accounts`, observeLimitAccounts(runner)) === null
+      ) {
         patch.accounts = [...form.accounts];
       }
       for (const { field } of USAGE_PERIODS) {
@@ -1270,9 +1281,9 @@ export function createBulkPane(host, options) {
   }
 
   /**
-   * @param {'claude_account'|'codex_account'} key
+   * @param {'claude_account'|'codex_account'|'agy_account'} key
    * @param {string} label
-   * @param {'claude'|'codex'} provider_key
+   * @param {'claude'|'codex'|'agy'} provider_key
    * @returns {TemplateResult}
    */
   function accountSelectTemplate(key, label, provider_key) {
@@ -1308,7 +1319,7 @@ export function createBulkPane(host, options) {
       <span class="settings-dialog__controls">
         <select
           class="ui-select ui-select--bare"
-          aria-label=${`${provider_key === 'claude' ? 'Claude' : 'Codex'} ${label}`}
+          aria-label=${`${provider_key === 'agy' ? 'agy' : provider_key === 'claude' ? 'Claude' : 'Codex'} ${label}`}
           data-bulk-account=${key}
           ?disabled=${running !== null || !provider}
           @change=${(/** @type {Event} */ ev) => {
@@ -1349,7 +1360,7 @@ export function createBulkPane(host, options) {
   }
 
   /**
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    * @param {string} label
    * @returns {TemplateResult}
    */
@@ -1556,11 +1567,7 @@ export function createBulkPane(host, options) {
         </span>
       </div>
       <div class="settings-dialog__row">
-        ${accountSelectTemplate(
-          runner === 'claude' ? 'claude_account' : 'codex_account',
-          'default 계정',
-          runner
-        )}
+        ${accountSelectTemplate(`${runner}_account`, 'default 계정', runner)}
       </div>
       <div class=${`settings-dialog__row${switch_dim}`}>
         <span class="settings-dialog__row-label">전환 허용 계정</span>
@@ -1737,7 +1744,8 @@ export function createBulkPane(host, options) {
         0
       );
     return html`${limitGroupTemplate('claude', 'Claude')}
-      ${limitGroupTemplate('codex', 'Codex')} ${creditGroupTemplate()}
+      ${limitGroupTemplate('codex', 'Codex')}
+      ${limitGroupTemplate('agy', 'agy')} ${creditGroupTemplate()}
       ${catalogReady()
         ? ''
         : html`<p class="settings-dialog__bulk-reason" data-bulk-reason>
@@ -1858,7 +1866,7 @@ export function createBulkPane(host, options) {
     if (destroyed) {
       return;
     }
-    catalog = loaded;
+    catalog = policyAccountCatalog(loaded);
     doRender();
   });
 

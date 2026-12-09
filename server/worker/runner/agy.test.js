@@ -431,3 +431,12 @@ test.each([true, false])(
     });
   }
 );
+
+test('classifies a structured agy authentication failure as account scoped', () => {
+  const stderr_tail =
+    'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}';
+
+  const outage = agySpec().classifyProviderOutage?.({ raw: [], stderr_tail });
+
+  expect(outage).toMatchObject({ scope: 'account', detail: 'credential' });
+});

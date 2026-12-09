@@ -42,7 +42,9 @@
  *
  * @typedef {Object} Attempt
  * @property {string|null} agy_slot_key
- * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number} }|null} leaf_limit_question
+ * @property {string} [agy_account]
+ * @property {boolean} [agy_isolated]
+ * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number, runner?: 'agy'} }|null} leaf_limit_question
  * @property {boolean} leaf_limit_question_ready
  * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
  * @property {string} attempt_id - Stable id for this launch attempt.
@@ -844,7 +846,7 @@
  * Which held attempt waits on which global target, by attempt_id (UI-3v1h
  * §5.1).
  * @property {Record<string, number>} wait_notified - Current wait notification suppression keys; history lives in the bead timeline.
- * @property {{ claude: ProviderLimitPolicy, codex: ProviderLimitPolicy }} provider_limit_policy -
+ * @property {{ claude: ProviderLimitPolicy, codex: ProviderLimitPolicy, agy?: ProviderLimitPolicy }} provider_limit_policy -
  * Durable per-runner usage-limit policy (2026-09-09 usage-limit-account-switch
  * spec §3.1). Replaces the retired `provider_auto_switch` boolean.
  * @property {AutoResumePending[]} auto_resume_pending - Recovery receipts consumed only after the hold mutation is durable.
@@ -1023,6 +1025,7 @@
  * @property {number} generation
  * @property {string|null} account
  * @property {'provider_outage'|'account_switch'} kind
+ * @property {string} [agy_account_key] - The verified slot for an isolated agy continuation.
  * @property {AutoResumeOrigin} [origin] - `wait_follow`/`wait_release` mark a
  * wait-mode receipt (UI-np4t §4.3): its consumption resolves the account and
  * the dispatch gate first, so the marker and `held_account` must survive a
@@ -1519,7 +1522,8 @@ import {
 import {
   defaultProviderLimitPolicy,
   mergeSwitchPolicyPatch,
-  normalizeProviderLimitPolicyEntry
+  normalizeProviderLimitPolicyEntry,
+  providerLimitPolicyPatchError
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
 import { createUnhandledFailurePredicate } from './attempt-failure.js';
@@ -5405,6 +5409,10 @@ export function makeAttempt(fields) {
       : null,
     agy_slot_key:
       typeof fields.agy_slot_key === 'string' ? fields.agy_slot_key : null,
+    ...(typeof fields.agy_account === 'string' &&
+    typeof fields.agy_isolated === 'boolean'
+      ? { agy_account: fields.agy_account, agy_isolated: fields.agy_isolated }
+      : {}),
     codex_account:
       typeof fields.codex_account === 'string' ? fields.codex_account : null,
     account_sources:
@@ -6487,7 +6495,7 @@ function isAccountSourceValue(value) {
 }
 
 /**
- * @returns {{ claude: ProviderLimitPolicy, codex: ProviderLimitPolicy }}
+ * @returns {Queue['provider_limit_policy']}
  */
 function emptyProviderLimitPolicy() {
   return {
@@ -6502,7 +6510,7 @@ function emptyProviderLimitPolicy() {
  *
  * @param {unknown} value
  * @param {unknown} legacy_auto_switch
- * @returns {{ claude: ProviderLimitPolicy, codex: ProviderLimitPolicy }}
+ * @returns {Queue['provider_limit_policy']}
  */
 function normalizeProviderLimitPolicy(value, legacy_auto_switch) {
   if (!isRecord(value)) {
@@ -6515,7 +6523,10 @@ function normalizeProviderLimitPolicy(value, legacy_auto_switch) {
   }
   return {
     claude: normalizeProviderLimitPolicyEntry(value.claude),
-    codex: normalizeProviderLimitPolicyEntry(value.codex)
+    codex: normalizeProviderLimitPolicyEntry(value.codex),
+    ...(isRecord(value.agy)
+      ? { agy: normalizeProviderLimitPolicyEntry(value.agy, 'agy') }
+      : {})
   };
 }
 
@@ -6751,6 +6762,9 @@ function normalizeAutoResumePending(value) {
         generation: Number(entry.generation),
         account: entry.account,
         kind: entry.kind,
+        ...(typeof entry.agy_account_key === 'string'
+          ? { agy_account_key: entry.agy_account_key }
+          : {}),
         ...(entry.origin === 'live_preempt'
           ? { origin: /** @type {const} */ ('live_preempt') }
           : wait_marked
@@ -8641,9 +8655,10 @@ export function createQueueStore(options = {}) {
    */
   function limitPolicyOf(next, runner) {
     return normalizeProviderLimitPolicyEntry(
-      runner === 'claude' || runner === 'codex'
+      runner === 'claude' || runner === 'codex' || runner === 'agy'
         ? next.provider_limit_policy?.[runner]
-        : null
+        : null,
+      runner
     );
   }
 
@@ -12375,7 +12390,13 @@ export function createQueueStore(options = {}) {
      */
     setProviderLimitPolicy(workspace, input) {
       return applyMutation(workspace, input.expected_revision, (next) => {
-        if (input.runner !== 'claude' && input.runner !== 'codex') {
+        if (
+          (input.runner !== 'claude' &&
+            input.runner !== 'codex' &&
+            input.runner !== 'agy') ||
+          (input.runner === 'agy' &&
+            providerLimitPolicyPatchError(input.patch, 'agy'))
+        ) {
           return false;
         }
         const current =
@@ -12386,10 +12407,13 @@ export function createQueueStore(options = {}) {
           ...emptyProviderLimitPolicy(),
           ...next.provider_limit_policy,
           [input.runner]: normalizeProviderLimitPolicyEntry(
-            mergeSwitchPolicyPatch(current, patch)
+            mergeSwitchPolicyPatch(current, patch),
+            input.runner
           )
         };
-        rebindSwitchVerdicts(next, input.runner);
+        if (input.runner !== 'agy') {
+          rebindSwitchVerdicts(next, input.runner);
+        }
         return true;
       });
     },
@@ -13548,9 +13572,12 @@ export function createQueueStore(options = {}) {
      * Move only the selected parent from the hold into a durable reservation.
      *
      * @param {string} workspace
-     * @param {{ attempt_id: string, source: ProviderTargetLocation, account: string|null, reason?: string }} input
+     * @param {{ attempt_id: string, source: ProviderTargetLocation, account: string|null, reason?: string, candidate_email?: string }} input
      */
-    settleAgyReviewMember(workspace, { attempt_id, source, account, reason }) {
+    settleAgyReviewMember(
+      workspace,
+      { attempt_id, source, account, reason, candidate_email }
+    ) {
       return applyUnconditional(workspace, (next) => {
         const attempt = next.attempts[attempt_id];
         const member = next.provider_hold_members[attempt_id];
@@ -13573,12 +13600,14 @@ export function createQueueStore(options = {}) {
           account !== null &&
           ((!question && !heldLimitLeaf(next, attempt_id)) ||
             (account !== member.account &&
-              provider_holds.findBy({
-                runner: 'agy',
-                kind: 'usage_limit',
-                account,
-                model: source.target.model
-              })))
+              ((candidate_email !== undefined &&
+                switchDecision(next, 'agy', candidate_email) !== 'switch') ||
+                provider_holds.findBy({
+                  runner: 'agy',
+                  kind: 'usage_limit',
+                  account,
+                  model: source.target.model
+                }))))
         ) {
           return false;
         }
@@ -13590,7 +13619,13 @@ export function createQueueStore(options = {}) {
               account && !providerAutoResumeCapped(next.attempts, attempt)
                 ? {
                     ...question,
-                    ready: { account, generation: source.generation }
+                    ready: {
+                      account,
+                      generation: source.generation,
+                      ...(attempt.agy_isolated
+                        ? { runner: /** @type {const} */ ('agy') }
+                        : {})
+                    }
                   }
                 : question
           });
@@ -13618,7 +13653,10 @@ export function createQueueStore(options = {}) {
             attempt_id,
             generation: source.generation,
             account: null,
-            kind: 'provider_outage'
+            kind: 'provider_outage',
+            ...(attempt.agy_isolated && account
+              ? { agy_account_key: account }
+              : {})
           });
         }
         next.attempts[attempt_id] = makeAttempt({
@@ -13714,7 +13752,10 @@ export function createQueueStore(options = {}) {
             attempt_id,
             generation: question.ready.generation,
             account: null,
-            kind: 'provider_outage'
+            kind: 'provider_outage',
+            ...(question.ready.runner === 'agy'
+              ? { agy_account_key: question.ready.account }
+              : {})
           });
         }
         return true;

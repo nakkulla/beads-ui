@@ -32,6 +32,7 @@ import {
 } from '../timing-settings.js';
 import { validateAdmission } from './admission.js';
 import * as agyAccountModule from './agy-active-account.js';
+import { agySlotDigest } from './agy-active-account.js';
 import {
   AGY_HOLD_ACCOUNT,
   __setAgyModelListForTest,
@@ -2427,6 +2428,7 @@ function setup(opts) {
     // Absent by default: no agy account list, so no agy auto-switch runs.
     agyPolicy: /** @type {any} */ (opts).agyPolicy,
     listAgyReviewSlots: /** @type {any} */ (opts).listAgyReviewSlots,
+    runAgyAuth: /** @type {any} */ (opts).runAgyAuth,
     verifyAgyReviewAccount: /** @type {any} */ (opts).verifyAgyReviewAccount,
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
@@ -20886,6 +20888,233 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
     __setAgyModelListForTest(null);
     __resetRuntimeCatalogForTest();
   });
+
+  /**
+   * @param {{ isolation?: string, unready?: boolean, email?: string|null, controllers?: boolean }} [options]
+   */
+  function repoAgySetup(options = {}) {
+    const models = {
+      ...agyModels(),
+      settle: async () => {},
+      invalidate: () => {}
+    };
+    __setAgyModelListForTest(/** @type {any} */ (models));
+    __resetRuntimeCatalogForTest();
+    const other = WS + '-second';
+    const main = {
+      name: 'main-slot',
+      account: 'main@example.test',
+      active: true,
+      saved_at: '2026-12-09T00:00:00Z',
+      usage_at: '2026-12-09T01:00:00Z',
+      isolated: options.unready !== true,
+      usage: [{ group: 'Gemini Models', window: '5h', remaining_fraction: 0.8 }]
+    };
+    const spare = {
+      ...main,
+      name: 'spare-slot',
+      account: 'spare@example.test',
+      active: false,
+      isolated: true
+    };
+    const runAgyAuth = vi.fn(async (/** @type {string[]} */ args) => {
+      const [command, name] = args;
+      const slot = name === spare.name ? spare : main;
+      if (command === 'switch') {
+        main.active = slot === main;
+        spare.active = slot === spare;
+      }
+      const body =
+        command === 'state'
+          ? { ok: true, isolation: options.isolation ?? 'per_account' }
+          : command === 'list'
+            ? {
+                ok: true,
+                active: main.active ? main.name : spare.name,
+                slots: [main, spare],
+                capabilities: { switch: true },
+                checkpoint: null
+              }
+            : command === 'models'
+              ? { ok: true, models: [AGY_MODEL] }
+              : { ok: true, slot };
+      return { code: 0, stdout: JSON.stringify(body), stderr: '' };
+    });
+    const config = options.controllers
+      ? {
+          A1: { model: 'opus', impl_runtime: 'agy' },
+          B1: { model: 'sol', impl_runtime: 'agy' },
+          A2: { model: 'opus', impl_runtime: 'agy' }
+        }
+      : {
+          A1: { model: AGY_MODEL },
+          B1: { model: AGY_MODEL },
+          A2: { model: AGY_MODEL }
+        };
+    const env = setup(
+      /** @type {any} */ ({
+        slots: 2,
+        config,
+        runAgyAuth,
+        agyModels: models,
+        kvGet: async (
+          /** @type {string} */ workspace,
+          /** @type {string} */ key
+        ) => ({
+          ok: true,
+          value:
+            key === 'workspace_exec_accounts'
+              ? workspace === other
+                ? { agy_account: spare.account }
+                : options.email === null
+                  ? undefined
+                  : { agy_account: options.email ?? main.account }
+              : key === 'workflow_session_defaults' && options.controllers
+                ? { impl_runtime: 'agy' }
+                : undefined
+        })
+      })
+    );
+    return { ...env, main, spare, runAgyAuth, other, models };
+  }
+
+  /** @param {ReturnType<typeof repoAgySetup>} env */
+  function queueSecondAgy(env) {
+    env.store.place(env.other, {
+      expected_revision: env.store.snapshot(env.other).revision,
+      bead_id: 'B1'
+    });
+    env.store.setAutoAdvance(env.other, true);
+  }
+
+  test.each([false, true])(
+    'pins the agy slot in the worker environment (parent=%s)',
+    async (controllers) => {
+      const env = repoAgySetup({ controllers });
+      seedQueue(env.store, ['A1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(env.runner.settingsFor('A1')?.env.DOTFILES_AGY_ACCOUNT).toBe(
+        env.main.name
+      );
+      expect(Object.values(env.store.snapshot(WS).attempts)[0]).toMatchObject({
+        agy_account: env.main.account,
+        agy_slot_key: agySlotDigest(env.main)
+      });
+    }
+  );
+
+  test('starts another isolated account while the first account is held', async () => {
+    const env = repoAgySetup();
+    seedQueue(env.store, ['A1']);
+    queueSecondAgy(env);
+    await env.scheduler.tick(WS);
+    env.store.providerHolds.enter({
+      runner: 'agy',
+      origin: WS,
+      target: {
+        kind: 'usage_limit',
+        model: AGY_MODEL,
+        account: agySlotDigest(env.main)
+      }
+    });
+    seedQueue(env.store, ['A2']);
+
+    await env.scheduler.tick(WS);
+    await env.scheduler.tick(env.other);
+
+    expect(env.runner.spawnOrder).toEqual(['A1', 'B1']);
+    expect(env.runner.settingsFor('B1')?.env.DOTFILES_AGY_ACCOUNT).toBe(
+      env.spare.name
+    );
+    expect(env.store.providerHolds.holds().agy.targets[0].account).toBe(
+      agySlotDigest(env.main)
+    );
+  });
+
+  test('chooses the first usable agy account from the repository allow list', async () => {
+    const env = repoAgySetup({ email: null });
+    seedQueue(env.store, ['A1']);
+    env.store.setProviderLimitPolicy(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      runner: 'agy',
+      patch: { accounts: [env.spare.account] }
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor('A1')?.env.DOTFILES_AGY_ACCOUNT).toBe(
+      env.spare.name
+    );
+  });
+
+  test('leaves a wait-only repository on the machine login', async () => {
+    const env = repoAgySetup({ email: null });
+    seedQueue(env.store, ['A1']);
+    env.store.setProviderLimitPolicy(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      runner: 'agy',
+      patch: { mode: 'wait' }
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['A1']);
+    expect(
+      env.runner.settingsFor('A1')?.env.DOTFILES_AGY_ACCOUNT
+    ).toBeUndefined();
+  });
+
+  test('waits for an unready pinned agy account without spawning', async () => {
+    const env = repoAgySetup({ unready: true });
+    seedQueue(env.store, ['A1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.A1?.reason).toBe(
+      'agy_account_unready'
+    );
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('records account readiness when the isolated launcher exits with code 2', async () => {
+    const env = repoAgySetup();
+    seedQueue(env.store, ['A1']);
+    await env.scheduler.tick(WS);
+
+    env.runner.finish('A1', { success: false, exit: 2, reason: 'no_result' });
+    await flush();
+
+    expect(Object.values(env.store.snapshot(WS).attempts)[0]).toMatchObject({
+      status: 'waiting',
+      cause: 'agy_account_unready'
+    });
+  });
+
+  test.each([false, true])(
+    'gives the waiting machine account the next turn (parent=%s)',
+    async (controllers) => {
+      const env = repoAgySetup({ isolation: 'unavailable', controllers });
+      seedQueue(env.store, ['A1']);
+      queueSecondAgy(env);
+      await env.scheduler.tick(WS);
+      await env.scheduler.tick(env.other);
+      expect(env.store.snapshot(env.other).admission.B1?.reason).toBe(
+        'agy_account_turn'
+      );
+      seedQueue(env.store, ['A2']);
+      await env.scheduler.tick(WS);
+      expect(env.runner.spawnOrder).toEqual(['A1']);
+
+      env.runner.finish('A1', { success: false, reason: 'turn_failed' });
+      await flush();
+      await env.scheduler.tick(env.other);
+
+      expect(env.runner.spawnOrder).toEqual(['A1', 'B1']);
+      expect(env.spare.active).toBe(true);
+    }
+  );
 
   test('launches an agy model through the agy runner when the quota is left', async () => {
     const models = agyModels();

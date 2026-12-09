@@ -33,14 +33,14 @@ export { formatBulkResult, messageOf };
  */
 
 /**
- * @typedef {'claude_account'|'codex_account'} AccountValueKey
+ * @typedef {'claude_account'|'codex_account'|'agy_account'} AccountValueKey
  */
 
 /**
  * @typedef {Object} BulkAccountEdit
  * @property {Partial<Record<AccountValueKey, string|null>>} values - 화면의 실행
- * 계정 두 키 (both keys). `null`은 "기본값 사용"(키 삭제)이다.
- * @property {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }} patches -
+ * 계정 키 (account keys). `null`은 "기본값 사용"(키 삭제)이다.
+ * @property {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} patches -
  * 러너별 한도 정책 한 벌 (per runner).
  */
 
@@ -50,7 +50,7 @@ export { formatBulkResult, messageOf };
  * @property {string} name
  * @property {number} revision - 첫 정책 요청의 `expected_revision`.
  * @property {Partial<Record<AccountValueKey, string|null>>} values - `set-workspace-accounts` body.
- * @property {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }} patches
+ * @property {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} patches
  */
 
 /**
@@ -59,19 +59,20 @@ export { formatBulkResult, messageOf };
  * @property {string|null} disabled_reason
  */
 
-/** 폼이 쓸 수 있는 실행 계정 kv 키 — pane의 `ACCOUNT_ROW_KEYS`와 같은 두 키다. */
+/** 폼이 쓸 수 있는 실행 계정 kv 키 — pane의 `ACCOUNT_ROW_KEYS`와 같다. */
 export const ACCOUNT_VALUE_KEYS = /** @type {const} */ ([
   'claude_account',
-  'codex_account'
+  'codex_account',
+  'agy_account'
 ]);
 
 /**
- * Request order — claude 먼저, codex 나중. 두 번째 요청은 첫 응답이 실어 온
+ * Request order — claude, codex, agy. 다음 요청은 앞 응답이 실어 온
  * revision을 쓴다.
  *
- * @type {ReadonlyArray<'claude'|'codex'>}
+ * @type {ReadonlyArray<'claude'|'codex'|'agy'>}
  */
-export const LIMIT_RUNNERS = ['claude', 'codex'];
+export const LIMIT_RUNNERS = ['claude', 'codex', 'agy'];
 const THRESHOLD_FIELDS = /** @type {const} */ ([
   'preempt_5h_pct',
   'preempt_weekly_pct',
@@ -224,7 +225,7 @@ export function planBulkAccountApply({
   running = false
 }) {
   const values = sanitizedValues(edit?.values);
-  /** @type {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }} */
+  /** @type {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} */
   const patches = {};
   for (const runner of LIMIT_RUNNERS) {
     const patch = sanitizedPatch(edit?.patches?.[runner]);
@@ -273,11 +274,11 @@ export function planBulkAccountApply({
 }
 
 /**
- * @param {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }} patches
- * @returns {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }}
+ * @param {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} patches
+ * @returns {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }}
  */
 function copyPatches(patches) {
-  /** @type {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch> }} */
+  /** @type {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} */
   const copy = {};
   for (const runner of LIMIT_RUNNERS) {
     const patch = patches[runner];
@@ -310,7 +311,7 @@ function adoptQueue(adopt, root_dir, res) {
  *
  * @param {Object} input
  * @param {string} input.root_dir
- * @param {'claude'|'codex'} input.runner
+ * @param {'claude'|'codex'|'agy'} input.runner
  * @param {Partial<LimitPatch>} input.patch
  * @param {number} input.revision
  * @param {(type: string, payload: Record<string, unknown>) => Promise<any>} input.send
