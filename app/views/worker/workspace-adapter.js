@@ -326,7 +326,7 @@ export function createWorkspaceAdapter(options = {}) {
   }
 
   /**
-   * The candidate lane's observation rows (§4.2). Ready+Blocked 전부를 그리고, 큐·직렬·실행·PR
+   * The candidate lane's observation rows (§4.2). Ready+Blocked의 open 이슈를 그리고, 큐·직렬·실행·PR
    * 대기·완료 구성원과 phase child만 뺀다 — `worker-ineligible`도 spec 미발행도
    * 제외 사유가 아니다 (UI-8881): 워커 탭은 후보를 **관측**하는 화면이고, 실행
    * 안전은 서버 admission이 지킨다.
@@ -351,7 +351,7 @@ export function createWorkspaceAdapter(options = {}) {
     /** @type {any[]} */
     const merged = [];
     for (const it of [...ready, ...blocked]) {
-      if (seen.has(it.id) || isPhaseChild(it)) {
+      if (it.status !== 'open' || seen.has(it.id) || isPhaseChild(it)) {
         continue;
       }
       const placement = candidatePlacement(it, q);

@@ -56,6 +56,9 @@ function createTestIssueStores() {
  * @param {any[]} issues
  */
 function seed(stores, key, issues) {
+  if (key === 'tab:worker:ready' || key === 'tab:worker:blocked') {
+    issues = issues.map((issue) => ({ status: 'open', ...issue }));
+  }
   stores
     .getStore(key)
     .applyPush({ type: 'snapshot', id: key, revision: 1, issues });
@@ -141,6 +144,26 @@ describe('worker workspace adapter', () => {
     const rows = adapter.read({ candidate_sort: SORT }).workspaces[0].runnable;
 
     expect(rows.map((/** @type {any} */ r) => r.bead_id)).toEqual(['FREE']);
+  });
+
+  test('keeps only open issues from ready and blocked in the candidates', () => {
+    const stores = createTestIssueStores();
+    seed(stores, 'tab:worker:ready', [
+      { id: 'READY', title: 'Ready', status: 'open' },
+      { id: 'IN-PROGRESS', title: 'In progress', status: 'in_progress' }
+    ]);
+    seed(stores, 'tab:worker:blocked', [
+      { id: 'BLOCKED', title: 'Blocked', status: 'open' },
+      { id: 'DEFERRED', title: 'Deferred', status: 'deferred' }
+    ]);
+    const adapter = adapterOf({ stores });
+
+    const rows = adapter.read({ candidate_sort: SORT }).workspaces[0].runnable;
+
+    expect(rows.map((/** @type {any} */ row) => row.bead_id).sort()).toEqual([
+      'BLOCKED',
+      'READY'
+    ]);
   });
 
   test('excludes a full_plan phase child from the candidates', () => {

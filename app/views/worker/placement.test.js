@@ -56,7 +56,7 @@ function adapterRowFor(issue, queue) {
     type: 'snapshot',
     id: 'tab:worker:ready',
     revision: 1,
-    issues: [issue]
+    issues: [{ status: 'open', ...issue }]
   });
   /** @type {Map<string, any>} */
   const stores = new Map([['tab:worker:ready', ready]]);
