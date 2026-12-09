@@ -6,6 +6,7 @@ import sys
 
 
 def verify(request):
+    from workflow_predicates import spec_review_sha
     from worker_placement import (
         AUTHORING_DECISION_KEY,
         PredicateUndecidable,
@@ -13,7 +14,6 @@ def verify(request):
         Runner,
         authoring_decision,
         authoring_v1_placement,
-        independent_spec_sha,
         placement_bead,
         shared_prerequisite_blocks,
         source_metadata_dict,
@@ -62,7 +62,7 @@ def verify(request):
     repo = Repo(Runner(), root)
     base = request["base"] or repo.base_ref()
     spec_path = target.get("spec_id")
-    spec_sha = independent_spec_sha(metadata.get("spec_review"))
+    spec_sha = spec_review_sha(metadata)
 
     def same_blob(path, sha):
         if not isinstance(path, str) or not path.strip() or not sha:

@@ -6,9 +6,9 @@
  * the caller already observed, with the one impure judgement (SHA ancestry)
  * arriving as an injected probe. It NEVER reads bd, git, or the monitor itself.
  *
- * The vocabulary it enforces is dotfiles-owned
- * (`docs/contracts/workflow-contract.md` main-token predicates, `workflow-state.yaml`
- * `metadata.parent_keys`). beads-ui consumes it: this module moves the contract's
+ * The workflow skill's `references/execution-dispatch.md` (Selector and dispatch)
+ * owns the `main:` predicates. `docs/contracts/workflow-state.yaml`
+ * (`metadata.parent_keys`) owns the metadata vocabulary. This module moves the contract's
  * same-write predicates into an observation an unattended Worker can make, and
  * says nothing about keys the contract does not define.
  *
@@ -26,7 +26,7 @@ import {
 import { AUTHORING_DECISION_KEY } from './authoring-evidence.js';
 
 /**
- * The fixed `main:` reason tokens (contract L52–L54). The series is CLOSED —
+ * The fixed `main:` reason tokens from the workflow skill. The series is CLOSED —
  * free prose like the `main:user_choice` that provoked this spec is retired and
  * readable only as history, never as backing.
  *
