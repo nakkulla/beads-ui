@@ -79,6 +79,29 @@ export async function loadAccountCatalog() {
 }
 
 /**
+ * @template {{ agy?: { accounts: any[] }|null }} T
+ * @param {T} catalog
+ */
+export function policyAccountCatalog(catalog) {
+  const agy = catalog.agy;
+  return {
+    ...catalog,
+    agy: agy
+      ? {
+          ...agy,
+          accounts: agy.accounts
+            .filter((row) => typeof row.policy_email === 'string')
+            .map((row) => ({
+              ...row,
+              key: row.policy_email,
+              isolated: row.isolated === true
+            }))
+        }
+      : null
+  };
+}
+
+/**
  * Name one catalog row's usage windows so an account is picked with the same
  * numbers the top usage meter and the switch decision read (UI-e1ta §6.1). A
  * row with no `windows`, or a window whose `pct` is not a number, loses only
@@ -122,7 +145,9 @@ export function accountRowLabel(provider_key, row) {
       : provider_key === 'agy'
         ? String(row.email)
         : codexLabel(row);
-  return `${base}${usageWindowSuffix(row)}`;
+  const readiness =
+    provider_key === 'agy' && row.isolated === false ? ' · 재로그인 필요' : '';
+  return `${base}${usageWindowSuffix(row)}${readiness}`;
 }
 
 /**

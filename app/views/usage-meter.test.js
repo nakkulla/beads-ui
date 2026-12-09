@@ -4279,6 +4279,43 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     meter.destroy();
   });
 
+  test('submits an email before adding an isolated agy account', async () => {
+    const mount = mountMeter();
+    const payload = agyPayload({ save: true, switch: false, remove: false });
+    const fetchMock = stubAgy({
+      ...payload,
+      accounts: [],
+      capabilities: { ...payload.capabilities, isolated_login: true }
+    });
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__add')
+    ).click();
+    expect(
+      fetchMock.mock.calls.find(([url]) => url === '/api/account-login')
+    ).toBeUndefined();
+    const form = /** @type {HTMLFormElement} */ (
+      document.querySelector('form[aria-label="agy 계정 추가"]')
+    );
+    /** @type {HTMLInputElement} */ (form.elements.namedItem('email')).value =
+      'spare@example.test';
+
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/account-login',
+      expect.objectContaining({
+        body: JSON.stringify({
+          provider: 'agy',
+          mode: 'add',
+          email: 'spare@example.test'
+        })
+      })
+    );
+    meter.destroy();
+  });
+
   test('hides add, switch and manage when agy-auth supports none of them', async () => {
     const mount = mountMeter();
     stubAgy(agyPayload({ save: false, switch: false, remove: false }));

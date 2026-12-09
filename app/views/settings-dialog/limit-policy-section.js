@@ -26,7 +26,11 @@ import {
   limitPolicyStateOf
 } from '../../data/limit-policy-settings-store.js';
 import { errorText } from '../../utils/error-text.js';
-import { accountRowLabel, loadAccountCatalog } from './account-catalog.js';
+import {
+  accountRowLabel,
+  loadAccountCatalog,
+  policyAccountCatalog
+} from './account-catalog.js';
 import { createLimitPolicyEditor } from './limit-policy-editor.js';
 
 /** The guidance line under each `자동 전환` row. */
@@ -421,18 +425,7 @@ export function createLimitPolicySection(host, options) {
       if (destroyed) {
         return;
       }
-      const agy = loaded.agy;
-      catalog = {
-        ...loaded,
-        agy: agy
-          ? {
-              ...agy,
-              accounts: agy.accounts
-                .filter((row) => typeof row.policy_email === 'string')
-                .map((row) => ({ ...row, key: row.policy_email }))
-            }
-          : null
-      };
+      catalog = policyAccountCatalog(loaded);
       doRender();
     });
 

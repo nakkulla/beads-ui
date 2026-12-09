@@ -427,6 +427,17 @@ function classifyProviderOutage({ raw, stderr_tail, finished_at }) {
   if (line) {
     try {
       const error = JSON.parse(line.slice(prefix.length));
+      if (error?.status === 'UNAUTHENTICATED' && error.error_code === 401) {
+        return {
+          detail: 'credential',
+          scope: 'account',
+          message:
+            typeof error.short_error === 'string'
+              ? error.short_error
+              : 'UNAUTHENTICATED',
+          resets_at: null
+        };
+      }
       if (error?.status !== 'RESOURCE_EXHAUSTED' || error.error_code !== 429) {
         return null;
       }

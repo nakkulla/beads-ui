@@ -2580,7 +2580,7 @@ const AGY_SIGNED_IN_SCREEN = [
 const AGY_LOGOUT_KEYS = ['send-keys', '-t', '%1', '-l', '--', '/logout'];
 
 /**
- * @param {{ busy?: boolean, held?: boolean, capabilities?: { save: boolean, switch: boolean, remove: boolean }, slots?: Array<{ name: string, account: string|null }>|null }} [options]
+ * @param {{ busy?: boolean, held?: boolean, isolated?: boolean, capabilities?: { save: boolean, switch: boolean, remove: boolean }, slots?: Array<{ name: string, account: string|null }>|null }} [options]
  */
 function agyHarness(options = {}) {
   const tmux = fakeTmux();
@@ -2588,6 +2588,7 @@ function agyHarness(options = {}) {
   const order = [];
   let active = options.held === true;
   const agy = {
+    isolation: async () => options.isolated === true,
     begin: vi.fn(() => {
       if (active) {
         return false;
@@ -2856,6 +2857,51 @@ describe('agy inactive account relogin', () => {
 });
 
 describe('agy login window', () => {
+  test('opens an isolated relogin during a machine agy run', async () => {
+    const h = agyHarness({ isolated: true, busy: true });
+
+    await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'main'
+    });
+    await drain();
+
+    expect(
+      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
+    ).toEqual([
+      '/fake/agy-auth',
+      'login',
+      'main',
+      '--account',
+      'agyuser@gmail.test',
+      '--json'
+    ]);
+  });
+
+  test('names the first isolated slot from the submitted email', async () => {
+    const h = agyHarness({ isolated: true, slots: [] });
+
+    await h.manager.start({
+      provider: 'agy',
+      mode: 'add',
+      email: 'Spare@example.test'
+    });
+    await drain();
+
+    expect(
+      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
+    ).toEqual([
+      '/fake/agy-auth',
+      'login',
+      'spare',
+      '--account',
+      'spare@example.test',
+      '--json'
+    ]);
+  });
+
   test('starts the active agy relogin when the slot list is unavailable', async () => {
     const h = agyHarness();
     h.agy.list.mockResolvedValue({ ok: false });

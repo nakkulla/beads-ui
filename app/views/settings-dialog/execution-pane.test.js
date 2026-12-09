@@ -1649,7 +1649,7 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
    * Serve both usage endpoints. `null` for an endpoint makes that request fail
    * the way an unreachable list does.
    *
-   * @param {{ claude?: any, codex?: any }} providers
+   * @param {{ claude?: any, codex?: any, agy?: any }} providers
    */
   function stubAccountFetch(providers) {
     vi.stubGlobal(
@@ -1657,7 +1657,9 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
       vi.fn(async (/** @type {string} */ url) => {
         const body = url.includes('claude')
           ? providers.claude
-          : providers.codex;
+          : url === '/api/agy-usage'
+            ? providers.agy
+            : providers.codex;
         if (!body) {
           return { ok: false, json: async () => ({}) };
         }
@@ -1788,6 +1790,34 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
 
     expect(payloadsOf(calls, 'set-workspace-accounts')).toEqual([
       { values: { claude_account: 'repo@example.com' } }
+    ]);
+  });
+
+  test('sends the agy default from its account group as an email', async () => {
+    stubAccountFetch({
+      agy: {
+        accounts: [
+          {
+            key: 'spare',
+            email: 'spare@example.test',
+            policy_email: 'spare@example.test',
+            isolated: false
+          }
+        ]
+      }
+    });
+    const { root, pane, calls } = mount({ section: 'account' });
+    await pane.load();
+    const select = accountSelect(root, 'agy_account');
+    expect(select.closest('[data-exec-accounts-group="agy"]')).not.toBeNull();
+    expect(labels(select)).toContain('spare@example.test · 재로그인 필요');
+
+    select.value = 'spare@example.test';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(payloadsOf(calls, 'set-workspace-accounts')).toEqual([
+      { values: { agy_account: 'spare@example.test' } }
     ]);
   });
 
@@ -2755,7 +2785,7 @@ describe('createExecutionPane repo limit rows (UI-32oq §4.1)', () => {
         '[data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct], [data-limit-order]'
       )
     );
-    expect(controls.length).toBe(14);
+    expect(controls.length).toBe(21);
     expect(
       controls.every((node) => /** @type {any} */ (node).disabled === false)
     ).toBe(true);
@@ -2939,7 +2969,7 @@ describe('createExecutionPane active-login lines (UI-32oq §4.4)', () => {
         'select[data-account-key], [data-limit-mode-runner] button, [data-limit-preempt], [data-limit-preempt-pct], [data-limit-order]'
       )
     );
-    expect(controls.length).toBe(16);
+    expect(controls.length).toBe(24);
     expect(
       controls.every((node) => /** @type {any} */ (node).disabled === false)
     ).toBe(true);

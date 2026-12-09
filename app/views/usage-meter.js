@@ -15,8 +15,8 @@ import { showToast } from '../utils/toast.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
- * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean }} UsageAccount
- * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean }} AccountCapabilities
+ * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ available: boolean, windows: UsageWindow[], ageSeconds: number | null, accounts: UsageAccount[], receivedAtMs: number, held: boolean, capabilities: AccountCapabilities | null }} ProviderSnapshot
  * @typedef {{ key: string, label: string, endpoint: string, switch_endpoint: string, remove_endpoint: string, login_tools: string }} ProviderDescriptor
@@ -107,6 +107,11 @@ const LOGIN_FAILURE_TEXT = {
   not_signed_in: '먼저 현재 활성 agy 계정에 로그인하세요',
   checkpoint_failed: '현재 활성 agy 계정의 복귀 기록을 만들지 못함',
   save_failed: '로그인한 계정을 슬롯으로 저장하지 못함',
+  invalid_email: '로그인할 이메일을 입력하세요',
+  account_in_other_slot: '같은 이메일이 다른 agy 자리에 저장되어 있습니다',
+  account_mismatch: '입력한 이메일과 로그인한 계정이 다릅니다',
+  login_unverified: '로그인한 계정의 사용량을 확인하지 못했습니다',
+  keychain_unavailable: '이 agy 자리의 키체인을 열지 못했습니다',
   not_supported: '이 도구는 아직 계정 추가를 지원하지 않음'
 };
 
@@ -572,7 +577,8 @@ function normalizeCapabilities(input) {
     save: capabilities.save === true,
     switch: capabilities.switch === true,
     remove: capabilities.remove === true,
-    restore: capabilities.restore === true
+    restore: capabilities.restore === true,
+    ...(capabilities.isolated_login === true ? { isolated_login: true } : {})
   };
 }
 
@@ -657,7 +663,8 @@ function normalizeAccountRow(input) {
         ? row.ageSeconds
         : null,
     loginExpiresAt: loginExpiresAtOf(row.loginExpiresAt),
-    loginHeld: row.loginHeld === true
+    loginHeld: row.loginHeld === true,
+    ...(typeof row.isolated === 'boolean' ? { isolated: row.isolated } : {})
   };
 }
 
@@ -707,7 +714,8 @@ function normalizeSnapshot(input, received_at_ms) {
   }
   const available =
     payload.available === true && Array.isArray(payload.windows);
-  if (!available && accounts.length === 0) {
+  const capabilities = normalizeCapabilities(payload.capabilities);
+  if (!available && accounts.length === 0 && !capabilities?.isolated_login) {
     return null;
   }
   return {
@@ -721,8 +729,16 @@ function normalizeSnapshot(input, received_at_ms) {
     accounts,
     receivedAtMs: received_at_ms,
     held: false,
-    capabilities: normalizeCapabilities(payload.capabilities)
+    capabilities
   };
+}
+
+/** @param {ProviderSnapshot} snapshot */
+function canOpenAccountCard(snapshot) {
+  return (
+    snapshot.accounts.length > 0 ||
+    snapshot.capabilities?.isolated_login === true
+  );
 }
 
 /**
@@ -1671,7 +1687,7 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {ProviderDescriptor} provider
    * @param {'relogin' | 'add'} mode
    * @param {number | null} account_number
-   * @param {{ steps?: ClaudeReloginSteps, key?: string, active?: true }} [options]
+   * @param {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string }} [options]
    */
   async function startLogin(provider, mode, account_number, options = {}) {
     if (login_panels.has(provider.key)) {
@@ -2015,7 +2031,7 @@ export function createUsageMeter(mount_element, options = {}) {
       ${inactive_count > 0
         ? html`<span class="usage-meter__badge">+${inactive_count}</span>`
         : ''}`;
-    if (snapshot.accounts.length === 0) {
+    if (!canOpenAccountCard(snapshot)) {
       return html`<span
         class=${group_class}
         title=${group_title || nothing}
@@ -2060,7 +2076,7 @@ export function createUsageMeter(mount_element, options = {}) {
           ...staleOf(snapshot, now_ms),
           inactive: snapshot.accounts.filter((account) => !account.active)
             .length,
-          toggle: snapshot.accounts.length > 0,
+          toggle: canOpenAccountCard(snapshot),
           windows: shown.map((window) => [
             window.key,
             clampPct(window.pct),
@@ -2283,12 +2299,23 @@ export function createUsageMeter(mount_element, options = {}) {
     const needs_relogin = RELOGIN_STATUSES.includes(account.status);
     const managing = manage_providers.has(provider.key);
     const agy = provider.key === 'agy';
+    const ready_required = agy && account.isolated === false;
+    const slot_login =
+      agy &&
+      account.alias !== null &&
+      snapshot.capabilities?.isolated_login === true;
     const managed_relogin =
       managing &&
-      (!agy || account.active || snapshot.capabilities?.restore === true);
+      (!agy ||
+        account.active ||
+        slot_login ||
+        snapshot.capabilities?.restore === true);
     const remove = managing && canDo(snapshot, 'remove');
     const login_held = !agy && account.loginHeld;
-    const standing_relogin = agy && account.active && !managed_relogin;
+    const standing_relogin =
+      agy &&
+      (account.active || slot_login || ready_required) &&
+      !managed_relogin;
     const status_relogin =
       !managed_relogin &&
       !login_held &&
@@ -2331,6 +2358,9 @@ export function createUsageMeter(mount_element, options = {}) {
               >${formatAge(account.ageSeconds)}</span
             >`}
         ${standing_relogin ? reloginButtonTemplate(provider, account) : ''}
+        ${standing_relogin && ready_required
+          ? html`<span class="usage-meter__account-status">재로그인 필요</span>`
+          : ''}
         ${account.active ||
         message?.kind === 'confirm' ||
         !canDo(snapshot, 'switch')
@@ -2360,6 +2390,11 @@ export function createUsageMeter(mount_element, options = {}) {
                   account,
                   provider.key === 'claude' ? 'both' : undefined
                 )
+              : ''}
+            ${managed_relogin && ready_required
+              ? html`<span class="usage-meter__account-status"
+                  >재로그인 필요</span
+                >`
               : ''}
             ${remove ? removeControlTemplate(provider, account, message) : ''}
           </div>`
@@ -2569,6 +2604,43 @@ export function createUsageMeter(mount_element, options = {}) {
     return 'text' in status ? status.text : '';
   }
 
+  let agy_email_open = false;
+
+  /** @param {ProviderDescriptor} provider */
+  function agyEmailForm(provider) {
+    return html`<form
+      class="usage-meter__login"
+      aria-label="agy 계정 추가"
+      @submit=${(/** @type {SubmitEvent} */ ev) => {
+        ev.preventDefault();
+        const email = new FormData(
+          /** @type {HTMLFormElement} */ (ev.currentTarget)
+        ).get('email');
+        if (typeof email === 'string' && email.trim()) {
+          agy_email_open = false;
+          void startLogin(provider, 'add', null, { email: email.trim() });
+        }
+      }}
+    >
+      <div class="usage-meter__login-row">
+        <label
+          >이메일 <input type="email" name="email" class="ui-input" required
+        /></label>
+        <button type="submit" class="op-btn op-btn--primary">계속</button>
+        <button
+          type="button"
+          class="op-btn"
+          @click=${() => {
+            agy_email_open = false;
+            renderProviders();
+          }}
+        >
+          취소
+        </button>
+      </div>
+    </form>`;
+  }
+
   /**
    * @param {ProviderDescriptor} provider
    * @param {ProviderSnapshot} snapshot
@@ -2591,12 +2663,23 @@ export function createUsageMeter(mount_element, options = {}) {
           ${snapshot.accounts.length}
         </h2>
         <div class="usage-meter__section-ops">
-          ${canDo(snapshot, 'save')
+          ${canDo(snapshot, 'save') ||
+          snapshot.capabilities?.isolated_login === true
             ? html`<button
                 type="button"
                 class="op-btn usage-meter__add"
                 ?disabled=${login_panels.has(provider.key)}
-                @click=${() => void startLogin(provider, 'add', null)}
+                @click=${() => {
+                  if (
+                    provider.key === 'agy' &&
+                    snapshot.capabilities?.isolated_login === true
+                  ) {
+                    agy_email_open = true;
+                    renderProviders();
+                  } else {
+                    void startLogin(provider, 'add', null);
+                  }
+                }}
               >
                 + 계정 추가
               </button>`
@@ -2614,6 +2697,7 @@ export function createUsageMeter(mount_element, options = {}) {
         </div>
       </div>
       ${policyLineTemplate(provider, snapshot.accounts)}
+      ${provider.key === 'agy' && agy_email_open ? agyEmailForm(provider) : ''}
       ${loginPanelTemplate(provider, snapshot.accounts)}
       ${section_message === undefined
         ? ''
@@ -2693,7 +2777,7 @@ export function createUsageMeter(mount_element, options = {}) {
     const open_entry = entries.find(
       (entry) =>
         entry.provider.key === open_provider &&
-        entry.snapshot.accounts.length > 0
+        canOpenAccountCard(entry.snapshot)
     );
     if (!open_entry) {
       closeCard();

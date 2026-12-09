@@ -59,10 +59,10 @@ import nodeFs from 'node:fs';
 import path from 'node:path';
 import { limitPolicySettingsFilePath } from './worker/state-paths.js';
 
-/** @type {ReadonlyArray<LimitPolicyRunner>} */
-export const LIMIT_POLICY_RUNNERS = Object.freeze(['claude', 'codex']);
 /** @type {ReadonlyArray<ActiveRunner>} */
-const ACTIVE_RUNNERS = [...LIMIT_POLICY_RUNNERS, 'agy'];
+export const LIMIT_POLICY_RUNNERS = Object.freeze(['claude', 'codex', 'agy']);
+/** @type {ReadonlyArray<ActiveRunner>} */
+const ACTIVE_RUNNERS = LIMIT_POLICY_RUNNERS;
 
 const ACTIVE_FIELDS = ['auto_switch', 'default_account', 'accounts'];
 const BALANCE_NUMERIC_FIELDS = /** @type {const} */ ([
@@ -112,6 +112,11 @@ function isAccountKey(value) {
     value.length <= 256 &&
     !/\s/.test(value)
   );
+}
+
+/** @param {unknown} value */
+export function isAgyPolicyEmail(value) {
+  return isAccountKey(value) && /^[^@]+@[^@]+$/.test(value);
 }
 
 /**
@@ -203,15 +208,25 @@ export function defaultProviderLimitPolicy() {
  * contract. Every repo decision reads its policy through here.
  *
  * @param {unknown} value
+ * @param {string} [runner]
  * @returns {ProviderLimitPolicy}
  */
-export function normalizeProviderLimitPolicyEntry(value) {
+export function normalizeProviderLimitPolicyEntry(value, runner) {
   if (!isRecord(value)) {
     return defaultProviderLimitPolicy();
   }
   return {
     mode: value.mode === 'wait' ? 'wait' : 'switch',
-    accounts: normalizeAccountKeys(value.accounts),
+    accounts:
+      runner === 'agy'
+        ? [
+            ...new Set(
+              normalizeAccountKeys(value.accounts)
+                .filter(isAgyPolicyEmail)
+                .map((key) => key.toLowerCase())
+            )
+          ]
+        : normalizeAccountKeys(value.accounts),
     ...normalizeSwitchPreferences(value)
   };
 }
@@ -222,9 +237,10 @@ export function normalizeProviderLimitPolicyEntry(value) {
  * malformed patch is refused rather than silently normalized.
  *
  * @param {unknown} patch
+ * @param {string} [runner]
  * @returns {string|null} Why the patch is refused, or null when it is legal.
  */
-export function providerLimitPolicyPatchError(patch) {
+export function providerLimitPolicyPatchError(patch, runner) {
   if (!isRecord(patch)) {
     return 'payload requires { patch: object }';
   }
@@ -234,6 +250,9 @@ export function providerLimitPolicyPatchError(patch) {
   if ('accounts' in patch) {
     if (!Array.isArray(patch.accounts) || !patch.accounts.every(isAccountKey)) {
       return 'accounts must be an array of account keys';
+    }
+    if (runner === 'agy' && !patch.accounts.every(isAgyPolicyEmail)) {
+      return 'agy accounts must be email addresses';
     }
   }
   for (const field of [...THRESHOLD_FIELDS, 'preempt_pct']) {
@@ -306,7 +325,7 @@ function switchSettingsPatchError(patch, agy = false) {
       ...(Array.isArray(patch.accounts) ? patch.accounts : []),
       ...(patch.default_account ? [patch.default_account] : [])
     ];
-    if (!keys.every((key) => isAccountKey(key) && /^[^@]+@[^@]+$/.test(key))) {
+    if (!keys.every(isAgyPolicyEmail)) {
       return 'agy accounts must be email addresses';
     }
   }

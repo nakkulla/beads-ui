@@ -6643,7 +6643,7 @@ export function handleWorkerAutomationToggle(ws, req) {
 
 /**
  * Handle `worker-provider-limit-policy-set`. Payload:
- * `{ runner: 'claude'|'codex', patch: { mode?, accounts?, preempt_5h_pct?,
+ * `{ runner: 'claude'|'codex'|'agy', patch: { mode?, accounts?, preempt_5h_pct?,
  * preempt_weekly_pct?, candidate_order? }, expected_revision }`.
  *
  * Strict on every field (spec §3.1): a malformed patch is a `bad_request`
@@ -6662,11 +6662,11 @@ export function handleWorkerProviderLimitPolicySet(ws, req) {
   const refuse = (message) => {
     ws.send(JSON.stringify(makeError(req, 'bad_request', message)));
   };
-  if (p.runner !== 'claude' && p.runner !== 'codex') {
-    refuse("payload requires { runner: 'claude'|'codex' }");
+  if (p.runner !== 'claude' && p.runner !== 'codex' && p.runner !== 'agy') {
+    refuse("payload requires { runner: 'claude'|'codex'|'agy' }");
     return;
   }
-  const reason = providerLimitPolicyPatchError(patch);
+  const reason = providerLimitPolicyPatchError(patch, p.runner);
   if (reason) {
     refuse(reason);
     return;

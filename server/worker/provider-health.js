@@ -22,11 +22,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { accountDisplayName } from '../../app/utils/account-display-name.js';
 import { codexCreditStore } from '../codex-credit-store.js';
+import { normalizeProviderLimitPolicyEntry } from '../limit-policy-settings.js';
+import { agyAccountIsolation, listAgyAccounts } from '../routes/agy-usage.js';
 import { resolveCswapPath as defaultResolveCswapPath } from '../routes/claude-usage.js';
 import { listAccountsFresh } from '../routes/codex-usage.js';
 import { timingLadder, timingSeconds } from '../timing-settings.js';
-import { agyActiveAccount } from './agy-active-account.js';
-import { agyModelList } from './agy-model-list.js';
+import {
+  agyActiveAccount,
+  agySlotDigest,
+  chooseIsolatedAgy,
+  matchingAgySlots,
+  observeIsolatedAgy
+} from './agy-active-account.js';
+import { agyEmail, agyModelList } from './agy-model-list.js';
 import { registeredBalanceOccupancy } from './balance-runtime.js';
 import {
   codexAccountAuthFile,
@@ -296,6 +304,7 @@ function decodeCodexProbe(stdout) {
  *   catalog?: ReturnType<typeof runtimeCatalog>,
  *   confirmAgyModel?: (model:string)=>Promise<boolean>,
  *   probeAgyReview?: typeof agyActiveAccount.probeReview,
+ *   runAgyAuth?: import('../routes/agy-usage.js').RunAgyAuth,
  *   agyQuota?: () => Promise<AgyQuota>,
  *   now?: () => number,
  *   setTimeoutImpl?: (fn: () => void, delay: number) => any,
@@ -757,6 +766,30 @@ export function createProviderHealth(deps) {
    */
   async function probeTarget(cwd, runner, target) {
     if (runner === 'agy') {
+      if (
+        target.detail === 'credential' &&
+        target.limit_kind === 'agy-isolated'
+      ) {
+        if (target.account && (await agyAccountIsolation(deps.runAgyAuth))) {
+          const listed = await listAgyAccounts({ run: deps.runAgyAuth });
+          const matches = matchingAgySlots(listed, target.account);
+          if (matches?.length === 1) {
+            const observation = await observeIsolatedAgy(
+              matches[0],
+              target.model === 'agy' ? null : target.model,
+              normalizeProviderLimitPolicyEntry(null),
+              deps.runAgyAuth
+            );
+            if (
+              observation.state === 'ready' ||
+              observation.state === 'limited'
+            ) {
+              return { ok: true, outage: null, error: '' };
+            }
+          }
+        }
+        return { ok: false, outage: null, error: 'agy_account_unready' };
+      }
       if (target.kind === 'usage_limit' && target.model !== 'agy') {
         const ok = (await deps.confirmAgyModel?.(target.model)) === true;
         if (ok) {
@@ -1752,6 +1785,37 @@ export function createProviderHealth(deps) {
           model: target.model
         })
       );
+    const isolated =
+      target.limit_kind === 'agy-isolated' ||
+      workspaces.some(([workspace]) => {
+        const queue = deps.store.snapshot(workspace);
+        return deps.store
+          .agyReviewMembers(workspace, source)
+          .some(
+            (/** @type {string} */ id) =>
+              queue.attempts[id]?.agy_isolated === true
+          );
+      });
+    if (isolated) {
+      await runIsolatedAgyReviewProbe(source, workspaces, held);
+      // A machine-login member can share the isolated slot's target; it
+      // recovers only through the machine login probe below.
+      const machine = workspaces.some(([workspace, attachment]) => {
+        const queue = deps.store.snapshot(workspace);
+        return (
+          active_workspaces.get(workspace) === attachment &&
+          deps.store
+            .agyReviewMembers(workspace, source)
+            .some(
+              (/** @type {string} */ id) =>
+                queue.attempts[id]?.agy_isolated !== true
+            )
+        );
+      });
+      if (!machine) {
+        return;
+      }
+    }
     const busy = () => {
       for (const [workspace] of workspaces) {
         const queue = deps.store.snapshot(workspace);
@@ -1777,9 +1841,16 @@ export function createProviderHealth(deps) {
       }
       return !deps.probeAgyReview && registeredBalanceOccupancy('agy').busy;
     };
-    const alternate = workspaces.some(
-      ([workspace]) => deps.store.agyReviewMembers(workspace, source).length > 0
-    );
+    const alternate = workspaces.some(([workspace]) => {
+      const queue = deps.store.snapshot(workspace);
+      return deps.store
+        .agyReviewMembers(workspace, source)
+        .some(
+          (/** @type {string} */ id) =>
+            queue.attempts[id]?.agy_isolated === undefined &&
+            queue.provider_limit_policy?.agy === undefined
+        );
+    });
     try {
       const outcome = await (
         deps.probeAgyReview ?? agyActiveAccount.probeReview
@@ -1808,6 +1879,15 @@ export function createProviderHealth(deps) {
           workspace,
           source
         )) {
+          const queue = deps.store.snapshot(workspace);
+          if (
+            queue.attempts[attempt_id]?.agy_isolated === true ||
+            (partial &&
+              (queue.attempts[attempt_id]?.agy_isolated === false ||
+                queue.provider_limit_policy?.agy !== undefined))
+          ) {
+            continue;
+          }
           const result = deps.store.settleAgyReviewMember(workspace, {
             attempt_id,
             source,
@@ -1848,6 +1928,120 @@ export function createProviderHealth(deps) {
       }
     } catch (err) {
       log('agy review probe failed: %o', err);
+    }
+  }
+
+  /**
+   * @param {ProviderTargetLocation} source
+   * @param {Array<[string, symbol]>} workspaces
+   * @param {(key: string) => boolean} held
+   */
+  async function runIsolatedAgyReviewProbe(source, workspaces, held) {
+    const { target } = source;
+    if (!target.account || !(await agyAccountIsolation(deps.runAgyAuth))) {
+      return;
+    }
+    const listed = await listAgyAccounts({ run: deps.runAgyAuth });
+    if (!listed.ok) {
+      return;
+    }
+    const matches = matchingAgySlots(listed, target.account);
+    if (!matches || matches.length > 1) {
+      return;
+    }
+    const failed = matches[0];
+    const waiting_for_reset =
+      target.limit_kind === 'gemini-individual' &&
+      (target.resets_at === null || target.resets_at > now());
+    const recovered =
+      failed &&
+      !waiting_for_reset &&
+      (
+        await observeIsolatedAgy(
+          failed,
+          target.model,
+          normalizeProviderLimitPolicyEntry(null),
+          deps.runAgyAuth
+        )
+      ).state === 'ready';
+    /** @type {Set<string>} */
+    const changed = new Set();
+    for (const [workspace, attachment] of workspaces) {
+      const queue = deps.store.snapshot(workspace);
+      const members = deps.store
+        .agyReviewMembers(workspace, source)
+        .filter(
+          (/** @type {string} */ id) =>
+            queue.attempts[id]?.agy_isolated === true
+        );
+      if (
+        members.length === 0 ||
+        active_workspaces.get(workspace) !== attachment
+      ) {
+        continue;
+      }
+      const policy = normalizeProviderLimitPolicyEntry(
+        deps.store.snapshot(workspace).provider_limit_policy?.agy,
+        'agy'
+      );
+      const alternate =
+        failed && !recovered && policy.mode === 'switch'
+          ? await chooseIsolatedAgy({
+              accounts: policy.accounts,
+              slots: listed.slots,
+              model: target.model,
+              policy,
+              eligible: (slot) => {
+                const key = agySlotDigest(slot);
+                return key !== null && key !== target.account && !held(key);
+              },
+              run: deps.runAgyAuth
+            })
+          : null;
+      if (
+        active_workspaces.get(workspace) !== attachment ||
+        (failed && !recovered && !alternate)
+      ) {
+        continue;
+      }
+      const account = alternate
+        ? agySlotDigest(alternate)
+        : recovered
+          ? target.account
+          : null;
+      for (const attempt_id of members) {
+        if (
+          deps.store.settleAgyReviewMember(workspace, {
+            attempt_id,
+            source,
+            account,
+            ...(alternate
+              ? { candidate_email: agyEmail(alternate.account) }
+              : {}),
+            ...(failed ? {} : { reason: 'slot_removed_or_reregistered' })
+          }).ok
+        ) {
+          changed.add(workspace);
+        }
+      }
+    }
+    if (
+      (!failed || recovered) &&
+      ![...active_workspaces.keys()].some(
+        (workspace) => deps.store.agyReviewMembers(workspace, source).length > 0
+      )
+    ) {
+      await releaseTarget(
+        'agy',
+        source.generation,
+        source.since,
+        target,
+        recovered ? 'recovered' : 'account_absent'
+      );
+      return;
+    }
+    for (const workspace of changed) {
+      await hooksFor(workspace).onPending?.(workspace);
     }
   }
 

@@ -24,7 +24,8 @@
  * @typedef {{ ok: boolean, value?: Record<string, unknown>, warning?: string, error?: string }} KvReadResult
  * The `server/bd.js` kv read shape, restated so this module stays pure.
  */
-import { ACCOUNT_KEYS } from './worker/exec-enums.js';
+import { isAgyPolicyEmail } from './limit-policy-settings.js';
+import { WORKSPACE_ACCOUNT_KEYS } from './worker/exec-enums.js';
 
 /** The single `bd kv` key holding a repo's exec account defaults. */
 export const WORKSPACE_ACCOUNTS_KV_KEY = 'workspace_exec_accounts';
@@ -46,15 +47,17 @@ function isRecord(value) {
  * refused here. EXISTENCE is not checked — the account list depends on external
  * tools, and an unreadable list must not block storing a value the user knows.
  *
+ * @param {string} key
  * @param {unknown} value
  * @returns {value is string}
  */
-function isLegalAccountValue(value) {
+function isLegalAccountValue(key, value) {
   return (
     typeof value === 'string' &&
     value.length > 0 &&
     value.length <= 256 &&
-    !/\s/.test(value)
+    !/\s/.test(value) &&
+    (key !== 'agy_account' || isAgyPolicyEmail(value))
   );
 }
 
@@ -105,20 +108,20 @@ export function normalizeWorkspaceAccounts(read) {
     if (key === 'schema') {
       continue;
     }
-    if (!ACCOUNT_KEYS.includes(key)) {
+    if (!WORKSPACE_ACCOUNT_KEYS.includes(key)) {
       // A neighbouring key nobody recognizes drops WITHOUT lowering the state:
       // both account values are still settled, so it cannot decide a launch.
       warnings.push(`unknown_key:${key}`);
       continue;
     }
-    if (!isLegalAccountValue(value)) {
+    if (!isLegalAccountValue(key, value)) {
       // One illegal provider condemns the whole layer: applying only the other
       // one is the same silent substitution §5.2 exists to refuse.
       warnings.push(`invalid_value:${key}`);
       invalid = true;
       continue;
     }
-    values[key] = value;
+    values[key] = key === 'agy_account' ? value.toLowerCase() : value;
   }
   return { state: invalid ? 'unusable' : 'usable', values, warnings };
 }
@@ -138,13 +141,13 @@ export function validateWorkspaceAccountsPatch(patch) {
     return 'values must be an object';
   }
   for (const [key, value] of Object.entries(patch)) {
-    if (!ACCOUNT_KEYS.includes(key)) {
+    if (!WORKSPACE_ACCOUNT_KEYS.includes(key)) {
       return `unknown workspace account key: ${key}`;
     }
     if (value === null || value === '') {
       continue;
     }
-    if (!isLegalAccountValue(value)) {
+    if (!isLegalAccountValue(key, value)) {
       return `invalid value for ${key}: ${String(value)}`;
     }
   }
@@ -171,7 +174,7 @@ export function mergeWorkspaceAccounts(raw, patch) {
     if (value === null || value === '') {
       delete next[key];
     } else {
-      next[key] = value;
+      next[key] = key === 'agy_account' ? value.toLowerCase() : value;
     }
   }
   return next;

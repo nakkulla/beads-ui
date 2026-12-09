@@ -41,6 +41,7 @@ import { promptBlockTemplate, promptStatusTemplate } from '../prompt-block.js';
 import {
   accountDefaultLabel,
   accountRowLabel,
+  policyAccountCatalog,
   loadAccountCatalog as readAccountCatalog
 } from './account-catalog.js';
 import {
@@ -120,8 +121,8 @@ const QUEUE_SPEED_KEYS = [
   'quick_fix_orchestration_speed'
 ];
 
-/** The two repo-scoped account keys the `실행 계정` section edits. */
-const ACCOUNT_ROW_KEYS = ['claude_account', 'codex_account'];
+/** The repo-scoped account keys the `실행 계정` section edits. */
+const ACCOUNT_ROW_KEYS = ['claude_account', 'codex_account', 'agy_account'];
 
 /**
  * The `적용` button's title: why it is locked, or what an apply that changes no
@@ -273,16 +274,17 @@ export function createExecutionPane(mount_element, binding) {
       return all ? all[runner] : null;
     },
     save: (runner, patch) => saveLimitPolicy(runner, patch),
-    catalogOf: (runner) => account_catalog[runner],
+    catalogOf: (/** @type {'claude'|'codex'|'agy'} */ runner) =>
+      account_catalog[runner],
     render: () => doRender()
   });
   /**
    * Accounts are MACHINE-local, so this list is independent of `root_dir` and
    * is read once per mounted pane rather than once per bound repo.
    *
-   * @type {{ claude: { accounts: any[], active: any }|null, codex: { accounts: any[], active: any }|null }}
+   * @type {import('./account-catalog.js').AccountCatalog}
    */
-  let account_catalog = { claude: null, codex: null };
+  let account_catalog = { claude: null, codex: null, agy: null };
   let account_catalog_loaded = false;
   let account_catalog_loading = false;
   let account_catalog_generation = 0;
@@ -691,7 +693,7 @@ export function createExecutionPane(mount_element, binding) {
     if (destroyed || generation !== account_catalog_generation) {
       return;
     }
-    account_catalog = catalog;
+    account_catalog = policyAccountCatalog(catalog);
     account_catalog_loading = false;
     doRender();
   }
@@ -918,7 +920,7 @@ export function createExecutionPane(mount_element, binding) {
    * Write one runner's policy patch. The failure path is the automation one so
    * a save error reads the same wherever this pane writes the queue.
    *
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    * @param {Record<string, unknown>} patch
    */
   async function saveLimitPolicy(runner, patch) {
@@ -1559,7 +1561,7 @@ export function createExecutionPane(mount_element, binding) {
    *
    * @param {string} key
    * @param {string} label
-   * @param {'claude'|'codex'} provider_key
+   * @param {'claude'|'codex'|'agy'} provider_key
    * @returns {TemplateResult}
    */
   function accountRow(key, label, provider_key) {
@@ -1575,7 +1577,7 @@ export function createExecutionPane(mount_element, binding) {
       <span class="settings-dialog__controls">
         <select
           class="ui-select ui-select--bare"
-          aria-label=${`${provider_key === 'claude' ? 'Claude' : 'Codex'} ${label}`}
+          aria-label=${`${provider_key === 'agy' ? 'agy' : provider_key === 'claude' ? 'Claude' : 'Codex'} ${label}`}
           data-account-key=${key}
           @change=${(/** @type {Event} */ ev) =>
             onAccountChange(
@@ -2306,7 +2308,7 @@ export function createExecutionPane(mount_element, binding) {
    * One runner's `한도 대응` rows: always this repo's own policy, editable —
    * no server-global setting overrides it (UI-32oq §4.1).
    *
-   * @param {'claude'|'codex'} runner
+   * @param {'claude'|'codex'|'agy'} runner
    * @param {string} label
    * @returns {TemplateResult}
    */
@@ -2315,7 +2317,7 @@ export function createExecutionPane(mount_element, binding) {
       mode_label: '자동 전환',
       default_row: accountRow(`${runner}_account`, 'default 계정', runner)
     })}
-    ${pinnedEmptyWarning(runner)}`;
+    ${runner === 'agy' ? '' : pinnedEmptyWarning(runner)}`;
   }
 
   /**
@@ -2401,6 +2403,10 @@ export function createExecutionPane(mount_element, binding) {
         <div class="settings-dialog__group-title">Codex 이 저장소 Worker</div>
         ${limitRows('codex', 'Codex')}
         ${codex_credit_controls.template(account_catalog.codex?.accounts || [])}
+      </div>
+      <div class="settings-dialog__group" data-exec-accounts-group="agy">
+        <div class="settings-dialog__group-title">agy 이 저장소 Worker</div>
+        ${limitRows('agy', 'agy')}
       </div>
     `;
   }

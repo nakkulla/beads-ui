@@ -22,6 +22,7 @@ import {
   agyActivityBusy,
   listAgyAccounts,
   peekAgySlots,
+  queryAgySlot,
   runAgyCredentialChange,
   runAgySwitch
 } from '../routes/agy-usage.js';
@@ -107,6 +108,81 @@ function hasRoom(windows, settings) {
     windows.some((w) => w.key === '5h' || w.key === '7d') &&
     windows.every((w) => !reachesSwitchThreshold(w, settings))
   );
+}
+
+/**
+ * Observe the account and its available models through the isolated launcher.
+ *
+ * @param {AgyAuthSlot} slot
+ * @param {string|null} model
+ * @param {import('../limit-policy-settings.js').SwitchPreferences} policy
+ * @param {import('../routes/agy-usage.js').RunAgyAuth} [run]
+ */
+export async function observeIsolatedAgy(slot, model, policy, run) {
+  const [usage, models] = await Promise.all([
+    queryAgySlot('usage', slot.name, run),
+    model === null ? null : queryAgySlot('models', slot.name, run)
+  ]);
+  const windows = agyPolicyWindows(usage.slot?.usage);
+  if (
+    slot.isolated !== true ||
+    usage.error === 'not_ready' ||
+    usage.error === 'account_mismatch' ||
+    models?.error === 'not_ready' ||
+    (usage.ok &&
+      (usage.slot?.isolated !== true ||
+        agySlotDigest(usage.slot) !== agySlotDigest(slot)))
+  ) {
+    return { state: 'unready', windows };
+  }
+  if (
+    models?.ok &&
+    (!Array.isArray(models.models) || !models.models.includes(model))
+  ) {
+    return { state: 'unsupported', windows };
+  }
+  if (!usage.ok || models?.ok === false || windows.length === 0) {
+    return { state: 'unknown', windows };
+  }
+  return {
+    state: windows.some((window) => reachesSwitchThreshold(window, policy))
+      ? 'limited'
+      : 'ready',
+    windows
+  };
+}
+
+/**
+ * Rank the allow list using the common policy, then require fresh confirmation
+ * for each candidate before it can spend that account's quota.
+ *
+ * @param {{ accounts: string[], slots: AgyAuthSlot[], model: string|null, policy: import('../limit-policy-settings.js').ProviderLimitPolicy, eligible: (slot: AgyAuthSlot) => boolean, run?: import('../routes/agy-usage.js').RunAgyAuth }} input
+ */
+export async function chooseIsolatedAgy(input) {
+  const ranked = orderSwitchCandidates(
+    input.slots.filter(
+      (slot) =>
+        slot.isolated === true &&
+        input.accounts.includes(agyEmail(slot.account) ?? '') &&
+        input.eligible(slot)
+    ),
+    input.accounts,
+    input.policy.candidate_order,
+    (slot) => agyEmail(slot.account) ?? '',
+    (slot) => agyPolicyWindows(slot.usage)
+  );
+  for (const slot of ranked) {
+    const observation = await observeIsolatedAgy(
+      slot,
+      input.model,
+      input.policy,
+      input.run
+    );
+    if (observation.state === 'ready' && input.eligible(slot)) {
+      return slot;
+    }
+  }
+  return null;
 }
 
 /**

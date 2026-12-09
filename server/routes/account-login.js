@@ -29,11 +29,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { debug } from '../logging.js';
+import { agyEmail } from '../worker/agy-model-list.js';
 import { probeProviderAfterLogin } from '../worker/attach.js';
 import { stateRootDir } from '../worker/state-paths.js';
 import { acquireSwitchLock, releaseSwitchLock } from './account-switch.js';
 import {
   DEFAULT_AGY_CHANGE_DEPS,
+  agyAccountIsolation,
+  invalidateCache as invalidateAgyUsageCache,
   listAgyAccounts,
   rereadAgyUsage
 } from './agy-usage.js';
@@ -118,6 +121,8 @@ import {
  * @property {boolean} agy_held - This agy login holds the credential-change
  * flag; the end that releases it clears this first, so it is released once.
  * @property {{ owner: string, slot: string, email: string } | null} agy_relogin
+ * @property {{ slot: string, email: string } | null} agy_isolated
+ * @property {boolean} agy_exit_sent
  * @property {number} trust_enters - Enter presses sent to the agy workspace
  * trust screen.
  * @property {number} method_ups - Up presses sent to the agy login method menu.
@@ -144,6 +149,7 @@ import {
  * window is live.
  * @property {() => Promise<void>} settle - Let agy reads in flight finish.
  * @property {() => Promise<AgyCapabilities>} capabilities
+ * @property {() => Promise<boolean>} [isolation]
  * @property {() => Promise<AgySlotRef[]|null>} slots - The saved `agy-auth`
  * slots, or null when the list cannot be read.
  * @property {() => Promise<AgyAuthListWithCheckpoint>} list - Read the startup checkpoint.
@@ -876,17 +882,19 @@ function defaultSleep(ms) {
  *
  * @param {string} agy_auth_path
  * @param {NodeJS.ProcessEnv} env
+ * @param {{ slot: string, email: string }|null} [isolated]
  * @returns {string[]}
  */
-export function agyLoginArgv(agy_auth_path, env) {
+export function agyLoginArgv(agy_auth_path, env, isolated = null) {
   const path_env = nonEmptyString(env.PATH);
   return [
     '/usr/bin/env',
     'LANG=en_US.UTF-8',
     ...(path_env ? [`PATH=${path_env}`] : []),
     agy_auth_path,
-    'exec-locked',
-    '--'
+    ...(isolated
+      ? ['login', isolated.slot, '--account', isolated.email, '--json']
+      : ['exec-locked', '--'])
   ];
 }
 
@@ -983,6 +991,7 @@ export function createAccountLoginManager(options = {}) {
     end: DEFAULT_AGY_CHANGE_DEPS.end,
     busy: DEFAULT_AGY_CHANGE_DEPS.busy,
     settle: DEFAULT_AGY_CHANGE_DEPS.settle,
+    isolation: () => agyAccountIsolation(runLoginAgyAuth),
     capabilities: async () => {
       const list = await listAgyAccounts();
       return list.ok
@@ -1985,7 +1994,12 @@ export function createAccountLoginManager(options = {}) {
       await closeWindow(session);
       return;
     }
-    if (!(await startInWindow(session, agyLoginArgv(agy_auth, env)))) {
+    if (
+      !(await startInWindow(
+        session,
+        agyLoginArgv(agy_auth, env, session.agy_isolated)
+      ))
+    ) {
       await stop(session, { state: 'failed', error: 'tmux_failed' });
       return;
     }
@@ -2160,6 +2174,15 @@ export function createAccountLoginManager(options = {}) {
     const signed_in = agySignedInOf(screen);
     if (session.code_sent) {
       if (signed_in) {
+        if (session.agy_isolated) {
+          if (!session.agy_exit_sent) {
+            session.agy_exit_sent = true;
+            const pane_id = /** @type {string} */ (session.pane_id);
+            await runTmux(['send-keys', '-t', pane_id, '-l', '--', '/exit']);
+            await runTmux(['send-keys', '-t', pane_id, 'Enter']);
+          }
+          return false;
+        }
         await settleAgyLogin(session, signed_in.email);
         return true;
       }
@@ -2175,6 +2198,7 @@ export function createAccountLoginManager(options = {}) {
       if (!session.logout_sent) {
         if (
           session.mode === 'add' &&
+          !session.agy_isolated &&
           !(await mayLogOutForAdd(session, signed_in.email))
         ) {
           return !stillRunning(session);
@@ -2300,7 +2324,7 @@ export function createAccountLoginManager(options = {}) {
       return;
     }
     const header = session.code_sent ? agySignedInOf(screen) : null;
-    if (header) {
+    if (header && !session.agy_isolated) {
       await settleAgyLogin(session, header.email);
       return;
     }
@@ -2314,6 +2338,46 @@ export function createAccountLoginManager(options = {}) {
     const busy =
       AGY_BUSY_RE.test(stripAnsi(screen)) ||
       (exit.code === 0 && Number(exit.stdout.trim()) === AGY_BUSY_STATUS);
+    if (session.agy_isolated) {
+      const target = session.agy_isolated;
+      const list = await agy
+        .list()
+        .catch(() => /** @type {const} */ ({ ok: false }));
+      const ready =
+        exit.code === 0 &&
+        exit.stdout.trim() === '0' &&
+        list.ok &&
+        list.slots.some(
+          (slot) =>
+            slot.name === target.slot &&
+            slot.account?.toLowerCase() === target.email &&
+            slot.isolated === true
+        );
+      const error = stripAnsi(screen).match(/"error"\s*:\s*"([a-z_]+)"/)?.[1];
+      invalidateAgyUsageCache();
+      await stop(
+        session,
+        ready
+          ? {
+              state: 'done',
+              result: {
+                outcome: session.mode === 'add' ? 'added' : 'updated',
+                key: target.slot,
+                email: target.email,
+                number: session.number
+              },
+              logged_in_email: target.email
+            }
+          : {
+              state: 'failed',
+              error:
+                busy || error === 'busy'
+                  ? 'busy'
+                  : (error ?? 'login_incomplete')
+            }
+      );
+      return;
+    }
     await stop(session, {
       state: 'failed',
       error: busy ? 'busy' : 'login_incomplete'
@@ -2405,9 +2469,15 @@ export function createAccountLoginManager(options = {}) {
    * @param {LoginSession} session
    * @param {string|null} expected_key
    * @param {boolean} active_row
+   * @param {boolean} [isolated]
    * @returns {Promise<LoginEnd|null>}
    */
-  async function prepareAgyRelogin(session, expected_key, active_row) {
+  async function prepareAgyRelogin(
+    session,
+    expected_key,
+    active_row,
+    isolated = false
+  ) {
     /** @type {AgyAuthListWithCheckpoint} */
     let list;
     try {
@@ -2417,7 +2487,7 @@ export function createAccountLoginManager(options = {}) {
     }
     if (!list.ok) {
       // A saved slot may also be named `active`; only the active row can fall back.
-      return active_row
+      return active_row && !isolated
         ? null
         : { state: 'failed', error: 'account_list_unavailable' };
     }
@@ -2429,6 +2499,7 @@ export function createAccountLoginManager(options = {}) {
         (slot) => slot.active || slot.name === list.active
       );
       if (
+        !isolated &&
         number === list.slots.length + 1 &&
         !has_active &&
         (expected_key === null || expected_key === 'active')
@@ -2439,6 +2510,14 @@ export function createAccountLoginManager(options = {}) {
     }
     if (expected_key !== null && expected_key !== target.name) {
       return { state: 'failed', error: 'account_not_found' };
+    }
+    if (isolated) {
+      const email = agyEmail(target.account);
+      if (email === null) {
+        return { state: 'failed', error: 'account_not_found' };
+      }
+      session.agy_isolated = { slot: target.name, email };
+      return null;
     }
     if (target.active || target.name === list.active) {
       return null;
@@ -2672,6 +2751,8 @@ export function createAccountLoginManager(options = {}) {
       pane_id: null,
       agy_held: false,
       agy_relogin: null,
+      agy_isolated: null,
+      agy_exit_sent: false,
       trust_enters: 0,
       method_ups: 0,
       method_entered: false,
@@ -2748,7 +2829,15 @@ export function createAccountLoginManager(options = {}) {
     if (running) {
       return { ok: false, error: 'login_in_flight', login_id: running.id };
     }
-    if (provider === 'agy') {
+    const isolated = provider === 'agy' && (await agy.isolation?.()) === true;
+    const email = agyEmail(body.email);
+    if (isolated && mode === 'add' && email === null) {
+      return { ok: false, error: 'invalid_email' };
+    }
+    const machine_relogin =
+      mode === 'relogin' && body.key === 'active' && body.active === true;
+    const machine_login = provider === 'agy' && (!isolated || machine_relogin);
+    if (machine_login) {
       // The credential-change flag is the agy reservation: a second start
       // answers busy, and nothing opens before it is held.
       const refused = await enterAgyChange(mode);
@@ -2756,9 +2845,15 @@ export function createAccountLoginManager(options = {}) {
         return { ok: false, error: refused };
       }
     }
-    // Reserved before the first await, so two starts cannot both pass.
+    const concurrent = in_progress.get(provider);
+    if (concurrent) {
+      if (machine_login) {
+        agy.end();
+      }
+      return { ok: false, error: 'login_in_flight', login_id: concurrent.id };
+    }
     const session = newSession({ provider, mode, number, steps });
-    session.agy_held = provider === 'agy';
+    session.agy_held = machine_login;
     sessions.set(session.id, session);
     in_progress.set(provider, session);
 
@@ -2767,7 +2862,8 @@ export function createAccountLoginManager(options = {}) {
       const failure = await prepareAgyRelogin(
         session,
         nonEmptyString(body.key),
-        body.active === true
+        body.active === true,
+        !machine_login
       );
       session.finishing = false;
       if (failure) {
@@ -2778,6 +2874,14 @@ export function createAccountLoginManager(options = {}) {
           ...(failure.message ? { message: failure.message } : {})
         };
       }
+    }
+    if (isolated && mode === 'add' && email !== null) {
+      const slots = await agy.slots().catch(() => null);
+      if (slots === null) {
+        discard(session);
+        return { ok: false, error: 'account_list_unavailable' };
+      }
+      session.agy_isolated = { slot: agySlotNameFor(email, slots), email };
     }
     if (mode === 'relogin' && provider !== 'agy') {
       /** @type {AccountListRead} */

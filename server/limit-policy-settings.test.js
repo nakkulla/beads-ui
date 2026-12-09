@@ -5,8 +5,17 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
-  createLimitPolicySettingsStore
+  createLimitPolicySettingsStore,
+  providerLimitPolicyPatchError
 } from './limit-policy-settings.js';
+
+test('rejects a slot name in an agy repository policy', () => {
+  const patch = { accounts: ['spare'] };
+
+  const error = providerLimitPolicyPatchError(patch, 'agy');
+
+  expect(error).toBe('agy accounts must be email addresses');
+});
 
 /** @type {string} */
 let tmp_dir;
