@@ -85,7 +85,7 @@ const HOOKS = path.join(DOTFILES_ROOT, 'src/shared/hooks');
 const WORKER_VERIFIER = path.resolve(
   'server/worker/verify-authoring-placement.py'
 );
-const VERIFY_PLAN = String.raw`
+const PLACEMENT_FIXTURE = String.raw`
 import hashlib
 import json
 from pathlib import Path
@@ -112,10 +112,39 @@ with TemporaryDirectory() as root:
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "reviewed")
     artifact = git("rev-parse", "HEAD")
     git("update-ref", "refs/remotes/origin/main", artifact)
-    spec_review = "opus@" + artifact
-    plan_review = "opus@" + hashlib.sha256(plan.read_bytes()).hexdigest()[:12]
     opening = dict(version="authoring-v1", session="open-1", root=root, target="UI-first",
                    source="other-origin", kind="prerequisite", origin="automatic")
+`;
+
+const VERIFY_SELF_SPEC =
+  PLACEMENT_FIXTURE +
+  String.raw`
+    spec_review = "self@" + artifact
+    decision = dict(version="authoring-v1", route="spec_backed")
+    metadata = dict(route="spec_backed", spec_review=spec_review,
+                    authoring_decision_v1=json.dumps(decision))
+    bead = dict(id="UI-first", spec_id="spec.md", metadata=metadata)
+    proof = dict(version="authoring-v1", session="open-1", target="UI-first", artifact=artifact,
+                 decision_sha256=hashlib.sha256(metadata["authoring_decision_v1"].encode()).hexdigest())
+    base = artifact
+    if sys.argv[3] == "changed":
+        spec.write_text("unreviewed spec")
+        git("add", "spec.md")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "changed")
+        base = git("rev-parse", "HEAD")
+
+    with patch.object(worker_placement, "placement_bead", return_value=bead), \
+         patch.object(worker_placement, "authoring_v1_placement", return_value=proof):
+        result = verify(dict(root=root, opening=opening, members=["UI-first"], placed=[],
+                             continuing=False, base=base))
+    print(json.dumps(result == proof if result is not None else None))
+`;
+
+const VERIFY_PLAN =
+  PLACEMENT_FIXTURE +
+  String.raw`
+    spec_review = "opus@" + artifact
+    plan_review = "opus@" + hashlib.sha256(plan.read_bytes()).hexdigest()[:12]
     decision = dict(version="authoring-v1", session="open-1", root=root, target="UI-first",
                     source="other-origin", route="full_plan", artifact=artifact,
                     review=dict(spec_review=spec_review, plan_review=plan_review),
@@ -153,20 +182,41 @@ with TemporaryDirectory() as root:
         print(json.dumps(result))
 `;
 
-describeCrossRuntime('authoring placement contract parity', () => {
-  test('checks the ordered plan and reviewed bytes again when a member resumes', () => {
-    const run = spawnSync(
-      /** @type {string} */ (PYTHON),
-      ['-B', '-c', VERIFY_PLAN, HOOKS, WORKER_VERIFIER],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_CONFIG_SYSTEM: '/dev/null'
-        }
+/**
+ * @param {string} script
+ * @param {...string} args
+ */
+function runVerifier(script, ...args) {
+  return spawnSync(
+    /** @type {string} */ (PYTHON),
+    ['-B', '-c', script, HOOKS, WORKER_VERIFIER, ...args],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null'
       }
-    );
+    }
+  );
+}
+
+describeCrossRuntime('authoring placement contract parity', () => {
+  test.each([
+    ['returns the proof for', 'reviewed', true],
+    ['rejects the proof for', 'changed', null]
+  ])(
+    '%s %s spec bytes with an accepted self review',
+    (behavior, bytes, expected) => {
+      const run = runVerifier(VERIFY_SELF_SPEC, bytes);
+
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(run.stdout)).toBe(expected);
+    }
+  );
+
+  test('checks the ordered plan and reviewed bytes again when a member resumes', () => {
+    const run = runVerifier(VERIFY_PLAN);
 
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({
