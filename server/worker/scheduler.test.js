@@ -39464,6 +39464,111 @@ describe('스케줄러 레인 상속 (UI-blx2 §3.5)', () => {
   });
 });
 
+describe('scheduler delayed dispatch retries (UI-9o1j)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test('waits behind a PR in the same lane without a badge or a retry', async () => {
+    const env = setup({ config: { B: {} } });
+    seedLanes(env.store, { s1: ['B'] });
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: { attempt_id: 'a1', bead_id: 'A', serial_lane_id: 's1' }
+    });
+    env.store.moveToPrWait(WS, {
+      bead_id: 'A',
+      attempt_id: 'a1',
+      patch: { status: 'done' }
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.B).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('waits for a locally managed slot without a badge or a retry', async () => {
+    const env = setup({ config: { A: {}, B: {}, C: {} }, slots: 1 });
+    seedLanes(env.store, { parallel: ['A', 'B'], s1: ['C'] });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['A']);
+    expect(env.store.snapshot(WS).admission.B).toBeUndefined();
+    expect(env.store.snapshot(WS).admission.C).toBeUndefined();
+
+    env.store.setSlots(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      slots: 3
+    });
+    await vi.advanceTimersByTimeAsync(QUEUE_GRACE_MS);
+
+    expect(env.runner.spawnOrder).toEqual(['A']);
+  });
+
+  test.each([
+    'serial_lane_occupied',
+    'late_lane_occupation',
+    'launch_recheck',
+    'slots_full'
+  ])('retries a silently skipped serial head after %s', async (condition) => {
+    const env = setup({
+      config: { A: {}, B: {} },
+      slots: 1,
+      probePid: () => ({ alive: condition === 'slots_full', started_at: 1 })
+    });
+    seedLanes(env.store, { s1: ['B'] });
+    const holdLane = () => {
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'a1',
+          bead_id: 'A',
+          status: 'running',
+          pid: 1,
+          started_at: 1,
+          serial_lane_id: condition === 'slots_full' ? null : 's1'
+        }
+      });
+    };
+    if (condition === 'serial_lane_occupied' || condition === 'slots_full') {
+      holdLane();
+    } else {
+      const snapshotBead = env.bd.snapshotBead.bind(env.bd);
+      const readBead = vi.spyOn(env.bd, 'snapshotBead');
+      if (condition === 'launch_recheck') {
+        readBead.mockImplementationOnce(snapshotBead);
+      }
+      readBead.mockImplementationOnce(async (bead_id) => {
+        holdLane();
+        return snapshotBead(bead_id);
+      });
+    }
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.B?.reason).toBe(
+      condition === 'slots_full' ? 'slots_full' : 'serial_lane_occupied'
+    );
+    expect(env.scheduler.isRunning('B')).toBe(false);
+
+    env.store.moveToDone(WS, {
+      bead_id: 'A',
+      attempt_id: 'a1',
+      patch: { status: 'done' }
+    });
+    await vi.advanceTimersByTimeAsync(QUEUE_GRACE_MS);
+
+    expect(env.scheduler.isRunning('B')).toBe(true);
+    expect(env.store.snapshot(WS).admission.B).toBeUndefined();
+  });
+});
+
 describe('스케줄러 blocked 직렬 head 레인 대기 (UI-04vo seam D)', () => {
   test('waits on a blocked serial head with a visible reason while other lanes progress', async () => {
     const env = setup({

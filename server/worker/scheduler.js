@@ -240,6 +240,7 @@ import {
   MIN_SLOTS,
   TERMINAL_ATTEMPT_STATUSES as STORE_TERMINAL_ATTEMPT_STATUSES,
   activeLaneLineages,
+  attemptHoldsSerialLane,
   beadHoldsHandoffReservation,
   hasFailureResumeLaunchEvidence,
   heldSerialLaneOf,
@@ -452,6 +453,12 @@ const LEGACY_INTERACTIVE_UNREADABLE_MESSAGE =
  * 이 상수는 그 기본값과 같다. 판정은 `queueGraceMs()`로 읽는다.
  */
 export const QUEUE_GRACE_MS = 20_000;
+const DISPATCH_DEFERRAL_REASONS = new Set([
+  'slots_full',
+  'serial_lane_occupied',
+  'serial_lane_not_head',
+  'bead_running'
+]);
 export const LIVE_PREEMPT_POLL_MS = 60_000;
 
 /**
@@ -2495,6 +2502,8 @@ export function createScheduler(deps) {
    * @type {Map<string, number>}
    */
   const grace_refused = new Map();
+  /** @type {number|null} */
+  let dispatch_retry_at = null;
   /**
    * Live wake-ups for beads refused because the dispatch-time base fetch
    * failed, keyed by bead. A fetch failure is often transient (network, auth
@@ -4701,6 +4710,59 @@ export function createScheduler(deps) {
       ...(gate ? { gate } : {})
     });
     if (result && result.ok) {
+      notifyChanged(workspace);
+    }
+  }
+
+  /**
+   * Keep a more specific admission decision, such as a provider hold, when
+   * this pass could only check capacity or reserve a lane.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {string} reason
+   */
+  function deferDispatch(workspace, bead_id, reason) {
+    const q = deps.store.snapshot(workspace);
+    if (!waitingEntryOf(q, bead_id)) {
+      return;
+    }
+    const prior_reason = q.admission?.[bead_id]?.reason;
+    if (
+      prior_reason === undefined ||
+      DISPATCH_DEFERRAL_REASONS.has(prior_reason)
+    ) {
+      recordSkipReason(workspace, bead_id, reason);
+      if (reason !== prior_reason) {
+        console.info(
+          '[worker:scheduler] dispatch pass skipped %s in %s: %s',
+          bead_id,
+          workspace,
+          reason
+        );
+      }
+    } else {
+      log('dispatch pass skipped %s in %s: %s', bead_id, workspace, reason);
+    }
+    if (DISPATCH_DEFERRAL_REASONS.has(reason)) {
+      dispatch_retry_at ??= now() + QUEUE_GRACE_MS;
+    }
+  }
+
+  /**
+   * Once a wait has an owner that will wake the queue, drop its temporary badge.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {string} reason
+   */
+  function logExpectedDispatchWait(workspace, bead_id, reason) {
+    log('dispatch pass skipped %s in %s: %s', bead_id, workspace, reason);
+    const { admission } = deps.store.snapshot(workspace);
+    if (
+      admission[bead_id]?.reason === reason &&
+      deps.store.clearAdmission(workspace, bead_id).ok
+    ) {
       notifyChanged(workspace);
     }
   }
@@ -31694,8 +31756,7 @@ export function createScheduler(deps) {
         );
       } finally {
         draining = null;
-        // 유예로 넘어간 항목이 남았으면 그 만료 하나에 깨우기를 건다 (§3.3).
-        // 실패로 끝난 pass 뒤에도 걸어야 유예 항목이 잊히지 않는다.
+        // Grace and dispatch deferrals share one wake-up after the drain.
         armGraceTimer(workspace);
       }
     })();
@@ -31875,11 +31936,24 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Arm the wake-up for the EARLIEST grace end of this workspace (§3.3), shaped
-   * exactly like {@link armRetryTimer}: one `setTimeout` on one expiry,
-   * idempotent re-arming, `unref`ed, and re-armed from the durable `added_at`
-   * after a restart. No new polling cadence is added, so ADR 0034's
-   * "event-driven return trigger" holds.
+   * A launch recheck can fence a deferred bead for the rest of its drain.
+   * Reopen only those temporary refusals when the delayed wake-up fires.
+   *
+   * @param {string} workspace
+   */
+  async function retryDeferredDispatch(workspace) {
+    const { admission } = deps.store.snapshot(workspace);
+    for (const bead_id of dispatch_refused) {
+      const reason = admission[bead_id]?.reason;
+      if (reason && DISPATCH_DEFERRAL_REASONS.has(reason)) {
+        dispatch_refused.delete(bead_id);
+      }
+    }
+    await tickPass(workspace);
+  }
+
+  /**
+   * Use one wake-up for the next queue grace end or dispatch deferral.
    *
    * @param {string} workspace
    */
@@ -31895,15 +31969,26 @@ export function createScheduler(deps) {
       return;
     }
     const at = now();
-    const earliest = earliestGraceEnd(workspace, q, at);
-    if (earliest === null) {
+    const grace_end = earliestGraceEnd(workspace, q, at);
+    const earliest = Math.min(
+      grace_end ?? Infinity,
+      dispatch_retry_at ?? Infinity
+    );
+    if (!Number.isFinite(earliest)) {
       return;
     }
     const timer = setTimeout(
       () => {
         grace_timers.delete(workspace);
-        tick(workspace).catch((err) => {
-          log('grace dispatch failed for %s: %o', workspace, err);
+        if (dispatch_retry_at !== null && dispatch_retry_at <= earliest) {
+          dispatch_retry_at = null;
+        }
+        const pass =
+          grace_end === earliest
+            ? tick(workspace)
+            : retryDeferredDispatch(workspace);
+        pass.catch((err) => {
+          log('delayed dispatch failed for %s: %o', workspace, err);
         });
       },
       Math.max(0, earliest - at)
@@ -32601,10 +32686,9 @@ export function createScheduler(deps) {
    * next entry rather than stopping the scan. That skip-don't-stop rule is the
    * anti-starvation guarantee: one inadmissible head can never hold the queue.
    *
-   * The three skips that reflect the BEAD's own state (snapshot failure,
-   * not-ready, admission refusal) record a reason the UI renders as a badge.
-   * The other three are already visible as a running tile, a just-recorded
-   * refusal, and a user-paused attempt.
+   * Queue-wide capacity or launch deferrals are visible and get a delayed
+   * retry. Live or paused attempts and existing refusals already have their
+   * own queue state, so a pass only logs when it skips them.
    *
    * @param {string} workspace
    * @param {Set<string>|null} targets
@@ -32693,7 +32777,8 @@ export function createScheduler(deps) {
     // identically and cannot drift apart. The union is keyed by BEAD, matching
     // what the cap limits, so a bead in both sets is never counted twice.
     const occupied = occupiedBeadIds(q);
-    let free = slotsOf(q) - occupied.size;
+    const slots = slotsOf(q);
+    let free = slots - occupied.size;
     const closing_windows = new Set(
       Object.values(q.attempts)
         .filter(
@@ -32703,9 +32788,30 @@ export function createScheduler(deps) {
         )
         .map((attempt) => attempt.bead_id)
     );
+    const waiting_on_untracked_slot =
+      free <= 0 &&
+      [...occupied].filter(
+        (bead_id) => claimed.has(bead_id) || closing_windows.has(bead_id)
+      ).length < slots;
     // Parallel entries keep their ordinary order. An unoccupied serial lane
     // contributes only its head; any head refusal stops that lane for the pass.
     const lane_occupancy = activeLaneLineages(q);
+    const lane_facts = laneHoldFacts(q);
+    const residual_occupancy = activeLaneLineages({
+      attempts: Object.fromEntries(
+        Object.entries(q.attempts).filter(
+          ([id, attempt]) =>
+            attempt.status === 'running' &&
+            attempt.serial_lane_id !== null &&
+            isSchedulerOwned(attempt) &&
+            !running.has(id) &&
+            !settling.has(id) &&
+            !claimed.has(attempt.bead_id) &&
+            attemptHoldsSerialLane(attempt, lane_facts) &&
+            isDeadAttempt(attempt)
+        )
+      )
+    });
     /** @type {Array<{ bead_id: string, serial_lane_id: string|null, grace_left: number, explicit_target: boolean }>} */
     const candidates = q.queue
       .filter(
@@ -32719,18 +32825,25 @@ export function createScheduler(deps) {
         explicit_target: isStartNowEntry(workspace, entry, at)
       }));
     for (const lane of q.serial_lanes || []) {
-      if (lane.entries.length === 0) {
+      const entry = lane.entries[0];
+      if (!entry || (targets !== null && !targets.has(entry.bead_id))) {
         continue;
       }
       if (explicit_only && !explicit_serial.has(lane.id)) {
         continue;
       }
-      if (
-        laneOccupiedByOther(lane_occupancy, lane.id, lane.entries[0].bead_id)
-      ) {
+      if (laneOccupiedByOther(lane_occupancy, lane.id, entry.bead_id)) {
+        if (laneOccupiedByOther(residual_occupancy, lane.id, entry.bead_id)) {
+          deferDispatch(workspace, entry.bead_id, 'serial_lane_occupied');
+        } else {
+          logExpectedDispatchWait(
+            workspace,
+            entry.bead_id,
+            'serial_lane_occupied'
+          );
+        }
         continue;
       }
-      const entry = lane.entries[0];
       candidates.push({
         bead_id: entry.bead_id,
         serial_lane_id: lane.id,
@@ -32745,9 +32858,6 @@ export function createScheduler(deps) {
       }
       if (closing_windows.has(entry.bead_id)) {
         recordSkipReason(workspace, entry.bead_id, PRIOR_WINDOW_ACTIVE);
-        continue;
-      }
-      if (free <= 0) {
         continue;
       }
       const lane_id = entry.serial_lane_id;
@@ -32766,12 +32876,36 @@ export function createScheduler(deps) {
         stopSerialLane();
         continue;
       }
+      const refused = dispatch_refused.has(entry.bead_id);
       if (
         claimed.has(entry.bead_id) ||
-        dispatch_refused.has(entry.bead_id) ||
+        refused ||
         paused_beads.has(entry.bead_id) ||
         active_beads.has(entry.bead_id)
       ) {
+        const reason = refused
+          ? (q.admission?.[entry.bead_id]?.reason ?? 'dispatch_refused')
+          : paused_beads.has(entry.bead_id)
+            ? 'bead_paused'
+            : 'bead_running';
+        log(
+          'dispatch pass skipped %s in %s: %s',
+          entry.bead_id,
+          workspace,
+          reason
+        );
+        if (refused && DISPATCH_DEFERRAL_REASONS.has(reason)) {
+          dispatch_retry_at ??= now() + QUEUE_GRACE_MS;
+        }
+        stopSerialLane();
+        continue;
+      }
+      if (free <= 0) {
+        if (lane_id !== null && waiting_on_untracked_slot) {
+          deferDispatch(workspace, entry.bead_id, 'slots_full');
+        } else {
+          logExpectedDispatchWait(workspace, entry.bead_id, 'slots_full');
+        }
         stopSerialLane();
         continue;
       }
@@ -32879,6 +33013,7 @@ export function createScheduler(deps) {
         serial_lane_id: waitingLaneOf(live_snapshot, d.bead_id)
       });
       if (!reservation.ok) {
+        deferDispatch(workspace, d.bead_id, reservation.reason);
         continue;
       }
       claimed.add(d.bead_id);
