@@ -183,6 +183,16 @@
       "new_toggle": "forbidden",
       "new_deployment_job": "forbidden",
       "inject_readiness_into_existing_session": "forbidden"
+    },
+    "leaf_limit_question": {
+      "readiness_env": "BDUI_LEAF_LIMIT_QUESTION",
+      "readiness_value": "1",
+      "tag_line": "한도 질문 태그: leaf_limit · <bead_id> · q=<8자리 소문자 16진수> · launch=<launch_id>",
+      "tag_prefix": "한도 질문 태그: leaf_limit · ",
+      "resume_line": "한도 회복 재개: leaf_limit · <bead_id> · q=<같은 값> · launch=<같은 값>",
+      "resume_prefix": "한도 회복 재개: leaf_limit · ",
+      "q_regex": "^[0-9a-f]{8}$",
+      "wait_option": "기다리기"
     }
   }
 }
