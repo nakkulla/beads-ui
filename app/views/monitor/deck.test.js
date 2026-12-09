@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { createMonitorPipelineStore } from '../../data/monitor-pipeline-store.js';
 import {
   createRepoDeck,
   resolveScheduleTimes,
@@ -643,6 +644,83 @@ describe('createRepoDeck bulk toggles (UI-h67m3)', () => {
 });
 
 describe('createRepoDeck switches (§4.2·§12)', () => {
+  test('resumes only the restart-paused workspace with one automation request', async () => {
+    const { mount, deck, calls } = setup({
+      rows: [
+        state({ auto_advance_pause_reason: 'restart' }),
+        state({ root_dir: WS_B, name: 'repo-b' })
+      ],
+      transport: async () => ({
+        applied: true,
+        queue: { revision: 2, auto_advance: true }
+      })
+    });
+    deck.render();
+    expect(
+      mount.querySelector('.worker-restart-paused')?.textContent
+    ).toContain('재시작 후 자동 진행이 멈췄습니다');
+
+    click(mount, '[data-act="auto"]');
+    await settle();
+
+    expect(calls).toEqual([
+      [
+        'worker-automation-toggle',
+        { root_dir: WS_A, on: true, expected_revision: 1 }
+      ]
+    ]);
+    expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+  });
+
+  test.each([
+    ['old OFF', {}],
+    ['plain OFF', { auto_advance_pause_reason: null }],
+    ['failed OFF', { auto_advance_pause_reason: null, counts: { failed: 1 } }],
+    ['ON', { auto_advance: true, auto_advance_pause_reason: 'restart' }]
+  ])(
+    'renders %s without a restart notice and follows pipeline patches',
+    (_label, fields) => {
+      const pipeline = createMonitorPipelineStore();
+      pipeline.set([], [state(fields)]);
+      const { mount, deck, setRows } = setup({
+        rows: pipeline.getWorkspacesState()
+      });
+      deck.render();
+      expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+
+      pipeline.applyPatch({
+        seq: 2,
+        set: {
+          [`state/${WS_A}`]: state({
+            revision: 2,
+            auto_advance_pause_reason: 'restart'
+          })
+        },
+        unset: []
+      });
+      setRows(pipeline.getWorkspacesState());
+      deck.render();
+      const pending = mount.querySelector(
+        '.worker-restart-paused'
+      )?.textContent;
+      pipeline.applyPatch({
+        seq: 3,
+        set: {
+          [`state/${WS_A}`]: state({
+            revision: 3,
+            auto_advance_pause_reason: null
+          })
+        },
+        unset: []
+      });
+      setRows(pipeline.getWorkspacesState());
+      deck.render();
+
+      expect(pending).toContain('재시작 후 자동 진행이 멈췄습니다');
+      expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+    }
+  );
+
   /** @returns {ReturnType<typeof setup>} */
   function withActiveRepo(extra = {}) {
     return setup({

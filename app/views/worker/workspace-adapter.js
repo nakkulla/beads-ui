@@ -64,6 +64,7 @@ const DEFERRED_KEY = 'tab:worker:deferred';
 const EMPTY_QUEUE_SNAPSHOT = {
   revision: 0,
   auto_advance: false,
+  auto_advance_pause_reason: null,
   auto_merge: false,
   slots: MIN_SLOTS,
   queue: [],
@@ -835,6 +836,7 @@ export function createWorkspaceAdapter(options = {}) {
             root_dir,
             revision: q.revision,
             auto_advance: q.auto_advance,
+            auto_advance_pause_reason: q.auto_advance_pause_reason,
             auto_merge: q.auto_merge,
             // 워크스페이스 선언이 있으면 그것이 cap이고, 없으면 스냅샷 값이다.
             slots:

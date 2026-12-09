@@ -190,13 +190,16 @@ attempt bodies are read through the bead detail channel. Omitting `format` keeps
 the original snapshot and patch format.
 
 Every visible workspace has a `workspaces_state` row:
-`{ root_dir, name, issue_prefix: string|null, auto_advance, auto_merge, slots, revision, runner_catalog }`
+`{ root_dir, name, issue_prefix: string|null, auto_advance, auto_advance_pause_reason, auto_merge, slots, revision, runner_catalog }`
 plus, since UI-eey2 §9.4, the repo-panel control fields:
 `{ serial_lane_count, orchestration_model, orchestration_effort, orchestration_speed, quick_fix_orchestration_model, quick_fix_orchestration_effort, quick_fix_orchestration_speed, execution_defaults, session_defaults, session_defaults_warnings, counts, provider_limit_policy }`
 and, since UI-e1ta §8, the observation fields
 `{ session_defaults_state, workspace_accounts?, applied_exec_preset, applied_quick_fix_preset }`.
 `issue_prefix` comes from that workspace's bd config cache; missing, malformed,
-or temporarily unreadable config is `null`.
+or temporarily unreadable config is `null`. `auto_advance_pause_reason` is
+`'restart'` while automatic dispatch is paused after a restart and awaits
+restoration. Other rows carry `null`. Older servers may omit the field. Clients
+show the restart notice only for `'restart'` while `auto_advance` is OFF.
 
 A `workspaces[]` entry exists only for a repository that still has something to
 show: a non-empty `queue`, `pr_wait`, `done`, `runnable`, `session_active`,
@@ -476,10 +479,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   the workspace this snapshot describes (envelope addressing, not part of
   `queue`), so a client that already repointed to another workspace can drop a
   snapshot from a subscription the server has not torn down yet; the rest is the
-  full queue (`revision`, `auto_advance`, `slots`, `serial_lanes[]`,
-  `serial_lane_count`, `queue[]`, `pr_wait[]`, `done[]`, `attempts`,
-  `admission`, `cleanup_failed`, `exec_defaults`, `interactive_sessions`) — an
-  `admission` record is `{ reason, at, stale?, blockers? }`, where `blockers` is
+  full queue (`revision`, `auto_advance`, `auto_advance_pause_reason?`, `slots`,
+  `serial_lanes[]`, `serial_lane_count`, `queue[]`, `pr_wait[]`, `done[]`,
+  `attempts`, `admission`, `cleanup_failed`, `exec_defaults`,
+  `interactive_sessions`). `auto_advance_pause_reason` carries `'restart'` while
+  the restart notice applies and is omitted otherwise or by older servers. A
+  keyed patch unsets the field when the notice clears. An `admission` record is
+  `{ reason, at, stale?, blockers? }`, where `blockers` is
   `Array<{ id, rig: string|null, status }>` carried ONLY by the
   `prerequisite_unmet` reason: the unmet `blocks` prerequisites the scheduler
   proved, same-rig (`rig: null`) and foreign alike (UI-d3i1 §5.1). A malformed

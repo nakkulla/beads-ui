@@ -4,7 +4,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createUnhandledFailurePredicate } from './attempt-failure.js';
 
 const RESTART_MARKER_NAME = '.repo-ops-deploy.restart.json';
 
@@ -256,29 +255,9 @@ export function createAutoAdvanceRestoreController(deps) {
       let restored = false;
       try {
         release = await registration.locks.repoOperationLock(registration.repo);
-        const queue = registration.store.snapshot(registration.workspace);
-        const isUnhandledFailure = createUnhandledFailurePredicate(queue);
-        const has_unhandled_failure = Object.values(queue.attempts || {}).some(
-          (attempt) =>
-            (attempt.status === 'failed' || attempt.status === 'orphaned') &&
-            isUnhandledFailure(attempt)
-        );
-        if (
-          !registration.store.autoAdvanceAtShutdown(registration.workspace) ||
-          queue.auto_advance !== false ||
-          has_unhandled_failure
-        ) {
-          continue;
-        }
-        const result = registration.store.setAutoAdvance(
-          registration.workspace,
-          true
-        );
-        if (!result.ok) {
-          continue;
-        }
-        restored = true;
-        registration.store.consumeAutoAdvanceAtShutdown(registration.workspace);
+        restored = registration.store.restoreAutoAdvanceAfterRestart(
+          registration.workspace
+        ).ok;
       } catch {
         // Per-workspace judgment failure leaves its current OFF state unchanged.
       } finally {

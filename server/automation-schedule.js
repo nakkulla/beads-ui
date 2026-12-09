@@ -38,16 +38,12 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * conflict), then a queue-changed event so subscribers see the switch move,
  * and on turn-on one dispatch tick.
  *
- * A turn-off also drops the pre-restart `auto_advance` memory: right after a
- * restart every queue loads OFF and the self-deploy restore may switch it back
- * on later, which would quietly undo a turn-off that found the repo already
- * off.
+ * A turn-off also cancels durable restart intent when the queue is already OFF.
  *
  * @param {{
  *   queueStore: () => {
- *     snapshot: (workspace: string) => { revision: number, auto_advance: boolean },
- *     toggleAutoAdvance: (workspace: string, input: { expected_revision: number, on: boolean }) => { ok: boolean, conflict: boolean },
- *     consumeAutoAdvanceAtShutdown: (workspace: string) => boolean
+ *     snapshot: (workspace: string) => { revision: number, auto_advance: boolean, auto_advance_restart_pending?: true },
+ *     toggleAutoAdvance: (workspace: string, input: { expected_revision: number, on: boolean }) => { ok: boolean, conflict: boolean }
  *   },
  *   emitChanged: (workspace: string) => void,
  *   tick: (workspace: string) => unknown,
@@ -60,17 +56,22 @@ export function createQueueAutoAdvanceApplier(deps) {
   return (workspace, on) => {
     const store = deps.queueStore();
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const snapshot = store.snapshot(workspace);
-      if (snapshot.auto_advance === on) {
-        if (!on) {
-          store.consumeAutoAdvanceAtShutdown(workspace);
+      let result;
+      try {
+        const snapshot = store.snapshot(workspace);
+        if (
+          snapshot.auto_advance === on &&
+          (on || snapshot.auto_advance_restart_pending !== true)
+        ) {
+          return 'unchanged';
         }
-        return 'unchanged';
+        result = store.toggleAutoAdvance(workspace, {
+          expected_revision: snapshot.revision,
+          on
+        });
+      } catch {
+        return 'failed';
       }
-      const result = store.toggleAutoAdvance(workspace, {
-        expected_revision: snapshot.revision,
-        on
-      });
       if (result.ok) {
         deps.emitChanged(workspace);
         if (on) {

@@ -1,9 +1,14 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../test/remove-temp-dir.js';
 import { createAutomationScheduleStore } from './automation-schedule-store.js';
 import {
   createAutomationSchedule,
   createQueueAutoAdvanceApplier
 } from './automation-schedule.js';
+import { createQueueStore } from './worker/queue-store.js';
 
 const HOUR = 60 * 60 * 1000;
 
@@ -289,8 +294,7 @@ describe('queue auto_advance applier (UI-c4ic3)', () => {
           revision += 1;
           return { ok: true, conflict: false };
         }
-      ),
-      consumeAutoAdvanceAtShutdown: vi.fn(() => true)
+      )
     };
   }
 
@@ -331,7 +335,7 @@ describe('queue auto_advance applier (UI-c4ic3)', () => {
     expect(queue.toggleAutoAdvance).toHaveBeenCalledTimes(2);
   });
 
-  test('drops the restart memory when a turn-off finds the repo already off', () => {
+  test('leaves an already-off queue without restart intent unchanged', () => {
     const queue = fakeQueue({ auto_advance: false });
     const emitChanged = vi.fn();
     const apply = createQueueAutoAdvanceApplier({
@@ -343,9 +347,67 @@ describe('queue auto_advance applier (UI-c4ic3)', () => {
     const outcome = apply('/tmp/repo-a', false);
 
     expect(outcome).toBe('unchanged');
-    expect(queue.consumeAutoAdvanceAtShutdown).toHaveBeenCalledWith(
-      '/tmp/repo-a'
-    );
+    expect(queue.toggleAutoAdvance).not.toHaveBeenCalled();
     expect(emitChanged).not.toHaveBeenCalled();
+  });
+
+  test('persists and announces scheduled cancellation for only the selected workspace', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-schedule-'));
+    const filePathFor = (/** @type {string} */ workspace) =>
+      path.join(dir, workspace + '.json');
+    try {
+      const initial = createQueueStore({ filePathFor });
+      initial.setAutoAdvance('a', true);
+      initial.setAutoAdvance('b', true);
+      const restarted = createQueueStore({ filePathFor });
+      const emitChanged = vi.fn();
+      const tick = vi.fn();
+      const apply = createQueueAutoAdvanceApplier({
+        queueStore: () => restarted,
+        emitChanged,
+        tick
+      });
+
+      const outcome = apply('a', false);
+
+      const cold = createQueueStore({ filePathFor });
+      expect(outcome).toBe('changed');
+      expect(cold.restoreAutoAdvanceAfterRestart('a').ok).toBe(false);
+      expect(cold.snapshot('b').auto_advance_restart_pending).toBe(true);
+      expect(emitChanged.mock.calls).toEqual([['a']]);
+      expect(tick).not.toHaveBeenCalled();
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test('reports a failed scheduled cancellation and announces a successful retry', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-schedule-'));
+    const file = path.join(dir, 'queue.json');
+    const filePathFor = () => file;
+    try {
+      createQueueStore({ filePathFor }).setAutoAdvance('a', true);
+      const restarted = createQueueStore({ filePathFor });
+      const emitChanged = vi.fn();
+      const apply = createQueueAutoAdvanceApplier({
+        queueStore: () => restarted,
+        emitChanged,
+        tick: vi.fn()
+      });
+      fs.mkdirSync(file + '.tmp');
+
+      const failed = apply('a', false);
+      fs.rmdirSync(file + '.tmp');
+      const retried = apply('a', false);
+
+      expect(failed).toBe('failed');
+      expect(retried).toBe('changed');
+      expect(emitChanged.mock.calls).toEqual([['a']]);
+      expect(
+        createQueueStore({ filePathFor }).snapshot('a')
+      ).not.toHaveProperty('auto_advance_restart_pending');
+    } finally {
+      removeTempDir(dir);
+    }
   });
 });

@@ -13,11 +13,10 @@
  * (temp file + rename) so a crash mid-write never leaves a partial file.
  *
  * Restart safety: `load()` forces `auto_advance = false` regardless of the
- * persisted value. It retains the raw value only in a process-local snapshot;
- * the self-deploy restore controller may consume that snapshot after proving
- * the restarting deploy reached terminal success. Crashes, manual restarts,
- * and unknown provenance stay OFF. The reset is in-memory; the corrected value
- * is flushed to disk on the next mutation.
+ * persisted value. A saved ON becomes a restart candidate that survives later
+ * queue writes. The self-deploy restore controller may turn it back on after
+ * proving the restarting deploy reached terminal success. Crashes, manual
+ * restarts, and unknown provenance stay OFF.
  *
  * @typedef {Object} QueueEntry
  * @property {string} bead_id - The bead placed in this lane.
@@ -781,8 +780,9 @@
  * Closed rows stay; nothing deletes them.
  * @property {number} revision - CAS counter; bumped on every mutation.
  * @property {boolean} auto_advance - Whether the scheduler may start sessions.
- * Cold load resets this OFF; only a verified terminal self-deploy may restore
- * the process-local pre-restart value.
+ * Cold load resets this OFF while retaining the saved ON as restart intent.
+ * @property {true} [auto_advance_restart_pending] - Durable pre-restart ON intent.
+ * @property {'restart'} [auto_advance_pause_reason] - Restart pause exposed to clients.
  * @property {SerialLane[]} serial_lanes - Fixed-slot exclusive waiting lanes
  * (`s1`..`s5`). Array order is display order; `entries` order is execution
  * order. Length always equals {@link Queue.serial_lane_count}.
@@ -3201,6 +3201,8 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'wait_notified',
   'revision',
   'auto_advance',
+  'auto_advance_restart_pending',
+  'auto_advance_pause_reason',
   'hold',
   'lineages',
   'hold_history',
@@ -4086,6 +4088,25 @@ function sameDecisionToken(left, right) {
  */
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+/** @param {Queue} queue */
+function hasUnhandledAutoAdvanceFailure(queue) {
+  const isUnhandledFailure = createUnhandledFailurePredicate(queue);
+  return Object.values(queue.attempts).some(
+    (attempt) =>
+      (attempt.status === 'failed' || attempt.status === 'orphaned') &&
+      isUnhandledFailure(attempt)
+  );
+}
+
+/** @param {Queue} queue */
+function canRestoreAutoAdvance(queue) {
+  return (
+    queue.auto_advance_restart_pending === true &&
+    queue.auto_advance !== true &&
+    !hasUnhandledAutoAdvanceFailure(queue)
+  );
 }
 
 /**
@@ -6745,6 +6766,9 @@ function normalizeQueue(raw) {
   if (!isRecord(raw)) {
     return q;
   }
+  if (raw.auto_advance_restart_pending === true) {
+    q.auto_advance_restart_pending = true;
+  }
   q.applied_exec_preset = normalizeAppliedExecPreset(raw.applied_exec_preset);
   q.applied_quick_fix_preset = normalizeAppliedExecPreset(
     raw.applied_quick_fix_preset
@@ -8352,8 +8376,6 @@ export function createQueueStore(options = {}) {
    * @type {Map<string, RetiredKindAttempt[]>}
    */
   const retired_kind_attempts = new Map();
-  /** @type {Map<string, boolean>} */
-  const auto_advance_at_shutdown = new Map();
   /**
    * Workspaces whose cold load could not read their queue file (anything but
    * a missing file). Their cached queue started empty, so for the rest of
@@ -8394,7 +8416,6 @@ export function createQueueStore(options = {}) {
       return cached;
     }
     let q = emptyQueue();
-    let persisted_auto_advance = false;
     /** @type {RepairLaneRetirement[]} */
     let retirements = [];
     /** @type {RetiredKindAttempt[]} */
@@ -8402,14 +8423,12 @@ export function createQueueStore(options = {}) {
     try {
       const raw = fs.readFileSync(filePathFor(workspace), 'utf8');
       const parsed = JSON.parse(raw);
-      persisted_auto_advance =
-        Boolean(parsed) &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed) &&
-        /** @type {any} */ (parsed).auto_advance === true;
       retirements = planRepairLaneRetirements(parsed);
       retired_kinds = planRetiredKindAttempts(parsed);
       q = normalizeQueue(parsed);
+      if (isRecord(parsed) && parsed.auto_advance === true) {
+        q.auto_advance_restart_pending = true;
+      }
       correctHubRetryHistory(workspace, q);
     } catch (error) {
       if (
@@ -8427,7 +8446,6 @@ export function createQueueStore(options = {}) {
     }
     repair_lane_retirements.set(key, retirements);
     retired_kind_attempts.set(key, retired_kinds);
-    auto_advance_at_shutdown.set(key, persisted_auto_advance);
     // Restart safety defaults OFF; only the verified self-deploy path may restore it.
     q.auto_advance = false;
     cache.set(key, deepFreeze(q));
@@ -8787,6 +8805,14 @@ export function createQueueStore(options = {}) {
       return prior.queue;
     }
     const out = { ...q, provider_hold: deepFreeze(holds) };
+    if (q.auto_advance_restart_pending === true) {
+      Object.defineProperty(out, 'auto_advance_restart_pending', {
+        enumerable: false
+      });
+    }
+    if (canRestoreAutoAdvance(q)) {
+      out.auto_advance_pause_reason = 'restart';
+    }
     // The repair journal carries launch and log context only the server reads.
     Object.defineProperty(out, 'verify_repairs', { enumerable: false });
     Object.defineProperty(out, 'attempt_failure_resumes', {
@@ -9256,6 +9282,9 @@ export function createQueueStore(options = {}) {
         )
       : [];
     next.revision = cur.revision + 1;
+    if (next.auto_advance === true) {
+      delete next.auto_advance_restart_pending;
+    }
     transferProcessedAttempts(workspace, next);
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
@@ -10438,22 +10467,19 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Read the process-local pre-restart auto-advance snapshot.
+     * Restore the pre-restart ON intent after deployment evidence is verified.
      *
      * @param {string} workspace
+     * @returns {QueueOpResult}
      */
-    autoAdvanceAtShutdown(workspace) {
-      ensureLoaded(workspace);
-      return auto_advance_at_shutdown.get(keyFor(workspace)) === true;
-    },
-
-    /**
-     * Consume the process-local pre-restart auto-advance snapshot.
-     *
-     * @param {string} workspace
-     */
-    consumeAutoAdvanceAtShutdown(workspace) {
-      return auto_advance_at_shutdown.delete(keyFor(workspace));
+    restoreAutoAdvanceAfterRestart(workspace) {
+      return applyUnconditional(workspace, (next) => {
+        if (!canRestoreAutoAdvance(next)) {
+          return false;
+        }
+        next.auto_advance = true;
+        return true;
+      });
     },
 
     /**
@@ -11187,14 +11213,13 @@ export function createQueueStore(options = {}) {
      */
     toggleAutoAdvance(workspace, input) {
       const { expected_revision, on } = input;
-      const result = applyMutation(workspace, expected_revision, (next) => {
+      return applyMutation(workspace, expected_revision, (next) => {
         next.auto_advance = !!on;
+        if (!on) {
+          delete next.auto_advance_restart_pending;
+        }
         return true;
       });
-      if (result.ok) {
-        auto_advance_at_shutdown.delete(keyFor(workspace));
-      }
-      return result;
     },
 
     /**
@@ -15658,16 +15683,10 @@ export function createQueueStore(options = {}) {
           return false;
         }
 
-        const isUnhandledFailure = createUnhandledFailurePredicate(next);
-        const has_unhandled_failure = Object.values(next.attempts).some(
-          (attempt) =>
-            (attempt.status === 'failed' || attempt.status === 'orphaned') &&
-            isUnhandledFailure(attempt)
-        );
         if (
           dismissed_halting &&
-          !has_unhandled_failure &&
-          next.auto_advance === false
+          next.auto_advance === false &&
+          !hasUnhandledAutoAdvanceFailure(next)
         ) {
           next.auto_advance = true;
         }

@@ -59,7 +59,7 @@ function markerBody(overrides = {}) {
 }
 
 /**
- * @param {{ persisted_auto_advance?: boolean, instance_id?: string }} [options]
+ * @param {{ persisted_auto_advance?: boolean, instance_id?: string, intermediate_save?: boolean }} [options]
  */
 function createHarness(options = {}) {
   const workspace = path.join(tmp_root, 'workspace');
@@ -79,6 +79,16 @@ function createHarness(options = {}) {
   } else {
     previous_store.toggleAutoAdvance(workspace, {
       expected_revision: previous_store.snapshot(workspace).revision,
+      on: true
+    });
+  }
+  if (options.intermediate_save) {
+    const intermediate = createQueueStore({
+      now,
+      filePathFor: () => file_path
+    });
+    intermediate.toggleAutoMerge(workspace, {
+      expected_revision: intermediate.snapshot(workspace).revision,
       on: true
     });
   }
@@ -138,6 +148,23 @@ describe('worker/auto-advance-restore session marker success', () => {
 
     await runPass(harness);
 
+    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
+    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
+    expect(harness.tick).toHaveBeenCalledTimes(1);
+  });
+
+  test('restores a second boot only after its own marker arrives', async () => {
+    const harness = createHarness({ intermediate_save: true });
+    placeMarker(markerBody({ instance_id: OTHER_INSTANCE_ID }));
+
+    await runPass(harness);
+    const waiting = harness.store.snapshot(harness.workspace);
+    placeMarker(markerBody());
+    await runPass(harness);
+    await runPass(harness);
+
+    expect(waiting.auto_advance).toBe(false);
+    expect(waiting.auto_advance_pause_reason).toBe('restart');
     expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
     expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
     expect(harness.tick).toHaveBeenCalledTimes(1);
