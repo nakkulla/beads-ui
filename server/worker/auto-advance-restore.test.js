@@ -488,6 +488,23 @@ describe('worker/auto-advance-restore judgment error guard', () => {
 });
 
 describe('worker/auto-advance-restore idempotence', () => {
+  test('keeps a manual pause after valid evidence has already restored the queue', async () => {
+    const harness = createHarness();
+    await runPass(harness, () =>
+      succeedDeploy(harness.store, harness.workspace)
+    );
+    harness.store.toggleAutoAdvance(harness.workspace, {
+      expected_revision: harness.store.snapshot(harness.workspace).revision,
+      on: false
+    });
+
+    await runPass(harness);
+
+    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
+    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
+    expect(harness.tick).toHaveBeenCalledTimes(1);
+  });
+
   test('consumes one restore without repeating handoff', async () => {
     const harness = createHarness();
 
@@ -498,7 +515,9 @@ describe('worker/auto-advance-restore idempotence', () => {
 
     expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
     expect(harness.tick).toHaveBeenCalledTimes(1);
-    expect(harness.store.autoAdvanceAtShutdown(harness.workspace)).toBe(false);
+    expect(harness.store.snapshot(harness.workspace)).not.toHaveProperty(
+      'auto_advance_restart_pending'
+    );
   });
 });
 

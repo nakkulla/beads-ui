@@ -380,10 +380,11 @@ export function createRepoDeck(mount_element, options) {
 
   /**
    * @param {string} root_dir
+   * @param {Record<string, any>|null} [row]
    * @returns {any}
    */
-  function queueFor(root_dir) {
-    return mergeQueue(rowOf(root_dir), adopted.get(root_dir));
+  function queueFor(root_dir, row = rowOf(root_dir)) {
+    return mergeQueue(row, adopted.get(root_dir));
   }
 
   /**
@@ -417,7 +418,7 @@ export function createRepoDeck(mount_element, options) {
       expected_revision: queue.revision
     });
     if (isRecord(res?.queue)) {
-      adopted.set(root_dir, res.queue);
+      adoptSwitchQueue(root_dir, res.queue);
     }
     if (res && res.conflict) {
       const fresh =
@@ -430,10 +431,21 @@ export function createRepoDeck(mount_element, options) {
         expected_revision: fresh
       });
       if (isRecord(res?.queue)) {
-        adopted.set(root_dir, res.queue);
+        adoptSwitchQueue(root_dir, res.queue);
       }
     }
     return isRecord(res) && res.applied === true;
+  }
+
+  /**
+   * @param {string} root_dir
+   * @param {Record<string, any>} queue
+   */
+  function adoptSwitchQueue(root_dir, queue) {
+    adopted.set(root_dir, {
+      ...queue,
+      auto_advance_pause_reason: queue.auto_advance_pause_reason ?? null
+    });
   }
 
   /**
@@ -654,7 +666,8 @@ export function createRepoDeck(mount_element, options) {
    * @returns {import('lit-html').TemplateResult}
    */
   function switchesTemplate(row) {
-    const auto = row.auto_advance === true;
+    const queue = queueFor(row.root_dir, row);
+    const auto = queue.auto_advance === true;
     const merge = row.auto_merge === true;
     return html`<button
         type="button"
@@ -689,7 +702,12 @@ export function createRepoDeck(mount_element, options) {
         title="이 레포의 실행 설정"
       >
         ${iconGear()}
-      </button>`;
+      </button>
+      ${!auto && queue.auto_advance_pause_reason === 'restart'
+        ? html`<span class="worker-restart-paused" role="status"
+            >재시작 후 자동 진행이 멈췄습니다</span
+          >`
+        : ''}`;
   }
 
   /**

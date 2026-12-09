@@ -2023,6 +2023,19 @@ input.inline-edit:focus {
   gap: var(--sp-8);
 }
 
+.worker-play-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.worker-restart-paused {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* 이슈 검색 상자와 결과 드롭다운 (UI-f2sy §6.3). 두 탭이 같은 부품을 쓴다 —
    Worker는 조작 묶음 끝, Monitor는 레포 띠 합계 줄 오른쪽. 입력은 버튼이
    아니므로 입력 부품 `.ui-input`이 크기를 정한다 (UI-kqta §3.3) — 여기는 폭과
@@ -7266,8 +7279,15 @@ summary.repo-ops-log-viewer__attempt-head {
 .mon2-deck__ops {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: var(--sp-3);
+}
+
+.mon2-deck__ops .worker-restart-paused {
+  flex-basis: 100%;
 }
 
 /* 인라인 SVG 아이콘 (icons.js): 크기는 여기서만 정한다. 이 규칙이 없으면 SVG의

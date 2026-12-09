@@ -1080,6 +1080,8 @@ export function buildMonitorWorkspacesState(options = {}) {
       name: path.basename(root_dir),
       issue_prefix,
       auto_advance: queue.auto_advance === true,
+      auto_advance_pause_reason:
+        queue.auto_advance_pause_reason === 'restart' ? 'restart' : null,
       auto_merge: queue.auto_merge === true,
       slots: typeof queue.slots === 'number' ? queue.slots : 1,
       revision: typeof queue.revision === 'number' ? queue.revision : 0,

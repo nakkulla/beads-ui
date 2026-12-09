@@ -17,6 +17,7 @@ import {
   prewarmWorkspaceAccounts,
   prewarmWorkspaceKv
 } from './monitor-handlers.js';
+import { pushQueueFrames } from './push-patch.js';
 
 const WS_A = '/tmp/example/repo-a';
 const WS_B = '/tmp/example/repo-b';
@@ -1466,9 +1467,26 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
     expect(out[0]).toMatchObject({
       name: 'repo-a',
       auto_advance: true,
+      auto_advance_pause_reason: null,
       auto_merge: true,
       slots: 3
     });
+  });
+
+  test('carries the restart pause reason for the affected workspace', () => {
+    const queues = {
+      [WS_A]: snapshot({
+        auto_advance: false,
+        auto_advance_pause_reason: 'restart'
+      }),
+      [WS_B]: snapshot({ auto_advance: false })
+    };
+
+    const rows = buildState({ workspaces: [WS_A, WS_B], queues });
+
+    expect(
+      rows.map(({ auto_advance_pause_reason }) => auto_advance_pause_reason)
+    ).toEqual(['restart', null]);
   });
 
   test('carries the stored per-runner limit policy verbatim (UI-8ncz §5)', () => {
@@ -1534,6 +1552,44 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
 });
 
 describe('monitor pipeline envelope (UI-qrfo §4)', () => {
+  test('pushes cancellation of restart intent to other subscribers while automation stays off', () => {
+    const send = vi.fn();
+    const subscriber = {
+      ws: /** @type {any} */ ({ send, OPEN: 1, readyState: 1 }),
+      client_id: 'monitor'
+    };
+    const pending = buildState({
+      workspaces: [WS_A],
+      queues: {
+        [WS_A]: snapshot({
+          auto_advance: false,
+          auto_advance_pause_reason: 'restart'
+        })
+      }
+    });
+    const cancelled = buildState({
+      workspaces: [WS_A],
+      queues: { [WS_A]: snapshot({ revision: 2, auto_advance: false }) }
+    });
+    pushQueueFrames([subscriber], 'monitor-pipeline', {
+      workspaces: [],
+      workspaces_state: pending
+    });
+
+    pushQueueFrames([subscriber], 'monitor-pipeline', {
+      workspaces: [],
+      workspaces_state: cancelled
+    });
+
+    const frame = JSON.parse(send.mock.calls[1][0]);
+    expect(frame.type).toBe('monitor-pipeline-patch');
+    expect(frame.payload.set[`state/${WS_A}`]).toMatchObject({
+      auto_advance: false,
+      auto_advance_pause_reason: null,
+      revision: 2
+    });
+  });
+
   test('serializes workspaces_state alongside the pipeline array', () => {
     /** @type {any[]} */
     const frames = [];

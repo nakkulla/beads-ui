@@ -1117,6 +1117,76 @@ describe('views/worker', () => {
     expect(toggled.textContent).toContain('⏸ 자동화 멈춤');
   });
 
+  test('resumes a restart-paused workspace with one existing automation request', async () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const queueStore = createWorkerQueueStore();
+    queueStore.set(queueOf({ auto_advance_pause_reason: 'restart' }));
+    const transport = vi
+      .fn()
+      .mockResolvedValue(reply(queueOf({ revision: 2, auto_advance: true })));
+    createWorkerView(mount, {
+      issueStores: seedCandidates(),
+      queueStore,
+      transport
+    });
+    expect(
+      mount.querySelector('.worker-restart-paused')?.textContent
+    ).toContain('재시작 후 자동 진행이 멈췄습니다');
+
+    /** @type {HTMLElement} */ (mount.querySelector('.worker-play')).click();
+    await flush();
+
+    expect(transport.mock.calls).toEqual([
+      ['worker-automation-toggle', { on: true, expected_revision: 1 }]
+    ]);
+    expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+  });
+
+  test.each([
+    ['old OFF', {}],
+    ['plain OFF', { auto_advance_pause_reason: null }],
+    [
+      'failed OFF',
+      {
+        attempts: { blocked: { status: 'failed', halted_auto_advance: true } }
+      }
+    ],
+    ['ON', { auto_advance: true, auto_advance_pause_reason: 'restart' }]
+  ])(
+    'renders %s without a restart notice and follows queue patches',
+    (_label, fields) => {
+      const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+      const queueStore = createWorkerQueueStore();
+      queueStore.setSnapshot({
+        root_dir: '/tmp/repo',
+        queue: queueOf(fields),
+        seq: 1
+      });
+      createWorkerView(mount, { issueStores: seedCandidates(), queueStore });
+      expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+
+      queueStore.applyPatch({
+        seq: 2,
+        set: {
+          'queue/auto_advance': false,
+          'queue/auto_advance_pause_reason': 'restart'
+        },
+        unset: ['attempts/blocked']
+      });
+      const pending = mount.querySelector(
+        '.worker-restart-paused'
+      )?.textContent;
+      queueStore.applyPatch({
+        seq: 3,
+        set: {},
+        unset: ['queue/auto_advance_pause_reason']
+      });
+
+      expect(pending).toContain('재시작 후 자동 진행이 멈췄습니다');
+      expect(mount.querySelector('.worker-restart-paused')).toBeNull();
+    }
+  );
+
   test('turning automation off sends the integrated toggle', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const queueStore = createWorkerQueueStore();

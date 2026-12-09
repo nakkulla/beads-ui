@@ -4401,18 +4401,74 @@ describe('worker/queue-store', () => {
     expect(restarted.snapshot(WS).auto_advance).toBe(false);
   });
 
-  test('captures persisted auto advance before restart safety resets it', () => {
+  test('preserves restart intent when another setting is saved between restarts', () => {
     const store = createQueueStore();
     store.toggleAutoAdvance(WS, { expected_revision: 0, on: true });
     const restarted = createQueueStore();
+    restarted.toggleAutoMerge(WS, { expected_revision: 1, on: true });
 
-    restarted.load(WS);
+    const restarted_again = createQueueStore();
+    const queue = restarted_again.snapshot(WS);
 
-    expect(restarted.autoAdvanceAtShutdown(WS)).toBe(true);
-    expect(restarted.snapshot(WS).auto_advance).toBe(false);
+    expect(queue.auto_advance).toBe(false);
+    expect(queue.auto_merge).toBe(true);
+    expect(queue.auto_advance_restart_pending).toBe(true);
+    expect(
+      restarted_again.restoreAutoAdvanceAfterRestart(WS).queue.auto_advance
+    ).toBe(true);
   });
 
-  test('consumes the restart snapshot only after a successful auto advance toggle', () => {
+  test('retains the old ON intent across three boots without intervening writes', () => {
+    const store = createQueueStore();
+    store.toggleAutoAdvance(WS, { expected_revision: 0, on: true });
+    createQueueStore().load(WS);
+    createQueueStore().load(WS);
+
+    const restarted = createQueueStore();
+    const queue = restarted.snapshot(WS);
+
+    expect(queue.auto_advance).toBe(false);
+    expect(queue.auto_advance_pause_reason).toBe('restart');
+    expect(queue.auto_advance_restart_pending).toBe(true);
+    expect(Object.keys(queue)).not.toContain('auto_advance_restart_pending');
+    expect(
+      restarted.restoreAutoAdvanceAfterRestart(WS).queue.auto_advance
+    ).toBe(true);
+  });
+
+  test.each([
+    ['old OFF', '{"auto_advance":false}'],
+    [
+      'malformed intent',
+      '{"auto_advance":false,"auto_advance_restart_pending":"true"}'
+    ],
+    ['broken JSON', '{']
+  ])('keeps %s OFF without a restart reason', (_label, contents) => {
+    fs.mkdirSync(path.dirname(queueFilePath(WS)), { recursive: true });
+    fs.writeFileSync(queueFilePath(WS), contents);
+    const store = createQueueStore();
+
+    const result = store.restoreAutoAdvanceAfterRestart(WS);
+
+    expect(result.ok).toBe(false);
+    expect(result.queue.auto_advance).toBe(false);
+    expect(result.queue).not.toHaveProperty('auto_advance_pause_reason');
+    expect(result.queue).not.toHaveProperty('auto_advance_restart_pending');
+  });
+
+  test('keeps an unreadable queue OFF without guessing restart intent', () => {
+    const unreadable = path.join(tmp_state, 'unreadable');
+    fs.mkdirSync(unreadable);
+    const store = createQueueStore({ filePathFor: () => unreadable });
+
+    const result = store.restoreAutoAdvanceAfterRestart(WS);
+
+    expect(result.ok).toBe(false);
+    expect(result.queue.auto_advance).toBe(false);
+    expect(result.queue).not.toHaveProperty('auto_advance_pause_reason');
+  });
+
+  test('clears the restart reason when a manual ON succeeds after a stale toggle', () => {
     const store = createQueueStore();
     store.toggleAutoAdvance(WS, { expected_revision: 0, on: true });
     const restarted = createQueueStore();
@@ -4422,26 +4478,114 @@ describe('worker/queue-store', () => {
       expected_revision: 99,
       on: true
     });
-    const before_success = restarted.autoAdvanceAtShutdown(WS);
-    restarted.toggleAutoAdvance(WS, {
+    const before_success = restarted.snapshot(WS);
+    const result = restarted.toggleAutoAdvance(WS, {
       expected_revision: restarted.snapshot(WS).revision,
       on: true
     });
 
-    expect(before_success).toBe(true);
-    expect(restarted.autoAdvanceAtShutdown(WS)).toBe(false);
+    expect(before_success.auto_advance_pause_reason).toBe('restart');
+    expect(result.queue.auto_advance).toBe(true);
+    expect(result.queue).not.toHaveProperty('auto_advance_restart_pending');
+    expect(result.queue).not.toHaveProperty('auto_advance_pause_reason');
   });
 
-  test('preserves the restart snapshot across scheduler-owned auto advance writes', () => {
+  test('cancels restart intent durably when manual OFF arrives before restore', () => {
     const store = createQueueStore();
     store.toggleAutoAdvance(WS, { expected_revision: 0, on: true });
+    const other = WS + '-other';
+    store.setAutoAdvance(other, true);
     const restarted = createQueueStore();
-    restarted.load(WS);
 
-    restarted.setAutoAdvance(WS, true);
-    restarted.setAutoAdvance(WS, false);
+    const cancelled = restarted.toggleAutoAdvance(WS, {
+      expected_revision: 1,
+      on: false
+    });
+    const late = restarted.restoreAutoAdvanceAfterRestart(WS);
 
-    expect(restarted.autoAdvanceAtShutdown(WS)).toBe(true);
+    expect(cancelled.queue.revision).toBe(2);
+    expect(cancelled.queue).not.toHaveProperty('auto_advance_pause_reason');
+    expect(late.ok).toBe(false);
+    expect(createQueueStore().restoreAutoAdvanceAfterRestart(WS).ok).toBe(
+      false
+    );
+    expect(restarted.snapshot(other).auto_advance_pause_reason).toBe('restart');
+  });
+
+  test('keeps the previous queue generation after a failed cancellation and allows retry', () => {
+    createQueueStore().setAutoAdvance(WS, true);
+    createQueueStore().toggleAutoMerge(WS, { expected_revision: 1, on: true });
+    const file = queueFilePath(WS);
+    const initial = fs.readFileSync(file, 'utf8');
+    const restarted = createQueueStore();
+    const revision = restarted.snapshot(WS).revision;
+    fs.mkdirSync(`${file}.tmp`);
+
+    expect(() =>
+      restarted.toggleAutoAdvance(WS, {
+        expected_revision: revision,
+        on: false
+      })
+    ).toThrow();
+
+    expect(fs.readFileSync(file, 'utf8')).toBe(initial);
+    expect(restarted.snapshot(WS).revision).toBe(revision);
+    expect(restarted.snapshot(WS).auto_advance_pause_reason).toBe('restart');
+    fs.rmdirSync(`${file}.tmp`);
+
+    const retried = restarted.toggleAutoAdvance(WS, {
+      expected_revision: revision,
+      on: false
+    });
+
+    expect(retried.ok).toBe(true);
+    expect(createQueueStore().snapshot(WS)).not.toHaveProperty(
+      'auto_advance_restart_pending'
+    );
+  });
+
+  test('withholds restart restoration while a failure remains unhandled', () => {
+    createQueueStore().setAutoAdvance(WS, true);
+    const store = createQueueStore();
+    store.appendAttempt(WS, {
+      expected_revision: 1,
+      attempt: {
+        attempt_id: 'blocked',
+        bead_id: 'UI-blocked',
+        status: 'failed',
+        halted_auto_advance: true
+      }
+    });
+
+    const result = store.restoreAutoAdvanceAfterRestart(WS);
+
+    expect(result.ok).toBe(false);
+    expect(result.queue.auto_advance_restart_pending).toBe(true);
+    expect(result.queue).not.toHaveProperty('auto_advance_pause_reason');
+  });
+
+  test('clears restart intent when moot failure settlement resumes the queue', () => {
+    createQueueStore().setAutoAdvance(WS, true);
+    const store = createQueueStore();
+    store.appendAttempt(WS, {
+      expected_revision: 1,
+      attempt: {
+        attempt_id: 'blocked',
+        bead_id: 'UI-blocked',
+        status: 'failed',
+        halted_auto_advance: true
+      }
+    });
+
+    const result = store.settleMootRepairFailures(WS, {
+      attempt_ids: ['blocked']
+    });
+
+    expect(result.queue.auto_advance).toBe(true);
+    expect(result.queue).not.toHaveProperty('auto_advance_restart_pending');
+    expect(
+      JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'))
+    ).not.toHaveProperty('auto_advance_restart_pending');
   });
 
   test('turns auto advance on in one revision without touching auto merge', () => {

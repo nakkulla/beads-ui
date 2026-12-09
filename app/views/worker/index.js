@@ -967,6 +967,7 @@ export function createWorkerView(mount_element, options = {}) {
       (queueStore && queueStore.get()) || {
         revision: 0,
         auto_advance: false,
+        auto_advance_pause_reason: null,
         auto_merge: false,
         slots: MIN_SLOTS,
         queue: [],
@@ -2452,6 +2453,15 @@ export function createWorkerView(mount_element, options = {}) {
     >
       ${q.auto_advance ? '⏸ 자동화 멈춤' : '▶ 자동화'}
     </button>`;
+    const automation =
+      q.auto_advance !== true && q.auto_advance_pause_reason === 'restart'
+        ? html`<div class="worker-play-group">
+            ${play}
+            <span class="worker-restart-paused" role="status"
+              >재시작 후 자동 진행이 멈췄습니다</span
+            >
+          </div>`
+        : play;
     // 자동 머지 토글은 실행/PR 패널 유무와 관계없이 툴바에 고정한다. 같은
     // 템플릿을 한 번만 삽입해 모바일 지금 패널·데스크톱 PR 대기 헤더 중복도
     // 피한다.
@@ -2548,7 +2558,7 @@ export function createWorkerView(mount_element, options = {}) {
       // "항상 읽혀야 하는 한 줄"뿐이어야 하고, 배너가 같이 붙으면 스크롤할수록
       // 화면이 줄어든다.
       return html`<div class="worker-ribbon">
-          ${play} ${merge_all}
+          ${automation} ${merge_all}
           <div class="worker-kpi worker-kpi--ribbon">${overcap}${counts}</div>
         </div>
         <div class="worker-ctrl worker-ctrl--mobile">
@@ -2560,7 +2570,7 @@ export function createWorkerView(mount_element, options = {}) {
     // 좌: 조작 / 우: KPI (UI-58y2 데스크톱 §툴바).
     return html`<div class="worker-ctrl">
         <div class="worker-ctrl__ops">
-          ${play}${merge_all}${settings}${search}${new_issue}
+          ${automation}${merge_all}${settings}${search}${new_issue}
         </div>
         <div class="worker-kpi">
           ${overcap}${counts}${base_chip}
