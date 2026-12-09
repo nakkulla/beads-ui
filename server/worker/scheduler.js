@@ -16711,14 +16711,101 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow} row
+   * @param {any} conversation
+   * @param {any} owner
+   */
+  function currentSessionLaneId(attempt, row, conversation, owner) {
+    const runner_id =
+      owner?.bead_id === attempt.bead_id &&
+      owner.pane_id === row.pane &&
+      muxOf(owner.mux) === muxOf(row.mux) &&
+      matchesHubBootstrap(conversation, owner) &&
+      typeof conversation.session_id === 'string'
+        ? conversation.session_id
+        : null;
+    if (runner_id && row.session_id && runner_id !== row.session_id) {
+      return null;
+    }
+    return runner_id || row.session_id || null;
+  }
+
+  /**
+   * Save only positive ID evidence for the window captured before the listing.
+   * @param {string} workspace
+   * @param {string} key
+   * @param {import('./queue-store.js').InteractiveSession|undefined} record
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {any} [conversation]
+   * @param {any} [owner]
+   */
+  function observeSessionLaneId(
+    workspace,
+    key,
+    record,
+    attempt,
+    row,
+    conversation = null,
+    owner = null
+  ) {
+    if (
+      !record ||
+      !row ||
+      attempt.exec !== 'session' ||
+      attempt.status !== 'running' ||
+      attempt.hub_phase === 'closing' ||
+      attempt.hub_close_intent ||
+      record.kind !== SESSION_LANE_KIND ||
+      record.attempt_id !== attempt.attempt_id ||
+      record.provider !== attempt.runner ||
+      !['claude', 'codex'].includes(record.provider) ||
+      attempt.interactive?.pane_id !== row.pane ||
+      record.pane_id !== row.pane ||
+      muxOf(attempt.interactive.mux) !== muxOf(row.mux) ||
+      muxOf(record.mux) !== muxOf(row.mux)
+    ) {
+      return;
+    }
+    const current = deps.store.snapshot(workspace).interactive_sessions[key];
+    if (
+      current?.attempt_id !== record.attempt_id ||
+      current.pane_id !== record.pane_id ||
+      current.launched_at !== record.launched_at ||
+      current.provider !== record.provider ||
+      muxOf(current.mux) !== muxOf(record.mux) ||
+      current.state !== 'live' ||
+      current.settled_at !== null ||
+      current.session_id !== null
+    ) {
+      return;
+    }
+    const session_id = currentSessionLaneId(attempt, row, conversation, owner);
+    if (!session_id) {
+      return;
+    }
+    /** @type {Partial<import('./queue-store.js').InteractiveSession>} */
+    const patch = {
+      session_id,
+      // The stored source vocabulary has no separate hub conversation value.
+      session_id_source: row.session_id ? 'pane_option' : null
+    };
+    if (deps.store.updateInteractiveSession(workspace, key, patch).ok) {
+      notifyChanged(workspace);
+    }
+  }
+
+  /**
    * Drive only the process that acknowledged this reservation. An unreadable
    * listing and an absent exit receipt both leave the slot occupied.
    *
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow[]|null} rows
+   * @param {import('./queue-store.js').InteractiveSession|undefined} captured
    */
-  async function observeHubAttempt(workspace, attempt, rows) {
+  async function observeHubAttempt(workspace, attempt, rows, captured) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
     let exit =
@@ -16768,6 +16855,16 @@ export function createScheduler(deps) {
             ? { pane_id: owner.pane_id, mux: owner.mux }
             : null)
       });
+    const key = bead_id + ':' + SESSION_LANE_KIND;
+    observeSessionLaneId(
+      workspace,
+      key,
+      captured,
+      attempt,
+      row,
+      conversation,
+      owner
+    );
     if (
       attempt.status === 'running' &&
       ((conversation?.session_id &&
@@ -16791,7 +16888,6 @@ export function createScheduler(deps) {
     if (saved && !exit && !readHubRecord(dir, 'stop.json', attempt_id)) {
       writeHubRecord(dir, 'stop.json', { attempt_id });
     }
-    const key = bead_id + ':' + SESSION_LANE_KIND;
     const record = deps.store.snapshot(workspace).interactive_sessions[key];
     if (attempt.exec !== 'session' && attempt.status === 'running') {
       if (attempt.log_path && nodeFs.existsSync(attempt.log_path)) {
@@ -16847,19 +16943,25 @@ export function createScheduler(deps) {
           attempt.runner === 'codex' ||
           attempt.runner === 'agy')
       ) {
-        deps.store.recordInteractiveSession(workspace, {
+        const result = deps.store.recordInteractiveSession(workspace, {
           ...window,
           attempt_id,
           bead_id,
           kind: SESSION_LANE_KIND,
           provider: attempt.runner,
-          session_id: sid,
+          session_id:
+            attempt.exec === 'session' && attempt.runner !== 'agy'
+              ? currentSessionLaneId(attempt, row, conversation, owner)
+              : sid,
           cwd: row.cwd,
           launched_at: attempt.started_at ?? now(),
           state: 'live',
           source: 'recovered',
           conversation: newSessionLaneConversation()
         });
+        if (result.ok) {
+          notifyChanged(workspace);
+        }
       }
     }
     if (
@@ -20462,11 +20564,48 @@ export function createScheduler(deps) {
       ),
       launcher.listPanesExtended(SPEC_AUTHORING_PANE_MARKER)
     ]);
+    const partial =
+      !resolve_panes.ok ||
+      !inquiry_panes.ok ||
+      !external_resume_panes.ok ||
+      !session_lane_panes.ok ||
+      !spec_authoring_panes.ok;
+    if (session_lane_panes.ok) {
+      for (const [key, record] of Object.entries(records)) {
+        if (
+          record.kind !== SESSION_LANE_KIND ||
+          !record.attempt_id ||
+          record.session_id !== null
+        ) {
+          continue;
+        }
+        const attempt =
+          deps.store.snapshot(workspace).attempts[record.attempt_id];
+        if (!attempt || (attempt.transport === 'hub' && !partial)) {
+          continue;
+        }
+        const row = sessionLaneWindowRow(session_lane_panes.rows, attempt);
+        const dir =
+          attempt.transport === 'hub'
+            ? hubAttemptDirectory(workspace, attempt.attempt_id)
+            : null;
+        observeSessionLaneId(
+          workspace,
+          key,
+          record,
+          attempt,
+          row,
+          dir && readHubRecord(dir, 'conversation.json', attempt.attempt_id),
+          dir && readHubRecord(dir, 'owner.json', attempt.attempt_id)
+        );
+      }
+    }
     for (const { attempt_id: id } of hub_targets) {
       const queue = deps.store.snapshot(workspace);
       const attempt = queue.attempts[id];
       if (
         attempt &&
+        !(partial && attempt.exec === 'session') &&
         !claimed.has(attempt.bead_id) &&
         !launching_children.has(id) &&
         !settling.has(id)
@@ -20499,7 +20638,8 @@ export function createScheduler(deps) {
           await observeHubAttempt(
             workspace,
             attempt,
-            session_lane_panes.ok ? session_lane_panes.rows : null
+            session_lane_panes.ok ? session_lane_panes.rows : null,
+            records[attempt.bead_id + ':' + SESSION_LANE_KIND]
           );
         }
       }
@@ -20507,13 +20647,7 @@ export function createScheduler(deps) {
     // A partial tmux observation cannot prove either absence or safe recovery.
     // That includes the session-lane liveness below (UI-lbm5 §5): a pass whose
     // marker listing failed judges no session-lane attempt at all.
-    if (
-      !resolve_panes.ok ||
-      !inquiry_panes.ok ||
-      !external_resume_panes.ok ||
-      !session_lane_panes.ok ||
-      !spec_authoring_panes.ok
-    ) {
+    if (partial) {
       log(
         'interactive pane observation failed for %s: %o %o %o %o %o',
         workspace,
@@ -22136,7 +22270,11 @@ export function createScheduler(deps) {
         // The window listing carries the session id the window reports, so
         // there is no separate read that could fail.
         const session_value = pane_row.session_id;
-        if (session_value && record.session_id === null) {
+        if (
+          session_value &&
+          record.session_id === null &&
+          owner?.exec !== 'session'
+        ) {
           update(key, record, {
             session_id: session_value,
             session_id_source: 'pane_option'
@@ -22289,7 +22427,12 @@ export function createScheduler(deps) {
           ...(lane_attempt
             ? {
                 attempt_id: lane_attempt.attempt_id,
-                session_id: lane_attempt.session_id ?? null,
+                ...(lane_attempt.runner === 'agy'
+                  ? { session_id: lane_attempt.session_id ?? null }
+                  : {
+                      session_id: pane.session_id || null,
+                      session_id_source: pane.session_id ? 'pane_option' : null
+                    }),
                 conversation: newSessionLaneConversation()
               }
             : {})
