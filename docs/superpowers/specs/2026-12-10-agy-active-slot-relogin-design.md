@@ -17,7 +17,7 @@ scope:
 - 재로그인 시작은 요청 본문만으로 머신 재로그인을 정한다: 키가 `active`이고 `active: true`이면 계정별 실행 능력이 있어도 머신 로그인 예약을 잡는다 — server/routes/account-login.js:2832,2837
 - 머신 로그인 예약은 슬롯 목록을 읽기 전에 잡힌다 — server/routes/account-login.js:2625
 - 합성 행 조건(저장 슬롯 수 + 1 번째, 활성 슬롯 없음, 키 없음 또는 `active`)은 예약 뒤의 준비 단계에만 있다 — server/routes/account-login.js:2475,2497
-- 사용량 응답은 활성 슬롯이 격리돼 있으면 슬롯 이름을 키로 `active: true` 행을 내고, 활성 슬롯이 없을 때만 키 `active`의 합성 행을 붙인다 — server/routes/agy-usage.js:62,343,367
+- 사용량 응답은 슬롯 목록 읽기가 성공했을 때 활성 슬롯이 격리돼 있으면 슬롯 이름을 키로 `active: true` 행을 내고, 활성 슬롯이 없을 때만 키 `active`의 합성 행을 붙인다. 목록 읽기가 실패하고 실시간 사용량만 읽힌 경우에도 합성 행이 붙으므로, 화면의 합성 행만으로 저장된 활성 슬롯이 없다고 단정할 수 없다 — server/routes/agy-usage.js:62,299,329,343,364
 - 화면의 재로그인 버튼은 행의 키와 활성 여부를 그대로 보낸다 — app/views/usage-meter.js:2263
 - dotfiles `agy-auth`의 슬롯 이름 규칙은 `active`를 막지 않는다 — dotfiles `5ecffc1fa` src/shell/bin/agy-auth:86
 - 저장소별 agy 계정 고정은 슬롯 키가 아니라 이메일(`policy_email`)로 저장되고, 계정별 보류 표적은 슬롯 다이제스트라 `agy:active`와 겹치지 않는다 — app/views/settings-dialog/account-catalog.js:93, server/worker/scheduler.js:6354
@@ -30,13 +30,13 @@ scope:
 1. 목록 읽기가 성공했다.
 2. 요청 번호가 저장 슬롯 수 + 1이다.
 3. 저장된 활성 슬롯이 없다.
-4. 요청 키가 없거나 `active`이고 `active: true`가 왔다.
+4. 요청 키가 `active`이고 `active: true`가 왔다. 키를 생략한 요청은 머신 재로그인이 아니며, 그 번호에 저장 슬롯이 없으면 지금처럼 예약 없이 `account_not_found`로 거절한다.
 
 요청 번호에 저장 슬롯이 있으면 이름과 관계없이 그 슬롯의 계정별 재로그인이다. 머신 로그인 예약을 잡지 않고, 로그인 세션은 그 슬롯을 대상으로 한다. 이름이 `active`인 활성 격리 슬롯도 이름이 다른 같은 슬롯과 똑같이 처리된다. 요청 키가 그 슬롯 이름과 다르면 지금처럼 `account_not_found`로 거절한다.
 
 계정별 실행 능력이 있는데 목록 읽기가 실패하면 `account_list_unavailable`로 거절하고 예약도 로그인 창도 열지 않는다. 합성 행인지 저장 슬롯인지 가릴 근거가 없을 때 머신 로그인으로 넘어가지 않는다.
 
-머신 재로그인으로 정해 예약을 잡은 뒤 준비 단계가 다시 읽은 목록에서 합성 행 조건이 깨졌으면(그 사이 슬롯이 저장된 경우) `account_not_found`로 끝내고 예약을 놓는다.
+머신 재로그인으로 정해 예약을 잡은 뒤 준비 단계가 목록을 다시 읽는다. 다시 읽기가 실패하면 `account_list_unavailable`로 끝내고 예약을 놓으며 로그인 창을 열지 않는다(계정별 실행 능력이 없을 때 활성 행이 목록 실패를 넘어가는 지금 동작은 이 경우에 쓰지 않는다). 다시 읽기는 성공했지만 합성 행 조건이 깨졌으면(그 사이 슬롯이 저장된 경우) `account_not_found`로 끝내고 예약을 놓는다.
 
 계정별 실행 능력이 없는 환경은 바꾸지 않는다. 그 환경의 agy 로그인은 모두 머신 로그인이고, 목록 읽기 실패 때 활성 행 재로그인을 허용하는 지금 동작을 유지한다.
 
@@ -49,6 +49,8 @@ scope:
 - 계정별 실행 능력이 있고 활성 격리 슬롯 이름이 `active`일 때 번호 1·키 `active`·`active: true` 재로그인이 머신 예약(`begin`)을 부르지 않고 그 슬롯의 계정별 로그인으로 시작한다. 지금은 머신 예약을 잡아 실패한다.
 - 계정별 실행 능력이 있고 활성 슬롯이 없을 때 합성 행 번호·키 `active`·`active: true` 재로그인은 머신 예약을 잡는다(보존).
 - 계정별 실행 능력이 있고 목록 읽기가 실패하면 키 `active`·`active: true` 재로그인이 `account_list_unavailable`로 거절되고 예약을 잡지 않는다. 지금은 머신 재로그인으로 시작해 실패한다.
+- 계정별 실행 능력이 있고 활성 슬롯이 없을 때 키를 생략하고 `active: true`만 보낸 합성 행 번호 재로그인은 머신 예약을 잡지 않고 `account_not_found`로 거절된다(보존).
+- 머신 재로그인으로 정한 뒤 준비 단계 목록 다시 읽기가 실패하면 `account_list_unavailable`로 끝나고 예약이 풀리며 로그인 창이 열리지 않는다. 지금은 활성 행이라 로그인을 계속해 실패한다.
 - 머신 재로그인으로 정한 뒤 준비 단계 목록에 그 번호의 슬롯이 생겼으면 `account_not_found`로 끝나고 예약이 풀린다.
 - 기존 `starts the active agy relogin when the slot list is unavailable`(능력 없음)과 `refuses a saved agy slot named active when the slot list is unavailable`는 그대로 통과한다(보존).
 
