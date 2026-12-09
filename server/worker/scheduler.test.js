@@ -49140,6 +49140,150 @@ describe('session lane (UI-lbm5)', () => {
     };
   }
 
+  test.each([
+    { scenario: 'normal', expected: 'current-id' },
+    { scenario: 'queue reload', expected: 'current-id' },
+    { scenario: 'other listing fails', expected: 'current-id' },
+    {
+      scenario: 'row reports ID during partial failure',
+      expected: 'current-id'
+    },
+    { scenario: 'session listing fails', expected: null },
+    { scenario: 'attempt ID alone', expected: null },
+    { scenario: 'old pane conversation', expected: null },
+    { scenario: 'ID conflict', expected: null },
+    { scenario: 'record replaced during observation', expected: null },
+    { scenario: 'record settles during observation', expected: null }
+  ])(
+    'observes the current session ID in one pass: $scenario',
+    async ({ scenario, expected }) => {
+      const changed = vi.fn();
+      const env = laneEnv({ extra: { notifyQueueChanged: changed } });
+      const key = 'S1:session_lane';
+      const identity = {
+        attempt_id: 'live-id',
+        bead_id: 'S1',
+        pane_id: 'w1:p7',
+        mux: 'herdr',
+        bootstrap_pid: 42,
+        bootstrap_started_at: 1000,
+        pane_group: 42
+      };
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: identity.attempt_id,
+          bead_id: identity.bead_id,
+          status: 'running',
+          exec: 'session',
+          runner: 'codex',
+          transport: 'hub',
+          hub_phase: 'live',
+          started_at: 1000,
+          session_id: 'current-id',
+          interactive: {
+            pane_id: identity.pane_id,
+            mux: 'herdr',
+            tmux_session: 'hub',
+            tmux_window: 'S1'
+          }
+        }
+      });
+      env.store.recordInteractiveSession(WS, {
+        bead_id: identity.bead_id,
+        attempt_id: identity.attempt_id,
+        kind: 'session_lane',
+        provider: 'codex',
+        session_id: null,
+        pane_id: identity.pane_id,
+        mux: 'herdr',
+        tmux_session: 'hub',
+        tmux_window: 'S1',
+        cwd: '/wt/S1',
+        launched_at: 1000,
+        state: 'live',
+        source: 'attempt'
+      });
+      const dir = hubAttemptDirectory(WS, identity.attempt_id);
+      fs.mkdirSync(dir, { recursive: true });
+      writeHubRecord(dir, 'owner.json', identity);
+      if (
+        !['attempt ID alone', 'row reports ID during partial failure'].includes(
+          scenario
+        )
+      ) {
+        writeHubRecord(dir, 'conversation.json', {
+          ...identity,
+          pane_id:
+            scenario === 'old pane conversation' ? 'w1:p6' : identity.pane_id,
+          session_id: 'current-id'
+        });
+      }
+      const restarted =
+        scenario === 'queue reload'
+          ? laneEnv({
+              extra: { store: createQueueStore(), notifyQueueChanged: changed }
+            })
+          : env;
+      restarted.panes.rows = [
+        {
+          key: 'S1',
+          attempt_id: identity.attempt_id,
+          pane: identity.pane_id,
+          mux: 'herdr',
+          dead: '0',
+          session: 'hub',
+          window: 'S1',
+          cwd: '/wt/S1',
+          agent_running: '1',
+          ...(scenario === 'ID conflict'
+            ? { session_id: 'conflicting-id' }
+            : {}),
+          ...(scenario === 'row reports ID during partial failure'
+            ? { session_id: 'current-id' }
+            : {})
+        }
+      ];
+      restarted.panes.ok = scenario !== 'session listing fails';
+      const list = restarted.launcher.listPanesExtended.getMockImplementation();
+      restarted.launcher.listPanesExtended.mockImplementation(
+        async (marker) => {
+          if (marker === INQUIRY_PANE_MARKER) {
+            if (scenario === 'record replaced during observation') {
+              restarted.store.updateInteractiveSession(WS, key, {
+                launched_at: 1500
+              });
+            }
+            if (scenario === 'record settles during observation') {
+              restarted.store.updateInteractiveSession(WS, key, {
+                settled_at: 1500
+              });
+            }
+            if (
+              [
+                'other listing fails',
+                'row reports ID during partial failure'
+              ].includes(scenario)
+            ) {
+              return { ok: false, error: 'inquiry listing unavailable' };
+            }
+          }
+          return list ? list(marker) : { ok: true, rows: [] };
+        }
+      );
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(restarted.laneRecord('S1')?.session_id).toBe(expected);
+      expect(
+        createQueueStore().snapshot(WS).interactive_sessions[key]?.session_id
+      ).toBe(expected);
+      if (expected) {
+        expect(changed).toHaveBeenCalledWith(WS);
+      }
+    }
+  );
+
   describe('dispatch', () => {
     test('launches a worker-ineligible queue row as a session-lane window', async () => {
       const env = laneEnv();

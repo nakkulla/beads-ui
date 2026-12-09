@@ -4252,6 +4252,75 @@ describe('views/monitor 세션 타일 drawer (UI-4xzk §6.4)', () => {
     ];
   }
 
+  test('opens the current session-lane transcript after an ID refresh', () => {
+    const attempt = {
+      attempt_id: 'live-attempt',
+      bead_id: 'A-1',
+      status: 'running',
+      exec: 'session',
+      runner: 'codex',
+      session_id: 'old-id',
+      started_at: NOW
+    };
+    const record = {
+      key: 'A-1:session_lane',
+      bead_id: attempt.bead_id,
+      attempt_id: attempt.attempt_id,
+      kind: 'session_lane',
+      provider: 'codex',
+      state: 'live',
+      settled_at: null,
+      launched_at: NOW,
+      session_id: null
+    };
+    /** @param {string|null} session_id */
+    const snapshot = (session_id) => ({
+      attempts: { [attempt.attempt_id]: attempt },
+      interactive_sessions: { [record.key]: { ...record, session_id } }
+    });
+    const workspaces = [workspace(snapshot(null))];
+    const { mount, view, sent } = setup({
+      workspaces,
+      workspaces_state: [state()]
+    });
+    view.load();
+
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('button.rtile__session')
+    );
+    expect(button).toMatchObject({ disabled: true });
+    expect(button.textContent?.trim()).toBe('▤ 세션 · 확인 중');
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    for (const key of ['Enter', ' ']) {
+      button.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true })
+      );
+    }
+    expect(mount.querySelector('.sv__id')).toBeNull();
+    expect(sent.filter(({ type }) => type === 'subscribe-session-log')).toEqual(
+      []
+    );
+    workspaces[0] = workspace({ ...snapshot('current-id'), revision: 2 });
+    view.load();
+    const ready = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('button.rtile__session')
+    );
+    expect(ready.disabled).toBe(false);
+    ready.click();
+
+    expect(sent.filter(({ type }) => type === 'subscribe-session-log')).toEqual(
+      [
+        {
+          type: 'subscribe-session-log',
+          payload: expect.objectContaining({
+            attempt_id: 'session:codex:current-id',
+            session_ref: expect.objectContaining({ session_id: 'current-id' })
+          })
+        }
+      ]
+    );
+  });
+
   test('subscribes to the session transcript instead of an attempt log', () => {
     const { mount, view, sent } = setup({
       workspaces: sessionWorkspaces([VIEW]),

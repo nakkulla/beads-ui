@@ -5436,8 +5436,19 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
     ).toContain('확인 필요 · 어느 쪽으로 갈까요?');
   });
 
-  test.each([{ session_id: null }, { attempt_id: 'old-attempt' }])(
-    'omits the drawer button without this attempt transcript identity %j',
+  test('keeps an accessible disabled button while the session ID is pending', () => {
+    const tile = renderLaneTile({ session_id: null });
+
+    const button = tile.querySelector('button.rtile__session');
+
+    expect(button).toMatchObject({ disabled: true });
+    expect(button?.textContent?.trim()).toBe('▤ 세션 · 확인 중');
+    expect(button?.getAttribute('aria-disabled')).toBe('true');
+    expect(button?.getAttribute('aria-label')).toContain('확인 중');
+  });
+
+  test.each([{ attempt_id: 'old-attempt' }, { provider: 'agy' }])(
+    'omits the drawer button for an unsupported session record %j',
     (patch) => {
       const tile = renderLaneTile(patch);
 

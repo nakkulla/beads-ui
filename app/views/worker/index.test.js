@@ -2112,6 +2112,78 @@ describe('views/worker', () => {
     expect(last.querySelector('.rtile__session-badge')).not.toBeNull();
   });
 
+  test('opens the current session-lane transcript after an ID refresh', () => {
+    const attempt = {
+      attempt_id: 'live-attempt',
+      bead_id: 'W1',
+      status: 'running',
+      exec: 'session',
+      runner: 'codex',
+      session_id: 'old-id',
+      started_at: Date.now()
+    };
+    const record = {
+      key: 'W1:session_lane',
+      bead_id: attempt.bead_id,
+      attempt_id: attempt.attempt_id,
+      kind: 'session_lane',
+      provider: 'codex',
+      state: 'live',
+      settled_at: null,
+      launched_at: Date.now(),
+      session_id: null
+    };
+    /** @param {string|null} session_id */
+    const snapshot = (session_id) => ({
+      attempts: { [attempt.attempt_id]: attempt },
+      interactive_sessions: { [record.key]: { ...record, session_id } }
+    });
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const queueStore = createWorkerQueueStore();
+    const transport = vi.fn().mockResolvedValue({ ok: true });
+    queueStore.set(queueOf(snapshot(null)));
+    createWorkerView(mount, {
+      issueStores: seedCandidates(),
+      queueStore,
+      transport
+    });
+
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('button.rtile__session')
+    );
+    expect(button).toMatchObject({ disabled: true });
+    expect(button.textContent?.trim()).toBe('▤ 세션 · 확인 중');
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    for (const key of ['Enter', ' ']) {
+      button.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true })
+      );
+    }
+    expect(mount.querySelector('.sv__id')).toBeNull();
+    expect(transport).not.toHaveBeenCalledWith(
+      'subscribe-session-log',
+      expect.anything()
+    );
+    queueStore.set(queueOf({ ...snapshot('current-id'), revision: 2 }));
+    const ready = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('button.rtile__session')
+    );
+    expect(ready.disabled).toBe(false);
+    ready.click();
+
+    expect(
+      transport.mock.calls.filter(([type]) => type === 'subscribe-session-log')
+    ).toEqual([
+      [
+        'subscribe-session-log',
+        expect.objectContaining({
+          attempt_id: 'session:codex:current-id',
+          session_ref: expect.objectContaining({ session_id: 'current-id' })
+        })
+      ]
+    ]);
+  });
+
   test('draws [▤ 세션] on a session tile that carries a current session_ref', () => {
     const mount = mountAttemptTiles({
       session_active: [

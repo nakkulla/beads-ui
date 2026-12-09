@@ -1434,22 +1434,27 @@ function delegationGroup(label, state, legs) {
 }
 
 /**
- * The interactive transcript belonging to this session-lane attempt. Both
- * tabs and the button renderer use this identity, never the headless log key.
- *
  * @param {{ exec?: string, attempt_id?: string|null, interactive_sessions?: import('./lane-model.js').InteractiveSessionView[] }} item
- * @returns {SessionRefView|null}
  */
-export function sessionLaneRef(item) {
+function sessionLaneView(item) {
   if (item.exec !== 'session') {
-    return null;
+    return undefined;
   }
-  const view = (item.interactive_sessions || []).find(
+  return (item.interactive_sessions || []).find(
     (entry) =>
       entry.kind === 'session_lane' &&
       entry.attempt_id === item.attempt_id &&
       (entry.provider === 'claude' || entry.provider === 'codex')
   );
+}
+
+/**
+ * The interactive transcript belonging to this session-lane attempt.
+ * @param {Parameters<typeof sessionLaneView>[0]} item
+ * @returns {SessionRefView|null}
+ */
+export function sessionLaneRef(item) {
+  const view = sessionLaneView(item);
   if (!view || typeof view.session_id !== 'string' || !view.session_id) {
     return null;
   }
@@ -1474,22 +1479,32 @@ export function sessionLaneRef(item) {
  * 않는 것은, 세션이 있다는 사실 자체는 참이고 그 이유를 title이 말하기 때문이다.
  *
  * @param {SessionRefView|null} current
+ * @param {boolean} [pending]
  * @returns {import('lit-html').TemplateResult|''}
  */
-function sessionOpenButton(current) {
-  if (!current) {
+function sessionOpenButton(current, pending = false) {
+  if (!current && !pending) {
     return '';
   }
-  const blocked = SESSION_OPEN_BLOCKED[current.locality] || '';
+  const blocked = current ? SESSION_OPEN_BLOCKED[current.locality] || '' : '';
   return html`<button
     type="button"
     class="op-btn rtile__session"
-    ?disabled=${blocked.length > 0}
-    title=${blocked || '라이브 세션 열기'}
-    aria-label="라이브 세션 열기"
+    ?disabled=${pending || blocked.length > 0}
+    aria-disabled=${ifDefined(pending ? 'true' : undefined)}
+    title=${ifDefined(pending ? undefined : blocked || '라이브 세션 열기')}
+    aria-label=${pending ? '라이브 세션 확인 중' : '라이브 세션 열기'}
   >
-    ▤ 세션
+    ${pending ? '▤ 세션 · 확인 중' : '▤ 세션'}
   </button>`;
+}
+
+/**
+ * @param {RunningTile} tile
+ */
+function sessionLaneButton(tile) {
+  const current = sessionLaneRef(tile);
+  return sessionOpenButton(current, !current && Boolean(sessionLaneView(tile)));
 }
 
 /**
@@ -2226,9 +2241,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         ${session || held
           ? ''
           : session_lane_running
-            ? html`${sessionOpenButton(
-                sessionLaneRef(tile)
-              )}${sessionLaneDiscordTemplate(
+            ? html`${sessionLaneButton(tile)}${sessionLaneDiscordTemplate(
                 tile.interactive_sessions
               )}${discard_slot1}`
             : failed
