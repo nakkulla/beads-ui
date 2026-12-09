@@ -295,11 +295,16 @@ export function waitResolutionLine(reason, interactive_sessions) {
  */
 function holdsConversationOutcome(interactive_sessions) {
   return (Array.isArray(interactive_sessions) ? interactive_sessions : []).some(
-    (view) =>
-      !!view &&
-      !!view.conversation &&
-      (!!view.conversation.handoff ||
-        view.conversation.result?.kind === 'takeover')
+    conversationHoldsOutcome
+  );
+}
+
+/** @param {any} view */
+function conversationHoldsOutcome(view) {
+  return (
+    !!view?.conversation &&
+    (!!view.conversation.handoff ||
+      view.conversation.result?.kind === 'takeover')
   );
 }
 
@@ -629,7 +634,7 @@ function failureRow(item) {
  * `merge_action`).
  * @param {boolean} [resolve_pending]
  * @param {boolean} [handoff_pending]
- * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
+ * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
  */
 export function tileResolveFields(
   item,
@@ -730,7 +735,7 @@ export function tileResolveFields(
       ? 'resume'
       : (native_anchor ?? (handoff ? 'handoff' : null));
   const held = holdsConversationOutcome(item.interactive_sessions);
-  /** @type {{ pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean }} */
+  /** @type {{ pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean }} */
   const pair =
     anchor === null && !held ? {} : { pair_anchor: anchor, pair_held: held };
   if (held && anchor === 'discard') {
@@ -741,6 +746,21 @@ export function tileResolveFields(
   }
   if (held && anchor === 'merge') {
     pair.merge_action = false;
+    if (item.merge_action === true) {
+      const outcomes = item.interactive_sessions.filter(
+        conversationHoldsOutcome
+      );
+      const [owner] = liveConversations(outcomes);
+      if (
+        outcomes.length === 1 &&
+        owner?.kind === 'resolve' &&
+        !owner.conversation.handoff &&
+        owner.conversation.result?.kind === 'takeover' &&
+        owner.conversation.handback_allowed !== true
+      ) {
+        pair.cleanup_retry_hint = true;
+      }
+    }
   }
   // A live conversation answers the click by focusing its window (UI-9w5l
   // §3.5); the button stands for that only when no Discord link already does,

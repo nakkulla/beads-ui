@@ -731,6 +731,108 @@ describe('tileResolveFields handback after a takeover (UI-3713 §3.3)', () => {
     });
   }
 
+  describe('cleanup retry hint', () => {
+    const cleanup_row = {
+      id: 'UI-1',
+      ...MATERIALS.cleanup_failed,
+      interactive_sessions: [takeover('resolve', false)]
+    };
+
+    test('shows the hint when one live failure takeover masks cleanup retry', () => {
+      const fields = tileResolveFields(cleanup_row);
+
+      expect(fields).toMatchObject({
+        cleanup_retry_hint: true,
+        merge_action: false
+      });
+    });
+
+    test.each([
+      [
+        'another conversation kind',
+        {
+          interactive_sessions: [takeover('inquiry', false)]
+        }
+      ],
+      [
+        'a handoff reservation on the takeover',
+        {
+          interactive_sessions: [
+            takeover('resolve', false, {
+              conversation: { result: { kind: 'takeover' }, handoff: {} }
+            })
+          ]
+        }
+      ],
+      [
+        'a handoff reservation on another conversation',
+        {
+          interactive_sessions: [
+            takeover('resolve', false),
+            session('inquiry', { conversation: { handoff: {} } })
+          ]
+        }
+      ],
+      [
+        'handback allowed',
+        {
+          interactive_sessions: [takeover('resolve', true)]
+        }
+      ],
+      [
+        'no retry eligibility',
+        {
+          failure_material: { cleanup: true, cleanup_retry: false }
+        }
+      ],
+      [
+        'a projected handoff anchor',
+        {
+          wait_reasons: [{ actions: [{ op: 'worker-conversation-handoff' }] }]
+        }
+      ],
+      ['an already hidden retry action', { merge_action: false }],
+      ['a missing retry action', { merge_action: undefined }],
+      [
+        'multiple takeover outcomes',
+        {
+          interactive_sessions: [
+            takeover('resolve', false),
+            takeover('inquiry', false)
+          ]
+        }
+      ],
+      [
+        'a closing outcome',
+        {
+          interactive_sessions: [takeover('resolve', false, { closing: true })]
+        }
+      ],
+      [
+        'a non-live outcome',
+        {
+          interactive_sessions: [
+            takeover('resolve', false, { state: 'exiting' })
+          ]
+        }
+      ],
+      [
+        'a missing conversation result',
+        {
+          interactive_sessions: [
+            session('resolve', { conversation: { handoff: null } })
+          ]
+        }
+      ]
+    ])('omits the hint with %s', (_reason, override) => {
+      const item = { ...cleanup_row, ...override };
+
+      const fields = tileResolveFields(item);
+
+      expect(fields.cleanup_retry_hint).toBeUndefined();
+    });
+  });
+
   test.each(['inquiry', 'resolve', 'external_resume'])(
     'shows [워커로 이어가기] on a live %s takeover marked handback_allowed',
     (kind) => {
