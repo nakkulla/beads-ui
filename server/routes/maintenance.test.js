@@ -119,18 +119,23 @@ test.each(['calibration', 'budget-cleanup'])(
 test('rejects unknown session kinds', async () => {
   expect((await setup().request('/open', { kind: 'other' })).code).toBe(400);
 });
-test.each(['/open', '/decide'])('guards writes on %s', async (url) => {
-  const { request, run } = setup();
+test.each(['/open', '/decide', '/tidy-learnings', '/cleanup-settings'])(
+  'guards writes on %s',
+  async (url) => {
+    const { request, run } = setup();
 
-  expect((await request(url, row, { 'Content-Type': 'text/plain' })).code).toBe(
-    415
-  );
-  expect((await request(url, row, { Origin: 'https://other' })).code).toBe(403);
-  expect(
-    (await request(url, row, { 'Sec-Fetch-Site': 'same-site' })).code
-  ).toBe(403);
-  expect(run).not.toHaveBeenCalled();
-});
+    expect(
+      (await request(url, row, { 'Content-Type': 'text/plain' })).code
+    ).toBe(415);
+    expect((await request(url, row, { Origin: 'https://other' })).code).toBe(
+      403
+    );
+    expect(
+      (await request(url, row, { 'Sec-Fetch-Site': 'same-site' })).code
+    ).toBe(403);
+    expect(run).not.toHaveBeenCalled();
+  }
+);
 test('overlays the confirmed revision on a delayed report', async () => {
   const { request, run } = setup();
   let finish = /** @type {(data:any)=>void} */ (() => {});
@@ -236,4 +241,284 @@ test('warms missing prefixes without registering a requesting workspace', async 
 
   expect(data.bead_roots).toEqual({ 'dotfiles-fix': '/known' });
   expect(prewarm.mock.calls).toEqual([['/cold']]);
+});
+
+const correction_report = {
+  ...report,
+  learnings: { lines: 5, target: 15, rule_candidates: 0, last_tidy: null },
+  cleanup: { auto: 'off', interval_days: 7, next_due: null }
+};
+const tidy_original = { lines: 5, last_tidy: null };
+const tidy_result = {
+  before: 5,
+  after: 3,
+  merged: 1,
+  moved: 1,
+  rule_candidates: 1,
+  archive: '/archive/learnings.md'
+};
+const settings_body = {
+  auto: 'off',
+  interval_days: 21,
+  original: { auto: 'off', interval_days: 7 }
+};
+
+/** Create a delayed provider response. */
+function delayedAnswer() {
+  /** @type {(value:ReturnType<typeof answer>)=>void} */
+  let resolve = () => {};
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+
+test('runs tidy with fixed arguments after checking the source values', async () => {
+  const { request, run } = setup();
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockResolvedValueOnce(answer(tidy_result));
+  await request('/report');
+
+  const response = await request('/tidy-learnings', tidy_original);
+
+  expect(response).toEqual({
+    code: 200,
+    data: { ok: true, result: tidy_result }
+  });
+  expect(run.mock.calls.filter(([args]) => args[0] !== '--report')).toEqual([
+    [['--tidy-learnings', '--json']]
+  ]);
+});
+
+test('saves a changed interval while automatic cleanup stays off', async () => {
+  const { request, run } = setup();
+  const saved = { auto: 'off', interval_days: 21 };
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockResolvedValueOnce(answer(saved));
+  await request('/report');
+
+  const response = await request('/cleanup-settings', settings_body);
+
+  expect(response).toEqual({ code: 200, data: { ok: true, result: saved } });
+  expect(run.mock.calls.filter(([args]) => args[0] !== '--report')).toEqual([
+    [['--set-cleanup', 'auto=off', 'interval_days=21']]
+  ]);
+});
+
+test.each([0, 91, 1.5, '7'])(
+  'rejects an invalid cleanup interval %s',
+  async (interval_days) => {
+    const { request, run } = setup();
+
+    const result = await request('/cleanup-settings', {
+      ...settings_body,
+      interval_days
+    });
+
+    expect(result.code).toBe(400);
+    expect(run).not.toHaveBeenCalled();
+  }
+);
+
+test.each([
+  ['/tidy-learnings', { lines: 5 }],
+  ['/tidy-learnings', { lines: '5', last_tidy: null }],
+  ['/cleanup-settings', { ...settings_body, auto: 'yes' }],
+  ['/cleanup-settings', { ...settings_body, original: null }]
+])('rejects a malformed body on %s', async (path, body) => {
+  const { request, run } = setup();
+
+  const result = await request(path, body);
+
+  expect(result.code).toBe(400);
+  expect(run).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['/tidy-learnings', { ...tidy_original, lines: 4 }],
+  ['/tidy-learnings', { ...tidy_original, last_tidy: '2026-12-09T12:00:00Z' }],
+  [
+    '/cleanup-settings',
+    { ...settings_body, original: { auto: 'on', interval_days: 7 } }
+  ],
+  [
+    '/cleanup-settings',
+    { ...settings_body, original: { auto: 'off', interval_days: 21 } }
+  ]
+])('rejects a changed source value on %s', async (path, body) => {
+  const { request, run } = setup();
+  run.mockResolvedValue(answer(correction_report));
+  await request('/report');
+
+  const result = await request(path, body);
+
+  expect(result).toMatchObject({ code: 409, data: { stale: true } });
+  expect(run.mock.calls).toEqual([[['--report', '--json']]]);
+});
+
+test.each([
+  ['/tidy-learnings', tidy_original],
+  ['/cleanup-settings', settings_body]
+])('rejects confirmation on a legacy report on %s', async (path, body) => {
+  const { request, run } = setup();
+  await request('/report');
+
+  const result = await request(path, body);
+
+  expect(result).toMatchObject({ code: 409, data: { stale: true } });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('rejects confirmation after five minutes', async () => {
+  vi.useFakeTimers();
+  const { request, run } = setup();
+  run.mockResolvedValue(answer(correction_report));
+  await request('/report');
+  vi.setSystemTime(Date.now() + 300_000);
+
+  const result = await request('/tidy-learnings', tidy_original);
+
+  expect(result).toMatchObject({ code: 409, data: { stale: true } });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('retires write eligibility when a fresh read fails', async () => {
+  const { request, run } = setup();
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockResolvedValueOnce(answer(null, 1));
+  await request('/report');
+  await request('/report?refresh=1');
+
+  const result = await request('/tidy-learnings', tidy_original);
+
+  expect(result).toMatchObject({ code: 409, data: { stale: true } });
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('rejects both duplicate tidy and cross-operation writes while a client is running tidy', async () => {
+  const { request, run } = setup();
+  const command = delayedAnswer();
+  run.mockResolvedValue(answer(correction_report));
+  await request('/report');
+  run.mockReturnValueOnce(command.promise);
+
+  const first = request('/tidy-learnings', tidy_original);
+  const duplicate = await request('/tidy-learnings', tidy_original);
+  const settings = await request('/cleanup-settings', settings_body);
+  command.resolve(answer(tidy_result));
+  await first;
+
+  expect([duplicate, settings]).toEqual([
+    { code: 409, data: { ok: false, busy: true } },
+    { code: 409, data: { ok: false, busy: true } }
+  ]);
+  expect(
+    run.mock.calls.filter(([args]) => args[0] !== '--report')
+  ).toHaveLength(1);
+});
+
+test('prevents old and during-write reads from restoring an eligible pre-write report', async () => {
+  const { request, run } = setup();
+  const previous_read = delayedAnswer();
+  const command = delayedAnswer();
+  const next_read = delayedAnswer();
+  run.mockResolvedValueOnce(answer(correction_report));
+  await request('/report');
+  run
+    .mockReturnValueOnce(previous_read.promise)
+    .mockReturnValueOnce(command.promise)
+    .mockReturnValueOnce(next_read.promise);
+
+  const old = request('/report?refresh=1');
+  const write = request('/tidy-learnings', tidy_original);
+  const during = await request('/report?refresh=1');
+  command.resolve(answer(tidy_result));
+  await write;
+  const stale = await request('/tidy-learnings', tidy_original);
+  const latest = request('/report');
+  const updated = {
+    ...tidy_original,
+    lines: 3,
+    last_tidy: '2026-12-09T12:00:00Z'
+  };
+  next_read.resolve(answer({ ...correction_report, learnings: updated }));
+  const after = await latest;
+  previous_read.resolve(answer(correction_report));
+
+  expect(during.data.state).toBe('busy');
+  expect(stale.data.stale).toBe(true);
+  expect(after.data.report.learnings).toEqual(updated);
+  expect((await old).data.report.learnings).toEqual(updated);
+  expect(run.mock.calls).toEqual([
+    [['--report', '--json']],
+    [['--report', '--json']],
+    [['--tidy-learnings', '--json']],
+    [['--report', '--json']]
+  ]);
+});
+
+test('returns a valid zero-change tidy result without a copy', async () => {
+  const { request, run } = setup();
+  const result = {
+    before: 5,
+    after: 5,
+    merged: 0,
+    moved: 0,
+    rule_candidates: 0,
+    archive: null
+  };
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockResolvedValueOnce(answer(result));
+  await request('/report');
+
+  const response = await request('/tidy-learnings', tidy_original);
+
+  expect(response.data).toEqual({ ok: true, result });
+});
+
+test.each([
+  ['exit failure', answer(tidy_result, 1)],
+  ['timeout', answer(tidy_result, 124)],
+  ['broken JSON', { ...answer(null), stdout: '{' }],
+  ['negative count', answer({ ...tidy_result, moved: -1 })],
+  ['fractional count', answer({ ...tidy_result, merged: 0.5 })],
+  ['missing count', answer({ ...tidy_result, rule_candidates: undefined })],
+  ['invalid archive', answer({ ...tidy_result, archive: 1 })]
+])(
+  'invalidates the report for an unknown tidy result from %s',
+  async (_label, response) => {
+    const { request, run } = setup();
+    run
+      .mockResolvedValueOnce(answer(correction_report))
+      .mockResolvedValueOnce(response);
+    await request('/report');
+
+    const result = await request('/tidy-learnings', tidy_original);
+
+    expect(result).toEqual({ code: 502, data: { ok: false, unknown: true } });
+    expect(run.mock.calls).toEqual([
+      [['--report', '--json']],
+      [['--tidy-learnings', '--json']],
+      [['--report', '--json']]
+    ]);
+  }
+);
+
+test.each([
+  { auto: 'on', interval_days: 21 },
+  { auto: 'off', interval_days: 7 }
+])('rejects a settings result different from the request', async (saved) => {
+  const { request, run } = setup();
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockResolvedValueOnce(answer(saved));
+  await request('/report');
+
+  const response = await request('/cleanup-settings', settings_body);
+
+  expect(response).toEqual({ code: 502, data: { ok: false, unknown: true } });
 });
