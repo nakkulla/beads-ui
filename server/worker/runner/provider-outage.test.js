@@ -4,7 +4,8 @@ import {
   agyReviewRetryOutcome,
   classifyProviderOutage,
   classifyProviderRecoveryOutage,
-  hubProviderLimit
+  hubProviderLimit,
+  leafQuestionOutage
 } from './provider-outage.js';
 
 const AGY_ACCOUNT =
@@ -813,6 +814,41 @@ function usageLimitManifest(overrides = {}) {
 }
 
 describe('runner/provider-outage codex leaf limit evidence (UI-gggh)', () => {
+  test.each([
+    ['claude', 'ui-refs-implementation-review-2', true],
+    ['codex', 'ui-refs-implementation-review-2', true],
+    ['claude', 'different-launch', false],
+    ['codex', 'different-launch', false]
+  ])('matches a Codex bridge limit for %s at %s', (runner, launch, matches) => {
+    const output = bridgeEnvelope(usageLimitManifest());
+    const raw =
+      runner === 'codex'
+        ? [
+            {
+              type: 'item.completed',
+              item: {
+                type: 'command_execution',
+                id: 'wait',
+                aggregated_output: output
+              }
+            }
+          ]
+        : [toolResultEvent(output)];
+
+    const outage = leafQuestionOutage(raw, runner, launch);
+
+    expect(outage?.leaf ?? null).toEqual(
+      matches
+        ? {
+            runner: 'codex',
+            account_number: 2,
+            limit_kind: 'workspace_credits',
+            requested_model: 'gpt-6-astra'
+          }
+        : null
+    );
+  });
+
   test('reads a bridge usage_limit manifest as codex leaf evidence', () => {
     const raw = [
       rateLimitEvent({ status: 'allowed' }),

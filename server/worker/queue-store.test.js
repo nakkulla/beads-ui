@@ -20013,6 +20013,43 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     });
   }
 
+  test.each([false, true])(
+    'marks a running Codex leaf question ready after recovery (alternate=%s)',
+    (alternate) => {
+      const store = sharedTarget();
+      const found = store.providerHolds.findBy(LEAF_TARGET);
+      const question = {
+        session_id: 'sid',
+        q: 'deadbeef',
+        launch: 'leaf-1',
+        text: '하위 한도 질문',
+        at: 1000
+      };
+      store.updateAttempt(WS, {
+        attempt_id: 'cross',
+        patch: { status: 'running', leaf_limit_question: question }
+      });
+
+      if (alternate) {
+        settleCrossCandidate(store, ['cross']);
+      } else {
+        store.providerHolds.remove(found?.target.target_id ?? '');
+        store.settleProviderMembers(WS, { runners: ['codex'] });
+      }
+
+      expect(store.snapshot(WS).attempts.cross).toMatchObject({
+        status: 'running',
+        leaf_limit_question: {
+          ...question,
+          ready: {
+            account: alternate ? 'codex-three' : 'codex-two',
+            generation: expect.any(Number)
+          }
+        }
+      });
+    }
+  );
+
   test('writes partial membership removal and an accountless receipt in one queue revision', () => {
     const store = sharedTarget();
     seedAttempt(store, 'dismissed', 'claude');

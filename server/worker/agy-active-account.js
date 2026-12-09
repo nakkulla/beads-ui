@@ -159,6 +159,7 @@ export function selectAgyCandidate({
  * @param {{
  * settings: () => ActiveSwitchSettings, departures: Pick<DepartureStore,'get'|'set'|'clear'>,
  * list: () => Promise<AgyAuthListWithCheckpoint>,
+ * usage?: () => ReturnType<ReturnType<typeof agyModelList>['usage']>,
  * switchTo: (name:string) => Promise<SwitchResult>,
  * change: (action:()=>Promise<SwitchResult>) => Promise<SwitchResult>,
  * supports: (slot:AgyAuthSlot,id:string)=>boolean,
@@ -588,11 +589,15 @@ export function createAgyActiveAccount(deps) {
     }
     const slots = await deps.list();
     const active = activeAgySlot(slots);
+    const key = agySlotKey(active);
+    const usage = deps.usage ? deps.usage() : agyModelList().usage();
     return evaluate(
       model,
-      agyPolicyWindows(active?.usage),
+      key && usage?.identity === key
+        ? agyPolicyWindows(agyUsageBuckets(usage.groups))
+        : [],
       busy,
-      agySlotKey(active)
+      key
     );
   }
 

@@ -35,6 +35,7 @@ import { adapterSpec } from './runner/index.js';
 import { createTailReader } from './runner/tail-reader.js';
 import { PID_START_TOLERANCE_MS } from './scheduler.js';
 import { delegatedLaunchIdOf } from './session-log.js';
+import { hasTaggedLeafLimitQuestion } from './work-recovery-policy.js';
 
 const log = debug('worker:session-monitor');
 
@@ -977,8 +978,16 @@ export function createSessionMonitors(deps) {
 
     const question_reason = entry.spec.detectQuestion(obj);
     if (question_reason) {
-      questionKill(entry, { reason: question_reason, command: null });
-      return;
+      const attempt = attemptOf(workspace, attempt_id);
+      if (
+        attempt?.transport !== 'hub' ||
+        attempt.exec === 'session' ||
+        !attempt.leaf_limit_question_ready ||
+        !hasTaggedLeafLimitQuestion(obj, attempt.bead_id)
+      ) {
+        questionKill(entry, { reason: question_reason, command: null });
+        return;
+      }
     }
     // Terminal lines settle any remaining held verdicts as unresolved warnings.
     if (obj && obj.type === 'result') {

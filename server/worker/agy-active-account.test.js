@@ -7,6 +7,7 @@ import {
   agySlotDigest,
   createAgyActiveAccount
 } from './agy-active-account.js';
+import { agySlotKey } from './agy-model-list.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 
 test('does not compare Gemini usage to a Claude model', () => {
@@ -159,6 +160,7 @@ function setup() {
     settings: () => settings,
     departures,
     list: async () => list,
+    usage: () => observedUsage(slots[0], slots[0].usage[0]),
     change: async (/** @type {any} */ action) => action(),
     switchTo,
     supports: (/** @type {any} */ s) => s.name !== 'starter',
@@ -168,12 +170,24 @@ function setup() {
   const policy = createAgyActiveAccount(/** @type {any} */ (deps));
   return { policy, settings, slots, departures, switchTo, deps, list };
 }
+
+/**
+ * @param {ReturnType<typeof slot>} active
+ * @param {ReturnType<typeof slot>['usage'][number]} bucket
+ */
+function observedUsage(active, bucket) {
+  return {
+    identity: agySlotKey(active),
+    quota: /** @type {const} */ ({ state: 'ok' }),
+    read_at: Date.parse('2026-12-02T00:00:00Z'),
+    groups: [{ name: bucket.group, buckets: [bucket] }]
+  };
+}
 /** @param {boolean} busy */
 async function setupAgyActiveAccountModule(busy) {
   const h = setup();
   const model = 'gemini-4-neon-high';
   const target = h.slots[2];
-  h.slots[0].usage[0].remaining_fraction = 0.1;
   h.settings.accounts = [target.account];
 
   vi.resetModules();
@@ -212,9 +226,13 @@ async function setupAgyActiveAccountModule(busy) {
       refresh: async () => true,
       names: () => [model],
       quota: async () => ({ state: 'ok' }),
-      usage: () => ({
-        groups: [{ name: 'Gemini Models', buckets: target.usage }]
-      })
+      usage: () =>
+        h.list.active === target.name
+          ? observedUsage(target, target.usage[0])
+          : observedUsage(h.slots[0], {
+              ...h.slots[0].usage[0],
+              remaining_fraction: 0.1
+            })
     })
   }));
   vi.doMock('./balance-runtime.js', async (importOriginal) => ({
@@ -463,18 +481,26 @@ describe('agy active account policy', () => {
 test.each([
   ['5h', false, 'switched'],
   ['5h', true, 'deferred'],
-  ['model', false, 'none']
+  ['model', false, 'none'],
+  ['other account', false, 'none']
 ])(
   'checks idle agy thresholds for %s with busy=%s',
   async (window, busy, expected) => {
     const h = setup();
-    h.slots[0].usage[0].remaining_fraction = 0.1;
-    if (window === 'model') {
-      h.slots[0].usage[0].group = 'Claude and GPT Models';
+    if (window === 'other account') {
+      h.slots[0].usage[0].remaining_fraction = 0;
     }
+    const observation = observedUsage(
+      window === 'other account' ? h.slots[2] : h.slots[0],
+      {
+        ...h.slots[0].usage[0],
+        group: window === 'model' ? 'Claude and GPT Models' : 'Gemini Models',
+        remaining_fraction: 0.1
+      }
+    );
     const notify = vi.fn();
     const policy = createAgyActiveAccount(
-      /** @type {any} */ ({ ...h.deps, notify })
+      /** @type {any} */ ({ ...h.deps, usage: () => observation, notify })
     );
 
     const result = await policy.tick('neon', () => busy);

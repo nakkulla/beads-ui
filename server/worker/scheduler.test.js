@@ -50891,8 +50891,14 @@ describe('session lane (UI-lbm5)', () => {
       return { ...env, append, event, answer, exit };
     }
 
-    /** @param {'claude'|'codex'} runner */
-    async function leafQuestionWindow(runner) {
+    /**
+     * @param {'claude'|'codex'} runner
+     * @param {{codex_leaf?: boolean, reminder?: boolean}} [options]
+     */
+    async function leafQuestionWindow(
+      runner,
+      { codex_leaf = false, reminder = false } = {}
+    ) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -50911,6 +50917,23 @@ describe('session lane (UI-lbm5)', () => {
         active: false
       };
       const extra = {
+        ...(codex_leaf
+          ? {
+              accountCatalog: {
+                listCodex: async () => ({
+                  ok: true,
+                  accounts: [
+                    {
+                      number: 2,
+                      key: 'leaf-codex-account',
+                      email: 'leaf@example.test',
+                      alias: 'Review'
+                    }
+                  ]
+                })
+              }
+            }
+          : {}),
         resolveSessionFile: () => ({
           locality: 'local',
           file,
@@ -50933,7 +50956,7 @@ describe('session lane (UI-lbm5)', () => {
         question: `계정 회복을 기다릴까요?\n한도 질문 태그: leaf_limit · S1 · q=${q} · launch=${launch}`,
         options: [{ label: '기다리기' }]
       };
-      const manifest = {
+      const agy_manifest = {
         terminal: true,
         live: false,
         launch_id: launch,
@@ -50950,6 +50973,20 @@ describe('session lane (UI-lbm5)', () => {
           reset_time: '2026-12-13T02:44:10Z'
         }
       };
+      const manifest = codex_leaf
+        ? {
+            launch_id: launch,
+            terminal: true,
+            outer_transport: 'codex_runner_outer',
+            bridge_result: {
+              transport: 'codex_runner_bridge',
+              error_code: 'usage_limit',
+              account_number: 2,
+              requested_model: 'astra',
+              limit_kind: 'workspace_credits'
+            }
+          }
+        : agy_manifest;
       expect(env.launchInput().env).toMatchObject({
         BDUI_LEAF_LIMIT_QUESTION: '1'
       });
@@ -50999,7 +51036,15 @@ describe('session lane (UI-lbm5)', () => {
                 type: 'tool_result',
                 tool_use_id: 'leaf-agent',
                 content: JSON.stringify(manifest)
-              }
+              },
+              ...(reminder
+                ? [
+                    {
+                      type: 'text',
+                      text: '<system-reminder>Tool done</system-reminder>'
+                    }
+                  ]
+                : [])
             ]
           }
         });
@@ -51053,19 +51098,26 @@ describe('session lane (UI-lbm5)', () => {
       await env.scheduler.reconcileInteractiveSessions(WS);
       function recover() {
         const source = env.store.providerHolds.findBy({
-          runner: 'agy',
+          runner: codex_leaf ? 'codex' : 'agy',
           kind: 'usage_limit',
           model: manifest.bridge_result.requested_model,
-          account: manifest.bridge_result.account_key
+          account: codex_leaf
+            ? 'leaf-codex-account'
+            : agy_manifest.bridge_result.account_key
         });
         if (!source) {
           throw new Error('question hold missing');
         }
-        env.store.settleAgyReviewMember(WS, {
-          attempt_id: env.attempt_id,
-          source,
-          account: 'd'.repeat(64)
-        });
+        if (codex_leaf) {
+          env.store.providerHolds.remove(source.target.target_id);
+          env.store.settleProviderMembers(WS, { runners: ['codex'] });
+        } else {
+          env.store.settleAgyReviewMember(WS, {
+            attempt_id: env.attempt_id,
+            source,
+            account: 'd'.repeat(64)
+          });
+        }
         env.store.setAutoAdvance(WS, true);
       }
       function exit() {
@@ -51131,8 +51183,7 @@ describe('session lane (UI-lbm5)', () => {
         env.exit();
         const restarted = env.restart();
         await restarted.scheduler.reconcileInteractiveSessions(WS);
-        await restarted.scheduler.consumeProviderAutoResume(WS);
-        await restarted.scheduler.consumeProviderAutoResume(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
 
         expect(restarted.launcher.launch).toHaveBeenCalledTimes(1);
         expect(restarted.launchInput().runner_settings).toMatchObject({
@@ -51143,6 +51194,70 @@ describe('session lane (UI-lbm5)', () => {
         });
       }
     );
+
+    test('waits for hub exit evidence after requesting question recovery', async () => {
+      const env = await leafQuestionWindow('claude');
+      env.recover();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.panes.rows = [];
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').status).toBe('running');
+      expect(env.laneAttempt('S1').hub_close_hold).toBeUndefined();
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    });
+
+    test('holds a tagged Claude question after a mixed tool result and system reminder', async () => {
+      const env = await leafQuestionWindow('claude', { reminder: true });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').leaf_limit_question?.q).toBe(env.q);
+    });
+
+    test('reconciles a Codex leaf question through hold, hub exit and parent resume', async () => {
+      const env = await leafQuestionWindow('claude', { codex_leaf: true });
+      expect(
+        env.store.snapshot(WS).provider_hold.codex?.targets[0]
+      ).toMatchObject({
+        account: 'leaf-codex-account',
+        attempt_ids: [env.attempt_id]
+      });
+      expect(env.laneAttempt('S1').leaf_limit_question?.text).toBe(
+        '하위 한도 질문 · leaf@example.test (Review)'
+      );
+      env.recover();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.exit();
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+      expect(env.launcher.launch.mock.calls[1][0]).toMatchObject({
+        runner_settings: {
+          resume_session_id: env.session_id,
+          task_prompt: expect.stringMatching(
+            /^한도 회복 재개: leaf_limit · S1 · q=dd666a12 · launch=leaf-question-1\n/
+          )
+        }
+      });
+    });
+
+    test('leaves a recovered question window open after a Claude human-origin input', async () => {
+      const env = await leafQuestionWindow('claude');
+      env.recover();
+      env.append({
+        type: 'user',
+        origin: { kind: 'human' },
+        message: { content: '제가 이어갈게요.' }
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1').leaf_limit_question).toBeNull();
+    });
 
     test('keeps a recovered question window open after a human queues input', async () => {
       const env = await leafQuestionWindow('claude');

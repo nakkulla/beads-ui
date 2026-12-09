@@ -18,8 +18,8 @@ import { SESSION_LANE_FORBIDDEN_ENV } from './session-lane.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
 import {
-  leafLimitQuestionPolicy,
-  parseLeafLimitQuestionTag
+  hasTaggedLeafLimitQuestion,
+  leafLimitQuestionPolicy
 } from './work-recovery-policy.js';
 
 // session-hub starts this entry point in the pane after cleaning its login
@@ -240,19 +240,7 @@ try {
           ) {
             return reason;
           }
-          const content = raw?.message?.content;
-          const tagged =
-            Array.isArray(content) &&
-            content.some(
-              (/** @type {any} */ item) =>
-                item?.type === 'tool_use' &&
-                item.name === 'AskUserQuestion' &&
-                Array.isArray(item.input?.questions) &&
-                item.input.questions.some((/** @type {any} */ question) =>
-                  parseLeafLimitQuestionTag(spec.bead_id, question?.question)
-                )
-            );
-          return tagged ? null : reason;
+          return hasTaggedLeafLimitQuestion(raw, spec.bead_id) ? null : reason;
         },
         buildArgv: () => spec
       },

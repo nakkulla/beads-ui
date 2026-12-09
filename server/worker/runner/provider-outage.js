@@ -954,7 +954,11 @@ export function agyReviewRetryOutcome(raw, launch_id, model) {
  * @returns {{ leaf: CodexLeafLimit, message: string }|null}
  */
 function bridgeLimitOf(item) {
-  const envelope = bridgeEnvelope(item);
+  return codexBridgeLimitOf(bridgeEnvelope(item));
+}
+
+/** @param {any} envelope */
+function codexBridgeLimitOf(envelope) {
   const manifest =
     envelope && typeof envelope === 'object' && !Array.isArray(envelope)
       ? envelope.bridge_result
@@ -977,7 +981,7 @@ function bridgeLimitOf(item) {
       : undefined;
   return {
     leaf: {
-      runner: 'codex',
+      runner: /** @type {const} */ ('codex'),
       account_number:
         Number.isInteger(manifest.account_number) && manifest.account_number > 0
           ? manifest.account_number
@@ -1206,7 +1210,24 @@ export function classifyCodexProviderRecoveryOutage({ raw }) {
 export function leafQuestionOutage(raw, runner, launch) {
   const events = runner === 'codex' ? codexBridgeEvents(raw) : raw;
   const agy = currentAgyReviewLimit(events, 0, events.length);
-  return agy?.outage.leaf.launch_id === launch ? agy.outage : null;
+  if (agy?.outage.leaf.launch_id === launch) {
+    return agy.outage;
+  }
+  for (let index = events.length - 1; index >= 0; index--) {
+    for (const { envelope } of agyResultEnvelopes(events[index])) {
+      const limit =
+        envelope.launch_id === launch && codexBridgeLimitOf(envelope);
+      if (limit) {
+        return {
+          ...limit,
+          detail: 'usage_limit',
+          scope: /** @type {const} */ ('account'),
+          resets_at: null
+        };
+      }
+    }
+  }
+  return null;
 }
 
 /**

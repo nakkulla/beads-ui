@@ -5,6 +5,7 @@ import * as operationPolicy from './repo-operation-policy.js';
 import {
   WORK_RECOVERY_POLICY_PATH,
   WORK_RECOVERY_POLICY_PROVENANCE_PATH,
+  hasTaggedLeafLimitQuestion,
   leafLimitQuestionPolicy,
   leafLimitResumeLine,
   loadWorkRecoveryPolicy,
@@ -322,3 +323,34 @@ test('reads the producer readiness signal, question tag, and resume line', () =>
     '한도 회복 재개: leaf_limit · UI-kfu5 · q=a91ba22a · launch=leaf-1'
   ]);
 });
+
+test.each([
+  ['UI-kfu5', true],
+  ['UI-other', false]
+])(
+  'checks whether the AskUserQuestion tag belongs to %s',
+  (bead_id, tagged) => {
+    const raw = {
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            name: 'AskUserQuestion',
+            input: {
+              questions: [
+                {
+                  question:
+                    '한도 질문 태그: leaf_limit · UI-kfu5 · q=a91ba22a · launch=leaf-1'
+                }
+              ]
+            }
+          }
+        ]
+      }
+    };
+
+    const found = hasTaggedLeafLimitQuestion(raw, bead_id);
+
+    expect(found).toBe(tagged);
+  }
+);

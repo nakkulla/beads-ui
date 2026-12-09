@@ -349,3 +349,23 @@ export function parseLeafLimitQuestionTag(bead_id, question) {
     ? { q: match[1], launch: match[2] }
     : null;
 }
+
+/**
+ * @param {any} raw
+ * @param {string} bead_id
+ */
+export function hasTaggedLeafLimitQuestion(raw, bead_id) {
+  const content = raw?.message?.content;
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (/** @type {any} */ item) =>
+        item?.type === 'tool_use' &&
+        item.name === 'AskUserQuestion' &&
+        Array.isArray(item.input?.questions) &&
+        item.input.questions.some((/** @type {any} */ question) =>
+          parseLeafLimitQuestionTag(bead_id, question?.question)
+        )
+    )
+  );
+}

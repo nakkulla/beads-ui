@@ -106,7 +106,7 @@ function markBackgroundWait(state, pending, at, end) {
 }
 
 /** @param {any} content */
-function contentText(content) {
+export function contentText(content) {
   if (typeof content === 'string') {
     return content;
   }
@@ -126,7 +126,7 @@ function contentText(content) {
  * @param {string} text
  * @param {any[]} results
  */
-function isHumanInput(record, text, results) {
+export function isHumanInput(record, text, results) {
   return (
     !results.length &&
     !record.isMeta &&

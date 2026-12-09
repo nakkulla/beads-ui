@@ -141,7 +141,11 @@ import {
   isProviderUsageLimitCause,
   isProviderUsageLimitDetail
 } from './claude-hub-continuation.js';
-import { claudeStreamAccountRefusal } from './claude-hub-turn.js';
+import {
+  claudeStreamAccountRefusal,
+  contentText,
+  isHumanInput
+} from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -2639,9 +2643,10 @@ export function createScheduler(deps) {
    *
    * @param {string} runner
    * @param {Array<string|null|undefined>} keys
+   * @param {string} [fallback]
    * @returns {Promise<Array<string|null|undefined>>}
    */
-  async function accountNamesFor(runner, keys) {
+  async function accountNamesFor(runner, keys, fallback) {
     if (!keys.some((key) => typeof key === 'string')) {
       return keys;
     }
@@ -2656,10 +2661,12 @@ export function createScheduler(deps) {
             : null;
       const rows = listed?.ok ? listed.accounts : null;
       return keys.map((key) =>
-        typeof key === 'string' ? accountDisplayName(rows, key) : key
+        typeof key === 'string' ? accountDisplayName(rows, key, fallback) : key
       );
     } catch {
-      return keys;
+      return keys.map((key) =>
+        typeof key === 'string' ? (fallback ?? key) : key
+      );
     }
   }
 
@@ -16423,6 +16430,9 @@ export function createScheduler(deps) {
       requested.q === attempt.leaf_limit_question.q &&
       requested.launch === attempt.leaf_limit_question.launch
     ) {
+      if (!exit || !matchesHubBootstrap(exit, owner)) {
+        return;
+      }
       const closed = await closeOwnedHubWindow(workspace, attempt);
       if (closed.ok) {
         deps.sessionMonitors?.stop(workspace, attempt_id);
@@ -16441,6 +16451,7 @@ export function createScheduler(deps) {
           ).ok
         ) {
           notifyChanged(workspace);
+          await consumeProviderAutoResume(workspace);
           await tick(workspace);
         }
       }
@@ -17517,22 +17528,18 @@ export function createScheduler(deps) {
         start = index + 1;
         questions.clear();
       }
-      if (event.type === 'user' && Array.isArray(content)) {
-        for (const item of content) {
-          if (item.type === 'tool_result') {
-            questions.delete(item.tool_use_id);
-          }
-        }
+      const results =
+        event.type === 'user' && Array.isArray(content)
+          ? content.filter(
+              (/** @type {any} */ item) => item?.type === 'tool_result'
+            )
+          : [];
+      for (const item of results) {
+        questions.delete(item.tool_use_id);
       }
       if (
         (event.type === 'user' &&
-          !event.origin &&
-          ((typeof content === 'string' &&
-            !content.trimStart().startsWith('<task-notification>')) ||
-            (Array.isArray(content) &&
-              content.some(
-                (/** @type {any} */ item) => item.type === 'text'
-              )))) ||
+          isHumanInput(event, contentText(content), results)) ||
         event.item?.type === 'user_message'
       ) {
         human_inputs += 1;
@@ -17595,6 +17602,7 @@ export function createScheduler(deps) {
    */
   async function observeLeafLimitQuestion(workspace, attempt, row) {
     if (
+      !attempt.leaf_limit_question_ready ||
       !default_work_recovery_policy.leafLimitQuestionPolicy() ||
       !(attempt.runner === 'claude' || attempt.runner === 'codex')
     ) {
@@ -17689,6 +17697,8 @@ export function createScheduler(deps) {
       if (slots) {
         account = matchingAgySlots(slots, hold.account)?.[0]?.name ?? null;
       }
+    } else if (hold?.target?.runner === 'codex' && hold.account) {
+      [account] = await accountNamesFor('codex', [hold.account], '');
     }
     const latest = deps.store.snapshot(workspace).attempts[attempt_id];
     const observed =
@@ -17724,17 +17734,23 @@ export function createScheduler(deps) {
       result_unconfirmed_notified: false
     };
     const saved_question =
-      hold?.target && hold.account && hold.agy_review
+      hold?.target &&
+      hold.account &&
+      (hold.agy_review || hold.target.runner === 'codex')
         ? deps.store.holdProviderAttempt(workspace, {
             attempt_id,
             runner: hold.target.runner,
             cross_runner: true,
             patch: {
               ...patch,
-              cause_detail: {
-                ...latest.cause_detail,
-                agy_review: hold.agy_review
-              }
+              ...(hold.agy_review
+                ? {
+                    cause_detail: {
+                      ...latest.cause_detail,
+                      agy_review: hold.agy_review
+                    }
+                  }
+                : {})
             },
             target: {
               kind: 'usage_limit',
@@ -17742,7 +17758,7 @@ export function createScheduler(deps) {
               model: hold.target.model,
               detail: outage.detail,
               last_error: outage.message,
-              resets_at: outage.resets_at,
+              resets_at: hold.outage.resets_at,
               limit_kind: hold.target.limit_kind,
               rearm_count: 0,
               attempt_ids: [attempt_id]
@@ -19391,9 +19407,12 @@ export function createScheduler(deps) {
     }
     if (
       !released ||
-      (['claude_continuation', 'result_line', 'provider_rejection'].includes(
-        request?.evidence?.kind
-      ) &&
+      ([
+        'claude_continuation',
+        'result_line',
+        'provider_rejection',
+        'leaf_limit_recovered'
+      ].includes(request?.evidence?.kind) &&
         !matchesHubBootstrap(released, owner))
     ) {
       const proc =
@@ -24309,6 +24328,7 @@ export function createScheduler(deps) {
     let command_args;
     let env;
     let wrapper;
+    let leaf_limit_question_ready = false;
     const turn_hook =
       automatic &&
       !input.stream_job &&
@@ -24353,6 +24373,7 @@ export function createScheduler(deps) {
         (runner_name === 'claude' || runner_name === 'codex')
       ) {
         env[question_policy.readiness_env] = question_policy.readiness_value;
+        leaf_limit_question_ready = true;
       }
       system_prompt = built.system_prompt ?? '';
       task_prompt = built.task_prompt ?? '';
@@ -24470,6 +24491,7 @@ export function createScheduler(deps) {
       process_identity: null,
       agy_slot_key,
       runner: runner_name,
+      leaf_limit_question_ready,
       model: model ?? null,
       effort: effort ?? null,
       speed: speed ?? 'default',
