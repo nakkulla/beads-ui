@@ -49284,6 +49284,100 @@ describe('session lane (UI-lbm5)', () => {
     }
   );
 
+  test.each([
+    { attempt_session_id: 'stale-id', pane_session_id: null, source: null },
+    {
+      attempt_session_id: null,
+      pane_session_id: 'current-id',
+      source: 'pane_option'
+    }
+  ])(
+    'recovers a non-hub session with the reported ID $pane_session_id',
+    async ({ attempt_session_id, pane_session_id, source }) => {
+      const env = laneEnv();
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'legacy-lane',
+          bead_id: 'S1',
+          status: 'running',
+          exec: 'session',
+          runner: 'codex',
+          started_at: 1000,
+          session_id: attempt_session_id,
+          interactive: {
+            pane_id: '%7',
+            tmux_session: 'legacy',
+            tmux_window: 'S1'
+          }
+        }
+      });
+      env.panes.rows.push({
+        key: 'S1',
+        pane: '%7',
+        dead: '0',
+        session: 'legacy',
+        window: 'S1',
+        cwd: path.join(WS, '.worktrees', 'S1'),
+        agent_runtime: 'codex',
+        agent_running: '1',
+        session_id: pane_session_id
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneRecord('S1')).toMatchObject({
+        attempt_id: 'legacy-lane',
+        pane_id: '%7',
+        source: 'recovered',
+        session_id: pane_session_id,
+        session_id_source: source
+      });
+    }
+  );
+
+  test('publishes the recovered hub session ID in the first observation', async () => {
+    const changed = vi.fn();
+    const env = laneEnv({ extra: { notifyQueueChanged: changed } });
+    /** @type {Array<string|null|undefined>} */
+    const changed_ids = [];
+    changed.mockImplementation(() => {
+      changed_ids.push(env.laneRecord('S1')?.session_id);
+    });
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'opening-lane',
+        bead_id: 'S1',
+        status: 'running',
+        exec: 'session',
+        runner: 'codex',
+        transport: 'hub',
+        hub_phase: 'opening',
+        started_at: 1000,
+        session_id: null
+      }
+    });
+    env.panes.rows.push({
+      key: 'S1',
+      attempt_id: 'opening-lane',
+      pane: 'w1:p7',
+      mux: 'herdr',
+      dead: '0',
+      session: 'hub',
+      window: 'S1',
+      cwd: path.join(WS, '.worktrees', 'S1'),
+      agent_runtime: 'codex',
+      agent_running: '1',
+      session_id: 'current-id'
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.laneRecord('S1')?.session_id).toBe('current-id');
+    expect(changed_ids).toContain('current-id');
+  });
+
   describe('dispatch', () => {
     test('launches a worker-ineligible queue row as a session-lane window', async () => {
       const env = laneEnv();

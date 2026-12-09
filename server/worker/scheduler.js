@@ -16943,7 +16943,7 @@ export function createScheduler(deps) {
           attempt.runner === 'codex' ||
           attempt.runner === 'agy')
       ) {
-        deps.store.recordInteractiveSession(workspace, {
+        const result = deps.store.recordInteractiveSession(workspace, {
           ...window,
           attempt_id,
           bead_id,
@@ -16959,6 +16959,9 @@ export function createScheduler(deps) {
           source: 'recovered',
           conversation: newSessionLaneConversation()
         });
+        if (result.ok) {
+          notifyChanged(workspace);
+        }
       }
     }
     if (
@@ -22424,7 +22427,12 @@ export function createScheduler(deps) {
           ...(lane_attempt
             ? {
                 attempt_id: lane_attempt.attempt_id,
-                session_id: lane_attempt.session_id ?? null,
+                ...(lane_attempt.runner === 'agy'
+                  ? { session_id: lane_attempt.session_id ?? null }
+                  : {
+                      session_id: pane.session_id || null,
+                      session_id_source: pane.session_id ? 'pane_option' : null
+                    }),
                 conversation: newSessionLaneConversation()
               }
             : {})
