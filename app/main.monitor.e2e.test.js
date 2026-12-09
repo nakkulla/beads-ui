@@ -915,12 +915,74 @@ describe('monitor keyed patch lifecycle', () => {
           done: [],
           attempts: {},
           bead_titles: {},
-          pr_observations: {}
+          pr_observations: {},
+          placement_status: {}
         }
       ],
       workspaces_state: [{ root_dir: '/tmp/ws-a', revision: 1 }]
     };
   }
+
+  async function startRefresh() {
+    const { client } = await mountMonitor();
+    client._trigger('monitor-pipeline-snapshot', snapshot(1));
+    await flush();
+    client._reply('worker-placement-rejudge', (/** @type {any} */ payload) => ({
+      ...payload,
+      cleared: 0,
+      total: 1
+    }));
+    const button = () =>
+      /** @type {HTMLButtonElement} */ (
+        document.querySelector('#monitor-queue .mon-plan__rejudge')
+      );
+    button().click();
+    await flush();
+    const { payload } = client
+      ._sent()
+      .find(
+        (/** @type {any} */ msg) => msg.type === 'worker-placement-rejudge'
+      );
+    expect(button().textContent.trim()).toBe('판정 중 0/1');
+    return { client, button, payload };
+  }
+
+  test('discards late placement progress after returning to the monitor', async () => {
+    const { client, button, payload } = await startRefresh();
+
+    window.location.hash = '#/worker';
+    await flush();
+    window.location.hash = '#/monitor';
+    await flush();
+    client._trigger('monitor-pipeline-snapshot', snapshot(1));
+    client._trigger('worker-placement-refresh-progress', {
+      ...payload,
+      total: 1,
+      done: 1,
+      failed: 0,
+      changed: 0
+    });
+    await flush();
+
+    expect(button().textContent.trim()).toBe('판정 새로고침');
+    expect(button().disabled).toBe(false);
+    expect(document.querySelector('.toast')).toBeNull();
+  });
+
+  test('restores placement refresh after the socket closes following receipt', async () => {
+    const { client, button } = await startRefresh();
+
+    client._emitConn('closed');
+    await flush();
+
+    expect(button().disabled).toBe(false);
+    expect(
+      Array.from(
+        document.querySelectorAll('.toast'),
+        (toast) => toast.textContent
+      )
+    ).toContain('판정 결과를 확인할 수 없습니다');
+  });
 
   test('renders a consecutive patch from an explicit snapshot sequence', async () => {
     const { client, store } = await mountMonitor();

@@ -15,6 +15,7 @@
  *
  * @import { PlacementWire } from './wire.js'
  * @import { IssueMaterial } from './material.js'
+ * @import { PlacementRefreshCounts, PlacementRefreshReason } from '../../app/protocol.js'
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -141,6 +142,22 @@ export function scopeDirectoryTest(root) {
  */
 
 /**
+ * @typedef {Object} Refresh
+ * @property {'append'|'replan'} mode
+ * @property {Set<string>} pending
+ * @property {PlacementRefreshCounts} counts
+ * @property {boolean} ready
+ * @property {(counts: PlacementRefreshCounts) => void} notify
+ */
+
+/** @param {string} workspace
+ * @param {string} key
+ */
+function workspaceJobKey(workspace, key) {
+  return JSON.stringify([workspace, key]);
+}
+
+/**
  * @typedef {Object} PlacementServiceOptions
  * @property {ReturnType<typeof createJevClient>} client
  * @property {ReturnType<typeof createPairCache>} pairCache
@@ -168,6 +185,8 @@ export function createPlacementService(options) {
   const requested_foundation = new Map();
   /** @type {Map<string,number>} */
   const generations = new Map();
+  /** @type {Map<string, Set<Refresh>>} */
+  const refreshes = new Map();
   /**
    * Material memo by workspace and id: a row object and a spec value that did
    * not change since the last projection reuse the same text and digest.
@@ -179,7 +198,7 @@ export function createPlacementService(options) {
   const failures = new Map();
   /** @type {Job[]} */
   const queue = [];
-  /** @type {Set<string>} Cache keys queued or in flight. */
+  /** @type {Set<string>} Workspace job keys queued or in flight. */
   const outstanding = new Set();
   /** @type {Map<string, number>} */
   const outstanding_by_workspace = new Map();
@@ -288,20 +307,13 @@ export function createPlacementService(options) {
   }
 
   /**
-   * Queue the uncached pairs of a workspace's latest projection.
-   *
    * @param {string} workspace
-   * @param {'append'|'replan'|'snapshot'} [scope]
+   * @param {WorkspaceState} state
+   * @param {'append'|'replan'|'snapshot'} scope
    */
-  async function fire(workspace, scope = 'snapshot') {
-    const state = workspaces.get(workspace);
-    if (!state) {
-      return;
-    }
+  function targetsOf(workspace, state, scope) {
     /** @type {Job[]} */
     const jobs = [];
-    /** @type {number|null} */
-    let next_retry = null;
     for (const { a, b, overlap } of state.pairs) {
       if (
         scope !== 'replan' &&
@@ -316,21 +328,6 @@ export function createPlacementService(options) {
         continue;
       }
       const key = pairCacheKey(a, b, material_a.digest, material_b.digest);
-      const failure = activeFailure(key);
-      if (failure !== null) {
-        // A pair still inside its backoff window is asked again when the
-        // window ends; without this, only the earliest failure's timer ever
-        // fires and the later ones wait for an input change.
-        const at = failure.at + FAILURE_BACKOFF_MS;
-        next_retry = next_retry === null ? at : Math.min(next_retry, at);
-        continue;
-      }
-      if (
-        outstanding.has(key) ||
-        pairCache.get(a, b, material_a.digest, material_b.digest) !== null
-      ) {
-        continue;
-      }
       jobs.push({
         workspace,
         key,
@@ -353,24 +350,129 @@ export function createPlacementService(options) {
         continue;
       }
       const key = foundationKey(a, material_a.digest);
+      jobs.push({
+        foundation: true,
+        workspace,
+        key,
+        a,
+        b: a,
+        material_a,
+        material_b: material_a,
+        overlap: []
+      });
+    }
+    return jobs;
+  }
+
+  /** @param {string} workspace
+   * @param {string} key
+   */
+  function isRefreshPending(workspace, key) {
+    for (const refresh of refreshes.get(workspace) || []) {
+      if (refresh.pending.has(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** @param {string} workspace
+   * @param {Refresh} refresh
+   */
+  function forgetRefresh(workspace, refresh) {
+    const requests = refreshes.get(workspace);
+    if (requests?.delete(refresh) && requests.size === 0) {
+      refreshes.delete(workspace);
+    }
+  }
+
+  /** @param {string} workspace
+   * @param {Refresh} refresh
+   */
+  function emitRefresh(workspace, refresh) {
+    if (refresh.ready) {
+      try {
+        refresh.notify({ ...refresh.counts });
+      } catch (err) {
+        log('placement refresh callback failed for %s: %o', workspace, err);
+      }
+    }
+  }
+
+  /** @param {string} workspace
+   * @param {Refresh} refresh
+   * @param {string} key
+   * @param {'success'|'failed'|'changed'} result
+   */
+  function finishTarget(workspace, refresh, key, result) {
+    if (!refresh.pending.delete(key)) {
+      return;
+    }
+    const counts = refresh.counts;
+    counts.done += 1;
+    if (result !== 'success') {
+      counts[result] += 1;
+    }
+    if (counts.done === counts.total) {
+      forgetRefresh(workspace, refresh);
+    }
+    emitRefresh(workspace, refresh);
+  }
+
+  /** @param {Job} job
+   * @param {'success'|'failed'|'changed'} result
+   */
+  function finishJob(job, result) {
+    for (const refresh of refreshes.get(job.workspace) || []) {
+      finishTarget(job.workspace, refresh, job.key, result);
+    }
+  }
+
+  /** @param {string} workspace
+   * @param {NonNullable<Job['scope']>} scope
+   */
+  function queueableJobs(workspace, scope) {
+    const state = workspaces.get(workspace);
+    if (!state) {
+      return [];
+    }
+    /** @type {number|null} */
+    let next_retry = null;
+    const jobs = targetsOf(workspace, state, scope).filter((job) => {
+      const key = workspaceJobKey(workspace, job.key);
       const failure = activeFailure(key);
       if (failure) {
         const at = failure.at + FAILURE_BACKOFF_MS;
         next_retry = next_retry === null ? at : Math.min(next_retry, at);
-      } else if (!outstanding.has(key) && !pairCache.getFoundation(key)) {
-        jobs.push({
-          foundation: true,
-          workspace,
-          key,
-          a,
-          b: a,
-          material_a,
-          material_b: material_a,
-          overlap: []
-        });
+        return false;
       }
-    }
+      if (outstanding.has(key)) {
+        return false;
+      }
+      if (isRefreshPending(workspace, job.key)) {
+        return true;
+      }
+      return job.foundation
+        ? !pairCache.getFoundation(job.key)
+        : !pairCache.get(
+            job.a,
+            job.b,
+            job.material_a.digest,
+            job.material_b.digest
+          );
+    });
     scheduleRecheck(workspace, next_retry, scope);
+    return jobs;
+  }
+
+  /**
+   * Queue uncached judgments for the latest projection.
+   *
+   * @param {string} workspace
+   * @param {NonNullable<Job['scope']>} [scope]
+   */
+  async function fire(workspace, scope = 'snapshot') {
+    let jobs = queueableJobs(workspace, scope);
     if (jobs.length === 0) {
       return;
     }
@@ -385,18 +487,17 @@ export function createPlacementService(options) {
         announce(workspace);
         return;
       }
+      jobs = queueableJobs(workspace, scope);
     }
     for (const job of jobs) {
-      if (outstanding.has(job.key)) {
-        continue;
-      }
-      outstanding.add(job.key);
+      const key = workspaceJobKey(workspace, job.key);
+      outstanding.add(key);
       outstanding_by_workspace.set(
         workspace,
         (outstanding_by_workspace.get(workspace) || 0) + 1
       );
       job.scope = scope;
-      job.generation = generations.get(job.key) || 0;
+      job.generation = generations.get(key) || 0;
       queue.push(job);
     }
     announce(workspace);
@@ -406,18 +507,31 @@ export function createPlacementService(options) {
   function pump() {
     while (active < CONCURRENCY && queue.length > 0) {
       const job = /** @type {Job} */ (queue.shift());
+      const key = workspaceJobKey(job.workspace, job.key);
       active += 1;
-      void run(job).finally(() => {
+      void run(job, key).finally(() => {
         active -= 1;
-        outstanding.delete(job.key);
+        outstanding.delete(key);
         const left = (outstanding_by_workspace.get(job.workspace) || 1) - 1;
         if (left > 0) {
           outstanding_by_workspace.set(job.workspace, left);
         } else {
           outstanding_by_workspace.delete(job.workspace);
         }
-        if (job.generation !== (generations.get(job.key) || 0)) {
-          void fire(job.workspace, job.scope);
+        if (job.generation !== (generations.get(key) || 0)) {
+          const scope = job.scope || 'snapshot';
+          void fire(job.workspace, scope).then(() => {
+            // A snapshot retry can omit a pair that moved into the waiting lane.
+            if (!outstanding.has(key)) {
+              const state = workspaces.get(job.workspace);
+              const eligible =
+                state &&
+                targetsOf(job.workspace, state, scope).some(
+                  (target) => target.key === job.key
+                );
+              finishJob(job, eligible ? 'failed' : 'changed');
+            }
+          });
         }
         scheduleAnnounce(job.workspace);
         pump();
@@ -434,24 +548,29 @@ export function createPlacementService(options) {
 
   /**
    * @param {Job} job
+   * @param {string} key
    */
-  async function run(job) {
+  async function run(job, key) {
+    if (job.generation !== (generations.get(key) || 0)) {
+      return;
+    }
     const started = now();
     if (job.foundation) {
       const result = await client.foundation(job.material_a.text).catch(() => ({
         ok: /** @type {const} */ (false),
         reason: 'connection_failed'
       }));
-      if (job.generation !== (generations.get(job.key) || 0)) {
+      if (job.generation !== (generations.get(key) || 0)) {
         return;
       }
       if (result.ok) {
         pairCache.setFoundation(job.key, result);
-        failures.delete(job.key);
+        failures.delete(key);
       } else {
-        failures.set(job.key, { reason: result.reason, at: now() });
+        failures.set(key, { reason: result.reason, at: now() });
         scheduleRecheck(job.workspace, now() + FAILURE_BACKOFF_MS, job.scope);
       }
+      finishJob(job, result.ok ? 'success' : 'failed');
       return;
     }
     /** @type {import('./jev-client.js').JevResult} */
@@ -469,12 +588,12 @@ export function createPlacementService(options) {
     } catch {
       result = { ok: false, reason: 'connection_failed' };
     }
-    if (job.generation !== (generations.get(job.key) || 0)) {
+    if (job.generation !== (generations.get(key) || 0)) {
       return;
     }
     const ended = now();
     if (result.ok) {
-      failures.delete(job.key);
+      failures.delete(key);
       pairCache.set(
         job.a,
         job.b,
@@ -489,9 +608,10 @@ export function createPlacementService(options) {
         }
       );
     } else {
-      failures.set(job.key, { reason: result.reason, at: ended });
+      failures.set(key, { reason: result.reason, at: ended });
       scheduleRecheck(job.workspace, ended + FAILURE_BACKOFF_MS, job.scope);
     }
+    finishJob(job, result.ok ? 'success' : 'failed');
     void callLog.append({
       at: new Date(ended).toISOString(),
       workspace: job.workspace,
@@ -581,9 +701,15 @@ export function createPlacementService(options) {
       const waiting = (input.waiting || input.members).filter((id) =>
         requested_waiting.get(workspace)?.has(id)
       );
-      const foundation_ids = [...ids].filter((id) =>
-        requested_foundation.get(workspace)?.has(id)
-      );
+      const foundation_ids = [
+        ...new Set([...input.candidates, ...(input.waiting || input.members)])
+      ].filter((id) => {
+        const digest = digests[id];
+        return (
+          requested_foundation.get(workspace)?.has(id) ||
+          (digest && isRefreshPending(workspace, foundationKey(id, digest)))
+        );
+      });
       const blocked_by = { ...input.blocked_by };
       for (const { blocker, blockee } of input.lane_edges) {
         blocked_by[blockee] = [...(blocked_by[blockee] || []), blocker];
@@ -609,11 +735,13 @@ export function createPlacementService(options) {
               judged_at: entry.judged_at
             };
           }
-          const failure = activeFailure(pairCacheKey(a, b, digest_a, digest_b));
+          const failure = activeFailure(
+            workspaceJobKey(workspace, pairCacheKey(a, b, digest_a, digest_b))
+          );
           return failure ? { kind: 'failed', reason: failure.reason } : null;
         }
       });
-      if (mode.observe) {
+      if (mode.observe || refreshes.has(workspace)) {
         const pair_keys = out.jev_pairs.map(({ a, b }) =>
           pairCacheKey(
             a,
@@ -628,13 +756,24 @@ export function createPlacementService(options) {
         });
         const signature = [...pair_keys, ...foundation_keys].sort().join('\n');
         const previous = workspaces.get(workspace);
-        workspaces.set(workspace, {
+        const state = {
           foundation_ids,
           candidates: [...input.candidates],
           materials,
           pairs: out.jev_pairs,
           signature
-        });
+        };
+        workspaces.set(workspace, state);
+        for (const refresh of refreshes.get(workspace) || []) {
+          const eligible = new Set(
+            targetsOf(workspace, state, refresh.mode).map((job) => job.key)
+          );
+          for (const key of refresh.pending) {
+            if (!eligible.has(key)) {
+              finishTarget(workspace, refresh, key, 'changed');
+            }
+          }
+        }
         if (!previous || previous.signature !== signature) {
           const timer = batch_timers.get(workspace);
           if (timer !== undefined) {
@@ -688,21 +827,26 @@ export function createPlacementService(options) {
      * at once.
      *
      * @param {string} workspace
-     * @returns {Promise<{ cleared: number }>}
+     * @param {(counts: PlacementRefreshCounts) => void} [notify]
      */
-    async rejudge(workspace) {
-      return this.preview(workspace, 'append', true);
+    async rejudge(workspace, notify) {
+      return this.preview(workspace, 'append', true, notify);
     },
 
     /**
      * @param {string} workspace
      * @param {'append'|'replan'} mode
      * @param {boolean} [refresh]
+     * @param {(counts: PlacementRefreshCounts) => void} [notify]
+     * @returns {Promise<{cleared: number, total?: number, reason?: PlacementRefreshReason}>}
      */
-    async preview(workspace, mode, refresh = false) {
+    async preview(workspace, mode, refresh = false, notify) {
+      const track = refresh && notify;
       const input = latest_inputs.get(workspace);
       if (!input) {
-        return { cleared: 0 };
+        return track
+          ? { cleared: 0, total: 0, reason: 'no_input' }
+          : { cleared: 0 };
       }
       const waiting = mode === 'replan' ? input.waiting || input.members : [];
       const ids = new Set([...input.candidates, ...waiting]);
@@ -713,22 +857,29 @@ export function createPlacementService(options) {
       this.project(workspace, input, { observe: true });
       const current = /** @type {WorkspaceState} */ (workspaces.get(workspace));
       let cleared = 0;
+      /** @type {Refresh|null} */
+      let request = null;
       if (refresh) {
-        const keys = current.foundation_ids.flatMap((id) => {
-          const m = current.materials.get(id);
-          return m ? [foundationKey(id, m.digest)] : [];
-        });
-        for (const { a, b } of current.pairs) {
-          const material_a = current.materials.get(a);
-          const material_b = current.materials.get(b);
-          if (material_a && material_b && (ids.has(a) || ids.has(b))) {
-            keys.push(pairCacheKey(a, b, material_a.digest, material_b.digest));
-          }
+        const pending = new Set(
+          targetsOf(workspace, current, mode).map((job) => job.key)
+        );
+        if (track && pending.size > 0) {
+          request = {
+            mode,
+            pending,
+            counts: { total: pending.size, done: 0, failed: 0, changed: 0 },
+            ready: client.keys.state() === 'present',
+            notify: track
+          };
+          const requests = refreshes.get(workspace) || new Set();
+          requests.add(request);
+          refreshes.set(workspace, requests);
         }
-        for (const key of keys) {
-          if (pairCache.forget(key)) {
+        for (const cache_key of pending) {
+          if (pairCache.forget(cache_key)) {
             cleared++;
           }
+          const key = workspaceJobKey(workspace, cache_key);
           failures.delete(key);
           if (outstanding.has(key)) {
             generations.set(key, (generations.get(key) || 0) + 1);
@@ -736,8 +887,24 @@ export function createPlacementService(options) {
         }
       }
       announce(workspace);
+      if (request && !request.ready) {
+        if ((await client.keys.get()) === null) {
+          forgetRefresh(workspace, request);
+          scheduleRecheck(workspace, client.keys.recheckAt(), mode);
+          return { cleared, total: 0, reason: 'key_missing' };
+        }
+        request.ready = true;
+        if (request.counts.done > 0) {
+          emitRefresh(workspace, request);
+        }
+      }
       await fire(workspace, mode);
-      return { cleared };
+      if (!track) {
+        return { cleared };
+      }
+      return request
+        ? { cleared, total: request.counts.total }
+        : { cleared, total: 0, reason: 'empty' };
     },
 
     /**

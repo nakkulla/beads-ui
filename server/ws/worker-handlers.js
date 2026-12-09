@@ -21,13 +21,13 @@
  * are reached through the same post-auth dispatch switch as every other
  * mutation (no auth special-casing).
  *
- * @import { WebSocket } from 'ws'
- * @import { RequestEnvelope } from '../../app/protocol.js'
+ * @import { PlacementRefreshCounts, RequestEnvelope } from '../../app/protocol.js'
  * @import { KeyedSubscriber } from './push-patch.js'
  */
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
+import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import { makeError, makeOk } from '../../app/protocol.js';
 import {
@@ -6213,12 +6213,8 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
 }
 
 /**
- * Handle `worker-placement-rejudge` (UI-izba §4.4 `↻ 다시 판정`). Payload:
- * `{ root_dir? }`. Drops the cached jev answers and remembered failures naming
- * one of that workspace's current placeable 후보, queues those pairs again at
- * once, and fans the snapshot out so their states read `pending`. Reply:
- * `{ cleared }` — how many cached answers were dropped. A server without an
- * installed placement service replies `placement_unavailable`.
+ * Acknowledge a refresh and send its progress directly to the originating
+ * connection. Progress uses its own envelope ID so it can precede the reply.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -6242,11 +6238,30 @@ export async function handleWorkerPlacementRejudge(ws, req) {
     return;
   }
   const p = /** @type {any} */ (req.payload || {});
+  const request_id =
+    typeof p.request_id === 'string' && p.request_id ? p.request_id : req.id;
+  const identity = { request_id, root_dir: key };
+  /** @param {PlacementRefreshCounts} counts */
+  const notify = (counts) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify(
+          makeOk(
+            {
+              id: `placement-refresh:${req.id}`,
+              type: 'worker-placement-refresh-progress'
+            },
+            { ...identity, ...counts }
+          )
+        )
+      );
+    }
+  };
   const outcome =
     p.mode === 'replan'
-      ? await service.preview(key, 'replan', true)
-      : await service.rejudge(key);
-  ws.send(JSON.stringify(makeOk(req, { cleared: outcome.cleared })));
+      ? await service.preview(key, 'replan', true, notify)
+      : await service.rejudge(key, notify);
+  ws.send(JSON.stringify(makeOk(req, { ...identity, ...outcome })));
 }
 
 /** @param {WebSocket} ws

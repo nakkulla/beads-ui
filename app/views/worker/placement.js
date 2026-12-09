@@ -44,6 +44,7 @@ import {
 } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 import { runningLaneBeadIds } from './lane-model.js';
+import { createPlacementRefresh } from './placement-refresh.js';
 
 /**
  * @typedef {{ lane: 'parallel'|'s1'|'s2'|'s3'|'s4'|'s5', index: number }} QueuedLocation
@@ -795,8 +796,7 @@ export function placementRecompute(order, policy) {
 
 export const PLACEMENT_LABELS = {
   append: '남은 후보 이어 배치',
-  replan: '대기열 전체 재배치',
-  refresh: '판정 새로고침'
+  replan: '대기열 전체 재배치'
 };
 
 /** @param {PlacementPlan} plan */
@@ -1388,6 +1388,7 @@ export function planTargetsLane(plan, lane) {
 /**
  * @typedef {Object} PlacementPreviewOptions
  * @property {((type: string, payload?: unknown) => Promise<any>)|undefined} transport
+ * @property {import('./placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
  * @property {() => any} getQueue - The current `worker-queue` snapshot.
  * @property {() => string} rootDir
  * @property {() => Array<{ id: string, title?: string, priority?: number }>} candidates -
@@ -1409,6 +1410,7 @@ export function planTargetsLane(plan, lane) {
 export function createPlacementPreview(options) {
   const { transport, getQueue, rootDir, candidates, requestRender, adopt } =
     options;
+  const refresh = createPlacementRefresh(options);
   /** @type {string|null} */
   let open_id = null;
   let full_open = false;
@@ -1592,27 +1594,8 @@ export function createPlacementPreview(options) {
     requestRender();
   }
 
-  async function rejudge() {
-    if (!transport) {
-      return;
-    }
-    const root_dir = rootDir();
-    try {
-      await transport('worker-placement-rejudge', {
-        ...(root_dir ? { root_dir } : {}),
-        ...(full_open && mode === 'replan' ? { mode } : {})
-      });
-      options.showToast('jev 판정을 다시 요청했습니다', 'info', 2000);
-    } catch (error) {
-      const message =
-        error && typeof error === 'object' && 'message' in error
-          ? String(/** @type {any} */ (error).message)
-          : String(error);
-      options.showToast(`다시 판정하지 못했습니다: ${message}`, 'error');
-    }
-  }
-
   return {
+    resetRefresh: refresh.reset,
     /**
      * `[추천 배치]` material of one candidate card, or null when the snapshot
      * carries no placement judgment (older server) or the candidate has no
@@ -1687,11 +1670,12 @@ export function createPlacementPreview(options) {
      */
     headerControls() {
       const queue = getQueue();
-      if (!statusMap()) {
+      const refresh_button = refresh.button();
+      if (!statusMap() && !refresh_button.locked) {
         return '';
       }
       const any_ready = recommendableIds(queue).length > 0;
-      const progress = objectOf(queue.placement_progress);
+      const progress = objectOf(objectOf(queue).placement_progress);
       const judging =
         typeof progress.done === 'number' &&
         typeof progress.total === 'number' &&
@@ -1741,9 +1725,11 @@ export function createPlacementPreview(options) {
         <button
           type="button"
           class="op-btn worker-plan__rejudge"
+          ?disabled=${refresh_button.locked}
+          aria-live="polite"
           title="이 배치에 쓰는 쌍별 판정과 기반 판정을 다시 받습니다"
         >
-          ${PLACEMENT_LABELS.refresh}
+          ${refresh_button.label}
         </button>
         ${typeof latest === 'number'
           ? html`<span
@@ -1874,7 +1860,10 @@ export function createPlacementPreview(options) {
         return true;
       }
       if (target.closest('.worker-plan__rejudge')) {
-        void rejudge();
+        refresh.start(
+          [{ root_dir: rootDir(), name: '' }],
+          full_open ? mode : 'append'
+        );
         return true;
       }
       // The box, the plan lines and a dotted card's checkbox are not the

@@ -153,18 +153,19 @@ function queueOf(over = {}) {
 /**
  * @param {any} transport
  * @param {any} [queue]
- * @returns {{ mount: HTMLElement, queueStore: ReturnType<typeof createWorkerQueueStore> }}
+ * @param {import('./placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
  */
-function mountView(transport, queue = queueOf()) {
+function mountView(transport, queue = queueOf(), subscribePlacementRefresh) {
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const queueStore = createWorkerQueueStore();
   queueStore.set(queue);
-  createWorkerView(mount, {
+  const view = createWorkerView(mount, {
     issueStores: issueStores([readyIssue('RD-1', 1), readyIssue('RD-3', 2)]),
     queueStore,
-    transport
+    transport,
+    subscribePlacementRefresh
   });
-  return { mount, queueStore };
+  return { mount, queueStore, view };
 }
 
 /**
@@ -374,6 +375,209 @@ test('refreshes judgments for the open replan without applying it', async () => 
     ['worker-placement-rejudge', expect.objectContaining({ mode: 'replan' })]
   ]);
   expect(queueStore.get()).toBe(before);
+});
+
+describe('placement refresh progress', () => {
+  test.each(['append', 'replan'])(
+    'locks refresh through the last %s result',
+    async (mode) => {
+      const send = vi
+        .fn()
+        .mockImplementation(async (_type, { request_id }) => ({
+          request_id,
+          root_dir: '/workspace',
+          cleared: 0,
+          total: 2
+        }));
+      const off = vi.fn();
+      const subscribe = vi.fn(() => off);
+      const { mount, view } = mountView(send, queueOf(), subscribe);
+      click(
+        mount.querySelector(
+          mode === 'append' ? '.worker-plan__open' : '.worker-plan__replan'
+        )
+      );
+      send.mockClear();
+      const button = () =>
+        /** @type {HTMLButtonElement} */ (
+          mount.querySelector('.worker-plan__rejudge')
+        );
+
+      click(button());
+      expect(button().textContent.trim()).toBe('판정 요청 중…');
+      expect(button().disabled).toBe(true);
+      click(button());
+      expect(send).toHaveBeenCalledTimes(1);
+      await flush();
+      const { request_id } = send.mock.calls[0][1];
+      const [deliver] =
+        /** @type {Parameters<import('./placement-refresh.js').PlacementRefreshSubscribe>} */ (
+          /** @type {unknown} */ (subscribe.mock.calls[0])
+        );
+      deliver({
+        request_id,
+        root_dir: '/workspace',
+        total: 2,
+        done: 1,
+        failed: 0,
+        changed: 0
+      });
+      expect(button().textContent.trim()).toBe('판정 중 1/2');
+      deliver({
+        request_id,
+        root_dir: '/workspace',
+        total: 2,
+        done: 2,
+        failed: 1,
+        changed: 0
+      });
+
+      expect(button().disabled).toBe(false);
+      expect(button().textContent.trim()).toBe('판정 새로고침');
+      expect(document.querySelector('.toast')?.textContent).toContain(
+        '판정 실패 1건'
+      );
+      expect(off).toHaveBeenCalledOnce();
+      view.destroy();
+    }
+  );
+
+  test.each([
+    ['empty', '다시 판정할 항목 없음'],
+    ['key_missing', 'jev 키 없음'],
+    ['disconnect', '판정 결과를 확인할 수 없습니다']
+  ])('restores refresh after %s', async (reason, notice) => {
+    const subscribe = vi.fn(() => vi.fn());
+    const send = vi.fn().mockImplementation(async (_type, { request_id }) => ({
+      request_id,
+      root_dir: '/workspace',
+      cleared: 0,
+      ...(reason === 'disconnect' ? { total: 1 } : { total: 0, reason })
+    }));
+    const { mount, view } = mountView(send, queueOf(), subscribe);
+    const button = () =>
+      /** @type {HTMLButtonElement} */ (
+        mount.querySelector('.worker-plan__rejudge')
+      );
+
+    click(button());
+    await flush();
+    if (reason === 'disconnect') {
+      const [, disconnect] =
+        /** @type {Parameters<import('./placement-refresh.js').PlacementRefreshSubscribe>} */ (
+          /** @type {unknown} */ (subscribe.mock.calls[0])
+        );
+      disconnect();
+    }
+
+    expect(button().disabled).toBe(false);
+    expect(document.querySelector('.toast')?.textContent).toContain(notice);
+    view.destroy();
+  });
+
+  test('discards refresh results after leaving the Worker tab', async () => {
+    const subscribe = vi.fn(() => vi.fn());
+    const send = vi.fn().mockImplementation(async (_type, { request_id }) => ({
+      request_id,
+      root_dir: '/workspace',
+      cleared: 0,
+      total: 1
+    }));
+    const { mount, view } = mountView(send, queueOf(), subscribe);
+    click(mount.querySelector('.worker-plan__rejudge'));
+    await flush();
+    const [deliver] =
+      /** @type {Parameters<import('./placement-refresh.js').PlacementRefreshSubscribe>} */ (
+        /** @type {unknown} */ (subscribe.mock.calls[0])
+      );
+
+    view.pause();
+    view.load();
+    deliver({
+      request_id: send.mock.calls[0][1].request_id,
+      root_dir: '/workspace',
+      total: 1,
+      done: 1,
+      failed: 0,
+      changed: 0
+    });
+
+    expect(
+      mount.querySelector('.worker-plan__rejudge')?.textContent.trim()
+    ).toBe('판정 새로고침');
+    expect(document.querySelector('.toast')).toBeNull();
+    view.destroy();
+  });
+
+  test('shows foundation-only progress in the mobile waiting header before receipt', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    }));
+    const subscribe = vi.fn(() => vi.fn());
+    /** @type {((reply: unknown) => void)|undefined} */
+    let accept;
+    const receipt = new Promise((resolve) => {
+      accept = resolve;
+    });
+    const send = vi.fn(() => receipt);
+    const { mount, view } = mountView(
+      send,
+      queueOf({
+        placement_progress: { total: 0, done: 0 }
+      }),
+      subscribe
+    );
+    const button = () =>
+      /** @type {HTMLButtonElement} */ (
+        mount.querySelector(
+          '.worker-lanes--mobile .worker-plan-controls .worker-plan__rejudge'
+        )
+      );
+
+    try {
+      click(button());
+      expect(button().textContent.trim()).toBe('판정 요청 중…');
+      const [deliver] =
+        /** @type {Parameters<import('./placement-refresh.js').PlacementRefreshSubscribe>} */ (
+          /** @type {unknown} */ (subscribe.mock.calls[0])
+        );
+      const [, payload] = /** @type {[string, {request_id: string}]} */ (
+        /** @type {unknown} */ (send.mock.calls[0])
+      );
+      deliver({
+        ...payload,
+        root_dir: '/workspace',
+        total: 2,
+        done: 1,
+        failed: 0,
+        changed: 0
+      });
+      expect(button().textContent.trim()).toBe('판정 중 1/2');
+      expect(mount.querySelector('.worker-plan__progress')).toBeNull();
+      deliver({
+        ...payload,
+        root_dir: '/workspace',
+        total: 2,
+        done: 2,
+        failed: 0,
+        changed: 0
+      });
+      accept?.({
+        ...payload,
+        root_dir: '/workspace',
+        cleared: 0,
+        total: 2
+      });
+      await flush();
+
+      expect(button().disabled).toBe(false);
+    } finally {
+      view.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 test('keeps replan applicable with warnings on the affected preview cards', () => {

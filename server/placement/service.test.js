@@ -864,6 +864,121 @@ function foundationReply(confidence) {
   };
 }
 
+function controlledJudgments() {
+  /** @type {Array<(response: any) => void>} */
+  const pending = [];
+  const fetch = vi.fn(() => new Promise((resolve) => pending.push(resolve)));
+  return { ...serviceWith({ fetch }), pending };
+}
+
+describe('refresh progress', () => {
+  test('counts a pair and both foundations, including a failed attempt once', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A'), B: row('B') });
+    service.project(WS, input(['A', 'B'], [], rows), OBSERVE);
+    const progress = vi.fn();
+
+    const receipt = await service.preview(WS, 'append', true, progress);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[0]({ ok: true, status: 200, json: async () => validAnswer() });
+    await vi.advanceTimersByTimeAsync(0);
+    pending[1](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    pending[2]({ ok: false, status: 500 });
+    await service.idle();
+
+    expect(receipt).toEqual({ cleared: 0, total: 3 });
+    expect(progress.mock.calls.map(([result]) => result)).toEqual([
+      { total: 3, done: 1, failed: 0, changed: 0 },
+      { total: 3, done: 2, failed: 0, changed: 0 },
+      { total: 3, done: 3, failed: 1, changed: 0 }
+    ]);
+  });
+
+  test('ends both overlapping requests only on the current generation', async () => {
+    const { service, pending } = controlledJudgments();
+    service.project(WS, input(['A'], [], rowMap({ A: row('A') })), OBSERVE);
+    const first = vi.fn();
+    const second = vi.fn();
+
+    await service.preview(WS, 'append', true, first);
+    await vi.advanceTimersByTimeAsync(0);
+    await service.preview(WS, 'append', true, second);
+    pending[0](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    pending[1](foundationReply(0.95));
+    await service.idle();
+
+    const complete = [{ total: 1, done: 1, failed: 0, changed: 0 }];
+    expect(first.mock.calls).toEqual([complete]);
+    expect(second.mock.calls).toEqual([complete]);
+  });
+
+  test.each(['append', 'replan'])(
+    'ends a moved pair once in %s',
+    async (mode) => {
+      const { service, pending } = controlledJudgments();
+      const rows = rowMap({ A: row('A'), B: row('B') });
+      service.project(WS, input(['A'], ['B'], rows), OBSERVE);
+      await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+      const progress = vi.fn();
+      const refresh_mode = /** @type {'append'|'replan'} */ (mode);
+
+      await service.preview(WS, refresh_mode, true, progress);
+      service.project(WS, input([], ['A', 'B'], rows), OBSERVE);
+      await vi.advanceTimersByTimeAsync(0);
+      pending[0]({ ok: true, status: 200, json: async () => validAnswer() });
+      await vi.advanceTimersByTimeAsync(0);
+      for (const resolve of pending.slice(1)) {
+        resolve(foundationReply(0.95));
+      }
+      await service.idle();
+
+      expect(progress.mock.lastCall?.[0]).toEqual({
+        total: mode === 'append' ? 2 : 3,
+        done: mode === 'append' ? 2 : 3,
+        failed: 0,
+        changed: mode === 'append' ? 2 : 1
+      });
+    }
+  );
+
+  test.each([true, false])(
+    'reports an empty refresh with observed input %s',
+    async (observed) => {
+      const { service } = serviceWith();
+      if (observed) {
+        service.project(WS, input([], [], rowMap({})), OBSERVE);
+      }
+
+      const receipt = await service.preview(WS, 'append', true, vi.fn());
+
+      expect(receipt).toEqual({
+        cleared: 0,
+        total: 0,
+        reason: observed ? 'empty' : 'no_input'
+      });
+    }
+  );
+
+  test('reports a missing key in the receipt', async () => {
+    const { service, fetch } = serviceWith({
+      keys: createJevKeySource({
+        env: {},
+        resolveDotfilesRoot: async () => null
+      })
+    });
+    service.project(WS, input(['A'], [], rowMap({ A: row('A') })), OBSERVE);
+
+    const receipt = await service.preview(WS, 'append', true, vi.fn());
+
+    expect(receipt).toEqual({ cleared: 0, total: 0, reason: 'key_missing' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 test('asks about one issue and invalidates its cached answer when its description changes', async () => {
   const fetch = vi.fn().mockResolvedValue(foundationReply(0.95));
   const { service } = serviceWith({ fetch });

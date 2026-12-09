@@ -990,9 +990,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `worker-placement-preview` requests missing judgments for
   `{ root_dir?, mode: 'append'|'replan' }` and returns the decorated queue. With
   `read_only: true` it only reads the queue.
-- `worker-placement-rejudge` refreshes the saved answers and failures for the
-  selected mode and returns `{ cleared }`. Replan includes waiting pairs.
-  Neither judgment operation changes the queue.
+- `worker-placement-rejudge` accepts `{ root_dir?, mode?, request_id? }` and
+  refreshes judgments for the selected mode. Replan includes waiting pairs. Its
+  receipt is `{ cleared, request_id, root_dir, total, reason? }`. The server
+  uses the request envelope ID when the payload omits `request_id`. A zero total
+  comes with `empty`, `key_missing`, or `no_input`.
+- `worker-placement-refresh-progress` goes to the requesting connection with
+  `{ request_id, root_dir, total, done, failed, changed }`. Each pair and
+  foundation judgment counts once. `done` includes failed judgments and targets
+  that became ineligible (`changed`). Progress can arrive before the receipt.
+  Each judgment operation leaves the placement queue unchanged.
 - `worker-queue-replan` accepts
   `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout }`.
   The store replaces one repository's waiting lanes at the exact preview
