@@ -146,7 +146,6 @@ export function scopeDirectoryTest(root) {
  * @property {'append'|'replan'} mode
  * @property {Set<string>} pending
  * @property {PlacementRefreshCounts} counts
- * @property {boolean} ready
  * @property {(counts: PlacementRefreshCounts) => void} notify
  */
 
@@ -388,19 +387,6 @@ export function createPlacementService(options) {
 
   /** @param {string} workspace
    * @param {Refresh} refresh
-   */
-  function emitRefresh(workspace, refresh) {
-    if (refresh.ready) {
-      try {
-        refresh.notify({ ...refresh.counts });
-      } catch (err) {
-        log('placement refresh callback failed for %s: %o', workspace, err);
-      }
-    }
-  }
-
-  /** @param {string} workspace
-   * @param {Refresh} refresh
    * @param {string} key
    * @param {'success'|'failed'|'changed'} result
    */
@@ -416,7 +402,11 @@ export function createPlacementService(options) {
     if (counts.done === counts.total) {
       forgetRefresh(workspace, refresh);
     }
-    emitRefresh(workspace, refresh);
+    try {
+      refresh.notify({ ...counts });
+    } catch (err) {
+      log('placement refresh callback failed for %s: %o', workspace, err);
+    }
   }
 
   /** @param {Job} job
@@ -504,6 +494,50 @@ export function createPlacementService(options) {
     pump();
   }
 
+  /**
+   * An invalidated call can have a narrower scope than the refresh that
+   * replaced it, especially when a candidate becomes a waiting row.
+   *
+   * @param {Job} job
+   * @param {string} key - Workspace job key.
+   */
+  async function retryInvalidated(job, key) {
+    const { workspace } = job;
+    let scope = job.scope || 'snapshot';
+    for (const refresh of refreshes.get(workspace) || []) {
+      if (!refresh.pending.has(job.key)) {
+        continue;
+      }
+      if (refresh.mode === 'replan') {
+        scope = 'replan';
+        break;
+      }
+      if (scope === 'snapshot') {
+        scope = 'append';
+      }
+    }
+    await fire(workspace, scope);
+    if (outstanding.has(key)) {
+      return;
+    }
+    const state = workspaces.get(workspace);
+    for (const refresh of refreshes.get(workspace) || []) {
+      if (refresh.pending.has(job.key)) {
+        const eligible =
+          state &&
+          targetsOf(workspace, state, refresh.mode).some(
+            (target) => target.key === job.key
+          );
+        finishTarget(
+          workspace,
+          refresh,
+          job.key,
+          eligible ? 'failed' : 'changed'
+        );
+      }
+    }
+  }
+
   function pump() {
     while (active < CONCURRENCY && queue.length > 0) {
       const job = /** @type {Job} */ (queue.shift());
@@ -519,19 +553,7 @@ export function createPlacementService(options) {
           outstanding_by_workspace.delete(job.workspace);
         }
         if (job.generation !== (generations.get(key) || 0)) {
-          const scope = job.scope || 'snapshot';
-          void fire(job.workspace, scope).then(() => {
-            // A snapshot retry can omit a pair that moved into the waiting lane.
-            if (!outstanding.has(key)) {
-              const state = workspaces.get(job.workspace);
-              const eligible =
-                state &&
-                targetsOf(job.workspace, state, scope).some(
-                  (target) => target.key === job.key
-                );
-              finishJob(job, eligible ? 'failed' : 'changed');
-            }
-          });
+          void retryInvalidated(job, key);
         }
         scheduleAnnounce(job.workspace);
         pump();
@@ -848,62 +870,61 @@ export function createPlacementService(options) {
           ? { cleared: 0, total: 0, reason: 'no_input' }
           : { cleared: 0 };
       }
-      const waiting = mode === 'replan' ? input.waiting || input.members : [];
-      const ids = new Set([...input.candidates, ...waiting]);
-      if (mode === 'replan') {
-        requested_waiting.set(workspace, new Set(waiting));
-      }
-      requested_foundation.set(workspace, ids);
-      this.project(workspace, input, { observe: true });
-      const current = /** @type {WorkspaceState} */ (workspaces.get(workspace));
-      let cleared = 0;
-      /** @type {Refresh|null} */
-      let request = null;
-      if (refresh) {
-        const pending = new Set(
-          targetsOf(workspace, current, mode).map((job) => job.key)
-        );
-        if (track && pending.size > 0) {
-          request = {
-            mode,
-            pending,
-            counts: { total: pending.size, done: 0, failed: 0, changed: 0 },
-            ready: client.keys.state() === 'present',
-            notify: track
-          };
-          const requests = refreshes.get(workspace) || new Set();
-          requests.add(request);
-          refreshes.set(workspace, requests);
+      /** @param {ProjectInput} latest */
+      const projectTargets = (latest) => {
+        const waiting =
+          mode === 'replan' ? latest.waiting || latest.members : [];
+        if (mode === 'replan') {
+          requested_waiting.set(workspace, new Set(waiting));
         }
-        for (const cache_key of pending) {
-          if (pairCache.forget(cache_key)) {
-            cleared++;
-          }
-          const key = workspaceJobKey(workspace, cache_key);
-          failures.delete(key);
-          if (outstanding.has(key)) {
-            generations.set(key, (generations.get(key) || 0) + 1);
-          }
+        requested_foundation.set(
+          workspace,
+          new Set([...latest.candidates, ...waiting])
+        );
+        this.project(workspace, latest, { observe: true });
+        const state = /** @type {WorkspaceState} */ (workspaces.get(workspace));
+        return new Set(
+          refresh ? targetsOf(workspace, state, mode).map((job) => job.key) : []
+        );
+      };
+      let pending = projectTargets(input);
+      if (track && pending.size > 0 && client.keys.state() !== 'present') {
+        if ((await client.keys.get()) === null) {
+          scheduleRecheck(workspace, client.keys.recheckAt(), mode);
+          announce(workspace);
+          return { cleared: 0, total: 0, reason: 'key_missing' };
+        }
+        pending = projectTargets(latest_inputs.get(workspace) || input);
+      }
+      const total = pending.size;
+      if (track && total > 0) {
+        const requests = refreshes.get(workspace) || new Set();
+        requests.add({
+          mode,
+          pending,
+          counts: { total, done: 0, failed: 0, changed: 0 },
+          notify: track
+        });
+        refreshes.set(workspace, requests);
+      }
+      let cleared = 0;
+      for (const cache_key of pending) {
+        if (pairCache.forget(cache_key)) {
+          cleared++;
+        }
+        const key = workspaceJobKey(workspace, cache_key);
+        failures.delete(key);
+        if (outstanding.has(key)) {
+          generations.set(key, (generations.get(key) || 0) + 1);
         }
       }
       announce(workspace);
-      if (request && !request.ready) {
-        if ((await client.keys.get()) === null) {
-          forgetRefresh(workspace, request);
-          scheduleRecheck(workspace, client.keys.recheckAt(), mode);
-          return { cleared, total: 0, reason: 'key_missing' };
-        }
-        request.ready = true;
-        if (request.counts.done > 0) {
-          emitRefresh(workspace, request);
-        }
-      }
       await fire(workspace, mode);
       if (!track) {
         return { cleared };
       }
-      return request
-        ? { cleared, total: request.counts.total }
+      return total > 0
+        ? { cleared, total }
         : { cleared, total: 0, reason: 'empty' };
     },
 
