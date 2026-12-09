@@ -11,6 +11,48 @@ import {
 
 const REPORT_FRESH_MS = 300_000;
 const COMMAND_TIMEOUT_MS = 300_000;
+const TIDY_COUNTS = ['before', 'after', 'merged', 'moved', 'rule_candidates'];
+
+/** @param {any} value */
+function validTidySource(value) {
+  return (
+    Number.isInteger(value?.lines) &&
+    value.lines >= 0 &&
+    (value.last_tidy === null ||
+      (typeof value.last_tidy === 'string' &&
+        Number.isFinite(Date.parse(value.last_tidy))))
+  );
+}
+
+/** @param {any} value */
+function validSettings(value) {
+  return (
+    (value?.auto === 'on' || value?.auto === 'off') &&
+    Number.isInteger(value.interval_days) &&
+    value.interval_days >= 1 &&
+    value.interval_days <= 90
+  );
+}
+
+/**
+ * @param {any} left
+ * @param {any} right
+ */
+function sameSettings(left, right) {
+  return left.auto === right.auto && left.interval_days === right.interval_days;
+}
+
+/** @param {any} result */
+function validTidyResult(result) {
+  return Boolean(
+    result &&
+    TIDY_COUNTS.every(
+      (key) => Number.isInteger(result[key]) && result[key] >= 0
+    ) &&
+    (result.archive === null ||
+      (typeof result.archive === 'string' && result.archive.length > 0))
+  );
+}
 
 /**
  * Resolve visible owners using only prefixes already in memory.
@@ -46,13 +88,15 @@ function maintenanceOwners(ids) {
  * Invoke the installed provider with the launchd path fallback.
  *
  * @param {string[]} args */
-async function runCommand(args) {
-  const name = 'self-improvement-sync';
-  const options = { timeout_ms: COMMAND_TIMEOUT_MS };
-  const first = await runShell(name, args, options);
-  return first.code === 127
-    ? runShell(path.join(os.homedir(), '.local', 'bin', name), args, options)
-    : first;
+function runCommand(args) {
+  const command_path = [
+    process.env.PATH ?? '/usr/bin:/bin',
+    path.join(os.homedir(), '.local', 'bin')
+  ].join(path.delimiter);
+  return runShell('self-improvement-sync', args, {
+    timeout_ms: COMMAND_TIMEOUT_MS,
+    env: { ...process.env, PATH: command_path }
+  });
 }
 
 /**
@@ -71,6 +115,8 @@ export function createMaintenanceRoutes(
   /** @type {Promise<any>|null} */
   let flight = null;
   let invalidated = false;
+  let mutating = false;
+  let epoch = 0;
   /** @type {Map<string,{status:string,bead_id?:string,revision:string,at:string,bead_roots:Record<string,string>}>} */
   const decisions = new Map();
   /** @type {Map<string, ReturnType<typeof open>>} */
@@ -79,6 +125,7 @@ export function createMaintenanceRoutes(
   const deciding = new Set();
   /** Replace the cached report and retire decisions the provider has consumed. */
   async function read() {
+    const started = epoch;
     // Identity protects decisions recorded or replaced while this command runs.
     const before_read = new Map(decisions);
     let reason = 'command_failed';
@@ -98,6 +145,9 @@ export function createMaintenanceRoutes(
         ...(report.effect?.fixes ?? []),
         ...(report.open_investigations ?? [])
       ].map((row) => row.bead_id);
+      if (started !== epoch) {
+        return { ...cached, state: 'busy' };
+      }
       cached = {
         report,
         fetched_at: new Date().toISOString(),
@@ -122,6 +172,9 @@ export function createMaintenanceRoutes(
         decisions: Object.fromEntries(decisions)
       };
     } catch (err) {
+      if (started === epoch) {
+        expires = 0;
+      }
       return {
         ...cached,
         state: 'error',
@@ -135,14 +188,21 @@ export function createMaintenanceRoutes(
   }
   /** Join the active report command or start a fresh one. */
   function refresh() {
+    if (mutating) {
+      return Promise.resolve({ ...cached, state: 'busy' });
+    }
     if (!flight) {
-      flight = read().finally(() => {
+      const current = read().finally(() => {
+        if (flight !== current) {
+          return;
+        }
         flight = null;
         if (invalidated) {
           invalidated = false;
           void refresh();
         }
       });
+      flight = current;
     }
     return flight;
   }
@@ -156,13 +216,21 @@ export function createMaintenanceRoutes(
     }
   }
   router.get('/report', async (req, res) => {
-    if (invalidated && flight) {
+    if (!mutating && invalidated && flight) {
       await flight;
     }
-    const result =
-      flight || req.query.refresh === '1' || Date.now() >= expires
+    let started = epoch;
+    let result =
+      mutating || flight || req.query.refresh === '1' || Date.now() >= expires
         ? await refresh()
         : { ...cached, state: 'ok' };
+    while (started !== epoch) {
+      started = epoch;
+      result =
+        mutating || flight || Date.now() >= expires
+          ? await refresh()
+          : { ...cached, state: 'ok' };
+    }
     const overlay = { ...result.decisions, ...Object.fromEntries(decisions) };
     const report = result.report;
     if (Array.isArray(report?.pending_approvals)) {
@@ -204,6 +272,83 @@ export function createMaintenanceRoutes(
       return;
     }
     next();
+  });
+  /**
+   * Check the shared snapshot and retire pre-mutation reads after the command.
+   *
+   * @param {import('express').Response} res
+   * @param {string[]} args
+   * @param {()=>boolean} matches
+   * @param {(result:any)=>boolean} validResult
+   */
+  async function mutate(res, args, matches, validResult) {
+    if (mutating) {
+      res.status(409).json({ ok: false, busy: true });
+      return;
+    }
+    if (Date.now() >= expires || !matches()) {
+      res.status(409).json({ ok: false, stale: true });
+      return;
+    }
+    mutating = true;
+    epoch++;
+    try {
+      const { code, stdout } = await run(args);
+      const result = code === 0 ? JSON.parse(stdout) : null;
+      if (!validResult(result)) {
+        res.status(502).json({ ok: false, unknown: true });
+        return;
+      }
+      res.json({ ok: true, result });
+    } catch {
+      res.status(502).json({ ok: false, unknown: true });
+    } finally {
+      epoch++;
+      mutating = false;
+      flight = null;
+      invalidated = false;
+      invalidate();
+    }
+  }
+  router.post('/tidy-learnings', async (req, res) => {
+    const original = req.body;
+    if (!validTidySource(original)) {
+      res.sendStatus(400);
+      return;
+    }
+    await mutate(
+      res,
+      ['--tidy-learnings', '--json'],
+      () => {
+        const current = cached.report?.learnings;
+        return (
+          validTidySource(current) &&
+          current.lines === original.lines &&
+          current.last_tidy === original.last_tidy
+        );
+      },
+      validTidyResult
+    );
+  });
+  router.post('/cleanup-settings', async (req, res) => {
+    const settings = req.body;
+    const original = settings?.original;
+    if (!validSettings(settings) || !validSettings(original)) {
+      res.sendStatus(400);
+      return;
+    }
+    await mutate(
+      res,
+      [
+        '--set-cleanup',
+        `auto=${settings.auto}`,
+        `interval_days=${settings.interval_days}`
+      ],
+      () =>
+        validSettings(cached.report?.cleanup) &&
+        sameSettings(cached.report.cleanup, original),
+      (result) => validSettings(result) && sameSettings(result, settings)
+    );
   });
   /**
    * Ask the provider for the requested session and resolve its workspace.

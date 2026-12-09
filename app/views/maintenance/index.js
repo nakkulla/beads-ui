@@ -3,6 +3,7 @@ import {
   formatTimestampLocal,
   formatTimestampTitle
 } from '../../utils/relative-time.js';
+import { createCorrections, turnCheck } from './corrections.js';
 
 /** @type {Record<string,string>} */
 const FAILURE_LABELS = {
@@ -69,6 +70,28 @@ export function createMaintenanceView(root, navigation) {
   let generation = 0;
   let error = '';
   let timer = 0;
+  let report_ready = false;
+  const corrections = createCorrections({
+    button,
+    list,
+    periodBound,
+    post,
+    canWrite: () => active && report_ready && !loading,
+    draw,
+    refresh: refreshCorrections
+  });
+
+  /** Retire any browser read still in flight after the write. */
+  function refreshCorrections() {
+    generation++;
+    loading = false;
+    report_ready = false;
+    if (active && document.visibilityState !== 'hidden') {
+      void read(true);
+    } else {
+      draw();
+    }
+  }
   /**
    * Link a reported issue through its owning workspace.
    *
@@ -100,6 +123,7 @@ export function createMaintenanceView(root, navigation) {
    * @param {boolean} force */
   async function read(force = false) {
     const current = ++generation;
+    report_ready = false;
     loading = true;
     draw();
     try {
@@ -123,6 +147,10 @@ export function createMaintenanceView(root, navigation) {
         });
       }
       error = '';
+      report_ready = data.state === 'ok' && Boolean(data.report);
+      if (data.state === 'busy') {
+        error = '다른 정리 요청을 처리 중입니다.';
+      }
       if (data.error) {
         const { reason, message } = data.error;
         error = FAILURE_LABELS[reason] ?? '보고 조회 실패';
@@ -365,25 +393,12 @@ export function createMaintenanceView(root, navigation) {
                 )}
                 <p>단발 신호 ${r.single_occurrence_signals ?? '—'}</p>
               </section>
-              <section class="maintenance-report__section">
-                <h3>스킬별 메모</h3>
-                ${list(
-                  r.memos && Object.entries(r.memos),
-                  ([skill, m]) =>
-                    html`<li>
-                      ${skill} · ${m.lines ?? '—'} / ${m.target ?? '—'}줄
-                    </li>`
-                )}
-              </section>
+              ${corrections.section(r, snapshot.fetched_at)}
               <section class="maintenance-report__section">
                 <h3>턴 끝 확인</h3>
                 ${list(
                   r.turn_checks && Object.entries(r.turn_checks),
-                  ([day, t]) =>
-                    html`<li>
-                      ${day} · 확인 ${t.checked ?? '—'} · 통과
-                      ${t.passed ?? '—'} · 기록 ${t.written ?? '—'}
-                    </li>`
+                  ([day, t]) => turnCheck(day, t)
                 )}
               </section>
               <section class="maintenance-report__section">
@@ -428,8 +443,13 @@ export function createMaintenanceView(root, navigation) {
       if (active) {
         active = false;
         confirmation = null;
+        corrections.discard();
+        generation++;
+        loading = false;
+        report_ready = false;
         window.clearInterval(timer);
         document.removeEventListener('visibilitychange', visibility);
+        draw();
       }
     }
   };

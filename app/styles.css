@@ -12491,3 +12491,7 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
 .maintenance-report__approval {
   overflow-wrap: anywhere;
 }
+.maintenance-report__archive {
+  overflow-wrap: anywhere;
+  user-select: text;
+}

@@ -1,4 +1,4 @@
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, assert, expect, test, vi } from 'vitest';
 import { createMaintenanceView } from './index.js';
 
 const row = {
@@ -247,4 +247,358 @@ test('displays the report period bounds in local time', async () => {
   const { root } = await setup({ ...report, since, through });
 
   expect(root.textContent).toContain('2026-11-05 03:58 ~ 2026-12-05 03:58');
+});
+
+const correction_report = {
+  ...report,
+  learnings: { lines: 18, target: 15, rule_candidates: 0, last_tidy: null },
+  candidates: { pending: 1, held: 0 },
+  cleanup: { auto: 'off', interval_days: 7, next_due: null },
+  memos: { example: { lines: 0, target: 10 } }
+};
+
+test('displays correction counts and the amount over target with cleanup off', async () => {
+  const { root } = await setup(correction_report);
+
+  expect(root.textContent).toContain('교정 기록');
+  expect(root.textContent).toMatch(/공통 학습 18 \/\s+15줄/);
+  expect(root.textContent).toContain('보류 0');
+  expect(root.textContent).toContain('규칙 후보 0');
+  expect(root.textContent).toContain(
+    '목표보다 3줄 많습니다. 자동 정리가 꺼져 있습니다'
+  );
+  expect(root.textContent.match(/example · 0 \/ 10줄/g)).toHaveLength(1);
+});
+
+test('locks new writes for a legacy v1 report', async () => {
+  const { root, control } = await setup({
+    ...report,
+    turn_checks: { '2026-12-08': { checked: 1, passed: 1, written: 1 } }
+  });
+
+  expect(control('지금 정리')?.disabled).toBe(true);
+  expect(control('설정 저장')?.disabled).toBe(true);
+  expect(root.textContent).not.toContain('공통 학습');
+  expect(root.querySelector('details')).toBeNull();
+  expect(root.textContent).toMatch(/2026-12-08 · 채점 1 · 통과 1 · 기록\s+1/);
+});
+
+test('renders measured zero and an empty memo list without inventing missing values', async () => {
+  const { root, control } = await setup({
+    ...report,
+    learnings: { lines: 0, target: 15 },
+    candidates: { held: 0 },
+    memos: {}
+  });
+
+  expect(root.textContent).toMatch(/공통 학습 0 \/\s+15줄/);
+  expect(root.textContent).toMatch(/스킬별 메모\s*없음/);
+  expect(root.textContent).toContain('보류 0');
+  expect(root.textContent).not.toContain('미처리');
+  expect(root.textContent).not.toContain('마지막 정리 시각');
+  expect(control('지금 정리')?.disabled).toBe(true);
+});
+
+test.each([
+  [14, 'off'],
+  [15, 'off'],
+  [18, 'on']
+])(
+  'allows tidy at %s lines with automatic cleanup %s and omits the warning',
+  async (lines, auto) => {
+    const { root, control } = await setup({
+      ...correction_report,
+      learnings: { ...correction_report.learnings, lines },
+      cleanup: {
+        ...correction_report.cleanup,
+        auto,
+        next_due: '2026-12-09T12:00:00Z'
+      }
+    });
+
+    expect(control('지금 정리')?.disabled).toBe(false);
+    expect(root.textContent).not.toContain('목표보다');
+    expect(root.textContent).toContain(
+      auto === 'on' ? '저장된 상태 켜짐' : '저장된 상태 꺼짐'
+    );
+    expect(root.textContent).toContain('다음 정리 가능 시각 2026-12-09');
+  }
+);
+
+test('shows all eight independent outcome counts alongside calibration', async () => {
+  const { root, control } = await setup({
+    ...correction_report,
+    turn_checks: {
+      '2026-12-08': {
+        checked: 1,
+        passed: 1,
+        written: 1,
+        global: 1,
+        memo: 0,
+        hold: 0,
+        none: 0,
+        session_captured: 1,
+        rejected: 0,
+        expired: 0,
+        failed: 0
+      }
+    },
+    judge_questions: [{ question: '교정인가?', samples: 2, accuracy: 1 }]
+  });
+  const details = root.querySelector('details');
+  assert(details);
+  details.querySelector('summary')?.click();
+
+  expect(details.hasAttribute('open')).toBe(true);
+  expect(
+    Array.from(details.querySelectorAll('li'), (li) => li.textContent.trim())
+  ).toEqual([
+    '공통 학습 1',
+    '스킬 메모 0',
+    '보류 0',
+    '해당 없음 0',
+    '세션에서 직접 기록 1',
+    '거절 0',
+    '만료 0',
+    '실패 0'
+  ]);
+  expect(root.textContent).toMatch(/표본 2 · 적중\s*1/);
+  expect(control('보정 세션 열기')).toBeTruthy();
+});
+
+/**
+ * @param {HTMLElement} root
+ * @param {string} value
+ */
+function enterInterval(root, value) {
+  const input = root.querySelector('input[type=number]');
+  assert(input instanceof HTMLInputElement);
+  input.value = value;
+  input.dispatchEvent(new Event('input'));
+}
+
+/** Create a delayed fetch response. */
+function delayedResponse() {
+  /** @type {(value:Response)=>void} */
+  let resolve = () => {};
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+
+test.each(['0', '91', '1.5', '', '7'])(
+  'disables saving for an invalid or unchanged interval %s',
+  async (value) => {
+    const { root, control, fetcher } = await setup(correction_report);
+
+    enterInterval(root, value);
+    control('설정 저장')?.click();
+
+    expect(control('설정 저장')?.disabled).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  }
+);
+
+test('cancels tidy and settings confirmation without posting', async () => {
+  const { root, control, fetcher } = await setup(correction_report);
+
+  control('지금 정리')?.click();
+  expect(root.textContent).toMatch(/learnings\.md · 최근 조회\s*— · 현재 18줄/);
+  control('취소')?.click();
+  enterInterval(root, '21');
+  control('설정 저장')?.click();
+  control('취소')?.click();
+
+  expect(control('정리 실행')).toBeUndefined();
+  expect(control('설정 저장 확정')).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+test('discards both the draft and confirmation on tab exit', async () => {
+  const { root, control, fetcher, view } = await setup(correction_report);
+  enterInterval(root, '21');
+  control('설정 저장')?.click();
+
+  view.pause();
+  view.load();
+  await vi.waitFor(() => expect(control('지금 정리')?.disabled).toBe(false));
+
+  expect(control('설정 저장 확정')).toBeUndefined();
+  const input = root.querySelector('input[type=number]');
+  assert(input instanceof HTMLInputElement);
+  expect(input.value).toBe('7');
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    '/api/maintenance/report',
+    '/api/maintenance/report'
+  ]);
+});
+
+test('polls without submitting a displayed confirmation', async () => {
+  vi.useFakeTimers();
+  const { control, fetcher } = await setup(correction_report);
+  control('지금 정리')?.click();
+
+  await vi.advanceTimersByTimeAsync(300_000);
+
+  expect(control('정리 실행')).toBeTruthy();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    '/api/maintenance/report',
+    '/api/maintenance/report'
+  ]);
+});
+
+test('confirms the displayed settings change and sends one write', async () => {
+  const { root, control, fetcher } = await setup(correction_report);
+  fetcher.mockResolvedValueOnce(
+    Response.json({ ok: true, result: { auto: 'on', interval_days: 21 } })
+  );
+  const toggle = root.querySelector('input[type=checkbox]');
+  assert(toggle instanceof HTMLInputElement);
+  toggle.checked = true;
+  toggle.dispatchEvent(new Event('change'));
+  enterInterval(root, '21');
+  control('설정 저장')?.click();
+  expect(root.textContent).toContain('자동 정리 꺼짐 → 켜짐 · 주기 7일 → 21일');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+
+  const confirm = control('설정 저장 확정');
+  confirm?.click();
+  confirm?.click();
+  await vi.waitFor(() =>
+    expect(root.textContent).toContain('설정 저장됨 · 켜짐 · 21일')
+  );
+
+  const posts = fetcher.mock.calls.filter(
+    ([, init]) => init?.method === 'POST'
+  );
+  expect(posts.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
+    [
+      '/api/maintenance/cleanup-settings',
+      {
+        auto: 'on',
+        interval_days: 21,
+        original: { auto: 'off', interval_days: 7 }
+      }
+    ]
+  ]);
+});
+
+test.each([
+  [
+    3,
+    1,
+    1,
+    1,
+    '/Users/x/.local/state/agent-learning/archive/learnings-20261209T120000000000-abcd.md'
+  ],
+  [5, 0, 0, 0, null]
+])(
+  'keeps a confirmed tidy result and copy status across reports',
+  async (after, merged, moved, rule_candidates, archive) => {
+    const { root, control, fetcher } = await setup({
+      ...correction_report,
+      learnings: { ...correction_report.learnings, lines: 5 }
+    });
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        result: { before: 5, after, merged, moved, rule_candidates, archive }
+      })
+    );
+    control('지금 정리')?.click();
+
+    control('정리 실행')?.click();
+    await vi.waitFor(() => expect(control('지금 정리')?.disabled).toBe(false));
+    control('새로고침')?.click();
+    await vi.waitFor(() => expect(control('지금 정리')?.disabled).toBe(false));
+
+    const status = Array.from(root.querySelectorAll('[role=status]')).find(
+      (item) => item.textContent.includes('합침')
+    );
+    assert(status);
+    expect(status.textContent.replace(/\s+/g, ' ')).toContain(
+      `5줄 → ${after}줄 · 합침 ${merged} · 메모로 이동 ${moved} · 규칙 후보 ${rule_candidates}`
+    );
+    if (archive) {
+      expect(status.querySelector('code')?.textContent).toBe(archive);
+      expect(status.textContent).toContain(
+        '정리 뒤 추가한 기록은 먼저 보존하세요.'
+      );
+    } else {
+      expect(status.textContent).toContain('이번 실행에서 만든 복사본 없음');
+    }
+    const posts = fetcher.mock.calls.filter(
+      ([, init]) => init?.method === 'POST'
+    );
+    expect(posts.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
+      ['/api/maintenance/tidy-learnings', { lines: 5, last_tidy: null }]
+    ]);
+  }
+);
+
+test.each(['lost', 'unknown', 'stale'])(
+  'requires reconfirmation after a %s write result',
+  async (reason) => {
+    const { root, control, fetcher } = await setup(correction_report);
+    const pending_report = delayedResponse();
+    if (reason === 'lost') {
+      fetcher.mockRejectedValueOnce(new Error('connection lost'));
+    } else {
+      fetcher.mockResolvedValueOnce(
+        Response.json({ ok: false, [reason]: true })
+      );
+    }
+    fetcher.mockReturnValueOnce(pending_report.promise);
+    control('지금 정리')?.click();
+    const confirm = control('정리 실행');
+
+    confirm?.click();
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    expect(control('지금 정리')?.disabled).toBe(true);
+    pending_report.resolve(
+      Response.json({ state: 'ok', report: correction_report })
+    );
+    await vi.waitFor(() => expect(control('지금 정리')?.disabled).toBe(false));
+    confirm?.click();
+    control('지금 정리')?.click();
+
+    expect(root.textContent).not.toContain('합침');
+    expect(control('정리 실행')).toBeTruthy();
+    expect(
+      fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')
+    ).toHaveLength(1);
+  }
+);
+
+test('ignores a delayed browser read after the post-write refresh', async () => {
+  const { root, control, fetcher } = await setup(correction_report);
+  const command = delayedResponse();
+  const past_report = delayedResponse();
+  const updated = {
+    ...correction_report,
+    learnings: {
+      ...correction_report.learnings,
+      lines: 16,
+      last_tidy: '2026-12-09T12:00:00Z'
+    }
+  };
+  fetcher
+    .mockReturnValueOnce(command.promise)
+    .mockReturnValueOnce(past_report.promise)
+    .mockResolvedValueOnce(Response.json({ state: 'ok', report: updated }));
+  control('지금 정리')?.click();
+  control('정리 실행')?.click();
+  control('새로고침')?.click();
+
+  command.resolve(Response.json({ ok: false, unknown: true }));
+  await vi.waitFor(() =>
+    expect(root.textContent).toMatch(/공통 학습 16 \/\s+15줄/)
+  );
+  past_report.resolve(
+    Response.json({ state: 'ok', report: correction_report })
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(root.textContent).toMatch(/공통 학습 16 \/\s+15줄/);
 });
