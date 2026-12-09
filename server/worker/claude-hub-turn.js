@@ -467,16 +467,28 @@ export function readClaudeTurn(file, binding) {
           state.rejection = null;
         }
         if (results.length > 0 && state.active) {
+          const receipt = record.toolUseResult ?? record.tool_use_result;
           for (const result of results) {
             const tool = state.launches.get(result.tool_use_id);
-            const receipt = record.toolUseResult ?? record.tool_use_result;
-            const task_id =
-              tool === 'Bash'
-                ? receipt?.backgroundTaskId
-                : tool === 'Agent' &&
-                    (receipt?.isAsync || receipt?.status === 'async_launched')
-                  ? receipt.agentId
-                  : null;
+            /** @type {unknown} */
+            let task_id = null;
+            if (tool === 'Bash') {
+              task_id = receipt?.backgroundTaskId;
+            } else if (
+              tool === 'Agent' &&
+              (receipt?.isAsync || receipt?.status === 'async_launched')
+            ) {
+              task_id = receipt.agentId;
+            } else if (
+              // Monitor-style launch fields belong to the record as a whole.
+              results.length === 1 &&
+              tools.has(result.tool_use_id) &&
+              result.is_error !== true &&
+              Number.isFinite(receipt?.timeoutMs) &&
+              typeof receipt?.persistent === 'boolean'
+            ) {
+              task_id = receipt.taskId;
+            }
             if (
               typeof task_id === 'string' &&
               task_id &&

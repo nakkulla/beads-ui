@@ -50777,6 +50777,118 @@ describe('session lane (UI-lbm5)', () => {
       );
     });
 
+    /**
+     * @param {Awaited<ReturnType<typeof graceWindow>>} env
+     * @param {string} task_id
+     * @param {string} tool_use_id
+     */
+    function completeTask(env, task_id, tool_use_id) {
+      env.append({
+        type: 'user',
+        origin: { kind: 'task-notification', producer: 'session-task' },
+        message: {
+          content: `<task-notification><task-id>${task_id}</task-id><tool-use-id>${tool_use_id}</tool-use-id><status>completed</status></task-notification>`
+        }
+      });
+    }
+
+    test.each(['Monitor', 'OtherBackgroundTool'])(
+      'keeps the provider hold after %s completion',
+      async (name) => {
+        const env = await graceWindow('wait');
+        env.tool('shell', { backgroundTaskId: 'shell-task' });
+        env.tool(
+          'monitor',
+          { taskId: 'monitor-task', timeoutMs: 900000, persistent: false },
+          'started',
+          { name }
+        );
+        env.grace();
+        env.answer();
+        completeTask(env, 'shell-task', 'shell');
+        completeTask(env, 'monitor-task', 'monitor');
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(
+          env.store.snapshot(WS).provider_hold.claude?.targets
+        ).toMatchObject([
+          {
+            account: GRACE_SOURCE,
+            detail: 'early_provider_wait',
+            attempt_ids: [env.attempt_id]
+          }
+        ]);
+      }
+    );
+
+    test.each(['TaskStatus', 'TaskStop'])(
+      'treats a task ID returned by %s as a foreign completion',
+      async (name) => {
+        const env = await graceWindow('wait');
+        env.tool('lookup', { taskId: 'existing-task' }, 'ok', { name });
+        env.grace();
+        env.answer();
+        completeTask(env, 'existing-task', 'lookup');
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      }
+    );
+
+    test('treats a completion with an unregistered task ID as foreign', async () => {
+      const env = await graceWindow('wait');
+      env.grace();
+      env.answer();
+      completeTask(env, 'unknown-task', 'unknown-tool');
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    test('ignores a task launch receipt without a matching tool call', async () => {
+      const env = await graceWindow('wait');
+      env.append({
+        type: 'user',
+        message: {
+          content: [{ type: 'tool_result', tool_use_id: 'unknown-tool' }]
+        },
+        toolUseResult: {
+          taskId: 'unknown-task',
+          timeoutMs: 900000,
+          persistent: false
+        }
+      });
+      env.grace();
+      env.answer();
+      completeTask(env, 'unknown-task', 'unknown-tool');
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    test('ignores a Monitor completion with a mismatched tool use ID', async () => {
+      const env = await graceWindow('wait');
+      env.tool(
+        'monitor',
+        { taskId: 'monitor-task', timeoutMs: 900000, persistent: false },
+        'started',
+        { name: 'Monitor' }
+      );
+      env.grace();
+      env.answer();
+      completeTask(env, 'monitor-task', 'unknown-tool');
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
     test.each(['wait', 'unavailable', 'unknown'])(
       'retains the early wait under %s policy until account recovery',
       async (policy) => {
