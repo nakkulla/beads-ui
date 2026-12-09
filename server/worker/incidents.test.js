@@ -8,6 +8,7 @@ import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createApp } from '../app.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { collectWorkerIncidents } from './incidents.js';
+import { operationIncidentFingerprint } from './resolution-ladder.js';
 import {
   attemptRecordPath,
   beadTimelinePath,
@@ -123,6 +124,112 @@ function collect(carry = []) {
     { now: () => THROUGH }
   );
 }
+
+/**
+ * @param {string} operation_id
+ * @param {string} summary
+ */
+function failedVerify(operation_id, summary) {
+  const operation = {
+    kind: 'verify',
+    repo_id: roots[0],
+    script_path: 'repo-ops/script/verify',
+    state: 'failed',
+    failure: { code: 'script_failed', summary },
+    finished_at: START + 2000,
+    subjects: [{ bead_id: 'UI-a' }]
+  };
+  event(roots[0], 'UI-a', 'unused', {
+    kind: 'operation_failed',
+    seq: operation_id,
+    at: operation.finished_at,
+    summary
+  });
+  return operation;
+}
+
+test('separates different verify failure lines and marks only the matching fix as recurrent', async () => {
+  const first = failedVerify(
+    'first',
+    'FAIL   node  repo-ops/script/verify.test.js > fails on ADR index drift'
+  );
+  const second = failedVerify(
+    'second',
+    'FAIL   jsdom  app/views/monitor/card-parity.test.js > draws the finish button'
+  );
+  const first_fp = operationIncidentFingerprint(roots[0], first);
+  const second_fp = operationIncidentFingerprint(roots[0], second);
+  writeJson(queueFilePath(roots[0]), { repo_operations: { first, second } });
+  issues.set(roots[1], [
+    {
+      id: 'UI-fix',
+      status: 'closed',
+      closed_at: START + 1000,
+      metadata: { incident_fp: first_fp }
+    }
+  ]);
+
+  const { fingerprints } = await collect();
+
+  expect(first_fp).not.toBe(second_fp);
+  expect(fingerprints).toHaveLength(2);
+  expect(fingerprints).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        fp: first_fp,
+        count: 1,
+        recurred_after_fix: true
+      }),
+      expect.objectContaining({
+        fp: second_fp,
+        count: 1,
+        recurred_after_fix: false
+      })
+    ])
+  );
+});
+
+test('groups identical verify failure lines into one incident', async () => {
+  const summary =
+    'FAIL   node  repo-ops/script/verify.test.js > fails on ADR index drift';
+  const first = failedVerify('first', summary);
+  const second = failedVerify('second', summary);
+  writeJson(queueFilePath(roots[0]), { repo_operations: { first, second } });
+
+  const { fingerprints } = await collect();
+
+  expect(fingerprints).toHaveLength(1);
+  expect(fingerprints[0]).toMatchObject({ kind: 'operation_failed', count: 2 });
+});
+
+test('preserves the legacy verify fingerprint when the log contains a colored failure line', async () => {
+  const summary = 'repo-ops verify: npm test failed';
+  const log_path = path.join(temporary, 'verify.log');
+  fs.writeFileSync(
+    log_path,
+    `\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m \x1b[30m\x1b[43m node \x1b[49m\x1b[39m repo-ops/script/verify.test.js\x1b[2m > \x1b[22mfails on ADR index drift\n${summary}\n`
+  );
+  const legacy = { ...failedVerify('legacy', summary), log_path };
+  writeJson(queueFilePath(roots[0]), { repo_operations: { legacy } });
+  // The legacy hash includes the workspace root, which is unique to this test.
+  const expected_fp = createHash('sha256')
+    .update(
+      JSON.stringify([
+        roots[0],
+        'verify',
+        'repo-ops/script/verify',
+        'script_failed',
+        'repo-ops verify: npm test failed'
+      ])
+    )
+    .digest('hex')
+    .slice(0, 12);
+
+  const { fingerprints } = await collect();
+
+  expect(fingerprints).toHaveLength(1);
+  expect(fingerprints[0].fp).toBe(expected_fp);
+});
 
 test('counts a self-resolved condition-wait chain once as transient', async () => {
   const operation = {

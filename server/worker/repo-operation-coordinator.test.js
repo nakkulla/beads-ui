@@ -23,7 +23,7 @@ import {
   __resetRepoOpsDisplayForTest,
   repoOpsDisplayFor
 } from './repo-ops-display.js';
-import { conditionWaitSchedule } from './resolution-ladder.js';
+import { conditionWaitSchedule, scriptIdentity } from './resolution-ladder.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
 import * as recoveryPolicy from './work-recovery-policy.js';
 
@@ -76,7 +76,7 @@ function gitForTargetPolicy(options = {}) {
       const entry =
         args.at(-1) === 'repo-ops/config.toml'
           ? `100644 blob ${'c'.repeat(40)}\trepo-ops/config.toml`
-          : `${options.script_mode ?? '100755'} blob ${options.script_blob_sha ?? 'd'.repeat(40)}\trepo-ops/script/deploy`;
+          : `${options.script_mode ?? '100755'} blob ${options.script_blob_sha ?? 'd'.repeat(40)}\t${args.at(-1)}`;
       return { code: 0, stdout: entry, stderr: '' };
     }
     return { code: 1, stdout: '', stderr: 'unexpected' };
@@ -226,12 +226,13 @@ describe('repo operation after-ladder recovery', () => {
   /**
    * @param {any} store
    * @param {string} [operation_id]
+   * @param {'deploy' | 'verify'} [kind]
    */
-  function seedRunning(store, operation_id = 'op-1') {
+  function seedRunning(store, operation_id = 'op-1', kind = 'deploy') {
     store.ensureRepoOperation(root, {
       operation_id,
       repo_id: root,
-      kind: 'deploy',
+      kind,
       subjects: [
         { bead_id: 'UI-source', merged_sha: TARGET },
         { bead_id: 'UI-second', merged_sha: TARGET }
@@ -239,9 +240,12 @@ describe('repo operation after-ladder recovery', () => {
       effective_base_sha: TARGET,
       target_base: 'main',
       target_sha: TARGET,
-      script_path: 'repo-ops/script/deploy',
+      script_path: `repo-ops/script/${kind}`,
       script_mode: '100755',
-      script_blob_sha: 'd'.repeat(40)
+      script_blob_sha: 'd'.repeat(40),
+      ...(kind === 'verify'
+        ? { verify_head_sha: TARGET, deploy_worktree: root }
+        : {})
     });
     const attempt_id =
       store.snapshot(root).repo_operations[operation_id].attempt_id;
@@ -636,6 +640,93 @@ describe('repo operation after-ladder recovery', () => {
       await coordinator.reconcile(root);
     }
   }
+
+  /** @param {string} test_name */
+  function coloredVitestOutput(test_name) {
+    return [
+      '\x1b[32m✓\x1b[39m server/worker/locks.test.js',
+      `\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m \x1b[30m\x1b[43m node \x1b[49m\x1b[39m repo-ops/script/verify.test.js\x1b[2m > \x1b[22mrepo-ops/script/verify\x1b[2m > \x1b[22m${test_name}`,
+      'repo-ops verify: npm test failed',
+      ''
+    ].join('\n');
+  }
+
+  /** @param {string} test_name */
+  function coloredVerifyHarness(test_name) {
+    const output = coloredVitestOutput(test_name);
+    const runner = retryRunner({
+      first_output: output,
+      second_text: framedAttempt(SECOND_AT, output),
+      second_marker: { exit_code: 2, started_at: SECOND_AT }
+    });
+    const harness = coordinatorFor({
+      runner,
+      gitRun: gitForTargetPolicy({ config: VERIFY_CONFIG }),
+      verifyCheckout: { cleanup: async () => {} }
+    });
+    seedRunning(harness.store, 'op-1', 'verify');
+    return { ...harness, runner };
+  }
+
+  test('stores the color-free Vitest failure line when settling verify', async () => {
+    const test_name =
+      'fails on ADR index drift when a staged ADR path is put back in the working tree';
+    const harness = coloredVerifyHarness(test_name);
+
+    await runThroughRetry(harness);
+
+    const operation = harness.store.snapshot(root).repo_operations['op-1'];
+    expect(operation.state).toBe('failed');
+    expect(operation.failure?.summary).toBe(
+      `FAIL   node  repo-ops/script/verify.test.js > repo-ops/script/verify > ${test_name}`
+    );
+  });
+
+  test.each([
+    {
+      test_name: 'fails on ADR index drift',
+      classification: 'local_code_defect',
+      code_defect: true,
+      proof_gap: null
+    },
+    {
+      test_name: 'reports login failure',
+      classification: 'verification_failure',
+      code_defect: false,
+      proof_gap: 'env_or_auth_pattern'
+    }
+  ])(
+    'classifies a reproduced colored verify failure as $classification for "$test_name"',
+    async ({ test_name, classification, code_defect, proof_gap }) => {
+      const harness = coloredVerifyHarness(test_name);
+
+      await runThroughRetry(harness);
+
+      const operation = harness.store.snapshot(root).repo_operations['op-1'];
+      expect(harness.runner.start).toHaveBeenCalledTimes(1);
+      expect(operation).toMatchObject({
+        state: 'failed',
+        target_sha: TARGET,
+        exit_code: 2,
+        signal: null,
+        retry: {
+          outcome: 'consumed',
+          first_failure: { code: 'script_failed', evidence_confirmed: true }
+        },
+        failure: { code: 'script_failed', evidence_confirmed: true }
+      });
+      expect(scriptIdentity(operation)).toBe(`${'d'.repeat(40)}:100755`);
+      expect(operation.failure?.fingerprint).toEqual(expect.any(String));
+      expect(operation.retry?.first_failure?.fingerprint).toBe(
+        operation.failure?.fingerprint
+      );
+      expect(operation.recovery).toMatchObject({
+        classification,
+        code_defect,
+        proof_gap
+      });
+    }
+  );
 
   test('hands a reproduced script failure to one ordinary repair Bead', async () => {
     const repairHandoff = adapter();

@@ -665,6 +665,29 @@ describe('worker failure summary extraction', () => {
 });
 
 describe('worker script output summary', () => {
+  test('takes the first failure line from colored Vitest output', () => {
+    const output = [
+      '\x1b[32m✓\x1b[39m server/worker/locks.test.js',
+      '\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m \x1b[30m\x1b[43m node \x1b[49m\x1b[39m repo-ops/script/verify.test.js\x1b[2m > \x1b[22mrepo-ops/script/verify\x1b[2m > \x1b[22mfails on ADR index drift when a staged ADR path is put back in the working tree',
+      'repo-ops verify: npm test failed'
+    ].join('\n');
+
+    const summary = scriptSummary(output);
+
+    expect(summary).toBe(
+      'FAIL   node  repo-ops/script/verify.test.js > repo-ops/script/verify > fails on ADR index drift when a staged ADR path is put back in the working tree'
+    );
+  });
+
+  test('caps a colored condition wait reason after stripping color', () => {
+    const reason = `live checkout has uncommitted edits: ${'file '.repeat(40)}retry later`;
+    const output = `Error: earlier failure\n\x1b[33m${reason}\x1b[39m\n`;
+
+    const summary = scriptSummary(output, { code: 'condition_wait' });
+
+    expect(summary).toBe(reason.slice(0, 200));
+  });
+
   test('takes the first failure-announcing line', () => {
     const output = ['running tests', 'FAIL server/a.test.js', 'done'].join(
       '\n'
