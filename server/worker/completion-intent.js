@@ -21,6 +21,7 @@ import {
   VERIFY_CANDIDATE_MOVED
 } from '../../app/utils/github-wait.js';
 import { timingLadder } from '../timing-settings.js';
+import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import { scriptSummary } from './failure-class.js';
 import { commentHeading, logRow, summaryRow } from './failure-comment.js';
 import {
@@ -45,6 +46,7 @@ import {
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
   completionHoldReturnState,
+  completionReviewWaitReason,
   reverifyAuthority
 } from './queue-store.js';
 import { RECEIPT_HOLD_RESOLUTION } from './receipt-check.js';
@@ -1119,10 +1121,14 @@ export function createCompletionIntentCoordinator(deps) {
       if (action) {
         await onAction(root_bead_id, action, intent);
       }
-      // A root waiting for GitHub keeps its slot and yields this pass only
-      // (UI-aui8 §3.3, §3.7): the next pass observes it again, and the
-      // completion behind it is judged now, as the merge queue merges it.
-      if (action?.kind !== 'github_wait') {
+      // Read the new phase: this action can park a gating root on review
+      // metadata, or clear an existing wait after the receipt changed.
+      if (
+        action?.kind !== 'github_wait' &&
+        !completionReviewWaitReason(
+          deps.store.snapshot(workspace).completion_intents?.[root_bead_id]
+        )
+      ) {
         return;
       }
     }
@@ -2642,6 +2648,9 @@ export function createCompletionActionDriver(deps) {
       terminalize(root_bead_id, reason, stage, failure_key, evidence);
       return;
     }
+    if (policy.class === 'metadata_watch') {
+      metadata_pass_checked.delete(root_bead_id);
+    }
     notify();
   }
 
@@ -2915,7 +2924,19 @@ export function createCompletionActionDriver(deps) {
       ) {
         return;
       }
-      let gated;
+      // The merge driver can also re-open a review wait during this gate read.
+      const stillWaiting = () => {
+        const current = deps.store.snapshot(deps.workspace)
+          .completion_intents?.[root_bead_id];
+        return (
+          current?.phase === 'waiting_metadata' &&
+          current.auto_resolution?.origin_reason === resolution.origin_reason &&
+          current.auto_resolution?.last_error === resolution.last_error &&
+          current.subject.pr_url === intent.subject.pr_url &&
+          current.subject.head_sha === intent.subject.head_sha
+        );
+      };
+      let gated = null;
       try {
         gated = await deps.prActions.completionGate(
           intent.subject.bead_id,
@@ -2923,49 +2944,70 @@ export function createCompletionActionDriver(deps) {
         );
       } catch (err) {
         log('metadata check failed for %s: %o', root_bead_id, err);
-        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
-        return;
       }
-      // §10: a gate that could not READ the Bead is not a verdict about it.
-      // Without this, an unreachable `bd` turned every `waiting_metadata` row
-      // into `needs_human` through `review_receipt_invalid`, which the policy
-      // table classifies as human — the exact opposite of "keep the phase and
-      // wait for the next event".
-      if (gated?.authority_unreadable === true) {
-        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
-        return;
-      }
-      const fact = factFromGate(gated, intent);
-      if (fact.state === 'undecidable') {
-        const again = classifyCompletionFailure(fact.reason);
-        if (again.class === 'metadata_watch') {
-          recordResolutionError(root_bead_id, fact.reason || 'unknown');
-          return;
-        }
-        metadata_pass_checked.delete(root_bead_id);
-        settleFailure(
-          root_bead_id,
-          fact.reason || 'ownership_undecidable',
-          resolution.origin_stage,
-          fact.failure_key,
-          fact.evidence
-        );
-        return;
-      }
-      if (gated?.ok !== true) {
-        recordResolutionError(root_bead_id, gated?.reason || 'gate_unreadable');
-        return;
-      }
-      const cleared = deps.store.clearCompletionAutoResolution(deps.workspace, {
-        root_bead_id,
-        phase: 'gating'
-      });
-      if (cleared.ok) {
-        metadata_pass_checked.delete(root_bead_id);
-        notify();
+      if (stillWaiting()) {
+        applyMetadataGate(root_bead_id, intent, gated);
       }
     } finally {
       metadata_checks.delete(root_bead_id);
+    }
+  }
+
+  /**
+   * Apply an identity-checked gate result from the coordinator or merge queue.
+   *
+   * @param {string} root_bead_id
+   * @param {import('./queue-store.js').CompletionIntent} intent
+   * @param {any} gated
+   */
+  function applyMetadataGate(root_bead_id, intent, gated) {
+    const resolution = intent.auto_resolution;
+    if (
+      intent.phase !== 'waiting_metadata' ||
+      resolution?.class !== 'metadata_watch'
+    ) {
+      return;
+    }
+    if (gated?.ok !== true || gated.authority_unreadable === true) {
+      if (
+        !isMetadataWaitVerdict(resolution.last_error) &&
+        resolution.last_error !== 'metadata_check_unreadable'
+      ) {
+        recordResolutionError(root_bead_id, 'metadata_check_unreadable');
+      }
+      return;
+    }
+    const fact = factFromGate(gated, intent);
+    if (fact.state === 'undecidable') {
+      if (fact.reason === 'mergeability_unknown') {
+        return;
+      }
+      const again = classifyCompletionFailure(fact.reason);
+      if (again.class === 'metadata_watch') {
+        if (
+          fact.reason !== (resolution.last_error ?? resolution.origin_reason)
+        ) {
+          recordResolutionError(root_bead_id, fact.reason || 'unknown');
+        }
+        return;
+      }
+      metadata_pass_checked.delete(root_bead_id);
+      settleFailure(
+        root_bead_id,
+        fact.reason || 'ownership_undecidable',
+        resolution.origin_stage,
+        fact.failure_key,
+        fact.evidence
+      );
+      return;
+    }
+    const cleared = deps.store.clearCompletionAutoResolution(deps.workspace, {
+      root_bead_id,
+      phase: 'gating'
+    });
+    if (cleared.ok) {
+      metadata_pass_checked.delete(root_bead_id);
+      notify();
     }
   }
 
@@ -4880,6 +4922,7 @@ export function createCompletionActionDriver(deps) {
     adoptLegacyTimeout,
     onAttemptSettled,
     onIssuesChanged,
+    applyMetadataGate,
     onMergeResult,
 
     /**

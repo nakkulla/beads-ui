@@ -314,25 +314,193 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
     expect(row.merge_label).toBe('리뷰 후 머지');
   });
 
-  test('says a running automatic review session on the row badge', () => {
+  test.each([
+    { origin: 'auto', label: '자동 self 리뷰 실행 중' },
+    { origin: 'click', label: '리뷰 세션 실행 중' }
+  ])(
+    'shows the active $origin review on a metadata-waiting root',
+    ({ origin, label }) => {
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: { 'A-1': reviewGate('review_receipt_missing') },
+          completion_status: {
+            'A-1': {
+              phase: 'waiting_metadata',
+              auto_resolution: {
+                class: 'metadata_watch',
+                origin_reason: 'review_receipt_missing'
+              }
+            }
+          },
+          attempts: {
+            r1: {
+              attempt_id: 'r1',
+              bead_id: 'A-1',
+              status: 'running',
+              started_at: 50,
+              kind: 'review_session',
+              origin
+            }
+          }
+        })
+      );
+
+      expect(badgeText(row)).toBe(`최종 변경 리뷰 필요 · ${label}`);
+    }
+  );
+
+  test('shows the self review slot wait before the PR observation arrives', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
-        pr_observations: { 'A-1': reviewGate('review_receipt_missing') },
-        attempts: {
-          r1: {
-            attempt_id: 'r1',
+        merge_queue: [
+          {
             bead_id: 'A-1',
-            status: 'running',
-            started_at: 50,
-            kind: 'review_session',
-            origin: 'auto'
+            authority: { source: 'auto' },
+            hold: { reason: 'review_receipt_stale', auto_review_wait: 'slot' }
+          }
+        ],
+        completion_status: {
+          'A-1': {
+            phase: 'waiting_metadata',
+            auto_resolution: {
+              class: 'metadata_watch',
+              origin_reason: 'review_receipt_stale'
+            }
           }
         }
       })
     );
 
-    expect(badgeText(row)).toBe('최종 변경 리뷰 필요 · 자동 리뷰 세션 실행 중');
+    expect(badgeText(row)).toBe('최종 변경 리뷰 필요 · self 리뷰 슬롯 대기');
+  });
+
+  test('shows an exhausted automatic self review with its exit reason', () => {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': reviewGate('review_receipt_invalid') },
+        merge_queue: [
+          {
+            bead_id: 'A-1',
+            authority: { source: 'auto' },
+            hold: { reason: 'review_receipt_invalid', head_sha: 'h1' },
+            review_dispatch: {
+              head_sha: 'h1',
+              attempt_id: 'r1',
+              state: 'exhausted'
+            }
+          }
+        ],
+        attempts: {
+          r1: {
+            attempt_id: 'r1',
+            bead_id: 'A-1',
+            status: 'failed',
+            started_at: 50,
+            finished_at: 60,
+            kind: 'review_session',
+            origin: 'auto',
+            cause: 'receipt_not_current'
+          }
+        }
+      })
+    );
+
+    expect(badgeText(row)).toBe(
+      '최종 변경 리뷰 필요 · 자동 self 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+    );
+  });
+
+  test.each([
+    ['review_receipt_missing', '최종 변경 리뷰 필요'],
+    ['spec_id_missing', '정정 대기'],
+    ['receipt_unbacked:impl_review', '영수증 대기 — impl_review']
+  ])('labels metadata wait for %s', (origin_reason, label) => {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        completion_status: {
+          'A-1': {
+            phase: 'waiting_metadata',
+            auto_resolution: { class: 'metadata_watch', origin_reason }
+          }
+        }
+      })
+    );
+
+    expect(badgeText(row)).toBe(label);
+  });
+
+  test.each([
+    ['spec_id_missing', '정정 대기'],
+    ['receipt_unbacked:impl_review', '영수증 대기 — impl_review']
+  ])(
+    'labels a review wait that moved on to %s by its latest verdict',
+    (last_error, label) => {
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          completion_status: {
+            'A-1': {
+              phase: 'waiting_metadata',
+              auto_resolution: {
+                class: 'metadata_watch',
+                origin_reason: 'review_receipt_missing',
+                last_error
+              }
+            }
+          }
+        })
+      );
+
+      expect(badgeText(row)).toBe(label);
+    }
+  );
+
+  test.each([
+    { auto_merge: true, head_sha: 'h1', cancelled: true },
+    { auto_merge: false, head_sha: 'h1', cancelled: true },
+    { auto_merge: true, head_sha: 'h2', cancelled: false }
+  ])(
+    'explains cancellation only on its recorded head (auto_merge=$auto_merge, head=$head_sha)',
+    ({ auto_merge, head_sha, cancelled }) => {
+      const gate = reviewGate('review_receipt_missing');
+      const [row] = rowsOf(
+        workspace({
+          auto_merge,
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: { 'A-1': { ...gate, pr: { ...gate.pr, head_sha } } },
+          auto_merge_skips: {
+            'A-1': { head_sha: 'h1', reason: 'review_hold_cancelled', at: 1 }
+          }
+        })
+      );
+
+      expect([
+        badgeText(row),
+        row.completion_title ===
+          '취소한 커밋이라 자동 리뷰를 다시 띄우지 않습니다'
+      ]).toEqual(['최종 변경 리뷰 필요', cancelled]);
+    }
+  );
+
+  test('keeps a mergeable badge when a cancelled head later passes the gate', () => {
+    const [row] = rowsOf(
+      workspace({
+        auto_merge: false,
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: {
+          'A-1': { ...GREEN_GATE, pr: { ...GREEN_GATE.pr, head_sha: 'h1' } }
+        },
+        auto_merge_skips: {
+          'A-1': { head_sha: 'h1', reason: 'review_hold_cancelled', at: 1 }
+        }
+      })
+    );
+
+    expect(badgeText(row)).toBe('머지 가능');
   });
 });
 

@@ -7133,7 +7133,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     view.load();
 
-    expect(prBadge(mount)).toBe('최종 변경 리뷰 필요 · 자동 리뷰 세션 실행 중');
+    expect(prBadge(mount)).toBe('최종 변경 리뷰 필요 · 자동 self 리뷰 실행 중');
   });
 
   describe('GitHub 연결 대기 (UI-aui8 §3.9, §3.10)', () => {

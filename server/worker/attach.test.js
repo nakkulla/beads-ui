@@ -4562,6 +4562,111 @@ describe('worker/attach external scan excludes worker-owned beads (UI-b8n8)', ()
     expect(runtime.externalPrs.list(WS).map((r) => r.bead_id)).toEqual(['S1']);
   });
 
+  test('keeps a cancelled session PR out when its registry row returns at the same head', async () => {
+    const runtime = getWorkerRuntime();
+    const store = runtime.queueStore;
+    const bd_rows = ['S1'];
+    const att = attachScanning(runtime, bd_rows);
+    const bead_id = 'S1';
+    const head_sha = 'a'.repeat(40);
+    const base_sha = 'b'.repeat(40);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const enrolled = store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id,
+          external: true,
+          head_sha,
+          target_base: 'main',
+          review_hold: true,
+          completion: {
+            source_attempt_id: null,
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id,
+              pr_url: PR_URL,
+              head_sha,
+              base_sha,
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+    expect(enrolled.ok).toBe(true);
+    const intent = enrolled.queue.completion_intents[bead_id];
+    const hold_reason = 'review_receipt_missing';
+    await att.completionActionDriver.onAction(
+      bead_id,
+      { kind: 'needs_human', reason: hold_reason },
+      intent
+    );
+    store.setMergeHold(WS, {
+      bead_id,
+      hold: { reason: hold_reason, head_sha },
+      at: Date.now()
+    });
+    const claim = store.claimAutoReviewDispatch(WS, {
+      bead_id,
+      attempt_id: 'review:1',
+      expected: {
+        authority_id: enrolled.queue.merge_queue[0].authority?.id ?? '',
+        authority_source: 'automatic',
+        hold_reason,
+        head_sha
+      }
+    });
+    expect(claim.ok).toBe(true);
+    await att.refreshExternalPrs();
+    expect(runtime.externalPrs.list(WS)).toEqual([]);
+    const cancelled = store.cancelMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id
+    });
+    expect(cancelled.queue.auto_merge_skips[bead_id]?.reason).toBe(
+      'review_hold_cancelled'
+    );
+    expect(cancelled.cancelled_attempt_ids).toEqual(['review:1']);
+    att.autoMerge.enroll();
+    await att.refreshExternalPrs();
+    expect(runtime.externalPrs.list(WS).map((row) => row.bead_id)).toEqual([
+      bead_id
+    ]);
+    runtime.prObservations.record(WS, bead_id, {
+      pr: {
+        number: 9,
+        url: PR_URL,
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: bead_id,
+        head_sha,
+        base_ref: 'main'
+      },
+      session_base_sha: base_sha,
+      review_receipt: { state: 'missing', head_sha }
+    });
+
+    const result = att.autoMerge.enroll();
+
+    expect(result.queued).toBe(0);
+    expect(result.queue.auto_merge_skips[bead_id]?.head_sha).toBe(head_sha);
+    await vi.waitFor(() => {
+      expect(Date.now()).toBeGreaterThan(
+        cancelled.queue.auto_merge_skips[bead_id].at
+      );
+    });
+    bd_rows.pop();
+    await att.refreshExternalPrs();
+    expect(
+      att.autoMerge.enroll().queue.auto_merge_skips[bead_id]
+    ).toBeUndefined();
+  });
+
   test('keeps registering the beads the worker does not own', async () => {
     const runtime = createWorkerRuntime();
     const att = attachScanning(runtime, ['S1', 'X1']);
@@ -4997,6 +5102,18 @@ describe('worker/attach external registry wiring (UI-wwby)', () => {
 
     // 연결을 빠뜨리면 모든 재충돌이 세션 라운드로 과금된다(UI-p49g §4.1).
     expect(typeof merge_queue_capture.deps.baseContained).toBe('function');
+  });
+
+  test('connects the completion gate to the merge driver', async () => {
+    const att = attachWithExternalRow(createWorkerRuntime(), 'X1');
+    const completionGate = vi
+      .spyOn(att.prActions, 'completionGate')
+      .mockResolvedValue({ ok: true, authority_unreadable: true });
+
+    const verdict = await merge_queue_capture.deps.completionGate?.('X1');
+
+    expect(completionGate).toHaveBeenCalledExactlyOnceWith('X1');
+    expect(verdict).toEqual({ ok: true, authority_unreadable: true });
   });
 
   test.each([

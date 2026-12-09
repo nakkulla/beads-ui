@@ -1823,7 +1823,7 @@ describe('monitor 세션 타일 — 리뷰 세션 (UI-d7fy §5.5)', () => {
       non_occupying: true,
       can_pause: false,
       can_resume: false,
-      badges: ['리뷰 · 자동']
+      badges: ['self 리뷰 · 자동']
     });
   });
 

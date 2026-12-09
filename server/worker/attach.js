@@ -1919,6 +1919,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
    * only the newest scan in flight may apply its result.
    */
   let external_scan_generation = 0;
+  // A running review can hide a session PR from the registry. Only a fresh
+  // scan before that filter can confirm that it left PR wait.
+  /** @type {{ started_at: number, waiting_ids: Set<string> }|null} */
+  let session_pr_scan = null;
 
   /**
    * The beads the worker itself is running, which the external scan must never
@@ -2068,6 +2072,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       return;
     }
     const generation = ++external_scan_generation;
+    const started_at = Date.now();
     const { pr_rows, deferred_pr_rows, closed_pr_rows, statuses, fresh } =
       await bd.scanBeads();
     if (generation !== external_scan_generation) {
@@ -2076,15 +2081,19 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     if (fresh === false) {
       return;
     }
+    const waiting_rows =
+      /** @type {import('./bd-metadata.js').ExternalPrScanRow[]} */ (pr_rows);
+    session_pr_scan = {
+      started_at,
+      waiting_ids: new Set(waiting_rows.map((row) => row.bead_id))
+    };
     // The foreign target of EVERY scanned PR Bead (UI-k467 §3.1): the rows
     // registered below exclude a Bead the Worker owns, but a Worker-delivered
     // `pr_wait` row is observed through the same pins. A deferred PR Bead
     // keeps its target too — its PR stays observed while the row is hidden
     // (UI-0d9i §3.4) — but never enters the registry below.
     runtime.externalPrs.replaceTargets(keyFor(workspace_root), [
-      .../** @type {import('./bd-metadata.js').ExternalPrScanRow[]} */ (
-        pr_rows
-      ),
+      ...waiting_rows,
       ...(Array.isArray(deferred_pr_rows) ? deferred_pr_rows : []),
       // A closed bead still holding a durable `pr_wait` row keeps its target,
       // so the poller can read its PR before retiring the row (UI-26du).
@@ -2108,9 +2117,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       const excluded = [];
       /** @type {{ bead_id: string, pr_url: string, pr_number: number|null, receipt_key?: string|null, receipt_check?: import('./receipt-check.js').ReceiptCheckResult|null, foreign_pins?: Record<string, unknown>|null }[]} */
       const rows = [];
-      for (const row of /** @type {import('./bd-metadata.js').ExternalPrScanRow[]} */ (
-        pr_rows
-      )) {
+      for (const row of waiting_rows) {
         if (protected_ids.has(row.bead_id)) {
           excluded.push(row.bead_id);
           continue;
@@ -2301,6 +2308,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         }),
       probeMergeability: (/** @type {string} */ bead_id) =>
         prActions.probeMergeability(bead_id),
+      completionGate: (/** @type {string} */ bead_id) =>
+        prActions.completionGate(bead_id),
+      applyMetadataGate: (root_bead_id, intent, gated) =>
+        completionActionDriver?.applyMetadataGate?.(
+          root_bead_id,
+          intent,
+          gated
+        ),
       dispatchConflict: (
         /** @type {string} */ bead_id,
         /** @type {{ head_sha: string, base_ref: string|null, head_ref: string|null }} */ approved,
@@ -2430,6 +2445,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     createAutoMerge({
       workspace: keyFor(workspace_root),
       store: runtime.queueStore,
+      sessionPrLeftWait: (bead_id, cancelled_at) =>
+        session_pr_scan !== null &&
+        session_pr_scan.started_at > cancelled_at &&
+        !session_pr_scan.waiting_ids.has(bead_id),
       // The enrollment scan is synchronous, so it reads the ladder through the
       // cached projection (UI-kfl4): advisory shortlisting only — every item it
       // queues is re-gated by `gateNow` against a fresh pin before it merges.

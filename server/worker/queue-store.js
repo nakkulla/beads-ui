@@ -1175,6 +1175,8 @@
  * this row has already spent on a head (2026-08-28 auto-review-dispatch spec
  * §3.1). Absent on every legacy `queue.json` and on any row the queue has never
  * dispatched or clicked a review session for.
+ * @property {string} [review_enrolled_head_sha] - Observed head at automatic
+ * enrollment for a review hold, available even before the first gate turn.
  */
 /**
  * One durable "this head has had its review lineage" claim (2026-08-28
@@ -1527,6 +1529,11 @@ import { observeCodexChildren } from './codex-children/reader.js';
 // only because neither side touches the other's bindings at module-evaluation
 // time. Nothing here may move a use of this import to the top level.
 import { migrateStoredNeedsHumanReason } from './completion-intent.js';
+import {
+  AUTO_REVIEW_HOLD_REASONS,
+  REVIEW_HOLD_REASONS,
+  completionReviewWaitReason
+} from './completion-wait-reason.js';
 import { TRANSIENT_ADMISSION_REASONS } from './continuation-refusal.js';
 import {
   finalizeDelegationSessions,
@@ -3645,6 +3652,13 @@ function normalizeResolutionWait(value) {
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
+export {
+  AUTO_REVIEW_HOLD_REASONS,
+  REVIEW_HOLD_REASONS,
+  completionReviewWaitReason
+};
+export const REVIEW_HOLD_CANCELLED = 'review_hold_cancelled';
+
 /**
  * Whether this bead already has a `review_session` lineage in flight (UI-d7fy
  * §5.2 per-bead guard, restated by the 2026-08-28 auto-review-dispatch spec §4
@@ -3978,6 +3992,7 @@ function normalizeMergeQueue(arr) {
       normalizeMergeHold(raw.hold) ??
       retiredReviewHold(raw.head_review, authority);
     const review_dispatch = normalizeReviewDispatch(raw.review_dispatch);
+    const review_enrolled_head_sha = raw.review_enrolled_head_sha;
     out.push({
       bead_id: raw.bead_id,
       resolution_rounds:
@@ -3996,7 +4011,11 @@ function normalizeMergeQueue(arr) {
       ...(continuation_action === null ? {} : { continuation_action }),
       ...(authority === null ? {} : { authority }),
       ...(hold === null ? {} : { hold }),
-      ...(review_dispatch === null ? {} : { review_dispatch })
+      ...(review_dispatch === null ? {} : { review_dispatch }),
+      ...(typeof review_enrolled_head_sha === 'string' &&
+      SHA40_RE.test(review_enrolled_head_sha)
+        ? { review_enrolled_head_sha: review_enrolled_head_sha.toLowerCase() }
+        : {})
     });
   }
   return out;
@@ -7673,8 +7692,9 @@ export function completionHoldReturnState(queue, root_bead_id) {
  *
  * @param {Queue} next
  * @param {string} root_bead_id
+ * @param {Pick<MergeQueueEntry, 'authority'|'review_enrolled_head_sha'>} [enrollment]
  */
-function resumeCompletionIntentRecord(next, root_bead_id) {
+function resumeCompletionIntentRecord(next, root_bead_id, enrollment = {}) {
   const intent = next.completion_intents[root_bead_id];
   if (
     next.auto_merge !== true ||
@@ -7708,7 +7728,8 @@ function resumeCompletionIntentRecord(next, root_bead_id) {
       bead_id: root_bead_id,
       resolution_rounds: 0,
       rebase_rounds: 0,
-      resolution: null
+      resolution: null,
+      ...enrollment
     });
   }
   if (next.auto_merge_skips[root_bead_id]) {
@@ -16302,6 +16323,16 @@ export function createQueueStore(options = {}) {
           reason = 'authority_missing';
           return false;
         }
+        const intent = next.completion_intents[bead_id];
+        if (
+          intent &&
+          (!completionReviewWaitReason(intent) ||
+            (entry.authority.source === 'automatic' &&
+              next.auto_merge !== true))
+        ) {
+          reason = 'claim_input_stale';
+          return false;
+        }
         if (
           entry.authority.id !== expected.authority_id ||
           entry.authority.source !== expected.authority_source ||
@@ -17810,7 +17841,7 @@ export function createQueueStore(options = {}) {
      * no later than an exclusion was recorded does not clear it (UI-aui8 §3.4).
      *
      * @param {string} workspace
-     * @param {{ expected_revision?: number|null, entries: Array<{ bead_id: string, external?: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, completion?: { source_attempt_id: string|null, target_base: string, subject: CompletionSubject } }>, present_ids?: string[], verify_blocked_head?: string }} input
+     * @param {{ expected_revision?: number|null, entries: Array<{ bead_id: string, external?: boolean, head_sha: string, observed_at?: number, target_base?: string, foreign_rearm?: boolean, review_hold?: boolean, completion?: { source_attempt_id: string|null, target_base: string, subject: CompletionSubject } }>, present_ids?: string[], verify_blocked_head?: string, review_cancel_observations?: Record<string, { head_sha: string|null, observed_at: number|null }|null> }} input
      * @returns {QueueOpResult}
      */
     enqueueMergeAuto(workspace, input) {
@@ -17824,13 +17855,27 @@ export function createQueueStore(options = {}) {
         // Prune first: an external row that vanished leaves NO lane mutation
         // behind (its row is a memory overlay), so this scan is the only place
         // its record can be reclaimed (§3.2.1).
-        if (Array.isArray(present_ids)) {
-          const present = new Set(present_ids);
-          for (const bead_id of Object.keys(next.auto_merge_skips)) {
-            if (!present.has(bead_id)) {
-              delete next.auto_merge_skips[bead_id];
-              changed += 1;
-            }
+        const present = Array.isArray(present_ids)
+          ? new Set(present_ids)
+          : null;
+        for (const [bead_id, skip] of Object.entries(next.auto_merge_skips)) {
+          const observed = input.review_cancel_observations?.[bead_id];
+          const cancel_expired =
+            skip.reason === REVIEW_HOLD_CANCELLED &&
+            (observed === null ||
+              (typeof observed?.head_sha === 'string' &&
+                SHA40_RE.test(observed.head_sha) &&
+                observed.head_sha.toLowerCase() !== skip.head_sha &&
+                typeof observed.observed_at === 'number' &&
+                observed.observed_at >= skip.at));
+          const lane_absent =
+            present &&
+            !present.has(bead_id) &&
+            (skip.reason !== REVIEW_HOLD_CANCELLED ||
+              !next.completion_intents[bead_id]?.session_pr);
+          if (lane_absent || cancel_expired) {
+            delete next.auto_merge_skips[bead_id];
+            changed += 1;
           }
         }
         for (const entry of Array.isArray(entries) ? entries : []) {
@@ -17849,6 +17894,34 @@ export function createQueueStore(options = {}) {
           ) {
             continue;
           }
+          const review_hold = entry.review_hold === true;
+          if (
+            review_hold &&
+            (next.auto_merge !== true ||
+              !entry.completion ||
+              !SHA40_RE.test(entry.head_sha) ||
+              entry.head_sha !== entry.completion.subject.head_sha ||
+              !entry.target_base ||
+              entry.target_base !== entry.completion.target_base)
+          ) {
+            continue;
+          }
+          const cancelled_review = next.auto_merge_skips[bead_id];
+          if (cancelled_review?.reason === REVIEW_HOLD_CANCELLED) {
+            if (
+              review_hold &&
+              (cancelled_review.head_sha === entry.head_sha.toLowerCase() ||
+                (typeof entry.observed_at === 'number' &&
+                  entry.observed_at < cancelled_review.at))
+            ) {
+              continue;
+            }
+            delete next.auto_merge_skips[bead_id];
+            changed += 1;
+          }
+          const review_enrollment = review_hold
+            ? { review_enrolled_head_sha: entry.head_sha.toLowerCase() }
+            : {};
           if (entry.completion) {
             const session_pr = entry.external === true;
             if (
@@ -17901,7 +17974,16 @@ export function createQueueStore(options = {}) {
                 changed += 1;
               }
               if (existing_intent.phase === 'paused') {
-                if (!resumeCompletionIntentRecord(next, bead_id)) {
+                const enrollment = review_hold
+                  ? {
+                      ...automaticAuthorityFields(
+                        entry.head_sha,
+                        entry.target_base
+                      ),
+                      ...review_enrollment
+                    }
+                  : {};
+                if (!resumeCompletionIntentRecord(next, bead_id, enrollment)) {
                   continue;
                 }
                 changed += 1;
@@ -17921,7 +18003,8 @@ export function createQueueStore(options = {}) {
                   resolution_rounds: 0,
                   rebase_rounds: 0,
                   resolution: null,
-                  ...(revived || session_pr
+                  ...review_enrollment,
+                  ...(revived || session_pr || review_hold
                     ? automaticAuthorityFields(
                         entry.head_sha,
                         entry.completion.target_base
@@ -17979,6 +18062,7 @@ export function createQueueStore(options = {}) {
                 resolution_rounds: 0,
                 rebase_rounds: 0,
                 resolution: null,
+                ...review_enrollment,
                 ...automaticAuthorityFields(
                   entry.head_sha,
                   entry.completion.target_base
@@ -18354,6 +18438,33 @@ export function createQueueStore(options = {}) {
         if (removed.length === 0) {
           return false;
         }
+        const at = now();
+        for (const entry of removed) {
+          const review_hold =
+            entry.hold && REVIEW_HOLD_REASONS.has(entry.hold.reason)
+              ? entry.hold
+              : null;
+          if (
+            !review_hold &&
+            !entry.review_dispatch &&
+            !entry.review_enrolled_head_sha
+          ) {
+            continue;
+          }
+          const head_sha = [
+            review_hold?.head_sha,
+            entry.review_dispatch?.head_sha,
+            entry.authority?.requested_head_sha,
+            entry.review_enrolled_head_sha
+          ].find((head) => typeof head === 'string' && SHA40_RE.test(head));
+          if (head_sha) {
+            next.auto_merge_skips[entry.bead_id] = {
+              reason: REVIEW_HOLD_CANCELLED,
+              head_sha: head_sha.toLowerCase(),
+              at
+            };
+          }
+        }
         next.merge_queue = next.merge_queue.filter(
           (e) => !doomed.includes(e.bead_id)
         );
@@ -18365,7 +18476,7 @@ export function createQueueStore(options = {}) {
         cancelled_attempt_ids = cancelReviewSessions(
           next,
           removed.map((e) => e.bead_id),
-          now()
+          at
         );
         return true;
       });

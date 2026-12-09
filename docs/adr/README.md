@@ -5,6 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-wgnb | [리뷰 영수증 보류 행의 큐 등록과 자동 self 리뷰](UI-wgnb-review-hold-auto-self-review.md) | 2026-12-09 | 자동 머지 저장소의 리뷰 영수증 보류 행은 큐에 등록된 채 양보하며 head당 1회 자동 self 리뷰를 받고, 사람이 취소한 head는 자동 등록에서 빠진다 |
 | UI-xy9xl | [작업 레인 배지와 대화 알림의 사이드바 어휘 통일](UI-xy9xl-worker-lane-sidebar-words.md) | 2026-12-08 | 작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다. |
 | UI-sw8k4 | [Worker 대화 결과의 형식 고정과 둘째 줄 기록 판정](UI-sw8k4-conversation-result-record-format.md) | 2026-12-08 | Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다. |
 | UI-db973 | [충돌 후보의 레인 배치와 슬롯 선택](UI-db973-placement-conflict-selection.md) | 2026-12-08 | Worker와 모니터는 충돌 후보를 레인에 두고 카드에 경고하며 슬롯의 체크로 적용 여부를 정한다. |
