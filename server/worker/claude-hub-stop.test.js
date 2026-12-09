@@ -432,3 +432,63 @@ test('keeps waiting on a usage-limit rejection while its shell has not reported 
   expect(observed?.limit).toMatchObject({ detail: 'usage_limit' });
   expect(observed?.rejection).toBeNull();
 });
+
+test('clears the background wait when an advisor call shared the message of a foreground tool', () => {
+  const message_id = 'msg-advisor';
+  append({
+    type: 'assistant',
+    uuid: 'bash-block',
+    parentUuid: null,
+    message: {
+      id: message_id,
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', name: 'Bash', id: 'bash-check' }]
+    }
+  });
+  append({
+    type: 'assistant',
+    uuid: 'advisor-block',
+    parentUuid: 'bash-block',
+    message: {
+      id: message_id,
+      stop_reason: 'tool_use',
+      content: [{ type: 'server_tool_use', name: 'advisor', id: 'advisor-one' }]
+    }
+  });
+  append({
+    type: 'user',
+    uuid: 'bash-result',
+    parentUuid: 'bash-block',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'bash-check' }] }
+  });
+  append({
+    type: 'assistant',
+    uuid: 'waiting-answer',
+    parentUuid: 'bash-result',
+    message: { id: 'msg-waiting', content: waiting, stop_reason: 'end_turn' }
+  });
+  stop(waiting, [task]);
+  append({
+    type: 'user',
+    uuid: 'shell-notice',
+    parentUuid: 'waiting-answer',
+    origin: { kind: 'task-notification' },
+    message: {
+      content:
+        '<task-notification><task-id>shell-one</task-id><tool-use-id>bash-one</tool-use-id><status>completed</status></task-notification>'
+    }
+  });
+
+  append({
+    type: 'assistant',
+    uuid: 'done-answer',
+    parentUuid: 'shell-notice',
+    message: {
+      id: 'msg-done',
+      content: '작업이 끝났습니다',
+      stop_reason: 'end_turn'
+    }
+  });
+
+  expect(turn()?.background_since).toBeNull();
+});

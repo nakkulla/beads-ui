@@ -63,7 +63,7 @@ export function claudeStreamAccountRefusal(
  * @typedef {{anchored:boolean, active:boolean, feedback:boolean, activity_at:number,
  *   tools:Set<string>, answer:TurnAnswer|null, provider_error:string|null, account_refusal:{at:number,end:number}|null, ancestors:Set<string>,
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
- *   background_since:number|null, pending:number, tip:string|null, last_final_end:number, evidence_end:number,
+ *   background_since:number|null, pending:number, tip:string|null, tip_message:{id:string|null, uuids:Set<string>}, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
  *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean,
  *   grace_offset:number|null, limit:ReturnType<typeof hubProviderLimit>,
@@ -262,6 +262,7 @@ export function readClaudeTurn(file, binding) {
     background_since: null,
     pending: 0,
     tip: null,
+    tip_message: { id: null, uuids: new Set() },
     last_final_end: launch.offset,
     evidence_end: launch.offset,
     foreign_notification: false,
@@ -296,13 +297,27 @@ export function readClaudeTurn(file, binding) {
       const notice = claudeTaskNotification(
         removed ? { ...record, operation: 'enqueue' } : record
       );
+      // Claude Code splits one assistant message into a record per content
+      // block, and a tool result hangs off its own block's record rather than
+      // the last one; a trailing block with no child (an advisor
+      // server_tool_use) must not strand the chain.
       const parent_matches =
-        !record.parentUuid || !state.tip || record.parentUuid === state.tip;
+        !record.parentUuid ||
+        !state.tip ||
+        record.parentUuid === state.tip ||
+        state.tip_message.uuids.has(record.parentUuid);
       if (
         record.uuid &&
         (parent_matches || record.isCompactSummary || !state.active)
       ) {
         state.tip = record.uuid;
+        const message_id = record.message?.id;
+        if (record.type === 'assistant' && typeof message_id === 'string') {
+          if (state.tip_message.id !== message_id) {
+            state.tip_message = { id: message_id, uuids: new Set() };
+          }
+          state.tip_message.uuids.add(record.uuid);
+        }
       }
       if (state.active && record.type === 'user' && record.isCompactSummary) {
         // Compaction can introduce a new parent chain within the same work turn.
@@ -515,6 +530,7 @@ export function readClaudeTurn(file, binding) {
           }
           state.activity_at = Math.max(state.activity_at, at);
           state.ancestors.clear();
+          state.tip_message = { id: null, uuids: new Set() };
           if (record.uuid) {
             state.ancestors.add(record.uuid);
             state.tip = record.uuid;
