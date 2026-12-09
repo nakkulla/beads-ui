@@ -10,8 +10,7 @@
 - 사용법·타입·우선순위·의존성 어휘는 `bd-usage`/`bd-runtime` 스킬이 정본이다.
   `CHANGES.md`는 갱신하지 않는다.
 - 이 저장소가 읽고 표시하는 workflow 계약 표면(라벨·metadata 키·`status` 어휘)의
-  정본은 dotfiles
-  `docs/contracts/workflow-contract.md`/`workflow-state.yaml`이다. beads-ui는
+  정본은 dotfiles `docs/contracts/workflow-state.yaml`이다. beads-ui는
   소비자이며 정의자가 아니다(ADR UI-jlov) — 계약 키 부재를 관측하면 표시를
   생략(fail-quiet)하고 계약 쪽 정정을 별도로 제기한다.
 
