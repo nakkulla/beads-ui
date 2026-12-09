@@ -1,8 +1,63 @@
 import { describe, expect, test, vi } from 'vitest';
+import { createGh } from './gh.js';
 import { createVerifier } from './verify.js';
 
 const PR_URL = 'https://github.com/o/r/pull/7';
 const INPUT = { repo: '/repo', bead_id: 'UI-1' };
+
+test.each([false, true, undefined])(
+  'recovers a recorded PR only with confirmed matching GitHub repositories (%s)',
+  async (isCrossRepository) => {
+    const sha = 'a'.repeat(40);
+    const push_url = 'git@github.com:o/r.git';
+    /** @type {import('./foreign-target.js').GitRun} */
+    const gitRun = async (args) => {
+      const is_tip = args[0] === 'ls-remote';
+      const valid = is_tip
+        ? args[2] === push_url && args[3] === 'refs/heads/UI-1'
+        : args.join(' ') === 'remote get-url --push origin';
+      return {
+        code: valid ? 0 : 1,
+        stdout: is_tip ? sha + '\trefs/heads/UI-1\n' : push_url,
+        stderr: ''
+      };
+    };
+    const gh = createGh({
+      git_run: gitRun,
+      run: async (args) => ({
+        code: 0,
+        stdout: JSON.stringify({
+          url: PR_URL,
+          number: 7,
+          state: 'OPEN',
+          headRefName: 'UI-1',
+          headRefOid: sha,
+          baseRefName: 'main',
+          isCrossRepository: args.some((arg) =>
+            arg.includes('isCrossRepository')
+          )
+            ? isCrossRepository
+            : undefined
+        }),
+        stderr: ''
+      })
+    });
+    const verifier = createVerifier({ gh, bd: makeBd(), gitRun });
+
+    const result = await verifier.observePushedPr({
+      ...INPUT,
+      target_base: 'main',
+      pushes: [],
+      recorded_pr: PR_URL,
+      resumed_session: true,
+      initial_delivery: { target: null, receipt_sha: sha }
+    });
+
+    expect(result).toBe(
+      isCrossRepository === false ? PR_URL + '@' + sha : null
+    );
+  }
+);
 
 test.each(['same', 'changed'])(
   'settles the %s head of the PR that closed the window',

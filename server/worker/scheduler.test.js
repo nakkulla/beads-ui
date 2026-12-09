@@ -51418,8 +51418,11 @@ describe('session lane (UI-lbm5)', () => {
       expect(env.worktree.add).toHaveBeenCalledTimes(1);
     });
 
-    /** @param {string} [scenario] */
-    async function humanPrWindow(scenario) {
+    /**
+     * @param {string} [scenario]
+     * @param {string} [recovery]
+     */
+    async function humanPrWindow(scenario, recovery) {
       onTestFinished(() => {
         vi.unstubAllEnvs();
       });
@@ -51441,13 +51444,52 @@ describe('session lane (UI-lbm5)', () => {
           last_event_at: event_at
         })
       };
-      const env = await automaticWindow({ config, extra: transcript });
       const session_id = 'claude-thread';
+      const store = makeQueueStore();
+      if (recovery) {
+        store.appendAttempt(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          attempt: {
+            attempt_id: 'prior-hub',
+            bead_id: recovery === 'wrong-bead' ? 'OTHER' : 'S1',
+            repo: recovery === 'wrong-repo' ? '/other' : '/repo',
+            target_base: 'main',
+            runner: 'claude',
+            session_id: recovery === 'wrong-session' ? 'other' : session_id,
+            status: 'stopped',
+            dismissed_at: 900,
+            started_at: 500,
+            finished_at: 900
+          }
+        });
+      }
+      const env = await automaticWindow({
+        config,
+        extra: { ...transcript, store }
+      });
       env.pane.session_id = session_id;
       env.store.updateAttempt(WS, {
         attempt_id: env.attempt_id,
         patch: { session_id }
       });
+      if (recovery) {
+        env.store.updateAttempt(WS, {
+          attempt_id: 'prior-hub',
+          patch: { status: 'paused' }
+        });
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: {
+            resumed_from:
+              recovery === 'missing-parent' ? 'missing' : 'prior-hub',
+            continuation_mode: recovery === 'fresh' ? 'fresh' : 'session',
+            hub_initial_delivery: {
+              target: null,
+              receipt_sha: recovery === 'wrong-receipt' ? 'b'.repeat(40) : sha
+            }
+          }
+        });
+      }
       const task_prompt = env.launchInput().runner_settings.task_prompt;
       writeHubRecord(env.dir, 'turn.json', {
         attempt_id: env.attempt_id,
@@ -51478,7 +51520,7 @@ describe('session lane (UI-lbm5)', () => {
       answer('이 창에서 계속할 수 있습니다');
       if (scenario === 'lookup-error') {
         answer('실패 · 근거 조회 중단');
-      } else if (scenario !== 'initial-background') {
+      } else if (scenario !== 'initial-background' && !recovery) {
         append({ type: 'user', message: { content: '제가 PR을 올립니다' } });
       }
       append({
@@ -51499,7 +51541,7 @@ describe('session lane (UI-lbm5)', () => {
             : {})
         });
         if (scenario !== 'initial-background' && scenario !== 'lookup-error') {
-          answer('PR을 기록했습니다');
+          answer(recovery ? '成공 · PR #4' : 'PR을 기록했습니다');
         }
       }
       if (scenario === 'lookup-error') {
@@ -51537,14 +51579,28 @@ describe('session lane (UI-lbm5)', () => {
           }
         });
       }
-      fs.writeFileSync(
-        pushLogPath(WS, env.attempt_id),
+      const push =
         JSON.stringify({
           remote_ref: 'refs/heads/S1',
-          local_oid: sha,
+          local_oid: recovery === 'different-push' ? 'c'.repeat(40) : sha,
           remote_oid: '0'.repeat(40)
-        }) + '\n'
-      );
+        }) + '\n';
+      const push_log = pushLogPath(WS, env.attempt_id);
+      if (recovery === 'absent') {
+        fs.rmSync(push_log, { force: true });
+      } else if (recovery === 'unreadable-log') {
+        fs.rmSync(push_log, { force: true });
+        fs.mkdirSync(push_log);
+      } else {
+        fs.writeFileSync(
+          push_log,
+          recovery === 'bad-log'
+            ? '{'
+            : !recovery || recovery === 'different-push'
+              ? push
+              : ''
+        );
+      }
       await env.bd.setStatus(
         'S1',
         scenario === 'unresolved' ? 'in_progress' : 'resolved'
@@ -51555,12 +51611,14 @@ describe('session lane (UI-lbm5)', () => {
       const head = {
         number: 4,
         url: pr_url,
-        state: 'OPEN',
+        state: recovery === 'closed' ? 'CLOSED' : 'OPEN',
         mergeable: 'MERGEABLE',
         merge_state_status: 'CLEAN',
-        head_ref: 'S1',
+        head_ref: recovery === 'wrong-branch' ? 'other' : 'S1',
         base_ref: scenario === 'wrong-base' ? 'other' : 'main',
-        head_sha: scenario === 'wrong-head' ? 'b'.repeat(40) : sha
+        head_sha: scenario === 'wrong-head' ? 'b'.repeat(40) : sha,
+        is_cross_repository:
+          recovery === 'unconfirmed-head-repo' ? undefined : recovery === 'fork'
       };
       const prDetail = vi.fn(async () => ({
         state: /** @type {const} */ ('ok'),
@@ -51578,10 +51636,29 @@ describe('session lane (UI-lbm5)', () => {
         ),
         repoSlug: async () => 'o/r'
       };
+      const remoteTip = vi.fn(async () => ({
+        code: recovery === 'lookup-error' ? 1 : 0,
+        stdout:
+          (recovery === 'wrong-tip' ? 'c'.repeat(40) : sha) +
+          '\trefs/heads/S1\n',
+        stderr: ''
+      }));
+      /** @type {import('./foreign-target.js').GitRun} */
+      const gitRun = async ([verb]) =>
+        verb === 'ls-remote'
+          ? remoteTip()
+          : {
+              code: 0,
+              stdout:
+                recovery === 'wrong-origin'
+                  ? 'git@github.com:o/other.git\n'
+                  : 'git@github.com:o/r.git\n',
+              stderr: ''
+            };
       // Adopt the live window in a new scheduler with the real verifier.
       /** @param {ReturnType<typeof laneEnv>['bd']} bd */
       function verifier(bd) {
-        return createVerifier({ gh: /** @type {any} */ (gh), bd });
+        return createVerifier({ gh: /** @type {any} */ (gh), bd, gitRun });
       }
       /** @param {ReturnType<typeof createQueueStore>} store */
       function restart(store) {
@@ -51594,8 +51671,145 @@ describe('session lane (UI-lbm5)', () => {
         vi.spyOn(adopted.bd, 'readIssue').mockImplementation(env.bd.readIssue);
         return adopted;
       }
-      return { ...env, append, gh, prDetail, pr_url, restart };
+      return { ...env, append, gh, prDetail, pr_url, remoteTip, restart };
     }
+
+    test.each(['empty', 'absent'])(
+      'settles the same-session PR once with push log %s and a misspelled result',
+      async (recovery) => {
+        const env = await humanPrWindow(undefined, recovery);
+        const live = env.restart(env.store);
+
+        await live.scheduler.reconcileInteractiveSessions(WS);
+
+        const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+        expect(stop?.evidence.identity).toBe(env.pr_url + '@' + 'a'.repeat(40));
+        const restarted = env.restart(createQueueStore());
+        expect(
+          await restarted.scheduler.recheckAttemptPr(WS, env.attempt_id)
+        ).toMatchObject({ status: 'already_handled' });
+        writeHubRecord(env.dir, 'exit.json', { ...stop, code: 0 });
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        expect(
+          restarted.store.snapshot(WS).pr_wait.map((entry) => entry.bead_id)
+        ).toEqual(['S1']);
+      }
+    );
+
+    test('recovers the same-session PR through a manual recheck', async () => {
+      const env = await humanPrWindow(undefined, 'empty');
+      const live = env.restart(env.store);
+
+      const result = await live.scheduler.recheckAttemptPr(WS, env.attempt_id);
+
+      expect(result).toEqual({ status: 'accepted', reason: null });
+    });
+
+    test.each([
+      [undefined, 'wrong-bead'],
+      [undefined, 'wrong-session'],
+      [undefined, 'wrong-repo'],
+      [undefined, 'missing-parent'],
+      [undefined, 'fresh'],
+      [undefined, 'wrong-receipt'],
+      [undefined, 'wrong-origin'],
+      [undefined, 'wrong-tip'],
+      [undefined, 'wrong-branch'],
+      [undefined, 'fork'],
+      [undefined, 'unconfirmed-head-repo'],
+      [undefined, 'closed'],
+      [undefined, 'bad-log'],
+      [undefined, 'unreadable-log'],
+      [undefined, 'different-push'],
+      [undefined, 'lookup-error'],
+      ['wrong-head', 'empty'],
+      ['wrong-base', 'empty'],
+      ['different-url', 'empty'],
+      ['missing-url', 'empty'],
+      ['unresolved', 'empty'],
+      ['busy-pane', 'empty']
+    ])(
+      'keeps the unproven same-session PR open for %s / %s',
+      async (scenario, recovery) => {
+        const env = await humanPrWindow(scenario, recovery);
+        const live = env.restart(env.store);
+
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        await live.scheduler.recheckAttemptPr(WS, env.attempt_id);
+
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      }
+    );
+
+    test('keeps a same-session window open when the branch changes during observation', async () => {
+      const env = await humanPrWindow(undefined, 'empty');
+      const live = env.restart(env.store);
+      env.remoteTip
+        .mockResolvedValueOnce({
+          code: 0,
+          stdout: 'a'.repeat(40) + '\trefs/heads/S1\n',
+          stderr: ''
+        })
+        .mockResolvedValue({
+          code: 0,
+          stdout: 'b'.repeat(40) + '\trefs/heads/S1\n',
+          stderr: ''
+        });
+
+      await live.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    test('leaves a recovered PR out of the waiting lane when its branch changes before settlement', async () => {
+      const env = await humanPrWindow(undefined, 'empty');
+      const live = env.restart(env.store);
+      await live.scheduler.reconcileInteractiveSessions(WS);
+      const stop = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+      expect(stop?.evidence.kind).toBe('pr');
+      env.remoteTip.mockResolvedValue({
+        code: 0,
+        stdout: 'b'.repeat(40) + '\trefs/heads/S1\n',
+        stderr: ''
+      });
+      writeHubRecord(env.dir, 'exit.json', { ...stop, code: 0 });
+
+      await live.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(live.store.snapshot(WS).pr_wait).toEqual([]);
+    });
+
+    test.each([
+      [undefined, 'success'],
+      ['unresolved', null]
+    ])(
+      'reports the last answer with the corroborated result kind (%s)',
+      async (scenario, terminal_kind) => {
+        const env = await humanPrWindow(scenario, 'wrong-tip');
+        const live = env.restart(env.store);
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        live.clock.at += 300_001;
+
+        await live.scheduler.reconcileInteractiveSessions(WS);
+        await live.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(
+          live.pushes.filter(([event]) => event === 'resultUnconfirmed')
+        ).toEqual([
+          [
+            'resultUnconfirmed',
+            {
+              bead_id: 'S1',
+              repo: '/repo',
+              first_line: '成공 · PR #4',
+              terminal_kind
+            }
+          ]
+        ]);
+        expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      }
+    );
 
     test.each(['Bead', 'PR'])(
       '근거 조회 실패에서는 결과 줄로 닫지 않는다 (%s)',

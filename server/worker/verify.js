@@ -57,6 +57,7 @@ import {
 } from './foreign-target.js';
 import {
   foreignPublication,
+  remoteRef,
   reviewSha,
   sameDeliveryTarget
 } from './hub-delivery.js';
@@ -103,13 +104,15 @@ const DEFAULT_RETRIES = 2;
 /** Delay between observation retries (ms). */
 const DEFAULT_RETRY_DELAY_MS = 1000;
 
+/** @typedef {{ identity: string, target_base: string, target?: import('./foreign-target.js').ForeignPins|null, resumed_publication?: boolean }} ConfirmedPr */
+
 /**
  * Create the observation verifier.
  *
  * @param {{
  *   gh: {
  *     openPrForBranch: (repo_dir: string, branch: string) => Promise<GhResult<PrObservation>>,
- *     prDetail: (repo_dir: string, number: number) => Promise<GhResult<PrDetail>>,
+ *     prDetail: (repo_dir: string, number: number, include_head_repository?: boolean) => Promise<GhResult<PrDetail>>,
  *     repoSlug: (repo_dir: string) => Promise<string|null>,
  *     forSlug?: (slug: string) => { prDetail: (repo_dir: string, number: number) => Promise<GhResult<PrDetail>> }
  *   },
@@ -124,7 +127,7 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
  *   sleep?: (ms: number) => Promise<void>,
  *   retry_delay_ms?: number
  * }} deps
- * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[], recorded_pr?: string, strict?: boolean } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
+ * @returns {{ verifyPrSubmitted: (input: { repo: string, bead_id: string, confirmed_pr?: ConfirmedPr }) => Promise<VerifyResult>, observePushedPr: (input: { repo: string, bead_id: string, target_base: string, pushes: Record<string, unknown>[], recorded_pr?: string, resumed_session?: boolean, strict?: boolean } & import('./hub-delivery.js').DeliveryContext) => Promise<string|null> }}
  */
 export function createVerifier(deps) {
   const retries =
@@ -448,6 +451,55 @@ export function createVerifier(deps) {
     );
   }
 
+  /**
+   * A resumed window can recover the reviewed commit from the same repository's
+   * live branch. Read the push URL again because the gh slug can be cached and
+   * origin's fetch and push URLs can differ.
+   *
+   * @param {string} repo
+   * @param {string} slug
+   * @param {string} bead_id
+   * @param {PrDetail} pr
+   * @param {string} receipt_sha
+   */
+  async function matchesResumedPublication(
+    repo,
+    slug,
+    bead_id,
+    pr,
+    receipt_sha
+  ) {
+    const branch = branchForBead(bead_id);
+    if (
+      pr.state !== 'OPEN' ||
+      pr.is_cross_repository !== false ||
+      pr.head_ref !== branch ||
+      pr.head_sha.toLowerCase() !== receipt_sha ||
+      !/^[0-9a-f]{40}$/.test(receipt_sha)
+    ) {
+      return false;
+    }
+    const gitRun = deps.gitRun;
+    if (!gitRun) {
+      throw new Error('resumed_pr_remote_lookup_unavailable');
+    }
+    const origin = await gitRun(['remote', 'get-url', '--push', 'origin'], {
+      cwd: repo
+    });
+    if (origin.code !== 0) {
+      throw new Error('origin_unresolvable');
+    }
+    const remote = origin.stdout.trim();
+    if (repositorySlugOf(remote)?.toLowerCase() !== slug.toLowerCase()) {
+      return false;
+    }
+    const ref = await remoteRef(gitRun, repo, remote, 'refs/heads/' + branch);
+    if (!ref) {
+      throw new Error('resumed_pr_remote_ref_unconfirmed');
+    }
+    return ref.sha === receipt_sha;
+  }
+
   return {
     /** @param {Parameters<ReturnType<typeof createVerifier>['observePushedPr']>[0]} input */
     async observePushedPr({
@@ -459,6 +511,7 @@ export function createVerifier(deps) {
       started_at,
       expected_target,
       recorded_pr,
+      resumed_session = false,
       strict = false
     }) {
       const pins = await readPins(repo, bead_id);
@@ -469,7 +522,14 @@ export function createVerifier(deps) {
       ) {
         throw new Error(pins.reason);
       }
-      if (!pins.ok || (!pins.foreign && !pushes.length)) {
+      const resume_sha =
+        resumed_session &&
+        recorded_pr &&
+        !pushes.length &&
+        !initial_delivery?.target
+          ? initial_delivery?.receipt_sha
+          : null;
+      if (!pins.ok || (!pins.foreign && !pushes.length && !resume_sha)) {
         return null;
       }
       const foreign = pins.foreign;
@@ -530,18 +590,33 @@ export function createVerifier(deps) {
         return null;
       }
       const client = pins.foreign ? deps.gh.forSlug?.(parsed.slug) : deps.gh;
-      const detail = await client?.prDetail(repo, parsed.number);
+      const detail =
+        resume_sha && !foreign
+          ? await deps.gh.prDetail(repo, parsed.number, true)
+          : await client?.prDetail(repo, parsed.number);
       if (
         (strict || recorded_pr !== undefined) &&
         (!detail || detail.state === 'error')
       ) {
         throw new Error(detail?.reason ?? 'foreign_slug_unsupported');
       }
-      if (
-        detail?.state !== 'ok' ||
-        detail.data.url !== recorded ||
-        !matches(detail.data)
-      ) {
+      if (detail?.state !== 'ok' || detail.data.url !== recorded) {
+        return null;
+      }
+      if (resume_sha && !foreign) {
+        return detail.data.number === parsed.number &&
+          detail.data.base_ref === base &&
+          (await matchesResumedPublication(
+            repo,
+            slug,
+            bead_id,
+            detail.data,
+            resume_sha
+          ))
+          ? detail.data.url + '@' + detail.data.head_sha
+          : null;
+      }
+      if (!matches(detail.data)) {
         return null;
       }
       if (pins.foreign) {
@@ -571,7 +646,7 @@ export function createVerifier(deps) {
       return detail.data.url + '@' + detail.data.head_sha;
     },
     /**
-     * @param {{ repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }} input
+     * @param {{ repo: string, bead_id: string, confirmed_pr?: ConfirmedPr }} input
      * @returns {Promise<VerifyResult>}
      */
     async verifyPrSubmitted(input) {
@@ -588,7 +663,8 @@ export function createVerifier(deps) {
         };
       }
       if (input.confirmed_pr) {
-        const { identity, target_base, target } = input.confirmed_pr;
+        const { identity, target_base, target, resumed_publication } =
+          input.confirmed_pr;
         const split = identity.lastIndexOf('@');
         const url = identity.slice(0, split);
         const head = identity.slice(split + 1);
@@ -619,10 +695,45 @@ export function createVerifier(deps) {
             return { state: 'error', reason: 'pr_identity_changed' };
           }
           if (
-            pins.foreign &&
+            (pins.foreign || resumed_publication) &&
             (await deps.bd.readMetadata(input.bead_id, 'pr_url')) !== url
           ) {
             return { state: 'error', reason: 'pr_identity_changed' };
+          }
+          if (resumed_publication) {
+            if (
+              pins.foreign ||
+              (await deps.bd.readStatus(input.bead_id)) !== 'resolved'
+            ) {
+              return { state: 'error', reason: 'pr_identity_changed' };
+            }
+            const detail = await deps.gh.prDetail(
+              input.repo,
+              parsed.number,
+              true
+            );
+            if (detail.state !== 'ok') {
+              return detail;
+            }
+            try {
+              return detail.data.url === url &&
+                detail.data.number === parsed.number &&
+                detail.data.base_ref === base &&
+                (await matchesResumedPublication(
+                  input.repo,
+                  slug,
+                  input.bead_id,
+                  detail.data,
+                  head.toLowerCase()
+                ))
+                ? detail
+                : { state: 'error', reason: 'pr_identity_changed' };
+            } catch {
+              return {
+                state: 'error',
+                reason: 'resumed_pr_remote_ref_unconfirmed'
+              };
+            }
           }
           const detail = await client.prDetail(input.repo, parsed.number);
           return detail.state === 'ok' &&

@@ -142,6 +142,7 @@ export function isTransientGithubFailure(failure_class) {
  * @property {string} merge_state_status - CLEAN|BEHIND|BLOCKED|DIRTY|UNKNOWN…
  * @property {string} head_ref - Head branch name.
  * @property {string} head_sha - Head commit sha; every gate verdict binds here.
+ * @property {boolean} [is_cross_repository] - Whether the head and base repositories differ.
  * @property {string|null} [merge_sha] - Canonical authoritative merge commit
  * SHA; null while no merge commit exists.
  * @property {string|null} [merged_sha] - Authoritative merge commit SHA for a
@@ -707,9 +708,10 @@ export function createGh(deps = {}) {
        *
        * @param {string} repo_dir - Repo root the query runs in (`cwd`).
        * @param {number} number - The PR to observe, as recorded at `pr_wait` entry.
+       * @param {boolean} [include_head_repository] - Request the head repository comparison.
        * @returns {Promise<GhResult<PrDetail>>}
        */
-      async prDetail(repo_dir, number) {
+      async prDetail(repo_dir, number, include_head_repository = false) {
         const repo = await resolveRepo(repo_dir);
         if (repo === null) {
           return { state: 'error', reason: 'origin_unresolvable' };
@@ -720,7 +722,9 @@ export function createGh(deps = {}) {
             'view',
             String(number),
             '--json',
-            PR_DETAIL_FIELDS,
+            include_head_repository
+              ? PR_DETAIL_FIELDS + ',isCrossRepository'
+              : PR_DETAIL_FIELDS,
             '--repo',
             repo
           ],
@@ -778,6 +782,9 @@ export function createGh(deps = {}) {
             base_ref:
               typeof rec.baseRefName === 'string' ? rec.baseRefName : '',
             head_sha,
+            ...(typeof rec.isCrossRepository === 'boolean'
+              ? { is_cross_repository: rec.isCrossRepository }
+              : {}),
             merge_sha: merged_sha,
             merged_sha
           }

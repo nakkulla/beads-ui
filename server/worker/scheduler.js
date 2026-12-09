@@ -1107,7 +1107,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * workspace-wide ready reader, waiting return scans fail quiet and ordinary
  * scheduler behavior stays unchanged.
  * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
- * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: { repo: string, bead_id: string, confirmed_pr?: { identity: string, target_base: string, target?:import('./foreign-target.js').ForeignPins|null } }) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
+ * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: Parameters<ReturnType<typeof import('./verify.js').createVerifier>['verifyPrSubmitted']>[0]) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
  * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
@@ -10035,7 +10035,10 @@ export function createScheduler(deps) {
               confirmed_pr: {
                 identity: hub_evidence.identity,
                 target_base: snap.target_base,
-                target: hub_evidence.target ?? null
+                target: hub_evidence.target ?? null,
+                ...(hub_evidence.resumed_publication
+                  ? { resumed_publication: true }
+                  : {})
               }
             }
           : {})
@@ -16595,6 +16598,30 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  function sameHubSessionResume(workspace, attempt) {
+    if (
+      attempt.continuation_mode !== 'session' ||
+      !attempt.session_id ||
+      !attempt.resumed_from ||
+      attempt.resumed_from === attempt.attempt_id
+    ) {
+      return false;
+    }
+    const prior = deps.store.snapshot(workspace).attempts[attempt.resumed_from];
+    return (
+      prior?.attempt_id === attempt.resumed_from &&
+      prior.bead_id === attempt.bead_id &&
+      prior.repo === attempt.repo &&
+      prior.target_base === attempt.target_base &&
+      prior.runner === attempt.runner &&
+      prior.session_id === attempt.session_id
+    );
+  }
+
+  /**
    * Read the live result independently of the conversation. Repeating this
    * observation must not change the claim, checkout, Bead, or queue.
    *
@@ -16726,17 +16753,30 @@ export function createScheduler(deps) {
           ? { kind: 'push', identity: sha, target: pins.foreign }
           : null;
       }
+      const can_recover =
+        !pins.foreign &&
+        !attempt.external_conflict &&
+        issue.status === 'resolved' &&
+        typeof recorded_pr === 'string' &&
+        !!attempt.hub_initial_delivery?.receipt_sha &&
+        sameHubSessionResume(workspace, attempt);
       const pushes = pins.foreign
         ? null
-        : guardHook.readPushLog?.({ workspace, attempt_id, strict });
+        : guardHook.readPushLog?.({
+            workspace,
+            attempt_id,
+            strict: strict || recorded_only || can_recover
+          });
       if (
-        strict &&
+        (strict || recorded_only || can_recover) &&
         !pins.foreign &&
         (!pushes || (!pushes.ok && pushes.reason !== 'absent'))
       ) {
         throw new Error('hub_push_log_unconfirmed');
       }
-      if (!pins.foreign && (!pushes?.ok || !pushes.entries.length)) {
+      const has_pushes = !!pushes?.ok && pushes.entries.length > 0;
+      const resumed_publication = can_recover && !has_pushes;
+      if (!pins.foreign && !has_pushes && !resumed_publication) {
         return handback;
       }
       if (strict && !deps.verify.observePushedPr) {
@@ -16748,12 +16788,18 @@ export function createScheduler(deps) {
         target_base,
         pushes: pushes?.ok ? pushes.entries : [],
         strict,
-        ...(recorded_only ? { recorded_pr } : {}),
+        ...(recorded_only || resumed_publication ? { recorded_pr } : {}),
+        ...(resumed_publication ? { resumed_session: true } : {}),
         ...context
       });
       return pr &&
         (!recorded_only || pr.slice(0, pr.lastIndexOf('@')) === recorded_pr)
-        ? { kind: 'pr', identity: pr, target: pins.foreign }
+        ? {
+            kind: 'pr',
+            identity: pr,
+            target: pins.foreign,
+            resumed_publication
+          }
         : handback;
     } catch (err) {
       if (strict || recorded_only) {
@@ -16762,6 +16808,48 @@ export function createScheduler(deps) {
       log('hub result observation failed for %s: %o', attempt_id, err);
       return null;
     }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  function hubPrIdleKey(workspace, attempt, row) {
+    const session_id = attempt.session_id;
+    const dir = hubAttemptDirectory(workspace, attempt.attempt_id);
+    const conversation = readHubRecord(
+      dir,
+      'conversation.json',
+      attempt.attempt_id
+    );
+    if (
+      !session_id ||
+      row?.session_id !== session_id ||
+      (conversation && conversation.session_id !== session_id) ||
+      ['question', 'plan'].includes(row.agent_attention) ||
+      !idleHubPane(workspace, attempt, row)
+    ) {
+      return null;
+    }
+    if (!ownsClaudeTurn(attempt)) {
+      const activity = idleActivityAt(workspace, attempt, row);
+      const message = readSessionLaneMessage(attempt, session_id, workspace);
+      return activity !== null && message
+        ? JSON.stringify([
+            activity,
+            message.event_at,
+            message.at,
+            message.first_line
+          ])
+        : null;
+    }
+    /** @type {{key:string|null}} */
+    const idle = { key: null };
+    readSessionLaneMessage(attempt, session_id, workspace, (turn) => {
+      idle.key = turn?.pr_idle_key ?? null;
+    });
+    return idle.key;
   }
 
   /**
@@ -16923,29 +17011,6 @@ export function createScheduler(deps) {
       return { attempt };
     }
 
-    /**
-     * @param {Attempt} attempt
-     * @param {import('./tmux-launcher.js').PaneRow|null} row
-     */
-    function idleKey(attempt, row) {
-      const session_id = attempt.session_id;
-      const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
-      if (
-        !session_id ||
-        row?.session_id !== session_id ||
-        (conversation && conversation.session_id !== session_id) ||
-        !idleHubPane(workspace, attempt, row)
-      ) {
-        return null;
-      }
-      /** @type {{key:string|null}} */
-      const idle = { key: null };
-      readSessionLaneMessage(attempt, session_id, workspace, (turn) => {
-        idle.key = turn?.pr_idle_key ?? null;
-      });
-      return idle.key;
-    }
-
     try {
       const initial = current();
       if (!('attempt' in initial)) {
@@ -16975,7 +17040,7 @@ export function createScheduler(deps) {
         return observed;
       }
       const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
-      const idle_key = idleKey(observed.attempt, row);
+      const idle_key = hubPrIdleKey(workspace, observed.attempt, row);
       if (!idle_key || !Number.isFinite(original_owner?.bootstrap_started_at)) {
         return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
       }
@@ -16991,6 +17056,7 @@ export function createScheduler(deps) {
       if (
         verified?.kind !== 'pr' ||
         verified.identity !== evidence.identity ||
+        verified.resumed_publication !== evidence.resumed_publication ||
         !sameDeliveryTarget(verified.target, evidence.target)
       ) {
         return { status: 'unconfirmed', reason: 'pr_unconfirmed' };
@@ -17010,16 +17076,22 @@ export function createScheduler(deps) {
       if (
         !matchesHubBootstrap(owner, original_owner) ||
         latest.attempt.session_id !== observed.attempt.session_id ||
+        latest.attempt.repo !== observed.attempt.repo ||
+        latest.attempt.target_base !== observed.attempt.target_base ||
         latest.attempt.repo !== live.attempt.repo ||
         latest.attempt.target_base !== live.attempt.target_base
       ) {
         return { status: 'out_of_scope', reason: 'owner_unconfirmed' };
       }
       if (
-        idleKey(
+        hubPrIdleKey(
+          workspace,
           latest.attempt,
           sessionLaneWindowRow(listing.rows, latest.attempt)
-        ) !== idle_key
+        ) !== idle_key ||
+        (verified.resumed_publication &&
+          (latest.attempt.resumed_from !== observed.attempt.resumed_from ||
+            !sameHubSessionResume(workspace, latest.attempt)))
       ) {
         return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
       }
@@ -17260,7 +17332,7 @@ export function createScheduler(deps) {
       }
     }
     /** @param {Attempt} a */
-    function markUnconfirmed(a) {
+    async function markUnconfirmed(a) {
       const activity_at = idleActivityAt(workspace, a, row);
       if (activity_at == null) {
         endIdle(a);
@@ -17282,12 +17354,53 @@ export function createScheduler(deps) {
         !a.result_unconfirmed_notified &&
         now() - a.result_unconfirmed_since >= 300_000
       ) {
+        const issue = await deps.bd.readIssue?.(bead_id).catch(() => null);
+        const latest = current();
+        if (
+          !latest ||
+          latest.result_unconfirmed_notified ||
+          latest.result_unconfirmed_since !== a.result_unconfirmed_since ||
+          latest.session_id !== a.session_id ||
+          idleActivityAt(workspace, latest, row) !== activity_at
+        ) {
+          return;
+        }
+        /** @type {{text: string|null}} */
+        const resumed = { text: null };
+        const answer = readSessionLaneMessage(
+          latest,
+          latest.session_id,
+          workspace,
+          (turn) => {
+            if (turn?.resumed?.idle_key) {
+              resumed.text = turn.resumed.answer?.text ?? null;
+            }
+          }
+        );
+        const answer_at = answer?.at ?? answer?.event_at ?? null;
+        const first_line = terminalResultLineOf(
+          resumed.text ??
+            (answer_at !== null && answer_at >= (latest.started_at ?? 0)
+              ? (answer?.first_line ?? answer?.text)
+              : null)
+        );
+        const terminal = terminalResultOf(
+          first_line,
+          issue?.id === bead_id
+            ? { status: issue.status, pr_url: issue.metadata?.pr_url }
+            : undefined
+        );
         const receipt = deps.store.updateAttempt(workspace, {
           attempt_id,
           patch: { result_unconfirmed_notified: true }
         });
         if (receipt.ok) {
-          notifyLifecycle('resultUnconfirmed', { bead_id, repo: a.repo });
+          notifyLifecycle('resultUnconfirmed', {
+            bead_id,
+            repo: latest.repo,
+            first_line,
+            terminal_kind: terminal?.kind ?? null
+          });
         }
       }
     }
@@ -17309,6 +17422,9 @@ export function createScheduler(deps) {
       return;
     }
     const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
+    const resume_idle_key = sameHubSessionResume(workspace, a)
+      ? hubPrIdleKey(workspace, a, row)
+      : null;
     const evidence = await observeEvidence(a);
     const live = current();
     if (!live) {
@@ -17332,7 +17448,7 @@ export function createScheduler(deps) {
         if (verified === undefined) {
           const latest = current();
           if (latest) {
-            markUnconfirmed(latest);
+            await markUnconfirmed(latest);
           }
           return;
         }
@@ -17340,6 +17456,7 @@ export function createScheduler(deps) {
           evidence &&
           (verified?.kind !== evidence.kind ||
             verified.identity !== evidence.identity ||
+            verified.resumed_publication !== evidence.resumed_publication ||
             !sameDeliveryTarget(verified.target, evidence.target))
         ) {
           return;
@@ -17370,6 +17487,15 @@ export function createScheduler(deps) {
           return;
         }
         const checked_row = sessionLaneWindowRow(listing.rows, latest);
+        if (
+          verified?.resumed_publication &&
+          (!resume_idle_key ||
+            latest.resumed_from !== a.resumed_from ||
+            !sameHubSessionResume(workspace, latest) ||
+            hubPrIdleKey(workspace, latest, checked_row) !== resume_idle_key)
+        ) {
+          return;
+        }
         const checked =
           candidate && automaticStopDecision(workspace, latest, checked_row);
         if (
@@ -17393,7 +17519,7 @@ export function createScheduler(deps) {
         return;
       }
     }
-    markUnconfirmed(live);
+    await markUnconfirmed(live);
   }
 
   /**

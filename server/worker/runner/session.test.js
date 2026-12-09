@@ -1,6 +1,55 @@
 import { expect, test } from 'vitest';
 import { terminalResultOf } from './session.js';
 
+const RESOLVED_PR = {
+  status: 'resolved',
+  pr_url: 'https://github.com/o/r/pull/467'
+};
+
+test('recovers a misspelled success word from the recorded PR number', () => {
+  const result = terminalResultOf(
+    '\n 成공 · PR #467\nmore evidence',
+    RESOLVED_PR
+  );
+
+  expect(result).toEqual({ kind: 'success' });
+});
+
+test.each([
+  ['成공 · PR #46', RESOLVED_PR],
+  ['成공 · PR #4670', RESOLVED_PR],
+  ['成공 · PR #0467', RESOLVED_PR],
+  ['成공 · PR #467 extra', RESOLVED_PR],
+  ['작업 완료\n成공 · PR #467', RESOLVED_PR],
+  ['대기 · PR #467', RESOLVED_PR],
+  ['대기: · PR #467', RESOLVED_PR],
+  ['**실패** · PR #467', RESOLVED_PR],
+  ['대기 · recovery:?! · PR #467', RESOLVED_PR],
+  ['成공 · PR #467', { ...RESOLVED_PR, status: 'in_progress' }],
+  ['成공 · PR #467', { status: 'resolved' }],
+  [
+    '成공 · PR #467',
+    { ...RESOLVED_PR, pr_url: 'https://github.com/o/r/issues/467' }
+  ],
+  ['成공 · PR #467', undefined]
+])('rejects an uncorroborated PR result %j', (line, issue) => {
+  const result = terminalResultOf(line, issue);
+
+  expect(result).toBeNull();
+});
+
+test.each([
+  ['성공 · PR #46', 'success'],
+  ['파킹 · PR #467', 'parked'],
+  ['실패 · PR #467', 'failure'],
+  ['환경 · PR #467', 'environment'],
+  ['대기 · blocks:UI-1 · PR #467', 'waiting_blocks']
+])('preserves a canonical result when a PR is recorded %j', (line, kind) => {
+  const result = terminalResultOf(line, RESOLVED_PR);
+
+  expect(result?.kind).toBe(kind);
+});
+
 test('parses the external wait identifier from the first result line', () => {
   const wait_id = 'w-012345abcdef';
 

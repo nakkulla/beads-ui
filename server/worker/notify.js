@@ -30,6 +30,7 @@
  */
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
@@ -38,6 +39,7 @@ import {
   GITHUB_WAIT_POINT_LABELS
 } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
+import { sanitizeOutput } from './output-sanitize.js';
 import { parseSessionRef, sessionResumeCommand } from './session-ref.js';
 
 const default_log = debug('worker:notify');
@@ -543,7 +545,7 @@ function failureConversationLine(conversation) {
  *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
  *   startupWait: (input: { bead_id: string, title?: string|null, label: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
- *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null }) => Promise<boolean>,
+ *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
  *   hold: (input: NeedsHumanInput) => Promise<void>,
@@ -1366,6 +1368,22 @@ export function createNotifier(deps) {
           headline('결과 미확인', input.bead_id, title),
           '자동 구현 창이 5분 동안 유휴 상태입니다. 실행 창과 작업 결과를 확인해 주세요.'
         ];
+        const first_line = firstLine(
+          sanitizeOutput(stripVTControlCharacters(input.first_line ?? ''))
+        );
+        if (first_line) {
+          if (input.terminal_kind === 'success') {
+            lines.push('성공 줄을 읽었으나 게시 증거를 확인하지 못했습니다.');
+          } else if (!input.terminal_kind) {
+            lines.push('결과 줄을 읽지 못했습니다.');
+          }
+          const chars = Array.from(first_line);
+          const preview =
+            chars.length > 160
+              ? chars.slice(0, 159).join('') + '…'
+              : first_line;
+          lines.push(`마지막 답 첫 줄: ${preview}`);
+        }
         const repo = repoLabel(input.repo);
         if (repo) {
           lines.push(`리포: ${repo}`);

@@ -513,6 +513,43 @@ describe('worker/notify argv assembly', () => {
 
     expect(messageOf(spawn.last())).toContain('결과 미확인 — UI-1');
     expect(messageOf(spawn.last())).toContain('5분');
+    expect(messageOf(spawn.last())).not.toContain('마지막 답 첫 줄');
+  });
+
+  test('redacts and limits the unrecognized first line in the notification', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+    const secret = 'ghp_' + 'x'.repeat(30);
+
+    await notifier.resultUnconfirmed({
+      bead_id: 'UI-1',
+      first_line: `成공 · PR #467 token=${secret} ${'가'.repeat(200)}\nsecond line`,
+      terminal_kind: null
+    });
+
+    const message = messageOf(spawn.last());
+    expect(message).toContain(
+      '결과 줄을 읽지 못했습니다.\n마지막 답 첫 줄: 成공 · PR #467 [redacted] '
+    );
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain('가'.repeat(160));
+    expect(message).not.toContain('second line');
+    expect(message).toContain('…');
+  });
+
+  test('explains that a parsed success is missing delivery evidence', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.resultUnconfirmed({
+      bead_id: 'UI-1',
+      first_line: '成공 · PR #467',
+      terminal_kind: 'success'
+    });
+
+    expect(messageOf(spawn.last())).toContain(
+      '성공 줄을 읽었으나 게시 증거를 확인하지 못했습니다.\n마지막 답 첫 줄: 成공 · PR #467'
+    );
   });
 
   test('names the startup screen and its conversation window on the startup-wait push', async () => {

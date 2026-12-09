@@ -29,6 +29,7 @@ import { EventEmitter } from 'node:events';
 import nodeFs from 'node:fs';
 import path from 'node:path';
 import { guardKillMessage } from '../failure-class.js';
+import { parsePrUrlStrict } from '../foreign-target.js';
 import { findMergeViolation, guardWarningMessage } from './command-guard.js';
 import { resolveGuardPending } from './guard-mirror.js';
 import { createTailReader } from './tail-reader.js';
@@ -89,14 +90,14 @@ const DIRECT_CHILD_KILL_GRACE_MS = 1_000;
  */
 
 /**
- * Read only the canonical first-line terminal vocabulary. Callers already pass
- * the first non-empty final line, but this function keeps the boundary exact
- * for direct and legacy callers too.
+ * Read the first non-empty final line. A caller with Bead evidence can also
+ * recover a misspelled success word when its PR number is corroborated.
  *
  * @param {unknown} summary
+ * @param {{status?: unknown, pr_url?: unknown}} [issue]
  * @returns {RunnerVerdict['terminal_result']}
  */
-export function terminalResultOf(summary) {
+export function terminalResultOf(summary, issue) {
   const line = terminalResultLineOf(summary);
   if (!line) {
     return null;
@@ -125,12 +126,23 @@ export function terminalResultOf(summary) {
     return { kind: 'recovery_wait', reason: recovery[1] };
   }
   const moved = /^대기 · base_moved:([0-9a-f]{40}):([0-9a-f]{40})$/i.exec(line);
-  return moved
-    ? {
-        kind: 'base_moved',
-        candidate_sha: moved[1].toLowerCase(),
-        base_sha: moved[2].toLowerCase()
-      }
+  if (moved) {
+    return {
+      kind: 'base_moved',
+      candidate_sha: moved[1].toLowerCase(),
+      base_sha: moved[2].toLowerCase()
+    };
+  }
+  if (issue?.status !== 'resolved') {
+    return null;
+  }
+  const pr = /^(\p{L}+) · PR #([1-9][0-9]*)$/u.exec(line);
+  const recorded = parsePrUrlStrict(issue.pr_url);
+  return pr &&
+    recorded &&
+    !['파킹', '실패', '환경', '대기'].includes(pr[1]) &&
+    pr[2] === String(recorded.number)
+    ? { kind: 'success' }
     : null;
 }
 
