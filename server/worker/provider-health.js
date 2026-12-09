@@ -1798,7 +1798,23 @@ export function createProviderHealth(deps) {
       });
     if (isolated) {
       await runIsolatedAgyReviewProbe(source, workspaces, held);
-      return;
+      // A machine-login member can share the isolated slot's target; it
+      // recovers only through the machine login probe below.
+      const machine = workspaces.some(([workspace, attachment]) => {
+        const queue = deps.store.snapshot(workspace);
+        return (
+          active_workspaces.get(workspace) === attachment &&
+          deps.store
+            .agyReviewMembers(workspace, source)
+            .some(
+              (/** @type {string} */ id) =>
+                queue.attempts[id]?.agy_isolated !== true
+            )
+        );
+      });
+      if (!machine) {
+        return;
+      }
     }
     const busy = () => {
       for (const [workspace] of workspaces) {
@@ -1865,9 +1881,10 @@ export function createProviderHealth(deps) {
         )) {
           const queue = deps.store.snapshot(workspace);
           if (
-            partial &&
-            (queue.attempts[attempt_id]?.agy_isolated === false ||
-              queue.provider_limit_policy?.agy !== undefined)
+            queue.attempts[attempt_id]?.agy_isolated === true ||
+            (partial &&
+              (queue.attempts[attempt_id]?.agy_isolated === false ||
+                queue.provider_limit_policy?.agy !== undefined))
           ) {
             continue;
           }
@@ -1950,7 +1967,13 @@ export function createProviderHealth(deps) {
     /** @type {Set<string>} */
     const changed = new Set();
     for (const [workspace, attachment] of workspaces) {
-      const members = deps.store.agyReviewMembers(workspace, source);
+      const queue = deps.store.snapshot(workspace);
+      const members = deps.store
+        .agyReviewMembers(workspace, source)
+        .filter(
+          (/** @type {string} */ id) =>
+            queue.attempts[id]?.agy_isolated === true
+        );
       if (
         members.length === 0 ||
         active_workspaces.get(workspace) !== attachment

@@ -20890,7 +20890,7 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
   });
 
   /**
-   * @param {{ isolation?: string, unready?: boolean, email?: string|null, controllers?: boolean }} [options]
+   * @param {{ isolation?: string, unready?: boolean, email?: string|null, controllers?: boolean, config?: Record<string, any>, defaults?: Record<string, string> }} [options]
    */
   function repoAgySetup(options = {}) {
     const models = {
@@ -20940,17 +20940,19 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
               : { ok: true, slot };
       return { code: 0, stdout: JSON.stringify(body), stderr: '' };
     });
-    const config = options.controllers
-      ? {
-          A1: { model: 'opus', impl_runtime: 'agy' },
-          B1: { model: 'sol', impl_runtime: 'agy' },
-          A2: { model: 'opus', impl_runtime: 'agy' }
-        }
-      : {
-          A1: { model: AGY_MODEL },
-          B1: { model: AGY_MODEL },
-          A2: { model: AGY_MODEL }
-        };
+    const config =
+      options.config ??
+      (options.controllers
+        ? {
+            A1: { model: 'opus', impl_runtime: 'agy' },
+            B1: { model: 'sol', impl_runtime: 'agy' },
+            A2: { model: 'opus', impl_runtime: 'agy' }
+          }
+        : {
+            A1: { model: AGY_MODEL },
+            B1: { model: AGY_MODEL },
+            A2: { model: AGY_MODEL }
+          });
     const env = setup(
       /** @type {any} */ ({
         slots: 2,
@@ -20969,8 +20971,9 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
                 : options.email === null
                   ? undefined
                   : { agy_account: options.email ?? main.account }
-              : key === 'workflow_session_defaults' && options.controllers
-                ? { impl_runtime: 'agy' }
+              : key === 'workflow_session_defaults'
+                ? (options.defaults ??
+                  (options.controllers ? { impl_runtime: 'agy' } : undefined))
                 : undefined
         })
       })
@@ -21115,6 +21118,108 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       expect(env.spare.active).toBe(true);
     }
   );
+
+  /** @param {ReturnType<typeof repoAgySetup>} env */
+  function holdMainAgy(env) {
+    env.store.providerHolds.enter({
+      runner: 'agy',
+      origin: WS,
+      target: {
+        kind: 'usage_limit',
+        model: AGY_MODEL,
+        account: agySlotDigest(env.main)
+      }
+    });
+  }
+
+  test.each(
+    /** @type {Record<string, string>[]} */ ([
+      { impl_review_model: 'neon' },
+      { claude_spec_review_model: 'neon' }
+    ])
+  )(
+    'reserves the machine agy login for a parent with an agy reviewer (%o)',
+    async (defaults) => {
+      const env = repoAgySetup({
+        isolation: 'unavailable',
+        config: { A1: { model: 'opus' } },
+        defaults
+      });
+      seedQueue(env.store, ['A1']);
+
+      await env.scheduler.tick(WS);
+
+      expect(Object.values(env.store.snapshot(WS).attempts)[0]).toMatchObject({
+        agy_account: env.main.account,
+        agy_isolated: false
+      });
+    }
+  );
+
+  test('launches a parent that never calls agy past a held agy account', async () => {
+    const env = repoAgySetup({ config: { A1: { model: 'opus' } } });
+    holdMainAgy(env);
+    seedQueue(env.store, ['A1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['A1']);
+    expect(
+      env.runner.settingsFor('A1')?.env.DOTFILES_AGY_ACCOUNT
+    ).toBeUndefined();
+  });
+
+  test('keeps an agy-delegating parent on its held isolated account', async () => {
+    const env = repoAgySetup({ controllers: true });
+    holdMainAgy(env);
+    seedQueue(env.store, ['A1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor('A1')?.env.DOTFILES_AGY_ACCOUNT).toBe(
+      env.main.name
+    );
+  });
+
+  test('gates a held wait-mode machine account without taking the login turn', async () => {
+    const env = repoAgySetup({ isolation: 'unavailable' });
+    queueSecondAgy(env);
+    await env.scheduler.tick(env.other);
+    holdMainAgy(env);
+    env.store.setProviderLimitPolicy(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      runner: 'agy',
+      patch: { mode: 'wait' }
+    });
+    seedQueue(env.store, ['A1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.A1?.reason).toBe('provider_gate');
+  });
+
+  test('records the held agy account on a repository agy gate', async () => {
+    const env = repoAgySetup();
+    holdMainAgy(env);
+    env.store.setProviderLimitPolicy(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      runner: 'agy',
+      patch: { mode: 'wait' }
+    });
+    seedQueue(env.store, ['A1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.A1).toMatchObject({
+      reason: 'provider_gate',
+      gate: {
+        runner: 'agy',
+        kind: 'usage_limit',
+        account: agySlotDigest(env.main),
+        unresolved: false
+      }
+    });
+  });
 
   test('launches an agy model through the agy runner when the quota is left', async () => {
     const models = agyModels();

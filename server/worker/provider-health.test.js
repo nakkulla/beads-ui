@@ -2908,3 +2908,101 @@ test('resumes only the repository that allows an isolated agy alternate', async 
   health.stop(WS);
   health.stop(other);
 });
+
+test('resumes a machine-login agy member that shares an isolated target', async () => {
+  const store = createQueueStore({ now: () => NOW });
+  const plain = WS + '-plain';
+  const model = 'gemini-4-neon-high';
+  const failed = {
+    name: 'main',
+    account: 'main@example.test',
+    active: true,
+    isolated: true,
+    saved_at: '2026-09-01T08:00:00Z',
+    usage_at: '2026-09-03T07:00:00Z',
+    usage: [{ group: 'Gemini Models', window: '5h', remaining_fraction: 0 }]
+  };
+  const spare = {
+    ...failed,
+    name: 'spare',
+    account: 'spare@example.test',
+    active: false,
+    usage: [{ group: 'Gemini Models', window: '5h', remaining_fraction: 0.9 }]
+  };
+  const account = agySlotDigest(failed);
+  const runAgyAuth = vi.fn(async (/** @type {string[]} */ args) => ({
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify(
+      args[0] === 'state'
+        ? { ok: true, isolation: 'per_account' }
+        : args[0] === 'list'
+          ? {
+              ok: true,
+              active: 'main',
+              slots: [failed, spare],
+              capabilities: { switch: true },
+              checkpoint: null
+            }
+          : args[0] === 'models'
+            ? { ok: true, models: [model] }
+            : { ok: true, slot: args[1] === spare.name ? spare : failed }
+    )
+  }));
+  store.setProviderLimitPolicy(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    runner: 'agy',
+    patch: { mode: 'wait', accounts: [spare.account] }
+  });
+  for (const [workspace, isolated] of /** @type {const} */ ([
+    [WS, true],
+    [plain, false]
+  ])) {
+    store.appendAttempt(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      attempt: {
+        attempt_id: 'A',
+        bead_id: 'B1',
+        runner: 'agy',
+        session_id: 'sid',
+        agy_slot_key: account,
+        ...(isolated ? { agy_account: failed.account, agy_isolated: true } : {})
+      }
+    });
+    store.holdProviderAttempt(workspace, {
+      attempt_id: 'A',
+      runner: 'agy',
+      patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+      target: {
+        kind: 'usage_limit',
+        model,
+        account,
+        detail: 'usage_limit',
+        last_error: 'limit',
+        resets_at: NOW + 3_600_000,
+        attempt_ids: [],
+        limit_kind: 'gemini-individual',
+        rearm_count: 0
+      }
+    });
+  }
+  const timers = makeTimers();
+  const { health } = setup(store, timers, makeSpawn({}, 0), {
+    runAgyAuth,
+    probeAgyReview: vi.fn(async () => ({
+      state: /** @type {const} */ ('ready'),
+      account: /** @type {string} */ (agySlotDigest(spare))
+    }))
+  });
+  await health.start(WS);
+  await health.start(plain);
+
+  timers.fireNext();
+  await flush();
+
+  expect(
+    store.snapshot(plain).auto_resume_pending.map((entry) => entry.attempt_id)
+  ).toEqual(['A']);
+  health.stop(WS);
+  health.stop(plain);
+});

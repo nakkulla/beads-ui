@@ -114,6 +114,7 @@ import {
   verifyAgyReviewAccount
 } from './agy-active-account.js';
 import {
+  AGY_FAMILIES,
   AGY_HOLD_ACCOUNT,
   activeAgySlot,
   agyCredentialChangeActive,
@@ -2708,28 +2709,40 @@ export function createScheduler(deps) {
   /**
    * @typedef {import('../routes/agy-usage.js').AgyAuthSlot} AgyAuthSlot
    * @typedef {{ slot: AgyAuthSlot|null, email: string|null, isolated: boolean, release?: () => void }} RepoAgyLaunch
+   * @typedef {{ runner: string, kind: 'outage'|'usage_limit', account: string|null, unresolved: boolean }} AgyLaunchGate
    */
 
   /**
    * Determine whether a parent can call agy before any child is observable.
    *
+   * Reviewer values name an agy leg by family token (`neon`, ...); the
+   * spec and plan stages read the parent runtime's session key before the
+   * legacy one, and a quick_fix runs neither stage.
+   *
    * @param {string} workspace
    * @param {BeadSnapshot|undefined} snap
+   * @param {string} runner
    */
-  async function delegatesToAgy(workspace, snap) {
-    const kv = await readSessionDefaultsLayer(workspace);
-    const profile = resolveExecProfile(snap ?? {}, kv ?? {});
-    const runtime = profile?.impl_runtime ?? kv?.impl_runtime;
+  async function delegatesToAgy(workspace, snap, runner) {
+    const kv = (await readSessionDefaultsLayer(workspace)) ?? {};
+    const bead = /** @type {Record<string, any>} */ (snap ?? {});
+    const profile = resolveExecProfile(bead, kv);
+    const runtime = profile?.impl_runtime ?? kv.impl_runtime;
     if (runtime === 'agy' || runtime === 'auto') {
       return true;
     }
-    const settings = { ...kv, ...snap };
-    return Object.entries(settings).some(
-      ([key, value]) =>
-        key.endsWith('_review_model') &&
-        typeof value === 'string' &&
-        ((key.startsWith('agy_') && value !== 'off') ||
-          /^(agy|gemini|gpt-oss|qwen)/i.test(value))
+    /** @type {unknown[]} */
+    const reviewers = [profile?.impl_review_model];
+    if (bead.route !== 'quick_fix') {
+      reviewers.push(
+        bead.spec_review_model ??
+          kv[`${runner}_spec_review_model`] ??
+          kv.spec_review_model,
+        kv[`${runner}_plan_review_model`] ?? kv.plan_review_model
+      );
+    }
+    return reviewers.some(
+      (value) => typeof value === 'string' && AGY_FAMILIES.includes(value)
     );
   }
 
@@ -2910,7 +2923,7 @@ export function createScheduler(deps) {
    * @param {BeadSnapshot} [snap]
    * @param {string|null} [preferred]
    * @param {import('../workspace-accounts.js').WorkspaceAccountsLayer} [accounts]
-   * @returns {Promise<{ pin: RepoAgyLaunch|null }|{ reason: string }>}
+   * @returns {Promise<{ pin: RepoAgyLaunch|null }|{ reason: string, gate?: AgyLaunchGate }>}
    */
   async function repoAgyLaunch(
     workspace,
@@ -2937,16 +2950,21 @@ export function createScheduler(deps) {
         ? { reason: 'agy_account_turn' }
         : { pin: null };
     }
+    // A parent is pinned only when it can hand work to agy, and a held or
+    // limited agy account never stops the parent itself: its agy legs meet
+    // the gate when they launch.
+    const parent_launch = runner !== 'agy';
+    if (parent_launch) {
+      const parent =
+        snap ?? (await deps.bd.snapshotBead(bead_id).catch(() => undefined));
+      if (!(await delegatesToAgy(workspace, parent, runner))) {
+        agy_machine_waiters.delete(key);
+        return { pin: null };
+      }
+    }
     const policy = normalizeProviderLimitPolicyEntry(stored, 'agy');
     if (!email && policy.accounts.length === 0) {
       agy_machine_waiters.delete(key);
-      const parent =
-        runner !== 'agy' && !snap
-          ? await deps.bd.snapshotBead(bead_id).catch(() => undefined)
-          : snap;
-      if (runner !== 'agy' && !(await delegatesToAgy(workspace, parent))) {
-        return { pin: null };
-      }
       const active = activeAgySlot(await listRepoAgySlots());
       if (active && agyEmail(active.account)) {
         return assignAgyMachineLogin(workspace, bead_id, active, active);
@@ -2956,18 +2974,6 @@ export function createScheduler(deps) {
         : { pin: { slot: null, email: null, isolated: false } };
     }
     const isolated = await agyAccountIsolation(deps.runAgyAuth);
-    const parent =
-      !isolated && runner !== 'agy' && !snap
-        ? await deps.bd.snapshotBead(bead_id).catch(() => undefined)
-        : snap;
-    if (
-      !isolated &&
-      runner !== 'agy' &&
-      !(await delegatesToAgy(workspace, parent))
-    ) {
-      agy_machine_waiters.delete(key);
-      return { pin: null };
-    }
     const list = await listRepoAgySlots();
     if (!list.ok) {
       agy_machine_waiters.delete(key);
@@ -2985,22 +2991,39 @@ export function createScheduler(deps) {
       return { reason: 'agy_account_unready' };
     }
     /** @param {AgyAuthSlot} slot */
-    const held = (slot) => {
+    const holdOn = (slot) => {
       const account = agySlotDigest(slot);
-      return (
-        !account ||
-        Boolean(
-          deps.store
+      return account
+        ? deps.store
             .snapshot(workspace)
-            .provider_hold.agy?.targets.some(
+            .provider_hold.agy?.targets.find(
               (
                 /** @type {import('./queue-store.js').ProviderTarget} */ target
               ) =>
                 target.account === account &&
                 (id === null || target.model === id || target.kind === 'outage')
             )
-        )
-      );
+        : undefined;
+    };
+    /** @param {AgyAuthSlot} slot */
+    const held = (slot) => !agySlotDigest(slot) || Boolean(holdOn(slot));
+    /**
+     * @param {AgyAuthSlot|undefined} slot
+     * @returns {{ reason: string, gate: AgyLaunchGate }}
+     */
+    const gated = (slot) => {
+      agy_machine_waiters.delete(key);
+      const account = slot ? agySlotDigest(slot) : null;
+      return {
+        reason: 'provider_gate',
+        gate: {
+          runner: 'agy',
+          kind:
+            slot && holdOn(slot)?.kind === 'outage' ? 'outage' : 'usage_limit',
+          account,
+          unresolved: account === null
+        }
+      };
     };
     if (!isolated) {
       const active = activeAgySlot(list);
@@ -3020,7 +3043,7 @@ export function createScheduler(deps) {
         (slot) => agyEmail(slot.account) ?? '',
         (slot) => agyPolicyWindows(slot.usage)
       );
-      const slot = preferred
+      const chosen = preferred
         ? [
             pinned[0],
             ...(policy.mode === 'switch' || pinned.length === 0
@@ -3030,14 +3053,22 @@ export function createScheduler(deps) {
         : pinned[0] && (!held(pinned[0]) || policy.mode === 'wait')
           ? pinned[0]
           : candidates[0];
-      return slot
-        ? assignAgyMachineLogin(workspace, bead_id, slot, active)
-        : {
-            reason:
-              allowed.length || pinned.length
-                ? 'provider_gate'
-                : 'agy_account_unready'
-          };
+      const slot =
+        parent_launch && !preferred
+          ? (chosen ?? pinned[0] ?? allowed[0])
+          : chosen;
+      // A held account is refused before it takes the machine login turn, so
+      // it neither switches the login nor stalls the accounts queued behind it.
+      if (slot && !parent_launch && held(slot)) {
+        return gated(slot);
+      }
+      if (slot) {
+        return assignAgyMachineLogin(workspace, bead_id, slot, active);
+      }
+      agy_machine_waiters.delete(key);
+      return allowed.length || pinned.length
+        ? gated(pinned[0] ?? allowed.find(held) ?? allowed[0])
+        : { reason: 'agy_account_unready' };
     }
     agy_machine_waiters.delete(key);
     const ready = preferred
@@ -3051,6 +3082,43 @@ export function createScheduler(deps) {
             !policy.accounts.includes(agyEmail(ready.account) ?? ''))))
     ) {
       return { reason: 'agy_account_unready' };
+    }
+    /** @param {AgyAuthSlot} slot */
+    const pin = (slot) => ({
+      pin: { slot, email: agyEmail(slot.account), isolated: true }
+    });
+    const policy_slots = list.slots.filter(
+      (slot) =>
+        slot.isolated === true &&
+        policy.accounts.includes(agyEmail(slot.account) ?? '')
+    );
+    if (parent_launch) {
+      const observation = ready
+        ? await observeIsolatedAgy(ready, null, policy, deps.runAgyAuth)
+        : null;
+      if (observation?.state === 'unready') {
+        return { reason: 'agy_account_unready' };
+      }
+      if (ready && !held(ready) && observation?.state !== 'limited') {
+        return pin(ready);
+      }
+      const alternate =
+        preferred || (ready && policy.mode === 'wait')
+          ? null
+          : await chooseIsolatedAgy({
+              accounts: policy.accounts,
+              slots: list.slots,
+              model: null,
+              policy,
+              eligible: (slot) => slot !== ready && !held(slot),
+              run: deps.runAgyAuth
+            });
+      const slot =
+        alternate ??
+        ready ??
+        policy_slots.find((candidate) => !held(candidate)) ??
+        policy_slots[0];
+      return slot ? pin(slot) : { reason: 'agy_account_unready' };
     }
     if (ready && !held(ready)) {
       const observation = await observeIsolatedAgy(
@@ -3071,9 +3139,7 @@ export function createScheduler(deps) {
         return { reason: AGY_MODEL_LIST_UNAVAILABLE };
       }
       if (observation.state === 'ready' && !held(ready)) {
-        return {
-          pin: { slot: ready, email: agyEmail(ready.account), isolated: true }
-        };
+        return pin(ready);
       }
       if (observation.state === 'limited') {
         const account = agySlotDigest(ready);
@@ -3103,7 +3169,7 @@ export function createScheduler(deps) {
       }
     }
     if (preferred || (ready && policy.mode === 'wait')) {
-      return { reason: 'provider_gate' };
+      return gated(ready);
     }
     const slot = await chooseIsolatedAgy({
       accounts: policy.accounts,
@@ -3113,19 +3179,12 @@ export function createScheduler(deps) {
       eligible: (slot) => slot !== ready && !held(slot),
       run: deps.runAgyAuth
     });
-    return slot
-      ? { pin: { slot, email: agyEmail(slot.account), isolated: true } }
-      : {
-          reason:
-            !ready &&
-            !list.slots.some(
-              (slot) =>
-                slot.isolated === true &&
-                policy.accounts.includes(agyEmail(slot.account) ?? '')
-            )
-              ? 'agy_account_unready'
-              : 'provider_gate'
-        };
+    if (slot) {
+      return pin(slot);
+    }
+    return !ready && policy_slots.length === 0
+      ? { reason: 'agy_account_unready' }
+      : gated(ready ?? policy_slots.find(held) ?? policy_slots[0]);
   }
 
   /**
@@ -23189,7 +23248,12 @@ export function createScheduler(deps) {
         workspace_accounts
       );
       if ('reason' in agy) {
-        recordSkipReason(workspace, bead_id, agy.reason);
+        recordSkipReason(
+          workspace,
+          bead_id,
+          agy.reason,
+          agy.gate ? { gate: agy.gate } : undefined
+        );
         claimed.delete(bead_id);
         return;
       }
