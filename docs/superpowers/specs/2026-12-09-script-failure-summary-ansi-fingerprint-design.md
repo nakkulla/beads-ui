@@ -115,7 +115,9 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
 - 표시 — 타임라인 `operation_failed` 이벤트 문장과 그 작업 행을 인용하는 실패 카드는
   정산 때 저장한 요약을 쓴다. `completionFailureSummary`(`completion-intent.js:1568`)와
   정리 실패 요약(`pr-actions.js:3807`)은 저장 요약이 아니라 `output_tail`에서
-  `scriptSummary`로 다시 뽑는다. 출력 끝부분에 실패 줄이 없으면 이 두 곳은 첫 `FAIL` 줄을
+  `scriptSummary`로 다시 뽑는다. 정리 실패 요약은 `output_tail`에서 요약을 얻지 못하면
+  `detail`에도 `scriptSummary`를 적용하고, 그래도 없으면 실패 토큰 문장을 쓴다
+  (`pr-actions.js:3806`–`3809`). 출력 끝부분에 실패 줄이 없으면 이 두 곳은 첫 실패 줄을
   보이지 못한다(`server/worker/verify-cmd.test.js:844`의 `preserves output the tail cap dropped`).
 
 ## 3. 설계
@@ -138,8 +140,11 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
 ### 3.2 지문은 "첫 실패 시험"을 가리킨다
 
 지문 계산식은 바꾸지 않는다. 요약이 바뀌므로 vitest 실패의 지문은 "마지막 시도
-출력에서 처음 매치된 `FAIL` 줄의 앞 200자를 정규화한 값"이 된다. 분류 기준은 이
-정규화된 요약 하나이고, 지문이 같은지는 이 값이 같은지로 정한다.
+출력에서 `SCRIPT_FAILURE_LINE_RE`에 처음 매치된 줄의 앞 200자를 정규화한 값"이 된다.
+처음 매치된 줄은 `FAIL`만이 아니다. `FAIL`보다 앞에 `Error`·`AssertionError` 등으로
+시작하는 줄이 있으면 그 줄이 요약이 된다. §2.2에서 관측한 7건은 모두 처음 매치된 줄이
+`FAIL` 줄이었다. 분류 기준은 이 정규화된 요약 하나이고, 지문이 같은지는 이 값이
+같은지로 정한다. 아래 표의 `FAIL` 줄은 처음 매치된 줄이 `FAIL`인 경우를 말한다.
 
 | 사례 | 결과 |
 |---|---|
@@ -147,6 +152,7 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
 | 같은 원인의 재시도(같은 시험이 다시 실패) | 같은 `FAIL` 줄이라 지문이 같다. 한 작업 안에서는 지금처럼 마지막 시도의 출력만 본다(UI-ff7r §3.1) |
 | 같은 바탕 원인이 다른 시험에서 터짐(UI-ypmqt의 두 시도처럼 `ENOTEMPTY`가 다른 파일) | 지문이 다르다. 바탕 원인을 묶는 일은 사람의 트리아지 몫으로 둔다 |
 | 여러 시험이 함께 실패, 또는 차이가 200자 뒤에만 있음 | vitest가 먼저 낸 `FAIL` 줄 하나가 지문이 된다. 다른 시험이어도 같은 지문일 수 있다(§2.3) |
+| `FAIL`보다 앞에 다른 실패 줄(`Error:` 등)이 출력됨 | 그 앞선 줄이 지문이 된다. 다른 시험이어도 그 줄이 같으면 같은 지문이다 |
 | 원인 상세가 없는 과거 기록 | 저장 요약을 그대로 써서 지금 지문을 유지한다(§3.3) |
 
 - chosen: 첫 실패 줄 하나(지금 규칙 유지).
@@ -215,12 +221,17 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
   조건을 만족하면 수리 Bead가 생긴다(`repo-operation-coordinator.js:1383`–`1468`).
   분류기가 실패 줄을 "스크립트가 결함을 스스로 알린 증거"로 쓰도록 설계된 대로다.
   `failure.fingerprint`는 마지막 시도 출력의 해시를 포함하고 vitest 출력에는 시험 시간이
-  들어가 두 시도가 같은 값을 갖는 일은 드물다. 시험 이름에 `login` 같은 인증 패턴 낱말이
-  있으면 지금처럼 `env_or_auth_pattern`이다.
+  들어가 두 시도가 같은 값을 갖는 일은 드물다. 같은 분기 조건에서 처음 매치된 줄의 앞
+  200자 안에 `login` 같은 인증 패턴 낱말이 있으면, 변경 전후 모두 `verification_failure`이지만
+  `proof_gap`이 `no_script_failure_line`에서 `env_or_auth_pattern`으로 바뀐다. 지금은 요약이
+  `repo-ops verify: npm test failed`이고 일반 verify 종료의 `failure.detail`은 빈 문자열이라
+  분류기가 그 낱말을 보지 못한다(`operation-recovery.js:64`).
 - 표시: 저장 요약을 인용하는 타임라인 `operation_failed` 문장과 실패 카드는
-  `repo-ops verify: npm test failed` 대신 실패한 시험 줄을 보인다. `output_tail`에서
-  다시 뽑는 `completionFailureSummary`와 정리 실패 요약은 출력 끝부분에 실패 줄이 있을
-  때만 바뀐다.
+  `repo-ops verify: npm test failed` 대신 처음 매치된 실패 줄(관측한 vitest 실패에서는
+  실패한 시험의 `FAIL` 줄)을 보인다. `output_tail`에서 다시 뽑는 `completionFailureSummary`와
+  정리 실패 요약(`output_tail`에서 못 얻으면 `detail`)은 두 갈래로 바뀐다. 그 입력에 색 코드가
+  붙은 실패 줄이 있으면 이제 그 줄을 보인다. 실패 줄이 없고 마지막 줄에 색 코드가 있으면
+  같은 마지막 줄에서 색 코드만 빠진다.
 
 ## 4. 수용 기준과 검증
 
@@ -242,15 +253,19 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
 5. 옛 요약(`repo-ops verify: npm test failed`)이 저장된 작업의 지문은 변경 전과 같은
    값이다 — `server/worker/incidents.test.js`. 보존 확인이다. 집계가 로그에서 요약을
    다시 뽑게 바꾸면 실패한다.
-6. verify 작업이 재시도를 소진하고, 두 시도의 증거가 확인되고, 두 시도의 출력이 바이트
-   단위로 같아 첫·마지막 `failure.fingerprint`가 같으며, 스크립트 경로·40자 대상 SHA·정수
-   종료 코드가 있고, 출력이 환경·인증 패턴 없는 색 코드 섞인 vitest 실패이면 정산 결과가
+6. verify 작업이 재시도를 소진하고, 두 시도의 증거가 확인되고, 두 시도의 실패 코드·종료
+   코드·신호와 출력 바이트가 같아 첫·마지막 `failure.fingerprint`가 같으며, 실행 기록이
+   `scriptIdentity(operation) !== null`(`started_at`, 비어 있지 않은 `log_path`, 문자열
+   `script_blob_sha`·`script_mode`; `resolution-ladder.js:142`)이고 40자 대상 SHA와 정수 종료
+   코드가 있으며, 출력이 환경·인증 패턴 없는 색 코드 섞인 vitest 실패이면 정산 결과가
    `local_code_defect`·`code_defect: true`다 — `server/worker/repo-operation-coordinator.test.js`
    (정산에서 분류까지). 지금은 `verification_failure`·`no_script_failure_line`이다. 같은
-   조건에서 `FAIL` 줄의 시험 이름에 `login`이 들어가면 `verification_failure`·
-   `env_or_auth_pattern`이다 — 같은 파일, 보존 확인. 수리 Bead 인계 자체는 기존
-   `local_code_defect` 시험이 맡는다. `server/worker/operation-recovery.test.js`의 기존
-   `no_script_failure_line` 사례는 색 코드 없는 출력으로 그대로 통과한다.
+   조건에서 `FAIL` 줄의 앞 200자 안 시험 이름에 `login`이 들어가면
+   `verification_failure`·`env_or_auth_pattern`이다 — 같은 파일. 지금은
+   `verification_failure`·`no_script_failure_line`이라 이 시험도 변경 전에 실패한다. 수리
+   Bead 인계 자체는 기존 `local_code_defect` 시험이 맡는다.
+   `server/worker/operation-recovery.test.js`의 기존 `no_script_failure_line` 사례는 색 코드
+   없는 출력으로 그대로 통과한다.
 
 전체 묶음: `npm run tsc`, `npm run lint`, `npx vitest run --reporter=dot`.
 
@@ -261,8 +276,10 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
    <target_sha>`), `/healthz`의 `runtime.source_sha`가 그 `target_sha`와 같다. 다른 PR이
    먼저 함께 머지돼 대상 SHA가 머지 커밋보다 앞서도 이 조건으로 닫힌다.
 2. 관측 인계 — 주인: 구현 세션이 PR 인도 전에 완료 보고서 `남은 것`에 `- 다음:` 줄로
-   남긴다. 내용: 배포 뒤 처음 나오는 beads-ui `npm test` verify 실패의 타임라인 요약이
-   `FAIL …` 줄이고, `/api/worker/incidents`에 `92a675a548d7`이 아닌 지문으로 나오는지.
+   남긴다. 내용: 배포 뒤 처음 나오는 beads-ui `npm test` verify 실패에서, 마지막 시도
+   로그의 색 코드를 지운 뒤 `SCRIPT_FAILURE_LINE_RE`에 처음 매치되는 줄과 저장 요약이
+   같은지. 그 줄이 `FAIL` 줄이면 요약도 그 시험 줄이고 `/api/worker/incidents`에
+   `92a675a548d7`이 아닌 지문으로 나오는지 본다.
    이 확인은 완료 조건이 아니다. 머지 전 보증은 §4의 1·3번이 맡는다.
 
 중단 뒤 재개: 1은 Worker의 배포 영수증으로 읽는다. 2는 보고서 줄이 있으면 끝난 것이다.
