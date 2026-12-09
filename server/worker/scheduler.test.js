@@ -32882,6 +32882,180 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
     return setup({ config, probePid: () => probe, ...extra });
   }
 
+  test('retires a never-launched dispatch on restart reconcile', async () => {
+    const settle = vi.fn(async () => ({
+      ok: false,
+      reason: 'delivery_unproven:push_log_absent'
+    }));
+    const attemptFailed = vi.fn();
+    const comment = vi.fn(async () => {});
+    const env = reconcileEnv(
+      { alive: false, started_at: null },
+      { 'UI-1': { route: 'quick_fix' } },
+      { quickfixLanding: { settle }, notify: { attemptFailed } }
+    );
+    Object.assign(env.bd, { comment });
+    seedQueue(env.store, ['UI-1']);
+    const waiting = env.store.snapshot(WS).queue;
+    seedDetachedAttempt(env.store, {
+      started_at: null,
+      pid: null,
+      session_id: null,
+      worker_claim: 'pending',
+      quickfix_lane: true,
+      target_base: 'main'
+    });
+    const hook_dir = guardHookDir(WS, 'att-1');
+    fs.mkdirSync(hook_dir, { recursive: true });
+
+    await env.scheduler.reconcile(WS);
+    await env.scheduler.commentsIdle();
+
+    const recovered = env.store.snapshot(WS);
+    expect(settle).not.toHaveBeenCalled();
+    expect(recovered.attempts['att-1'].status).toBe('superseded');
+    expect(recovered.queue).toEqual(waiting);
+    expect(attemptFailed).not.toHaveBeenCalled();
+    expect(comment).not.toHaveBeenCalled();
+    expect(env.worktree.remove).not.toHaveBeenCalled();
+    expect(fs.existsSync(hook_dir)).toBe(false);
+    expect(env.runner.spawnOrder).toEqual(['UI-1']);
+  });
+
+  test.each(
+    /** @type {const} */ ([
+      ['written', 'open'],
+      ['pending', 'in_progress']
+    ])
+  )(
+    'restores dispatch metadata and releases only a written claim (%s)',
+    async (worker_claim, bead_status) => {
+      const env = reconcileEnv(
+        { alive: false, started_at: null },
+        {
+          'UI-1': {
+            status: 'in_progress',
+            metadata: {
+              workflow_mode: 'fast_track',
+              workflow_mode_source: 'worker'
+            }
+          }
+        }
+      );
+      env.store.place(WS, {
+        bead_id: 'UI-1',
+        lane: 's1',
+        expected_revision: env.store.snapshot(WS).revision
+      });
+      const waiting = env.store.snapshot(WS).serial_lanes[0].entries;
+      seedDetachedAttempt(env.store, {
+        started_at: null,
+        pid: null,
+        worker_claim,
+        workflow_mode_prior: 'standard',
+        serial_lane_id: 's1'
+      });
+      env.store.setAutoAdvance(WS, false);
+
+      await env.scheduler.reconcile(WS);
+
+      const recovered = env.store.snapshot(WS);
+      expect(recovered.serial_lanes[0].entries).toEqual(waiting);
+      expect(env.bd.statuses['UI-1']).toBe(bead_status);
+      expect(recovered.attempts['att-1'].worker_claim).toBe(
+        worker_claim === 'written' ? 'released' : 'pending'
+      );
+      expect(await env.bd.readMetadata('UI-1', 'workflow_mode')).toBe(
+        'standard'
+      );
+      expect(
+        await env.bd.readMetadata('UI-1', 'workflow_mode_source')
+      ).toBeNull();
+    }
+  );
+
+  test('retries interrupted dispatch recovery after a metadata restore fails', async () => {
+    const env = reconcileEnv(
+      { alive: false, started_at: null },
+      {
+        'UI-1': {
+          metadata: {
+            workflow_mode: 'fast_track',
+            workflow_mode_source: 'worker'
+          }
+        }
+      }
+    );
+    seedQueue(env.store, ['UI-1']);
+    seedDetachedAttempt(env.store, { started_at: null, pid: null });
+    vi.spyOn(env.bd, 'unsetMetadata').mockRejectedValueOnce(
+      new Error('bd offline')
+    );
+
+    await env.scheduler.reconcile(WS);
+    const interrupted = env.store.snapshot(WS).attempts['att-1'];
+    const launched = [...env.runner.spawnOrder];
+    await env.scheduler.reconcile(WS);
+
+    expect(interrupted.status).toBe('running');
+    expect(launched).toEqual([]);
+    expect(env.store.snapshot(WS).attempts['att-1'].status).toBe('superseded');
+    expect(env.runner.spawnOrder).toEqual(['UI-1']);
+  });
+
+  test('preserves a user workflow mode on an interrupted dispatch record', async () => {
+    const env = reconcileEnv(
+      { alive: false, started_at: null },
+      {
+        'UI-1': {
+          metadata: {
+            workflow_mode: 'fast_track',
+            workflow_mode_source: 'user'
+          }
+        }
+      }
+    );
+    seedDetachedAttempt(env.store, { started_at: null, pid: null });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(await env.bd.readMetadata('UI-1', 'workflow_mode')).toBe(
+      'fast_track'
+    );
+    expect(await env.bd.readMetadata('UI-1', 'workflow_mode_source')).toBe(
+      'user'
+    );
+  });
+
+  test.each([
+    { started_at: 1000, session_id: null },
+    { started_at: null, session_id: 'detached-session' }
+  ])(
+    'settles a pidless attempt with recorded launch evidence %j',
+    async (launch) => {
+      const settle = vi.fn(async () => ({ ok: true }));
+      const env = reconcileEnv(
+        { alive: false, started_at: null },
+        { 'UI-1': { route: 'quick_fix' } },
+        { quickfixLanding: { settle } }
+      );
+      seedDetachedAttempt(env.store, {
+        ...launch,
+        pid: null,
+        quickfix_lane: true,
+        target_base: 'main'
+      });
+
+      await env.scheduler.reconcile(WS);
+
+      expect(settle).toHaveBeenCalledExactlyOnceWith({
+        attempt_id: 'att-1',
+        bead_id: 'UI-1',
+        target_base: 'main'
+      });
+    }
+  );
+
   test('recovers a persisted headless login refusal once after restart', async () => {
     const source = 'source@example.com';
     const target = 'target@example.com';

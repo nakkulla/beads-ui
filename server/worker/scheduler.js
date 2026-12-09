@@ -11741,20 +11741,16 @@ export function createScheduler(deps) {
    * @param {any} attempt
    */
   async function disposeDeadAttempt(workspace, attempt_id, attempt) {
-    if (attempt.started_at == null && attempt.pid == null) {
-      const record = deps.externalWait?.findByBead(workspace, attempt.bead_id);
-      if (
-        record?.stage === 'completing' &&
-        record.resume?.attempt_id === attempt_id &&
-        !record.resume.launched_at
-      ) {
-        // Retirement changes status without proving a launch. Release the
-        // reservation first so another restart cannot mistake that status.
-        deps.externalWait?.update(workspace, record.wait_id, (current) => {
-          current.resume = null;
-        });
-      }
-    }
+    const unstarted = attempt.started_at == null && attempt.pid == null;
+    const interrupted_dispatch =
+      unstarted &&
+      !attempt.session_id &&
+      isImplementationSource(attempt) &&
+      attempt.exec !== 'session' &&
+      attempt.transport !== 'hub' &&
+      !attempt.disposition &&
+      !attempt.external_conflict;
+    const bead_id = attempt.bead_id;
     // The hook assets come down AFTER the disposition, never before it
     // (UI-1xcd §4). They now carry the push record the settlement below reads,
     // and removing them at entry deleted that evidence a step ahead of the
@@ -11768,15 +11764,56 @@ export function createScheduler(deps) {
     // (`canDiscardAttempt`) instead of racing that write — the reverse order of
     // the race `reconcile`'s own discard fence closes.
     settling.add(attempt_id);
+    if (interrupted_dispatch) {
+      claimed.add(bead_id);
+    }
     /** @type {string|null|undefined} */
     let handback_parent_id = null;
     try {
-      handback_parent_id = await disposeDeadAttemptSettlement(
-        workspace,
-        attempt_id,
-        attempt
-      );
+      if (
+        interrupted_dispatch &&
+        !(await restoreInterruptedDispatchMode(attempt))
+      ) {
+        return false;
+      }
+      if (unstarted) {
+        const record = deps.externalWait?.findByBead(workspace, bead_id);
+        if (
+          record?.stage === 'completing' &&
+          record.resume?.attempt_id === attempt_id &&
+          !record.resume.launched_at
+        ) {
+          // A terminal status alone would look like a launch to recovery.
+          deps.externalWait?.update(workspace, record.wait_id, (current) => {
+            current.resume = null;
+          });
+        }
+      }
+      if (interrupted_dispatch) {
+        if (attempt.worker_claim === 'written') {
+          await releaseBeadClaim(bead_id, { workspace, attempt_id });
+        }
+        // The queue entry and worktree still belong to the next dispatch.
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            status: 'superseded',
+            cause: 'dispatch_interrupted',
+            finished_at: now(),
+            serial_lane_id: null
+          }
+        });
+      } else {
+        handback_parent_id = await disposeDeadAttemptSettlement(
+          workspace,
+          attempt_id,
+          attempt
+        );
+      }
     } finally {
+      if (interrupted_dispatch) {
+        claimed.delete(bead_id);
+      }
       settling.delete(attempt_id);
       removeGuardHook(workspace, attempt_id);
       if (
@@ -11786,13 +11823,44 @@ export function createScheduler(deps) {
         notifyChanged(workspace);
       }
     }
-    if (typeof handback_parent_id === 'string') {
-      await continueHandedBackPark(
-        workspace,
-        attempt.bead_id,
-        handback_parent_id
-      );
+    if (interrupted_dispatch) {
+      notifyChanged(workspace);
+      await tick(workspace);
     }
+    if (typeof handback_parent_id === 'string') {
+      await continueHandedBackPark(workspace, bead_id, handback_parent_id);
+    }
+  }
+
+  /** @param {Attempt} attempt */
+  async function restoreInterruptedDispatchMode(attempt) {
+    const bead_id = attempt.bead_id;
+    const prior = attempt.workflow_mode_prior ?? null;
+    const source_prior = attempt.workflow_mode_source_prior ?? null;
+    try {
+      const [mode, source] = await Promise.all([
+        deps.bd.readMetadata(bead_id, 'workflow_mode'),
+        deps.bd.readMetadata(bead_id, 'workflow_mode_source')
+      ]);
+      // A restart can split the two writes of either the stamp or its revert.
+      if (
+        (mode === prior && source === source_prior) ||
+        (mode !== prior && mode !== 'fast_track') ||
+        (source !== source_prior && source !== 'worker')
+      ) {
+        return true;
+      }
+    } catch (err) {
+      log('interrupted dispatch metadata read failed for %s: %o', bead_id, err);
+      return false;
+    }
+    return restoreAttemptOverlayForRelaunch(
+      bead_id,
+      prior,
+      null,
+      null,
+      source_prior
+    );
   }
 
   /**
@@ -25073,12 +25141,15 @@ export function createScheduler(deps) {
           await settleExternalWaitLaunch(workspace, record);
           continue;
         }
-        if (attempt?.status === 'running') {
-          await disposeDeadAttempt(
+        if (
+          attempt?.status === 'running' &&
+          (await disposeDeadAttempt(
             workspace,
             record.resume.attempt_id,
             attempt
-          );
+          )) === false
+        ) {
+          continue;
         }
         const mode = record.resume.mode;
         store.update(workspace, record.wait_id, (current) => {
