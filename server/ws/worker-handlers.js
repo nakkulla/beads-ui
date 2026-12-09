@@ -2992,7 +2992,16 @@ export function attemptsWithUsage(queue, workspace_key, options = {}) {
         session_log && typeof session_log.lastActivity === 'function'
           ? session_log.lastActivity(workspace_key, attempt_id)
           : null;
-      if (typeof attempt.background_wait_since === 'number') {
+      if (attempt.leaf_limit_question) {
+        projected = {
+          ...projected,
+          last_activity: {
+            kind: 'status',
+            text: attempt.leaf_limit_question.text,
+            at: attempt.leaf_limit_question.at
+          }
+        };
+      } else if (typeof attempt.background_wait_since === 'number') {
         projected = {
           ...projected,
           last_activity: {

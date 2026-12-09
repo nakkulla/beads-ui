@@ -548,6 +548,7 @@ function failureConversationLine(conversation) {
  *   enabled: () => boolean,
  *   startupWait: (input: { bead_id: string, title?: string|null, label: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
+ *   leafLimitQuestion: (input: { bead_id: string, repo?: string|null, text: string }) => Promise<boolean>,
  *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
@@ -1164,6 +1165,12 @@ export function createNotifier(deps) {
                 ? '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
                 : '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
             );
+          } else if (input.runner === 'agy') {
+            lines.push(
+              input.cross_candidate_probe
+                ? '계정 전환: 허용 계정에서 원래 모델을 확인하면 재개'
+                : '계정 전환: 안 함 — 활성 계정 회복 뒤 재개'
+            );
           } else if (input.auto_switch === 'none') {
             lines.push('계정 전환: 안 함 — 허용 계정 중 사용 가능한 계정 없음');
           } else if (input.auto_switch === 'unconfigured') {
@@ -1362,6 +1369,21 @@ export function createNotifier(deps) {
     // push as sent asks this first so a disabled notifier stamps nothing.
     enabled() {
       return resolveCmd() !== null;
+    },
+
+    leafLimitQuestion(input) {
+      return sendConversation('leafLimitQuestion', async () => {
+        const title = await lookupTitle(input.bead_id);
+        const lines = [headline('하위 한도 질문', input.bead_id, title)];
+        if (input.text !== '하위 한도 질문') {
+          lines.push(input.text);
+        }
+        const repo = repoLabel(input.repo);
+        if (repo) {
+          lines.push(`리포: ${repo}`);
+        }
+        return lines;
+      });
     },
 
     resultUnconfirmed(input) {

@@ -295,6 +295,51 @@ describe('worker/session-monitor (UI-o2yt §3.3)', () => {
     expect(env.kill_impl).toHaveBeenCalledWith(-4242, 'SIGTERM');
   });
 
+  test.each([true, false])(
+    'guards a tagged question according to hub readiness (%s)',
+    (ready) => {
+      const env = setup();
+      const review = { state: 'held', launch_id: 'leaf-1' };
+      const attempt = seedRunningAttempt(env.store, {
+        transport: 'hub',
+        leaf_limit_question_ready: ready,
+        cause_detail: { agy_review: /** @type {any} */ (review) }
+      });
+      const question = {
+        question:
+          '한도 질문 태그: leaf_limit · UI-1 · q=deadbeef · launch=leaf-1'
+      };
+
+      env.monitors.start(WS, attempt);
+      sessionWrites(
+        env.session_log,
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'AskUserQuestion',
+                input: { questions: [question] }
+              }
+            ]
+          }
+        }) + '\n'
+      );
+      env.monitors.stop(WS, 'att-1');
+
+      const record = env.store.snapshot(WS).attempts['att-1'];
+      if (ready) {
+        expect(record.guard_kill).toBeNull();
+        expect(record.cause_detail?.agy_review).toMatchObject(review);
+        expect(env.kill_impl).not.toHaveBeenCalled();
+      } else {
+        expect(record.guard_kill).toBeTruthy();
+        expect(env.kill_impl).toHaveBeenCalledWith(-4242, 'SIGTERM');
+      }
+    }
+  );
+
   // UI-1xcd §1/§3: the restart path judges a base merge exactly as the live one
   // does now — no kill, and the fact written where it outlives the session.
   test('records a base merge durably instead of killing, on any attempt', () => {

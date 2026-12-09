@@ -410,6 +410,57 @@ export function verdict(ctx) {
 }
 
 /**
+ * @param {{raw: any[], stderr_tail: string|null, finished_at?: number|null}} ctx
+ * @returns {import('./provider-outage.js').ProviderOutage|null}
+ */
+function classifyProviderOutage({ raw, stderr_tail, finished_at }) {
+  const result = raw.slice().reverse().map(resultOf).find(Boolean);
+  if (result?.status === 'SUCCESS') {
+    return null;
+  }
+  const prefix = 'AGY_ERROR: ';
+  const line = stderr_tail
+    ?.split(/\r?\n/)
+    .reverse()
+    .find((entry) => entry.startsWith(prefix));
+  let message = result?.error;
+  if (line) {
+    try {
+      const error = JSON.parse(line.slice(prefix.length));
+      if (error?.status !== 'RESOURCE_EXHAUSTED' || error.error_code !== 429) {
+        return null;
+      }
+      message = error.short_error;
+    } catch {
+      return null;
+    }
+  }
+  if (
+    typeof message !== 'string' ||
+    !message.includes('Individual quota reached')
+  ) {
+    return null;
+  }
+  const duration = /\bResets in (\S+)/.exec(message)?.[1]?.replace(/\.$/, '');
+  const parts =
+    duration && /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(duration);
+  const seconds = parts
+    ? Number(parts[1] ?? 0) * 3600 +
+      Number(parts[2] ?? 0) * 60 +
+      Number(parts[3] ?? 0)
+    : null;
+  return {
+    detail: 'usage_limit',
+    scope: 'account',
+    message,
+    resets_at:
+      seconds !== null && Number.isFinite(seconds)
+        ? (finished_at ?? Date.now()) + seconds * 1000
+        : null
+  };
+}
+
+/**
  * Normalizer with per-run state: agent text arrives as `text_delta` fragments
  * of one step, so the fragments are joined and one text event is emitted when
  * the step reports `DONE`.
@@ -579,6 +630,7 @@ export function agySpec(catalog_entry, options = {}) {
     detectQuestion,
     extractShellCommand,
     extractSessionId,
+    classifyProviderOutage,
     verdict
   };
 }

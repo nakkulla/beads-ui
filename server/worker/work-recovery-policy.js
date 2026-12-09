@@ -273,3 +273,99 @@ export function workRecoveryReadinessEnv() {
     ? { [loaded.policy.readiness_env]: loaded.policy.readiness_value }
     : {};
 }
+
+/** Read the producer's optional leaf-limit question contract. */
+export function leafLimitQuestionPolicy() {
+  const fields = loadWorkRecoveryPolicy().policy?.leaf_limit_question;
+  if (
+    !isRecord(fields) ||
+    !nonEmptyString(fields.readiness_env) ||
+    !/^[A-Z_][A-Z0-9_]*$/.test(fields.readiness_env) ||
+    !nonEmptyString(fields.readiness_value) ||
+    !nonEmptyString(fields.wait_option) ||
+    !nonEmptyString(fields.tag_prefix) ||
+    !nonEmptyString(fields.resume_prefix) ||
+    !nonEmptyString(fields.q_regex)
+  ) {
+    return null;
+  }
+  const suffix = '<bead_id> · q=';
+  if (
+    typeof fields.tag_line !== 'string' ||
+    !fields.tag_line.startsWith(fields.tag_prefix + suffix) ||
+    !fields.tag_line.endsWith(' · launch=<launch_id>') ||
+    fields.resume_line !==
+      fields.resume_prefix + suffix + '<같은 값> · launch=<같은 값>'
+  ) {
+    return null;
+  }
+  try {
+    const q_pattern = new RegExp(fields.q_regex);
+    return {
+      readiness_env: fields.readiness_env,
+      readiness_value: fields.readiness_value,
+      tag_prefix: fields.tag_prefix,
+      tag_line: fields.tag_line,
+      resume_prefix: fields.resume_prefix,
+      resume_line: fields.resume_line,
+      wait_option: fields.wait_option,
+      q_pattern
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {string} bead_id
+ * @param {string} q
+ * @param {string} launch
+ */
+export function leafLimitResumeLine(bead_id, q, launch) {
+  const policy = leafLimitQuestionPolicy();
+  return policy && policy.q_pattern.test(q)
+    ? `${policy.resume_prefix}${bead_id} · q=${q} · launch=${launch}`
+    : null;
+}
+
+/**
+ * @param {string} bead_id
+ * @param {unknown} question
+ */
+export function parseLeafLimitQuestionTag(bead_id, question) {
+  const policy = leafLimitQuestionPolicy();
+  if (!policy || typeof question !== 'string') {
+    return null;
+  }
+  const prefix = policy.tag_prefix + bead_id + ' · q=';
+  const line = question.trimEnd().split(/\r?\n/).at(-1);
+  if (!line?.startsWith(prefix)) {
+    return null;
+  }
+  const match = /^([^ ·]+) · launch=([\w.:-]+)$/.exec(
+    line.slice(prefix.length)
+  );
+  return match && policy.q_pattern.test(match[1])
+    ? { q: match[1], launch: match[2] }
+    : null;
+}
+
+/**
+ * @param {any} raw
+ * @param {string} bead_id
+ */
+export function hasTaggedLeafLimitQuestion(raw, bead_id) {
+  const content = raw?.message?.content;
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (/** @type {any} */ item) =>
+        item?.type === 'tool_use' &&
+        item.name === 'AskUserQuestion' &&
+        Array.isArray(item.input?.questions) &&
+        item.input.questions.some((/** @type {any} */ question) =>
+          parseLeafLimitQuestionTag(bead_id, question?.question)
+        )
+    )
+  );
+}

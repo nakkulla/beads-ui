@@ -141,7 +141,11 @@ import {
   isProviderUsageLimitCause,
   isProviderUsageLimitDetail
 } from './claude-hub-continuation.js';
-import { claudeStreamAccountRefusal } from './claude-hub-turn.js';
+import {
+  claudeStreamAccountRefusal,
+  contentText,
+  isHumanInput
+} from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
@@ -285,6 +289,7 @@ import {
 } from './resolve-session.js';
 import { RESULT_DEFER_TEXT } from './result-record.js';
 import { foreignReviewPromptSection } from './review-session.js';
+import { claudeTaskNotification } from './runner/claude-task-notification.js';
 import {
   acquireClaudeLaunch,
   liftDelegation,
@@ -308,7 +313,8 @@ import {
   agyReviewRetryOutcome,
   classifyProviderRecoveryOutage,
   hasClaudePrelaunchLoginFailure,
-  hubProviderLimit
+  hubProviderLimit,
+  leafQuestionOutage
 } from './runner/provider-outage.js';
 import {
   reportedToolFailure,
@@ -333,6 +339,7 @@ import {
   hasSessionObservation,
   readTerminalObservation
 } from './session-observation.js';
+import { createSessionRefTranscript } from './session-ref-transcript.js';
 import {
   resolveSessionFile as defaultResolveSessionFile,
   parseSessionRef,
@@ -1236,6 +1243,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   providerRecovered?: (i: any) => void,
  *   providerAutoResumeDisarmed?: (i: any) => void,
  *   providerLivePreempt?: (i: any) => void,
+ *   leafLimitQuestion?: (i: any) => void,
  *   resultUnconfirmed?: (i: any) => void,
  *   startupWait?: (i: any) => void,
  *   priorWindowDelay?: (i: { bead_id: string, repo: string, window: import('./queue-store.js').PriorWindowAdmission }) => void,
@@ -2608,7 +2616,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'priorWindowDelay'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'leafLimitQuestion'|'priorWindowDelay'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -2635,9 +2643,10 @@ export function createScheduler(deps) {
    *
    * @param {string} runner
    * @param {Array<string|null|undefined>} keys
+   * @param {string} [fallback]
    * @returns {Promise<Array<string|null|undefined>>}
    */
-  async function accountNamesFor(runner, keys) {
+  async function accountNamesFor(runner, keys, fallback) {
     if (!keys.some((key) => typeof key === 'string')) {
       return keys;
     }
@@ -2652,11 +2661,26 @@ export function createScheduler(deps) {
             : null;
       const rows = listed?.ok ? listed.accounts : null;
       return keys.map((key) =>
-        typeof key === 'string' ? accountDisplayName(rows, key) : key
+        typeof key === 'string' ? accountDisplayName(rows, key, fallback) : key
       );
     } catch {
-      return keys;
+      return keys.map((key) =>
+        typeof key === 'string' ? (fallback ?? key) : key
+      );
     }
+  }
+
+  async function agySlotAtLaunch() {
+    const slots = await (deps.listAgyReviewSlots ?? listAgyAccounts)().catch(
+      () => null
+    );
+    const key =
+      slots?.ok && !slots.checkpoint
+        ? agySlotDigest(activeAgySlot(slots))
+        : null;
+    return key && slots && matchingAgySlots(slots, key)?.length === 1
+      ? key
+      : null;
   }
 
   /**
@@ -2666,6 +2690,9 @@ export function createScheduler(deps) {
    * @returns {Promise<{ account: string|null, row: any|null }>}
    */
   async function providerAccountContext(attempt) {
+    if (attempt.runner === 'agy') {
+      return { account: attempt.agy_slot_key ?? AGY_HOLD_ACCOUNT, row: null };
+    }
     // A codex hold is keyed on the account key the attempt actually launched
     // on (codex-orchestration-parity §5.2); an attempt that launched on the
     // active login carries no key, so the catalog's `active_key` fills it the
@@ -3462,9 +3489,20 @@ export function createScheduler(deps) {
     if (verdict.reason !== 'no_result') {
       return false;
     }
+    if (
+      attempt.runner === 'agy' &&
+      verdict.raw.some((event) => adapterSpec('agy').extractSessionId?.(event))
+    ) {
+      return false;
+    }
     const stderr_tail = providerStderrTail(workspace, attempt_id, attempt);
     return (
-      typeof stderr_tail === 'string' && TRANSCRIPT_MISSING_RE.test(stderr_tail)
+      typeof stderr_tail === 'string' &&
+      (TRANSCRIPT_MISSING_RE.test(stderr_tail) ||
+        (attempt.runner === 'agy' &&
+          /(?:No conversation found|conversation (?:id )?[^\s]+ (?:was )?not found)/i.test(
+            stderr_tail
+          )))
     );
   }
 
@@ -3651,7 +3689,21 @@ export function createScheduler(deps) {
       finished_at: now(),
       account_row: account.row
     });
-    return outage ? { outage, account: account.account } : null;
+    return outage
+      ? {
+          outage,
+          account: account.account,
+          ...(attempt.runner === 'agy'
+            ? {
+                target: {
+                  runner: 'agy',
+                  model: agyLaunchModel(attempt.model) ?? 'agy',
+                  limit_kind: 'gemini-individual'
+                }
+              }
+            : {})
+        }
+      : null;
   }
 
   /**
@@ -3820,6 +3872,7 @@ export function createScheduler(deps) {
   /**
    * @param {Attempt} attempt
    * @param {import('./runner/provider-outage.js').ProviderRecoveryOutage} outage
+   * @returns {Promise<RecoveryHold|null>}
    */
   async function resolveRecoveryHold(attempt, outage) {
     if (outage.leaf?.runner === 'agy') {
@@ -4014,7 +4067,9 @@ export function createScheduler(deps) {
             : 'slot_ambiguous';
       return result;
     }
-    review.input = await agyReviewInput(attempt, limit.request);
+    if (limit.request.mode === 'review') {
+      review.input = await agyReviewInput(attempt, limit.request);
+    }
     review.reason = !attempt.session_id
       ? 'prior_session_unavailable'
       : !review.input
@@ -5752,6 +5807,9 @@ export function createScheduler(deps) {
       quota = { state: 'unknown', reason: String(err) };
     }
     const id = agyLaunchModel(model);
+    if (id) {
+      rememberAgyBalanceModel(id);
+    }
     if (
       quota.state === 'unknown' &&
       (quota.reason === 'credentials_changed' ||
@@ -9190,7 +9248,9 @@ export function createScheduler(deps) {
       const agy_settings =
         target_runner === 'agy' ? activeSwitchSettingsOf('agy') : null;
       const cross_candidate_probe =
-        cross_runner &&
+        (cross_runner ||
+          (target_runner === 'agy' &&
+            classified.account !== AGY_HOLD_ACCOUNT)) &&
         usage_limit &&
         typeof saved.target_id === 'string' &&
         ((target_runner === 'codex' &&
@@ -16360,6 +16420,56 @@ export function createScheduler(deps) {
         notifyChanged(workspace);
       }
     }
+    if (
+      automatic &&
+      attempt.status === 'running' &&
+      attempt.leaf_limit_question?.ready &&
+      requested?.evidence?.kind === 'leaf_limit_recovered' &&
+      matchesHubBootstrap(requested, owner) &&
+      requested.session_id === attempt.session_id &&
+      requested.q === attempt.leaf_limit_question.q &&
+      requested.launch === attempt.leaf_limit_question.launch
+    ) {
+      if (!exit || !matchesHubBootstrap(exit, owner)) {
+        return;
+      }
+      const closed = await closeOwnedHubWindow(workspace, attempt);
+      if (closed.ok) {
+        deps.sessionMonitors?.stop(workspace, attempt_id);
+        await revertStamps(workspace, attempt_id, {
+          bead_id,
+          prior: attempt.workflow_mode_prior ?? null
+        });
+        removeGuardHook(workspace, attempt_id);
+        await releaseBeadClaim(bead_id, { workspace, attempt_id });
+        if (
+          deps.store.finishLeafLimitQuestion(
+            workspace,
+            attempt_id,
+            attempt.leaf_limit_question,
+            true
+          ).ok
+        ) {
+          notifyChanged(workspace);
+          await consumeProviderAutoResume(workspace);
+          await tick(workspace);
+        }
+      }
+      return;
+    }
+    if (
+      automatic &&
+      exit &&
+      attempt.status === 'running' &&
+      attempt.leaf_limit_question
+    ) {
+      deps.store.finishLeafLimitQuestion(
+        workspace,
+        attempt_id,
+        attempt.leaf_limit_question
+      );
+      attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    }
     if (automatic && attempt.status === 'running' && !exit && !requested) {
       await observeAutomaticResult(workspace, attempt, row);
     }
@@ -17320,6 +17430,354 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Read the live input immediately before closing. The projected execution
+   * log can lag a newly submitted human message.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  function liveLeafQuestionRaw(workspace, attempt) {
+    const dir = hubAttemptDirectory(workspace, attempt.attempt_id);
+    const turn = readHubRecord(dir, 'turn.json', attempt.attempt_id);
+    if (
+      !attempt.session_id ||
+      !turn ||
+      !Number.isSafeInteger(turn.offset) ||
+      turn.offset < 0 ||
+      (turn.session_id && turn.session_id !== attempt.session_id) ||
+      (attempt.runner !== 'claude' && attempt.runner !== 'codex')
+    ) {
+      return null;
+    }
+    const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
+    const sessions_root = sessionLaneSessionsRoot(attempt);
+    try {
+      const location = resolver(
+        {
+          provider: attempt.runner,
+          session_id: attempt.session_id,
+          host: os.hostname(),
+          index: 0
+        },
+        {
+          home_dir: deps.homeDir,
+          hostname: os.hostname(),
+          ...(sessions_root ? { sessions_root } : {})
+        }
+      );
+      if (location.locality !== 'local' || !location.file) {
+        return null;
+      }
+      const bytes = nodeFs.readFileSync(location.file);
+      if (bytes.length < turn.offset || bytes.at(-1) !== 10) {
+        return null;
+      }
+      const projection = createSessionRefTranscript(attempt.runner, {
+        command_starts: true,
+        task_notifications: true
+      });
+      return bytes
+        .subarray(turn.offset)
+        .toString('utf8')
+        .trimEnd()
+        .split(/\r?\n/)
+        .flatMap((line) => {
+          if (attempt.runner === 'claude') {
+            const event = JSON.parse(line);
+            if (
+              event?.type === 'queue-operation' &&
+              event.operation === 'enqueue' &&
+              !claudeTaskNotification(event)
+            ) {
+              return [{ type: 'user', message: { content: 'queued input' } }];
+            }
+          }
+          return projection.project(line);
+        });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {any[]} raw
+   * @param {Attempt} attempt
+   */
+  function leafQuestionEvidence(raw, attempt) {
+    if (!attempt.session_id) {
+      return null;
+    }
+    /** @type {Map<string, any[]>} */
+    const questions = new Map();
+    let start = 0;
+    let human_inputs = 0;
+    for (const [index, event] of raw.entries()) {
+      if (
+        event.isSidechain === true ||
+        event.isMeta === true ||
+        event.isCompactSummary === true
+      ) {
+        continue;
+      }
+      const content = event.message?.content;
+      if (
+        event.type === 'result' ||
+        event.type === 'turn.completed' ||
+        event.type === 'turn.failed'
+      ) {
+        start = index + 1;
+        questions.clear();
+      }
+      const results =
+        event.type === 'user' && Array.isArray(content)
+          ? content.filter(
+              (/** @type {any} */ item) => item?.type === 'tool_result'
+            )
+          : [];
+      for (const item of results) {
+        questions.delete(item.tool_use_id);
+      }
+      if (
+        (event.type === 'user' &&
+          isHumanInput(event, contentText(content), results)) ||
+        event.item?.type === 'user_message'
+      ) {
+        human_inputs += 1;
+        start = index + 1;
+        questions.clear();
+      }
+      if (event.type === 'assistant' && Array.isArray(content)) {
+        for (const item of content) {
+          if (
+            item.type === 'tool_use' &&
+            item.name === 'AskUserQuestion' &&
+            Array.isArray(item.input?.questions)
+          ) {
+            questions.set(item.id, item.input.questions);
+          }
+        }
+      }
+      if (event.item?.type === 'request_user_input') {
+        if (
+          event.type === 'item.started' &&
+          Array.isArray(event.item.input?.questions)
+        ) {
+          questions.set(event.item.id, event.item.input.questions);
+        } else if (event.type === 'item.completed') {
+          questions.delete(event.item.id);
+        }
+      }
+    }
+    if (questions.size !== 1) {
+      return null;
+    }
+    for (const question of [...questions.values()].flat()) {
+      const tag = default_work_recovery_policy.parseLeafLimitQuestionTag(
+        attempt.bead_id,
+        question?.question
+      );
+      if (tag) {
+        const outage = leafQuestionOutage(
+          raw.slice(start),
+          attempt.runner ?? '',
+          tag.launch
+        );
+        if (outage) {
+          return {
+            ...tag,
+            outage,
+            human_inputs,
+            session_id: attempt.session_id
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   */
+  async function observeLeafLimitQuestion(workspace, attempt, row) {
+    if (
+      !attempt.leaf_limit_question_ready ||
+      !default_work_recovery_policy.leafLimitQuestionPolicy() ||
+      !(attempt.runner === 'claude' || attempt.runner === 'codex')
+    ) {
+      return false;
+    }
+    const { attempt_id, bead_id } = attempt;
+    const saved = attempt.leaf_limit_question;
+    if (row?.agent_attention !== 'question' && !saved) {
+      return false;
+    }
+    const raw =
+      liveLeafQuestionRaw(workspace, attempt) ??
+      persistedSessionRaw(workspace, attempt_id, attempt);
+    if (!row || !raw) {
+      return saved !== null;
+    }
+    const question = leafQuestionEvidence(raw, attempt);
+    if (
+      !question ||
+      row.agent_attention !== 'question' ||
+      question.human_inputs > 1
+    ) {
+      // A running tool or an inconclusive pane marker alone is not evidence
+      // that the question was answered.
+      if (saved && (!question || question.human_inputs > 1)) {
+        deps.store.finishLeafLimitQuestion(workspace, attempt_id, saved);
+        notifyChanged(workspace);
+      }
+      return false;
+    }
+    const { q, launch, outage, session_id } = question;
+    if (
+      saved?.q === q &&
+      saved.launch === launch &&
+      saved.session_id === session_id
+    ) {
+      if (!saved.ready || !idleHubPane(workspace, attempt, row)) {
+        return true;
+      }
+      const latest = await deps.interactiveLauncher?.listPanesExtended(
+        SESSION_LANE_PANE_MARKER,
+        true
+      );
+      const current = deps.store.snapshot(workspace).attempts[attempt_id];
+      const pane =
+        latest?.ok && current
+          ? sessionLaneWindowRow(latest.rows, current)
+          : null;
+      const checked_raw = current && liveLeafQuestionRaw(workspace, current);
+      const checked = checked_raw && leafQuestionEvidence(checked_raw, current);
+      const dir = hubAttemptDirectory(workspace, attempt_id);
+      const owner = readHubRecord(dir, 'owner.json', attempt_id);
+      if (
+        current?.status === 'running' &&
+        current.hub_phase === 'live' &&
+        !current.control &&
+        !current.hub_close_intent &&
+        !current.withdrawn &&
+        current.leaf_limit_question?.ready?.account === saved.ready.account &&
+        checked &&
+        checked.q === q &&
+        checked.launch === launch &&
+        checked.session_id === session_id &&
+        checked.human_inputs === 1 &&
+        checked.human_inputs === question.human_inputs &&
+        pane?.agent_attention === 'question' &&
+        idleHubPane(workspace, current, pane) &&
+        Number.isFinite(owner?.bootstrap_started_at)
+      ) {
+        reserveHubStop(dir, {
+          ...owner,
+          evidence: { kind: 'leaf_limit_recovered' },
+          session_id,
+          q,
+          launch
+        });
+      }
+      return true;
+    }
+    if (saved) {
+      deps.store.finishLeafLimitQuestion(workspace, attempt_id, saved);
+    }
+    const hold = await resolveRecoveryHold(attempt, outage);
+    const stop_oid = attempt.repo
+      ? await branchTip(attempt.repo, bead_id)
+      : null;
+    let account = null;
+    if (hold?.target?.runner === 'agy' && hold.account) {
+      const slots = await (deps.listAgyReviewSlots ?? listAgyAccounts)().catch(
+        () => null
+      );
+      if (slots) {
+        account = matchingAgySlots(slots, hold.account)?.[0]?.name ?? null;
+      }
+    } else if (hold?.target?.runner === 'codex' && hold.account) {
+      [account] = await accountNamesFor('codex', [hold.account], '');
+    }
+    const latest = deps.store.snapshot(workspace).attempts[attempt_id];
+    const observed =
+      latest &&
+      (liveLeafQuestionRaw(workspace, latest) ??
+        persistedSessionRaw(workspace, attempt_id, latest));
+    const checked = observed && leafQuestionEvidence(observed, latest);
+    if (
+      latest?.status !== 'running' ||
+      latest.hub_phase !== 'live' ||
+      latest.leaf_limit_question ||
+      latest.control ||
+      latest.withdrawn ||
+      !checked ||
+      checked.q !== q ||
+      checked.launch !== launch ||
+      checked.session_id !== session_id ||
+      checked.human_inputs !== question.human_inputs
+    ) {
+      return true;
+    }
+    const reset =
+      account && outage.resets_at !== null
+        ? ` · 리셋 ${new Date(outage.resets_at).toISOString()}`
+        : '';
+    const text = account
+      ? `하위 한도 질문 · ${account}${reset}`
+      : '하위 한도 질문';
+    const patch = {
+      leaf_limit_question: { session_id, q, launch, text, at: now() },
+      ...(stop_oid === null ? {} : { stop_head_oid: stop_oid }),
+      result_unconfirmed_since: null,
+      result_unconfirmed_notified: false
+    };
+    const saved_question =
+      hold?.target &&
+      hold.account &&
+      (hold.agy_review || hold.target.runner === 'codex')
+        ? deps.store.holdProviderAttempt(workspace, {
+            attempt_id,
+            runner: hold.target.runner,
+            cross_runner: true,
+            patch: {
+              ...patch,
+              ...(hold.agy_review
+                ? {
+                    cause_detail: {
+                      ...latest.cause_detail,
+                      agy_review: hold.agy_review
+                    }
+                  }
+                : {})
+            },
+            target: {
+              kind: 'usage_limit',
+              account: hold.account,
+              model: hold.target.model,
+              detail: outage.detail,
+              last_error: outage.message,
+              resets_at: hold.outage.resets_at,
+              limit_kind: hold.target.limit_kind,
+              rearm_count: 0,
+              attempt_ids: [attempt_id]
+            }
+          })
+        : deps.store.updateAttempt(workspace, { attempt_id, patch });
+    if (saved_question.ok) {
+      deps.providerHealth?.sync(workspace);
+      notifyLifecycle('leafLimitQuestion', {
+        bead_id,
+        repo: latest.repo,
+        text
+      });
+      notifyChanged(workspace);
+    }
+    return true;
+  }
+
+  /**
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
@@ -17445,6 +17903,9 @@ export function createScheduler(deps) {
     }
     const a = current();
     if (!a) {
+      return;
+    }
+    if (await observeLeafLimitQuestion(workspace, a, row)) {
       return;
     }
     const grace = claudeContinuationIdle(workspace, a, row);
@@ -18946,9 +19407,12 @@ export function createScheduler(deps) {
     }
     if (
       !released ||
-      (['claude_continuation', 'result_line', 'provider_rejection'].includes(
-        request?.evidence?.kind
-      ) &&
+      ([
+        'claude_continuation',
+        'result_line',
+        'provider_rejection',
+        'leaf_limit_recovered'
+      ].includes(request?.evidence?.kind) &&
         !matchesHubBootstrap(released, owner))
     ) {
       const proc =
@@ -23864,6 +24328,7 @@ export function createScheduler(deps) {
     let command_args;
     let env;
     let wrapper;
+    let leaf_limit_question_ready = false;
     const turn_hook =
       automatic &&
       !input.stream_job &&
@@ -23897,6 +24362,19 @@ export function createScheduler(deps) {
           ? { wrapper: { executable: built.command, args: [] } }
           : {};
       env = { ...settings.env, ...built.env };
+      const question_policy =
+        default_work_recovery_policy.leafLimitQuestionPolicy();
+      if (
+        owned &&
+        !input.stream_job &&
+        !input.disposition &&
+        question_policy &&
+        work_recovery_policy.workRecoveryReady() &&
+        (runner_name === 'claude' || runner_name === 'codex')
+      ) {
+        env[question_policy.readiness_env] = question_policy.readiness_value;
+        leaf_limit_question_ready = true;
+      }
       system_prompt = built.system_prompt ?? '';
       task_prompt = built.task_prompt ?? '';
     } else {
@@ -23963,6 +24441,7 @@ export function createScheduler(deps) {
     // began and ended, since the dispatch gate refuses this window as the
     // same transient refusal.
     const gate_generation = input.agy_credential_generation;
+    const agy_slot_key = runner_name === 'agy' ? await agySlotAtLaunch() : null;
     const identity_ok =
       runner_name !== 'agy' ||
       (await (deps.agyModels || agyModelList()).confirmIdentity?.()) !== false;
@@ -24010,7 +24489,9 @@ export function createScheduler(deps) {
       started_at,
       pid: null,
       process_identity: null,
+      agy_slot_key,
       runner: runner_name,
+      leaf_limit_question_ready,
       model: model ?? null,
       effort: effort ?? null,
       speed: speed ?? 'default',
@@ -24077,7 +24558,7 @@ export function createScheduler(deps) {
                       task_prompt:
                         runner_name === 'claude'
                           ? task_prompt
-                          : `${system_prompt}\n\n${task_prompt}`
+                          : command_args.at(-1)
                     }
                   : {}),
                 sessions_root: sessionLaneSessionsRoot({
@@ -24749,6 +25230,7 @@ export function createScheduler(deps) {
     // sees this run or this run sees the change; a change that began and ended
     // since the gate shows as a moved generation.
     const gate_generation = input.agy_credential_generation;
+    const agy_slot_key = runner_name === 'agy' ? await agySlotAtLaunch() : null;
     const identity_ok =
       runner_name !== 'agy' ||
       (await (deps.agyModels || agyModelList()).confirmIdentity?.()) !== false;
@@ -24898,6 +25380,7 @@ export function createScheduler(deps) {
         pid: handle.pid,
         transport: 'headless',
         process_identity: handle.process_identity ?? null,
+        agy_slot_key,
         runner: runner_name,
         model: model ?? null,
         effort: effort ?? null,
@@ -25154,11 +25637,17 @@ export function createScheduler(deps) {
     handle.events.on('session_id', (session_id) => {
       const normalized_session_id =
         typeof session_id === 'string' ? session_id : null;
+      if (
+        runner_name === 'agy' &&
+        resume_session_id &&
+        normalized_session_id &&
+        normalized_session_id !== resume_session_id
+      ) {
+        log('agy opened a new conversation for attempt %s', attempt_id);
+      }
       deps.store.updateAttempt(workspace, {
         attempt_id,
-        patch: {
-          session_id: normalized_session_id
-        }
+        patch: { session_id: normalized_session_id }
       });
       if (deps.externalWait && normalized_session_id !== null) {
         for (const record of deps.externalWait.list(workspace)) {
@@ -26690,6 +27179,13 @@ export function createScheduler(deps) {
     if (
       prior?.cause_detail?.agy_review &&
       (!agy_review || agy_review.review.state !== 'reserved') &&
+      !(
+        continuation.provider_receipt_resume &&
+        q.auto_resume_pending.some(
+          (/** @type {{attempt_id: string}} */ entry) =>
+            entry.attempt_id === attempt_id
+        )
+      ) &&
       (continuation.job_retry_authorized !== true ||
         continuation.provider_auto_resume === true ||
         !!continuation.retry ||
@@ -27226,6 +27722,15 @@ export function createScheduler(deps) {
      * @param {any} resolved
      */
     const prompt = (_attempt_id, resolved) => {
+      const question = prior.leaf_limit_question;
+      const resume_line =
+        question?.ready && continuation.provider_receipt_resume
+          ? default_work_recovery_policy.leafLimitResumeLine(
+              bead_id,
+              question.q,
+              question.launch
+            )
+          : null;
       if (agy_review) {
         const review = agy_review.review;
         return [
@@ -27253,6 +27758,9 @@ export function createScheduler(deps) {
       const default_prompt = conversation_block
         ? `${conversation_block}\n\n${prerequisite_prompt}`
         : prerequisite_prompt;
+      if (resume_line) {
+        return `${resume_line}\n\n${default_prompt}`;
+      }
       if (failure_resume) {
         return `${failureResumePrompt(prior, failure_resume)}\n\n${default_prompt}`;
       }
@@ -27862,8 +28370,14 @@ export function createScheduler(deps) {
           resume_kind !== 'account_switch' &&
           pending.account_removed !== true;
         const options = {
-          continuation: /** @type {'auto'|'prior_attempt'} */ (
-            locked ? 'prior_attempt' : 'auto'
+          continuation: /** @type {'auto'|'prior_attempt'|'prior_session'} */ (
+            locked
+              ? 'prior_attempt'
+              : prior?.runner === 'agy' ||
+                  prior?.leaf_limit_question?.ready ||
+                  prior?.cause_detail?.agy_review
+                ? 'prior_session'
+                : 'auto'
           ),
           provider_auto_resume: true,
           provider_receipt_resume: true,

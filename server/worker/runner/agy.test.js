@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import { agyLauncherPath, agySpec, liftUsage, spawnAgy } from './agy.js';
@@ -396,3 +397,37 @@ describe('runner/agy stream', () => {
     expect(v.blocked).toBe(true);
   });
 });
+
+test.each([true, false])(
+  'classifies the recorded agy quota error (stderr=%s)',
+  (stderr) => {
+    const raw = readFileSync(
+      new URL('../__fixtures__/agy-quota-limit.stdout.jsonl', import.meta.url),
+      'utf8'
+    )
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const stderr_tail = stderr
+      ? readFileSync(
+          new URL(
+            '../__fixtures__/agy-quota-limit.stderr.txt',
+            import.meta.url
+          ),
+          'utf8'
+        )
+      : null;
+
+    const outage = agySpec().classifyProviderOutage?.({
+      raw,
+      stderr_tail,
+      finished_at: 1000
+    });
+
+    expect(outage).toMatchObject({
+      scope: 'account',
+      detail: 'usage_limit',
+      resets_at: 1000 + (107 * 3600 + 41 * 60 + 20) * 1000
+    });
+  }
+);

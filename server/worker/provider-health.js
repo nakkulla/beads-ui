@@ -1777,15 +1777,8 @@ export function createProviderHealth(deps) {
       }
       return !deps.probeAgyReview && registeredBalanceOccupancy('agy').busy;
     };
-    const alternate = workspaces.some(([workspace]) =>
-      deps.store
-        .agyReviewMembers(workspace, source)
-        .some((/** @type {string} */ id) => {
-          const review =
-            deps.store.snapshot(workspace).attempts[id]?.cause_detail
-              ?.agy_review;
-          return review?.input && review.session_id && !review.reason;
-        })
+    const alternate = workspaces.some(
+      ([workspace]) => deps.store.agyReviewMembers(workspace, source).length > 0
     );
     try {
       const outcome = await (
@@ -1815,15 +1808,6 @@ export function createProviderHealth(deps) {
           workspace,
           source
         )) {
-          const review =
-            deps.store.snapshot(workspace).attempts[attempt_id]?.cause_detail
-              ?.agy_review;
-          if (
-            partial &&
-            (!review?.input || !review.session_id || review.reason)
-          ) {
-            continue;
-          }
           const result = deps.store.settleAgyReviewMember(workspace, {
             attempt_id,
             source,

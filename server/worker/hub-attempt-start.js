@@ -17,6 +17,10 @@ import { createTailReader } from './runner/tail-reader.js';
 import { SESSION_LANE_FORBIDDEN_ENV } from './session-lane.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
+import {
+  hasTaggedLeafLimitQuestion,
+  leafLimitQuestionPolicy
+} from './work-recovery-policy.js';
 
 // session-hub starts this entry point in the pane after cleaning its login
 // environment. Only the private reservation supplies Worker-owned overrides.
@@ -220,9 +224,24 @@ try {
     /** @type {import('node:child_process').ChildProcess|undefined} */
     let child;
     let stop_foreground = () => {};
+    const adapter = adapterSpec(spec.runner);
+    const question_policy = leafLimitQuestionPolicy();
     const handle = runSession(
       {
-        ...adapterSpec(spec.runner),
+        ...adapter,
+        detectQuestion(raw) {
+          const reason = adapter.detectQuestion(raw);
+          if (
+            !reason ||
+            spec.stream_job ||
+            !question_policy ||
+            spec.env?.[question_policy.readiness_env] !==
+              question_policy.readiness_value
+          ) {
+            return reason;
+          }
+          return hasTaggedLeafLimitQuestion(raw, spec.bead_id) ? null : reason;
+        },
         buildArgv: () => spec
       },
       { id: spec.bead_id },

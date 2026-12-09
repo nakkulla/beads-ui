@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import {
   agyReviewRetryOutcome,
   classifyProviderOutage,
   classifyProviderRecoveryOutage,
-  hubProviderLimit
+  hubProviderLimit,
+  leafQuestionOutage
 } from './provider-outage.js';
 
 const AGY_ACCOUNT =
@@ -812,6 +814,41 @@ function usageLimitManifest(overrides = {}) {
 }
 
 describe('runner/provider-outage codex leaf limit evidence (UI-gggh)', () => {
+  test.each([
+    ['claude', 'ui-refs-implementation-review-2', true],
+    ['codex', 'ui-refs-implementation-review-2', true],
+    ['claude', 'different-launch', false],
+    ['codex', 'different-launch', false]
+  ])('matches a Codex bridge limit for %s at %s', (runner, launch, matches) => {
+    const output = bridgeEnvelope(usageLimitManifest());
+    const raw =
+      runner === 'codex'
+        ? [
+            {
+              type: 'item.completed',
+              item: {
+                type: 'command_execution',
+                id: 'wait',
+                aggregated_output: output
+              }
+            }
+          ]
+        : [toolResultEvent(output)];
+
+    const outage = leafQuestionOutage(raw, runner, launch);
+
+    expect(outage?.leaf ?? null).toEqual(
+      matches
+        ? {
+            runner: 'codex',
+            account_number: 2,
+            limit_kind: 'workspace_credits',
+            requested_model: 'gpt-6-astra'
+          }
+        : null
+    );
+  });
+
   test('reads a bridge usage_limit manifest as codex leaf evidence', () => {
     const raw = [
       rateLimitEvent({ status: 'allowed' }),
@@ -1104,3 +1141,110 @@ describe('runner/provider-outage reset extraction', () => {
     expect(result?.resets_at).toBe(Date.parse('2026-09-04T11:00:00Z'));
   });
 });
+
+test.each(['attachment', 'compacted'])(
+  'attributes the recorded agy task notification (%s)',
+  (fixture) => {
+    const raw = readFileSync(
+      new URL(
+        '../__fixtures__/claude-leaf-limit-' + fixture + '.jsonl',
+        import.meta.url
+      ),
+      'utf8'
+    )
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+
+    const outage = classifyProviderRecoveryOutage({ raw });
+
+    expect(outage?.leaf).toMatchObject({
+      runner: 'agy',
+      account_key:
+        '9a88bddc3086f55377d3eac77d1a8a2aeab59ec1426d064a013aca41a66ae057'
+    });
+  }
+);
+
+test('attributes an implementation limit with an account key', () => {
+  const [call, result] = agyReview({ mode: 'implement' });
+  const launch = call.message.content[0].input;
+  launch.prompt = launch.prompt.replace('--mode review', '--mode implement');
+
+  const outage = classifyProviderRecoveryOutage({ raw: [call, result] });
+
+  expect(outage?.leaf).toMatchObject({
+    runner: 'agy',
+    account_key: AGY_ACCOUNT,
+    request: { mode: 'implement' }
+  });
+});
+
+test('invalidates repeated limit deliveries when the same call later succeeds', () => {
+  const [call, limit] = agyReview();
+  const [, success] = agyReview({ error_code: null });
+
+  const outage = classifyProviderRecoveryOutage({
+    raw: [call, limit, limit, success]
+  });
+
+  expect(outage).toBeNull();
+});
+
+test.each(['json', 'repr', 'truncated', 'unpaired run'])(
+  'requires a complete status envelope paired with its run (%s)',
+  (shape) => {
+    const [call, live] = agyReview(
+      {},
+      {
+        launch_id: 'bead-impl-review-1',
+        run_id: 'run-1',
+        terminal: false,
+        live: true,
+        bridge_result: null
+      }
+    );
+    const [, result] = agyReview(
+      {},
+      {
+        launch_id: 'bead-impl-review-1',
+        run_id: shape === 'unpaired run' ? 'run-2' : 'run-1'
+      }
+    );
+    const item = result.message.content[0];
+    item.tool_use_id = 'status';
+    if (shape === 'repr') {
+      item.content = item.content.replaceAll('"', "'");
+    } else if (shape === 'truncated') {
+      item.content = 'EXITED ' + item.content.slice(0, -1);
+    }
+    const status = {
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            name: 'Bash',
+            id: 'status',
+            input: {
+              command: 'python3 /tools/outer_lifecycle.py status --run-id run-1'
+            }
+          }
+        ]
+      }
+    };
+
+    const outage = classifyProviderRecoveryOutage({
+      raw: [call, live, status, result]
+    });
+
+    if (shape === 'json') {
+      expect(outage?.leaf).toMatchObject({
+        runner: 'agy',
+        account_key: AGY_ACCOUNT
+      });
+    } else {
+      expect(outage).toBeNull();
+    }
+  }
+);

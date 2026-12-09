@@ -41,6 +41,9 @@
  * fills the runtime fields at dispatch time. Runtime fields default to null.
  *
  * @typedef {Object} Attempt
+ * @property {string|null} agy_slot_key
+ * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number} }|null} leaf_limit_question
+ * @property {boolean} leaf_limit_question_ready
  * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
  * @property {string} attempt_id - Stable id for this launch attempt.
  * @property {true} [attempt_failure_resume_pending] - Snapshot projection of a live failure resume reservation.
@@ -5396,6 +5399,12 @@ export function makeAttempt(fields) {
     speed: typeof fields.speed === 'string' ? fields.speed : null,
     claude_account:
       typeof fields.claude_account === 'string' ? fields.claude_account : null,
+    leaf_limit_question_ready: fields.leaf_limit_question_ready === true,
+    leaf_limit_question: isRecord(fields.leaf_limit_question)
+      ? fields.leaf_limit_question
+      : null,
+    agy_slot_key:
+      typeof fields.agy_slot_key === 'string' ? fields.agy_slot_key : null,
     codex_account:
       typeof fields.codex_account === 'string' ? fields.codex_account : null,
     account_sources:
@@ -8713,15 +8722,25 @@ export function createQueueStore(options = {}) {
    */
   function crossCandidateLimitKind(next, attempt_id, target) {
     const member = next.provider_hold_members[attempt_id];
+    const attempt = next.attempts[attempt_id];
     if (
       member?.cross_runner !== true ||
       member.runner !== 'codex' ||
       member.target_id !== target.target_id ||
-      !heldLimitLeaf(next, attempt_id)
+      !(heldLimitLeaf(next, attempt_id) || activeLeafLimitQuestion(attempt))
     ) {
       return null;
     }
     return member.limit_kind ?? target.limit_kind ?? 'account';
+  }
+
+  /** @param {Attempt|undefined} attempt */
+  function activeLeafLimitQuestion(attempt) {
+    return attempt?.status === 'running' &&
+      !attempt.withdrawn &&
+      typeof attempt.dismissed_at !== 'number'
+      ? attempt.leaf_limit_question
+      : null;
   }
 
   /**
@@ -13516,9 +13535,12 @@ export function createQueueStore(options = {}) {
           q.provider_hold_members[attempt_id].runner === 'agy' &&
           q.provider_hold_members[attempt_id].target_id ===
             source.target.target_id &&
-          q.provider_hold_members[attempt_id].cross_runner === true &&
-          q.attempts[attempt_id]?.cause_detail?.agy_review?.state === 'held' &&
-          heldLimitLeaf(q, attempt_id)
+          (q.attempts[attempt_id]?.runner === 'agy' ||
+            q.attempts[attempt_id]?.cause_detail?.agy_review?.state ===
+              'held') &&
+          (heldLimitLeaf(q, attempt_id) ||
+            (q.attempts[attempt_id]?.status === 'running' &&
+              q.attempts[attempt_id].leaf_limit_question !== null))
       );
     },
 
@@ -13534,21 +13556,22 @@ export function createQueueStore(options = {}) {
         const member = next.provider_hold_members[attempt_id];
         const review = attempt?.cause_detail?.agy_review;
         if (
-          !review ||
-          review.state !== 'held' ||
-          !member?.cross_runner ||
-          member.runner !== 'agy' ||
+          !attempt ||
+          (attempt.runner !== 'agy' && review?.state !== 'held') ||
+          member?.runner !== 'agy' ||
           source.runner !== 'agy' ||
           member.target_id !== source.target.target_id ||
           member.account !== source.target.account ||
-          review.model !== source.target.model ||
+          (review && review.model !== source.target.model) ||
           !isDeepStrictEqual(provider_holds.find(member.target_id), source)
         ) {
           return false;
         }
+        const question =
+          attempt.status === 'running' ? attempt.leaf_limit_question : null;
         if (
           account !== null &&
-          (!heldLimitLeaf(next, attempt_id) ||
+          ((!question && !heldLimitLeaf(next, attempt_id)) ||
             (account !== member.account &&
               provider_holds.findBy({
                 runner: 'agy',
@@ -13559,36 +13582,141 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        if (question) {
+          delete next.provider_hold_members[attempt_id];
+          next.attempts[attempt_id] = makeAttempt({
+            ...attempt,
+            leaf_limit_question:
+              account && !providerAutoResumeCapped(next.attempts, attempt)
+                ? {
+                    ...question,
+                    ready: { account, generation: source.generation }
+                  }
+                : question
+          });
+          return true;
+        }
         const refused =
           reason ??
-          review.reason ??
+          review?.reason ??
           (providerAutoResumeCapped(next.attempts, attempt)
             ? 'no_progress'
             : null);
         const reservation =
-          account && !refused && review.input && review.session_id
+          account && !refused && review?.input && review.session_id
             ? { account, launch_id: `agy-impl-review-retry-${randomUUID()}` }
             : null;
         delete next.provider_hold_members[attempt_id];
+        const parent_ready =
+          account !== null &&
+          !reason &&
+          !reservation &&
+          attempt.session_id &&
+          !providerAutoResumeCapped(next.attempts, attempt);
+        if (parent_ready) {
+          next.auto_resume_pending.push({
+            attempt_id,
+            generation: source.generation,
+            account: null,
+            kind: 'provider_outage'
+          });
+        }
         next.attempts[attempt_id] = makeAttempt({
           ...attempt,
-          status: reservation ? 'paused' : 'waiting',
-          cause: reservation ? attempt.cause : 'session_recovery_wait',
+          status: reservation || parent_ready ? 'paused' : 'waiting',
+          cause:
+            reservation || parent_ready
+              ? attempt.cause
+              : 'session_recovery_wait',
           cause_detail: {
             ...attempt.cause_detail,
-            ...(!reservation
+            ...(!reservation && !parent_ready
               ? { recovery: { reason: 'provider', disposition: 'wait' } }
               : {}),
-            agy_review: {
-              ...review,
-              state: reservation ? 'reserved' : 'unconfirmed',
-              reason: reservation
-                ? null
-                : (refused ?? 'review_input_unavailable'),
-              reservation
-            }
+            ...(review
+              ? {
+                  agy_review: {
+                    ...review,
+                    state: reservation ? 'reserved' : 'unconfirmed',
+                    reason: reservation
+                      ? null
+                      : (refused ?? 'review_input_unavailable'),
+                    reservation
+                  }
+                }
+              : {})
           }
         });
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} attempt_id
+     * @param {NonNullable<Attempt['leaf_limit_question']>} question
+     * @param {boolean} [recovery_close]
+     */
+    finishLeafLimitQuestion(
+      workspace,
+      attempt_id,
+      question,
+      recovery_close = false
+    ) {
+      return applyUnconditional(workspace, (next) => {
+        const attempt = next.attempts[attempt_id];
+        if (
+          !attempt ||
+          attempt.status !== 'running' ||
+          !isDeepStrictEqual(attempt.leaf_limit_question, question)
+        ) {
+          return false;
+        }
+        delete next.provider_hold_members[attempt_id];
+        if (
+          !recovery_close ||
+          attempt.hub_phase !== 'closed' ||
+          !question.ready
+        ) {
+          const cause_detail = { ...attempt.cause_detail };
+          delete cause_detail.agy_review;
+          next.attempts[attempt_id] = makeAttempt({
+            ...attempt,
+            cause_detail,
+            leaf_limit_question: null
+          });
+          return true;
+        }
+        const review = attempt.cause_detail?.agy_review;
+        const reservation =
+          review?.input && review.session_id
+            ? {
+                account: question.ready.account,
+                launch_id: `agy-impl-review-retry-${randomUUID()}`
+              }
+            : null;
+        next.attempts[attempt_id] = makeAttempt({
+          ...attempt,
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          finished_at: now(),
+          ...(review && reservation
+            ? {
+                cause_detail: {
+                  ...attempt.cause_detail,
+                  agy_review: { ...review, state: 'reserved', reservation }
+                }
+              }
+            : {})
+        });
+        if (!reservation) {
+          next.auto_resume_pending.push({
+            attempt_id,
+            generation: question.ready.generation,
+            account: null,
+            kind: 'provider_outage'
+          });
+        }
         return true;
       });
     },
@@ -13680,7 +13808,7 @@ export function createQueueStore(options = {}) {
       const generation = Math.max(1, provider_holds.generation());
       const cross_candidate = options.cross_candidate;
       const result = applyUnconditional(workspace, (next) => {
-        /** @type {Map<string, string>} */
+        /** @type {Map<string, { limit_kind: string, account: string }>} */
         const passing_members = new Map();
         if (cross_candidate) {
           const { source, passed } = cross_candidate;
@@ -13698,7 +13826,10 @@ export function createQueueStore(options = {}) {
           for (const { account, group } of passed) {
             if (switchDecision(next, 'codex', account) === 'switch') {
               for (const attempt_id of group.attempt_ids) {
-                passing_members.set(attempt_id, group.limit_kind);
+                passing_members.set(attempt_id, {
+                  limit_kind: group.limit_kind,
+                  account
+                });
               }
             }
           }
@@ -13719,7 +13850,7 @@ export function createQueueStore(options = {}) {
                   next,
                   attempt_id,
                   cross_candidate.source.target
-                ) !== passing_members.get(attempt_id)
+                ) !== passing_members.get(attempt_id)?.limit_kind
               : provider_holds.has(member.target_id)
           ) {
             continue;
@@ -13729,6 +13860,26 @@ export function createQueueStore(options = {}) {
           changed = true;
           const attempt = next.attempts[attempt_id];
           const review = attempt?.cause_detail?.agy_review;
+          if (attempt?.status === 'running' && attempt.leaf_limit_question) {
+            const question = activeLeafLimitQuestion(attempt);
+            const account =
+              passing_members.get(attempt_id)?.account ?? member.account;
+            if (
+              member.runner === 'codex' &&
+              question &&
+              account &&
+              !providerAutoResumeCapped(next.attempts, attempt)
+            ) {
+              next.attempts[attempt_id] = makeAttempt({
+                ...attempt,
+                leaf_limit_question: {
+                  ...question,
+                  ready: { account, generation }
+                }
+              });
+            }
+            continue;
+          }
           if (member.runner === 'agy' && member.cross_runner && review) {
             next.attempts[attempt_id] = makeAttempt({
               ...attempt,

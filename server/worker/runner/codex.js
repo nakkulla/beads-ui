@@ -26,9 +26,13 @@
  * @import { RunnerCatalogEntry } from '../runner-catalog.js'
  */
 import { builtinCatalog } from '../runner-catalog.js';
-import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
+import {
+  leafLimitQuestionPolicy,
+  workRecoveryReadinessEnv
+} from '../work-recovery-policy.js';
 import { classifyProviderOutage } from './codex-outage.js';
 import { applyPreamble, defaultTaskPrompt } from './preamble.js';
+import { classifyCodexProviderRecoveryOutage } from './provider-outage.js';
 import { prerequisiteBlockerDetail, runSession } from './session.js';
 
 /**
@@ -530,7 +534,19 @@ export function codexSpec(catalog_entry, options = {}) {
       // collapse into the one positional prompt. The pair still rides back out
       // unconcatenated: the recording path reads THIS build's fields instead of
       // re-splitting the positional string (UI-rxp3 §3).
-      args.push(`${system_prompt}\n\n${task_prompt}`);
+      const resume_prefix =
+        s.hub && s.resume_session_id
+          ? leafLimitQuestionPolicy()?.resume_prefix
+          : null;
+      const resume_line =
+        resume_prefix && task_prompt.startsWith(resume_prefix)
+          ? task_prompt.split('\n', 1)[0]
+          : null;
+      args.push(
+        resume_line
+          ? `${resume_line}\n\n${system_prompt}\n\n${task_prompt.slice(resume_line.length).trimStart()}`
+          : `${system_prompt}\n\n${task_prompt}`
+      );
       return {
         command: entry.command,
         args,
@@ -546,6 +562,7 @@ export function codexSpec(catalog_entry, options = {}) {
     extractSessionId,
     isShellCompletion,
     classifyProviderOutage,
+    classifyProviderRecoveryOutage: classifyCodexProviderRecoveryOutage,
     verdict
   };
 }

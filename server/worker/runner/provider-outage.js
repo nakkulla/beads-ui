@@ -8,6 +8,7 @@
  * structured 429 an account usage limit whatever the result wording says.
  */
 import { errorDetail } from '../error-detail.js';
+import { claudeTaskNotification } from './claude-task-notification.js';
 
 /** @type {RegExp} */
 export const LIMIT_RE =
@@ -87,7 +88,7 @@ const MONTHS = {
  */
 
 /**
- * @typedef {{ launch_id: string, model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null }} AgyReviewRequest
+ * @typedef {{ launch_id: string, mode: 'review'|'implement', model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null }} AgyReviewRequest
  * @typedef {{ runner: 'agy', launch_id: string|null, requested_model: string|null, account_key: string|null, limit_kind: string|null, request: AgyReviewRequest|null }} AgyReviewLimit
  * @typedef {ProviderOutage & { leaf?: CodexLeafLimit|AgyReviewLimit }} ProviderRecoveryOutage
  */
@@ -586,6 +587,14 @@ function parseBridgeEnvelope(text) {
 
 /** @param {any} event */
 function* agyResultEnvelopes(event) {
+  if (event?.type === 'attachment' && event.isSidechain !== true) {
+    const notification = claudeTaskNotification(event, true);
+    const envelope = parseBridgeEnvelope(notification?.result ?? null);
+    if (envelope && notification?.launch_id) {
+      yield { id: notification.launch_id, envelope };
+    }
+    return;
+  }
   if (event?.type !== 'user') {
     return;
   }
@@ -639,7 +648,7 @@ function terminalAgyReview(envelope) {
   return envelope?.terminal === true &&
     envelope.live === false &&
     manifest?.transport === 'agy_runner' &&
-    manifest.mode === 'review'
+    (manifest.mode === 'review' || manifest.mode === 'implement')
     ? manifest
     : null;
 }
@@ -677,10 +686,18 @@ function unquotePath(value) {
  * @param {any[]} raw
  */
 function agyReviewEvents(raw) {
-  /** @type {Map<string, {request: AgyReviewRequest|null, run_id?: string, terminal?: boolean}>} */
+  /** @type {Map<string, {request: AgyReviewRequest|null, run_id?: string}>} */
   const calls = new Map();
   /** @type {Map<string, AgyReviewRequest>} */
   const runs = new Map();
+  /** @type {Map<string, string>} */
+  const status_calls = new Map();
+  /** @type {Map<string, AgyReviewRequest>} */
+  const launches = new Map();
+  /** @type {Map<AgyReviewRequest, string>} */
+  const observed_runs = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const deliveries = new Map();
   /** @type {Map<string, { launch_id: string, head: string }>} */
   const checkout_calls = new Map();
   /** @type {Map<string, string>} */
@@ -710,6 +727,15 @@ function agyReviewEvents(raw) {
           typeof item.input.prompt !== 'string'
         ) {
           const command = item.name === 'Bash' ? item.input?.command : null;
+          const status =
+            typeof command === 'string'
+              ? /(?:^|[\s/])outer_lifecycle\.py["']? status --run-id ["']?([\w-]+)["']?(?:\s|$)/.exec(
+                  command
+                )
+              : null;
+          if (status) {
+            status_calls.set(item.id, status[1]);
+          }
           const checkout =
             typeof command === 'string' &&
             command.includes('review-worktree.py')
@@ -727,25 +753,27 @@ function agyReviewEvents(raw) {
         }
         const line = item.input.prompt.split('\n', 1)[0].trimEnd();
         const launch =
-          /^Launch: --launch-id ([A-Za-z0-9][\w.:-]*) --cwd ("\/[^"]+"|'\/[^']+'|\/\S+) --mode review --model ([A-Za-z0-9][\w.-]*)(?: (.*))?$/.exec(
+          /^Launch: --launch-id ([A-Za-z0-9][\w.:-]*) --cwd ("\/[^"]+"|'\/[^']+'|\/\S+) --mode (review|implement) --model ([A-Za-z0-9][\w.-]*)(?: (.*))?$/.exec(
             line
           );
         const run_id = /^Reconcile: --reconcile ([\w-]+)$/.exec(line)?.[1];
         if (launch) {
           const packet =
             /(?:^| )--packet-file ("\/[^"]+"|'\/[^']+'|\/\S+) --packet-sha256 ([a-f0-9]{64})(?: |$)/.exec(
-              launch[4] ?? ''
+              launch[5] ?? ''
             );
           const cwd = unquotePath(launch[2]);
-          const request = {
+          const request = /** @type {AgyReviewRequest} */ ({
             launch_id: launch[1],
             cwd,
-            model: launch[3],
+            mode: launch[3],
+            model: launch[4],
             packet_file: packet ? unquotePath(packet[1]) : null,
             packet_sha256: packet?.[2] ?? null,
             checkout_head:
               checkouts.get(JSON.stringify([launch[1], cwd])) ?? null
-          };
+          });
+          launches.set(request.launch_id, request);
           current = request;
           calls.set(item.id, { request });
         } else {
@@ -775,33 +803,64 @@ function agyReviewEvents(raw) {
     }
     for (const { id, envelope } of agyResultEnvelopes(event)) {
       const call = calls.get(id);
-      const requested = call?.request;
-      if (!call || !requested || call.terminal) {
+      const status_run = status_calls.get(id);
+      const requested =
+        call?.request ??
+        (status_run && envelope.run_id === status_run
+          ? (runs.get(status_run) ?? launches.get(envelope.launch_id))
+          : null);
+      if (!requested) {
         continue;
       }
       const outer_matches =
         (envelope.launch_id === undefined ||
           envelope.launch_id === requested.launch_id) &&
-        (!call.run_id || envelope.run_id === call.run_id);
+        (!call?.run_id || envelope.run_id === call.run_id) &&
+        (!status_run ||
+          (envelope.launch_id === requested.launch_id &&
+            (!observed_runs.has(requested) ||
+              observed_runs.get(requested) === status_run)));
       if (
         outer_matches &&
         envelope.launch_id === requested.launch_id &&
         typeof envelope.run_id === 'string'
       ) {
         runs.set(envelope.run_id, requested);
+        observed_runs.set(requested, envelope.run_id);
       }
       const manifest = terminalAgyReview(envelope);
-      if (!manifest) {
+      if (
+        !manifest ||
+        manifest.mode !== requested.mode ||
+        (status_run && !outer_matches)
+      ) {
         continue;
       }
-      call.terminal = true;
       const request =
         outer_matches &&
         manifest.launch_id === requested.launch_id &&
         manifest.requested_model === requested.model
           ? requested
           : null;
-      if (requested === current) {
+      if (!request && manifest.error_code !== 'usage_limit') {
+        continue;
+      }
+      const seen = deliveries.get(requested.launch_id) ?? new Set();
+      const signature = JSON.stringify([
+        Boolean(request),
+        manifest.launch_id,
+        manifest.mode,
+        manifest.requested_model,
+        manifest.error_code,
+        manifest.account_key,
+        manifest.limit_kind,
+        manifest.reset_time,
+        manifest.actual_model,
+        manifest.structured_output?.verdict
+      ]);
+      deliveries.set(requested.launch_id, seen);
+      if (!seen.has(signature)) {
+        seen.add(signature);
         results.push({ index, source: requested, request, manifest });
       }
     }
@@ -819,18 +878,26 @@ function currentAgyReviewLimit(raw, start, end) {
   const result = results
     .reverse()
     .find(
-      ({ index, source }) => index >= start && index < end && source === current
+      ({ index, source, request, manifest }) =>
+        index >= start &&
+        index < end &&
+        (source === current ||
+          (request &&
+            manifest.error_code !== 'usage_limit' &&
+            source.launch_id === current?.launch_id))
     );
   if (!result || result.manifest.error_code !== 'usage_limit') {
     return null;
   }
   const { index, request, manifest } = result;
+  const attributable =
+    manifest.mode === 'review' || /^[a-f0-9]{64}$/.test(manifest.account_key);
   return {
     index,
     outage: {
       detail: 'usage_limit',
       scope: /** @type {const} */ ('account'),
-      message: 'agy_runner review usage_limit',
+      message: `agy_runner ${manifest.mode} usage_limit`,
       resets_at: agyResetTime(manifest.reset_time),
       leaf: {
         runner: /** @type {const} */ ('agy'),
@@ -849,7 +916,7 @@ function currentAgyReviewLimit(raw, start, end) {
           typeof manifest.limit_kind === 'string' && manifest.limit_kind
             ? manifest.limit_kind
             : null,
-        request
+        request: attributable ? request : null
       }
     }
   };
@@ -887,7 +954,11 @@ export function agyReviewRetryOutcome(raw, launch_id, model) {
  * @returns {{ leaf: CodexLeafLimit, message: string }|null}
  */
 function bridgeLimitOf(item) {
-  const envelope = bridgeEnvelope(item);
+  return codexBridgeLimitOf(bridgeEnvelope(item));
+}
+
+/** @param {any} envelope */
+function codexBridgeLimitOf(envelope) {
   const manifest =
     envelope && typeof envelope === 'object' && !Array.isArray(envelope)
       ? envelope.bridge_result
@@ -910,7 +981,7 @@ function bridgeLimitOf(item) {
       : undefined;
   return {
     leaf: {
-      runner: 'codex',
+      runner: /** @type {const} */ ('codex'),
       account_number:
         Number.isInteger(manifest.account_number) && manifest.account_number > 0
           ? manifest.account_number
@@ -1030,6 +1101,130 @@ export function classifyProviderRecoveryOutage(ctx) {
       agy?.index === index ? agy.outage : standaloneProviderLimit(raw[index]);
     if (found) {
       return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Project Codex command results onto the common bridge evidence reader.
+ *
+ * @param {any[]} raw
+ */
+function codexBridgeEvents(raw) {
+  /** @type {Map<string, string>} */
+  const runs = new Map();
+  /** @type {Set<string>} */
+  const launches = new Set();
+  return raw.flatMap((event) => {
+    const item = event?.item;
+    if (
+      item?.type !== 'command_execution' ||
+      event.type !== 'item.completed' ||
+      typeof item.aggregated_output !== 'string'
+    ) {
+      return [event];
+    }
+    const command = typeof item.command === 'string' ? item.command : '';
+    const envelope = parseBridgeEnvelope(item.aggregated_output);
+    const manifest = envelope?.bridge_result;
+    const start =
+      /(?:^|[\s/])outer_lifecycle\.py["']? start --request-file\s+/.test(
+        command
+      );
+    const status =
+      /(?:^|[\s/])outer_lifecycle\.py["']? (?:status|wait) --run-id ["']?([\w-]+)["']?(?:\s|$)/.exec(
+        command
+      );
+    if (
+      start &&
+      envelope?.outer_transport === 'agy_runner_outer' &&
+      typeof envelope.run_id === 'string' &&
+      typeof envelope.launch_id === 'string'
+    ) {
+      runs.set(envelope.run_id, envelope.launch_id);
+    }
+    const paired =
+      terminalAgyReview(envelope) &&
+      (start || status?.[1] === envelope?.run_id) &&
+      envelope?.outer_transport === 'agy_runner_outer' &&
+      typeof manifest?.launch_id === 'string' &&
+      typeof manifest.requested_model === 'string' &&
+      runs.get(envelope.run_id) === manifest.launch_id &&
+      manifest.launch_id === envelope.launch_id &&
+      /^[\w.:-]+$/.test(manifest.launch_id) &&
+      /^[\w.-]+$/.test(manifest.requested_model);
+    const id = paired ? `agy-run:${envelope.run_id}` : item.id;
+    const output = {
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: id,
+            content: item.aggregated_output
+          }
+        ]
+      }
+    };
+    if (!paired || launches.has(id)) {
+      return [output];
+    }
+    launches.add(id);
+    return [
+      {
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              id,
+              name: 'Agent',
+              input: {
+                subagent_type: 'agy-runner',
+                prompt: `Launch: --launch-id ${manifest.launch_id} --cwd /bridge --mode ${manifest.mode} --model ${manifest.requested_model}`
+              }
+            }
+          ]
+        }
+      },
+      output
+    ];
+  });
+}
+
+/** @param {{raw: any[]}} ctx */
+export function classifyCodexProviderRecoveryOutage({ raw }) {
+  return classifyProviderRecoveryOutage({
+    raw: codexBridgeEvents(raw).filter(
+      (event) => event?.type !== 'rate_limit_event'
+    )
+  });
+}
+
+/**
+ * @param {any[]} raw
+ * @param {string} runner
+ * @param {string} launch
+ */
+export function leafQuestionOutage(raw, runner, launch) {
+  const events = runner === 'codex' ? codexBridgeEvents(raw) : raw;
+  const agy = currentAgyReviewLimit(events, 0, events.length);
+  if (agy?.outage.leaf.launch_id === launch) {
+    return agy.outage;
+  }
+  for (let index = events.length - 1; index >= 0; index--) {
+    for (const { envelope } of agyResultEnvelopes(events[index])) {
+      const limit =
+        envelope.launch_id === launch && codexBridgeLimitOf(envelope);
+      if (limit) {
+        return {
+          ...limit,
+          detail: 'usage_limit',
+          scope: /** @type {const} */ ('account'),
+          resets_at: null
+        };
+      }
     }
   }
   return null;

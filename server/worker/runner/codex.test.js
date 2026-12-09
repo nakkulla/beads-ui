@@ -1086,3 +1086,40 @@ describe('runner/codex attempt facts delivery (spec D1)', () => {
     expect(built.system_prompt).not.toContain('## 시도 사실');
   });
 });
+
+test('classifies an agy implementation result from a paired Codex command', () => {
+  const raw = [
+    {
+      type: 'item.completed',
+      item: {
+        type: 'command_execution',
+        id: 'call-1',
+        command:
+          'python3 /tools/outer_lifecycle.py start --request-file /tmp/req.json',
+        aggregated_output: JSON.stringify({
+          outer_transport: 'agy_runner_outer',
+          run_id: 'run-1',
+          launch_id: 'leaf-1',
+          terminal: true,
+          live: false,
+          bridge_result: {
+            transport: 'agy_runner',
+            mode: 'implement',
+            launch_id: 'leaf-1',
+            requested_model: 'gemini-4-neon-high',
+            error_code: 'usage_limit',
+            account_key: 'b'.repeat(64)
+          }
+        })
+      }
+    }
+  ];
+
+  const result = codexSpec().classifyProviderRecoveryOutage?.({ raw });
+
+  expect(result?.leaf).toMatchObject({
+    runner: 'agy',
+    launch_id: 'leaf-1',
+    account_key: 'b'.repeat(64)
+  });
+});

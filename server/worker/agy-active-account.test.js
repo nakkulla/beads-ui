@@ -1,10 +1,14 @@
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { createDepartureStore } from '../active-login-return-store.js';
+import { createClaudeActiveReturn } from '../claude-active-return.js';
+import { createCodexActiveReturn } from '../codex-active-return.js';
 import {
   agyBalanceWindows,
   agySlotDigest,
   createAgyActiveAccount
 } from './agy-active-account.js';
+import { agySlotKey } from './agy-model-list.js';
+import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 
 test('does not compare Gemini usage to a Claude model', () => {
   const buckets = [
@@ -133,7 +137,7 @@ function setup() {
     accounts: slots.slice(1).map((s) => s.account),
     preempt_5h_pct: 80,
     preempt_weekly_pct: 80,
-    candidate_order: 'listed'
+    candidate_order: /** @type {const} */ ('listed')
   };
   const departures = createDepartureStore({ filePath: null });
   const switchTo = vi.fn(async (/** @type {string} */ name) => {
@@ -156,6 +160,7 @@ function setup() {
     settings: () => settings,
     departures,
     list: async () => list,
+    usage: () => observedUsage(slots[0], slots[0].usage[0]),
     change: async (/** @type {any} */ action) => action(),
     switchTo,
     supports: (/** @type {any} */ s) => s.name !== 'starter',
@@ -165,6 +170,107 @@ function setup() {
   const policy = createAgyActiveAccount(/** @type {any} */ (deps));
   return { policy, settings, slots, departures, switchTo, deps, list };
 }
+
+/**
+ * @param {ReturnType<typeof slot>} active
+ * @param {ReturnType<typeof slot>['usage'][number]} bucket
+ */
+function observedUsage(active, bucket) {
+  return {
+    identity: agySlotKey(active),
+    quota: /** @type {const} */ ({ state: 'ok' }),
+    read_at: Date.parse('2026-12-02T00:00:00Z'),
+    groups: [{ name: bucket.group, buckets: [bucket] }]
+  };
+}
+/** @param {boolean} busy */
+async function setupAgyActiveAccountModule(busy) {
+  const h = setup();
+  const model = 'gemini-4-neon-high';
+  const target = h.slots[2];
+  h.settings.accounts = [target.account];
+
+  vi.resetModules();
+  onTestFinished(() => {
+    vi.doUnmock('../active-login-return-store.js');
+    vi.doUnmock('../limit-policy-settings.js');
+    vi.doUnmock('../routes/agy-usage.js');
+    vi.doUnmock('./agy-model-list.js');
+    vi.doUnmock('./balance-runtime.js');
+    vi.resetModules();
+  });
+  vi.doMock('../active-login-return-store.js', async (importOriginal) => ({
+    ...(await importOriginal()),
+    activeLoginReturnStore: () => h.departures
+  }));
+  vi.doMock('../limit-policy-settings.js', async (importOriginal) => ({
+    ...(await importOriginal()),
+    activeSwitchSettingsOf: h.deps.settings
+  }));
+  vi.doMock('../routes/agy-usage.js', async (importOriginal) => ({
+    ...(await importOriginal()),
+    agyActivityBusy: async () => false,
+    listAgyAccounts: h.deps.list,
+    runAgyCredentialChange: h.deps.change,
+    runAgySwitch: h.switchTo
+  }));
+  vi.doMock('./agy-model-list.js', async (importOriginal) => ({
+    ...(await importOriginal()),
+    agyCredentialChangeActive: () => false,
+    agyModelList: () => ({
+      supports: h.deps.supports,
+      isActive: (/** @type {{name: string}} */ account) =>
+        account.name === h.list.active,
+      observedAt: () => target.usage_at,
+      confirmIdentity: async () => true,
+      refresh: async () => true,
+      names: () => [model],
+      quota: async () => ({ state: 'ok' }),
+      usage: () =>
+        h.list.active === target.name
+          ? observedUsage(target, target.usage[0])
+          : observedUsage(h.slots[0], {
+              ...h.slots[0].usage[0],
+              remaining_fraction: 0.1
+            })
+    })
+  }));
+  vi.doMock('./balance-runtime.js', async (importOriginal) => ({
+    ...(await importOriginal()),
+    registeredBalanceOccupancy: () => ({ busy })
+  }));
+
+  const {
+    registerAgySwitchNotifier,
+    rememberAgyBalanceModel,
+    checkAgyActiveAccount
+  } = await import('./agy-active-account.js');
+  const notify = vi.fn();
+  registerAgySwitchNotifier(notify);
+  rememberAgyBalanceModel(model);
+  return { checkAgyActiveAccount, notify, switchTo: h.switchTo, list: h.list };
+}
+
+test('notifies the registered listener when an idle agy account crosses its threshold', async () => {
+  const h = await setupAgyActiveAccountModule(false);
+
+  await h.checkAgyActiveAccount();
+
+  expect(h.list.active).toBe('limited');
+  expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+    '🔁 agy 활성 계정 자동 전환 — main@example.test → limited@example.test\n새로 시작하는 agy 실행부터 적용'
+  );
+});
+
+test('defers an agy account switch and its notice while a run is active', async () => {
+  const h = await setupAgyActiveAccountModule(true);
+
+  await h.checkAgyActiveAccount();
+
+  expect(h.switchTo).not.toHaveBeenCalled();
+  expect(h.notify).not.toHaveBeenCalled();
+});
+
 describe('agy active account policy', () => {
   test('ranks model-eligible accounts by reported weekly usage', async () => {
     const h = setup();
@@ -371,3 +477,126 @@ describe('agy active account policy', () => {
     expect(h.departures.get('agy')).toBeNull();
   });
 });
+
+test.each([
+  ['5h', false, 'switched'],
+  ['5h', true, 'deferred'],
+  ['model', false, 'none'],
+  ['other account', false, 'none']
+])(
+  'checks idle agy thresholds for %s with busy=%s',
+  async (window, busy, expected) => {
+    const h = setup();
+    if (window === 'other account') {
+      h.slots[0].usage[0].remaining_fraction = 0;
+    }
+    const observation = observedUsage(
+      window === 'other account' ? h.slots[2] : h.slots[0],
+      {
+        ...h.slots[0].usage[0],
+        group: window === 'model' ? 'Claude and GPT Models' : 'Gemini Models',
+        remaining_fraction: 0.1
+      }
+    );
+    const notify = vi.fn();
+    const policy = createAgyActiveAccount(
+      /** @type {any} */ ({ ...h.deps, usage: () => observation, notify })
+    );
+
+    const result = await policy.tick('neon', () => busy);
+
+    expect(result).toBe(expected);
+    expect(notify.mock.calls.map(([message]) => message)).toEqual(
+      expected === 'switched'
+        ? [
+            '🔁 agy 활성 계정 자동 전환 — main@example.test → limited@example.test\n새로 시작하는 agy 실행부터 적용'
+          ]
+        : []
+    );
+  }
+);
+
+test.each([
+  ['claude', 'model', false, false],
+  ['codex', 'model', false, true],
+  ['agy', 'model', false, false],
+  ['claude', '5h', true, false],
+  ['codex', '5h', true, true],
+  ['agy', '5h', true, true],
+  ['claude', '5h', false, true],
+  ['codex', '5h', false, true],
+  ['agy', '5h', false, true]
+])(
+  'judges %s windows and a candidate in use (%s, %s)',
+  async (runner, window, candidate_in_use, move) => {
+    const h = setup();
+    const from = h.slots[0].account;
+    const to = h.slots[2].account;
+    h.settings.accounts = [to];
+    h.slots[0].usage[0].remaining_fraction = 0;
+    if (window === 'model') {
+      h.slots[0].usage[0].group = 'Claude and GPT Models';
+    }
+    const accounts = [
+      {
+        key: from,
+        number: 1,
+        active: true,
+        status: 'ok',
+        windows: [
+          { key: window === 'model' ? 'Opus' : '5h', pct: 100, resetsAt: null }
+        ]
+      },
+      {
+        key: to,
+        number: 2,
+        active: false,
+        status: 'ok',
+        sessionLoginOwn: false,
+        windows: [{ key: '5h', pct: 0, resetsAt: null }]
+      }
+    ];
+    const list = { ok: true, accounts, active_key: from };
+    const switchAccount = vi.fn(async () => ({ ok: true }));
+    const deps = {
+      listAccounts: async () => list,
+      listAccountsFresh: async () => list,
+      settingsOf: () => h.settings,
+      departures: h.departures,
+      listWorkspaces: () => [{ key: '/workspace', name: 'workspace' }],
+      queueSnapshot: () => ({
+        attempts: candidate_in_use
+          ? { a1: { status: 'running', runner: 'claude', claude_account: to } }
+          : {}
+      }),
+      acquireLock: () => true,
+      releaseLock: () => {},
+      isLocked: () => false,
+      now: h.deps.now,
+      notify: vi.fn(),
+      setInterval: () => ({}),
+      clearInterval: () => {},
+      switchAccount
+    };
+    const pass =
+      runner === 'claude'
+        ? createClaudeActiveReturn(deps)
+        : createCodexActiveReturn({
+            ...deps,
+            activeAccountOf: () => null,
+            selectCandidate: selectCodexSwitchCandidate
+          });
+
+    if (runner === 'agy') {
+      await h.policy.tick('neon', () => false);
+    } else {
+      await pass.observe(list);
+    }
+
+    expect(
+      runner === 'agy'
+        ? h.switchTo.mock.calls.length
+        : switchAccount.mock.calls.length
+    ).toBe(move ? 1 : 0);
+  }
+);
