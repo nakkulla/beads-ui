@@ -115,8 +115,9 @@ function state(root_dir, name) {
 /**
  * @param {any[]} workspaces
  * @param {(type: string, payload: any) => Promise<any>} [transport]
+ * @param {import('../worker/placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
  */
-function setup(workspaces, transport) {
+function setup(workspaces, transport, subscribePlacementRefresh) {
   document.body.innerHTML = '<div id="m"></div>';
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const pipelineStore = {
@@ -133,6 +134,7 @@ function setup(workspaces, transport) {
   const view = createMonitorView(mount, {
     gotoIssue: vi.fn(),
     transport: send,
+    subscribePlacementRefresh,
     router: { gotoView: vi.fn() },
     pipelineStore: /** @type {any} */ (pipelineStore),
     getWorkspacePath: () => WS_A,
@@ -142,7 +144,7 @@ function setup(workspaces, transport) {
   });
   active_views.push(view);
   view.load();
-  return { mount, send };
+  return { mount, send, view };
 }
 
 /**
@@ -1122,8 +1124,14 @@ describe('monitor placement rejudge (UI-hf8v §3.5)', () => {
     await flush();
 
     expect(send.mock.calls).toEqual([
-      ['worker-placement-rejudge', { root_dir: WS_A }],
-      ['worker-placement-rejudge', { root_dir: WS_B }]
+      [
+        'worker-placement-rejudge',
+        { root_dir: WS_A, request_id: expect.any(String) }
+      ],
+      [
+        'worker-placement-rejudge',
+        { root_dir: WS_B, request_id: expect.any(String) }
+      ]
     ]);
   });
 
@@ -1134,19 +1142,157 @@ describe('monitor placement rejudge (UI-hf8v §3.5)', () => {
         if (payload.root_dir === WS_B) {
           throw { code: 'placement_unavailable', message: 'not running' };
         }
-        return { cleared: 1 };
+        return {
+          request_id: payload.request_id,
+          root_dir: WS_A,
+          cleared: 1,
+          total: 0,
+          reason: 'empty'
+        };
       }
     );
 
     click(mount, '.mon-plan__rejudge');
-    await vi.waitFor(() => {
-      expect(toastText()).toContain('jev');
+    await flush();
+
+    expect(toastText()).toContain('요청 실패 repo-b');
+  });
+
+  test.each(['append', 'replan'])(
+    'locks %s until both repositories settle',
+    async (mode) => {
+      const subscribe = vi.fn(() => vi.fn());
+      /** @type {(() => void)|undefined} */
+      let accept_second;
+      const second_receipt = new Promise((resolve) => {
+        accept_second = () => resolve(undefined);
+      });
+      const repos = [repo('A', 'repo-a', WS_A), repo('B', 'repo-b', WS_B)];
+      const { mount, send } = setup(
+        repos,
+        async (type, payload) => {
+          if (type !== 'worker-placement-rejudge') {
+            return null;
+          }
+          if (payload.root_dir === WS_B) {
+            await second_receipt;
+          }
+          return {
+            ...payload,
+            cleared: 0,
+            total: payload.root_dir === WS_A ? 1 : 2
+          };
+        },
+        subscribe
+      );
+      click(mount, mode === 'append' ? '.mon-plan__open' : '.mon-plan__replan');
+      send.mockClear();
+      const button = () =>
+        /** @type {HTMLButtonElement} */ (
+          mount.querySelector('.mon-plan__rejudge')
+        );
+
+      click(mount, '.mon-plan__rejudge');
+      expect(text(button())).toBe('판정 요청 중…');
+      click(mount, '.mon-plan__rejudge');
+      await flush();
+      const requests = send.mock.calls.map(([, payload]) => payload);
+      expect(requests).toHaveLength(2);
+      const [deliver] =
+        /** @type {Parameters<import('../worker/placement-refresh.js').PlacementRefreshSubscribe>} */ (
+          /** @type {unknown} */ (subscribe.mock.calls[0])
+        );
+      deliver({ ...requests[0], total: 1, done: 1, failed: 1, changed: 0 });
+      expect(text(button())).toBe('판정 요청 중…');
+      accept_second?.();
+      await flush();
+      expect(text(button())).toBe('판정 중 1/3');
+      expect(button().disabled).toBe(true);
+      deliver({ ...requests[1], total: 2, done: 2, failed: 0, changed: 0 });
+
+      expect(button().disabled).toBe(false);
+      expect(text(button())).toBe('판정 새로고침');
+      expect(toastText()).toContain('판정 실패 1건');
+    }
+  );
+
+  test('keeps the accepted repository pending after another rejects', async () => {
+    const subscribe = vi.fn(() => vi.fn());
+    const { mount, send } = setup(
+      [repo('A', 'repo-a', WS_A), repo('B', 'repo-b', WS_B)],
+      async (_type, payload) => {
+        if (payload.root_dir === WS_A) {
+          throw new Error('unavailable');
+        }
+        return { ...payload, cleared: 0, total: 1 };
+      },
+      subscribe
+    );
+
+    click(mount, '.mon-plan__rejudge');
+    await flush();
+    expect(text(mount.querySelector('.mon-plan__rejudge'))).toBe('판정 중 0/1');
+    const [deliver] =
+      /** @type {Parameters<import('../worker/placement-refresh.js').PlacementRefreshSubscribe>} */ (
+        /** @type {unknown} */ (subscribe.mock.calls[0])
+      );
+    deliver({
+      ...send.mock.calls[1][1],
+      total: 1,
+      done: 1,
+      failed: 1,
+      changed: 0
     });
 
-    expect(toastText()).toBe(
-      '1개 레포 jev 판정을 다시 요청했습니다 · 실패 repo-b'
-    );
+    expect(toastText()).toContain('판정 실패 1건 · 요청 실패 repo-a');
   });
+
+  test.each(['empty', 'disconnect', 'leave'])(
+    'clears refresh state after %s',
+    async (action) => {
+      const subscribe = vi.fn(() => vi.fn());
+      const { mount, send, view } = setup(
+        [repo('A', 'repo-a', WS_A)],
+        async (_type, payload) => ({
+          ...payload,
+          cleared: 0,
+          ...(action === 'empty' ? { total: 0, reason: 'empty' } : { total: 1 })
+        }),
+        subscribe
+      );
+
+      click(mount, '.mon-plan__rejudge');
+      await flush();
+      const [deliver, disconnect] =
+        /** @type {Parameters<import('../worker/placement-refresh.js').PlacementRefreshSubscribe>} */ (
+          /** @type {unknown} */ (subscribe.mock.calls[0])
+        );
+      if (action === 'disconnect') {
+        disconnect();
+      } else if (action === 'leave') {
+        view.pause();
+        view.load();
+        deliver({
+          ...send.mock.calls[0][1],
+          total: 1,
+          done: 1,
+          failed: 0,
+          changed: 0
+        });
+      }
+
+      expect(text(mount.querySelector('.mon-plan__rejudge'))).toBe(
+        '판정 새로고침'
+      );
+      expect(toastText()).toBe(
+        action === 'empty'
+          ? '다시 판정할 항목 없음'
+          : action === 'disconnect'
+            ? '판정 결과를 확인할 수 없습니다'
+            : ''
+      );
+    }
+  );
 });
 
 test('includes a waiting-only repository when opening replan', () => {

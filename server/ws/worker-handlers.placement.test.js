@@ -65,8 +65,9 @@ function issueRow(id) {
  * Seed this workspace's snapshot with `ids` as `id_index` rows.
  *
  * @param {string[]} ids
+ * @param {string[]} [roots]
  */
-function seedSnapshot(ids) {
+function seedSnapshot(ids, roots = [WS]) {
   const all = ids.map(issueRow);
   const snapshot = {
     generation: 1,
@@ -90,7 +91,9 @@ function seedSnapshot(ids) {
       })
     )
   );
-  requestWorkspaceSnapshot(WS, 'test');
+  for (const root_dir of roots) {
+    requestWorkspaceSnapshot(root_dir, 'test');
+  }
 }
 
 /**
@@ -415,8 +418,10 @@ describe('worker-placement-rejudge', () => {
   });
 
   test('replies how many cached answers it dropped', async () => {
-    const { service } = installService();
-    vi.spyOn(service, 'rejudge').mockResolvedValue({ cleared: 3 });
+    installService([['UI-1', 'UI-2']]);
+    seedSnapshot(['UI-1', 'UI-2']);
+    mockCandidates([candidateRow('UI-1')]);
+    decorateQueue(WS, queueWith(['UI-2']));
     const socket = /** @type {any} */ ({ send: vi.fn() });
     setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
 
@@ -428,8 +433,71 @@ describe('worker-placement-rejudge', () => {
 
     const reply = JSON.parse(socket.send.mock.calls[0][0]);
     expect(reply.ok).toBe(true);
-    expect(reply.payload).toEqual({ cleared: 3 });
-    expect(service.rejudge).toHaveBeenCalledWith(WS);
+    expect(reply.payload).toMatchObject({ cleared: 1, total: 2 });
+  });
+
+  test('delivers completion separately to each requesting connection', async () => {
+    const { service, fetch } = installService();
+    /** @type {Array<(response: any) => void>} */
+    const pending = [];
+    fetch.mockImplementation(
+      () => new Promise((resolve) => pending.push(resolve))
+    );
+    const roots = [WS, WS + '-other'];
+    seedSnapshot(['A'], roots);
+    mockCandidates([candidateRow('A')]);
+    const sockets = roots.map((root_dir) => {
+      const socket = /** @type {any} */ ({
+        send: vi.fn(),
+        readyState: 1
+      });
+      setConnWorkspace(socket, { root_dir, db_path: '/tmp/db' });
+      decorateQueue(root_dir, queueWith([]));
+      return socket;
+    });
+
+    for (const [index, socket] of sockets.entries()) {
+      await handleWorkerPlacementRejudge(socket, {
+        id: 'refresh-' + index,
+        type: 'worker-placement-rejudge',
+        payload: { request_id: 'progress-' + index }
+      });
+    }
+    const frames = () =>
+      sockets.map((socket) =>
+        socket.send.mock.calls.map((/** @type {[string]} */ [frame]) =>
+          JSON.parse(frame)
+        )
+      );
+    expect(
+      frames().map((messages) =>
+        messages.map((/** @type {any} */ message) => message.type)
+      )
+    ).toEqual([['worker-placement-rejudge'], ['worker-placement-rejudge']]);
+    expect(frames().map(([receipt]) => receipt.payload.total)).toEqual([1, 1]);
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    pending[0]({ ok: false, status: 500 });
+    await vi.waitFor(() => expect(sockets[0].send).toHaveBeenCalledTimes(2));
+    expect(sockets[1].send).toHaveBeenCalledTimes(1);
+    pending[1]({ ok: false, status: 500 });
+    await service.idle();
+
+    expect(frames().map((messages) => messages[1])).toEqual(
+      roots.map((root_dir, index) =>
+        expect.objectContaining({
+          type: 'worker-placement-refresh-progress',
+          id: expect.not.stringMatching(/^refresh-/),
+          payload: {
+            root_dir,
+            request_id: 'progress-' + index,
+            total: 1,
+            done: 1,
+            failed: 1,
+            changed: 0
+          }
+        })
+      )
+    );
   });
 });
 

@@ -24,6 +24,7 @@ import {
   formatClockLocal,
   formatTimestampLocal
 } from '../../utils/relative-time.js';
+import { createPlacementRefresh } from '../worker/placement-refresh.js';
 import {
   PLACEMENT_LABELS,
   candidatePlacementStatus,
@@ -51,6 +52,7 @@ import {
 /**
  * @typedef {Object} MonitorPlacementPanelOptions
  * @property {((type: string, payload?: unknown) => Promise<any>)|undefined} transport
+ * @property {import('../worker/placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
  * @property {() => MonitorPlacementRepo[]} repos - The visible repositories the
  * pipeline carries.
  * @property {(root_dir: string) => any} queueOf - That repository's latest
@@ -115,6 +117,7 @@ export function foldedStateCounts(status, rows) {
  */
 export function createMonitorPlacementPanel(options) {
   const { transport, requestRender } = options;
+  const refresh = createPlacementRefresh(options);
   let open = false;
   /** @type {'append'|'replan'} */
   let mode = 'append';
@@ -138,7 +141,6 @@ export function createMonitorPlacementPanel(options) {
   const results = new Map();
   /** @type {{ at: number, total: number }|null} */
   let applying = null;
-  let rejudging = false;
   /**
    * Bumped on every close: an apply that outlives its panel must not write
    * results or clear checks into a panel reopened after it started.
@@ -388,41 +390,11 @@ export function createMonitorPlacementPanel(options) {
     requestRender();
   }
 
-  async function rejudgeAll() {
-    if (!transport || rejudging) {
-      return;
-    }
+  function rejudgeAll() {
     const targets = materialRepos().filter(
       (repo) => !open || isTarget(repo.root_dir)
     );
-    if (targets.length === 0) {
-      return;
-    }
-    rejudging = true;
-    requestRender();
-    let requested = 0;
-    /** @type {string[]} */
-    const failed = [];
-    for (const repo of targets) {
-      try {
-        await transport('worker-placement-rejudge', {
-          ...(open && mode === 'replan' ? { mode } : {}),
-          root_dir: repo.root_dir
-        });
-        requested += 1;
-      } catch {
-        failed.push(repo.name);
-      }
-    }
-    rejudging = false;
-    options.showToast(
-      `${requested}개 레포 jev 판정을 다시 요청했습니다${
-        failed.length > 0 ? ` · 실패 ${failed.join(', ')}` : ''
-      }`,
-      failed.length > 0 ? 'warning' : 'info',
-      failed.length > 0 ? 4000 : 2000
-    );
-    requestRender();
+    refresh.start(targets, open ? mode : 'append');
   }
 
   /**
@@ -606,6 +578,7 @@ export function createMonitorPlacementPanel(options) {
   }
 
   return {
+    resetRefresh: refresh.reset,
     /** @returns {boolean} */
     isOpen() {
       return open;
@@ -619,7 +592,8 @@ export function createMonitorPlacementPanel(options) {
      */
     headerControls() {
       const material = materialRepos();
-      if (material.length === 0) {
+      const refresh_button = refresh.button();
+      if (material.length === 0 && !refresh_button.locked) {
         return '';
       }
       const shown = material.filter(
@@ -662,10 +636,11 @@ export function createMonitorPlacementPanel(options) {
         <button
           type="button"
           class="op-btn mon-plan__rejudge"
-          ?disabled=${rejudging}
+          ?disabled=${refresh_button.locked}
+          aria-live="polite"
           title="대상 저장소의 쌍별 판정과 기반 판정을 다시 받습니다"
         >
-          ${PLACEMENT_LABELS.refresh}
+          ${refresh_button.label}
         </button>
       </span>`;
     },
@@ -853,7 +828,7 @@ export function createMonitorPlacementPanel(options) {
       );
       if (rejudge) {
         if (!rejudge.disabled) {
-          void rejudgeAll();
+          rejudgeAll();
         }
         return true;
       }

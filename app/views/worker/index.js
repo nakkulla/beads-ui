@@ -533,7 +533,7 @@ const WORKER_CLIENT_IDS = [
  * Create the Worker console view.
  *
  * @param {HTMLElement} mount_element - Element to render into.
- * @param {{ transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
+ * @param {{ subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
  * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, destroy: () => void }}
  */
 export function createWorkerView(mount_element, options = {}) {
@@ -900,6 +900,7 @@ export function createWorkerView(mount_element, options = {}) {
    */
   const placement_preview = createPlacementPreview({
     transport,
+    subscribePlacementRefresh: options.subscribePlacementRefresh,
     getQueue: () => currentQueue(),
     rootDir: () => rootDir(),
     candidates: () => current_lanes.runnable,
@@ -907,6 +908,7 @@ export function createWorkerView(mount_element, options = {}) {
     adopt: (queue, root_dir) => adopt({ queue }, root_dir || undefined),
     showToast
   });
+  let placement_workspace = rootDir();
 
   /** @type {string|null} Currently open attempt (for the tile ring). */
   let selected_attempt = null;
@@ -3246,6 +3248,11 @@ export function createWorkerView(mount_element, options = {}) {
       // load()가 최신 상태를 그린다.
       return;
     }
+    const workspace = rootDir();
+    if (workspace !== placement_workspace) {
+      placement_workspace = workspace;
+      placement_preview.resetRefresh();
+    }
     const m = laneModel();
     card_history.sync(
       m.running.find(
@@ -4687,6 +4694,7 @@ export function createWorkerView(mount_element, options = {}) {
      * 다시 그리며 타이머는 그때 한 번만 붙는다.
      */
     pause() {
+      placement_preview.resetRefresh();
       setMergeLiveViewActive(mount_element, false);
       card_history.close();
       open_failure_detail = null;
@@ -4696,6 +4704,7 @@ export function createWorkerView(mount_element, options = {}) {
     },
     refreshSessionDefaults,
     destroy() {
+      placement_preview.resetRefresh();
       card_history.close();
       stopGraceTimer();
       stopFinishTimer();

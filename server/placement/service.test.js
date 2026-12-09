@@ -864,6 +864,265 @@ function foundationReply(confidence) {
   };
 }
 
+function controlledJudgments() {
+  /** @type {Array<(response: any) => void>} */
+  const pending = [];
+  const fetch = vi.fn(() => new Promise((resolve) => pending.push(resolve)));
+  return { ...serviceWith({ fetch }), pending };
+}
+
+describe('refresh progress', () => {
+  test('counts a pair and both foundations, including a failed attempt once', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A'), B: row('B') });
+    service.project(WS, input(['A', 'B'], [], rows), OBSERVE);
+    const progress = vi.fn();
+
+    const receipt = await service.preview(WS, 'append', true, progress);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[0]({ ok: true, status: 200, json: async () => validAnswer() });
+    await vi.advanceTimersByTimeAsync(0);
+    pending[1](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    pending[2]({ ok: false, status: 500 });
+    await service.idle();
+
+    expect(receipt).toEqual({ cleared: 0, total: 3 });
+    expect(progress.mock.calls.map(([result]) => result)).toEqual([
+      { total: 3, done: 1, failed: 0, changed: 0 },
+      { total: 3, done: 2, failed: 0, changed: 0 },
+      { total: 3, done: 3, failed: 1, changed: 0 }
+    ]);
+  });
+
+  test('ends both overlapping requests only on the current generation', async () => {
+    const { service, pending } = controlledJudgments();
+    service.project(WS, input(['A'], [], rowMap({ A: row('A') })), OBSERVE);
+    const first = vi.fn();
+    const second = vi.fn();
+
+    await service.preview(WS, 'append', true, first);
+    await vi.advanceTimersByTimeAsync(0);
+    await service.preview(WS, 'append', true, second);
+    pending[0](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    pending[1](foundationReply(0.95));
+    await service.idle();
+
+    const complete = [{ total: 1, done: 1, failed: 0, changed: 0 }];
+    expect(first.mock.calls).toEqual([complete]);
+    expect(second.mock.calls).toEqual([complete]);
+  });
+
+  test('counts targets moved out of append once', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A'), B: row('B') });
+    service.project(WS, input(['A'], ['B'], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+    const progress = vi.fn();
+
+    await service.preview(WS, 'append', true, progress);
+    service.project(WS, input([], ['A', 'B'], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[0]({ ok: true, status: 200, json: async () => validAnswer() });
+    await vi.advanceTimersByTimeAsync(0);
+    pending[1](foundationReply(0.95));
+    await service.idle();
+
+    expect(progress.mock.lastCall?.[0]).toEqual({
+      total: 2,
+      done: 2,
+      failed: 0,
+      changed: 2
+    });
+  });
+
+  test('retries a snapshot pair that remains eligible after a candidate moves to waiting', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A'), B: row('B') });
+    service.project(WS, input(['A'], ['B'], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+    const moved = input([], ['A', 'B'], rows);
+    const progress = vi.fn();
+    const pair_reply = {
+      ok: true,
+      status: 200,
+      json: async () => validAnswer()
+    };
+
+    const receipt = await service.preview(WS, 'replan', true, progress);
+    service.project(WS, moved, OBSERVE);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[0](pair_reply);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[1](foundationReply(0.95));
+    pending[2](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    pending[3]?.(pair_reply);
+    await service.idle();
+    const wire = service.project(WS, moved, OBSERVE);
+
+    expect(receipt.total).toBe(3);
+    expect(progress.mock.lastCall?.[0]).toEqual({
+      total: 3,
+      done: 3,
+      failed: 0,
+      changed: 0
+    });
+    expect(wire.placement_waiting_status?.B).toMatchObject({ state: 'ready' });
+    expect(wire.placement_progress).toEqual({ total: 1, done: 1 });
+  });
+
+  test('retries an append foundation that remains eligible in replan', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A') });
+    service.project(WS, input(['A'], [], rows), OBSERVE);
+    await service.preview(WS, 'append');
+    await vi.advanceTimersByTimeAsync(0);
+    const progress = vi.fn();
+
+    await service.preview(WS, 'replan', true, progress);
+    service.project(WS, input([], ['A'], rows), OBSERVE);
+    pending[0](foundationReply(0.95));
+    await vi.advanceTimersByTimeAsync(0);
+    pending[1]?.(foundationReply(0.95));
+    await service.idle();
+
+    expect(progress.mock.calls).toEqual([
+      [{ total: 1, done: 1, failed: 0, changed: 0 }]
+    ]);
+  });
+
+  test('counts each target removed from replan once despite late results', async () => {
+    const { service, pending } = controlledJudgments();
+    const rows = rowMap({ A: row('A'), B: row('B') });
+    service.project(WS, input(['A'], ['B'], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+    const progress = vi.fn();
+
+    const receipt = await service.preview(WS, 'replan', true, progress);
+    service.project(WS, input(['A'], [], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(0);
+    pending[0]({ ok: true, status: 200, json: async () => validAnswer() });
+    await vi.advanceTimersByTimeAsync(0);
+    for (const resolve of pending.slice(1)) {
+      resolve(foundationReply(0.95));
+    }
+    await service.idle();
+
+    expect(receipt.total).toBe(3);
+    expect(progress.mock.calls).toEqual([
+      [{ total: 3, done: 1, failed: 0, changed: 1 }],
+      [{ total: 3, done: 2, failed: 0, changed: 2 }],
+      [{ total: 3, done: 3, failed: 0, changed: 2 }]
+    ]);
+  });
+
+  test.each([true, false])(
+    'reports an empty refresh with observed input %s',
+    async (observed) => {
+      const { service } = serviceWith();
+      if (observed) {
+        service.project(WS, input([], [], rowMap({})), OBSERVE);
+      }
+
+      const receipt = await service.preview(WS, 'append', true, vi.fn());
+
+      expect(receipt).toEqual({
+        cleared: 0,
+        total: 0,
+        reason: observed ? 'empty' : 'no_input'
+      });
+    }
+  );
+
+  test('reports a missing key in the receipt', async () => {
+    const { service, fetch } = serviceWith({
+      keys: createJevKeySource({
+        env: {},
+        resolveDotfilesRoot: async () => null
+      })
+    });
+    service.project(WS, input(['A'], [], rowMap({ A: row('A') })), OBSERVE);
+
+    const receipt = await service.preview(WS, 'append', true, vi.fn());
+
+    expect(receipt).toEqual({ cleared: 0, total: 0, reason: 'key_missing' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('keeps cached judgments visible when a refresh cannot start without a key', async () => {
+    const env = { TYPESAFE_API_KEY: KEY };
+    const keys = createJevKeySource({
+      env,
+      resolveDotfilesRoot: async () => null
+    });
+    const { service, fetch } = serviceWith({ keys });
+    const rows = rowMap({ A: row('A'), B: row('B'), C: row('C') });
+    service.project(WS, input(['A'], ['B'], rows), OBSERVE);
+    await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+    await service.idle();
+    const current = input(['A'], ['B', 'C'], rows);
+    const before = service.project(WS, current, OBSERVE);
+    env.TYPESAFE_API_KEY = '';
+    keys.invalidate();
+    const filled = vi.fn(() => service.project(WS, current, OBSERVE));
+    const off = service.onFilled(filled);
+    const progress = vi.fn();
+
+    const receipt = await service.preview(WS, 'append', true, progress);
+    off();
+    const announced = filled.mock.results.at(-1)?.value;
+
+    expect(receipt).toEqual({ cleared: 0, total: 0, reason: 'key_missing' });
+    expect(before.placement_relations['A|B']).toMatchObject({
+      source: 'jev',
+      judged_at: expect.any(Number)
+    });
+    expect(announced?.placement_relations['A|B']).toEqual(
+      before.placement_relations['A|B']
+    );
+    expect(announced?.placement_status.A).toMatchObject({
+      state: 'unavailable',
+      reason: 'key_missing'
+    });
+    expect(announced?.placement_progress).toEqual({
+      total: 2,
+      done: 2
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(progress).not.toHaveBeenCalled();
+  });
+
+  test('recomputes targets after the key lookup when the input changes', async () => {
+    /** @type {(() => void)|undefined} */
+    let supply_key;
+    const lookup = new Promise((resolve) => {
+      supply_key = () => resolve({ code: 0, stdout: KEY });
+    });
+    const keys = createJevKeySource({
+      env: {},
+      resolveDotfilesRoot: async () => '/dotfiles',
+      runSecretsGet: async () =>
+        /** @type {{ code: number, stdout: string }} */ (await lookup)
+    });
+    const { service, fetch } = serviceWith({ keys });
+    service.project(WS, input(['A'], [], rowMap({ A: row('A') })), OBSERVE);
+    const progress = vi.fn();
+
+    const pending = service.preview(WS, 'append', true, progress);
+    service.project(WS, input([], [], rowMap({})), OBSERVE);
+    supply_key?.();
+    const receipt = await pending;
+
+    expect(receipt).toEqual({ cleared: 0, total: 0, reason: 'empty' });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(progress).not.toHaveBeenCalled();
+  });
+});
+
 test('asks about one issue and invalidates its cached answer when its description changes', async () => {
   const fetch = vi.fn().mockResolvedValue(foundationReply(0.95));
   const { service } = serviceWith({ fetch });

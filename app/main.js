@@ -1752,6 +1752,7 @@ export function bootstrap(root_element) {
       'get-session-defaults',
       'set-session-defaults',
       'set-worker-url-common',
+      'worker-placement-rejudge',
       // 데크의 ⏰ 예약은 서버의 거부 사유(지난 시각 등)를 토스트로 보인다.
       'automation-schedule-set',
       'automation-schedule-cancel'
@@ -1770,6 +1771,23 @@ export function bootstrap(root_element) {
         }
         return [];
       }
+    };
+
+    /** @type {import('./views/worker/placement-refresh.js').PlacementRefreshSubscribe} */
+    const subscribePlacementRefresh = (onProgress, onDisconnect) => {
+      const off_progress = client.on(
+        'worker-placement-refresh-progress',
+        onProgress
+      );
+      const off_connection = client.onConnection((state) => {
+        if (state === 'closed' || state === 'reconnecting') {
+          onDisconnect();
+        }
+      });
+      return () => {
+        off_progress();
+        off_connection();
+      };
     };
 
     createTopNav(
@@ -1930,6 +1948,7 @@ export function bootstrap(root_element) {
     const worker_view = createWorkerView(worker_root, {
       beadDetailStore: bead_detail_store,
       transport,
+      subscribePlacementRefresh,
       issueStores: sub_issue_stores,
       queueStore: worker_queue_store,
       sessionLogStore: session_log_store,
@@ -1965,6 +1984,7 @@ export function bootstrap(root_element) {
       closeRepoSettings: () => settings_dialog.close(),
       repoSettingsRoot: () => settings_dialog.repoRoot(),
       transport,
+      subscribePlacementRefresh,
       pipelineStore: monitor_pipeline_store,
       execPresetStore: exec_preset_store,
       modelVisibilityStore: model_visibility_store,

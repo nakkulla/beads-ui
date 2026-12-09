@@ -434,6 +434,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
  * @property {{ gotoView: (view: 'worker'|'monitor'|'compare'|'adr') => void }} [router] -
  * 레포 배지·섹션 `Worker ↗` 클릭이 Worker 탭으로 넘어가는 경로.
  * @property {(type: string, payload?: unknown) => Promise<any>} [transport]
+ * @property {import('../worker/placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
  * @property {() => string|undefined} [getWorkspacePath]
  * @property {(doc: import('../stepper.js').StepperDoc, root_dir?: string) => void} [openDoc] -
  * 후보 카드 stepper 셀이 여는 md 뷰어. 카드의 `root_dir`를 함께 넘겨 그 레포의
@@ -921,6 +922,7 @@ export function createMonitorView(mount_element, options) {
    */
   const placement_panel = createMonitorPlacementPanel({
     transport,
+    subscribePlacementRefresh: options.subscribePlacementRefresh,
     repos: () => {
       const workspaces =
         pipelineStore && pipelineStore.get ? pipelineStore.get() : null;
@@ -4309,6 +4311,7 @@ export function createMonitorView(mount_element, options) {
       open_failure_detail = null;
     },
     pause() {
+      placement_panel.resetRefresh();
       setMergeLiveViewActive(mount_element, false);
       card_history.close();
       open_failure_detail = null;
@@ -4324,6 +4327,7 @@ export function createMonitorView(mount_element, options) {
       openRepoOpsDrawer(root_dir);
     },
     clear() {
+      placement_panel.resetRefresh();
       card_history.close();
       stopTick();
       lane_drag.detach();
