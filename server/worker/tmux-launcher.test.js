@@ -1,9 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { __resetConversationSettingsForTest } from '../conversation-settings.js';
@@ -126,6 +135,197 @@ describe('hub pane liveness', () => {
 
     expect(results).toEqual(['unknown', 'unknown']);
     expect(runSessionHub).not.toHaveBeenCalled();
+  });
+});
+
+describe('conditional Herdr window transport', () => {
+  /**
+   * Exercise the same client when the process sandbox prohibits Unix binds.
+   *
+   * @param {string} socket_path
+   * @param {(socket: Pick<net.Socket, 'end'>, request: any) => void} reply
+   */
+  function fakeConnection(socket_path, reply) {
+    const connection = vi
+      .spyOn(net, 'createConnection')
+      .mockImplementation((options) => {
+        expect(options).toBe(socket_path);
+        const socket = new net.Socket();
+        vi.spyOn(socket, 'write').mockImplementation((chunk) => {
+          const wire = String(chunk);
+          expect(wire.endsWith('\n')).toBe(true);
+          const peer = {
+            end: /** @type {net.Socket['end']} */ (
+              (/** @type {string|undefined} */ data) => {
+                if (data !== undefined) {
+                  socket.emit('data', data);
+                }
+                socket.destroy();
+                return socket;
+              }
+            )
+          };
+          queueMicrotask(() => reply(peer, JSON.parse(wire)));
+          return true;
+        });
+        queueMicrotask(() => socket.emit('connect'));
+        return socket;
+      });
+    onTestFinished(() => {
+      connection.mockRestore();
+    });
+  }
+
+  /**
+   * @param {(socket: Pick<net.Socket, 'end'>, request: any) => void} [reply]
+   */
+  async function windowSocket(reply) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-hw-'));
+    const socket_path = path.join(dir, 'test.sock');
+    vi.stubEnv('HERDR_SOCKET_PATH', socket_path);
+    /** @type {net.Server|undefined} */
+    let server;
+    onTestFinished(async () => {
+      if (server?.listening) {
+        await new Promise((resolve) => server?.close(resolve));
+      }
+      await removeTempDir(dir);
+    });
+    if (reply) {
+      server = net.createServer((socket) => {
+        socket.setEncoding('utf8');
+        let buffer = '';
+        socket.on('data', (chunk) => {
+          buffer += chunk;
+          const first_line = buffer.indexOf('\n');
+          if (first_line !== -1) {
+            reply(socket, JSON.parse(buffer.slice(0, first_line)));
+          }
+        });
+      });
+      const listener = server;
+      try {
+        await new Promise((resolve, reject) => {
+          listener.once('error', reject);
+          listener.listen(socket_path, () => resolve(undefined));
+        });
+      } catch (err) {
+        if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EPERM') {
+          throw err;
+        }
+        fakeConnection(socket_path, reply);
+      }
+    }
+    return createTmuxLauncher();
+  }
+
+  test('sends exactly one JSON request per conditional operation', async () => {
+    /** @type {any[]} */
+    const requests = [];
+    const launcher = await windowSocket((socket, request) => {
+      requests.push(request);
+      socket.end(
+        JSON.stringify({ id: request.id, result: { code: 'applied' } }) +
+          '\n{}\n'
+      );
+    });
+
+    const caps = await launcher.herdrWindowCapabilities();
+    const read = await launcher.herdrWindowRead('wX:pC1');
+    const close = await launcher.herdrWindowClosePane('wX:pC1', 'read-ticket');
+
+    expect([caps, read, close]).toEqual(
+      Array(3).fill({ ok: true, result: { code: 'applied' } })
+    );
+    expect(requests).toEqual([
+      {
+        id: expect.any(String),
+        method: 'fork.window.capabilities',
+        params: {}
+      },
+      {
+        id: expect.any(String),
+        method: 'fork.window.read',
+        params: { pane_id: 'wX:pC1', action: 'close_pane' }
+      },
+      {
+        id: expect.any(String),
+        method: 'fork.window.close_pane',
+        params: { pane_id: 'wX:pC1', ticket: 'read-ticket' }
+      }
+    ]);
+    expect(new Set(requests.map((request) => request.id)).size).toBe(3);
+  });
+
+  test('reports an absent socket before sending the request', async () => {
+    const launcher = await windowSocket();
+
+    const result = await launcher.herdrWindowCapabilities();
+
+    expect(result).toEqual({ ok: false, error: 'no_server', lost: false });
+  });
+
+  test('reports a lost reply after the server receives a close request', async () => {
+    const launcher = await windowSocket((socket) => socket.end());
+
+    const result = await launcher.herdrWindowClosePane('wX:pC1', 'read-ticket');
+
+    expect(result).toEqual({ ok: false, error: 'closed', lost: true });
+  });
+
+  test.each([
+    ['unreadable JSON', () => 'not-json'],
+    ['wrong ID', () => '{"id":"wrong","result":{}}'],
+    [
+      'error envelope',
+      (/** @type {string} */ id) =>
+        JSON.stringify({ id, error: { code: 'invalid' } })
+    ],
+    ['missing result', (/** @type {string} */ id) => JSON.stringify({ id })]
+  ])('reports an invalid response for %s', async (_case, line) => {
+    const launcher = await windowSocket((socket, request) => {
+      socket.end(line(request.id) + '\n');
+    });
+
+    const result = await launcher.herdrWindowCapabilities();
+
+    expect(result).toEqual({
+      ok: false,
+      error: 'invalid_response',
+      lost: false
+    });
+  });
+
+  test('lists terminal processes and omits zombies', () => {
+    const runPs = vi
+      .fn()
+      .mockReturnValueOnce(' ttys009\n')
+      .mockReturnValueOnce('22548 22548 Ss\n 22549 22548 Z+\n 22550 22550 S\n');
+    const launcher = createTmuxLauncher({ runPs });
+
+    const result = launcher.terminalProcesses(22548);
+
+    expect(runPs.mock.calls).toEqual([
+      [['-o', 'tty=', '-p', '22548']],
+      [['-t', 'ttys009', '-o', 'pid=,pgid=,stat=']]
+    ]);
+    expect(result).toEqual({
+      ok: true,
+      processes: [
+        { pid: 22548, pgid: 22548, stat: 'Ss' },
+        { pid: 22550, pgid: 22550, stat: 'S' }
+      ]
+    });
+  });
+
+  test('reports an unavailable terminal', () => {
+    const runPs = vi.fn(() => ' ??\n');
+    const launcher = createTmuxLauncher({ runPs });
+
+    const result = launcher.terminalProcesses(22548);
+
+    expect(runPs).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ ok: false, reason: 'tty_unavailable' });
   });
 });
 

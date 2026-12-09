@@ -11,6 +11,7 @@ import {
   failureCodeWords,
   failureSummaryWords,
   isFailureCodeOnly,
+  priorWindowDelayLines,
   providerWaitResumeSentence,
   recoveryWords,
   reportedFailureSummary,
@@ -178,6 +179,30 @@ test.each(['prior_window_active', 'session_launch_failed:prior_window_active'])(
     expect(failureSummaryWords(code)).toContain('이전 실행 창');
   }
 );
+
+test.each([
+  ['shell_busy', '작업이나 입력', '작업 중이면 마친 뒤'],
+  ['state_changed', '상태가 바뀌었습니다', '작업 중이면 마친 뒤'],
+  ['query_failed', '조회하지 못했습니다', 'Herdr 연결'],
+  ['unsupported', '지원하지', '직접 확인'],
+  ['confirmation_required', '닫기 확인', '직접 확인'],
+  ['marker_mismatch', '실행 표지', '직접 확인'],
+  ['identity_missing', 'released.json.pane_group', '직접 확인'],
+  ['original_alive', '프로세스 그룹', '창을 닫아'],
+  ['close_unconfirmed', '사라졌는지', '다음 점검'],
+  ['unknown', '상태를 확인하지 못했습니다', '직접 확인']
+])('explains a delayed window with cause %s', (cause, reason, action) => {
+  const lines = priorWindowDelayLines({
+    cause,
+    pane_id: 'wX:pC1',
+    window_name: '이전 창',
+    missing: ['released.json.pane_group']
+  });
+
+  expect(lines[0]).toContain(reason);
+  expect(lines[1]).toBe('이전 창');
+  expect(lines[2]).toContain(action);
+});
 
 test('gives the default sentence for a cause no dictionary knows', () => {
   expect(failureCauseSentence('quickfix_landing_failed:mystery_token')).toBe(

@@ -9440,6 +9440,76 @@ describe('worker/queue-store skip-reason recording', () => {
     expect(reloaded.admission['UI-1'].blockers).toEqual(blockers);
   });
 
+  test('normalizes window evidence and applies a changed cause', () => {
+    const store = createQueueStore();
+    const input = { bead_id: 'UI-1', reason: 'prior_window_active' };
+    const window = {
+      cause: 'identity_missing',
+      pane_id: 'wX:pC1',
+      window_name: 11,
+      missing: ['released.json', 42]
+    };
+    store.recordAdmission(WS, { ...input, window });
+
+    const same = store.recordAdmission(WS, { ...input, window });
+    const reloaded = createQueueStore().load(WS);
+    const updated = store.recordAdmission(WS, {
+      ...input,
+      window: { cause: 'shell_busy', pane_id: 'wX:pC1' }
+    });
+
+    expect(same.ok).toBe(false);
+    expect(reloaded.admission['UI-1'].window).toEqual({
+      cause: 'identity_missing',
+      pane_id: 'wX:pC1',
+      missing: ['released.json']
+    });
+    expect(updated.queue.admission['UI-1'].window?.cause).toBe('shell_busy');
+  });
+
+  test('reloads only valid automatic window recovery fields', () => {
+    const store = createQueueStore();
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: /** @type {any} */ ({
+        attempt_id: 'prior',
+        bead_id: 'UI-1',
+        status: 'waiting',
+        transport: 'hub',
+        hub_phase: 'closing',
+        hub_close_hold: {
+          reason: 'identity_missing',
+          pane_id: 3,
+          window_name: 'UI-1',
+          missing: ['exit.json', false],
+          at: 100
+        },
+        hub_close_sent_at: '120',
+        hub_release_first_seen_at: 50,
+        prior_window_refused_at: 0,
+        prior_window_delayed_at: 300000,
+        prior_window_notified_at: 300001
+      })
+    });
+
+    const prior = createQueueStore().load(WS).attempts.prior;
+
+    expect(prior).toMatchObject({
+      hub_close_hold: {
+        reason: 'identity_missing',
+        window_name: 'UI-1',
+        missing: ['exit.json'],
+        at: 100
+      },
+      hub_release_first_seen_at: 50,
+      prior_window_refused_at: 0,
+      prior_window_delayed_at: 300000,
+      prior_window_notified_at: 300001
+    });
+    expect(prior.hub_close_hold?.pane_id).toBeUndefined();
+    expect(prior.hub_close_sent_at).toBeUndefined();
+  });
+
   test('records a first reason and reports it as applied', () => {
     const store = createQueueStore();
     const before = store.snapshot(WS).revision;

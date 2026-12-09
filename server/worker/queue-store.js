@@ -232,6 +232,12 @@
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
  * @property {'stop'|'withdraw'} [hub_close_intent]
+ * @property {HubCloseHold} [hub_close_hold]
+ * @property {number} [hub_close_sent_at]
+ * @property {number} [hub_release_first_seen_at]
+ * @property {number} [prior_window_refused_at]
+ * @property {number} [prior_window_delayed_at]
+ * @property {number} [prior_window_notified_at]
  * @property {number|null} [background_wait_since] - First evidence of the current Claude background wait.
  * @property {{ awaiting_user: string|null, blockers: string[] }} [hub_initial_wait]
  * @property {import('./hub-delivery.js').InitialDelivery} [hub_initial_delivery]
@@ -558,6 +564,11 @@
  * @property {boolean} unresolved
  */
 /**
+ * @typedef {{ pane_id?: string, window_name?: string, missing?: string[] }} WindowObservation
+ * @typedef {WindowObservation & { reason: string, at: number }} HubCloseHold
+ * @typedef {WindowObservation & { cause: string }} PriorWindowAdmission
+ */
+/**
  * @typedef {Object} AdmissionRecord
  * @property {string} reason
  * @property {number} at
@@ -565,6 +576,7 @@
  * @property {StaleWorkAdmission} [stale_work]
  * @property {AdmissionBlocker[]} [blockers]
  * @property {ProviderGateAdmission} [gate]
+ * @property {PriorWindowAdmission} [window]
  */
 /**
  * The tmux window a session-lane attempt runs in (UI-lbm5 §4.3-§4.4).
@@ -2763,6 +2775,51 @@ function normalizeAdmissionGate(value) {
     kind: value.kind,
     account: value.account,
     unresolved: value.unresolved
+  };
+}
+
+/** @param {Record<string, unknown>} value */
+function normalizeWindowObservation(value) {
+  return {
+    ...(typeof value.pane_id === 'string' && value.pane_id
+      ? { pane_id: value.pane_id }
+      : {}),
+    ...(typeof value.window_name === 'string' && value.window_name
+      ? { window_name: value.window_name }
+      : {}),
+    ...(Array.isArray(value.missing)
+      ? {
+          missing: value.missing.filter(
+            (item) => typeof item === 'string' && item.length > 0
+          )
+        }
+      : {})
+  };
+}
+
+/** @param {unknown} value */
+function normalizePriorWindow(value) {
+  if (!isRecord(value) || typeof value.cause !== 'string' || !value.cause) {
+    return null;
+  }
+  return { cause: value.cause, ...normalizeWindowObservation(value) };
+}
+
+/** @param {unknown} value */
+function normalizeHubCloseHold(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.reason !== 'string' ||
+    !value.reason ||
+    typeof value.at !== 'number' ||
+    !Number.isFinite(value.at)
+  ) {
+    return null;
+  }
+  return {
+    reason: value.reason,
+    ...normalizeWindowObservation(value),
+    at: value.at
   };
 }
 
@@ -5232,6 +5289,23 @@ export function makeAttempt(fields) {
     fields.auto_resume_refusal
   );
   const withdrawn = normalizeWithdrawal(fields.withdrawn);
+  const hub_close_hold = normalizeHubCloseHold(fields.hub_close_hold);
+  /** @type {Partial<Attempt>} */
+  const hub_close_times = {};
+  if (fields.transport === 'hub') {
+    for (const key of /** @type {const} */ ([
+      'hub_close_sent_at',
+      'hub_release_first_seen_at',
+      'prior_window_refused_at',
+      'prior_window_delayed_at',
+      'prior_window_notified_at'
+    ])) {
+      const value = fields[key];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        hub_close_times[key] = value;
+      }
+    }
+  }
   const session_lane = fields.exec === 'session';
   const interactive =
     session_lane || fields.transport === 'hub'
@@ -5281,6 +5355,12 @@ export function makeAttempt(fields) {
       fields.hub_close_intent === 'withdraw')
       ? { hub_close_intent: fields.hub_close_intent }
       : {}),
+    ...(fields.transport === 'hub' &&
+    fields.hub_phase !== 'closed' &&
+    hub_close_hold
+      ? { hub_close_hold }
+      : {}),
+    ...hub_close_times,
     ...(fields.transport === 'hub' &&
     fields.hub_phase === 'recovery_wait' &&
     fields.hub_recovery_reason
@@ -7005,6 +7085,13 @@ function normalizeQueue(raw) {
         const gate = normalizeAdmissionGate(value.gate);
         if (gate !== null) {
           q.admission[bead_id].gate = gate;
+        }
+        const window =
+          value.reason === 'prior_window_active'
+            ? normalizePriorWindow(value.window)
+            : null;
+        if (window !== null) {
+          q.admission[bead_id].window = window;
         }
       }
     }
@@ -15350,7 +15437,7 @@ export function createQueueStore(options = {}) {
      * same-record no-op guard, so a stale flag flipping is a real change.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, reason: string, stale?: boolean, stale_work?: unknown, blockers?: unknown, gate?: unknown }} input
+     * @param {{ bead_id: string, reason: string, stale?: boolean, stale_work?: unknown, blockers?: unknown, gate?: unknown, window?: unknown }} input
      * @returns {QueueOpResult}
      */
     recordAdmission(workspace, input) {
@@ -15359,6 +15446,10 @@ export function createQueueStore(options = {}) {
       const stale_work = normalizeStaleWork(input.stale_work);
       const blockers = normalizeAdmissionBlockers(input.blockers);
       const gate = normalizeAdmissionGate(input.gate);
+      const window =
+        reason === 'prior_window_active'
+          ? normalizePriorWindow(input.window)
+          : null;
       return applyUnconditional(workspace, (next) => {
         if (
           typeof bead_id !== 'string' ||
@@ -15376,7 +15467,8 @@ export function createQueueStore(options = {}) {
           JSON.stringify(prior.stale_work ?? null) ===
             JSON.stringify(stale_work) &&
           JSON.stringify(prior.blockers ?? null) === JSON.stringify(blockers) &&
-          JSON.stringify(prior.gate ?? null) === JSON.stringify(gate)
+          JSON.stringify(prior.gate ?? null) === JSON.stringify(gate) &&
+          JSON.stringify(prior.window ?? null) === JSON.stringify(window)
         ) {
           return false;
         }
@@ -15386,7 +15478,8 @@ export function createQueueStore(options = {}) {
           ...(stale ? { stale: true } : {}),
           ...(stale_work === null ? {} : { stale_work }),
           ...(blockers === null ? {} : { blockers }),
-          ...(gate === null ? {} : { gate })
+          ...(gate === null ? {} : { gate }),
+          ...(window === null ? {} : { window })
         };
         return true;
       });

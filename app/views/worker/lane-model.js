@@ -47,7 +47,10 @@ import {
   resolvedRunnerOf
 } from '../../utils/exec-settings-chip.js';
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
-import { RESUME_REFUSALS } from '../../utils/failure-sentences.js';
+import {
+  RESUME_REFUSALS,
+  priorWindowDelayLines
+} from '../../utils/failure-sentences.js';
 import { resumeKindOf } from '../../utils/quickfix-resume-kind.js';
 import { formatClockLocal } from '../../utils/relative-time.js';
 import {
@@ -2360,7 +2363,11 @@ function admissionBadge(admission, bead_id, now) {
   }
   const reason = typeof record.reason === 'string' ? record.reason : '';
   if (reason === 'prior_window_active') {
-    return '이전 창 정리 대기';
+    return record.window
+      ? ['이전 창 정리 대기', ...priorWindowDelayLines(record.window)].join(
+          ' · '
+        )
+      : '이전 창 정리 대기';
   }
   // 유예는 거절이 아니라 곧 스스로 풀리는 진단이므로 `⛔` danger 뱃지를 달지
   // 않는다 (UI-q1tg §3.3). 표시는 남은 초를 세는 `⏳` 칩이 소유하고 그 판정은 이

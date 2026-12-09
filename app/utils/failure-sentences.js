@@ -14,6 +14,66 @@
  * guessed at — every caller falls back to the raw code.
  */
 
+const CHECK_WINDOW = '이전 창을 직접 확인하고 닫아 주세요.';
+const FINISH_WINDOW_WORK = '작업 중이면 마친 뒤 이전 창을 닫아 주세요.';
+const PRIOR_WINDOW_HOLDS = new Map([
+  [
+    'shell_busy',
+    ['창 안에 작업이나 입력이 남아 있습니다.', FINISH_WINDOW_WORK]
+  ],
+  [
+    'state_changed',
+    ['확인 직후 창의 상태가 바뀌었습니다.', FINISH_WINDOW_WORK]
+  ],
+  [
+    'query_failed',
+    ['이전 창의 상태를 조회하지 못했습니다.', 'Herdr 연결을 확인해 주세요.']
+  ],
+  [
+    'unsupported',
+    ['Herdr가 조건부 창 닫기를 지원하지 않습니다.', CHECK_WINDOW]
+  ],
+  [
+    'confirmation_required',
+    ['Herdr에서 창 닫기 확인이 필요합니다.', CHECK_WINDOW]
+  ],
+  [
+    'marker_mismatch',
+    ['이전 창의 실행 표지가 기록과 일치하지 않습니다.', CHECK_WINDOW]
+  ],
+  [
+    'identity_missing',
+    ['이전 창을 확인할 실행 기록이 부족합니다.', CHECK_WINDOW]
+  ],
+  [
+    'original_alive',
+    ['이전 실행의 프로세스 그룹이 남아 있습니다.', FINISH_WINDOW_WORK]
+  ],
+  [
+    'close_unconfirmed',
+    [
+      '이전 창이 사라졌는지 아직 확인하지 못했습니다.',
+      '다음 점검을 기다리거나 이전 창을 확인해 주세요.'
+    ]
+  ]
+]);
+
+/**
+ * @param {{ cause: string, pane_id?: string, window_name?: string, missing?: string[] }} window
+ */
+export function priorWindowDelayLines(window) {
+  const [sentence, action] = PRIOR_WINDOW_HOLDS.get(window.cause) ?? [
+    '이전 창의 상태를 확인하지 못했습니다.',
+    CHECK_WINDOW
+  ];
+  const missing =
+    window.cause === 'identity_missing' && window.missing?.length
+      ? ' (' + window.missing.join(', ') + ')'
+      : '';
+  const place = window.window_name || window.pane_id;
+  return [sentence + missing, ...(place ? [place] : []), action];
+}
+
 /**
  * Contract token → the cause sentence.
  *

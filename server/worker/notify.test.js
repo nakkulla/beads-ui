@@ -2147,6 +2147,25 @@ describe('worker/notify deploy condition wait (dotfiles-rnyd9)', () => {
   });
 });
 
+test('sends the prior window delay with the card evidence and next action', async () => {
+  const spawn = makeFakeSpawn();
+  const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+  await notifier.priorWindowDelay({
+    bead_id: 'UI-1',
+    window: { cause: 'query_failed', pane_id: 'wX:pC1' },
+    repo: '/r/proj'
+  });
+
+  expect(messageOf(spawn.last()).split('\n')).toEqual([
+    '🤖 ⏳ 이전 창 정리 대기 — UI-1',
+    '이전 창의 상태를 조회하지 못했습니다.',
+    'wX:pC1',
+    'Herdr 연결을 확인해 주세요.',
+    '리포: proj'
+  ]);
+});
+
 describe('worker/notify GitHub hold (UI-aui8 §3.6, §3.8)', () => {
   test('sends the connection wait with its PR, start, last point and class', async () => {
     const spawn = makeFakeSpawn();

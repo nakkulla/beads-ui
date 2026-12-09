@@ -45347,6 +45347,698 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(env.runner.spawnOrder).toEqual(['S1']);
   });
 
+  /** @param {Record<string, any>} [patch] */
+  function releasedHub(patch = {}) {
+    const at = { now: 1796836930000 };
+    const owner = {
+      attempt_id: 'prior',
+      bead_id: 'S1',
+      mux: 'herdr',
+      pane_id: 'wX:pC1',
+      bootstrap_pid: 71723,
+      bootstrap_started_at: 1796820113000,
+      pane_group: 71723
+    };
+    const target = {
+      internal_pane_id: 9,
+      pane_id: owner.pane_id,
+      terminal_id: 'term_66236b2ed7c059',
+      tab_id: 'wX:tBY',
+      workspace_id: 'wX'
+    };
+    const read = {
+      code: 'applied',
+      action: 'close_pane',
+      content_seq: 12,
+      foreground: { generation: 1, pgid: 22548, start: 1796821769597618 },
+      input_gen: 0,
+      panes: [{ ...target, tab_number: 382 }],
+      pending: false,
+      run_id: '33074-1796836929980601000',
+      target,
+      ticket: 'first-ticket'
+    };
+    /** @type {import('./tmux-launcher.js').PaneRow[]} */
+    const rows = [
+      {
+        dead: '0',
+        attempt_id: owner.attempt_id,
+        pane: owner.pane_id,
+        mux: 'herdr',
+        cwd: path.join(WS, '.worktrees', 'S1'),
+        window: 'S1',
+        session: 'worker',
+        key: 'S1',
+        agent_running: '',
+        agent_attention: '',
+        agent_runtime: '',
+        session_id: null
+      }
+    ];
+    const launcher = {
+      listPanesExtended: vi.fn(
+        /** @type {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['listPanesExtended']} */
+        async () => ({ ok: true, rows: [...rows] })
+      ),
+      paneAlive: vi.fn(async () =>
+        rows.some((row) => row.pane === owner.pane_id) ? 'alive' : 'dead'
+      ),
+      herdrWindowCapabilities: vi.fn(
+        /** @type {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['herdrWindowCapabilities']} */
+        async () => ({
+          ok: true,
+          result: {
+            code: 'applied',
+            run_id: read.run_id,
+            operations: ['read', 'close_pane']
+          }
+        })
+      ),
+      herdrWindowRead: vi.fn(
+        /** @type {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['herdrWindowRead']} */
+        async () => ({ ok: true, result: { ...read } })
+      ),
+      herdrWindowClosePane: vi.fn(
+        /** @type {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['herdrWindowClosePane']} */
+        async () => {
+          rows.shift();
+          return { ok: true, result: { code: 'applied' } };
+        }
+      ),
+      terminalProcesses: vi.fn(
+        /** @type {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['terminalProcesses']} */
+        () => ({
+          ok: true,
+          processes: [{ pid: 22548, pgid: 22548, stat: 'Ss' }]
+        })
+      )
+    };
+    const group = vi
+      .spyOn(processController, 'processGroupAlive')
+      .mockReturnValue(false);
+    const inspect = vi
+      .spyOn(processController, 'inspectProcess')
+      .mockImplementation((pid) =>
+        pid === owner.bootstrap_pid
+          ? { ok: true, alive: false }
+          : { ok: true, alive: true, pgid: 22548, started_at: 1796821769000 }
+      );
+    onTestFinished(() => {
+      group.mockRestore();
+      inspect.mockRestore();
+    });
+    const priorWindowDelay = vi.fn();
+    const enabled = vi.fn(() => true);
+    const config = {
+      S1: { route: 'quick_fix', status: 'open', ready: true },
+      S9: { status: 'closed' }
+    };
+    const options = {
+      slots: 2,
+      interactiveLauncher: launcher,
+      now: () => at.now,
+      notify: { priorWindowDelay, enabled },
+      config
+    };
+    const env = returnEnv(options);
+    seedPrior(
+      env,
+      waitingPrior({
+        head_oid: 'd'.repeat(40),
+        transport: 'hub',
+        hub_phase: 'closing',
+        interactive: { pane_id: owner.pane_id, mux: 'herdr' },
+        ...patch
+      })
+    );
+    const dir = hubAttemptDirectory(WS, owner.attempt_id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeHubRecord(dir, 'owner.json', owner);
+    writeHubRecord(dir, 'exit.json', {
+      ...owner,
+      code: null,
+      verdict: { terminal_result: { kind: 'waiting_blocks' } },
+      at: 1796821388454
+    });
+    writeHubRecord(dir, 'stop.json', {
+      ...owner,
+      evidence: { kind: 'blocks', identity: 'S9' }
+    });
+    writeHubRecord(dir, 'release.json', { attempt_id: owner.attempt_id });
+    writeHubRecord(dir, 'released.json', owner);
+    fs.utimesSync(
+      path.join(dir, 'released.json'),
+      (at.now - 10000) / 1000,
+      (at.now - 10000) / 1000
+    );
+    env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+    const restart = () => {
+      const next = setup({
+        ...options,
+        store: env.store,
+        makeRunner: env.runner.factory,
+        resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE }),
+        quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) }
+      });
+      next.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      return next;
+    };
+    return {
+      env,
+      at,
+      owner,
+      read,
+      dir,
+      rows,
+      launcher,
+      group,
+      inspect,
+      restart,
+      config,
+      enabled,
+      priorWindowDelay
+    };
+  }
+
+  test('reclaims the released replacement shell and opens one continuation', async () => {
+    const { env, owner, read, launcher, group } = releasedHub();
+    await env.scheduler.tick(WS);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.tick(WS);
+
+    expect(launcher.herdrWindowClosePane.mock.calls).toEqual([
+      [owner.pane_id, read.ticket]
+    ]);
+    expect(
+      launcher.listPanesExtended.mock.invocationCallOrder.at(-1)
+    ).toBeGreaterThan(
+      launcher.herdrWindowClosePane.mock.invocationCallOrder[0]
+    );
+    expect(launcher.paneAlive).toHaveBeenLastCalledWith(
+      owner.pane_id,
+      null,
+      true
+    );
+    expect(group.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
+      launcher.herdrWindowClosePane.mock.invocationCallOrder[0]
+    );
+    expect(env.store.snapshot(WS).attempts.prior.hub_phase).toBe('closed');
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  /** @typedef {ReturnType<typeof releasedHub>} ReleasedHub */
+
+  /** @type {[string, string, (state: ReleasedHub) => void][]} */
+  const hub_hold_cases = [
+    [
+      'missing marker',
+      'marker_mismatch',
+      ({ rows, launcher }) => {
+        rows.splice(0);
+        launcher.paneAlive.mockResolvedValue('alive');
+      }
+    ],
+    [
+      'duplicate markers',
+      'marker_mismatch',
+      ({ rows }) => {
+        rows.push({ ...rows[0], pane: 'wX:pOther' });
+      }
+    ],
+    [
+      'moved marker',
+      'marker_mismatch',
+      ({ rows }) => {
+        rows[0].pane = 'wX:pOther';
+      }
+    ],
+    [
+      'out-of-workspace marker',
+      'marker_mismatch',
+      ({ rows }) => {
+        rows[0].cwd = WS + '-other';
+      }
+    ],
+    [
+      'reused foreground PID',
+      'marker_mismatch',
+      ({ inspect }) => {
+        inspect.mockReturnValueOnce({ ok: true, alive: false });
+        inspect.mockReturnValueOnce({
+          ok: true,
+          alive: true,
+          pgid: 22548,
+          started_at: 1796821770000
+        });
+      }
+    ],
+    [
+      'live original group',
+      'original_alive',
+      ({ group }) => {
+        group.mockReturnValue(true);
+      }
+    ],
+    [
+      'other terminal process',
+      'shell_busy',
+      ({ launcher }) => {
+        launcher.terminalProcesses.mockReturnValue({
+          ok: true,
+          processes: [
+            { pid: 22548, pgid: 22548, stat: 'Ss' },
+            { pid: 22549, pgid: 22549, stat: 'S' }
+          ]
+        });
+      }
+    ],
+    [
+      'recorded input',
+      'shell_busy',
+      ({ read }) => {
+        read.input_gen = 1;
+      }
+    ],
+    [
+      'pending input',
+      'shell_busy',
+      ({ read }) => {
+        read.pending = true;
+      }
+    ],
+    [
+      'listing failure',
+      'query_failed',
+      ({ launcher }) => {
+        launcher.listPanesExtended.mockResolvedValue({
+          ok: false,
+          error: 'unavailable'
+        });
+      }
+    ],
+    [
+      'capabilities failure',
+      'query_failed',
+      ({ launcher }) => {
+        launcher.herdrWindowCapabilities.mockResolvedValue({
+          ok: false,
+          error: 'no_server',
+          lost: false
+        });
+      }
+    ],
+    [
+      'window read failure',
+      'query_failed',
+      ({ launcher }) => {
+        launcher.herdrWindowRead.mockResolvedValue({
+          ok: false,
+          error: 'invalid_response',
+          lost: false
+        });
+      }
+    ],
+    [
+      'unavailable close operation',
+      'unsupported',
+      ({ launcher, read }) => {
+        launcher.herdrWindowCapabilities.mockResolvedValue({
+          ok: true,
+          result: { code: 'applied', run_id: read.run_id, operations: ['read'] }
+        });
+      }
+    ],
+    [
+      'missing adapter',
+      'unsupported',
+      ({ launcher }) => {
+        Object.assign(launcher, { herdrWindowCapabilities: undefined });
+      }
+    ],
+    [
+      'run change',
+      'marker_mismatch',
+      ({ launcher, read }) => {
+        launcher.herdrWindowRead.mockResolvedValue({
+          ok: true,
+          result: { ...read, run_id: 'other' }
+        });
+      }
+    ]
+  ];
+
+  test.each(hub_hold_cases)(
+    'preserves the released pane with %s',
+    async (_case, reason, arrange) => {
+      const state = releasedHub();
+      arrange(state);
+
+      await state.env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(state.launcher.herdrWindowClosePane).not.toHaveBeenCalled();
+      expect(state.env.store.snapshot(WS).attempts.prior).toMatchObject({
+        hub_phase: 'closing',
+        hub_close_hold: { reason, pane_id: state.owner.pane_id }
+      });
+    }
+  );
+
+  test('names missing identity fields in the release receipt', async () => {
+    const { env, dir, owner, launcher } = releasedHub();
+    writeHubRecord(dir, 'released.json', { ...owner, pane_group: undefined });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowClosePane).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).attempts.prior.hub_close_hold).toMatchObject({
+      reason: 'identity_missing',
+      missing: ['released.json.pane_group']
+    });
+  });
+
+  test.each(['original_alive', 'query_failed'])(
+    'records %s from the bootstrap probe while the release receipt is absent',
+    async (reason) => {
+      const { env, dir, owner, inspect } = releasedHub();
+      fs.unlinkSync(path.join(dir, 'released.json'));
+      inspect.mockReturnValue(
+        reason === 'original_alive'
+          ? { ok: true, alive: true, started_at: owner.bootstrap_started_at }
+          : { ok: false, reason: 'process_probe_failed' }
+      );
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        env.store.snapshot(WS).attempts.prior.hub_close_hold
+      ).toMatchObject({
+        reason,
+        pane_id: owner.pane_id
+      });
+    }
+  );
+
+  test('keeps the revision when the same incomplete receipt is observed again', async () => {
+    const { env, dir, owner, at } = releasedHub();
+    writeHubRecord(dir, 'released.json', { ...owner, pane_group: undefined });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    const revision = env.store.snapshot(WS).revision;
+
+    at.now += 10000;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).revision).toBe(revision);
+  });
+
+  test('waits ten seconds from the release receipt mtime', async () => {
+    const { env, at, launcher } = releasedHub();
+    at.now -= 1;
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowRead).not.toHaveBeenCalled();
+    expect(
+      env.store.snapshot(WS).attempts.prior.hub_close_hold
+    ).toBeUndefined();
+  });
+
+  test.each([0, -1])(
+    'waits ten seconds from mtime when the release time is %i',
+    async (release_at) => {
+      const { env, at, dir, owner, launcher } = releasedHub();
+      writeHubRecord(dir, 'released.json', { ...owner, at: release_at });
+      const mtime = (at.now - 9999) / 1000;
+      fs.utimesSync(path.join(dir, 'released.json'), mtime, mtime);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(launcher.herdrWindowRead).not.toHaveBeenCalled();
+    }
+  );
+
+  test('uses a persisted first observation when the release mtime is in the future', async () => {
+    const { env, at, dir, launcher, restart } = releasedHub();
+    fs.utimesSync(
+      path.join(dir, 'released.json'),
+      (at.now + 1000) / 1000,
+      (at.now + 1000) / 1000
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(
+      env.store.snapshot(WS).attempts.prior.hub_release_first_seen_at
+    ).toBe(at.now);
+    expect(launcher.herdrWindowRead).not.toHaveBeenCalled();
+
+    at.now += 10000;
+    await restart().scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowClosePane).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    'state_changed',
+    'confirmation_required',
+    'unsupported',
+    'invalid'
+  ])('persists a conditional close refusal of %s', async (code) => {
+    const { env, launcher, at } = releasedHub();
+    launcher.herdrWindowClosePane.mockResolvedValue({
+      ok: true,
+      result: { code }
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).attempts.prior).toMatchObject({
+      hub_phase: 'closing',
+      hub_close_sent_at: at.now,
+      hub_close_hold: { reason: code === 'invalid' ? 'query_failed' : code }
+    });
+  });
+
+  test('confirms disappearance after the close response is lost', async () => {
+    const { env, launcher, rows } = releasedHub();
+    launcher.herdrWindowClosePane.mockImplementationOnce(async () => {
+      rows.shift();
+      return { ok: false, error: 'closed', lost: true };
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).attempts.prior.hub_phase).toBe('closed');
+  });
+
+  test('reads a fresh ticket after an unconfirmed close across restart', async () => {
+    const { env, owner, read, launcher, restart } = releasedHub();
+    launcher.herdrWindowClosePane.mockResolvedValueOnce({
+      ok: false,
+      error: 'closed',
+      lost: true
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.store.snapshot(WS).attempts.prior.hub_close_hold?.reason).toBe(
+      'close_unconfirmed'
+    );
+
+    const next = restart();
+    read.ticket = 'second-ticket';
+    await next.scheduler.reconcileInteractiveSessions(WS);
+    await next.scheduler.tick(WS);
+
+    expect(launcher.herdrWindowClosePane.mock.calls).toEqual([
+      [owner.pane_id, 'first-ticket'],
+      [owner.pane_id, 'second-ticket']
+    ]);
+    expect(env.store.snapshot(WS).attempts.prior.hub_phase).toBe('closed');
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('keeps another pane of the same tab and name', async () => {
+    const { env, rows, owner, read, launcher } = releasedHub();
+    rows.push({ ...rows[0], pane: 'wX:pOther', attempt_id: 'other' });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowClosePane.mock.calls).toEqual([
+      [owner.pane_id, read.ticket]
+    ]);
+    expect(rows.map((row) => row.pane)).toEqual(['wX:pOther']);
+  });
+
+  test('shares cleanup and one successor across a direct resume and reconciliation', async () => {
+    const { env, at, rows, launcher, restart } = releasedHub();
+    /** @type {() => void} */
+    let release = () => {};
+    const closed = new Promise((resolve) => {
+      release = () => resolve(undefined);
+    });
+    /** @type {() => void} */
+    let requested = () => {};
+    const closing = new Promise((resolve) => {
+      requested = () => resolve(undefined);
+    });
+    launcher.herdrWindowClosePane.mockImplementationOnce(async () => {
+      requested();
+      await closed;
+      rows.shift();
+      return { ok: true, result: { code: 'applied' } };
+    });
+
+    const poll = env.scheduler.reconcileInteractiveSessions(WS);
+    await closing;
+    const options = { preclaimed: true, defer_prior_window: true };
+    const result = await env.scheduler.resume(WS, 'prior', options);
+    const restarted = restart();
+    await restarted.scheduler.reconcileInteractiveSessions(WS);
+    release();
+    await poll;
+    await restarted.scheduler.tick(WS);
+
+    expect(result).toMatchObject({ ok: false, reason: 'prior_window_active' });
+    expect(env.store.snapshot(WS).attempts.prior.prior_window_refused_at).toBe(
+      at.now
+    );
+    expect(launcher.herdrWindowClosePane).toHaveBeenCalledTimes(1);
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('uses the prior completion path when the pane is already gone', async () => {
+    const { env, rows, launcher } = releasedHub();
+    rows.splice(0);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowRead).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).attempts.prior.hub_phase).toBe('closed');
+  });
+
+  test('leaves a person-owned session lane window to its existing path', async () => {
+    const { env, launcher } = releasedHub({ exec: 'session' });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(launcher.herdrWindowCapabilities).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).attempts.prior).toMatchObject({
+      hub_phase: 'closing'
+    });
+    expect(
+      env.store.snapshot(WS).attempts.prior.hub_close_hold
+    ).toBeUndefined();
+  });
+
+  test('declares delay at five minutes and sends it once across scheduler restart', async () => {
+    const { env, at, owner, read, restart, priorWindowDelay } = releasedHub();
+    read.pending = true;
+    await env.scheduler.tick(WS);
+    at.now += 299000;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(priorWindowDelay).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).admission.S1.window).toBeUndefined();
+
+    at.now += 1000;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    const next = restart();
+    await next.scheduler.reconcileInteractiveSessions(WS);
+    await next.scheduler.tick(WS);
+
+    expect(priorWindowDelay.mock.calls).toEqual([
+      [
+        {
+          bead_id: 'S1',
+          repo: WS,
+          window: {
+            cause: 'shell_busy',
+            pane_id: owner.pane_id,
+            window_name: 'S1'
+          }
+        }
+      ]
+    ]);
+    expect(env.store.snapshot(WS).attempts.prior.prior_window_notified_at).toBe(
+      at.now
+    );
+    expect(env.store.snapshot(WS).admission.S1.window).toEqual({
+      cause: 'shell_busy',
+      pane_id: owner.pane_id,
+      window_name: 'S1'
+    });
+  });
+
+  test('updates a delayed card and clears it when the released window closes', async () => {
+    const { env, at, read, launcher, priorWindowDelay } = releasedHub();
+    read.pending = true;
+    await env.scheduler.tick(WS);
+    at.now += 300000;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    launcher.herdrWindowRead.mockResolvedValueOnce({
+      ok: false,
+      error: 'no_server',
+      lost: false
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.store.snapshot(WS).admission.S1.window?.cause).toBe(
+      'query_failed'
+    );
+    read.pending = false;
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).admission.S1?.window).toBeUndefined();
+    expect(
+      env.store.snapshot(WS).attempts.prior.hub_close_hold
+    ).toBeUndefined();
+    expect(priorWindowDelay).toHaveBeenCalledTimes(1);
+  });
+
+  test('shows delay while the notifier is disabled without stamping a delivery', async () => {
+    const { env, at, read, enabled, priorWindowDelay } = releasedHub();
+    read.pending = true;
+    enabled.mockReturnValue(false);
+    await env.scheduler.tick(WS);
+    at.now += 300000;
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).admission.S1.window?.cause).toBe(
+      'shell_busy'
+    );
+    expect(
+      env.store.snapshot(WS).attempts.prior.prior_window_notified_at
+    ).toBeUndefined();
+    expect(priorWindowDelay).not.toHaveBeenCalled();
+  });
+
+  test('starts the delay clock after prerequisites allow a continuation', async () => {
+    const { env, config, at, read, priorWindowDelay } = releasedHub();
+    read.pending = true;
+    config.S1.ready = false;
+    Object.assign(config.S1, {
+      dependencies: [{ dependency_type: 'blocks', id: 'S9' }]
+    });
+    config.S9.status = 'open';
+    env.bd.statuses.S9 = 'open';
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.S1?.reason).toBe(
+      'prerequisite_unmet'
+    );
+    expect(
+      env.store.snapshot(WS).attempts.prior.prior_window_refused_at
+    ).toBeUndefined();
+
+    at.now += 600000;
+    config.S1.ready = true;
+    config.S9.status = 'closed';
+    env.bd.statuses.S9 = 'closed';
+    await env.scheduler.tick(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.store.snapshot(WS).attempts.prior.prior_window_refused_at).toBe(
+      at.now
+    );
+    expect(priorWindowDelay).not.toHaveBeenCalled();
+  });
+
   test('defers a continuation when a previous window is found at launch', async () => {
     let reveal_owner = true;
     const env = returnEnv(
@@ -45389,6 +46081,30 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     await env.scheduler.tick(WS);
 
     expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('preserves the worktree when final readiness and hub ownership change during launch preparation', async () => {
+    const env = returnEnv({ slots: 2 });
+    const snapshotBead = env.bd.snapshotBead.bind(env.bd);
+    vi.spyOn(env.bd, 'snapshotBead').mockImplementation(async (bead_id) => {
+      const observed = await snapshotBead(bead_id);
+      if (env.worktree.add.mock.calls.length === 0) {
+        return observed;
+      }
+      if (!env.store.snapshot(WS).attempts.prior) {
+        seedPrior(
+          env,
+          waitingPrior({ transport: 'hub', hub_phase: 'closing' })
+        );
+      }
+      return { ...observed, blocked: true };
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.worktree.add).toHaveBeenCalledTimes(1);
+    expect(env.store.snapshot(WS).admission.S1?.reason).toBe('not_ready:open');
+    expect(env.worktree.remove).not.toHaveBeenCalled();
   });
 
   test('leaves a cancelled continuation stopped after the previous window closes', async () => {
