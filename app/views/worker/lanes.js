@@ -2446,6 +2446,9 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [revise_title] - Tooltip carrying the findings summary.
  * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean, operation?: import('./pr-wait-progress.js').MergeOperation }|null} [merge_step] -
  * The merge's current step, when one is running (UI-raqh §4).
+ * @property {import('./pr-wait-progress.js').PrWaitProgress} [verify_step] -
+ * The pre-merge candidate verify of an unmerged PR row, drawn in the same live
+ * slot as `merge_step` (UI-wl8x).
  * @property {{ step: string, label: string, summary: string }|null} [cleanup_stopped]
  * @property {string} [merge_title] - Tooltip: what the click is based on, or
  * why it is refused.
@@ -4569,7 +4572,9 @@ export function miniRow(item, options = {}) {
   const live_merge =
     merging?.operation && !done_row
       ? mergeLiveProgressTemplate(merging, item.root_dir)
-      : '';
+      : item.verify_step?.operation && !done_row
+        ? mergeLiveProgressTemplate(item.verify_step, item.root_dir)
+        : '';
   const merge_step_el =
     merging && !live_merge ? mergeCardStepTemplate(merging) : '';
   // 외부 PR 행의 [머지]는 대상 저장소 이름을 라벨에 싣는다 (UI-k467 §3.8).

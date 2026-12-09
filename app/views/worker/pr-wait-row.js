@@ -51,7 +51,8 @@ import {
 import {
   isPrWaitCleanupActive,
   prWaitFailedOperation,
-  prWaitProgress
+  prWaitProgress,
+  prWaitVerifyProgress
 } from './pr-wait-progress.js';
 import { operationLabel } from './repo-ops-timeline.js';
 import { tileResolveFields } from './tile-resolve.js';
@@ -970,7 +971,9 @@ export function prStatusBadge(input) {
     return badge('닫힘', { alert: true });
   }
   if (input.activity) {
-    return badge('확인 중', { live: true });
+    return badge(input.activity === 'verifying' ? '검증 실행 중' : '확인 중', {
+      live: true
+    });
   }
   // 외부 저장소 PR은 관측 실패가 아니라 관측 대상이 아니다 (UI-kyky §6.2):
   // 일반 `상태 확인 실패`는 고칠 것이 있다고 읽히지만 이 행에는 고칠 것이 없다.
@@ -1213,6 +1216,15 @@ function prWaitRow(
   };
   const merge_step = prWaitProgress(progress);
   const cleanup_active = isPrWaitCleanupActive(merge_step);
+  // 머지 전 candidate 검증의 진행 (UI-wl8x). `merge_step`과 따로 싣는다 — 그
+  // 필드는 머지 중 배지·정리 진행·[폐기] 잠금을 함께 켠다.
+  const verify_step =
+    !merge_step && !conflict_badge && active?.activity === 'verifying'
+      ? prWaitVerifyProgress({
+          bead_id,
+          repo_operations: progress_input.repo_operations
+        })
+      : null;
   let cleanup_stopped = null;
   if (cleanup_failed && merge_step?.active !== true) {
     const operation = prWaitFailedOperation({ ...progress, cleanup_failed });
@@ -1520,6 +1532,7 @@ function prWaitRow(
     discard_action: discard.action,
     failure_material,
     merge_step: cleanup_stopped ? null : merge_step,
+    ...(verify_step ? { verify_step } : {}),
     discard_enabled: discard.enabled,
     discard_title: discard.title,
     // A conflicting PR keeps [머지] clickable on purpose: that click is what
@@ -1974,7 +1987,9 @@ export function prWaitRowsOf(input) {
       };
       return {
         ...row,
-        ...(row.merge_step?.operation ? { root_dir } : {}),
+        ...(row.merge_step?.operation || row.verify_step?.operation
+          ? { root_dir }
+          : {}),
         // 완료 실패 로그의 팝업 재료 (UI-i8cy §5.5): 서버가 같은 고르기 함수로
         // 경로를 다시 찾으므로 요청은 저장소·출처·루트 id만 싣는다. 두 탭이 이
         // 공유 투영에서 같은 재료를 얻고, 경로가 없으면 재료도 없다.

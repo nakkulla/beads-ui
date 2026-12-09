@@ -1,5 +1,5 @@
 import { providerClock } from './gate-labels.js';
-import { mergeCardStepView } from './merge-steps.js';
+import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
@@ -156,30 +156,74 @@ function operationProgress(operation, force_failure = false) {
           : projected.label,
         active,
         failed: state === 'failed',
-        ...(active
-          ? {
-              operation: {
-                state,
-                id:
-                  typeof operation.operation_id === 'string'
-                    ? operation.operation_id
-                    : null,
-                started_at: Number.isFinite(operation.started_at)
-                  ? operation.started_at
-                  : null,
-                requested_at: Number.isFinite(operation.requested_at)
-                  ? operation.requested_at
-                  : null,
-                path:
-                  typeof operation.log_path === 'string'
-                    ? operation.log_path
-                    : null,
-                retried: operation.retry?.status === 'consumed'
-              }
-            }
-          : {})
+        ...(active ? { operation: liveOperation(operation, state) } : {})
       }
     : null;
+}
+
+/**
+ * @param {Record<string, any>} operation
+ * @param {string} state
+ * @returns {MergeOperation}
+ */
+function liveOperation(operation, state) {
+  return {
+    state,
+    id:
+      typeof operation.operation_id === 'string'
+        ? operation.operation_id
+        : null,
+    started_at: Number.isFinite(operation.started_at)
+      ? operation.started_at
+      : null,
+    requested_at: Number.isFinite(operation.requested_at)
+      ? operation.requested_at
+      : null,
+    path: typeof operation.log_path === 'string' ? operation.log_path : null,
+    retried: operation.retry?.status === 'consumed'
+  };
+}
+
+/**
+ * The pre-merge candidate verify of an unmerged PR row (UI-wl8x), drawn in the
+ * same live slot as a post-merge verify/deploy. It holds no position in the
+ * six post-merge steps, so the counter is off (`index` 0). Null when no live
+ * verify operation for this bead is in the snapshot (fail-quiet).
+ *
+ * @param {{ bead_id: string, repo_operations?: unknown }} input
+ * @returns {PrWaitProgress|null}
+ */
+export function prWaitVerifyProgress(input) {
+  if (!Array.isArray(input.repo_operations)) {
+    return null;
+  }
+  const operation = input.repo_operations
+    .filter(
+      (candidate) =>
+        candidate &&
+        typeof candidate === 'object' &&
+        candidate.kind === 'verify' &&
+        ACTIVE_OPERATION_STATES.has(candidate.state) &&
+        [null, undefined, ''].includes(candidate.superseded_by) &&
+        Array.isArray(candidate.subjects) &&
+        candidate.subjects.some(
+          (/** @type {any} */ subject) => subject?.bead_id === input.bead_id
+        )
+    )
+    .sort(compareOperations)[0];
+  if (!operation) {
+    return null;
+  }
+  return {
+    step: 'verify',
+    label: '머지 전 검증',
+    index: 0,
+    total: MERGE_STEPS.length,
+    percent: 0,
+    active: true,
+    failed: false,
+    operation: liveOperation(operation, operation.state)
+  };
 }
 
 /**

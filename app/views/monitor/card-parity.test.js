@@ -1126,6 +1126,54 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     ).toEqual(['deploy-live', 'deploy-live', 'deploy-live']);
   });
 
+  test('shows the same live pre-merge verify on an unmerged PR in both tabs', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const head_sha = '1'.repeat(40);
+    const log_path = path.join(tmp_root, 'verify.log');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({
+        ok: true,
+        status: 'running',
+        attempt: { id: 'attempt-1', started_at: NOW - 60_000, offset: 0 },
+        line: 'vitest run',
+        output_at: NOW - 2000,
+        step: { name: '테스트', index: 5, total: 5 },
+        typical_ms: 180_000
+      })
+    );
+    const activity = getWorkerRuntime().activityStore;
+    activity.beginVerifying(WS, 'W-1');
+    teardown.push(() => activity.endVerifying(WS, 'W-1'));
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      repo_operations: {
+        'verify-live': {
+          schema: 1,
+          kind: 'verify',
+          state: 'running',
+          target_sha: head_sha,
+          subjects: [{ bead_id: 'W-1', merged_sha: head_sha }],
+          started_at: NOW - 60_000,
+          log_path
+        }
+      }
+    });
+    await vi.waitFor(() =>
+      expect(worker.querySelector('.merge-live__line')?.textContent).toBe(
+        'vitest run'
+      )
+    );
+    const cards = [worker, monitor].map((mount) =>
+      cardsByBead(mount).get('W-1')
+    );
+
+    expect(
+      cards.map((card) =>
+        card?.querySelector('.merge-live .merge-step')?.textContent?.trim()
+      )
+    ).toEqual(['머지 전 검증', '머지 전 검증']);
+  });
+
   test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
     const merge_sha = 'a'.repeat(40);
     const { worker, monitor } = await drawBothTabs(undefined, {

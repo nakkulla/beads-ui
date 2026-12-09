@@ -9290,12 +9290,12 @@ describe('poller activity badge — view (UI-raqh §3)', () => {
     expect(badge.querySelector('.act-dot')).not.toBe(null);
   });
 
-  test('shows 검증 중 while the optional verification runs', () => {
+  test('shows 검증 실행 중 while the pre-merge verification runs', () => {
     const row = renderRow(VERIFY_PENDING, 'verifying');
 
     expect(
       row.querySelector('.worker-mini__badge--activity')?.textContent?.trim()
-    ).toBe('확인 중');
+    ).toBe('검증 실행 중');
   });
 
   test('keeps the settled badge when nothing is running', () => {
