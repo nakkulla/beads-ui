@@ -47,8 +47,9 @@ repo-ops `verify`가 `npm test`에서 실패하면, 어느 시험이 실패했�
   (`/^(FAIL|✗|Error|error:|npm ERR!|Traceback|AssertionError)/`, `failure-class.js:270`)를
   대 본다. vitest 출력 줄은 색 코드(ANSI 이스케이프, 예: `\x1b[41m\x1b[1m FAIL`)로
   시작해 이 정규식에 걸리지 않는다. 그래서 요약이 스크립트의 마지막 줄
-  `repo-ops verify: npm test failed`(`repo-ops/script/verify:185`)로 떨어지고, 이
-  저장소의 모든 `npm test` 실패가 같은 지문 `92a675a548d7`을 받는다.
+  `repo-ops verify: npm test failed`(`repo-ops/script/verify:185`)로 떨어지고, 이렇게
+  마지막 줄로 떨어진 `npm test` 실패는 모두 같은 지문 `92a675a548d7`을 받는다(§2.2의
+  7건). 색 코드 없는 `Error:` 같은 실패 줄이 먼저 출력된 실패는 지금도 그 줄이 요약이다.
 - 두 작업의 저장 기록은 모두 `failure.summary: "repo-ops verify: npm test failed"`다
   (`~/.local/state/bdui/beads-ui-c81f88687c6d/queue.json`).
 
@@ -211,8 +212,8 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
   own flow").
 - 수정 대기(자가 수리): 정체는 `used_identities`로만 묶인다. 수정 뒤 다른 시험이
   실패하면 새 정체라 새 수정 대기가 열릴 수 있다. 시험이 바뀔 때마다 열 수 있는 수정
-  대기의 횟수에는 이 경로의 상한이 없다. 지금은 모든 `npm test` 실패가 한 정체라 두 번째
-  수정 대기가 열리지 않는다. 구현 시도 자동 재개의 Bead당 상한은 다른 지문
+  대기의 횟수에는 이 경로의 상한이 없다. 지금은 마지막 줄로 떨어지는 `npm test` 실패가 모두
+  한 정체라 그런 실패에는 두 번째 수정 대기가 열리지 않는다. 구현 시도 자동 재개의 Bead당 상한은 다른 지문
   (`attemptFailureFingerprint`)을 쓰므로 이 변화와 무관하다.
 - 복구 분류: §2.4의 분기 조건(재시도 소진, 첫·마지막 `failure.fingerprint` 같음, 두
   시도 증거 확인, 유효한 스크립트·대상 SHA·종료 코드)을 모두 만족하고 요약·상세에
@@ -229,9 +230,10 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
 - 표시: 저장 요약을 인용하는 타임라인 `operation_failed` 문장과 실패 카드는
   `repo-ops verify: npm test failed` 대신 처음 매치된 실패 줄(관측한 vitest 실패에서는
   실패한 시험의 `FAIL` 줄)을 보인다. `output_tail`에서 다시 뽑는 `completionFailureSummary`와
-  정리 실패 요약(`output_tail`에서 못 얻으면 `detail`)은 두 갈래로 바뀐다. 그 입력에 색 코드가
-  붙은 실패 줄이 있으면 이제 그 줄을 보인다. 실패 줄이 없고 마지막 줄에 색 코드가 있으면
-  같은 마지막 줄에서 색 코드만 빠진다.
+  정리 실패 요약(`output_tail`에서 못 얻으면 `detail`)은 두 갈래로 바뀐다. 그 입력에서 색
+  코드를 지운 뒤 색 코드가 붙어 있던 실패 줄이 첫 매치가 되면 이제 그 줄을 보인다. 그보다
+  앞에 색 코드 없는 실패 줄이 있으면 지금처럼 그 앞선 줄을 보인다. 실패 줄이 없고 마지막
+  줄에 색 코드가 있으면 같은 마지막 줄에서 색 코드만 빠진다.
 
 ## 4. 수용 기준과 검증
 
@@ -277,9 +279,10 @@ drift` 4건, `placement/service.test.js` 2건, `repo-ops/script/verify.test.js` 
    먼저 함께 머지돼 대상 SHA가 머지 커밋보다 앞서도 이 조건으로 닫힌다.
 2. 관측 인계 — 주인: 구현 세션이 PR 인도 전에 완료 보고서 `남은 것`에 `- 다음:` 줄로
    남긴다. 내용: 배포 뒤 처음 나오는 beads-ui `npm test` verify 실패에서, 마지막 시도
-   로그의 색 코드를 지운 뒤 `SCRIPT_FAILURE_LINE_RE`에 처음 매치되는 줄과 저장 요약이
-   같은지. 그 줄이 `FAIL` 줄이면 요약도 그 시험 줄이고 `/api/worker/incidents`에
-   `92a675a548d7`이 아닌 지문으로 나오는지 본다.
+   로그의 색 코드를 지우고 각 줄에 `trim()`을 적용한 뒤 `SCRIPT_FAILURE_LINE_RE`에 처음
+   매치되는 줄의 `slice(0, 200)`(매치가 없으면 마지막 비어 있지 않은 줄에 같은 절단)이 저장
+   요약과 같은지. 그 줄이 `FAIL` 줄이면 `/api/worker/incidents`에 `92a675a548d7`이 아닌
+   지문으로 나오는지 본다.
    이 확인은 완료 조건이 아니다. 머지 전 보증은 §4의 1·3번이 맡는다.
 
 중단 뒤 재개: 1은 Worker의 배포 영수증으로 읽는다. 2는 보고서 줄이 있으면 끝난 것이다.
