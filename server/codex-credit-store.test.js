@@ -282,7 +282,12 @@ describe('codex credit notices (UI-9y1k §4.1)', () => {
     expect(notices).toEqual([
       {
         channel: 'ops',
-        message: expect.stringContaining('오늘 누적 1 크레딧')
+        message: [
+          '💳 Codex 크레딧 사용 시작 — 계정 #3',
+          '무슨 일 · 잔액이 줄어 오늘 처음으로 크레딧 사용을 확인했습니다.',
+          '영향 · 오늘 누적 1 크레딧 · 하루 상한 1000 크레딧',
+          '할 일 · 없음'
+        ].join('\n')
       }
     ]);
   });
@@ -321,7 +326,12 @@ describe('codex credit notices (UI-9y1k §4.1)', () => {
     expect(notices.filter((notice) => notice.channel === 'alert')).toEqual([
       {
         channel: 'alert',
-        message: expect.stringContaining('오늘 누적 12 크레딧')
+        message: [
+          '🚨 Codex 크레딧 하루 상한 도달 — 계정 #3',
+          '무슨 일 · 오늘 누적 12 크레딧을 사용해 하루 상한 10 크레딧에 도달했습니다.',
+          '영향 · 다음에 크레딧을 써야 하는 자동 전환에서는 이 계정을 제외합니다. 이미 실행 중인 작업은 계속 쓸 수 있습니다.',
+          '할 일 · 추가 사용을 막으려면 이 계정에서 실행 중인 작업을 확인하고 필요하면 중지하세요.'
+        ].join('\n')
       }
     ]);
   });

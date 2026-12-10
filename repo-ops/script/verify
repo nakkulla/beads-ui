@@ -54,15 +54,13 @@ NOTIFY_SECONDS="${REPO_OPS_VERIFY_NOTIFY_SECONDS:-10}"
 ADR_INDEX_INPUTS='docs/adr'
 ADR_CITE_INPUTS='docs/adr AGENTS.md CLAUDE.md docs/agents'
 verify_warnings=''
+verify_action='없음'
 
 warn() {
     warn_step="$1"
     shift
     warn_cause="$(printf '%s' "$*" | tr '\n' ' ')"
     printf 'repo-ops verify: warn: %s: %s\n' "$warn_step" "$warn_cause" >&2
-    verify_warnings="${verify_warnings}${verify_warnings:+
-}${warn_step}: ${warn_cause}"
-    return 0
 }
 
 # Run argv in its own process group under a wall-clock limit. Past the limit the
@@ -119,8 +117,9 @@ touched() {
 consistency_check() {
     check_step="$1"
     check_label="$2"
-    check_inputs="$3"
-    shift 3
+    check_name="$3"
+    check_inputs="$4"
+    shift 4
     # shellcheck disable=SC2086 # the input lists are fixed, space-free paths
     touched $check_inputs && check_scope=0 || check_scope=$?
     if [ "$check_scope" -eq 0 ]; then
@@ -138,11 +137,20 @@ consistency_check() {
     fi
     [ -n "$check_cause" ] || check_cause="exit $check_rc"
     [ "$check_scope" -ne 0 ] || fail "$check_label failed: $check_cause"
+    if [ "$check_rc" -eq 124 ]; then
+        notice_cause="$check_name 검사가 ${WARN_STEP_SECONDS}초 안에 끝나지 않았습니다."
+    else
+        notice_cause="$check_name 검사에서 오류가 났습니다(종료 코드 $check_rc)."
+    fi
     if [ "$check_scope" -eq 1 ]; then
         check_reason="this change does not touch $check_inputs"
+        notice_scope='이 변경은 검사 대상 경로를 건드리지 않았습니다.'
     else
         check_reason="changed paths are unknown"
+        notice_scope='이 변경이 검사 대상 경로에 닿았는지 확인하지 못했습니다.'
+        verify_action='머지 전에 후보의 변경 경로와 검증 로그를 확인하세요.'
     fi
+    verify_warnings="${verify_warnings}${verify_warnings:+ / }$notice_cause $notice_scope"
     warn "$check_step" "$check_label failed: $check_cause (not blocking: $check_reason)"
 }
 
@@ -155,10 +163,12 @@ notify_warnings() {
         warn notify "cannot run $notify_tool: not an installed executable"
         return 0
     fi
-    notify_body="target $REPO_OPS_TARGET_SHA
-$verify_warnings"
+    notify_body="무슨 일 · $verify_warnings
+영향 · 필수 검증을 모두 통과했습니다. 이 경고로 머지가 멈추지는 않습니다.
+할 일 · $verify_action
+대상 커밋 · $REPO_OPS_TARGET_SHA"
     run_limited "$NOTIFY_SECONDS" "$notify_tool" --channel ops -c yellow \
-        -t "⚠️ repo-ops verify 경고 · beads-ui" "$notify_body" && notify_rc=0 || notify_rc=$?
+        -t "⚠️ beads-ui 머지 전 검증 경고" "$notify_body" && notify_rc=0 || notify_rc=$?
     if [ "$notify_rc" -eq 124 ]; then
         warn notify "$notify_tool timed out after ${NOTIFY_SECONDS}s"
     elif [ "$notify_rc" -ne 0 ]; then
@@ -170,9 +180,9 @@ $verify_warnings"
 # leave a stale `(ADR NNNN)` pointer in AGENTS.md. Catch both before merge,
 # before paying the install cost.
 printf '%s\n' 'repo-ops verify: step 1/5: ADR 확인'
-consistency_check adr-index "ADR index drift check" "$ADR_INDEX_INPUTS" \
+consistency_check adr-index "ADR index drift check" '설계 결정 목록' "$ADR_INDEX_INPUTS" \
     python3 "$HOME/.claude/skills/adr/scripts/adr-index.py" --dir "$repo_root/docs/adr" --check
-consistency_check adr-cite "stale ADR guidance citation check" "$ADR_CITE_INPUTS" \
+consistency_check adr-cite "stale ADR guidance citation check" '지침의 설계 결정 인용' "$ADR_CITE_INPUTS" \
     python3 "$HOME/.claude/skills/adr/scripts/adr-cite-check.py" --repo "$repo_root"
 
 printf '%s\n' 'repo-ops verify: step 2/5: 의존성 설치'

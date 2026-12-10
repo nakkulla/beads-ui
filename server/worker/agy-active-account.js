@@ -14,7 +14,8 @@ import { createHash } from 'node:crypto';
 import { activeLoginReturnStore } from '../active-login-return-store.js';
 import {
   activeSwitchHeadline,
-  activeSwitchTriggerWindows
+  activeSwitchTriggerWindows,
+  activeSwitchUsageReason
 } from '../codex-active-return.js';
 import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
@@ -511,7 +512,17 @@ export function createAgyActiveAccount(deps) {
     if (!matched) {
       return 'deferred';
     }
-    deps.notify?.(agySwitchNotice(email, to_account, returning));
+    if (deps.notify) {
+      let reason;
+      if (returning) {
+        reason = '기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.';
+      } else if (review) {
+        reason = '검토에 사용한 계정의 사용 한도가 확인됐습니다.';
+      } else {
+        reason = activeSwitchUsageReason(triggered);
+      }
+      deps.notify(agySwitchNotice(email, to_account, returning, reason, true));
+    }
     pending = { slot: key, ids };
     const confirmed = await deps.verify(chosen, ids, settings);
     if (!confirmed || !hasRoom(agyPolicyWindows(result.usage), settings)) {
@@ -742,11 +753,21 @@ export async function verifyAgyReviewAccount(key, model, failed_key) {
  * @param {string} from
  * @param {string} to
  * @param {boolean} returning
+ * @param {string} reason
+ * @param {boolean} verification_pending
  */
-function agySwitchNotice(from, to, returning) {
+function agySwitchNotice(from, to, returning, reason, verification_pending) {
+  const effect = verification_pending
+    ? '새 실행에 쓸 계정을 바꿨고 요청한 모델을 쓸 수 있는지는 확인 중입니다.'
+    : '새로 시작하는 실행부터 전환된 계정을 사용합니다.';
+  const next = verification_pending
+    ? '없음. 시스템이 전환된 계정의 모델과 사용 여유를 확인합니다.'
+    : '없음';
   return [
-    activeSwitchHeadline('agy', from, to, returning),
-    '새로 시작하는 agy 실행부터 적용'
+    activeSwitchHeadline('Antigravity', from, to, returning),
+    `무슨 일 · ${reason}`,
+    `영향 · ${effect}`,
+    `할 일 · ${next}`
   ].join('\n');
 }
 
@@ -953,7 +974,15 @@ export async function evaluateAgyBalance(requested_model, options = {}) {
     });
     if (result.ok && matched) {
       if (from && from !== target.key) {
-        switch_notifier?.(agySwitchNotice(from, target.key, false));
+        switch_notifier?.(
+          agySwitchNotice(
+            from,
+            target.key,
+            false,
+            '주간 사용량이 더 낮은 계정을 확인해 전환했습니다.',
+            false
+          )
+        );
       }
       publish('lower_weekly_usage', target);
     } else {

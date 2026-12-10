@@ -577,6 +577,22 @@ const messageOf = (/** @type {{ args: string[] }} */ call) =>
   call.args[call.args.length - 1];
 
 describe('worker/notify argv assembly', () => {
+  test.each(/** @type {const} */ (['ops', 'alert']))(
+    'passes the selected %s channel and complete maintenance notice to Discord',
+    (channel) => {
+      const spawn = makeFakeSpawn();
+      const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+      const message =
+        '무슨 일 · 크레딧 사용 확인\n영향 · 오늘 10 크레딧 사용\n할 일 · 없음';
+
+      notifier.codexCreditNotice({ channel, message });
+
+      expect(
+        spawn.calls.map(({ command, args }) => [command, ...args])
+      ).toEqual([['discord', '--channel', channel, message]]);
+    }
+  );
+
   test('names where a session-lane window opened on the start push', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

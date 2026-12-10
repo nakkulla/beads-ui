@@ -113,7 +113,7 @@
  * `selectCandidate` is `selectCodexSwitchCandidate`.
  */
 import { accountDisplayName } from '../app/utils/account-display-name.js';
-import { returnHintOf } from '../app/utils/active-login-return.js';
+import { clockOf } from '../app/utils/active-login-return.js';
 import { createDepartureStore } from './active-login-return-store.js';
 import { balanceEnabled } from './worker/balance-account.js';
 import {
@@ -208,8 +208,20 @@ export function activeSwitchTriggerWindows(windows, settings, full_pct) {
  */
 export function activeSwitchHeadline(label, from, to, returning) {
   return returning
-    ? `↩ ${label} default 계정으로 복귀 — ${from} → ${to}`
-    : `🔁 ${label} 활성 계정 자동 전환 — ${from} → ${to}`;
+    ? `↩ ${label} 기본 계정으로 복귀 — ${from} → ${to}`
+    : `🔁 ${label} 계정 자동 전환 — ${from} → ${to}`;
+}
+
+/** @param {Array<{ key: string, pct: number }>} windows */
+export function activeSwitchUsageReason(windows) {
+  const usage = windows.map(({ key, pct }) => {
+    const period = key
+      .replace(/^(\d+)d$/, '$1일')
+      .replace(/^(\d+)h$/, '$1시간')
+      .replace(/^(\d+)m$/, '$1분');
+    return `${period} ${Math.round(pct)}%`;
+  });
+  return `기존 계정의 사용량이 전환 기준에 닿았습니다(${usage.join(', ')}).`;
 }
 
 /**
@@ -674,38 +686,38 @@ export function createActiveReturn(rules, deps) {
         from.number,
         to.number
       );
-      deps.notify(
-        [
-          activeSwitchHeadline(
-            rules.label,
-            accountLabel(accounts, from),
-            accountLabel(accounts, to),
-            true
-          ),
-          rules.effect
-        ].join('\n')
+    } else {
+      const windows = confirmed.exhausted
+        .map((window) => `${window.key} ${Math.round(window.pct)}%`)
+        .join(', ');
+      log(
+        `${provider} active return switched #%d -> #%d (%s)`,
+        from.number,
+        to.number,
+        windows
       );
-      return;
     }
-    const windows = confirmed.exhausted
-      .map((window) => `${window.key} ${Math.round(window.pct)}%`)
-      .join(', ');
-    log(
-      `${provider} active return switched #%d -> #%d (%s)`,
-      from.number,
-      to.number,
-      windows
-    );
+    const reason =
+      confirmed.returning && confirmed.record !== null
+        ? '기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.'
+        : activeSwitchUsageReason(confirmed.exhausted);
+    const resume_after =
+      record?.until == null ? '' : `${clockOf(record.until)} 이후 `;
+    const next =
+      record === null || balanceEnabled(confirmed.settings)
+        ? '없음'
+        : `없음. ${resume_after}기본 계정에서 사용 여유가 확인되면 자동으로 복귀합니다.`;
     deps.notify(
       [
         activeSwitchHeadline(
           rules.label,
           accountLabel(accounts, from),
           accountLabel(accounts, to),
-          false
+          confirmed.returning
         ),
-        `${windows} · ${rules.effect}`,
-        ...(record === null ? [] : [returnHintOf(record)])
+        `무슨 일 · ${reason}`,
+        `영향 · ${rules.effect}`,
+        `할 일 · ${next}`
       ].join('\n')
     );
   }
@@ -841,7 +853,7 @@ export function createCodexActiveReturn(deps) {
       return null;
     },
     always_on: false,
-    effect: '새로 시작하는 호출부터 적용'
+    effect: '새로 시작하는 요청부터 전환된 계정을 사용합니다.'
   };
   return createActiveReturn(
     rules,

@@ -94,7 +94,7 @@ function git(repo, ...args) {
  * `bdui-shared` and `node` stand in for the real ones. The fixture supplies
  * both runtime readbacks and an installed dotfiles compatibility checker.
  *
- * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string, compat_output?: string }} [options]
+ * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string, compat_output?: string, compat_exit?: number }} [options]
  */
 function fixture(options = {}) {
   const root = fs.realpathSync(
@@ -198,7 +198,8 @@ fi
     'import os\nassert os.environ["REPO_OPS_BEADS_UI_AUTHORING_URL"].endswith("/api/worker/authoring-opening")\n' +
       (options.compat_output
         ? `print(${JSON.stringify(options.compat_output)})\n`
-        : '')
+        : '') +
+      `raise SystemExit(${options.compat_exit ?? 0})\n`
   );
 
   return { root, repo, sha, bin, log, home };
@@ -487,7 +488,7 @@ describe('repo-ops/script/deploy', () => {
     expect(calls(env)).not.toContain('discord --channel ops');
   });
 
-  test('includes the service revisions and compatibility verdict in the deploy notification', () => {
+  test('reports a successful deployment and compatibility check to ops', () => {
     const report =
       'authoring-compat: dotfiles=ac88b2a7 beads-ui=authoring-v1/bb6ab6ad auto=pass click=human copy=human report=1';
     const env = fixture({
@@ -498,7 +499,34 @@ describe('repo-ops/script/deploy', () => {
     const result = run(env);
 
     expect(result.status).toBe(0);
-    expect(calls(env)).toContain(report);
+    expect(calls(env).slice(-5)).toEqual([
+      'discord --channel ops',
+      '무슨 일 · beads-ui를 새 버전으로 배포했고 작성 창 호환 검사를 통과했습니다.',
+      '영향 · 공유 서비스가 새 버전으로 실행 중입니다.',
+      '할 일 · 없음',
+      `대상 커밋 · ${env.sha} (dotfiles ${git(path.join(env.home, '.codex'), 'rev-parse', 'HEAD')})`
+    ]);
+  });
+
+  test('reports both deploy warnings in one message without sending checker output', () => {
+    const env = fixture({
+      health: `ok ${STUB_INSTANCE_ID} bd_workspace_probe_red`,
+      compat_output: 'private checker output',
+      compat_exit: 3,
+      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+    });
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(
+      calls(env).filter((line) => line === 'discord --channel ops')
+    ).toHaveLength(1);
+    expect(calls(env).slice(-4, -1)).toEqual([
+      '무슨 일 · 작성 창 호환 검사에서 오류가 났습니다(종료 코드 3). / 작업 공간에서 Bead를 읽는 점검을 통과하지 못했습니다.',
+      '영향 · 공유 서비스가 새 버전으로 실행 중입니다. 작성 창을 자동으로 열 수 있는지 확인하지 못했습니다. 작업 공간의 Bead 조회 상태는 확인되지 않았습니다.',
+      '할 일 · 작성 창을 자동으로 열기 전에 배포 로그의 호환 검사 결과를 확인하세요. / 공유 서비스에서 작업 공간의 Bead 목록을 읽을 수 있는지 확인하세요.'
+    ]);
   });
 
   test('fails when the live runtime lacks bd consumer format support', () => {

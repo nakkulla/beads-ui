@@ -132,7 +132,7 @@ const CLAUDE_RULES = {
   },
   pickCandidate: pickClaudeCandidate,
   always_on: true,
-  effect: '실행 중 세션도 곧 새 계정을 씁니다'
+  effect: '실행 중인 세션도 곧 전환된 계정을 사용합니다.'
 };
 
 /**

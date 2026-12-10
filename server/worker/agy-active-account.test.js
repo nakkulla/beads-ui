@@ -142,9 +142,11 @@ test.each([false, true])(
   'checks model support and active review occupancy before switching (busy=%s)',
   async (busy) => {
     const h = setup();
+    const notify = vi.fn();
     const policy = createAgyActiveAccount(
       /** @type {any} */ ({
         ...h.deps,
+        notify,
         verify: async (/** @type {any} */ active) => active.name !== 'main'
       })
     );
@@ -165,6 +167,17 @@ test.each([false, true])(
         : { state: 'ready', account: agySlotDigest(h.slots[2]) }
     );
     expect(h.list.active).toBe(busy ? 'main' : 'limited');
+    expect(notify.mock.calls).toEqual(
+      busy
+        ? []
+        : [
+            [
+              expect.stringContaining(
+                '무슨 일 · 검토에 사용한 계정의 사용 한도가 확인됐습니다.'
+              )
+            ]
+          ]
+    );
   }
 );
 function setup() {
@@ -227,12 +240,23 @@ function observedUsage(active, bucket) {
     groups: [{ name: bucket.group, buckets: [bucket] }]
   };
 }
-/** @param {boolean} busy */
-async function setupAgyActiveAccountModule(busy) {
+/**
+ * @param {boolean} busy
+ * @param {boolean} [balance]
+ */
+async function setupAgyActiveAccountModule(busy, balance = false) {
   const h = setup();
   const model = 'gemini-4-neon-high';
   const target = h.slots[2];
   h.settings.accounts = [target.account];
+  const active_bucket = {
+    ...h.slots[0].usage[0],
+    window: balance ? 'weekly' : '5h',
+    remaining_fraction: 0.1
+  };
+  if (balance) {
+    target.usage.push({ ...target.usage[0], window: 'weekly' });
+  }
 
   vi.resetModules();
   onTestFinished(() => {
@@ -249,12 +273,17 @@ async function setupAgyActiveAccountModule(busy) {
   }));
   vi.doMock('../limit-policy-settings.js', async (importOriginal) => ({
     ...(await importOriginal()),
-    activeSwitchSettingsOf: h.deps.settings
+    activeSwitchSettingsOf: () => ({ ...h.settings, balance_enabled: balance }),
+    limitPolicySettingsStore: () => ({
+      balanceSelection: () => null,
+      recordBalanceSelection: vi.fn()
+    })
   }));
   vi.doMock('../routes/agy-usage.js', async (importOriginal) => ({
     ...(await importOriginal()),
     agyActivityBusy: async () => false,
     listAgyAccounts: h.deps.list,
+    peekAgySlots: () => h.list,
     runAgyCredentialChange: h.deps.change,
     runAgySwitch: h.switchTo
   }));
@@ -273,15 +302,12 @@ async function setupAgyActiveAccountModule(busy) {
       usage: () =>
         h.list.active === target.name
           ? observedUsage(target, target.usage[0])
-          : observedUsage(h.slots[0], {
-              ...h.slots[0].usage[0],
-              remaining_fraction: 0.1
-            })
+          : { ...observedUsage(h.slots[0], active_bucket), read_at: Date.now() }
     })
   }));
   vi.doMock('./balance-runtime.js', async (importOriginal) => ({
     ...(await importOriginal()),
-    registeredBalanceOccupancy: () => ({ busy })
+    registeredBalanceOccupancy: () => ({ busy, held: new Set() })
   }));
 
   const {
@@ -302,7 +328,12 @@ test('notifies the registered listener when an idle agy account crosses its thre
 
   expect(h.list.active).toBe('limited');
   expect(h.notify).toHaveBeenCalledExactlyOnceWith(
-    '🔁 agy 활성 계정 자동 전환 — main@example.test → limited@example.test\n새로 시작하는 agy 실행부터 적용'
+    [
+      '🔁 Antigravity 계정 자동 전환 — main@example.test → limited@example.test',
+      '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 90%).',
+      '영향 · 새 실행에 쓸 계정을 바꿨고 요청한 모델을 쓸 수 있는지는 확인 중입니다.',
+      '할 일 · 없음. 시스템이 전환된 계정의 모델과 사용 여유를 확인합니다.'
+    ].join('\n')
   );
 });
 
@@ -313,6 +344,21 @@ test('defers an agy account switch and its notice while a run is active', async 
 
   expect(h.switchTo).not.toHaveBeenCalled();
   expect(h.notify).not.toHaveBeenCalled();
+});
+
+test('explains the lower weekly usage that triggered login balancing', async () => {
+  const h = await setupAgyActiveAccountModule(false, true);
+
+  await h.checkAgyActiveAccount();
+
+  expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+    [
+      '🔁 Antigravity 계정 자동 전환 — main@example.test → limited@example.test',
+      '무슨 일 · 주간 사용량이 더 낮은 계정을 확인해 전환했습니다.',
+      '영향 · 새로 시작하는 실행부터 전환된 계정을 사용합니다.',
+      '할 일 · 없음'
+    ].join('\n')
+  );
 });
 
 describe('agy active account policy', () => {
@@ -513,12 +559,23 @@ describe('agy active account policy', () => {
     await h.policy.evaluate('neon', [
       { key: '5h', pct: 100, resetsAt: '2026-12-04T00:00:00Z' }
     ]);
-    const restarted = createAgyActiveAccount(/** @type {any} */ (h.deps));
+    const notify = vi.fn();
+    const restarted = createAgyActiveAccount(
+      /** @type {any} */ ({ ...h.deps, notify })
+    );
 
     await restarted.evaluate(null, []);
 
     expect(h.list.active).toBe('main');
     expect(h.departures.get('agy')).toBeNull();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      [
+        '↩ Antigravity 기본 계정으로 복귀 — limited@example.test → main@example.test',
+        '무슨 일 · 기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.',
+        '영향 · 새 실행에 쓸 계정을 바꿨고 요청한 모델을 쓸 수 있는지는 확인 중입니다.',
+        '할 일 · 없음. 시스템이 전환된 계정의 모델과 사용 여유를 확인합니다.'
+      ].join('\n')
+    );
   });
 });
 
@@ -553,7 +610,9 @@ test.each([
     expect(notify.mock.calls.map(([message]) => message)).toEqual(
       expected === 'switched'
         ? [
-            '🔁 agy 활성 계정 자동 전환 — main@example.test → limited@example.test\n새로 시작하는 agy 실행부터 적용'
+            expect.stringContaining(
+              '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 90%).'
+            )
           ]
         : []
     );

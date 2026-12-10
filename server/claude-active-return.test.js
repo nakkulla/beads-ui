@@ -240,7 +240,12 @@ describe('switching the exhausted active Claude account', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '🔁 Claude 활성 계정 자동 전환 — three@hanmail.example → four@unist.example\n5h 100% · 실행 중 세션도 곧 새 계정을 씁니다'
+        [
+          '🔁 Claude 계정 자동 전환 — three@hanmail.example → four@unist.example',
+          '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 100%).',
+          '영향 · 실행 중인 세션도 곧 전환된 계정을 사용합니다.',
+          '할 일 · 없음'
+        ].join('\n')
       ]
     ]);
   });
@@ -670,7 +675,12 @@ describe('trigger', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '🔁 Claude 활성 계정 자동 전환 — three@hanmail.example → four@unist.example\n5h 85% · 실행 중 세션도 곧 새 계정을 씁니다'
+        [
+          '🔁 Claude 계정 자동 전환 — three@hanmail.example → four@unist.example',
+          '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 85%).',
+          '영향 · 실행 중인 세션도 곧 전환된 계정을 사용합니다.',
+          '할 일 · 없음'
+        ].join('\n')
       ]
     ]);
   });
@@ -1050,7 +1060,12 @@ describe('Claude departure and return (UI-32oq §4.2)', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '🔁 Claude 활성 계정 자동 전환 — three@hanmail.example → four@unist.example\n5h 100% · 실행 중 세션도 곧 새 계정을 씁니다\ndefault 사용량 회복 확인 뒤 복귀'
+        [
+          '🔁 Claude 계정 자동 전환 — three@hanmail.example → four@unist.example',
+          '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 100%).',
+          '영향 · 실행 중인 세션도 곧 전환된 계정을 사용합니다.',
+          '할 일 · 없음. 기본 계정에서 사용 여유가 확인되면 자동으로 복귀합니다.'
+        ].join('\n')
       ]
     ]);
   });
@@ -1068,7 +1083,12 @@ describe('Claude departure and return (UI-32oq §4.2)', () => {
     expect(harness.switchAccount.mock.calls).toEqual([[3]]);
     expect(harness.notify.mock.calls).toEqual([
       [
-        '↩ Claude default 계정으로 복귀 — four@unist.example → three@hanmail.example\n실행 중 세션도 곧 새 계정을 씁니다'
+        [
+          '↩ Claude 기본 계정으로 복귀 — four@unist.example → three@hanmail.example',
+          '무슨 일 · 기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.',
+          '영향 · 실행 중인 세션도 곧 전환된 계정을 사용합니다.',
+          '할 일 · 없음'
+        ].join('\n')
       ]
     ]);
   });

@@ -16,7 +16,9 @@ fail() {
 # the authoring compatibility result in one notification. NOTIFY_SECONDS is a constant the Worker never
 # overrides; only tests and manual runs set the variable.
 NOTIFY_SECONDS="${REPO_OPS_DEPLOY_NOTIFY_SECONDS:-10}"
-deploy_warnings=''
+deploy_warning_reasons=''
+deploy_warning_impacts=''
+deploy_warning_actions=''
 authoring_compat_result=''
 
 warn() {
@@ -24,9 +26,12 @@ warn() {
     shift
     warn_cause="$(printf '%s' "$*" | tr '\n' ' ')"
     printf 'repo-ops deploy: warn: %s: %s\n' "$warn_step" "$warn_cause" >&2
-    deploy_warnings="${deploy_warnings}${deploy_warnings:+
-}${warn_step}: ${warn_cause}"
-    return 0
+}
+
+record_deploy_warning() {
+    deploy_warning_reasons="${deploy_warning_reasons}${deploy_warning_reasons:+ / }$1"
+    deploy_warning_impacts="$deploy_warning_impacts $2"
+    deploy_warning_actions="${deploy_warning_actions}${deploy_warning_actions:+ / }$3"
 }
 
 # Limit the whole process group so a grandchild cannot keep output open.
@@ -57,21 +62,27 @@ sys.exit(code if code >= 0 else 128 - code)
 
 # One notification for the whole run through the installed tool.
 notify_deploy_result() {
-    [ -n "$deploy_warnings$authoring_compat_result" ] || return 0
+    [ -n "$deploy_warning_reasons$authoring_compat_result" ] || return 0
     notify_tool="${HOME:-}/bin/discord"
     if [ -z "${HOME:-}" ] || [ ! -x "$notify_tool" ]; then
         warn notify "cannot run $notify_tool: not an installed executable"
         return 0
     fi
     notify_color=green
-    notify_title='repo-ops deploy · beads-ui'
-    if [ -n "$deploy_warnings" ]; then
+    notify_title='beads-ui 배포 완료'
+    notify_reason='beads-ui를 새 버전으로 배포했고 작성 창 호환 검사를 통과했습니다.'
+    if [ -n "$deploy_warning_reasons" ]; then
         notify_color=yellow
-        notify_title='⚠️ repo-ops deploy 경고 · beads-ui'
+        notify_title='⚠️ beads-ui 배포 경고'
+        notify_reason="$deploy_warning_reasons"
+        if [ -n "$authoring_compat_result" ]; then
+            notify_reason="$notify_reason / 작성 창 호환 검사는 통과했습니다."
+        fi
     fi
-    notify_body="target $REPO_OPS_TARGET_SHA${authoring_compat_result:+
-$authoring_compat_result}${deploy_warnings:+
-$deploy_warnings}"
+    notify_body="무슨 일 · $notify_reason
+영향 · 공유 서비스가 새 버전으로 실행 중입니다.$deploy_warning_impacts
+할 일 · ${deploy_warning_actions:-없음}
+대상 커밋 · $REPO_OPS_TARGET_SHA${dotfiles_sha:+ (dotfiles $dotfiles_sha)}"
     run_limited "$NOTIFY_SECONDS" "$notify_tool" --channel ops -c "$notify_color" \
         -t "$notify_title" "$notify_body" && notify_rc=0 || notify_rc=$?
     if [ "$notify_rc" -eq 124 ]; then
@@ -468,14 +479,23 @@ JS
     fail "resolve opening readback failed for $REPO_OPS_TARGET_SHA"
 
 dotfiles_root=''
+dotfiles_sha=''
+compat_impact='작성 창을 자동으로 열 수 있는지 확인하지 못했습니다.'
+compat_log_action='작성 창을 자동으로 열기 전에 배포 로그의 호환 검사 결과를 확인하세요.'
 if [ -n "${HOME:-}" ]; then
     dotfiles_root="$(git -C "$HOME/.codex/skills/workflow" rev-parse --show-toplevel 2>/dev/null ||
         git -C "$HOME/.claude/skills/workflow" rev-parse --show-toplevel 2>/dev/null || true)"
 fi
 if [ -z "$dotfiles_root" ] || [ ! -f "$dotfiles_root/scripts/check-authoring-compat.py" ]; then
     warn authoring_compat "호환 대기: dotfiles authoring-v1 검증 도구를 찾을 수 없어 배치는 사람 확인을 따른다"
-elif ! dotfiles_sha="$(git -C "$dotfiles_root" rev-parse HEAD)"; then
+    record_deploy_warning 'dotfiles에 작성 창 호환 검사 도구가 없어 호환 여부를 확인하지 못했습니다.' \
+        "$compat_impact" \
+        '작성 창을 자동으로 열기 전에 dotfiles 설치 상태를 확인하세요.'
+elif ! dotfiles_sha="$(git -C "$dotfiles_root" rev-parse --verify HEAD)"; then
     warn authoring_compat "dotfiles HEAD를 확인할 수 없음"
+    record_deploy_warning 'dotfiles의 버전을 읽을 수 없어 작성 창 호환 검사를 건너뛰었습니다.' \
+        "$compat_impact" \
+        '작성 창을 자동으로 열기 전에 dotfiles 저장소 상태를 확인하세요.'
 elif authoring_compat_result="$(REPO_OPS_BEADS_UI_AUTHORING_URL="$opening_url" run_limited 30 python3 -B \
         "$dotfiles_root/scripts/check-authoring-compat.py" --dotfiles "$dotfiles_sha" --probe "$repo_root" 2>&1)"; then
     printf '%s\n' "$authoring_compat_result"
@@ -483,6 +503,12 @@ else
     compat_rc=$?
     warn authoring_compat "${authoring_compat_result:-호환 검사 종료 코드 $compat_rc}"
     authoring_compat_result=''
+    if [ "$compat_rc" -eq 124 ]; then
+        compat_reason='작성 창 호환 검사가 30초 안에 끝나지 않았습니다.'
+    else
+        compat_reason="작성 창 호환 검사에서 오류가 났습니다(종료 코드 $compat_rc)."
+    fi
+    record_deploy_warning "$compat_reason" "$compat_impact" "$compat_log_action"
 fi
 
 end_head="$(read_head)" || fail "cannot read end HEAD"
@@ -494,8 +520,18 @@ marker_result='ok'
 
 case "$probe_warning" in
     '') ;;
-    bd_workspace_probe_red) warn bd_workspace_probe "health readback reports bd_workspace_probe_red" ;;
-    *) warn health_readback "health readback reports $probe_warning" ;;
+    bd_workspace_probe_red)
+        warn bd_workspace_probe "health readback reports bd_workspace_probe_red"
+        record_deploy_warning '작업 공간에서 Bead를 읽는 점검을 통과하지 못했습니다.' \
+            '작업 공간의 Bead 조회 상태는 확인되지 않았습니다.' \
+            '공유 서비스에서 작업 공간의 Bead 목록을 읽을 수 있는지 확인하세요.'
+        ;;
+    *)
+        warn health_readback "health readback reports $probe_warning"
+        record_deploy_warning '공유 서비스 상태 응답에서 추가 경고를 확인했습니다.' \
+            '추가 경고가 어느 기능에 영향을 주는지 확인하지 못했습니다.' \
+            '배포 로그에서 상태 점검 경고를 확인하세요.'
+        ;;
 esac
 notify_deploy_result
 

@@ -277,7 +277,7 @@ describe('repo-ops/script/verify', () => {
   });
 
   test('warns on ADR index drift a change outside docs/adr did not make', () => {
-    const env = fixture();
+    const env = fixture({ discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"' });
     writeIndexDrift(env.repo);
     commitAll(env.repo);
     fs.writeFileSync(path.join(env.repo, 'unrelated.js'), 'export {};\n');
@@ -294,7 +294,11 @@ describe('repo-ops/script/verify', () => {
       'npm run tsc',
       'npm run build',
       'npm test',
-      'discord --channel ops'
+      'discord --channel ops',
+      '무슨 일 · 설계 결정 목록 검사에서 오류가 났습니다(종료 코드 1). 이 변경은 검사 대상 경로를 건드리지 않았습니다.',
+      '영향 · 필수 검증을 모두 통과했습니다. 이 경고로 머지가 멈추지는 않습니다.',
+      '할 일 · 없음',
+      `대상 커밋 · ${'a'.repeat(40)}`
     ]);
   });
 
@@ -343,13 +347,18 @@ describe('repo-ops/script/verify', () => {
   });
 
   test('warns on ADR index drift when the changed paths are unreadable', () => {
-    const env = fixture();
+    const env = fixture({ discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"' });
     writeIndexDrift(env.repo);
 
     const result = run(env);
 
     expect(result.status).toBe(0);
     expect(result.stderr).toContain('not blocking: changed paths are unknown');
+    expect(calls(env).slice(-4, -1)).toEqual([
+      '무슨 일 · 설계 결정 목록 검사에서 오류가 났습니다(종료 코드 1). 이 변경이 검사 대상 경로에 닿았는지 확인하지 못했습니다.',
+      '영향 · 필수 검증을 모두 통과했습니다. 이 경고로 머지가 멈추지는 않습니다.',
+      '할 일 · 머지 전에 후보의 변경 경로와 검증 로그를 확인하세요.'
+    ]);
   });
 
   test('cuts a hanging notification at its limit as a warning', () => {

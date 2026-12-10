@@ -257,7 +257,12 @@ describe('switching the exhausted active account', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '🔁 Codex 활성 계정 자동 전환 — user-3@example.test → user-1@example.test\n5h 100% · 새로 시작하는 호출부터 적용'
+        [
+          '🔁 Codex 계정 자동 전환 — user-3@example.test → user-1@example.test',
+          '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 100%).',
+          '영향 · 새로 시작하는 요청부터 전환된 계정을 사용합니다.',
+          '할 일 · 없음'
+        ].join('\n')
       ]
     ]);
   });
@@ -533,7 +538,7 @@ describe('trigger', () => {
     await harness.pass.observe(harness.state.cached);
 
     expect(harness.notify.mock.calls[0][0]).toContain(
-      '5h 85% · 새로 시작하는 호출부터 적용'
+      '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 85%).'
     );
   });
 
@@ -1138,6 +1143,28 @@ describe('return to the default (UI-32oq §4.2)', () => {
     expect(harness.switchAccount.mock.calls).toEqual([[1]]);
   });
 
+  test('omits a return promise while balance mode keeps the default from returning', async () => {
+    const harness = makeHarness({
+      accounts: [
+        account(K1, 1, 100, { active: true }),
+        account(K2, 2, 0),
+        account(K3, 3, 0)
+      ],
+      settings: defaultSettings({ balance_enabled: true })
+    });
+
+    await harness.pass.observe(harness.state.cached);
+
+    expect(harness.notify).toHaveBeenCalledExactlyOnceWith(
+      [
+        '🔁 Codex 계정 자동 전환 — user-1@example.test → user-2@example.test',
+        '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 100%).',
+        '영향 · 새로 시작하는 요청부터 전환된 계정을 사용합니다.',
+        '할 일 · 없음'
+      ].join('\n')
+    );
+  });
+
   test('returns to a default outside the target list while the active account is below the trigger', async () => {
     const harness = makeHarness({
       accounts: onTargetDefaultReset(),
@@ -1176,7 +1203,12 @@ describe('return to the default (UI-32oq §4.2)', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '↩ Codex default 계정으로 복귀 — user-2@example.test → user-1@example.test\n새로 시작하는 호출부터 적용'
+        [
+          '↩ Codex 기본 계정으로 복귀 — user-2@example.test → user-1@example.test',
+          '무슨 일 · 기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.',
+          '영향 · 새로 시작하는 요청부터 전환된 계정을 사용합니다.',
+          '할 일 · 없음'
+        ].join('\n')
       ]
     ]);
   });
@@ -1653,7 +1685,12 @@ describe('departure notices (UI-32oq §4.2)', () => {
 
     expect(harness.notify.mock.calls).toEqual([
       [
-        '🔁 Codex 활성 계정 자동 전환 — user-1@example.test → user-2@example.test\n5h 100% · 새로 시작하는 호출부터 적용\ndefault 리셋 05:00 뒤 복귀'
+        [
+          '🔁 Codex 계정 자동 전환 — user-1@example.test → user-2@example.test',
+          '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 100%).',
+          '영향 · 새로 시작하는 요청부터 전환된 계정을 사용합니다.',
+          '할 일 · 없음. 05:00 이후 기본 계정에서 사용 여유가 확인되면 자동으로 복귀합니다.'
+        ].join('\n')
       ]
     ]);
   });
@@ -1674,7 +1711,7 @@ describe('departure notices (UI-32oq §4.2)', () => {
     await harness.pass.observe(harness.state.cached);
 
     expect(harness.notify.mock.calls[0][0].split('\n').at(-1)).toBe(
-      'default 사용량 회복 확인 뒤 복귀'
+      '할 일 · 없음. 기본 계정에서 사용 여유가 확인되면 자동으로 복귀합니다.'
     );
   });
 
@@ -1692,7 +1729,7 @@ describe('departure notices (UI-32oq §4.2)', () => {
     await harness.pass.observe(harness.state.cached);
 
     expect(harness.notify.mock.calls[0][0].split('\n').at(-1)).toBe(
-      'default 리셋 05:00 뒤 복귀'
+      '할 일 · 없음. 05:00 이후 기본 계정에서 사용 여유가 확인되면 자동으로 복귀합니다.'
     );
   });
 

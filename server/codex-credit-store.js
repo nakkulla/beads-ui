@@ -418,14 +418,17 @@ export function createCodexCreditStore(options = {}) {
     const unlimited = observation.credits.unlimited === true;
     const cap_text = unlimited
       ? '상한 없음(무제한)'
-      : `하루 상한 ${amountText(setting.daily_cap)}`;
+      : `하루 상한 ${amountText(setting.daily_cap)} 크레딧`;
+    const total = `오늘 누적 ${amountText(entry.consumed)} 크레딧`;
     if (entry.consumed > 0 && !entry.first_use_notified) {
       entry.first_use_notified = true;
       notices.push({
         channel: 'ops',
         message: [
           `💳 Codex 크레딧 사용 시작 — ${label}`,
-          `오늘 누적 ${amountText(entry.consumed)} 크레딧 · ${cap_text}`
+          '무슨 일 · 잔액이 줄어 오늘 처음으로 크레딧 사용을 확인했습니다.',
+          `영향 · ${total} · ${cap_text}`,
+          '할 일 · 없음'
         ].join('\n')
       });
     }
@@ -440,8 +443,9 @@ export function createCodexCreditStore(options = {}) {
         channel: 'alert',
         message: [
           `🚨 Codex 크레딧 하루 상한 도달 — ${label}`,
-          `오늘 누적 ${amountText(entry.consumed)} 크레딧 (${cap_text})`,
-          '다음 자동 전환 후보에서 빠집니다 · 이미 이 계정으로 실행 중인 작업은 계속 소모할 수 있습니다'
+          `무슨 일 · ${total}을 사용해 ${cap_text}에 도달했습니다.`,
+          '영향 · 다음에 크레딧을 써야 하는 자동 전환에서는 이 계정을 제외합니다. 이미 실행 중인 작업은 계속 쓸 수 있습니다.',
+          '할 일 · 추가 사용을 막으려면 이 계정에서 실행 중인 작업을 확인하고 필요하면 중지하세요.'
         ].join('\n')
       });
     }
