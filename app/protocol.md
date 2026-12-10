@@ -2186,8 +2186,10 @@ Spec:
     `claude auto|codex auto|모든 런타임 auto`, `직접 구현` when observed without
     leaves, `관측 기록 없음` when unobserved or when a receipt says a leaf ran
     but no leg was kept). `model_pair` is `<orchestrator> → <impl_model>` or
-    `<orchestrator> 직접 구현`; `effort_combo` is one `orchestrator → leaf`
-    effort pair or `여러 강도`.
+    `<orchestrator> 직접 구현`; `effort_combo` is the existing task field for
+    one `orchestrator → leaf` effort pair (or the orchestrator effort alone
+    without a leaf), or `여러 강도` when either role has multiple recorded
+    efforts. Missing efforts in this field are written as `미기록`.
   - `reviewer`, first match wins: the review legs of every session (one
     `model · effort`, else `여러 리뷰어`); the `impl_review_first` reviewer
     token (`self` → `자체 리뷰`); an independent `impl_review` receipt token
@@ -2207,10 +2209,14 @@ Spec:
   - `sessions[]` keep the former session row shape (identity, status, cause,
     timestamps, usage, `executed`, `composition`, `preset`, own problem
     evidence) without private attempt evidence.
-- Groups: under `impl_model` the key is `impl_model:<model_pair>` and children
-  split by `effort_combo`; under `preset` the key is `preset:<id>` (`preset:`
-  named `프리셋 기록 없음` for tasks without a record) and children split by
-  `model_pair`. Children exist only when there are two or more; a task sits in
+- Groups: under `impl_model` the key is `impl_model:<model_pair>`. Each group
+  has a child per orchestrator effort category, including a group with a single
+  category or direct implementation. The child name is the single recorded
+  orchestrator effort across the task's sessions, `여러 강도` for multiple
+  distinct recorded efforts, or `미기록` when all are missing. Under `preset`
+  the key is `preset:<id>` (`preset:` named `프리셋 기록 없음` for tasks without
+  a record). Children are named by `model_pair` and exist only when the group
+  has at least two distinct model pairs. Where children exist, each task sits in
   exactly one child. Groups and children carry `key`, `name`, `children`,
   `best`, `small_sample`, `eligible`, `task_keys` and the task aggregates: `n`,
   `session_count`, `landed`, `judged`, `in_flight`, `landing_rate`,

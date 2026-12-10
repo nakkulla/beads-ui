@@ -1504,7 +1504,7 @@ describe('compare group cards', () => {
     const { root, view } = mountComparison({
       groups: [
         comparisonGroup({
-          children: [comparisonGroup({ key: 'child', name: 'high · high' })]
+          children: [comparisonGroup({ key: 'child', name: 'high' })]
         })
       ]
     });
@@ -1607,7 +1607,33 @@ describe('compare group cards', () => {
     );
   });
 
-  test('lists a task once when its group and its child row are both open', async () => {
+  test('shows the single effort row and its view description when a model group opens', async () => {
+    const { root, view } = mountComparison({
+      groups: [
+        comparisonGroup({
+          children: [
+            comparisonGroup({ key: 'impl_model:opus → sol/high', name: 'high' })
+          ]
+        })
+      ]
+    });
+    await view.refresh();
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+
+    const children = root.querySelectorAll('.cmp-children .cmp-card');
+    expect(children).toHaveLength(1);
+    expect(children[0].textContent).toContain('high');
+    expect(
+      root.querySelector('.cmp-view-description')?.textContent?.trim()
+    ).toBe(
+      '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'
+    );
+  });
+
+  test('lists a task once when its group and its only effort row are both open', async () => {
     const { root, view } = mountComparison({
       groups: [
         comparisonGroup({
@@ -1615,7 +1641,7 @@ describe('compare group cards', () => {
           children: [
             comparisonGroup({
               key: 'child',
-              name: 'high · high',
+              name: 'high',
               task_keys: ['task-1']
             })
           ]

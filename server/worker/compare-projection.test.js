@@ -2745,7 +2745,7 @@ describe('worker/compare-projection grouping and summary', () => {
     expect(model.groups[0].eligible).toBe(false);
   });
 
-  test('puts a task with high and xhigh sessions only in the 여러 강도 child', () => {
+  test('classifies tasks by all recorded orchestrator efforts', () => {
     const leg = { provider: 'codex', role: 'implementation', model: 'sol' };
     const model = projectAttempts([
       makeAttempt({
@@ -2765,7 +2765,16 @@ describe('worker/compare-projection grouping and summary', () => {
       makeAttempt({
         bead_id: 'UI-plain',
         attempt_id: 'p1',
+        effort: 'high',
         usage_legs: [{ ...leg, effort: 'high' }]
+      }),
+      makeAttempt({
+        bead_id: 'UI-plain',
+        attempt_id: 'p2',
+        effort: 'high',
+        started_at: 70_000,
+        finished_at: 80_000,
+        usage_legs: [{ ...leg, effort: 'medium' }]
       })
     ]);
 
@@ -2780,7 +2789,7 @@ describe('worker/compare-projection grouping and summary', () => {
       )
     ).toEqual({
       '여러 강도': [taskOf(model, 'UI-mixed').key],
-      'high → high': [taskOf(model, 'UI-plain').key]
+      high: [taskOf(model, 'UI-plain').key]
     });
     expect(
       group.children.reduce(
@@ -2788,6 +2797,105 @@ describe('worker/compare-projection grouping and summary', () => {
         0
       )
     ).toBe(group.n);
+  });
+
+  test('separates high, xhigh and unrecorded tasks in the same model pair', () => {
+    const usage_legs = [
+      {
+        provider: 'codex',
+        role: 'implementation',
+        model: 'sol',
+        effort: 'high'
+      }
+    ];
+    const attempts = [
+      makeAttempt({
+        bead_id: 'UI-high',
+        attempt_id: 'h1',
+        effort: 'high',
+        usage_legs
+      }),
+      makeAttempt({
+        bead_id: 'UI-high',
+        attempt_id: 'h2',
+        effort: '',
+        usage_legs
+      }),
+      makeAttempt({
+        bead_id: 'UI-xhigh',
+        attempt_id: 'x1',
+        effort: 'xhigh',
+        usage_legs
+      }),
+      makeAttempt({
+        bead_id: 'UI-missing',
+        attempt_id: 'u1',
+        effort: null,
+        usage_legs
+      })
+    ];
+
+    const model = projectAttempts(attempts);
+
+    expect(model.groups[0]).toMatchObject({ name: 'opus → sol', n: 3 });
+    expect(
+      Object.fromEntries(
+        model.groups[0].children.map((/** @type {any} */ child) => [
+          child.name,
+          { n: child.n, task_keys: child.task_keys }
+        ])
+      )
+    ).toEqual({
+      high: { n: 1, task_keys: [taskOf(model, 'UI-high').key] },
+      xhigh: { n: 1, task_keys: [taskOf(model, 'UI-xhigh').key] },
+      미기록: { n: 1, task_keys: [taskOf(model, 'UI-missing').key] }
+    });
+  });
+
+  test.each([
+    [
+      [{ provider: 'codex', role: 'implementation', model: 'sol' }],
+      'opus → sol'
+    ],
+    [[{ agent_type: 'general-purpose' }], 'opus 직접 구현']
+  ])(
+    'emits one effort row for an all-high group with %s',
+    (usage_legs, name) => {
+      const attempts = [
+        makeAttempt({ usage_legs, receipt_check: null }),
+        makeAttempt({
+          bead_id: 'UI-2',
+          attempt_id: 'at-2',
+          usage_legs,
+          receipt_check: null
+        })
+      ];
+
+      const model = projectAttempts(attempts);
+
+      expect(model.groups[0]).toMatchObject({
+        name,
+        n: 2,
+        children: [{ name: 'high', n: 2, task_keys: model.groups[0].task_keys }]
+      });
+    }
+  );
+
+  test('preserves the serialized task effort combo', () => {
+    const attempt = makeAttempt({
+      usage_legs: [
+        {
+          provider: 'codex',
+          role: 'implementation',
+          model: 'sol',
+          effort: 'medium'
+        }
+      ]
+    });
+
+    const model = projectAttempts([attempt]);
+
+    expect(model.tasks[0].effort_combo).toBe('high → medium');
   });
 
   test('puts a task with several session routes in exactly one work type', () => {
@@ -3061,6 +3169,30 @@ describe('worker/compare-projection grouping and summary', () => {
         partial_count: 0
       }
     });
+  });
+
+  test('omits child rows from a preset with one model pair', () => {
+    const exec_preset = {
+      id: 'p1',
+      name: '기록',
+      revision: 1,
+      deviated_keys: []
+    };
+    const attempts = [
+      makeAttempt({ exec_preset }),
+      makeAttempt({
+        bead_id: 'UI-2',
+        attempt_id: 'at-2',
+        effort: 'xhigh',
+        exec_preset
+      })
+    ];
+
+    const model = projectAttempts(attempts, {}, { group_by: 'preset' });
+
+    expect(model.groups).toMatchObject([
+      { key: 'preset:p1', n: 2, children: [] }
+    ]);
   });
 
   test('splits a recorded preset group by the model pair', () => {
