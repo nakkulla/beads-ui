@@ -2857,6 +2857,142 @@ describe('agy inactive account relogin', () => {
 });
 
 describe('agy login window', () => {
+  /** @type {import('./agy-usage.js').AgyAuthListWithCheckpoint} */
+  const empty_list = {
+    ok: true,
+    active: null,
+    slots: [],
+    checkpoint: null,
+    capabilities: { save: true, switch: true, remove: true, restore: false }
+  };
+
+  test('opens the stored active slot through its isolated login', async () => {
+    const h = agyHarness({ isolated: true });
+    const listed = await h.agy.list();
+    if (!listed.ok) {
+      throw new Error('Expected the harness to return a slot');
+    }
+    h.agy.list.mockResolvedValue({
+      ...listed,
+      active: 'active',
+      slots: [{ ...listed.slots[0], name: 'active' }]
+    });
+
+    await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+    await drain();
+
+    expect(h.agy.begin).not.toHaveBeenCalled();
+    expect(
+      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
+    ).toEqual([
+      '/fake/agy-auth',
+      'login',
+      'active',
+      '--account',
+      'agyuser@gmail.test',
+      '--json'
+    ]);
+  });
+
+  test('reserves a machine login for the synthetic active row under isolation', async () => {
+    const h = agyHarness({ isolated: true });
+    h.agy.list.mockResolvedValue(empty_list);
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+
+    expect(started.ok).toBe(true);
+    expect(h.agy.begin).toHaveBeenCalledOnce();
+  });
+
+  test('refuses an active row under isolation when the slot list is unavailable', async () => {
+    const h = agyHarness({ isolated: true });
+    h.agy.list.mockRejectedValue(new Error('list unavailable'));
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_list_unavailable' });
+    expect(h.agy.begin).not.toHaveBeenCalled();
+    expect(h.tmux.calls).toEqual([]);
+  });
+
+  test('refuses the synthetic active row under isolation when the key is omitted', async () => {
+    const h = agyHarness({ isolated: true });
+    h.agy.list.mockResolvedValue(empty_list);
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      active: true
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_not_found' });
+    expect(h.agy.begin).not.toHaveBeenCalled();
+  });
+
+  test('releases the machine reservation if rereading the synthetic row fails', async () => {
+    const h = agyHarness({ isolated: true });
+    h.agy.list
+      .mockResolvedValueOnce(empty_list)
+      .mockResolvedValue({ ok: false });
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_list_unavailable' });
+    expect(h.agy.begin).toHaveBeenCalledOnce();
+    expect(h.agy.end).toHaveBeenCalledOnce();
+    expect(h.tmux.calls).toEqual([]);
+  });
+
+  test('releases the machine reservation if a slot replaces the synthetic row', async () => {
+    const h = agyHarness({ isolated: true });
+    const listed = await h.agy.list();
+    if (!listed.ok) {
+      throw new Error('Expected the harness to return a slot');
+    }
+    h.agy.list.mockResolvedValueOnce(empty_list).mockResolvedValue({
+      ...listed,
+      active: 'active',
+      slots: [{ ...listed.slots[0], name: 'active' }]
+    });
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_not_found' });
+    expect(h.agy.begin).toHaveBeenCalledOnce();
+    expect(h.agy.end).toHaveBeenCalledOnce();
+  });
+
   test('opens an isolated relogin during a machine agy run', async () => {
     const h = agyHarness({ isolated: true, busy: true });
 

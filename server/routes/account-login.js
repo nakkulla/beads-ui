@@ -21,7 +21,7 @@
  * it; the route handlers sit on top.
  *
  * @import { Request, RequestHandler, Response } from 'express'
- * @import { AgyAuthListWithCheckpoint, AgyCapabilities, RunAgyAuth } from './agy-usage.js'
+ * @import { AgyAuthListWithCheckpoint, AgyAuthSlots, AgyCapabilities, RunAgyAuth } from './agy-usage.js'
  */
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -2465,26 +2465,42 @@ export function createAccountLoginManager(options = {}) {
     finish(session, end);
   }
 
+  /** @returns {Promise<AgyAuthListWithCheckpoint>} */
+  async function readAgyReloginList() {
+    try {
+      return await agy.list();
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * @param {AgyAuthSlots} list
+   * @param {number} number
+   */
+  function isSyntheticAgyRow(list, number) {
+    return (
+      number === list.slots.length + 1 &&
+      !list.slots.some((slot) => slot.active || slot.name === list.active)
+    );
+  }
+
   /**
    * @param {LoginSession} session
    * @param {string|null} expected_key
    * @param {boolean} active_row
-   * @param {boolean} [isolated]
+   * @param {boolean} isolated
+   * @param {AgyAuthListWithCheckpoint} [initial_list]
    * @returns {Promise<LoginEnd|null>}
    */
   async function prepareAgyRelogin(
     session,
     expected_key,
     active_row,
-    isolated = false
+    isolated,
+    initial_list
   ) {
-    /** @type {AgyAuthListWithCheckpoint} */
-    let list;
-    try {
-      list = await agy.list();
-    } catch {
-      list = { ok: false };
-    }
+    const list = initial_list ?? (await readAgyReloginList());
     if (!list.ok) {
       // A saved slot may also be named `active`; only the active row can fall back.
       return active_row && !isolated
@@ -2492,16 +2508,17 @@ export function createAccountLoginManager(options = {}) {
         : { state: 'failed', error: 'account_list_unavailable' };
     }
     const number = /** @type {number} */ (session.number);
+    if (isolated && session.agy_held) {
+      return isSyntheticAgyRow(list, number)
+        ? null
+        : { state: 'failed', error: 'account_not_found' };
+    }
     const target = list.slots[number - 1];
     if (!target) {
       // Usage appends a synthetic active row when there is no saved active slot.
-      const has_active = list.slots.some(
-        (slot) => slot.active || slot.name === list.active
-      );
       if (
         !isolated &&
-        number === list.slots.length + 1 &&
-        !has_active &&
+        isSyntheticAgyRow(list, number) &&
         (expected_key === null || expected_key === 'active')
       ) {
         return null;
@@ -2834,9 +2851,19 @@ export function createAccountLoginManager(options = {}) {
     if (isolated && mode === 'add' && email === null) {
       return { ok: false, error: 'invalid_email' };
     }
-    const machine_relogin =
-      mode === 'relogin' && body.key === 'active' && body.active === true;
-    const machine_login = provider === 'agy' && (!isolated || machine_relogin);
+    let machine_login = provider === 'agy' && !isolated;
+    /** @type {AgyAuthListWithCheckpoint|undefined} */
+    let initial_list;
+    if (isolated && number !== null) {
+      initial_list = await readAgyReloginList();
+      if (!initial_list.ok) {
+        return { ok: false, error: 'account_list_unavailable' };
+      }
+      machine_login =
+        body.key === 'active' &&
+        body.active === true &&
+        isSyntheticAgyRow(initial_list, number);
+    }
     if (machine_login) {
       // The credential-change flag is the agy reservation: a second start
       // answers busy, and nothing opens before it is held.
@@ -2863,7 +2890,8 @@ export function createAccountLoginManager(options = {}) {
         session,
         nonEmptyString(body.key),
         body.active === true,
-        !machine_login
+        isolated,
+        machine_login ? undefined : initial_list
       );
       session.finishing = false;
       if (failure) {
