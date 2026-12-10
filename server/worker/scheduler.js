@@ -13647,6 +13647,7 @@ export function createScheduler(deps) {
         if (
           !current ||
           current.status !== 'running' ||
+          deps.store.humanWaitBlocked?.(workspace, current.bead_id) ||
           discardActive(fresh, {
             bead_id: current.bead_id,
             attempt_id: d.attempt_id
@@ -16811,6 +16812,9 @@ export function createScheduler(deps) {
    */
   async function observeHubAttempt(workspace, attempt, rows, captured) {
     const { attempt_id, bead_id } = attempt;
+    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+      return;
+    }
     const dir = hubAttemptDirectory(workspace, attempt_id);
     let exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
@@ -17231,6 +17235,9 @@ export function createScheduler(deps) {
         await finishClaudeHandoff(workspace, attempt, continuation, exit.code);
         return;
       }
+    }
+    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+      return;
     }
     if (attempt.status === 'running' && exit) {
       agy_hub_idle.delete(attempt_id);
@@ -35249,7 +35256,15 @@ export function createScheduler(deps) {
       return 'execution_identity_unconfirmed';
     }
     const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
-    if (attempt && owner.pane_id) {
+    if (
+      !attempt ||
+      attempt.control ||
+      settling.has(attempt_id) ||
+      discard_fenced.has(attempt_id)
+    ) {
+      return 'execution_identity_unconfirmed';
+    }
+    if (owner.pane_id) {
       const dir = hubAttemptDirectory(workspace, attempt_id);
       const marker = readHubRecord(dir, 'owner.json', attempt_id);
       if (
@@ -35282,23 +35297,24 @@ export function createScheduler(deps) {
       ) {
         throw new Error('hub_stop_pending');
       }
-      return closed.ok &&
-        matchesHubBootstrap(exit, marker) &&
-        after.ok &&
-        !after.alive &&
-        processGroupAlive(identity.pgid) === false
-        ? null
-        : 'execution_termination_unconfirmed';
+      if (
+        !closed.ok ||
+        !matchesHubBootstrap(exit, marker) ||
+        !after.ok ||
+        after.alive ||
+        processGroupAlive(identity.pgid) !== false
+      ) {
+        return 'execution_termination_unconfirmed';
+      }
+      deps.sessionMonitors?.stop(workspace, attempt_id);
+      return null;
     }
-    const current = attempt && attempt.process_identity;
+    const current = attempt.process_identity;
     if (
       !current ||
       current.pid !== identity.pid ||
       current.pgid !== identity.pgid ||
-      current.started_at !== identity.started_at ||
-      attempt.control ||
-      settling.has(attempt_id) ||
-      discard_fenced.has(attempt_id)
+      current.started_at !== identity.started_at
     ) {
       return 'execution_identity_unconfirmed';
     }

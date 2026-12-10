@@ -11,6 +11,7 @@ import {
 import { createHumanWaitStore } from './human-wait-store.js';
 import { createHumanWaitService, parseHumanWait } from './human-wait.js';
 import { createLockManager } from './locks.js';
+import { createRunnableCache } from './runnable-cache.js';
 
 const PR_URL = 'https://github.com/o/r/pull/7';
 
@@ -215,6 +216,7 @@ describe('human-wait manager', () => {
     dirs.push(dir);
     const fileFor = () => path.join(dir, 'wait.json');
     let withdrawn = false;
+    const clock = { now: new Date('2026-12-09T16:00:00Z') };
     const issue = {
       status: 'in_progress',
       notes: '',
@@ -246,7 +248,7 @@ describe('human-wait manager', () => {
       withdrawn: () => withdrawn,
       write,
       timezone: () => 'Asia/Seoul',
-      now: () => new Date('2026-12-09T16:00:00Z')
+      now: () => clock.now
     };
     const make = () =>
       createHumanWaitService({
@@ -271,7 +273,7 @@ describe('human-wait manager', () => {
     }
     const manager = make();
 
-    return { manager, make, input, issue, stop, withdraw, write, owns };
+    return { manager, make, input, issue, stop, withdraw, write, owns, clock };
   }
 
   test.each([
@@ -382,6 +384,82 @@ describe('human-wait manager', () => {
     expect(result).toMatchObject({ stage: 'confirmed' });
     expect(f.stop).toHaveBeenCalledTimes(1);
     expect(f.withdraw).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps the dependent blocked through the check date and revival until the prerequisite closes', async () => {
+    const f = fixture({ attempt_id: 'owned', expected_date: '2026-12-11' });
+    const dependent = {
+      id: 'UI-2',
+      status: 'open',
+      title: 'Dependent',
+      description: 'Follow-up',
+      metadata: { route: 'quick_fix' }
+    };
+    let closed_at = 0;
+    let generation = 0;
+    const cache = createRunnableCache({
+      enrichWorkflow: () => null,
+      async requestSnapshot() {
+        // Model the bd ready --explain input from the same persisted blocks edge
+        // that was present when the manager submitted the deferral.
+        const blocker_ids = f.issue.edges
+          .filter((edge) => edge.kind === 'blocks' && edge.to === dependent.id)
+          .map((edge) => edge.from);
+        const prerequisite = { id: 'UI-1', status: f.issue.status, closed_at };
+        const all = [prerequisite, dependent];
+        return {
+          ok: true,
+          snapshot: {
+            generation: ++generation,
+            all,
+            id_index: new Map(all.map((issue) => [issue.id, issue])),
+            blocks_out: new Map([[dependent.id, blocker_ids]]),
+            ready_explain: {
+              blocked:
+                blocker_ids.length && prerequisite.status !== 'closed'
+                  ? [{ id: dependent.id, blocked_by: blocker_ids }]
+                  : []
+            }
+          }
+        };
+      }
+    });
+
+    const submitted = await f.manager.submit(f.input);
+    await f.manager.schedule(/** @type {any} */ (submitted.record));
+    /** @type {Array<import('./runnable-cache.js').RunnableItem|undefined>} */
+    const observed = [];
+    for (const step of ['deferred', 'check_date', 'open', 'closed']) {
+      if (step === 'check_date') {
+        f.clock.now = new Date('2026-12-10T15:00:00Z');
+      } else if (step === 'open') {
+        await f.manager.revive(root, f.input.request_id);
+      } else if (step === 'closed') {
+        closed_at = f.clock.now.getTime();
+        f.issue.status = 'closed';
+      }
+      const filled = new Promise((resolve) => {
+        cache.setOnFilled(resolve);
+        cache.refresh(root);
+      });
+      await filled;
+      observed.push(
+        cache
+          .runnableFor(root, [], { include_unadmitted: true })
+          .find((row) => row.bead_id === dependent.id)
+      );
+    }
+
+    expect(observed.slice(0, 3)).toEqual(
+      Array.from({ length: 3 }, () =>
+        expect.objectContaining({ blocked: true, blocked_by: ['UI-1'] })
+      )
+    );
+    expect(observed[3]).toMatchObject({
+      blocked: false,
+      blocked_by: [],
+      release_info: { released_by: [{ id: 'UI-1', closed_at }] }
+    });
   });
 
   test('keeps dependency edges on deferral, the check date, and revival', async () => {

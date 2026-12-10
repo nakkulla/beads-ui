@@ -4126,6 +4126,12 @@ export function decorateQueue(
           ? { stage: row.stage }
           : {
               attempt_id: row.owner.attempt_id,
+              ...(row.owner.attempt_id === null
+                ? {
+                    execution_generation: row.execution_generation,
+                    session_ref: row.session_ref
+                  }
+                : {}),
               request_id: row.request_id,
               stage: row.stage,
               reason: row.reason,

@@ -4225,18 +4225,23 @@ export function buildLanes(workspaces, workspaces_state, options) {
         session_wait && session_wait.owner_kind === 'session'
           ? session_wait
           : null;
+      const human_wait_owner = session_wait_owners[bead_id];
+      const human_wait_record = human_wait_records[bead_id];
+      const show_human_wait =
+        human_wait_record?.attempt_id === null &&
+        (human_wait_record.stage === 'accepted' ||
+          (human_wait_record.stage === 'rejected' &&
+            human_wait_owner &&
+            human_wait_record.execution_generation ===
+              human_wait_owner.execution_generation &&
+            human_wait_record.session_ref === human_wait_owner.session_ref));
       running.push({
         ...base(bead_id),
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'running',
         kind: 'session',
-        ...(session_wait_owners[bead_id]
-          ? { human_wait_owner: session_wait_owners[bead_id] }
-          : {}),
-        ...(human_wait_records[bead_id]?.attempt_id === null &&
-        ['accepted', 'rejected'].includes(human_wait_records[bead_id].stage)
-          ? { human_wait: human_wait_records[bead_id] }
-          : {}),
+        ...(human_wait_owner ? { human_wait_owner } : {}),
+        ...(show_human_wait ? { human_wait: human_wait_record } : {}),
         status: entry.status === 'open' ? 'open' : 'in_progress',
         // 세션 타일의 경과는 시작 시각이 없으면 마지막 갱신 시각으로 물러나고,
         // 둘 다 없으면 경과·활동 줄이 통째로 생략된다 (§5·§10).

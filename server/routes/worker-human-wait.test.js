@@ -1,3 +1,6 @@
+import express from 'express';
+import { createServer } from 'node:http';
+import { Duplex } from 'node:stream';
 import { expect, test, vi } from 'vitest';
 import { registerHumanWaitRoutes } from './worker-human-wait.js';
 
@@ -126,14 +129,35 @@ test('returns the read-back revival status', async () => {
   });
 });
 
-test('leaves unrelated Worker URLs unregistered', () => {
-  const fixture = routes();
+test('returns an HTML 404 when an older Express app lacks human-wait capabilities', async () => {
+  const server = createServer(express());
+  // Feed a raw request into Node's HTTP parser through a local stream. This
+  // exercises the HTTP response and Express final handler without binding a port.
+  const response = new Promise((resolve, reject) => {
+    let raw = '';
+    const socket = new Duplex({
+      read() {},
+      write(chunk, _encoding, done) {
+        raw += chunk.toString();
+        done();
+      },
+      final(done) {
+        resolve(raw);
+        done();
+      }
+    });
+    socket.on('error', reject);
+    server.emit('connection', socket);
+    socket.push(
+      `GET ${BASE}/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`
+    );
+  });
 
-  const handler = fixture.handlers.get(
-    'GET /api/worker/unsupported-capabilities'
-  );
+  const raw = await response;
 
-  expect(handler).toBeUndefined();
+  expect(raw).toMatch(/^HTTP\/1\.1 404 /);
+  expect(raw).toMatch(/\r\nContent-Type: text\/html(?:;[^\r\n]*)?\r\n/i);
+  expect(raw).toContain('Cannot GET /api/worker/human-wait/capabilities');
 });
 
 test('passes automatic request evidence and a registered session to the owner check', async () => {

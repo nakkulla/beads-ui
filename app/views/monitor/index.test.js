@@ -5240,6 +5240,53 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
     ).toContain('실행 소유자가 바뀌었습니다');
   });
 
+  test.each([
+    ['42', 'claude:current@host', false],
+    ['41', 'claude:current@host', true],
+    ['42', 'claude:previous@host', true]
+  ])(
+    'scopes a directly owned tile refusal to generation %s and ref %s',
+    (generation, ref, can_defer) => {
+      const { mount, view } = setup({
+        workspaces: [
+          workspace({
+            session_active: [{ bead_id: 'A-5', status: 'in_progress' }],
+            human_wait: {
+              sessions: {
+                'A-5': {
+                  execution_generation: '42',
+                  session_ref: 'claude:current@host',
+                  session_pid: 42,
+                  session_start: '42',
+                  origin_status: 'in_progress'
+                }
+              },
+              records: {
+                'A-5': {
+                  attempt_id: null,
+                  execution_generation: generation,
+                  session_ref: ref,
+                  stage: 'rejected',
+                  rejection_reason: 'execution_owner_changed'
+                }
+              }
+            }
+          })
+        ],
+        workspaces_state: [state()]
+      });
+
+      view.load();
+
+      const tile = mount.querySelector('.rtile[data-bead-id="A-5"]');
+      expect(tile).not.toBeNull();
+      expect(Boolean(tile?.querySelector('[data-human-wait-op="defer"]'))).toBe(
+        can_defer
+      );
+      expect(tile?.textContent.includes('보류 거절')).toBe(!can_defer);
+    }
+  );
+
   test('stacks 지금 · 대기 · 후보 · 완료 in DOM order', () => {
     const { mount, view } = setup({
       workspaces: [
