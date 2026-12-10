@@ -2177,6 +2177,7 @@ export function createAccountLoginManager(options = {}) {
         if (session.agy_isolated) {
           if (!session.agy_exit_sent) {
             session.agy_exit_sent = true;
+            clearDeadline(session);
             const pane_id = /** @type {string} */ (session.pane_id);
             await runTmux(['send-keys', '-t', pane_id, '-l', '--', '/exit']);
             await runTmux(['send-keys', '-t', pane_id, 'Enter']);

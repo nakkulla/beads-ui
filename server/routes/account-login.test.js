@@ -3438,6 +3438,45 @@ describe('agy login URL and code', () => {
 });
 
 describe('agy login result', () => {
+  test('keeps an isolated agy login alive past the header deadline after /exit', async () => {
+    const h = agyHarness({ isolated: true });
+    const login_id = await startAgyToUrl(h, {
+      mode: 'relogin',
+      number: 1,
+      key: 'main'
+    });
+
+    await completeAgyLogin(h, login_id, AGY_SIGNED_IN_SCREEN);
+
+    expect(h.tmux.calls).toContainEqual([
+      'send-keys',
+      '-t',
+      '%1',
+      '-l',
+      '--',
+      '/exit'
+    ]);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(h.manager.status(login_id)).toMatchObject({ state: 'verifying' });
+
+    h.agy.list.mockResolvedValueOnce(
+      parseAgyAuthList(
+        JSON.stringify({
+          ok: true,
+          slots: [
+            { name: 'main', account: 'agyuser@gmail.test', isolated: true }
+          ]
+        })
+      )
+    );
+    h.tmux.state.dead = true;
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+
+    expect(h.manager.status(login_id)).toMatchObject({ state: 'done' });
+  });
+
   test('ends the window agy, saves the slot, then invalidates and re-reads usage', async () => {
     const h = agyHarness();
     const login_id = await startAgyToUrl(h);
