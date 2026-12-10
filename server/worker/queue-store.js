@@ -9729,7 +9729,33 @@ export function createQueueStore(options = {}) {
     }
   }
 
+  /**
+   * @param {ResolveOpening} opening
+   * @param {string} root
+   * @param {string} target
+   */
+  function canReserveResolvePlacement(opening, root, target) {
+    ensureLoaded(root);
+    if (load_failures.has(keyFor(root))) {
+      return false;
+    }
+    const current = liveResolveOpening(
+      ensureLoaded(opening.root),
+      opening.root,
+      opening.session
+    );
+    return (
+      !!current &&
+      current.row === opening.row &&
+      current.opening_id === opening.opening_id &&
+      (!current.reservation ||
+        (current.reservation.root === root &&
+          current.reservation.target === target))
+    );
+  }
+
   return {
+    canReserveResolvePlacement,
     placementRevisionMatches,
     humanWaitBlocked,
 
@@ -9964,27 +9990,14 @@ export function createQueueStore(options = {}) {
      * @param {string} target
      */
     reserveResolvePlacement(opening, root, target) {
-      ensureLoaded(root);
-      if (load_failures.has(keyFor(root))) {
+      if (!canReserveResolvePlacement(opening, root, target)) {
         return false;
       }
-      const current = liveResolveOpening(
-        ensureLoaded(opening.root),
-        opening.root,
+      const current = ensureLoaded(opening.root).resolve_openings[
         opening.session
-      );
-      if (
-        !current ||
-        current.row !== opening.row ||
-        current.opening_id !== opening.opening_id
-      ) {
-        return false;
-      }
+      ];
       if (current.reservation) {
-        return (
-          current.reservation.root === root &&
-          current.reservation.target === target
-        );
+        return true;
       }
       return applyUnconditional(opening.root, (next) => {
         next.resolve_openings[opening.session].reservation = { root, target };

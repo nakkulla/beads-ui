@@ -529,8 +529,8 @@ export async function placeBeadInQueue(
   );
   if (
     resolve &&
-    (!admission.ok ||
-      admission.issue?.metadata?.route !== 'quick_fix' ||
+    (!admission.issue ||
+      admission.issue.metadata?.route !== 'quick_fix' ||
       admission.issue.metadata.auto_fix_for !== resolveSourceId(resolve.row))
   ) {
     return {
@@ -620,20 +620,32 @@ export async function placeBeadInQueue(
     }
   }
   if (!admission.ok) {
+    const store = queueStore();
+    if (
+      resolve &&
+      !store.canReserveResolvePlacement(resolve, workspace_key, bead_id)
+    ) {
+      return {
+        applied: false,
+        conflict: false,
+        reason: 'resolve_verification_invalid',
+        queue: store.snapshot(workspace_key)
+      };
+    }
     const reason = admission.reason || 'git_error';
     // Persist the refusal so the candidate badge renders it for EVERY client
     // (the reply-only admission_reason was droppable — implementation review
     // 2026-07-22 finding 4).
     let recorded = false;
     try {
-      recorded = queueStore().recordAdmission(workspace_key, {
+      recorded = store.recordAdmission(workspace_key, {
         bead_id,
         reason
       }).ok;
     } catch (err) {
       log('admission record failed for %s/%s: %o', workspace_key, bead_id, err);
     }
-    const snap = queueStore().snapshot(workspace_key);
+    const snap = store.snapshot(workspace_key);
     // A REPEATED identical refusal is a no-op write (`recordAdmission` reports
     // `ok:false` without bumping the revision), and so is a throwing one: the
     // fanout obligation is owned by the branches that CHANGED the queue.

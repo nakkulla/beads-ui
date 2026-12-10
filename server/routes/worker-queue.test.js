@@ -1452,14 +1452,19 @@ test('reports the resolve opening version to the deployment probe', async () => 
   expect(await reply.json()).toEqual({ version: 'resolve-v1', revision: null });
 });
 
-/** @param {Record<string, unknown>} [metadata] */
+/**
+ * @param {Record<string, unknown>} [metadata]
+ * @param {'missing_description'} [refusal]
+ */
 function allowResolveTarget(
-  metadata = { route: 'quick_fix', auto_fix_for: 'UI-failed' }
+  metadata = { route: 'quick_fix', auto_fix_for: 'UI-failed' },
+  refusal
 ) {
-  __setUnattachedAdmissionCheckForTest(async (_root, id) => ({
-    ok: true,
-    issue: { id, metadata }
-  }));
+  __setUnattachedAdmissionCheckForTest(async (_root, id) =>
+    refusal
+      ? { ok: false, reason: refusal, issue: { id, metadata } }
+      : { ok: true, issue: { id, metadata } }
+  );
 }
 
 test.each(['UI-failed', 'repo-op:UI-failed'])(
@@ -1517,6 +1522,46 @@ test.each([
   const before = store.snapshot(workspace);
 
   const result = await postResolve();
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace)).toEqual(before);
+});
+
+test('reports an admission refusal for valid unreserved resolve proof', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget(undefined, 'missing_description');
+
+  const result = await postResolve();
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    admission_reason: 'missing_description'
+  });
+  const queue = store.snapshot(workspace);
+  expect(queue.queue).toEqual([]);
+  expect(queue.admission[RESOLVE_PROOF.target]?.reason).toBe(
+    'missing_description'
+  );
+  expect(
+    queue.resolve_openings[RESOLVE_PROOF.session].reservation
+  ).toBeUndefined();
+});
+
+test('rejects resolve proof reserved for another target before recording an admission refusal', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget();
+  const reserved = await postResolve();
+  expect(reserved.body).toMatchObject({ applied: true });
+  allowResolveTarget(undefined, 'missing_description');
+  const before = store.snapshot(workspace);
+
+  const result = await postResolve({
+    bead_id: 'UI-fix2',
+    resolve_verification: { ...RESOLVE_PROOF, target: 'UI-fix2' }
+  });
 
   expect(result.body).toMatchObject({
     applied: false,
