@@ -146,15 +146,31 @@ function healthyBody(instance_id) {
 /**
  * @param {(index: number) => unknown} responder - Null answers 503.
  * @param {string} [authoring_sha]
+ * @param {string} [resolve_version]
  * @returns {Promise<string>} The health URL to hand the script.
  */
-async function startHealthServer(responder, authoring_sha = target_sha) {
+async function startHealthServer(
+  responder,
+  authoring_sha = target_sha,
+  resolve_version = 'resolve-v1'
+) {
   let index = 0;
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith('/api/worker/authoring-opening?')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({ version: 'authoring-v1', revision: authoring_sha })
+      );
+      return;
+    }
+    if (
+      req.url?.startsWith(
+        '/api/worker/resolve-opening?session=repo-ops-deploy-probe'
+      )
+    ) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ version: resolve_version, revision: target_sha })
       );
       return;
     }
@@ -173,7 +189,8 @@ async function startHealthServer(responder, authoring_sha = target_sha) {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
   });
-  await new Promise((resolve) => {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
     server.listen(0, '127.0.0.1', () => resolve(null));
   });
   const address = server.address();
@@ -242,6 +259,19 @@ describe('repo-ops/script/deploy restart marker', () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('authoring opening readback failed');
+  });
+
+  test('refuses a resolve endpoint that has the wrong version', async () => {
+    const health_url = await startHealthServer(
+      () => healthyBody(INSTANCE_ID),
+      target_sha,
+      'authoring-v1'
+    );
+
+    const result = await runDeploy(health_url);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('resolve opening readback failed');
   });
 
   test('writes the start marker before the restart returns', async () => {

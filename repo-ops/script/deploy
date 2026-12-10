@@ -454,6 +454,19 @@ console.log(endpoint.href);
 JS
 )" || fail "authoring opening readback failed for $REPO_OPS_TARGET_SHA"
 
+# Blocking: the restarted runtime must serve the resolve opening contract.
+node --input-type=module - "$health_url" "$REPO_OPS_TARGET_SHA" <<'JS' ||
+const [, , health, sha] = process.argv;
+const probe = new URL('/api/worker/resolve-opening', health);
+probe.searchParams.set('session', 'repo-ops-deploy-probe');
+const response = await fetch(probe, { signal: AbortSignal.timeout(2000) });
+const body = await response.json();
+if (!response.ok || body.version !== 'resolve-v1' || body.revision !== sha) {
+  process.exit(1);
+}
+JS
+    fail "resolve opening readback failed for $REPO_OPS_TARGET_SHA"
+
 dotfiles_root=''
 if [ -n "${HOME:-}" ]; then
     dotfiles_root="$(git -C "$HOME/.codex/skills/workflow" rev-parse --show-toplevel 2>/dev/null ||

@@ -152,7 +152,9 @@ esac
   fs.writeFileSync(
     path.join(root, 'node'),
     `#!/bin/sh
-if [ "$2" = "-" ]; then
+if [ "$2" = "-" ] && [ "$#" = 4 ]; then
+  printf 'node resolve\\n' >> "$CALL_LOG"
+elif [ "$2" = "-" ]; then
   printf 'node authoring\\n' >> "$CALL_LOG"
   printf '%s' 'http://127.0.0.1:3000/api/worker/authoring-opening'
 else
@@ -321,7 +323,8 @@ describe('repo-ops/script/deploy', () => {
       'npm run build',
       'bdui-shared restart',
       'node health',
-      'node authoring'
+      'node authoring',
+      'node resolve'
     ]);
     expect(result.stdout).toContain('repo-ops deploy ok');
   });
@@ -445,6 +448,7 @@ describe('repo-ops/script/deploy', () => {
       'bdui-shared restart',
       'node health',
       'node authoring',
+      'node resolve',
       'discord --channel ops'
     ]);
   });

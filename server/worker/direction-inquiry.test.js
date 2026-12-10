@@ -47,6 +47,7 @@ let codex_home = '';
 beforeEach(() => {
   codex_home = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-inquiry-codex-'));
   vi.stubEnv('CODEX_HOME', codex_home);
+  vi.stubEnv('XDG_STATE_HOME', codex_home);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -795,6 +796,23 @@ describe('direction-inquiry same-session launch', () => {
     );
 
     expect(tmux.wrapper()).toContain('자가 수리: 소진 — 같은 실패 재발');
+  });
+
+  test('includes the recorded opening id on one line in the no-progress prompt', async () => {
+    const tmux = launchingHub();
+    const recordInteractiveSession = vi.fn();
+    const { inquiry } = makeInquiry({
+      tmux,
+      store: { recordInteractiveSession }
+    });
+
+    await inquiry.onParkedAttempt(
+      recoveryInput({ recovery: { reason: 'no_progress' } })
+    );
+
+    expect(tmux.wrapper().match(/^개설 표식: .+$/gm)).toEqual([
+      `개설 표식: ${recordInteractiveSession.mock.calls[0]?.[1].opening_id}`
+    ]);
   });
 
   test('labels a legacy recovery stop as an old record', async () => {

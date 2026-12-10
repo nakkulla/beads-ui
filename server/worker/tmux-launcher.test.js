@@ -2591,3 +2591,18 @@ test('retains this reservation when open times out', async () => {
     conversation: { result_record_version: 1 }
   });
 });
+
+test('retains the resolve opening id when the result record capability is unavailable', () => {
+  vi.stubEnv('XDG_STATE_HOME', test_dir);
+  const release = reserveConversationOpening(
+    test_dir,
+    { bead_id: 'UI-opening', kind: 'resolve', opening_id: 'opening-one' },
+    null
+  );
+
+  release?.();
+
+  expect(
+    recoverConversationOpening(test_dir, 'UI-opening:resolve')
+  ).toMatchObject({ opening_id: 'opening-one' });
+});

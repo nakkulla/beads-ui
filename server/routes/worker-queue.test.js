@@ -1348,3 +1348,363 @@ describe('queue recommendation', () => {
     });
   });
 });
+
+const RESOLVE_PROOF = {
+  version: 'resolve-v1',
+  session: 'session-resolve',
+  row: 'UI-failed',
+  target: 'UI-fix',
+  opening_id: 'opening-one'
+};
+
+/**
+ * @param {string} root
+ * @param {Record<string, unknown>} [patch]
+ */
+function openResolve(root, patch = {}) {
+  const store = getWorkerRuntime().queueStore;
+  store.recordInteractiveSession(root, {
+    kind: 'resolve',
+    provider: 'codex',
+    bead_id: RESOLVE_PROOF.row,
+    session_id: RESOLVE_PROOF.session,
+    opening_id: RESOLVE_PROOF.opening_id,
+    pane_id: '%1',
+    tmux_session: 'test',
+    tmux_window: '1',
+    state: 'live',
+    launched_at: 1,
+    ...patch
+  });
+  return store;
+}
+
+/** @param {string} [session] */
+function readResolve(session = RESOLVE_PROOF.session) {
+  return fetch(
+    `${base_url}/api/worker/resolve-opening?${new URLSearchParams({ session })}`
+  );
+}
+
+/** @param {Record<string, unknown>} [patch] */
+function postResolve(patch = {}) {
+  return postPlace({
+    root_dir: workspace,
+    bead_id: RESOLVE_PROOF.target,
+    expected_revision:
+      getWorkerRuntime().queueStore.snapshot(workspace).revision,
+    resolve_verification: RESOLVE_PROOF,
+    ...patch
+  });
+}
+
+test('reads a resolve opening from another workspace without a root parameter', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-opening-root-'));
+  try {
+    registerWorkspace({ path: root, database: path.join(root, '.beads') });
+    openResolve(root);
+
+    const reply = await readResolve();
+
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toEqual({
+      version: 'resolve-v1',
+      session: RESOLVE_PROOF.session,
+      root,
+      row: RESOLVE_PROOF.row,
+      opening_id: RESOLVE_PROOF.opening_id
+    });
+  } finally {
+    removeTempDir(root);
+  }
+});
+
+test.each([
+  ['absent', null],
+  ['exiting', { state: 'exiting' }],
+  ['settled', { settled_at: 2 }],
+  ['deleted', {}]
+])('hides a %s resolve opening', async (condition, patch) => {
+  if (patch) {
+    const store = openResolve(workspace, patch);
+    if (condition === 'deleted') {
+      store.removeInteractiveSession(workspace, 'UI-failed:resolve');
+    }
+  }
+
+  const reply = await readResolve();
+
+  expect(reply.status).toBe(404);
+  expect(await reply.json()).toEqual({ ok: false, error: 'opening_not_found' });
+});
+
+test('rejects a malformed resolve session', async () => {
+  const reply = await readResolve('invalid session');
+
+  expect(reply.status).toBe(400);
+  expect(await reply.json()).toEqual({ ok: false, error: 'bad_request' });
+});
+
+test('reports the resolve opening version to the deployment probe', async () => {
+  const reply = await readResolve('repo-ops-deploy-probe');
+
+  expect(reply.status).toBe(200);
+  expect(await reply.json()).toEqual({ version: 'resolve-v1', revision: null });
+});
+
+/**
+ * @param {Record<string, unknown>} [metadata]
+ * @param {'missing_description'} [refusal]
+ */
+function allowResolveTarget(
+  metadata = { route: 'quick_fix', auto_fix_for: 'UI-failed' },
+  refusal
+) {
+  __setUnattachedAdmissionCheckForTest(async (_root, id) =>
+    refusal
+      ? { ok: false, reason: refusal, issue: { id, metadata } }
+      : { ok: true, issue: { id, metadata } }
+  );
+}
+
+test.each(['UI-failed', 'repo-op:UI-failed'])(
+  'places a repair for %s',
+  async (row) => {
+    const store = openResolve(workspace, { bead_id: row });
+    allowResolveTarget();
+
+    const result = await postResolve({
+      resolve_verification: { ...RESOLVE_PROOF, row }
+    });
+
+    expect(result.body).toMatchObject({ applied: true });
+    expect(
+      store.snapshot(workspace).queue.map((entry) => entry.bead_id)
+    ).toEqual(['UI-fix']);
+  }
+);
+
+test.each([
+  { row: 'UI-other' },
+  { opening_id: 'wrong-opening' },
+  { opening_id: undefined },
+  { target: 'UI-other' }
+])('rejects mismatched resolve proof %j', async (patch) => {
+  const store = openResolve(workspace);
+  allowResolveTarget();
+  const before = store.snapshot(workspace);
+
+  const result = await postResolve({
+    resolve_verification: { ...RESOLVE_PROOF, ...patch }
+  });
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace)).toEqual(before);
+});
+
+test.each([
+  { route: 'quick_fix', auto_fix_for: 'UI-other' },
+  { route: 'spec_backed', auto_fix_for: 'UI-failed' },
+  null
+])('rejects unmatched target metadata %j', async (metadata) => {
+  const store = openResolve(workspace);
+  if (metadata) {
+    allowResolveTarget(metadata);
+  } else {
+    __setUnattachedAdmissionCheckForTest(async () => ({
+      ok: false,
+      reason: 'bd_snapshot_failed'
+    }));
+  }
+  const before = store.snapshot(workspace);
+
+  const result = await postResolve();
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace)).toEqual(before);
+});
+
+test('reports an admission refusal for valid unreserved resolve proof', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget(undefined, 'missing_description');
+
+  const result = await postResolve();
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    admission_reason: 'missing_description'
+  });
+  const queue = store.snapshot(workspace);
+  expect(queue.queue).toEqual([]);
+  expect(queue.admission[RESOLVE_PROOF.target]?.reason).toBe(
+    'missing_description'
+  );
+  expect(
+    queue.resolve_openings[RESOLVE_PROOF.session].reservation
+  ).toBeUndefined();
+});
+
+test('rejects resolve proof reserved for another target before recording an admission refusal', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget();
+  const reserved = await postResolve();
+  expect(reserved.body).toMatchObject({ applied: true });
+  allowResolveTarget(undefined, 'missing_description');
+  const before = store.snapshot(workspace);
+
+  const result = await postResolve({
+    bead_id: 'UI-fix2',
+    resolve_verification: { ...RESOLVE_PROOF, target: 'UI-fix2' }
+  });
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace)).toEqual(before);
+});
+
+test('rejects a resolve placement after its window starts exiting', async () => {
+  openResolve(workspace, { state: 'exiting' });
+  allowResolveTarget();
+
+  const result = await postResolve();
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+});
+
+test('rejects mixing both placement proofs', async () => {
+  openResolve(workspace);
+  allowResolveTarget();
+  verifyAuthoringPlacement.mockResolvedValue(true);
+
+  const result = await postResolve({ authoring_verification: AUTHORING_PROOF });
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+});
+
+test('rejects resolve proof on a bundle', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget();
+
+  const result = await postPlaceBundle({
+    root_dir: workspace,
+    lane: 's1',
+    binds: [],
+    steps: [{ bead_id: 'UI-fix', index: 0 }],
+    expected_revision: store.snapshot(workspace).revision,
+    resolve_verification: RESOLVE_PROOF
+  });
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+});
+
+test('reuses the reservation for the same target', async () => {
+  openResolve(workspace);
+  allowResolveTarget();
+  await postResolve();
+
+  const result = await postResolve();
+
+  expect(result.body).toMatchObject({ applied: true });
+});
+
+test('keeps the first target reserved after placing it', async () => {
+  const store = openResolve(workspace);
+  allowResolveTarget();
+  await postResolve();
+  const before = store.snapshot(workspace);
+
+  const result = await postResolve({
+    bead_id: 'UI-fix2',
+    resolve_verification: { ...RESOLVE_PROOF, target: 'UI-fix2' }
+  });
+
+  expect(result.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace)).toEqual(before);
+});
+
+test('releases the reservation when the queue write rejects a stale revision', async () => {
+  openResolve(workspace);
+  allowResolveTarget();
+  await postResolve({ expected_revision: -1 });
+
+  const result = await postResolve({
+    bead_id: 'UI-fix2',
+    resolve_verification: { ...RESOLVE_PROOF, target: 'UI-fix2' }
+  });
+
+  expect(result.body).toMatchObject({ applied: true });
+});
+
+test('seats only one concurrent target across two workspaces', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-target-root-'));
+  try {
+    registerWorkspace({ path: root, database: path.join(root, '.beads') });
+    const store = openResolve(workspace);
+    allowResolveTarget();
+
+    const results = await Promise.all([
+      postResolve(),
+      postResolve({
+        root_dir: root,
+        expected_revision: store.snapshot(root).revision
+      })
+    ]);
+
+    expect(results.map((result) => result.body.applied).sort()).toEqual([
+      false,
+      true
+    ]);
+    expect(results.find((result) => !result.body.applied)?.body.reason).toBe(
+      'resolve_verification_invalid'
+    );
+  } finally {
+    removeTempDir(root);
+  }
+});
+
+test.each(['UI-fix', 'UI-fix2'])(
+  'rechecks the persisted pending reservation for %s after restart',
+  async (target) => {
+    const store = openResolve(workspace);
+    allowResolveTarget();
+    const { target: reserved, ...opening } = RESOLVE_PROOF;
+    // Model a process stop after the reservation write and before the queue write.
+    store.reserveResolvePlacement(
+      { ...opening, version: 'resolve-v1', root: workspace },
+      workspace,
+      reserved
+    );
+    __resetWorkerRuntimeForTest();
+
+    const result = await postResolve({
+      bead_id: target,
+      resolve_verification: { ...RESOLVE_PROOF, target }
+    });
+
+    expect(result.body).toMatchObject(
+      target === reserved
+        ? { applied: true }
+        : { applied: false, reason: 'resolve_verification_invalid' }
+    );
+  }
+);

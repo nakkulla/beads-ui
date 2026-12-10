@@ -16,8 +16,10 @@ import {
 import {
   AUTHORING_DEPLOY_PROBE,
   AUTHORING_VERSION,
+  RESOLVE_VERSION,
   authoringId,
-  authoringVerification
+  authoringVerification,
+  resolveVerification
 } from '../worker/authoring-evidence.js';
 import { verifyAuthoringPlacement } from '../worker/authoring-placement.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
@@ -207,6 +209,54 @@ export function workerAuthoringOpeningHandler(req, res, revision) {
   res.status(200).json(opening);
 }
 
+/** @param {string} session */
+function findResolveOpening(session) {
+  const store = getWorkerRuntime().queueStore;
+  const roots = new Set(
+    getAvailableWorkspaces().map((workspace) => path.resolve(workspace.path))
+  );
+  const matches = [...roots].flatMap((root) => {
+    const opening = store.resolveOpening(root, session);
+    return opening ? [opening] : [];
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * @param {Request} req
+ * @param {Response} res
+ * @param {string|null} revision
+ */
+export function workerResolveOpeningHandler(req, res, revision) {
+  res.set('Cache-Control', 'no-store');
+  const { session } = req.query;
+  if (session === AUTHORING_DEPLOY_PROBE) {
+    res.status(200).json({ version: RESOLVE_VERSION, revision });
+    return;
+  }
+  if (typeof session !== 'string' || !authoringId(session)) {
+    res.status(400).json({ ok: false, error: 'bad_request' });
+    return;
+  }
+  const opening = findResolveOpening(session);
+  if (!opening) {
+    res.status(404).json({ ok: false, error: 'opening_not_found' });
+    return;
+  }
+  res.status(200).json(opening);
+}
+
+/** @param {Response} res */
+function rejectResolveVerification(res) {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    applied: false,
+    conflict: false,
+    reason: 'resolve_verification_invalid'
+  });
+}
+
 /**
  * @param {string} root
  * @param {unknown} raw
@@ -335,6 +385,23 @@ export async function workerQueuePlaceHandler(req, res) {
   }
   res.set('Cache-Control', 'no-store');
   const automatic = Object.hasOwn(body, 'authoring_verification');
+  const resolve_provided = Object.hasOwn(body, 'resolve_verification');
+  const resolve_proof = resolve_provided
+    ? resolveVerification(body.resolve_verification)
+    : null;
+  const opening =
+    resolve_proof && !automatic && resolve_proof.target === body.bead_id
+      ? findResolveOpening(resolve_proof.session)
+      : null;
+  if (
+    resolve_provided &&
+    (!opening ||
+      opening.row !== resolve_proof?.row ||
+      opening.opening_id !== resolve_proof.opening_id)
+  ) {
+    rejectResolveVerification(res);
+    return;
+  }
   const proof = automatic
     ? await checkAuthoringPlacement(
         workspace_key,
@@ -354,10 +421,15 @@ export async function workerQueuePlaceHandler(req, res) {
       lane: body.lane,
       index: body.index,
       expected_revision: body.expected_revision,
-      ...(proof ? { authoring: proof } : {})
+      ...(proof ? { authoring: proof } : {}),
+      ...(opening ? { resolve: opening } : {})
     },
-    !automatic
+    !automatic && !opening
   );
+  if (outcome.reason === 'resolve_verification_invalid') {
+    rejectResolveVerification(res);
+    return;
+  }
   if (typeof outcome.admission_reason === 'string') {
     res.status(200).json({
       ok: true,
@@ -406,6 +478,10 @@ export async function workerQueuePlaceHandler(req, res) {
  */
 export async function workerQueuePlaceBundleHandler(req, res) {
   const body = /** @type {any} */ (req.body || {});
+  if (Object.hasOwn(body, 'resolve_verification')) {
+    rejectResolveVerification(res);
+    return;
+  }
   const workspace_key = workspaceKeyOf(body.root_dir);
   const shape = placeBundleShapeOf(body);
   if (

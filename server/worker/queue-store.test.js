@@ -431,6 +431,78 @@ describe('interactive session persistence', () => {
     };
   }
 
+  test.each([
+    [{ kind: 'resolve' }, true],
+    [
+      { kind: 'inquiry', conversation: { stop: '멈춤 recovery:no_progress' } },
+      true
+    ],
+    [
+      { kind: 'inquiry', conversation: { stop: '멈춤 recovery:authority' } },
+      false
+    ],
+    [{ source: 'recovered', opening_id: undefined }, false],
+    [{ source: 'recovered' }, true]
+  ])('persists only eligible resolve openings for %j', (patch, eligible) => {
+    const store = createQueueStore();
+    store.recordInteractiveSession(
+      WS,
+      record({
+        session_id: 'resolve-session',
+        opening_id: 'opening-one',
+        ...patch
+      })
+    );
+
+    const loaded = createQueueStore().load(WS);
+
+    expect(loaded.resolve_openings).toEqual(
+      eligible
+        ? {
+            'resolve-session': {
+              version: 'resolve-v1',
+              session: 'resolve-session',
+              root: WS,
+              row: 'B1',
+              opening_id: 'opening-one'
+            }
+          }
+        : {}
+    );
+  });
+
+  test('records an opening when the session id arrives late', () => {
+    const store = createQueueStore();
+    store.recordInteractiveSession(WS, record({ opening_id: 'opening-one' }));
+
+    const updated = store.updateInteractiveSession(WS, 'B1:resolve', {
+      session_id: 'resolve-session'
+    });
+
+    expect(updated.queue.resolve_openings).toHaveProperty(
+      'resolve-session.opening_id',
+      'opening-one'
+    );
+  });
+
+  test('keeps the original opening when a session id is reused', () => {
+    const store = createQueueStore();
+    store.recordInteractiveSession(
+      WS,
+      record({ session_id: 'resolve-session', opening_id: 'opening-one' })
+    );
+
+    store.recordInteractiveSession(
+      WS,
+      record({ session_id: 'resolve-session', opening_id: 'opening-two' })
+    );
+
+    expect(store.snapshot(WS).resolve_openings).toHaveProperty(
+      'resolve-session.opening_id',
+      'opening-one'
+    );
+  });
+
   test('defaults legacy queues to an empty session map', () => {
     const store = createQueueStore();
 

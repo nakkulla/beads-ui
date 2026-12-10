@@ -217,6 +217,19 @@ function seedCollections() {
         decision_sha256: 'd'.repeat(64)
       }
     },
+    resolve_openings: {
+      'resolve-session': {
+        version: 'resolve-v1',
+        session: 'resolve-session',
+        root: WS,
+        row: 'SESSION',
+        opening_id: 'resolve-opening',
+        reservation: { root: WS, target: 'QUEUED' }
+      }
+    },
+    resolve_placements: {
+      'resolve-opening': 'QUEUED'
+    },
     session_inquiries: {
       'si-012345abcdef': {
         repo: WS,

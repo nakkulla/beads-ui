@@ -43,6 +43,7 @@ let codex_home = '';
 beforeEach(() => {
   codex_home = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-resolve-codex-'));
   vi.stubEnv('CODEX_HOME', codex_home);
+  vi.stubEnv('XDG_STATE_HOME', codex_home);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -1258,6 +1259,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
       bead_id: BEAD,
       kind: 'resolve',
       provider: 'claude',
+      opening_id: expect.any(String),
       session_id: launch_id,
       session_id_source: 'launch',
       mode: 'fork',
@@ -1293,7 +1295,9 @@ describe('createResolveSession (UI-jw27 §4)', () => {
   });
 
   test('opens the fork with the filled failure entry block', async () => {
+    const recordInteractiveSession = vi.fn();
     const { resolver, tmux } = makeLauncher({
+      store: { recordInteractiveSession },
       metadata: { session_ref: `claude:${SESSION_ID}@${HOST}` },
       existsSync: (file_path) =>
         file_path === path.join(REPO, '.worktrees', BEAD)
@@ -1312,7 +1316,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
         failure: FAILURE,
         worktree: path.join(REPO, '.worktrees', BEAD),
         checkout: REPO
-      })}'`
+      })}\n개설 표식: ${recordInteractiveSession.mock.calls[0]?.[1].opening_id}\n'`
     );
   });
 
@@ -1467,7 +1471,9 @@ describe('createResolveSession (UI-jw27 §4)', () => {
   });
 
   test('passes the resolve marker and permission-enabled runner argv to the hub', async () => {
+    const recordInteractiveSession = vi.fn();
     const { tmux, resolver } = makeLauncher({
+      store: { recordInteractiveSession },
       metadata: { session_ref: `claude:${SESSION_ID}@${HOST}` }
     });
 
@@ -1488,7 +1494,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
           failure: FAILURE,
           worktree: null,
           checkout: REPO
-        })}'`
+        })}\n개설 표식: ${recordInteractiveSession.mock.calls[0]?.[1].opening_id}\n'`
     );
     const opened = tmux.calls.find((call) => call[0] === 'open') ?? [];
     expect(
@@ -2321,6 +2327,30 @@ describe('repo-operation failure conversation (UI-jbl1 §3.3)', () => {
       attempt_id: null,
       cwd: REPO
     });
+  });
+
+  test('includes the recorded opening id on one line in the failure prompt', async () => {
+    const recordInteractiveSession = vi.fn();
+    const { resolver, tmux } = makeLauncher({
+      store: { recordInteractiveSession }
+    });
+    const failure = /** @type {any} */ (
+      repoOperationFailureContext(
+        { repo_operations: { 'op-1': MANUAL_OPERATION } },
+        'op-1'
+      )
+    );
+
+    await resolver.resolveRepoOperation({
+      workspace: REPO,
+      repo: REPO,
+      operation_id: 'op-1',
+      failure
+    });
+
+    expect(launchedWrapper(tmux).match(/^개설 표식: .+$/gm)).toEqual([
+      `개설 표식: ${recordInteractiveSession.mock.calls[0]?.[1].opening_id}`
+    ]);
   });
 
   describe('자동 진행 basis (UI-19sj)', () => {

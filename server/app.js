@@ -50,7 +50,8 @@ import {
   workerQueuePlaceBundleHandler,
   workerQueuePlaceHandler,
   workerQueueRecommendHandler,
-  workerQueueRemoveHandler
+  workerQueueRemoveHandler,
+  workerResolveOpeningHandler
 } from './routes/worker-queue.js';
 import { workerIncidentsHandler } from './worker/incidents.js';
 
@@ -222,6 +223,13 @@ export function createApp(config) {
   app.get('/api/worker/queue', workerQueueGetHandler);
   app.get('/api/worker/authoring-opening', (req, res) =>
     workerAuthoringOpeningHandler(
+      req,
+      res,
+      config.runtime_identity?.()?.source_sha ?? null
+    )
+  );
+  app.get('/api/worker/resolve-opening', (req, res) =>
+    workerResolveOpeningHandler(
       req,
       res,
       config.runtime_identity?.()?.source_sha ?? null
