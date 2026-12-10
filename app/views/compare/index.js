@@ -1590,7 +1590,7 @@ export function createCompareView(root, options = {}) {
         <p class="cmp-view-description">
           ${group_by === 'preset'
             ? '작업에 기록된 프리셋으로 묶고, 구현 모델이 둘 이상이면 펼쳐서 모델별로 봅니다.'
-            : '오케스트레이터와 실제 구현 모델로 작업을 묶고, 강도 조합이 둘 이상이면 펼쳐서 조합별로 봅니다.'}
+            : '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'}
         </p>
         ${summary
           ? html`<section class="cmp-findings" aria-label="눈여겨볼 차이">

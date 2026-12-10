@@ -1294,7 +1294,7 @@ function aggregateTasks(tasks, criteria) {
 
 /**
  * The group a task falls in under one view, and the child row inside it
- * (§4.4): `impl_model` groups by the model pair and splits by effort combo;
+ * (§4.4): `impl_model` groups by the model pair and splits by orchestrator effort;
  * `preset` groups by the recorded preset and splits by the model pair.
  *
  * @param {Record<string, any>} task
@@ -1314,7 +1314,7 @@ function groupIdentity(task, group_by) {
   return {
     key: `impl_model:${task.model_pair}`,
     name: task.model_pair,
-    child: task.effort_combo
+    child: task.orchestrator_effort
   };
 }
 
@@ -1666,8 +1666,7 @@ function wireSessions(sessions) {
 }
 
 /**
- * Strip private evidence from task rows, and from the sessions they carry,
- * before serialization.
+ * Strip private evidence and internal grouping fields before serialization.
  *
  * @param {Array<Record<string, any>>} tasks
  */
@@ -1676,6 +1675,7 @@ function wireTasks(tasks) {
     /** @type {Record<string, any>} */
     const rest = { ...task, sessions: wireSessions(task.sessions) };
     delete rest.verify_source;
+    delete rest.orchestrator_effort;
     return rest;
   });
 }
@@ -1704,7 +1704,7 @@ function recordedPresetOf(attempt, presets) {
 
 /**
  * The model names a task ran with (§4.1): one orchestrator name, one
- * implementation-model name over every session's legs, and the effort combo.
+ * implementation-model name over every session's legs, and the effort labels.
  *
  * @param {Array<Record<string, any>>} sessions
  */
@@ -1763,7 +1763,9 @@ function taskModelsOf(sessions) {
       impl_model === '직접 구현'
         ? `${orchestrator} 직접 구현`
         : `${orchestrator} → ${impl_model}`,
-    effort_combo
+    effort_combo,
+    orchestrator_effort:
+      orch_efforts.length > 1 ? '여러 강도' : (orch_efforts[0] ?? UNRECORDED)
   };
 }
 
@@ -2010,7 +2012,7 @@ export function buildCompareModel(input) {
       list.push(task);
       by_child.set(child, list);
     }
-    if (by_child.size > 1) {
+    if (filters.group_by === 'impl_model' || by_child.size > 1) {
       group.children = [...by_child].map(([name, child_tasks]) => {
         const child = comparisonUnit(
           child_tasks,
