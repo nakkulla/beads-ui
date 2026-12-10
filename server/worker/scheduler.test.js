@@ -37593,7 +37593,7 @@ describe('worker/scheduler post-hoc base invariant (UI-8mvc §3, UI-1xcd §4)', 
         }))
       }
     });
-    seedQueue(env.store, ['S1']);
+    seedLanes(env.store, { s1: ['S1'] });
     await env.scheduler.tick(WS);
     env.runner.eventsFor('S1').emit('session_id', 'sid-base-moved');
     await flush();
@@ -37610,6 +37610,7 @@ describe('worker/scheduler post-hoc base invariant (UI-8mvc §3, UI-1xcd §4)', 
     expect(env.store.snapshot(WS).attempts['S1-1000-1']).toMatchObject({
       status: 'waiting',
       cause: 'base_moved',
+      serial_lane_id: 's1',
       cause_detail: { candidate_sha, base_sha },
       quickfix_landing: {
         cursor: null,
@@ -37655,9 +37656,19 @@ describe('worker/scheduler post-hoc base invariant (UI-8mvc §3, UI-1xcd §4)', 
     });
     expect(env.runner.spawnOrder).toEqual(['S1']);
 
+    env.store.dropFromQueue(WS, { bead_id: 'S1' });
+
     const resumed = await env.scheduler.resume(WS, 'S1-1000-1');
 
     expect(resumed.ok).toBe(true);
+    const child =
+      env.store.snapshot(WS).attempts[
+        /** @type {string} */ (resumed.attempt_id)
+      ];
+    expect(child).toMatchObject({
+      resumed_from: 'S1-1000-1',
+      serial_lane_id: 's1'
+    });
     expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
     expect(env.runner.settingsFor('S1').resume_session_id).toBe(
       'sid-base-moved'
@@ -45778,6 +45789,38 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       expect.objectContaining({ kind: 'dispatched', seq: 'resume' })
     );
   });
+
+  test.each([
+    ['s2', 's2'],
+    ['parallel', null]
+  ])(
+    'resumes waiting residue in %s while another lineage holds the old lane',
+    async (lane, stamp) => {
+      const env = returnEnv();
+      seedLanes(env.store, { [lane]: ['S1'] });
+      seedPrior(env, {
+        attempt_id: 'other',
+        bead_id: 'OTHER',
+        serial_lane_id: 's1'
+      });
+      env.store.moveToPrWait(WS, {
+        bead_id: 'OTHER',
+        attempt_id: 'other',
+        patch: { status: 'done' }
+      });
+      // Seed a record saved before waiting attempts were rebound on moves.
+      seedPrior(env, waitingPrior({ serial_lane_id: 's1' }));
+      env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+
+      await env.scheduler.tick(WS);
+
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'prior',
+        serial_lane_id: stamp
+      });
+    }
+  );
 
   test('continues on the residue instead of resuming when its HEAD differs', async () => {
     const env = returnEnv();

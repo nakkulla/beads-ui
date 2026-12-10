@@ -13294,6 +13294,43 @@ describe('worker/queue-store — 붙잡은 직렬 레인 (UI-blx2 §3.5)', () =>
 });
 
 describe('worker/queue-store — 레인 이동 시 lineage 재바인딩 (UI-04vo 구현 리뷰 1)', () => {
+  test.each([
+    ['s2', 's2'],
+    ['parallel', null]
+  ])(
+    'rebinds a waiting implementation attempt when moved to %s',
+    (lane, stamp) => {
+      const store = createQueueStore();
+      const lanes = store.setSerialLaneCount(WS, {
+        expected_revision: 0,
+        count: 2
+      });
+      const placed = store.place(WS, {
+        expected_revision: lanes.queue.revision,
+        bead_id: 'A',
+        lane: 's1'
+      });
+      store.appendAttempt(WS, {
+        expected_revision: placed.queue.revision,
+        attempt: {
+          attempt_id: 'a1',
+          bead_id: 'A',
+          status: 'waiting',
+          cause: 'prerequisite_unmet',
+          serial_lane_id: 's1'
+        }
+      });
+
+      const moved = store.place(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        bead_id: 'A',
+        lane
+      });
+
+      expect(moved.queue.attempts.a1.serial_lane_id).toBe(stamp);
+    }
+  );
+
   test('moving a failed bead to another lane moves its lane occupancy with it', () => {
     const store = createQueueStore();
     let rev = store.setSerialLaneCount(WS, {

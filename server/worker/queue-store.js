@@ -7402,19 +7402,11 @@ function waitingLaneEntries(q, lane) {
 /**
  * Rebind a bead's lineage to the waiting lane it now sits in (UI-04vo §2).
  *
- * A bead stays in its lane for the whole life of its attempt, so occupancy and
- * placement normally agree. They can only disagree when a human MOVES a bead
- * whose lineage is still holding a lane — dragging a failed bead to another
- * lane, or out of the waiting area entirely. Without this rebind the old lane
- * would stay occupied by an attempt whose bead has left, and nothing could ever
- * release it: the release events (merge cleanup, discard) fire against the
- * bead's CURRENT work, not the abandoned record.
- *
- * Only non-releasing attempts are rebound — a `done`/`stopped`/`discarded`
- * record is history and its lane snapshot stays as it was. An ended attempt
- * behind a newer one is rebound too even though it holds nothing
- * ({@link attemptHoldsSerialLane}): this is a snapshot write, not an occupancy
- * read, so the stamp cannot change what any lane holds.
+ * Keep an implementation lineage's lane in step with human placement. A
+ * `waiting` attempt releases occupancy but can still be resumed, so it follows
+ * the bead's placement too. The lane snapshots of `done`, `stopped`, and
+ * `discarded` attempts remain history. Occupancy is judged separately by
+ * {@link attemptHoldsSerialLane}.
  *
  * @param {Queue} q
  * @param {string} bead_id
@@ -7429,7 +7421,8 @@ function rebindLineageLane(q, bead_id, lane_id) {
       // serial lane, and stamping it would make the lane look busy after the
       // implementation attempt released it.
       (attempt.kind ?? 'implementation') === 'implementation' &&
-      !LANE_RELEASING_ATTEMPT_STATUSES.has(String(attempt.status))
+      (attempt.status === 'waiting' ||
+        !LANE_RELEASING_ATTEMPT_STATUSES.has(String(attempt.status)))
     ) {
       attempt.serial_lane_id = lane_id;
     }
