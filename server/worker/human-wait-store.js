@@ -4,11 +4,11 @@ import path from 'node:path';
 import { workspaceStateDir } from './state-paths.js';
 
 /** @typedef {{pid: number, pgid: number, started_at: number}} ProcessIdentity */
-/** @typedef {{attempt_id: string|null, identity: ProcessIdentity, pane_id?: string}} WaitOwner */
+/** @typedef {{attempt_id: string|null, identity: ProcessIdentity, pane_id?: string, creator_bead_id?: string}} WaitOwner */
 /** @typedef {{
  * root_dir: string, request_id: string, bead_id: string,
  * origin_status: 'open'|'in_progress', execution_generation: string,
- * kind: 'manual'|'automatic', reason: string, attempt_id?: string,
+ * kind: 'manual'|'automatic', wait_kind: 'response'|'fact', reason: string, attempt_id?: string,
  * session_ref?: string, session_pid?: number, session_start?: string,
  * request_evidence?: string, wait_target?: string, resume_verification?: string,
  * expected_date?: string
@@ -16,8 +16,18 @@ import { workspaceStateDir } from './state-paths.js';
 /** @typedef {HumanWaitInput & {
  * owner: WaitOwner, bead_assignee: string|null, stage: 'accepted'|'confirmed'|'rejected'|'revived',
  * completed_steps: string[], rejection_reason: string|null,
+ * notification_status?: 'sending'|'sent'|'failed', notification_error?: string,
  * final_status: string|null, check_date: string, check_timezone: string
  * }} HumanWaitRecord */
+
+/**
+ * @param {HumanWaitRecord} row
+ */
+export function humanWaitReason(row) {
+  return row.wait_kind === 'fact' && row.kind === 'automatic'
+    ? row.wait_target || row.reason
+    : row.reason;
+}
 
 /**
  * @param {(root: string) => string} [fileFor]
@@ -45,7 +55,10 @@ export function createHumanWaitStore(
       if (state.version !== 1 || !Array.isArray(state.records)) {
         throw new Error('invalid human-wait ledger');
       }
-      records = state.records;
+      records = state.records.map((/** @type {HumanWaitRecord} */ row) => ({
+        ...row,
+        wait_kind: row.wait_kind === undefined ? 'response' : row.wait_kind
+      }));
     } catch (err) {
       if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT') {
         throw err;

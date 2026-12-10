@@ -3,6 +3,10 @@ import { beadDeferLockKey, prUrlOf } from './bead-defer.js';
 /**
  * @import { HumanWaitInput, HumanWaitRecord, WaitOwner } from './human-wait-store.js'
  */
+export const HUMAN_WAIT_KINDS = Object.freeze(
+  /** @type {const} */ (['response', 'fact'])
+);
+
 export const HUMAN_WAIT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 
 /**
@@ -25,14 +29,25 @@ export function humanWaitLocalDate(now, timezone) {
 /**
  * @param {unknown} body
  * @param {string} root
+ * @param {(error: string) => void} [onInvalid]
  * @returns {HumanWaitInput|null}
  */
-export function parseHumanWait(body, root) {
+export function parseHumanWait(body, root, onInvalid) {
   if (!body || typeof body !== 'object') {
     return null;
   }
   const value = /** @type {Record<string, unknown>} */ (body);
-  const { kind, origin_status, request_id, bead_id } = value;
+  const {
+    kind,
+    origin_status,
+    request_id,
+    bead_id,
+    wait_kind = 'response'
+  } = value;
+  if (!HUMAN_WAIT_KINDS.some((known) => known === wait_kind)) {
+    onInvalid?.('invalid_wait_kind');
+    return null;
+  }
   if (
     (kind !== 'manual' && kind !== 'automatic') ||
     (origin_status !== 'in_progress' &&
@@ -62,14 +77,16 @@ export function parseHumanWait(body, root) {
   if (kind === 'automatic') {
     required.push(...automatic);
   }
-  if (
-    required.some(
-      (key) =>
-        typeof value[key] !== 'string' ||
-        !String(value[key]).trim() ||
-        String(value[key]).includes('\u0000')
-    )
-  ) {
+  const missing = required.find(
+    (key) =>
+      typeof value[key] !== 'string' ||
+      !String(value[key]).trim() ||
+      String(value[key]).includes('\u0000')
+  );
+  if (missing) {
+    if (wait_kind === 'fact' && kind === 'automatic') {
+      onInvalid?.(`required_${missing}`);
+    }
     return null;
   }
   const generation = value.execution_generation;
@@ -97,6 +114,7 @@ export function parseHumanWait(body, root) {
     request_id,
     bead_id,
     kind,
+    wait_kind,
     origin_status,
     execution_generation: String(generation),
     ...Object.fromEntries(
@@ -121,6 +139,7 @@ export function parseHumanWait(body, root) {
  * write: (record: HumanWaitRecord, args: string[]) => Promise<boolean>,
  * timezone: (root: string) => string,
  * now?: () => Date,
+ * notifyFactWait?: (row: HumanWaitRecord) => Promise<boolean>,
  * changed?: (root: string, row: HumanWaitRecord) => void,
  * failed?: (row: HumanWaitRecord, error: unknown) => void
  * }} HumanWaitDependencies
@@ -194,12 +213,41 @@ export function createHumanWaitService(deps) {
   /**
    * @param {HumanWaitRecord} row
    */
+  async function notifyConfirmed(row) {
+    if (
+      row.wait_kind !== 'fact' ||
+      row.notification_status ||
+      !deps.notifyFactWait
+    ) {
+      return row;
+    }
+    // Discord has no request idempotency key. Persist the claim before sending.
+    row = save(row, { notification_status: 'sending' });
+    try {
+      if (await deps.notifyFactWait(row)) {
+        return save(row, { notification_status: 'sent' });
+      }
+    } catch (error) {
+      deps.failed?.(row, error);
+    }
+    return save(row, {
+      notification_status: 'failed',
+      notification_error: 'discord_delivery_unconfirmed'
+    });
+  }
+
+  /**
+   * @param {HumanWaitRecord} row
+   */
   async function process(row) {
     const release = await deps.locks.acquire(
       beadDeferLockKey(row.root_dir, row.bead_id)
     );
     try {
       const current = get(row.root_dir, row.request_id);
+      if (current?.stage === 'confirmed') {
+        return await notifyConfirmed(current);
+      }
       if (!current || current.stage !== 'accepted') {
         return current;
       }
@@ -207,7 +255,10 @@ export function createHumanWaitService(deps) {
       const read = () => deps.show(row.root_dir, row.bead_id);
       const note = `${row.reason}\n[human-wait ${row.request_id}]`;
       let issue = await read();
-      if (!row.completed_steps.includes('execution_stopped')) {
+      if (
+        !row.owner.creator_bead_id &&
+        !row.completed_steps.includes('execution_stopped')
+      ) {
         if (!matches(row, issue)) {
           return reject(row, refusal(row, issue));
         }
@@ -264,11 +315,13 @@ export function createHumanWaitService(deps) {
       if (!written() || !deps.withdrawn(row)) {
         throw new Error('defer_readback_unconfirmed');
       }
-      return save(row, {
-        stage: 'confirmed',
-        final_status: 'deferred',
-        rejection_reason: null
-      });
+      return await notifyConfirmed(
+        save(row, {
+          stage: 'confirmed',
+          final_status: 'deferred',
+          rejection_reason: null
+        })
+      );
     } finally {
       release();
     }
@@ -304,13 +357,14 @@ export function createHumanWaitService(deps) {
       for (const row of store.list(root)) {
         if (row.stage === 'accepted') {
           void schedule(row);
-        } else if (
-          row.stage === 'confirmed' &&
-          row.completed_steps.includes('revive_requested')
-        ) {
-          void service
-            .revive(root, row.request_id)
-            .catch((error) => deps.failed?.(row, error));
+        } else if (row.stage === 'confirmed') {
+          if (row.completed_steps.includes('revive_requested')) {
+            void service
+              .revive(root, row.request_id)
+              .catch((error) => deps.failed?.(row, error));
+          } else if (row.wait_kind === 'fact' && !row.notification_status) {
+            void schedule(row);
+          }
         }
       }
     },

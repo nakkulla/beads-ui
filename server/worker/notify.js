@@ -40,6 +40,7 @@ import {
   GITHUB_WAIT_POINT_LABELS
 } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
+import { humanWaitReason } from './human-wait-store.js';
 import { sanitizeOutput } from './output-sanitize.js';
 import { parseSessionRef, sessionResumeCommand } from './session-ref.js';
 
@@ -553,6 +554,7 @@ function failureConversationLine(conversation) {
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
  *   hold: (input: NeedsHumanInput) => Promise<void>,
+ *   factWaitConfirmed: (row: import('./human-wait-store.js').HumanWaitRecord) => Promise<boolean>,
  *   externalWaitCompleted: (input: { bead_id: string, headline: string, repo: string, session?: { label: string, resume_command: string }|null }) => Promise<boolean>,
  *   sessionInquiryCreated: (input: SessionInquiryCreatedInput) => Promise<boolean>,
  *   codexCreditNotice: (input: { channel: 'ops'|'alert', message: string }) => boolean
@@ -940,6 +942,40 @@ export function createNotifier(deps) {
         }
         return lines;
       });
+    },
+    async factWaitConfirmed(row) {
+      const cmd = resolveCmd();
+      if (!cmd) {
+        return false;
+      }
+      const message = [
+        `${SENDER} ⏸️ 사실 대기 · ${row.bead_id} · ${repoLabel(row.root_dir)}`,
+        humanWaitReason(row),
+        `다음 확인일 ${row.check_date} (${row.check_timezone})`,
+        row.resume_verification,
+        '사실을 확인한 뒤 보류 카드에서 ↺ 보류 풀기를 누르세요.'
+      ]
+        .filter(Boolean)
+        .join('\n');
+      try {
+        return await new Promise((resolve) => {
+          const child = spawnImpl(cmd[0], [...cmd.slice(1), message], {
+            stdio: 'ignore',
+            timeout: 15_000,
+            killSignal: 'SIGKILL'
+          });
+          child.once('error', (/** @type {Error} */ error) => {
+            log('fact wait notification error: %o', error);
+            resolve(false);
+          });
+          child.once('exit', (/** @type {number|null} */ code) =>
+            resolve(code === 0)
+          );
+        });
+      } catch (error) {
+        log('fact wait notification failed: %o', error);
+        return false;
+      }
     },
     async externalWaitCompleted(input) {
       try {

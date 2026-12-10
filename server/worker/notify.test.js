@@ -5,6 +5,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { createHumanWaitStore } from './human-wait-store.js';
+import { createHumanWaitService, parseHumanWait } from './human-wait.js';
+import { createLockManager } from './locks.js';
 import {
   createNotifier,
   followupLines,
@@ -105,6 +108,94 @@ describe('wait notification suppression', () => {
     };
     return { input, store, spawn, recordTimelineEvent, timeline };
   }
+
+  test.each([
+    ['fact', 0, 'sent', 1],
+    ['fact', 1, 'failed', 1],
+    ['response', 0, undefined, 0]
+  ])(
+    'records one-shot notification for %s with notifier exit %i',
+    async (wait_kind, code, delivery, count) => {
+      const { input, spawn } = fixture();
+      const issue = { status: 'in_progress', notes: '' };
+      const notifier = makeNotifier(ENABLED, {
+        spawnImpl: (
+          /** @type {string} */ cmd,
+          /** @type {string[]} */ args,
+          /** @type {any} */ options
+        ) => {
+          const child = spawn.spawnImpl(cmd, args, options);
+          queueMicrotask(() => child.emit('exit', code));
+          return child;
+        }
+      });
+      const make = () =>
+        createHumanWaitService({
+          store: createHumanWaitStore(),
+          locks: createLockManager(),
+          show: async () => issue,
+          authorize: async () => ({
+            attempt_id: 'owned',
+            identity: { pid: 23, pgid: 23, started_at: 42 }
+          }),
+          owns: () => true,
+          stop: async () => null,
+          withdraw: () => null,
+          withdrawn: () => true,
+          write: async (_row, args) => {
+            issue.status = 'deferred';
+            issue.notes = args[2].slice('--reason='.length);
+            return true;
+          },
+          timezone: () => 'UTC',
+          notifyFactWait: notifier.factWaitConfirmed
+        });
+      const request = parseHumanWait(
+        {
+          kind: 'manual',
+          wait_kind,
+          request_id: 'request',
+          bead_id: 'UI-1',
+          origin_status: 'in_progress',
+          attempt_id: 'owned',
+          execution_generation: '42',
+          reason: 'Report becomes available',
+          expected_date: '2026-12-14'
+        },
+        input.workspace
+      );
+      if (!request) {
+        throw new Error('test request refused');
+      }
+
+      const service = make();
+      const submitted = await service.submit(request);
+      if (!submitted.record) {
+        throw new Error('test request missing');
+      }
+      await service.schedule(submitted.record);
+      await service.schedule(submitted.record);
+      await notifyWaitReasons(input);
+      const restarted = make();
+      restarted.recover(input.workspace);
+      const duplicate = await restarted.submit(request);
+      if (duplicate.record) {
+        await restarted.schedule(duplicate.record);
+      }
+
+      expect(duplicate.record).toMatchObject({ stage: 'confirmed' });
+      expect(duplicate.record?.notification_status).toBe(delivery);
+      expect(spawn.calls).toHaveLength(count);
+      if (count) {
+        expect(spawn.last().args.join(' ')).toContain('UI-1');
+        expect(spawn.last().args.join(' ')).toContain(
+          'Report becomes available'
+        );
+        expect(spawn.last().args.join(' ')).toContain('2026-12-14');
+        expect(spawn.last().args.join(' ')).toContain('보류 풀기');
+      }
+    }
+  );
 
   test('preserves redispatch suppression while refreshing wait judgments', async () => {
     const { input, store } = fixture();

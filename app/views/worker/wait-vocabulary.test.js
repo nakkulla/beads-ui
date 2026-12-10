@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { humanWaitBadgeText } from './human-wait.js';
 import {
   RELATION_CHIPS,
   REPRESENTATIVE_KIND_ORDER,
@@ -920,4 +921,23 @@ describe('externalJobRows names (UI-q15q §3.5)', () => {
       title: '42 · RUNNING'
     });
   });
+});
+
+test.each([
+  ['fact', '사실 대기'],
+  ['response', '응답 대기'],
+  [undefined, '응답 대기'],
+  ['unknown', '']
+])('labels a confirmed human wait of kind %s', (wait_kind, label) => {
+  expect(
+    humanWaitBadgeText({
+      request_id: 'wait',
+      stage: 'confirmed',
+      reason: 'Waiting',
+      rejection_reason: null,
+      check_date: '2026-12-14',
+      check_timezone: 'UTC',
+      wait_kind
+    })
+  ).toBe(label);
 });

@@ -3870,34 +3870,43 @@ describe('direct session tile finish button parity between the Worker and Monito
   });
 });
 
-test('draws the human-wait reason and revival control on both deferred shelves', async () => {
-  const reason = '담당 기관 회신 대기';
-  const patch = {
-    human_wait: {
-      records: {
-        'F-1': {
-          request_id: 'wait-1',
-          stage: 'confirmed',
-          reason,
-          check_date: '2026-09-30',
-          check_timezone: 'Asia/Seoul'
+test.each([
+  ['fact', '사실 대기', '배포 로그에 성공 결과가 생길 때'],
+  ['response', '응답 대기', '담당 기관 회신 대기']
+])(
+  'draws a %s wait on both deferred shelves',
+  async (wait_kind, badge, reason) => {
+    const patch = {
+      human_wait: {
+        records: {
+          'F-1': {
+            request_id: 'wait-1',
+            stage: 'confirmed',
+            wait_kind,
+            reason,
+            check_date: '2026-09-30',
+            check_timezone: 'Asia/Seoul'
+          }
         }
       }
+    };
+
+    const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+    for (const mount of [worker, monitor]) {
+      const card = mount.querySelector(
+        '.worker-deferred .worker-card[data-bead-id="F-1"]'
+      );
+      expect(
+        card?.querySelector('.worker-card__wait-kind')?.textContent?.trim()
+      ).toBe(badge);
+      expect(card?.textContent).toContain(reason);
+      expect(card?.textContent).toContain('확인할 때');
+      expect(
+        card?.querySelector(
+          '.worker-card__foot .op-btn[data-human-wait-op="revive"]'
+        )
+      ).not.toBeNull();
     }
-  };
-
-  const { worker, monitor } = await drawBothTabs(undefined, patch);
-
-  for (const mount of [worker, monitor]) {
-    const card = mount.querySelector(
-      '.worker-deferred .worker-card[data-bead-id="F-1"]'
-    );
-    expect(card?.textContent).toContain(reason);
-    expect(card?.textContent).toContain('확인할 때');
-    expect(
-      card?.querySelector(
-        '.worker-card__foot .op-btn[data-human-wait-op="revive"]'
-      )
-    ).not.toBeNull();
   }
-});
+);

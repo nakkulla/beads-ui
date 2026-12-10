@@ -1,10 +1,11 @@
-import { html } from 'lit-html';
+import { html, render } from 'lit-html';
 import { showToast } from '../../utils/toast.js';
 
 /** @typedef {{attempt_id?: string, session_ref?: string, session_pid?: number, session_start?: string, execution_generation: string, origin_status: string}} HumanWaitOwner */
-/** @typedef {{request_id: string, stage: string, reason: string, rejection_reason: string|null, check_date: string, check_timezone: string}} HumanWaitDisplay */
+/** @typedef {{request_id: string, stage: string, wait_kind?: string, reason: string, rejection_reason: string|null, check_date: string, check_timezone: string}} HumanWaitDisplay */
 /** @typedef {{root_dir?: string, human_wait?: HumanWaitDisplay, human_wait_owner?: HumanWaitOwner}} HumanWaitCard */
 
+const WAIT_LABELS = { response: '응답 대기', fact: '사실 대기' };
 const ENDPOINT = '/api/worker/human-wait';
 const REFUSALS = {
   execution_owner_changed: '실행 소유자가 바뀌었습니다',
@@ -42,6 +43,31 @@ export function humanWaitButton(card, bead_id) {
   >
     ⏸ 보류로 전환
   </button>`;
+}
+
+/**
+ * @param {HumanWaitDisplay|undefined} record
+ */
+export function humanWaitBadgeText(record) {
+  if (record?.stage !== 'confirmed') {
+    return '';
+  }
+  const { wait_kind = 'response' } = record;
+  return Object.hasOwn(WAIT_LABELS, wait_kind)
+    ? Reflect.get(WAIT_LABELS, wait_kind)
+    : '';
+}
+
+/**
+ * @param {HumanWaitDisplay|undefined} record
+ */
+export function humanWaitBadge(record) {
+  const label = humanWaitBadgeText(record);
+  return label
+    ? html`<span class="worker-card__badge worker-card__wait-kind"
+        >${label}</span
+      >`
+    : '';
 }
 
 /**
@@ -135,6 +161,82 @@ export function humanWaitReviveButton(root_dir, record) {
 }
 
 /**
+ * @param {Document} doc
+ * @returns {Promise<{wait_kind: string, reason: string}|null>}
+ */
+function askManualWait(doc) {
+  const dialog = doc.createElement('dialog');
+  dialog.className = 'op-dialog';
+  dialog.setAttribute('aria-label', '보류로 전환');
+  return new Promise((resolve) => {
+    /** @param {{wait_kind: string, reason: string}|null} fields */
+    function finish(fields) {
+      dialog.remove();
+      resolve(fields);
+    }
+    /** @param {SubmitEvent} event */
+    function submit(event) {
+      event.preventDefault();
+      const form = /** @type {HTMLFormElement} */ (event.currentTarget);
+      const fields = new FormData(form);
+      const reason = String(fields.get('reason')).trim();
+      if (!reason) {
+        const input = /** @type {HTMLInputElement} */ (
+          form.elements.namedItem('reason')
+        );
+        input.value = '';
+        input.reportValidity();
+        return;
+      }
+      finish({ wait_kind: String(fields.get('wait_kind')), reason });
+    }
+    render(
+      html`
+        <form @submit=${submit}>
+          <p>실행을 멈추고 보류합니다.</p>
+          <div class="provider-resume-dialog__fields">
+            <label>
+              대기 종류
+              <select class="ui-select" name="wait_kind">
+                <option value="response">${WAIT_LABELS.response}</option>
+                <option value="fact">${WAIT_LABELS.fact}</option>
+              </select>
+            </label>
+            <label>
+              보류 사유 또는 기다리는 사실
+              <input class="ui-input" name="reason" required />
+            </label>
+          </div>
+          <div class="op-dialog__actions">
+            <button class="op-btn" type="button" @click=${() => finish(null)}>
+              취소
+            </button>
+            <button class="op-btn op-btn--primary" type="submit">
+              보류로 전환
+            </button>
+          </div>
+        </form>
+      `,
+      dialog
+    );
+    dialog.addEventListener(
+      'cancel',
+      (event) => {
+        event.preventDefault();
+        finish(null);
+      },
+      { once: true }
+    );
+    doc.body.append(dialog);
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute('open', '');
+    }
+  });
+}
+
+/**
  * @param {HTMLButtonElement} button
  */
 export async function runHumanWaitAction(button) {
@@ -152,10 +254,8 @@ export async function runHumanWaitAction(button) {
   /** @type {Record<string, unknown>} */
   let payload = { root_dir };
   if (humanWaitOp === 'defer' && owner && bead_id) {
-    const reason = window.prompt(
-      '실행을 멈추고 보류합니다. 보류 사유를 입력해 주세요.'
-    );
-    if (!reason?.trim()) {
+    const fields = await askManualWait(button.ownerDocument);
+    if (!fields) {
       return;
     }
     payload = {
@@ -167,7 +267,7 @@ export async function runHumanWaitAction(button) {
         crypto.getRandomValues(new Uint8Array(16)),
         (byte) => byte.toString(16).padStart(2, '0')
       ).join(''),
-      reason: reason.trim()
+      ...fields
     };
   } else if (humanWaitOp === 'revive' && requestId) {
     if (!window.confirm('이 이슈의 보류를 풀고 열린 상태로 되돌릴까요?')) {

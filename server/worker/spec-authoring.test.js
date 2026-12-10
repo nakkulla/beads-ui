@@ -359,6 +359,28 @@ describe('follow-up spec authoring', () => {
     }
   );
 
+  test('skips a labeled long wait without a request record', async () => {
+    const h = followup({ labels: ['long-wait'] });
+
+    await h.authoring.observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+  });
+
+  test.each(['accepted', 'rejected'])(
+    'skips a fact wait recorded as %s',
+    async (stage) => {
+      const h = followup();
+      const authoring = h.create({
+        readHumanWaits: () => [{ bead_id: B, wait_kind: 'fact', stage }]
+      });
+
+      await authoring.observeFollowups(ROOT, source);
+
+      expect(h.launcher.launch).not.toHaveBeenCalled();
+    }
+  );
+
   test('retains the automatic opening after the follow-up window ends', async () => {
     const h = followup();
     await h.authoring.observeFollowups(ROOT, source);
