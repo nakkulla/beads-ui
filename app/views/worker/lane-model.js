@@ -4747,6 +4747,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
       );
       runnable.push({
         ...base(bead_id),
+        ...(human_wait_records[bead_id]?.creator_bead_id &&
+        ['accepted', 'rejected'].includes(human_wait_records[bead_id].stage)
+          ? { human_wait: human_wait_records[bead_id] }
+          : {}),
         followup_placement: followup_status[bead_id],
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'runnable',

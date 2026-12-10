@@ -1,7 +1,14 @@
 import express from 'express';
+import fs from 'node:fs';
 import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { Duplex } from 'node:stream';
 import { expect, test, vi } from 'vitest';
+import { createHumanWaitStore } from '../worker/human-wait-store.js';
+import { createHumanWaitService } from '../worker/human-wait.js';
+import { createLockManager } from '../worker/locks.js';
+import { createQueueStore } from '../worker/queue-store.js';
 import { registerHumanWaitRoutes } from './worker-human-wait.js';
 
 const BASE = '/api/worker/human-wait';
@@ -17,7 +24,8 @@ const REQUEST = {
   reason: 'Waiting for consent'
 };
 
-function routes() {
+/** @param {ReturnType<typeof createHumanWaitService>} [service] */
+function routes(service) {
   /** @type {Map<string, Function>} */
   const handlers = new Map();
   const submit = vi.fn(async () => ({
@@ -39,7 +47,8 @@ function routes() {
     }),
     {
       workspaceKey: (raw) => (raw === ROOT ? ROOT : null),
-      service: () => /** @type {any} */ ({ submit, revive, get, schedule })
+      service: () =>
+        service || /** @type {any} */ ({ submit, revive, get, schedule })
     }
   );
 
@@ -66,12 +75,15 @@ async function call(fixture, route, request) {
   return response;
 }
 
-test('advertises human-wait version one', async () => {
+test('advertises the supported human-wait kinds', async () => {
   const fixture = routes();
 
   const response = await call(fixture, `GET ${BASE}/capabilities`, {});
 
-  expect(response.json).toHaveBeenCalledWith({ version: 1 });
+  expect(response.json).toHaveBeenCalledWith({
+    version: 1,
+    wait_kinds: ['response', 'fact']
+  });
 });
 
 test.each([
@@ -180,5 +192,81 @@ test('passes automatic request evidence and a registered session to the owner ch
 
   await call(fixture, `POST ${BASE}`, { body });
 
-  expect(fixture.submit).toHaveBeenCalledWith(body);
+  expect(fixture.submit).toHaveBeenCalledWith({
+    ...body,
+    wait_kind: 'response'
+  });
+});
+
+test('reports the invalid wait kind on a malformed request', async () => {
+  const fixture = routes();
+
+  const response = await call(fixture, `POST ${BASE}`, {
+    body: { ...REQUEST, wait_kind: 'unknown' }
+  });
+
+  expect(response.json).toHaveBeenCalledWith({ error: 'invalid_wait_kind' });
+});
+
+test('advances the serial lane after the head requests a fact wait', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-wait-route-'));
+  vi.stubEnv('XDG_STATE_HOME', dir);
+  try {
+    const queue = createQueueStore();
+    const bead_id = REQUEST.bead_id;
+    queue.place(ROOT, { bead_id, lane: 's1', expected_revision: 0 });
+    queue.place(ROOT, { bead_id: 'UI-2', lane: 's1', expected_revision: 1 });
+    const issue = { status: 'open', notes: '' };
+    const stop = vi.fn(async () => 'unexpected_stop');
+    const service = createHumanWaitService({
+      store: createHumanWaitStore(),
+      locks: createLockManager(),
+      show: async () => issue,
+      authorize: async () => ({
+        attempt_id: REQUEST.attempt_id,
+        creator_bead_id: 'UI-source',
+        identity: { pid: 23, pgid: 23, started_at: 42 }
+      }),
+      owns: () => true,
+      stop,
+      withdraw: () =>
+        queue.withdrawHumanWait(ROOT, bead_id, null).ok
+          ? null
+          : 'withdrawal_failed',
+      withdrawn: () =>
+        !queue
+          .snapshot(ROOT)
+          .serial_lanes[0].entries.some((entry) => entry.bead_id === bead_id),
+      write: async (_row, args) => {
+        issue.status = 'deferred';
+        issue.notes = args[2].slice('--reason='.length);
+        return true;
+      },
+      timezone: () => 'UTC'
+    });
+
+    const response = await call(routes(service), `POST ${BASE}`, {
+      body: {
+        ...REQUEST,
+        kind: 'automatic',
+        wait_kind: 'fact',
+        origin_status: 'open',
+        wait_target: 'Report available',
+        request_evidence: 'Report is absent from the results folder',
+        resume_verification: 'Read the report for the current revision'
+      }
+    });
+    const row = service.get(ROOT, REQUEST.request_id);
+    const confirmed = row && (await service.schedule(row));
+
+    expect(response.code).toBe(202);
+    expect(confirmed).toMatchObject({ stage: 'confirmed', wait_kind: 'fact' });
+    expect(stop).not.toHaveBeenCalled();
+    expect(
+      queue.snapshot(ROOT).serial_lanes[0].entries.map((entry) => entry.bead_id)
+    ).toEqual(['UI-2']);
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

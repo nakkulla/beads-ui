@@ -2,12 +2,15 @@ import path from 'node:path';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { runBd, runBdJsonProjected } from '../bd.js';
+import { getConfig } from '../config.js';
 import { debug } from '../logging.js';
+import { parseWorkerCreatedFrom } from '../workflow-enrich.js';
 import { signalWorkspaceSnapshotMutation } from '../workspace-snapshot-runtime.js';
 import { stopHumanWaitExecution, workerWorktreePath } from './attach.js';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { registeredHumanWaitSessions } from './human-wait-session.js';
 import { createHumanWaitService } from './human-wait.js';
+import { createNotifier } from './notify.js';
 import { createProcessController } from './process-controller.js';
 import { emitQueueChanged } from './queue-events.js';
 import { getWorkerRuntime } from './runtime.js';
@@ -147,6 +150,33 @@ export function humanWaitSessionOwner(root, bead_id, ref) {
   };
 }
 
+/**
+ * @param {any} issue
+ * @param {Iterable<{bead_id: string}>} attempts
+ * @param {string} creator_bead_id
+ * @param {number} started_at
+ */
+export function matchesCreatedFollowup(
+  issue,
+  attempts,
+  creator_bead_id,
+  started_at
+) {
+  if (
+    parseWorkerCreatedFrom(issue.metadata?.worker_created_from, issue.id) !==
+      creator_bead_id ||
+    !(Date.parse(issue.created_at) > started_at)
+  ) {
+    return false;
+  }
+  for (const attempt of attempts) {
+    if (attempt.bead_id === issue.id) {
+      return false;
+    }
+  }
+  return issue.status === 'open';
+}
+
 export function getHumanWaitService() {
   const runtime = getWorkerRuntime();
   const existing = services.get(runtime);
@@ -186,6 +216,29 @@ export function getHumanWaitService() {
       const active = activeAttempts(queue, input.bead_id);
       if (queue.pr_wait.some((entry) => entry.bead_id === input.bead_id)) {
         return null;
+      }
+      const creator = input.attempt_id && queue.attempts[input.attempt_id];
+      if (
+        input.origin_status === 'open' &&
+        creator &&
+        creator.bead_id !== input.bead_id
+      ) {
+        const owner = humanWaitWorkerOwner(input.root_dir, creator);
+        const pinned = owner && pinnedAttempt(input.root_dir, creator);
+        if (
+          !pinned ||
+          String(pinned.identity.started_at) !== input.execution_generation ||
+          !matchesCreatedFollowup(
+            issue,
+            Object.values(queue.attempts),
+            creator.bead_id,
+            pinned.identity.started_at
+          ) ||
+          controller.probe(pinned.identity).state !== 'owned'
+        ) {
+          return null;
+        }
+        return { ...pinned, creator_bead_id: creator.bead_id };
       }
       if (!active.length && input.session_ref) {
         const ref = parseSessionRef(issue.metadata?.session_ref).at(-1);
@@ -246,6 +299,18 @@ export function getHumanWaitService() {
     },
     owns(row, issue) {
       const queue = queueStore.snapshot(row.root_dir);
+      if (row.owner.creator_bead_id) {
+        return (
+          (issue.status === 'open' || issue.status === 'deferred') &&
+          !queue.pr_wait.some((entry) => entry.bead_id === row.bead_id) &&
+          matchesCreatedFollowup(
+            { ...issue, status: 'open' },
+            Object.values(queue.attempts),
+            row.owner.creator_bead_id,
+            row.owner.identity.started_at
+          )
+        );
+      }
       if (row.owner.attempt_id === null) {
         const ref = parseSessionRef(issue.metadata?.session_ref).at(-1);
         if (
@@ -310,14 +375,15 @@ export function getHumanWaitService() {
       const result = queueStore.withdrawHumanWait(
         row.root_dir,
         row.bead_id,
-        row.owner.attempt_id
+        row.owner.creator_bead_id ? null : row.owner.attempt_id
       );
       return result.ok ? null : 'lane_withdrawal_refused';
     },
     withdrawn(row) {
       const q = queueStore.snapshot(row.root_dir);
       return (
-        (row.owner.attempt_id === null ||
+        (Boolean(row.owner.creator_bead_id) ||
+          row.owner.attempt_id === null ||
           q.attempts[row.owner.attempt_id]?.withdrawn != null) &&
         ![
           ...q.queue,
@@ -349,6 +415,7 @@ export function getHumanWaitService() {
       }
       return result.code === 0;
     },
+    notifyFactWait: createNotifier({ getConfig }).factWaitConfirmed,
     timezone: () => Intl.DateTimeFormat().resolvedOptions().timeZone,
     changed(root, row) {
       if (row.final_status) {

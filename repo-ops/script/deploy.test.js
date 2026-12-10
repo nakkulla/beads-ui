@@ -5,7 +5,6 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -613,72 +612,46 @@ function embeddedHealthProbe() {
 }
 
 /**
- * Serve one health body and run the real probe against it.
+ * Run the embedded probe with JSON responses at the fetch boundary.
  *
  * @param {unknown} body - Parsed JSON body, or null to answer 503.
- * @param {{ expect_sha?: string, expect_root?: string }} [options]
- * @returns {Promise<string>}
+ * @param {{ expect_sha?: string, expect_root?: string, wait_kinds?: string[] }} [options]
  */
 async function runHealthProbe(body, options = {}) {
-  const probe_source = embeddedHealthProbe();
   const root = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-probe-'))
   );
   created_roots.push(root);
-  const expect_root = options.expect_root ?? root;
-
-  const server = http.createServer((_req, res) => {
-    if (body === null) {
-      res.writeHead(503, { 'content-type': 'application/json' });
-      res.end('{}');
-      return;
+  const health_url = 'http://127.0.0.1/healthz';
+  const fetch_stub = `
+globalThis.fetch = async (url) => {
+  switch (new URL(url).pathname) {
+    case '/healthz':
+      return Response.json(${JSON.stringify(body)}, { status: ${body === null ? 503 : 200} });
+    case '/api/worker/human-wait/capabilities':
+      return Response.json({ version: 1, wait_kinds: ${JSON.stringify(options.wait_kinds ?? ['response', 'fact'])} });
+    default:
+      throw new Error('unexpected probe URL: ' + url);
+  }
+};
+`;
+  const result = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', fetch_stub + embeddedHealthProbe()],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        REPO_OPS_HEALTH_URL: health_url,
+        REPO_OPS_EXPECT_SHA: options.expect_sha ?? 'a'.repeat(40),
+        REPO_OPS_EXPECT_ROOT: options.expect_root ?? root
+      }
     }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(body));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  if (address === null || typeof address === 'string') {
-    server.close();
-    throw new Error('probe fixture server did not bind');
+  );
+  if (result.status !== 0) {
+    throw new Error(`health probe exited ${result.status}: ${result.stderr}`);
   }
-
-  try {
-    // The probe must run asynchronously: `spawnSync` would block this process's
-    // event loop, leaving the fixture server unable to answer its own fetch.
-    return await new Promise((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        ['--input-type=module', '-e', probe_source],
-        {
-          env: {
-            ...process.env,
-            REPO_OPS_HEALTH_URL: `http://127.0.0.1:${address.port}/healthz`,
-            REPO_OPS_EXPECT_SHA: options.expect_sha ?? 'a'.repeat(40),
-            REPO_OPS_EXPECT_ROOT: expect_root
-          }
-        }
-      );
-      /** @type {string[]} */
-      const out = [];
-      /** @type {string[]} */
-      const err = [];
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk) => out.push(String(chunk)));
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk) => err.push(String(chunk)));
-      child.on('error', reject);
-      child.on('close', (code) => {
-        if (code !== 0) {
-          reject(new Error(`health probe exited ${code}: ${err.join('')}`));
-          return;
-        }
-        resolve(out.join(''));
-      });
-    });
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
+  return result.stdout;
 }
 
 /**
@@ -726,6 +699,20 @@ describe('repo-ops/script/deploy health probe', () => {
     });
 
     expect(verdict).toBe(`ok ${STUB_INSTANCE_ID}`);
+  });
+
+  test('rejects a runtime that omits fact from its supported wait kinds', async () => {
+    const root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-probe-root-'))
+    );
+    created_roots.push(root);
+
+    const verdict = await runHealthProbe(healthyBody(root), {
+      expect_root: root,
+      wait_kinds: ['response']
+    });
+
+    expect(verdict).toBe(`human_wait_fact_unsupported ${STUB_INSTANCE_ID}`);
   });
 
   test('rejects a runtime that reports no usable instance id', async () => {

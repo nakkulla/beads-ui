@@ -24,6 +24,7 @@ import {
   fillSpecAuthoringEntry
 } from './direction-inquiry.js';
 import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
+import { createHumanWaitStore } from './human-wait-store.js';
 import { latestImplementationSources } from './implementation-attempt.js';
 import { createLockManager } from './locks.js';
 import { createNotifier } from './notify.js';
@@ -37,6 +38,8 @@ import {
   SPEC_AUTHORING_PANE_MARKER,
   createTmuxLauncher
 } from './tmux-launcher.js';
+
+const LONG_WAIT_LABEL = 'long-wait';
 
 /** @typedef {{ workspace: string, bead_id: string, blockers: any[], attempt: any|null }} SpecEvidence */
 /** @typedef {'spec_needed'} SpecAuthoringState */
@@ -697,6 +700,7 @@ async function readFollowupCandidates(root, started_at) {
  *   launcher?: Pick<ReturnType<typeof createTmuxLauncher>, 'launch'|'listPanes'>,
  *   notifier?: Pick<ReturnType<typeof createNotifier>, 'conversationConfirm'>,
  *   readIssue?: typeof readSpecAuthoringIssue, readReady?: typeof readSpecAuthoringReady,
+ *   readHumanWaits?: ReturnType<typeof createHumanWaitStore>['list'],
  *   readPlanCompletion?: typeof readPlanCompletion,
  *   readCandidates?: typeof readFollowupCandidates, readSources?: typeof readFollowupSources,
  *   listFollowupRoots?: () => string[],
@@ -720,6 +724,22 @@ export function createSpecAuthoring(deps) {
   const sourcesOf = deps.readSources || readFollowupSources;
   const foreignOf = deps.resolveForeign || queryForeignBlockerStatus;
   const now = deps.now || Date.now;
+  const readHumanWaits =
+    deps.readHumanWaits ||
+    ((/** @type {string} */ root) => createHumanWaitStore().list(root));
+
+  /**
+   * @param {string} root
+   * @param {any} issue
+   */
+  function isLongWait(root, issue) {
+    return (
+      workerLabels(issue.labels).includes(LONG_WAIT_LABEL) ||
+      readHumanWaits(root).some(
+        (row) => row.bead_id === issue.id && row.wait_kind === 'fact'
+      )
+    );
+  }
 
   /** @param {string} workspace */
   function evidenceOf(workspace) {
@@ -1019,7 +1039,9 @@ export function createSpecAuthoring(deps) {
   async function judgeFollowup(root, issue, automatic) {
     if (
       !issue ||
-      (automatic && resolveSpecEvidence(issue).evidence !== 'none')
+      (automatic &&
+        (resolveSpecEvidence(issue).evidence !== 'none' ||
+          isLongWait(root, issue)))
     ) {
       return { state: null, unread: false };
     }
@@ -1053,6 +1075,7 @@ export function createSpecAuthoring(deps) {
     }
     if (
       gate?.reason === 'live_conversation' ||
+      isLongWait(root, target.issue) ||
       !deps.store.claimSpecAuthoring(root, bead_id, true).ok
     ) {
       return;

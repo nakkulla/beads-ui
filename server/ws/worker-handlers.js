@@ -150,6 +150,7 @@ import {
   humanWaitSessionOwner,
   humanWaitWorkerOwner
 } from '../worker/human-wait-live.js';
+import { humanWaitReason } from '../worker/human-wait-store.js';
 import {
   isImplementationSource,
   latestImplementationSources
@@ -4126,6 +4127,9 @@ export function decorateQueue(
           ? { stage: row.stage }
           : {
               attempt_id: row.owner.attempt_id,
+              ...(row.owner.creator_bead_id
+                ? { creator_bead_id: row.owner.creator_bead_id }
+                : {}),
               ...(row.owner.attempt_id === null
                 ? {
                     execution_generation: row.execution_generation,
@@ -4134,7 +4138,8 @@ export function decorateQueue(
                 : {}),
               request_id: row.request_id,
               stage: row.stage,
-              reason: row.reason,
+              wait_kind: row.wait_kind,
+              reason: humanWaitReason(row),
               rejection_reason: row.rejection_reason,
               check_date: row.check_date,
               check_timezone: row.check_timezone
@@ -9855,6 +9860,7 @@ export async function handleWorkerSpecAuthoringSession(ws, req) {
   const authoring = createSpecAuthoring({
     store: queueStore(),
     launcher: runtime.interactiveLauncher,
+    readHumanWaits: runtime.humanWaitStore.list,
     currentRunner: (root, issue) => {
       const resolved = runtime.execPresetCoordinator.resolveForDispatch(
         root,

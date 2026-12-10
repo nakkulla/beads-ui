@@ -8,6 +8,7 @@ import {
   hasBlocksEdge,
   revivalTargetOf
 } from './bead-defer.js';
+import { matchesCreatedFollowup } from './human-wait-live.js';
 import { createHumanWaitStore } from './human-wait-store.js';
 import { createHumanWaitService, parseHumanWait } from './human-wait.js';
 import { createLockManager } from './locks.js';
@@ -275,6 +276,97 @@ describe('human-wait manager', () => {
 
     return { manager, make, input, issue, stop, withdraw, write, owns, clock };
   }
+
+  const evidence = {
+    attempt_id: 'owned',
+    kind: 'automatic',
+    wait_kind: 'fact',
+    wait_target: 'The report records a passing result',
+    request_evidence: 'The deployment log has no report yet',
+    resume_verification: 'Compare the report SHA with the deployment SHA'
+  };
+
+  test('accepts automatic fact waits with all evidence', async () => {
+    const f = fixture(evidence);
+
+    const result = await f.manager.submit(f.input);
+
+    expect(result.record).toMatchObject(evidence);
+  });
+
+  test.each(['wait_target', 'request_evidence', 'resume_verification'])(
+    'rejects an automatic fact wait with blank %s',
+    (field) => {
+      const { input } = fixture(evidence);
+      const reason = vi.fn();
+
+      const result = parseHumanWait({ ...input, [field]: ' ' }, root, reason);
+
+      expect(result).toBeNull();
+      expect(reason).toHaveBeenCalledWith(`required_${field}`);
+    }
+  );
+
+  test.each([
+    [{ wait_kind: 'fact' }, 'fact'],
+    [{}, 'response']
+  ])(
+    'records a manual wait with only its reason and kind %j',
+    async (patch, kind) => {
+      const f = fixture({ attempt_id: 'owned', ...patch });
+
+      const result = await f.manager.submit(f.input);
+
+      expect(result.record).toMatchObject({
+        wait_kind: kind,
+        reason: f.input.reason
+      });
+    }
+  );
+
+  test('reads a legacy ledger entry as an idempotent response wait', async () => {
+    const f = fixture({ attempt_id: 'owned' });
+    const submitted = await f.manager.submit(f.input);
+    const ledger = path.join(dirs[dirs.length - 1], 'wait.json');
+    const state = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+    delete state.records[0].wait_kind;
+    fs.writeFileSync(ledger, JSON.stringify(state));
+
+    const duplicate = await f.make().submit(f.input);
+
+    expect(duplicate.record).toMatchObject({
+      request_id: submitted.record?.request_id,
+      wait_kind: 'response'
+    });
+  });
+
+  test.each([
+    ['fresh follow-up', {}, [], true],
+    ['other source', { metadata: { worker_created_from: 'other' } }, [], false],
+    ['previous attempt', { created_at: '2026-12-10T00:00:00Z' }, [], false],
+    ['already run', {}, [{ bead_id: 'UI-1' }], false],
+    ['in progress', { status: 'in_progress' }, [], false]
+  ])(
+    'checks the creator authority for a %s',
+    (_label, patch, history, expected) => {
+      const issue = {
+        id: 'UI-1',
+        status: 'open',
+        created_at: '2026-12-10T00:00:02Z',
+        metadata: { worker_created_from: 'UI-origin' },
+        ...patch
+      };
+
+      const result = matchesCreatedFollowup(
+        issue,
+        history,
+        'UI-origin',
+        Date.parse('2026-12-10T00:00:01Z')
+      );
+
+      expect(result).toBe(expected);
+    }
+  );
 
   test.each([
     { attempt_id: 'owned' },

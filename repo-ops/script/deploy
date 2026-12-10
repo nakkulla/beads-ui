@@ -382,6 +382,19 @@ const failures = bd.active_protocol_failures;
 if (!failures || typeof failures !== "object" || failures.workspace_count !== 0) {
   report("bd_protocol_failure_active");
 }
+let human_wait = null;
+try {
+  const response = await fetch(new URL("/api/worker/human-wait/capabilities", url), {
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(2000)
+  });
+  human_wait = response.ok ? await response.json() : null;
+} catch {
+  human_wait = null;
+}
+if (!Array.isArray(human_wait?.wait_kinds) || !human_wait.wait_kinds.includes("fact")) {
+  report("human_wait_fact_unsupported");
+}
 report("ok");
 '
 }

@@ -158,6 +158,11 @@ async function startHealthServer(responder, authoring_sha = target_sha) {
       );
       return;
     }
+    if (req.url === '/api/worker/human-wait/capabilities') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: 1, wait_kinds: ['response', 'fact'] }));
+      return;
+    }
     const body = responder(index);
     index += 1;
     if (body === null) {

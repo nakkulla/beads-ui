@@ -52,6 +52,7 @@ import {
   providerReadyAt
 } from './gate-labels.js';
 import {
+  humanWaitBadge,
   humanWaitCheck,
   humanWaitProgress,
   humanWaitReviveButton
@@ -5803,7 +5804,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
       <span class="worker-card__id" title="클릭하면 ID 복사">${item.id}</span
       >${specAuthoringBadgeTemplate(item)}${priorityBadgeTemplate(
         item.priority
-      )}${withdrawnChipTemplate(
+      )}${humanWaitBadge(item.human_wait)}${withdrawnChipTemplate(
         item,
         chipOpen(item, 'withdrawn')
       )}${item.rereview_required === true

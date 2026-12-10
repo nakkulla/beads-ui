@@ -1,5 +1,9 @@
 import { getHumanWaitService } from '../worker/human-wait-live.js';
-import { HUMAN_WAIT_ID_RE, parseHumanWait } from '../worker/human-wait.js';
+import {
+  HUMAN_WAIT_ID_RE,
+  HUMAN_WAIT_KINDS,
+  parseHumanWait
+} from '../worker/human-wait.js';
 import { workspaceKeyOf } from './worker-queue.js';
 
 /** @import { Express } from 'express' */
@@ -13,14 +17,22 @@ export function registerHumanWaitRoutes(app, deps = {}) {
   const getService = deps.service || getHumanWaitService;
   const base = '/api/worker/human-wait';
   app.get(`${base}/capabilities`, (_req, res) => {
-    res.set('Cache-Control', 'no-store').json({ version: 1 });
+    res
+      .set('Cache-Control', 'no-store')
+      .json({ version: 1, wait_kinds: HUMAN_WAIT_KINDS });
   });
 
   app.post(base, async (req, res) => {
     const root = workspaceKey(req.body?.root_dir);
-    const input = root === null ? null : parseHumanWait(req.body, root);
+    let error = 'bad_request';
+    const input =
+      root === null
+        ? null
+        : parseHumanWait(req.body, root, (reason) => {
+            error = reason;
+          });
     if (input === null) {
-      res.status(400).json({ error: 'bad_request' });
+      res.status(400).json({ error });
       return;
     }
     const service = getService();
