@@ -1,6 +1,10 @@
 ---
 scope:
   - server/worker/bead-defer.js
+  - server/worker/human-wait.js
+  - server/worker/human-wait-store.js
+  - server/worker/human-wait-live.js
+  - server/ws/worker-handlers.js
   - server/routes/
   - server/worker/notify.js
   - server/worker/spec-authoring.js
@@ -8,6 +12,7 @@ scope:
   - app/views/worker/
   - app/views/monitor/
   - repo-ops/script/deploy
+  - repo-ops/script/deploy.test.js
 ---
 # 사실 대기를 장기 대기로 받아 레인에서 빼고 한 번 알린다 (UI-hiuv)
 
@@ -27,7 +32,7 @@ scope:
 
 ## 검증된 전제
 
-기준은 origin/main `92191f3895bfd4a6bb719ccefa890b6db0cf4a64`.
+기준은 origin/main `be771563639d747e1521338fc973752c94bdd034`(UI-hkti 착지 뒤).
 
 - 직렬 레인은 맨 앞 항목만 출발시킨다 — server/worker/scheduler.js:1390-1402
 - 선행 대기 사유의 대상은 모두 `kind: 'issue'`로 실리고 선행이 대기 노드인지 구분하지 않는다 — server/worker/wait-judgment.js:1053-1057
@@ -35,15 +40,19 @@ scope:
 - 지금의 보류는 `open` 또는 PR이 있는 `resolved`에서만 허용된다 — server/worker/bead-defer.js:136
 - UI-hkti는 보류 요청 `POST /api/worker/human-wait`, 능력 조회, 요청 상태 조회, 명시적 재개를 정했고 자동 요청에 외부 요청 증거와 재개 검증을 요구한다 — docs/superpowers/specs/2026-12-09-human-wait-defer-design.md:34-38
 - UI-hkti의 카드는 '보류' 묶음에 이유와 다음 확인일을 보이고 Worker와 모니터가 같은 카드 재료를 쓴다 — docs/superpowers/specs/2026-12-09-human-wait-defer-design.md:44
-- 미확인: UI-hkti 구현이 쓰는 요청 필드와 카드 재료의 실제 이름 — 아직 착지하지 않았다. 이 스펙의 필드 이름은 예이고 구현은 착지한 UI-hkti의 이름을 따른다.
+- UI-hkti가 착지했다(PR #472). 요청 본문의 `kind`는 이미 수동·자동 구분(`'manual' | 'automatic'`)에 쓰이고, 자동 요청의 필수 항목은 `request_evidence`·`wait_target`·`resume_verification`이다 — server/worker/human-wait.js의 `parseHumanWait`
+- 요청 주체 인정은 실행 중인 attempt 하나나 등록된 담당 세션뿐이고, 요청 기록은 `human-wait.json` 원장에 남는다 — server/worker/human-wait-live.js의 `authorize`, server/worker/human-wait-store.js
+- 능력 조회는 지금 `{version: 1}`만 돌려준다 — server/routes/worker-human-wait.js
+- 카드 재료는 큐 스냅샷의 `human_wait.records` 투영에서 나오고 Worker·모니터가 app/views/worker/human-wait.js를 함께 쓴다 — server/ws/worker-handlers.js의 `human_wait` 투영
+- 이 스펙의 필드 이름은 예이고 구현은 위 착지한 이름에 맞춘다.
 
 ## 요청 규약
 
-UI-hkti의 보류 요청에 대기 종류를 더한다. 종류는 응답 대기(기존)와 사실 대기 둘이다(예: `kind: 'response' | 'fact'`). 종류가 없는 요청은 응답 대기로 읽어 UI-hkti의 동작을 그대로 지킨다.
+UI-hkti의 보류 요청에 대기 종류를 더한다. 종류는 응답 대기(기존)와 사실 대기 둘이다. 착지한 `kind`는 수동·자동 구분이므로 종류는 별도 필드로 받는다(예: `wait_kind: 'response' | 'fact'`). 종류가 없는 요청은 응답 대기로 읽어 UI-hkti의 동작을 그대로 지킨다.
 
 능력 조회는 서버가 받는 종류 목록을 함께 돌려준다. 목록에 사실 대기가 없거나 목록 자체가 없으면 호출자는 사실 대기를 지원하지 않는 서버로 판정한다.
 
-사실 대기 자동 요청은 외부 요청 증거 대신 세 가지를 낸다. 하나라도 비면 이유를 붙여 거절한다.
+사실 대기 자동 요청은 외부 요청 증거 대신 세 가지를 낸다. 하나라도 비면 이유를 붙여 거절한다. 착지한 자동 요청 항목에 대응시키면 1번이 `wait_target`, 2번이 `request_evidence`, 3번이 `resume_verification`이다.
 
 1. 기다리는 사실 — 무엇이 어디에 어떤 값으로 생겨야 하는지
 2. 지금 확인할 수 없는 근거 — 이미 살펴본 기록의 위치와 그 결과
@@ -73,10 +82,10 @@ UI-hkti의 보류 요청에 대기 종류를 더한다. 종류는 응답 대기(
 
 ## 검증
 
-- server/worker/bead-defer.test.js: 사실 대기 자동 요청이 세 항목을 모두 낼 때 수락되고 하나가 비면 거절된다. 수동 요청은 사유만으로 수락되고 그 사유가 카드 재료에 실린다. 종류 없는 요청이 응답 대기로 처리된다(UI-hkti 착지 뒤 보존 검사). 현재 서버는 종류를 읽지 않아 새 사례가 실패한다.
+- server/worker/bead-defer.test.js(UI-hkti의 보류 요청 시험이 있는 파일): 사실 대기 자동 요청이 세 항목을 모두 낼 때 수락되고 하나가 비면 거절된다. 수동 요청은 사유만으로 수락되고 그 사유가 카드 재료에 실린다. 종류 없는 요청이 응답 대기로 처리된다(UI-hkti 착지 뒤 보존 검사). 현재 서버는 종류를 읽지 않아 새 사례가 실패한다.
 - 같은 파일: 방금 만든 Bead에 대한 요청이 `worker_created_from` 일치·`open`·실행 기록 없음일 때만 수락된다. 다른 Bead의 attempt가 보낸 요청, 같은 원본의 이전 attempt가 만든 후속에 대한 다음 attempt의 요청, 이미 실행된 Bead는 거절된다. 현재는 이 주체를 받는 경로가 없다.
 - server/worker/spec-authoring.test.js: 장기 대기 표지 라벨만 있고 요청 기록이 없는 후속, 그리고 사실 대기 요청이 처리 중이거나 거절된 `spec_backed` 후속에는 실행 종료 뒤 작성 대화가 열리지 않고, 요청 기록이 없는 후속에는 지금처럼 열린다. 현재는 라벨과 요청 기록을 보지 않아 앞 사례들이 실패한다.
-- REST 경로 시험: 능력 조회가 종류 목록을 돌려주고, 직렬 레인 앞자리 Bead가 사실 대기로 보류되면 대기 행이 사라지며 다음 항목이 앞자리가 된다.
+- REST 경로 시험(server/routes/worker-human-wait.test.js): 능력 조회가 종류 목록을 돌려주고, 직렬 레인 앞자리 Bead가 사실 대기로 보류되면 대기 행이 사라지며 다음 항목이 앞자리가 된다.
 - server/worker/notify.test.js: 사실 대기 확정 때 알림 한 번, 같은 요청 재처리와 서버 재시작 뒤 0번, 응답 대기와 선행 대기는 0번. 대기 사유 키 정리를 한 번 돌린 뒤에도 다시 보내지 않는다. 현재는 이 알림이 없다.
 - app/views/worker/wait-vocabulary.test.js와 app/views/monitor/card-parity.test.js: 두 종류의 배지 글자가 다르고 Worker·모니터 카드가 같은 재료를 쓴다.
 - 보존 검사: server/worker/scheduler.test.js의 직렬 레인 앞자리 사례(예: `leaves a reserved resume in place behind the serial lane head`)가 그대로 통과한다. 이 스펙은 앞자리 규칙을 건드리지 않는다.
@@ -96,5 +105,5 @@ UI-hkti의 보류 요청에 대기 종류를 더한다. 종류는 응답 대기(
 
 ## 착지 뒤 확인
 
-1. 저장소의 배포 스크립트(`repo-ops/script/deploy`)가 서버 재시작 뒤 능력 조회를 읽어 종류 목록에 사실 대기가 있는지 확인하고, 없으면 배포를 실패로 끝낸다. 이 확인을 스크립트의 기존 라이브 확인 단계에 더한다.
+1. 저장소의 배포 스크립트(`repo-ops/script/deploy`)가 서버 재시작 뒤 능력 조회를 읽어 종류 목록에 사실 대기가 있는지 확인하고, 없으면 배포를 실패로 끝낸다. 이 확인을 스크립트의 기존 라이브 확인 단계에 더하고 repo-ops/script/deploy.test.js가 목록에 사실 대기가 없을 때의 실패를 시험한다.
 2. 사실 대기 보류·레인 철회·카드·알림·재개의 동작 확인은 위 검증 절의 격리된 시험이 맡고, 배포 뒤 따로 돌리는 표본 절차는 두지 않는다. 배포가 중단되면 스크립트를 다시 실행해 1번부터 확인한다.
