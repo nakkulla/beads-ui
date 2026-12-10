@@ -4118,33 +4118,38 @@ export function decorateQueue(
   } catch (err) {
     log('human wait session owner read failed for %s: %o', workspace_key, err);
   }
+  /** @type {import('../worker/human-wait-store.js').HumanWaitRecord[]} */
+  let human_wait_rows = [];
+  try {
+    human_wait_rows = getWorkerRuntime().humanWaitStore.list(workspace_key);
+  } catch (err) {
+    log('human wait ledger read failed for %s: %o', workspace_key, err);
+  }
   const human_wait_records = Object.fromEntries(
-    getWorkerRuntime()
-      .humanWaitStore.list(workspace_key)
-      .map((row) => [
-        row.bead_id,
-        row.stage === 'revived'
-          ? { stage: row.stage }
-          : {
-              attempt_id: row.owner.attempt_id,
-              ...(row.owner.creator_bead_id
-                ? { creator_bead_id: row.owner.creator_bead_id }
-                : {}),
-              ...(row.owner.attempt_id === null
-                ? {
-                    execution_generation: row.execution_generation,
-                    session_ref: row.session_ref
-                  }
-                : {}),
-              request_id: row.request_id,
-              stage: row.stage,
-              wait_kind: row.wait_kind,
-              reason: humanWaitReason(row),
-              rejection_reason: row.rejection_reason,
-              check_date: row.check_date,
-              check_timezone: row.check_timezone
-            }
-      ])
+    human_wait_rows.map((row) => [
+      row.bead_id,
+      row.stage === 'revived'
+        ? { stage: row.stage }
+        : {
+            attempt_id: row.owner.attempt_id,
+            ...(row.owner.creator_bead_id
+              ? { creator_bead_id: row.owner.creator_bead_id }
+              : {}),
+            ...(row.owner.attempt_id === null
+              ? {
+                  execution_generation: row.execution_generation,
+                  session_ref: row.session_ref
+                }
+              : {}),
+            request_id: row.request_id,
+            stage: row.stage,
+            wait_kind: row.wait_kind,
+            reason: humanWaitReason(row),
+            rejection_reason: row.rejection_reason,
+            check_date: row.check_date,
+            check_timezone: row.check_timezone
+          }
+    ])
   );
   if (
     Object.keys(human_wait_owners).length ||

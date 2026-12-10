@@ -9,6 +9,7 @@ import {
   __resetWorkerAttachmentsForTest,
   __setUnattachedAdmissionCheckForTest
 } from './worker/attach.js';
+import { workspaceStateDir } from './worker/state-paths.js';
 import {
   __resetRegistriesForTest,
   __resetWorkerQueueForTest,
@@ -148,6 +149,19 @@ afterEach(() => {
   } catch {
     /* ignore */
   }
+});
+
+test('keeps the queue snapshot when the human-wait ledger is corrupt', () => {
+  const workspace = process.cwd();
+  const state_dir = workspaceStateDir(workspace);
+  fs.mkdirSync(state_dir, { recursive: true });
+  fs.writeFileSync(path.join(state_dir, 'human-wait.json'), '{}');
+  const raw_queue = { queue: [], pr_wait: [], done: [], attempts: {} };
+
+  const snapshot = decorateQueue(workspace, raw_queue);
+
+  expect(snapshot.queue).toEqual([]);
+  expect(snapshot).not.toHaveProperty('human_wait');
 });
 
 describe('worker queue snapshot — bead_titles decoration (UI-12k6)', () => {
