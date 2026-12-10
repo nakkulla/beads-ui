@@ -9,7 +9,7 @@
  *
  * @import { Queue, FollowupRequest } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
- * @import { AuthoringVerification } from './authoring-evidence.js'
+ * @import { AuthoringVerification, ResolveOpening } from './authoring-evidence.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { planGroupForPath } from '../list-adapters.js';
@@ -26,6 +26,7 @@ import {
   laneMemberIds
 } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
+import { resolveSourceId } from './authoring-evidence.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -491,7 +492,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: AuthoringVerification }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: AuthoringVerification, resolve?: ResolveOpening }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -500,7 +501,7 @@ export async function placeBeadInQueue(
   input,
   submitted = false
 ) {
-  const { bead_id } = input;
+  const { bead_id, resolve } = input;
   if (
     input.matches_preview &&
     !queueStore().placementRevisionMatches(
@@ -521,7 +522,24 @@ export async function placeBeadInQueue(
       return checkFollowup(workspace_key, prior, true);
     }
   }
-  const admission = await admitBead(workspace_key, bead_id, submitted);
+  const admission = await admitBead(
+    workspace_key,
+    bead_id,
+    submitted || !!resolve
+  );
+  if (
+    resolve &&
+    (!admission.ok ||
+      admission.issue?.metadata?.route !== 'quick_fix' ||
+      admission.issue.metadata.auto_fix_for !== resolveSourceId(resolve.row))
+  ) {
+    return {
+      applied: false,
+      conflict: false,
+      reason: 'resolve_verification_invalid',
+      queue: queueStore().snapshot(workspace_key)
+    };
+  }
   if (submitted) {
     const store = queueStore();
     const queue = store.snapshot(workspace_key);
@@ -637,21 +655,42 @@ export async function placeBeadInQueue(
   if (input.matches_preview && !input.matches_preview(before)) {
     return { applied: false, conflict: true, queue: before };
   }
-  let result = queueStore().place(workspace_key, {
-    expected_revision: input.expected_revision,
-    bead_id,
-    lane: place_lane,
-    index: typeof input.index === 'number' ? input.index : undefined,
-    authoring: input.authoring,
-    append_only: !!input.matches_preview,
-    blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
-  });
+  const store = queueStore();
+  if (
+    resolve &&
+    !store.reserveResolvePlacement(resolve, workspace_key, bead_id)
+  ) {
+    return {
+      applied: false,
+      conflict: false,
+      reason: 'resolve_verification_invalid',
+      queue: before
+    };
+  }
+  /** @type {ReturnType<typeof store.place>|undefined} */
+  let result;
+  try {
+    result = store.place(workspace_key, {
+      expected_revision: input.expected_revision,
+      bead_id,
+      lane: place_lane,
+      index: typeof input.index === 'number' ? input.index : undefined,
+      authoring: input.authoring,
+      resolve_opening_id: resolve?.opening_id,
+      append_only: !!input.matches_preview,
+      blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
+    });
+  } finally {
+    if (resolve && !result?.ok) {
+      store.releaseResolvePlacement(resolve, workspace_key, bead_id);
+    }
+  }
   if (!result.ok) {
     return {
       applied: false,
       conflict: result.conflict,
       ...(result.conflict ? {} : { reason: 'rejected' }),
-      queue: result.queue
+      queue: resolve ? store.snapshot(workspace_key) : result.queue
     };
   }
   // A successful (admission-passed) placement clears any prior refusal —

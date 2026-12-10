@@ -22,6 +22,7 @@ import {
   agyCredentialChangeActive,
   agyModelList
 } from './agy-model-list.js';
+import { authoringId } from './authoring-evidence.js';
 import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
@@ -277,7 +278,7 @@ function conversationOpeningFile(workspace, key) {
  */
 export function reserveConversationOpening(workspace, record, version) {
   const key = `${record.bead_id}:${record.kind}`;
-  if (version !== 1) {
+  if (version !== 1 && !authoringId(record.opening_id)) {
     clearConversationOpening(workspace, key);
     return undefined;
   }

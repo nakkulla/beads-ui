@@ -1575,10 +1575,7 @@ export function createResolveSession(deps) {
         exit_requested_at: null,
         defer_since: null
       });
-      if (
-        stored?.ok !== false &&
-        record.conversation?.result_record_version === 1
-      ) {
+      if (stored?.ok !== false && record.opening_id) {
         clearConversationOpening(workspace, `${row_key}:resolve`);
       }
     } catch (err) {
@@ -1795,7 +1792,8 @@ export function createResolveSession(deps) {
         getConfig: deps.getConfig,
         home_dir: deps.sessionRefOptions?.home_dir
       });
-      const prompt = buildFailureEntry({
+      const opening_id = randomUUID();
+      const entry = buildFailureEntry({
         ...result_format,
         home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
@@ -1807,6 +1805,7 @@ export function createResolveSession(deps) {
             : null,
         checkout
       });
+      const prompt = entry + `\n개설 표식: ${opening_id}\n`;
       const launch_session_id = runner === 'claude' ? randomUUID() : null;
       // A fork keeps the recorded provider, which is claude or codex only.
       const fork_runner = /** @type {'claude'|'codex'} */ (target.runner);
@@ -1816,6 +1815,7 @@ export function createResolveSession(deps) {
           : forkArgs(fork_runner, session_id, prompt, launch_session_id, cwd);
       const opened_at = deps.now ? deps.now() : Date.now();
       const launch_record = {
+        opening_id,
         provider: runner,
         session_id: launch_session_id,
         session_id_source: launch_session_id === null ? null : 'launch',
@@ -1982,7 +1982,8 @@ export function createResolveSession(deps) {
         getConfig: deps.getConfig,
         home_dir: deps.sessionRefOptions?.home_dir
       });
-      const prompt = buildFailureEntry({
+      const opening_id = randomUUID();
+      const entry = buildFailureEntry({
         ...result_format,
         home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
@@ -1990,9 +1991,11 @@ export function createResolveSession(deps) {
         worktree: null,
         checkout
       });
+      const prompt = entry + `\n개설 표식: ${opening_id}\n`;
       const launch_session_id = runner === 'claude' ? randomUUID() : null;
       const opened_at = deps.now ? deps.now() : Date.now();
       const launch_record = {
+        opening_id,
         provider: runner,
         session_id: launch_session_id,
         session_id_source: launch_session_id === null ? null : 'launch',

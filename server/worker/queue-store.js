@@ -613,6 +613,7 @@
  * @property {'launch'|'pane_option'|'hub_list'|null} session_id_source - How
  * the id was learned: the launch itself, a codex pane option, or the agy
  * conversation the hub lists for the pane (UI-ufgo Phase 4).
+ * @property {string} [opening_id]
  * @property {AuthoringOrigin} [authoring] - Opening facts supplied by the authoring launcher.
  * @property {'fork'|'fresh'|'resume'|null} mode
  * @property {'attempt'|'session_ref'|'fresh'|'recovered'|null} source
@@ -782,6 +783,8 @@
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
+ * @property {Record<string, StoredResolveOpening>} resolve_openings
+ * @property {Record<string, string>} resolve_placements
  * @property {Record<string, AuthoringOpening>} authoring_openings
  * @property {Record<string, AuthoringVerification>} authoring_placements - Verified placement per bead.
  * @property {Record<string, FixWait>} fix_waits - Durable self-repair attempts, including exhausted identities.
@@ -1530,12 +1533,15 @@ import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
 import {
   AUTHORING_VERSION,
+  RESOLVE_VERSION,
   authoringId,
   authoringOpening,
   authoringOrigin,
-  authoringVerification
+  authoringVerification,
+  isNoProgressStop,
+  resolveOpening
 } from './authoring-evidence.js';
-/** @import { AuthoringOpening, AuthoringOrigin, AuthoringVerification } from './authoring-evidence.js' */
+/** @import { AuthoringOpening, AuthoringOrigin, AuthoringVerification, ResolveOpening } from './authoring-evidence.js' */
 import {
   isProviderUsageLimitCause,
   isProviderUsageLimitDetail
@@ -3318,6 +3324,8 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'spec_authoring_launches',
   'followup_spec_authoring_launches',
   'authoring_openings',
+  'resolve_openings',
+  'resolve_placements',
   'authoring_placements',
   'session_inquiries',
   'merge_policy',
@@ -3398,6 +3406,8 @@ function emptyQueue() {
     spec_authoring_launches: {},
     followup_spec_authoring_launches: {},
     authoring_openings: {},
+    resolve_openings: {},
+    resolve_placements: {},
     authoring_placements: {},
     session_inquiries: {},
     repo_ops_opt_out: { verify: false, deploy: false },
@@ -5048,6 +5058,9 @@ function normalizeInteractiveSessions(raw) {
       last_message: normalizeLastMessage(value.last_message),
       last_message_read_at: numberOrNull('last_message_read_at'),
       conversation: normalizeConversation(value.conversation),
+      ...(typeof value.opening_id === 'string' && authoringId(value.opening_id)
+        ? { opening_id: value.opening_id }
+        : {}),
       ...(authoring ? { authoring } : {}),
       ...(startup_wait ? { startup_wait } : {}),
       ...(startup_passed_at === null ? {} : { startup_passed_at }),
@@ -5093,6 +5106,60 @@ function recordAuthoringOpening(queue, root, record) {
   }
   queue.authoring_openings[opening.session] = opening;
   return true;
+}
+
+/** @typedef {ResolveOpening & { reservation?: { root: string, target: string } }} StoredResolveOpening */
+
+/**
+ * @param {Queue} queue
+ * @param {string} root
+ * @param {InteractiveSession} record
+ */
+function recordResolveOpening(queue, root, record) {
+  if (
+    record.kind !== 'resolve' &&
+    !(record.kind === 'inquiry' && isNoProgressStop(record.conversation?.stop))
+  ) {
+    return;
+  }
+  const opening = resolveOpening({
+    version: RESOLVE_VERSION,
+    root,
+    session: record.session_id,
+    row: record.bead_id,
+    opening_id: record.opening_id
+  });
+  if (opening && !Object.hasOwn(queue.resolve_openings, opening.session)) {
+    queue.resolve_openings[opening.session] = opening;
+  }
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} root
+ * @param {string} session
+ * @returns {StoredResolveOpening|null}
+ */
+function liveResolveOpening(queue, root, session) {
+  if (!Object.hasOwn(queue.resolve_openings, session)) {
+    return null;
+  }
+  const opening = queue.resolve_openings[session];
+  if (opening.root !== root) {
+    return null;
+  }
+  return ['resolve', 'inquiry'].some((kind) => {
+    const record = queue.interactive_sessions[`${opening.row}:${kind}`];
+    return (
+      record?.opening_id === opening.opening_id &&
+      record.session_id === session &&
+      record.state === 'live' &&
+      record.settled_at === null &&
+      (kind === 'resolve' || isNoProgressStop(record.conversation?.stop))
+    );
+  })
+    ? opening
+    : null;
 }
 
 /**
@@ -7297,6 +7364,49 @@ function normalizeQueue(raw) {
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
+  q.resolve_openings = Object.fromEntries(
+    Object.entries(
+      isRecord(raw.resolve_openings) ? raw.resolve_openings : {}
+    ).flatMap(([session, value]) => {
+      const opening = resolveOpening(value);
+      if (!opening || opening.session !== session) {
+        return [];
+      }
+      const reservation = isRecord(value) ? value.reservation : undefined;
+      if (reservation === undefined) {
+        return [[session, opening]];
+      }
+      if (
+        !isRecord(reservation) ||
+        typeof reservation.root !== 'string' ||
+        !path.isAbsolute(reservation.root) ||
+        typeof reservation.target !== 'string' ||
+        !authoringId(reservation.target)
+      ) {
+        return [];
+      }
+      return [
+        [
+          session,
+          {
+            ...opening,
+            reservation: { root: reservation.root, target: reservation.target }
+          }
+        ]
+      ];
+    })
+  );
+  q.resolve_placements = Object.fromEntries(
+    Object.entries(
+      isRecord(raw.resolve_placements) ? raw.resolve_placements : {}
+    ).flatMap(([opening_id, target]) =>
+      authoringId(opening_id) &&
+      typeof target === 'string' &&
+      authoringId(target)
+        ? [[opening_id, target]]
+        : []
+    )
+  );
   q.authoring_openings = Object.fromEntries(
     Object.entries(
       isRecord(raw.authoring_openings) ? raw.authoring_openings : {}
@@ -9836,6 +9946,82 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} root
+     * @param {string} session
+     */
+    resolveOpening(root, session) {
+      const opening = liveResolveOpening(
+        ensureLoaded(root),
+        keyFor(root),
+        session
+      );
+      return resolveOpening(opening);
+    },
+
+    /**
+     * @param {ResolveOpening} opening
+     * @param {string} root
+     * @param {string} target
+     */
+    reserveResolvePlacement(opening, root, target) {
+      ensureLoaded(root);
+      if (load_failures.has(keyFor(root))) {
+        return false;
+      }
+      const current = liveResolveOpening(
+        ensureLoaded(opening.root),
+        opening.root,
+        opening.session
+      );
+      if (
+        !current ||
+        current.row !== opening.row ||
+        current.opening_id !== opening.opening_id
+      ) {
+        return false;
+      }
+      if (current.reservation) {
+        return (
+          current.reservation.root === root &&
+          current.reservation.target === target
+        );
+      }
+      return applyUnconditional(opening.root, (next) => {
+        next.resolve_openings[opening.session].reservation = { root, target };
+        return true;
+      }).ok;
+    },
+
+    /**
+     * @param {ResolveOpening} opening
+     * @param {string} root
+     * @param {string} target
+     */
+    releaseResolvePlacement(opening, root, target) {
+      // The target queue writes this receipt atomically with the seat. A failed
+      // retry after a crash must preserve the reservation for a placed target.
+      const placements = ensureLoaded(root).resolve_placements;
+      if (
+        load_failures.has(keyFor(root)) ||
+        placements[opening.opening_id] === target
+      ) {
+        return;
+      }
+      applyUnconditional(opening.root, (next) => {
+        const current = next.resolve_openings[opening.session];
+        if (
+          current?.opening_id !== opening.opening_id ||
+          current.reservation?.root !== root ||
+          current.reservation.target !== target
+        ) {
+          return false;
+        }
+        delete current.reservation;
+        return true;
+      });
+    },
+
+    /**
      * @param {string} workspace
      * @param {InteractiveSession|Record<string, unknown>} record
      * @returns {QueueOpResult}
@@ -9860,6 +10046,7 @@ export function createQueueStore(options = {}) {
           if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
             return false;
           }
+          recordResolveOpening(next, keyFor(workspace), record);
         }
         Object.assign(next.interactive_sessions, records);
         // A new conversation answers the last refusal (UI-18a5 §3.4): the
@@ -10145,14 +10332,22 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const record = normalizeInteractiveSessions({
-          record: { ...current, ...patch, authoring: current.authoring }
+          record: {
+            ...current,
+            ...patch,
+            authoring: current.authoring,
+            opening_id: current.opening_id
+          }
         })[key];
         if (!record) {
           return false;
         }
         if (
           current.session_id !== null &&
-          current.authoring &&
+          (current.authoring ||
+            (current.opening_id &&
+              next.resolve_openings[current.session_id]?.opening_id ===
+                current.opening_id)) &&
           current.session_id !== record.session_id
         ) {
           return false;
@@ -10160,6 +10355,7 @@ export function createQueueStore(options = {}) {
         if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
           return false;
         }
+        recordResolveOpening(next, keyFor(workspace), record);
         next.interactive_sessions[key] = record;
         return true;
       });
@@ -10607,7 +10803,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -10703,6 +10899,9 @@ export function createQueueStore(options = {}) {
               (row) => row.bead_id === bead_id
             )
           };
+        }
+        if (input.resolve_opening_id) {
+          next.resolve_placements[input.resolve_opening_id] = bead_id;
         }
         if (input.authoring) {
           next.authoring_placements[bead_id] = input.authoring;

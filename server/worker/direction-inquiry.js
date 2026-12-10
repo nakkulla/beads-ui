@@ -44,6 +44,7 @@ import {
   resultPublisherPath
 } from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
+import { isNoProgressStop } from './authoring-evidence.js';
 import {
   DEFAULT_START_TOLERANCE_MS,
   observeProcessIdentity
@@ -784,7 +785,8 @@ export function createDirectionInquiry(deps) {
         home_dir: deps.sessionRefOptions?.home_dir
       });
       const reason = stopConversationReason(stop);
-      const block = fillConversationEntry(
+      const opening_id = isNoProgressStop(reason) ? randomUUID() : null;
+      const entry = fillConversationEntry(
         {
           ...result_format,
           runtime: target.runner,
@@ -820,6 +822,7 @@ export function createDirectionInquiry(deps) {
           ? deps.sessionRefOptions?.home_dir
           : undefined
       );
+      const block = entry + (opening_id ? `\n개설 표식: ${opening_id}\n` : '');
       const launch_session_id =
         target.session_id === null && target.runner === 'claude'
           ? randomUUID()
@@ -858,6 +861,7 @@ export function createDirectionInquiry(deps) {
       const launch_record = {
         bead_id,
         kind: 'inquiry',
+        ...(opening_id ? { opening_id } : {}),
         provider: target.runner,
         session_id: target.session_id ?? launch_session_id,
         session_id_source:
@@ -931,7 +935,10 @@ export function createDirectionInquiry(deps) {
                 : {})
             });
             recorded = stored?.ok !== false;
-            if (recorded && result_format.result_record_version === 1) {
+            if (
+              recorded &&
+              (opening_id || result_format.result_record_version === 1)
+            ) {
               clearConversationOpening(workspace, `${bead_id}:inquiry`);
             }
           } else {

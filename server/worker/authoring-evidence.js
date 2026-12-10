@@ -1,4 +1,4 @@
-/** The authoring-v1 wire values owned by the dotfiles workflow contract. */
+/** Wire values for Worker-owned conversation openings and placement proofs. */
 import path from 'node:path';
 
 export const AUTHORING_VERSION = 'authoring-v1';
@@ -81,5 +81,72 @@ export function authoringVerification(value) {
     target: value.target,
     artifact: value.artifact,
     decision_sha256: value.decision_sha256
+  };
+}
+
+export const RESOLVE_VERSION = 'resolve-v1';
+
+/** @typedef {{ version: typeof RESOLVE_VERSION, session: string, root: string, row: string, opening_id: string }} ResolveOpening */
+/** @typedef {Pick<ResolveOpening, 'version'|'session'|'row'|'opening_id'> & { target: string }} ResolveVerification */
+
+/** @param {string} row */
+export function resolveSourceId(row) {
+  return row.startsWith('repo-op:') ? row.slice('repo-op:'.length) : row;
+}
+
+/** @param {unknown} stop */
+export function isNoProgressStop(stop) {
+  return (
+    typeof stop === 'string' &&
+    /(?:^|\s)recovery:no_progress(?:\s|$)/.test(stop)
+  );
+}
+
+/** @param {any} value */
+function validResolveIdentity(value) {
+  return (
+    value?.version === RESOLVE_VERSION &&
+    authoringId(value.session) &&
+    typeof value.row === 'string' &&
+    authoringId(resolveSourceId(value.row)) &&
+    authoringId(value.opening_id)
+  );
+}
+
+/**
+ * @param {any} value
+ * @returns {ResolveOpening|null}
+ */
+export function resolveOpening(value) {
+  if (
+    !validResolveIdentity(value) ||
+    typeof value.root !== 'string' ||
+    !path.isAbsolute(value.root)
+  ) {
+    return null;
+  }
+  return {
+    version: RESOLVE_VERSION,
+    session: value.session,
+    root: value.root,
+    row: value.row,
+    opening_id: value.opening_id
+  };
+}
+
+/**
+ * @param {any} value
+ * @returns {ResolveVerification|null}
+ */
+export function resolveVerification(value) {
+  if (!validResolveIdentity(value) || !authoringId(value.target)) {
+    return null;
+  }
+  return {
+    version: RESOLVE_VERSION,
+    session: value.session,
+    row: value.row,
+    target: value.target,
+    opening_id: value.opening_id
   };
 }

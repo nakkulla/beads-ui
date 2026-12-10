@@ -125,6 +125,7 @@ import {
 } from './agy-model-list.js';
 import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
+import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
 import { readAutomaticHubTurn } from './automatic-hub-turn.js';
 import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
@@ -21480,7 +21481,7 @@ export function createScheduler(deps) {
             (target ||
               !q.attempts[record.attempt_id || '']?.cause_detail
                 ?.tool_failure) &&
-            /(?:^|\s)recovery:no_progress(?:\s|$)/.test(conversation.stop));
+            isNoProgressStop(conversation.stop));
         const identity = selfRepairFailureIdentity(
           q,
           record.bead_id,
