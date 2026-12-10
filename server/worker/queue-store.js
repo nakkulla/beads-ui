@@ -8325,10 +8325,11 @@ export function placementFingerprint(queue) {
  * The runtime builds one and hands it here, so every workspace this store
  * serves reads the same holds; a store built without one owns its own.
  *
- * @param {{ now?: () => number, randomUUID?: () => string, filePathFor?: (workspace: string) => string, fs?: typeof import('node:fs'), delegationStore?: ReturnType<typeof import('./delegation-store.js').createDelegationStore>, timeline?: ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>, providerHolds?: ReturnType<typeof createProviderHoldStore> }} [options]
+ * @param {{ now?: () => number, randomUUID?: () => string, filePathFor?: (workspace: string) => string, fs?: typeof import('node:fs'), delegationStore?: ReturnType<typeof import('./delegation-store.js').createDelegationStore>, timeline?: ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>, providerHolds?: ReturnType<typeof createProviderHoldStore>, humanWaitBlocked?: (workspace: string, bead_id: string) => boolean }} [options]
  */
 export function createQueueStore(options = {}) {
   const now = options.now || (() => Date.now());
+  const humanWaitBlocked = options.humanWaitBlocked || (() => false);
   const randomUUID = options.randomUUID || (() => nodeCrypto.randomUUID());
   const filePathFor = options.filePathFor || queueFilePath;
   const fs = options.fs || nodeFs;
@@ -9620,6 +9621,7 @@ export function createQueueStore(options = {}) {
 
   return {
     placementRevisionMatches,
+    humanWaitBlocked,
 
     /**
      * @param {string} workspace
@@ -9630,6 +9632,7 @@ export function createQueueStore(options = {}) {
         const { bead_id, source_id, digest, lane, blockers } = input;
         const entries = waitingLaneEntries(q, lane);
         if (
+          humanWaitBlocked(workspace, bead_id) ||
           !entries ||
           Object.hasOwn(Object.prototype, bead_id) ||
           hasActiveDiscardOperation(q, bead_id) ||
@@ -10638,7 +10641,10 @@ export function createQueueStore(options = {}) {
         if (typeof bead_id !== 'string' || bead_id.length === 0) {
           return false;
         }
-        if (hasActiveDiscardOperation(next, bead_id)) {
+        if (
+          humanWaitBlocked(workspace, bead_id) ||
+          hasActiveDiscardOperation(next, bead_id)
+        ) {
           return false;
         }
         const previous = waitingLaneEntries(next, lane);
@@ -10735,6 +10741,7 @@ export function createQueueStore(options = {}) {
           }
         }
         if (
+          added.some((id) => humanWaitBlocked(workspace, id)) ||
           unique.size !== ids.length ||
           Object.keys(layout).some(
             (lane) => lane !== 'parallel' && !/^s[1-5]$/.test(lane)
@@ -12493,7 +12500,8 @@ export function createQueueStore(options = {}) {
         if (
           !attempt ||
           typeof attempt.attempt_id !== 'string' ||
-          typeof attempt.bead_id !== 'string'
+          typeof attempt.bead_id !== 'string' ||
+          humanWaitBlocked(workspace, attempt.bead_id)
         ) {
           return false;
         }
@@ -12612,6 +12620,7 @@ export function createQueueStore(options = {}) {
           (item) => item.bead_id === queue_bead_id
         );
         if (
+          humanWaitBlocked(workspace, subject_bead_id) ||
           !entry ||
           !identity ||
           entry.resolution !== null ||
@@ -14903,6 +14912,54 @@ export function createQueueStore(options = {}) {
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
       return reason === null ? result : { ...result, reason };
+    },
+
+    /**
+     * Settle a verified stopped owner while preserving its attempt and PR history.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string|null} attempt_id
+     */
+    withdrawHumanWait(workspace, bead_id, attempt_id) {
+      return applyUnconditional(workspace, (next) => {
+        const current = attempt_id === null ? null : next.attempts[attempt_id];
+        if (
+          (attempt_id !== null && (!current || current.bead_id !== bead_id)) ||
+          next.pr_wait.some((row) => row.bead_id === bead_id) ||
+          next.merge_queue.some((row) => row.bead_id === bead_id) ||
+          next.done.some((row) => row.bead_id === bead_id) ||
+          hasActiveDiscardOperation(next, bead_id) ||
+          Object.values(next.attempts).some(
+            (row) =>
+              row.bead_id === bead_id &&
+              row.attempt_id !== attempt_id &&
+              row.status === 'running'
+          )
+        ) {
+          return false;
+        }
+        if (current && !current.withdrawn) {
+          applyWithdrawal(next, current, {
+            at: now(),
+            from_status: current.status || 'running',
+            from_cause: current.cause
+          });
+          next.attempts[current.attempt_id].worker_claim = 'released';
+        } else if (attempt_id === null) {
+          removeFromLanes(next, bead_id);
+          settleFollowup(next, bead_id, 'cancelled');
+          clearFailureResume(next, bead_id, true);
+          delete next.admission[bead_id];
+          next.lineages = next.lineages.filter(
+            (lineage) => lineage.bead_id !== bead_id
+          );
+        }
+        next.auto_resume_pending = next.auto_resume_pending.filter(
+          (row) => next.attempts[row.attempt_id]?.bead_id !== bead_id
+        );
+        return true;
+      });
     },
 
     /**

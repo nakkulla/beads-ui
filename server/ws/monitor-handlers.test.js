@@ -710,6 +710,23 @@ describe('buildMonitorPipeline foreign blocker cleanup (UI-u6zf §3.2)', () => {
 });
 
 describe('buildMonitorPipeline empty-workspace omission (UI-nprg)', () => {
+  test('includes a workspace whose only rows are deferred', () => {
+    const root = '/tmp/deferred-only';
+    const deferred = [{ bead_id: 'A-1', title: '보류 작업' }];
+
+    const result = buildMonitorPipeline({
+      listWorkspaces: () => [{ path: root }],
+      listHidden: () => [],
+      snapshotFor: () => snapshot(),
+      titleCache: () => null,
+      runnableFor: () => [],
+      sessionActiveFor: () => [],
+      deferredFor: () => deferred
+    });
+
+    expect(result).toMatchObject([{ root_dir: root, deferred }]);
+  });
+
   test('omits a workspace whose lanes are all empty', () => {
     const out = build({ workspaces: [WS_A], snapshots: {} });
 

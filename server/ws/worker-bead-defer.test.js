@@ -486,7 +486,7 @@ describe('worker-bead-defer (UI-0d9i §3.3)', () => {
     }
   );
 
-  test('refuses an in_progress origin on the write path', async () => {
+  test('refuses an in_progress origin on the ordinary defer write path', async () => {
     issue('UI-1', { status: 'in_progress' });
 
     const reply = await call(fakeSocket(), 'worker-bead-defer', {
@@ -1153,5 +1153,31 @@ describe('PR 대기 projection of a deferred bead (UI-0d9i §3.4)', () => {
       'UI-1',
       'UI-2'
     ]);
+  });
+});
+
+test('withdraws only the pinned human-wait lane and attempt', () => {
+  const store = getWorkerRuntime().queueStore;
+  store.place('', {
+    expected_revision: store.snapshot('').revision,
+    bead_id: 'UI-1',
+    lane: 'parallel',
+    append_only: true
+  });
+  store.appendAttempt('', {
+    expected_revision: store.snapshot('').revision,
+    attempt: { attempt_id: 'pinned', bead_id: 'UI-1', status: 'running' }
+  });
+
+  const result = store.withdrawHumanWait('', 'UI-1', 'pinned');
+
+  expect(result.ok).toBe(true);
+  expect(store.snapshot('').queue.some((row) => row.bead_id === 'UI-1')).toBe(
+    false
+  );
+  expect(store.snapshot('').attempts.pinned).toMatchObject({
+    status: 'paused',
+    worker_claim: 'released',
+    withdrawn: { from_status: 'running' }
   });
 });

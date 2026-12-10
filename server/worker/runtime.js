@@ -33,6 +33,7 @@ import {
   createExternalWaitStore
 } from './external-wait/index.js';
 import { createGh } from './gh.js';
+import { createHumanWaitStore } from './human-wait-store.js';
 import { createLockManager } from './locks.js';
 import { createNotifier } from './notify.js';
 import { createPrObservationStore } from './pr-observations.js';
@@ -57,6 +58,7 @@ import { createUsageStore } from './usage-store.js';
 
 /**
  * @typedef {Object} WorkerRuntime
+ * @property {ReturnType<typeof createHumanWaitStore>} humanWaitStore
  * @property {ReturnType<typeof createQueueStore>} queueStore
  * @property {ReturnType<typeof createProviderHoldStore>} providerHolds - The
  * server-global provider holds (UI-3v1h §5.1), the same instance the queue
@@ -164,7 +166,12 @@ export function createWorkerRuntime() {
   // workspace's queue snapshot projects its effective hold from it, so it is
   // handed to the one queue store rather than built per workspace.
   const providerHolds = createProviderHoldStore();
-  const queueStore = createQueueStore({ delegationStore, providerHolds });
+  const humanWaitStore = createHumanWaitStore();
+  const queueStore = createQueueStore({
+    delegationStore,
+    providerHolds,
+    humanWaitBlocked: humanWaitStore.blocks
+  });
   const execPresetCoordinator = createExecPresetCoordinator({
     queueStore,
     presetStore: createExecPresetStore(),
@@ -387,6 +394,7 @@ export function createWorkerRuntime() {
       }
     },
     queueStore,
+    humanWaitStore,
     providerHolds,
     execPresetCoordinator,
     locks,

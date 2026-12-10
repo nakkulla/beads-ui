@@ -59,6 +59,10 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from '../worker/external-wait-action.js';
+import {
+  refreshHumanWaitChecks,
+  runHumanWaitAction
+} from '../worker/human-wait.js';
 import { createIssueSearch } from '../worker/issue-search.js';
 import { createLaneCollapse } from '../worker/lane-collapse.js';
 import { createLaneDrag } from '../worker/lane-drag.js';
@@ -93,6 +97,7 @@ import {
   providerProbeRefusalText,
   queueRowOps,
   setChipPresetContext,
+  shelfSectionTemplate,
   shelveReplyToast,
   shelvedSectionTemplate,
   waitLaneTemplate
@@ -558,6 +563,7 @@ export function createMonitorView(mount_element, options) {
   let sections_state = loadSections();
   /** `보관 N` 묶음의 열림 상태 (UI-sd12 §3.4). */
   let shelved_open = loadShelvedOpen();
+  let deferred_open = false;
   /**
    * 레인 접힘 (UI-5ksp §4.4). 레포 섹션(후보·대기 묶음)은 계속
    * `sections_state`가 소유하지만, 다섯 레인은 Worker 탭과 같은 스토어를 같은
@@ -1501,27 +1507,40 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * `⏸ 보류로 전환` on a shelved PR 대기 row (UI-0d9i §3.1) — Worker 탭과 같은
-   * 대화상자·같은 op이고, 행의 레포를 `root_dir`로 싣는다. 회신의 큐는 그
-   * 레포의 채택 스냅숏이 된다.
+   * Route the shared defer/revive dialog to the card's workspace.
    *
    * @param {string} bead_id
    * @param {string} root_dir
+   * @param {'defer'|'revive'} mode
    */
-  async function openDeferFlow(bead_id, root_dir) {
+  async function openDeferFlow(bead_id, root_dir, mode) {
     if (!transport || !bead_id || !root_dir) {
       return;
     }
     const send = transport;
     const result = await openDeferDialog(
-      { mode: 'defer', bead_id },
+      { mode, bead_id },
       {
         transport: (type, payload) => send(type, { ...payload, root_dir }),
         toast: (text, type) => showToast(text, type, 3600)
       }
     );
     if (result.res && result.res.queue) {
-      exec_adopted.set(root_dir, result.res.queue);
+      const queue = result.res.queue;
+      if (mode === 'revive' && result.res.applied === true) {
+        const workspace = adoptedWorkspaces()?.find(
+          (entry) => entry.root_dir === root_dir
+        );
+        const deferred = workspace && workspace.deferred;
+        exec_adopted.set(root_dir, {
+          ...queue,
+          deferred: Array.isArray(deferred)
+            ? deferred.filter((row) => row.bead_id !== bead_id)
+            : []
+        });
+      } else {
+        exec_adopted.set(root_dir, queue);
+      }
       doRender();
     }
   }
@@ -2324,6 +2343,13 @@ export function createMonitorView(mount_element, options) {
       pr_rows.filter((row) => row.shelved).map((row) => miniRow(row)),
       shelved_open
     );
+    const deferred_shelf = shelfSectionTemplate(
+      lanes.deferred.map(withOverlaps),
+      'deferred',
+      '보류',
+      deferred_open,
+      openDoc
+    );
     const running = runningItems();
     const wait_groups = waitGroups();
     /** @type {Record<string, LaneItem[]>} */
@@ -2380,7 +2406,12 @@ export function createMonitorView(mount_element, options) {
         src: meta.lane === 'runnable',
         empty: meta.empty,
         body,
-        shelf: meta.lane === 'pr_wait' ? pr_wait_shelved : undefined,
+        shelf:
+          meta.lane === 'runnable'
+            ? deferred_shelf
+            : meta.lane === 'pr_wait'
+              ? pr_wait_shelved
+              : undefined,
         live: meta.lane === 'running' && items.length > 0,
         collapsible: true,
         collapsed: collapse.isCollapsed(meta.pane),
@@ -3642,7 +3673,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('worker-mini__defer')) {
-      void openDeferFlow(bead_id, root_dir);
+      void openDeferFlow(bead_id, root_dir, 'defer');
       return;
     }
     if (cls.contains('worker-mini__discard-abandon')) {
@@ -3877,6 +3908,10 @@ export function createMonitorView(mount_element, options) {
       saveShelvedOpen(shelved_open);
       return;
     }
+    if (target.closest('.worker-deferred__summary')) {
+      deferred_open = !deferred_open;
+      return;
+    }
 
     // 공유 후보 도구 (UI-f2sy §6): 같은 마크업이라 Worker 탭과 같은 클래스를 읽는다.
     const priority_chip = /** @type {HTMLElement|null} */ (
@@ -3966,6 +4001,18 @@ export function createMonitorView(mount_element, options) {
     const button = /** @type {HTMLElement|null} */ (target.closest('button'));
     if (button) {
       ev.preventDefault();
+      if (button.dataset.humanWaitOp) {
+        void runHumanWaitAction(/** @type {HTMLButtonElement} */ (button));
+        return;
+      }
+      if (button.classList.contains('worker-card__revive')) {
+        void openDeferFlow(
+          bead_id,
+          row.getAttribute('data-root-dir') || '',
+          'revive'
+        );
+        return;
+      }
       runRowAction(button, bead_id);
       return;
     }
@@ -4303,7 +4350,9 @@ export function createMonitorView(mount_element, options) {
       log('load');
       if (tick_timer === null) {
         tick_timer = setInterval(() => {
-          refreshTimeText(console_el, nowFn());
+          const now = nowFn();
+          refreshTimeText(console_el, now);
+          refreshHumanWaitChecks(console_el, now);
         }, TICK_MS);
       }
       doRender();

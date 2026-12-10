@@ -51,6 +51,11 @@ import {
   providerHoldBadgeText,
   providerReadyAt
 } from './gate-labels.js';
+import {
+  humanWaitCheck,
+  humanWaitProgress,
+  humanWaitReviveButton
+} from './human-wait.js';
 import { queueGraceMs, routeChipValue } from './lane-model.js';
 import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
@@ -2316,6 +2321,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {string} [spec_authoring_state]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
  * @property {import('./lane-model.js').InteractiveSessionView[]} [interactive_sessions]
@@ -5621,6 +5627,40 @@ export const WORKER_INELIGIBLE_TOOLTIP =
 export const SESSION_TOGGLE_HINT = '누르면 세션 레인 ↔ Worker 전환';
 
 /**
+ * Draw a shelf with the shared subdued candidate variant.
+ *
+ * @param {any[]} rows
+ * @param {'deferred'|'hygiene'} kind
+ * @param {string} label
+ * @param {boolean} open
+ * @param {((doc: any, root_dir: string) => void)} [openDoc]
+ */
+export function shelfSectionTemplate(rows, kind, label, open, openDoc) {
+  if (rows.length === 0) {
+    return undefined;
+  }
+  return html`<details class=${`worker-${kind}`} ?open=${open}>
+    <summary class=${`worker-${kind}__summary`}>
+      ${label} ${rows.length}
+    </summary>
+    <div class=${`worker-${kind}__body`}>
+      ${rows.map((row) =>
+        candidateCard(row, null, {
+          variant: 'deferred',
+          // `↺ 되살리기`는 「보류 N」 카드에만 선다 — 「자동 점검」 카드는 보류가
+          // 아니다 (UI-0d9i §3.5).
+          revive: kind === 'deferred',
+          onOpenDoc: openDoc
+            ? (/** @type {Event} */ _ev, /** @type {any} */ doc) =>
+                openDoc(doc, row.root_dir)
+            : undefined
+        })
+      )}
+    </div>
+  </details>`;
+}
+
+/**
  * One candidate `.worker-card` (spec §2, mockup 변형 B). Richer than
  * {@link miniRow}: a route chip + the Board's route-driven stepper. It keeps
  * miniRow's row contract (`draggable` / `data-bead-id` / `data-lane`), but the
@@ -5753,6 +5793,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
     data-bead-id=${item.id}
     data-lane=${item.lane}
     data-route=${ifDefined(route_tone.route)}
+    data-root-dir=${ifDefined(is_deferred ? item.root_dir : undefined)}
   >
     <div class="worker-card__head">
       ${draggable
@@ -5789,7 +5830,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
         : ''}
     </div>
     <div class="worker-card__title">${item.title}</div>
-    ${workflow
+    ${humanWaitProgress(item.human_wait)}${workflow
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })
@@ -5826,16 +5867,20 @@ export function candidateCard(item, place_menu = null, options = {}) {
               ? html`<span class="worker-card__reason">${item.reason}</span>`
               : ''}${external.badge
               ? html`${external_session_el}${external.actions}`
-              : ''}${revive
-              ? html`<button
-                  type="button"
-                  class="op-btn worker-card__revive"
-                  data-bead-id=${item.id}
-                  title=${REVIVE_BUTTON_TITLE}
-                >
-                  ↺ 되살리기
-                </button>`
-              : ''}
+              : ''}${revive &&
+            item.root_dir &&
+            item.human_wait?.stage === 'confirmed'
+              ? humanWaitReviveButton(item.root_dir, item.human_wait)
+              : revive
+                ? html`<button
+                    type="button"
+                    class="op-btn worker-card__revive"
+                    data-bead-id=${item.id}
+                    title=${REVIVE_BUTTON_TITLE}
+                  >
+                    ↺ 되살리기
+                  </button>`
+                : ''}
           </div>`
         : ''
       : html`<div
@@ -5906,7 +5951,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
             item
           )}${discardReceiptTemplate(item)}
         </div>`}${recommend && recommend.open ? recommend.box : ''}
-    ${external.times}${timesMeta(item)}
+    ${external.times}${timesMeta(item)}${item.human_wait?.stage === 'confirmed'
+      ? humanWaitCheck(item.human_wait, Date.now())
+      : ''}
   </div>`;
 }
 

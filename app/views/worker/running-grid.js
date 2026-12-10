@@ -49,6 +49,7 @@ import {
   isConditionWait
 } from './failure-labels.js';
 import { autoResumeRefusalBadge } from './gate-labels.js';
+import { humanWaitButton, humanWaitProgress } from './human-wait.js';
 import {
   attributeChipsTemplate,
   attributePopoverOpen,
@@ -95,6 +96,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} RunningTile
+ * @property {import('./human-wait.js').HumanWaitOwner} [human_wait_owner]
+ * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
  * @property {import('./tile-resolve.js').SessionFinishAction} [finish_action] - The `[마무리]` decision (`sessionFinishFields`).
  * @property {string} bead_id
@@ -2291,12 +2294,16 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                       >
                         ⏸
                       </button>`}
-                  ${discard_slot1}`}${withdraw_button}
+                  ${discard_slot1}`}${humanWaitButton(
+          tile,
+          tile.bead_id
+        )}${withdraw_button}
       </div>
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${failure && (failure_tile || failure_resume_wait)
+    ${humanWaitProgress(tile.human_wait)}${failure &&
+    (failure_tile || failure_resume_wait)
       ? failureCauseTemplate(failure, tile.status)
       : wait_body_lines.body}${parked || waiting || paused
       ? interactiveProgressLineTemplate(tile.interactive_sessions, now)

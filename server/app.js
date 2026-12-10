@@ -34,6 +34,7 @@ import { docHandler } from './routes/doc.js';
 import { createMaintenanceRoutes } from './routes/maintenance.js';
 import { repoOpsLogHandler } from './routes/repo-ops-log.js';
 import { repoOpsScriptHandler } from './routes/repo-ops-script.js';
+import { registerHumanWaitRoutes } from './routes/worker-human-wait.js';
 import {
   externalWaitCheckHandler,
   externalWaitGetHandler,
@@ -230,6 +231,7 @@ export function createApp(config) {
   app.post('/api/worker/queue/place', workerQueuePlaceHandler);
   app.post('/api/worker/queue/place-bundle', workerQueuePlaceBundleHandler);
   app.post('/api/worker/queue/remove', workerQueueRemoveHandler);
+  registerHumanWaitRoutes(app);
   app.post('/api/worker/external-wait', externalWaitRegisterHandler);
   app.post('/api/worker/external-wait/:id/hold', externalWaitHoldHandler);
   app.get('/api/worker/external-wait/:id', externalWaitGetHandler);

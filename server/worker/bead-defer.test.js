@@ -1,10 +1,16 @@
-import { describe, expect, test, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   deferOriginRefusal,
   deferredUnblockedIds,
   hasBlocksEdge,
   revivalTargetOf
 } from './bead-defer.js';
+import { createHumanWaitStore } from './human-wait-store.js';
+import { createHumanWaitService, parseHumanWait } from './human-wait.js';
+import { createLockManager } from './locks.js';
 
 const PR_URL = 'https://github.com/o/r/pull/7';
 
@@ -183,5 +189,222 @@ describe('revivalTargetOf (UI-0d9i §3.3)', () => {
     );
 
     expect(judged).toMatchObject({ ok: false, reason: 'pr_lookup_failed' });
+  });
+});
+
+describe('human-wait manager', () => {
+  /** @type {string[]} */
+  const dirs = [];
+  const root = '/registered/workspace';
+  const pinned = {
+    attempt_id: 'owned',
+    identity: { pid: 23, pgid: 23, started_at: 42 }
+  };
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * @param {Record<string, unknown>} [extra]
+   */
+  function fixture(extra = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'human-wait-'));
+    dirs.push(dir);
+    const fileFor = () => path.join(dir, 'wait.json');
+    let withdrawn = false;
+    const issue = {
+      status: 'in_progress',
+      notes: '',
+      metadata: /** @type {Record<string, string>} */ ({}),
+      edges: [{ from: 'UI-1', to: 'UI-2', kind: 'blocks' }]
+    };
+    const stop = vi.fn(async () => null);
+    const owns = vi.fn(() => true);
+    const withdraw = vi.fn(() => {
+      withdrawn = true;
+      return null;
+    });
+    const write = vi.fn(async (_record, args) => {
+      if (args[0] === 'defer') {
+        issue.status = 'deferred';
+        issue.notes = args[2].slice('--reason='.length);
+      } else {
+        issue.status = 'open';
+      }
+      return true;
+    });
+    const dependencies = {
+      locks: createLockManager(),
+      show: async () => structuredClone(issue),
+      authorize: async () => pinned,
+      owns,
+      stop,
+      withdraw,
+      withdrawn: () => withdrawn,
+      write,
+      timezone: () => 'Asia/Seoul',
+      now: () => new Date('2026-12-09T16:00:00Z')
+    };
+    const make = () =>
+      createHumanWaitService({
+        ...dependencies,
+        store: createHumanWaitStore(fileFor)
+      });
+    const input = parseHumanWait(
+      {
+        bead_id: 'UI-1',
+        root_dir: root,
+        request_id: 'wait-1',
+        origin_status: 'in_progress',
+        execution_generation: '42',
+        kind: 'manual',
+        reason: 'Wait for confirmation',
+        ...extra
+      },
+      root
+    );
+    if (!input) {
+      throw new Error('test input refused');
+    }
+    const manager = make();
+
+    return { manager, make, input, issue, stop, withdraw, write, owns };
+  }
+
+  test.each([
+    { attempt_id: 'owned' },
+    { session_ref: 'claude:123@local', session_pid: 23, session_start: '42' }
+  ])(
+    'confirms termination before lane withdrawal for owner %j',
+    async (owner) => {
+      const f = fixture(owner);
+
+      const submitted = await f.manager.submit(f.input);
+      const result = await f.manager.schedule(
+        /** @type {any} */ (submitted.record)
+      );
+
+      expect(result).toMatchObject({
+        stage: 'confirmed',
+        check_date: '2026-12-13',
+        check_timezone: 'Asia/Seoul',
+        completed_steps: [
+          'owner_pinned',
+          'execution_stopped',
+          'lanes_withdrawn',
+          'defer_requested'
+        ]
+      });
+      expect(f.stop.mock.invocationCallOrder[0]).toBeLessThan(
+        f.withdraw.mock.invocationCallOrder[0]
+      );
+    }
+  );
+
+  test.each([
+    ['stop', 'resolved'],
+    ['stop', 'closed'],
+    ['stop', 'pr'],
+    ['withdraw', 'resolved'],
+    ['withdraw', 'closed'],
+    ['withdraw', 'pr']
+  ])('preserves a %s boundary result of %s', async (boundary, change) => {
+    const f = fixture({ attempt_id: 'owned' });
+    const update = () => {
+      if (change === 'pr') {
+        f.issue.metadata.pr_url = PR_URL;
+      } else {
+        f.issue.status = change;
+      }
+    };
+    if (boundary === 'stop') {
+      f.stop.mockImplementation(async () => {
+        update();
+        return null;
+      });
+    } else {
+      const withdraw = f.withdraw.getMockImplementation();
+      f.withdraw.mockImplementation(() => {
+        update();
+        return withdraw?.() || null;
+      });
+    }
+
+    const submitted = await f.manager.submit(f.input);
+    const result = await f.manager.schedule(
+      /** @type {any} */ (submitted.record)
+    );
+
+    expect(result).toMatchObject({
+      stage: 'rejected',
+      rejection_reason: 'bead_status_or_pr_changed'
+    });
+    expect(f.write).not.toHaveBeenCalled();
+    if (boundary === 'stop') {
+      expect(f.withdraw).not.toHaveBeenCalled();
+    }
+  });
+
+  test('rejects an ownership change after stopping', async () => {
+    const f = fixture({ attempt_id: 'owned' });
+    f.owns.mockReturnValueOnce(true).mockReturnValue(false);
+
+    const submitted = await f.manager.submit(f.input);
+    const result = await f.manager.schedule(
+      /** @type {any} */ (submitted.record)
+    );
+
+    expect(result).toMatchObject({
+      stage: 'rejected',
+      rejection_reason: 'execution_owner_changed',
+      completed_steps: ['owner_pinned', 'execution_stopped']
+    });
+    expect(f.withdraw).not.toHaveBeenCalled();
+  });
+
+  test('continues a duplicate after restarting past a failed write', async () => {
+    const f = fixture({ attempt_id: 'owned' });
+    f.write.mockResolvedValueOnce(false);
+    const submitted = await f.manager.submit(f.input);
+    await f.manager.schedule(/** @type {any} */ (submitted.record));
+
+    const restarted = f.make();
+    const duplicate = await restarted.submit(f.input);
+    const second = await restarted.submit({ ...f.input, request_id: 'wait-2' });
+    const result = await restarted.schedule(
+      /** @type {any} */ (duplicate.record)
+    );
+
+    expect(second).toMatchObject({ status: 409, request_id: 'wait-1' });
+    expect(result).toMatchObject({ stage: 'confirmed' });
+    expect(f.stop).toHaveBeenCalledTimes(1);
+    expect(f.withdraw).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps dependency edges on deferral, the check date, and revival', async () => {
+    const f = fixture({ attempt_id: 'owned', expected_date: '2026-12-10' });
+    const edges = structuredClone(f.issue.edges);
+    const submitted = await f.manager.submit(f.input);
+    await f.manager.schedule(/** @type {any} */ (submitted.record));
+    expect(f.issue.edges).toEqual(edges);
+    expect(f.manager.get(root, f.input.request_id)).toMatchObject({
+      check_date: '2026-12-10',
+      stage: 'confirmed'
+    });
+    expect(f.issue.edges).toEqual(edges);
+
+    const result = await f.manager.revive(root, f.input.request_id);
+
+    expect(result).toMatchObject({
+      record: { stage: 'revived', final_status: 'open' }
+    });
+    expect(f.issue.edges).toEqual(edges);
+    expect(f.write.mock.calls.map(([, args]) => args[0])).toEqual([
+      'defer',
+      'undefer'
+    ]);
   });
 });

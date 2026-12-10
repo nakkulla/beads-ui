@@ -76,6 +76,7 @@ import {
 import { codexModelList } from './worker/codex-model-list.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
 import { visibleWorkspaceRoots } from './worker/foreign-blocker-status.js';
+import { recoverHumanWaits } from './worker/human-wait-live.js';
 import { activeAccountOf } from './worker/instructions-restart.js';
 import { createNotifier } from './worker/notify.js';
 import { emitQueueChanged } from './worker/queue-events.js';
@@ -584,6 +585,12 @@ server.listen(config.port, config.host, async () => {
       getSubscriberCount: pollDemandFor,
       runtime_identity
     });
+    const recoverHumanWait = () =>
+      recoverHumanWaits(
+        getAvailableWorkspaces().map((workspace) => workspace.path)
+      );
+    recoverHumanWait();
+    setInterval(recoverHumanWait, 15_000).unref();
     // Finish the re-binding the limit-policy migration left pending (UI-32oq
     // §4.1) now that every workspace's switch pass is attached. A runner a
     // workspace failed for stays pending and is retried next start.

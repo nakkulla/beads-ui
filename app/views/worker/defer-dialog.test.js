@@ -1,3 +1,4 @@
+import { render } from 'lit-html';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   DEFER_GUIDANCE,
@@ -6,6 +7,7 @@ import {
   deferResultToast,
   openDeferDialog
 } from './defer-dialog.js';
+import { humanWaitCheck } from './human-wait.js';
 
 /** @returns {HTMLDialogElement} */
 function dialog() {
@@ -407,4 +409,28 @@ describe('deferResultToast (UI-0d9i §4)', () => {
       'UI-1 되살림(open) · 보관 해제는 실패했습니다 — [보관 해제]를 누르세요'
     );
   });
+});
+
+test('marks the check date at midnight in the recorded time zone', () => {
+  const record = {
+    request_id: 'wait-1',
+    stage: 'confirmed',
+    reason: '대기 중',
+    rejection_reason: null,
+    check_date: '2026-12-13',
+    check_timezone: 'Asia/Seoul'
+  };
+  const before = document.createElement('div');
+  const on = document.createElement('div');
+
+  render(humanWaitCheck(record, Date.parse('2026-12-12T14:59:59Z')), before);
+  render(humanWaitCheck(record, Date.parse('2026-12-12T15:00:00Z')), on);
+
+  expect(before.textContent).toContain('2026-12-13');
+  expect(
+    before.querySelector('[data-human-wait-check-date]')?.hasAttribute('hidden')
+  ).toBe(true);
+  expect(
+    on.querySelector('[data-human-wait-check-date]')?.hasAttribute('hidden')
+  ).toBe(false);
 });

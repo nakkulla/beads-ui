@@ -75,6 +75,7 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from './external-wait-action.js';
+import { refreshHumanWaitChecks, runHumanWaitAction } from './human-wait.js';
 import { createIssueSearch } from './issue-search.js';
 import { createLaneCollapse } from './lane-collapse.js';
 import { createLaneDrag } from './lane-drag.js';
@@ -93,7 +94,6 @@ import {
 } from './lane-model.js';
 import {
   SERIAL_LANE_LABEL,
-  candidateCard,
   discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
@@ -109,6 +109,7 @@ import {
   queueRowOps,
   repoOpsStripTemplate,
   setChipPresetContext,
+  shelfSectionTemplate,
   shelveReplyToast,
   shelvedSectionTemplate,
   summaryChipsTemplate,
@@ -2183,67 +2184,6 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * The 보류 선반 cards (UI-p7s2 §3.2). 후보 카드와 같은 투영을 쓴다 — 다른 것은
-   * `candidateCard`에 넘기는 변형 하나뿐이다.
-   *
-   * @param {LaneModel} m
-   * @returns {any[]}
-   */
-  function deferredRows(m) {
-    return m.deferred.map((item) => candidateOf(item));
-  }
-
-  /**
-   * The collapsed 보류 구역 at the very bottom of the 후보 pane body (§3.2). N이 0이면 구역 자체를 그리지
-   * 않는다 — 재료가 없는 줄은 그리지 않는다 (fail-quiet). 모니터 스냅샷에는
-   * deferred 행이 없으므로 그 탭에서는 언제나 이 자리가 빈다.
-   *
-   * @param {LaneModel} m
-   * @returns {import('lit-html').TemplateResult|undefined}
-   */
-  function deferredSectionTemplate(m) {
-    return shelfSectionTemplate(
-      deferredRows(m),
-      'deferred',
-      '보류',
-      deferred_open
-    );
-  }
-
-  /**
-   * Draw a shelf with the shared subdued candidate variant.
-   *
-   * @param {any[]} rows
-   * @param {'deferred'|'hygiene'} kind
-   * @param {string} label
-   * @param {boolean} open
-   */
-  function shelfSectionTemplate(rows, kind, label, open) {
-    if (rows.length === 0) {
-      return undefined;
-    }
-    return html`<details class=${`worker-${kind}`} ?open=${open}>
-      <summary class=${`worker-${kind}__summary`}>
-        ${label} ${rows.length}
-      </summary>
-      <div class=${`worker-${kind}__body`}>
-        ${rows.map((row) =>
-          candidateCard(row, null, {
-            variant: 'deferred',
-            // `↺ 되살리기`는 「보류 N」 카드에만 선다 — 「자동 점검」 카드는 보류가
-            // 아니다 (UI-0d9i §3.5).
-            revive: kind === 'deferred',
-            onOpenDoc: openDoc
-              ? (/** @type {Event} */ _ev, /** @type {any} */ doc) =>
-                  openDoc(doc)
-              : undefined
-          })
-        )}
-      </div>
-    </details>`;
-  }
-
-  /**
    * The 완료 rows of this render, worker and session work merged.
    *
    * @param {LaneModel} m
@@ -2981,11 +2921,18 @@ export function createWorkerView(mount_element, options = {}) {
         ? candidateSortChainTemplate(candidate_sort)
         : undefined,
       controls: candidateControlsTemplate(m),
-      shelf: html`${deferredSectionTemplate(m)}${shelfSectionTemplate(
+      shelf: html`${shelfSectionTemplate(
+        m.deferred.map((item) => candidateOf(item)),
+        'deferred',
+        '보류',
+        deferred_open,
+        openDoc
+      )}${shelfSectionTemplate(
         m.hygiene.map((item) => candidateOf(item)),
         'hygiene',
         '점검',
-        hygiene_open
+        hygiene_open,
+        openDoc
       )}`,
       collapsible: true,
       collapsed: collapse.isCollapsed('candidate'),
@@ -3190,7 +3137,9 @@ export function createWorkerView(mount_element, options = {}) {
   function startTick() {
     if (tick_timer === null) {
       tick_timer = window.setInterval(() => {
-        refreshTimeText(mount_element, Date.now());
+        const now = Date.now();
+        refreshTimeText(mount_element, now);
+        refreshHumanWaitChecks(mount_element, now);
       }, TICK_MS);
     }
   }
@@ -3774,6 +3723,13 @@ export function createWorkerView(mount_element, options = {}) {
     }
     // `⏸ 보류로 전환`(보관 행)·`↺ 되살리기`(보류 카드) (UI-0d9i §3.1·§3.5): 카드
     // 클릭(상세 열기)보다 먼저 버튼이 클릭을 가진다.
+    const human_wait = /** @type {HTMLButtonElement|null} */ (
+      target.closest('[data-human-wait-op]')
+    );
+    if (human_wait) {
+      void runHumanWaitAction(human_wait);
+      return;
+    }
     const defer_btn = /** @type {HTMLButtonElement|null} */ (
       target?.closest?.('.worker-mini__defer, .worker-card__revive')
     );

@@ -147,6 +147,10 @@ import {
 import { HERMES_POLL_MS, readHermesSession } from '../worker/hermes-session.js';
 import { hubAttemptDirectory, readHubRecord } from '../worker/hub-attempt.js';
 import {
+  humanWaitSessionOwner,
+  humanWaitWorkerOwner
+} from '../worker/human-wait-live.js';
+import {
   isImplementationSource,
   latestImplementationSources
 } from '../worker/implementation-attempt.js';
@@ -4083,6 +4087,64 @@ export function decorateQueue(
   const followup_status = followupPlacementStatus(workspace_key, overlaid);
   if (Object.keys(followup_status).length > 0) {
     public_queue.followup_status = followup_status;
+  }
+  const human_wait_owners = Object.fromEntries(
+    Object.values(
+      /** @type {import('../worker/queue-store.js').Queue} */ (
+        /** @type {any} */ (overlaid)
+      ).attempts || {}
+    ).flatMap((attempt) => {
+      const owner = humanWaitWorkerOwner(workspace_key, attempt);
+      return owner ? [[attempt.attempt_id, owner]] : [];
+    })
+  );
+  /** @type {Record<string, unknown>} */
+  let session_wait_owners = {};
+  try {
+    session_wait_owners = Object.fromEntries(
+      (
+        getWorkerRuntime().runnableCache.sessionActivePeek(workspace_key) || []
+      ).flatMap((row) => {
+        const refs = Array.isArray(row.session_refs) ? row.session_refs : [];
+        const ref = refs.find((entry) => entry.current);
+        const owner =
+          ref && row.status === 'in_progress' && !row.has_external_wait
+            ? humanWaitSessionOwner(workspace_key, row.bead_id, ref)
+            : null;
+        return owner ? [[row.bead_id, owner.field]] : [];
+      })
+    );
+  } catch (err) {
+    log('human wait session owner read failed for %s: %o', workspace_key, err);
+  }
+  const human_wait_records = Object.fromEntries(
+    getWorkerRuntime()
+      .humanWaitStore.list(workspace_key)
+      .map((row) => [
+        row.bead_id,
+        row.stage === 'revived'
+          ? { stage: row.stage }
+          : {
+              attempt_id: row.owner.attempt_id,
+              request_id: row.request_id,
+              stage: row.stage,
+              reason: row.reason,
+              rejection_reason: row.rejection_reason,
+              check_date: row.check_date,
+              check_timezone: row.check_timezone
+            }
+      ])
+  );
+  if (
+    Object.keys(human_wait_owners).length ||
+    Object.keys(session_wait_owners).length ||
+    Object.keys(human_wait_records).length
+  ) {
+    public_queue.human_wait = {
+      owners: human_wait_owners,
+      sessions: session_wait_owners,
+      records: human_wait_records
+    };
   }
   const launcher = getWorkerRuntime().interactiveLauncher;
   const threads = launcher?.readBridgeThreads();
@@ -8303,7 +8365,9 @@ async function unshelveStatusOf(ws, key, bead_id) {
  */
 function noteBeadStatus(key, bead_id, status) {
   try {
-    getWorkerRuntime().externalPrs.noteStatus(key, bead_id, status);
+    const runtime = getWorkerRuntime();
+    runtime.externalPrs.noteStatus(key, bead_id, status);
+    runtime.runnableCache.invalidate(key);
   } catch (err) {
     log('bead status note failed for %s: %o', bead_id, err);
   }
@@ -8794,6 +8858,18 @@ export async function handleWorkerBeadRevive(ws, req) {
   /** @type {boolean|null} */
   let shelf_cleared = null;
   try {
+    if (getWorkerRuntime().humanWaitStore.blocks(key, p.bead_id)) {
+      ws.send(
+        JSON.stringify(
+          makeError(
+            req,
+            'use_human_wait',
+            '사람 답 보류 카드에서 보류를 풀어 주세요.'
+          )
+        )
+      );
+      return;
+    }
     result = await applyRevive(beadDeferBd(ws, key), {
       bead_id: p.bead_id,
       restore_edges,
@@ -9302,6 +9378,18 @@ export async function handleWorkerResolveInSession(ws, req) {
   }
   const key = mutationWorkspaceOf(ws, req);
   if (key === null) {
+    return;
+  }
+  if (getWorkerRuntime().humanWaitStore.blocks(key, p.bead_id)) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'human_wait_active',
+          '이 이슈의 사람 답 보류를 먼저 풀어 주세요.'
+        )
+      )
+    );
     return;
   }
   const current = /** @type {any} */ (queueStore().snapshot(key));
