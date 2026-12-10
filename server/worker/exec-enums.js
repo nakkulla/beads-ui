@@ -66,12 +66,14 @@ export const REVIEW_STEP_MODELS = [
 ];
 
 /**
- * `plan_review_model` options — narrower than the other two steps by contract:
- * a plan review is never self-reviewed, and `opus` is not one of its legs.
+ * Options for the legacy unprefixed `plan_review_model` key. Runtime-specific
+ * session review keys use REVIEW_STEP_MODELS, including `self`.
  *
  * @type {ReadonlyArray<string>}
  */
-export const PLAN_REVIEW_MODELS = ['codex', 'astra', 'fable', 'neon', 'skip'];
+export const PLAN_REVIEW_MODELS = REVIEW_STEP_MODELS.filter(
+  (model) => model !== 'self'
+);
 
 /**
  * Reviewer values a durable layer may carry. Since the agy runtime opened its
@@ -455,9 +457,7 @@ export function sessionDefaultEnums(catalog = runtimeCatalog()) {
           ? REVIEW_EFFORTS
           : key.endsWith('_speed')
             ? REVIEW_SPEEDS
-            : key.endsWith('_plan_review_model')
-              ? REVIEW_STEP_MODELS.filter((model) => model !== 'opus')
-              : REVIEW_STEP_MODELS
+            : REVIEW_STEP_MODELS
       ])
     ),
     workflow_mode: WORKFLOW_MODES,

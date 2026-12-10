@@ -120,6 +120,33 @@ test('submits both answers with only the options their models support', async ()
   });
 });
 
+test.each(['claude', 'codex', 'agy'])(
+  'submits Opus as the plan reviewer when starting a %s session',
+  async (runtime) => {
+    const review_target = { runtime };
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ review_target, review_stages: { plan: '' } })
+      .mockResolvedValueOnce({ launched: true });
+
+    const pending = startWithSessionReview(
+      'worker-resolve-in-session',
+      payload,
+      send
+    );
+    await choose('plan_model', 'opus');
+    await choose('plan_effort', 'high');
+    await closeDialog('confirm');
+    await pending;
+
+    expect(send).toHaveBeenLastCalledWith({
+      ...payload,
+      review_target,
+      review_answers: { plan: { model: 'opus', effort: 'high' } }
+    });
+  }
+);
+
 test('asks again for the remaining stage when confirmation discovers a different runtime', async () => {
   const changed = { runtime: 'agy' };
   const send = vi

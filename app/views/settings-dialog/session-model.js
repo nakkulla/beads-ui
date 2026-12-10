@@ -366,7 +366,9 @@ export const REVIEW_STEP_MODELS = [
   'self',
   'skip'
 ];
-export const PLAN_REVIEW_MODELS = ['codex', 'astra', 'fable', 'neon', 'skip'];
+export const PLAN_REVIEW_MODELS = REVIEW_STEP_MODELS.filter(
+  (model) => model !== 'self'
+);
 export const REVIEW_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const REVIEW_SPEEDS = ['default', 'fast'];
 

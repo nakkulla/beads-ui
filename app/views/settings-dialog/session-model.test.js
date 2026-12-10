@@ -757,7 +757,7 @@ describe('orchestrationModelOptions', () => {
 });
 
 describe('buildExecutionOptionView', () => {
-  test('offers Astra and Neon in both reviewer vocabularies', () => {
+  test('offers Astra, Opus and Neon in both reviewer vocabularies', () => {
     expect(REVIEW_STEP_MODELS).toEqual([
       'codex',
       'astra',
@@ -770,6 +770,7 @@ describe('buildExecutionOptionView', () => {
     expect(PLAN_REVIEW_MODELS).toEqual([
       'codex',
       'astra',
+      'opus',
       'fable',
       'neon',
       'skip'

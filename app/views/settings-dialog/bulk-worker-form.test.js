@@ -781,7 +781,7 @@ test('retains only explicitly edited session settings across runtime switches', 
   runtime.value = 'codex';
   runtime.dispatchEvent(new Event('change'));
   render(form.template(), host);
-  choose(host, 'codex_plan_review_model', 'self');
+  choose(host, 'codex_plan_review_model', 'opus');
   runtime.value = 'agy';
   runtime.dispatchEvent(new Event('change'));
   render(form.template(), host);
@@ -791,7 +791,7 @@ test('retains only explicitly edited session settings across runtime switches', 
   );
   expect(form.kvValues()).toEqual({
     claude_spec_review_model: null,
-    codex_plan_review_model: 'self',
+    codex_plan_review_model: 'opus',
     codex_plan_review_speed: null
   });
 });

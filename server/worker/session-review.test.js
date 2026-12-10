@@ -14,13 +14,14 @@ const target = {
 /**
  * @param {Record<string,unknown>} values
  * @param {Record<string,unknown>} answers
+ * @param {string} [runtime]
  */
-function confirm(values, answers) {
+function confirm(values, answers, runtime = target.runtime) {
   return manualReviewGate(
     {
       expected_revision: 1,
       bead_id: 'B',
-      review_target: target,
+      review_target: { ...target, runtime },
       review_answers: answers
     },
     'repo',
@@ -74,9 +75,28 @@ test('opens without a review environment when both stages are configured', async
   await expect(gate('codex', 'fork', 'old')).resolves.toEqual({});
 });
 
+test.each(['claude', 'codex', 'agy'])(
+  'forwards a plan review answer with Opus to %s',
+  async (runtime) => {
+    const plan = { model: 'opus', effort: 'high' };
+    const gate = confirm(
+      { [`${runtime}_spec_review_model`]: 'skip' },
+      { plan },
+      runtime
+    );
+
+    const environment = await gate(runtime, 'fork', 'old');
+
+    expect(JSON.parse(environment.WORKFLOW_SESSION_REVIEW)).toEqual({
+      runtime,
+      plan
+    });
+  }
+);
+
 test('returns the new target when the runtime or source changes', async () => {
   const gate = confirm(
-    { agy_plan_review_model: 'opus' },
+    { agy_plan_review_model: 'unknown-reviewer' },
     { spec: { model: 'self' }, plan: { model: 'skip' } }
   );
 
@@ -104,7 +124,7 @@ test('allows a one-shot fresh conversation when both defaults are valid', async 
     () => 3,
     async () => ({
       ok: true,
-      value: { agy_spec_review_model: 'opus', agy_plan_review_model: 'self' }
+      value: { agy_spec_review_model: 'self', agy_plan_review_model: 'opus' }
     })
   );
 

@@ -2671,33 +2671,41 @@ describe('plan review record discrimination (UI-y9hl U3)', () => {
     });
   }
 
-  test('shows a complete new pair as review evidence, never as approval', () => {
-    const dir = makeRepo();
-    writeFile(dir, 'docs/plan.md', '# plan\n');
-    commitAll(dir, 'add plan');
-    const anchor = 'a'.repeat(40);
+  test.each([
+    ['codex', 40, 'review'],
+    ['opus', 12, null],
+    ['opus', 40, 'review']
+  ])(
+    'shows %s at a %i-digit anchor as review evidence',
+    (reviewer, width, review_state) => {
+      const dir = makeRepo();
+      writeFile(dir, 'docs/plan.md', '# plan\n');
+      commitAll(dir, 'add plan');
+      const anchor = 'a'.repeat(width);
+      const receipt = `${reviewer}@${anchor}`;
 
-    const wf = enrichIssueWorkflow(
-      {
-        status: 'in_progress',
-        metadata: {
-          route: 'full_plan',
-          plan_path: 'docs/plan.md',
-          plan_review: `codex@${anchor}`,
-          plan_review_stats: `r1:b0/m1:APPROVE@${anchor}`
-        }
-      },
-      dir
-    );
+      const wf = enrichIssueWorkflow(
+        {
+          status: 'in_progress',
+          metadata: {
+            route: 'full_plan',
+            plan_path: 'docs/plan.md',
+            plan_review: receipt,
+            plan_review_stats: `r1:b0/m1:APPROVE@${anchor}`
+          }
+        },
+        dir
+      );
 
-    expect(wf.stages.plan).toMatchObject({
-      glyph: 'review',
-      receipt: `codex@${anchor}`,
-      approval_receipt: null,
-      approval_state: 'missing',
-      review_state: 'review'
-    });
-  });
+      expect(wf.stages.plan).toMatchObject({
+        glyph: 'review',
+        receipt,
+        approval_receipt: null,
+        approval_state: 'missing',
+        review_state
+      });
+    }
+  );
 
   test('parses plan review stats at either anchor width', () => {
     const commit_anchor = 'a'.repeat(40);

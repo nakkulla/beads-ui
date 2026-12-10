@@ -6,6 +6,7 @@ import {
 } from '../../utils/execution-defaults.js';
 import {
   IMPL_RUNTIMES,
+  PLAN_REVIEW_MODELS,
   agyWorkflowPair,
   joinAgyWorkflowModels
 } from '../settings-dialog/session-model.js';
@@ -39,8 +40,7 @@ export const REVIEW_STEP_MODELS = [
   'skip'
 ];
 
-/** `plan_review_model` options — narrower by contract: no `self`, no `opus`. */
-export const PLAN_REVIEW_MODELS = ['codex', 'astra', 'fable', 'neon', 'skip'];
+export { PLAN_REVIEW_MODELS };
 
 /** Effort vocabulary shared by all three review steps. */
 export const REVIEW_EFFORTS = ['low', 'medium', 'high', 'xhigh'];

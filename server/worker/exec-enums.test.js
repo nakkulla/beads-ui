@@ -481,16 +481,15 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
     ]);
   });
 
-  test('narrows plan_review to codex/astra/fable/neon/skip (no self, no opus)', () => {
+  test('exposes the legacy plan review vocabulary with Opus and skip', () => {
     expect(PLAN_REVIEW_MODELS).toEqual([
       'codex',
       'astra',
+      'opus',
       'fable',
       'neon',
       'skip'
     ]);
-    expect(PLAN_REVIEW_MODELS).not.toContain('self');
-    expect(PLAN_REVIEW_MODELS).not.toContain('opus');
   });
 
   test('fixes the review effort vocabulary at four levels', () => {
@@ -889,7 +888,7 @@ describe('worker/exec-enums reviewer token validation', () => {
     }
   );
 
-  test.each(['codex', 'astra'])(
+  test.each(['codex', 'astra', 'opus'])(
     'accepts %s across workspace review settings',
     (reviewer_model) => {
       const settings = {

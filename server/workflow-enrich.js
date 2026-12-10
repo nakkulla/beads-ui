@@ -39,7 +39,7 @@ const PLAN_RECEIPT_RE = /^(user|triage|codex)@([0-9a-fA-F]{40})$/;
 
 /** New plan draft review evidence, bound to exact draft bytes. */
 const PLAN_REVIEW_RECEIPT_RE =
-  /^(codex|astra|fable|self|skipped)@([0-9a-fA-F]{12})$/;
+  /^(codex|astra|opus|fable|self|skipped)@([0-9a-fA-F]{12})$/;
 
 /** New native Plan Mode approval, bound to the saved plan commit. */
 const PLAN_APPROVAL_RECEIPT_RE = /^(user)@([0-9a-fA-F]{40})$/;
@@ -608,7 +608,7 @@ export function parsePlanReviewReceipt(value) {
  * discriminates the record, it does not narrow who may review.
  */
 const PLAN_REVIEW_COMMIT_RECEIPT_RE =
-  /^(codex|astra|fable|self|skipped)@([0-9a-fA-F]{40})$/;
+  /^(codex|astra|opus|fable|self|skipped)@([0-9a-fA-F]{40})$/;
 
 /**
  * Classify `plan_review` against the D7 discrimination rule.

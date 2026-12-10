@@ -23,9 +23,32 @@ test.each(['claude', 'codex', 'agy'])(
 
     expect(validate(values)).toEqual({ ok: true, patch: values });
     expect(normalize(values)).toEqual({ values, warnings: [] });
-    expect(validate({ [`${runtime}_plan_review_model`]: 'opus' }).ok).toBe(
-      false
-    );
+  }
+);
+
+test.each(['claude', 'codex', 'agy'])(
+  'round-trips Opus as the plan reviewer for %s',
+  (runtime) => {
+    const values = { [`${runtime}_plan_review_model`]: 'opus' };
+
+    const saved = validate(values);
+
+    expect(saved).toEqual({ ok: true, patch: values });
+    expect(normalize(mergeSessionDefaults({}, values))).toEqual({
+      values,
+      warnings: []
+    });
+  }
+);
+
+test.each(['claude', 'codex', 'agy'])(
+  'rejects an unknown plan reviewer for %s',
+  (runtime) => {
+    const values = { [`${runtime}_plan_review_model`]: 'unknown-reviewer' };
+
+    const saved = validate(values);
+
+    expect(saved.ok).toBe(false);
   }
 );
 

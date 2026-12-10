@@ -261,14 +261,49 @@ describe('execution sub tabs', () => {
       const plan = optionsOf(root, runtime + '_plan_review_model').map(
         (option) => option.value
       );
-      expect(plan).toContain('self');
-      expect(plan).not.toContain('opus');
+      expect(plan).toEqual(expect.arrayContaining(['opus', 'self', 'skip']));
       expect(
         optionsOf(root, runtime + '_spec_review_model').map(
           (option) => option.value
         )
       ).toContain('opus');
     }
+  });
+
+  test('saves and reloads Opus as the Codex plan reviewer', async () => {
+    const values = { codex_plan_review_model: 'astra' };
+    const { root, pane, calls } = mount({
+      transport: async (
+        /** @type {string} */ type,
+        /** @type {any} */ payload
+      ) => {
+        if (type === 'set-session-defaults') {
+          Object.assign(values, payload.values);
+        }
+        return { values: { ...values }, warnings: [] };
+      }
+    });
+    await pane.load();
+    el(root, '[data-execution-subtab="session_review"]').click();
+    const runtime = /** @type {HTMLSelectElement} */ (
+      el(root, 'select[aria-label="세션 종류"]')
+    );
+    runtime.value = 'codex';
+    runtime.dispatchEvent(new Event('change'));
+    const selector = 'select[data-key="codex_plan_review_model"]';
+    const plan = /** @type {HTMLSelectElement} */ (el(root, selector));
+
+    plan.value = 'opus';
+    plan.dispatchEvent(new Event('change'));
+    await settle();
+    await pane.load();
+
+    expect(payloadsOf(calls, 'set-session-defaults')).toEqual([
+      { values: { codex_plan_review_model: 'opus' } }
+    ]);
+    expect(/** @type {HTMLSelectElement} */ (el(root, selector)).value).toBe(
+      'opus'
+    );
   });
 
   test('keeps unsent input across a sub tab switch', async () => {
