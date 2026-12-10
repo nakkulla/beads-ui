@@ -1941,6 +1941,7 @@ export function interactiveTurnState(running, attention) {
  *
  * @param {SchedulerDeps} deps
  * @returns {{
+ *   quiesceHumanWait: (workspace: string, owner: import('./human-wait-store.js').WaitOwner, controller: NonNullable<SchedulerDeps['processController']>) => Promise<string|null>,
  *   commentsIdle: () => Promise<void>,
  *   tick: (workspace: string) => Promise<void>,
  *   recheckExecAccount: (workspace: string, bead_id: string) => Promise<void>,
@@ -8188,6 +8189,9 @@ export function createScheduler(deps) {
    * @param {{ workspace: string, attempt_id: string }} [attempt]
    */
   async function releaseBeadClaim(bead_id, attempt) {
+    if (attempt && deps.store.humanWaitBlocked?.(attempt.workspace, bead_id)) {
+      return;
+    }
     try {
       if ((await deps.bd.readStatus(bead_id)) !== 'in_progress') {
         return;
@@ -13643,6 +13647,7 @@ export function createScheduler(deps) {
         if (
           !current ||
           current.status !== 'running' ||
+          deps.store.humanWaitBlocked?.(workspace, current.bead_id) ||
           discardActive(fresh, {
             bead_id: current.bead_id,
             attempt_id: d.attempt_id
@@ -16807,6 +16812,9 @@ export function createScheduler(deps) {
    */
   async function observeHubAttempt(workspace, attempt, rows, captured) {
     const { attempt_id, bead_id } = attempt;
+    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+      return;
+    }
     const dir = hubAttemptDirectory(workspace, attempt_id);
     let exit =
       readHubRecord(dir, 'exit.json', attempt_id) ??
@@ -17227,6 +17235,9 @@ export function createScheduler(deps) {
         await finishClaudeHandoff(workspace, attempt, continuation, exit.code);
         return;
       }
+    }
+    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+      return;
     }
     if (attempt.status === 'running' && exit) {
       agy_hub_idle.delete(attempt_id);
@@ -23229,6 +23240,7 @@ export function createScheduler(deps) {
     // and continuations take their own and cannot be replayed by that pass.
     const queue_dispatch = reservation !== null;
     if (
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
       deps.store.snapshot(workspace).fix_waits[bead_id]?.state === 'waiting'
     ) {
       reservation?.release();
@@ -27997,6 +28009,10 @@ export function createScheduler(deps) {
    * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
    */
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
+    const subject = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (subject && deps.store.humanWaitBlocked?.(workspace, subject.bead_id)) {
+      return { ok: false, reason: 'human_wait' };
+    }
     const failure_resume = continuation.failure_resume;
     if (continuation.job_retry_authorized === true) {
       // `↻ 이어하기` — the person's click — changes nothing on a failure a
@@ -35228,6 +35244,111 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Stop a pinned process group before releasing any lane or Bead claim.
+   *
+   * @param {string} workspace
+   * @param {import('./human-wait-store.js').WaitOwner} owner
+   * @param {NonNullable<SchedulerDeps['processController']>} controller
+   */
+  async function quiesceHumanWait(workspace, owner, controller) {
+    const { attempt_id, identity } = owner;
+    if (attempt_id === null) {
+      return 'execution_identity_unconfirmed';
+    }
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (
+      !attempt ||
+      attempt.control ||
+      settling.has(attempt_id) ||
+      discard_fenced.has(attempt_id)
+    ) {
+      return 'execution_identity_unconfirmed';
+    }
+    if (owner.pane_id) {
+      const dir = hubAttemptDirectory(workspace, attempt_id);
+      const marker = readHubRecord(dir, 'owner.json', attempt_id);
+      if (
+        !marker ||
+        marker.bead_id !== attempt.bead_id ||
+        marker.pane_id !== owner.pane_id ||
+        marker.bootstrap_pid !== identity.pid ||
+        marker.bootstrap_started_at !== identity.started_at ||
+        marker.pane_group !== identity.pgid
+      ) {
+        return 'execution_identity_unconfirmed';
+      }
+      const before = inspectProcess(identity.pid);
+      if (
+        !before.ok ||
+        (before.alive &&
+          (before.pgid !== identity.pgid ||
+            before.started_at !== identity.started_at))
+      ) {
+        return 'execution_identity_unconfirmed';
+      }
+      const closed = await closeOwnedHubWindow(workspace, attempt);
+      const exit = readHubRecord(dir, 'exit.json', attempt_id);
+      const after = inspectProcess(identity.pid);
+      if (
+        !closed.ok &&
+        ['hub_runner_stopping', 'hub_window_closing'].includes(
+          closed.reason || ''
+        )
+      ) {
+        throw new Error('hub_stop_pending');
+      }
+      if (
+        !closed.ok ||
+        !matchesHubBootstrap(exit, marker) ||
+        !after.ok ||
+        after.alive ||
+        processGroupAlive(identity.pgid) !== false
+      ) {
+        return 'execution_termination_unconfirmed';
+      }
+      deps.sessionMonitors?.stop(workspace, attempt_id);
+      return null;
+    }
+    const current = attempt.process_identity;
+    if (
+      !current ||
+      current.pid !== identity.pid ||
+      current.pgid !== identity.pgid ||
+      current.started_at !== identity.started_at
+    ) {
+      return 'execution_identity_unconfirmed';
+    }
+    const entry = running.get(attempt_id);
+    const probe = controller.probe(identity);
+    if (probe.state !== 'owned' && probe.state !== 'gone') {
+      return probe.reason || 'execution_identity_unconfirmed';
+    }
+    if (entry) {
+      stopped.add(attempt_id);
+    }
+    try {
+      if (probe.state === 'owned') {
+        const result = await controller.terminate(identity);
+        if (!result.ok || result.state !== 'gone') {
+          return result.reason || 'execution_termination_unconfirmed';
+        }
+      }
+      if (controller.probe(identity).state !== 'gone') {
+        return 'execution_termination_unconfirmed';
+      }
+      if (entry) {
+        await entry.settled;
+      }
+      deps.sessionMonitors?.stop(workspace, attempt_id);
+      return null;
+    } finally {
+      if (running.has(attempt_id)) {
+        stopped.delete(attempt_id);
+      }
+    }
+  }
+
+  /**
    * Pause a running attempt (tile ⏸, worker-phase1 §2.1). Same teardown as ■,
    * but the attempt lands in `paused` — resumable, never a failure — and the
    * bead STAYS in its lane. The worktree and session log are preserved so
@@ -36769,6 +36890,7 @@ export function createScheduler(deps) {
     fenceDiscardAttempt,
     unfenceDiscardAttempt,
     finalizeDiscardAttempt,
+    quiesceHumanWait,
     sessionOwnerRefusal,
     recoverControls,
     onIssuesChanged,

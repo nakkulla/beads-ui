@@ -462,6 +462,7 @@ function hasPipeline(snapshot) {
     'pr_wait',
     'done',
     'runnable',
+    'deferred',
     'session_active',
     'external_waits',
     'repo_operations'
@@ -756,6 +757,7 @@ function beadOverlayFor(root_dir, snapshot, cache, workspace_roots = []) {
  *   snapshotFor?: (workspace_key: string) => Record<string, unknown>,
  *   runnableFor?: (workspace_key: string, exclude_ids: Set<string>, options?: RunnableReadOptions) => Array<Record<string, unknown>>,
  *   sessionActiveFor?: (workspace_key: string, exclude_ids: Set<string>) => Array<Record<string, unknown>>,
+ *   deferredFor?: (workspace_key: string) => Array<Record<string, unknown>>,
  *   titleCache?: () => ReturnType<typeof import('../worker/title-cache.js').createTitleCache>|null,
  * }} [options] - Test seams; each defaults to the live server source. The
  * @returns {Array<Record<string, unknown>>}
@@ -777,6 +779,15 @@ export function buildMonitorPipeline(options = {}) {
     ((/** @type {string} */ key, /** @type {Set<string>} */ exclude_ids) =>
       getWorkerRuntime().runnableCache.sessionActiveFor(key, exclude_ids));
   const titleCache = options.titleCache || titleCacheHandle;
+  const deferredFor =
+    options.deferredFor ||
+    ((/** @type {string} */ key) => {
+      const { runnableCache, externalPrs } = getWorkerRuntime();
+      return runnableCache.deferredPeek(key).filter((row) => {
+        const status = externalPrs.statusOf(key, row.bead_id);
+        return status === null || status === 'deferred';
+      });
+    });
 
   /** @type {Array<Record<string, unknown>>} */
   const out = [];
@@ -827,6 +838,14 @@ export function buildMonitorPipeline(options = {}) {
       session_active = [];
     }
     projected.session_active = session_active;
+    try {
+      const deferred = deferredFor(root_dir);
+      if (deferred.length > 0) {
+        projected.deferred = deferred;
+      }
+    } catch (err) {
+      log('monitor: deferred lookup failed for %s: %o', root_dir, err);
+    }
     projected.external_waits = Array.isArray(decorated.external_waits)
       ? decorated.external_waits.filter((row) => row.root_dir === root_dir)
       : [];

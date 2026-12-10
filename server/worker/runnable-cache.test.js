@@ -40,6 +40,26 @@ const WS_B = '/tmp/example/repo-b';
 /** A well-formed `<reviewer>@<40hex>` admission receipt. */
 const RECEIPT = `codex@${'a'.repeat(40)}`;
 
+test('projects deferred rows from their workspace snapshot', async () => {
+  const requestSnapshot = fakeSnapshot({
+    [WS_A]: [
+      row({
+        status: 'deferred',
+        dependencies: [{ id: 'UI-2', type: 'blocks' }]
+      }),
+      row({ id: 'UI-2' })
+    ],
+    [WS_B]: [row({ id: 'UI-3' })]
+  });
+  const cache = createRunnableCache({ requestSnapshot });
+
+  await warm(cache, WS_A);
+
+  expect(cache.deferredPeek(WS_A)).toMatchObject([
+    { bead_id: 'UI-1', status: 'deferred', blocked_by: ['UI-2'] }
+  ]);
+});
+
 /**
  * A `bd list --status open --json` row that satisfies every 판정 조건, so each
  * test can break exactly one of them.

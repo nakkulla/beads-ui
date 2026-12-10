@@ -546,7 +546,9 @@ const DONE_KIND_LABELS = {
  *   issue_type?: string,
  *   deferred?: boolean,
  *   hygiene_kind?: string,
- *   filter_match?: boolean
+ *   filter_match?: boolean,
+ *   human_wait?: import('./human-wait.js').HumanWaitDisplay,
+ *   human_wait_owner?: import('./human-wait.js').HumanWaitOwner
  * }} LaneItem
  */
 
@@ -3973,6 +3975,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
     // A failure a session took over draws as that session's tile only
     // (UI-68r5 §3.4): its serial-lane occupancy stays the server's lease, but
     // no occupant row repeats it.
+    const human_wait = objectOf(Reflect.get(workspace, 'human_wait'));
+    const human_wait_owners = objectOf(human_wait.owners);
+    const session_wait_owners = objectOf(human_wait.sessions);
+    const human_wait_records = objectOf(human_wait.records);
     const { yielded_bead_ids } = activeAttemptStates(
       attempts,
       done_at_by_bead,
@@ -4042,6 +4048,13 @@ export function buildLanes(workspaces, workspaces_state, options) {
         ...blocker_fields,
         ...laneOriginFields(attempt),
         attempt_id: live.attempt_id,
+        ...(human_wait_owners[live.attempt_id]
+          ? { human_wait_owner: human_wait_owners[live.attempt_id] }
+          : {}),
+        ...(human_wait_records[bead_id]?.attempt_id === live.attempt_id &&
+        ['accepted', 'rejected'].includes(human_wait_records[bead_id].stage)
+          ? { human_wait: human_wait_records[bead_id] }
+          : {}),
         run_state: live.run_state,
         ...(live.exec === 'session' ? { exec: 'session' } : {}),
         status: live.status || undefined,
@@ -4212,11 +4225,23 @@ export function buildLanes(workspaces, workspaces_state, options) {
         session_wait && session_wait.owner_kind === 'session'
           ? session_wait
           : null;
+      const human_wait_owner = session_wait_owners[bead_id];
+      const human_wait_record = human_wait_records[bead_id];
+      const show_human_wait =
+        human_wait_record?.attempt_id === null &&
+        (human_wait_record.stage === 'accepted' ||
+          (human_wait_record.stage === 'rejected' &&
+            human_wait_owner &&
+            human_wait_record.execution_generation ===
+              human_wait_owner.execution_generation &&
+            human_wait_record.session_ref === human_wait_owner.session_ref));
       running.push({
         ...base(bead_id),
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'running',
         kind: 'session',
+        ...(human_wait_owner ? { human_wait_owner } : {}),
+        ...(show_human_wait ? { human_wait: human_wait_record } : {}),
         status: entry.status === 'open' ? 'open' : 'in_progress',
         // 세션 타일의 경과는 시작 시각이 없으면 마지막 갱신 시각으로 물러나고,
         // 둘 다 없으면 경과·활동 줄이 통째로 생략된다 (§5·§10).
@@ -4941,6 +4966,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
         alert: false,
         usage: null,
         deferred: true,
+        ...(human_wait_records[bead_id]?.stage === 'confirmed'
+          ? { human_wait: human_wait_records[bead_id] }
+          : {}),
         // 자격을 묻지 않는 선반이다 — 준비도 칩도 `[↴ 대기로]`도 서지 않는다.
         queue_placeable: false,
         ...(deferred_blocked_by ? { blocked_by: deferred_blocked_by } : {}),

@@ -455,6 +455,29 @@ function fireDrag(node, type) {
 }
 
 describe('views/monitor five vertical lanes (UI-eey2 §3)', () => {
+  test('opens revival in the deferred card’s workspace', async () => {
+    const { mount, view, sent } = setup({
+      workspaces: [
+        workspace({
+          root_dir: WS_B,
+          name: 'repo-b',
+          deferred: [{ bead_id: 'B-1', title: '보류 작업', status: 'deferred' }]
+        })
+      ],
+      workspaces_state: [state({ root_dir: WS_B })]
+    });
+    view.load();
+
+    el(mount, '.worker-card__revive')?.click();
+
+    expect(sent[0]).toEqual({
+      type: 'worker-bead-revive-preview',
+      payload: { bead_id: 'B-1', root_dir: WS_B }
+    });
+    await flushMicrotasks();
+    document.querySelector('.defer-dialog')?.remove();
+  });
+
   test('renders every bead through the Worker template of its lane', () => {
     const { mount, view } = setup({
       workspaces: [
@@ -5131,6 +5154,138 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
       started_at: NOW - 1000
     }
   };
+
+  test('removes the deferred card after confirmed revival on mobile', async () => {
+    const { mount, view } = setup({
+      workspaces: [
+        workspace({
+          deferred: [{ bead_id: 'A-1', title: '보류 작업', status: 'deferred' }]
+        })
+      ],
+      workspaces_state: [state()],
+      transport: async (type) =>
+        type === 'worker-bead-revive-preview'
+          ? { ok: true, target: 'open', dependents: [] }
+          : { applied: true, outcome: 'applied', status: 'open', queue: {} }
+    });
+    view.load();
+    el(mount, '.worker-card__revive').click();
+    const selector = '.defer-dialog__confirm';
+    await vi.waitFor(() =>
+      expect(document.querySelector(selector)?.hasAttribute('disabled')).toBe(
+        false
+      )
+    );
+
+    /** @type {HTMLButtonElement|null} */ (
+      document.querySelector(selector)
+    )?.click();
+
+    await vi.waitFor(() =>
+      expect(mount.querySelector('.worker-deferred')).toBeNull()
+    );
+  });
+
+  test('renders human-wait control on the mobile running tile', () => {
+    const { mount, view } = setup({
+      workspaces: [
+        workspace({
+          attempts: RUNNING,
+          human_wait: {
+            owners: {
+              t1: {
+                attempt_id: 't1',
+                execution_generation: '42',
+                origin_status: 'in_progress'
+              }
+            }
+          }
+        })
+      ],
+      workspaces_state: [state()]
+    });
+
+    view.load();
+
+    expect(
+      mount.querySelector(
+        '.rtile[data-attempt-id="t1"] .rtile__hd-actions .op-btn[data-human-wait-op="defer"]'
+      )
+    ).not.toBeNull();
+  });
+
+  test('displays the human-wait refusal on its mobile execution card', () => {
+    const { mount, view } = setup({
+      workspaces: [
+        workspace({
+          attempts: RUNNING,
+          human_wait: {
+            records: {
+              'A-5': {
+                attempt_id: 't1',
+                stage: 'rejected',
+                rejection_reason: 'execution_owner_changed'
+              }
+            }
+          }
+        })
+      ],
+      workspaces_state: [state()]
+    });
+
+    view.load();
+
+    expect(
+      mount.querySelector('.rtile[data-attempt-id="t1"]')?.textContent
+    ).toContain('실행 소유자가 바뀌었습니다');
+  });
+
+  test.each([
+    ['42', 'claude:current@host', false],
+    ['41', 'claude:current@host', true],
+    ['42', 'claude:previous@host', true]
+  ])(
+    'scopes a directly owned tile refusal to generation %s and ref %s',
+    (generation, ref, can_defer) => {
+      const { mount, view } = setup({
+        workspaces: [
+          workspace({
+            session_active: [{ bead_id: 'A-5', status: 'in_progress' }],
+            human_wait: {
+              sessions: {
+                'A-5': {
+                  execution_generation: '42',
+                  session_ref: 'claude:current@host',
+                  session_pid: 42,
+                  session_start: '42',
+                  origin_status: 'in_progress'
+                }
+              },
+              records: {
+                'A-5': {
+                  attempt_id: null,
+                  execution_generation: generation,
+                  session_ref: ref,
+                  stage: 'rejected',
+                  rejection_reason: 'execution_owner_changed'
+                }
+              }
+            }
+          })
+        ],
+        workspaces_state: [state()]
+      });
+
+      view.load();
+
+      const tile = mount.querySelector('.rtile[data-bead-id="A-5"]');
+      expect(tile).not.toBeNull();
+      expect(Boolean(tile?.querySelector('[data-human-wait-op="defer"]'))).toBe(
+        can_defer
+      );
+      expect(tile?.textContent.includes('보류 거절')).toBe(!can_defer);
+    }
+  );
 
   test('stacks 지금 · 대기 · 후보 · 완료 in DOM order', () => {
     const { mount, view } = setup({

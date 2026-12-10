@@ -1023,8 +1023,7 @@ function partsByBead(cards, ids) {
 }
 
 /**
- * 두 탭에 모두 서는 Bead id — 고정 자료의 레인 구성원이다. Worker 탭에만 서는
- * 세 모집단(Worker 밖에서 닫힌 이슈, 보류 이슈, 자동 점검 이슈)은 §9가 따로 정한다.
+ * 두 탭의 공통 레인과 보류 선반에 서는 Bead ID. Worker 전용 행은 §9가 정한다.
  */
 const SHARED_BEADS = [
   'B-1',
@@ -1033,6 +1032,7 @@ const SHARED_BEADS = [
   'C-3',
   'D-1',
   'E-1',
+  'F-1',
   'K-1',
   'O-1',
   'Q-1',
@@ -1044,7 +1044,8 @@ const SHARED_BEADS = [
   'W-4',
   'W-5',
   'W-6',
-  'W-7'
+  'W-7',
+  'W-8'
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
@@ -2347,13 +2348,17 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(monitor.querySelector('[data-bead-id="X-1"]')).toBeNull();
   });
 
-  test('stands a deferred issue only on the Worker deferred shelf', async () => {
+  test('places a deferred issue on both shelves', async () => {
     const { worker, monitor } = await drawBothTabs();
 
-    expect(
-      worker.querySelector('.worker-deferred [data-bead-id="F-1"]')
-    ).not.toBeNull();
-    expect(monitor.querySelector('[data-bead-id="F-1"]')).toBeNull();
+    const counts = [worker, monitor].map(
+      (mount) =>
+        mount.querySelectorAll(
+          '.worker-deferred .worker-card[data-bead-id="F-1"]'
+        ).length
+    );
+
+    expect(counts).toEqual([1, 1]);
   });
 
   test('stands an inspection issue only on the Worker inspection shelf (UI-n1uo)', async () => {
@@ -2377,29 +2382,34 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(holders).toEqual([['W-7'], ['W-7']]);
   });
 
-  test('hides a deferred PR 대기 row on both tabs and shelves it only on Worker (UI-0d9i §3.4)', async () => {
+  test('moves a deferred PR row from PR 대기 to 보류 on both tabs (UI-0d9i §3.4)', async () => {
     const { worker, monitor } = await drawBothTabs();
 
-    expect(
-      [worker, monitor].map(
-        (mount) =>
-          mount.querySelectorAll('.worker-mini[data-bead-id="W-8"]').length
-      )
-    ).toEqual([0, 0]);
-    expect(
-      worker.querySelector('.worker-deferred [data-bead-id="W-8"]')
-    ).not.toBeNull();
+    const locations = [worker, monitor].map((mount) => ({
+      pr_wait: mount.querySelectorAll('.worker-mini[data-bead-id="W-8"]')
+        .length,
+      deferred: mount.querySelectorAll(
+        '.worker-deferred .worker-card[data-bead-id="W-8"]'
+      ).length
+    }));
+
+    expect(locations).toEqual([
+      { pr_wait: 0, deferred: 1 },
+      { pr_wait: 0, deferred: 1 }
+    ]);
   });
 
-  test('draws ↺ 되살리기 only on the Worker deferred shelf, an intended difference (§9)', async () => {
+  test('offers ↺ 되살리기 on each deferred shelf', async () => {
     const { worker, monitor } = await drawBothTabs();
 
-    expect(
-      worker.querySelector(
-        '.worker-deferred [data-bead-id="F-1"] .worker-card__revive'
-      )
-    ).not.toBeNull();
-    expect(monitor.querySelector('.worker-card__revive')).toBeNull();
+    const counts = [worker, monitor].map(
+      (mount) =>
+        mount.querySelectorAll(
+          '.worker-deferred [data-bead-id="F-1"] .worker-card__revive'
+        ).length
+    );
+
+    expect(counts).toEqual([1, 1]);
   });
 
   /**
@@ -3858,4 +3868,36 @@ describe('direct session tile finish button parity between the Worker and Monito
       [false, true]
     ]);
   });
+});
+
+test('draws the human-wait reason and revival control on both deferred shelves', async () => {
+  const reason = '담당 기관 회신 대기';
+  const patch = {
+    human_wait: {
+      records: {
+        'F-1': {
+          request_id: 'wait-1',
+          stage: 'confirmed',
+          reason,
+          check_date: '2026-09-30',
+          check_timezone: 'Asia/Seoul'
+        }
+      }
+    }
+  };
+
+  const { worker, monitor } = await drawBothTabs(undefined, patch);
+
+  for (const mount of [worker, monitor]) {
+    const card = mount.querySelector(
+      '.worker-deferred .worker-card[data-bead-id="F-1"]'
+    );
+    expect(card?.textContent).toContain(reason);
+    expect(card?.textContent).toContain('확인할 때');
+    expect(
+      card?.querySelector(
+        '.worker-card__foot .op-btn[data-human-wait-op="revive"]'
+      )
+    ).not.toBeNull();
+  }
 });

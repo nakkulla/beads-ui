@@ -3948,6 +3948,22 @@ export function workerWorktreePath(workspace_root, bead_id) {
 }
 
 /**
+ * @param {import('./human-wait-store.js').HumanWaitRecord} request
+ * @param {ReturnType<typeof createProcessController>} controller
+ */
+export async function stopHumanWaitExecution(request, controller) {
+  const att = ATTACHMENTS.get(keyFor(request.root_dir));
+  if (!att) {
+    throw new Error('worker_attachment_unavailable');
+  }
+  return att.scheduler.quiesceHumanWait(
+    request.root_dir,
+    request.owner,
+    controller
+  );
+}
+
+/**
  * Discard an attempt (tile ■), IF an attachment is registered.
  *
  * @param {string} workspace_root

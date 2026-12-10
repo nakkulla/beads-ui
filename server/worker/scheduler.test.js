@@ -33379,6 +33379,31 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
     return setup({ config, probePid: () => probe, ...extra });
   }
 
+  test('leaves a stopped human-wait attempt to the request manager on restart', async () => {
+    let blocked = false;
+    const store = makeQueueStore({
+      humanWaitBlocked: (workspace, bead_id) =>
+        blocked && workspace === WS && bead_id === 'UI-1'
+    });
+    const attemptFailed = vi.fn();
+    const env = reconcileEnv({ alive: false, started_at: null }, undefined, {
+      store,
+      notify: { attemptFailed }
+    });
+    seedDetachedAttempt(store);
+    blocked = true;
+
+    await env.scheduler.reconcile(WS);
+    const held = store.snapshot(WS).attempts['att-1'];
+    const held_notifications = attemptFailed.mock.calls.length;
+    blocked = false;
+    await env.scheduler.reconcile(WS);
+
+    expect(held.status).toBe('running');
+    expect(held_notifications).toBe(0);
+    expect(store.snapshot(WS).attempts['att-1'].status).not.toBe('running');
+  });
+
   test('retires a never-launched dispatch on restart reconcile', async () => {
     const settle = vi.fn(async () => ({
       ok: false,
@@ -51124,6 +51149,69 @@ describe('session lane (UI-lbm5)', () => {
       env.clock.at = 2000;
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
+
+    test('leaves a hub exit to the pending human-wait stop', async () => {
+      let blocked = false;
+      const store = makeQueueStore({
+        humanWaitBlocked: (workspace, bead_id) =>
+          blocked && workspace === WS && bead_id === 'S1'
+      });
+      const stop = vi.fn();
+      const env = await automaticWindow({
+        extra: { store, sessionMonitors: { stop } }
+      });
+      const inspect = vi
+        .spyOn(processController, 'inspectProcess')
+        .mockReturnValue({
+          ok: true,
+          alive: true,
+          started_at: 900,
+          pgid: 789
+        });
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        inspect.mockRestore();
+        group.mockRestore();
+        vi.unstubAllEnvs();
+      });
+      const owner = {
+        attempt_id: env.attempt_id,
+        pane_id: env.pane.pane,
+        identity: { pid: 789, pgid: 789, started_at: 900 }
+      };
+      const controller = processController.createProcessController();
+      blocked = true;
+
+      await expect(
+        env.scheduler.quiesceHumanWait(WS, owner, controller)
+      ).rejects.toThrow('hub_stop_pending');
+      writeHubRecord(env.dir, 'exit.json', {
+        ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
+        code: 143
+      });
+      env.panes.rows = [];
+      inspect.mockReturnValue({ ok: true, alive: false });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const held = store.snapshot(WS).attempts[env.attempt_id];
+      const notifications = env.pushes.filter(
+        ([key]) => key === 'attemptFailed'
+      );
+      const monitor_stops = stop.mock.calls.length;
+      const result = await env.scheduler.quiesceHumanWait(
+        WS,
+        owner,
+        controller
+      );
+
+      expect(held.status).toBe('running');
+      expect(notifications).toEqual([]);
+      expect(result).toBeNull();
+      expect(stop.mock.calls.slice(monitor_stops)).toEqual([
+        [WS, env.attempt_id]
+      ]);
+    });
 
     const GRACE_SOURCE = 'source@example.com';
     const GRACE_TARGET = 'target@example.com';

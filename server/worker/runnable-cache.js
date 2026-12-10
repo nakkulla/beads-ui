@@ -38,6 +38,7 @@ import {
   isWorkerIneligible,
   workerLabels
 } from '../../app/utils/worker-eligibility.js';
+import { deferredRows } from '../../app/views/worker/deferred-rows.js';
 import {
   createDecorationContext,
   dependentsInfoFor,
@@ -730,12 +731,10 @@ export function createRunnableCache(options = {}) {
       : () => 1;
 
   /**
-   * One record per workspace holding BOTH buckets of the same scan (UI-yrzu
-   * §4.1). They share a record — and therefore one `at` stamp — so
-   * `invalidate`/`refresh`/`clear` and the negative cache apply to both without
-   * a second code path that could let the two lanes disagree about freshness.
+   * Candidate, session and deferred rows share one workspace snapshot and
+   * timestamp, so refresh and failure handling apply to them together.
    *
-   * @type {Map<string, { items: RunnableItem[], session_active: SessionActiveItem[], at: number }>}
+   * @type {Map<string, { items: RunnableItem[], session_active: SessionActiveItem[], deferred: ReturnType<typeof deferredRows>, at: number }>}
    */
   const records = new Map();
   /** @type {Map<string, number>} */
@@ -849,9 +848,7 @@ export function createRunnableCache(options = {}) {
    * to null, because the caller treats them identically: negative-cache and move
    * on.
    *
-   * Both buckets come out of THIS ONE snapshot: the `--all` generation already
-   * holds every row, so the session bucket costs no extra `bd` process
-   * (UI-yrzu §4.1).
+   * The shared `--all` generation supplies all three buckets.
    *
    * The rows are qualified FIRST without a workflow projection, so the async
    * git warm runs once for exactly the rows the projection will cover, and the
@@ -860,7 +857,7 @@ export function createRunnableCache(options = {}) {
    * `qualifySession`'s alone.
    *
    * @param {string} root - Already-resolved workspace key.
-   * @returns {Promise<{ items: RunnableItem[]|null, session_active: SessionActiveItem[] }>}
+   * @returns {Promise<{ items: RunnableItem[]|null, session_active: SessionActiveItem[], deferred: ReturnType<typeof deferredRows> }>}
    */
   async function fetchRunnable(root) {
     const result = await requestSnapshot(root, 'monitor-runnable');
@@ -870,7 +867,7 @@ export function createRunnableCache(options = {}) {
       );
     const rows = Array.isArray(snapshot?.all) ? snapshot.all : null;
     if (!result.ok || result.stale || !snapshot || !rows) {
-      return { items: null, session_active: [] };
+      return { items: null, session_active: [], deferred: [] };
     }
     /** @type {Map<string, string[]>|null} */
     let blockers_by_id = null;
@@ -892,6 +889,8 @@ export function createRunnableCache(options = {}) {
     const items = [];
     /** @type {SessionActiveItem[]} */
     const session_active = [];
+    /** @type {Record<string, unknown>[]} */
+    const deferred_issues = [];
     /** @type {Array<{ row: Record<string, unknown>, item: RunnableItem|SessionActiveItem }>} */
     const projected = [];
     const decoration_context = createDecorationContext(
@@ -908,6 +907,10 @@ export function createRunnableCache(options = {}) {
         continue;
       }
       const row = /** @type {Record<string, unknown>} */ (raw);
+      if (row.status === 'deferred' && typeof row.id === 'string') {
+        deferred_issues.push(row);
+        continue;
+      }
       const explained = blockers_by_id?.get(
         typeof row.id === 'string' ? row.id : String(row.id ?? '')
       );
@@ -937,16 +940,31 @@ export function createRunnableCache(options = {}) {
         projected.push({ row, item: session_item });
       }
     }
-    if (projected.length > 0) {
+    /** @type {ReturnType<typeof deferredRows>} */
+    let deferred = [];
+    if (projected.length > 0 || deferred_issues.length > 0) {
       const probes = await warmProbes(
         root,
-        projected.map((entry) => entry.row),
+        [...projected.map((entry) => entry.row), ...deferred_issues],
         snapshot
       );
       const enrich = enrichFor(root, probes);
       for (const entry of projected) {
         entry.item.workflow = enrich(entry.row);
       }
+      const plan_groups = planGroupIndexFor(decoration_context.snapshot);
+      deferred = deferredRows(
+        deferred_issues.map((row) => {
+          const id = String(row.id);
+          return {
+            ...row,
+            workflow: enrich(row),
+            release_info: releaseInfoFor(id, decoration_context),
+            dependents_info: dependentsInfoFor(id, decoration_context),
+            plan_group: plan_groups.get(id)
+          };
+        })
+      );
     }
     /** @type {Array<{ bead_id: string, provider: 'claude'|'codex', session_id: string, file: string }>} */
     const observation_targets = [];
@@ -977,7 +995,7 @@ export function createRunnableCache(options = {}) {
     }
     if (subscriberCount() <= 0) {
       observation_store.clear();
-      return { items, session_active };
+      return { items, session_active, deferred };
     }
     observation_store.reconcile(root, observation_targets);
     for (const item of session_active) {
@@ -986,7 +1004,7 @@ export function createRunnableCache(options = {}) {
         item.session_observation = observation;
       }
     }
-    return { items, session_active };
+    return { items, session_active, deferred };
   }
 
   /**
@@ -1026,6 +1044,7 @@ export function createRunnableCache(options = {}) {
           records.set(key, {
             items: fetched.items,
             session_active: fetched.session_active,
+            deferred: fetched.deferred,
             at: now()
           });
           failed.delete(key);
@@ -1214,6 +1233,13 @@ export function createRunnableCache(options = {}) {
      */
     sessionActiveFor(workspace, exclude_ids) {
       return readBucket(workspace, 'session_active', exclude_ids);
+    },
+
+    /**
+     * @param {string} workspace
+     */
+    deferredPeek(workspace) {
+      return records.get(keyOf(workspace))?.deferred.slice() || [];
     },
 
     /**
