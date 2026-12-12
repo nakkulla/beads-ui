@@ -246,11 +246,13 @@ function observedUsage(active, bucket) {
  * @param {boolean} busy
  * @param {boolean} [balance]
  * @param {boolean} [cold]
+ * @param {boolean} [queue_occupied]
  */
 async function setupAgyActiveAccountModule(
   busy,
   balance = false,
-  cold = false
+  cold = false,
+  queue_occupied = false
 ) {
   const h = setup();
   const model = 'gemini-4-neon-high';
@@ -293,7 +295,8 @@ async function setupAgyActiveAccountModule(
   }));
   vi.doMock('../routes/agy-usage.js', async (importOriginal) => ({
     ...(await importOriginal()),
-    agyActivityBusy: async () => false,
+    agyActivityBusy: async () => busy,
+    agyRunLive: () => busy,
     listAgyAccounts: h.deps.list,
     peekAgySlots: () => h.list,
     runAgyCredentialChange: h.deps.change,
@@ -327,7 +330,10 @@ async function setupAgyActiveAccountModule(
   }));
   vi.doMock('./balance-runtime.js', async (importOriginal) => ({
     ...(await importOriginal()),
-    registeredBalanceOccupancy: () => ({ busy, held: new Set() })
+    registeredBalanceOccupancy: () => ({
+      busy: queue_occupied,
+      held: new Set()
+    })
   }));
 
   const {
@@ -345,6 +351,14 @@ async function setupAgyActiveAccountModule(
 
 test('switches the shared active login before any Worker request', async () => {
   const h = await setupAgyActiveAccountModule(false, false, true);
+
+  await h.checkAgyActiveAccount('gemini-4-neon-high');
+
+  expect(h.list.active).toBe('limited');
+});
+
+test('switches at the limit when only the general Worker queue reports occupancy', async () => {
+  const h = await setupAgyActiveAccountModule(false, false, true, true);
 
   await h.checkAgyActiveAccount('gemini-4-neon-high');
 
