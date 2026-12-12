@@ -16,8 +16,10 @@ import { showToast } from '../utils/toast.js';
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
  * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
- * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean }} AccountCapabilities
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
+ * @typedef {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string, prepare?: true, machine?: true }} LoginOptions
+ * @typedef {{ slot: string, email: string, isolated: string, shared: string, stage: string|null, action: 'choose'|'retry'|'wait'|null, authorization_id: string|null, revision: number, running: boolean }} Preparation
  * @typedef {{ available: boolean, windows: UsageWindow[], ageSeconds: number | null, accounts: UsageAccount[], receivedAtMs: number, held: boolean, capabilities: AccountCapabilities | null }} ProviderSnapshot
  * @typedef {{ key: string, label: string, endpoint: string, switch_endpoint: string, remove_endpoint: string, login_tools: string }} ProviderDescriptor
  * @typedef {{ number: number, key: string, name: string }} RemoveTarget
@@ -35,7 +37,10 @@ import { showToast } from '../utils/toast.js';
  *   code: string,
  *   busy: boolean,
  *   copied: boolean,
- *   error_text: string | null
+ *   error_text: string | null,
+ *   options: LoginOptions,
+ *   preparation: Preparation|null,
+ *   preparation_error: string|null
  * }} LoginPanel
  * @typedef {{ kind: 'ok', snapshot: ProviderSnapshot } | { kind: 'empty' } | { kind: 'error' }} ProviderRead
  * @typedef {import('../data/limit-policy-settings-store.js').LimitPolicySettingsState} LimitPolicySettingsState
@@ -112,6 +117,18 @@ const LOGIN_FAILURE_TEXT = {
   account_mismatch: '입력한 이메일과 로그인한 계정이 다릅니다',
   login_unverified: '로그인한 계정의 사용량을 확인하지 못했습니다',
   keychain_unavailable: '이 agy 자리의 키체인을 열지 못했습니다',
+  provision_unsupported:
+    'Agy 실행기와 agy-auth를 계정 준비 기능이 있는 판본으로 업데이트한 뒤 다시 확인하세요',
+  provision_in_use:
+    '이 자리를 준비하는 다른 서버의 작업이 끝난 뒤 다시 확인하세요',
+  provision_record_unavailable:
+    '준비 기록을 읽거나 저장하지 못했습니다. 다시 확인하세요',
+  provision_response_invalid:
+    '준비 결과를 확인하지 못했습니다. 현재 상태를 다시 확인하세요',
+  provision_stalled:
+    '두 용도의 준비를 확인하지 못했습니다. 현재 상태를 다시 확인하세요',
+  checkpoint_pending: '공용 로그인 복귀가 끝난 뒤 다시 확인하세요',
+  restore_pending: '계정 상태를 복구하고 있습니다. 잠시 뒤 다시 확인하세요',
   not_supported: '이 도구는 아직 계정 추가를 지원하지 않음'
 };
 
@@ -126,7 +143,9 @@ const CODE_ERROR_TEXT = {
   code_already_sent: '코드를 이미 보냄',
   not_awaiting_code: '지금은 코드를 받지 않음',
   code_send_failed: '코드를 넣지 못함',
-  login_not_found: '로그인 세션이 이미 끝남'
+  login_not_found: '로그인 세션이 이미 끝남',
+  stale_authorization:
+    '이전 승인 요청이 끝났습니다. 현재 단계의 코드를 입력하세요'
 };
 
 /**
@@ -578,7 +597,8 @@ function normalizeCapabilities(input) {
     switch: capabilities.switch === true,
     remove: capabilities.remove === true,
     restore: capabilities.restore === true,
-    ...(capabilities.isolated_login === true ? { isolated_login: true } : {})
+    ...(capabilities.isolated_login === true ? { isolated_login: true } : {}),
+    ...(capabilities.provision === true ? { provision: true } : {})
   };
 }
 
@@ -715,7 +735,12 @@ function normalizeSnapshot(input, received_at_ms) {
   const available =
     payload.available === true && Array.isArray(payload.windows);
   const capabilities = normalizeCapabilities(payload.capabilities);
-  if (!available && accounts.length === 0 && !capabilities?.isolated_login) {
+  if (
+    !available &&
+    accounts.length === 0 &&
+    !capabilities?.isolated_login &&
+    !capabilities?.provision
+  ) {
     return null;
   }
   return {
@@ -737,7 +762,8 @@ function normalizeSnapshot(input, received_at_ms) {
 function canOpenAccountCard(snapshot) {
   return (
     snapshot.accounts.length > 0 ||
-    snapshot.capabilities?.isolated_login === true
+    snapshot.capabilities?.isolated_login === true ||
+    snapshot.capabilities?.provision === true
   );
 }
 
@@ -1565,6 +1591,16 @@ export function createUsageMeter(mount_element, options = {}) {
       : (login_panels.get(open_provider) ?? null);
   }
 
+  /** @param {LoginPanel} panel */
+  function isPreparationPanel(panel) {
+    return (
+      panel.provider === 'agy' &&
+      (panel.preparation !== null ||
+        panel.options.prepare === true ||
+        panel.options.email !== undefined)
+    );
+  }
+
   /**
    * Adopt one status snapshot into the panel, or end the panel on a final
    * state.
@@ -1573,6 +1609,34 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {any} status
    */
   async function adoptLoginStatus(panel, status) {
+    const preparation =
+      panel.provider === 'agy' &&
+      status.preparation &&
+      Number.isSafeInteger(status.preparation.revision)
+        ? /** @type {Preparation} */ (status.preparation)
+        : null;
+    if (preparation) {
+      const previous = panel.preparation;
+      if (previous && preparation.revision <= previous.revision) {
+        return;
+      }
+      if (previous?.authorization_id !== preparation.authorization_id) {
+        panel.code = '';
+        panel.error_text = null;
+      }
+      panel.preparation = preparation;
+      panel.preparation_error =
+        typeof status.error === 'string'
+          ? (LOGIN_FAILURE_TEXT[status.error] ??
+            LOGIN_FAILURE_TEXT.provision_response_invalid)
+          : null;
+    } else if (isPreparationPanel(panel)) {
+      losePreparationSession(
+        panel,
+        LOGIN_FAILURE_TEXT.provision_response_invalid
+      );
+      return;
+    }
     if (status.mode === 'relogin' || status.mode === 'add') {
       panel.mode = status.mode;
     }
@@ -1592,6 +1656,28 @@ export function createUsageMeter(mount_element, options = {}) {
     panel.user_code =
       typeof status.user_code === 'string' ? status.user_code : null;
     panel.needs_code = status.needs_code === true;
+    if (
+      preparation &&
+      (panel.state !== 'done' ||
+        preparation.isolated !== 'ready' ||
+        preparation.shared !== 'ready' ||
+        preparation.stage !== null ||
+        preparation.action !== null ||
+        status.result?.key !== preparation.slot ||
+        status.result?.email !== preparation.email)
+    ) {
+      if (panel.state === 'done') {
+        panel.state = 'failed';
+        panel.preparation_error = LOGIN_FAILURE_TEXT.provision_response_invalid;
+        panel.preparation = { ...preparation, action: 'retry' };
+      }
+      if (LOGIN_END_STATES.includes(panel.state)) {
+        panel.code = '';
+        panel.url = null;
+      }
+      renderProviders();
+      return;
+    }
     if (LOGIN_END_STATES.includes(panel.state)) {
       await finishLogin(panel, status);
       return;
@@ -1627,8 +1713,37 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     if (body.error === 'login_not_found') {
+      if (isPreparationPanel(panel)) {
+        losePreparationSession(
+          panel,
+          '연결이 끊겼습니다. 계정 준비 상태를 다시 확인하세요'
+        );
+        return;
+      }
       await finishLogin(panel, { state: 'failed', error: 'login_not_found' });
     }
+  }
+
+  /**
+   * @param {LoginPanel} panel
+   * @param {string} message
+   */
+  function losePreparationSession(panel, message) {
+    panel.login_id = null;
+    panel.state = 'failed';
+    panel.url = null;
+    panel.code = '';
+    panel.needs_code = false;
+    panel.preparation_error = message;
+    if (panel.preparation) {
+      panel.preparation = {
+        ...panel.preparation,
+        action: 'retry',
+        running: false,
+        authorization_id: null
+      };
+    }
+    renderProviders();
   }
 
   /**
@@ -1687,7 +1802,7 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {ProviderDescriptor} provider
    * @param {'relogin' | 'add'} mode
    * @param {number | null} account_number
-   * @param {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string }} [options]
+   * @param {LoginOptions} [options]
    */
   async function startLogin(provider, mode, account_number, options = {}) {
     if (login_panels.has(provider.key)) {
@@ -1707,7 +1822,10 @@ export function createUsageMeter(mount_element, options = {}) {
       code: '',
       busy: true,
       copied: false,
-      error_text: null
+      error_text: null,
+      options,
+      preparation: null,
+      preparation_error: null
     };
     login_panels.set(provider.key, panel);
     section_messages.delete(provider.key);
@@ -1738,6 +1856,15 @@ export function createUsageMeter(mount_element, options = {}) {
       renderProviders();
       return;
     }
+    if (isPreparationPanel(panel)) {
+      losePreparationSession(
+        panel,
+        body?.error === 'account_not_found'
+          ? '계정 목록의 자리 또는 이메일이 바뀌었습니다. 목록을 다시 확인하세요'
+          : loginFailureText(provider, body)
+      );
+      return;
+    }
     login_panels.delete(provider.key);
     setNotice(provider.key, mode === 'relogin' ? account_number : null, {
       kind: 'error',
@@ -1762,21 +1889,33 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     const login_id = panel.login_id;
+    const authorization_id = panel.preparation?.authorization_id;
+    const revision = panel.preparation?.revision;
     panel.busy = true;
     panel.error_text = null;
+    if (authorization_id) {
+      panel.code = '';
+    }
     renderProviders();
     const body = await postJson(
       `/api/account-login/${encodeURIComponent(login_id)}/code`,
-      { code }
+      { code, ...(authorization_id ? { authorization_id } : {}) }
     );
     if (!isCurrentPanel(panel, login_id)) {
       return;
     }
     panel.busy = false;
+    if (authorization_id && panel.preparation?.revision !== revision) {
+      renderProviders();
+      return;
+    }
     if (body && body.ok === true) {
       panel.state = 'verifying';
       panel.needs_code = false;
       panel.code = '';
+      if (authorization_id) {
+        panel.url = null;
+      }
     } else {
       const error = errorCodeOf(body);
       panel.error_text =
@@ -1797,8 +1936,13 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     const login_id = panel.login_id;
+    const prepare = isPreparationPanel(panel);
+    const revision = panel.preparation?.revision;
     panel.busy = true;
     panel.error_text = null;
+    if (prepare) {
+      panel.code = '';
+    }
     renderProviders();
     const body = await postJson(
       `/api/account-login/${encodeURIComponent(login_id)}/cancel`,
@@ -1808,6 +1952,21 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     panel.busy = false;
+    if (prepare) {
+      if (panel.preparation?.revision === revision) {
+        if (body?.ok === true) {
+          panel.url = null;
+          panel.needs_code = false;
+          panel.state = 'verifying';
+        } else {
+          panel.error_text =
+            '취소 요청을 확인하지 못했습니다. 상태를 다시 확인합니다';
+        }
+      }
+      renderProviders();
+      void pollLogin();
+      return;
+    }
     if (body && body.ok === true) {
       await finishLogin(panel, {
         ...body,
@@ -1825,6 +1984,70 @@ export function createUsageMeter(mount_element, options = {}) {
         ? '마무리 중이라 취소할 수 없음 — 결과를 기다립니다'
         : '취소하지 못함';
     renderProviders();
+  }
+
+  /**
+   * @param {LoginPanel} panel
+   * @param {'retry'|'isolated'|'shared'} action
+   */
+  async function continuePreparation(panel, action) {
+    if (panel.busy) {
+      return;
+    }
+    const login_id = panel.login_id;
+    if (login_id === null) {
+      const key = panel.preparation?.slot ?? panel.options.key;
+      const email = (
+        panel.preparation?.email ?? panel.options.email
+      )?.toLowerCase();
+      panel.busy = true;
+      renderProviders();
+      await refresh();
+      if (destroyed || login_panels.get(panel.provider) !== panel) {
+        return;
+      }
+      const row = accountsOf(panel.provider).find(
+        (item) => item.key === key && item.email.toLowerCase() === email
+      );
+      if (panel.mode === 'relogin' && !row) {
+        panel.busy = false;
+        panel.preparation_error =
+          '목록에서 같은 자리와 이메일을 찾지 못했습니다. 계정 목록을 확인하세요';
+        renderProviders();
+        return;
+      }
+      login_panels.delete(panel.provider);
+      await startLogin(
+        providerOf(panel.provider),
+        panel.mode,
+        row?.number ?? null,
+        {
+          ...panel.options,
+          ...(email ? { email } : {}),
+          ...(panel.mode === 'relogin' && row
+            ? { key: row.key, prepare: true }
+            : {})
+        }
+      );
+      return;
+    }
+    panel.busy = true;
+    panel.error_text = null;
+    renderProviders();
+    const body = await postJson('/api/account-login', {
+      provider: panel.provider,
+      login_id,
+      revision: panel.preparation?.revision,
+      action
+    });
+    if (isCurrentPanel(panel, login_id)) {
+      panel.busy = false;
+      if (!body || body.ok !== true) {
+        panel.error_text = '현재 상태를 다시 확인하는 중입니다';
+      }
+      renderProviders();
+      void pollLogin();
+    }
   }
 
   /**
@@ -2260,7 +2483,15 @@ export function createUsageMeter(mount_element, options = {}) {
         void startLogin(provider, 'relogin', account.number, {
           ...(steps === undefined ? {} : { steps }),
           ...(provider.key === 'agy'
-            ? { key: account.key, ...(account.active ? { active: true } : {}) }
+            ? {
+                key: account.key,
+                ...(account.active ? { active: true } : {}),
+                ...(account.alias !== null
+                  ? { prepare: true, email: account.email }
+                  : account.key === 'active' && account.active
+                    ? { machine: true }
+                    : {})
+              }
             : {})
         })}
     >
@@ -2303,7 +2534,9 @@ export function createUsageMeter(mount_element, options = {}) {
     const slot_login =
       agy &&
       account.alias !== null &&
-      snapshot.capabilities?.isolated_login === true;
+      (snapshot.capabilities?.isolated_login === true ||
+        snapshot.capabilities?.provision === true ||
+        account.isolated !== undefined);
     const managed_relogin =
       managing &&
       (!agy ||
@@ -2465,9 +2698,15 @@ export function createUsageMeter(mount_element, options = {}) {
     if (panel === undefined) {
       return '';
     }
+    const preparation = panel.preparation;
+    const preparing = isPreparationPanel(panel);
     const target_row =
       panel.mode === 'relogin'
-        ? accounts.find((account) => account.number === panel.number)
+        ? accounts.find((account) =>
+            preparation
+              ? account.key === preparation.slot
+              : account.number === panel.number
+          )
         : undefined;
     const title =
       panel.mode === 'add'
@@ -2481,7 +2720,10 @@ export function createUsageMeter(mount_element, options = {}) {
                 : `#${panel.number}`
               : accountDisplayName(accounts, target_row.key, target_row.email)
           }${panel.phase === 'session' ? ' · 세션 로그인' : ''}`;
-    const awaiting = panel.state === 'awaiting_user' && panel.url !== null;
+    const awaiting =
+      panel.state === 'awaiting_user' &&
+      panel.url !== null &&
+      (!preparing || preparation?.authorization_id != null);
     const link = awaiting
       ? html`<a
           class="op-btn op-btn--primary usage-meter__login-link"
@@ -2551,13 +2793,60 @@ export function createUsageMeter(mount_element, options = {}) {
       body = html`<div class="usage-meter__login-row">${link}</div>
         <p class="usage-meter__login-wait">확인하는 중…</p>`;
     }
+    const terminal = preparing && LOGIN_END_STATES.includes(panel.state);
+    const action = preparation?.action ?? (terminal ? 'retry' : null);
+    if (preparing && !awaiting) {
+      const current =
+        action === 'choose'
+          ? '다시 인증할 용도를 선택하세요'
+          : action === 'wait'
+            ? '복구나 다른 계정 준비가 끝나면 상태를 다시 확인하세요'
+            : terminal
+              ? panel.state === 'cancelled'
+                ? '인증이 취소되었습니다'
+                : panel.state === 'expired'
+                  ? '인증 시간이 지났습니다'
+                  : '계정 준비를 마치지 못했습니다'
+              : preparation?.stage === 'shared'
+                ? '공용 자동 전환을 확인하는 중…'
+                : preparation?.stage === 'isolated' ||
+                    preparation?.stage === 'verify'
+                  ? '격리 실행을 확인하는 중…'
+                  : '계정 준비 상태를 확인하는 중…';
+      body = html`<p class="usage-meter__login-wait">${current}</p>`;
+    }
     return html`<div
       class="usage-meter__login"
       data-login-provider=${provider.key}
       data-login-state=${panel.state}
     >
       <p class="usage-meter__login-title">${title}</p>
+      ${preparing
+        ? html`<div class="usage-meter__login-row">
+              <span data-preparation-purpose="isolated"
+                >격리 실행 · ${readinessLabel(preparation?.isolated)}</span
+              >
+              <span data-preparation-purpose="shared"
+                >공용 자동 전환 · ${readinessLabel(preparation?.shared)}</span
+              >
+            </div>
+            ${awaiting
+              ? html`<p class="usage-meter__login-hint">
+                  ${preparation?.stage === 'shared'
+                    ? '공용 자동 전환'
+                    : '격리 실행'}
+                  인증
+                </p>`
+              : ''}`
+        : ''}
       ${body}
+      ${panel.preparation_error === null
+        ? ''
+        : html`<div
+            class="usage-meter__account-message usage-meter__account-message--error"
+          >
+            ${panel.preparation_error}
+          </div>`}
       ${panel.error_text === null
         ? ''
         : html`<div
@@ -2566,16 +2855,60 @@ export function createUsageMeter(mount_element, options = {}) {
             ${panel.error_text}
           </div>`}
       <div class="usage-meter__login-row">
+        ${action === 'choose'
+          ? html`<button
+                type="button"
+                class="op-btn"
+                ?disabled=${panel.busy}
+                @click=${() => void continuePreparation(panel, 'isolated')}
+              >
+                격리 실행 재인증
+              </button>
+              <button
+                type="button"
+                class="op-btn"
+                ?disabled=${panel.busy}
+                @click=${() => void continuePreparation(panel, 'shared')}
+              >
+                공용 자동 전환 재인증
+              </button>`
+          : action === 'retry' || action === 'wait'
+            ? html`<button
+                type="button"
+                class="op-btn op-btn--primary usage-meter__login-retry"
+                ?disabled=${panel.busy ||
+                (panel.login_id !== null && preparation?.running === true)}
+                @click=${() => void continuePreparation(panel, 'retry')}
+              >
+                다시 확인
+              </button>`
+            : ''}
         <button
           type="button"
           class="op-btn usage-meter__login-cancel"
-          ?disabled=${panel.login_id === null || panel.busy}
-          @click=${() => void cancelLogin(panel)}
+          ?disabled=${(!terminal && panel.login_id === null) || panel.busy}
+          @click=${() => {
+            if (terminal) {
+              login_panels.delete(provider.key);
+              renderProviders();
+            } else {
+              void cancelLogin(panel);
+            }
+          }}
         >
-          취소
+          ${terminal ? '닫기' : '취소'}
         </button>
       </div>
     </div>`;
+  }
+
+  /** @param {string|undefined} status */
+  function readinessLabel(status) {
+    return status === 'ready'
+      ? '준비됨'
+      : status === 'needs_login'
+        ? '로그인 필요'
+        : '미확인';
   }
 
   /**
@@ -2664,16 +2997,14 @@ export function createUsageMeter(mount_element, options = {}) {
         </h2>
         <div class="usage-meter__section-ops">
           ${canDo(snapshot, 'save') ||
-          snapshot.capabilities?.isolated_login === true
+          snapshot.capabilities?.isolated_login === true ||
+          snapshot.capabilities?.provision === true
             ? html`<button
                 type="button"
                 class="op-btn usage-meter__add"
                 ?disabled=${login_panels.has(provider.key)}
                 @click=${() => {
-                  if (
-                    provider.key === 'agy' &&
-                    snapshot.capabilities?.isolated_login === true
-                  ) {
+                  if (provider.key === 'agy') {
                     agy_email_open = true;
                     renderProviders();
                   } else {

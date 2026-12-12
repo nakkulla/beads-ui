@@ -2866,7 +2866,7 @@ describe('agy login window', () => {
     capabilities: { save: true, switch: true, remove: true, restore: false }
   };
 
-  test('opens the stored active slot through its isolated login', async () => {
+  test('treats a saved slot named active as a managed slot', async () => {
     const h = agyHarness({ isolated: true });
     const listed = await h.agy.list();
     if (!listed.ok) {
@@ -2878,7 +2878,7 @@ describe('agy login window', () => {
       slots: [{ ...listed.slots[0], name: 'active' }]
     });
 
-    await h.manager.start({
+    const started = await h.manager.start({
       provider: 'agy',
       mode: 'relogin',
       number: 1,
@@ -2888,16 +2888,17 @@ describe('agy login window', () => {
     await drain();
 
     expect(h.agy.begin).not.toHaveBeenCalled();
-    expect(
-      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
-    ).toEqual([
+    expect(h.runCommand).toHaveBeenCalledWith(
       '/fake/agy-auth',
-      'login',
-      'active',
-      '--account',
-      'agyuser@gmail.test',
-      '--json'
-    ]);
+      ['provision-capabilities', '--json'],
+      expect.anything()
+    );
+    expect(started.ok && h.manager.status(started.login_id)).toMatchObject({
+      state: 'failed',
+      error: 'provision_unsupported',
+      preparation: { slot: 'active' }
+    });
+    expect(h.tmux.calls).toEqual([]);
   });
 
   test('reserves a machine login for the synthetic active row under isolation', async () => {
@@ -2993,49 +2994,38 @@ describe('agy login window', () => {
     expect(h.agy.end).toHaveBeenCalledOnce();
   });
 
-  test('opens an isolated relogin during a machine agy run', async () => {
+  test('rejects a relogin for a row whose email changed', async () => {
     const h = agyHarness({ isolated: true, busy: true });
 
-    await h.manager.start({
+    const started = await h.manager.start({
       provider: 'agy',
       mode: 'relogin',
       number: 1,
-      key: 'main'
+      key: 'main',
+      email: 'previous@example.test'
     });
     await drain();
 
-    expect(
-      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
-    ).toEqual([
-      '/fake/agy-auth',
-      'login',
-      'main',
-      '--account',
-      'agyuser@gmail.test',
-      '--json'
-    ]);
+    expect(started).toEqual({ ok: false, error: 'account_not_found' });
+    expect(h.tmux.calls).toEqual([]);
   });
 
-  test('names the first isolated slot from the submitted email', async () => {
+  test('fails closed for a managed add when the capability is missing', async () => {
     const h = agyHarness({ isolated: true, slots: [] });
 
-    await h.manager.start({
+    const started = await h.manager.start({
       provider: 'agy',
       mode: 'add',
       email: 'Spare@example.test'
     });
     await drain();
 
-    expect(
-      h.tmux.calls.find((args) => args[0] === 'respawn-pane')?.slice(-6)
-    ).toEqual([
-      '/fake/agy-auth',
-      'login',
-      'spare',
-      '--account',
-      'spare@example.test',
-      '--json'
-    ]);
+    expect(started.ok && h.manager.status(started.login_id)).toMatchObject({
+      state: 'failed',
+      error: 'provision_unsupported',
+      preparation: { slot: 'spare', email: 'spare@example.test' }
+    });
+    expect(h.tmux.calls).toEqual([]);
   });
 
   test('starts the active agy relogin when the slot list is unavailable', async () => {
@@ -3438,45 +3428,6 @@ describe('agy login URL and code', () => {
 });
 
 describe('agy login result', () => {
-  test('keeps an isolated agy login alive past the header deadline after /exit', async () => {
-    const h = agyHarness({ isolated: true });
-    const login_id = await startAgyToUrl(h, {
-      mode: 'relogin',
-      number: 1,
-      key: 'main'
-    });
-
-    await completeAgyLogin(h, login_id, AGY_SIGNED_IN_SCREEN);
-
-    expect(h.tmux.calls).toContainEqual([
-      'send-keys',
-      '-t',
-      '%1',
-      '-l',
-      '--',
-      '/exit'
-    ]);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    expect(h.manager.status(login_id)).toMatchObject({ state: 'verifying' });
-
-    h.agy.list.mockResolvedValueOnce(
-      parseAgyAuthList(
-        JSON.stringify({
-          ok: true,
-          slots: [
-            { name: 'main', account: 'agyuser@gmail.test', isolated: true }
-          ]
-        })
-      )
-    );
-    h.tmux.state.dead = true;
-    await vi.advanceTimersByTimeAsync(POLL_MS);
-
-    expect(h.manager.status(login_id)).toMatchObject({ state: 'done' });
-  });
-
   test('ends the window agy, saves the slot, then invalidates and re-reads usage', async () => {
     const h = agyHarness();
     const login_id = await startAgyToUrl(h);

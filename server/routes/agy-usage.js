@@ -39,7 +39,7 @@ import { hubPane } from '../worker/tmux-launcher.js';
 /**
  * @typedef {import('../worker/agy-model-list.js').AgyUsageWindow} AgyUsageWindow
  * @typedef {import('../worker/agy-model-list.js').AgyQuota} AgyQuota
- * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean }} AgyCapabilities
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AgyCapabilities
  * @typedef {{ name: string, account: string|null, active: boolean, saved_at: string|null, usage: unknown[]|null, usage_at: string|null, isolated?: boolean }} AgyAuthSlot
  * @typedef {{ slot: string, account: string, owner: string, created_at: string }} AgyAuthCheckpoint
  * @typedef {{ ok: true, capabilities: AgyCapabilities, active: string|null, slots: AgyAuthSlot[] }} AgyAuthSlots
@@ -221,7 +221,8 @@ export function parseAgyAuthList(text) {
       save: raw_capabilities.save === true,
       switch: raw_capabilities.switch === true,
       remove: raw_capabilities.remove === true,
-      restore: raw_capabilities.restore === true
+      restore: raw_capabilities.restore === true,
+      ...(raw_capabilities.provision === true ? { provision: true } : {})
     },
     active: stringOrNull(root.active),
     slots,

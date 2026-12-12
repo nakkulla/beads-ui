@@ -550,6 +550,19 @@ describe('agy-auth list parsing', () => {
     });
   });
 
+  test.each([true, 'true', undefined])(
+    'advertises account preparation only when the tool reports boolean true (%s)',
+    (provision) => {
+      const parsed = parseAgyAuthList(
+        JSON.stringify(authList({ capabilities: { save: true, provision } }))
+      );
+
+      expect(parsed.ok && parsed.capabilities.provision).toBe(
+        provision === true ? true : undefined
+      );
+    }
+  );
+
   test('reads the four checkpoint fields', () => {
     const checkpoint = {
       slot: 'main',

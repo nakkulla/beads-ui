@@ -33,10 +33,10 @@ import { agyEmail } from '../worker/agy-model-list.js';
 import { probeProviderAfterLogin } from '../worker/attach.js';
 import { stateRootDir } from '../worker/state-paths.js';
 import { acquireSwitchLock, releaseSwitchLock } from './account-switch.js';
+import { createAgyProvision } from './agy-provision.js';
 import {
   DEFAULT_AGY_CHANGE_DEPS,
   agyAccountIsolation,
-  invalidateCache as invalidateAgyUsageCache,
   listAgyAccounts,
   rereadAgyUsage
 } from './agy-usage.js';
@@ -121,8 +121,6 @@ import {
  * @property {boolean} agy_held - This agy login holds the credential-change
  * flag; the end that releases it clears this first, so it is released once.
  * @property {{ owner: string, slot: string, email: string } | null} agy_relogin
- * @property {{ slot: string, email: string } | null} agy_isolated
- * @property {boolean} agy_exit_sent
  * @property {number} trust_enters - Enter presses sent to the agy workspace
  * trust screen.
  * @property {number} method_ups - Up presses sent to the agy login method menu.
@@ -176,6 +174,7 @@ import {
  * @property {(provider: CswapProvider) => boolean} [acquireLock]
  * @property {(provider: CswapProvider) => void} [releaseLock]
  * @property {AgyLoginDeps} [agy]
+ * @property {string} [provision_state_dir]
  * @property {(provider: LoginProvider, account?: string) => void} [onLoginDone]
  * @property {(ms: number) => Promise<void>} [sleep]
  * @property {() => string} [randomId]
@@ -528,7 +527,7 @@ export function agySlotNameFor(email, slots) {
   if (own) {
     return own.name;
   }
-  const taken = new Set(slots.map((slot) => slot.name));
+  const taken = new Set(slots.map((slot) => slot.name.toLowerCase()));
   const base = agySlotNameOf(email);
   let name = base;
   for (let n = 2; taken.has(name); n += 1) {
@@ -861,7 +860,7 @@ function defaultProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return /** @type {NodeJS.ErrnoException} */ (error).code === 'EPERM';
+    return /** @type {NodeJS.ErrnoException} */ (error).code !== 'ESRCH';
   }
 }
 
@@ -882,19 +881,17 @@ function defaultSleep(ms) {
  *
  * @param {string} agy_auth_path
  * @param {NodeJS.ProcessEnv} env
- * @param {{ slot: string, email: string }|null} [isolated]
  * @returns {string[]}
  */
-export function agyLoginArgv(agy_auth_path, env, isolated = null) {
+export function agyLoginArgv(agy_auth_path, env) {
   const path_env = nonEmptyString(env.PATH);
   return [
     '/usr/bin/env',
     'LANG=en_US.UTF-8',
     ...(path_env ? [`PATH=${path_env}`] : []),
     agy_auth_path,
-    ...(isolated
-      ? ['login', isolated.slot, '--account', isolated.email, '--json']
-      : ['exec-locked', '--'])
+    'exec-locked',
+    '--'
   ];
 }
 
@@ -1022,6 +1019,20 @@ export function createAccountLoginManager(options = {}) {
   const tmux_session = loginTmuxSessionName(owner_pid);
   const log = options.log || default_log;
   const onLoginDone = options.onLoginDone || probeProviderAfterLogin;
+  const provision = createAgyProvision({
+    dir:
+      options.provision_state_dir ??
+      path.join(stateRootDir(), 'account-login', 'agy-provision'),
+    server_pid: owner_pid,
+    processAlive,
+    run,
+    resolveBin,
+    env,
+    agy,
+    reserveShared: () => enterAgyChange('relogin'),
+    timeout_ms: LOGIN_TIMEOUT_MS,
+    retain_ms: LOGIN_RETAIN_MS
+  });
 
   /** @type {Map<string, LoginSession>} */
   const sessions = new Map();
@@ -1994,12 +2005,7 @@ export function createAccountLoginManager(options = {}) {
       await closeWindow(session);
       return;
     }
-    if (
-      !(await startInWindow(
-        session,
-        agyLoginArgv(agy_auth, env, session.agy_isolated)
-      ))
-    ) {
+    if (!(await startInWindow(session, agyLoginArgv(agy_auth, env)))) {
       await stop(session, { state: 'failed', error: 'tmux_failed' });
       return;
     }
@@ -2174,16 +2180,6 @@ export function createAccountLoginManager(options = {}) {
     const signed_in = agySignedInOf(screen);
     if (session.code_sent) {
       if (signed_in) {
-        if (session.agy_isolated) {
-          if (!session.agy_exit_sent) {
-            session.agy_exit_sent = true;
-            clearDeadline(session);
-            const pane_id = /** @type {string} */ (session.pane_id);
-            await runTmux(['send-keys', '-t', pane_id, '-l', '--', '/exit']);
-            await runTmux(['send-keys', '-t', pane_id, 'Enter']);
-          }
-          return false;
-        }
         await settleAgyLogin(session, signed_in.email);
         return true;
       }
@@ -2199,7 +2195,6 @@ export function createAccountLoginManager(options = {}) {
       if (!session.logout_sent) {
         if (
           session.mode === 'add' &&
-          !session.agy_isolated &&
           !(await mayLogOutForAdd(session, signed_in.email))
         ) {
           return !stillRunning(session);
@@ -2325,7 +2320,7 @@ export function createAccountLoginManager(options = {}) {
       return;
     }
     const header = session.code_sent ? agySignedInOf(screen) : null;
-    if (header && !session.agy_isolated) {
+    if (header) {
       await settleAgyLogin(session, header.email);
       return;
     }
@@ -2339,46 +2334,6 @@ export function createAccountLoginManager(options = {}) {
     const busy =
       AGY_BUSY_RE.test(stripAnsi(screen)) ||
       (exit.code === 0 && Number(exit.stdout.trim()) === AGY_BUSY_STATUS);
-    if (session.agy_isolated) {
-      const target = session.agy_isolated;
-      const list = await agy
-        .list()
-        .catch(() => /** @type {const} */ ({ ok: false }));
-      const ready =
-        exit.code === 0 &&
-        exit.stdout.trim() === '0' &&
-        list.ok &&
-        list.slots.some(
-          (slot) =>
-            slot.name === target.slot &&
-            slot.account?.toLowerCase() === target.email &&
-            slot.isolated === true
-        );
-      const error = stripAnsi(screen).match(/"error"\s*:\s*"([a-z_]+)"/)?.[1];
-      invalidateAgyUsageCache();
-      await stop(
-        session,
-        ready
-          ? {
-              state: 'done',
-              result: {
-                outcome: session.mode === 'add' ? 'added' : 'updated',
-                key: target.slot,
-                email: target.email,
-                number: session.number
-              },
-              logged_in_email: target.email
-            }
-          : {
-              state: 'failed',
-              error:
-                busy || error === 'busy'
-                  ? 'busy'
-                  : (error ?? 'login_incomplete')
-            }
-      );
-      return;
-    }
     await stop(session, {
       state: 'failed',
       error: busy ? 'busy' : 'login_incomplete'
@@ -2490,26 +2445,24 @@ export function createAccountLoginManager(options = {}) {
    * @param {LoginSession} session
    * @param {string|null} expected_key
    * @param {boolean} active_row
-   * @param {boolean} isolated
-   * @param {AgyAuthListWithCheckpoint} [initial_list]
+   * @param {boolean} synthetic_only
    * @returns {Promise<LoginEnd|null>}
    */
   async function prepareAgyRelogin(
     session,
     expected_key,
     active_row,
-    isolated,
-    initial_list
+    synthetic_only
   ) {
-    const list = initial_list ?? (await readAgyReloginList());
+    const list = await readAgyReloginList();
     if (!list.ok) {
       // A saved slot may also be named `active`; only the active row can fall back.
-      return active_row && !isolated
+      return active_row && !synthetic_only
         ? null
         : { state: 'failed', error: 'account_list_unavailable' };
     }
     const number = /** @type {number} */ (session.number);
-    if (isolated && session.agy_held) {
+    if (synthetic_only) {
       return isSyntheticAgyRow(list, number)
         ? null
         : { state: 'failed', error: 'account_not_found' };
@@ -2518,7 +2471,6 @@ export function createAccountLoginManager(options = {}) {
     if (!target) {
       // Usage appends a synthetic active row when there is no saved active slot.
       if (
-        !isolated &&
         isSyntheticAgyRow(list, number) &&
         (expected_key === null || expected_key === 'active')
       ) {
@@ -2528,14 +2480,6 @@ export function createAccountLoginManager(options = {}) {
     }
     if (expected_key !== null && expected_key !== target.name) {
       return { state: 'failed', error: 'account_not_found' };
-    }
-    if (isolated) {
-      const email = agyEmail(target.account);
-      if (email === null) {
-        return { state: 'failed', error: 'account_not_found' };
-      }
-      session.agy_isolated = { slot: target.name, email };
-      return null;
     }
     if (target.active || target.name === list.active) {
       return null;
@@ -2769,8 +2713,6 @@ export function createAccountLoginManager(options = {}) {
       pane_id: null,
       agy_held: false,
       agy_relogin: null,
-      agy_isolated: null,
-      agy_exit_sent: false,
       trust_enters: 0,
       method_ups: 0,
       method_entered: false,
@@ -2811,6 +2753,9 @@ export function createAccountLoginManager(options = {}) {
     }
     /** @type {LoginProvider} */
     const provider = body.provider;
+    if (provider === 'agy' && typeof body.login_id === 'string') {
+      return provision.resume(body.login_id, body.action, body.revision);
+    }
     if (body.mode !== 'relogin' && body.mode !== 'add') {
       return { ok: false, error: 'invalid_mode' };
     }
@@ -2843,28 +2788,64 @@ export function createAccountLoginManager(options = {}) {
     if (startup_cleanup) {
       await startup_cleanup.catch(() => {});
     }
+    const managed =
+      provider === 'agy' &&
+      (body.prepare === true ||
+        (mode === 'add' && body.email !== undefined) ||
+        (await agy.isolation?.().catch(() => false)) === true);
+    const email = agyEmail(
+      typeof body.email === 'string' ? body.email.trim() : body.email
+    );
+    if (managed && mode === 'add') {
+      if (email === null) {
+        return { ok: false, error: 'invalid_email' };
+      }
+      const slots = await agy.slots().catch(() => null);
+      if (slots === null) {
+        return { ok: false, error: 'account_list_unavailable' };
+      }
+      return provision.start({
+        mode,
+        number,
+        slot: agySlotNameFor(email, slots),
+        email
+      });
+    }
+    if (managed && number !== null) {
+      const listed = await readAgyReloginList();
+      if (!listed.ok) {
+        return { ok: false, error: 'account_list_unavailable' };
+      }
+      if (
+        !(
+          body.key === 'active' &&
+          body.active === true &&
+          isSyntheticAgyRow(listed, number)
+        )
+      ) {
+        const slot = listed.slots[number - 1];
+        const target_email = agyEmail(slot?.account);
+        if (
+          !slot ||
+          body.key !== slot.name ||
+          !target_email ||
+          (body.email !== undefined && target_email !== email)
+        ) {
+          return { ok: false, error: 'account_not_found' };
+        }
+        return provision.start({
+          mode,
+          number,
+          slot: slot.name,
+          email: target_email
+        });
+      }
+    }
     const running = in_progress.get(provider);
     if (running) {
       return { ok: false, error: 'login_in_flight', login_id: running.id };
     }
-    const isolated = provider === 'agy' && (await agy.isolation?.()) === true;
-    const email = agyEmail(body.email);
-    if (isolated && mode === 'add' && email === null) {
-      return { ok: false, error: 'invalid_email' };
-    }
-    let machine_login = provider === 'agy' && !isolated;
-    /** @type {AgyAuthListWithCheckpoint|undefined} */
-    let initial_list;
-    if (isolated && number !== null) {
-      initial_list = await readAgyReloginList();
-      if (!initial_list.ok) {
-        return { ok: false, error: 'account_list_unavailable' };
-      }
-      machine_login =
-        body.key === 'active' &&
-        body.active === true &&
-        isSyntheticAgyRow(initial_list, number);
-    }
+    const machine_login = provider === 'agy';
     if (machine_login) {
       // The credential-change flag is the agy reservation: a second start
       // answers busy, and nothing opens before it is held.
@@ -2891,8 +2872,7 @@ export function createAccountLoginManager(options = {}) {
         session,
         nonEmptyString(body.key),
         body.active === true,
-        isolated,
-        machine_login ? undefined : initial_list
+        managed || body.machine === true
       );
       session.finishing = false;
       if (failure) {
@@ -2903,14 +2883,6 @@ export function createAccountLoginManager(options = {}) {
           ...(failure.message ? { message: failure.message } : {})
         };
       }
-    }
-    if (isolated && mode === 'add' && email !== null) {
-      const slots = await agy.slots().catch(() => null);
-      if (slots === null) {
-        discard(session);
-        return { ok: false, error: 'account_list_unavailable' };
-      }
-      session.agy_isolated = { slot: agySlotNameFor(email, slots), email };
     }
     if (mode === 'relogin' && provider !== 'agy') {
       /** @type {AccountListRead} */
@@ -2954,6 +2926,10 @@ export function createAccountLoginManager(options = {}) {
    * @param {string} login_id
    */
   function status(login_id) {
+    const preparation = provision.status(login_id);
+    if (preparation) {
+      return preparation;
+    }
     const session = sessions.get(login_id);
     if (!session) {
       return null;
@@ -2986,9 +2962,14 @@ export function createAccountLoginManager(options = {}) {
    *
    * @param {string} login_id
    * @param {unknown} raw_code
+   * @param {unknown} [authorization_id]
    * @returns {Promise<{ ok: true, state: LoginState } | { ok: false, error: string }>}
    */
-  async function submitCode(login_id, raw_code) {
+  async function submitCode(login_id, raw_code, authorization_id) {
+    const prepared = provision.submitCode(login_id, raw_code, authorization_id);
+    if (prepared) {
+      return prepared;
+    }
     const session = sessions.get(login_id);
     if (!session) {
       return { ok: false, error: 'login_not_found' };
@@ -3073,6 +3054,10 @@ export function createAccountLoginManager(options = {}) {
    * @returns {Promise<{ ok: true, state: LoginState, error: string|null, phase?: 'session', result?: LoginResult|null, message?: string|null } | { ok: false, error: string, state?: LoginState }>}
    */
   async function cancel(login_id) {
+    const prepared = await provision.cancel(login_id);
+    if (prepared) {
+      return prepared;
+    }
     const session = sessions.get(login_id);
     if (!session) {
       return { ok: false, error: 'login_not_found' };
@@ -3234,6 +3219,9 @@ export function createAccountLoginManager(options = {}) {
         log('startup agy recovery could not finish');
       }
     }
+    if (!options.files || options.provision_state_dir) {
+      await provision.recoverStale();
+    }
     /** @type {Array<{ login_id: string, owner: number|null, pid: number|null }>} */
     let records = [];
     try {
@@ -3347,6 +3335,7 @@ const ERROR_STATUS = {
   invalid_number: 400,
   invalid_steps: 400,
   invalid_code: 400,
+  invalid_email: 400,
   code_not_supported: 400,
   login_not_found: 404,
   account_not_found: 404,
@@ -3358,6 +3347,7 @@ const ERROR_STATUS = {
   restore_pending: 409,
   code_already_sent: 409,
   not_awaiting_code: 409,
+  stale_authorization: 409,
   login_finishing: 409,
   code_send_failed: 502,
   account_list_unavailable: 503
@@ -3405,7 +3395,11 @@ export function createAccountLoginHandlers(getManager) {
       const body = isRecord(req.body) ? req.body : {};
       respond(
         res,
-        await getManager().submitCode(String(req.params.id), body.code)
+        await getManager().submitCode(
+          String(req.params.id),
+          body.code,
+          body.authorization_id
+        )
       );
     },
     /**
