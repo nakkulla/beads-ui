@@ -21,6 +21,7 @@ import { activeSwitchSettingsOf } from '../limit-policy-settings.js';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
 import {
   agyActivityBusy,
+  agyRunLive,
   listAgyAccounts,
   peekAgySlots,
   queryAgySlot,
@@ -876,13 +877,14 @@ export function rememberAgyBalanceModel(model) {
 
 /** @param {string|null} [default_model] */
 export async function checkAgyActiveAccount(default_model = null) {
-  const busy = () => registeredBalanceOccupancy('agy').busy;
-  if (agyCredentialChangeActive() || busy() || (await agyActivityBusy())) {
+  if (agyCredentialChangeActive() || (await agyActivityBusy())) {
     return;
   }
+  // Credential changes recheck live agy use and take the CLI's machine lock.
+  // A general queue record can outlive the process that held that login.
   const outcome = await agyActiveAccount.tick(
     last_balance_model,
-    busy,
+    agyRunLive,
     default_model
   );
   if (outcome === 'none' && balanceEnabled(activeSwitchSettingsOf('agy'))) {
