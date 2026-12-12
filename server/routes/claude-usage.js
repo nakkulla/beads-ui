@@ -599,11 +599,14 @@ export function createClaudeUsageHandler(options = {}) {
   const now = options.now || (() => Date.now());
 
   /**
-   * @param {Request} _req
+   * @param {Request} req
    * @param {Response} res
    */
-  async function handler(_req, res) {
-    const payload = await getClaudeUsage(runCswap, now);
+  async function handler(req, res) {
+    const payload =
+      req.query?.fresh === '1'
+        ? await loadClaudeUsage(runCswap)
+        : await getClaudeUsage(runCswap, now);
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
     res

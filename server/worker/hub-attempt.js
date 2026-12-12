@@ -62,6 +62,60 @@ export function readHubRecord(dir, file, attempt_id) {
 }
 
 /**
+ * @param {string} dir
+ * @param {string} file
+ */
+export function hubRecordAbsent(dir, file) {
+  try {
+    fs.lstatSync(path.join(dir, file));
+    return false;
+  } catch (error) {
+    return /** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT';
+  }
+}
+
+/**
+ * @typedef {{ account: string, session_id: string, start: 'new'|'resume' }} ClaudeStartupDiagnostic
+ */
+
+/**
+ * Only consume the diagnostic of the bootstrap and session that exited.
+ *
+ * @param {string} dir
+ * @param {any} attempt
+ * @returns {ClaudeStartupDiagnostic|null}
+ */
+export function claudeStartupDiagnostic(dir, attempt) {
+  const { attempt_id } = attempt;
+  const owner = readHubRecord(dir, 'owner.json', attempt_id);
+  const exit = readHubRecord(dir, 'exit.json', attempt_id);
+  const diagnostic = exit?.startup_diagnostic;
+  return attempt.runner === 'claude' &&
+    attempt.transport === 'hub' &&
+    owner?.bead_id === attempt.bead_id &&
+    owner.mux === 'herdr' &&
+    Number.isFinite(owner.bootstrap_started_at) &&
+    (!attempt.interactive?.pane_id ||
+      attempt.interactive.pane_id === owner.pane_id) &&
+    matchesHubBootstrap(exit, owner) &&
+    exit.code === 1 &&
+    !exit.verdict?.blocked &&
+    !attempt.withdrawn &&
+    !attempt.hub_close_intent &&
+    hubRecordAbsent(dir, 'stop.json') &&
+    hubRecordAbsent(dir, 'initialized.json') &&
+    typeof diagnostic?.account === 'string' &&
+    diagnostic.account.length > 0 &&
+    diagnostic.account === attempt.claude_account &&
+    typeof diagnostic.session_id === 'string' &&
+    diagnostic.session_id.length > 0 &&
+    diagnostic.session_id === attempt.session_id &&
+    (diagnostic.start === 'new' || diagnostic.start === 'resume')
+    ? diagnostic
+    : null;
+}
+
+/**
  * A second open can observe the original reservation but cannot replace its
  * command or its account environment.
  *

@@ -23,12 +23,20 @@ const CSWAP_CREDENTIAL_RE =
 
 // cswap emits this diagnostic from setup_session before exec'ing Claude.
 const CSWAP_PRELAUNCH_LOGIN_RE =
-  /^Error: Account-\d+ \([^)]+\)'s session login (?:is not valid|has not finished) — run `cswap session login \d+`(?: or `cswap session logout \d+`)?\.$/;
+  /^Error: Account-([1-9]\d*) \(([^()\s]+)\)'s session login (is not valid|has not finished) — run `cswap session login \1`( or `cswap session logout \1`)?\.$/;
+
+/** @param {string} line */
+export function claudePrelaunchLoginAccount(line) {
+  const match = CSWAP_PRELAUNCH_LOGIN_RE.exec(line);
+  return match && (match[3] === 'has not finished') === Boolean(match[4])
+    ? match[2]
+    : null;
+}
 
 /** @param {string|null} stderr_tail */
 export function hasClaudePrelaunchLoginFailure(stderr_tail) {
-  return sourceLines(stderr_tail).some((line) =>
-    CSWAP_PRELAUNCH_LOGIN_RE.test(line)
+  return sourceLines(stderr_tail).some(
+    (line) => claudePrelaunchLoginAccount(line) !== null
   );
 }
 

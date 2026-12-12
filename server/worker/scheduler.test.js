@@ -109,6 +109,7 @@ import {
 import * as sessionLane from './session-lane.js';
 import { createSessionLog, stderrPathOf } from './session-log.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
+import { resolveSessionFile } from './session-ref.js';
 import * as specAuthoring from './spec-authoring.js';
 import {
   attemptPromptPath,
@@ -17888,6 +17889,246 @@ describe('scheduler provider hold and recovery', () => {
 
   const cswap_login_error =
     "Error: Account-4 (held@example.com)'s session login is not valid — run `cswap session login 4`.";
+
+  /** @param {'new'|'resume'|'initialized'|'unknown'|'wrong-owner'} mode */
+  async function hubCredentialFixture(mode) {
+    const account = 'held@example.com';
+    const session_id = 'allocated-by-hub';
+    const queue_file = path.join(tmp_state, 'startup-queue.json');
+    const projects = path.join(tmp_state, '.claude', 'projects');
+    const catalog_row = {
+      key: account,
+      email: account,
+      status: 'ok',
+      windows: []
+    };
+    const accountCatalog = {
+      ...accountDeps().accountCatalog,
+      readClaude: async () => ({ ok: true, account: catalog_row }),
+      listClaude: async () => ({
+        ok: true,
+        accounts: [catalog_row],
+        active_key: account
+      })
+    };
+    const config = {
+      B1: { claude_account: account, model: 'opus', effort: 'high' }
+    };
+    const options = {
+      config,
+      homeDir: tmp_state,
+      resolveSessionFile,
+      accountCatalog,
+      interactiveLauncher: {
+        listPanesExtended: async () => ({ ok: true, rows: [] }),
+        paneAlive: async () => 'dead'
+      },
+      sessionLog: { attach: vi.fn(), read: () => [] }
+    };
+    const openStore = () => makeQueueStore({ filePathFor: () => queue_file });
+    const original = setup({ ...options, store: openStore() });
+    seedQueue(original.store, ['B1']);
+    await original.scheduler.tick(WS);
+    const [attempt_id] = Object.keys(original.store.snapshot(WS).attempts);
+    const log_path = path.join(tmp_state, `${attempt_id}.jsonl`);
+    const owner = {
+      attempt_id,
+      bead_id: 'B1',
+      mux: 'herdr',
+      pane_id: 'w1:p1',
+      bootstrap_pid: 3412,
+      bootstrap_started_at: 500,
+      pane_group: null
+    };
+    original.store.updateAttempt(WS, {
+      attempt_id,
+      patch: {
+        session_id,
+        log_path,
+        transport: 'hub',
+        hub_phase: 'live',
+        interactive: /** @type {any} */ ({
+          pane_id: owner.pane_id,
+          mux: 'herdr'
+        })
+      }
+    });
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(stderrPathOf(log_path), cswap_login_error + '\n', {
+      mode: 0o600
+    });
+    const diagnostic = {
+      account,
+      session_id,
+      start: mode === 'resume' ? 'resume' : 'new'
+    };
+    writeHubRecord(dir, 'owner.json', owner);
+    writeHubRecord(dir, 'runner.json', { ...owner, startup_capture: true });
+    writeHubRecord(dir, 'exit.json', {
+      ...owner,
+      ...(mode === 'wrong-owner'
+        ? { bootstrap_pid: owner.bootstrap_pid + 1 }
+        : {}),
+      at: 750,
+      code: 1,
+      startup_diagnostic: diagnostic
+    });
+    writeHubRecord(dir, 'released.json', owner);
+    const env = setup({ ...options, store: openStore() });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    config.B1.claude_account = 'other@example.com';
+    config.B1.model = 'sonnet';
+    if (mode === 'resume') {
+      fs.mkdirSync(path.join(projects, 'repo'), { recursive: true });
+      fs.writeFileSync(
+        path.join(projects, 'repo', `${session_id}.jsonl`),
+        '{"type":"user"}\n'
+      );
+    }
+    if (mode === 'unknown') {
+      fs.mkdirSync(path.dirname(projects), { recursive: true });
+      fs.writeFileSync(projects, 'unreadable projects directory');
+    }
+    if (mode === 'initialized') {
+      writeHubRecord(dir, 'initialized.json', { ...owner, session_id });
+    }
+    return {
+      env,
+      restart: () => setup({ ...options, store: openStore() }),
+      attempt_id,
+      account,
+      session_id,
+      diagnostic,
+      accountCatalog
+    };
+  }
+
+  test('holds only the verified hub login at exit and keeps one member across restart', async () => {
+    const { env, restart, attempt_id, account, diagnostic } =
+      await hubCredentialFixture('new');
+
+    expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+      status: 'paused',
+      cause: 'provider_outage:credential',
+      cause_detail: { claude_startup: diagnostic }
+    });
+    const after = restart();
+    await after.scheduler.reconcileInteractiveSessions(WS);
+    const queue = after.store.snapshot(WS);
+    expect(queue.provider_hold.claude?.targets).toMatchObject([
+      { account, detail: 'credential', attempt_ids: [attempt_id] }
+    ]);
+    expect(queue.lineages).toEqual([]);
+    expect(queue.auto_resume_pending).toEqual([]);
+    expect(after.runner.spawnOrder).toEqual([]);
+  });
+
+  test('releases a hub startup hold on a successful probe and starts fresh once with recorded settings', async () => {
+    const { restart, attempt_id, account, accountCatalog } =
+      await hubCredentialFixture('new');
+    const env = restart();
+    let recovered = false;
+    const probe_failure = 'Failed to authenticate: OAuth session expired';
+    const health = createProviderHealth({
+      store: env.store,
+      accountCatalog,
+      spawnImpl: (...args) =>
+        makeFixtureSpawn({
+          lines: [
+            JSON.stringify({
+              type: 'result',
+              is_error: !recovered,
+              result: recovered ? 'ok' : probe_failure
+            })
+          ],
+          exit: recovered ? 0 : 1
+        })(...args),
+      acquireClaudeLaunch: async () => () => {},
+      resolveCswapPath: () => '/bin/cswap',
+      catalog: /** @type {any} */ ({
+        runners: {
+          claude: {
+            command: 'claude',
+            efforts: [],
+            models: { opus: { id: 'claude-opus-4-8' } }
+          }
+        }
+      }),
+      setTimeoutImpl: () => ({}),
+      clearTimeoutImpl: () => {},
+      onPending: env.scheduler.consumeProviderAutoResume
+    });
+    try {
+      health.sync(WS);
+      health.probeNow('claude', account);
+      await vi.waitFor(() =>
+        expect(
+          env.store.snapshot(WS).provider_hold.claude?.targets[0]?.last_error
+        ).toBe(probe_failure)
+      );
+      expect(env.runner.spawnOrder).toEqual([]);
+      // A loaded queue requires the operator to enable automatic starts again.
+      env.store.setAutoAdvance(WS, true);
+      recovered = true;
+
+      health.probeNow('claude', account);
+      await vi.waitFor(() => expect(env.runner.spawnOrder).toEqual(['B1']));
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(env.runner.spawnOrder).toEqual(['B1']);
+      expect(env.runner.settingsFor('B1')).toMatchObject({
+        claude_account: account,
+        model: 'opus',
+        effort: 'high'
+      });
+      expect(env.runner.settingsFor('B1').resume_session_id ?? null).toBeNull();
+      const queue = env.store.snapshot(WS);
+      expect(queue.lineages).toEqual([]);
+      expect(queue.auto_resume_pending).toEqual([]);
+      expect(
+        Object.values(queue.attempts).filter(
+          (child) => child.resumed_from === attempt_id
+        )
+      ).toMatchObject([
+        { continuation_mode: 'fresh', auto_resume_kind: 'provider_outage' }
+      ]);
+    } finally {
+      health.stop(WS);
+    }
+  });
+
+  test.each(['resume', 'initialized', 'unknown'])(
+    'preserves recovery mode for a hub startup with %s history',
+    async (mode) => {
+      const { env, account, session_id } = await hubCredentialFixture(
+        /** @type {'resume'|'initialized'|'unknown'} */ (mode)
+      );
+      env.store.setAutoAdvance(WS, true);
+      recoverTarget(env.store, WS, {
+        runner: 'claude',
+        kind: 'outage',
+        model: 'opus',
+        account
+      });
+
+      const outcome = await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(outcome.refusals).toEqual(
+        mode === 'resume' ? [] : ['B1:prior_session_unavailable']
+      );
+      expect(env.runner.settingsFor('B1')?.resume_session_id).toBe(
+        mode === 'resume' ? session_id : undefined
+      );
+      expect(env.runner.spawnOrder).toEqual(mode === 'resume' ? ['B1'] : []);
+    }
+  );
+
+  test('does not hold a startup receipt from a different bootstrap', async () => {
+    const { env } = await hubCredentialFixture('wrong-owner');
+
+    expect(env.store.snapshot(WS).provider_hold.claude).toBeUndefined();
+  });
 
   test('restarts a confirmed pre-launch credential failure once with recorded settings', async () => {
     const { env, attempt_id } =

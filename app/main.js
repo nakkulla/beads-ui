@@ -311,6 +311,12 @@ export function bootstrap(root_element) {
   const detail_mount = document.getElementById('detail-panel');
 
   const usage_meter = usage_mount ? createUsageMeter(usage_mount) : null;
+  root_element.addEventListener('claude-relogin-guide', (event) => {
+    const account_key = /** @type {CustomEvent<unknown>} */ (event).detail;
+    if (typeof account_key === 'string') {
+      void usage_meter?.focusClaudeRelogin(account_key);
+    }
+  });
 
   if (
     worker_root &&

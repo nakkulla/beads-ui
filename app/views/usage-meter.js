@@ -926,6 +926,8 @@ export function createUsageMeter(mount_element, options = {}) {
   // group is its own toggle, so the card shows only that provider's accounts.
   /** @type {string | null} */
   let open_provider = null;
+  /** @type {string|null} */
+  let claude_relogin_target = null;
   // provider key -> the account number currently switching. Keyed per provider
   // because the server allows one concurrent switch per provider, not one
   // globally, so a Codex switch must not be swallowed while Claude switches.
@@ -1044,6 +1046,7 @@ export function createUsageMeter(mount_element, options = {}) {
       document.addEventListener('keydown', onDocKeydown);
       window.addEventListener('resize', onWindowResize);
     }
+    claude_relogin_target = null;
     open_provider = provider_key;
   }
 
@@ -1061,6 +1064,7 @@ export function createUsageMeter(mount_element, options = {}) {
       endManage(provider_key);
     }
     open_provider = null;
+    claude_relogin_target = null;
     document.removeEventListener('mousedown', onDocMousedown);
     document.removeEventListener('keydown', onDocKeydown);
     window.removeEventListener('resize', onWindowResize);
@@ -2475,13 +2479,19 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {ClaudeReloginSteps} [steps]
    */
   function reloginButtonTemplate(provider, account, steps) {
+    const guided =
+      provider.key === 'claude' &&
+      steps === 'session' &&
+      account.key === claude_relogin_target;
     return html`<button
       type="button"
       class="op-btn op-btn--primary usage-meter__relogin"
+      ?data-claude-relogin-target=${guided}
       ?disabled=${login_panels.has(provider.key)}
       @click=${() =>
         void startLogin(provider, 'relogin', account.number, {
           ...(steps === undefined ? {} : { steps }),
+          ...(guided ? { key: account.key } : {}),
           ...(provider.key === 'agy'
             ? {
                 key: account.key,
@@ -3170,11 +3180,56 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
+   * Open the existing session-login control only after resolving the card's
+   * stable account key on a newly read list.
+   *
+   * @param {string} account_key
+   */
+  async function focusClaudeRelogin(account_key) {
+    const provider = PROVIDERS.find((entry) => entry.key === 'claude');
+    if (!provider || destroyed) {
+      return;
+    }
+    provider_requests.get(provider.key)?.abort();
+    clearTimeout(provider_retries.get(provider.key));
+    provider_retries.delete(provider.key);
+    const snapshot = await refreshProvider(
+      provider,
+      refresh_generation,
+      0,
+      true
+    );
+    if (
+      !snapshot ||
+      destroyed ||
+      snapshot !== provider_snapshots.get(provider.key)
+    ) {
+      return;
+    }
+    openCard(provider.key);
+    endManage(provider.key);
+    const accounts = snapshot.accounts;
+    const matches = accounts.filter((row) => row.key === account_key);
+    const account = matches.length === 1 ? matches[0] : null;
+    claude_relogin_target =
+      account?.loginHeld &&
+      accounts.filter((row) => row.number === account.number).length === 1
+        ? account.key
+        : null;
+    renderProviders();
+    const button = /** @type {HTMLButtonElement|null|undefined} */ (
+      layer_element?.querySelector('button[data-claude-relogin-target]')
+    );
+    button?.focus();
+  }
+
+  /**
    * @param {ProviderDescriptor} provider
    * @param {number} generation
    * @param {number} retry
+   * @param {boolean} [fresh]
    */
-  async function refreshProvider(provider, generation, retry) {
+  async function refreshProvider(provider, generation, retry, fresh = false) {
     const key = provider.key;
     const controller = new AbortController();
     provider_requests.set(key, controller);
@@ -3184,9 +3239,12 @@ export function createUsageMeter(mount_element, options = {}) {
     try {
       read = await Promise.race([
         (async () => {
-          const response = await fetch(provider.endpoint, {
-            signal: controller.signal
-          });
+          const response = await fetch(
+            fresh ? `${provider.endpoint}?fresh=1` : provider.endpoint,
+            {
+              signal: controller.signal
+            }
+          );
           return response.ok
             ? readPayload(await response.json(), Date.now())
             : /** @type {const} */ ({ kind: 'error' });
@@ -3204,8 +3262,12 @@ export function createUsageMeter(mount_element, options = {}) {
     } finally {
       clearTimeout(timeout);
     }
-    if (destroyed || generation !== refresh_generation) {
-      return;
+    if (
+      destroyed ||
+      generation !== refresh_generation ||
+      provider_requests.get(key) !== controller
+    ) {
+      return null;
     }
     provider_requests.delete(key);
     provider_settled.add(key);
@@ -3224,7 +3286,7 @@ export function createUsageMeter(mount_element, options = {}) {
           retry < 2 ? '조회 실패 · 재시도 중' : '조회 실패'
         );
       }
-      if (retry < 2 && pageShown()) {
+      if (!fresh && retry < 2 && pageShown()) {
         provider_retries.set(
           key,
           setTimeout(
@@ -3239,11 +3301,12 @@ export function createUsageMeter(mount_element, options = {}) {
             (retry + 1) * 5_000
           )
         );
-      } else if (retry < 2) {
+      } else if (!fresh && retry < 2) {
         missed_poll = true;
       }
     }
     renderProviders();
+    return read.kind === 'ok' ? read.snapshot : null;
   }
 
   async function refresh() {
@@ -3301,6 +3364,7 @@ export function createUsageMeter(mount_element, options = {}) {
 
   return {
     bindLimitPolicy,
+    focusClaudeRelogin,
     /** Stop polling, release the document listeners and clear the mount. */
     destroy() {
       destroyed = true;
