@@ -718,6 +718,12 @@ export function receiptBadgeCodes(summary) {
  * @returns {{ label: string, title: string, detail: string, live: boolean, alert: boolean }|null}
  */
 export function prStatusBadge(input) {
+  const stage_label =
+    PR_STAGE_LABELS[input.stage] ||
+    (input.activity === 'checking' ? 'PR 상태 확인 중' : '');
+  const stage_live = !['merge_confirmation', 'verify_preparing'].includes(
+    input.stage
+  );
   const review_cancelled = input.auto_skip === 'review_hold_cancelled';
   const cancelled_title = '취소한 커밋이라 자동 리뷰를 다시 띄우지 않습니다';
   const failure_title = input.queue_failure
@@ -749,10 +755,14 @@ export function prStatusBadge(input) {
   if (input.gate?.tier === 'closed_unmerged') {
     return badge('PR 닫힘', { alert: true });
   }
-  // Ahead of every server-owned state because it is the only one that describes
-  // the client's own unanswered request. It ends the moment a snapshot lands,
-  // and it never claims a merge step: the queue place is not taken yet.
-  if (input.queueing) {
+  // An unanswered click can coexist with a verification observation. Only a
+  // server activity stage takes precedence over its temporary status.
+  if (
+    input.queueing &&
+    !input.merge_step?.active &&
+    !stage_label &&
+    input.stage !== 'github_connection'
+  ) {
     return input.queueing === 'cleanup'
       ? badge('정리 재시도 요청 중', {
           title: '서버 응답을 기다리는 중입니다',
@@ -937,6 +947,24 @@ export function prStatusBadge(input) {
       alert: true
     });
   }
+  if (input.merge_step && !input.recovery?.badge) {
+    return badge(input.merge_step.label, {
+      title: [
+        input.gate?.tier === 'merged' ? '머지됨' : '',
+        input.merge_step.detail,
+        !input.merge_step.active &&
+          (input.cleanup_failed?.summary || input.cleanup_failed?.reason)
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      live: input.merge_step.operation
+        ? input.merge_step.operation.state === 'running'
+        : input.merge_step.active === true &&
+          input.merge_step.condition_wait !== true &&
+          input.merge_step.label !== PR_STAGE_LABELS.merge_confirmation,
+      alert: input.merge_step.failed === true
+    });
+  }
   if (receipt_codes.length > 0 && !input.auto_pending) {
     // The recorded completion-time observation (UI-bu6d §7). The gate's own
     // live re-check runs on the click, so this badge EXPLAINS a refusal rather
@@ -956,6 +984,9 @@ export function prStatusBadge(input) {
       title: input.recovery.title,
       alert: true
     });
+  }
+  if (input.queueing && stage_label) {
+    return badge(stage_label, { live: stage_live });
   }
   if (
     input.gate?.tier === 'verify' &&
@@ -997,24 +1028,6 @@ export function prStatusBadge(input) {
       alert: true
     });
   }
-  if (input.merge_step) {
-    return badge(input.merge_step.label, {
-      title: [
-        input.gate?.tier === 'merged' ? '머지됨' : '',
-        input.merge_step.detail,
-        !input.merge_step.active &&
-          (input.cleanup_failed?.summary || input.cleanup_failed?.reason)
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      live: input.merge_step.operation
-        ? input.merge_step.operation.state === 'running'
-        : input.merge_step.active === true &&
-          input.merge_step.condition_wait !== true &&
-          input.merge_step.label !== PR_STAGE_LABELS.merge_confirmation,
-      alert: input.merge_step.failed === true
-    });
-  }
   if (input.verify_step) {
     return badge(input.verify_step.label, {
       title:
@@ -1022,14 +1035,8 @@ export function prStatusBadge(input) {
       live: input.verify_step.operation?.state === 'running'
     });
   }
-  const stage_label = PR_STAGE_LABELS[input.stage];
   if (stage_label) {
-    return badge(stage_label, {
-      live: !['merge_confirmation', 'verify_preparing'].includes(input.stage)
-    });
-  }
-  if (input.activity === 'checking') {
-    return badge('PR 상태 확인 중', { live: true });
+    return badge(stage_label, { live: stage_live });
   }
   if (input.queued) {
     if (input.auto_paused) {
@@ -1324,6 +1331,12 @@ function prWaitRow(
     repo_operations: progress_input.repo_operations
   };
   const merge_step = prWaitProgress(progress);
+  const queue_item_locked =
+    queue_active &&
+    (!review_session.active ||
+      merge_step?.active === true ||
+      (active?.stage &&
+        !['github_connection', 'merge_confirmation'].includes(active.stage)));
   const cleanup_active = isPrWaitCleanupActive(merge_step);
   // 머지 전 candidate 검증의 진행 (UI-wl8x). `merge_step`과 따로 싣는다 — 그
   // 필드는 머지 중 배지·정리 진행·[폐기] 잠금을 함께 켠다.
@@ -1664,10 +1677,9 @@ function prWaitRow(
         typeof progress_input.merge_sha === 'string' &&
         progress_input.merge_sha.length > 0
       ),
-    defer_enabled: merge_step?.active !== true,
-    // Only a step still running locks the button: a stopped cleanup is a
-    // step object too, and [보관 해제] is that row's way back to its retry.
-    shelve_enabled: merge_step?.active !== true,
+    defer_enabled: !queued && !queue_active && merge_step?.active !== true,
+    shelve_enabled:
+      merge_step?.active !== true && (shelved || !queue_item_locked),
     shelve_title: shelved
       ? '보관을 풉니다 — 자동 머지가 켜져 있으면 다음 관측에서 다시 머지 대상이 됩니다'
       : '자동 머지·일괄 머지에서 이 PR을 빼고 [보관 해제]까지 둡니다 (머지 큐에 있으면 빠집니다)',
@@ -1675,11 +1687,14 @@ function prWaitRow(
     // completion root held on GitHub has yielded its turn, so no merge request
     // of its is running and [취소] stays its one control (UI-aui8 §3.9).
     cancel_enabled:
-      !queue_active && (!!github_hold || !(recovery && recovery.lock_actions)),
+      !queue_item_locked &&
+      (!!github_hold || review_session.active || !recovery?.lock_actions),
     cancel_title:
-      recovery && recovery.lock_actions && !github_hold
-        ? `${recovery.badge} — 중단하려면 상단 자동 머지 중단을 사용하세요`
-        : queue_active
+      recovery?.lock_actions && !github_hold && !review_session.active
+        ? [recovery.badge, '중단하려면 상단 자동 머지 중단을 사용하세요']
+            .filter(Boolean)
+            .join(' — ')
+        : queue_item_locked
           ? '머지 진행 중 — 취소할 수 없습니다'
           : '머지 큐에서 이 항목을 뺍니다 (다시 [머지]로 넣을 수 있습니다)',
     discard,
@@ -1701,7 +1716,7 @@ function prWaitRow(
       // A stalled verify/deploy script leaves its failed step on the row; that
       // is the very state the `… 재시도 후 정리` click exists for, not a step in
       // flight.
-      (merge_step?.active !== true || stalled_script !== null) &&
+      (!merge_step || stalled_script !== null) &&
       // The click is still in flight. It used to be the fake merge step that
       // held the button; the lock has to survive that step going away.
       !queueing &&
@@ -2044,6 +2059,14 @@ export function prWaitRowsOf(input) {
       const skip_reason = auto_excluded.has(e.bead_id)
         ? auto_merge_skips[e.bead_id]?.reason || ''
         : null;
+      const server_activity = pr_activity[e.bead_id];
+      const queueing =
+        server_activity?.queueing ??
+        (input.isPending('merge', root_dir, e.bead_id)
+          ? 'merge'
+          : input.isPending('cleanup', root_dir, e.bead_id)
+            ? 'cleanup'
+            : null);
       const pr_row = prWaitRow(
         e.bead_id,
         item?.title || bead_titles[e.bead_id] || e.bead_id,
@@ -2056,22 +2079,7 @@ export function prWaitRowsOf(input) {
               e.bead_id,
               /** @type {any} */ (group)?.runner_catalog || null
             ),
-        // The server's own progress wins; the local pending only covers the
-        // window before the first snapshot carrying it arrives.
-        pr_activity[e.bead_id] ||
-          (input.isPending('merge', root_dir, e.bead_id)
-            ? {
-                activity: null,
-                merge_progress: null,
-                queueing: /** @type {const} */ ('merge')
-              }
-            : input.isPending('cleanup', root_dir, e.bead_id)
-              ? {
-                  activity: null,
-                  merge_progress: null,
-                  queueing: /** @type {const} */ ('cleanup')
-                }
-              : null),
+        queueing ? { ...server_activity, queueing } : server_activity || null,
         conflict_sessions.get(e.bead_id) || null,
         // Overlaid by the server (UI-7agi §2) — absent on every durable row.
         e.external === true,

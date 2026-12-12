@@ -233,6 +233,27 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
 
     expect(badgeText(row)).toBe('정리 재시도 요청 중');
   });
+
+  test('locks manual cleanup retry while an automatic retry is scheduled', () => {
+    const [row] = rowsOf(
+      workspace({
+        ...stopped,
+        cleanup_failed: {
+          'A-1': {
+            step: 'branch_cleanup',
+            reason: 'git_failed',
+            retryable: true,
+            next_retry_at: 2_000_000_000_000
+          }
+        }
+      })
+    );
+
+    expect([badgeText(row), row.merge_enabled]).toEqual([
+      '브랜치 정리 재시도 대기',
+      false
+    ]);
+  });
 });
 
 describe('shared PR 대기 projection — 외부 저장소 PR (UI-kyky §6)', () => {
@@ -939,6 +960,138 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
 
     expect(badgeText(row)).toBe('머지 대기열 등록 중');
   });
+
+  test.each([
+    [null, '머지 대기열 등록 중'],
+    ['candidate_recheck', '머지 직전 변경 확인 중']
+  ])('locks a pending retry alongside the server stage %s', (stage, label) => {
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: {
+          'A-1': {
+            ...GREEN_GATE,
+            pr: {
+              ...GREEN_GATE.pr,
+              state: 'OPEN',
+              head_sha: 'h1',
+              base_ref: 'main'
+            },
+            gate: {
+              ...GREEN_GATE.gate,
+              enabled: false,
+              tier: 'verify',
+              gate_badge: '검증 실패',
+              reason: 'script_failed'
+            }
+          }
+        },
+        pr_activity: {
+          'A-1': {
+            ...(stage ? { stage } : {}),
+            verification: {
+              operation_id: 'failed',
+              pr_number: 7,
+              head_sha: 'h1',
+              repo_id: WS_A,
+              target_base: 'main',
+              base_sha: 'b1',
+              reason: 'initial'
+            }
+          }
+        },
+        repo_operations: [
+          {
+            operation_id: 'failed',
+            repo_id: WS_A,
+            kind: 'verify',
+            state: 'failed',
+            target_base: 'main',
+            effective_base_sha: 'b1'
+          }
+        ]
+      }),
+      { isPending: (kind) => kind === 'merge' }
+    );
+
+    expect([
+      badgeText(row),
+      row.merge_enabled,
+      row.verify_step?.operation?.id
+    ]).toEqual([label, false, 'failed']);
+  });
+
+  test('explains why cancellation is locked during completion without a status label', () => {
+    const [row] = rowsOf(
+      workspace({
+        ...queued,
+        completion_status: { 'A-1': { phase: 'gating' } }
+      })
+    );
+
+    expect([row.cancel_enabled, row.cancel_title]).toEqual([
+      false,
+      '중단하려면 상단 자동 머지 중단을 사용하세요'
+    ]);
+  });
+
+  test.each([
+    [null, false],
+    ['pending', true],
+    ['running', true]
+  ])(
+    'matches the queue shelving lock with review session %s',
+    (status, enabled) => {
+      const [row] = rowsOf(
+        workspace({
+          ...queued,
+          merge_queue_state: { active: 'A-1', failures: {} },
+          attempts: status
+            ? {
+                r1: {
+                  attempt_id: 'r1',
+                  bead_id: 'A-1',
+                  status,
+                  kind: 'review_session'
+                }
+              }
+            : {}
+        })
+      );
+
+      expect([row.shelve_action, row.shelve_enabled]).toEqual([
+        'shelve',
+        enabled
+      ]);
+    }
+  );
+
+  test.each([
+    ['merge_request', '머지 요청 중', GREEN_GATE],
+    ['branch_cleanup', '브랜치 정리 중', MERGED_GATE]
+  ])(
+    'prioritizes the confirmed %s over a previously recorded receipt warning',
+    (step, label, observation) => {
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: {
+            'A-1': {
+              ...observation,
+              receipt_check: {
+                ok: false,
+                probe_error: false,
+                blocking_codes: ['unit_plan_mismatch']
+              }
+            }
+          },
+          pr_activity: { 'A-1': { merge_progress: { step } } }
+        })
+      );
+
+      expect(badgeText(row)).toBe(label);
+    }
+  );
 
   test('asks the in-flight sets with the row repository and bead', () => {
     /** @type {string[]} */
