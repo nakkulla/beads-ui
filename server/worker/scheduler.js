@@ -322,6 +322,13 @@ import {
   isUnknownRunnerError,
   runtimeCatalog
 } from './runner/index.js';
+import {
+  liftModelObservation,
+  modelRequestUnavailable,
+  normalizeModelObservations,
+  observedModelId,
+  requestedModelFromArgv
+} from './runner/model-observation.js';
 import { applyPreamble, defaultTaskPrompt } from './runner/preamble.js';
 import {
   agyReviewRetryOutcome,
@@ -726,6 +733,9 @@ function continuationSourceDigest(
       ? {
           ...source,
           model: prior.model ?? null,
+          ...(prior.requested_model_id === undefined
+            ? {}
+            : { requested_model_id: prior.requested_model_id }),
           effort: prior.effort ?? null,
           speed: prior.speed ?? 'default',
           accounts: {
@@ -5334,7 +5344,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id
-   * @returns {{ usage?: any, usage_segments?: any[], session_cost_usd?: number }}
+   * @returns {{ usage?: any, usage_segments?: any[], session_cost_usd?: number, model_observations?: import('./runner/model-observation.js').ModelObservation[] }}
    */
   function usagePatch(workspace, attempt_id) {
     if (delegation_tail_states.has(attempt_id)) {
@@ -5347,6 +5357,8 @@ export function createScheduler(deps) {
       }
     }
     const prepared = deps.workerSessionObservations?.get(workspace, attempt_id);
+    /** @type {{ model_observations?: import('./runner/model-observation.js').ModelObservation[] }} */
+    let model_patch = {};
     let usage =
       prepared?.usage ??
       (deps.usage ? deps.usage.get(workspace, attempt_id) : null);
@@ -5357,6 +5369,14 @@ export function createScheduler(deps) {
     try {
       const attempts = deps.store.snapshot(workspace).attempts;
       const attempt = attempts?.[attempt_id];
+      if (prepared?.model_observations?.length) {
+        model_patch = {
+          model_observations: normalizeModelObservations([
+            ...(attempt?.model_observations || []),
+            ...prepared.model_observations
+          ])
+        };
+      }
       model = typeof attempt?.model === 'string' ? attempt.model : null;
       runner = typeof attempt?.runner === 'string' ? attempt.runner : null;
       // A resumed Claude session reports its cumulative cost; the record
@@ -5389,6 +5409,7 @@ export function createScheduler(deps) {
       return {
         usage,
         usage_segments: prepared.usage_segments,
+        ...model_patch,
         ...session_cost
       };
     }
@@ -5396,6 +5417,7 @@ export function createScheduler(deps) {
       ? {
           usage,
           ...session_cost,
+          ...model_patch,
           usage_segments: [
             {
               provider: runner,
@@ -5407,7 +5429,7 @@ export function createScheduler(deps) {
             }
           ]
         }
-      : {};
+      : model_patch;
   }
 
   /**
@@ -6434,9 +6456,14 @@ export function createScheduler(deps) {
    *
    * @param {string|null|undefined} model
    * @param {number} [expected_generation]
+   * @param {boolean} [recorded_model]
    * @returns {Promise<string|null>}
    */
-  async function agyListRefusal(model, expected_generation) {
+  async function agyListRefusal(
+    model,
+    expected_generation,
+    recorded_model = false
+  ) {
     if (agyCredentialChangeActive()) {
       return AGY_CREDENTIAL_CHANGE;
     }
@@ -6461,7 +6488,7 @@ export function createScheduler(deps) {
     if (id && !deps.agyModels) {
       rememberAgyBalanceModel(id);
     }
-    return id !== null && models.names().includes(id)
+    return recorded_model || (id !== null && models.names().includes(id))
       ? null
       : AGY_MODEL_UNLISTED;
   }
@@ -9510,8 +9537,32 @@ export function createScheduler(deps) {
       }
     }
     const at = now();
-    const classification =
-      cause === 'external_job' && options.tier_hint === 'waiting'
+    const source = deps.store.snapshot(workspace).attempts[attempt_id];
+    const unavailable =
+      isOrdinaryImplementationAttempt(source) &&
+      !source.conflict_resolution &&
+      options.verdict?.success === false &&
+      typeof source.requested_model_id === 'string' &&
+      modelRequestUnavailable(
+        source.requested_model_id,
+        options.verdict.raw ?? [],
+        providerStderrTail(workspace, attempt_id, source)
+      );
+    if (unavailable) {
+      cause = 'retry_model_unavailable';
+      const detail = modelRetryRefusalDetail(source, cause);
+      cause_detail = mergeCauseDetail(cause_detail, detail.summary, detail);
+    }
+    /** @type {import('./failure-class.js').FailureClassification} */
+    const classification = unavailable
+      ? {
+          tier: /** @type {const} */ ('individual'),
+          cause: 'retry_model_unavailable',
+          summary: cause_detail.summary,
+          retry: null,
+          env_group: null
+        }
+      : cause === 'external_job' && options.tier_hint === 'waiting'
         ? {
             tier: /** @type {const} */ ('waiting'),
             cause,
@@ -9537,7 +9588,6 @@ export function createScheduler(deps) {
               : {}),
             ...(options.tier_hint ? { tier_hint: options.tier_hint } : {})
           });
-    const source = deps.store.snapshot(workspace).attempts[attempt_id];
     const result = options.verdict?.terminal_result;
     let registration = options.verdict?.prerequisite_blocker;
     const failed_call =
@@ -10326,6 +10376,21 @@ export function createScheduler(deps) {
     try {
       running.delete(attempt_id);
       claimed.delete(bead_id);
+      const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+      if (attempt && Array.isArray(verdict.raw)) {
+        const model_observations = normalizeModelObservations([
+          ...(attempt.model_observations || []),
+          ...verdict.raw.map((record) =>
+            liftModelObservation(attempt.runner ?? '', record)
+          )
+        ]);
+        if (model_observations.length > 0) {
+          deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: { model_observations }
+          });
+        }
+      }
 
       if (deps.store.snapshot(workspace).attempts[attempt_id]?.verify_repair) {
         settleVerifyRepairAttempt(workspace, attempt_id, verdict);
@@ -19508,6 +19573,8 @@ export function createScheduler(deps) {
     if (
       current?.status !== 'paused' ||
       current.cause !== STORED_LOGIN_REFUSED ||
+      current.cause_detail?.retry_refused ===
+        'retry_model_request_unconfirmed' ||
       (current.transport !== 'headless' && current.hub_phase !== 'closed') ||
       current.withdrawn ||
       discardActive(queue, current)
@@ -19567,7 +19634,10 @@ export function createScheduler(deps) {
       account_switched_from: current.claude_account ?? undefined
     });
     if (!resumed.ok) {
-      if (resumed.reason !== PRIOR_WINDOW_ACTIVE) {
+      if (
+        resumed.reason !== PRIOR_WINDOW_ACTIVE &&
+        resumed.reason !== 'retry_model_request_unconfirmed'
+      ) {
         wait(resumed.reason ?? 'continuation_failed');
       }
       return;
@@ -19758,6 +19828,8 @@ export function createScheduler(deps) {
     if (
       current?.status !== 'paused' ||
       current.cause !== HUB_ACCOUNT_HANDOFF ||
+      current.cause_detail?.retry_refused ===
+        'retry_model_request_unconfirmed' ||
       current.hub_phase !== 'closed' ||
       latestImplementationAttempt(queue, bead_id)?.attempt_id !==
         (relaunch_child_id ?? attempt_id) ||
@@ -22701,6 +22773,7 @@ export function createScheduler(deps) {
       if (
         attempt.status !== 'failed' ||
         attempt.attempt_failure_resume_pending === true ||
+        cause_detail?.retry_refused === 'retry_model_request_unconfirmed' ||
         attempt.dismissed_at != null ||
         cause_detail?.recovery ||
         q.done.some((/** @type {any} */ entry) => entry.bead_id === bead_id) ||
@@ -22798,6 +22871,7 @@ export function createScheduler(deps) {
    */
   function unheldProviderWaitCandidate(q, attempt) {
     return (
+      attempt.auto_resume_refused !== 'retry_model_request_unconfirmed' &&
       (attempt.runner !== 'codex' ||
         attempt.provider_agy_review_checked ||
         typeof attempt.log_path !== 'string' ||
@@ -23937,9 +24011,19 @@ export function createScheduler(deps) {
       // state mutation. The coordinator's snapshot is the only default source;
       // all later stamp/provenance work consumes this immutable result.
       const workspace_accounts = await readWorkspaceAccountsLayer(workspace);
-      const resolved_exec = options.retry_source
-        ? recordedDispatchSettings(options.retry_source)
-        : resolveDispatchSettings(workspace, snap, workspace_accounts);
+      const requested_model = retryRequestedModel(
+        workspace,
+        options.retry_source
+      );
+      if (!requested_model.ok) {
+        reservation.release();
+        refuseDispatch(workspace, bead_id, requested_model.reason);
+        return;
+      }
+      const resolved_exec =
+        options.retry_source && requested_model.id !== undefined
+          ? recordedDispatchSettings(options.retry_source)
+          : resolveDispatchSettings(workspace, snap, workspace_accounts);
       if (!resolved_exec.ok) {
         reservation?.release();
         refuseDispatch(workspace, bead_id, resolved_exec.reason);
@@ -23984,7 +24068,7 @@ export function createScheduler(deps) {
       // The timeline entry belongs to the LAUNCH, not to this decision: a row
       // the gate below turns away is rescheduled, and recording here would
       // append one unexecuted switch per scheduling pass.
-      const agy_model = exec.orchestration_model ?? null;
+      const agy_model = requested_model.id ?? exec.orchestration_model ?? null;
       const agy = await repoAgyLaunch(
         workspace,
         bead_id,
@@ -24018,7 +24102,11 @@ export function createScheduler(deps) {
       }
       const agy_before =
         runner_name === 'agy' && !agy_pin?.isolated
-          ? await agyListRefusal(agy_model)
+          ? await agyListRefusal(
+              agy_model,
+              undefined,
+              typeof requested_model.id === 'string'
+            )
           : null;
       if (agy_before !== null) {
         reservation.release();
@@ -24084,7 +24172,11 @@ export function createScheduler(deps) {
       // refresh landed), so the list is judged again on the far side of it.
       const agy_after =
         runner_name === 'agy' && !agy_pin?.isolated
-          ? await agyListRefusal(agy_model, provider_gate.agy_generation)
+          ? await agyListRefusal(
+              agy_model,
+              provider_gate.agy_generation,
+              typeof requested_model.id === 'string'
+            )
           : null;
       if (agy_after !== null) {
         reservation.release();
@@ -24700,6 +24792,7 @@ export function createScheduler(deps) {
         session_lane,
         defer_prior_window: defer_prior_window && stale_context !== null,
         model: exec.orchestration_model ?? null,
+        requested_model_id: requested_model.id,
         effort: exec.orchestration_effort ?? null,
         speed: exec.orchestration_speed ?? 'default',
         accounts: resolved_exec.accounts,
@@ -25679,6 +25772,7 @@ export function createScheduler(deps) {
     let system_prompt;
     let task_prompt;
     let command_args;
+    let requested_model_id;
     let env;
     let wrapper;
     let leaf_limit_question_ready = false;
@@ -25710,6 +25804,7 @@ export function createScheduler(deps) {
         hub: !input.stream_job
       });
       command_args = built.args;
+      requested_model_id = built.requested_model_id;
       wrapper =
         built.command === account_settings.cswap_path
           ? { wrapper: { executable: built.command, args: [] } }
@@ -25766,7 +25861,7 @@ export function createScheduler(deps) {
       }
       command_args = sessionLaneCommandArgs({
         runner: runner_name,
-        model: model ?? null,
+        model: input.requested_model_id === undefined ? (model ?? null) : null,
         effort: effort ?? null,
         speed,
         session_id,
@@ -25775,6 +25870,15 @@ export function createScheduler(deps) {
         task_prompt,
         catalog
       });
+      if (typeof input.requested_model_id === 'string') {
+        command_args.splice(
+          command_args[0] === 'resume' ? 1 : 0,
+          0,
+          '--model',
+          input.requested_model_id
+        );
+      }
+      requested_model_id = requestedModelFromArgv(runner_name, command_args);
       wrapper = sessionLaunchAccountOptions(account_settings, runner_name);
     }
     if (input.agy_pin?.isolated && input.agy_pin.slot) {
@@ -25966,6 +26070,7 @@ export function createScheduler(deps) {
         reason: owned ? 'open_unconfirmed' : 'launch_failed:threw'
       };
     }
+    const launched_with_argv = outcome.session === 'launched';
     if (
       owned &&
       (outcome.session !== 'not_launched' ||
@@ -26026,6 +26131,7 @@ export function createScheduler(deps) {
           attempt_id,
           patch: {
             hub_phase: 'refused',
+            process_started: false,
             ...(input.failure_resume
               ? {
                   status: 'failed',
@@ -26098,6 +26204,15 @@ export function createScheduler(deps) {
       attempt_id,
       patch: {
         ...facts,
+        ...(outcome.requested_model_id !== undefined ||
+        (launched_with_argv && requested_model_id !== undefined)
+          ? {
+              requested_model_id:
+                outcome.requested_model_id === undefined
+                  ? requested_model_id
+                  : outcome.requested_model_id
+            }
+          : {}),
         ...(owned ? { hub_phase: 'live' } : {}),
         interactive: { ...window, gone_at: null }
       }
@@ -26207,6 +26322,7 @@ export function createScheduler(deps) {
    *   resume_session_id?: string|null,
    *   fork_session?: boolean,
    *   verify_worktree?: boolean,
+   *   requested_model_id?: string|null,
    *   before_spawn?: () => Promise<string|null>,
    *   before_spawn_sync?: () => string|null,
    *   defer_prior_window?: boolean,
@@ -26335,7 +26451,7 @@ export function createScheduler(deps) {
             input.workspace,
             input.bead_id,
             input.runner_name,
-            input.model ?? null,
+            input.requested_model_id ?? input.model ?? null,
             undefined,
             input.preferred_agy,
             undefined,
@@ -26361,14 +26477,18 @@ export function createScheduler(deps) {
           input.workspace,
           'agy',
           input.accounts,
-          input.model,
+          input.requested_model_id ?? input.model,
           agy.pin
         );
         const reason = gate.held
           ? 'provider_gate'
           : agy.pin.isolated
             ? null
-            : await agyListRefusal(input.model, gate.agy_generation);
+            : await agyListRefusal(
+                input.requested_model_id ?? input.model,
+                gate.agy_generation,
+                typeof input.requested_model_id === 'string'
+              );
         if (reason) {
           await finalizeLaunchRefusal(input, reason, false);
           return { ok: false, reason };
@@ -26462,6 +26582,9 @@ export function createScheduler(deps) {
     /** @type {any} */
     const settings = {
       model: model ?? undefined,
+      ...(input.requested_model_id !== undefined
+        ? { requested_model_id: input.requested_model_id }
+        : {}),
       effort: effort ?? undefined,
       speed,
       launch_kind: input.launch_kind,
@@ -26850,6 +26973,7 @@ export function createScheduler(deps) {
           : {}),
         started_at,
         pid: handle.pid,
+        ...(handle.pid === null ? { process_started: false } : {}),
         transport: 'headless',
         process_identity: handle.process_identity ?? null,
         agy_slot_key,
@@ -26861,6 +26985,16 @@ export function createScheduler(deps) {
           : {}),
         runner: runner_name,
         model: model ?? null,
+        ...(handle.pid !== null &&
+        (handle.requested_model_id !== undefined ||
+          input.requested_model_id !== undefined)
+          ? {
+              requested_model_id:
+                handle.requested_model_id === undefined
+                  ? input.requested_model_id
+                  : handle.requested_model_id
+            }
+          : {}),
         effort: effort ?? null,
         speed,
         claude_account: account_settings.claude_account,
@@ -29093,9 +29227,12 @@ export function createScheduler(deps) {
       }
       const agy_repo =
         prior.runner === 'agy' && (await hasRepoAgySettings(workspace));
+      const pinned_agy =
+        prior.runner === 'agy' && typeof prior.requested_model_id === 'string';
+      const agy_model = prior.requested_model_id ?? prior.model ?? null;
       const agy_before =
         prior.runner === 'agy' && !agy_repo
-          ? await agyListRefusal(prior.model ?? null)
+          ? await agyListRefusal(agy_model, undefined, pinned_agy)
           : null;
       if (agy_before !== null) {
         recordSkipReason(workspace, bead_id, agy_before);
@@ -29107,7 +29244,7 @@ export function createScheduler(deps) {
             workspace,
             prior.runner,
             recordedDispatchSettings(prior).accounts,
-            prior.model ?? null
+            agy_model
           );
       if (provider_gate.held) {
         const { runner, kind, account, unresolved } = provider_gate;
@@ -29119,8 +29256,9 @@ export function createScheduler(deps) {
       const agy_after =
         prior.runner === 'agy' && !agy_repo
           ? await agyListRefusal(
-              prior.model ?? null,
-              provider_gate.agy_generation
+              agy_model,
+              provider_gate.agy_generation,
+              pinned_agy
             )
           : null;
       if (agy_after !== null) {
@@ -29360,6 +29498,39 @@ export function createScheduler(deps) {
         patch: { resume_refused: result.reason }
       });
       notifyChanged(workspace);
+    } else if (
+      result.reason === 'retry_model_request_unconfirmed' &&
+      (continuation.provider_auto_resume === true ||
+        continuation.hub_account_handoff === true) &&
+      !continuation.retry &&
+      !failure_resume
+    ) {
+      const latest = deps.store.snapshot(workspace).attempts[attempt_id];
+      if (latest && latest.auto_resume_refused !== result.reason) {
+        const details = modelRetryRefusalDetail(latest, result.reason);
+        const changed = deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            resume_refused: result.reason,
+            auto_resume_refused: result.reason,
+            auto_resume_refusal: nextAutoResumeRefusal(
+              workspace,
+              attempt_id,
+              result.reason
+            ),
+            cause_detail: mergeCauseDetail(latest.cause_detail, null, details)
+          }
+        });
+        if (changed.ok) {
+          notifyLifecycle('attemptFailed', {
+            bead_id,
+            cause: result.reason,
+            repo,
+            cause_detail: details
+          });
+          notifyChanged(workspace);
+        }
+      }
     }
     return result;
   }
@@ -30311,9 +30482,10 @@ export function createScheduler(deps) {
    *
    * @param {'claude'|'codex'} runner
    * @param {any} attempt
+   * @param {string|null} [requested_model_id]
    * @returns {boolean}
    */
-  function recordedTupleValid(runner, attempt) {
+  function recordedTupleValid(runner, attempt, requested_model_id) {
     /** @type {any} */
     let catalog;
     try {
@@ -30327,14 +30499,16 @@ export function createScheduler(deps) {
     }
     const model = typeof attempt.model === 'string' ? attempt.model : null;
     const effort = typeof attempt.effort === 'string' ? attempt.effort : null;
-    if (model === null) {
+    const model_entry =
+      requested_model_id === undefined
+        ? runner_entry.models?.[model ?? '']
+        : Object.values(runner_entry.models || {}).find(
+            (/** @type {any} */ entry) => entry.id === requested_model_id
+          );
+    if (requested_model_id === undefined && !model_entry) {
       return false;
     }
-    const model_entry = runner_entry.models?.[model];
-    if (!model_entry) {
-      return false;
-    }
-    const efforts = model_entry.efforts ?? runner_entry.efforts;
+    const efforts = model_entry?.efforts ?? runner_entry.efforts;
     return (
       effort === null || (Array.isArray(efforts) && efforts.includes(effort))
     );
@@ -31806,6 +31980,17 @@ export function createScheduler(deps) {
         provider_auto_resume ||
         ladder_retry) &&
       (!override_result.applied || (account_switch && account_only_override));
+    const automatic_retry =
+      !options.conflict_resolution &&
+      !options.disposition &&
+      !options.agy_review &&
+      decision !== 'fresh_current' &&
+      !options.exec_override?.model &&
+      !options.exec_override?.runner &&
+      (provider_auto_resume ||
+        ladder_retry ||
+        !!options.failure_resume ||
+        !!options.hub_account_handoff);
     const internal_fresh_fallback =
       provider_auto_resume &&
       options.resume_fallback?.reason === 'transcript_missing';
@@ -31836,6 +32021,13 @@ export function createScheduler(deps) {
     const runner_name = use_prior
       ? /** @type {string} */ (prior_runner)
       : resolved.exec.runner;
+    const requested_model =
+      automatic_retry || (use_prior && prior.requested_model_id !== undefined)
+        ? retryRequestedModel(workspace, prior)
+        : { ok: /** @type {const} */ (true), id: undefined };
+    if (!requested_model.ok) {
+      return { ok: false, reason: requested_model.reason };
+    }
     // §4.1: continuing on the PRIOR provider must not spend the CURRENT
     // provider's account. The recorded attempt names the account that provider
     // ran under, and a recorded execution this environment can no longer offer
@@ -31875,7 +32067,8 @@ export function createScheduler(deps) {
       cross_runner_resume &&
       (!recordedTupleValid(
         /** @type {'claude'|'codex'} */ (runner_name),
-        prior
+        prior,
+        requested_model.id
       ) ||
         !(await recordedAccountUsable(
           /** @type {'claude'|'codex'} */ (runner_name),
@@ -31931,6 +32124,7 @@ export function createScheduler(deps) {
         decision,
         decision_token,
         runner_mismatch,
+        requested_model_id: requested_model.id,
         accounts: launch_accounts
       };
     }
@@ -32019,6 +32213,7 @@ export function createScheduler(deps) {
       continuation_choice: prior_attempt_choice ? 'prior_attempt' : null,
       runner_name,
       launch_model,
+      requested_model_id: requested_model.id,
       launch_effort,
       launch_speed,
       exec_values,
@@ -32097,6 +32292,7 @@ export function createScheduler(deps) {
     if (
       JSON.stringify(latest.accounts) !==
         JSON.stringify(continuation.accounts) ||
+      latest.requested_model_id !== continuation.requested_model_id ||
       continuationSourceDigest(current_prior, null, true) !==
         continuationSourceDigest(live_prior, null, true) ||
       (current_prior.exec_default_preset_id ?? null) !==
@@ -32163,8 +32359,12 @@ export function createScheduler(deps) {
       (continuation.runner_name === 'agy' || external_wait_resume)
     ) {
       const agy = continuation.runner_name === 'agy';
-      const agy_model = continuation.launch_model ?? null;
-      const agy_before = agy ? await agyListRefusal(agy_model) : null;
+      const agy_model =
+        continuation.requested_model_id ?? continuation.launch_model ?? null;
+      const pinned_agy = typeof continuation.requested_model_id === 'string';
+      const agy_before = agy
+        ? await agyListRefusal(agy_model, undefined, pinned_agy)
+        : null;
       if (agy_before !== null) {
         return { ok: false, reason: agy_before };
       }
@@ -32191,7 +32391,7 @@ export function createScheduler(deps) {
         };
       }
       const agy_after = agy
-        ? await agyListRefusal(agy_model, provider.agy_generation)
+        ? await agyListRefusal(agy_model, provider.agy_generation, pinned_agy)
         : null;
       if (agy_after !== null) {
         return { ok: false, reason: agy_after };
@@ -32933,6 +33133,7 @@ export function createScheduler(deps) {
       base_oid: prior.base_oid ?? null,
       runner_name,
       model: launch_model,
+      requested_model_id: continuation.requested_model_id,
       effort: launch_effort,
       speed: launch_speed,
       accounts,
@@ -34224,6 +34425,20 @@ export function createScheduler(deps) {
       return;
     }
     if (prior?.status === 'failed') {
+      const details =
+        reason === 'retry_model_request_unconfirmed'
+          ? mergeCauseDetail(
+              prior.cause_detail,
+              null,
+              modelRetryRefusalDetail(prior, reason)
+            )
+          : prior.cause_detail;
+      if (details !== prior.cause_detail) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id: failed_attempt_id,
+          patch: { cause_detail: details }
+        });
+      }
       announceAttemptFailure(
         workspace,
         failed_attempt_id,
@@ -34235,7 +34450,7 @@ export function createScheduler(deps) {
           retry: null,
           env_group: null
         },
-        prior.cause_detail,
+        details,
         {
           moot: false,
           repo: prior.repo,
@@ -34680,6 +34895,75 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Recover a request only from the launch itself. A session observation
+   * proves what answered and cannot identify the option the launcher sent.
+   *
+   * @param {string} workspace
+   * @param {any} prior
+   * @returns {{ ok: true, id: string|null|undefined }|{ ok: false, reason: string }}
+   */
+  function retryRequestedModel(workspace, prior) {
+    if (
+      !prior ||
+      prior.process_started === false ||
+      prior.hub_phase === 'refused'
+    ) {
+      return { ok: true, id: undefined };
+    }
+    if (
+      typeof prior.requested_model_id === 'string' ||
+      prior.requested_model_id === null
+    ) {
+      return { ok: true, id: prior.requested_model_id };
+    }
+    const dir = hubAttemptDirectory(workspace, prior.attempt_id);
+    const owner =
+      prior.transport === 'hub'
+        ? readHubRecord(dir, 'owner.json', prior.attempt_id)
+        : null;
+    if (
+      !Number.isFinite(prior.started_at) &&
+      !prior.pid &&
+      !prior.process_identity &&
+      !prior.interactive &&
+      !owner
+    ) {
+      return { ok: true, id: undefined };
+    }
+    if (owner?.bead_id === prior.bead_id) {
+      const command = readHubRecord(dir, 'command.json', prior.attempt_id);
+      if (
+        command?.bead_id === prior.bead_id &&
+        command?.runner === prior.runner &&
+        Array.isArray(command.args) &&
+        command.args.every((/** @type {any} */ arg) => typeof arg === 'string')
+      ) {
+        const id = requestedModelFromArgv(prior.runner, command.args);
+        if (observedModelId(id)) {
+          return { ok: true, id };
+        }
+      }
+    }
+    return { ok: false, reason: 'retry_model_request_unconfirmed' };
+  }
+
+  /**
+   * @param {any} attempt
+   * @param {string} reason
+   */
+  function modelRetryRefusalDetail(attempt, reason) {
+    const id = attempt.requested_model_id ?? null;
+    return {
+      retry_refused: reason,
+      requested_model_id: id,
+      summary:
+        id === null
+          ? '이전 실행에서 요청한 모델 ID를 확인할 수 없습니다.'
+          : `요청 모델 ${id}을 실행 도구에서 사용할 수 없습니다.`
+    };
+  }
+
+  /**
    * @param {string} workspace
    * @returns {import('./queue-hold.js').RetryState}
    */
@@ -34947,13 +35231,19 @@ export function createScheduler(deps) {
       log('retry lineage closed for %s: bead closed', bead_id);
       return;
     }
+    const refusal_detail =
+      refusal === 'retry_model_request_unconfirmed'
+        ? modelRetryRefusalDetail(latest, refusal)
+        : { retry_refused: refusal };
     deps.store.updateAttempt(workspace, {
       attempt_id: latest.attempt_id,
       patch: {
         status: 'failed',
-        cause_detail: mergeCauseDetail(latest.cause_detail ?? null, null, {
-          retry_refused: refusal
-        })
+        cause_detail: mergeCauseDetail(
+          latest.cause_detail ?? null,
+          null,
+          refusal_detail
+        )
       }
     });
     // A residue disposition rung that can never start is that failure gone
@@ -34965,7 +35255,7 @@ export function createScheduler(deps) {
         bead_id,
         cause: latest.cause,
         repo: latest.repo,
-        cause_detail: { retry_refused: refusal }
+        cause_detail: refusal_detail
       });
     }
     appendTimeline({

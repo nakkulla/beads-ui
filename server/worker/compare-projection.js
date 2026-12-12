@@ -35,6 +35,10 @@ import {
   repoOpsVerifyReceiptState
 } from './repo-ops-display.js';
 import { runtimeCatalog } from './runner/index.js';
+import {
+  normalizeModelObservations,
+  observedModelId
+} from './runner/model-observation.js';
 import { getWorkerRuntime } from './runtime.js';
 import { beadsRootDir } from './state-paths.js';
 
@@ -77,6 +81,8 @@ export const VERIFY_UNKNOWN = '미상';
  */
 
 /** Group names that are never compared for a best marker (§4.5). */
+const MISSING_VERSION = '버전 근거 부족';
+const MIXED_VERSION = '혼합';
 const UNCOMPARABLE_NAMES = ['관측 기록 없음', '여러 오케스트레이터'];
 
 /** The preset group of tasks that recorded no preset (§3.2). */
@@ -1289,7 +1295,7 @@ function aggregateTasks(tasks, criteria) {
 }
 
 /**
- * @typedef {ReturnType<typeof aggregateTasks> & { key: string, name: string, small_sample: boolean, eligible: boolean, best: string[], children: CompareGroup[] }} CompareGroup
+ * @typedef {ReturnType<typeof aggregateTasks> & { key: string, name: string, small_sample: boolean, eligible: boolean, best: string[], children: CompareGroup[], version_groups?: CompareGroup[], version_reviewers?: string[] }} CompareGroup
  */
 
 /**
@@ -1346,6 +1352,8 @@ function countNames(names) {
 function comparisonUnit(tasks, criteria, name, key) {
   const uncomparable =
     name === NO_PRESET ||
+    name === MISSING_VERSION ||
+    name === MIXED_VERSION ||
     UNCOMPARABLE_NAMES.some((label) => name.includes(label));
   return {
     key,
@@ -1359,17 +1367,85 @@ function comparisonUnit(tasks, criteria, name, key) {
 }
 
 /**
+ * @param {Array<Record<string, any>>} tasks
+ * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
+ * @param {CompareGroup} parent
+ * @param {(task: Record<string, any>) => string} identify
+ * @param {boolean} [include_single]
+ * @param {string} [prefix]
+ */
+function childUnits(
+  tasks,
+  criteria,
+  parent,
+  identify,
+  include_single = true,
+  prefix = ''
+) {
+  /** @type {Map<string, Array<Record<string, any>>>} */
+  const partitions = new Map();
+  for (const task of tasks) {
+    const name = identify(task);
+    const members = partitions.get(name) ?? [];
+    members.push(task);
+    partitions.set(name, members);
+  }
+  if (!include_single && partitions.size < 2) {
+    return [];
+  }
+  return [...partitions].map(([name, members]) => {
+    const unit = comparisonUnit(
+      members,
+      criteria,
+      name,
+      `${parent.key}/${prefix}${name}`
+    );
+    unit.eligible = unit.eligible && parent.eligible;
+    return unit;
+  });
+}
+
+/** @param {Array<Record<string, any>>} tasks */
+function versionReviewerNames(tasks) {
+  return [
+    ...new Set(
+      tasks.flatMap((task) => {
+        const reviewed = task.sessions.flatMap((/** @type {any} */ session) =>
+          session.executed.reviewers.flatMap((/** @type {any} */ reviewer) =>
+            (reviewer.versions || [null]).map(
+              (/** @type {string|null} */ version) =>
+                executionLabel({
+                  ...reviewer,
+                  model: version ?? reviewer.model
+                })
+            )
+          )
+        );
+        return reviewed.length > 0 ? reviewed : [task.reviewer];
+      })
+    )
+  ].sort();
+}
+
+/**
  * @param {string|null} model
  * @param {ResolvedCatalog|null} catalog
  */
 function executionModel(model, catalog) {
+  const recorded = model?.replace(/^(claude|codex):/, '');
+  const family =
+    recorded?.match(/^claude-(opus|sonnet|haiku|fable)(?:-[\d.-]+)?$/)?.[1] ??
+    recorded?.match(/^gpt-[\d.]+-(sol|astra|terra|luna)$/)?.[1];
+  if (family) {
+    return family;
+  }
   const token = modelToken(model, catalog);
   if (token === null) {
     return null;
   }
   return token
     .replace(/^(claude|codex):/, '')
-    .replace(/^claude-(opus|sonnet|haiku)(?:-[\d-]+)?$/, '$1')
+    .replace(/^claude-(opus|sonnet|haiku|fable)(?:-[\d-]+)?$/, '$1')
     .replace(/^gpt-[\d.]+-(sol|astra|terra|luna)$/, '$1');
 }
 
@@ -1437,13 +1513,143 @@ function delegatedCodexChild(attempt) {
 }
 
 /**
- * @param {Record<string, any>} child
+ * @param {unknown} value
  * @param {ResolvedCatalog|null} catalog
  */
-function codexChildPart(child, catalog) {
+function versionModel(value, catalog) {
+  const id = observedModelId(str(value)?.replace(/^(claude|codex|agy):/, ''));
+  if (id === null) {
+    return null;
+  }
+  if (/^(claude|gpt|gemini)-/.test(id)) {
+    return id;
+  }
+  const runner = catalog?.model_index[id];
+  return runner && catalog?.runners[runner].models[id].id !== id ? null : id;
+}
+
+/**
+ * Read legacy per-turn usage as model evidence where the usage path did not
+ * synthesize a summary for an entire attempt.
+ *
+ * @param {any[]} segments
+ * @param {string} provider
+ * @param {string} attempt_id
+ */
+function segmentModels(segments, provider, attempt_id) {
+  return segments.flatMap((segment) =>
+    typeof segment.turn_id === 'string' &&
+    segment.turn_id !== attempt_id &&
+    !segment.turn_id.startsWith('result:') &&
+    (segment.provider === undefined || segment.provider === provider) &&
+    observedModelId(segment.model)
+      ? [
+          {
+            provider,
+            source: 'usage',
+            turn_id: segment.turn_id,
+            model: segment.model
+          }
+        ]
+      : []
+  );
+}
+
+/**
+ * @param {unknown} observations
+ * @param {ResolvedCatalog|null} catalog
+ */
+function observedVersions(observations, catalog) {
+  return [
+    ...new Set(
+      normalizeModelObservations(observations).map((fact) =>
+        versionModel(fact.model, catalog)
+      )
+    )
+  ];
+}
+
+/**
+ * @param {Array<string|null>} versions
+ * @param {ResolvedCatalog|null} catalog
+ */
+function observedFamilies(versions, catalog) {
+  return [
+    ...new Set(
+      versions
+        .filter(Boolean)
+        .map((version) => executionModel(version, catalog))
+        .filter(Boolean)
+    )
+  ];
+}
+
+/**
+ * @param {Record<string, any>} attempt
+ * @param {ResolvedCatalog|null} catalog
+ */
+function parentVersions(attempt, catalog) {
+  return observedVersions(
+    [
+      ...segmentModels(
+        attempt.usage_segments || [],
+        attempt.runner,
+        attempt.attempt_id
+      ),
+      ...(attempt.model_observations || []).filter(
+        (/** @type {any} */ fact) =>
+          fact.provider === attempt.runner && !fact.execution_id
+      )
+    ],
+    catalog
+  );
+}
+
+/**
+ * @param {Record<string, any>} leg
+ * @param {Record<string, any>} attempt
+ * @param {ResolvedCatalog|null} catalog
+ */
+function legVersions(leg, attempt, catalog) {
+  const scoped = (attempt.model_observations || []).filter(
+    (/** @type {any} */ fact) =>
+      fact.provider === leg.provider &&
+      fact.execution_id &&
+      [leg.receipt_id, leg.turn_id].includes(fact.execution_id)
+  );
+  return scoped.length > 0
+    ? observedVersions(scoped, catalog)
+    : [versionModel(leg.model, catalog)];
+}
+
+/**
+ * @param {Record<string, any>} child
+ * @param {Record<string, any>} attempt
+ * @param {ResolvedCatalog|null} catalog
+ */
+function codexChildPart(child, attempt, catalog) {
+  const versions = observedVersions(
+    [
+      ...segmentModels(child.usage_segments || [], 'codex', attempt.attempt_id),
+      ...(child.model_observations || []),
+      ...(attempt.model_observations || [])
+        .filter(
+          (/** @type {any} */ fact) =>
+            fact.provider === 'codex' && fact.execution_id === child.thread_id
+        )
+        .map((/** @type {any} */ fact) => ({
+          ...fact,
+          execution_id: undefined
+        }))
+    ],
+    catalog
+  );
+  const families = observedFamilies(versions, catalog);
   return {
     runtime: 'codex',
-    model: executionModel(str(child.model), catalog),
+    model: families[0] ?? executionModel(str(child.model), catalog),
+    ...(families.length > 1 ? { families } : {}),
+    ...(versions.length > 0 ? { versions } : {}),
     effort: str(child.effort),
     cost_usd: num(child.usage?.total_cost_usd)
   };
@@ -1460,54 +1666,134 @@ export function executedOf(attempt, catalog = null) {
   const reviewers = [];
   for (const leg of attempt.usage_legs || []) {
     const agent_type = str(leg.agent_type) || '';
+    const versions = legVersions(leg, attempt, catalog);
+    const families = observedFamilies(versions, catalog);
     const part = {
       runtime: leg.provider,
-      model: executionModel(str(leg.model), catalog),
+      model: families[0] ?? executionModel(str(leg.model), catalog),
+      ...(families.length > 1 ? { families } : {}),
       effort:
         str(leg.effort) ||
         (agent_type.startsWith('impl-') ? agent_type.slice(5) : null),
       cost_usd: num(leg.usage?.total_cost_usd)
     };
     if (/^impl-/.test(agent_type) || leg.role === 'implementation') {
-      leaves.push(part);
+      leaves.push({ ...part, ...(versions.some(Boolean) ? { versions } : {}) });
     } else if (
       (leg.role === 'review-consult' &&
         !/(?:^|[-_:/])(spec|plan)(?:[-_:/]|$)/i.test(leg.receipt_id || '')) ||
       /^advisor(?:-|$)/.test(agent_type)
     ) {
-      reviewers.push({ model: part.model, effort: part.effort });
+      reviewers.push({
+        model: part.model,
+        effort: part.effort,
+        ...(versions.some(Boolean) ? { versions } : {})
+      });
     }
   }
   for (const child of attempt.codex_children || []) {
     const agent_path = str(child.agent_path) || '';
     if (/review/i.test(agent_path) && !/spec|plan/i.test(agent_path)) {
-      const { model, effort } = codexChildPart(child, catalog);
-      reviewers.push({ model, effort });
+      const { model, effort, versions } = codexChildPart(
+        child,
+        attempt,
+        catalog
+      );
+      reviewers.push({ model, effort, ...(versions ? { versions } : {}) });
     } else if (
       /implement|(?:^|\/)impl(?:[-/]|$)/i.test(agent_path) &&
       !/review/i.test(agent_path)
     ) {
-      leaves.push(codexChildPart(child, catalog));
+      leaves.push(codexChildPart(child, attempt, catalog));
     }
   }
   if (leaves.length === 0) {
     const child = delegatedCodexChild(attempt);
     if (child !== null) {
-      leaves.push(codexChildPart(child, catalog));
+      leaves.push(codexChildPart(child, attempt, catalog));
     }
   }
+  const versions = parentVersions(attempt, catalog);
+  const families = observedFamilies(versions, catalog);
   return {
     orchestrator: {
-      model: executionModel(str(attempt.model), catalog),
+      model: families[0] ?? executionModel(str(attempt.model), catalog),
+      ...(versions.length > 0 ? { versions } : {}),
+      ...(families.length > 1 ? { families } : {}),
       effort: str(attempt.effort),
       fast: attempt.exec_values?.orchestration_speed === 'fast'
     },
     leaves,
     reviewers,
-    observed: ['usage_segments', 'usage_legs', 'codex_children'].some(
-      (key) => Array.isArray(attempt[key]) && attempt[key].length > 0
-    )
+    observed: [
+      'usage_segments',
+      'usage_legs',
+      'codex_children',
+      'model_observations'
+    ].some((key) => Array.isArray(attempt[key]) && attempt[key].length > 0)
   };
+}
+
+/** @param {Record<string, any>} session */
+function versionInputs(session) {
+  const { attempt, executed } = session;
+  const leaves = executed.leaves;
+  const orchestrator = executed.orchestrator.versions ?? [null];
+  const delegated = leaves.length > 0 || isDelegatedActor(session.impl_actor);
+  const direct = executed.observed && !delegated;
+  const implementation =
+    leaves.length > 0
+      ? leaves.flatMap((/** @type {any} */ leaf) => leaf.versions ?? [null])
+      : direct
+        ? orchestrator
+        : [null];
+  const no_response =
+    orchestrator.every((/** @type {any} */ model) => model === null) &&
+    leaves.length === 0 &&
+    (attempt.process_started === false ||
+      (attempt.started_at == null &&
+        /^(?:spawn_failed|session_launch_failed|stale_work_unresolved|attempt_prerecord_failed)(?::|$)/.test(
+          attempt.cause || ''
+        )));
+  return { orchestrator, implementation, delegated, direct, no_response };
+}
+
+/** @param {Array<Record<string, any>>} sessions */
+function taskVersionPair(sessions) {
+  const runs = sessions.map(versionInputs).filter((run) => !run.no_response);
+  const orchestrators = new Set(runs.flatMap((run) => run.orchestrator));
+  const implementers = new Set(runs.flatMap((run) => run.implementation));
+  const missing =
+    runs.length === 0 || orchestrators.delete(null) || implementers.has(null);
+  implementers.delete(null);
+  if (orchestrators.size > 1 || implementers.size > 1) {
+    return MIXED_VERSION;
+  }
+  if (missing || orchestrators.size === 0 || implementers.size === 0) {
+    return MISSING_VERSION;
+  }
+  return runs.some((run) => run.delegated)
+    ? `${[...orchestrators][0]} → ${[...implementers][0]}`
+    : `${[...orchestrators][0]} 직접 구현`;
+}
+
+/** @param {Record<string, any>} session */
+function versionComposition(session) {
+  const { orchestrator, implementation, delegated, direct, no_response } =
+    versionInputs(session);
+  if (no_response) {
+    return '실행 응답 없음';
+  }
+  /** @param {Array<string|null>} models */
+  const label = (models) =>
+    [...new Set(models.map((model) => model ?? MISSING_VERSION))].join(', ');
+  const parent = label(orchestrator);
+  if (direct) {
+    return `${parent} 직접 구현`;
+  }
+  return delegated || parent !== MISSING_VERSION
+    ? `${parent} → ${label(implementation)}`
+    : MISSING_VERSION;
 }
 
 /** @param {ImplActor} actor */
@@ -1524,7 +1810,11 @@ function leafLabel(executed, delegated) {
     return '관측 기록 없음';
   }
   const models = [
-    ...new Set(executed.leaves.map((/** @type {any} */ leaf) => leaf.model))
+    ...new Set(
+      executed.leaves.flatMap(
+        (/** @type {any} */ leaf) => leaf.families ?? [leaf.model]
+      )
+    )
   ];
   if (models.length === 0) {
     return delegated ? '관측 기록 없음' : '직접 구현';
@@ -1749,6 +2039,7 @@ function wireTasks(tasks) {
     const rest = { ...task, sessions: wireSessions(task.sessions) };
     delete rest.verify_source;
     delete rest.orchestrator_effort;
+    delete rest.version_pair;
     return rest;
   });
 }
@@ -1782,10 +2073,17 @@ function recordedPresetOf(attempt, presets) {
  * @param {Array<Record<string, any>>} sessions
  */
 function taskModelsOf(sessions) {
+  const ran = sessions.filter((session) => !versionInputs(session).no_response);
+  sessions = ran.length > 0 ? ran : sessions;
   const orch_models = [
     ...new Set(
       sessions
-        .map((session) => session.executed.orchestrator.model)
+        .flatMap(
+          (session) =>
+            session.executed.orchestrator.families ?? [
+              session.executed.orchestrator.model
+            ]
+        )
         .filter((model) => model !== null)
     )
   ];
@@ -1895,6 +2193,7 @@ function foldTask(sessions, issue, catalog) {
     duration_ms,
     usage: taskUsageSummary(ordered, catalog),
     ...taskModelsOf(ordered),
+    version_pair: taskVersionPair(ordered),
     reviewer: taskReviewerOf(ordered, first, receipt, stats !== null),
     first_review: firstReviewOf(first, receipt, stats),
     preset: ordered.find((session) => session.preset)?.preset ?? null,
@@ -2003,6 +2302,7 @@ export function buildCompareModel(input) {
         ? recordedPresetOf(row.attempt, presets)
         : null;
       row.executed = executedOf(row.attempt, catalog);
+      row.version_composition = versionComposition(row);
       const leaf_name = leafLabel(
         row.executed,
         isDelegatedActor(row.impl_actor)
@@ -2074,25 +2374,36 @@ export function buildCompareModel(input) {
       identity.name,
       identity.key
     );
-    /** @type {Map<string, Array<Record<string, any>>>} */
-    const by_child = new Map();
-    for (const task of members) {
-      const { child } = groupIdentity(task, filters.group_by);
-      const list = by_child.get(child) || [];
-      list.push(task);
-      by_child.set(child, list);
-    }
-    if (filters.group_by === 'impl_model' || by_child.size > 1) {
-      group.children = [...by_child].map(([name, child_tasks]) => {
-        const child = comparisonUnit(
-          child_tasks,
-          criteria,
-          name,
-          `${group.key}/${name}`
+    group.children = childUnits(
+      members,
+      criteria,
+      group,
+      (task) => groupIdentity(task, filters.group_by).child,
+      filters.group_by === 'impl_model'
+    );
+    if (filters.group_by === 'impl_model') {
+      const versions = childUnits(
+        members,
+        criteria,
+        group,
+        (task) => task.version_pair,
+        true,
+        'version/'
+      );
+      for (const version of versions) {
+        const version_tasks = members.filter(
+          (task) => task.version_pair === version.name
         );
-        child.eligible = child.eligible && group.eligible;
-        return child;
-      });
+        version.version_reviewers = versionReviewerNames(version_tasks);
+        version.children = childUnits(
+          version_tasks,
+          criteria,
+          version,
+          (task) => task.orchestrator_effort
+        );
+      }
+      markBest(versions);
+      group.version_groups = versions;
     }
     return group;
   });
@@ -2505,24 +2816,48 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
   const normalized = normalizeCompareFilters(filters);
   const observations =
     seams.observations || getWorkerRuntime().workerSessionObservations;
+  /** @type {Map<Record<string, any>, Record<string, any>>} */
+  const prepared_attempts = new Map();
   await Promise.all(
     workspaces.flatMap((workspace) =>
-      selectedSessions(workspace, normalized)
-        .filter((attempt) => attempt.observation_checked !== true)
-        .map(async (attempt) => {
-          await observations.prepareHistorical(workspace.root_dir, attempt);
-        })
+      selectedSessions(workspace, normalized).map(async (attempt) => {
+        const earlier =
+          attempt.observation_checked === true
+            ? null
+            : await observations.prepareHistorical(workspace.root_dir, attempt);
+        const prepared =
+          attempt.observation_checked === true
+            ? null
+            : (earlier ??
+              observations.get(workspace.root_dir, attempt.attempt_id));
+        const previous = normalizeModelObservations([
+          ...(attempt.model_observations || []),
+          ...(prepared?.model_observations || [])
+        ]);
+        const models =
+          (await observations.prepareModels?.(workspace.root_dir, {
+            ...attempt,
+            ...prepared,
+            model_observations: previous
+          })) ?? [];
+        if (prepared || models.length > 0) {
+          prepared_attempts.set(attempt, {
+            ...attempt,
+            ...prepared,
+            model_observations: normalizeModelObservations([
+              ...previous,
+              ...models
+            ])
+          });
+        }
+      })
     )
   );
   const prepared = workspaces.map((workspace) => ({
     ...workspace,
-    attempts: workspace.attempts.map((attempt) => {
-      if (attempt.observation_checked === true) {
-        return attempt;
-      }
-      const value = observations.get(workspace.root_dir, attempt.attempt_id);
-      return value ? { ...attempt, ...value } : attempt;
-    })
+    attempts: workspace.attempts.map(
+      (attempt) => prepared_attempts.get(attempt) ?? attempt
+    )
   }));
   return compareSnapshot(filters, { ...seams, workspaces: prepared });
 }

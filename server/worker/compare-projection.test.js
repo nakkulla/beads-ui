@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { describe, expect, test, vi } from 'vitest';
 import {
   DEFAULT_PROBLEM_CRITERIA,
@@ -29,6 +30,7 @@ import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
 import { TERMINAL_ATTEMPT_STATUSES, createQueueStore } from './queue-store.js';
 import { resolveCatalog } from './runner-catalog.js';
 import * as worker_runtime from './runtime.js';
+import { createWorkerSessionObservationStore } from './session-observation.js';
 
 const SHA = 'a'.repeat(40);
 
@@ -306,6 +308,211 @@ describe('worker/compare-projection executor', () => {
 });
 
 describe('worker/compare-projection recorded preset', () => {
+  test('keeps an unobserved implementation role out of the direct version rows', () => {
+    const attempt = makeAttempt({
+      runner: 'codex',
+      model: 'sol',
+      receipt_check: null
+    });
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [attempt] })]
+    });
+
+    expect(rowsOf(model)[0].version_composition).toBe('버전 근거 부족');
+  });
+
+  test('keeps a version-like alias out of the concrete version rows', () => {
+    const attempt = makeAttempt({
+      runner: 'codex',
+      model: 'sol',
+      model_observations: [
+        {
+          provider: 'codex',
+          source: 'response',
+          turn_id: 'turn-1',
+          model: 'sol-6.2'
+        }
+      ]
+    });
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [attempt] })]
+    });
+
+    expect(rowsOf(model)[0].version_composition).not.toContain('sol-6.2');
+  });
+
+  test('partitions one family pair into exact, mixed and unobserved versions', () => {
+    /**
+     * @param {string} bead_id
+     * @param {string[]} orchestrators
+     * @param {string} leaf
+     */
+    function withVersions(bead_id, orchestrators, leaf) {
+      return makeAttempt({
+        bead_id,
+        attempt_id: bead_id,
+        runner: 'codex',
+        model: 'astra',
+        model_observations: orchestrators.map((model, index) => ({
+          provider: 'codex',
+          source: 'turn_context',
+          turn_id: `turn-${index}`,
+          model
+        })),
+        usage_legs: [
+          { provider: 'claude', role: 'implementation', model: leaf }
+        ]
+      });
+    }
+    const attempts = [
+      withVersions('UI-exact', ['gpt-6.3-astra'], 'claude-fable-5-1'),
+      withVersions('UI-other', ['gpt-6.2-astra'], 'claude-fable-5-2'),
+      withVersions(
+        'UI-mixed',
+        ['gpt-6.2-astra', 'gpt-6.3-astra'],
+        'claude-fable-5-1'
+      ),
+      withVersions('UI-unknown', [], 'claude-fable-5-1')
+    ];
+
+    const { groups } = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts })]
+    });
+
+    expect(groups.map((group) => group.name)).toEqual(['astra → fable']);
+    const [group] = groups;
+    expect(
+      group.version_groups.map((/** @type {any} */ row) => row.name).sort()
+    ).toEqual([
+      'gpt-6.2-astra → claude-fable-5-2',
+      'gpt-6.3-astra → claude-fable-5-1',
+      '버전 근거 부족',
+      '혼합'
+    ]);
+    expect(
+      group.version_groups
+        .flatMap((/** @type {any} */ row) => row.task_keys)
+        .sort()
+    ).toEqual([...group.task_keys].sort());
+    expect(
+      group.version_groups
+        .flatMap((/** @type {any} */ row) =>
+          row.children.flatMap((/** @type {any} */ child) => child.task_keys)
+        )
+        .sort()
+    ).toEqual([...group.task_keys].sort());
+  });
+
+  test('reconciles additive metrics across selected version and effort rows', () => {
+    const attempts = [
+      makeAttempt({
+        bead_id: 'UI-a',
+        status: 'failed',
+        started_at: null,
+        finished_at: 900,
+        cause: 'spawn_failed',
+        model: 'astra',
+        runner: 'codex'
+      }),
+      ...[1, 2, 3].map((index) =>
+        makeAttempt({
+          bead_id: ['UI-a', 'UI-b', 'UI-c'][index - 1],
+          attempt_id: `opus-${index}`,
+          model: 'opus',
+          effort: index === 1 ? 'high' : 'low',
+          model_observations: [
+            {
+              provider: 'claude',
+              source: 'response',
+              turn_id: 'response',
+              model: index === 1 ? 'claude-opus-5-5' : 'claude-opus-5-6'
+            }
+          ],
+          usage: index === 3 ? null : { total_cost_usd: index },
+          usage_legs: [
+            {
+              provider: 'codex',
+              role: 'implementation',
+              model: index === 1 ? 'gpt-6.2-sol' : 'gpt-6.3-sol',
+              usage: { input_tokens: 1 }
+            }
+          ]
+        })
+      )
+    ];
+    const workspaces = [
+      makeWorkspace({
+        attempts,
+        issues: {
+          'UI-a': makeIssue({
+            status: 'closed',
+            impl_review_first: `codex:b1/m1:c4/p0/x1:REVISE@${SHA}`
+          }),
+          'UI-b': makeIssue({
+            status: 'closed',
+            impl_review_first: `codex:b0/m0:c3/p0/x0:APPROVE@${SHA}`
+          }),
+          'UI-c': makeIssue({ impl_review_first: `opus:b0/m0:APPROVE@${SHA}` })
+        }
+      }),
+      makeWorkspace({ root_dir: '/repo/two', attempts })
+    ];
+
+    const { groups } = buildCompareModel({
+      workspaces,
+      filters: {
+        root_dirs: ['/repo/one'],
+        since: 1000,
+        reviewers: ['codex']
+      }
+    });
+
+    expect(groups.map((group) => group.name)).toEqual(['opus → sol']);
+    const [group] = groups;
+    const keys = ['n', 'landed', 'judged', 'problem_count'];
+    /** @param {any} row */
+    function additive(row) {
+      return [
+        ...keys.map((key) => row[key]),
+        row.first_review.sample,
+        row.first_review.passed,
+        row.coverage.sample,
+        row.coverage.met,
+        row.coverage.partial,
+        row.coverage.missing,
+        row.duration_ms.sample,
+        row.duration_ms.mean * row.duration_ms.sample,
+        row.cost_usd.sample,
+        row.cost_usd.mean * row.cost_usd.sample,
+        row.cost_usd.partial_count
+      ];
+    }
+    expect(
+      group.version_groups.map((/** @type {any} */ row) => row.name).sort()
+    ).toEqual([
+      'claude-opus-5-5 → gpt-6.2-sol',
+      'claude-opus-5-6 → gpt-6.3-sol'
+    ]);
+    for (const units of [
+      group.version_groups,
+      group.version_groups.flatMap((/** @type {any} */ row) => row.children)
+    ]) {
+      const totals = additive(group).map((_, index) =>
+        units.reduce(
+          (/** @type {number} */ sum, /** @type {any} */ row) =>
+            sum + additive(row)[index],
+          0
+        )
+      );
+      expect(totals).toEqual(additive(group));
+      expect(
+        units.flatMap((/** @type {any} */ row) => row.task_keys).sort()
+      ).toEqual([...group.task_keys].sort());
+    }
+  });
+
   test('uses recorded identity and current name despite execution deviations', () => {
     const model = buildCompareModel({
       catalog: CATALOG,
@@ -1244,6 +1451,70 @@ describe('worker/compare-projection review attribution', () => {
 });
 
 describe('worker/compare-projection filters', () => {
+  test('recovers model versions from a checked attempt log without changing usage', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-model-'));
+    const file = path.join(dir, 'attempt.jsonl.gz');
+    const attempt = makeAttempt({
+      log_path: file,
+      session_id: 'sample-session',
+      model: 'opus',
+      receipt_check: null,
+      observation_checked: true,
+      usage_segments: [
+        {
+          model: 'opus',
+          provider: 'claude',
+          turn_id: 'at-1',
+          usage: { input_tokens: 7, total_cost_usd: 3 }
+        }
+      ]
+    });
+    /**
+     * @param {string} id
+     * @param {string} model
+     * @param {string} sessionId
+     */
+    const assistant = (id, model, sessionId) =>
+      JSON.stringify({
+        type: 'assistant',
+        sessionId,
+        message: { id, model }
+      });
+    const text = [
+      assistant('in-run', 'claude-opus-5-5', attempt.session_id),
+      assistant('foreign', 'claude-sonnet-5-1', 'foreign-session'),
+      '{broken'
+    ].join('\n');
+    try {
+      fs.writeFileSync(file, gzipSync(text));
+      const workspaces = [
+        makeWorkspace({ root_dir: dir, attempts: [attempt] })
+      ];
+      const options = {
+        workspaces,
+        presets: [],
+        observations: createWorkerSessionObservationStore()
+      };
+      const before = buildCompareModel({ workspaces });
+
+      const [first, second] = await Promise.all([
+        prepareCompareSnapshot({}, options),
+        prepareCompareSnapshot({}, options)
+      ]);
+
+      expect(first).toEqual(second);
+      expect(first.groups[0].version_groups[0].name).toBe(
+        'claude-opus-5-5 직접 구현'
+      );
+      expect(first.summary.cost_usd).toEqual(before.summary.cost_usd);
+      expect(JSON.stringify(first)).not.toContain(file);
+      expect(JSON.stringify(first)).not.toContain(attempt.session_id);
+      expect(attempt.model_observations).toBeUndefined();
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
   test('reuses a durably folded observation without reading its transcript again', async () => {
     const prepareHistorical = vi.fn(async () => null);
     const attempt = makeAttempt({
@@ -2601,6 +2872,41 @@ describe('worker/compare-projection grouping and summary', () => {
       { runtime: 'codex', model: 'sol', effort: 'high' }
     ]);
     expect(executed.reviewers).toEqual([{ model: 'astra', effort: 'xhigh' }]);
+  });
+
+  test('uses the observed execution family for linked child and receipt roles', () => {
+    const executed = executedOf({
+      codex_children: [
+        { agent_path: '/root/implement-01', thread_id: 'child', model: 'sol' }
+      ],
+      usage_legs: [
+        {
+          role: 'review-consult',
+          provider: 'claude',
+          receipt_id: 'impl-review:1',
+          model: 'opus'
+        }
+      ],
+      model_observations: [
+        {
+          provider: 'codex',
+          execution_id: 'child',
+          turn_id: 'child-turn',
+          source: 'response',
+          model: 'gpt-6.3-terra'
+        },
+        {
+          provider: 'claude',
+          execution_id: 'impl-review:1',
+          turn_id: 'review-turn',
+          source: 'response',
+          model: 'claude-fable-5-2'
+        }
+      ]
+    });
+
+    expect(executed.leaves).toMatchObject([{ model: 'terra' }]);
+    expect(executed.reviewers).toMatchObject([{ model: 'fable' }]);
   });
 
   test('extracts gate reviewers and excludes spec and plan receipt IDs', () => {

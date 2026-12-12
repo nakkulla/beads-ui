@@ -461,7 +461,10 @@ export function codexSpec(catalog_entry, options = {}) {
     name: 'codex',
     buildArgv(bead, _workspace, settings) {
       const s = settings || {};
-      const model_id = resolveModelId(entry, s.model);
+      const model_id =
+        s.requested_model_id === undefined
+          ? resolveModelId(entry, s.model)
+          : s.requested_model_id;
       // Fork branch (UI-p206 §4): `fork` inherits the named thread's context
       // onto a NEW thread id, leaving the original rollout file untouched. It
       // is a MODIFIER of the resume branch — without a thread id there is
@@ -549,6 +552,7 @@ export function codexSpec(catalog_entry, options = {}) {
       );
       return {
         command: entry.command,
+        requested_model_id: model_id,
         args,
         env: { CODEX_SILENT: '1', ...routing_env },
         system_prompt,

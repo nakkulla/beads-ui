@@ -935,7 +935,10 @@ export function claudeSpec(options = {}) {
           args.push('--fork-session');
         }
       }
-      const model_id = resolveModelId(entry, s.model);
+      const model_id =
+        s.requested_model_id === undefined
+          ? resolveModelId(entry, s.model)
+          : s.requested_model_id;
       if (model_id) {
         args.push('--model', model_id);
       }
@@ -1022,6 +1025,7 @@ export function claudeSpec(options = {}) {
       }
       return {
         command: cswap_path || 'claude',
+        requested_model_id: model_id,
         args: claude_account
           ? ['run', claude_account, '--share-history', '--', ...args]
           : args,

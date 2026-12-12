@@ -3,7 +3,67 @@ import { describe, expect, test, vi } from 'vitest';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
 import { codexSpec, isShellCompletion, spawnCodex } from './codex.js';
 import { makeFixtureSpawn } from './fixture-spawn.js';
+import { modelRequestUnavailable } from './model-observation.js';
 import { defaultTaskPrompt } from './preamble.js';
+
+test.each([
+  [
+    'an unrelated nested model',
+    {
+      type: 'turn.failed',
+      requested_model: 'gpt-6.2-astra',
+      error: { code: 'model_not_found', model: 'gpt-6.2-sol' }
+    },
+    false
+  ],
+  [
+    'a different model error suggesting the sent model',
+    {
+      type: 'turn.failed',
+      error: {
+        code: 'model_not_found',
+        message: 'Model gpt-6.2-sol was not found. Try using gpt-6.2-astra.'
+      }
+    },
+    false
+  ],
+  [
+    'a confirmed agy refusal',
+    {
+      event: 'result',
+      result: {
+        status: 'ERROR',
+        error: { code: 'unsupported_model', model: 'gpt-6.2-astra' }
+      }
+    },
+    true
+  ],
+  [
+    'a confirmed Claude result error',
+    {
+      type: 'result',
+      is_error: true,
+      errors: ['The selected model (gpt-6.2-astra) may not have access.']
+    },
+    true
+  ],
+  [
+    'a temporary rate limit',
+    {
+      type: 'error',
+      error: {
+        code: 'rate_limit_exceeded',
+        message:
+          'Model gpt-6.2-astra is not available right now. Try again shortly.'
+      }
+    },
+    false
+  ]
+])('classifies %s against the sent model', (_label, record, unavailable) => {
+  expect(modelRequestUnavailable('gpt-6.2-astra', [record], null)).toBe(
+    unavailable
+  );
+});
 
 test.each([true, false])(
   'emits recovery grammar only for exact Codex readiness %s',
@@ -66,6 +126,22 @@ describe('runner/codex argv (measured against codex 0.147.0)', () => {
 
     expect(built.args[built.args.indexOf('-m') + 1]).toBe('gpt-experimental');
   });
+
+  test.each([false, true])(
+    'passes the recorded request ID to Codex in hub mode %s',
+    (hub) => {
+      const spec = codexSpec();
+
+      const built = spec.buildArgv(BEAD, WS, {
+        hub,
+        model: 'sol',
+        requested_model_id: 'gpt-6.0-sol',
+        resume_session_id: 'prior'
+      });
+
+      expect(built.args[built.args.indexOf('-m') + 1]).toBe('gpt-6.0-sol');
+    }
+  );
 
   test('adds the reasoning effort as a -c config override', () => {
     const spec = codexSpec();

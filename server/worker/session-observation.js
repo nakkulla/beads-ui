@@ -8,6 +8,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { findClaudeSessionFile } from './claude-effort-observer.js';
 import { accumulateCodexChildren } from './codex-children/accumulate.js';
 import {
@@ -27,13 +29,145 @@ import {
   liftUsage as liftClaudeUsage,
   liftDelegation
 } from './runner/claude.js';
+import {
+  liftModelObservation,
+  normalizeModelObservations,
+  observedModelId
+} from './runner/model-observation.js';
 import { createTailReader } from './runner/tail-reader.js';
+import { resolveSessionLogRead } from './session-log.js';
 import {
   readSessionSnapshot,
   resolveSessionFile,
   uuidV7StartedAt
 } from './session-ref.js';
 import { createUsageStore } from './usage-store.js';
+
+const decompress = promisify(gunzip);
+const MAX_MODEL_READS = 4;
+
+/** @param {unknown} facts */
+function hasResolvedModels(facts) {
+  const turns = normalizeModelObservations(facts);
+  return turns.length > 0 && turns.every((turn) => turn.model !== null);
+}
+
+/**
+ * @param {string} text
+ * @param {any} attempt
+ * @param {boolean} dedicated - A file uniquely assigned to the attempt.
+ */
+export function modelsFromAttemptText(text, attempt, dedicated) {
+  if (
+    !dedicated &&
+    (!Number.isFinite(attempt.started_at) ||
+      !Number.isFinite(attempt.finished_at))
+  ) {
+    return [];
+  }
+  /** @type {Array<ReturnType<typeof liftModelObservation>>} */
+  const facts = [];
+  for (const line of text.split(/\r?\n/)) {
+    try {
+      const record = JSON.parse(line);
+      const session_id =
+        record?.sessionId ?? record?.session_id ?? record?.conversation_id;
+      if (
+        session_id &&
+        attempt.session_id &&
+        session_id !== attempt.session_id
+      ) {
+        continue;
+      }
+      if (attempt.runner === 'codex') {
+        if (
+          record?.type === 'session_meta' &&
+          record.payload?.id &&
+          record.payload.id !== attempt.session_id
+        ) {
+          return [];
+        }
+        if (
+          record?.type === 'token_usage_record' &&
+          record.payload?.thread_id &&
+          record.payload.thread_id !== attempt.session_id
+        ) {
+          continue;
+        }
+      }
+      const at = Date.parse(record?.timestamp ?? record?.created_at);
+      if (
+        (!dedicated && !Number.isFinite(at)) ||
+        at < attempt.started_at ||
+        (at >= attempt.finished_at && Number.isFinite(attempt.finished_at))
+      ) {
+        continue;
+      }
+      facts.push(liftModelObservation(attempt.runner, record));
+    } catch {
+      // Torn or malformed JSONL contains no usable observation.
+    }
+  }
+  return normalizeModelObservations(facts);
+}
+
+/**
+ * @param {any} attempt
+ * @param {string} [sessions_root]
+ */
+function providerModelFile(attempt, sessions_root) {
+  if (
+    typeof attempt.session_id !== 'string' ||
+    !/^[\w-]+$/.test(attempt.session_id) ||
+    !Number.isFinite(attempt.started_at) ||
+    !Number.isFinite(attempt.finished_at)
+  ) {
+    return null;
+  }
+  if (attempt.runner === 'claude') {
+    return findClaudeSessionFile(attempt.session_id);
+  }
+  if (attempt.runner === 'codex') {
+    return codexRolloutFilePath({
+      session_id: attempt.session_id,
+      started_at: uuidV7StartedAt(attempt.session_id) ?? attempt.started_at,
+      sessions_root: sessions_root ?? codexSessionsRootFor(attempt),
+      home_dir: os.homedir(),
+      fs
+    });
+  }
+  if (attempt.runner === 'agy') {
+    return resolveSessionFile({
+      provider: 'agy',
+      session_id: attempt.session_id,
+      host: os.hostname(),
+      index: 0
+    }).file;
+  }
+  return null;
+}
+
+/** @param {string|null} file */
+async function modelFileVersion(file) {
+  if (!file) {
+    return null;
+  }
+  try {
+    const stat = await fs.promises.stat(file);
+    return stat.isFile()
+      ? JSON.stringify([
+          file,
+          stat.dev,
+          stat.ino,
+          stat.size,
+          stat.mtimeMs,
+          stat.ctimeMs
+        ])
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Fold a local terminal conversation using the same grammar as live observation.
@@ -81,39 +215,41 @@ export function readTerminalObservation(attempt, options = {}) {
     if (!file) {
       return { patch: {}, cause: 'file_missing' };
     }
-    const lines = fs
-      .readFileSync(file, 'utf8')
-      .split(/\r?\n/)
-      .filter((line) => {
-        try {
-          const record = JSON.parse(line);
-          const at = Date.parse(record.timestamp ?? record.created_at);
-          if (
-            attempt.runner === 'agy' &&
-            !Number.isFinite(at) &&
-            attempt.resumed_from
-          ) {
-            return false;
-          }
-          return (
-            !Number.isFinite(at) ||
-            ((!Number.isFinite(attempt.started_at) ||
-              at >= attempt.started_at) &&
-              (!Number.isFinite(attempt.finished_at) ||
-                at <= attempt.finished_at))
-          );
-        } catch {
+    const text = fs.readFileSync(file, 'utf8');
+    const model_observations = modelsFromAttemptText(text, attempt, false);
+    const model_patch =
+      model_observations.length > 0 ? { model_observations } : {};
+    const lines = text.split(/\r?\n/).filter((line) => {
+      try {
+        const record = JSON.parse(line);
+        const at = Date.parse(record.timestamp ?? record.created_at);
+        if (
+          attempt.runner === 'agy' &&
+          !Number.isFinite(at) &&
+          attempt.resumed_from
+        ) {
           return false;
         }
-      });
+        return (
+          !Number.isFinite(at) ||
+          ((!Number.isFinite(attempt.started_at) || at >= attempt.started_at) &&
+            (!Number.isFinite(attempt.finished_at) ||
+              at <= attempt.finished_at))
+        );
+      } catch {
+        return false;
+      }
+    });
     if (attempt.runner === 'agy') {
-      return foldAgyTranscript(attempt, lines);
+      const result = foldAgyTranscript(attempt, lines);
+      return { ...result, patch: { ...result.patch, ...model_patch } };
     }
     const value = foldSessionObservation('claude', lines.join('\n'), {
       session_id: attempt.session_id
     });
     return {
       patch: {
+        ...model_patch,
         usage: value.usage,
         usage_segments: value.usage_legs.filter(
           (leg) => leg.role === 'orchestrator'
@@ -192,6 +328,13 @@ export function createWorkerSessionObservationStore(options = {}) {
   const observers = new Map();
   /** @type {Map<string, Promise<Record<string, any>|null>>} */
   const historical_preparations = new Map();
+  /** @type {Map<string, Promise<ReturnType<typeof normalizeModelObservations>>>} */
+  const pending_model_preparations = new Map();
+  /** @type {Map<string, { ready: Promise<ReturnType<typeof normalizeModelObservations>>, settled: boolean }>} */
+  const model_cache = new Map();
+  /** @type {Array<() => void>} */
+  const model_waiters = [];
+  let model_reads = 0;
   /** @type {Set<string>} */
   const historical_keys = new Set();
   /** @type {Set<string>} */
@@ -206,6 +349,226 @@ export function createWorkerSessionObservationStore(options = {}) {
   /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. */
   const keyOf = (workspace, attempt_id) =>
     `${path.resolve(workspace)}\0${attempt_id}`;
+  /** @type {Map<string, Promise<string>>} */
+  const pending_model_files = new Map();
+  /**
+   * @param {string|null} file
+   * @param {string|null} version
+   * @param {boolean} gzipped
+   */
+  function readModelText(file, version, gzipped) {
+    if (!file || !version) {
+      return Promise.resolve('');
+    }
+    const pending = pending_model_files.get(version);
+    if (pending) {
+      return pending;
+    }
+    const reading = fs.promises
+      .readFile(file)
+      .then(async (bytes) =>
+        (gzipped ? await decompress(bytes) : bytes).toString('utf8')
+      )
+      .catch(() => '')
+      .finally(() => pending_model_files.delete(version));
+    pending_model_files.set(version, reading);
+    return reading;
+  }
+  /**
+   * @param {any} attempt
+   * @param {string|null} file
+   * @param {boolean} gzipped
+   * @param {boolean} dedicated
+   */
+  async function readModelFacts(attempt, file, gzipped, dedicated) {
+    const version = await modelFileVersion(file);
+    if (!version) {
+      return [];
+    }
+    const signature = JSON.stringify([
+      version,
+      attempt.runner,
+      attempt.session_id,
+      attempt.started_at,
+      attempt.finished_at,
+      dedicated
+    ]);
+    const cached = model_cache.get(signature);
+    if (cached) {
+      return cached.ready;
+    }
+    const ready = readModelText(file, version, gzipped).then((body) =>
+      modelsFromAttemptText(body, attempt, dedicated)
+    );
+    const entry = { ready, settled: false };
+    model_cache.set(signature, entry);
+    await ready;
+    entry.settled = true;
+    if (model_cache.size > 256) {
+      for (const [key, candidate] of model_cache) {
+        if (candidate.settled && key !== signature) {
+          model_cache.delete(key);
+          break;
+        }
+      }
+    }
+    return ready;
+  }
+
+  /** @param {any} attempt */
+  function resolveProviderModelFile(attempt) {
+    try {
+      return providerModelFile(
+        attempt,
+        attempt.runner === 'codex'
+          ? options.sessionsRootFor?.(attempt)
+          : undefined
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {any} attempt
+   */
+  async function prepareModels(workspace, attempt) {
+    if (!['claude', 'codex', 'agy'].includes(attempt.runner)) {
+      return [];
+    }
+    const saved = normalizeModelObservations(attempt.model_observations);
+    const parent_saved = saved.filter(
+      (fact) => fact.provider === attempt.runner && !fact.execution_id
+    );
+    const parent_missing = !hasResolvedModels(parent_saved);
+    /** @type {string[][]} */
+    const linked_missing = (attempt.usage_legs || []).flatMap(
+      (/** @type {any} */ leg) => {
+        if (leg.provider !== attempt.runner || observedModelId(leg.model)) {
+          return [];
+        }
+        const ids = [leg.receipt_id, leg.turn_id].filter(
+          (id) => typeof id === 'string' && id.length > 0
+        );
+        return ids.length > 0 &&
+          !hasResolvedModels(
+            saved.filter((fact) => ids.includes(fact.execution_id))
+          )
+          ? [ids]
+          : [];
+      }
+    );
+    /** @type {string[]} */
+    const children =
+      attempt.runner === 'codex'
+        ? (attempt.codex_children || [])
+            .filter(
+              (/** @type {any} */ child) =>
+                typeof child.thread_id === 'string' &&
+                !hasResolvedModels([
+                  ...(child.model_observations || []),
+                  ...saved
+                    .filter(
+                      (fact) =>
+                        fact.provider === 'codex' &&
+                        fact.execution_id === child.thread_id
+                    )
+                    .map((fact) => ({ ...fact, execution_id: undefined }))
+                ])
+            )
+            .map((/** @type {any} */ child) => child.thread_id)
+        : [];
+    const needs_log = parent_missing || linked_missing.length > 0;
+    if (!needs_log && children.length === 0) {
+      return [];
+    }
+    const signature = JSON.stringify([
+      workspace,
+      attempt.attempt_id,
+      attempt.runner,
+      attempt.session_id,
+      attempt.started_at,
+      attempt.finished_at,
+      attempt.log_path,
+      parent_saved,
+      linked_missing,
+      children
+    ]);
+    const pending = pending_model_preparations.get(signature);
+    if (pending) {
+      return pending;
+    }
+    const ready = (async () => {
+      if (model_reads >= MAX_MODEL_READS) {
+        await new Promise((resolve) => model_waiters.push(() => resolve(null)));
+      } else {
+        model_reads += 1;
+      }
+      try {
+        /** @type {ReturnType<typeof normalizeModelObservations>} */
+        const observations = [];
+        if (needs_log) {
+          const log = resolveSessionLogRead({
+            workspace,
+            attempt_id: attempt.attempt_id,
+            bead_id: attempt.bead_id,
+            log_path: attempt.log_path
+          });
+          const file = log.status === 'ok' ? log.path : null;
+          const filename = file === null ? '' : path.basename(file);
+          const natural_name = `${attempt.session_id}.jsonl`;
+          const dedicated =
+            filename !== natural_name && !filename.endsWith(`-${natural_name}`);
+          observations.push(
+            ...(await readModelFacts(attempt, file, log.gzipped, dedicated))
+          );
+          if (
+            (parent_missing &&
+              !hasResolvedModels([
+                ...parent_saved,
+                ...observations.filter((fact) => !fact.execution_id)
+              ])) ||
+            linked_missing.some(
+              (ids) =>
+                !hasResolvedModels(
+                  observations.filter((fact) =>
+                    ids.includes(fact.execution_id ?? '')
+                  )
+                )
+            )
+          ) {
+            const fallback = resolveProviderModelFile(attempt);
+            if (fallback !== file) {
+              observations.push(
+                ...(await readModelFacts(attempt, fallback, false, false))
+              );
+            }
+          }
+        }
+        for (const thread_id of children) {
+          const child_attempt = { ...attempt, session_id: thread_id };
+          const file = resolveProviderModelFile(child_attempt);
+          const facts = await readModelFacts(child_attempt, file, false, false);
+          observations.push(
+            ...facts.map((fact) => ({ ...fact, execution_id: thread_id }))
+          );
+        }
+        return normalizeModelObservations(observations);
+      } catch {
+        return [];
+      } finally {
+        const next = model_waiters.shift();
+        if (next) {
+          next();
+        } else {
+          model_reads -= 1;
+        }
+      }
+    })();
+    pending_model_preparations.set(signature, ready);
+    return ready.finally(() => pending_model_preparations.delete(signature));
+  }
   /** @param {any} attempt - Bounded ended attempt. */
   function readBoundedAttempt(attempt) {
     const sessions_root = options.sessionsRootFor
@@ -266,7 +629,21 @@ export function createWorkerSessionObservationStore(options = {}) {
       Array.isArray(attempt.codex_children) ? attempt.codex_children : [],
       codex_children
     );
+    const model_observations = normalizeModelObservations(
+      root_records.map((record) => {
+        const at =
+          typeof record.timestamp === 'string'
+            ? Date.parse(record.timestamp)
+            : NaN;
+        return Number.isFinite(at) &&
+          (!Number.isFinite(attempt.started_at) || at >= attempt.started_at) &&
+          (!Number.isFinite(attempt.finished_at) || at < attempt.finished_at)
+          ? liftModelObservation('codex', record)
+          : null;
+      })
+    );
     return {
+      ...(model_observations.length > 0 ? { model_observations } : {}),
       usage:
         usage_segments.length > 0 || !attempt.usage ? usage : attempt.usage,
       usage_segments:
@@ -365,11 +742,23 @@ export function createWorkerSessionObservationStore(options = {}) {
           ) {
             held.baseline.apply(record);
           }
+          if (
+            Number.isFinite(at) &&
+            (!Number.isFinite(attempt.started_at) ||
+              at >= attempt.started_at) &&
+            (!Number.isFinite(attempt.finished_at) || at < attempt.finished_at)
+          ) {
+            const model = liftModelObservation('codex', record);
+            if (model) {
+              held.models.push(model);
+            }
+          }
         };
         held = {
           file,
           current,
           baseline,
+          models: [],
           apply,
           boundary_unproven: false,
           response_ledger,
@@ -425,6 +814,7 @@ export function createWorkerSessionObservationStore(options = {}) {
               attempt.session_id
             );
             held.boundary_unproven = false;
+            held.models = [];
             held.children.resetRoot();
           }
         });
@@ -538,8 +928,10 @@ export function createWorkerSessionObservationStore(options = {}) {
         observation_options.parent_terminated === true
       );
       const has_observed_usage = usage_segments.length > 0;
+      const model_observations = normalizeModelObservations(held.models);
       const value = {
         ...(values.get(key) || {}),
+        ...(model_observations.length > 0 ? { model_observations } : {}),
         usage: has_observed_usage || !attempt.usage ? usage : attempt.usage,
         usage_segments:
           has_observed_usage || !Array.isArray(attempt.usage_segments)
@@ -553,6 +945,7 @@ export function createWorkerSessionObservationStore(options = {}) {
       values.set(key, value);
       return value;
     },
+    prepareModels,
     /**
      * Read one ended rollout asynchronously and retain only its bounded
      * projection. Concurrent detail, compare and queue consumers share the

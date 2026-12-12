@@ -10,6 +10,7 @@
  *
  * @import { CodexChildRow } from './accumulate.js'
  */
+import { normalizeModelObservations } from '../runner/model-observation.js';
 import { normalizeCodexChildUsage } from './rollout.js';
 
 /**
@@ -96,6 +97,7 @@ export function normalizeCodexChildRow(raw) {
   if (status === null) {
     return null;
   }
+  const model_observations = normalizeModelObservations(row.model_observations);
   return {
     thread_id,
     parent_thread_id,
@@ -109,6 +111,7 @@ export function normalizeCodexChildRow(raw) {
     last_event_at: epochOrNull(row.last_event_at),
     usage: normalizeCodexChildUsage(row.usage),
     usage_segments: normalizeUsageSegments(row.usage_segments),
+    ...(model_observations.length > 0 ? { model_observations } : {}),
     ...(row.usage_partial === true ? { usage_partial: true } : {}),
     ...(Array.isArray(row.usage_partial_reasons)
       ? {

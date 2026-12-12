@@ -242,7 +242,11 @@ function clearProblemCriteria() {
  */
 function compositionLineTemplate(row) {
   const composition =
-    typeof row.composition === 'string' ? row.composition : '';
+    typeof row.version_composition === 'string'
+      ? row.version_composition
+      : typeof row.composition === 'string'
+        ? row.composition
+        : '';
   if (composition === '') {
     return nothing;
   }
@@ -250,9 +254,10 @@ function compositionLineTemplate(row) {
     unit: leaf.runtime,
     label: [leaf.model, leaf.effort].filter(Boolean).join(' · ')
   }));
-  const title = parts
-    .map((/** @type {any} */ part) => `${part.unit}: ${part.label}`)
-    .join('\n');
+  const title = [
+    ...(row.version_composition && row.composition ? [row.composition] : []),
+    ...parts.map((/** @type {any} */ part) => `${part.unit}: ${part.label}`)
+  ].join('\n');
   return html`<span
     class="cmp-session__composition"
     title=${title === '' ? nothing : title}
@@ -921,12 +926,19 @@ export function createCompareView(root, options = {}) {
    */
   function groupCardTemplate(group, parent = null) {
     const open = expanded.has(group.key);
+    const children = group.version_groups ?? group.children ?? [];
+    const reviewers =
+      group.version_reviewers ??
+      group.reviewers?.map(
+        (/** @type {any} */ item) => `${item.name} ${item.count}`
+      ) ??
+      [];
     const by_key = new Map(model.tasks.map((task) => [task.key, task]));
     // A task sits in one child row; while that child is open it lists the
     // task, so the parent leaves it out to keep one row per task (§3.1).
     const shown_below = new Set(
       open
-        ? (group.children || [])
+        ? children
             .filter((/** @type {any} */ child) => expanded.has(child.key))
             .flatMap((/** @type {any} */ child) => child.task_keys || [])
         : []
@@ -956,12 +968,9 @@ export function createCompareView(root, options = {}) {
         ${unobserved
           ? html`<span class="ui-chip cmp-unknown">실행 기록 없음</span>`
           : null}
-        ${group.reviewers?.length
+        ${reviewers.length > 0
           ? html`<div class="cmp-composition">
-              리뷰어
-              ${group.reviewers
-                .map((/** @type {any} */ item) => `${item.name} ${item.count}`)
-                .join(' · ')}
+              리뷰어 ${reviewers.join(' · ')}
             </div>`
           : null}
       </header>
@@ -979,9 +988,9 @@ export function createCompareView(root, options = {}) {
       >
         작업 ${group.n}건 ${open ? '접기 ▴' : '보기 ▾'}
       </button>
-      ${open && group.children?.length
+      ${open && children.length > 0
         ? html`<div class="cmp-children">
-            ${sortedUnits(group.children).map((/** @type {any} */ child) =>
+            ${sortedUnits(children).map((/** @type {any} */ child) =>
               groupCardTemplate(child, group)
             )}
           </div>`
@@ -1590,7 +1599,9 @@ export function createCompareView(root, options = {}) {
         <p class="cmp-view-description">
           ${group_by === 'preset'
             ? '작업에 기록된 프리셋으로 묶고, 구현 모델이 둘 이상이면 펼쳐서 모델별로 봅니다.'
-            : '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'}
+            : model.groups.some((group) => Array.isArray(group.version_groups))
+              ? '오케스트레이터와 구현 모델 계열로 작업을 묶습니다. 그룹을 펼치면 버전 조합별 결과를, 조합을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'
+              : '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'}
         </p>
         ${summary
           ? html`<section class="cmp-findings" aria-label="눈여겨볼 차이">
