@@ -16,6 +16,7 @@ import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
+import { agySlotDigest } from './agy-active-account.js';
 import {
   createProviderHealth,
   usageResetGraceMs,
@@ -54,8 +55,11 @@ const AGY_A = 'a'.repeat(64);
 const AGY_B = 'b'.repeat(64);
 const AGY_REVIEW_MODEL = 'gemini-4-neon-high';
 
-/** @param {typeof import('./agy-active-account.js').agyActiveAccount.probeReview} probeAgyReview */
-async function agyHealth(probeAgyReview) {
+/**
+ * @param {typeof import('./agy-active-account.js').agyActiveAccount.probeReview} probeAgyReview
+ * @param {boolean} [codex_review]
+ */
+async function agyHealth(probeAgyReview, codex_review = false) {
   const store = createQueueStore({ now: () => NOW });
   const health = createProviderHealth({
     store,
@@ -68,7 +72,11 @@ async function agyHealth(probeAgyReview) {
   for (const attempt_id of ['one', 'two']) {
     store.appendAttempt(WS, {
       expected_revision: store.snapshot(WS).revision,
-      attempt: { attempt_id, bead_id: attempt_id, runner: 'claude' }
+      attempt: {
+        attempt_id,
+        bead_id: attempt_id,
+        runner: codex_review ? 'codex' : 'claude'
+      }
     });
     store.holdProviderAttempt(WS, {
       attempt_id,
@@ -91,6 +99,7 @@ async function agyHealth(probeAgyReview) {
           agy_review: {
             state: 'held',
             stage: 'implementation_review',
+            ...(codex_review ? { codex_review: true } : {}),
             reason: null,
             account_key: AGY_A,
             session_id: 'session-' + attempt_id,
@@ -136,6 +145,57 @@ test('reserves only one agy parent on a passing alternate probe and keeps the so
     state: 'reserved',
     reservation: { account: AGY_B }
   });
+});
+
+test('keeps a Codex review held until the same-model probe finds an allowed account', async () => {
+  const slot = {
+    name: 'standby',
+    account: 'standby@example.test',
+    saved_at: '2026-12-01T00:00:00Z',
+    usage: null,
+    usage_at: null,
+    active: false
+  };
+  const account = agySlotDigest(slot);
+  if (!account) {
+    throw new Error('test slot must have an account key');
+  }
+  let available = false;
+  const env = await agyHealth(
+    async (target, { alternate, eligible }) =>
+      available &&
+      alternate &&
+      eligible?.(slot) &&
+      target.model === AGY_REVIEW_MODEL
+        ? { state: 'ready', account }
+        : { state: 'waiting' },
+    true
+  );
+  env.store.setProviderLimitPolicy(WS, {
+    expected_revision: env.store.snapshot(WS).revision,
+    runner: 'agy',
+    patch: { mode: 'switch', accounts: [slot.account] }
+  });
+
+  env.health.probeNow('agy');
+  await new Promise(setImmediate);
+  const unavailable = env.store.snapshot(WS);
+  available = true;
+  env.health.probeNow('agy');
+  await new Promise(setImmediate);
+  const ready = env.store.snapshot(WS);
+
+  expect(unavailable.provider_hold.agy.targets[0].attempt_ids).toEqual([
+    'one',
+    'two'
+  ]);
+  expect(ready.attempts.one.cause_detail?.agy_review).toMatchObject({
+    codex_review: true,
+    model: AGY_REVIEW_MODEL,
+    state: 'reserved',
+    reservation: { account }
+  });
+  expect(ready.auto_resume_pending).toEqual([]);
 });
 
 test.each(/** @type {const} */ (['absent', 'waiting', 'ambiguous']))(

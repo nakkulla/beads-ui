@@ -44,6 +44,8 @@
  * @property {string|null} agy_slot_key
  * @property {string} [agy_account]
  * @property {boolean} [agy_isolated]
+ * @property {string} [agy_review_launch_id] - Reserved review of a Codex continuation, on its child.
+ * @property {true} [agy_review_launch_requested] - A child launch may already have reached its runtime.
  * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number, runner?: 'agy'} }|null} leaf_limit_question
  * @property {boolean} leaf_limit_question_ready
  * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
@@ -456,9 +458,10 @@
  * The transcript is NOT copied into the queue.
  */
 /**
- * @typedef {{ cwd: string, packet_file: string, packet_sha256: string, head: string, base: string, diff_sha256: string }} AgyReviewInput
+ * @typedef {{ cwd: string, packet_file: string, packet_sha256: string, head: string, base: string, diff_sha256: string, outer_run_id?: string }} AgyReviewInput
  * @typedef {Object} AgyReviewRecovery
  * @property {'implementation_review'} stage
+ * @property {true} [codex_review]
  * @property {'held'|'unconfirmed'|'reserved'|'consuming'|'completed'|'discarded'} state
  * @property {string|null} reason
  * @property {string|null} launch_id
@@ -468,7 +471,7 @@
  * @property {string|null} limit_kind
  * @property {number|null} resets_at
  * @property {AgyReviewInput|null} input
- * @property {{ account: string, launch_id: string }|null} reservation
+ * @property {{ account: string, launch_id: string, requested?: true }|null} reservation
  */
 /**
  * One completed nested provider receipt. Two providers share the shape and no
@@ -1582,7 +1585,10 @@ import {
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { correctHubRetryHistory } from './hub-retry-history.js';
-import { isImplementationSource } from './implementation-attempt.js';
+import {
+  isImplementationSource,
+  latestImplementationSources
+} from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 import {
@@ -5453,6 +5459,12 @@ export function makeAttempt(fields) {
       : {}),
     ...(fields.provider_agy_review_checked === true
       ? { provider_agy_review_checked: true }
+      : {}),
+    ...(typeof fields.agy_review_launch_id === 'string'
+      ? { agy_review_launch_id: fields.agy_review_launch_id }
+      : {}),
+    ...(fields.agy_review_launch_requested === true
+      ? { agy_review_launch_requested: true }
       : {}),
     started_at: fields.started_at ?? null,
     pid: fields.pid ?? null,
@@ -12748,6 +12760,7 @@ export function createQueueStore(options = {}) {
           !attempt ||
           attempt.status !== 'running' ||
           attempt.started_at !== null ||
+          attempt.agy_review_launch_requested === true ||
           attempt.worker_claim === 'written' ||
           hubWindowPending(attempt) ||
           hasFailureResumeLaunchEvidence(next, attempt_id)
@@ -13067,10 +13080,21 @@ export function createQueueStore(options = {}) {
      * never takes a switch verdict.
      *
      * @param {string} workspace
-     * @param {{ attempt_id: string, patch: Partial<Attempt>, runner: string, target: ProviderTarget, auto_switch?: { candidate_account: string|null }, cross_runner?: boolean }} input
+     * @param {{ attempt_id: string, patch: Partial<Attempt>, runner: string, target: ProviderTarget, auto_switch?: { candidate_account: string|null }, cross_runner?: boolean, expected_revision?: number }} input
      * @returns {QueueOpResult & { entered?: boolean, generation?: number, target_id?: string, origin?: string }}
      */
     holdProviderAttempt(workspace, input) {
+      const snapshot = ensureLoaded(workspace);
+      if (
+        input.expected_revision !== undefined &&
+        input.expected_revision !== snapshot.revision
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          queue: exportQueue(workspace, snapshot)
+        };
+      }
       const target = normalizeProviderTarget(input.target);
       if (
         !target ||
@@ -13804,6 +13828,10 @@ export function createQueueStore(options = {}) {
           member.target_id !== source.target.target_id ||
           member.account !== source.target.account ||
           (review && review.model !== source.target.model) ||
+          (review?.codex_review &&
+            (!heldLimitLeaf(next, attempt_id) ||
+              latestImplementationSources(next.attempts).get(attempt.bead_id)
+                ?.attempt_id !== attempt_id)) ||
           !isDeepStrictEqual(provider_holds.find(member.target_id), source)
         ) {
           return false;
@@ -13858,6 +13886,7 @@ export function createQueueStore(options = {}) {
         delete next.provider_hold_members[attempt_id];
         const parent_ready =
           account !== null &&
+          review?.codex_review !== true &&
           !reason &&
           !reservation &&
           attempt.session_id &&
@@ -14012,6 +14041,88 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {string} prior_id
+     * @param {string} child_id
+     * @param {AgyReviewRecovery} expected
+     */
+    markAgyReviewLaunchRequested(workspace, prior_id, child_id, expected) {
+      return applyUnconditional(workspace, (next) => {
+        const prior = next.attempts[prior_id];
+        const child = next.attempts[child_id];
+        const review = prior?.cause_detail?.agy_review;
+        if (
+          prior?.status !== 'paused' ||
+          child?.status !== 'running' ||
+          child.resumed_from !== prior_id ||
+          child.agy_review_launch_requested ||
+          review?.state !== 'consuming' ||
+          !review.codex_review ||
+          !review.reservation ||
+          review.reservation.requested ||
+          child.agy_review_launch_id !== review.reservation.launch_id ||
+          !isDeepStrictEqual(review, expected)
+        ) {
+          return false;
+        }
+        review.reservation.requested = true;
+        next.attempts[child_id] = makeAttempt({
+          ...child,
+          agy_review_launch_requested: true
+        });
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} prior_id
+     * @param {string} child_id
+     * @param {AgyReviewRecovery} expected
+     */
+    completeCodexAgyReview(workspace, prior_id, child_id, expected) {
+      return applyUnconditional(workspace, (next) => {
+        const prior = next.attempts[prior_id];
+        const child = next.attempts[child_id];
+        const review = prior?.cause_detail?.agy_review;
+        if (
+          prior?.runner !== 'codex' ||
+          child?.runner !== 'codex' ||
+          child.bead_id !== prior.bead_id ||
+          child.resumed_from !== prior_id ||
+          child.agy_review_launch_requested !== true ||
+          !review?.codex_review ||
+          !review.reservation?.requested ||
+          child.agy_review_launch_id !== review.reservation.launch_id ||
+          !(
+            review.state === 'consuming' ||
+            (review.state === 'unconfirmed' &&
+              review.reason === 'review_retry_outcome_unknown')
+          ) ||
+          !isDeepStrictEqual(review, expected)
+        ) {
+          return false;
+        }
+        next.attempts[prior_id] = makeAttempt({
+          ...prior,
+          cause_detail: {
+            ...prior.cause_detail,
+            agy_review: {
+              ...review,
+              state: 'completed',
+              reason: 'review_completed'
+            }
+          }
+        });
+        next.attempts[child_id] = makeAttempt({
+          ...child,
+          agy_review_launch_id: undefined
+        });
+        return true;
+      });
+    },
+
+    /**
      * Membership settlement (UI-3v1h §5.4): every membership of this workspace
      * whose global target no longer exists is a released hold. Each one is
      * judged by the rule a per-repository release used — paused,
@@ -14136,6 +14247,9 @@ export function createQueueStore(options = {}) {
             continue;
           }
           if (member.runner === 'agy' && member.cross_runner && review) {
+            if (review.codex_review && !heldLimitLeaf(next, attempt_id)) {
+              continue;
+            }
             next.attempts[attempt_id] = makeAttempt({
               ...attempt,
               status: 'waiting',

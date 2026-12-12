@@ -19929,12 +19929,15 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     return store;
   }
 
-  /** @param {boolean} question */
-  function agyRecoveryMember(question) {
+  /**
+   * @param {boolean} question
+   * @param {'claude'|'codex'} [runner]
+   */
+  function agyRecoveryMember(question, runner = 'claude') {
     const store = createQueueStore();
     const account = 'a'.repeat(64);
     const model = 'gemini-4-neon-high';
-    seedAttempt(store, 'parent', 'claude');
+    seedAttempt(store, 'parent', runner);
     store.holdProviderAttempt(WS, {
       attempt_id: 'parent',
       runner: 'agy',
@@ -19955,6 +19958,7 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
         cause_detail: {
           agy_review: {
             stage: 'implementation_review',
+            ...(runner === 'codex' ? { codex_review: true } : {}),
             state: 'held',
             reason: 'review_input_unavailable',
             session_id: 'sid',
@@ -20004,6 +20008,28 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     expect(store.snapshot(WS).auto_resume_pending).toMatchObject([
       { attempt_id: 'parent', account: null }
     ]);
+  });
+
+  test('keeps a Codex Agy review with unproved input out of general continuation', () => {
+    const { store, source, spare } = agyRecoveryMember(false, 'codex');
+
+    store.settleAgyReviewMember(WS, {
+      attempt_id: 'parent',
+      source,
+      account: spare
+    });
+
+    expect(store.snapshot(WS)).toMatchObject({
+      auto_resume_pending: [],
+      attempts: {
+        parent: {
+          status: 'waiting',
+          cause_detail: {
+            agy_review: { state: 'unconfirmed', reservation: null }
+          }
+        }
+      }
+    });
   });
 
   test('includes a live question as the only member of an agy hold', () => {

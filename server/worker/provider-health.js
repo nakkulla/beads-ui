@@ -1841,20 +1841,71 @@ export function createProviderHealth(deps) {
       }
       return !deps.probeAgyReview && registeredBalanceOccupancy('agy').busy;
     };
-    const alternate = workspaces.some(([workspace]) => {
+    /**
+     * @param {string} workspace
+     * @param {string} attempt_id
+     * @param {string} [email]
+     */
+    function machineAlternate(workspace, attempt_id, email) {
       const queue = deps.store.snapshot(workspace);
-      return deps.store
+      const attempt = queue.attempts[attempt_id];
+      const review = attempt?.cause_detail?.agy_review;
+      const stored = queue.provider_limit_policy?.agy;
+      if (!review?.codex_review) {
+        return attempt?.agy_isolated === undefined && stored === undefined;
+      }
+      if (
+        attempt.agy_isolated ||
+        !review.input ||
+        review.reason ||
+        attempt.status !== 'paused'
+      ) {
+        return false;
+      }
+      const policy = normalizeProviderLimitPolicyEntry(stored, 'agy');
+      return (
+        stored === undefined ||
+        (policy.mode === 'switch' &&
+          (email === undefined
+            ? policy.accounts.length > 0
+            : policy.accounts.includes(email)))
+      );
+    }
+    /** @type {Map<string, string>} */
+    const candidate_emails = new Map();
+    const alternate = workspaces.some(([workspace]) =>
+      deps.store
         .agyReviewMembers(workspace, source)
-        .some(
-          (/** @type {string} */ id) =>
-            queue.attempts[id]?.agy_isolated === undefined &&
-            queue.provider_limit_policy?.agy === undefined
-        );
-    });
+        .some((/** @type {string} */ id) => machineAlternate(workspace, id))
+    );
     try {
       const outcome = await (
         deps.probeAgyReview ?? agyActiveAccount.probeReview
-      )({ ...target, account: target.account }, { busy, held, alternate });
+      )(
+        { ...target, account: target.account },
+        {
+          busy,
+          held,
+          alternate,
+          eligible: (slot) => {
+            const account = agySlotDigest(slot);
+            const email = agyEmail(slot.account);
+            if (!account || !email) {
+              return false;
+            }
+            candidate_emails.set(account, email);
+            return workspaces.some(
+              ([workspace, attachment]) =>
+                active_workspaces.get(workspace) === attachment &&
+                deps.store
+                  .agyReviewMembers(workspace, source)
+                  .some((/** @type {string} */ id) =>
+                    machineAlternate(workspace, id, email)
+                  )
+            );
+          }
+        }
+      );
       if (
         outcome.state === 'waiting' ||
         (outcome.state === 'ready' && busy())
@@ -1883,8 +1934,13 @@ export function createProviderHealth(deps) {
           if (
             queue.attempts[attempt_id]?.agy_isolated === true ||
             (partial &&
-              (queue.attempts[attempt_id]?.agy_isolated === false ||
-                queue.provider_limit_policy?.agy !== undefined))
+              (!machineAlternate(
+                workspace,
+                attempt_id,
+                candidate_emails.get(account)
+              ) ||
+                (queue.provider_limit_policy?.agy !== undefined &&
+                  !candidate_emails.has(account))))
           ) {
             continue;
           }
@@ -1892,6 +1948,9 @@ export function createProviderHealth(deps) {
             attempt_id,
             source,
             account,
+            ...(partial && queue.provider_limit_policy?.agy !== undefined
+              ? { candidate_email: candidate_emails.get(account) }
+              : {}),
             reason
           });
           if (result.ok) {
@@ -1985,7 +2044,14 @@ export function createProviderHealth(deps) {
         'agy'
       );
       const alternate =
-        failed && !recovered && policy.mode === 'switch'
+        failed &&
+        !recovered &&
+        policy.mode === 'switch' &&
+        members.some(
+          (/** @type {string} */ id) =>
+            !queue.attempts[id]?.cause_detail?.agy_review?.codex_review ||
+            Boolean(queue.attempts[id]?.cause_detail?.agy_review?.input)
+        )
           ? await chooseIsolatedAgy({
               accounts: policy.accounts,
               slots: listed.slots,

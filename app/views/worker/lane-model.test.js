@@ -1,5 +1,6 @@
 import { render } from 'lit-html';
 import { describe, expect, test } from 'vitest';
+import { judgeWaitReasons } from '../../../server/worker/wait-judgment.js';
 import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
 import {
   activeAttemptStates,
@@ -9997,6 +9998,40 @@ describe('실행 중 타일의 직렬 자리 표시 (UI-2oef)', () => {
       ['A-1', 'waiting']
     ]);
     expect(snapshot.lane_states.s2.occupied_by).toEqual([]);
+  });
+
+  test('projects the existing confirmation controls for an unconfirmed Codex Agy review wait', () => {
+    const snapshot = recoveryWorkspace();
+    Object.assign(snapshot.attempts.t1, {
+      runner: 'codex',
+      session_id: 'codex-review-session',
+      cause_detail: {
+        recovery: { reason: 'provider', disposition: 'wait' },
+        agy_review: {
+          codex_review: true,
+          state: 'unconfirmed',
+          reason: 'review_source_pending'
+        }
+      }
+    });
+    const { wait_reasons } = judgeWaitReasons({
+      root_dir: WS_A,
+      queue: /** @type {any} */ (snapshot),
+      now: 30
+    });
+
+    const [item] = buildLanes(
+      [{ ...snapshot, wait_reasons }],
+      [state()]
+    ).running;
+
+    expect(item.run_state).toBe('waiting');
+    expect(runningTileInput(item)).toMatchObject({
+      resolve_action: true,
+      handoff_action: true,
+      handoff_op: 'worker-attempt-resume',
+      handoff_attempt_id: 't1'
+    });
   });
 
   test('keeps a prerequisite wait without a tile as a waiting row', () => {

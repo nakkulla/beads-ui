@@ -8,7 +8,7 @@
  * @typedef {'switched'|'deferred'|'none'} SwitchVerdict
  * @typedef {{ok:boolean,error?:string,active?:unknown,account?:unknown,usage?:unknown}} SwitchResult
  * @typedef {{ account: string, model: string, resets_at: number|null, limit_kind?: string }} ReviewLimit
- * @typedef {{ held: (key: string) => boolean, busy: () => boolean, alternate: boolean }} ReviewProbeOptions
+ * @typedef {{ held: (key: string) => boolean, busy: () => boolean, alternate: boolean, eligible?: (slot: AgyAuthSlot) => boolean }} ReviewProbeOptions
  */
 import { createHash } from 'node:crypto';
 import { activeLoginReturnStore } from '../active-login-return-store.js';
@@ -637,7 +637,9 @@ export function createAgyActiveAccount(deps) {
     /** @param {AgyAuthSlot} slot */
     function eligible(slot) {
       const key = agySlotDigest(slot);
-      return key !== null && !options.held(key);
+      return (
+        key !== null && !options.held(key) && (options.eligible?.(slot) ?? true)
+      );
     }
     const email = agyEmail(from.account);
     const allowed =
