@@ -2183,9 +2183,10 @@ Spec:
   - `orchestrator` is the one session model, `여러 오케스트레이터`, or
     `관측 기록 없음`. `impl_model` applies the leaf naming rule over every
     session's implementation legs (one model,
-    `claude auto|codex auto|모든 런타임 auto`, `직접 구현` when observed without
-    leaves, `관측 기록 없음` when unobserved or when a receipt says a leaf ran
-    but no leg was kept). `model_pair` is `<orchestrator> → <impl_model>` or
+    `claude auto|codex auto|모든 런타임 auto`, `관측 기록 없음` when unobserved
+    or when any session has a `delegated` or `mixed` `impl_actor` and there are
+    no implementation legs, `직접 구현` for other observed tasks without legs).
+    `model_pair` is `<orchestrator> → <impl_model>` or
     `<orchestrator> 직접 구현`; `effort_combo` is the existing task field for
     one `orchestrator → leaf` effort pair (or the orchestrator effort alone
     without a leaf), or `여러 강도` when either role has multiple recorded
@@ -2208,7 +2209,17 @@ Spec:
     cost compare the task totals against task baselines.
   - `sessions[]` keep the former session row shape (identity, status, cause,
     timestamps, usage, `executed`, `composition`, `preset`, own problem
-    evidence) without private attempt evidence.
+    evidence) without private attempt evidence. With no explicitly identified
+    implementation leg, `executed.leaves` can include a single `done` Codex
+    child from the same attempt. This requires `receipt_check.ok === true` and a
+    single parsed or legacy `delegated` receipt with a 40-digit hexadecimal SHA,
+    a model, and an effort. Per-unit receipts are ineligible. Exactly one child
+    with a recorded path must match the full model ID (allowing the `codex:`
+    prefix) and effort after excluding review, advisor, spec, and plan roles.
+    The displayed model and effort come from that child. A session without an
+    implementation leg shows `관측 기록 없음` when unobserved or when its
+    `impl_actor` is `delegated` or `mixed`, regardless of receipt verification
+    or unit count. Other observed sessions without a leg show `직접 구현`.
 - Groups: under `impl_model` the key is `impl_model:<model_pair>`. Each group
   has a child per orchestrator effort category, including a group with a single
   category or direct implementation. The child name is the single recorded
