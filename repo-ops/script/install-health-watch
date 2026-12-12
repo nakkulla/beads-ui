@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Install and verify the shared service's launchd health watch."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+
+LABEL = "com.beads-ui.health-watch"
+INTERVAL_SECONDS = 15
+VERIFICATION_SECONDS = 30
+CHECK_TIMEOUT = "launchd did not confirm the current health watch check"
+
+
+def launchctl(*args, allow_missing=False, deadline=None):
+    timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+    if timeout <= 0:
+        raise RuntimeError(CHECK_TIMEOUT)
+    try:
+        result = subprocess.run(
+            ["launchctl", *args], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError(CHECK_TIMEOUT) from error
+        raise
+    if allow_missing and result.returncode == 113:
+        return None
+    if result.returncode != 0:
+        cause = (result.stderr.strip() or result.stdout.strip()).replace("\n", " ")
+        raise RuntimeError(f"launchctl {args[0]} exited {result.returncode}: {cause}")
+    return result.stdout
+
+
+def job_details(target, deadline=None):
+    output = launchctl("print", target, allow_missing=True, deadline=deadline)
+    if output is None:
+        return None
+    # Parse top-level fields and direct arguments only. Coalitions have their own state.
+    fields = dict(re.findall(r"^\t([^\t\n]+?) = (.*)$", output, flags=re.MULTILINE))
+    arguments = re.search(r"^\targuments = \{\n(.*?)^\t\}$", output, flags=re.MULTILINE | re.DOTALL)
+    if arguments:
+        fields["arguments"] = [line.removeprefix("\t\t") for line in arguments[1].splitlines()]
+    return fields
+
+
+def matches_registration(details, arguments):
+    return (
+        details is not None
+        and details.get("program") == arguments[0]
+        and details.get("arguments") == arguments
+        and details.get("run interval") == f"{INTERVAL_SECONDS} seconds"
+    )
+
+
+def current_completion(proof, request, kickstart_ns):
+    return (
+        proof
+        and proof.get("nonce") == request["nonce"]
+        and proof.get("version") == request["version"]
+        and type(proof.get("pid")) is int
+        and proof["pid"] > 0
+        and type(proof.get("started_ns")) is int
+        and proof["started_ns"] >= kickstart_ns
+        and type(proof.get("checked_at")) is int
+        and request["created_at"] <= proof["checked_at"] < request["expires_at"]
+    )
+
+
+def install(url, marker_dir, verification_seconds):
+    home = Path.home()
+    state = home / ".local/state/beads-ui/health-watch"
+    plist = home / "Library/LaunchAgents" / f"{LABEL}.plist"
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{LABEL}"
+    source = Path(__file__).with_name("health-watch")
+    watch = runpy.run_path(str(source))
+    contents = source.read_bytes()
+    python3 = shutil.which("python3") or sys.executable
+    tool_path = os.pathsep.join([
+        str(home / "bin"), str(Path(python3).parent), os.defpath, "/usr/sbin", "/sbin",
+    ])
+    environment = {"HOME": str(home), "PATH": tool_path}
+    version_input = json.dumps([sys.executable, environment, url, marker_dir]).encode()
+    version = hashlib.sha256(contents + b"\x00" + version_input).hexdigest()
+    executable = state / "releases" / version / "health-watch"
+    arguments = [sys.executable, "-I", str(executable), str(state), url, marker_dir, version]
+    definition = plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": arguments,
+        "StartInterval": INTERVAL_SECONDS,
+        "EnvironmentVariables": environment,
+        "StandardOutPath": str(state / "launchd.stdout.log"),
+        "StandardErrorPath": str(state / "launchd.stderr.log"),
+    })
+
+    loaded = job_details(target)
+    with watch["state_lock"](state):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        if not executable.is_file() or executable.read_bytes() != contents or not os.access(executable, os.X_OK):
+            watch["atomic_write"](executable, contents, 0o700)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        if not plist.is_file() or plist.read_bytes() != definition:
+            watch["atomic_write"](plist, definition)
+        now = watch["now_ms"]()
+        deadline = time.monotonic() + verification_seconds
+        request = {
+            "version": version,
+            "nonce": uuid.uuid4().hex,
+            "created_at": now,
+            "expires_at": now + int(verification_seconds * 1000),
+        }
+        request_path = state / watch["REQUEST_FILE"]
+        watch["write_json"](request_path, request)
+
+    if not matches_registration(loaded, arguments):
+        if loaded is not None:
+            launchctl("bootout", "--wait", target, deadline=deadline)
+        launchctl("bootstrap", domain, str(plist), deadline=deadline)
+    registered = job_details(target, deadline=deadline)
+    if not matches_registration(registered, arguments):
+        raise RuntimeError("launchd program, arguments or interval differ from the health watch definition")
+
+    before = int(registered.get("runs", "0"))
+    # A timer run may supersede kickstart's result. Both must start after
+    # this boundary, since a timer may also have used the request earlier.
+    # CLOCK_MONOTONIC shares a reference point with the watch process.
+    kickstart_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    started = launchctl("kickstart", "-kp", target, deadline=deadline).strip()
+    if not re.fullmatch("[1-9][0-9]*", started):
+        raise RuntimeError("launchd did not return the health watch process ID")
+    completion = state / watch["COMPLETION_FILE"]
+    while time.monotonic() < deadline:
+        proof = watch["read_json"](completion)
+        if current_completion(proof, request, kickstart_ns):
+            observed = job_details(target, deadline=deadline)
+            if not matches_registration(observed, arguments):
+                raise RuntimeError("launchd health watch registration changed during verification")
+            code = observed.get("last exit code")
+            if (
+                observed.get("state") == "not running"
+                and int(observed.get("runs", "0")) > before
+                and code is not None
+            ):
+                with watch["state_lock"](state):
+                    if time.monotonic() >= deadline or watch["now_ms"]() >= request["expires_at"]:
+                        break
+                    if watch["read_json"](completion) != proof:
+                        continue
+                    if code != "0":
+                        raise RuntimeError(f"health watch exited with code {code}: {proof.get('reason')}")
+                    if proof.get("ok") is not True:
+                        raise RuntimeError(f"health watch check failed: {proof.get('reason')}")
+                    if watch["read_json"](request_path) != request:
+                        raise RuntimeError("health watch check request changed during verification")
+                    request_path.unlink()
+                print(f"repo-ops deploy: health watch verified: {target}, {INTERVAL_SECONDS}s, "
+                      f"{executable}, pid={proof['pid']}, exit={code}, {proof['reason']}")
+                return
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    raise RuntimeError(CHECK_TIMEOUT)
+
+
+def main(args, verification_seconds=VERIFICATION_SECONDS):
+    os.umask(0o077)
+    try:
+        url, marker_dir = args
+        install(url, marker_dir, verification_seconds)
+        return 0
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"repo-ops deploy: health watch: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Sample the deployed shared service and retain the current incident."""
+
+from contextlib import contextmanager
+import fcntl
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+
+
+HEALTH_SECONDS = 5
+NOTIFY_SECONDS = 10
+RESTART_GRACE_MS = 90_000
+OUTAGE_THRESHOLD = 3
+REQUEST_FILE = "check-request.json"
+COMPLETION_FILE = "check-complete.json"
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+@contextmanager
+def state_lock(state_dir):
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = state_dir.stat()
+    if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+        raise ValueError(f"state directory must be private to this user: {state_dir}")
+    with (state_dir / "state.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_json(path):
+    try:
+        with path.open("rb") as file:
+            value = json.load(file)
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return value
+
+
+def atomic_write(path, data, mode=0o600):
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
+        tmp = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), mode)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    atomic_write(path, (json.dumps(value) + "\n").encode())
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def probe_timeout(_signal, _frame):
+    raise TimeoutError("health request timed out")
+
+
+def health_probe(url):
+    # A socket timeout alone restarts on each read of a slowly streamed response.
+    signal.signal(signal.SIGALRM, probe_timeout)
+    signal.setitimer(signal.ITIMER_REAL, HEALTH_SECONDS)
+    try:
+        request = Request(url, headers={"Accept": "application/json"})
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        with opener.open(request, timeout=HEALTH_SECONDS) as response:
+            if response.status != 200:
+                return False, f"HTTP {response.status}"
+            body = json.load(response)
+        if isinstance(body, dict) and body.get("ok") is True:
+            return True, "HTTP 200, ok=true"
+        return False, "health response did not report ok=true"
+    except HTTPError as error:
+        error.close()
+        return False, f"HTTP {error.code}"
+    except (TimeoutError, URLError) as error:
+        if isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError):
+            return False, "health request timed out"
+        return False, "could not connect to health endpoint"
+    except (HTTPException, OSError, ValueError):
+        return False, "could not read health response"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def held(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def planned_restart(marker_dir, observed_at):
+    try:
+        marker = read_json(marker_dir / ".repo-ops-deploy.restart.json")
+        if not marker or marker.get("schema") != 1 or "result" in marker or "finished_at" in marker:
+            return False
+        started_at = marker.get("started_at")
+        run_id = marker.get("restart_run_id")
+        if type(started_at) is not int or not 0 <= observed_at - started_at < RESTART_GRACE_MS:
+            return False
+        if not isinstance(run_id, str) or not re.fullmatch("[0-9a-f]{32}", run_id):
+            return False
+        with (marker_dir / ".repo-ops-deploy.lock").open("rb") as deploy, (
+            marker_dir / ".repo-ops-deploy.restart-owner.lock"
+        ).open("rb") as owner:
+            return held(deploy) and owner.read(33) == run_id.encode() and held(owner)
+    except (OSError, ValueError):
+        return False
+
+
+def read_incident(path):
+    state = read_json(path)
+    if state is None:
+        return {"schema": 1, "failures": 0, "incident": None, "last_recovery": None}
+    failures = state.get("failures")
+    incident = state.get("incident")
+    if (
+        state.get("schema") != 1
+        or type(failures) is not int
+        or not 0 <= failures <= OUTAGE_THRESHOLD
+        or "incident" not in state
+        or (incident is None and failures == OUTAGE_THRESHOLD)
+        or (
+            incident is not None
+            and (
+                failures != OUTAGE_THRESHOLD
+                or not isinstance(incident, dict)
+                or type(incident.get("opened_at")) is not int
+                or type(incident.get("notification_attempted_at")) is not int
+            )
+        )
+    ):
+        raise ValueError("invalid incident record")
+    return state
+
+
+def warn(message):
+    print(f"repo-ops health watch: {message}", file=sys.stderr)
+
+
+def notification_tool():
+    tool = Path.home() / "bin/discord"
+    if not os.access(tool, os.X_OK) or not tool.is_file():
+        warn(f"notification tool is unavailable: {tool}")
+        return None
+    return tool
+
+
+def notify(title, color, message):
+    tool = notification_tool()
+    if tool is None:
+        return
+    try:
+        with subprocess.Popen(
+            [tool, "--channel", "ops", "-c", color, "-t", title, message],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as process:
+            try:
+                code = process.wait(timeout=NOTIFY_SECONDS)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                warn(f"notification tool timed out after {NOTIFY_SECONDS}s")
+                return
+            if code != 0:
+                warn(f"notification tool exited {code}")
+    except OSError as error:
+        warn(f"cannot start notification tool: {error.strerror}")
+
+
+def verification_request(state_dir, version):
+    request = read_json(state_dir / REQUEST_FILE)
+    if (
+        request
+        and request.get("version") == version
+        and type(request.get("expires_at")) is int
+        and request["expires_at"] > now_ms()
+        and isinstance(request.get("nonce"), str)
+        and request["nonce"]
+    ):
+        return request
+    return None
+
+
+def watch(state_dir, url, marker_dir, version):
+    # The installer compares this timestamp across processes.
+    started_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    with state_lock(state_dir):
+        incident_file = state_dir / "incident.json"
+        state = read_incident(incident_file)
+        request = verification_request(state_dir, version)
+        healthy, reason = health_probe(url)
+        observed_at = now_ms()
+        if request:
+            notification_tool()
+            for command in ("python3", "curl"):
+                if not shutil.which(command):
+                    warn(f"notification dependency is unavailable: {command}")
+            write_json(state_dir / COMPLETION_FILE, {
+                "nonce": request["nonce"], "version": version, "pid": os.getpid(),
+                "started_ns": started_ns,
+                "checked_at": observed_at, "ok": healthy, "reason": reason,
+            })
+            return 0 if healthy else 1
+        if healthy:
+            incident = state["incident"]
+            if incident:
+                state["incident"] = None
+                state["last_recovery"] = {
+                    "opened_at": incident["opened_at"],
+                    "recovered_at": observed_at,
+                    "notification_attempted_at": observed_at,
+                }
+            if state["failures"]:
+                state["failures"] = 0
+                write_json(incident_file, state)
+            if incident:
+                notify("beads-ui 공유 서비스 복구", "green",
+                       "장애 뒤 첫 정상 점검에서 /healthz가 HTTP 200과 ok=true를 반환했습니다.")
+        elif not state["incident"] and not planned_restart(marker_dir, observed_at):
+            state["failures"] += 1
+            if state["failures"] == OUTAGE_THRESHOLD:
+                state["incident"] = {
+                    "opened_at": observed_at,
+                    "notification_attempted_at": observed_at,
+                }
+            write_json(incident_file, state)
+            if state["incident"]:
+                notify("beads-ui 공유 서비스 장애", "red",
+                       f"/healthz 점검이 3회 연속 실패했습니다. 마지막 결과 · {reason}\n"
+                       "공유 서비스의 실행 상태와 서버 로그를 확인하세요.")
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        state, url, marker, version = sys.argv[1:]
+        sys.exit(watch(Path(state), url, Path(marker), version))
+    except (OSError, ValueError) as error:
+        warn(error)
+        sys.exit(1)
