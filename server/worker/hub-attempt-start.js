@@ -1,10 +1,13 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ATTEMPT_PANE_MARKER,
+  hubRecordAbsent,
   matchesHubBootstrap,
   readHubRecord,
   writeHubRecord
@@ -12,11 +15,14 @@ import {
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { agyTranscriptEvents } from './runner/agy.js';
 import { adapterSpec } from './runner/index.js';
+import { claudePrelaunchLoginAccount } from './runner/provider-outage.js';
 import { runSession } from './runner/session.js';
 import { createTailReader } from './runner/tail-reader.js';
 import { SESSION_LANE_FORBIDDEN_ENV } from './session-lane.js';
+import { observeClaudeTranscript } from './session-log.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
+import { requestHerdrWindow } from './tmux-launcher.js';
 import {
   hasTaggedLeafLimitQuestion,
   leafLimitQuestionPolicy
@@ -45,6 +51,168 @@ const identity = {
 writeHubRecord(dir, 'owner.json', identity);
 fs.unlinkSync(path.join(dir, 'command.json'));
 const pane_group = pane_process.ok ? pane_process.pgid : null;
+
+/**
+ * Frame only an automatic cswap session launch. The child continues using the
+ * pane's original terminal descriptors and foreground process group.
+ */
+async function claudeStartup() {
+  const {
+    claude_account,
+    session_id,
+    resume_session_id,
+    cswap_path,
+    fork_session
+  } = spec.settings;
+  if (
+    spec.runner !== 'claude' ||
+    spec.stream_job ||
+    fork_session ||
+    !spec.stderr_path ||
+    !session_id ||
+    !cswap_path ||
+    spec.command !== cswap_path ||
+    !claude_account ||
+    spec.args[0] !== 'run' ||
+    spec.args[1] !== claude_account ||
+    spec.args[2] !== '--share-history' ||
+    spec.args[3] !== '--' ||
+    (resume_session_id && session_id !== resume_session_id)
+  ) {
+    return null;
+  }
+  try {
+    const transcript_before = observeClaudeTranscript(session_id);
+    if (
+      transcript_before.kind === 'unknown' ||
+      (!resume_session_id && transcript_before.kind !== 'absent')
+    ) {
+      return null;
+    }
+    const token = randomBytes(16).toString('hex');
+    const begin = `[bdui-start:${token}]`;
+    const end = `[bdui-end:${token}]`;
+    const marker = `\n${begin}\n`;
+    // Let Node's own startup diagnostics finish before framing child output.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (fs.writeSync(1, marker) !== Buffer.byteLength(marker)) {
+      return null;
+    }
+    return {
+      begin,
+      end,
+      transcript_before,
+      account: claude_account,
+      session_id,
+      start: resume_session_id ? 'resume' : 'new'
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Require a unique refusal between this launch's two markers. The refusal
+ * itself is the only accepted text within the frame, so prompts, echoed input
+ * and multiple candidates never provide account evidence.
+ *
+ * @param {NonNullable<Awaited<ReturnType<typeof claudeStartup>>>} startup
+ * @param {() => boolean} eligible
+ */
+async function collectClaudeStartup(startup, eligible) {
+  try {
+    const { begin, end, transcript_before, ...diagnostic } = startup;
+    const marker = `\n${end}\n`;
+    if (!eligible() || fs.writeSync(1, marker) !== Buffer.byteLength(marker)) {
+      return null;
+    }
+    // The pane's terminal reader publishes asynchronously after the fd write.
+    await delay(20);
+    const reply = await requestHerdrWindow(
+      'pane.read',
+      {
+        pane_id,
+        source: 'recent_unwrapped',
+        format: 'text',
+        lines: 48
+      },
+      { timeout_ms: 500, max_bytes: 32 * 1024 }
+    );
+    if (!reply.ok) {
+      return null;
+    }
+    const read = reply.result.read;
+    if (
+      read?.pane_id !== pane_id ||
+      read.source !== 'recent_unwrapped' ||
+      read.format !== 'text' ||
+      typeof read.text !== 'string'
+    ) {
+      return null;
+    }
+    /** @type {string[]} */
+    const lines = read.text
+      .split(/\r?\n/)
+      .map((/** @type {string} */ line) => line.trimEnd())
+      .filter(Boolean);
+    const from = lines.indexOf(begin);
+    const to = lines.indexOf(end);
+    const refusal = lines[from + 1];
+    if (
+      from < 0 ||
+      from !== lines.lastIndexOf(begin) ||
+      to !== from + 2 ||
+      to !== lines.length - 1 ||
+      claudePrelaunchLoginAccount(refusal) !== diagnostic.account ||
+      !eligible()
+    ) {
+      return null;
+    }
+    // The screen alone cannot distinguish disabled echo from untouched input.
+    const input = await requestHerdrWindow(
+      'fork.window.read',
+      {
+        pane_id,
+        action: 'close_pane'
+      },
+      { timeout_ms: 500, max_bytes: 32 * 1024 }
+    );
+    if (
+      !input.ok ||
+      input.result.code !== 'applied' ||
+      input.result.target?.pane_id !== pane_id ||
+      input.result.input_gen !== 0 ||
+      input.result.pending !== false ||
+      !eligible() ||
+      !isDeepStrictEqual(
+        transcript_before,
+        observeClaudeTranscript(diagnostic.session_id)
+      )
+    ) {
+      return null;
+    }
+    const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK } =
+      fs.constants;
+    const fd = fs.openSync(
+      spec.stderr_path,
+      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK,
+      0o600
+    );
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0) {
+        return null;
+      }
+      fs.fchmodSync(fd, 0o600);
+      fs.writeFileSync(fd, refusal + '\n');
+    } finally {
+      fs.closeSync(fd);
+    }
+    return diagnostic;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Signal the pane group only if the bootstrap itself still leads it. The
@@ -221,6 +389,7 @@ try {
       });
     }
     const log_path = spec.log_path || path.join(dir, 'runner.jsonl');
+    const startup = await claudeStartup();
     /** @type {import('node:child_process').ChildProcess|undefined} */
     let child;
     let stop_foreground = () => {};
@@ -268,10 +437,18 @@ try {
             })
       }
     );
-    const cleanup = observeStop(() => handle.kill());
+    let stopped = false;
+    let ended = false;
+    const cleanup = observeStop(() => {
+      stopped = true;
+      if (!ended) {
+        handle.kill();
+      }
+    });
     writeHubRecord(dir, 'runner.json', {
       ...identity,
-      guard_mirror: handle.guard_mirror
+      guard_mirror: handle.guard_mirror,
+      ...(startup ? { startup_capture: true } : {})
     });
     handle.events.on('session_id', (session_id) =>
       writeHubRecord(dir, 'conversation.json', { ...identity, session_id })
@@ -291,7 +468,28 @@ try {
         }
       });
     }
-    const verdict = await handle.done.finally(cleanup);
+    const verdict = await handle.done;
+    ended = true;
+    /** @type {Awaited<ReturnType<typeof collectClaudeStartup>>} */
+    let diagnostic = null;
+    try {
+      if (
+        startup &&
+        verdict.exit === 1 &&
+        !verdict.blocked &&
+        verdict.raw.length === 0
+      ) {
+        diagnostic = await collectClaudeStartup(
+          startup,
+          () =>
+            !stopped &&
+            hubRecordAbsent(dir, 'stop.json') &&
+            hubRecordAbsent(dir, 'initialized.json')
+        );
+      }
+    } finally {
+      cleanup();
+    }
     while (
       spec.stream_job &&
       handle.pid &&
@@ -303,6 +501,7 @@ try {
       ...identity,
       pane_group,
       code: verdict.exit,
+      ...(diagnostic ? { startup_diagnostic: diagnostic } : {}),
       verdict: { ...verdict, events: [], raw: [] },
       at: Date.now()
     });

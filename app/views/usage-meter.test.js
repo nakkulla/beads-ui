@@ -2807,6 +2807,83 @@ describe('usage meter account login and removal (UI-xm29 §4.5)', () => {
     meter.destroy();
   });
 
+  test('guides a card to the held Claude account after its number changes', async () => {
+    const mount = mountMeter();
+    const key = 'held@example.com';
+    const fetchMock = stubAccountApi({
+      claude: {
+        available: false,
+        accounts: [
+          { ...accountRow({ number: 4, email: key }), loginHeld: true }
+        ]
+      },
+      routes: {
+        'GET /api/claude-usage?fresh=1': [
+          {
+            available: false,
+            accounts: [
+              accountRow({ number: 4, email: 'other@example.com' }),
+              { ...accountRow({ number: 7, email: key }), loginHeld: true }
+            ]
+          }
+        ]
+      }
+    });
+    const meter = createUsageMeter(mount);
+    try {
+      await meter.focusClaudeRelogin(key);
+
+      const button = el('button[data-claude-relogin-target]');
+      expect(document.activeElement).toBe(button);
+      expect(callsTo(fetchMock, 'POST', '/api/account-login')).toHaveLength(0);
+      button.click();
+      expect(postedBody(fetchMock, '/api/account-login')).toEqual({
+        provider: 'claude',
+        mode: 'relogin',
+        number: 7,
+        steps: 'session',
+        key
+      });
+    } finally {
+      meter.destroy();
+    }
+  });
+
+  test('leaves the Claude relogin target unset when a new account occupies its number', async () => {
+    const mount = mountMeter();
+    const key = 'held@example.com';
+    const fetchMock = stubAccountApi({
+      claude: {
+        available: false,
+        accounts: [
+          { ...accountRow({ number: 4, email: key }), loginHeld: true }
+        ]
+      },
+      routes: {
+        'GET /api/claude-usage?fresh=1': [
+          {
+            available: false,
+            accounts: [
+              {
+                ...accountRow({ number: 4, email: 'other@example.com' }),
+                loginHeld: true
+              }
+            ]
+          }
+        ]
+      }
+    });
+    const meter = createUsageMeter(mount);
+    try {
+      await meter.focusClaudeRelogin(key);
+
+      expect(document.querySelector('[data-claude-relogin-target]')).toBeNull();
+      expect(callsTo(fetchMock, 'POST', '/api/account-login')).toHaveLength(0);
+    } finally {
+      meter.destroy();
+    }
+  });
+
   test.each(['claude', 'codex'])(
     'offers one managed %s relogin per row including expired and held accounts',
     async (provider) => {

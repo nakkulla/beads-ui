@@ -2897,7 +2897,12 @@ export function createAccountLoginManager(options = {}) {
         return { ok: false, error: 'account_list_unavailable' };
       }
       const row = listed.accounts.find((account) => account.number === number);
-      if (!row) {
+      if (
+        !row ||
+        (provider === 'claude' &&
+          body.key !== undefined &&
+          body.key !== row.key)
+      ) {
         discard(session);
         return { ok: false, error: 'account_not_found' };
       }

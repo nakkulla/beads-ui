@@ -385,7 +385,7 @@ function defaultWorkerAccountCatalog() {
 
 /** Account source shared with launch-time account resolution. */
 let worker_account_catalog = defaultWorkerAccountCatalog();
-/** @type {Array<{ email: string, alias: string|null, status: string, windows: Array<Record<string, any>>, active: boolean }>|null} */
+/** @type {Array<{ email: string, number?: number, alias: string|null, status: string, windows: Array<Record<string, any>>, active: boolean }>|null} */
 let claude_account_catalog = null;
 /** @type {Array<{ key: string, email: string, alias: string|null, status: string, windows: Array<Record<string, any>>, active: boolean }>|null} */
 let codex_account_catalog = null;
@@ -424,6 +424,9 @@ async function refreshWorkerAccountCatalog() {
           const row = /** @type {any} */ (account);
           return {
             email: row.email,
+            ...(Number.isSafeInteger(row.number) && row.number > 0
+              ? { number: row.number }
+              : {}),
             alias:
               typeof row.alias === 'string' && row.alias.length > 0
                 ? row.alias

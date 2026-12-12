@@ -47,7 +47,7 @@
  * @import { WaitRecord } from './external-wait/store.js'
  * @import { AgyReviewInput, AgyReviewRecovery } from './queue-store.js'
  * @import { AgyReviewLimit, ProviderOutage } from './runner/provider-outage.js'
- * @typedef {{ outage: ProviderOutage, account: string|null, target?: { runner: string, model: string, limit_kind?: string }, agy_review?: AgyReviewRecovery }} RecoveryHold
+ * @typedef {{ outage: ProviderOutage, account: string|null, target?: { runner: string, model: string, limit_kind?: string }, agy_review?: AgyReviewRecovery, claude_startup?: import('./hub-attempt.js').ClaudeStartupDiagnostic }} RecoveryHold
  * @typedef {{ kind: 'result_line', line: string, limit?: ReturnType<typeof hubProviderLimit>, grace?: boolean } |
  *   { kind: 'provider_rejection', reason: string, summary: string|null, outage: ProviderOutage|null }} HubStopDecision
  */
@@ -220,6 +220,7 @@ import {
 } from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
+  claudeStartupDiagnostic,
   hubAttemptDirectory,
   hubOwner,
   hubWindowPending,
@@ -326,6 +327,7 @@ import {
   agyReviewRetryOutcome,
   classifyCodexProviderRecoveryOutage,
   classifyProviderRecoveryOutage,
+  claudePrelaunchLoginAccount,
   codexAgyReviewEvidence,
   hasClaudePrelaunchLoginFailure,
   hubProviderLimit,
@@ -349,7 +351,7 @@ import {
   sessionLaneWindowRow
 } from './session-lane.js';
 import { sessionLaunchAccountOptions } from './session-launch-accounts.js';
-import { stderrPathOf } from './session-log.js';
+import { observeClaudeTranscript, stderrPathOf } from './session-log.js';
 import {
   hasSessionObservation,
   readTerminalObservation
@@ -4229,10 +4231,32 @@ export function createScheduler(deps) {
       }
       raw = persisted;
     }
+    let stderr_tail = providerStderrTail(workspace, attempt_id, attempt);
+    if (attempt.runner === 'claude' && attempt.transport === 'hub') {
+      const dir = hubAttemptDirectory(workspace, attempt_id);
+      const runner = readHubRecord(dir, 'runner.json', attempt_id);
+      if (runner?.startup_capture === true) {
+        const startup = claudeStartupDiagnostic(dir, attempt);
+        const line = stderr_tail?.replace(/\r?\n$/, '') ?? '';
+        if (
+          raw.length === 0 &&
+          startup &&
+          claudePrelaunchLoginAccount(line) === startup.account
+        ) {
+          const outage = classifier({ raw, stderr_tail });
+          return outage?.detail === 'credential'
+            ? { outage, account: startup.account, claude_startup: startup }
+            : null;
+        }
+        // A sidecar written just before a crash or cancellation is not an
+        // exit receipt. This interactive branch owns no other stderr input.
+        stderr_tail = null;
+      }
+    }
     const account = await providerAccountContext(attempt);
     const outage = classifier({
       raw,
-      stderr_tail: providerStderrTail(workspace, attempt_id, attempt),
+      stderr_tail,
       finished_at: now(),
       account_row: account.row
     });
@@ -9892,6 +9916,18 @@ export function createScheduler(deps) {
     ) {
       return;
     }
+    if (
+      classified.claude_startup &&
+      (held_attempt?.status !== 'running' ||
+        held_attempt.control?.kind === 'pause' ||
+        discardActive(current, { attempt_id, bead_id }) ||
+        !claudeStartupDiagnostic(
+          hubAttemptDirectory(workspace, attempt_id),
+          held_attempt
+        ))
+    ) {
+      return;
+    }
     const saved = deps.store.holdProviderAttempt(workspace, {
       attempt_id,
       ...(options.expected_attempt
@@ -9905,7 +9941,10 @@ export function createScheduler(deps) {
           message: outage.message,
           summary,
           resets_at: outage.resets_at,
-          ...(review ? { agy_review: review } : {})
+          ...(review ? { agy_review: review } : {}),
+          ...(classified.claude_startup
+            ? { claude_startup: classified.claude_startup }
+            : {})
         },
         finished_at: now(),
         ...(stop_oid === null ? {} : { stop_head_oid: stop_oid }),
@@ -25896,6 +25935,12 @@ export function createScheduler(deps) {
                 session_id,
                 resume_session_id,
                 fork_session: input.fork_session,
+                ...(automatic && wrapper.wrapper && runner_name === 'claude'
+                  ? {
+                      claude_account: account_settings.claude_account,
+                      cswap_path: account_settings.cswap_path
+                    }
+                  : {}),
                 ...(automatic && !input.stream_job
                   ? {
                       task_prompt:
@@ -31290,7 +31335,23 @@ export function createScheduler(deps) {
     const credential_recovery = typeof credential_account === 'string';
     const has_session =
       typeof prior.session_id === 'string' && prior.session_id.length > 0;
-    const restart_before_session = credential_recovery && !has_session;
+    const startup =
+      credential_recovery && prior.cause_detail?.claude_startup
+        ? claudeStartupDiagnostic(
+            hubAttemptDirectory(workspace, prior.attempt_id),
+            prior
+          )
+        : null;
+    const restart_allocated_session =
+      provider_auto_resume &&
+      startup?.start === 'new' &&
+      startup.account === credential_account &&
+      observeClaudeTranscript(startup.session_id, deps.homeDir).kind ===
+        'absent' &&
+      !transcriptPresent('claude', startup.session_id, prior) &&
+      !persistedSessionRaw(workspace, prior.attempt_id, prior)?.length;
+    const restart_before_session =
+      credential_recovery && (!has_session || restart_allocated_session);
     if (restart_before_session) {
       const parent =
         deps.store.snapshot(workspace).attempts[prior.resumed_from];
@@ -31298,9 +31359,10 @@ export function createScheduler(deps) {
         prior.runner !== 'claude' ||
         (prior.continuation_mode === 'fresh' &&
           parent?.cause === 'provider_outage:credential') ||
-        !hasClaudePrelaunchLoginFailure(
-          providerStderrTail(workspace, prior.attempt_id, prior)
-        ) ||
+        (!restart_allocated_session &&
+          !hasClaudePrelaunchLoginFailure(
+            providerStderrTail(workspace, prior.attempt_id, prior)
+          )) ||
         persistedSessionRaw(workspace, prior.attempt_id, prior)?.length
       ) {
         return { ok: false, reason: 'prior_session_unavailable' };

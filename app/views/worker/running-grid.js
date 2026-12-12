@@ -247,6 +247,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {string} detail
  * @property {string} [message]
  * @property {string} [summary]
+ * @property {{ summary: string, account_key: string|null }} [relogin]
  * @property {{ model?: string, account?: string, account_alias?: string }} [target]
  * @property {'pending'|'disarmed'|`refused:${string}`} [auto_resume]
  * @property {'none'|'cap'|'unconfigured'|'disabled'} [auto_switch] - Why the
@@ -1590,8 +1591,29 @@ function heldBodyTemplate(
   discard_failed = false
 ) {
   if (kind === 'provider_hold') {
-    return html`${detail_rows}
+    const relogin = /** @type {HoldTile|null} */ (held)?.relogin;
+    const account_key = relogin?.account_key;
+    return html`${relogin
+        ? html`<p class="rtile__held-summary">${relogin.summary}</p>`
+        : ''}${detail_rows}
       <div class="rtile__foot">
+        ${account_key
+          ? html`<button
+              type="button"
+              class="op-btn rtile__relogin"
+              @click=${(/** @type {MouseEvent} */ event) => {
+                event.stopPropagation();
+                event.currentTarget?.dispatchEvent(
+                  new CustomEvent('claude-relogin-guide', {
+                    bubbles: true,
+                    detail: account_key
+                  })
+                );
+              }}
+            >
+              재로그인
+            </button>`
+          : ''}
         <button
           type="button"
           class="op-btn rtile__resume"

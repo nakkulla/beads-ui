@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,6 +79,372 @@ function openedCommand(runSessionHub) {
   }
   return open.slice(open.indexOf('--') + 1);
 }
+
+const CSWAP_REFUSAL =
+  "Error: Account-4 (held@example.com)'s session login is not valid — run `cswap session login 4`.";
+
+const PTY_DRIVER = `
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
+
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+
+deadline = time.monotonic() + 8
+output = b''
+ready = False
+try:
+    while time.monotonic() < deadline:
+        if not select.select([master], [], [], 0.1)[0]:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        if not chunk:
+            break
+        if not ready:
+            output += chunk
+            if b'TTY_READY' in output:
+                ready = True
+                size = struct.pack('HHHH', 31, 85, 0, 0)
+                fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+                os.write(master, b'mock answer\\n')
+    else:
+        raise TimeoutError('mock pane did not exit')
+finally:
+    os.close(master)
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if not done:
+        if time.monotonic() >= deadline:
+            os.killpg(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+`;
+
+/** @param {string} boundary */
+async function runStartup(boundary) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'h-'));
+  const dir = path.join(root, 'attempt');
+  const screen = path.join(root, 'screen');
+  const stderr_path = path.join(root, 'stderr.log');
+  const socket_path = path.join(root, 'herdr.sock');
+  const cswap = path.join(root, 'cswap');
+  const attempt_id = 'startup';
+  const session_id = 'reserved-session';
+  const transcript_path = path.join(
+    root,
+    '.claude',
+    'projects',
+    'repo',
+    `${session_id}.jsonl`
+  );
+  fs.mkdirSync(path.dirname(transcript_path), { recursive: true });
+  const line =
+    boundary === 'wrong-account'
+      ? CSWAP_REFUSAL.replace('held@example.com', 'other@example.com')
+      : boundary === 'wrong-number'
+        ? CSWAP_REFUSAL.replace('login 4', 'login 2')
+        : CSWAP_REFUSAL;
+  const output =
+    boundary === 'old-line'
+      ? ''
+      : boundary === 'duplicate'
+        ? `${line}\n${line}\n`
+        : boundary === 'input'
+          ? `echoed input\n${line}\n`
+          : `${line}\n`;
+  fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
+    mode: 0o700
+  });
+  fs.writeFileSync(
+    cswap,
+    `#!${process.execPath}\n${boundary === 'initialized' ? `require('node:fs').writeFileSync(${JSON.stringify(transcript_path)}, '{"type":"user"}\\n');` : ''}\nif (${JSON.stringify(boundary)} === 'cancelled') { setTimeout(() => process.exit(1), 1000); } else { process.stderr.write(${JSON.stringify(output)}, () => process.exit(${boundary === 'success' ? 0 : 1})); }\n`,
+    { mode: 0o700 }
+  );
+  const observed_stderr =
+    boundary === 'write-failure' ? path.join(root, 'foreign.log') : stderr_path;
+  fs.writeFileSync(observed_stderr, '', { mode: 0o644 });
+  if (boundary === 'write-failure') {
+    fs.symlinkSync(observed_stderr, stderr_path);
+  }
+  fs.writeFileSync(
+    screen,
+    boundary === 'old-line' ? `${line}\n` : 'earlier screen text\n'
+  );
+  reserveHubCommand(dir, {
+    attempt_id,
+    bead_id: 'S1',
+    cwd: root,
+    runner: ['codex', 'agy'].includes(boundary) ? boundary : 'claude',
+    automatic: true,
+    command: cswap,
+    args: ['run', 'held@example.com', '--share-history', '--'],
+    stderr_path,
+    settings: {
+      cswap_path: cswap,
+      claude_account: 'held@example.com',
+      session_id,
+      ...(boundary === 'resume' ? { resume_session_id: session_id } : {})
+    }
+  });
+  if (boundary === 'resume') {
+    fs.writeFileSync(transcript_path, '{"type":"user"}\n');
+  }
+  let read_count = 0;
+  /** @type {boolean[]} */
+  const exit_at_read = [];
+  const server = net.createServer((socket) => {
+    socket.setEncoding('utf8');
+    let data = '';
+    socket.on('data', (chunk) => {
+      data += chunk;
+      if (!data.endsWith('\n')) {
+        return;
+      }
+      const request = JSON.parse(data);
+      read_count++;
+      exit_at_read.push(fs.existsSync(path.join(dir, 'exit.json')));
+      if (boundary !== 'timeout') {
+        const result =
+          request.method === 'fork.window.read'
+            ? {
+                code: 'applied',
+                target: { pane_id: request.params.pane_id },
+                ...(boundary === 'unknown-input'
+                  ? {}
+                  : { input_gen: boundary === 'unseen-input' ? 1 : 0 }),
+                pending: false
+              }
+            : {
+                read: {
+                  pane_id:
+                    boundary === 'wrong-pane'
+                      ? 'elsewhere'
+                      : request.params.pane_id,
+                  source: 'recent_unwrapped',
+                  format: 'text',
+                  text:
+                    boundary === 'empty-screen'
+                      ? ''
+                      : fs.readFileSync(screen, 'utf8')
+                }
+              };
+        socket.end(JSON.stringify({ id: request.id, result }) + '\n');
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socket_path, () => resolve(undefined));
+  });
+  const screen_fd = fs.openSync(screen, 'a');
+  const launcher = fileURLToPath(
+    new URL('./hub-attempt-start.js', import.meta.url)
+  );
+  const child = spawn(process.execPath, [launcher, dir, attempt_id], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOME: root,
+      HERDR_PANE_ID: 'mock-pane',
+      HERDR_SOCKET_PATH: socket_path,
+      PATH: root + path.delimiter + process.env.PATH
+    },
+    stdio: ['ignore', screen_fd, screen_fd]
+  });
+  fs.closeSync(screen_fd);
+  const closed = once(child, 'close');
+  try {
+    if (boundary === 'cancelled') {
+      await vi.waitFor(() =>
+        expect(fs.existsSync(path.join(dir, 'runner.json'))).toBe(true)
+      );
+      writeHubRecord(dir, 'stop.json', { attempt_id });
+    }
+    const exit = await vi.waitFor(
+      () => {
+        const record = readHubRecord(dir, 'exit.json', attempt_id);
+        expect(record).toBeTruthy();
+        return record;
+      },
+      { timeout: 5000 }
+    );
+
+    return {
+      exit,
+      read_count,
+      exit_at_read,
+      stderr: fs.readFileSync(observed_stderr, 'utf8'),
+      mode: fs.statSync(observed_stderr).mode & 0o777
+    };
+  } finally {
+    writeHubRecord(dir, 'release.json', { attempt_id });
+    await closed;
+    await new Promise((resolve) => server.close(resolve));
+    await removeTempDir(root);
+  }
+}
+
+describe('interactive Claude startup', () => {
+  test('preserves inherited terminal input, resize and foreground stop', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'h-pty-'));
+    const dir = path.join(root, 'attempt');
+    const observation_path = path.join(root, 'observed.json');
+    const stopped_path = path.join(root, 'stopped');
+    const cswap = path.join(root, 'cswap');
+    const attempt_id = 'tty-startup';
+    const launcher = fileURLToPath(
+      new URL('./hub-attempt-start.js', import.meta.url)
+    );
+    fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o700
+    });
+    fs.writeFileSync(
+      cswap,
+      `#!${process.execPath}
+const fs = require('node:fs');
+let input;
+function observe() {
+  if (input && process.stdout.columns && process.stdout.rows) {
+    fs.writeFileSync(${JSON.stringify(observation_path)}, JSON.stringify({
+      tty: [process.stdin.isTTY, process.stdout.isTTY, process.stderr.isTTY],
+      columns: process.stdout.columns,
+      rows: process.stdout.rows,
+      input
+    }));
+  }
+}
+process.stdout.on('resize', observe);
+process.stdin.once('data', (chunk) => { input = String(chunk); observe(); });
+process.stdin.resume();
+process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(stopped_path)}, 'SIGTERM'); process.exit(143); });
+console.log('TTY_READY');
+`,
+      { mode: 0o700 }
+    );
+    reserveHubCommand(dir, {
+      attempt_id,
+      bead_id: 'S1',
+      cwd: root,
+      runner: 'claude',
+      automatic: true,
+      command: cswap,
+      args: ['run', 'held@example.com', '--share-history', '--'],
+      stderr_path: path.join(root, 'stderr.log'),
+      settings: {
+        cswap_path: cswap,
+        claude_account: 'held@example.com',
+        session_id: 'reserved-session'
+      }
+    });
+    const pane = spawn(
+      'python3',
+      ['-c', PTY_DRIVER, process.execPath, launcher, dir, attempt_id],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          HOME: root,
+          HERDR_PANE_ID: 'mock-pane',
+          PATH: root + path.delimiter + process.env.PATH
+        },
+        stdio: 'ignore'
+      }
+    );
+    const closed = once(pane, 'close');
+    try {
+      const observation = await vi.waitFor(
+        () => {
+          const value = JSON.parse(fs.readFileSync(observation_path, 'utf8'));
+          expect(value).toMatchObject({ columns: 85, rows: 31 });
+          return value;
+        },
+        { timeout: 3000 }
+      );
+      writeHubRecord(dir, 'stop.json', { attempt_id });
+      const exit = await vi.waitFor(
+        () => {
+          const record = readHubRecord(dir, 'exit.json', attempt_id);
+          expect(record).toMatchObject({ attempt_id, code: 143 });
+          return record;
+        },
+        { timeout: 3000 }
+      );
+
+      expect(observation).toEqual({
+        tty: [true, true, true],
+        columns: 85,
+        rows: 31,
+        input: 'mock answer\n'
+      });
+      expect(fs.readFileSync(stopped_path, 'utf8')).toBe('SIGTERM');
+      expect(exit).not.toHaveProperty('startup_diagnostic');
+    } finally {
+      writeHubRecord(dir, 'stop.json', { attempt_id });
+      writeHubRecord(dir, 'release.json', { attempt_id });
+      await closed;
+      await removeTempDir(root);
+    }
+  }, 10000);
+
+  test('publishes one private account refusal before the attempt exit', async () => {
+    const result = await runStartup('refusal');
+
+    expect(result).toMatchObject({
+      exit: {
+        code: 1,
+        startup_diagnostic: {
+          account: 'held@example.com',
+          session_id: 'reserved-session',
+          start: 'new'
+        }
+      },
+      read_count: 2,
+      exit_at_read: [false, false],
+      stderr: CSWAP_REFUSAL + '\n',
+      mode: 0o600
+    });
+  });
+
+  test('separates a resume startup from the previous conversation on disk', async () => {
+    const result = await runStartup('resume');
+
+    expect(result.exit.startup_diagnostic).toMatchObject({ start: 'resume' });
+    expect(result.stderr).toBe(CSWAP_REFUSAL + '\n');
+  });
+
+  test.each([
+    'wrong-pane',
+    'wrong-account',
+    'wrong-number',
+    'old-line',
+    'duplicate',
+    'input',
+    'unseen-input',
+    'unknown-input',
+    'empty-screen',
+    'timeout',
+    'initialized',
+    'cancelled',
+    'success',
+    'write-failure',
+    'codex',
+    'agy'
+  ])('leaves stderr empty for %s', async (boundary) => {
+    const result = await runStartup(boundary);
+
+    expect(result.exit).not.toHaveProperty('startup_diagnostic');
+    expect(result.stderr).toBe('');
+    if (
+      ['initialized', 'cancelled', 'success', 'codex', 'agy'].includes(boundary)
+    ) {
+      expect(result.read_count).toBe(0);
+    }
+  });
+});
 
 describe('conversation model/effort flags', () => {
   test.each(['natural exit', 'foreign result', 'owned result'])(

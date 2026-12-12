@@ -15,8 +15,10 @@
  */
 import { EventEmitter } from 'node:events';
 import nodeFs from 'node:fs';
+import os from 'node:os';
 import zlib from 'node:zlib';
 import { createTranscriptReducer } from '../../app/utils/transcript-lines.js';
+import { findClaudeSessionFile } from './claude-effort-observer.js';
 import { readAttemptDelegationStreams } from './delegation-monitor.js';
 import { emitQueueChanged } from './queue-events.js';
 import {
@@ -35,6 +37,66 @@ import {
  * file produces.
  */
 export const EXPIRED_SESSION_LOG_NOTICE = '만료됨(180일 보존 정책)';
+
+/**
+ * Observe the shared Claude history used by `cswap run --share-history`.
+ * A storage fault cannot prove the transcript is absent or unchanged.
+ *
+ * @param {string} session_id
+ * @param {string} [home_dir]
+ */
+export function observeClaudeTranscript(session_id, home_dir = os.homedir()) {
+  if (!/^[A-Za-z0-9_-]+$/.test(session_id)) {
+    return { kind: /** @type {const} */ ('unknown') };
+  }
+  let unreadable = false;
+  /** @type {nodeFs.Stats|null} */
+  let stat = null;
+  const file = findClaudeSessionFile(session_id, {
+    home_dir,
+    fs: {
+      readdirSync: /** @type {typeof nodeFs.readdirSync} */ (
+        (dir) => {
+          try {
+            return nodeFs.readdirSync(dir);
+          } catch (error) {
+            unreadable =
+              /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT';
+            throw error;
+          }
+        }
+      ),
+      statSync: /** @type {typeof nodeFs.statSync} */ (
+        (candidate) => {
+          try {
+            stat = nodeFs.statSync(candidate);
+            return stat;
+          } catch (error) {
+            const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+            unreadable ||= code !== 'ENOENT' && code !== 'ENOTDIR';
+            throw error;
+          }
+        }
+      )
+    }
+  });
+  const found = /** @type {nodeFs.Stats|null} */ (stat);
+  if (unreadable || (file && !found?.isFile())) {
+    return { kind: /** @type {const} */ ('unknown') };
+  }
+  if (!file || !found) {
+    return { kind: /** @type {const} */ ('absent') };
+  }
+  return {
+    kind: /** @type {const} */ ('present'),
+    file,
+    dev: found.dev,
+    ino: found.ino,
+    size: found.size,
+    mtime: found.mtimeMs,
+    ctime: found.ctimeMs
+  };
+}
 
 /**
  * Where one attempt's transcript can be read; `expired` when none of the

@@ -2412,6 +2412,79 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(partsOf(monitor_card)).toEqual(partsOf(worker_card));
   });
 
+  test.each([true, false])(
+    'guides the same Claude login hold in both tabs with a matching account=%s',
+    async (matching) => {
+      const email = 'held@example.com';
+      const raw = rawQueue();
+      const attempt_id = 'att-r1';
+      __setWorkerAccountCatalogForTest({
+        listClaude: async () => ({
+          ok: true,
+          accounts: [
+            {
+              email: matching ? email : 'other@example.com',
+              number: 4,
+              status: 'ok'
+            }
+          ]
+        })
+      });
+      teardown.push(__resetWorkerQueueForTest);
+      await __refreshWorkerAccountCatalogForTest();
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        attempts: {
+          ...raw.attempts,
+          [attempt_id]: {
+            ...raw.attempts[attempt_id],
+            status: 'paused',
+            runner: 'claude',
+            claude_account: email,
+            cause: 'provider_outage:credential'
+          }
+        },
+        provider_hold: {
+          claude: {
+            since: NOW - HOUR,
+            generation: 3,
+            targets: [
+              {
+                target_id: 'credential-target',
+                kind: 'outage',
+                model: 'opus',
+                account: email,
+                detail: 'credential',
+                attempt_ids: [attempt_id],
+                next_probe_at: NOW + HOUR
+              }
+            ]
+          }
+        }
+      });
+
+      for (const mount of [worker, monitor]) {
+        const card = /** @type {HTMLElement} */ (cardsByBead(mount).get('R-1'));
+        expect(
+          card.querySelector('.rtile__held-summary')?.textContent?.trim()
+        ).toBe(`${matching ? '계정 4' : email} 로그인 풀림 · 재로그인 필요`);
+        const guide = vi.fn();
+        mount.addEventListener('claude-relogin-guide', guide);
+        const button = /** @type {HTMLButtonElement|null} */ (
+          card.querySelector('.rtile__foot .rtile__relogin')
+        );
+        if (matching) {
+          expect(button?.classList.contains('op-btn')).toBe(true);
+          button?.click();
+          expect(guide).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ detail: email })
+          );
+        } else {
+          expect(button).toBeNull();
+        }
+      }
+    }
+  );
+
   test('stands an issue closed outside the Worker only in the Worker done lane', async () => {
     const { worker, monitor } = await drawBothTabs();
 

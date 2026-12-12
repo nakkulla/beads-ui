@@ -562,9 +562,10 @@ function defaultLaunchFlags(runner) {
 /**
  * @param {string} method
  * @param {Record<string, unknown>} params
+ * @param {{ timeout_ms?: number, max_bytes?: number }} [limits]
  * @returns {Promise<HerdrWindowReply>}
  */
-function requestHerdrWindow(method, params) {
+export function requestHerdrWindow(method, params, limits = {}) {
   const socket_path =
     process.env.HERDR_SOCKET_PATH ||
     path.join(
@@ -590,7 +591,8 @@ function requestHerdrWindow(method, params) {
     };
     const timer = setTimeout(() => {
       finish({ ok: false, error: sent ? 'timeout' : 'no_server', lost: sent });
-    }, 5000);
+    }, limits.timeout_ms ?? 5000);
+    const max_bytes = limits.max_bytes ?? 1024 * 1024;
     socket.setEncoding('utf8');
     socket.once('connect', () => {
       sent = true;
@@ -604,10 +606,10 @@ function requestHerdrWindow(method, params) {
     socket.on('data', (chunk) => {
       line += chunk;
       const end = line.indexOf('\n');
-      if (end === -1 && line.length <= 1024 * 1024) {
+      if (end === -1 && Buffer.byteLength(line) <= max_bytes) {
         return;
       }
-      if (end >= 0 && end <= 1024 * 1024) {
+      if (end >= 0 && Buffer.byteLength(line.slice(0, end)) <= max_bytes) {
         try {
           const reply = JSON.parse(line.slice(0, end));
           if (

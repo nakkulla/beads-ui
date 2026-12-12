@@ -1730,6 +1730,32 @@ function providerHoldProjection(attempt, input) {
     account === null
       ? null
       : accountNameOf(account_runner, account, input.account_catalog);
+  const credential_account =
+    attempt.runner === 'claude' &&
+    held?.runner === 'claude' &&
+    detail === 'credential' &&
+    target?.detail === 'credential' &&
+    account !== null &&
+    account === target.account &&
+    account === attempt.claude_account
+      ? account
+      : null;
+  const claude_accounts = objectOf(input.account_catalog).claude;
+  const matched_rows =
+    credential_account && Array.isArray(claude_accounts)
+      ? claude_accounts.filter((row) => row?.email === credential_account)
+      : [];
+  const number = matched_rows.length === 1 ? matched_rows[0].number : null;
+  const relogin =
+    credential_account === null
+      ? null
+      : {
+          summary: `${Number.isSafeInteger(number) && number > 0 ? `계정 ${number}` : account_name} 로그인 풀림 · 재로그인 필요`,
+          account_key:
+            Number.isSafeInteger(number) && number > 0
+              ? credential_account
+              : null
+        };
   const history = timelineFields(input.history);
   // 활성 보류가 있으면 프로브가 판정하므로 배지는 지금 그대로다 (D5). 서버
   // sweep과 같은 술어 — 서 있는 보류가 이 attempt를 묶거나 그 러너 전체를
@@ -1762,6 +1788,7 @@ function providerHoldProjection(attempt, input) {
         ? 'usage_limit'
         : 'outage',
     detail,
+    ...(relogin ? { relogin } : {}),
     ...(typeof cause_detail?.message === 'string'
       ? { message: cause_detail.message }
       : {}),
