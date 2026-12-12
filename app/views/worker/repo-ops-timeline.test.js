@@ -1140,7 +1140,7 @@ describe('post_merge_jobs 정리 멈춤 행 (UI-i60a §1)', () => {
     );
 
     expect(button.title).toBe(
-      'Worker가 정리를 머지 후 잡 단계부터 다시 돌립니다'
+      'Worker가 정리를 머지 후 작업 단계부터 다시 돌립니다'
     );
   });
 

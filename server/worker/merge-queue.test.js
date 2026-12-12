@@ -9,6 +9,7 @@ import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
+import { createActivityStore } from './activity-store.js';
 import { createAutoMerge } from './auto-merge.js';
 import {
   createCompletionActionDriver,
@@ -2287,6 +2288,50 @@ describe('worker/merge-queue — conflict resolution rounds', () => {
 });
 
 describe('worker/merge-queue — merge_unconfirmed', () => {
+  test('keeps a confirmation wait until the delayed GitHub read resolves', async () => {
+    const store = seed(['UI-1']);
+    const activity = createActivityStore();
+    let started = () => {};
+    const reading = new Promise((resolve) => {
+      started = () => resolve(null);
+    });
+    let confirmed = () => {};
+    const github = new Promise((resolve) => {
+      confirmed = () => resolve({ state: 'MERGED', error: null });
+    });
+    let merged = false;
+    const mq = driver(store, {
+      activity,
+      merge: async () => {
+        if (!merged) {
+          merged = true;
+          return {
+            ok: true,
+            action: 'merge_unconfirmed',
+            reason: 'merge_pending'
+          };
+        }
+        landMerge(store, 'UI-1');
+        return { ok: true, action: 'already_merged', reason: null };
+      },
+      observePr: async () => {
+        started();
+        return github;
+      }
+    });
+
+    const pass = mq.kick();
+    await reading;
+    const during = activity.get(WS, 'UI-1')?.stage;
+    confirmed();
+    await pass;
+
+    expect([during, activity.get(WS, 'UI-1')]).toEqual([
+      'merge_confirmation',
+      null
+    ]);
+  });
+
   test('holds the head and re-merges once the PR is observed MERGED', async () => {
     const store = seed(['UI-1', 'UI-2']);
     /** @type {string[]} */
@@ -4324,13 +4369,13 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       origin: 'spec_id_missing',
       latest: 'review_receipt_missing',
       merges: 1,
-      badge: '최종 변경 리뷰 필요'
+      badge: '리뷰 필요'
     },
     {
       origin: 'review_receipt_missing',
       latest: 'spec_id_missing',
       merges: 0,
-      badge: '정정 대기'
+      badge: '이슈 기록 수정 대기'
     }
   ])(
     'preserves $latest after $origin when the next metadata read fails',

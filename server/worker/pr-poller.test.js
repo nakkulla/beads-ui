@@ -938,6 +938,28 @@ describe('worker/pr-poller — pure helpers', () => {
 });
 
 describe('worker/pr-poller — activity reporting (UI-raqh §3)', () => {
+  test.each([
+    ['b'.repeat(40), null],
+    [SHA, SHA]
+  ])(
+    'passes only the server-confirmed update of the observed head %s to verification',
+    async (marked_head, expected) => {
+      const activity = createActivityStore();
+      activity.recordBaseUpdate('/ws', 'UI-1', PR_URL, marked_head);
+      const operations = repoOperations();
+      const { poller } = makePoller({ activity, repoOperations: operations });
+
+      await poller.tick();
+
+      expect(operations.ensureVerify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          head_sha: SHA,
+          base_update_head_sha: expected
+        })
+      );
+    }
+  );
+
   test('reports checking while the gh round-trip is in flight', async () => {
     /** @type {(v: any) => void} */
     let release = () => {};

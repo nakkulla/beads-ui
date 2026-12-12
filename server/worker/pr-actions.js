@@ -600,6 +600,27 @@ export function createPrActions(deps) {
   }
 
   /**
+   * @template T
+   * @param {string} bead_id
+   * @param {string} stage
+   * @param {() => Promise<T>} run
+   */
+  async function duringStage(bead_id, stage, run) {
+    const finish = activity?.beginStage(workspace, bead_id, stage);
+    if (finish) {
+      notifyChanged(workspace);
+    }
+    try {
+      return await run();
+    } finally {
+      if (finish) {
+        finish();
+        notifyChanged(workspace);
+      }
+    }
+  }
+
+  /**
    * @param {string} reason
    * @returns {MergeClickResult}
    */
@@ -1194,16 +1215,13 @@ export function createPrActions(deps) {
       !Array.isArray(issue.metadata)
         ? issue.metadata
         : null;
-    const receipt_state = await receiptGateStateOf(
-      metadata,
-      bead_id,
-      head_sha,
-      tracked
+    const receipt_state = await duringStage(bead_id, 'execution_receipt', () =>
+      receiptGateStateOf(metadata, bead_id, head_sha, tracked)
     );
-    const review_receipt_state = await reviewReceiptState(
-      issue,
-      head_sha,
-      tracked
+    const review_receipt_state = await duringStage(
+      bead_id,
+      'review_receipt',
+      () => reviewReceiptState(issue, head_sha, tracked)
     );
     return {
       authority_unreadable: false,
@@ -1322,8 +1340,14 @@ export function createPrActions(deps) {
     const foreign = target ? { foreign: foreignObservation(target) } : {};
     /** @type {any} */
     let detail;
+    const first_read = deps.observations.beginPrRead();
     try {
-      detail = await gh.prDetail(repo, number);
+      detail = await duringStage(bead_id, 'mergeability', () =>
+        gh.prDetail(repo, number)
+      );
+      if (detail.state === 'ok') {
+        first_read(detail.data);
+      }
     } catch {
       detail = { state: 'error', reason: 'gh_spawn_failed' };
     }
@@ -1335,8 +1359,14 @@ export function createPrActions(deps) {
       await sleep(requery_delay_ms);
       /** @type {any} */
       let again;
+      const second_read = deps.observations.beginPrRead();
       try {
-        again = await gh.prDetail(repo, number);
+        again = await duringStage(bead_id, 'mergeability', () =>
+          gh.prDetail(repo, number)
+        );
+        if (again.state === 'ok') {
+          second_read(again.data);
+        }
       } catch {
         again = { state: 'error', reason: 'gh_spawn_failed' };
       }
@@ -1348,7 +1378,9 @@ export function createPrActions(deps) {
         const failed = readFailure(again);
         deps.observations.record(workspace, bead_id, {
           error: failed.error,
+          failure_class: failed.failure_class,
           pr: first,
+          read_order: second_read.order,
           ...foreign
         });
         return { ...failed, pr: first };
@@ -1359,6 +1391,8 @@ export function createPrActions(deps) {
       const failed = readFailure(detail);
       deps.observations.record(workspace, bead_id, {
         error: failed.error,
+        failure_class: failed.failure_class,
+        read_order: first_read.order,
         ...foreign
       });
       return { ...failed, head_unread: true };
@@ -1485,7 +1519,8 @@ export function createPrActions(deps) {
       error: null,
       pr,
       review_receipt,
-      foreign
+      foreign,
+      review_observed: !authority_unreadable
     });
     const ancestry_wait = ancestryFetchWait(authority);
     if (ancestry_wait !== null) {
@@ -1517,21 +1552,31 @@ export function createPrActions(deps) {
         verify_attempted: false
       };
     }
-    const ensured = await repo_operations.ensureVerify({
-      repo: bound.target.path,
-      origin: bound.target.remote,
-      target_base: target.base,
-      base_sha,
-      head_sha: pr.head_sha,
-      bead_id,
-      pr_number: number,
-      script_path: judgment.verify_script_path,
-      foreign: {
-        slug: bound.target.slug,
-        path: bound.target.path,
-        remote: bound.target.remote
-      }
-    });
+    const verify_order = deps.observations.beginVerifyRead();
+    const ensured = await duringStage(bead_id, 'verify_preparing', () =>
+      repo_operations.ensureVerify({
+        repo: bound.target.path,
+        origin: bound.target.remote,
+        target_base: target.base,
+        base_sha,
+        head_sha: pr.head_sha,
+        bead_id,
+        pr_number: number,
+        pr_url: pr.url,
+        base_update_head_sha: activity?.baseUpdateHead(
+          workspace,
+          bead_id,
+          pr.url,
+          pr.head_sha
+        ),
+        script_path: judgment.verify_script_path,
+        foreign: {
+          slug: bound.target.slug,
+          path: bound.target.path,
+          remote: bound.target.remote
+        }
+      })
+    );
     if (ensured.inert) {
       return {
         ...common,
@@ -1566,7 +1611,7 @@ export function createPrActions(deps) {
         timeout_ms: ensured.timeout_ms
       })) || repo_operations.verifyReceipt(ensured.operation_id, pr.head_sha);
     if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
-      deps.observations.recordVerify(workspace, bead_id, receipt);
+      deps.observations.recordVerify(workspace, bead_id, receipt, verify_order);
     }
     return {
       ...common,
@@ -1679,7 +1724,9 @@ export function createPrActions(deps) {
         review_receipt: {
           state: review_receipt_state,
           head_sha: pr.head_sha
-        }
+        },
+        verification_base_sha: pinned.base_oid,
+        review_observed: !authority_unreadable
       });
       const ancestry_wait = ancestryFetchWait(authority);
       if (ancestry_wait !== null) {
@@ -1754,21 +1801,31 @@ export function createPrActions(deps) {
           receipt_state
         };
       }
-      const ensured = await repo_operations.ensureVerify({
-        repo,
-        origin: 'origin',
-        target_base: pinned.base,
-        base_sha: pinned.base_oid,
-        head_sha: pr.head_sha,
-        bead_id,
-        pr_number: number,
-        script_path: config.verify_script_path,
-        ...(verify_retry !== null &&
-        typeof pr.head_sha === 'string' &&
-        verify_retry.head_sha.toLowerCase() === pr.head_sha.toLowerCase()
-          ? { retry_requested_at: verify_retry.granted_at }
-          : {})
-      });
+      const verify_order = deps.observations.beginVerifyRead();
+      const ensured = await duringStage(bead_id, 'verify_preparing', () =>
+        repo_operations.ensureVerify({
+          repo,
+          origin: 'origin',
+          target_base: pinned.base,
+          base_sha: pinned.base_oid,
+          head_sha: pr.head_sha,
+          bead_id,
+          pr_number: number,
+          pr_url: pr.url,
+          base_update_head_sha: activity?.baseUpdateHead(
+            workspace,
+            bead_id,
+            pr.url,
+            pr.head_sha
+          ),
+          script_path: config.verify_script_path,
+          ...(verify_retry !== null &&
+          typeof pr.head_sha === 'string' &&
+          verify_retry.head_sha.toLowerCase() === pr.head_sha.toLowerCase()
+            ? { retry_requested_at: verify_retry.granted_at }
+            : {})
+        })
+      );
       if (basis && ensured.inert) {
         return cancelled('verify_not_run');
       }
@@ -1850,7 +1907,12 @@ export function createPrActions(deps) {
         }
       }
       if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
-        deps.observations.recordVerify(workspace, bead_id, receipt);
+        deps.observations.recordVerify(
+          workspace,
+          bead_id,
+          receipt,
+          verify_order
+        );
       }
       const expected_key = receipt
         ? {
@@ -4266,8 +4328,6 @@ export function createPrActions(deps) {
       return refuse('discard_in_progress');
     }
     in_flight.add(bead_id);
-    // Step 1 of 7 (UI-raqh §4): the re-gate + the merge itself.
-    markStep(bead_id, 'merging');
     try {
       const q = deps.store.snapshot(workspace);
       const reverify = reverifyAuthority(q, bead_id);
@@ -4622,11 +4682,8 @@ export function createPrActions(deps) {
     /** @type {any} */
     let merged;
     if (verification.repo_operations) {
-      const stale = await recheckCandidate(
-        number,
-        head_sha,
-        refs.base_ref ?? null,
-        verification
+      const stale = await duringStage(bead_id, 'candidate_recheck', () =>
+        recheckCandidate(number, head_sha, refs.base_ref ?? null, verification)
       );
       if (stale) {
         return stale;
@@ -4649,6 +4706,7 @@ export function createPrActions(deps) {
         return refuse('merge_prerecord_failed');
       }
     }
+    markStep(bead_id, 'merge_request');
     try {
       // Pinned to the head the gate approved — GitHub refuses the merge if the
       // branch moved since, so an unverified commit can never land (§5/§6).
@@ -4682,8 +4740,18 @@ export function createPrActions(deps) {
 
     /** @type {any} */
     let after;
+    markStep(bead_id, 'merge_confirmation');
     try {
+      const read = deps.observations.beginPrRead();
       after = await gh.prDetail(repo, number);
+      if (after.state === 'ok' && after.data.state === 'MERGED') {
+        read(after.data);
+        deps.observations.record(workspace, bead_id, {
+          pr: after.data,
+          presentation_only: true,
+          ...(target ? { foreign: foreignObservation(target) } : {})
+        });
+      }
     } catch {
       after = { state: 'error', reason: 'gh_spawn_failed' };
     }
@@ -4929,7 +4997,6 @@ export function createPrActions(deps) {
       return refuse('action_in_flight');
     }
     in_flight.add(bead_id);
-    markStep(bead_id, 'merging');
     try {
       const latest = await probeMergeability(bead_id);
       // A re-probe that could not reach GitHub decides nothing (UI-aui8 §3.2):
@@ -5808,7 +5875,9 @@ export function createPrActions(deps) {
     /** @type {any} */
     let updated;
     try {
-      updated = await ghFor(target).updateBranch(repo, pinned.number);
+      updated = await duringStage(bead_id, 'base_update', () =>
+        ghFor(target).updateBranch(repo, pinned.number)
+      );
     } catch (err) {
       log('base update failed for %s: %o', bead_id, err);
       return {
@@ -5839,6 +5908,12 @@ export function createPrActions(deps) {
           : {})
       };
     }
+    activity?.recordBaseUpdate(
+      workspace,
+      bead_id,
+      ref.url,
+      updated.data.toLowerCase()
+    );
     notifyChanged(workspace);
     return {
       ok: true,

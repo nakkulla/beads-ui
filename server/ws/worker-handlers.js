@@ -162,6 +162,7 @@ import {
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
 import { recommendDemand } from '../worker/placement-recommend.js';
+import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
   outageBackoffMs,
   usageResetGraceMs,
@@ -188,6 +189,7 @@ import { summarizeReceiptCheck } from '../worker/receipt-check.js';
 import { stripBoundaryLines } from '../worker/repo-operation-log.js';
 import {
   classifyRepoOperationFailure,
+  conditionWaitPolicy,
   projectRepoOperationPolicy
 } from '../worker/repo-operation-policy.js';
 import {
@@ -195,7 +197,11 @@ import {
   repoOpsDisplayFor,
   repoOpsVerifyReceiptState
 } from '../worker/repo-ops-display.js';
-import { normalizeScriptRetry } from '../worker/resolution-ladder.js';
+import {
+  conditionWaitSchedule,
+  conditionWaitState,
+  normalizeScriptRetry
+} from '../worker/resolution-ladder.js';
 import {
   failedManualDeploy,
   landingDeployFailure,
@@ -1147,7 +1153,7 @@ function prObservationsFor(workspace_key, queue, verify_policy) {
   /** @type {Record<string, any>} */
   let observed = {};
   try {
-    observed = getWorkerRuntime().prObservations.snapshot(workspace_key);
+    observed = getWorkerRuntime().prObservations.snapshot(workspace_key, true);
   } catch {
     observed = {};
   }
@@ -1161,7 +1167,12 @@ function prObservationsFor(workspace_key, queue, verify_policy) {
       pr: record ? record.pr : null,
       verify: record ? record.verify : null,
       error: record ? record.error : null,
+      ...(record?.failure_class ? { failure_class: record.failure_class } : {}),
       observed_at: record ? record.observed_at : null,
+      ...(record?.review_action ? { review_action: record.review_action } : {}),
+      ...(record?.verification_base_sha
+        ? { verification_base_sha: record.verification_base_sha }
+        : {}),
       // The pinned foreign target this PR was observed through (UI-k467):
       // the card's `머지 ↗ <repo>` label and handoff badge read it.
       ...(record && record.foreign ? { foreign: record.foreign } : {}),
@@ -1194,9 +1205,20 @@ function prObservationsFor(workspace_key, queue, verify_policy) {
  *
  * @param {string} workspace_key
  * @param {Record<string, unknown>} queue
+ * @param {Record<string, any>} observations
+ * @param {unknown} repo_operations
+ * @param {string|null} repo_id
+ * @param {string|null} base_sha
  * @returns {Record<string, unknown>}
  */
-function prActivityFor(workspace_key, queue) {
+function prActivityFor(
+  workspace_key,
+  queue,
+  observations,
+  repo_operations,
+  repo_id,
+  base_sha
+) {
   /** @type {Record<string, unknown>} */
   const out = {};
   const lane = Array.isArray(queue.pr_wait)
@@ -1218,8 +1240,18 @@ function prActivityFor(workspace_key, queue) {
       continue;
     }
     const record = active[bead_id];
-    if (record) {
-      out[bead_id] = record;
+    const observed = observations[bead_id];
+    const verification = currentPrVerification(
+      repo_operations,
+      bead_id,
+      entry.pr_url && entry.pr_url !== observed?.pr?.url ? null : observed,
+      observed?.foreign ? observed.foreign.path : repo_id,
+      observed?.foreign
+        ? observed.foreign.base_sha
+        : base_sha || observed?.verification_base_sha
+    );
+    if (record || verification) {
+      out[bead_id] = { ...record, ...(verification ? { verification } : {}) };
     }
   }
   return out;
@@ -3183,12 +3215,12 @@ function projectAutoResolution(raw) {
 
 /**
  * Project the red-base wait record (UI-ty6k §4.3) the row badge reads — only
- * while the intent waits in it. The base-only operation id and the exit
- * outcome stay server-side; they are coordinator input, not display.
+ * while the intent waits in it. The base-only operation ID binds its log and
+ * progress to the coordinator's current run.
  *
  * @param {unknown} phase
  * @param {unknown} raw
- * @returns {{ stage: string, links: string[], head_sha: string|null, base_sha: string|null, at: number|null, deadline_at: number|null }|null}
+ * @returns {{ stage: string, links: string[], head_sha: string|null, base_sha: string|null, operation_id?: string, at: number|null, deadline_at: number|null }|null}
  */
 function projectFollowupWait(phase, raw) {
   if (
@@ -3218,6 +3250,9 @@ function projectFollowupWait(phase, raw) {
       : [],
     head_sha: boundedCompletionText(value.head_sha, 64),
     base_sha: boundedCompletionText(value.base_sha, 64),
+    ...(value.stage === 'base_verifying' && typeof value.base_op_id === 'string'
+      ? { operation_id: value.base_op_id }
+      : {}),
     at: timeOf(value.at),
     deadline_at: timeOf(value.deadline_at)
   };
@@ -3380,7 +3415,7 @@ function completionStatusFor(workspace_key, queue) {
         phase === 'holding'
           ? null
           : projectAutoResolution(value.auto_resolution),
-      followup_wait: projectFollowupWait(phase, value.followup_wait),
+      followup_wait: projectFollowupWait(value.phase, value.followup_wait),
       // The hold badge without the hold's conversation: nothing ends the
       // base verify early, so `[세션에서 이어가기]` waits for it.
       ...(phase !== value.phase ? { hold_wait_verifying: true } : {})
@@ -3473,6 +3508,14 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
     }
     const terminal_failure = raw.state === 'failed';
     const failure = raw.failure || null;
+    const schedule =
+      failure?.code === 'condition_wait'
+        ? conditionWaitSchedule(
+            /** @type {Record<string, any>} */ (operations),
+            operation_id,
+            conditionWaitPolicy()
+          )
+        : null;
     cards.push({
       operation_id,
       kind: raw.kind,
@@ -3550,6 +3593,10 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
         absorbed: raw.retry?.absorbed || null
       },
       superseded_by: raw.superseded_by,
+      ...(schedule && conditionWaitState(schedule, Date.now()) !== 'expired'
+        ? { condition_wait: true, next_retry_at: schedule.next_at }
+        : {}),
+      ...(raw.target === 'base_only' ? { target: raw.target } : {}),
       // Who asked for this operation (UI-s582 §3.7): `manual` is the 배포 실행
       // click, everything else is the Worker's own work.
       source: raw.source === 'manual' ? 'manual' : 'automatic',
@@ -4391,6 +4438,11 @@ export function decorateQueue(
         : ownerRootsForBlockerIds(new Set([blocker.id]), root)[blocker.id] ||
           null
   });
+  const pr_observations = prObservationsFor(
+    workspace_key,
+    { ...queue, attempts: overlaid.attempts },
+    verify_policy
+  );
   return {
     ...queue,
     spec_authoring,
@@ -4436,14 +4488,17 @@ export function decorateQueue(
     // The SERVER-side consumer of the terminal attempts' `receipt_check`, which
     // UI-qbbg §4.3 strips from the wire: it reads the untrimmed attempts so the
     // PR-wait row keeps the receipt warning the client reads from HERE.
-    pr_observations: prObservationsFor(
-      workspace_key,
-      { ...queue, attempts: overlaid.attempts },
-      verify_policy
-    ),
+    pr_observations,
     // What is RUNNING against each `pr_wait` bead right now (UI-raqh §3/§4) —
     // observation/verification activity and merge progress. Also non-persisted.
-    pr_activity: prActivityFor(workspace_key, queue),
+    pr_activity: prActivityFor(
+      workspace_key,
+      queue,
+      pr_observations,
+      overlaid.repo_operations,
+      repo_id,
+      verify_policy.base_sha
+    ),
     // Titles for the queue/pr_wait/done beads (UI-12k6) — non-persisted and
     // partial (cache hits only); the client falls back to the id without it.
     bead_titles: beadTitlesFor(workspace_key, queue),

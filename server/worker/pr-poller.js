@@ -512,10 +512,17 @@ export function createPrPoller(deps) {
 
     /** @type {import('./gh.js').GhResult<import('./gh.js').PrDetail>} */
     let detail;
+    const first_read = deps.observations.beginPrRead();
     try {
+      markActivity('beginChecking', bead_id);
       detail = await deps.gh.prDetail(repo, ref.number);
+      if (detail.state === 'ok') {
+        first_read(detail.data);
+      }
     } catch {
       detail = { state: 'error', reason: 'gh_spawn_failed' };
+    } finally {
+      markActivity('endChecking', bead_id);
     }
     // GitHub computes mergeability lazily: the query itself triggers it, so the
     // first read right after a base advance is meaningless. Re-read once.
@@ -526,17 +533,26 @@ export function createPrPoller(deps) {
     ) {
       await sleep(requery_delay_ms);
       try {
+        const read = deps.observations.beginPrRead();
+        markActivity('beginChecking', bead_id);
         const again = await deps.gh.prDetail(repo, ref.number);
         if (again.state === 'ok') {
+          read(again.data);
           detail = again;
         }
       } catch {
         // Keep the first (UNKNOWN) reading; the next pass tries again.
+      } finally {
+        markActivity('endChecking', bead_id);
       }
     }
     if (detail.state !== 'ok') {
       deps.observations.record(workspace, bead_id, {
-        error: detail.state === 'error' ? detail.reason : 'gh_empty'
+        error: detail.state === 'error' ? detail.reason : 'gh_empty',
+        read_order: first_read.order,
+        ...(detail.state === 'error' && detail.failure_class
+          ? { failure_class: detail.failure_class }
+          : {})
       });
       return { verify: null };
     }
@@ -729,6 +745,12 @@ export function createPrPoller(deps) {
     if (!policy.ok || typeof policy.verify_script_path !== 'string') {
       return { verify: null };
     }
+    deps.observations.recordVerifyTarget(
+      workspace,
+      bead_id,
+      pr,
+      pinned.base_oid
+    );
     if (verifySuppressed(queue, bead_id, pr.head_sha)) {
       return { verify: null };
     }
@@ -736,6 +758,7 @@ export function createPrPoller(deps) {
       verify: startVerify(bead_id, ref.number, pr.head_sha, {
         target_base: pinned.base,
         base_sha: pinned.base_oid,
+        pr_url: pr.url,
         script_path: policy.verify_script_path
       })
     };
@@ -827,10 +850,17 @@ export function createPrPoller(deps) {
     }
     /** @type {import('./gh.js').GhResult<import('./gh.js').PrDetail>} */
     let detail;
+    const first_read = deps.observations.beginPrRead();
     try {
+      markActivity('beginChecking', bead_id);
       detail = await foreign_gh.prDetail(repo, number);
+      if (detail.state === 'ok') {
+        first_read(detail.data);
+      }
     } catch {
       detail = { state: 'error', reason: 'gh_spawn_failed' };
+    } finally {
+      markActivity('endChecking', bead_id);
     }
     if (
       detail.state === 'ok' &&
@@ -839,12 +869,17 @@ export function createPrPoller(deps) {
     ) {
       await sleep(requery_delay_ms);
       try {
+        const read = deps.observations.beginPrRead();
+        markActivity('beginChecking', bead_id);
         const again = await foreign_gh.prDetail(repo, number);
         if (again.state === 'ok') {
+          read(again.data);
           detail = again;
         }
       } catch {
         // Keep the first (UNKNOWN) reading; the next pass tries again.
+      } finally {
+        markActivity('endChecking', bead_id);
       }
     }
     /** @type {import('./pr-observations.js').ForeignObservation} */
@@ -860,6 +895,10 @@ export function createPrPoller(deps) {
     if (detail.state !== 'ok') {
       deps.observations.record(workspace, bead_id, {
         error: detail.state === 'error' ? detail.reason : 'gh_empty',
+        read_order: first_read.order,
+        ...(detail.state === 'error' && detail.failure_class
+          ? { failure_class: detail.failure_class }
+          : {}),
         foreign
       });
       return { verify: null };
@@ -1019,6 +1058,7 @@ export function createPrPoller(deps) {
       verify: startVerify(bead_id, number, pr.head_sha, {
         target_base: target.base,
         base_sha: judgment.base_sha,
+        pr_url: pr.url,
         script_path: judgment.verify_script_path,
         target: bound.target
       })
@@ -1201,7 +1241,7 @@ export function createPrPoller(deps) {
    * @param {string} bead_id
    * @param {number} pr_number
    * @param {string} head_sha
-   * @param {{ target_base: string, base_sha: string, script_path: string, target?: import('./foreign-target.js').BoundForeignTarget }} policy
+   * @param {{ target_base: string, base_sha: string, pr_url: string, script_path: string, target?: import('./foreign-target.js').BoundForeignTarget }} policy
    * - `target` is the bound foreign checkout of a pinned PR: the candidate is
    * built there, under its common git dir (UI-k467 §3.5).
    * @returns {Promise<void>}
@@ -1218,6 +1258,7 @@ export function createPrPoller(deps) {
     // A bead may hold one run per head SHA, so the display flag is a counter:
     // the first run to finish must not switch the badge off under the second.
     markActivity('beginVerifying', bead_id);
+    const verify_order = deps.observations.beginVerifyRead();
     try {
       const ensured = await repo_operations.ensureVerify({
         repo: policy.target ? policy.target.path : repo,
@@ -1227,6 +1268,13 @@ export function createPrPoller(deps) {
         head_sha,
         bead_id,
         pr_number,
+        pr_url: policy.pr_url,
+        base_update_head_sha: activity?.baseUpdateHead(
+          workspace,
+          bead_id,
+          policy.pr_url,
+          head_sha
+        ),
         script_path: policy.script_path,
         ...(policy.target
           ? {
@@ -1247,7 +1295,12 @@ export function createPrPoller(deps) {
           timeout_ms: ensured.timeout_ms
         })) || repo_operations.verifyReceipt(ensured.operation_id, head_sha);
       if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
-        deps.observations.recordVerify(workspace, bead_id, receipt);
+        deps.observations.recordVerify(
+          workspace,
+          bead_id,
+          receipt,
+          verify_order
+        );
       }
       notifyChanged(workspace);
     } catch (err) {
@@ -1360,10 +1413,6 @@ export function createPrPoller(deps) {
         return;
       }
       for (const entry of entries) {
-        // `확인중` covers exactly the gh round-trip for this bead (UI-raqh §3);
-        // its own `finally` is the only thing that clears it, so an overlapping
-        // local verification's badge is never touched.
-        markActivity('beginChecking', entry.bead_id);
         try {
           const r = await observeBead(
             queue,
@@ -1381,8 +1430,6 @@ export function createPrPoller(deps) {
           deps.observations.record(workspace, entry.bead_id, {
             error: 'observation_error'
           });
-        } finally {
-          markActivity('endChecking', entry.bead_id);
         }
       }
       notifyChanged(workspace);

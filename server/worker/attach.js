@@ -2297,6 +2297,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     createMergeQueue({
       workspace: keyFor(workspace_root),
       store: runtime.queueStore,
+      activity: runtime.activityStore,
       timeline,
       merge: (
         /** @type {string} */ bead_id,

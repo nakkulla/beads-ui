@@ -22,6 +22,98 @@ function prOf(pr = {}) {
 }
 
 describe('worker/pr-observations', () => {
+  test('keeps a confirmed PR when an older failed GitHub read returns', () => {
+    const store = createPrObservationStore();
+    const older = store.beginPrRead();
+    const latest = prOf();
+    store.beginPrRead()(latest);
+    store.record('/ws', 'UI-1', { pr: latest });
+
+    store.record('/ws', 'UI-1', {
+      error: 'gh_failed',
+      read_order: older.order
+    });
+
+    expect(store.snapshot('/ws', true)['UI-1']).toMatchObject({
+      pr: latest,
+      error: null
+    });
+  });
+
+  test('keeps the selected result when a previous verification ends later', () => {
+    const store = createPrObservationStore();
+    const base_sha = 'b'.repeat(40);
+    const receipt = {
+      head_sha: SHA,
+      effective_base_sha: base_sha,
+      operation_id: 'selected',
+      ok: true,
+      reason: 'ok',
+      at: 1
+    };
+    store.record('/ws', 'UI-1', {
+      pr: prOf(),
+      verification_base_sha: base_sha
+    });
+    store.recordVerify('/ws', 'UI-1', receipt, 2);
+
+    store.recordVerify(
+      '/ws',
+      'UI-1',
+      {
+        ...receipt,
+        operation_id: 'older',
+        ok: false,
+        reason: 'script_failed',
+        at: 2
+      },
+      1
+    );
+
+    expect(store.snapshot('/ws', true)['UI-1'].verify?.operation_id).toBe(
+      'selected'
+    );
+  });
+
+  test('keeps a newer head in the display after an older PR read finishes', () => {
+    const store = createPrObservationStore();
+    const older = prOf();
+    const latest = prOf({ head_sha: 'b'.repeat(40) });
+    store.beginPrRead()(older);
+    store.beginPrRead()(latest);
+    store.record('/ws', 'UI-1', {
+      pr: latest,
+      review_receipt: { head_sha: latest.head_sha, state: 'current' }
+    });
+
+    store.record('/ws', 'UI-1', {
+      pr: older,
+      review_receipt: { head_sha: SHA, state: 'missing' }
+    });
+
+    const shown = store.snapshot('/ws', true)['UI-1'];
+    expect(shown.pr?.head_sha).toBe(latest.head_sha);
+    expect(shown.review_action).toBeUndefined();
+  });
+
+  test('keeps a confirmed review action through an indeterminate read of the same head', () => {
+    const store = createPrObservationStore();
+    store.record('/ws', 'UI-1', {
+      pr: prOf(),
+      review_receipt: { head_sha: SHA, state: 'missing' }
+    });
+
+    store.record('/ws', 'UI-1', {
+      pr: prOf(),
+      review_receipt: { head_sha: SHA, state: 'undetermined' }
+    });
+
+    expect(store.snapshot('/ws', true)['UI-1'].review_action).toEqual({
+      pr_number: 304,
+      head_sha: SHA,
+      reason: 'review_receipt_missing'
+    });
+  });
   test('returns null for a bead that was never observed', () => {
     const store = createPrObservationStore();
 

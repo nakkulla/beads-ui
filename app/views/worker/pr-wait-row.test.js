@@ -114,7 +114,15 @@ const FOREIGN_ENTRY = {
  */
 function reviewGate(reason, gate_badge = '') {
   return {
-    pr: { number: 7, url: 'https://github.com/o/r/pull/7' },
+    pr: {
+      number: 7,
+      url: 'https://github.com/o/r/pull/7',
+      state: 'OPEN',
+      head_sha: 'h1'
+    },
+    ...(reason === 'review_receipt_undetermined'
+      ? {}
+      : { review_action: { pr_number: 7, head_sha: 'h1', reason } }),
     gate: {
       enabled: false,
       tier: 'review',
@@ -279,7 +287,74 @@ describe('shared PR 대기 projection — 외부 저장소 PR (UI-kyky §6)', ()
 });
 
 describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
-  test('alerts on an undetermined review verdict', () => {
+  test.each([
+    ['review', '리뷰 필요', '리뷰 후 머지'],
+    ['previous_failure', 'main 변경으로 재검증 중', undefined],
+    ['merge_request', '머지 요청 중', undefined]
+  ])(
+    'keeps current PR verification visible alongside %s',
+    (kind, label, button) => {
+      const review = reviewGate('review_receipt_missing');
+      const observation =
+        kind === 'review'
+          ? review
+          : {
+              pr: review.pr,
+              gate: {
+                ...review.gate,
+                tier: 'verify',
+                gate_badge: '검증 실패',
+                reason: 'script_failed'
+              }
+            };
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: {
+            'A-1': {
+              ...observation,
+              pr: { ...observation.pr, base_ref: 'main' }
+            }
+          },
+          pr_activity: {
+            'A-1': {
+              ...(kind === 'merge_request'
+                ? { merge_progress: { step: 'merge_request' } }
+                : {}),
+              verification: {
+                operation_id: 'op-1',
+                pr_number: 7,
+                head_sha: 'h1',
+                target_base: 'main',
+                base_sha: 'b1',
+                repo_id: WS_A,
+                reason: 'base_changed'
+              }
+            }
+          },
+          repo_operations: [
+            {
+              kind: 'verify',
+              operation_id: 'op-1',
+              repo_id: WS_A,
+              target_base: 'main',
+              effective_base_sha: 'b1',
+              state: 'running',
+              log_path: '/log/op-1'
+            }
+          ]
+        })
+      );
+
+      expect([
+        badgeText(row),
+        row.merge_label,
+        row.verify_step?.operation?.id
+      ]).toEqual([label, button, 'op-1']);
+    }
+  );
+
+  test('waits for an undetermined review verdict without offering review', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -287,8 +362,39 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
       })
     );
 
-    expect([row.badges, row.alert]).toEqual([['최종 변경 리뷰 필요'], true]);
+    expect([row.badges, row.alert, row.merge_label]).toEqual([
+      ['PR 상태 확인 대기'],
+      false,
+      undefined
+    ]);
   });
+
+  test.each([
+    ['h1', '리뷰 필요', '리뷰 후 머지'],
+    ['older-head', 'PR 상태 확인 대기', undefined]
+  ])(
+    'binds a review metadata wait on %s to the current head',
+    (head_sha, label, button) => {
+      const [row] = rowsOf(
+        workspace({
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: { 'A-1': reviewGate('review_receipt_undetermined') },
+          completion_status: {
+            'A-1': {
+              phase: 'waiting_metadata',
+              head_sha,
+              auto_resolution: {
+                class: 'metadata_watch',
+                origin_reason: 'review_receipt_missing'
+              }
+            }
+          }
+        })
+      );
+
+      expect([badgeText(row), row.merge_label]).toEqual([label, button]);
+    }
+  );
 
   test('still alerts on a stale review verdict', () => {
     const [row] = rowsOf(
@@ -315,8 +421,8 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   });
 
   test.each([
-    { origin: 'auto', label: '자동 self 리뷰 실행 중' },
-    { origin: 'click', label: '리뷰 세션 실행 중' }
+    { origin: 'auto', label: '자동 리뷰 중' },
+    { origin: 'click', label: '리뷰 중' }
   ])(
     'shows the active $origin review on a metadata-waiting root',
     ({ origin, label }) => {
@@ -346,7 +452,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
         })
       );
 
-      expect(badgeText(row)).toBe(`최종 변경 리뷰 필요 · ${label}`);
+      expect(badgeText(row)).toBe(label);
     }
   );
 
@@ -373,7 +479,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
       })
     );
 
-    expect(badgeText(row)).toBe('최종 변경 리뷰 필요 · self 리뷰 슬롯 대기');
+    expect(badgeText(row)).toBe('자동 리뷰 차례 대기');
   });
 
   test('shows an exhausted automatic self review with its exit reason', () => {
@@ -409,14 +515,14 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
     );
 
     expect(badgeText(row)).toBe(
-      '최종 변경 리뷰 필요 · 자동 self 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+      '리뷰 필요 · 자동 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
   });
 
   test.each([
-    ['review_receipt_missing', '최종 변경 리뷰 필요'],
-    ['spec_id_missing', '정정 대기'],
-    ['receipt_unbacked:impl_review', '영수증 대기 — impl_review']
+    ['review_receipt_missing', '리뷰 필요'],
+    ['spec_id_missing', '이슈 기록 수정 대기'],
+    ['receipt_unbacked:impl_review', '실행 기록 수정 대기']
   ])('labels metadata wait for %s', (origin_reason, label) => {
     const [row] = rowsOf(
       workspace({
@@ -434,8 +540,8 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   });
 
   test.each([
-    ['spec_id_missing', '정정 대기'],
-    ['receipt_unbacked:impl_review', '영수증 대기 — impl_review']
+    ['spec_id_missing', '이슈 기록 수정 대기'],
+    ['receipt_unbacked:impl_review', '실행 기록 수정 대기']
   ])(
     'labels a review wait that moved on to %s by its latest verdict',
     (last_error, label) => {
@@ -471,7 +577,13 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
         workspace({
           auto_merge,
           pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
-          pr_observations: { 'A-1': { ...gate, pr: { ...gate.pr, head_sha } } },
+          pr_observations: {
+            'A-1': {
+              ...gate,
+              pr: { ...gate.pr, head_sha },
+              review_action: { ...gate.review_action, head_sha }
+            }
+          },
           auto_merge_skips: {
             'A-1': { head_sha: 'h1', reason: 'review_hold_cancelled', at: 1 }
           }
@@ -482,7 +594,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
         badgeText(row),
         row.completion_title ===
           '취소한 커밋이라 자동 리뷰를 다시 띄우지 않습니다'
-      ]).toEqual(['최종 변경 리뷰 필요', cancelled]);
+      ]).toEqual(['리뷰 필요', cancelled]);
     }
   );
 
@@ -500,7 +612,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
       })
     );
 
-    expect(badgeText(row)).toBe('머지 가능');
+    expect(badgeText(row)).toBe('머지할 수 있음');
   });
 });
 
@@ -606,6 +718,44 @@ describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4
     }
   };
 
+  test('keeps the verified failure visible over the separate base-only run', () => {
+    const base_sha = 'b'.repeat(40);
+    const [row] = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': VERIFY_FAILED_GATE },
+        completion_status: {
+          'A-1': {
+            phase: 'holding',
+            hold: { reason: 'script_failed' },
+            hold_wait_verifying: true,
+            followup_wait: {
+              stage: 'base_verifying',
+              base_sha,
+              operation_id: 'base-op'
+            }
+          }
+        },
+        repo_operations: [
+          {
+            kind: 'verify',
+            target: 'base_only',
+            operation_id: 'base-op',
+            state: 'running',
+            effective_base_sha: base_sha,
+            target_sha: base_sha,
+            subjects: [{ bead_id: 'A-1', merged_sha: base_sha }]
+          }
+        ]
+      })
+    );
+
+    expect([badgeText(row), row.verify_step?.operation?.id]).toEqual([
+      '검증 실패 · 수정 대기',
+      'base-op'
+    ]);
+  });
+
   /**
    * @param {Record<string, unknown>} [wait]
    * @param {Record<string, unknown>} [status]
@@ -654,10 +804,7 @@ describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4
   test('wears the follow-up wait badge in the information tone', () => {
     const row = waitingRow();
 
-    expect([badgeText(row), row.alert]).toEqual([
-      'base 실패 — A-9 착지 대기',
-      false
-    ]);
+    expect([badgeText(row), row.alert]).toEqual(['후속 수정 반영 대기', false]);
   });
 
   test('leaves the 리뷰 후 머지 button clickable on a waiting row', () => {
@@ -765,7 +912,7 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
     expect([row.merge_action, row.cancel_action]).toEqual([false, true]);
   });
 
-  test('says 자동 제외 for a row the automatic enroller passes over', () => {
+  test('names an automatic merge exclusion and puts its cause in the detail', () => {
     const [row] = rowsOf(
       workspace({
         auto_merge: true,
@@ -777,10 +924,11 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
       })
     );
 
-    expect(row.badges).toEqual(['자동 제외 — 머지 오류']);
+    expect(row.badges).toEqual(['자동 머지 제외']);
+    expect(row.reason).toContain('머지 오류');
   });
 
-  test('draws the 큐 등록 중 window of a pending merge click', () => {
+  test('draws the 머지 대기열 등록 중 window of a pending merge click', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -789,7 +937,7 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
       { isPending: (kind) => kind === 'merge' }
     );
 
-    expect(badgeText(row)).toBe('큐 등록 중');
+    expect(badgeText(row)).toBe('머지 대기열 등록 중');
   });
 
   test('asks the in-flight sets with the row repository and bead', () => {
@@ -947,6 +1095,17 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
 
   test('labels a review-held row 리뷰 후 머지 with the target name', () => {
     const row = pinnedRow({
+      pr: {
+        number: 4,
+        url: 'https://github.com/acme/research-repo-template/pull/4',
+        state: 'OPEN',
+        head_sha: 'h1'
+      },
+      review_action: {
+        pr_number: 4,
+        head_sha: 'h1',
+        reason: 'review_receipt_missing'
+      },
       gate: {
         enabled: false,
         tier: 'review',
@@ -974,10 +1133,10 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
     expect(row.shelve_action).toBe('shelve');
   });
 
-  test('wears the 외부 PR 사람 처리 필요 badge on a handoff row', () => {
+  test('wears the 외부 PR · 사람 조치 필요 badge on a handoff row', () => {
     const row = handoffRow('foreign_conflict_needs_human');
 
-    expect(badgeText(row)).toBe('외부 PR 사람 처리 필요');
+    expect(badgeText(row)).toBe('외부 PR · 사람 조치 필요');
   });
 
   test('keeps [머지] disabled on a handoff row', () => {
@@ -1033,7 +1192,7 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
       })
     )[0];
 
-    expect(badgeText(row)).toBe('외부 PR 사람 처리 필요');
+    expect(badgeText(row)).toBe('외부 PR · 사람 조치 필요');
     expect(row.merge_label).not.toBe('워커로 이어가기');
     expect(row.resolve_action).toBe(true);
   });

@@ -1,7 +1,48 @@
 import { describe, expect, test } from 'vitest';
-import { isPrWaitCleanupActive, prWaitProgress } from './pr-wait-progress.js';
+import {
+  isPrWaitCleanupActive,
+  prWaitProgress,
+  prWaitVerifyProgress
+} from './pr-wait-progress.js';
 
 const MERGE_SHA = 'a'.repeat(40);
+
+test('shows the server-selected recheck and ignores a newer unrelated run', () => {
+  const binding = {
+    operation_id: 'selected',
+    repo_id: '/owner/repo',
+    pr_number: 828,
+    head_sha: MERGE_SHA,
+    target_base: 'main',
+    base_sha: 'b'.repeat(40),
+    reason: 'base_changed',
+    base_changed: true
+  };
+  const selected = operation({
+    operation_id: binding.operation_id,
+    kind: 'verify',
+    repo_id: binding.repo_id,
+    target_base: 'main',
+    effective_base_sha: binding.base_sha,
+    log_path: '/logs/selected.log'
+  });
+
+  const result = prWaitVerifyProgress({
+    bead_id: 'UI-1',
+    verification: binding,
+    pr: { number: 828, head_sha: MERGE_SHA, base_ref: 'main', state: 'OPEN' },
+    repo_operations: [
+      selected,
+      { ...selected, operation_id: 'other', requested_at: 20 }
+    ]
+  });
+
+  expect(result).toMatchObject({
+    label: 'main 변경으로 재검증 중',
+    index: 0,
+    operation: { id: 'selected', path: '/logs/selected.log' }
+  });
+});
 
 /**
  * @param {Partial<Record<string, any>>} [patch]
@@ -63,16 +104,16 @@ describe('prWaitProgress', () => {
   });
 
   test.each([
-    ['verify', 'queued', '검증 대기', 3, true, false],
-    ['verify', 'running', '검증 중', 3, true, false],
-    ['verify', 'retry_pending', '검증 재시도 대기', 3, true, false],
-    ['verify', 'failed', '검증 실패', 3, false, true],
-    ['verify', 'succeeded', '검증 완료 · 정리 이어가는 중', 3, false, false],
+    ['verify', 'queued', '머지 후 검증 대기', 3, true, false],
+    ['verify', 'running', '머지 후 검증 중', 3, true, false],
+    ['verify', 'retry_pending', '머지 후 검증 재시도 대기', 3, true, false],
+    ['verify', 'failed', '머지 후 검증 실패', 3, false, true],
+    ['verify', 'succeeded', '머지 후 검증 완료', 3, false, false],
     ['deploy', 'queued', '배포 대기', 4, true, false],
     ['deploy', 'running', '배포 중', 4, true, false],
     ['deploy', 'retry_pending', '배포 재시도 대기', 4, true, false],
     ['deploy', 'failed', '배포 실패', 4, false, true],
-    ['deploy', 'succeeded', '배포 완료 · 정리 이어가는 중', 4, false, false]
+    ['deploy', 'succeeded', '배포 완료', 4, false, false]
   ])(
     'projects %s %s with its fixed card wording',
     (kind, state, label, index, active, failed) => {
@@ -163,7 +204,7 @@ describe('prWaitProgress', () => {
       })
     );
 
-    expect(result).toMatchObject({ label: '검증 실패', failed: true });
+    expect(result).toMatchObject({ label: '머지 후 검증 실패', failed: true });
   });
 
   test('falls back when a repo-operations failure has no exact operation', () => {
@@ -269,11 +310,11 @@ describe('prWaitProgress', () => {
   });
 
   test.each([
-    ['base_containment', 'base', 'base 확인 중', 2, 33],
-    ['branch_cleanup', 'branch', '브랜치 정리 중', 5, 83],
-    ['parent_close', 'close', '부모 close 중', 6, 100]
+    ['base_containment', 'base', '대상 브랜치 반영 확인 대기', 2, 33],
+    ['branch_cleanup', 'branch', '브랜치 정리 대기', 5, 83],
+    ['parent_close', 'close', '이슈 닫기 대기', 6, 100]
   ])(
-    'restores %s from the durable cleanup cursor',
+    'names the wait for %s from the durable cleanup cursor',
     (cleanup_cursor, step, label, index, percent) => {
       const result = prWaitProgress(
         progressInput({ cleanup_cursor, repo_operations: [] })
@@ -285,7 +326,7 @@ describe('prWaitProgress', () => {
         index,
         total: 6,
         percent,
-        active: true,
+        active: false,
         failed: false
       });
     }
@@ -302,6 +343,22 @@ describe('prWaitProgress', () => {
     );
 
     expect(result).toBeNull();
+  });
+
+  test('names the current post-merge job stage before there is a log', () => {
+    const result = prWaitProgress(
+      progressInput({
+        cleanup_cursor: 'post_merge_jobs',
+        merge_progress: { step: 'post_merge_jobs' }
+      })
+    );
+
+    expect(result).toMatchObject({
+      step: 'job',
+      label: '머지 후 작업 실행 중',
+      active: true
+    });
+    expect(result?.operation).toBeUndefined();
   });
 
   test('keeps a job operation out of the merge card entirely', () => {
@@ -326,18 +383,18 @@ describe('prWaitProgress', () => {
     expect(result).toMatchObject({ step: 'branch', index: 5 });
   });
 
-  test('projects transient merging at the first fixed position', () => {
+  test('projects transient merge request at the first fixed position', () => {
     const result = prWaitProgress(
       progressInput({
         merge_sha: null,
         cleanup_cursor: null,
-        merge_progress: { step: 'merging' }
+        merge_progress: { step: 'merge_request' }
       })
     );
 
     expect(result).toMatchObject({
       step: 'merge',
-      label: '머지 중',
+      label: '머지 요청 중',
       index: 1,
       total: 6,
       percent: 17

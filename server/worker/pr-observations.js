@@ -70,6 +70,7 @@ import path from 'node:path';
  * @property {string|null} error - Observation failure reason, or null. A
  * non-null value makes the merge gate UNDECIDABLE — it is never read as "no
  * signal" (worker-phase2 §5).
+ * @property {import('./gh.js').GithubFailureClass} [failure_class]
  * @property {PrDetail|null} pr - Last successfully observed PR detail.
  * @property {ReviewReceiptObservation|null} review_receipt - Workflow review
  * state from the same poll pass, bound to the observed head SHA.
@@ -77,6 +78,8 @@ import path from 'node:path';
  * @property {ForeignObservation|null} [foreign] - The pinned foreign target
  * this bead's PR was observed through (UI-k467), or absent.
  * @property {string|null} [session_base_sha] - Observed base tip for a same-repo session PR.
+ * @property {string|null} [verification_base_sha]
+ * @property {{ pr_number: number, head_sha: string, reason: string }} [review_action]
  */
 
 /**
@@ -91,6 +94,11 @@ export function createPrObservationStore(options = {}) {
 
   /** @type {Map<string, Map<string, PrObservationEntry>>} */
   const by_workspace = new Map();
+  /** @type {Map<string, { entry: PrObservationEntry, pr_order: number, verify_order: number }>} */
+  const display = new Map();
+  /** @type {WeakMap<PrDetail, number>} */
+  const read_order = new WeakMap();
+  let sequence = 0;
 
   /**
    * Beads whose [폐기] transition is IN FLIGHT, keyed `<workspace>\0<bead>`.
@@ -158,6 +166,22 @@ export function createPrObservationStore(options = {}) {
 
   return {
     /**
+     * Stamp the read before awaiting GitHub, since a later metadata lookup can
+     * keep an old PR observation in flight after another reader has advanced.
+     */
+    beginPrRead() {
+      const order = ++sequence;
+      return Object.assign(
+        (/** @type {PrDetail} */ pr) => read_order.set(pr, order),
+        { order }
+      );
+    },
+
+    beginVerifyRead() {
+      return ++sequence;
+    },
+
+    /**
      * One bead's record, or null when nothing has been observed yet.
      *
      * @param {string} workspace
@@ -176,7 +200,7 @@ export function createPrObservationStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
-     * @param {{ error?: string|null, pr?: PrDetail|null, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null }} input
+     * @param {{ error?: string|null, failure_class?: import('./gh.js').GithubFailureClass, pr?: PrDetail|null, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null, verification_base_sha?: string|null, review_observed?: boolean, presentation_only?: boolean, read_order?: number }} input
      * @returns {PrObservationEntry}
      */
     record(workspace, bead_id, input) {
@@ -186,14 +210,60 @@ export function createPrObservationStore(options = {}) {
       }
       const lane = laneFor(workspace);
       const prior = lane.get(bead_id) || null;
+      const key = discardKey(workspace, bead_id);
+      const current = display.get(key);
+      const shown = current?.entry;
+      const pr = input.pr;
+      const order =
+        input.read_order ?? (pr ? read_order.get(pr) : undefined) ?? ++sequence;
+      if (pr && !read_order.has(pr)) {
+        read_order.set(pr, order);
+      }
+      const same_pr =
+        pr?.state === 'OPEN' &&
+        !!shown?.pr &&
+        shown.pr.url === pr.url &&
+        shown.pr.head_sha === pr.head_sha &&
+        shown.pr.base_ref === pr.base_ref;
+      const review = input.review_receipt;
+      const review_observed =
+        input.review_observed !== false &&
+        review &&
+        review.head_sha === pr?.head_sha &&
+        review.state !== 'undetermined';
+      const review_action =
+        pr?.state !== 'OPEN' ||
+        pr.merge_state_status !== 'CLEAN' ||
+        pr.mergeable !== 'MERGEABLE'
+          ? null
+          : review_observed
+            ? !input.error &&
+              pr.number !== null &&
+              ['missing', 'invalid', 'stale'].includes(review.state)
+              ? {
+                  pr_number: pr.number,
+                  head_sha: pr.head_sha,
+                  reason: `review_receipt_${review.state}`
+                }
+              : null
+            : same_pr
+              ? shown?.review_action
+              : null;
       /** @type {PrObservationEntry} */
       const next = {
         bead_id,
         observed_at: now(),
         error: input.error ?? null,
+        ...(input.failure_class ? { failure_class: input.failure_class } : {}),
         pr: input.pr ?? null,
         review_receipt: input.review_receipt ?? null,
         verify: prior ? prior.verify : null,
+        ...(review_action ? { review_action } : {}),
+        ...(input.verification_base_sha !== undefined
+          ? { verification_base_sha: input.verification_base_sha }
+          : same_pr && shown?.verification_base_sha !== undefined
+            ? { verification_base_sha: shown.verification_base_sha }
+            : {}),
         ...(input.foreign ? { foreign: input.foreign } : {}),
         ...(input.session_base_sha !== undefined
           ? { session_base_sha: input.session_base_sha }
@@ -204,7 +274,16 @@ export function createPrObservationStore(options = {}) {
             ? { session_base_sha: prior.session_base_sha }
             : {})
       };
-      lane.set(bead_id, next);
+      if (!input.presentation_only) {
+        lane.set(bead_id, next);
+      }
+      if (!current || order >= current.pr_order) {
+        display.set(key, {
+          entry: { ...next, verify: shown ? shown.verify : next.verify },
+          pr_order: order,
+          verify_order: current?.verify_order ?? 0
+        });
+      }
       return next;
     },
 
@@ -214,25 +293,63 @@ export function createPrObservationStore(options = {}) {
      * @param {string} workspace
      * @param {string} bead_id
      * @param {VerifyObservation} verify
+     * @param {number} [order]
      */
-    recordVerify(workspace, bead_id, verify) {
+    recordVerify(workspace, bead_id, verify, order = ++sequence) {
       if (discarding.has(discardKey(workspace, bead_id))) {
         return;
       }
       const lane = laneFor(workspace);
       const prior = lane.get(bead_id) || null;
       lane.set(bead_id, {
-        bead_id,
-        observed_at: prior ? prior.observed_at : 0,
-        error: prior ? prior.error : null,
-        pr: prior ? prior.pr : null,
-        review_receipt: prior ? prior.review_receipt : null,
-        verify,
-        ...(prior?.foreign ? { foreign: prior.foreign } : {}),
-        ...(prior?.session_base_sha !== undefined
-          ? { session_base_sha: prior.session_base_sha }
-          : {})
+        ...(prior || emptyEntry(bead_id)),
+        verify
       });
+      const key = discardKey(workspace, bead_id);
+      const current = display.get(key);
+      const shown = current?.entry;
+      if (
+        current &&
+        shown &&
+        order >= current.verify_order &&
+        shown.pr?.head_sha === verify.head_sha &&
+        (!shown.verification_base_sha ||
+          shown.verification_base_sha === verify.effective_base_sha) &&
+        (!shown.foreign?.base_sha ||
+          shown.foreign.base_sha === verify.effective_base_sha) &&
+        (!shown.verify ||
+          shown.verify.operation_id !== verify.operation_id ||
+          shown.verify.at <= verify.at ||
+          shown.verify.head_sha !== verify.head_sha)
+      ) {
+        current.entry = { ...shown, verify };
+        current.verify_order = order;
+      }
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {PrDetail} pr
+     * @param {string} sha
+     */
+    recordVerifyTarget(workspace, bead_id, pr, sha) {
+      const record = laneFor(workspace).get(bead_id);
+      if (
+        record?.pr === pr &&
+        !discarding.has(discardKey(workspace, bead_id))
+      ) {
+        laneFor(workspace).set(bead_id, {
+          ...record,
+          verification_base_sha: sha
+        });
+      }
+      const key = discardKey(workspace, bead_id);
+      const current = display.get(key);
+      const shown = current?.entry;
+      if (current && shown?.pr === pr) {
+        current.entry = { ...shown, verification_base_sha: sha };
+      }
     },
 
     /**
@@ -249,6 +366,7 @@ export function createPrObservationStore(options = {}) {
       for (const id of Array.from(lane.keys())) {
         if (!keep.has(id)) {
           lane.delete(id);
+          display.delete(discardKey(workspace, id));
         }
       }
     },
@@ -258,13 +376,16 @@ export function createPrObservationStore(options = {}) {
      * query, no mutation — so the ws snapshot decoration can call it freely.
      *
      * @param {string} workspace
+     * @param {boolean} [presentation]
      * @returns {Record<string, PrObservationEntry>}
      */
-    snapshot(workspace) {
+    snapshot(workspace, presentation = false) {
       /** @type {Record<string, PrObservationEntry>} */
       const out = {};
       for (const [id, entry] of laneFor(workspace)) {
-        out[id] = entry;
+        out[id] = presentation
+          ? display.get(discardKey(workspace, id))?.entry || entry
+          : entry;
       }
       return out;
     },
@@ -282,6 +403,7 @@ export function createPrObservationStore(options = {}) {
     markDiscarding(workspace, bead_id) {
       discarding.add(discardKey(workspace, bead_id));
       laneFor(workspace).delete(bead_id);
+      display.delete(discardKey(workspace, bead_id));
     },
 
     /**
@@ -313,6 +435,7 @@ export function createPrObservationStore(options = {}) {
      */
     clear() {
       by_workspace.clear();
+      display.clear();
       discarding.clear();
     }
   };
