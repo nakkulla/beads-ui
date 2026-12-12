@@ -588,11 +588,13 @@ export function agySpec(catalog_entry, options = {}) {
       const requested =
         typeof s.model === 'string' && s.model.length > 0 ? s.model : null;
       const model_id =
-        requested !== null && Object.hasOwn(entry.models, requested)
-          ? entry.models[requested].id
-          : (requested ??
-            (s.launch_kind === 'conflict' ? null : entry.default_model) ??
-            null);
+        s.requested_model_id !== undefined
+          ? s.requested_model_id
+          : requested !== null && Object.hasOwn(entry.models, requested)
+            ? entry.models[requested].id
+            : (requested ??
+              (s.launch_kind === 'conflict' ? null : entry.default_model) ??
+              null);
       const recovery_env = workRecoveryReadinessEnv();
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
         runtime: 'agy',
@@ -630,6 +632,7 @@ export function agySpec(catalog_entry, options = {}) {
           : {};
       return {
         command,
+        requested_model_id: model_id,
         args,
         env: { AGY_SILENT: '1', ...hook_env, ...routing_env },
         system_prompt,

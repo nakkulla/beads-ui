@@ -1982,6 +1982,10 @@ function makeFakeRunner() {
         });
         const handle = {
           pid: 9000 + spawnOrder.length,
+          requested_model_id:
+            settings.requested_model_id === undefined
+              ? (settings.model ?? null)
+              : settings.requested_model_id,
           process_identity: {
             pid: 9000 + spawnOrder.length,
             pgid: 9000 + spawnOrder.length,
@@ -13562,6 +13566,8 @@ describe('scheduler provider hold and recovery', () => {
       seedProviderAttempt(env.store, attempt_id, 'B1', {
         runner,
         model: runner === 'claude' ? 'opus' : 'sol',
+        requested_model_id:
+          runner === 'claude' ? 'claude-opus-5-4' : 'gpt-6.2-sol',
         pid: 4242,
         started_at: 1000,
         log_path,
@@ -14987,6 +14993,8 @@ describe('scheduler provider hold and recovery', () => {
       );
       expect(child).toMatchObject({
         claude_account: 'cool@example.com',
+        requested_model_id:
+          env.store.snapshot(WS).attempts[env.attempt_id].requested_model_id,
         auto_resume_kind: 'account_switch',
         account_switched_from: 'hot@example.com'
       });
@@ -22660,7 +22668,7 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       ).toEqual([]);
     });
 
-    test('keeps the agy rung from launching once the list no longer holds its model', async () => {
+    test('sends the recorded agy model when the current list hides it', async () => {
       const models = agyModels();
       const env = await agyRetryEnv(models);
       models.replace(['gemini-4-carbon-medium'], { bump: true });
@@ -22669,17 +22677,13 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
       await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0]);
       await flush();
 
-      const queue = env.store.snapshot(WS);
-      expect(env.runner.spawnOrder).toEqual(['A1']);
-      expect(
-        Object.values(queue.attempts).filter(
-          (/** @type {any} */ attempt) =>
-            attempt.resumed_from === env.attempt_id
-        )
-      ).toEqual([]);
-      expect(queue.admission.A1).toMatchObject({
-        reason: 'agy_model_unlisted'
-      });
+      await vi.waitFor(() =>
+        expect(env.runner.settingsFor('A1')).toMatchObject({
+          resume_session_id: 'sid-agy',
+          requested_model_id: AGY_MODEL
+        })
+      );
+      expect(env.runner.spawnOrder).toEqual(['A1', 'A1']);
     });
   });
 });
@@ -26101,6 +26105,50 @@ describe('scheduler resume (spec §1)', () => {
       resumed_from: 'cross-runner'
     });
   });
+
+  test.each(['high', 'unsupported-effort'])(
+    'validates %s effort when a cross-runner resume pins a hidden model',
+    async (effort) => {
+      const env = setup({
+        config: { B1: { model: 'sol', effort: 'high' } },
+        slots: 1
+      });
+      seedAttempt(
+        env.store,
+        'exact-model',
+        resumablePrior({
+          requested_model_id: 'claude-opus-5-3',
+          started_at: 1000,
+          effort,
+          exec_values: {
+            ...Object.fromEntries(EXEC_SETTING_KEYS.map((key) => [key, null])),
+            orchestration_model: 'opus',
+            orchestration_effort: effort
+          }
+        })
+      );
+      const mismatch = await env.scheduler.resume(WS, 'exact-model');
+
+      const result = await env.scheduler.resume(WS, 'exact-model', {
+        continuation: 'prior_session',
+        decision_token: mismatch.continuation_mismatch.decision_token
+      });
+
+      if (effort === 'high') {
+        expect(result.ok).toBe(true);
+        expect(env.runner.settingsFor('B1')).toMatchObject({
+          requested_model_id: 'claude-opus-5-3',
+          resume_session_id: 'sid-abc'
+        });
+      } else {
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'prior_session_unavailable'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    }
+  );
 
   test('refreshes the mismatch when bead metadata drifts without a queue write', async () => {
     const config = { B1: { model: 'sol', effort: 'high' } };
@@ -34299,6 +34347,7 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       transport: 'headless',
       runner: 'claude',
       model: 'opus',
+      requested_model_id: 'claude-opus-5-4',
       effort: 'high',
       speed: 'default',
       exec_values: {
@@ -34355,7 +34404,13 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       Object.values(queue.attempts).filter(
         (attempt) => attempt.resumed_from === 'att-1'
       )
-    ).toMatchObject([{ claude_account: target, continuation_mode: 'fresh' }]);
+    ).toMatchObject([
+      {
+        claude_account: target,
+        continuation_mode: 'fresh',
+        requested_model_id: 'claude-opus-5-4'
+      }
+    ]);
     expect(env.runner.settingsFor('UI-1').resume_session_id).toBeUndefined();
   });
 
@@ -42833,6 +42888,10 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
       env.runner.finish('S1', { success: true });
       await flush();
       await flush();
+      env.store.updateAttempt(WS, {
+        attempt_id: first,
+        patch: { model: 'opus', requested_model_id: 'claude-opus-5-4' }
+      });
 
       clock = 1000 + RETRY_DELAYS_MS[0];
       await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0]);
@@ -42845,12 +42904,22 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
       expect(/** @type {any} */ (retried)).toMatchObject({
         bead_id: 'S1',
         status: 'running',
+        model: 'opus',
+        requested_model_id: 'claude-opus-5-4',
         retry: {
           cause: 'verify_failed:gh_observation_failed',
           attempts: 1,
           origin_attempt_id: first
         }
       });
+      const argv = claudeSpec({
+        catalog_entry: {
+          command: 'claude',
+          models: { opus: { id: 'claude-opus-5-5' } },
+          efforts: ['high']
+        }
+      }).buildArgv({ id: 'S1' }, WS, env.runner.settingsFor('S1')).args;
+      expect(argv[argv.indexOf('--model') + 1]).toBe('claude-opus-5-4');
       // The rung that opened the ladder is closed out, not left waiting.
       expect(snap.attempts[first].status).toBe('superseded');
       expect(snap.lineages[0].next_at).toBe(null);
@@ -42893,6 +42962,7 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
         claude_account: 'recorded@example.com',
         runner: 'claude',
         model: 'sonnet',
+        requested_model_id: 'claude-sonnet-5-1',
         effort: 'low',
         speed: 'default',
         exec_values: Object.fromEntries(
@@ -42936,11 +43006,13 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
         continuation_choice: 'prior_attempt',
         continuation_mode: 'session',
         model: 'sonnet',
+        requested_model_id: 'claude-sonnet-5-1',
         effort: 'low',
         claude_account: 'recorded@example.com'
       });
       expect(env.runner.settingsFor('S1')).toMatchObject({
         resume_session_id: 'sid-abc',
+        requested_model_id: 'claude-sonnet-5-1',
         claude_account: 'recorded@example.com'
       });
       expect(snap.lineages[0].next_at).toBe(null);
@@ -42996,6 +43068,85 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test('stops retrying a started legacy attempt with no request evidence', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let clock = 1000;
+      const attemptFailed = vi.fn();
+      const env = setup({
+        config: { S1: { status: 'open' } },
+        slots: 1,
+        notify: { attemptFailed },
+        verify: ghDownVerifier(),
+        now: () => clock
+      });
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      const first = Object.keys(env.store.snapshot(WS).attempts)[0];
+      env.runner.finish('S1', { success: true });
+      await flush();
+      await flush();
+      env.store.updateAttempt(WS, {
+        attempt_id: first,
+        patch: { requested_model_id: undefined, model: 'opus' }
+      });
+
+      clock += RETRY_DELAYS_MS[0];
+      await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0]);
+      await flush();
+      clock += RETRY_DELAYS_MS[0];
+      await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0]);
+      await flush();
+
+      const snap = env.store.snapshot(WS);
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(snap.lineages).toEqual([]);
+      expect(snap.attempts[first]).toMatchObject({
+        status: 'failed',
+        cause_detail: { retry_refused: 'retry_model_request_unconfirmed' }
+      });
+      expect(attemptFailed).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('records a requested model rejected by the provider once', async () => {
+    const attemptFailed = vi.fn();
+    const env = setup({
+      config: { S1: {} },
+      slots: 1,
+      notify: { attemptFailed }
+    });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    const [attempt_id] = Object.keys(env.store.snapshot(WS).attempts);
+    env.store.updateAttempt(WS, {
+      attempt_id,
+      patch: { requested_model_id: 'claude-opus-5-4' }
+    });
+
+    env.runner.finish('S1', {
+      success: false,
+      reason: 'is_error',
+      exit: 1,
+      raw: [{ type: 'error', error: { code: 'model_not_found' } }]
+    });
+    await flush();
+    await flush();
+
+    expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+      status: 'failed',
+      cause: 'retry_model_unavailable',
+      cause_detail: {
+        retry_refused: 'retry_model_unavailable',
+        requested_model_id: 'claude-opus-5-4'
+      }
+    });
+    expect(env.store.snapshot(WS).lineages).toEqual([]);
+    expect(attemptFailed).toHaveBeenCalledTimes(1);
   });
 
   // 2026-10-01 stall-reconcile D3 replaces "leaving the lanes abandons the

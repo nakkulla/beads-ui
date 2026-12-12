@@ -602,6 +602,34 @@ describe('conversation model/effort flags', () => {
 });
 
 describe('session-hub interactive launch', () => {
+  test('reports the exact attempt model delivered to the runner', async () => {
+    const { launcher, runSessionHub } = makeHub({}, [
+      '--model',
+      'claude-opus-5-6'
+    ]);
+
+    const result = await launcher.launch({
+      ...INPUT,
+      conversation_flags: false,
+      commandArgs: [
+        '--resume',
+        'sid',
+        '--model',
+        'claude-opus-5-5',
+        '--append-system-prompt',
+        '--model',
+        'prompt'
+      ]
+    });
+
+    expect(result).toMatchObject({
+      session: 'launched',
+      requested_model_id: 'claude-opus-5-5'
+    });
+    expect(openedCommand(runSessionHub)).toContain('claude-opus-5-5');
+    expect(openedCommand(runSessionHub)).not.toContain('claude-opus-5-6');
+  });
+
   test('starts through the hub when no server or marked window exists', async () => {
     const { launcher, runSessionHub } = makeHub({
       open: { server_started: true, placement: 'session' }

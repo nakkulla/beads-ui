@@ -198,6 +198,37 @@ function changeDate(root, label, value) {
 }
 
 describe('compare group cards', () => {
+  test('shows the observed versions and moves each expanded task into its effort row', async () => {
+    const effort = comparisonGroup({ key: 'effort', name: 'high' });
+    const version = comparisonGroup({
+      key: 'version',
+      name: 'claude-opus-5-5 → gpt-6.2-sol',
+      children: [effort],
+      version_reviewers: ['gpt-6.3-astra']
+    });
+    const { root, view } = mountComparison({
+      groups: [comparisonGroup({ version_groups: [version] })]
+    });
+    await view.refresh();
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-group-key="version"] .cmp-expand')
+    ).click();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-group-key="effort"] .cmp-expand')
+    ).click();
+
+    expect(root.textContent).toContain('claude-opus-5-5 → gpt-6.2-sol');
+    expect(root.textContent).toContain('gpt-6.3-astra');
+    expect(root.querySelectorAll('.cmp-task')).toHaveLength(1);
+    expect(
+      root.querySelector('[data-group-key="effort"] .cmp-task')
+    ).not.toBeNull();
+  });
+
   beforeEach(() => {
     document.body.innerHTML = '';
     localStorage.clear();

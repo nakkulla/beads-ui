@@ -16,7 +16,12 @@
  * never that anything was killed.
  *
  * @import { CodexChildSignal, CodexChildUsage } from './rollout.js'
+ * @import { ModelObservation } from '../runner/model-observation.js'
  */
+import {
+  liftModelObservation,
+  normalizeModelObservations
+} from '../runner/model-observation.js';
 import {
   createCodexResponseLedger,
   registerCodexResponseRecord
@@ -48,6 +53,7 @@ const MAX_CHAIN_DEPTH = 8;
  * @property {number|null} last_event_at
  * @property {CodexChildUsage|null} usage
  * @property {Array<{ scope_id: string, turn_id: string|null, model: string|null, usage: CodexChildUsage, observed_from: number|null, observed_through: number|null, partial?: boolean, partial_reasons?: string[] }>} [usage_segments]
+ * @property {ModelObservation[]} [model_observations]
  * @property {boolean} [usage_partial]
  * @property {string[]} [usage_partial_reasons]
  */
@@ -104,7 +110,7 @@ export function createCodexChildAccumulator(input) {
   const identities = new Map();
   /** @type {Map<string, Array<{ launch_id: string|null, agent_key: string|null, agent_path: string|null, model: string|null }>>} */
   const launches_by_parent = new Map();
-  /** @type {Map<string, { row: CodexChildRow, usage_at: number|null, cumulative_usage: CodexChildUsage|null, observed: number, terminal: boolean, terminal_at: number|null, last_start_at: number|null, responses: Map<string, { usage: CodexChildUsage, turn_id: string|null, model: string|null, at: number|null }>, response_conflicts: Set<string> }>} */
+  /** @type {Map<string, { row: CodexChildRow, models: ModelObservation[], usage_at: number|null, cumulative_usage: CodexChildUsage|null, observed: number, terminal: boolean, terminal_at: number|null, last_start_at: number|null, responses: Map<string, { usage: CodexChildUsage, turn_id: string|null, model: string|null, at: number|null }>, response_conflicts: Set<string> }>} */
   const rows = new Map();
 
   /** @param {string} thread_id */
@@ -219,6 +225,7 @@ export function createCodexChildAccumulator(input) {
           usage: null,
           usage_segments: []
         },
+        models: [],
         usage_at: null,
         cumulative_usage: null,
         observed: 0,
@@ -231,6 +238,10 @@ export function createCodexChildAccumulator(input) {
       rows.set(entry.thread_id, held);
     }
     held.observed += 1;
+    const model = liftModelObservation('codex', entry.record);
+    if (model) {
+      held.models.push(model);
+    }
     held.row.last_event_at = laterOf(held.row.last_event_at, signal.at);
     if (signal.kind === 'context') {
       held.row.model = signal.model ?? held.row.model;
@@ -292,6 +303,10 @@ export function createCodexChildAccumulator(input) {
     const out = [...rows.values()]
       .filter((held) => reachesRoot(held.row.thread_id))
       .map((held) => {
+        const model_observations = normalizeModelObservations(held.models);
+        if (model_observations.length > 0) {
+          held.row.model_observations = model_observations;
+        }
         const grouped = new Map();
         for (const [response_id, response] of held.responses) {
           if (!response_ledger.isValid(response_id)) {

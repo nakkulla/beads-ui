@@ -2209,31 +2209,42 @@ Spec:
     cost compare the task totals against task baselines.
   - `sessions[]` keep the former session row shape (identity, status, cause,
     timestamps, usage, `executed`, `composition`, `preset`, own problem
-    evidence) without private attempt evidence. With no explicitly identified
-    implementation leg, `executed.leaves` can include a single `done` Codex
-    child from the same attempt. This requires `receipt_check.ok === true` and a
-    single parsed or legacy `delegated` receipt with a 40-digit hexadecimal SHA,
-    a model, and an effort. Per-unit receipts are ineligible. Exactly one child
-    with a recorded path must match the full model ID (allowing the `codex:`
-    prefix) and effort after excluding review, advisor, spec, and plan roles.
-    The displayed model and effort come from that child. A session without an
-    implementation leg shows `관측 기록 없음` when unobserved or when its
-    `impl_actor` is `delegated` or `mixed`, regardless of receipt verification
-    or unit count. Other observed sessions without a leg show `직접 구현`.
-- Groups: under `impl_model` the key is `impl_model:<model_pair>`. Each group
-  has a child per orchestrator effort category, including a group with a single
-  category or direct implementation. The child name is the single recorded
-  orchestrator effort across the task's sessions, `여러 강도` for multiple
-  distinct recorded efforts, or `미기록` when all are missing. Under `preset`
-  the key is `preset:<id>` (`preset:` named `프리셋 기록 없음` for tasks without
-  a record). Children are named by `model_pair` and exist only when the group
-  has at least two distinct model pairs. Where children exist, each task sits in
-  exactly one child. Groups and children carry `key`, `name`, `children`,
-  `best`, `small_sample`, `eligible`, `task_keys` and the task aggregates: `n`,
-  `session_count`, `landed`, `judged`, `in_flight`, `landing_rate`,
-  `problem_count`, `problem_rate`, `problems`, `duration_ms`, `cost_usd`,
-  `tokens`, `first_finished_at`, `last_finished_at`, `unobserved_count`,
-  `reviewers: [{ name, count }]`,
+    evidence). `version_composition` shows observed model IDs for the session's
+    identified roles and marks missing version evidence. The raw records,
+    provider session IDs and transcript paths stay on the server. With no
+    explicitly identified implementation leg, `executed.leaves` can include a
+    single `done` Codex child from the same attempt. This requires
+    `receipt_check.ok === true` and a single parsed or legacy `delegated`
+    receipt with a 40-digit hexadecimal SHA, a model, and an effort. Per-unit
+    receipts are ineligible. Exactly one child with a recorded path must match
+    the full model ID (allowing the `codex:` prefix) and effort after excluding
+    review, advisor, spec, and plan roles. The displayed model and effort come
+    from that child. A session without an implementation leg shows
+    `관측 기록 없음` when unobserved or when its `impl_actor` is `delegated` or
+    `mixed`, regardless of receipt verification or unit count. Other observed
+    sessions without a leg show `직접 구현`.
+- Groups: under `impl_model` the key is `impl_model:<model_pair>`, using model
+  families. The optional `version_groups` partitions the family's tasks into
+  observed model-ID pairs, direct implementation by observed model ID, `혼합`
+  when any role has multiple observed versions, or `버전 근거 부족` when a
+  required version remains unknown. Even a single version group is present. Its
+  `children` partition tasks by orchestrator effort, and `version_reviewers`
+  lists observed reviewer model IDs and efforts, falling back to their recorded
+  labels. Mixed and missing groups are ineligible for best markers. Each
+  partition has the same task keys, additive counts and numeric samples as its
+  parent, with no task appearing in two siblings. Family `children` preserve the
+  effort breakdown for older clients and the view falls back to them when
+  `version_groups` is absent. The effort label is the one recorded effort across
+  the task's executions, `여러 강도` for multiple distinct efforts, or `미기록`
+  without one. Under `preset` the key is `preset:<id>` (`preset:` named
+  `프리셋 기록 없음` for tasks without a record). Children are named by
+  `model_pair` and exist only when the group has at least two distinct model
+  pairs. Where children exist, each task sits in exactly one child. Groups and
+  children carry `key`, `name`, `children`, `best`, `small_sample`, `eligible`,
+  `task_keys` and the task aggregates: `n`, `session_count`, `landed`, `judged`,
+  `in_flight`, `landing_rate`, `problem_count`, `problem_rate`, `problems`,
+  `duration_ms`, `cost_usd`, `tokens`, `first_finished_at`, `last_finished_at`,
+  `unobserved_count`, `reviewers: [{ name, count }]`,
   `first_review: { sample, passed, rate, inferred, unknown, findings_sample, blocking_mean, reviewers }`
   and
   `coverage: { sample, reviewers, met, partial, missing, rate, partial_mean, missing_mean }`.

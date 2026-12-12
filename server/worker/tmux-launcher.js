@@ -27,6 +27,7 @@ import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
 import { runtimeCatalog } from './runner/index.js';
+import { requestedModelFromArgv } from './runner/model-observation.js';
 import { workspaceStateDir } from './state-paths.js';
 
 const default_log = debug('worker:tmux-launcher');
@@ -189,7 +190,7 @@ const EXIT_WAIT_S = 10;
  * `true` when the folder had an existing non-trusted project entry, `false`
  * when it had none (UI-e5cq §3.2).
  *
- * @typedef {{ session: 'launched', placement: LaunchPlacement, tmux_session: string, tmux_window: string, pane_id: string, mux: string, codex_project_untrusted?: boolean }
+ * @typedef {{ session: 'launched', placement: LaunchPlacement, tmux_session: string, tmux_window: string, pane_id: string, mux: string, codex_project_untrusted?: boolean, requested_model_id?: string|null }
  *   | { session: 'already_running', placement?: LaunchPlacement, tmux_session?: string, tmux_window?: string, pane_id?: string, mux?: string }
  *   | { session: 'not_launched', reason: string, opening_uncertain?: boolean }} LaunchOutcome
  */
@@ -1290,6 +1291,7 @@ export function createTmuxLauncher(deps = {}) {
       };
     }
     const runner_args = runnerArgs(runner, input);
+    const requested_model_id = requestedModelFromArgv(runner, runner_args);
     // A session-lane window (`conversation_flags: false`) carries the model
     // its dispatch gate already checked against the list.
     if (runner === 'agy' && input.conversation_flags !== false) {
@@ -1346,6 +1348,7 @@ export function createTmuxLauncher(deps = {}) {
           env: extra_env,
           automatic: input.automatic,
           runner,
+          requested_model_id,
           stream_job: input.stream_job,
           log_path: input.log_path,
           stderr_path: input.stderr_path,
@@ -1465,6 +1468,7 @@ export function createTmuxLauncher(deps = {}) {
       tmux_window: input.window_name,
       pane_id: location.pane,
       mux: muxOf(value.mux),
+      ...(input.conversation_flags === false ? { requested_model_id } : {}),
       ...(runner === 'codex' ? { codex_project_untrusted } : {})
     };
   }

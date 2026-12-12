@@ -193,6 +193,9 @@
  * A model segment covered by a valid reported-cost segment in the same
  * terminal result group carries `cost_covered: true`: its tokens remain
  * visible, but it contributes no duplicate priced/unpriced/estimated leg.
+ * @property {string|null} [requested_model_id] - Exact id passed to the runner. Null records argv without a model option.
+ * @property {boolean} [process_started] - False when the launch did not start a runner.
+ * @property {import('./runner/model-observation.js').ModelObservation[]} [model_observations] - Bounded turn and response evidence for this attempt.
  * @property {UsageLeg[]} usage_legs - Completed nested provider usage receipts
  * (Codex delegation units and Claude subagents alike). Legacy attempts
  * normalize this optional field to an empty list.
@@ -1604,6 +1607,7 @@ import {
 } from './queue-hold.js';
 import { CODEX_FAMILIES, isCodexPinnedName } from './runner-catalog.js';
 import { runtimeCatalog } from './runner/index.js';
+import { normalizeModelObservations } from './runner/model-observation.js';
 import {
   INQUIRY_TRANSITIONS,
   isOpenInquiry,
@@ -5474,6 +5478,19 @@ export function makeAttempt(fields) {
     runner: fields.runner ?? null,
     session_id: fields.session_id ?? null,
     model: fields.model ?? null,
+    ...(fields.requested_model_id === null ||
+    (typeof fields.requested_model_id === 'string' &&
+      fields.requested_model_id.length > 0)
+      ? { requested_model_id: fields.requested_model_id }
+      : {}),
+    ...(fields.process_started === false ? { process_started: false } : {}),
+    ...(Array.isArray(fields.model_observations)
+      ? {
+          model_observations: normalizeModelObservations(
+            fields.model_observations
+          )
+        }
+      : {}),
     effort: fields.effort ?? null,
     observed_effort:
       typeof fields.observed_effort === 'string' &&
@@ -9631,17 +9648,26 @@ export function createQueueStore(options = {}) {
     /** @type {string|null} */
     let observation_cause = given_cause;
     if (observation_pass) {
-      if (
-        current.interactive &&
-        patch.observation_checked !== true &&
-        !(
-          current.transport === 'hub' &&
-          current.exec !== 'session' &&
-          patch.usage_segments?.length
-        )
-      ) {
+      const reuse_usage =
+        current.transport === 'hub' &&
+        current.exec !== 'session' &&
+        patch.usage_segments?.length;
+      if (current.interactive && patch.observation_checked !== true) {
         const observed = readTerminalObservation({ ...current, ...patch });
-        patch = { ...patch, ...observed.patch };
+        const { model_observations } = observed.patch;
+        patch = {
+          ...patch,
+          ...(reuse_usage ? {} : observed.patch),
+          ...(model_observations
+            ? {
+                model_observations: normalizeModelObservations([
+                  ...(current.model_observations || []),
+                  ...(patch.model_observations || []),
+                  ...model_observations
+                ])
+              }
+            : {})
+        };
         observation_cause = observed.cause;
       }
       patch = { ...patch, observation_checked: true };
@@ -9694,6 +9720,7 @@ export function createQueueStore(options = {}) {
     if (
       observation_pass &&
       !hasSessionObservation({ ...current, ...patch }) &&
+      !(patch.model_observations ?? current.model_observations)?.length &&
       scanned_receipts.legs.length === 0 &&
       live_delegations.legs.length === 0 &&
       native_children.length === 0
@@ -10821,7 +10848,7 @@ export function createQueueStore(options = {}) {
       if (!writeAttemptRecord(workspace, next)) {
         return false;
       }
-      if (!hasSessionObservation(next)) {
+      if (!hasSessionObservation(next) && !next.model_observations?.length) {
         appendTimeline(workspace, {
           seq: 0,
           bead_id,

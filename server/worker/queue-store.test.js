@@ -15330,6 +15330,36 @@ describe('worker/queue-store record transfer', () => {
     });
   }
 
+  test('preserves the selected model, request ID and response through record transfer', () => {
+    const { store } = storeWithTimeline();
+    /** @type {Partial<import('./queue-store.js').Attempt>} */
+    const fields = {
+      runner: 'claude',
+      model: 'opus',
+      requested_model_id: 'claude-opus-5-4',
+      model_observations: [
+        {
+          provider: 'claude',
+          source: 'response',
+          turn_id: 'reply',
+          model: 'claude-opus-5-5'
+        }
+      ]
+    };
+
+    append(store, {
+      attempt_id: 'model-history',
+      bead_id: 'UI-model',
+      status: 'discarded',
+      ...fields
+    });
+
+    expect(store.snapshot(WS).attempts['model-history']).toBeUndefined();
+    expect(
+      createQueueStore().readAttemptsForBead(WS, 'UI-model')[0]
+    ).toMatchObject(fields);
+  });
+
   test('preserves preset identity when an attempt moves to permanent history', () => {
     const { store } = storeWithTimeline();
     const exec_preset = {

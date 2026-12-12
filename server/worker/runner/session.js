@@ -398,6 +398,7 @@ export function reportedToolFailure(raw) {
  *
  * @typedef {Object} RunnerHandle
  * @property {number|null} pid - OS pid of the spawned process (null on failure).
+ * @property {string|null} [requested_model_id] - Model option sent in argv, or null when omitted.
  * @property {{ pid: number, pgid: number, started_at: number }|null} process_identity -
  * Verified detached group identity. Null only for legacy/test callers that did
  * not provide a process controller.
@@ -418,7 +419,7 @@ export function reportedToolFailure(raw) {
 /**
  * @typedef {Object} AdapterSpec
  * @property {string} name - Adapter name (claude/codex/ccx).
- * @property {(bead: any, workspace: string, settings: any) => { command: string, args: string[], env?: Record<string, string|undefined>, system_prompt?: string, task_prompt?: string }} buildArgv -
+ * @property {(bead: any, workspace: string, settings: any) => { command: string, args: string[], requested_model_id?: string|null, env?: Record<string, string|undefined>, system_prompt?: string, task_prompt?: string }} buildArgv -
  * Build the spawn argv. `system_prompt`/`task_prompt` are the assembled prompts
  * the argv carries (UI-rxp3 §3), exposed so the spawn path can record what was
  * sent without rebuilding it; an adapter that omits them records nothing.
@@ -1102,6 +1103,9 @@ export function runSession(spec, bead, workspace, settings, deps) {
 
   return {
     pid,
+    ...(pid !== null && built.requested_model_id !== undefined
+      ? { requested_model_id: built.requested_model_id }
+      : {}),
     process_identity,
     kill,
     events,

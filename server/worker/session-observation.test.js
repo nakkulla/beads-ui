@@ -22,6 +22,74 @@ const FIXTURE = new URL(
   import.meta.url
 );
 
+test('keeps complete durable parent and child models without looking up provider files', async () => {
+  const sessionsRootFor = vi.fn(() => '/unused');
+  const store = createWorkerSessionObservationStore({ sessionsRootFor });
+  const attempt = {
+    attempt_id: 'durable-models',
+    runner: 'codex',
+    session_id: 'parent-thread',
+    started_at: 1000,
+    finished_at: 2000,
+    model_observations: [
+      {
+        provider: 'codex',
+        source: 'turn_context',
+        turn_id: 'parent-turn',
+        model: 'gpt-6.3-astra'
+      }
+    ],
+    codex_children: [
+      {
+        thread_id: 'child-thread',
+        model_observations: [
+          {
+            provider: 'codex',
+            source: 'turn_context',
+            turn_id: 'child-turn',
+            model: 'gpt-6.2-sol'
+          }
+        ]
+      }
+    ]
+  };
+
+  const found = await store.prepareModels('/unused', attempt);
+
+  expect(found).toEqual([]);
+  expect(sessionsRootFor).not.toHaveBeenCalled();
+});
+
+test('uses the dedicated model log without falling back to a provider lookup', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dedicated-models-'));
+  const file = path.join(root, 'attempt.jsonl');
+  const sessionsRootFor = vi.fn(() => '/unused');
+  const store = createWorkerSessionObservationStore({ sessionsRootFor });
+  const attempt = {
+    attempt_id: 'dedicated-models',
+    runner: 'codex',
+    session_id: 'parent-thread',
+    started_at: 1000,
+    finished_at: 2000,
+    log_path: file
+  };
+  const turn = {
+    type: 'turn_context',
+    timestamp: new Date(1500).toISOString(),
+    payload: { turn_id: 'parent-turn', model: 'gpt-6.3-astra' }
+  };
+  try {
+    fs.writeFileSync(file, JSON.stringify(turn));
+
+    const found = await store.prepareModels(root, attempt);
+
+    expect(found).toMatchObject([{ model: 'gpt-6.3-astra' }]);
+    expect(sessionsRootFor).not.toHaveBeenCalled();
+  } finally {
+    removeTempDir(root);
+  }
+});
+
 /**
  * The interactive transcript line that launches a backgrounded `Agent`.
  *
@@ -379,6 +447,75 @@ describe('terminal transcript folding', () => {
         (/** @type {any} */ leg) => leg.role === 'subagent'
       )
     ).toBe(true);
+  });
+
+  test('keeps actual Claude responses without usage inside the attempt window', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-evidence-'));
+    const file = path.join(root, 'conversation.jsonl');
+    /**
+     * @param {string} id
+     * @param {string} model
+     * @param {number} at
+     * @param {any} [extra]
+     */
+    const assistant = (id, model, at, extra = {}) => ({
+      type: 'assistant',
+      timestamp: new Date(at).toISOString(),
+      sessionId: 'conversation',
+      message: { id, model },
+      ...extra
+    });
+    try {
+      fs.writeFileSync(
+        file,
+        [
+          assistant('old', 'claude-opus-5-4', 100),
+          assistant('a', 'claude-opus-5-5', 200),
+          assistant('b', 'claude-opus-5-6', 300),
+          assistant('c', '<synthetic>', 400),
+          assistant('d', 'claude-sonnet-5-5', 450, {
+            parent_tool_use_id: 'launch'
+          }),
+          assistant('later', 'claude-opus-5-7', 500)
+        ]
+          .map((record) => JSON.stringify(record))
+          .join('\n')
+      );
+
+      const result = readTerminalObservation(
+        {
+          runner: 'claude',
+          session_id: 'conversation',
+          started_at: 200,
+          finished_at: 500
+        },
+        { file }
+      );
+
+      expect(result.patch.model_observations).toEqual([
+        {
+          provider: 'claude',
+          source: 'response',
+          turn_id: 'a',
+          model: 'claude-opus-5-5'
+        },
+        {
+          provider: 'claude',
+          source: 'response',
+          turn_id: 'b',
+          model: 'claude-opus-5-6'
+        },
+        {
+          provider: 'claude',
+          source: 'response',
+          turn_id: 'd',
+          model: 'claude-sonnet-5-5',
+          execution_id: 'launch'
+        }
+      ]);
+    } finally {
+      removeTempDir(root);
+    }
   });
 
   test('keeps child legs from the interactive project transcript shape', () => {
