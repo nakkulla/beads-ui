@@ -212,6 +212,7 @@ def verification_request(state_dir, version):
 
 
 def watch(state_dir, url, marker_dir, version):
+    started_ns = time.monotonic_ns()
     with state_lock(state_dir):
         incident_file = state_dir / "incident.json"
         state = read_incident(incident_file)
@@ -225,6 +226,7 @@ def watch(state_dir, url, marker_dir, version):
                     warn(f"notification dependency is unavailable: {command}")
             write_json(state_dir / COMPLETION_FILE, {
                 "nonce": request["nonce"], "version": version, "pid": os.getpid(),
+                "started_ns": started_ns,
                 "checked_at": observed_at, "ok": healthy, "reason": reason,
             })
             return 0 if healthy else 1

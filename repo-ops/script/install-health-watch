@@ -63,12 +63,15 @@ def matches_registration(details, arguments):
     )
 
 
-def current_completion(proof, request, pid):
+def current_completion(proof, request, kickstart_ns):
     return (
         proof
         and proof.get("nonce") == request["nonce"]
         and proof.get("version") == request["version"]
-        and proof.get("pid") == pid
+        and type(proof.get("pid")) is int
+        and proof["pid"] > 0
+        and type(proof.get("started_ns")) is int
+        and proof["started_ns"] >= kickstart_ns
         and type(proof.get("checked_at")) is int
         and request["created_at"] <= proof["checked_at"] < request["expires_at"]
     )
@@ -129,14 +132,16 @@ def install(url, marker_dir, verification_seconds):
         raise RuntimeError("launchd program, arguments or interval differ from the health watch definition")
 
     before = int(registered.get("runs", "0"))
+    # A timer run may supersede kickstart's result. Both must start after
+    # this boundary, since a timer may also have used the request earlier.
+    kickstart_ns = time.monotonic_ns()
     started = launchctl("kickstart", "-kp", target, deadline=deadline).strip()
     if not re.fullmatch("[1-9][0-9]*", started):
         raise RuntimeError("launchd did not return the health watch process ID")
-    pid = int(started)
     completion = state / watch["COMPLETION_FILE"]
     while time.monotonic() < deadline:
         proof = watch["read_json"](completion)
-        if current_completion(proof, request, pid):
+        if current_completion(proof, request, kickstart_ns):
             observed = job_details(target, deadline=deadline)
             if not matches_registration(observed, arguments):
                 raise RuntimeError("launchd health watch registration changed during verification")
@@ -145,18 +150,21 @@ def install(url, marker_dir, verification_seconds):
                 observed.get("state") == "not running"
                 and int(observed.get("runs", "0")) > before
                 and code is not None
-                and watch["read_json"](completion) == proof
             ):
-                if code != "0":
-                    raise RuntimeError(f"health watch exited with code {code}: {proof.get('reason')}")
-                if proof.get("ok") is not True:
-                    raise RuntimeError(f"health watch check failed: {proof.get('reason')}")
                 with watch["state_lock"](state):
+                    if time.monotonic() >= deadline or watch["now_ms"]() >= request["expires_at"]:
+                        break
+                    if watch["read_json"](completion) != proof:
+                        continue
+                    if code != "0":
+                        raise RuntimeError(f"health watch exited with code {code}: {proof.get('reason')}")
+                    if proof.get("ok") is not True:
+                        raise RuntimeError(f"health watch check failed: {proof.get('reason')}")
                     if watch["read_json"](request_path) != request:
                         raise RuntimeError("health watch check request changed during verification")
                     request_path.unlink()
                 print(f"repo-ops deploy: health watch verified: {target}, {INTERVAL_SECONDS}s, "
-                      f"{executable}, pid={pid}, exit={code}, {proof['reason']}")
+                      f"{executable}, pid={proof['pid']}, exit={code}, {proof['reason']}")
                 return
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     raise RuntimeError(CHECK_TIMEOUT)

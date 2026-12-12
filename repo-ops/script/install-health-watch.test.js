@@ -27,10 +27,22 @@ cmd = args[0]
 job = json.loads(job_path.read_text()) if job_path.exists() else None
 mode = os.environ.get("LAUNCHCTL_MODE")
 
+def run_job(job):
+    plist = job["plist"]
+    process = subprocess.Popen(plist["ProgramArguments"], env={
+        **os.environ, **plist["EnvironmentVariables"],
+    }, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    job["runs"] += 1
+    job["code"] = process.wait()
+    job_path.write_text(json.dumps(job))
+    return process.pid
+
 if cmd == "print":
     if job is None:
         print("Could not find service in domain for user", file=sys.stderr)
         sys.exit(113)
+    if job.pop("scheduled", False):
+        run_job(job)
     plist = job["plist"]
     program_args = plist["ProgramArguments"]
     print(args[-1] + " = {")
@@ -46,6 +58,8 @@ if cmd == "print":
     print("\\trun interval = " + str(plist["StartInterval"]) + " seconds")
     print("\\tresource coalition = {\\n\\t\\tstate = active\\n\\t}")
     print("}")
+    if mode == "scheduled-before-kickstart" and job["runs"] == 0:
+        run_job(job)
 elif cmd == "bootstrap":
     if mode == "bootstrap-failed":
         sys.exit("bootstrap refused")
@@ -57,25 +71,22 @@ elif cmd == "bootout":
     job_path.unlink()
 elif cmd == "kickstart":
     assert "-p" in args or "-kp" in args
-    if mode == "never-runs":
+    if mode in ("never-runs", "scheduled-before-kickstart"):
         print(200)
         sys.exit()
     plist = job["plist"]
-    process = subprocess.Popen(plist["ProgramArguments"], env={
-        **os.environ, **plist["EnvironmentVariables"],
-    }, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    code = process.wait()
+    pid = run_job(job)
     if mode == "exit-failed":
-        code = 9
+        job["code"] = 9
     if mode == "old-completion":
         evidence = pathlib.Path(plist["ProgramArguments"][3]) / "check-complete.json"
         proof = json.loads(evidence.read_text())
         proof["version"] = "old"
         evidence.write_text(json.dumps(proof))
-    job["runs"] += 1
-    job["code"] = code
+    if mode == "scheduled-after-kickstart":
+        job["scheduled"] = True
     job_path.write_text(json.dumps(job))
-    print(process.pid)
+    print(pid)
 else:
     sys.exit("invalid launchctl command")
 `;
@@ -88,7 +99,8 @@ afterEach(async () => {
   }
 });
 
-async function fixture() {
+/** @param {number[]} [health_statuses] */
+async function fixture(health_statuses = []) {
   const home = fs.mkdtempSync(
     path.join(os.tmpdir(), 'repo-ops-health-install-')
   );
@@ -104,6 +116,7 @@ async function fixture() {
     { mode: 0o700 }
   );
   const health = http.createServer((_request, response) => {
+    response.statusCode = health_statuses.shift() ?? 200;
     response.end('{"ok":true}');
   });
   health.listen(0, '127.0.0.1');
@@ -273,4 +286,44 @@ test('checks the exit code of the task that produced the new record', async () =
 
   expect(result.status).toBe(1);
   expect(result.stderr).toContain('health watch exited with code 9');
+});
+
+test('accepts a fresh scheduled completion during kickstart verification', async () => {
+  const env = await fixture();
+
+  const result = await env.install({
+    mode: 'scheduled-after-kickstart',
+    shorten_wait: true
+  });
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(env.job().runs).toBe(2);
+  expect(fs.existsSync(path.join(env.home, 'discord-called'))).toBe(false);
+});
+
+test('rejects a scheduled failure that supersedes the kickstart completion', async () => {
+  const env = await fixture([200, 503]);
+
+  const result = await env.install({
+    mode: 'scheduled-after-kickstart',
+    shorten_wait: true
+  });
+
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('health watch exited with code 1: HTTP 503');
+});
+
+test('rejects a scheduled completion from before kickstart', async () => {
+  const env = await fixture();
+
+  const result = await env.install({
+    mode: 'scheduled-before-kickstart',
+    shorten_wait: true
+  });
+
+  expect(result.status).toBe(1);
+  expect(env.job().runs).toBe(1);
+  expect(result.stderr).toContain(
+    'did not confirm the current health watch check'
+  );
 });
