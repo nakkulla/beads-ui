@@ -544,6 +544,7 @@ export function endGithubHold(ctx, bead_id, started) {
  *   dispatchConflict?: (bead_id: string, approved: { head_sha: string, base_ref: string|null, head_ref: string|null }, resolution_wait: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha: string, base_ref: string, head_ref: string }, continuation?: { continuation: 'prior_session'|'fresh_current', decision_token: Record<string, unknown> }, decided?: () => boolean) => Promise<MergeClickResult>,
  *   baseContained?: (bead_id: string, input: { base_ref: string, head_ref: string, head_sha: string }) => Promise<'contained'|'not_contained'|'unreachable'|null>,
  *   observePr: (bead_id: string) => Promise<{ state?: string|null, error?: string|null, failure_class?: string }>,
+ *   activity?: ReturnType<typeof import('./activity-store.js').createActivityStore>,
  *   headSha?: (bead_id: string) => string|null,
  *   verifiedOperation?: (bead_id: string) => string|null,
  *   legacySessionSeed?: (bead_id: string) => Promise<ReturnType<typeof import('./merge-candidates.js').sessionCompletionSeed>>,
@@ -2198,6 +2199,56 @@ export function createMergeQueue(deps) {
     deadline,
     confirm = newUnconfirmedGithubWait()
   ) {
+    /** @type {(() => void)|undefined} */
+    let finish;
+    let prior_stage = '';
+    const showWait = () => {
+      const stage = isTransientGithubFailure(confirm.last_class)
+        ? 'github_connection'
+        : 'merge_confirmation';
+      if (deps.activity && stage !== prior_stage) {
+        finish?.();
+        finish = deps.activity.beginStage(
+          deps.workspace,
+          subject_bead_id,
+          stage
+        );
+        prior_stage = stage;
+        notify();
+      }
+    };
+    showWait();
+    try {
+      return await pollUnconfirmed(
+        queue_bead_id,
+        subject_bead_id,
+        deadline,
+        confirm,
+        showWait
+      );
+    } finally {
+      if (finish) {
+        finish();
+        notify();
+      }
+    }
+  }
+
+  /**
+   * @param {string} queue_bead_id
+   * @param {string} subject_bead_id
+   * @param {number} deadline
+   * @param {ReturnType<typeof newUnconfirmedGithubWait>} confirm
+   * @param {() => void} showWait
+   * @returns {Promise<'merged'|'pr_closed_unmerged'|'merge_unconfirmed_timeout'|`merge_unconfirmed_timeout:${string}`|'github_unreachable'|'gone'|'stopped'>}
+   */
+  async function pollUnconfirmed(
+    queue_bead_id,
+    subject_bead_id,
+    deadline,
+    confirm,
+    showWait
+  ) {
     while (!stopped) {
       const left = deadline - now();
       if (left <= 0) {
@@ -2241,6 +2292,7 @@ export function createMergeQueue(deps) {
       // is never promoted to a verdict here — the same fail-closed rule the
       // merge gate runs on.
       noteUnconfirmedObservation(confirm, observed?.failure_class);
+      showWait();
     }
     return 'stopped';
   }

@@ -30,13 +30,13 @@ import path from 'node:path';
 /**
  * One bead's activity as it goes on the wire.
  *
- * @typedef {{ activity: 'checking'|'verifying'|null, merge_progress: MergeProgress|null }} ActivityEntry
+ * @typedef {{ activity: 'checking'|'verifying'|null, merge_progress: MergeProgress|null, stage?: string }} ActivityEntry
  */
 
 /**
  * The mutable per-bead record behind {@link ActivityEntry}.
  *
- * @typedef {{ checking: number, verifying: number, merge_progress: MergeProgress|null }} ActivityRecord
+ * @typedef {{ checking: number, verifying: number, merge_progress: MergeProgress|null, stages: Map<symbol, string> }} ActivityRecord
  */
 
 /**
@@ -51,6 +51,8 @@ export function createActivityStore(options = {}) {
 
   /** @type {Map<string, Map<string, ActivityRecord>>} */
   const by_workspace = new Map();
+  /** @type {Map<string, string>} */
+  const updated_heads = new Map();
 
   /**
    * Workspace keys are RESOLVED, exactly like the queue store's and the
@@ -79,7 +81,12 @@ export function createActivityStore(options = {}) {
     const lane = laneFor(workspace);
     let record = lane.get(bead_id);
     if (!record) {
-      record = { checking: 0, verifying: 0, merge_progress: null };
+      record = {
+        checking: 0,
+        verifying: 0,
+        merge_progress: null,
+        stages: new Map()
+      };
       lane.set(bead_id, record);
     }
     return record;
@@ -97,7 +104,8 @@ export function createActivityStore(options = {}) {
     if (
       record.checking === 0 &&
       record.verifying === 0 &&
-      record.merge_progress === null
+      record.merge_progress === null &&
+      record.stages.size === 0
     ) {
       laneFor(workspace).delete(bead_id);
     }
@@ -108,6 +116,7 @@ export function createActivityStore(options = {}) {
    * @returns {ActivityEntry}
    */
   function project(record) {
+    const stage = Array.from(record.stages.values()).at(-1);
     return {
       activity:
         record.verifying > 0
@@ -117,7 +126,8 @@ export function createActivityStore(options = {}) {
             : null,
       merge_progress: record.merge_progress
         ? { ...record.merge_progress }
-        : null
+        : null,
+      ...(stage ? { stage } : {})
     };
   }
 
@@ -135,6 +145,49 @@ export function createActivityStore(options = {}) {
   }
 
   return {
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} pr_url
+     * @param {string} head_sha
+     */
+    recordBaseUpdate(workspace, bead_id, pr_url, head_sha) {
+      updated_heads.set(
+        `${path.resolve(workspace)}\0${bead_id}`,
+        `${pr_url}\0${head_sha}`
+      );
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} pr_url
+     * @param {string} head_sha
+     */
+    baseUpdateHead(workspace, bead_id, pr_url, head_sha) {
+      return updated_heads.get(`${path.resolve(workspace)}\0${bead_id}`) ===
+        `${pr_url}\0${head_sha}`
+        ? head_sha
+        : null;
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} stage
+     */
+    beginStage(workspace, bead_id, stage) {
+      const record = recordFor(workspace, bead_id);
+      const owner = Symbol(stage);
+      record.stages.set(owner, stage);
+      return () => {
+        const current = laneFor(workspace).get(bead_id);
+        if (current?.stages.delete(owner)) {
+          pruneIfIdle(workspace, bead_id, current);
+        }
+      };
+    },
+
     /**
      * A gh observation pass started for this bead.
      */
@@ -234,6 +287,12 @@ export function createActivityStore(options = {}) {
           lane.delete(id);
         }
       }
+      const prefix = `${path.resolve(workspace)}\0`;
+      for (const key of updated_heads.keys()) {
+        if (key.startsWith(prefix) && !keep.has(key.slice(prefix.length))) {
+          updated_heads.delete(key);
+        }
+      }
     },
 
     /**
@@ -241,6 +300,7 @@ export function createActivityStore(options = {}) {
      */
     clear() {
       by_workspace.clear();
+      updated_heads.clear();
     }
   };
 }

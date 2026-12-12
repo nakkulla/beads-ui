@@ -1088,6 +1088,7 @@
  * @property {string} repo_id
  * @property {'verify'|'deploy'|'job'} kind
  * @property {{ bead_id: string, merged_sha: string }[]} subjects
+ * @property {Record<string, import('./pr-verification-display.js').PrVerificationDisplay>} [pr_verifications]
  * @property {string} effective_base_sha
  * @property {string} target_base
  * @property {string|null} target_sha
@@ -6201,11 +6202,40 @@ function normalizeRepoOperation(value) {
           interrupted: false
         };
   const coverage_resumed = coverageResumed(value.coverage_resumed);
+  const pr_verifications = Object.fromEntries(
+    Object.entries(
+      isRecord(value.pr_verifications) ? value.pr_verifications : {}
+    ).flatMap(([bead_id, binding]) =>
+      isRecord(binding) &&
+      typeof binding.pr_number === 'number' &&
+      Number.isInteger(binding.pr_number) &&
+      typeof binding.pr_url === 'string' &&
+      isSha(binding.head_sha) &&
+      typeof binding.at === 'number' &&
+      Number.isFinite(binding.at) &&
+      typeof binding.reason === 'string'
+        ? [
+            [
+              bead_id,
+              {
+                pr_number: binding.pr_number,
+                pr_url: binding.pr_url,
+                head_sha: binding.head_sha.toLowerCase(),
+                at: binding.at,
+                reason: binding.reason,
+                base_changed: binding.base_changed === true
+              }
+            ]
+          ]
+        : []
+    )
+  );
   return {
     schema: 1,
     repo_id: value.repo_id,
     kind: value.kind,
     subjects,
+    ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     effective_base_sha: value.effective_base_sha.toLowerCase(),
     target_base: value.target_base,
     target_sha: isSha(value.target_sha) ? value.target_sha.toLowerCase() : null,
@@ -11620,7 +11650,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -11639,6 +11669,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const existing = next.repo_operations[input.operation_id];
+        const display = input.pr_verification;
         if (existing) {
           if (
             existing.repo_id !== input.repo_id ||
@@ -11679,6 +11710,28 @@ export function createQueueStore(options = {}) {
           ) {
             existing.verify_head_shas.push(input.verify_head_sha.toLowerCase());
           }
+          if (
+            display &&
+            ['queued', 'running', 'retry_pending'].includes(existing.state)
+          ) {
+            const prior = Object.hasOwn(
+              existing.pr_verifications ?? {},
+              display.bead_id
+            )
+              ? existing.pr_verifications?.[display.bead_id]
+              : null;
+            if (
+              !prior ||
+              (display.binding.at > prior.at &&
+                (prior.head_sha !== display.binding.head_sha ||
+                  prior.pr_url !== display.binding.pr_url))
+            ) {
+              existing.pr_verifications = {
+                ...existing.pr_verifications,
+                [display.bead_id]: display.binding
+              };
+            }
+          }
           if (existing.state !== 'queued') {
             return true;
           }
@@ -11707,6 +11760,9 @@ export function createQueueStore(options = {}) {
           repo_id: input.repo_id,
           kind: input.kind,
           subjects,
+          ...(display
+            ? { pr_verifications: { [display.bead_id]: display.binding } }
+            : {}),
           effective_base_sha: input.effective_base_sha.toLowerCase(),
           target_base: input.target_base,
           // A target pinned at PRERECORD time (UI-s582 §3.5). A deploy names the

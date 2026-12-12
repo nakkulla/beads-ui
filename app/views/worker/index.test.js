@@ -536,7 +536,7 @@ describe('views/worker', () => {
   test('renders a clear label for a completion wait needing attention', () => {
     const label = mergeWaitingText('completion_waiting:needs_human');
 
-    expect(label).toBe('확인 필요');
+    expect(label).toBe('조치 필요');
   });
 
   test('hides an unknown internal completion phase', () => {
@@ -548,7 +548,7 @@ describe('views/worker', () => {
   test('names a holding completion wait', () => {
     const label = mergeWaitingText('completion_waiting:holding');
 
-    expect(label).toBe('검증 실패 — 수정 push 대기');
+    expect(label).toBe('검증 실패 · 수정 대기');
   });
 
   test('explains the pre_merge_hold failure class', () => {
@@ -5653,7 +5653,7 @@ describe('worker view — pr_wait PR link + gate badges (worker-phase2 §4/§5)'
     const badges = Array.from(row.querySelectorAll('.worker-mini__badge')).map(
       (b) => b.textContent
     );
-    expect(badges).toEqual(['머지 가능']);
+    expect(badges).toEqual(['머지할 수 있음']);
   });
 
   test('renders the optional verification badge', () => {
@@ -5668,7 +5668,7 @@ describe('worker view — pr_wait PR link + gate badges (worker-phase2 §4/§5)'
     );
 
     expect(row.querySelector('.worker-mini__badge')?.textContent).toBe(
-      '확인 중'
+      '검증 대기'
     );
   });
 
@@ -5694,7 +5694,7 @@ describe('worker view — pr_wait PR link + gate badges (worker-phase2 §4/§5)'
     const badge = /** @type {HTMLElement} */ (
       row.querySelector('.worker-mini__badge')
     );
-    expect(badge.textContent).toBe('닫힘');
+    expect(badge.textContent).toBe('PR 닫힘');
     expect(badge.classList.contains('worker-mini__badge--alert')).toBe(true);
   });
 
@@ -5712,19 +5712,18 @@ describe('worker view — pr_wait PR link + gate badges (worker-phase2 §4/§5)'
     const badge = /** @type {HTMLElement} */ (
       row.querySelector('.worker-mini__badge')
     );
-    expect(badge.textContent).toBe('상태 확인 실패');
+    expect(badge.textContent).toBe('GitHub 확인 실패');
     expect(badge.classList.contains('worker-mini__badge--alert')).toBe(true);
   });
 
-  test('renders no PR link or badge for a bead with no observation yet', () => {
+  test('shows the wait to read PR status before the first observation', () => {
     const row = renderWith(
       queueOf({ pr_wait: [{ bead_id: 'RD-1', added_at: 1 }] })
     );
 
     expect(row.querySelector('.worker-mini__pr')).toBe(null);
-    expect(row.querySelector('.worker-mini__badge')).toBe(null);
-    expect(row.querySelector('.worker-mini__reason')?.textContent).toBe(
-      'PR 대기'
+    expect(row.querySelector('.worker-mini__badge')?.textContent).toBe(
+      'PR 상태 확인 대기'
     );
   });
 });
@@ -5928,6 +5927,19 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
             state: 'OPEN',
             head_sha: 'a'.repeat(40)
           },
+          ...([
+            'review_receipt_missing',
+            'review_receipt_stale',
+            'review_receipt_invalid'
+          ].includes(gate.reason)
+            ? {
+                review_action: {
+                  pr_number: 304,
+                  head_sha: 'a'.repeat(40),
+                  reason: gate.reason
+                }
+              }
+            : {}),
           verify: null,
           error: null,
           observed_at: 1,
@@ -6030,7 +6042,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       expect(
         /** @type {HTMLElement} */ (mount.querySelector('.worker-mini__badge'))
           .textContent
-      ).toBe('머지 가능');
+      ).toBe('머지할 수 있음');
     }
   });
 
@@ -6131,9 +6143,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(button.title).toBe(
       '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
     );
-    expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 리뷰 세션 실행 중'
-    );
+    expect(mount.textContent).toContain('리뷰 중');
   });
 
   test('re-enables the button and states why the last review ended (UI-d7fy §5.4)', () => {
@@ -6163,7 +6173,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
     expect(button.disabled).toBe(false);
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+      '리뷰 필요 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
   });
 
@@ -6200,9 +6210,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(button.title).toBe(
       '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
     );
-    expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 자동 self 리뷰 실행 중'
-    );
+    expect(mount.textContent).toContain('자동 리뷰 중');
   });
 
   test('states that the head’s one automatic review is spent (UI-qksl §7)', () => {
@@ -6239,7 +6247,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
     expect(button.disabled).toBe(false);
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 자동 self 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+      '리뷰 필요 · 자동 리뷰 소진 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
   });
 
@@ -6274,7 +6282,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
     expect(mount.textContent).not.toContain('자동 self 리뷰 소진');
     expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
+      '리뷰 필요 · 리뷰 후에도 영수증이 최종 head에 유효하지 않음'
     );
   });
 
@@ -6296,13 +6304,9 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       })
     );
 
-    expect(mount.textContent).toContain(
-      '최종 변경 리뷰 필요 · self 리뷰 슬롯 대기'
-    );
+    expect(mount.textContent).toContain('자동 리뷰 차례 대기');
     expect(
-      mount
-        .querySelector('.worker-mini__badge span[title]')
-        ?.getAttribute('title')
+      mount.querySelector('.worker-mini__badge[title]')?.getAttribute('title')
     ).toContain(
       '실행 슬롯이 비면 자동으로 리뷰 세션을 띄웁니다. 지금 클릭하면 즉시 띄웁니다'
     );
@@ -6323,7 +6327,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(mount.textContent).not.toContain('자동 리뷰');
     expect(mount.textContent).not.toContain('슬롯 대기');
     expect(mount.querySelector('.worker-mini__badge')?.textContent).toBe(
-      '최종 변경 리뷰 필요'
+      '리뷰 필요'
     );
   });
 
@@ -6365,13 +6369,25 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     'offers the same [리뷰 후 머지] on %s (UI-qksl §4 1번)',
     (reason, title_head) => {
       const { mount } = mountWith(
-        queueWithGate({
-          enabled: false,
-          tier: 'review',
-          gate_badge: '차단',
-          base_badge: '최신',
-          reason
-        })
+        queueWithGate(
+          {
+            enabled: false,
+            tier: 'review',
+            gate_badge: '차단',
+            base_badge: '최신',
+            reason
+          },
+          reason === 'review_receipt_undetermined'
+            ? {
+                merge_queue: [
+                  {
+                    bead_id: 'RD-1',
+                    hold: { reason, head_sha: 'a'.repeat(40), since: 5 }
+                  }
+                ]
+              }
+            : {}
+        )
       );
 
       const button = /** @type {HTMLButtonElement} */ (
@@ -6381,14 +6397,14 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       expect(button.textContent?.trim()).toBe('리뷰 후 머지');
       expect(button.title).toContain(title_head);
       expect(mount.querySelector('.worker-mini__badge')?.textContent).toBe(
-        '최종 변경 리뷰 필요'
+        '리뷰 필요'
       );
     }
   );
 
   test.each([
-    ['mergeability_unknown', '상태 확인 실패'],
-    ['gh_failed', '상태 확인 실패']
+    ['mergeability_unknown', 'GitHub 확인 실패'],
+    ['gh_failed', 'GitHub 확인 실패']
   ])('keeps %s disabled without a server continuation', (reason, label) => {
     const { mount } = mountWith(
       queueWithGate({
@@ -7232,7 +7248,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
     const badge = mount.querySelector('.worker-mini__badge--alert');
 
-    expect(badge?.textContent).toBe('검증 실패 — 수정 push 대기');
+    expect(badge?.textContent).toBe('검증 실패 · 수정 대기');
   });
 
   test.each(['verify_cmd_spawn_error', 'verify_cmd_timeout'])(
@@ -7249,7 +7265,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
       expect(
         mount.querySelector('.worker-mini__badge--alert')?.textContent
-      ).toBe('검증 명령 실패 — 환경 확인');
+      ).toBe('검증 실행 실패 · 환경 확인');
     }
   );
 
@@ -7356,7 +7372,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
     const badge = mount.querySelector('.worker-mini__badge--alert');
 
-    expect(badge?.textContent).toBe('검증 실패');
+    expect(badge?.textContent).toBe('검증 실패 · 수정 대기');
   });
 
   test('offers 세션에서 해결 on a failed discard row', () => {
@@ -7423,7 +7439,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       drawer
         .querySelector('.worker-step--stall .worker-step__lb')
         ?.textContent?.trim()
-    ).toBe('머지 후 잡');
+    ).toBe('머지 후 작업');
   });
 
   test('sends one cleanup retry with the current revision while pending', () => {
@@ -9428,30 +9444,30 @@ describe('poller activity badge — view (UI-raqh §3)', () => {
     const badge = /** @type {HTMLElement} */ (
       row.querySelector('.worker-mini__badge--activity')
     );
-    expect(badge.textContent?.trim()).toBe('확인 중');
+    expect(badge.textContent?.trim()).toBe('PR 상태 확인 중');
     expect(badge.querySelector('.act-dot')).not.toBe(null);
   });
 
-  test('shows 검증 실행 중 while the pre-merge verification runs', () => {
+  test('shows a wait when a legacy snapshot cannot identify the verification', () => {
     const row = renderRow(VERIFY_PENDING, 'verifying');
 
-    expect(
-      row.querySelector('.worker-mini__badge--activity')?.textContent?.trim()
-    ).toBe('검증 실행 중');
+    expect(row.querySelector('.worker-mini__badge')?.textContent?.trim()).toBe(
+      '검증 대기'
+    );
   });
 
   test('keeps the settled badge when nothing is running', () => {
     const row = renderRow(UNOBSERVED, null);
 
     expect(row.querySelector('.worker-mini__badge--activity')).toBe(null);
-    expect(row.textContent).toContain('확인 중');
+    expect(row.textContent).toContain('PR 상태 확인 대기');
   });
 
-  test('leaves an eligibility badge untouched while the poller works', () => {
+  test('shows current PR observation ahead of a prior eligibility result', () => {
     const row = renderRow(ELIGIBLE, 'checking');
 
-    expect(row.querySelector('.worker-mini__badge--activity')).toBe(null);
-    expect(row.textContent).toContain('머지 가능');
+    expect(row.querySelector('.worker-mini__badge--activity')).not.toBeNull();
+    expect(row.textContent).toContain('PR 상태 확인 중');
   });
 
   test('draws the activity badge without the alert colour', () => {
@@ -9466,8 +9482,8 @@ describe('poller activity badge — view (UI-raqh §3)', () => {
 
 describe('merge progress — projection (UI-raqh §4)', () => {
   test('labels the first step as 1 of 6', () => {
-    expect(mergeStepView('merging')).toEqual({
-      label: '머지 중',
+    expect(mergeStepView('merge_request')).toEqual({
+      label: '머지 요청 중',
       index: 1,
       total: 6,
       percent: 17
@@ -9476,7 +9492,7 @@ describe('merge progress — projection (UI-raqh §4)', () => {
 
   test('labels the last step as 6 of 6', () => {
     expect(mergeStepView('parent_close')).toMatchObject({
-      label: '부모 close 중',
+      label: '이슈 닫는 중',
       index: 6,
       total: 6,
       percent: 100
@@ -9492,10 +9508,10 @@ describe('merge progress — projection (UI-raqh §4)', () => {
     ].map((s) => mergeStepView(s)?.label);
 
     expect(labels).toEqual([
-      'base 확인 중',
+      '대상 브랜치 반영 확인 중',
       '저장소 작업',
       '브랜치 정리 중',
-      '부모 close 중'
+      '이슈 닫는 중'
     ]);
   });
 
@@ -9909,13 +9925,13 @@ describe('merge progress — view (UI-raqh §4)', () => {
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
     expect(row.querySelector('.merge-step')).toBe(null);
-    expect(row.textContent).toContain('큐 등록 중');
+    expect(row.textContent).toContain('머지 대기열 등록 중');
 
     release({ applied: true, conflict: false, queued: 1 });
     await flush();
     expect(
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')?.textContent
-    ).not.toContain('큐 등록 중');
+    ).not.toContain('머지 대기열 등록 중');
   });
 
   test('keeps the merge button locked while the click is still in flight', async () => {
@@ -10934,7 +10950,7 @@ describe('target base 칩과 예외 배지 (UI-j6wa §3)', () => {
       )
     ).map((el) => (el.textContent || '').trim());
 
-    expect(badges).toContain('다른 base 대상');
+    expect(badges).toContain('대상 브랜치 다름');
     expect(
       mount
         .querySelector('.worker-mini[data-bead-id="RD-1"] .worker-mini__badge')
@@ -11316,7 +11332,7 @@ describe('충돌 해소 세션 가시화 (UI-dxgz)', () => {
     const badge = /** @type {HTMLElement} */ (
       card(mount).querySelector('.worker-mini__badge--activity')
     );
-    expect(badge.textContent?.trim()).toBe('충돌 해소 중');
+    expect(badge.textContent?.trim()).toBe('충돌 자동 해결 중');
     expect(badge.querySelector('.act-dot')).not.toBe(null);
   });
 
@@ -11338,7 +11354,7 @@ describe('충돌 해소 세션 가시화 (UI-dxgz)', () => {
       attempts: resolutionAttempt({ status: 'paused' })
     });
 
-    expect(card(mount).textContent).toContain('충돌 해소 일시정지');
+    expect(card(mount).textContent).toContain('충돌 해결 일시정지');
     expect(card(mount).querySelector('.worker-mini__badge--activity')).toBe(
       null
     );
@@ -11360,7 +11376,7 @@ describe('충돌 해소 세션 가시화 (UI-dxgz)', () => {
       card(mount)
         .querySelector('.worker-mini__badge--activity')
         ?.textContent?.trim()
-    ).toBe('충돌 해소 중');
+    ).toBe('충돌 자동 해결 중');
     expect(card(mount).textContent).not.toContain('확인중');
     expect(card(mount).textContent).not.toContain('관측 대기');
   });
@@ -11429,7 +11445,7 @@ describe('충돌 해소 세션 가시화 (UI-dxgz)', () => {
       card(mount)
         .querySelector('.worker-mini__badge--activity')
         ?.textContent?.trim()
-    ).toBe('충돌 해소 중');
+    ).toBe('충돌 자동 해결 중');
     expect(button(mount, '.worker-mini__merge').disabled).toBe(true);
     expect(button(mount, '.worker-mini__discard').disabled).toBe(true);
   });
@@ -11462,7 +11478,7 @@ describe('충돌 해소 세션 가시화 (UI-dxgz)', () => {
       attempts: resolutionAttempt({ status: 'done' })
     });
 
-    expect(card(mount).textContent).not.toContain('충돌 해소 중');
+    expect(card(mount).textContent).not.toContain('충돌 자동 해결 중');
     expect(button(mount, '.worker-mini__merge').disabled).toBe(false);
     expect(button(mount, '.worker-mini__discard').disabled).toBe(false);
     expect(button(mount, '.worker-mini__merge').textContent?.trim()).toBe(
@@ -11660,7 +11676,7 @@ describe('외부 세션 PR 행 (UI-7agi §5)', () => {
   test('marks an external row beside the title instead of as a status badge', () => {
     const mount = mountRow(OPEN_GREEN);
 
-    expect(badgesOf(mount)).toEqual(['머지 가능']);
+    expect(badgesOf(mount)).toEqual(['머지할 수 있음']);
     expect(mount.querySelector('.worker-mini__title .muted')?.textContent).toBe(
       ' · 세션'
     );
@@ -11751,7 +11767,7 @@ describe('외부 세션 PR 행 (UI-7agi §5)', () => {
     const mount = mountForeignRow();
 
     expect(badgesOf(mount)).toContain('외부 저장소 PR');
-    expect(badgesOf(mount)).not.toContain('상태 확인 실패');
+    expect(badgesOf(mount)).not.toContain('GitHub 확인 실패');
   });
 
   test('keeps merge and cleanup refused on a foreign row', () => {
@@ -11827,7 +11843,7 @@ describe('외부 세션 PR 행 (UI-7agi §5)', () => {
       mount.querySelector('.worker-mini__merge')
     );
     expect(btn.disabled).toBe(true);
-    expect(badgesOf(mount)).toContain('닫힘');
+    expect(badgesOf(mount)).toContain('PR 닫힘');
   });
 
   test('offers 충돌 해소 on an external row whose worktree is still there', () => {
@@ -11991,6 +12007,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       laneOf(['RD-1'], {
         merge_queue: [{ bead_id: 'RD-1', resolution_rounds: 0 }],
         merge_queue_state: { active: null, failures: {} },
+        pr_activity: { 'RD-1': { merge_progress: { step: 'merge_request' } } },
         completion_status: {
           'RD-1': {
             root_bead_id: 'RD-1',
@@ -12009,7 +12026,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     const row = rowOf(mount, 'RD-1');
-    expect(row.textContent).toContain('머지 중');
+    expect(row.textContent).toContain('머지 요청 중');
     const cancel = /** @type {HTMLButtonElement} */ (
       row.querySelector('.worker-mini__merge-cancel')
     );
@@ -12019,9 +12036,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     const badge = /** @type {HTMLElement} */ (
       row.querySelector('.worker-mini__badge')
     );
-    const details = /** @type {HTMLElement} */ (badge.querySelector('[title]'));
-    expect(details.title).toContain('merge_gate · verify_cmd_failed');
-    expect(details.title).toContain('/state/verify.log');
+    expect(badge.textContent).toContain('머지 요청 중');
   });
 
   test('says why a merge-후 검증 red ended on a person (UI-8w4t §3)', () => {
@@ -12046,7 +12061,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     const badge = /** @type {HTMLElement} */ (
       Array.from(
         rowOf(mount, 'RD-1').querySelectorAll('.worker-mini__badge')
-      ).find((element) => element.textContent?.includes('확인 필요'))
+      ).find((element) => element.textContent?.includes('조치 필요'))
     );
     expect(badge.title).toContain('머지 후 검증이 실패했습니다.');
     expect(badge.title).toContain('verify · 머지 후 검증이 실패했습니다.');
@@ -12165,7 +12180,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     const badge = /** @type {HTMLElement} */ (
       Array.from(
         rowOf(mount, 'RD-1').querySelectorAll('.worker-mini__badge')
-      ).find((element) => element.textContent?.includes('확인 필요'))
+      ).find((element) => element.textContent?.includes('조치 필요'))
     );
     expect(badge.title).toContain(
       '자동 수리 레인이 은퇴해 사람 처리로 넘어왔습니다.'
@@ -12193,7 +12208,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     const badge = /** @type {HTMLElement} */ (
       Array.from(
         rowOf(mount, 'RD-1').querySelectorAll('.worker-mini__badge')
-      ).find((element) => element.textContent?.includes('확인 필요'))
+      ).find((element) => element.textContent?.includes('조치 필요'))
     );
     expect(badge.title).toContain('cleanup · future_code');
     expect(
@@ -12220,10 +12235,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     const badge = rowOf(mount, 'RD-1').querySelector('.worker-mini__badge');
-    expect(badge?.textContent).toContain('마무리 중');
-    expect(badge?.querySelector('[title]')?.getAttribute('title')).toContain(
-      '마무리 중'
-    );
+    expect(badge?.textContent).toContain('머지 대기 #1');
   });
 
   test('shows paused recovery while preserving the manual merge path', () => {
@@ -12243,7 +12255,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     const row = rowOf(mount, 'RD-1');
-    expect(row.textContent).toContain('자동 진행 일시정지');
+    expect(row.textContent).toContain('자동 머지 일시정지');
     expect(
       /** @type {HTMLButtonElement} */ (
         row.querySelector('.worker-mini__merge')
@@ -12270,10 +12282,10 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     const row = rowOf(mount, 'RD-1');
-    expect(row.textContent).toContain('확인 필요');
+    expect(row.textContent).toContain('조치 필요');
     const badge = /** @type {HTMLElement} */ (
       Array.from(row.querySelectorAll('.worker-mini__badge')).find((element) =>
-        element.textContent?.includes('확인 필요')
+        element.textContent?.includes('조치 필요')
       )
     );
     expect(badge.classList.contains('worker-mini__badge--alert')).toBe(true);
@@ -12286,7 +12298,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
 
     const row = rowOf(mount, 'RD-1');
     expect(row.textContent).not.toContain('자동 수정');
-    expect(row.textContent).not.toContain('확인 필요');
+    expect(row.textContent).not.toContain('조치 필요');
   });
 
   test('renders the waiting position badge and swaps 머지 for 취소', () => {
@@ -12338,7 +12350,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
 
     const row = rowOf(mount, 'RD-1');
 
-    expect(row.textContent).toContain('해소 대기 — 실행 슬롯 대기 중');
+    expect(row.textContent).toContain('충돌 해결 차례 대기');
     expect(row.classList.contains('worker-mini--alert')).toBe(false);
   });
 
@@ -12514,9 +12526,9 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
   });
 
   test.each([
-    ['waiting', '충돌 해소 중', true],
-    ['yielded', '충돌 해소 계속 중 · 완료 후 우선 머지', true],
-    ['ready', '충돌 해소 완료 · 재검증 대기', false]
+    ['waiting', '충돌 자동 해결 중', true],
+    ['yielded', '충돌 해결 중 · 큐 양보', true],
+    ['ready', '충돌 해결됨 · 다시 확인 대기', false]
   ])(
     'renders the %s resolution badge without a failure alert',
     (state, label, live) => {
@@ -12566,7 +12578,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
 
     const text = rowOf(mount, 'RD-1').textContent || '';
 
-    expect(text).not.toContain('충돌 해소 중');
+    expect(text).not.toContain('충돌 자동 해결 중');
     expect(text).not.toContain('충돌 해소 계속 중');
     expect(text).not.toContain('충돌 해소 완료');
     expect(text).toContain('머지 대기 #1');
@@ -12655,7 +12667,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     expect(cancel.disabled).toBe(false);
   });
 
-  test('the active item shows no position badge and cannot be cancelled', () => {
+  test('keeps the position when activity is unknown and locks cancellation', () => {
     const { mount } = mountLane(
       laneOf(['RD-1'], {
         merge_queue: [{ bead_id: 'RD-1', resolution_rounds: 0 }],
@@ -12668,7 +12680,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       Array.from(row.querySelectorAll('.worker-mini__badge')).map(
         (b) => b.textContent
       )
-    ).not.toContain('머지 대기 #1');
+    ).toContain('머지 대기 #1');
     const cancel = /** @type {HTMLButtonElement} */ (
       row.querySelector('.worker-mini__merge-cancel')
     );
@@ -12692,7 +12704,10 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       Array.from(row.querySelectorAll('.worker-mini__badge')).map(
         (b) => b.textContent
       )
-    ).toContain('머지 실패 — 충돌 해소 2회 초과');
+    ).toContain('충돌 해결 실패');
+    expect(row.querySelector('.worker-mini__reason')?.textContent).toContain(
+      '충돌 해소 2회 초과'
+    );
     expect(
       /** @type {HTMLButtonElement} */ (
         row.querySelector('.worker-mini__merge')
@@ -12823,8 +12838,12 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       })
     );
 
-    expect(rowOf(mount, 'RD-1').textContent).toContain(
-      '자동 제외 — 충돌 해소 2회 초과'
+    const row = rowOf(mount, 'RD-1');
+    expect(row.querySelector('.worker-mini__badge')?.textContent).toBe(
+      '자동 머지 제외'
+    );
+    expect(row.querySelector('.worker-mini__reason')?.textContent).toContain(
+      '충돌 해소 2회 초과'
     );
   });
 
@@ -12883,7 +12902,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       })
     );
 
-    expect(rowOf(mount, 'RD-1').textContent).not.toContain('자동 제외');
+    expect(rowOf(mount, 'RD-1').textContent).not.toContain('자동 머지 제외');
   });
 
   test('a running queue turns the header button into 일괄 머지 중단', async () => {
@@ -13329,13 +13348,13 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       expect(cancel?.disabled).toBe(true);
     });
 
-    test('ranks the connection wait below 머지 중', () => {
+    test('ranks a confirmed connection wait ahead of progress', () => {
       const result = prStatusBadge({
         merge_step: { label: '머지 2/6' },
         github_hold: { ...WAIT_HOLD, since: SINCE }
       });
 
-      expect(result?.label).toBe('머지 중');
+      expect(result?.label).toBe('GitHub 연결 대기');
     });
 
     test('ranks the connection wait above 머지 실패', () => {
@@ -13460,7 +13479,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     test('names a moved-candidate exclusion by its phrase', () => {
       const result = prStatusBadge({ queue_failure: 'verify_candidate_moved' });
 
-      expect(result?.label).toBe('머지 실패 — 머지 직전 후보가 계속 바뀜');
+      expect(result?.label).toBe('변경이 계속돼 머지 보류');
     });
 
     test('shows the connection-wait notice for a refused [머지] click', async () => {
@@ -13612,7 +13631,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
     });
 
     expect(result).toMatchObject({
-      label: '영수증 확인 필요 · main_receipt_unbacked',
+      label: '실행 기록 확인 필요',
       alert: true
     });
     expect(result?.title).toContain('main_receipt_unbacked');
@@ -13622,16 +13641,17 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
     const result = prStatusBadge({
       auto_pending: true,
       queued: true,
-      gate: { reason: 'review_receipt_missing' }
+      review_action: { reason: 'review_receipt_missing' }
     });
 
-    expect(result).toMatchObject({ label: '최종 변경 리뷰 필요', alert: true });
+    expect(result).toMatchObject({ label: '리뷰 필요', alert: true });
   });
 
-  test('shows 확인 중 for a queued row whose receipt warning the queue re-checks (UI-kxhf)', () => {
+  test('keeps the recorded queue position until the check starts (UI-kxhf)', () => {
     const result = prStatusBadge({
       auto_pending: true,
       queued: true,
+      queue_position: 2,
       receipt_check: {
         ok: false,
         probe_error: false,
@@ -13640,23 +13660,23 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       }
     });
 
-    expect(result?.label).toBe('확인 중');
+    expect(result?.label).toBe('머지 대기 #2');
   });
 
   test('keeps the review warning on an unqueued row (UI-kxhf)', () => {
     const result = prStatusBadge({
       auto_pending: false,
-      gate: { reason: 'review_receipt_missing' }
+      review_action: { reason: 'review_receipt_missing' }
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
   });
 
   test('never hides a warning on a queued row the queue gave up on (UI-kxhf)', () => {
     const result = prStatusBadge({
       auto_pending: false,
       queued: true,
-      gate: { reason: 'review_receipt_missing' }
+      review_action: { reason: 'review_receipt_missing' }
     });
 
     expect(result?.label).not.toBe('확인 중');
@@ -13672,7 +13692,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       }
     });
 
-    expect(result?.label).toBe('영수증 확인 필요 · unit_plan_mismatch');
+    expect(result?.label).toBe('실행 기록 확인 필요');
     expect(result?.title).toContain('unit_plan_mismatch');
     expect(result?.title).toContain('main_receipt_unbacked');
   });
@@ -13688,7 +13708,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       gate: { enabled: true }
     });
 
-    expect(result?.label).toBe('머지 가능');
+    expect(result?.label).toBe('머지할 수 있음');
   });
 
   test('stays quiet when the receipt observation itself failed', () => {
@@ -13702,12 +13722,12 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       gate: { enabled: true }
     });
 
-    expect(result?.label).toBe('머지 가능');
+    expect(result?.label).toBe('머지할 수 있음');
   });
 
   test('keeps the review receipt above the execution receipt', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_missing' },
+      review_action: { reason: 'review_receipt_missing' },
       receipt_check: {
         ok: false,
         probe_error: false,
@@ -13716,7 +13736,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       }
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
   });
 
   test('keeps a continuation choice above progress and failures', () => {
@@ -13726,50 +13746,56 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       queue_failure: 'not_in_pr_wait'
     });
 
-    expect(result).toMatchObject({ label: '이어하기 선택 필요', alert: true });
+    expect(result).toMatchObject({
+      label: '이어갈 방식 선택 필요',
+      alert: true
+    });
   });
 
-  test('keeps progress above an actionable gate', () => {
+  test('keeps a required base update above progress', () => {
     const result = prStatusBadge({
       merge_step: { label: 'squash merge' },
       gate: { reason: 'base_behind' }
     });
 
-    expect(result).toMatchObject({ label: '머지 중', live: true });
+    expect(result).toMatchObject({
+      label: '대상 브랜치 반영 필요',
+      alert: true
+    });
   });
 
   test('keeps an actionable gate above a failure record', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_stale' },
+      review_action: { reason: 'review_receipt_stale' },
       queue_failure: 'not_in_pr_wait'
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
     expect(result?.title).toContain('not_in_pr_wait');
   });
 
   test('explains a stale receipt as abnormal history, not a moved head', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_stale' }
+      review_action: { reason: 'review_receipt_stale' }
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
     expect(result?.title).toContain('조상이 아닙니다');
   });
 
   test('holds an undetermined review verdict with the other three (UI-qksl §4 1번)', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_undetermined' }
+      review_action: { reason: 'review_receipt_undetermined' }
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
     expect(result?.title).toContain('ancestry probe를 완료하지 못했습니다');
     expect(result?.title).toContain('[리뷰 후 머지]가 이 보류의 출구입니다');
   });
 
   test('keeps the stale wording to history, not to probe failure', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_stale' }
+      review_action: { reason: 'review_receipt_stale' }
     });
 
     expect(result?.title).not.toContain('확인에 실패');
@@ -13777,10 +13803,10 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
 
   test('explains a missing receipt without the ancestry wording', () => {
     const result = prStatusBadge({
-      gate: { reason: 'review_receipt_missing' }
+      review_action: { reason: 'review_receipt_missing' }
     });
 
-    expect(result?.label).toBe('최종 변경 리뷰 필요');
+    expect(result?.label).toBe('리뷰 필요');
     expect(result?.title).toContain('리뷰 영수증이 없습니다');
   });
 
@@ -13789,7 +13815,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
       gate: { reason: 'spec_id_missing' }
     });
 
-    expect(result).toMatchObject({ label: '스펙 ID 누락', alert: true });
+    expect(result).toMatchObject({ label: '사양 연결 필요', alert: true });
     expect(result?.title).toContain('bd update --spec-id');
   });
 
@@ -16682,7 +16708,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
     );
   }
 
-  test('badges a waiting_metadata row 정정 대기 with its original reason', () => {
+  test('badges a waiting_metadata row 이슈 기록 수정 대기 with its original reason', () => {
     const mount = render(
       prWaitQueue({
         completion_status: completionOf('waiting_metadata', {
@@ -16696,7 +16722,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    const badge = badgeWith(mount, '정정 대기');
+    const badge = badgeWith(mount, '이슈 기록 수정 대기');
 
     expect(badge).not.toBeUndefined();
     expect(badge.title).toContain('원 사유: spec_id_missing');
@@ -16717,7 +16743,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    const badge = badgeWith(mount, '영수증 대기 — unit_plan_mismatch');
+    const badge = badgeWith(mount, '실행 기록 수정 대기');
 
     expect(badge).not.toBeUndefined();
     expect(badge.classList.contains('worker-mini__badge--alert')).toBe(false);
@@ -16742,7 +16768,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
     );
 
     expect(result).toEqual({
-      label: '영수증 대기 — approval_forged',
+      label: '실행 기록 수정 대기',
       details: [
         '원 사유: receipt_unbacked:approval_forged',
         '새 커밋·새 영수증·재관측이 오면 자동 재개'
@@ -16751,7 +16777,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
     });
   });
 
-  test('keeps 정정 대기 for a non-receipt origin reason', () => {
+  test('keeps 이슈 기록 수정 대기 for a non-receipt origin reason', () => {
     const result = autoResolutionBadge(
       /** @type {any} */ ({
         phase: 'waiting_metadata',
@@ -16765,7 +16791,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    expect(result?.label).toBe('정정 대기');
+    expect(result?.label).toBe('이슈 기록 수정 대기');
   });
 
   test('returns null when the resolution record is absent', () => {
@@ -16776,25 +16802,30 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
     expect(result).toBeNull();
   });
 
-  test('badges a retrying row 재시도 n/3 with its next wake and last error', () => {
+  test('shows a scheduled verification retry with its next wake and last error', () => {
     const next_at = Date.parse('2026-08-24T10:30:00Z');
     const mount = render(
       prWaitQueue({
-        completion_status: completionOf('retrying', {
-          class: 'retry',
-          origin_reason: 'verify_cmd_failed',
-          attempts: 2,
-          attempt_cap: 3,
-          next_at,
-          last_error: 'npm ci exited 1'
-        })
+        completion_status: completionOf(
+          'retrying',
+          {
+            class: 'retry',
+            origin_reason: 'verify_cmd_failed',
+            attempts: 2,
+            attempt_cap: 3,
+            next_at,
+            last_error: 'npm ci exited 1'
+          },
+          { failure_stage: 'verify' }
+        )
       })
     );
 
-    const badge = badgeWith(mount, '재시도 2/3');
+    const badge = badgeWith(mount, '검증 재시도 대기');
 
     expect(badge).not.toBeUndefined();
-    const title = badge.querySelector('[title]')?.getAttribute('title') || '';
+    const title = badge.title;
+    expect(title).toContain('재시도 2/3');
     expect(title).toContain('원 사유: verify_cmd_failed');
     expect(title).toContain(`다음 시각 ${formatTimestampLocal(next_at)}`);
     expect(title).toContain('마지막 오류: npm ci exited 1');
@@ -16899,15 +16930,9 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    const row = /** @type {HTMLElement} */ (
-      mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
-    );
-
-    expect(
-      badgeWith(mount, '영수증 대기 — unit_plan_mismatch')
-    ).not.toBeUndefined();
-    expect(row.textContent).not.toContain('머지 실패');
-    expect(row.textContent).not.toContain('영수증 확인 필요');
+    expect(badgeWith(mount, '실행 기록 수정 대기')).not.toBeUndefined();
+    expect(badgeWith(mount, '머지 실패')).toBeUndefined();
+    expect(badgeWith(mount, '실행 기록 확인 필요')).toBeUndefined();
   });
 
   test('prefers 영수증 대기 over the recorded receipt warning', () => {
@@ -16927,9 +16952,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
 
     const mount = render(queue);
 
-    expect(
-      badgeWith(mount, '영수증 대기 — unit_plan_mismatch')
-    ).not.toBeUndefined();
+    expect(badgeWith(mount, '실행 기록 수정 대기')).not.toBeUndefined();
     expect(
       /** @type {HTMLElement} */ (
         mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
@@ -16946,7 +16969,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    const badge = badgeWith(mount, '확인 필요');
+    const badge = badgeWith(mount, '조치 필요');
 
     expect(badge.title).toContain('원 사유: verify_cmd_failed');
   });
@@ -16960,7 +16983,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    const badge = badgeWith(mount, '확인 필요');
+    const badge = badgeWith(mount, '조치 필요');
 
     expect(badge.title).toContain('원 사유: review_receipt_missing');
   });
@@ -16993,7 +17016,7 @@ describe('worker view — 자동 해소 phase 배지 (UI-hk74 §9)', () => {
       })
     );
 
-    expect(result?.label).toBe('재시도 2');
+    expect(result?.details).toContain('재시도 2');
   });
 });
 
@@ -17699,9 +17722,7 @@ describe('PR 대기 뱃지 우선순위·영수증 라벨 (UI-17mj §2.4)', () =
   test('names the first violation code in the receipt badge label', () => {
     const mount = renderRow({ receipt_check: VIOLATION });
 
-    expect(badge(mount).textContent?.trim()).toBe(
-      '영수증 확인 필요 · unit_plan_mismatch'
-    );
+    expect(badge(mount).textContent?.trim()).toBe('실행 기록 확인 필요');
   });
 
   test('keeps the full code list in the receipt badge tooltip', () => {
@@ -17733,8 +17754,8 @@ describe('PR 대기 뱃지 우선순위·영수증 라벨 (UI-17mj §2.4)', () =
         row(mount)
           .querySelector('.worker-mini__badge--activity')
           ?.textContent?.trim()
-      ).toBe('충돌 해소 중');
-      expect(row(mount).textContent).not.toContain('최종 변경 리뷰 필요');
+      ).toBe('충돌 자동 해결 중');
+      expect(row(mount).textContent).not.toContain('리뷰 필요');
       expect(row(mount).textContent).not.toContain('영수증 확인 필요');
     }
   );
@@ -17748,8 +17769,8 @@ describe('PR 대기 뱃지 우선순위·영수증 라벨 (UI-17mj §2.4)', () =
         attempts: resolutionSession('paused')
       });
 
-      expect(badge(mount).textContent?.trim()).toBe('충돌 해소 일시정지');
-      expect(row(mount).textContent).not.toContain('최종 변경 리뷰 필요');
+      expect(badge(mount).textContent?.trim()).toBe('충돌 해결 일시정지');
+      expect(row(mount).textContent).not.toContain('리뷰 필요');
       expect(row(mount).textContent).not.toContain('영수증 확인 필요');
     }
   );

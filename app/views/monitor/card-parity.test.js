@@ -30,6 +30,7 @@ vi.mock('../../../server/worker/attach.js', async (importOriginal) => {
   return {
     ...actual,
     readBeadTimeline: vi.fn(actual.readBeadTimeline),
+    workerRepoId: vi.fn(actual.workerRepoId),
     workerWaitState: vi.fn(actual.workerWaitState),
     workerAttached: vi.fn(actual.workerAttached)
   };
@@ -59,7 +60,7 @@ const { fetchListForSubscription } =
 const { makeAttempt } = await import('../../../server/worker/queue-store.js');
 const { hubAttemptDirectory, writeHubRecord } =
   await import('../../../server/worker/hub-attempt.js');
-const { workerAttached, workerWaitState, readBeadTimeline } =
+const { workerAttached, workerWaitState, readBeadTimeline, workerRepoId } =
   await import('../../../server/worker/attach.js');
 const { judgeWaitReasons } =
   await import('../../../server/worker/wait-judgment.js');
@@ -575,9 +576,11 @@ function seedExternalWait(raw_queue, takeover_blocker, judged_beads = []) {
 }
 
 /**
- * Seed what the PR poller observed for the three PR 대기 beads.
+ * Seed what the PR poller observed for the PR 대기 beads.
+ *
+ * @param {string} [base_sha]
  */
-function seedPrObservations() {
+function seedPrObservations(base_sha) {
   const observations = getWorkerRuntime().prObservations;
   /**
    * @param {number} number
@@ -595,7 +598,10 @@ function seedPrObservations() {
     base_ref: 'main',
     ...patch
   });
-  observations.record(WS, 'W-1', { pr: pr(11) });
+  observations.record(WS, 'W-1', {
+    pr: pr(11),
+    verification_base_sha: base_sha
+  });
   observations.record(WS, 'W-2', {
     pr: pr(12, { state: 'MERGED', merge_sha: 'c'.repeat(40) })
   });
@@ -825,16 +831,18 @@ function mountMonitor(mount, raw_queue, execPresetStore) {
  * chip bindings from.
  * @param {string[]} [judged_beads] - Beads whose own wait reasons the server
  * judgment carries to both tabs.
+ * @param {string} [base_sha] - Current verified target for W-1.
  * @returns {Promise<{ worker: HTMLElement, monitor: HTMLElement }>}
  */
 async function drawBothTabs(
   takeover_blocker,
   queue_patch = {},
   execPresetStore,
-  judged_beads = []
+  judged_beads = [],
+  base_sha
 ) {
   stubBd();
-  seedPrObservations();
+  seedPrObservations(base_sha);
   await warmServerCaches();
   const raw_queue = { ...rawQueue(), ...queue_patch };
   seedExternalWait(raw_queue, takeover_blocker, judged_beads);
@@ -1127,9 +1135,10 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     ).toEqual(['deploy-live', 'deploy-live', 'deploy-live']);
   });
 
-  test('shows the same live pre-merge verify on an unmerged PR in both tabs', async () => {
+  test('shows the same live base-change recheck on an unmerged PR in both tabs', async () => {
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
     const head_sha = '1'.repeat(40);
+    const base_sha = '3'.repeat(40);
     const log_path = path.join(tmp_root, 'verify.log');
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       Response.json({
@@ -1142,23 +1151,42 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         typical_ms: 180_000
       })
     );
-    const activity = getWorkerRuntime().activityStore;
-    activity.beginVerifying(WS, 'W-1');
-    teardown.push(() => activity.endVerifying(WS, 'W-1'));
+    vi.mocked(workerRepoId).mockReturnValue(WS);
+    teardown.push(() => vi.mocked(workerRepoId).mockReset());
 
-    const { worker, monitor } = await drawBothTabs(undefined, {
-      repo_operations: {
-        'verify-live': {
-          schema: 1,
-          kind: 'verify',
-          state: 'running',
-          target_sha: head_sha,
-          subjects: [{ bead_id: 'W-1', merged_sha: head_sha }],
-          started_at: NOW - 60_000,
-          log_path
+    const { worker, monitor } = await drawBothTabs(
+      undefined,
+      {
+        repo_operations: {
+          'verify-live': {
+            schema: 1,
+            kind: 'verify',
+            state: 'running',
+            repo_id: WS,
+            target_base: 'main',
+            effective_base_sha: base_sha,
+            target_sha: head_sha,
+            verify_head_sha: head_sha,
+            pr_verifications: {
+              'W-1': {
+                pr_number: 11,
+                pr_url: 'https://github.com/example/repo/pull/11',
+                head_sha,
+                at: NOW - 60_000,
+                reason: 'base_changed',
+                base_changed: true
+              }
+            },
+            subjects: [{ bead_id: 'W-1', merged_sha: head_sha }],
+            started_at: NOW - 60_000,
+            log_path
+          }
         }
-      }
-    });
+      },
+      undefined,
+      [],
+      base_sha
+    );
     await vi.waitFor(() =>
       expect(worker.querySelector('.merge-live__line')?.textContent).toBe(
         'vitest run'
@@ -1172,7 +1200,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       cards.map((card) =>
         card?.querySelector('.merge-live .merge-step')?.textContent?.trim()
       )
-    ).toEqual(['머지 전 검증', '머지 전 검증']);
+    ).toEqual(['main 변경으로 재검증 중', 'main 변경으로 재검증 중']);
   });
 
   test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
@@ -1217,11 +1245,11 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
           step.querySelector('.visually-hidden')?.textContent
         ])
       ).toEqual([
-        ['base 포함 확인', '완료'],
+        ['대상 브랜치 반영 확인', '완료'],
         ['저장소 작업', '멈춤'],
-        ['머지 후 잡', '남음'],
+        ['머지 후 작업', '남음'],
         ['브랜치 정리', '남음'],
-        ['부모 close', '남음']
+        ['이슈 닫기', '남음']
       ]);
     }
   });
@@ -2033,7 +2061,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     );
 
     for (const text of texts) {
-      expect(text).toContain('외부 PR 사람 처리 필요');
+      expect(text).toContain('외부 PR · 사람 조치 필요');
     }
   });
 

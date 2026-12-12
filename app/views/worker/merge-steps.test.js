@@ -72,7 +72,7 @@ describe('mergeStepView', () => {
 
   test('names the post_merge_jobs cursor without claiming a card position', () => {
     expect(mergeStepView('post_merge_jobs')).toEqual({
-      label: '머지 후 잡',
+      label: '머지 후 작업',
       index: 0,
       total: 6,
       percent: 0
@@ -119,7 +119,7 @@ describe('cleanupStepLabel', () => {
   });
 
   test('names the post_merge_jobs step in Korean', () => {
-    expect(cleanupStepLabel('post_merge_jobs')).toBe('머지 후 잡');
+    expect(cleanupStepLabel('post_merge_jobs')).toBe('머지 후 작업');
   });
 
   test('falls back to the raw token', () => {

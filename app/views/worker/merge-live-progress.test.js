@@ -72,6 +72,14 @@ function draw(summary, operation = {}, delayed = false) {
 }
 
 describe('merge progress card', () => {
+  test('shows an indeterminate bar while an execution has no estimate', () => {
+    draw({ typical_ms: null });
+
+    const bar = mount.querySelector('[role="progressbar"]');
+    expect(bar?.getAttribute('aria-label')).toBe('실행 중');
+    expect(bar?.hasAttribute('aria-valuenow')).toBe(false);
+  });
+
   test('places the substep between the phase and the running clock', () => {
     draw({ attempt: { id: 'a', offset: 0, started_at: NOW - 192_000 } });
 
@@ -178,7 +186,6 @@ describe('merge progress card', () => {
   });
 
   test.each([
-    ['running', null],
     ['queued', 240_000],
     ['retry_pending', 240_000]
   ])('omits the estimate for %s with median %s', (state, typical_ms) => {

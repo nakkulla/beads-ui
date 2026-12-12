@@ -799,6 +799,9 @@ describe('merge click — the three branches (worker-phase2 §6)', () => {
       result_head_sha
     });
     expect(h.gh.updateBranch).toHaveBeenCalledWith(REPO, 304);
+    expect(
+      h.activity.baseUpdateHead(WS, BEAD, prOf().url, result_head_sha)
+    ).toBe(result_head_sha);
   });
 
   test('fails closed when a base update returns no result head', async () => {
@@ -3072,13 +3075,39 @@ describe('[폐기] — the order-sensitive discard transition (discard spec §1)
 });
 
 describe('worker/pr-actions — merge progress (UI-raqh §4)', () => {
+  test('exposes the actual GitHub checks and merge command as they run', async () => {
+    const env = makeActions();
+    const read = env.gh.prDetail.getMockImplementation();
+    const merge = env.gh.mergeSquash.getMockImplementation();
+    const displayed = new Set();
+    env.gh.prDetail.mockImplementation(async () => {
+      const activity = env.activity.get(WS, BEAD);
+      displayed.add(activity?.stage || activity?.merge_progress?.step);
+      return await /** @type {NonNullable<typeof read>} */ (read)();
+    });
+    env.gh.mergeSquash.mockImplementation(async () => {
+      displayed.add(env.activity.get(WS, BEAD)?.merge_progress?.step);
+      return await /** @type {NonNullable<typeof merge>} */ (merge)();
+    });
+
+    await env.actions.merge(BEAD);
+
+    expect([...displayed]).toEqual([
+      'mergeability',
+      'candidate_recheck',
+      'merge_request',
+      'merge_confirmation'
+    ]);
+  });
+
   test('walks request-bound closure steps in contract order', async () => {
     const env = makeActions();
 
     await env.actions.merge(BEAD);
 
     expect(env.steps).toEqual([
-      'merging',
+      'merge_request',
+      'merge_confirmation',
       'base_containment',
       'repo_operations',
       'post_merge_jobs',

@@ -11,6 +11,7 @@ import { writeForeignCandidateOwner } from './foreign-target.js';
 import { createLockManager } from './locks.js';
 import { createNotifier } from './notify.js';
 import { repairHandoffDescription } from './operation-recovery.js';
+import { currentPrVerification } from './pr-verification-display.js';
 import { __resetQueueEventsForTest, onQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -1444,6 +1445,77 @@ function verifyCandidate(overrides = {}) {
 }
 
 describe('verify candidate pinned commits', () => {
+  test.each([
+    {
+      name: 'base changes',
+      head_sha: HEAD,
+      base_sha: TARGET,
+      updated: false,
+      reason: 'base_changed',
+      base_changed: true
+    },
+    {
+      name: 'head changes',
+      head_sha: TARGET,
+      base_sha: BASE,
+      updated: false,
+      reason: 'head_changed',
+      base_changed: false
+    },
+    {
+      name: 'both move independently',
+      head_sha: '9'.repeat(40),
+      base_sha: TARGET,
+      updated: false,
+      reason: 'head_changed',
+      base_changed: true
+    },
+    {
+      name: 'server applies the new base',
+      head_sha: '9'.repeat(40),
+      base_sha: TARGET,
+      updated: true,
+      reason: 'base_changed',
+      base_changed: true
+    }
+  ])(
+    'records the reason when $name',
+    async ({ head_sha, base_sha, updated, reason, base_changed }) => {
+      let now = 100;
+      const { store, coordinator } = coordinatorFor({
+        now: () => now,
+        gitRun: gitForVerify({ verify: true }),
+        verifyCheckout: {
+          materialize: async (
+            /** @type {{ head_sha: string }} */ candidate
+          ) => ({
+            ok: true,
+            path: root,
+            tree_sha: candidate.head_sha === HEAD ? TREE : '8'.repeat(40)
+          }),
+          cleanup: async () => {}
+        }
+      });
+      const pr_url = 'https://github.com/example/repo/pull/7';
+      await coordinator.ensureVerify(verifyCandidate({ pr_url }));
+      now = 200;
+
+      const result = await coordinator.ensureVerify(
+        verifyCandidate({
+          pr_url,
+          head_sha,
+          base_sha,
+          ...(updated ? { base_update_head_sha: head_sha } : {})
+        })
+      );
+
+      expect(
+        store.snapshot(root).repo_operations[String(result.operation_id)]
+          ?.pr_verifications?.['UI-1']
+      ).toMatchObject({ reason, base_changed, head_sha });
+    }
+  );
+
   test.each([
     { present: true, fetched: true, expected: true },
     { present: false, fetched: true, expected: true },
@@ -7766,7 +7838,9 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     harness.start.mockReturnValueOnce(
       /** @type {any} */ ({ ok: false, code: 'repo_operation_spawn_failed' })
     );
-    const failed = await harness.coordinator.ensureVerify(verifyCandidate());
+    const failed = await harness.coordinator.ensureVerify(
+      verifyCandidate({ pr_url: 'https://github.com/o/r/pull/7' })
+    );
     const failed_id = String(failed.operation_id);
     const record = harness.store.snapshot(root).repo_operations[failed_id];
     return {
@@ -7823,10 +7897,27 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
   test('returns the succeeded pre-merge verify successor without authority', async () => {
     const harness = retryHarness();
     const { finished_at } = await seedFailedPreMergeVerify(harness);
+    const pr_url = 'https://github.com/o/r/pull/7';
+    const observed = {
+      pr: {
+        state: 'OPEN',
+        number: 7,
+        url: pr_url,
+        head_sha: HEAD,
+        base_ref: 'main'
+      }
+    };
     const retried = await harness.coordinator.ensureVerify(
-      verifyCandidate({ retry_requested_at: finished_at + 1 })
+      verifyCandidate({ retry_requested_at: finished_at + 1, pr_url })
     );
     const retried_id = String(retried.operation_id);
+    const running = currentPrVerification(
+      harness.store.snapshot(root).repo_operations,
+      'UI-1',
+      observed,
+      root,
+      BASE
+    );
     harness.store.settleRepoOperation(root, {
       operation_id: retried_id,
       attempt_id:
@@ -7835,13 +7926,18 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       signal: null
     });
 
-    const adopted = await harness.coordinator.ensureVerify(verifyCandidate());
+    const adopted = await harness.coordinator.ensureVerify(
+      verifyCandidate({ pr_url })
+    );
+    const after_adoption = harness.store.snapshot(root).repo_operations;
 
     expect([
       adopted.operation_id,
-      harness.store.snapshot(root).repo_operations[retried_id].state,
-      harness.start.mock.calls.length
-    ]).toEqual([retried_id, 'succeeded', 2]);
+      after_adoption[retried_id].state,
+      harness.start.mock.calls.length,
+      running?.reason,
+      currentPrVerification(after_adoption, 'UI-1', observed, root, BASE)
+    ]).toEqual([retried_id, 'succeeded', 2, 'retry', null]);
   });
 
   test('finds the cleanup verify chain tip with its stored PR head', async () => {

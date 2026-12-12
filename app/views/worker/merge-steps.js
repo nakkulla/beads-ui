@@ -40,11 +40,11 @@ export const MERGE_STEPS = [
  * @type {Array<{ step: string, label: string }>}
  */
 export const CLEANUP_STEPS = [
-  { step: 'base_containment', label: 'base 포함 확인' },
+  { step: 'base_containment', label: '대상 브랜치 반영 확인' },
   { step: 'repo_operations', label: '저장소 작업' },
-  { step: 'post_merge_jobs', label: '머지 후 잡' },
+  { step: 'post_merge_jobs', label: '머지 후 작업' },
   { step: 'branch_cleanup', label: '브랜치 정리' },
-  { step: 'parent_close', label: '부모 close' }
+  { step: 'parent_close', label: '이슈 닫기' }
 ];
 
 /**
@@ -61,10 +61,11 @@ const UNPOSITIONED_CURSOR_STEPS = new Set([
 
 /** @type {Record<string, { step: string, label: string }>} */
 const MERGE_PROGRESS_STEPS = {
-  merging: { step: 'merge', label: '머지 중' },
-  base_containment: { step: 'base', label: 'base 확인 중' },
+  merge_request: { step: 'merge', label: '머지 요청 중' },
+  merge_confirmation: { step: 'merge', label: 'GitHub 머지 확인 대기' },
+  base_containment: { step: 'base', label: '대상 브랜치 반영 확인 중' },
   branch_cleanup: { step: 'branch', label: '브랜치 정리 중' },
-  parent_close: { step: 'close', label: '부모 close 중' }
+  parent_close: { step: 'close', label: '이슈 닫는 중' }
 };
 
 /**

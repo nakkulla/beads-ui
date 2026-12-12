@@ -12,7 +12,7 @@ import { mergeCardStepTemplate } from './merge-steps.js';
 const poller = createMergeLogPoller();
 const ESTIMATE_LABEL = '최근 성공 실행의 중앙값으로 어림한 진행';
 const EMPTY_STATE = { summary: null, delayed: false };
-/** @typedef {{ label: string, index: number, total: number, percent: number, failed?: boolean, operation?: MergeOperation }} LiveProgress */
+/** @typedef {{ label: string, index: number, total: number, percent: number, failed?: boolean, detail?: string, operation?: MergeOperation }} LiveProgress */
 /** @type {WeakMap<Element, { intersecting: boolean, refresh: () => void }>} */
 const in_view = new WeakMap();
 let observer = /** @type {IntersectionObserver|null} */ (null);
@@ -82,16 +82,16 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
   }
   const { summary, delayed } = state;
   const running = operation.state === 'running' && summary?.status !== 'ended';
+  const can_open = workspace && operation.id && operation.path;
   const step = running ? summary?.step : null;
   // The queue's started_at survives automatic retry consumption. For that
   // invocation the current log boundary supplies the new run's start time.
-  const since =
-    running && operation.started_at !== null
-      ? (summary?.attempt?.started_at ??
-        (operation.retried ? null : operation.started_at))
-      : operation.state === 'queued'
-        ? operation.requested_at
-        : null;
+  const since = running
+    ? (summary?.attempt?.started_at ??
+      (operation.retried ? null : operation.started_at))
+    : operation.state === 'queued'
+      ? operation.requested_at
+      : null;
   const elapsed = since === null ? null : Math.max(0, now - since);
   const output_at = summary?.output_at;
   const age =
@@ -112,11 +112,14 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
             ><span>${runningElapsed(elapsed)}</span>`
         : nothing}
     </div>
-    ${running
+    ${progress.detail
+      ? html`<span class="merge-live__detail">${progress.detail}</span>`
+      : nothing}
+    ${running || (operation.state === 'failed' && can_open)
       ? html`<div class="merge-live__output">
-          ${summary?.line
+          ${running && summary?.line
             ? html`<span class="merge-live__line">${summary.line}</span>`
-            : delayed
+            : delayed || !running
               ? nothing
               : logBadge('출력 대기', '첫 출력 대기')}
           ${age
@@ -126,7 +129,7 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
                 )}`
             : nothing}
           ${delayed ? logBadge('조회 지연', '로그 조회 지연') : nothing}
-          ${workspace && operation.id && operation.path
+          ${can_open
             ? html`<button
                 type="button"
                 class="op-btn op-btn--ghost merge-live__open"
@@ -140,8 +143,20 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
               </button>`
             : nothing}
         </div>`
-      : nothing}${elapsed !== null && typeof typical === 'number' && typical > 0
-      ? estimate(elapsed, typical)
+      : nothing}${running
+      ? elapsed !== null && typeof typical === 'number' && typical > 0
+        ? estimate(elapsed, typical)
+        : html`<div class="merge-live__estimate">
+            <span
+              class="worker-plan__progress-track"
+              role="progressbar"
+              aria-label="실행 중"
+            >
+              <span
+                class="worker-plan__progress-fill merge-live__indeterminate"
+              ></span>
+            </span>
+          </div>`
       : nothing}`;
 }
 
@@ -204,7 +219,11 @@ class MergeLiveProgress extends AsyncDirective {
   reconnected() {
     const { element, progress, workspace } = this;
     const operation = progress?.operation;
-    if (!element || !operation || operation.state === 'retry_pending') {
+    if (
+      !element ||
+      !operation ||
+      !['running', 'queued'].includes(operation.state)
+    ) {
       return;
     }
     const id =

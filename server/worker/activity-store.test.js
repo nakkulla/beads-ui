@@ -2,6 +2,15 @@ import { describe, expect, test } from 'vitest';
 import { createActivityStore } from './activity-store.js';
 
 describe('worker/activity-store — poller activity', () => {
+  test('keeps the newer stage when an overlapping stage ends', () => {
+    const store = createActivityStore();
+    const finish_older = store.beginStage('/ws', 'UI-1', 'review_receipt');
+    store.beginStage('/ws', 'UI-1', 'candidate_recheck');
+
+    finish_older();
+
+    expect(store.get('/ws', 'UI-1')?.stage).toBe('candidate_recheck');
+  });
   test('reports no activity for a bead nothing touched', () => {
     const store = createActivityStore();
 

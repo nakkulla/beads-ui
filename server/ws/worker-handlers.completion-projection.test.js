@@ -272,14 +272,14 @@ describe('completion_status follow-up wait projection (UI-ty6k §4.3)', () => {
       );
     }
 
-    test('keeps the hold badge while the base-only verify runs', () => {
+    test('projects the hold and the exact base-only verification together', () => {
       const status = holdWaitStatus('base_verifying');
 
       expect(status).toMatchObject({
         phase: 'holding',
         failure_reason: 'script_failed',
         auto_resolution: null,
-        followup_wait: null
+        followup_wait: { stage: 'base_verifying', operation_id: 'base-op' }
       });
     });
 

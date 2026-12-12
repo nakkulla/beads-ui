@@ -527,8 +527,10 @@ describe('worker e2e — full success flow', () => {
 
     expect(progress).toMatchObject({
       step: 'branch',
-      label: `브랜치 정리 실패 · 다음 ${providerClock(next_retry_at)}`,
-      failed: true
+      label: '브랜치 정리 재시도 대기',
+      detail: `다음 재시도 ${providerClock(next_retry_at)}`,
+      active: false,
+      failed: false
     });
   });
 

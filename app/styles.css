@@ -6271,6 +6271,12 @@ summary.repo-ops-log-viewer__attempt-head {
   white-space: normal;
 }
 
+.worker-mini[data-lane='pr_wait']
+  .worker-mini__reason-line
+  .worker-mini__reason {
+  white-space: pre-line;
+}
+
 .worker-mini__reason--danger {
   color: var(--accent-danger);
 }
@@ -6439,7 +6445,35 @@ summary.repo-ops-log-viewer__attempt-head {
   min-width: 0;
 }
 
+.merge-live__stage {
+  flex-wrap: wrap;
+}
+
+.merge-live__stage :is(.merge-step, .merge-live__stage-name) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.merge-live__detail {
+  overflow-wrap: anywhere;
+}
+
+.merge-live__indeterminate {
+  width: 35%;
+  animation: merge-live-sweep 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes merge-live-sweep {
+  to {
+    transform: translateX(185%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .merge-live__indeterminate {
+    animation: none;
+  }
+
   .worker-mini--merging::after {
     transition: none;
   }

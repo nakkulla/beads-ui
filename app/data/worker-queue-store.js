@@ -21,9 +21,9 @@
  * @property {{ class: string, origin_reason: string|null, attempts: number, attempt_cap?: number, next_at: number|null, last_error: string|null }|null} [auto_resolution] - The
  * non-terminal automatic resolution the coordinator is running (UI-hk74 §4).
  * Absent on a snapshot from a server that predates it.
- * @property {{ stage: string, links: string[], head_sha: string|null, base_sha: string|null, at: number|null, deadline_at: number|null }|null} [followup_wait] - The
- * red-base wait record (UI-ty6k §4.3), only in `waiting_followup`; absent on a
- * snapshot from a server that predates it.
+ * @property {{ stage: string, links: string[], head_sha: string|null, base_sha: string|null, operation_id?: string, at: number|null, deadline_at: number|null }|null} [followup_wait] - The
+ * red-base wait record (UI-ty6k §4.3). The operation ID is present only while
+ * the coordinator has recorded which base-only verification it is awaiting.
  * @property {true} [hold_wait_verifying] - A `holding` phase that is really a
  * hold-entered wait's base verify (UI-nqbx §4.4); absent otherwise.
  * @typedef {Object} ResolutionProjection

@@ -3,7 +3,7 @@ import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
- * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, operation?: MergeOperation }} PrWaitProgress
+ * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, operation?: MergeOperation }} PrWaitProgress
  */
 
 const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
@@ -15,19 +15,20 @@ const OPERATION_STATE_LABELS = {
   running: '중',
   retry_pending: '재시도 대기',
   failed: '실패',
-  succeeded: '완료 · 정리 이어가는 중'
+  succeeded: '완료'
 };
 
 /** @type {Record<string, { step: string, label: string }>} */
 const CURSOR_STEPS = {
-  base_containment: { step: 'base', label: 'base 확인 중' },
+  base_containment: { step: 'base', label: '대상 브랜치 반영 확인 중' },
   branch_cleanup: { step: 'branch', label: '브랜치 정리 중' },
-  parent_close: { step: 'close', label: '부모 close 중' }
+  parent_close: { step: 'close', label: '이슈 닫는 중' }
 };
 
 /** @type {Record<string, { step: string, label: string }>} */
 const TRANSIENT_STEPS = {
-  merging: { step: 'merge', label: '머지 중' },
+  merge_request: { step: 'merge', label: '머지 요청 중' },
+  merge_confirmation: { step: 'merge', label: 'GitHub 머지 확인 대기' },
   base_containment: CURSOR_STEPS.base_containment,
   branch_cleanup: CURSOR_STEPS.branch_cleanup,
   parent_close: CURSOR_STEPS.parent_close
@@ -88,6 +89,7 @@ export function prWaitFailedOperation(input) {
     (operation) =>
       operation?.state === 'failed' &&
       kinds.includes(operation.kind) &&
+      operation.target !== 'base_only' &&
       isExactOperation(operation, bead_id, /** @type {string} */ (merge_sha)) &&
       (operation_id
         ? operation.operation_id === operation_id
@@ -138,16 +140,25 @@ function compareOperations(left, right) {
  */
 function operationProgress(operation, force_failure = false) {
   const step = operation.kind;
-  const name = step === 'verify' ? '검증' : '배포';
+  const name = step === 'verify' ? '머지 후 검증' : '배포';
   const state = force_failure ? 'failed' : operation.state;
   const suffix = OPERATION_STATE_LABELS[state];
   if (!suffix) {
     return null;
   }
-  const projected = mergeCardStepView(step, `${name} ${suffix}`);
-  const active = ACTIVE_OPERATION_STATES.has(state);
+  const label =
+    step === 'deploy' && operation.condition_wait
+      ? '배포 조건 대기'
+      : state === 'running' && operation.retry?.status === 'consumed'
+        ? `${name} 재시도 중`
+        : `${name} ${suffix}`;
+  const projected = mergeCardStepView(step, label);
+  const active =
+    ACTIVE_OPERATION_STATES.has(state) || !!operation.condition_wait;
   const retry_at =
-    state === 'retry_pending' ? providerClock(operation.next_retry_at) : '';
+    state === 'retry_pending' || operation.condition_wait
+      ? providerClock(operation.next_retry_at)
+      : '';
   return projected
     ? {
         ...projected,
@@ -155,8 +166,11 @@ function operationProgress(operation, force_failure = false) {
           ? `${projected.label} · 다음 ${retry_at}`
           : projected.label,
         active,
-        failed: state === 'failed',
-        ...(active ? { operation: liveOperation(operation, state) } : {})
+        failed: state === 'failed' && !operation.condition_wait,
+        ...(operation.condition_wait ? { condition_wait: true } : {}),
+        ...(active && !operation.condition_wait
+          ? { operation: liveOperation(operation, state) }
+          : {})
       }
     : null;
 }
@@ -190,40 +204,107 @@ function liveOperation(operation, state) {
  * six post-merge steps, so the counter is off (`index` 0). Null when no live
  * verify operation for this bead is in the snapshot (fail-quiet).
  *
- * @param {{ bead_id: string, repo_operations?: unknown }} input
+ * @param {{ bead_id: string, verification?: Record<string, any>|null, pr?: Record<string, any>|null, repo_operations?: unknown }} input
  * @returns {PrWaitProgress|null}
  */
 export function prWaitVerifyProgress(input) {
-  if (!Array.isArray(input.repo_operations)) {
+  const { verification, pr } = input;
+  if (
+    !verification?.operation_id ||
+    !pr ||
+    pr.state !== 'OPEN' ||
+    pr.number !== verification.pr_number ||
+    pr.head_sha !== verification.head_sha ||
+    pr.base_ref !== verification.target_base ||
+    !Array.isArray(input.repo_operations)
+  ) {
     return null;
   }
-  const operation = input.repo_operations
-    .filter(
-      (candidate) =>
-        candidate &&
-        typeof candidate === 'object' &&
-        candidate.kind === 'verify' &&
-        ACTIVE_OPERATION_STATES.has(candidate.state) &&
-        [null, undefined, ''].includes(candidate.superseded_by) &&
-        Array.isArray(candidate.subjects) &&
-        candidate.subjects.some(
-          (/** @type {any} */ subject) => subject?.bead_id === input.bead_id
-        )
-    )
-    .sort(compareOperations)[0];
+  const operation = input.repo_operations.find(
+    (candidate) =>
+      candidate?.operation_id === verification.operation_id &&
+      candidate.kind === 'verify' &&
+      candidate.repo_id === verification.repo_id &&
+      candidate.target_base === verification.target_base &&
+      candidate.effective_base_sha === verification.base_sha &&
+      candidate.target !== 'base_only' &&
+      candidate.verify_stage !== 'post_merge' &&
+      (ACTIVE_OPERATION_STATES.has(candidate.state) ||
+        candidate.state === 'failed') &&
+      !candidate.superseded_by
+  );
   if (!operation) {
     return null;
   }
+  const retry =
+    verification.reason === 'retry' || operation.retry?.status === 'consumed';
+  const label =
+    operation.state === 'failed'
+      ? '검증 실패'
+      : operation.state === 'queued'
+        ? '검증 대기'
+        : operation.state === 'retry_pending'
+          ? '검증 재시도 대기'
+          : retry
+            ? '검증 재시도 중'
+            : verification.reason === 'base_changed'
+              ? `${verification.target_base} 변경으로 재검증 중`
+              : verification.reason === 'head_changed'
+                ? 'PR 수정으로 재검증 중'
+                : verification.reason === 'changed'
+                  ? '재검증 중'
+                  : '검증 중';
   return {
     step: 'verify',
-    label: '머지 전 검증',
+    label,
     index: 0,
     total: MERGE_STEPS.length,
     percent: 0,
-    active: true,
-    failed: false,
-    operation: liveOperation(operation, operation.state)
+    active: operation.state !== 'failed',
+    failed: operation.state === 'failed',
+    operation: liveOperation(operation, operation.state),
+    ...(verification.reason === 'head_changed' && verification.base_changed
+      ? { detail: `${verification.target_base} 브랜치도 변경되었습니다` }
+      : {})
   };
+}
+
+/**
+ * @param {{ bead_id: string, wait?: Record<string, any>|null, repo_operations?: unknown }} input
+ * @returns {PrWaitProgress|null}
+ */
+export function prWaitBaseVerifyProgress({ bead_id, wait, repo_operations }) {
+  if (
+    wait?.stage !== 'base_verifying' ||
+    !wait.operation_id ||
+    !isMergeSha(wait.base_sha) ||
+    !Array.isArray(repo_operations)
+  ) {
+    return null;
+  }
+  const matches = repo_operations.filter(
+    (operation) =>
+      operation?.operation_id === wait.operation_id &&
+      operation?.target === 'base_only' &&
+      operation.kind === 'verify' &&
+      operation.state === 'running' &&
+      !operation.superseded_by &&
+      operation.effective_base_sha === wait.base_sha &&
+      operation.target_sha === wait.base_sha &&
+      isExactOperation(operation, bead_id, wait.base_sha)
+  );
+  return matches.length === 1
+    ? {
+        step: 'verify',
+        label: '대상 브랜치만 검증 중',
+        index: 0,
+        total: MERGE_STEPS.length,
+        percent: 0,
+        active: true,
+        failed: false,
+        operation: liveOperation(matches[0], 'running')
+      }
+    : null;
 }
 
 /**
@@ -281,6 +362,32 @@ export function prWaitProgress(input) {
     ? /** @type {string} */ (input.merge_sha)
     : null;
 
+  if (
+    (input.cleanup_cursor === 'post_merge_jobs' ||
+      transient_progress.step === 'post_merge_jobs') &&
+    merge_sha &&
+    Array.isArray(input.repo_operations)
+  ) {
+    const job = input.repo_operations.find(
+      (operation) =>
+        operation?.kind === 'job' &&
+        operation.state === 'running' &&
+        isExactOperation(operation, bead_id, merge_sha)
+    );
+    if (job) {
+      return {
+        step: 'job',
+        label: '머지 후 작업 실행 중',
+        index: 0,
+        total: MERGE_STEPS.length,
+        percent: 0,
+        active: true,
+        failed: false,
+        operation: liveOperation(job, job.state)
+      };
+    }
+  }
+
   /** @type {Record<string, any>[]} */
   const bound_operations =
     !cursor_after_repo_operations &&
@@ -292,6 +399,7 @@ export function prWaitProgress(input) {
               operation &&
               typeof operation === 'object' &&
               ['verify', 'deploy'].includes(operation.kind) &&
+              operation.target !== 'base_only' &&
               isExactOperation(operation, bead_id, merge_sha)
           )
           .sort(compareOperations)
@@ -318,11 +426,19 @@ export function prWaitProgress(input) {
         : '';
     const failed_step = CURSOR_STEPS[cleanup_failed.step];
     if (failed_step && next_clock) {
+      const running_retry = transient_progress.step === cleanup_failed.step;
       const projected = mergeCardStepView(
         failed_step.step,
-        `${failed_step.label.replace(/ 중$/, ' 실패')} · 다음 ${next_clock}`
+        `${failed_step.label.replace(/ 중$/, '')} ${running_retry ? '재시도 중' : '재시도 대기'}`
       );
-      return projected ? { ...projected, active: false, failed: true } : null;
+      return projected
+        ? {
+            ...projected,
+            active: running_retry,
+            failed: false,
+            ...(running_retry ? {} : { detail: `다음 재시도 ${next_clock}` })
+          }
+        : null;
     }
     return null;
   }
@@ -340,6 +456,18 @@ export function prWaitProgress(input) {
     return operationProgress(terminal_operation);
   }
 
+  if (transient_progress.step === 'post_merge_jobs') {
+    return {
+      step: 'job',
+      label: '머지 후 작업 실행 중',
+      index: 0,
+      total: MERGE_STEPS.length,
+      percent: 0,
+      active: true,
+      failed: false
+    };
+  }
+
   if (merge_progress) {
     const projected = mergeCardStepView(
       merge_progress.step,
@@ -355,8 +483,12 @@ export function prWaitProgress(input) {
   if (!cursor) {
     return null;
   }
-  const projected = mergeCardStepView(cursor.step, cursor.label);
-  return projected ? { ...projected, active: true, failed: false } : null;
+  const label =
+    cursor.step === 'close'
+      ? '이슈 닫기 대기'
+      : cursor.label.replace(/ 중$/, ' 대기');
+  const projected = mergeCardStepView(cursor.step, label);
+  return projected ? { ...projected, active: false, failed: false } : null;
 }
 
 /**

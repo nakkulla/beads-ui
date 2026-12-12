@@ -33,6 +33,7 @@ import {
   classifyOperationRecovery,
   repairHandoffDescription
 } from './operation-recovery.js';
+import { describePrVerification } from './pr-verification-display.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { lastAttemptOutput } from './repo-operation-log.js';
 import {
@@ -1780,9 +1781,10 @@ export function createRepoOperationCoordinator(deps) {
     if (!verifyCandidateMatches(candidate)) {
       return { ok: false, code: 'verify_candidate_mismatch' };
     }
+    const display_requested_at = now();
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
-      return await ensureVerifyLocked(candidate);
+      return await ensureVerifyLocked({ ...candidate, display_requested_at });
     } finally {
       release();
     }
@@ -1916,6 +1918,21 @@ export function createRepoOperationCoordinator(deps) {
     }
     const existing_before =
       deps.store.snapshot(deps.workspace).repo_operations[operation_id] || null;
+    const pr_verification =
+      existing_before?.target_sha &&
+      existing_before.target_sha !== existing_before.verify_head_sha
+        ? null
+        : describePrVerification(
+            deps.store.snapshot(deps.workspace).repo_operations,
+            candidate,
+            operation_id,
+            {
+              tree_sha: materialized.tree_sha,
+              script_blob_sha: declaration.blob_sha,
+              script_mode: declaration.mode
+            },
+            retry_of !== null
+          );
     if (foreign && candidate_root !== null && !existing_before) {
       // The candidate settles at `<common git dir>/bdui-verify/<operation-id>`
       // (contract `verify.worktree`); the id needs the candidate tree, so the
@@ -1960,6 +1977,14 @@ export function createRepoOperationCoordinator(deps) {
       script_path: declaration.script,
       script_mode: declaration.mode,
       script_blob_sha: declaration.blob_sha,
+      ...(pr_verification
+        ? {
+            pr_verification: {
+              bead_id: candidate.bead_id,
+              binding: pr_verification
+            }
+          }
+        : {}),
       ...(retry_of !== null ? { retry_of } : {}),
       ...(candidate.base_only === true
         ? { target: /** @type {const} */ ('base_only') }
