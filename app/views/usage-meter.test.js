@@ -4316,6 +4316,196 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     meter.destroy();
   });
 
+  test('keeps one preparation panel through both authorizations and ignores an earlier status', async () => {
+    vi.useFakeTimers();
+    const mount = mountMeter();
+    const base = {
+      ok: true,
+      mode: 'add',
+      state: 'awaiting_user',
+      number: null,
+      needs_code: true,
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?state=isolated',
+      preparation: {
+        slot: 'new',
+        email: 'new@example.test',
+        isolated: 'needs_login',
+        shared: 'needs_login',
+        stage: 'isolated',
+        action: null,
+        authorization_id: 'first',
+        revision: 2,
+        running: true
+      }
+    };
+    /** @type {Record<string, unknown>} */
+    const actions = {
+      '/api/account-login': { ok: true, login_id: 'prep' },
+      '/api/account-login/prep': base
+    };
+    const fetch = stubAgy(
+      agyPayload({ save: true, switch: true, remove: true }),
+      actions
+    );
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__add')
+    ).click();
+    const form = /** @type {HTMLFormElement} */ (
+      document.querySelector('form[aria-label="agy 계정 추가"]')
+    );
+    /** @type {HTMLInputElement} */ (form.elements.namedItem('email')).value =
+      'new@example.test';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.advanceTimersByTimeAsync(1);
+    const field = /** @type {HTMLInputElement} */ (
+      document.querySelector('.usage-meter__login-input')
+    );
+    field.value = 'previous-stage-code';
+    field.dispatchEvent(new Event('input'));
+    actions['/api/account-login/prep'] = {
+      ...base,
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?state=shared',
+      preparation: {
+        ...base.preparation,
+        isolated: 'ready',
+        stage: 'shared',
+        authorization_id: 'second',
+        revision: 5
+      }
+    };
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    actions['/api/account-login/prep'] = base;
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(
+      document.querySelector('[data-preparation-purpose="isolated"]')
+        ?.textContent
+    ).toContain('준비됨');
+    expect(
+      document.querySelector('[data-preparation-purpose="shared"]')?.textContent
+    ).toContain('로그인 필요');
+    expect(
+      document.querySelector('.usage-meter__login-link')?.getAttribute('href')
+    ).toContain('state=shared');
+    expect(
+      /** @type {HTMLInputElement} */ (
+        document.querySelector('.usage-meter__login-input')
+      ).value
+    ).toBe('');
+
+    const finished = {
+      ...base,
+      state: 'done',
+      url: null,
+      needs_code: false,
+      result: {
+        outcome: 'added',
+        key: 'new',
+        email: 'new@example.test',
+        number: null
+      },
+      preparation: {
+        ...base.preparation,
+        isolated: 'ready',
+        stage: null,
+        authorization_id: null,
+        revision: 6,
+        running: false
+      }
+    };
+    actions['/api/account-login/prep'] = finished;
+    const reads = fetch.mock.calls.filter(
+      ([url]) => url === '/api/agy-usage'
+    ).length;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(document.querySelector('.usage-meter__login')).not.toBeNull();
+    expect(
+      fetch.mock.calls.filter(([url]) => url === '/api/agy-usage')
+    ).toHaveLength(reads);
+
+    actions['/api/account-login/prep'] = {
+      ...finished,
+      preparation: { ...finished.preparation, shared: 'ready', revision: 7 }
+    };
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(document.querySelector('.usage-meter__login')).toBeNull();
+    expect(
+      fetch.mock.calls.filter(([url]) => url === '/api/agy-usage').length
+    ).toBeGreaterThan(reads);
+    expect(
+      fetch.mock.calls.some(([url]) => url === '/api/agy-account/switch')
+    ).toBe(false);
+    meter.destroy();
+  });
+
+  test.each(['code', 'cancel'])(
+    'keeps the current approval available after losing a %s request',
+    async (action) => {
+      vi.useFakeTimers();
+      const mount = mountMeter();
+      const url = 'https://accounts.google.com/o/oauth2/v2/auth?state=shared';
+      const fetch = stubAgy(
+        agyPayload({ save: true, switch: true, remove: true }),
+        {
+          '/api/account-login': { ok: true, login_id: 'prep' },
+          '/api/account-login/prep': {
+            ok: true,
+            state: 'awaiting_user',
+            url,
+            needs_code: true,
+            preparation: {
+              slot: 'new',
+              email: 'new@example.test',
+              isolated: 'ready',
+              shared: 'needs_login',
+              stage: 'shared',
+              action: null,
+              authorization_id: 'shared-request',
+              revision: 2,
+              running: true
+            }
+          }
+        }
+      );
+      const meter = createUsageMeter(mount);
+      await openCard(mount, 'agy');
+      /** @type {HTMLButtonElement} */ (
+        document.querySelector('.usage-meter__add')
+      ).click();
+      const form = /** @type {HTMLFormElement} */ (
+        document.querySelector('form[aria-label="agy 계정 추가"]')
+      );
+      /** @type {HTMLInputElement} */ (form.elements.namedItem('email')).value =
+        'new@example.test';
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+      await vi.advanceTimersByTimeAsync(1);
+      const input = /** @type {HTMLInputElement} */ (
+        document.querySelector('.usage-meter__login-input')
+      );
+
+      fetch.mockRejectedValueOnce(new Error('request was lost'));
+      if (action === 'code') {
+        input.value = 'fake-shared-code';
+        input.dispatchEvent(new Event('input'));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      } else {
+        /** @type {HTMLButtonElement} */ (
+          document.querySelector('.usage-meter__login-cancel')
+        ).click();
+      }
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(
+        document.querySelector('.usage-meter__login-link')?.getAttribute('href')
+      ).toBe(url);
+      expect(input.value).toBe('');
+      meter.destroy();
+    }
+  );
+
   test('hides add, switch and manage when agy-auth supports none of them', async () => {
     const mount = mountMeter();
     stubAgy(agyPayload({ save: false, switch: false, remove: false }));
