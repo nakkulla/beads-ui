@@ -4035,6 +4035,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
             bead_id,
             merge_sha: quickfix_landing.head_sha,
             cleanup_cursor: quickfix_landing.cursor,
+            merge_progress:
+              attempt?.status === 'running' && landing_reason === null
+                ? { step: quickfix_landing.cursor }
+                : null,
             cleanup_failed: landing_reason
               ? { step: quickfix_landing.cursor, reason: landing_reason }
               : null,
