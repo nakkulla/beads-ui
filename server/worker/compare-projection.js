@@ -1386,6 +1386,70 @@ function executionLabel(part) {
 }
 
 /**
+ * Match this attempt's verified single receipt to one completed native child
+ * using the full model ID and effort before display normalization.
+ *
+ * @param {Record<string, any>} attempt
+ * @returns {Record<string, any>|null}
+ */
+function delegatedCodexChild(attempt) {
+  const check = attempt.receipt_check;
+  if (
+    !isRecord(check) ||
+    check.ok !== true ||
+    !isRecord(check.checks) ||
+    Array.isArray(check.checks.units)
+  ) {
+    return null;
+  }
+  const entry = check.checks.exec_receipt;
+  const receipt = typeof entry === 'string' ? parseExecReceipt(entry) : entry;
+  if (
+    !isRecord(receipt) ||
+    receipt.kind !== 'delegated' ||
+    typeof receipt.sha !== 'string' ||
+    !/^[a-f0-9]{40}$/i.test(receipt.sha) ||
+    str(receipt.actor) === null ||
+    str(receipt.effort) === null
+  ) {
+    return null;
+  }
+  const model = receipt.actor.replace(/^codex:/, '');
+  if (str(model) === null) {
+    return null;
+  }
+  const matches = (attempt.codex_children || []).filter(
+    (/** @type {Record<string, any>} */ child) => {
+      const agent_path = str(child.agent_path);
+      return (
+        child.status === 'done' &&
+        agent_path !== null &&
+        !/review|(?:^|[-_:/])(?:advisor|spec|plan)(?:[-_:/]|$)/i.test(
+          agent_path
+        ) &&
+        typeof child.model === 'string' &&
+        child.model.replace(/^codex:/, '') === model &&
+        child.effort === receipt.effort
+      );
+    }
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * @param {Record<string, any>} child
+ * @param {ResolvedCatalog|null} catalog
+ */
+function codexChildPart(child, catalog) {
+  return {
+    runtime: 'codex',
+    model: executionModel(str(child.model), catalog),
+    effort: str(child.effort),
+    cost_usd: num(child.usage?.total_cost_usd)
+  };
+}
+
+/**
  * @param {Record<string, any>} attempt
  * @param {ResolvedCatalog|null} catalog
  */
@@ -1416,19 +1480,20 @@ export function executedOf(attempt, catalog = null) {
   }
   for (const child of attempt.codex_children || []) {
     const agent_path = str(child.agent_path) || '';
-    const part = {
-      runtime: 'codex',
-      model: executionModel(str(child.model), catalog),
-      effort: str(child.effort),
-      cost_usd: num(child.usage?.total_cost_usd)
-    };
     if (/review/i.test(agent_path) && !/spec|plan/i.test(agent_path)) {
-      reviewers.push({ model: part.model, effort: part.effort });
+      const { model, effort } = codexChildPart(child, catalog);
+      reviewers.push({ model, effort });
     } else if (
       /implement|(?:^|\/)impl(?:[-/]|$)/i.test(agent_path) &&
       !/review/i.test(agent_path)
     ) {
-      leaves.push(part);
+      leaves.push(codexChildPart(child, catalog));
+    }
+  }
+  if (leaves.length === 0) {
+    const child = delegatedCodexChild(attempt);
+    if (child !== null) {
+      leaves.push(codexChildPart(child, catalog));
     }
   }
   return {
@@ -1445,8 +1510,16 @@ export function executedOf(attempt, catalog = null) {
   };
 }
 
-/** @param {any} executed */
-function leafLabel(executed) {
+/** @param {ImplActor} actor */
+function isDelegatedActor(actor) {
+  return actor.kind === 'delegated' || actor.kind === 'mixed';
+}
+
+/**
+ * @param {any} executed
+ * @param {boolean} delegated
+ */
+function leafLabel(executed, delegated) {
   if (!executed.observed) {
     return '관측 기록 없음';
   }
@@ -1454,7 +1527,7 @@ function leafLabel(executed) {
     ...new Set(executed.leaves.map((/** @type {any} */ leaf) => leaf.model))
   ];
   if (models.length === 0) {
-    return '직접 구현';
+    return delegated ? '관측 기록 없음' : '직접 구현';
   }
   if (models.length === 1) {
     return models[0] || '관측 기록 없음';
@@ -1723,19 +1796,13 @@ function taskModelsOf(sessions) {
         ? orch_models[0]
         : '여러 오케스트레이터';
   const leaves = sessions.flatMap((session) => session.executed.leaves);
-  let impl_model = leafLabel({
-    observed: sessions.some((session) => session.executed.observed),
-    leaves
-  });
-  if (
-    impl_model === '직접 구현' &&
-    sessions.some((session) =>
-      ['delegated', 'mixed'].includes(session.impl_actor?.kind)
-    )
-  ) {
-    // The receipt says a leaf ran, the record just did not keep it.
-    impl_model = '관측 기록 없음';
-  }
+  const impl_model = leafLabel(
+    {
+      observed: sessions.some((session) => session.executed.observed),
+      leaves
+    },
+    sessions.some((session) => isDelegatedActor(session.impl_actor))
+  );
   const orch_efforts = [
     ...new Set(
       sessions
@@ -1936,7 +2003,10 @@ export function buildCompareModel(input) {
         ? recordedPresetOf(row.attempt, presets)
         : null;
       row.executed = executedOf(row.attempt, catalog);
-      const leaf_name = leafLabel(row.executed);
+      const leaf_name = leafLabel(
+        row.executed,
+        isDelegatedActor(row.impl_actor)
+      );
       row.composition = `${executionLabel(row.executed.orchestrator)} → ${leaf_name === '직접 구현' || leaf_name === '관측 기록 없음' || leaf_name.includes('auto') ? leaf_name : [...new Set(row.executed.leaves.map(executionLabel))].join(', ')}`;
       row.problems = judgeProblems(row, criteria, SESSION_BASELINES);
       const list = by_bead.get(row.bead_id) || [];

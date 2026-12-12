@@ -1604,6 +1604,293 @@ function projectAttempts(attempts, workspace_overrides = {}, filters = {}) {
   });
 }
 
+describe('worker/compare-projection unnamed Codex implementation', () => {
+  const receipt = {
+    kind: 'delegated',
+    actor: 'gpt-6.2-sol',
+    effort: 'medium',
+    sha: SHA
+  };
+  const passed_check = { ok: true, checks: { exec_receipt: receipt } };
+  const child = {
+    agent_path: '/root/p1',
+    model: 'gpt-6.2-sol',
+    effort: 'medium',
+    status: 'done'
+  };
+  const pr_url = 'https://github.com/example/repo/pull/826';
+
+  /** @param {Record<string, any>} [overrides] */
+  function makeCodexAttempt(overrides = {}) {
+    return makeAttempt({
+      runner: 'codex',
+      model: 'gpt-6.2-astra',
+      effort: 'high',
+      codex_children: [child],
+      receipt_check: passed_check,
+      ...overrides
+    });
+  }
+
+  const workspace = {
+    issues: {
+      'UI-1': makeIssue({
+        status: 'closed',
+        impl_review_first: `codex:b1/m1:REVISE@${SHA}`,
+        impl_review: `codex@${SHA}`,
+        impl_review_stats: {
+          round: 2,
+          blocking: 0,
+          minor: 0,
+          verdict: 'APPROVE',
+          anchor: SHA
+        }
+      })
+    },
+    pr_urls: { 'UI-1': pr_url }
+  };
+  const review_leg = {
+    provider: 'agy',
+    role: 'review-consult',
+    receipt_id: 'impl-review:1',
+    model: 'neon',
+    effort: 'high'
+  };
+
+  test.each([
+    { form: 'parsed', entry: receipt, model: 'gpt-6.2-sol' },
+    {
+      form: 'legacy',
+      entry: `delegated:codex:gpt-6.2-sol:medium@${SHA}`,
+      model: 'gpt-6.2-sol'
+    },
+    { form: 'prefixed observation', entry: receipt, model: 'codex:gpt-6.2-sol' }
+  ])(
+    'attributes the completed child with $form evidence',
+    ({ entry, model }) => {
+      const attempt = makeCodexAttempt({
+        codex_children: [{ ...child, model }],
+        receipt_check: { ok: true, checks: { exec_receipt: entry } },
+        usage_legs: [review_leg]
+      });
+
+      const comparison = projectAttempts([attempt], workspace);
+
+      expect(comparison.groups).toMatchObject([
+        { name: 'astra → sol', n: 1, children: [{ name: 'high', n: 1 }] }
+      ]);
+      expect(comparison.tasks).toMatchObject([
+        {
+          impl_model: 'sol',
+          effort_combo: 'high → medium',
+          sessions: [{ composition: 'astra · high → sol · medium' }]
+        }
+      ]);
+    }
+  );
+
+  test('preserves the recorded reviews and PR for the attributed task', () => {
+    const attempt = makeCodexAttempt({ usage_legs: [review_leg] });
+
+    const comparison = projectAttempts([attempt], workspace);
+
+    expect(comparison.groups[0].first_review).toMatchObject({
+      sample: 1,
+      passed: 0,
+      rate: 0
+    });
+    expect(comparison.tasks[0]).toMatchObject({
+      first_review: {
+        verdict: 'revise',
+        source: 'record',
+        blocking: 1,
+        minor: 1
+      },
+      review: { round: 2, verdict: 'APPROVE' },
+      reviewer: 'neon · high',
+      outcome: { pr_url }
+    });
+  });
+
+  const unobserved_cases = [
+    {
+      reason: 'two matching children',
+      codex_children: [child, { ...child, agent_path: '/root/p2' }]
+    },
+    {
+      reason: 'another model version',
+      codex_children: [{ ...child, model: 'gpt-6.1-sol' }]
+    },
+    {
+      reason: 'a short model name',
+      codex_children: [{ ...child, model: 'sol' }]
+    },
+    {
+      reason: 'another effort',
+      codex_children: [{ ...child, effort: 'high' }]
+    },
+    {
+      reason: 'an unfinished child',
+      codex_children: [{ ...child, status: 'running' }]
+    },
+    {
+      reason: 'a missing child path',
+      codex_children: [{ ...child, agent_path: null }]
+    },
+    {
+      reason: 'a missing child effort',
+      codex_children: [{ ...child, effort: null }]
+    },
+    {
+      reason: 'a missing child model',
+      codex_children: [{ ...child, model: null }]
+    },
+    ...['reviewer', 'advisor_1', 'write-spec', 'plan'].map((role) => ({
+      reason: `a ${role} path`,
+      codex_children: [{ ...child, agent_path: `/root/${role}` }]
+    })),
+    {
+      reason: 'a rejected check',
+      receipt_check: { ...passed_check, ok: false }
+    },
+    {
+      reason: 'a malformed SHA',
+      receipt_check: {
+        ok: true,
+        checks: { exec_receipt: { ...receipt, sha: 'z'.repeat(40) } }
+      }
+    },
+    {
+      reason: 'a missing receipt effort',
+      receipt_check: {
+        ok: true,
+        checks: { exec_receipt: { ...receipt, effort: ' ' } }
+      }
+    },
+    {
+      reason: 'per-unit delegated receipts',
+      receipt_check: {
+        ok: true,
+        checks: { units: [{ ...receipt, unit: 'unit-01' }] }
+      }
+    },
+    {
+      reason: 'both single and per-unit receipt fields',
+      receipt_check: {
+        ok: true,
+        checks: {
+          exec_receipt: receipt,
+          units: [{ ...receipt, unit: 'unit-01' }]
+        }
+      }
+    },
+    {
+      reason: 'mixed per-unit receipts',
+      receipt_check: {
+        ok: true,
+        checks: {
+          units: [
+            { ...receipt, unit: 'unit-01' },
+            { kind: 'main', actor: 'bead', unit: 'unit-02', sha: SHA }
+          ]
+        }
+      }
+    },
+    { reason: 'no observations', codex_children: [] }
+  ];
+  test.each(
+    unobserved_cases.map(({ reason, ...overrides }) => ({ reason, overrides }))
+  )(
+    'keeps delegated implementation unobserved with $reason',
+    ({ overrides }) => {
+      const attempt = makeCodexAttempt(overrides);
+
+      const comparison = projectAttempts([attempt]);
+
+      expect(comparison.tasks[0]).toMatchObject({
+        impl_model: '관측 기록 없음',
+        sessions: [{ composition: 'astra · high → 관측 기록 없음' }]
+      });
+    }
+  );
+
+  test.each([
+    { label: 'absent', receipt_check: null },
+    {
+      label: 'main',
+      receipt_check: { ok: true, checks: { exec_receipt: `main:bead@${SHA}` } }
+    }
+  ])(
+    'keeps direct implementation when the receipt is $label',
+    ({ receipt_check }) => {
+      const attempt = makeCodexAttempt({ receipt_check });
+
+      const comparison = projectAttempts([attempt]);
+
+      expect(comparison.tasks[0]).toMatchObject({
+        impl_model: '직접 구현',
+        sessions: [{ composition: 'astra · high → 직접 구현' }]
+      });
+    }
+  );
+
+  test('keeps receipt and child evidence within their own sessions', () => {
+    const attempts = [
+      makeCodexAttempt({ codex_children: [] }),
+      makeCodexAttempt({
+        attempt_id: 'at-2',
+        started_at: 70_000,
+        finished_at: 80_000,
+        receipt_check: null
+      })
+    ];
+
+    const comparison = projectAttempts(attempts);
+
+    expect(comparison.tasks[0]).toMatchObject({
+      impl_model: '관측 기록 없음',
+      sessions: [
+        { composition: 'astra · high → 관측 기록 없음' },
+        { composition: 'astra · high → 직접 구현' }
+      ]
+    });
+  });
+
+  test.each([
+    {
+      source: 'named child',
+      overrides: {
+        codex_children: [
+          child,
+          { ...child, agent_path: '/root/implement-01', model: 'gpt-6.2-terra' }
+        ]
+      }
+    },
+    {
+      source: 'implementation leg',
+      overrides: {
+        usage_legs: [
+          {
+            provider: 'codex',
+            role: 'implementation',
+            model: 'gpt-6.2-terra',
+            effort: 'medium'
+          }
+        ]
+      }
+    }
+  ])('uses the $source when an unnamed child also matches', ({ overrides }) => {
+    const attempt = makeCodexAttempt(overrides);
+
+    const comparison = projectAttempts([attempt]);
+
+    expect(comparison.tasks[0]).toMatchObject({
+      impl_model: 'terra',
+      sessions: [{ composition: 'astra · high → terra · medium' }]
+    });
+  });
+});
+
 describe('worker/compare-projection outcomes', () => {
   /** @type {Record<string, { kind: string, evidence: string|null }>} */
   const terminal_outcomes = {
