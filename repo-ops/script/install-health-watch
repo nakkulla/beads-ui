@@ -134,7 +134,8 @@ def install(url, marker_dir, verification_seconds):
     before = int(registered.get("runs", "0"))
     # A timer run may supersede kickstart's result. Both must start after
     # this boundary, since a timer may also have used the request earlier.
-    kickstart_ns = time.monotonic_ns()
+    # CLOCK_MONOTONIC shares a reference point with the watch process.
+    kickstart_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     started = launchctl("kickstart", "-kp", target, deadline=deadline).strip()
     if not re.fullmatch("[1-9][0-9]*", started):
         raise RuntimeError("launchd did not return the health watch process ID")

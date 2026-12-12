@@ -75,7 +75,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def probe_timeout(_signal, _frame):
-    raise TimeoutError
+    raise TimeoutError("health request timed out")
 
 
 def health_probe(url):
@@ -212,7 +212,8 @@ def verification_request(state_dir, version):
 
 
 def watch(state_dir, url, marker_dir, version):
-    started_ns = time.monotonic_ns()
+    # The installer compares this timestamp across processes.
+    started_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     with state_lock(state_dir):
         incident_file = state_dir / "incident.json"
         state = read_incident(incident_file)
