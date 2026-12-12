@@ -14075,6 +14075,54 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {string} prior_id
+     * @param {string} child_id
+     * @param {AgyReviewRecovery} expected
+     */
+    completeCodexAgyReview(workspace, prior_id, child_id, expected) {
+      return applyUnconditional(workspace, (next) => {
+        const prior = next.attempts[prior_id];
+        const child = next.attempts[child_id];
+        const review = prior?.cause_detail?.agy_review;
+        if (
+          prior?.runner !== 'codex' ||
+          child?.runner !== 'codex' ||
+          child.bead_id !== prior.bead_id ||
+          child.resumed_from !== prior_id ||
+          child.agy_review_launch_requested !== true ||
+          !review?.codex_review ||
+          !review.reservation?.requested ||
+          child.agy_review_launch_id !== review.reservation.launch_id ||
+          !(
+            review.state === 'consuming' ||
+            (review.state === 'unconfirmed' &&
+              review.reason === 'review_retry_outcome_unknown')
+          ) ||
+          !isDeepStrictEqual(review, expected)
+        ) {
+          return false;
+        }
+        next.attempts[prior_id] = makeAttempt({
+          ...prior,
+          cause_detail: {
+            ...prior.cause_detail,
+            agy_review: {
+              ...review,
+              state: 'completed',
+              reason: 'review_completed'
+            }
+          }
+        });
+        next.attempts[child_id] = makeAttempt({
+          ...child,
+          agy_review_launch_id: undefined
+        });
+        return true;
+      });
+    },
+
+    /**
      * Membership settlement (UI-3v1h §5.4): every membership of this workspace
      * whose global target no longer exists is a released hold. Each one is
      * judged by the rule a per-repository release used — paused,

@@ -10378,6 +10378,11 @@ export function createScheduler(deps) {
         attempt_id,
         patch: { exit: verdict.exit, ...usagePatch(workspace, attempt_id) }
       });
+      settleCodexAgyReviewChild(
+        workspace,
+        deps.store.snapshot(workspace).attempts[attempt_id],
+        verdict.raw
+      );
 
       // The settlement step, ahead of EVERY completion branch (UI-8mvc §3).
       // Above the disposition split on purpose: that branch returns, so a call
@@ -13059,6 +13064,7 @@ export function createScheduler(deps) {
       return;
     }
     const persisted_raw = persistedSessionRaw(workspace, attempt_id, attempt);
+    settleCodexAgyReviewChild(workspace, attempt, persisted_raw);
     const persisted_verdict = persistedRunnerVerdict(attempt, persisted_raw);
     if (
       await judgeExternalWait(
@@ -13849,8 +13855,9 @@ export function createScheduler(deps) {
         }
       }
       reclassifyPreservedFailures(workspace);
-      await holdWaitingLeafLimits(workspace);
+      // A late original result can put the retry child back in the usual provider-wait sweep.
       reconcileConsumedAgyReviews(workspace);
+      await holdWaitingLeafLimits(workspace);
       await settleStaleWorkerClaims(workspace);
       await settleExternalWaitReservations(workspace);
       await reconcileInteractiveSessions(workspace);
@@ -23170,7 +23177,10 @@ export function createScheduler(deps) {
             : 'unconfirmed',
       reason,
       reservation:
-        review.state === 'consuming' && !unstarted ? review.reservation : null
+        !unstarted &&
+        (review.state === 'consuming' || review.reservation?.requested === true)
+          ? review.reservation
+          : null
     });
     notifyChanged(workspace);
   }
@@ -23503,15 +23513,64 @@ export function createScheduler(deps) {
 
   /**
    * @param {string} workspace
+   * @param {Attempt|undefined} child
+   * @param {any[]|null} raw
+   */
+  function settleCodexAgyReviewChild(workspace, child, raw) {
+    if (!raw || !child?.agy_review_launch_id || !child.resumed_from) {
+      return 'unknown';
+    }
+    const parent = deps.store.snapshot(workspace).attempts[child.resumed_from];
+    const review = parent?.cause_detail?.agy_review;
+    if (
+      !review?.codex_review ||
+      !review.model ||
+      review.reservation?.requested !== true ||
+      child.agy_review_launch_requested !== true ||
+      child.agy_review_launch_id !== review.reservation.launch_id
+    ) {
+      return 'unknown';
+    }
+    const outcome = agyReviewRetryOutcome(
+      raw,
+      review.reservation.launch_id,
+      review.model,
+      codexReviewSource(workspace, child.attempt_id),
+      review.reservation.account
+    );
+    if (outcome !== 'completed') {
+      return outcome;
+    }
+    if (
+      deps.store.completeCodexAgyReview(
+        workspace,
+        parent.attempt_id,
+        child.attempt_id,
+        review
+      ).ok
+    ) {
+      notifyChanged(workspace);
+      return 'completed';
+    }
+    return 'unknown';
+  }
+
+  /**
+   * @param {string} workspace
    * @param {boolean} [restore_only]
    */
   function reconcileConsumedAgyReviews(workspace, restore_only = false) {
     const q = deps.store.snapshot(workspace);
     for (const prior of Object.values(q.attempts)) {
       const review = prior.cause_detail?.agy_review;
+      const outcome_pending =
+        review?.codex_review &&
+        review.state === 'unconfirmed' &&
+        review.reason === 'review_retry_outcome_unknown' &&
+        review.reservation?.requested === true;
       if (
-        review?.state !== 'consuming' ||
-        !review.reservation ||
+        (review?.state !== 'consuming' && !outcome_pending) ||
+        !review?.reservation ||
         !review.model ||
         resume_in_flight.has(prior.attempt_id)
       ) {
@@ -23576,20 +23635,21 @@ export function createScheduler(deps) {
       const raw = child
         ? persistedSessionRaw(workspace, child.attempt_id, child)
         : null;
-      const outcome =
-        raw &&
-        (!review.codex_review ||
-          child?.agy_review_launch_id === review.reservation.launch_id)
+      const outcome = review.codex_review
+        ? settleCodexAgyReviewChild(workspace, child, raw)
+        : raw
           ? agyReviewRetryOutcome(
               raw,
               review.reservation.launch_id,
-              review.model,
-              review.codex_review
-                ? codexReviewSource(workspace, child.attempt_id)
-                : undefined,
-              review.codex_review ? review.reservation.account : undefined
+              review.model
             )
           : 'unknown';
+      if (
+        (review.codex_review && outcome === 'completed') ||
+        (outcome_pending && outcome === 'unknown')
+      ) {
+        continue;
+      }
       endAgyReviewReservation(
         prior,
         review,
@@ -29288,16 +29348,22 @@ export function createScheduler(deps) {
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts?.[attempt_id];
     const review = prior?.cause_detail?.agy_review;
+    const review_in_progress =
+      prior?.agy_review_launch_id ||
+      (review?.codex_review &&
+        ['held', 'reserved', 'consuming'].includes(review.state));
     if (
       prior &&
       (review?.codex_review || prior.agy_review_launch_id) &&
       !continuation.agy_review &&
       !continuation.conversation_return
     ) {
-      if (continuation.job_retry_authorized !== true) {
-        return { ok: false, reason: 'agy_review_recovery_wait' };
-      }
-      if (continuation.decision_token || continuation.exec_override) {
+      if (
+        continuation.job_retry_authorized === true &&
+        (!review_in_progress ||
+          continuation.decision_token ||
+          continuation.exec_override)
+      ) {
         if (explicit_agy_review_resume.has(attempt_id)) {
           return { ok: false, reason: 'bead_running' };
         }
@@ -29308,17 +29374,22 @@ export function createScheduler(deps) {
           explicit_agy_review_resume.delete(attempt_id);
         }
       }
-      if (
-        Object.values(q.attempts).some(
-          (child) => child.resumed_from === attempt_id
-        )
-      ) {
-        return { ok: false, reason: 'already_resumed' };
+      if (review_in_progress) {
+        if (continuation.job_retry_authorized !== true) {
+          return { ok: false, reason: 'agy_review_recovery_wait' };
+        }
+        if (
+          Object.values(q.attempts).some(
+            (child) => child.resumed_from === attempt_id
+          )
+        ) {
+          return { ok: false, reason: 'already_resumed' };
+        }
+        const owner = await sessionOwnerRefusal(workspace, prior.bead_id);
+        return owner
+          ? { ok: false, reason: owner }
+          : resumeOneAgyReview(workspace, prior, true);
       }
-      const owner = await sessionOwnerRefusal(workspace, prior.bead_id);
-      return owner
-        ? { ok: false, reason: owner }
-        : resumeOneAgyReview(workspace, prior, true);
     }
     if (!isUserPausedAttempt(prior) && !prior?.cause_detail?.tool_fix_id) {
       return resumeAttempt(workspace, attempt_id, continuation);

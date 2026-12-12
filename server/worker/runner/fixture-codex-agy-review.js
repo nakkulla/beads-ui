@@ -39,7 +39,7 @@ function functionsOutput(output) {
  * @param {string} root
  * @param {string} attempt_id
  * @param {string} receipt_dir
- * @param {{launch?:string, repo?:string, result?:Record<string, unknown>}} [options]
+ * @param {{launch?:string, run_id?:string, repo?:string, result?:Record<string, unknown>}} [options]
  */
 export function codexAgyReviewFixture(
   root,
@@ -47,11 +47,15 @@ export function codexAgyReviewFixture(
   receipt_dir,
   options = {}
 ) {
-  const { launch = REVIEW_LAUNCH, repo = '/repo', result = {} } = options;
+  const {
+    launch = REVIEW_LAUNCH,
+    run_id = REVIEW_RUN,
+    repo = '/repo',
+    result = {}
+  } = options;
   const cwd = `${repo}/.worktrees/.review/${launch}`;
-  const run_dir = path.join(root, 'runs', REVIEW_RUN);
-  fs.mkdirSync(root, { mode: 0o700 });
-  fs.mkdirSync(path.dirname(run_dir), { mode: 0o700 });
+  const run_dir = path.join(root, 'runs', run_id);
+  fs.mkdirSync(path.dirname(run_dir), { recursive: true, mode: 0o700 });
   fs.mkdirSync(run_dir, { mode: 0o700 });
   const stat = fs.statSync(receipt_dir);
   const packet = `Agy-Packet: mode=review launch-id=${launch}\nReview in ${cwd}. Target git diff ${REVIEW_BASE}..${REVIEW_HEAD} only.\n`;
@@ -94,7 +98,7 @@ export function codexAgyReviewFixture(
   const envelope = {
     outer_transport: 'agy_runner_outer',
     protocol_version: 1,
-    run_id: REVIEW_RUN,
+    run_id,
     launch_id: launch,
     state: 'live',
     terminal: false,
@@ -115,7 +119,7 @@ export function codexAgyReviewFixture(
     JSON.stringify(manifest),
     { mode: 0o600 }
   );
-  const wait_command = `python3 /tools/outer_lifecycle.py wait --run-id ${REVIEW_RUN} --max-wait-seconds 1500 | jq .`;
+  const wait_command = `python3 /tools/outer_lifecycle.py wait --run-id ${run_id} --max-wait-seconds 1500 | jq .`;
   /** @type {any[]} */
   const raw = [
     codexCommand(

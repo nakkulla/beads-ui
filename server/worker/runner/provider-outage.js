@@ -933,13 +933,24 @@ function codexCommandResult(event) {
   const item = event?.item;
   return event?.type === 'item.completed' &&
     item?.type === 'command_execution' &&
-    typeof item.aggregated_output === 'string'
+    (typeof item.aggregated_output === 'string' ||
+      typeof item.command === 'string')
     ? item
     : null;
 }
 
-/** @param {string} output */
-function codexCommandOutput(output) {
+/**
+ * @param {any} item
+ * @param {boolean} [require_success]
+ */
+function codexCommandOutput(item, require_success = false) {
+  const output = item.aggregated_output;
+  if (
+    typeof output !== 'string' ||
+    (require_success && item.exit_code != null && item.exit_code !== 0)
+  ) {
+    return require_success ? null : '';
+  }
   const body = output
     .trim()
     .replace(
@@ -951,7 +962,11 @@ function codexCommandOutput(output) {
     typeof decoded?.chunk_id === 'string' &&
     typeof decoded.output === 'string'
   ) {
-    return decoded.output.trim();
+    return require_success &&
+      decoded.exit_code != null &&
+      decoded.exit_code !== 0
+      ? null
+      : decoded.output.trim();
   }
   return body;
 }
@@ -991,22 +1006,20 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
   const checkouts = new Map();
   /** @type {{ envelope: any, checkout?: { cwd: string, head: string } }|null} */
   let start = null;
-  let observed = false;
+  let uncertain_start_at = -1;
+  let last_observed_at = -1;
   /** @type {any} */
   let embedded = null;
-  for (const event of raw) {
-    const item = codexCommandResult(event);
-    if (
-      !item ||
-      typeof item.command !== 'string' ||
-      (item.exit_code != null && item.exit_code !== 0)
-    ) {
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = codexCommandResult(raw[index]);
+    if (!item || typeof item.command !== 'string') {
       continue;
     }
-    const output = codexCommandOutput(item.aggregated_output);
+    const output = codexCommandOutput(item, true);
     const checkout = reviewCheckoutArgs(item.command);
     if (
       checkout &&
+      output !== null &&
       output.startsWith('/') &&
       output.endsWith('/.review/' + checkout.launch_id) &&
       !output.includes('\n')
@@ -1026,19 +1039,27 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
           'gc_tombstone'
         ].includes(envelope.state) ||
         typeof envelope.launch_id !== 'string' ||
-        typeof envelope.run_id !== 'string' ||
-        (retry_launch !== undefined && envelope.launch_id !== retry_launch)
+        !AGY_RUN_ID.test(envelope.run_id)
       ) {
+        if (retry_launch === undefined && start) {
+          // The outer process can launch before the start command emits its envelope.
+          uncertain_start_at = index;
+        }
+        continue;
+      }
+      if (retry_launch !== undefined && envelope.launch_id !== retry_launch) {
         continue;
       }
       start = { envelope, checkout: checkouts.get(envelope.launch_id) };
       embedded = terminalAgyReview(envelope);
-      observed = embedded !== null;
+      last_observed_at = embedded === null ? -1 : index;
+      uncertain_start_at = -1;
     } else if (
       start &&
+      output !== null &&
       AGY_OBSERVE.exec(item.command)?.[1] === start.envelope.run_id
     ) {
-      observed = true;
+      last_observed_at = index;
       const envelope = parseBridgeEnvelope(output);
       if (
         envelope?.outer_transport === 'agy_runner_outer' &&
@@ -1051,9 +1072,18 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
   }
   const launch_id = start?.envelope.launch_id;
   if (
+    uncertain_start_at >= 0 &&
+    /-(?:impl|implementation)-review-/.test(launch_id)
+  ) {
+    return {
+      state: /** @type {const} */ ('invalid'),
+      launch_id,
+      uncertain_start_at
+    };
+  }
+  if (
     !start ||
-    !AGY_RUN_ID.test(start.envelope.run_id) ||
-    (!observed && retry_launch === undefined) ||
+    (last_observed_at < 0 && retry_launch === undefined) ||
     !/-(?:impl|implementation)-review-/.test(launch_id) ||
     (embedded && embedded.mode !== 'review') ||
     (embedded?.error_code === null && retry_launch === undefined)
@@ -1093,6 +1123,7 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
   });
   return {
     state: /** @type {const} */ ('ready'),
+    last_observed_at,
     manifest,
     request,
     launch_id
@@ -1317,14 +1348,8 @@ function codexBridgeEvents(raw) {
   const launches = new Set();
   let latest = raw.length - 1;
   for (; latest >= 0; latest--) {
-    const event = raw[latest];
-    const item = codexCommandResult(event);
-    if (
-      item &&
-      AGY_START.test(item.command) &&
-      parseBridgeEnvelope(codexCommandOutput(item.aggregated_output))
-        ?.outer_transport === 'agy_runner_outer'
-    ) {
+    const item = codexCommandResult(raw[latest]);
+    if (item && AGY_START.test(item.command)) {
       break;
     }
   }
@@ -1334,10 +1359,12 @@ function codexBridgeEvents(raw) {
       return [event];
     }
     const command = typeof item.command === 'string' ? item.command : '';
-    const body = codexCommandOutput(item.aggregated_output);
-    const envelope = parseBridgeEnvelope(body);
-    const manifest = envelope?.bridge_result;
     const start = index === latest;
+    const body = codexCommandOutput(item) ?? '';
+    const envelope = parseBridgeEnvelope(
+      start ? codexCommandOutput(item, true) : body
+    );
+    const manifest = envelope?.bridge_result;
     const status = AGY_OBSERVE.exec(command);
     if (
       start &&
@@ -1411,14 +1438,23 @@ export function classifyCodexProviderRecoveryOutage({
   ) {
     return agyReviewOutage(evidence.manifest, evidence.request);
   }
-  if (evidence && evidence.state !== 'none') {
+  const after =
+    evidence?.state === 'ready' && evidence.manifest.error_code === null
+      ? evidence.last_observed_at
+      : evidence?.state === 'invalid'
+        ? evidence.uncertain_start_at
+        : undefined;
+  if (evidence && evidence.state !== 'none' && after === undefined) {
     return null;
   }
-  return classifyProviderRecoveryOutage({
-    raw: codexBridgeEvents(raw).filter(
-      (event) => event?.type !== 'rate_limit_event'
-    )
+  const outage = classifyProviderRecoveryOutage({
+    raw: codexBridgeEvents(
+      after === undefined ? raw : raw.slice(after + 1)
+    ).filter((event) => event?.type !== 'rate_limit_event')
   });
+  return after === undefined || outage?.leaf?.runner === 'codex'
+    ? outage
+    : null;
 }
 
 /**

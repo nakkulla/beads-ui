@@ -182,6 +182,52 @@ test('ignores an earlier outer rejection after a newer review starts', () => {
   expect(outage).toBeNull();
 });
 
+test.each([1, 0])(
+  'leaves the earlier outer review unconfirmed after a new start has no envelope (exit=%s)',
+  (exit_code) => {
+    const { raw, source } = boundCodexReview();
+    const failed_start = codexCommand(raw[1].item.command, 'no start envelope');
+    failed_start.item.exit_code = exit_code;
+    raw.splice(4, 0, failed_start);
+
+    const evidence = codexAgyReviewEvidence(raw, source);
+    const outage = classifyCodexProviderRecoveryOutage({
+      raw,
+      agy_review_evidence: evidence
+    });
+
+    expect(evidence.state).toBe('invalid');
+    expect(outage).toBeNull();
+  }
+);
+
+test('keeps a structured Codex limit after an unreadable Agy start', () => {
+  const { raw, source } = boundCodexReview();
+  raw.splice(
+    4,
+    0,
+    codexCommand(raw[1].item.command, 'no start envelope'),
+    codexCommand('poll codex-bridge', {
+      terminal: true,
+      live: false,
+      bridge_result: {
+        transport: 'codex_runner_bridge',
+        error_code: 'usage_limit',
+        limit_kind: 'workspace_credits',
+        account_number: 2,
+        requested_model: 'gpt-6-astra'
+      }
+    })
+  );
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage?.leaf).toMatchObject({ runner: 'codex', account_number: 2 });
+});
+
 test('records the successful original result for the reserved retry launch', () => {
   const { raw, source, run_dir, manifest } = boundCodexReview();
   writeFileSync(
@@ -192,6 +238,11 @@ test('records the successful original result for the reserved retry launch', () 
       actual_model: REVIEW_MODEL,
       structured_output: { verdict: 'APPROVE' }
     })
+  );
+  raw.splice(
+    4,
+    0,
+    codexCommand(raw[1].item.command, 'no later start envelope')
   );
 
   const outcome = agyReviewRetryOutcome(
