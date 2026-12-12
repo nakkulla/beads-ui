@@ -1724,7 +1724,10 @@ export function createUsageMeter(mount_element, options = {}) {
     }
   }
 
-  /** @param {LoginPanel} panel @param {string} message */
+  /**
+   * @param {LoginPanel} panel
+   * @param {string} message
+   */
   function losePreparationSession(panel, message) {
     panel.login_id = null;
     panel.state = 'failed';
@@ -1983,7 +1986,10 @@ export function createUsageMeter(mount_element, options = {}) {
     renderProviders();
   }
 
-  /** @param {LoginPanel} panel @param {'retry'|'isolated'|'shared'} action */
+  /**
+   * @param {LoginPanel} panel
+   * @param {'retry'|'isolated'|'shared'} action
+   */
   async function continuePreparation(panel, action) {
     if (panel.busy) {
       return;
@@ -1991,7 +1997,9 @@ export function createUsageMeter(mount_element, options = {}) {
     const login_id = panel.login_id;
     if (login_id === null) {
       const key = panel.preparation?.slot ?? panel.options.key;
-      const email = panel.preparation?.email ?? panel.options.email;
+      const email = (
+        panel.preparation?.email ?? panel.options.email
+      )?.toLowerCase();
       panel.busy = true;
       renderProviders();
       await refresh();
