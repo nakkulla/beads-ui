@@ -78,6 +78,12 @@ import {
   failureHandoffTarget
 } from './resolve-session.js';
 import { claudeSpec } from './runner/claude.js';
+import {
+  REVIEW_BASE,
+  REVIEW_HEAD,
+  REVIEW_MODEL,
+  codexAgyReviewFixture
+} from './runner/fixture-codex-agy-review.js';
 import { makeFixtureSpawn } from './runner/fixture-spawn.js';
 import { __resetRuntimeCatalogForTest, createRunner } from './runner/index.js';
 import {
@@ -2428,6 +2434,7 @@ function setup(opts) {
     // Absent by default: no agy account list, so no agy auto-switch runs.
     agyPolicy: /** @type {any} */ (opts).agyPolicy,
     listAgyReviewSlots: /** @type {any} */ (opts).listAgyReviewSlots,
+    agyReviewOuterRoot: /** @type {any} */ (opts).agyReviewOuterRoot,
     runAgyAuth: /** @type {any} */ (opts).runAgyAuth,
     verifyAgyReviewAccount: /** @type {any} */ (opts).verifyAgyReviewAccount,
     // Absent by default: an unwired kv channel leaves the repo account layer
@@ -13599,6 +13606,267 @@ describe('scheduler provider hold and recovery', () => {
   const AGY_RESET = '2026-12-06T01:00:00Z';
   const reviewed_head = 'a'.repeat(40);
   const reviewed_base = 'b'.repeat(40);
+
+  /** @param {{pending?: boolean, missing_checkout?: boolean, dead?: boolean, unreadable_slots?: boolean}} [conditions] */
+  function codexReviewRecoveryFixture(conditions = {}) {
+    const attempt_id = 'codex-agy-historical';
+    const root = path.join(fs.realpathSync(tmp_state), 'outer');
+    const repo = path.join(fs.realpathSync(tmp_state), 'repo');
+    fs.mkdirSync(repo);
+    const receipt_dir = usageReceiptInboxDir(WS, attempt_id);
+    fs.mkdirSync(receipt_dir, { recursive: true, mode: 0o700 });
+    const slot = {
+      name: 'first',
+      account: 'FIRST@example.test',
+      saved_at: '2026-12-01T00:00:00Z',
+      usage: null,
+      usage_at: null,
+      active: false
+    };
+    const { raw, run_dir } = codexAgyReviewFixture(
+      root,
+      attempt_id,
+      receipt_dir,
+      { repo, result: { account_key: agySlotDigest(slot) } }
+    );
+    if (conditions.pending) {
+      fs.renameSync(
+        path.join(run_dir, 'result.json'),
+        path.join(run_dir, 'result.pending.json')
+      );
+    }
+    if (conditions.missing_checkout) {
+      raw.shift();
+    }
+    const log_path = beadSessionLogPath(WS, 'B1', attempt_id);
+    fs.mkdirSync(path.dirname(log_path), { recursive: true });
+    fs.writeFileSync(
+      log_path,
+      raw.map((event) => JSON.stringify(event)).join('\n') + '\n'
+    );
+    const clock = { now: 1000, head: REVIEW_HEAD };
+    const options = {
+      config: { B1: { repo, model: 'sol', effort: 'high' } },
+      sessionLog: createSessionLog(),
+      agyReviewOuterRoot: root,
+      now: () => clock.now,
+      probePid: () => ({ alive: false, started_at: null }),
+      listAgyReviewSlots: vi.fn(async () =>
+        conditions.unreadable_slots
+          ? { ok: false }
+          : {
+              ok: true,
+              active: null,
+              checkpoint: null,
+              capabilities: { switch: true },
+              slots: [slot]
+            }
+      ),
+      verifyAgyReviewAccount: vi.fn(async () => agyCredentialGeneration()),
+      worktree: {
+        observeOwnedByBead: async () => ({
+          ok: true,
+          present: true,
+          path: '/wt/B1',
+          branch: 'B1',
+          head_sha: clock.head,
+          reason: null
+        })
+      },
+      gitRun: async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args.includes('--abbrev-ref')
+          ? 'B1'
+          : args[0] === 'rev-parse'
+            ? clock.head
+            : '',
+        stderr: ''
+      })
+    };
+    const env = setup(options);
+    seedProviderAttempt(env.store, attempt_id, 'B1', {
+      repo,
+      runner: 'codex',
+      model: 'sol',
+      effort: 'high',
+      speed: 'default',
+      target_base: 'main',
+      ...(conditions.dead
+        ? { status: 'running', pid: 4242, started_at: 900 }
+        : {
+            status: 'waiting',
+            cause: 'session_recovery_wait',
+            cause_detail: {
+              recovery: { reason: 'provider', disposition: 'wait' }
+            },
+            provider_leaf_checked_at: 900,
+            finished_at: 900
+          }),
+      log_path,
+      session_id: 'codex-review-session',
+      base_oid: REVIEW_BASE,
+      exec_values: { ...resumableExecValues(), orchestration_model: 'sol' }
+    });
+    return { ...env, options, attempt_id, slot, run_dir, clock, root, repo };
+  }
+
+  test.each([false, true])(
+    'recovers the bound Codex Agy review from a dead parent=%s',
+    async (dead) => {
+      const env = codexReviewRecoveryFixture({ dead });
+
+      await env.scheduler.reconcile(WS);
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.provider_hold).toMatchObject({
+        agy: {
+          targets: [
+            expect.objectContaining({
+              model: REVIEW_MODEL,
+              account: agySlotDigest(env.slot),
+              attempt_ids: [env.attempt_id]
+            })
+          ]
+        }
+      });
+      expect(queue.provider_hold.codex).toBeUndefined();
+      expect(
+        queue.attempts[env.attempt_id].cause_detail?.agy_review?.input?.head
+      ).toBe(REVIEW_HEAD);
+    }
+  );
+
+  test.each(['source', 'slots'])(
+    'keeps a due Codex Agy review wait while %s evidence is unavailable',
+    async (kind) => {
+      const conditions = {
+        pending: kind === 'source',
+        unreadable_slots: kind === 'slots'
+      };
+      const env = codexReviewRecoveryFixture(conditions);
+      env.store.setAutoAdvance(WS, true);
+      env.clock.now += 86_400_000;
+
+      await env.scheduler.reconcile(WS);
+      const pending = env.store.snapshot(WS);
+      conditions.unreadable_slots = false;
+      if (conditions.pending) {
+        fs.renameSync(
+          path.join(env.run_dir, 'result.pending.json'),
+          path.join(env.run_dir, 'result.json')
+        );
+      }
+      await env.scheduler.reconcile(WS);
+
+      expect(
+        pending.attempts[env.attempt_id].cause_detail?.agy_review
+      ).toMatchObject({ state: 'unconfirmed' });
+      expect(
+        env.store.snapshot(WS).provider_hold.agy?.targets[0].attempt_ids
+      ).toEqual([env.attempt_id]);
+      expect(env.runner.spawnOrder).toEqual([]);
+    }
+  );
+
+  /** @param {ReturnType<typeof codexReviewRecoveryFixture>} env */
+  function settleCodexReviewCandidate(env) {
+    const source = env.store.providerHolds.findBy({
+      runner: 'agy',
+      kind: 'usage_limit',
+      model: REVIEW_MODEL,
+      account: agySlotDigest(env.slot)
+    });
+    if (!source) {
+      throw new Error('Agy review hold missing');
+    }
+    return env.store.settleAgyReviewMember(WS, {
+      attempt_id: env.attempt_id,
+      source,
+      account: 'd'.repeat(64)
+    });
+  }
+
+  test('keeps a Codex Agy review with an unproved checkout out of general continuation', async () => {
+    const env = codexReviewRecoveryFixture({ missing_checkout: true });
+    await env.scheduler.reconcile(WS);
+    settleCodexReviewCandidate(env);
+    env.store.setAutoAdvance(WS, true);
+
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    const queue = env.store.snapshot(WS);
+    expect(queue.auto_resume_pending).toEqual([]);
+    expect(
+      queue.attempts[env.attempt_id].cause_detail?.agy_review?.reservation
+    ).toBeNull();
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('reuses the reserved Codex Agy review across manual and automatic continuation', async () => {
+    const env = codexReviewRecoveryFixture();
+    await env.scheduler.reconcile(WS);
+    const saved = settleCodexReviewCandidate(env);
+    const review =
+      saved.queue.attempts[env.attempt_id].cause_detail?.agy_review;
+    const cold = setup({ ...env.options, store: makeQueueStore() });
+    cold.store.setAutoAdvance(WS, true);
+
+    await Promise.all([
+      cold.scheduler.resume(WS, env.attempt_id, { job_retry_authorized: true }),
+      cold.scheduler.consumeProviderAutoResume(WS)
+    ]);
+    await cold.scheduler.consumeProviderAutoResume(WS);
+
+    expect(cold.runner.spawnOrder).toEqual(['B1']);
+    expect(cold.runner.settingsFor('B1').resume_session_id).toBe(
+      'codex-review-session'
+    );
+    expect(cold.runner.spawnedBead('B1').prompt).toContain(
+      review?.reservation?.launch_id
+    );
+  });
+
+  test.each([false, true])(
+    'recovers a consuming Codex Agy reservation only before an execution request (%s)',
+    async (requested) => {
+      const env = codexReviewRecoveryFixture();
+      await env.scheduler.reconcile(WS);
+      const saved = settleCodexReviewCandidate(env);
+      const review =
+        saved.queue.attempts[env.attempt_id].cause_detail?.agy_review;
+      if (!review?.reservation) {
+        throw new Error('Codex Agy review reservation missing');
+      }
+      const consuming = {
+        ...review,
+        state: /** @type {const} */ ('consuming')
+      };
+      env.store.updateAgyReviewRecovery(WS, env.attempt_id, review, consuming);
+      seedProviderAttempt(env.store, 'prewritten-review-child', 'B1', {
+        runner: 'codex',
+        resumed_from: env.attempt_id,
+        agy_review_launch_id: review.reservation.launch_id,
+        repo: env.repo
+      });
+      if (requested) {
+        env.store.markAgyReviewLaunchRequested(
+          WS,
+          env.attempt_id,
+          'prewritten-review-child',
+          consuming
+        );
+      }
+      const cold = setup({ ...env.options, store: makeQueueStore() });
+
+      await cold.scheduler.reconcile(WS);
+
+      expect(
+        cold.store.snapshot(WS).attempts[env.attempt_id].cause_detail
+          ?.agy_review?.state
+      ).toBe(requested ? 'unconfirmed' : 'reserved');
+      expect(cold.runner.spawnOrder).toEqual([]);
+    }
+  );
 
   /**
    * @param {string|null|undefined} account_key

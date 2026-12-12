@@ -2339,6 +2339,51 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     ).not.toBeNull();
   });
 
+  test('projects a Codex attempt held on its Agy review in both tabs', async () => {
+    const raw = rawQueue();
+    const id = 'att-r1';
+    const model = 'gemini-4-neon-high';
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        [id]: {
+          ...raw.attempts[id],
+          status: 'paused',
+          runner: 'codex',
+          cause: 'provider_outage:usage_limit'
+        }
+      },
+      provider_hold: {
+        agy: {
+          since: NOW - HOUR,
+          generation: 3,
+          targets: [
+            {
+              target_id: 'agy-review-target',
+              kind: 'usage_limit',
+              model,
+              account: 'a'.repeat(64),
+              detail: 'usage_limit',
+              limit_kind: 'gemini-individual',
+              attempt_ids: [id],
+              next_probe_at: NOW + HOUR
+            }
+          ]
+        }
+      }
+    });
+
+    const worker_card = /** @type {HTMLElement} */ (
+      cardsByBead(worker).get('R-1')
+    );
+    const monitor_card = /** @type {HTMLElement} */ (
+      cardsByBead(monitor).get('R-1')
+    );
+    expect(worker_card.classList.contains('rtile--provider-hold')).toBe(true);
+    expect(worker_card.textContent).toContain(model);
+    expect(partsOf(monitor_card)).toEqual(partsOf(worker_card));
+  });
+
   test('stands an issue closed outside the Worker only in the Worker done lane', async () => {
     const { worker, monitor } = await drawBothTabs();
 

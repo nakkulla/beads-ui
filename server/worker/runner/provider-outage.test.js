@@ -1,9 +1,30 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, test } from 'vitest';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, onTestFinished, test } from 'vitest';
+import {
+  REVIEW_KEY,
+  REVIEW_LAUNCH,
+  REVIEW_MODEL,
+  REVIEW_RUN,
+  codexAgyReviewFixture,
+  codexCommand
+} from './fixture-codex-agy-review.js';
 import {
   agyReviewRetryOutcome,
+  classifyCodexProviderRecoveryOutage,
   classifyProviderOutage,
   classifyProviderRecoveryOutage,
+  codexAgyReviewEvidence,
   hubProviderLimit,
   leafQuestionOutage
 } from './provider-outage.js';
@@ -11,6 +32,207 @@ import {
 const AGY_ACCOUNT =
   '581b9b1d298a4b40973c4697b1e492a1408a1b57b75cd49a874806fc495b5b70';
 const AGY_MODEL = 'gemini-4-neon-high';
+
+function boundCodexReview() {
+  const temp = realpathSync(
+    mkdtempSync(path.join(tmpdir(), 'bdui-codex-review-'))
+  );
+  onTestFinished(() => rmSync(temp, { recursive: true, force: true }));
+  const inbox = path.join(temp, 'receipt');
+  mkdirSync(inbox, { mode: 0o700 });
+  return codexAgyReviewFixture(
+    path.join(temp, 'outer'),
+    'codex-attempt',
+    inbox
+  );
+}
+
+test('finds the account limit in the bound outer result behind a shortened Codex wait', () => {
+  const { raw, source } = boundCodexReview();
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage).toMatchObject({
+    leaf: {
+      runner: 'agy',
+      account_key: REVIEW_KEY,
+      requested_model: REVIEW_MODEL,
+      limit_kind: 'gemini-individual'
+    }
+  });
+});
+
+test.each([
+  'run',
+  'launch',
+  'attempt',
+  'account',
+  'model',
+  'mode',
+  'packet',
+  'corrupt',
+  'tombstone',
+  'file link',
+  'directory link'
+])('rejects a mismatched or unsafe outer %s', (change) => {
+  const fixture = boundCodexReview();
+  const { raw, source, run_dir, manifest, request } = fixture;
+  const result = path.join(run_dir, 'result.json');
+  switch (change) {
+    case 'run':
+      raw[1] = codexCommand(raw[1].item.command, {
+        ...fixture.envelope,
+        run_id: 'a'.repeat(36)
+      });
+      break;
+    case 'launch':
+      writeFileSync(
+        result,
+        JSON.stringify({ ...manifest, launch_id: 'other' })
+      );
+      break;
+    case 'attempt':
+      writeFileSync(
+        path.join(run_dir, 'request.json'),
+        JSON.stringify({
+          ...request,
+          receipt_binding: {
+            ...request.receipt_binding,
+            attempt_id: 'another-attempt'
+          }
+        })
+      );
+      break;
+    case 'account':
+      writeFileSync(
+        result,
+        JSON.stringify({ ...manifest, account_key: 'other' })
+      );
+      break;
+    case 'model':
+      writeFileSync(
+        result,
+        JSON.stringify({ ...manifest, requested_model: 'gemini-4-neon-low' })
+      );
+      break;
+    case 'mode':
+      writeFileSync(result, JSON.stringify({ ...manifest, mode: 'implement' }));
+      break;
+    case 'packet':
+      writeFileSync(path.join(run_dir, 'packet.txt'), 'different data');
+      break;
+    case 'corrupt':
+      writeFileSync(result, 'not json');
+      break;
+    case 'tombstone':
+      writeFileSync(path.join(run_dir, 'tombstone.json'), '{}', {
+        mode: 0o600
+      });
+      break;
+    case 'file link':
+      renameSync(result, result + '.stored');
+      symlinkSync(result + '.stored', result);
+      break;
+    case 'directory link':
+      renameSync(run_dir, run_dir + '.stored');
+      symlinkSync(run_dir + '.stored', run_dir);
+      break;
+  }
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage).toBeNull();
+});
+
+test('keeps an unpublished result pending after a Codex wait', () => {
+  const { raw, source, run_dir } = boundCodexReview();
+  renameSync(
+    path.join(run_dir, 'result.json'),
+    path.join(run_dir, 'result.pending.json')
+  );
+
+  const evidence = codexAgyReviewEvidence(raw, source);
+
+  expect(evidence.state).toBe('pending');
+});
+
+test('ignores an earlier outer rejection after a newer review starts', () => {
+  const { raw, envelope, source } = boundCodexReview();
+  raw.splice(
+    4,
+    0,
+    codexCommand(raw[1].item.command, {
+      ...envelope,
+      launch_id: 'B1-impl-review-r2',
+      run_id: '6a97fce4-12df-44a1-bf6a-9a7fb1b8593e'
+    })
+  );
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage).toBeNull();
+});
+
+test('records the successful original result for the reserved retry launch', () => {
+  const { raw, source, run_dir, manifest } = boundCodexReview();
+  writeFileSync(
+    path.join(run_dir, 'result.json'),
+    JSON.stringify({
+      ...manifest,
+      error_code: null,
+      actual_model: REVIEW_MODEL,
+      structured_output: { verdict: 'APPROVE' }
+    })
+  );
+
+  const outcome = agyReviewRetryOutcome(
+    raw,
+    REVIEW_LAUNCH,
+    REVIEW_MODEL,
+    source,
+    REVIEW_KEY
+  );
+
+  expect(outcome).toBe('completed');
+});
+
+test('discards the outer limit when a structured wait reports the same run succeeded', () => {
+  const { raw, source, manifest, envelope } = boundCodexReview();
+  raw.splice(
+    4,
+    0,
+    codexCommand(
+      `python3 /tools/outer_lifecycle.py status --run-id ${REVIEW_RUN}`,
+      {
+        ...envelope,
+        state: 'result_ready',
+        terminal: true,
+        live: false,
+        bridge_result: {
+          ...manifest,
+          error_code: null,
+          actual_model: REVIEW_MODEL
+        }
+      }
+    )
+  );
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage).toBeNull();
+});
 
 /**
  * @param {Record<string, unknown>} [result]

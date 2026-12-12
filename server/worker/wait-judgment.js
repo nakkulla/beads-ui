@@ -143,6 +143,7 @@ export function providerWaitResumeCandidate(q, attempt, runtime = {}) {
     attempt.status === 'waiting' &&
     attempt.cause === 'session_recovery_wait' &&
     attempt.cause_detail?.recovery?.reason === 'provider' &&
+    !attempt.agy_review_launch_id &&
     (runtime.read_leaf_evidence === true ||
       !attempt.cause_detail?.agy_review) &&
     !attempt.withdrawn &&

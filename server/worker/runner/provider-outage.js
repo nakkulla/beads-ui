@@ -8,6 +8,7 @@
  * structured 429 an account usage limit whatever the result wording says.
  */
 import { errorDetail } from '../error-detail.js';
+import { AGY_RUN_ID, readAgyOuterReview } from './agy-review-source.js';
 import { claudeTaskNotification } from './claude-task-notification.js';
 
 /** @type {RegExp} */
@@ -88,7 +89,7 @@ const MONTHS = {
  */
 
 /**
- * @typedef {{ launch_id: string, mode: 'review'|'implement', model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null }} AgyReviewRequest
+ * @typedef {{ launch_id: string, mode: 'review'|'implement', model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null, outer?: {run_id: string, packet: string} }} AgyReviewRequest
  * @typedef {{ runner: 'agy', launch_id: string|null, requested_model: string|null, account_key: string|null, limit_kind: string|null, request: AgyReviewRequest|null }} AgyReviewLimit
  * @typedef {ProviderOutage & { leaf?: CodexLeafLimit|AgyReviewLimit }} ProviderRecoveryOutage
  */
@@ -890,35 +891,211 @@ function currentAgyReviewLimit(raw, start, end) {
     return null;
   }
   const { index, request, manifest } = result;
+  return { index, outage: agyReviewOutage(manifest, request) };
+}
+
+/**
+ * @param {any} manifest
+ * @param {AgyReviewRequest|null} request
+ */
+function agyReviewOutage(manifest, request) {
   const attributable =
     manifest.mode === 'review' || /^[a-f0-9]{64}$/.test(manifest.account_key);
   return {
-    index,
-    outage: {
-      detail: 'usage_limit',
-      scope: /** @type {const} */ ('account'),
-      message: `agy_runner ${manifest.mode} usage_limit`,
-      resets_at: agyResetTime(manifest.reset_time),
-      leaf: {
-        runner: /** @type {const} */ ('agy'),
-        launch_id:
-          typeof manifest.launch_id === 'string' ? manifest.launch_id : null,
-        requested_model:
-          typeof manifest.requested_model === 'string'
-            ? manifest.requested_model
-            : null,
-        account_key:
-          typeof manifest.account_key === 'string' &&
-          /^[a-f0-9]{64}$/.test(manifest.account_key)
-            ? manifest.account_key
-            : null,
-        limit_kind:
-          typeof manifest.limit_kind === 'string' && manifest.limit_kind
-            ? manifest.limit_kind
-            : null,
-        request: attributable ? request : null
+    detail: 'usage_limit',
+    scope: /** @type {const} */ ('account'),
+    message: `agy_runner ${manifest.mode} usage_limit`,
+    resets_at: agyResetTime(manifest.reset_time),
+    leaf: {
+      runner: /** @type {const} */ ('agy'),
+      launch_id:
+        typeof manifest.launch_id === 'string' ? manifest.launch_id : null,
+      requested_model:
+        typeof manifest.requested_model === 'string'
+          ? manifest.requested_model
+          : null,
+      account_key:
+        typeof manifest.account_key === 'string' &&
+        /^[a-f0-9]{64}$/.test(manifest.account_key)
+          ? manifest.account_key
+          : null,
+      limit_kind:
+        typeof manifest.limit_kind === 'string' && manifest.limit_kind
+          ? manifest.limit_kind
+          : null,
+      request: attributable ? request : null
+    }
+  };
+}
+
+/** @param {any} event */
+function codexCommandResult(event) {
+  const item = event?.item;
+  return event?.type === 'item.completed' &&
+    item?.type === 'command_execution' &&
+    typeof item.aggregated_output === 'string'
+    ? item
+    : null;
+}
+
+/** @param {string} output */
+function codexCommandOutput(output) {
+  const body = output
+    .trim()
+    .replace(
+      /^Script completed\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n/,
+      ''
+    );
+  const decoded = parseBridgeEnvelope(body);
+  if (
+    typeof decoded?.chunk_id === 'string' &&
+    typeof decoded.output === 'string'
+  ) {
+    return decoded.output.trim();
+  }
+  return body;
+}
+
+const AGY_START = /(?:^|[\s/])outer_lifecycle\.py["']? start --request-file\s+/;
+const AGY_OBSERVE =
+  /(?:^|[\s/])outer_lifecycle\.py["']? (?:status|wait) --run-id ["']?([\w-]+)["']?(?:\s|$)/;
+const REVIEW_CHECKOUT =
+  /(?:^|[\s/])review-worktree\.py["']? create --repo (?:"[^"]+"|'[^']+'|[^\s;&|]+) --launch-id ["']?([\w.:-]+)["']? --sha ["']?([a-f0-9]{40})["']?(?:\s|['"]?$)/;
+const WRAPPED_REVIEW_CHECKOUT =
+  /(?:^|[\s/])review-worktree\.py["']? create --repo "\$PWD" --launch-id "\$launch" --sha "\$pin"(?:\s|$)/;
+const WRAPPED_REVIEW_CHECKOUT_ARGS =
+  /^store\('prefix',\s*load\('prefix'\)\s*\+\s*'pin=([a-f0-9]{40}); launch=([\w.:-]+); '\)\r?$/m;
+
+/** @param {string} command */
+function reviewCheckoutArgs(command) {
+  const direct = REVIEW_CHECKOUT.exec(command);
+  if (direct) {
+    return { launch_id: direct[1], head: direct[2] };
+  }
+  if (WRAPPED_REVIEW_CHECKOUT.test(command)) {
+    const args = WRAPPED_REVIEW_CHECKOUT_ARGS.exec(command);
+    if (args) {
+      return { launch_id: args[2], head: args[1] };
+    }
+  }
+  return null;
+}
+
+/**
+ * @param {any[]} raw
+ * @param {import('./agy-review-source.js').AgyReviewSource} source
+ * @param {string} [retry_launch]
+ */
+export function codexAgyReviewEvidence(raw, source, retry_launch) {
+  /** @type {Map<string, {cwd: string, head: string}>} */
+  const checkouts = new Map();
+  /** @type {{ envelope: any, checkout?: { cwd: string, head: string } }|null} */
+  let start = null;
+  let observed = false;
+  /** @type {any} */
+  let embedded = null;
+  for (const event of raw) {
+    const item = codexCommandResult(event);
+    if (
+      !item ||
+      typeof item.command !== 'string' ||
+      (item.exit_code != null && item.exit_code !== 0)
+    ) {
+      continue;
+    }
+    const output = codexCommandOutput(item.aggregated_output);
+    const checkout = reviewCheckoutArgs(item.command);
+    if (
+      checkout &&
+      output.startsWith('/') &&
+      output.endsWith('/.review/' + checkout.launch_id) &&
+      !output.includes('\n')
+    ) {
+      checkouts.set(checkout.launch_id, { cwd: output, head: checkout.head });
+    }
+    if (AGY_START.test(item.command)) {
+      const envelope = parseBridgeEnvelope(output);
+      if (
+        envelope?.outer_transport !== 'agy_runner_outer' ||
+        envelope.protocol_version !== 1 ||
+        ![
+          'live',
+          'transport_unknown',
+          'result_ready',
+          'terminal_no_result',
+          'gc_tombstone'
+        ].includes(envelope.state) ||
+        typeof envelope.launch_id !== 'string' ||
+        typeof envelope.run_id !== 'string' ||
+        (retry_launch !== undefined && envelope.launch_id !== retry_launch)
+      ) {
+        continue;
+      }
+      start = { envelope, checkout: checkouts.get(envelope.launch_id) };
+      embedded = terminalAgyReview(envelope);
+      observed = embedded !== null;
+    } else if (
+      start &&
+      AGY_OBSERVE.exec(item.command)?.[1] === start.envelope.run_id
+    ) {
+      observed = true;
+      const envelope = parseBridgeEnvelope(output);
+      if (
+        envelope?.outer_transport === 'agy_runner_outer' &&
+        envelope.run_id === start.envelope.run_id &&
+        envelope.launch_id === start.envelope.launch_id
+      ) {
+        embedded = terminalAgyReview(envelope) ?? embedded;
       }
     }
+  }
+  const launch_id = start?.envelope.launch_id;
+  if (
+    !start ||
+    !AGY_RUN_ID.test(start.envelope.run_id) ||
+    (!observed && retry_launch === undefined) ||
+    !/-(?:impl|implementation)-review-/.test(launch_id) ||
+    (embedded && embedded.mode !== 'review') ||
+    (embedded?.error_code === null && retry_launch === undefined)
+  ) {
+    return /** @type {const} */ ({ state: 'none' });
+  }
+  const result = readAgyOuterReview(source, start.envelope);
+  if (result.state !== 'ready') {
+    return { state: result.state, launch_id };
+  }
+  const { manifest, cwd, model, packet_file, packet_sha256, packet } = result;
+  if (
+    (embedded &&
+      (embedded.launch_id !== launch_id ||
+        embedded.requested_model !== model ||
+        embedded.error_code !== manifest.error_code ||
+        embedded.account_key !== manifest.account_key)) ||
+    (manifest.error_code === 'usage_limit' &&
+      (typeof manifest.account_key !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(manifest.account_key) ||
+        !['gemini-individual', 'gemini-weekly', 'gemini-5h'].includes(
+          manifest.limit_kind
+        )))
+  ) {
+    return { state: /** @type {const} */ ('invalid'), launch_id };
+  }
+  const request = /** @type {AgyReviewRequest} */ ({
+    launch_id,
+    mode: 'review',
+    model,
+    cwd,
+    packet_file,
+    packet_sha256,
+    checkout_head:
+      start.checkout && start.checkout.cwd === cwd ? start.checkout.head : null,
+    outer: { run_id: start.envelope.run_id, packet }
+  });
+  return {
+    state: /** @type {const} */ ('ready'),
+    manifest,
+    request,
+    launch_id
   };
 }
 
@@ -926,21 +1103,43 @@ function currentAgyReviewLimit(raw, start, end) {
  * @param {any[]} raw
  * @param {string} launch_id
  * @param {string} model
+ * @param {import('./agy-review-source.js').AgyReviewSource} [agy_review_source]
+ * @param {string} [account]
  */
-export function agyReviewRetryOutcome(raw, launch_id, model) {
+export function agyReviewRetryOutcome(
+  raw,
+  launch_id,
+  model,
+  agy_review_source,
+  account
+) {
+  if (agy_review_source) {
+    const evidence = codexAgyReviewEvidence(raw, agy_review_source, launch_id);
+    return evidence.state === 'ready' &&
+      evidence.request.model === model &&
+      evidence.manifest.account_key === account
+      ? reviewManifestOutcome(evidence.manifest, model)
+      : 'unknown';
+  }
   const result = agyReviewEvents(raw)
     .results.reverse()
     .find(
       ({ request }) =>
         request?.launch_id === launch_id && request.model === model
     );
-  return result
-    ? result.manifest.error_code === null &&
-      result.manifest.actual_model === model &&
-      ['APPROVE', 'REVISE'].includes(result.manifest.structured_output?.verdict)
-      ? 'completed'
-      : 'failed'
-    : 'unknown';
+  return result ? reviewManifestOutcome(result.manifest, model) : 'unknown';
+}
+
+/**
+ * @param {any} manifest
+ * @param {string} model
+ */
+function reviewManifestOutcome(manifest, model) {
+  return manifest.error_code === null &&
+    manifest.actual_model === model &&
+    ['APPROVE', 'REVISE'].includes(manifest.structured_output?.verdict)
+    ? 'completed'
+    : 'failed';
 }
 
 /**
@@ -1116,26 +1315,30 @@ function codexBridgeEvents(raw) {
   const runs = new Map();
   /** @type {Set<string>} */
   const launches = new Set();
-  return raw.flatMap((event) => {
-    const item = event?.item;
+  let latest = raw.length - 1;
+  for (; latest >= 0; latest--) {
+    const event = raw[latest];
+    const item = codexCommandResult(event);
     if (
-      item?.type !== 'command_execution' ||
-      event.type !== 'item.completed' ||
-      typeof item.aggregated_output !== 'string'
+      item &&
+      AGY_START.test(item.command) &&
+      parseBridgeEnvelope(codexCommandOutput(item.aggregated_output))
+        ?.outer_transport === 'agy_runner_outer'
     ) {
+      break;
+    }
+  }
+  return raw.flatMap((event, index) => {
+    const item = codexCommandResult(event);
+    if (!item) {
       return [event];
     }
     const command = typeof item.command === 'string' ? item.command : '';
-    const envelope = parseBridgeEnvelope(item.aggregated_output);
+    const body = codexCommandOutput(item.aggregated_output);
+    const envelope = parseBridgeEnvelope(body);
     const manifest = envelope?.bridge_result;
-    const start =
-      /(?:^|[\s/])outer_lifecycle\.py["']? start --request-file\s+/.test(
-        command
-      );
-    const status =
-      /(?:^|[\s/])outer_lifecycle\.py["']? (?:status|wait) --run-id ["']?([\w-]+)["']?(?:\s|$)/.exec(
-        command
-      );
+    const start = index === latest;
+    const status = AGY_OBSERVE.exec(command);
     if (
       start &&
       envelope?.outer_transport === 'agy_runner_outer' &&
@@ -1162,7 +1365,7 @@ function codexBridgeEvents(raw) {
           {
             type: 'tool_result',
             tool_use_id: id,
-            content: item.aggregated_output
+            content: body
           }
         ]
       }
@@ -1193,8 +1396,24 @@ function codexBridgeEvents(raw) {
   });
 }
 
-/** @param {{raw: any[]}} ctx */
-export function classifyCodexProviderRecoveryOutage({ raw }) {
+/** @param {{raw: any[], agy_review_source?: import('./agy-review-source.js').AgyReviewSource, agy_review_evidence?: ReturnType<typeof codexAgyReviewEvidence>}} ctx */
+export function classifyCodexProviderRecoveryOutage({
+  raw,
+  agy_review_source,
+  agy_review_evidence
+}) {
+  const evidence =
+    agy_review_evidence ??
+    (agy_review_source && codexAgyReviewEvidence(raw, agy_review_source));
+  if (
+    evidence?.state === 'ready' &&
+    evidence.manifest.error_code === 'usage_limit'
+  ) {
+    return agyReviewOutage(evidence.manifest, evidence.request);
+  }
+  if (evidence && evidence.state !== 'none') {
+    return null;
+  }
   return classifyProviderRecoveryOutage({
     raw: codexBridgeEvents(raw).filter(
       (event) => event?.type !== 'rate_limit_event'
