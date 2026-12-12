@@ -81,6 +81,7 @@ import { activeAccountOf } from './worker/instructions-restart.js';
 import { createNotifier } from './worker/notify.js';
 import { emitQueueChanged } from './worker/queue-events.js';
 import { resolveCatalog } from './worker/runner-catalog.js';
+import { dispatchCatalog } from './worker/runner/index.js';
 import { getWorkerRuntime } from './worker/runtime.js';
 import { CODEX_EXHAUSTED_WINDOW_PCT } from './worker/scheduler.js';
 import {
@@ -435,10 +436,14 @@ setInterval(() => {
 // A settings write hands both passes one judgment at once: the Codex timer is
 // idle until a trigger, and a changed default or a switch turned off ends a
 // departure record at the top of the next pass (UI-32oq §4.2 rule 5).
-function checkAgyReturn() {
-  void checkAgyActiveAccount().catch((err) =>
-    log('agy return failed: %o', err)
-  );
+async function checkAgyReturn() {
+  try {
+    await checkAgyActiveAccount(
+      dispatchCatalog().runners.agy?.default_model ?? null
+    );
+  } catch (err) {
+    log('agy return failed: %o', err);
+  }
 }
 setInterval(checkAgyReturn, ACTIVE_RETURN_INTERVAL_MS).unref();
 checkAgyReturn();

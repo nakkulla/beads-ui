@@ -331,7 +331,7 @@ export function createLimitPolicySection(host, options) {
         ${balancing && on
           ? '유휴 상태에서 주간 사용률을 확인해 계정을 고릅니다. 균형 모드가 켜져 있는 동안 기본 계정으로 자동 복귀하지 않습니다.'
           : runner === 'agy'
-            ? '후보 계정을 한 번 활성화해 모델 목록을 확인하세요. 요청 모델이 확인된 계정으로만 전환합니다.'
+            ? '모델 지원과 사용 여유가 확인된 허용 계정으로 전환합니다. 준비된 계정은 활성화 전에 확인할 수 있습니다.'
             : ACTIVE_SWITCH_GUIDE}
         ${agy_error}
       </p>

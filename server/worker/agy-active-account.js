@@ -236,11 +236,12 @@ export function selectAgyCandidate({
  * @param {{
  * settings: () => ActiveSwitchSettings, departures: Pick<DepartureStore,'get'|'set'|'clear'>,
  * list: () => Promise<AgyAuthListWithCheckpoint>,
- * usage?: () => ReturnType<ReturnType<typeof agyModelList>['usage']>,
+ * usage?: () => ReturnType<ReturnType<typeof agyModelList>['usage']> | Promise<ReturnType<ReturnType<typeof agyModelList>['usage']>>,
  * switchTo: (name:string) => Promise<SwitchResult>,
  * change: (action:()=>Promise<SwitchResult>) => Promise<SwitchResult>,
  * supports: (slot:AgyAuthSlot,id:string)=>boolean,
  * observedAt?: (slot:AgyAuthSlot)=>number|null,
+ * observeStandby?: typeof observeIsolatedAgy,
  * identified?:()=>boolean,
  * isSource?: (slot:AgyAuthSlot)=>boolean,
  * verify: (slot:AgyAuthSlot, ids:string[], settings:ActiveSwitchSettings)=>Promise<boolean>,
@@ -250,7 +251,8 @@ export function selectAgyCandidate({
  */
 export function createAgyActiveAccount(deps) {
   const { departures } = deps;
-  /** @type {Map<string,string>} */
+  // A null rejection lasts until the slot is saved again.
+  /** @type {Map<string,string|null>} */
   const rejected = new Map();
   /** @type {{slot:string,ids:string[]}|null} */
   let pending = null;
@@ -386,8 +388,25 @@ export function createAgyActiveAccount(deps) {
         }
       }
     }
-    /** @param {AgyAuthSlot[]} slots */
-    function pickStandby(slots) {
+    const observe_standby = review ? undefined : deps.observeStandby;
+    /** @type {Map<string, boolean>} */
+    const checked = new Map();
+    /**
+     * @param {AgyAuthSlot} slot
+     * @param {string} id
+     */
+    function supports(slot, id) {
+      return (
+        deps.supports(slot, id) ||
+        (slot.isolated === true &&
+          checked.get(observation(slot, id).key) === true)
+      );
+    }
+    /**
+     * @param {AgyAuthSlot[]} slots
+     * @param {boolean} [allow_observation]
+     */
+    function pickStandby(slots, allow_observation = false) {
       if (!model) {
         return undefined;
       }
@@ -402,16 +421,36 @@ export function createAgyActiveAccount(deps) {
         reserved_default: record?.default_account ?? null,
         supports: (slot, id) => {
           const { key, stamp } = observation(slot, id);
+          const rejection = rejected.get(key);
           return (
             (!review ||
               (agySlotKey(slot) !== from_key && review.eligible(slot))) &&
-            rejected.get(key) !== stamp &&
-            deps.supports(slot, id)
+            rejection !== null &&
+            rejection !== stamp &&
+            (supports(slot, id) ||
+              (allow_observation &&
+                slot.isolated === true &&
+                deps.observedAt?.(slot) === null &&
+                !checked.has(key)))
           );
         }
       });
     }
-    target ??= pickStandby(list.slots);
+    if (!target && model) {
+      target = pickStandby(list.slots, Boolean(observe_standby));
+      while (target && observe_standby && !supports(target, model)) {
+        if (busy()) {
+          return 'deferred';
+        }
+        const { key } = observation(target, model);
+        const result = await observe_standby(target, model, settings);
+        checked.set(
+          key,
+          result.state === 'ready' && hasRoom(result.windows, settings)
+        );
+        target = pickStandby(list.slots, true);
+      }
+    }
     if (!target) {
       if (triggered.some((w) => w.pct >= 100)) {
         pending = null;
@@ -452,7 +491,7 @@ export function createAgyActiveAccount(deps) {
           !record?.windows?.every((key) =>
             agyPolicyWindows(slot.usage).some((w) => w.key === key)
           )) ||
-        !ids.every((id) => deps.supports(slot, id)) ||
+        !ids.every((id) => supports(slot, id)) ||
         !hasRoom(agyPolicyWindows(slot.usage), settings)
       ) {
         return { ok: false, error: 'busy' };
@@ -502,6 +541,12 @@ export function createAgyActiveAccount(deps) {
     });
     if (!result.ok) {
       deps.log?.('agy switch ' + chosen.name + ': ' + result.error);
+      if (model && result.error === 'unknown_slot') {
+        const { key } = observation(chosen, model);
+        if (checked.get(key) === true) {
+          rejected.set(key, null);
+        }
+      }
       if (['busy', 'restore_pending'].includes(result.error ?? '')) {
         return 'deferred';
       }
@@ -660,13 +705,16 @@ export function createAgyActiveAccount(deps) {
   }
 
   /**
-   * @param {string|null} model
+   * @param {string|null} requested_model
    * @param {()=>boolean} busy
+   * @param {string|null} [default_model]
    */
-  async function tick(model, busy) {
+  async function tick(requested_model, busy, default_model = null) {
     const settings = deps.settings();
+    const departure = departures.get('agy');
+    const model = requested_model ?? departure?.model ?? default_model;
     if (
-      !departures.get('agy') &&
+      !departure &&
       (!settings.auto_switch || !settings.accounts.length || !model)
     ) {
       return 'none';
@@ -677,7 +725,18 @@ export function createAgyActiveAccount(deps) {
     const slots = await deps.list();
     const active = activeAgySlot(slots);
     const key = agySlotKey(active);
-    const usage = deps.usage ? deps.usage() : agyModelList().usage();
+    const email = agyEmail(active?.account);
+    const usage =
+      model &&
+      key &&
+      email &&
+      slots.ok &&
+      !slots.checkpoint &&
+      settings.auto_switch &&
+      settings.accounts.length &&
+      (settings.default_account === email || settings.accounts.includes(email))
+        ? await deps.usage?.()
+        : null;
     return evaluate(
       model,
       key && usage?.identity === key
@@ -787,10 +846,16 @@ export const agyActiveAccount = createAgyActiveAccount({
     clear: (runner) => activeLoginReturnStore().clear(runner)
   },
   list: listAgyAccounts,
+  usage: async () => {
+    const models = agyModelList();
+    const quota = await models.quota();
+    return quota.state === 'unknown' ? null : models.usage();
+  },
   switchTo: runAgySwitch,
   change: runAgyCredentialChange,
   supports: (slot, id) => agyModelList().supports(slot, id),
   observedAt: (slot) => agyModelList().observedAt(slot),
+  observeStandby: observeIsolatedAgy,
   isSource: (slot) => agyModelList().isActive(slot),
   identified: () => agyModelList().identified(),
   verify: (slot, ids, settings) => verifyAgyModels(ids, settings, slot),
@@ -807,12 +872,17 @@ export function rememberAgyBalanceModel(model) {
   last_balance_model = model;
 }
 
-export async function checkAgyActiveAccount() {
+/** @param {string|null} [default_model] */
+export async function checkAgyActiveAccount(default_model = null) {
   const busy = () => registeredBalanceOccupancy('agy').busy;
   if (agyCredentialChangeActive() || busy() || (await agyActivityBusy())) {
     return;
   }
-  const outcome = await agyActiveAccount.tick(last_balance_model, busy);
+  const outcome = await agyActiveAccount.tick(
+    last_balance_model,
+    busy,
+    default_model
+  );
   if (outcome === 'none' && balanceEnabled(activeSwitchSettingsOf('agy'))) {
     await evaluateAgyBalance(null);
   }

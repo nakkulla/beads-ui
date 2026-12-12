@@ -6,7 +6,8 @@ import {
   agyBalanceWindows,
   agySlotDigest,
   chooseIsolatedAgy,
-  createAgyActiveAccount
+  createAgyActiveAccount,
+  observeIsolatedAgy
 } from './agy-active-account.js';
 import { agySlotKey } from './agy-model-list.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
@@ -183,17 +184,18 @@ test.each([false, true])(
 function setup() {
   const slots = ['main', 'starter', 'limited', 'spare'].map(slot);
   const list = {
-    ok: true,
+    ok: /** @type {const} */ (true),
     active: 'main',
     slots,
-    capabilities: { switch: true }
+    capabilities: { switch: true, save: true, remove: true, restore: true },
+    checkpoint: null
   };
   const settings = {
     auto_switch: true,
     default_account: slots[0].account,
     accounts: slots.slice(1).map((s) => s.account),
-    preempt_5h_pct: 80,
-    preempt_weekly_pct: 80,
+    preempt_5h_pct: /** @type {number|null} */ (80),
+    preempt_weekly_pct: /** @type {number|null} */ (80),
     candidate_order: /** @type {const} */ ('listed')
   };
   const departures = createDepartureStore({ filePath: null });
@@ -243,17 +245,27 @@ function observedUsage(active, bucket) {
 /**
  * @param {boolean} busy
  * @param {boolean} [balance]
+ * @param {boolean} [cold]
  */
-async function setupAgyActiveAccountModule(busy, balance = false) {
+async function setupAgyActiveAccountModule(
+  busy,
+  balance = false,
+  cold = false
+) {
   const h = setup();
   const model = 'gemini-4-neon-high';
   const target = h.slots[2];
   h.settings.accounts = [target.account];
   const active_bucket = {
     ...h.slots[0].usage[0],
-    window: balance ? 'weekly' : '5h',
-    remaining_fraction: 0.1
+    window: balance || cold ? 'weekly' : '5h',
+    remaining_fraction: cold ? 0 : 0.1
   };
+  let usage_read = !cold;
+  if (cold) {
+    h.settings.preempt_5h_pct = null;
+    h.settings.preempt_weekly_pct = null;
+  }
   if (balance) {
     target.usage.push({ ...target.usage[0], window: 'weekly' });
   }
@@ -298,11 +310,19 @@ async function setupAgyActiveAccountModule(busy, balance = false) {
       confirmIdentity: async () => true,
       refresh: async () => true,
       names: () => [model],
-      quota: async () => ({ state: 'ok' }),
+      quota: async () => {
+        usage_read = true;
+        return { state: 'ok' };
+      },
       usage: () =>
         h.list.active === target.name
           ? observedUsage(target, target.usage[0])
-          : { ...observedUsage(h.slots[0], active_bucket), read_at: Date.now() }
+          : usage_read
+            ? {
+                ...observedUsage(h.slots[0], active_bucket),
+                read_at: Date.now()
+              }
+            : null
     })
   }));
   vi.doMock('./balance-runtime.js', async (importOriginal) => ({
@@ -317,9 +337,19 @@ async function setupAgyActiveAccountModule(busy, balance = false) {
   } = await import('./agy-active-account.js');
   const notify = vi.fn();
   registerAgySwitchNotifier(notify);
-  rememberAgyBalanceModel(model);
+  if (!cold) {
+    rememberAgyBalanceModel(model);
+  }
   return { checkAgyActiveAccount, notify, switchTo: h.switchTo, list: h.list };
 }
+
+test('switches the shared active login before any Worker request', async () => {
+  const h = await setupAgyActiveAccountModule(false, false, true);
+
+  await h.checkAgyActiveAccount('gemini-4-neon-high');
+
+  expect(h.list.active).toBe('limited');
+});
 
 test('notifies the registered listener when an idle agy account crosses its threshold', async () => {
   const h = await setupAgyActiveAccountModule(false);
@@ -362,6 +392,79 @@ test('explains the lower weekly usage that triggered login balancing', async () 
 });
 
 describe('agy active account policy', () => {
+  test.each([
+    ['confirmed', 'spare'],
+    ['unreadable', 'main'],
+    ['unsupported', 'main'],
+    ['replaced', 'main']
+  ])(
+    'uses the standby with %s isolated model evidence',
+    async (state, expected) => {
+      const h = setup();
+      const model = 'gemini-4-neon-high';
+      const spare = Object.assign(h.slots[3], { isolated: true });
+      h.slots[0].usage[0].remaining_fraction = 0;
+      h.slots[2].usage[0].remaining_fraction = 0;
+      const run = async (/** @type {string[]} */ [command, name]) => ({
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify(
+          name !== spare.name
+            ? { ok: false }
+            : command === 'usage'
+              ? { ok: true, slot: spare }
+              : state === 'unreadable'
+                ? { ok: false }
+                : {
+                    ok: true,
+                    models: [state === 'unsupported' ? 'another-model' : model]
+                  }
+        )
+      });
+      const policy = createAgyActiveAccount({
+        ...h.deps,
+        supports: () => false,
+        observedAt: (account) => (account === spare ? null : 1),
+        observeStandby: (account, id, settings) =>
+          observeIsolatedAgy(account, id, settings, run),
+        change: async (action) => {
+          if (state === 'replaced') {
+            spare.saved_at = '2026-12-05T00:00:00Z';
+          }
+          return action();
+        }
+      });
+
+      await policy.tick(model, () => false);
+
+      expect(h.list.active).toBe(expected);
+    }
+  );
+
+  test('moves past an isolated standby with no saved machine login', async () => {
+    const h = setup();
+    const model = 'gemini-4-neon-high';
+    const first = Object.assign(h.slots[1], { isolated: true });
+    h.slots[0].usage[0].remaining_fraction = 0;
+    const policy = createAgyActiveAccount({
+      ...h.deps,
+      observedAt: (account) => (account === first ? null : 1),
+      observeStandby: async () => ({
+        state: 'ready',
+        windows: [{ key: '5h', pct: 20, resetsAt: null }]
+      }),
+      switchTo: (name) =>
+        name === first.name
+          ? Promise.resolve({ ok: false, error: 'unknown_slot' })
+          : h.switchTo(name)
+    });
+
+    await policy.tick(model, () => false);
+    await policy.tick(model, () => false);
+
+    expect(h.list.active).toBe('limited');
+  });
+
   test('ranks model-eligible accounts by reported weekly usage', async () => {
     const h = setup();
     Object.assign(h.settings, {
