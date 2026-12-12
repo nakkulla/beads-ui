@@ -30,6 +30,11 @@ const DEPLOY_SCRIPT = path.join(
 );
 const INSTANCE_ID = '11111111-2222-4333-8444-555555555555';
 const OTHER_INSTANCE_ID = '99999999-8888-4777-8666-555555555555';
+const PYTHON = execFileSync(
+  'python3',
+  ['-c', 'import sys; print(sys.executable)'],
+  { encoding: 'utf8' }
+).trim();
 
 // Inherited Git config can redirect hook installation outside the fixture.
 /** @type {NodeJS.ProcessEnv} */
@@ -100,6 +105,10 @@ beforeEach(() => {
   restart_snapshot_path = path.join(root, 'marker-at-restart.json');
   installStub('npm', 'exit 0');
   installStub('discord', 'exit 0');
+  installStub(
+    'python3',
+    'case "${2-}" in */install-health-watch) exit 0 ;; esac\nexec "$BDUI_TEST_PYTHON" "$@"'
+  );
   installStub(
     'bdui-shared',
     `cp "${marker_path}" "${restart_snapshot_path}" 2>/dev/null || true`
@@ -217,6 +226,7 @@ function runDeploy(health_url, options = {}) {
       env: {
         ...FIXTURE_ENV,
         HOME: root,
+        BDUI_TEST_PYTHON: PYTHON,
         PATH: `${bin}${path.delimiter}${FIXTURE_ENV.PATH}`,
         REPO_OPS_TARGET_SHA: target_sha,
         REPO_OPS_TARGET_BASE: 'main',
@@ -284,7 +294,8 @@ describe('repo-ops/script/deploy restart marker', () => {
       schema: 1,
       target_sha,
       target_base: 'main',
-      started_at: expect.any(Number)
+      started_at: expect.any(Number),
+      restart_run_id: expect.stringMatching(/^[a-f0-9]{32}$/)
     });
   });
 

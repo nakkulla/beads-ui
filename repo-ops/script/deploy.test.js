@@ -33,6 +33,13 @@ const ADAPTER = path.join(
   'deploy'
 );
 const STUB_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
+const PYTHON = spawnSync(
+  'python3',
+  ['-c', 'import sys; print(sys.executable)'],
+  {
+    encoding: 'utf8'
+  }
+).stdout.trim();
 /** @type {NodeJS.ProcessEnv} */
 const FIXTURE_ENV = {
   ...process.env,
@@ -94,7 +101,7 @@ function git(repo, ...args) {
  * `bdui-shared` and `node` stand in for the real ones. The fixture supplies
  * both runtime readbacks and an installed dotfiles compatibility checker.
  *
- * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string, compat_output?: string, compat_exit?: number }} [options]
+ * @param {{ health?: string, bd_body?: string, npm_body?: string, restart_body?: string, discord_body?: string, compat_output?: string, compat_exit?: number, watch_install_exit?: number }} [options]
  */
 function fixture(options = {}) {
   const root = fs.realpathSync(
@@ -164,7 +171,20 @@ fi
 `,
     'utf8'
   );
-  for (const name of ['bd', 'npm', 'bdui-shared', 'node']) {
+  fs.writeFileSync(
+    path.join(root, 'python3'),
+    `#!/bin/sh
+case "${'$'}{2-}" in
+  */install-health-watch)
+    printf 'install health-watch %s\\n' "$3" >> "$CALL_LOG"
+    exit ${options.watch_install_exit ?? 0}
+    ;;
+esac
+exec "$BDUI_TEST_PYTHON" "$@"
+`,
+    'utf8'
+  );
+  for (const name of ['bd', 'npm', 'bdui-shared', 'node', 'python3']) {
     fs.symlinkSync(TOOL_LAUNCHER, path.join(bin, name));
   }
   // `HOME/bin/discord` is the installed notification tool the script calls; the
@@ -207,11 +227,12 @@ fi
 
 /**
  * @param {ReturnType<typeof fixture>} env
- * @param {{ sha?: string, root?: string, cwd?: string, attempts?: string, notify_seconds?: string }} [overrides]
+ * @param {{ sha?: string, root?: string, cwd?: string, attempts?: string, notify_seconds?: string, detached?: boolean }} [overrides]
  */
 function run(env, overrides = {}) {
   return spawnSync(ADAPTER, [], {
     cwd: overrides.cwd || env.repo,
+    detached: overrides.detached ?? true,
     encoding: 'utf8',
     env: {
       ...FIXTURE_ENV,
@@ -219,6 +240,7 @@ function run(env, overrides = {}) {
       HOME: env.home,
       CALL_LOG: env.log,
       BDUI_TEST_TOOL_ROOT: env.root,
+      BDUI_TEST_PYTHON: PYTHON,
       REPO_OPS_TARGET_SHA: overrides.sha || env.sha,
       REPO_OPS_TARGET_BASE: 'main',
       REPO_OPS_REPO_ROOT: overrides.root || env.repo,
@@ -237,12 +259,14 @@ function run(env, overrides = {}) {
 function runAsync(env, extra_env = {}) {
   return spawn(ADAPTER, [], {
     cwd: env.repo,
+    detached: true,
     env: {
       ...FIXTURE_ENV,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
       CALL_LOG: env.log,
       BDUI_TEST_TOOL_ROOT: env.root,
+      BDUI_TEST_PYTHON: PYTHON,
       REPO_OPS_TARGET_SHA: env.sha,
       REPO_OPS_TARGET_BASE: 'main',
       REPO_OPS_REPO_ROOT: env.repo,
@@ -289,17 +313,18 @@ function calls(env) {
 }
 
 describe('repo-ops/script/deploy', () => {
-  test('reports the five locked deploy stages in order', () => {
+  test('reports the locked deploy stages in order', () => {
     const env = fixture();
 
     const result = run(env);
 
     expect(result.stdout.match(/^repo-ops deploy: step .*$/gm)).toEqual([
-      'repo-ops deploy: step 1/5: 의존성 설치',
-      'repo-ops deploy: step 2/5: 번들 생성',
-      'repo-ops deploy: step 3/5: Git 훅 설치',
-      'repo-ops deploy: step 4/5: 서비스 재시작',
-      'repo-ops deploy: step 5/5: 상태 확인'
+      'repo-ops deploy: step 1/6: 의존성 설치',
+      'repo-ops deploy: step 2/6: 번들 생성',
+      'repo-ops deploy: step 3/6: Git 훅 설치',
+      'repo-ops deploy: step 4/6: 서비스 재시작',
+      'repo-ops deploy: step 5/6: 상태 확인',
+      'repo-ops deploy: step 6/6: 서비스 감시 설치·확인'
     ]);
   });
 
@@ -309,11 +334,11 @@ describe('repo-ops/script/deploy', () => {
     const result = run(env);
 
     expect(result.stdout.match(/^repo-ops deploy: step .*$/gm)?.at(-1)).toBe(
-      'repo-ops deploy: step 4/5: 서비스 재시작'
+      'repo-ops deploy: step 4/6: 서비스 재시작'
     );
   });
 
-  test('runs install, build, restart and health readback in order', () => {
+  test('installs the health watch with the verified address after readback', () => {
     const env = fixture();
 
     const result = run(env);
@@ -325,7 +350,8 @@ describe('repo-ops/script/deploy', () => {
       'bdui-shared restart',
       'node health',
       'node authoring',
-      'node resolve'
+      'node resolve',
+      'install health-watch http://127.0.0.1:3000/healthz'
     ]);
     expect(result.stdout).toContain('repo-ops deploy ok');
   });
@@ -450,6 +476,7 @@ describe('repo-ops/script/deploy', () => {
       'node health',
       'node authoring',
       'node resolve',
+      'install health-watch http://127.0.0.1:3000/healthz',
       'discord --channel ops'
     ]);
   });
@@ -488,7 +515,7 @@ describe('repo-ops/script/deploy', () => {
     expect(calls(env)).not.toContain('discord --channel ops');
   });
 
-  test('reports a successful deployment and compatibility check to ops', () => {
+  test('keeps successful compatibility output in the deploy log', () => {
     const report =
       'authoring-compat: dotfiles=ac88b2a7 beads-ui=authoring-v1/bb6ab6ad auto=pass click=human copy=human report=1';
     const env = fixture({
@@ -499,13 +526,80 @@ describe('repo-ops/script/deploy', () => {
     const result = run(env);
 
     expect(result.status).toBe(0);
-    expect(calls(env).slice(-5)).toEqual([
-      'discord --channel ops',
-      '무슨 일 · beads-ui를 새 버전으로 배포했고 작성 창 호환 검사를 통과했습니다.',
-      '영향 · 공유 서비스가 새 버전으로 실행 중입니다.',
-      '할 일 · 없음',
-      `대상 커밋 · ${env.sha} (dotfiles ${git(path.join(env.home, '.codex'), 'rev-parse', 'HEAD')})`
-    ]);
+    expect(result.stdout).toContain(report);
+    expect(calls(env)).not.toContain('discord --channel ops');
+  });
+
+  test('reports a build failure from an inherited session to ops once', () => {
+    const env = fixture({
+      npm_body:
+        'if [ "$1" = "run" ]; then echo private-build-output; exit 8; fi',
+      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+    });
+
+    const result = run(env, { detached: false });
+
+    expect(result.status).toBe(1);
+    expect(
+      calls(env).filter((line) => line === 'discord --channel ops')
+    ).toHaveLength(1);
+    expect(calls(env)).toEqual(
+      expect.arrayContaining([
+        `대상 커밋 · ${env.sha}`,
+        '실패 단계 · 번들 생성'
+      ])
+    );
+    expect(calls(env).join('\n')).not.toContain('private-build-output');
+  });
+
+  test('leaves failures from a detached Worker session to the Worker', () => {
+    const env = fixture({ npm_body: 'exit 8' });
+
+    const result = run(env);
+
+    expect(result.status).toBe(1);
+    expect(calls(env)).not.toContain('discord --channel ops');
+  });
+
+  test('suppresses direct failure alerts for an unverified target', () => {
+    const env = fixture();
+
+    const result = run(env, { detached: false, sha: 'b'.repeat(40) });
+
+    expect(result.status).toBe(1);
+    expect(calls(env)).toEqual([]);
+  });
+
+  test('preserves a restart failure and marker after a failed notification', () => {
+    const env = fixture({ restart_body: 'exit 8', discord_body: 'exit 9' });
+
+    const result = run(env, { detached: false });
+
+    expect(result.status).toBe(1);
+    expect(
+      calls(env).filter((line) => line === 'discord --channel ops')
+    ).toHaveLength(1);
+    expect(result.stderr).toContain('exited 9');
+    expect(
+      JSON.parse(
+        fs.readFileSync(
+          path.join(env.repo, '.worktrees', '.repo-ops-deploy.restart.json'),
+          'utf8'
+        )
+      )
+    ).toMatchObject({ result: 'failed' });
+  });
+
+  test('blocks deployment when the shared health watch cannot be confirmed', () => {
+    const env = fixture({ watch_install_exit: 1 });
+
+    const result = run(env);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      'shared service health watch installation failed'
+    );
+    expect(result.stdout).not.toContain('repo-ops deploy ok');
   });
 
   test('reports both deploy warnings in one message without sending checker output', () => {
