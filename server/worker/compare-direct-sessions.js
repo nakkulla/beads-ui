@@ -1,14 +1,18 @@
 /** Read evidence for completed interactive implementation intervals. */
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { open, readdir, stat } from 'node:fs/promises';
+import fs from 'node:fs';
+import { open, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
+import { createGunzip } from 'node:zlib';
 import { parseExecReceipt, parseReceipt } from '../workflow-enrich.js';
 import { accumulateCodexChildren } from './codex-children/accumulate.js';
 import {
+  HEAD_BYTES,
   MAX_CHILD_CANDIDATES,
-  MAX_CHILD_FILES
+  MAX_CHILD_FILES,
+  discoverCodexChildFiles
 } from './codex-children/reader.js';
 import {
   createCodexResponseLedger,
@@ -21,9 +25,21 @@ import {
   rolloutThreadIdentity
 } from './codex-children/rollout.js';
 import { codexRolloutDateDirs } from './codex-effort-observer.js';
+import {
+  createImplementationFacts,
+  implementationIn
+} from './compare-implementation.js';
 import { agyUsage } from './runner/agy.js';
-import { observedModelId } from './runner/model-observation.js';
-import { claudeMessageUsage, codexUsage } from './session-observation.js';
+import {
+  liftModelObservation,
+  normalizeModelObservations,
+  observedModelId
+} from './runner/model-observation.js';
+import {
+  claudeMessageUsage,
+  codexUsage,
+  projectBoundedCodexAttempt
+} from './session-observation.js';
 import {
   locateCompareSessionFile,
   parseSessionRef,
@@ -34,11 +50,12 @@ import {
  * @import { SessionRefEntry } from './session-ref.js'
  * @typedef {Record<string, any>} RecordData
  * @typedef {{ root_dir: string, attempts: RecordData[], issues?: Record<string, RecordData>, pr_observations?: Record<string, RecordData>, merge_observations?: Record<string, RecordData> }} DirectWorkspace
- * @typedef {{ locate?: (entry: SessionRefEntry) => Promise<string|null> }} DirectSources
+ * @typedef {{ locate?: (entry: SessionRefEntry) => Promise<string|null>, reuse?: boolean }} DirectSources
  * @typedef {{ index: number, at: number|null, turn: string|null, row: RecordData }} Event
  * @typedef {{ index: number, at: number|null, turn: string|null, bead: string, repo: string|null, result: RecordData[], kind: 'claim'|'receipt'|'review'|'landing'|'handoff' }} Evidence
  * @typedef {{ repo: string|null, turn: string|null, updates: string[], receipt_beads: string[], claim: boolean, receipt: boolean, review: boolean, save_pr: boolean, read_pr: boolean, push: boolean, handoff: boolean }} PendingCall
- * @typedef {{ entry: SessionRefEntry, file: string, events: Event[], evidence: Evidence[], cwd: string|null }} Transcript
+ * @typedef {{ entry: SessionRefEntry, file: string, version: string, events: Event[], evidence: Evidence[], cwd: string|null, identified: boolean, identity: ReturnType<typeof rolloutThreadIdentity>, history: Array<{ ordinal: number, record: RecordData }>, models: Array<{ at: number|null, fact: NonNullable<ReturnType<typeof liftModelObservation>> }>, implementation: ReturnType<typeof createImplementationFacts>['facts']|null }} Transcript
+ * @typedef {ReturnType<typeof createCompareSources>} CompareSources
  * @typedef {{ attempt: RecordData, observe: () => Promise<RecordData> }} DirectInterval
  */
 
@@ -47,6 +64,13 @@ const PR_RE = /^https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+$/u;
 const MAX_READERS = 4;
 /** @type {Map<string, Promise<Transcript|null>>} */
 const pending_reads = new Map();
+/** @type {Map<string, { transcript: Transcript, bytes: number }>} */
+const transcripts = new Map();
+const MAX_BYTES = 64 * 1024 * 1024;
+const MAX_ENTRIES = 512;
+let transcript_bytes = 0;
+let evictions = 0;
+let body_reads = 0;
 /** @type {Array<() => void>} */
 const waiting_readers = [];
 let active_readers = 0;
@@ -589,16 +613,45 @@ async function withReadSlot(run) {
 /**
  * @param {string} file
  * @param {SessionRefEntry} entry
+ * @param {boolean} gzipped
+ * @param {boolean} models_only
+ * @param {import('node:fs/promises').FileHandle} handle
  * @param {string} version
  */
-async function readTranscript(file, entry, version) {
-  const input = createReadStream(file, { encoding: 'utf8' });
-  const lines = createInterface({ input, crlfDelay: Infinity });
+async function readTranscript(
+  file,
+  entry,
+  gzipped,
+  models_only,
+  handle,
+  version
+) {
+  const input = createReadStream(file, {
+    fd: handle.fd,
+    // Keep the descriptor available for the final version check.
+    autoClose: false,
+    fs: { read: fs.read, close: (_fd, callback) => callback(null) },
+    highWaterMark: 512 * 1024
+  });
+  const compressed = gzipped ? createGunzip() : null;
+  if (compressed) {
+    input.on('error', (error) => compressed.destroy(error));
+    input.pipe(compressed);
+  }
   try {
     const created_at =
       entry.provider === 'codex' ? uuidV7StartedAt(entry.session_id) : null;
     let index = 0;
     let identified = entry.provider !== 'codex';
+    let is_child = false;
+    /** @type {Transcript['identity']} */
+    let first_identity = null;
+    /** @type {{ implementation: ReturnType<typeof createImplementationFacts>|null }} */
+    const analysis = { implementation: null };
+    /** @type {Transcript['history']} */
+    const history = [];
+    /** @type {Transcript['models']} */
+    const models = [];
     /** @type {string|null} */
     let cwd = null;
     /** @type {string|null} */
@@ -609,19 +662,62 @@ async function readTranscript(file, entry, version) {
     const evidence = [];
     /** @type {Map<string, PendingCall>} */
     const calls = new Map();
-    for await (const line of lines) {
+    /** @param {string} line */
+    function consume(line) {
       const ordinal = index++;
+      if (
+        entry.provider === 'claude' &&
+        line.startsWith('{') &&
+        !(
+          /"type"\s*:\s*"assistant"/u.test(line) ||
+          (!models_only && /"type"\s*:\s*"user"/u.test(line)) ||
+          line.includes('\\u')
+        )
+      ) {
+        return true;
+      }
       const row = json(line);
       if (!row || typeof row !== 'object' || Array.isArray(row)) {
-        continue;
+        return true;
       }
       if (entry.provider === 'codex' && row.type === 'session_meta') {
         const identity = rolloutThreadIdentity(row);
-        if (identity?.thread_id !== entry.session_id) {
-          return null;
+        if (identity && identity.thread_id !== entry.session_id) {
+          return false;
         }
-        identified = true;
-        cwd = string(row.payload?.cwd);
+        identified ||= identity !== null;
+        is_child ||= Boolean(identity?.parent_thread_id);
+        const directory = string(row.payload?.cwd);
+        if (!first_identity && identity) {
+          first_identity = identity;
+          cwd = directory;
+          if (cwd && path.isAbsolute(cwd) && !models_only) {
+            analysis.implementation = createImplementationFacts(cwd);
+          }
+        } else if (!identity || !sameIdentity(identity, first_identity)) {
+          return false;
+        } else if (cwd !== directory) {
+          analysis.implementation = null;
+        }
+      }
+      const at = isoToEpochMs(row.timestamp ?? row.created_at);
+      const session_id = row.sessionId ?? row.session_id ?? row.conversation_id;
+      if (
+        (!session_id || session_id === entry.session_id) &&
+        !(
+          entry.provider === 'codex' &&
+          row.type === 'token_usage_record' &&
+          row.payload?.thread_id &&
+          row.payload.thread_id !== entry.session_id
+        )
+      ) {
+        const fact = liftModelObservation(entry.provider, row);
+        if (fact) {
+          models.push({ at, fact });
+        }
+      }
+      if (models_only) {
+        return true;
       }
       if (
         entry.provider === 'claude' &&
@@ -629,14 +725,14 @@ async function readTranscript(file, entry, version) {
           row.isSidechain === true ||
           row.parent_tool_use_id)
       ) {
-        continue;
+        return true;
       }
       if (
         entry.provider === 'agy' &&
         row.conversation_id &&
         row.conversation_id !== entry.session_id
       ) {
-        continue;
+        return true;
       }
       if (
         entry.provider === 'codex' &&
@@ -648,9 +744,10 @@ async function readTranscript(file, entry, version) {
       const event = {
         index: ordinal,
         row,
-        at: isoToEpochMs(row.timestamp ?? row.created_at),
+        at,
         turn: entry.provider === 'claude' ? string(row.promptId) : turn
       };
+      analysis.implementation?.apply(row, at, turn);
       if (
         identified &&
         (created_at === null || (event.at !== null && event.at >= created_at))
@@ -661,25 +758,114 @@ async function readTranscript(file, entry, version) {
       if (observation) {
         events.push({ ...event, row: observation });
       }
+      if (entry.provider === 'codex') {
+        const compact = compactHistorical(row, observation);
+        if (compact.type || is_child) {
+          history.push({ ordinal, record: compact });
+        }
+      }
+      return true;
     }
-    const after = await stat(file);
-    const child =
-      entry.provider === 'codex' &&
-      rolloutThreadIdentity(events[0]?.row)?.parent_thread_id;
-    if (
-      !identified ||
-      (evidence.length === 0 && !child) ||
-      version !== fileVersion(after)
-    ) {
+    const decoder = new StringDecoder('utf8');
+    let partial = '';
+    for await (const bytes of compressed ?? input) {
+      const chunk = decoder.write(bytes);
+      let start = 0;
+      let end = chunk.indexOf('\n');
+      while (end !== -1) {
+        if (!consume(partial + chunk.slice(start, end))) {
+          return null;
+        }
+        partial = '';
+        start = end + 1;
+        end = chunk.indexOf('\n', start);
+      }
+      partial += chunk.slice(start);
+    }
+    if (!consume(partial + decoder.end())) {
       return null;
     }
-    return { entry, file, events, evidence, cwd };
+    return {
+      entry,
+      file,
+      version,
+      events,
+      evidence,
+      cwd,
+      identified,
+      identity: first_identity,
+      history,
+      models,
+      implementation: analysis.implementation?.facts ?? null
+    };
   } catch {
     return null;
   } finally {
-    lines.close();
-    input.destroy();
+    compressed?.destroy();
+    if (!input.readableEnded) {
+      input.destroy();
+    }
   }
+}
+
+/**
+ * Preserve the inputs to the historical usage and child accumulators.
+ *
+ * @param {RecordData} row
+ * @param {RecordData|null} observation
+ */
+function compactHistorical(row, observation) {
+  const { type, timestamp, payload } = row;
+  if (type === 'token_usage_record' && observation) {
+    return {
+      ...observation,
+      payload: {
+        ...observation.payload,
+        turn_token_usage:
+          payload.turn_token_usage == null
+            ? null
+            : (normalizeCodexChildUsage(payload.turn_token_usage) ?? {}),
+        thread_token_usage: normalizeCodexChildUsage(payload.thread_token_usage)
+      }
+    };
+  }
+  if (type === 'event_msg' && payload?.type === 'token_count') {
+    return {
+      type,
+      timestamp,
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: normalizeCodexChildUsage(
+            payload.info?.total_token_usage
+          )
+        }
+      }
+    };
+  }
+  if (type === 'turn.completed') {
+    return { type, timestamp, usage: normalizeCodexChildUsage(row.usage) };
+  }
+  if (type === 'token_usage_record' && !observation) {
+    return { type, timestamp };
+  }
+  if (type === 'response_item' && payload?.type === 'function_call_output') {
+    const task_name =
+      string(json(payload.output)?.task_name) ??
+      string(payload.output?.task_name);
+    if (task_name) {
+      return {
+        type,
+        timestamp,
+        payload: {
+          type: 'function_call_output',
+          call_id: payload.call_id,
+          output: { task_name }
+        }
+      };
+    }
+  }
+  return observation ?? { timestamp };
 }
 
 /**
@@ -746,7 +932,15 @@ function compactObservation(row, provider) {
           payload: {
             id: identity.thread_id,
             parent_thread_id: identity.parent_thread_id,
-            agent_path: identity.agent_path
+            agent_path: identity.agent_path,
+            thread_source: identity.subagent ? 'subagent' : undefined,
+            ...(identity.depth === null
+              ? {}
+              : {
+                  source: {
+                    subagent: { thread_spawn: { depth: identity.depth } }
+                  }
+                })
           }
         }
       : null;
@@ -788,7 +982,7 @@ function compactObservation(row, provider) {
     payload.type === 'function_call' &&
     payload.name === 'spawn_agent'
   ) {
-    const args = json(payload.arguments);
+    const args = json(payload.arguments) ?? payload.arguments;
     return {
       type,
       timestamp,
@@ -803,38 +997,709 @@ function compactObservation(row, provider) {
   return null;
 }
 
-/** @param {import('node:fs').Stats} version */
+/** @param {import('node:fs').BigIntStats} version */
 function fileVersion(version) {
-  return `${version.dev}:${version.ino}:${version.size}:${version.mtimeMs}:${version.ctimeMs}`;
+  return `${version.dev}:${version.ino}:${version.size}:${version.mtimeNs}:${version.ctimeNs}`;
+}
+
+/**
+ * @param {Transcript['identity']} actual
+ * @param {Transcript['identity']} expected
+ */
+function sameIdentity(actual, expected) {
+  return (
+    actual !== null &&
+    expected !== null &&
+    actual.thread_id === expected.thread_id &&
+    actual.parent_thread_id === expected.parent_thread_id &&
+    actual.agent_path === expected.agent_path &&
+    actual.subagent === expected.subagent &&
+    actual.depth === expected.depth
+  );
 }
 
 /**
  * @param {SessionRefEntry} entry
- * @param {NonNullable<DirectSources['locate']>} locate
+ * @param {string} file
+ * @param {string} owner
+ * @param {boolean} [gzipped]
+ * @param {boolean} [models_only]
+ * @param {boolean} [reuse]
+ * @param {string} [verified_file]
  */
-async function loadTranscript(entry, locate) {
+async function readCompareTranscript(
+  entry,
+  file,
+  owner,
+  gzipped = false,
+  models_only = false,
+  reuse = true,
+  verified_file = file
+) {
   try {
-    const { file, info } = await withReadSlot(async () => {
-      const file = await locate(entry);
-      return { file, info: file ? await stat(file) : null };
-    });
-    if (!file || !info?.isFile()) {
-      return null;
+    for (let retry = 0; retry < 2; retry++) {
+      const info = await stat(verified_file, { bigint: true });
+      if (!info.isFile()) {
+        return null;
+      }
+      await fs.promises.access(verified_file, fs.constants.R_OK);
+      const version = fileVersion(info);
+      /** @returns {Promise<boolean>} */
+      async function currentVersion() {
+        const [after, location] = await Promise.all([
+          stat(file, { bigint: true }),
+          realpath(file)
+        ]);
+        return location === verified_file && version === fileVersion(after);
+      }
+      const key = JSON.stringify([
+        owner,
+        entry.provider,
+        entry.session_id,
+        file,
+        verified_file,
+        version,
+        gzipped,
+        models_only,
+        reuse
+      ]);
+      const cached = reuse ? transcripts.get(key) : null;
+      if (cached) {
+        if (!(await currentVersion())) {
+          continue;
+        }
+        // Revalidation can yield long enough for another read to evict this entry.
+        if (transcripts.get(key) === cached) {
+          transcripts.delete(key);
+          transcripts.set(key, cached);
+        }
+        return cached.transcript;
+      }
+      let read = pending_reads.get(key);
+      if (!read) {
+        read = withReadSlot(async () => {
+          const handle = await open(
+            verified_file,
+            fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+          );
+          const transcript = await (async () => {
+            try {
+              if (
+                version !== fileVersion(await handle.stat({ bigint: true }))
+              ) {
+                return null;
+              }
+              body_reads += 1;
+              const parsed = await readTranscript(
+                file,
+                entry,
+                gzipped,
+                models_only,
+                handle,
+                version
+              );
+              return parsed &&
+                version === fileVersion(await handle.stat({ bigint: true })) &&
+                (await currentVersion())
+                ? parsed
+                : null;
+            } finally {
+              await handle.close();
+            }
+          })();
+          if (!transcript) {
+            return null;
+          }
+          if (!reuse) {
+            return transcript;
+          }
+          const bytes = Buffer.byteLength(JSON.stringify([key, transcript]));
+          if (bytes <= MAX_BYTES) {
+            for (const [oldest, held] of transcripts) {
+              if (
+                transcripts.size < MAX_ENTRIES &&
+                transcript_bytes + bytes <= MAX_BYTES
+              ) {
+                break;
+              }
+              transcripts.delete(oldest);
+              transcript_bytes -= held.bytes;
+              evictions++;
+            }
+            transcripts.set(key, { transcript, bytes });
+            transcript_bytes += bytes;
+          }
+          return transcript;
+        })
+          .catch(() => null)
+          .finally(() => pending_reads.delete(key));
+        pending_reads.set(key, read);
+      }
+      const transcript = await read;
+      if (transcript) {
+        return transcript;
+      }
     }
-    const version = fileVersion(info);
-    const key = `${entry.provider}:${entry.session_id}:${file}:${version}`;
-    const existing = pending_reads.get(key);
-    if (existing) {
-      return existing;
-    }
-    const read = withReadSlot(() =>
-      readTranscript(file, entry, version)
-    ).finally(() => pending_reads.delete(key));
-    pending_reads.set(key, read);
-    return read;
+    return null;
   } catch {
     return null;
   }
+}
+
+export function compareTranscriptStats() {
+  return {
+    entries: transcripts.size,
+    bytes: transcript_bytes,
+    body_reads,
+    evictions
+  };
+}
+
+/** @param {string} file */
+function codexRootOf(file) {
+  return path.resolve(path.dirname(file), '../../..');
+}
+
+/** @param {DirectSources} [sources] */
+export function createCompareSources(sources = {}) {
+  /** @type {Map<string, string[]>} */
+  const directories = new Map();
+  /** @type {Map<string, Promise<string[]>>} */
+  const pending_directories = new Map();
+  /** @type {Map<string, Set<string>|null>} */
+  const names_by_directory = new Map();
+  /** @type {Map<string, import('node:fs').Stats>} */
+  const metadata = new Map();
+  /** @type {Map<string, { version: string, identity: ReturnType<typeof rolloutHeadIdentity> }>} */
+  const identities = new Map();
+  /** @type {Map<string, Promise<string>>} */
+  const owners = new Map();
+  /** @param {string} dir */
+  function listDirectory(dir) {
+    const previous = directories.get(dir);
+    if (previous) {
+      return previous;
+    }
+    /** @type {string[]} */
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    directories.set(dir, names);
+    return names;
+  }
+  /** @param {string} dir */
+  async function listDirectoryAsync(dir) {
+    const ready = directories.get(dir);
+    if (ready) {
+      return ready;
+    }
+    let pending = pending_directories.get(dir);
+    if (!pending) {
+      pending = readdir(dir)
+        .catch((error) => {
+          if (error.code === 'ENOENT') {
+            return [];
+          }
+          throw error;
+        })
+        .then((names) => {
+          directories.set(dir, names);
+          return names;
+        })
+        .finally(() => pending_directories.delete(dir));
+      pending_directories.set(dir, pending);
+    }
+    return pending;
+  }
+  /**
+   * @param {string} dir
+   * @param {string} name
+   */
+  function hasEntry(dir, name) {
+    const ready = names_by_directory.get(dir);
+    if (ready !== undefined) {
+      return ready?.has(name) ?? true;
+    }
+    return listDirectoryAsync(dir).then(
+      (names) => {
+        let indexed = names_by_directory.get(dir);
+        if (!indexed) {
+          indexed = new Set(names);
+          names_by_directory.set(dir, indexed);
+        }
+        return indexed.has(name);
+      },
+      () => {
+        names_by_directory.set(dir, null);
+        return true;
+      }
+    );
+  }
+  /** @param {string} file */
+  function candidateStat(file) {
+    let info = metadata.get(file);
+    if (!info) {
+      info = fs.statSync(file);
+      metadata.set(file, info);
+    }
+    return info;
+  }
+  /** @param {string} file */
+  function readIdentity(file) {
+    const original = fs.statSync(file, { bigint: true });
+    const version = fileVersion(original);
+    if (identities.get(file)?.version !== version) {
+      const fd = fs.openSync(
+        file,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+      );
+      try {
+        if (
+          !original.isFile() ||
+          version !== fileVersion(fs.fstatSync(fd, { bigint: true }))
+        ) {
+          return null;
+        }
+        const buffer = Buffer.alloc(HEAD_BYTES);
+        const size = fs.readSync(fd, buffer, 0, buffer.length, 0);
+        if (
+          version !== fileVersion(fs.fstatSync(fd, { bigint: true })) ||
+          version !== fileVersion(fs.statSync(file, { bigint: true }))
+        ) {
+          return null;
+        }
+        const identity = rolloutHeadIdentity(
+          buffer.subarray(0, size).toString('utf8')
+        );
+        if (identity && !file.endsWith('-' + identity.thread_id + '.jsonl')) {
+          return null;
+        }
+        identities.set(file, { version, identity });
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return identities.get(file) ?? null;
+  }
+  /** @param {SessionRefEntry} entry */
+  async function locate(entry) {
+    return sources.locate
+      ? sources.locate(entry)
+      : locateCompareSessionFile(entry, {
+          listDirectory: listDirectoryAsync,
+          hasEntry
+        });
+  }
+  /**
+   * @param {SessionRefEntry} entry
+   * @param {string} file
+   * @param {string} owner
+   * @param {boolean} [gzipped]
+   * @param {boolean} [models_only]
+   */
+  async function read(entry, file, owner, gzipped, models_only) {
+    try {
+      const verified_file = await realpath(file);
+      if (path.isAbsolute(owner)) {
+        let owner_path = owners.get(owner);
+        if (!owner_path) {
+          owner_path = realpath(owner);
+          owners.set(owner, owner_path);
+        }
+        const relative = path.relative(await owner_path, verified_file);
+        if (
+          path.isAbsolute(relative) ||
+          relative === '..' ||
+          relative.startsWith(`..${path.sep}`)
+        ) {
+          return null;
+        }
+      }
+      return readCompareTranscript(
+        entry,
+        file,
+        owner,
+        gzipped,
+        models_only,
+        sources.reuse,
+        verified_file
+      );
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * @param {RecordData} attempt
+   * @param {string} sessions_root
+   */
+  function discover(attempt, sessions_root) {
+    let failed = false;
+    const discovery = discoverCodexChildFiles(
+      {
+        root_thread_id: attempt.session_id,
+        sessions_root,
+        started_at: attempt.started_at,
+        ended_at: attempt.finished_at
+      },
+      {
+        listDirectory(dir) {
+          try {
+            return listDirectory(dir);
+          } catch {
+            failed = true;
+            return [];
+          }
+        },
+        candidateMtime(file) {
+          try {
+            return candidateStat(file).mtimeMs;
+          } catch (err) {
+            failed = true;
+            throw err;
+          }
+        },
+        readIdentity(file) {
+          try {
+            return readIdentity(file)?.identity ?? null;
+          } catch {
+            failed = true;
+            return null;
+          }
+        }
+      }
+    );
+    return !failed && discovery.root_file ? discovery : null;
+  }
+  return {
+    listDirectory,
+    listDirectoryAsync,
+    candidateStat,
+    readIdentity,
+    locate,
+    read,
+    /**
+     * @param {RecordData} attempt
+     * @param {DirectWorkspace} workspace
+     * @param {string} sessions_root
+     */
+    async implementation(attempt, workspace, sessions_root) {
+      const { session_id, started_at: start, finished_at: end } = attempt;
+      if (
+        attempt.runner !== 'codex' ||
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start >= end ||
+        typeof session_id !== 'string'
+      ) {
+        return null;
+      }
+      /** @param {string} thread_id */
+      async function load(thread_id) {
+        const entry = {
+          provider: /** @type {const} */ ('codex'),
+          session_id: thread_id,
+          host: '',
+          index: 0
+        };
+        const file = await locateCompareSessionFile(entry, {
+          sessions_root,
+          unique: true,
+          listDirectory: listDirectoryAsync
+        });
+        return file ? read(entry, file, sessions_root) : null;
+      }
+      const parent = await load(session_id);
+      if (
+        !parent?.implementation ||
+        parent.implementation.parent !== null ||
+        !parent.cwd ||
+        !repositoryMatches(workspace.root_dir, parent.cwd)
+      ) {
+        return null;
+      }
+      const relative = path.relative(workspace.root_dir, parent.cwd);
+      if (
+        relative !== '' &&
+        relative !== path.join('.worktrees', attempt.bead_id)
+      ) {
+        return null;
+      }
+      const peers = workspace.attempts.filter(
+        (entry) =>
+          !entry.direct_sha &&
+          entry.runner === 'codex' &&
+          entry.session_id === session_id &&
+          (entry.codex_account ?? null) === (attempt.codex_account ?? null)
+      );
+      if (
+        peers.some(
+          (peer) =>
+            peer !== attempt &&
+            (peer.attempt_id === attempt.attempt_id ||
+              (Number.isFinite(peer.started_at) &&
+                Number.isFinite(peer.finished_at) &&
+                peer.started_at < end &&
+                peer.finished_at > start))
+        )
+      ) {
+        return null;
+      }
+      /** @type {Array<[number, number]>} */
+      const ancestors = [];
+      const seen = new Set([attempt.attempt_id]);
+      let current = attempt;
+      while (typeof current.resumed_from === 'string') {
+        const matches = peers.filter(
+          (peer) => peer.attempt_id === current.resumed_from
+        );
+        const prior = matches[0];
+        if (
+          matches.length !== 1 ||
+          prior.bead_id !== attempt.bead_id ||
+          seen.has(prior.attempt_id) ||
+          !Number.isFinite(prior.started_at) ||
+          !Number.isFinite(prior.finished_at) ||
+          prior.started_at >= prior.finished_at ||
+          prior.finished_at > current.started_at
+        ) {
+          return null;
+        }
+        ancestors.push([prior.started_at, prior.finished_at]);
+        seen.add(prior.attempt_id);
+        current = prior;
+      }
+      // A reused root needs the recorded predecessor, even when a new child
+      // was created during the new turn.
+      if (
+        ancestors.length === 0 &&
+        peers.some(
+          (peer) =>
+            peer !== attempt &&
+            peer.bead_id === attempt.bead_id &&
+            peer.started_at < start
+        )
+      ) {
+        return null;
+      }
+      return attributeImplementation(parent, start, end, ancestors, load);
+    },
+    /**
+     * @param {RecordData} attempt
+     * @param {string} sessions_root
+     */
+    async historical(attempt, sessions_root) {
+      const discovery = discover(attempt, sessions_root);
+      if (!discovery || !discovery.root_file) {
+        return null;
+      }
+      const files = [
+        { thread_id: attempt.session_id, file: discovery.root_file },
+        ...discovery.linked
+      ];
+      const identities_before = files
+        .slice(1)
+        .map(({ file }) => identities.get(file));
+      const trees = await Promise.all(
+        files.map(({ file, thread_id }) =>
+          read(
+            { provider: 'codex', session_id: thread_id, host: '', index: 0 },
+            file,
+            sessions_root
+          )
+        )
+      );
+      if (
+        trees.some((tree) => !tree) ||
+        trees[0]?.identity?.parent_thread_id !== null ||
+        files.some(({ file }, index) => {
+          const tree = trees[index];
+          const before = identities_before[index - 1];
+          try {
+            return (
+              !tree ||
+              tree.version !==
+                fileVersion(fs.statSync(file, { bigint: true })) ||
+              (index > 0 &&
+                (!before ||
+                  tree.version !== before.version ||
+                  !sameIdentity(tree.identity, before.identity)))
+            );
+          } catch {
+            return true;
+          }
+        })
+      ) {
+        return null;
+      }
+      return projectBoundedCodexAttempt(attempt, {
+        root_file: discovery.root_file,
+        files: files.map(({ file }) => file),
+        records: trees.flatMap((tree, i) =>
+          (tree?.history ?? []).map((record) => ({
+            ...record,
+            thread_id: files[i].thread_id
+          }))
+        )
+      });
+    },
+    /**
+     * @param {RecordData} attempt
+     * @param {string} file
+     * @param {string} owner
+     * @param {boolean} gzipped
+     * @param {boolean} dedicated
+     * @param {boolean} models_only
+     */
+    async models(attempt, file, owner, gzipped, dedicated, models_only) {
+      if (
+        !dedicated &&
+        (!Number.isFinite(attempt.started_at) ||
+          !Number.isFinite(attempt.finished_at))
+      ) {
+        return [];
+      }
+      const transcript = await read(
+        {
+          provider: attempt.runner,
+          session_id: attempt.session_id ?? '',
+          host: '',
+          index: 0
+        },
+        file,
+        owner,
+        gzipped,
+        models_only
+      );
+      return normalizeModelObservations(
+        transcript?.models
+          .filter(
+            ({ at }) =>
+              (at === null && dedicated) ||
+              (at !== null &&
+                !(at < attempt.started_at) &&
+                !(
+                  Number.isFinite(attempt.finished_at) &&
+                  at >= attempt.finished_at
+                ))
+          )
+          .map(({ fact }) => fact)
+      );
+    }
+  };
+}
+
+/**
+ * @param {Transcript} root
+ * @param {number} start
+ * @param {number} end
+ * @param {Array<[number, number]>} ancestors
+ * @param {(thread_id: string) => Promise<Transcript|null>} load
+ * @param {Set<string|null>|null} [owned]
+ */
+async function attributeImplementation(
+  root,
+  start,
+  end,
+  ancestors,
+  load,
+  owned = null
+) {
+  /** @type {import('./compare-implementation.js').Implementer[]} */
+  const executors = [];
+  const seen = new Set();
+  let ambiguous = false;
+  let read_only = false;
+  /**
+   * @param {Transcript} transcript
+   * @param {number} began
+   * @param {boolean} delegated
+   */
+  async function collect(transcript, began, delegated) {
+    const facts = transcript.implementation;
+    if (!facts) {
+      ambiguous = true;
+      return;
+    }
+    const { session_id } = transcript.entry;
+    if (seen.has(session_id) || seen.size >= MAX_CHILD_FILES) {
+      ambiguous = true;
+      return;
+    }
+    seen.add(session_id);
+    const owned_turns = delegated ? null : owned;
+    const observed = implementationIn(
+      facts,
+      began,
+      end,
+      delegated,
+      owned_turns
+    );
+    executors.push(...observed.found);
+    ambiguous ||= observed.ambiguous;
+    for (const activity of facts.activity) {
+      if (
+        activity.at >= began &&
+        activity.at < end &&
+        (!owned_turns || owned_turns.has(activity.turn))
+      ) {
+        read_only ||= activity.kind === 'read';
+        ambiguous ||= activity.kind === 'unknown';
+      }
+    }
+    const children = new Map();
+    for (const link of facts.links) {
+      if (
+        link.at < began ||
+        link.at >= end ||
+        (owned_turns && !owned_turns.has(link.turn)) ||
+        link.thread_id === facts.parent
+      ) {
+        continue;
+      }
+      if (
+        link.action === 'started' ||
+        facts.links.some(
+          (prior) =>
+            prior.thread_id === link.thread_id &&
+            prior.action === 'started' &&
+            ancestors.some(
+              ([from, until]) => prior.at >= from && prior.at < until
+            )
+        )
+      ) {
+        if (!children.has(link.thread_id)) {
+          children.set(link.thread_id, link.at);
+        }
+      } else if (!children.has(link.thread_id)) {
+        ambiguous = true;
+      }
+    }
+    for (const [thread_id, at] of children) {
+      const child = await load(thread_id);
+      if (
+        !child?.implementation ||
+        child.implementation.parent !== session_id ||
+        child.cwd !== root.cwd
+      ) {
+        ambiguous = true;
+        continue;
+      }
+      await collect(child, at, true);
+    }
+  }
+  await collect(root, start, false);
+  const distinct = new Map(
+    executors.map((executor) => [JSON.stringify(executor), executor])
+  );
+  return {
+    executors: [...distinct.values()],
+    non_implementation: executors.length === 0 && read_only && !ambiguous
+  };
 }
 
 /**
@@ -935,8 +1800,9 @@ function observedByWorker(workspace, attempt) {
  * @param {Transcript} transcript
  * @param {DirectWorkspace} workspace
  * @param {Set<string>} beads
+ * @param {CompareSources} sources
  */
-function transcriptIntervals(transcript, workspace, beads) {
+function transcriptIntervals(transcript, workspace, beads, sources) {
   const { entry, evidence, cwd } = transcript;
   const local = evidence.filter((event) =>
     repositoryMatches(workspace.root_dir, event.repo ?? cwd)
@@ -1100,7 +1966,8 @@ function transcriptIntervals(transcript, workspace, beads) {
       if (!observedByWorker(workspace, attempt)) {
         intervals.push({
           attempt,
-          observe: () => observeInterval(transcript, claim, finish, owned_turns)
+          observe: () =>
+            observeInterval(transcript, claim, finish, owned_turns, sources)
         });
       }
       break;
@@ -1156,8 +2023,15 @@ function responseOf(event, provider) {
  * @param {Evidence} claim
  * @param {Evidence} finish
  * @param {Set<string|null>|null} owned_turns
+ * @param {CompareSources} sources
  */
-async function observeInterval(transcript, claim, finish, owned_turns) {
+async function observeInterval(
+  transcript,
+  claim,
+  finish,
+  owned_turns,
+  sources
+) {
   const { entry, events } = transcript;
   const provider = entry.provider;
   /** @type {Map<string, RecordData>} */
@@ -1254,7 +2128,7 @@ async function observeInterval(transcript, claim, finish, owned_turns) {
     !owned_turns &&
     claim.at !== null &&
     finish.at !== null
-      ? await codexChildren(transcript, claim.at, finish.at, ledger)
+      ? await codexChildren(transcript, claim.at, finish.at, ledger, sources)
       : [];
   if (provider === 'codex') {
     for (let i = usage_segments.length - 1; i >= 0; i -= 1) {
@@ -1277,6 +2151,31 @@ async function observeInterval(transcript, claim, finish, owned_turns) {
       direct_models.set(JSON.stringify([model, effort]), { model, effort });
     }
   }
+  const implementation =
+    provider === 'codex' &&
+    claim.at !== null &&
+    finish.at !== null &&
+    transcript.implementation?.parent === null &&
+    transcript.cwd !== null &&
+    repositoryMatches(claim.repo ?? transcript.cwd, transcript.cwd)
+      ? await attributeImplementation(
+          transcript,
+          claim.at,
+          finish.at,
+          [],
+          async (session_id) => {
+            const owner = codexRootOf(transcript.file);
+            const entry = { ...transcript.entry, session_id };
+            const file = await locateCompareSessionFile(entry, {
+              sessions_root: owner,
+              unique: true,
+              listDirectory: sources.listDirectoryAsync
+            });
+            return file ? sources.read(entry, file, owner) : null;
+          },
+          owned_turns
+        )
+      : null;
   return {
     model_observations,
     usage_segments,
@@ -1284,7 +2183,8 @@ async function observeInterval(transcript, claim, finish, owned_turns) {
     ...(direct_models.size > 0
       ? { direct_models: [...direct_models.values()] }
       : {}),
-    effort: efforts.size > 1 ? '여러 강도' : ([...efforts][0] ?? null)
+    effort: efforts.size > 1 ? '여러 강도' : ([...efforts][0] ?? null),
+    implementation
   };
 }
 
@@ -1293,8 +2193,9 @@ async function observeInterval(transcript, claim, finish, owned_turns) {
  * @param {number} start
  * @param {number} finish
  * @param {ReturnType<typeof createCodexResponseLedger>} ledger
+ * @param {CompareSources} sources
  */
-async function codexChildren(transcript, start, finish, ledger) {
+async function codexChildren(transcript, start, finish, ledger, sources) {
   const root = transcript.entry.session_id;
   const spawned = transcript.events.some(
     ({ row, at }) =>
@@ -1307,17 +2208,17 @@ async function codexChildren(transcript, start, finish, ledger) {
   if (!spawned) {
     return [];
   }
-  const sessions_root = path.resolve(path.dirname(transcript.file), '../../..');
+  const sessions_root = codexRootOf(transcript.file);
   const days = new Set([
     ...codexRolloutDateDirs(start),
     ...codexRolloutDateDirs(finish)
   ]);
-  /** @type {Array<{file: string, identity: NonNullable<ReturnType<typeof rolloutHeadIdentity>>}>} */
+  /** @type {Array<{file: string, version: string, identity: NonNullable<ReturnType<typeof rolloutHeadIdentity>>}>} */
   const candidates = [];
   let inspected = 0;
   for (const date of days) {
     const dir = path.join(sessions_root, date);
-    const names = await readdir(dir).catch(() => []);
+    const names = await sources.listDirectoryAsync(dir).catch(() => []);
     for (const name of names) {
       const id = /-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl$/u.exec(
         name
@@ -1334,13 +2235,30 @@ async function codexChildren(transcript, start, finish, ledger) {
       }
       inspected += 1;
       const file = path.join(dir, name);
-      const identity = await withReadSlot(() => readCodexIdentity(file));
-      if (identity?.parent_thread_id) {
-        candidates.push({ file, identity });
+      let header;
+      try {
+        header = sources.readIdentity(file);
+      } catch {
+        continue;
+      }
+      if (header?.identity?.parent_thread_id) {
+        candidates.push({
+          file,
+          version: header.version,
+          identity: header.identity
+        });
       }
     }
   }
   const linked = new Set([root]);
+  const seen_candidates = new Set();
+  const duplicate_candidates = new Set();
+  for (const { identity } of candidates) {
+    if (seen_candidates.has(identity.thread_id)) {
+      duplicate_candidates.add(identity.thread_id);
+    }
+    seen_candidates.add(identity.thread_id);
+  }
   /** @type {Transcript[]} */
   const entries = [transcript];
   for (
@@ -1353,19 +2271,24 @@ async function codexChildren(transcript, start, finish, ledger) {
         ({ identity }) =>
           identity.parent_thread_id &&
           linked.has(identity.parent_thread_id) &&
-          !linked.has(identity.thread_id)
+          !linked.has(identity.thread_id) &&
+          !duplicate_candidates.has(identity.thread_id)
       )
       .slice(0, MAX_CHILD_FILES + 1 - entries.length);
     if (children.length === 0) {
       break;
     }
-    for (const { file, identity } of children) {
-      linked.add(identity.thread_id);
-      const child = await loadTranscript(
+    for (const { file, identity, version } of children) {
+      const child = await sources.read(
         { ...transcript.entry, session_id: identity.thread_id },
-        async () => file
+        file,
+        sessions_root
       );
-      if (child) {
+      if (
+        child?.version === version &&
+        sameIdentity(child.identity, identity)
+      ) {
+        linked.add(identity.thread_id);
         entries.push(child);
       }
     }
@@ -1422,33 +2345,18 @@ async function codexChildren(transcript, start, finish, ledger) {
   });
 }
 
-/** @param {string} file */
-async function readCodexIdentity(file) {
-  try {
-    const handle = await open(file, 'r');
-    try {
-      const buffer = Buffer.alloc(256 * 1024);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      return rolloutHeadIdentity(
-        buffer.subarray(0, bytesRead).toString('utf8')
-      );
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Resolve eligibility and time boundaries before the caller applies task filters.
  *
  * @param {DirectWorkspace[]} workspaces
  * @param {{ until: number|null }} bounds
- * @param {DirectSources} [sources]
+ * @param {CompareSources} [sources]
  */
-export async function prepareDirectIntervals(workspaces, bounds, sources = {}) {
-  const locate = sources.locate ?? locateCompareSessionFile;
+export async function prepareDirectIntervals(
+  workspaces,
+  bounds,
+  sources = createCompareSources()
+) {
   /** @type {Map<RecordData, () => Promise<RecordData>>} */
   const observations = new Map();
   /** @type {Map<string, { entry: SessionRefEntry, workspaces: Map<DirectWorkspace, Set<string>> }>} */
@@ -1480,8 +2388,17 @@ export async function prepareDirectIntervals(workspaces, bounds, sources = {}) {
   await Promise.all(
     Array.from({ length: MAX_READERS }, async () => {
       for (const ref of pending) {
-        const transcript = await loadTranscript(ref.entry, locate);
-        if (!transcript) {
+        const file = await sources.locate(ref.entry).catch(() => null);
+        const transcript = file
+          ? await sources.read(
+              ref.entry,
+              file,
+              ref.entry.provider === 'codex'
+                ? codexRootOf(file)
+                : path.dirname(file)
+            )
+          : null;
+        if (!transcript?.identified || transcript.evidence.length === 0) {
           continue;
         }
         for (const [workspace, beads] of ref.workspaces) {
@@ -1489,7 +2406,8 @@ export async function prepareDirectIntervals(workspaces, bounds, sources = {}) {
             for (const { attempt, observe } of transcriptIntervals(
               transcript,
               workspace,
-              beads
+              beads,
+              sources
             )) {
               workspace.attempts.push(attempt);
               observations.set(attempt, observe);

@@ -254,14 +254,27 @@ function compositionLineTemplate(row) {
     unit: leaf.runtime,
     label: [leaf.model, leaf.effort].filter(Boolean).join(' · ')
   }));
+  const evidence = (row.executed?.implementation_source ?? []).map(
+    (/** @type {string} */ source) =>
+      source === 'patch'
+        ? '원본 복원 · 패치'
+        : source === 'command'
+          ? '원본 복원 · 명령으로 파일 수정'
+          : source === 'receipt'
+            ? '실행 영수증'
+            : '구현 관측'
+  );
   const title = [
     ...(row.version_composition && row.composition ? [row.composition] : []),
-    ...parts.map((/** @type {any} */ part) => `${part.unit}: ${part.label}`)
+    ...parts.map((/** @type {any} */ part) => `${part.unit}: ${part.label}`),
+    ...evidence
   ].join('\n');
   return html`<span
     class="cmp-session__composition"
     title=${title === '' ? nothing : title}
-    >${composition}</span
+    >${composition}${evidence.length > 0
+      ? ` · ${evidence.join(' · ')}`
+      : ''}</span
   >`;
 }
 
@@ -291,7 +304,7 @@ export function createCompareView(root, options = {}) {
     reviewers: []
   };
   /** @type {{ tasks: any[], groups: any[], summary: any, warnings: string[], workspaces: Array<{ root_dir: string, name: string }>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, criteria: any }} */
-  let model = {
+  const empty_model = {
     tasks: [],
     groups: [],
     summary: null,
@@ -307,6 +320,20 @@ export function createCompareView(root, options = {}) {
       }
     }
   };
+  let model = empty_model;
+  /** @type {typeof model.workspaces} */
+  let known_workspaces = [];
+  /** @type {Map<string, { model: typeof model, at: number, bytes: number }>} */
+  const snapshots = new Map();
+  let snapshot_bytes = 0;
+  let workspace_scope = '';
+  let available_scope = '';
+  /** @type {string|null} */
+  let displayed_key = null;
+  let default_criteria = '';
+  let connection_known = true;
+  let active = false;
+  let destroyed = false;
   let saved_criteria = loadProblemCriteria();
   // Once this view has chosen criteria, its own choice is the base for the next
   // edit; a reset chooses the defaults even before the reply lands.
@@ -314,8 +341,6 @@ export function createCompareView(root, options = {}) {
   let criteria_open = false;
   let group_by = 'impl_model';
   let work_type = loadWorkType();
-  /** @type {Record<string, number|null>} */
-  const work_counts = { general: null, quick_fix: null };
   let sort = 'tasks';
   let descending = true;
   /** @type {Set<string>} */
@@ -323,8 +348,76 @@ export function createCompareView(root, options = {}) {
   let loading = false;
   /** @type {string|null} */
   let error = null;
-  let loaded_once = false;
+  /** @type {number|null} */
+  let success_at = null;
   let request_seq = 0;
+
+  function clearSnapshots() {
+    snapshots.clear();
+    snapshot_bytes = 0;
+    model = empty_model;
+    success_at = null;
+    displayed_key = null;
+    error = null;
+  }
+
+  /** @param {string} key */
+  function restoreSnapshot(key) {
+    if (displayed_key === key && success_at !== null) {
+      return;
+    }
+    const previous = snapshots.get(key);
+    if (previous) {
+      snapshots.delete(key);
+      snapshots.set(key, previous);
+    }
+    model = previous?.model ?? empty_model;
+    success_at = previous?.at ?? null;
+    displayed_key = previous ? key : null;
+  }
+
+  /**
+   * @param {string} key
+   * @param {number} at
+   */
+  function rememberSnapshot(key, at) {
+    const bytes = new TextEncoder().encode(
+      JSON.stringify([key, model, at])
+    ).length;
+    const old = snapshots.get(key);
+    if (old && snapshots.delete(key)) {
+      snapshot_bytes -= old.bytes;
+    }
+    const max_bytes = 8 * 1024 * 1024;
+    if (bytes > max_bytes) {
+      return;
+    }
+    for (const [oldest, snapshot] of snapshots) {
+      if (snapshots.size < 8 && snapshot_bytes + bytes <= max_bytes) {
+        break;
+      }
+      snapshots.delete(oldest);
+      snapshot_bytes -= snapshot.bytes;
+    }
+    snapshots.set(key, { model, at, bytes });
+    snapshot_bytes += bytes;
+  }
+
+  /** @param {Record<string, any>} request */
+  function conditionKey(request) {
+    return JSON.stringify([
+      workspace_scope,
+      available_scope,
+      default_criteria,
+      {
+        ...request,
+        root_dirs: [...new Set(request.root_dirs)].sort(),
+        routes: [...new Set(request.routes)].sort(),
+        orchestrators: [...new Set(request.orchestrators ?? [])].sort(),
+        reviewers: [...new Set(request.reviewers ?? [])].sort()
+      }
+    ]);
+  }
 
   /**
    * @returns {string|null}
@@ -361,44 +454,78 @@ export function createCompareView(root, options = {}) {
    * 바꾸면 오래된 표가 새 표를 덮어쓸 수 있다.
    */
   async function fetchSnapshot() {
-    if (customRangeError() !== null) {
-      request_seq += 1;
-      loading = false;
+    if (destroyed) {
+      return;
+    }
+    if (!active || !connection_known || !transport) {
       doRender();
       return;
     }
-    if (!transport) {
+    if (customRangeError() !== null) {
+      request_seq += 1;
+      loading = false;
+      model = empty_model;
+      success_at = null;
+      displayed_key = null;
+      error = null;
+      doRender();
       return;
     }
     const seq = (request_seq += 1);
+    const request = {
+      range: filters.range,
+      root_dirs: filters.root_dir ? [filters.root_dir] : [],
+      routes:
+        work_type === 'quick_fix'
+          ? ['quick_fix']
+          : ['spec_backed', 'full_plan'],
+      group_by,
+      ...(filters.orchestrators.length > 0
+        ? { orchestrators: [...filters.orchestrators] }
+        : {}),
+      ...(filters.reviewers.length > 0
+        ? { reviewers: [...filters.reviewers] }
+        : {}),
+      ...(saved_criteria === null ? {} : { problem_criteria: saved_criteria }),
+      ...(filters.range === 'custom' ? customRangeBounds() : {})
+    };
+    restoreSnapshot(conditionKey(request));
     loading = true;
     error = null;
     doRender();
     try {
-      const request = {
-        range: filters.range,
-        root_dirs: filters.root_dir ? [filters.root_dir] : [],
-        routes:
-          work_type === 'quick_fix'
-            ? ['quick_fix']
-            : ['spec_backed', 'full_plan'],
-        group_by,
-        ...(filters.orchestrators.length > 0
-          ? { orchestrators: [...filters.orchestrators] }
-          : {}),
-        ...(filters.reviewers.length > 0
-          ? { reviewers: [...filters.reviewers] }
-          : {}),
-        ...(saved_criteria === null
-          ? {}
-          : { problem_criteria: saved_criteria }),
-        ...(filters.range === 'custom' ? customRangeBounds() : {})
-      };
       const reply = await transport('get-compare', request);
       if (seq !== request_seq) {
         return;
       }
       const payload = reply && reply.payload ? reply.payload : reply;
+      if (
+        !Array.isArray(payload?.tasks) ||
+        !Array.isArray(payload?.groups) ||
+        reply?.ok === false
+      ) {
+        throw new Error('비교 응답 형식이 올바르지 않습니다');
+      }
+      const workspaces = Array.isArray(payload.workspaces)
+        ? payload.workspaces
+        : known_workspaces;
+      const new_scope = JSON.stringify(
+        workspaces
+          .map(
+            (/** @type {{root_dir:string}} */ workspace) => workspace.root_dir
+          )
+          .sort()
+      );
+      const new_defaults =
+        payload.criteria?.is_default === true
+          ? JSON.stringify(normalizeProblemCriteria(payload.criteria.effective))
+          : default_criteria;
+      if (new_scope !== workspace_scope || new_defaults !== default_criteria) {
+        clearSnapshots();
+        workspace_scope = new_scope;
+        default_criteria = new_defaults;
+      }
+      known_workspaces = workspaces;
       model = {
         summary: payload?.summary ?? null,
         warnings: Array.isArray(payload?.warnings) ? payload.warnings : [],
@@ -412,19 +539,15 @@ export function createCompareView(root, options = {}) {
             ? payload.filter_options.reviewers
             : []
         },
-        criteria: payload?.criteria ?? model.criteria,
-        workspaces: Array.isArray(payload?.workspaces)
-          ? payload.workspaces
-          : model.workspaces
+        criteria: payload?.criteria ?? empty_model.criteria,
+        workspaces
       };
-      loaded_once = true;
+      success_at = Date.now();
+      displayed_key = conditionKey(request);
+      rememberSnapshot(displayed_key, success_at);
       if (!sortColumns().some((column) => column.key === sort)) {
         sort = 'tasks';
         descending = true;
-      }
-      work_counts[work_type] = model.summary?.n ?? 0;
-      if (model.summary?.work_type_counts) {
-        Object.assign(work_counts, model.summary.work_type_counts);
       }
     } catch (err) {
       if (seq !== request_seq) {
@@ -833,7 +956,7 @@ export function createCompareView(root, options = {}) {
   function filtersTemplate() {
     const workspace_choices = [
       { value: '', label: '전체 저장소' },
-      ...model.workspaces.map((workspace) => ({
+      ...known_workspaces.map((workspace) => ({
         value: workspace.root_dir,
         label: workspace.name
       }))
@@ -1043,6 +1166,9 @@ export function createCompareView(root, options = {}) {
         <span class="cmp-task__outcome">${formatOutcomeText(task)}</span>
         <span class="cmp-task__sessions"
           >세션 ${task.session_count ?? task.sessions?.length ?? 0}
+          ${task.implementation_unconfirmed > 0
+            ? ` · 구현 미확인 ${task.implementation_unconfirmed}`
+            : nothing}
           ${open ? '▴' : '▾'}</span
         >
         <span class="cmp-task__reviewer">${reviewer}</span>
@@ -1470,22 +1596,10 @@ export function createCompareView(root, options = {}) {
   }
 
   function bodyTemplate() {
-    if (error !== null) {
-      return html`
-        <div class="cmp-error" role="alert">
-          <span>비교 데이터를 읽지 못했습니다 — ${error}</span>
-          <button
-            type="button"
-            class="op-btn"
-            @click=${() => void fetchSnapshot()}
-          >
-            새로고침
-          </button>
-        </div>
-      `;
-    }
-    if (!loaded_once) {
-      return html`<div class="cmp-empty">${loading ? '읽는 중…' : ''}</div>`;
+    if (success_at === null) {
+      return loading
+        ? html`<div class="cmp-empty" role="status">읽는 중…</div>`
+        : nothing;
     }
     if (model.groups.length === 0) {
       return html`<div class="cmp-empty">
@@ -1551,7 +1665,7 @@ export function createCompareView(root, options = {}) {
               ? `${filters.end_date}까지`
               : '전체 기간';
     const workspace_label = filters.root_dir
-      ? model.workspaces.find(
+      ? known_workspaces.find(
           (workspace) => workspace.root_dir === filters.root_dir
         )?.name || filters.root_dir
       : '전체 저장소';
@@ -1560,8 +1674,11 @@ export function createCompareView(root, options = {}) {
         <header class="cmp-head">
           <h2 class="cmp-title">실행 설정 비교</h2>
           <span class="cmp-head__summary"
-            >${range_label} · ${workspace_label} · 작업 ${summary?.n ?? 0}건 ·
-            세션 ${summary?.session_count ?? 0}건</span
+            >${range_label} ·
+            ${workspace_label}${success_at !== null
+              ? html` · 작업 ${summary?.n ?? 0}건 · 세션
+                ${summary?.session_count ?? 0}건`
+              : nothing}</span
           >
         </header>
         ${filtersTemplate()}
@@ -1584,7 +1701,11 @@ export function createCompareView(root, options = {}) {
                   void fetchSnapshot();
                 }}
               >
-                ${choice.label} ${work_counts[choice.key] ?? '—'}
+                ${`${choice.label} ${
+                  summary?.work_type_counts?.[choice.key] ??
+                  (choice.key === work_type ? summary?.n : null) ??
+                  '—'
+                }`}
               </button>`
           )}
         </div>
@@ -1631,6 +1752,24 @@ export function createCompareView(root, options = {}) {
               일부 저장소의 최신 작업을 읽지 못해 비교 집계가 불완전합니다.
             </div>`
           : null}
+        ${success_at !== null
+          ? html`<p class="cmp-baseline" role="status">
+              마지막 성공
+              ${formatTimestampLocal(success_at)}${loading ? ' · 갱신 중…' : ''}
+            </p>`
+          : nothing}
+        ${error !== null
+          ? html`<div class="cmp-error" role="alert">
+              <span>비교 데이터를 읽지 못했습니다 · ${error}</span>
+              <button
+                type="button"
+                class="op-btn"
+                @click=${() => void fetchSnapshot()}
+              >
+                새로고침
+              </button>
+            </div>`
+          : nothing}
         ${bodyTemplate()}
         <p class="cmp-legend">
           초록 칸은 표본이 충분한 그룹 중 유일한 최고 값입니다.
@@ -1703,6 +1842,8 @@ export function createCompareView(root, options = {}) {
             </dd>
             <dt>표본 적음</dt>
             <dd>작업이 5건 미만이라 순위에서 뺍니다.</dd>
+            <dt>관측 기록 없음</dt>
+            <dd>구현 주체를 확인할 자료가 없는 작업입니다.</dd>
           </dl>
         </details>
       </div>
@@ -1718,9 +1859,8 @@ export function createCompareView(root, options = {}) {
   return {
     /** Called when the tab opens. */
     load() {
-      // 탭을 열 때마다 다시 읽는다: 실행 기록은 Worker 진행에 따라 바뀌므로 탭을
-      // 다시 여는 것이 새 값을 보는 자연스러운 계기다.
-      if (!loading) {
+      if (!active && !destroyed) {
+        active = true;
         void fetchSnapshot();
       }
     },
@@ -1729,14 +1869,57 @@ export function createCompareView(root, options = {}) {
      * only invalidates a reply still in flight.
      */
     pause() {
+      active = false;
       request_seq += 1;
       loading = false;
+      if (displayed_key !== null && !snapshots.has(displayed_key)) {
+        model = empty_model;
+        success_at = null;
+        displayed_key = null;
+      }
+    },
+    /** @param {boolean} known */
+    setConnection(known) {
+      if (destroyed || connection_known === known) {
+        return;
+      }
+      connection_known = known;
+      request_seq += 1;
+      loading = false;
+      clearSnapshots();
+      if (!known) {
+        known_workspaces = [];
+      }
+      if (known && active) {
+        void fetchSnapshot();
+      } else {
+        doRender();
+      }
+    },
+    /** @param {string[]} roots */
+    setWorkspaceScope(roots) {
+      const scope = JSON.stringify([...new Set(roots)].sort());
+      if (destroyed || scope === available_scope) {
+        return;
+      }
+      available_scope = scope;
+      request_seq += 1;
+      loading = false;
+      clearSnapshots();
+      if (active) {
+        void fetchSnapshot();
+      }
     },
     /** Re-read the snapshot now, whatever the tab already holds. */
     refresh() {
+      active = !destroyed;
       return fetchSnapshot();
     },
     destroy() {
+      destroyed = true;
+      active = false;
+      request_seq += 1;
+      clearSnapshots();
       render(html``, root);
     }
   };

@@ -13,6 +13,10 @@ import { createExecPresetStore } from '../exec-preset-store.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { codexRolloutDateDirs } from './codex-effort-observer.js';
 import {
+  compareTranscriptStats,
+  createCompareSources
+} from './compare-direct-sessions.js';
+import {
   buildCompareModel,
   collectCompareWorkspaces,
   compareIssueIndex,
@@ -34,6 +38,10 @@ import * as worker_runtime from './runtime.js';
 import { createWorkerSessionObservationStore } from './session-observation.js';
 
 const SHA = 'a'.repeat(40);
+const VERIFIED_MAIN = {
+  ok: true,
+  checks: { exec_receipt: `main:bead@${SHA}` }
+};
 
 describe('historical compare reviewer evidence', () => {
   const stats = {
@@ -549,7 +557,7 @@ describe('worker/compare-projection recorded preset', () => {
       workspaces: [makeWorkspace({ attempts: [attempt] })]
     });
 
-    expect(rowsOf(model)[0].version_composition).toBe('버전 근거 부족');
+    expect(rowsOf(model)[0].version_composition).toBe('구현 미확인');
   });
 
   test('keeps a version-like alias out of the concrete version rows', () => {
@@ -2077,7 +2085,7 @@ describe('worker/compare-projection filters', () => {
       log_path: file,
       session_id: 'sample-session',
       model: 'opus',
-      receipt_check: null,
+      receipt_check: VERIFIED_MAIN,
       observation_checked: true,
       usage_segments: [
         {
@@ -2641,7 +2649,7 @@ describe('direct implementation evidence', () => {
             runner: 'codex',
             model: 'gpt-6.2-sol',
             effort: 'high',
-            receipt_check: null,
+            receipt_check: VERIFIED_MAIN,
             observation_checked: true,
             started_at: 5000,
             finished_at: 7000,
@@ -2950,6 +2958,423 @@ describe('direct implementation evidence', () => {
       ]);
     });
   });
+});
+
+describe('implementation recovery from original Codex turns', () => {
+  /** @param {{ failed?: boolean, foreign?: boolean, repaired?: boolean, unlinked?: boolean, quoted?: boolean, unchanged?: boolean, wrong_turn?: boolean, direct?: boolean, unreachable?: boolean, context_conflict?: boolean }} [options] */
+  async function recover(options = {}) {
+    const root_dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'compare-original-')
+    );
+    try {
+      const at = Date.UTC(2026, 11, 1, 12);
+      const sessions_root = path.join(root_dir, 'sessions');
+      const workspace = path.join(root_dir, 'repository');
+      const cwd = path.join(workspace, '.worktrees', 'UI-1');
+      /**
+       * @param {number} offset
+       * @param {string} type
+       * @param {Record<string, any>} payload
+       */
+      const row = (offset, type, payload) => ({
+        timestamp: new Date(at + offset).toISOString(),
+        type,
+        payload
+      });
+      /** @param {number} offset */
+      const id = (offset) =>
+        `${(at + offset).toString(16).replace(/^(.{8})(.{4})$/u, '$1-$2')}-7000-8000-000000000001`;
+      const root = id(0);
+      const child = id(200);
+      const directory = path.join(sessions_root, codexRolloutDateDirs(at)[0]);
+      fs.mkdirSync(directory, { recursive: true });
+      const root_file = path.join(directory, `rollout-test-${root}.jsonl`);
+      const child_file = path.join(directory, `rollout-test-${child}.jsonl`);
+      /**
+       * @param {number} offset
+       * @param {string} turn_id
+       */
+      const context = (offset, turn_id) =>
+        row(offset, 'turn_context', {
+          turn_id,
+          model: 'gpt-6.2-sol',
+          effort: 'medium'
+        });
+      /**
+       * @param {number} offset
+       * @param {'started'|'interacted'} kind
+       */
+      const link = (offset, kind) =>
+        row(offset, 'event_msg', {
+          type: 'item_completed',
+          item: { type: 'SubAgentActivity', agent_thread_id: child, kind }
+        });
+      const write_line = "p.write_text('export {};')";
+      const body = options.quoted
+        ? `message = """\n${write_line}\n"""`
+        : options.unreachable
+          ? `import sys\nsys.exit(0)\n${write_line}`
+          : write_line;
+      const command = `python3 - <<'PY'\nfrom pathlib import Path\np = Path('src/bounded.js')\n${body}\nPY`;
+      /**
+       * @param {number} offset
+       * @param {string} output
+       */
+      const status = (offset, output) =>
+        row(offset, 'event_msg', {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            status: 'completed',
+            cwd: `file://${cwd}`,
+            command: ['/bin/zsh', '-lc', 'git status --short'],
+            exit_code: 0,
+            aggregated_output: output
+          }
+        });
+      /**
+       * @param {number} offset
+       * @param {boolean} patch
+       */
+      function write(offset, patch) {
+        const call_id = `edit-${offset}`;
+        const path_to_file = path.join(
+          cwd,
+          offset === 400 ? 'src/parent.js' : 'src/bounded.js'
+        );
+        const input = patch
+          ? `text(await tools.apply_patch(${JSON.stringify(`*** Begin Patch\n*** Add File: ${path_to_file}\n+export {};\n*** End Patch`)}))`
+          : `text(await tools.exec_command({cmd:${JSON.stringify(command)}}))`;
+        return [
+          row(offset, 'response_item', {
+            type: 'custom_tool_call',
+            name: 'exec',
+            call_id,
+            input
+          }),
+          row(offset + 1, 'event_msg', {
+            type: 'item_completed',
+            ...(options.wrong_turn ? { turn_id: 'other-turn' } : {}),
+            item: patch
+              ? {
+                  type: 'FileChange',
+                  id: 'nested-patch',
+                  status: 'completed',
+                  changes: {
+                    [path_to_file]: { type: 'add', content: 'export {};' }
+                  }
+                }
+              : {
+                  type: 'CommandExecution',
+                  id: 'nested-command',
+                  status: 'completed',
+                  cwd: `file://${cwd}`,
+                  command: ['/bin/zsh', '-lc', command],
+                  exit_code: 0
+                }
+          }),
+          row(offset + 2, 'response_item', {
+            type: 'custom_tool_call_output',
+            call_id,
+            output: [
+              {
+                type: 'input_text',
+                text: `Script ${options.failed ? 'failed' : 'completed'}\nWall time 0.1 seconds\nOutput:\n`
+              },
+              {
+                type: 'input_text',
+                text: patch ? '{}' : '{"exit_code":0,"output":""}'
+              }
+            ]
+          })
+        ];
+      }
+      const root_rows = [
+        row(0, 'session_meta', { id: root, cwd }),
+        row(80, 'turn_context', {
+          turn_id: 'initial',
+          model: 'gpt-6.3-astra',
+          effort: 'high'
+        }),
+        ...(!options.repaired ? [link(190, 'started')] : []),
+        ...(options.direct ? write(400, true) : []),
+        row(1110, 'turn_context', {
+          turn_id: 'later',
+          model: 'gpt-6.3-astra',
+          effort: 'high'
+        }),
+        link(1190, options.repaired ? 'started' : 'interacted')
+      ];
+      const child_rows = [
+        row(200, 'session_meta', {
+          id: child,
+          cwd,
+          thread_source: 'subagent',
+          source: {
+            subagent: {
+              thread_spawn: {
+                parent_thread_id: options.foreign ? id(20) : root,
+                agent_path: '/root/unit_01'
+              }
+            }
+          }
+        }),
+        ...(!options.repaired
+          ? [
+              context(210, 'a'),
+              status(250, ''),
+              ...write(300, false),
+              status(350, options.unchanged ? '' : ' M src/bounded.js\n')
+            ]
+          : []),
+        context(1210, 'b'),
+        ...(options.context_conflict
+          ? [
+              row(1211, 'turn_context', {
+                turn_id: 'b',
+                model: 'gpt-6.3-astra',
+                effort: 'high'
+              })
+            ]
+          : []),
+        status(1250, ''),
+        ...write(1300, !!options.repaired),
+        status(1350, options.unchanged ? '' : ' M src/bounded.js\n')
+      ];
+      fs.writeFileSync(
+        root_file,
+        root_rows.map((record) => JSON.stringify(record)).join('\n')
+      );
+      fs.writeFileSync(
+        child_file,
+        child_rows.map((record) => JSON.stringify(record)).join('\n')
+      );
+      const first = makeAttempt({
+        attempt_id: 'initial',
+        session_id: root,
+        runner: 'codex',
+        started_at: at + 100,
+        finished_at: at + 900,
+        status: 'waiting',
+        receipt_check: null,
+        cause: 'session_recovery_wait'
+      });
+      const second = makeAttempt({
+        attempt_id: 'later',
+        session_id: root,
+        runner: 'codex',
+        started_at: at + 1100,
+        finished_at: at + 1900,
+        receipt_check: null,
+        resumed_from: options.unlinked ? null : 'initial',
+        verify_repair: !!options.repaired
+      });
+      const request = {
+        workspaces: [
+          makeWorkspace({ root_dir: workspace, attempts: [first, second] })
+        ],
+        presets: [],
+        observations: createWorkerSessionObservationStore({
+          sessionsRootFor: () => sessions_root
+        })
+      };
+      const result = await prepareCompareSnapshot({}, request);
+      return result.tasks[0];
+    } finally {
+      removeTempDir(root_dir);
+    }
+  }
+
+  test('attributes each successful command to the attempt that ran it across a resume', async () => {
+    const task = await recover();
+
+    expect(
+      task.sessions.map(
+        (/** @type {any} */ session) => session.executed.implementation_source
+      )
+    ).toEqual([['command'], ['command']]);
+  });
+
+  test('attributes a successful repair patch even when its outer tool returns an empty object', async () => {
+    const task = await recover({ repaired: true });
+
+    expect(task.sessions[1].executed.implementation_source).toEqual(['patch']);
+  });
+
+  test('preserves both parent and child writes when a parent turn began before its attempt', async () => {
+    const task = await recover({ direct: true });
+
+    expect(task.sessions[0].executed.implementation_source).toEqual([
+      'command',
+      'patch'
+    ]);
+    expect(task.sessions[0].version_composition).toContain('gpt-6.3-astra');
+    expect(task.sessions[0].version_composition).toContain('gpt-6.2-sol');
+  });
+
+  test.each([
+    { failed: true },
+    { foreign: true },
+    { unlinked: true },
+    { quoted: true },
+    { unchanged: true },
+    { wrong_turn: true },
+    { unreachable: true },
+    { context_conflict: true }
+  ])('rejects unproven implementation evidence with %j', async (options) => {
+    const task = await recover(options);
+
+    expect(task.sessions[1].executed.implementation_status).toBe('unconfirmed');
+  });
+});
+
+test('reuses one log version and rereads it after replacement', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-version-'));
+  try {
+    const file = path.join(directory, 'log.jsonl');
+    const attempt = { runner: 'claude', session_id: 'owned' };
+    /** @param {string} model */
+    const body = (model) =>
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'owned',
+        message: { id: 'turn', model }
+      });
+    fs.writeFileSync(file, body('claude-opus-5-5'));
+    const read = () =>
+      createCompareSources().models(
+        attempt,
+        file,
+        directory,
+        false,
+        true,
+        true
+      );
+    const cold = compareTranscriptStats().body_reads;
+    const [original, concurrent] = await Promise.all([read(), read()]);
+    expect(concurrent).toEqual(original);
+    expect(compareTranscriptStats().body_reads - cold).toBe(1);
+    const before = compareTranscriptStats().body_reads;
+
+    const warm = await read();
+    const warm_reads = compareTranscriptStats().body_reads - before;
+    const replacement = path.join(directory, 'replacement.jsonl');
+    fs.writeFileSync(replacement, body('claude-fable-5-2'));
+    fs.renameSync(replacement, file);
+    const changed = await read();
+
+    expect({ warm_reads, warm, changed: changed[0].model }).toEqual({
+      warm_reads: 0,
+      warm: original,
+      changed: 'claude-fable-5-2'
+    });
+    fs.unlinkSync(file);
+    expect(await read()).toEqual([]);
+    fs.writeFileSync(file, body('claude-opus-5-5'));
+    expect((await read())[0].model).toBe('claude-opus-5-5');
+  } finally {
+    removeTempDir(directory);
+  }
+});
+
+test('evicts the oldest version at the shared log cache entry limit', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-limit-'));
+  try {
+    const attempt = { runner: 'claude', session_id: 'owned' };
+    const body = JSON.stringify({
+      type: 'assistant',
+      sessionId: 'owned',
+      message: { id: 'turn', model: 'claude-opus-5-5' }
+    });
+    const source = createCompareSources();
+    /** @param {number} index */
+    function read(index) {
+      const file = path.join(directory, index + '.jsonl');
+      return source.models(attempt, file, directory, false, true, true);
+    }
+    for (let index = 0; index < 513; index += 1) {
+      fs.writeFileSync(path.join(directory, index + '.jsonl'), body);
+    }
+    await read(0);
+    for (let index = 1; index < 513; index += 16) {
+      await Promise.all(
+        Array.from({ length: 16 }, (_, offset) => read(index + offset))
+      );
+    }
+    const capped = compareTranscriptStats();
+
+    await read(0);
+
+    expect(capped.entries).toBe(512);
+    expect(capped.bytes).toBeLessThanOrEqual(64 * 1024 * 1024);
+    expect(compareTranscriptStats().body_reads - capped.body_reads).toBe(1);
+  } finally {
+    removeTempDir(directory);
+  }
+});
+
+test('discards a pending read of a replaced log even when the new version finishes first', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-race-'));
+  const file = path.join(directory, 'log.jsonl');
+  /** @param {string} model */
+  const record = (model) =>
+    JSON.stringify({
+      type: 'assistant',
+      sessionId: 'owned',
+      message: { id: 'turn', model }
+    });
+  fs.writeFileSync(file, record('claude-opus-5-5'));
+  const inode = fs.statSync(file).ino;
+  const original = fs.read;
+  /** @type {() => void} */
+  let observed = () => {};
+  const reading = new Promise((resolve) => {
+    observed = () => resolve(undefined);
+  });
+  /** @type {() => void} */
+  let release = () => {};
+  const read_spy = vi.spyOn(fs, 'read').mockImplementation(
+    /** @type {typeof fs.read} */ (
+      /** @param {[number, ...any[]]} args */
+      (...args) => {
+        if (fs.fstatSync(args[0]).ino !== inode) {
+          return Reflect.apply(original, fs, args);
+        }
+        release = () => {
+          release = () => {};
+          Reflect.apply(original, fs, args);
+        };
+        observed();
+        return undefined;
+      }
+    )
+  );
+  const read = () =>
+    createCompareSources().models(
+      { runner: 'claude', session_id: 'owned' },
+      file,
+      directory,
+      false,
+      true,
+      true
+    );
+  try {
+    const previous = read();
+    await reading;
+    const incoming = path.join(directory, 'new.jsonl');
+    fs.writeFileSync(incoming, record('claude-fable-5-2'));
+    fs.renameSync(incoming, file);
+    const current = await read();
+    read_spy.mockRestore();
+    release();
+
+    expect(current[0]?.model).toBe('claude-fable-5-2');
+    expect(await previous).toEqual(current);
+  } finally {
+    read_spy.mockRestore();
+    release();
+    removeTempDir(directory);
+  }
 });
 
 /**
@@ -3344,21 +3769,22 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
   );
 
   test.each([
-    { label: 'absent', receipt_check: null },
+    { label: 'absent', receipt_check: null, implementation: '관측 기록 없음' },
     {
       label: 'main',
-      receipt_check: { ok: true, checks: { exec_receipt: `main:bead@${SHA}` } }
+      receipt_check: { ok: true, checks: { exec_receipt: `main:bead@${SHA}` } },
+      implementation: '직접 구현'
     }
   ])(
-    'keeps direct implementation when the receipt is $label',
-    ({ receipt_check }) => {
+    'attributes direct implementation only with a verified main receipt ($label)',
+    ({ receipt_check, implementation }) => {
       const attempt = makeCodexAttempt({ receipt_check });
 
       const comparison = projectAttempts([attempt]);
 
       expect(comparison.tasks[0]).toMatchObject({
-        impl_model: '직접 구현',
-        sessions: [{ composition: 'astra · high → 직접 구현' }]
+        impl_model: implementation,
+        sessions: [{ composition: `astra · high → ${implementation}` }]
       });
     }
   );
@@ -3380,14 +3806,15 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
       impl_model: '관측 기록 없음',
       sessions: [
         { composition: 'astra · high → 관측 기록 없음' },
-        { composition: 'astra · high → 직접 구현' }
+        { composition: 'astra · high → 관측 기록 없음' }
       ]
     });
   });
 
   test.each([
     {
-      source: 'named child',
+      source: 'verified child over a named child',
+      model: 'sol',
       overrides: {
         codex_children: [
           child,
@@ -3397,6 +3824,7 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
     },
     {
       source: 'implementation leg',
+      model: 'terra',
       overrides: {
         usage_legs: [
           {
@@ -3408,16 +3836,19 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
         ]
       }
     }
-  ])('uses the $source when an unnamed child also matches', ({ overrides }) => {
-    const attempt = makeCodexAttempt(overrides);
+  ])(
+    'uses the $source when an unnamed child also matches',
+    ({ model, overrides }) => {
+      const attempt = makeCodexAttempt(overrides);
 
-    const comparison = projectAttempts([attempt]);
+      const comparison = projectAttempts([attempt]);
 
-    expect(comparison.tasks[0]).toMatchObject({
-      impl_model: 'terra',
-      sessions: [{ composition: 'astra · high → terra · medium' }]
-    });
-  });
+      expect(comparison.tasks[0]).toMatchObject({
+        impl_model: model,
+        sessions: [{ composition: `astra · high → ${model} · medium` }]
+      });
+    }
+  );
 });
 
 describe('worker/compare-projection outcomes', () => {
@@ -4113,7 +4544,7 @@ describe('worker/compare-projection grouping and summary', () => {
     expect(executed.leaves).toEqual([]);
   });
 
-  test('extracts implementation paths and excludes review paths from native children', () => {
+  test('preserves the reviewer and requires evidence beyond the implementation path', () => {
     const executed = executedOf({
       codex_children: [
         {
@@ -4126,13 +4557,11 @@ describe('worker/compare-projection grouping and summary', () => {
       ]
     });
 
-    expect(executed.leaves).toMatchObject([
-      { runtime: 'codex', model: 'sol', effort: 'high' }
-    ]);
+    expect(executed.leaves).toEqual([]);
     expect(executed.reviewers).toEqual([{ model: 'astra', effort: 'xhigh' }]);
   });
 
-  test('uses the observed execution family for linked child and receipt roles', () => {
+  test('uses the observed execution family for a review receipt role', () => {
     const executed = executedOf({
       codex_children: [
         { agent_path: '/root/implement-01', thread_id: 'child', model: 'sol' }
@@ -4163,7 +4592,7 @@ describe('worker/compare-projection grouping and summary', () => {
       ]
     });
 
-    expect(executed.leaves).toMatchObject([{ model: 'terra' }]);
+    expect(executed.leaves).toEqual([]);
     expect(executed.reviewers).toMatchObject([{ model: 'fable' }]);
   });
 
@@ -4217,7 +4646,7 @@ describe('worker/compare-projection grouping and summary', () => {
       ],
       'sol'
     ],
-    [[{ agent_type: 'general-purpose' }], '직접 구현'],
+    [[{ agent_type: 'general-purpose' }], '관측 기록 없음'],
     [[], '관측 기록 없음']
   ])(
     'names the implementation model of observed leaves %s',
@@ -4236,7 +4665,7 @@ describe('worker/compare-projection grouping and summary', () => {
       [{ provider: 'codex', role: 'implementation', model: 'gpt-5.6-sol' }],
       'opus → sol'
     ],
-    [[{ agent_type: 'general-purpose' }], 'opus 직접 구현']
+    [[{ agent_type: 'general-purpose' }], 'opus → 관측 기록 없음']
   ])('names the default group by the model pair %s', (usage_legs, name) => {
     const model = projectAttempts([
       makeAttempt({ usage_legs, receipt_check: null })
@@ -4712,13 +5141,14 @@ describe('worker/compare-projection grouping and summary', () => {
   ])(
     'emits one effort row for an all-high group with %s',
     (usage_legs, name) => {
+      const receipt_check = name === 'opus 직접 구현' ? VERIFIED_MAIN : null;
       const attempts = [
-        makeAttempt({ usage_legs, receipt_check: null }),
+        makeAttempt({ usage_legs, receipt_check }),
         makeAttempt({
           bead_id: 'UI-2',
           attempt_id: 'at-2',
           usage_legs,
-          receipt_check: null
+          receipt_check
         })
       ];
 
@@ -4801,7 +5231,7 @@ describe('worker/compare-projection grouping and summary', () => {
         makeAttempt({
           attempt_id: `a${index}`,
           bead_id: `B${index}`,
-          receipt_check: null,
+          receipt_check: VERIFIED_MAIN,
           usage_segments: [{ model: 'opus' }]
         })
       )
@@ -5151,7 +5581,7 @@ describe('worker/compare-projection grouping and summary', () => {
           attempt_id: `a${index}`,
           bead_id: `B${index}`,
           done_kind: 'no_delta',
-          receipt_check: null,
+          receipt_check: VERIFIED_MAIN,
           usage_segments: [{ model: 'opus', usage: { input_tokens: 1 } }],
           usage: { input_tokens: 1, total_cost_usd: 1 }
         })
@@ -5186,7 +5616,7 @@ describe('worker/compare-projection grouping and summary', () => {
           attempt_id: `${name}${index}`,
           bead_id: `${name}${index}`,
           model: name,
-          receipt_check: null,
+          receipt_check: VERIFIED_MAIN,
           started_at: 0,
           finished_at: name === 'slow' ? 20 : 10,
           usage_segments: [{ model: name, usage: { input_tokens: 1 } }],
@@ -5218,7 +5648,7 @@ describe('worker/compare-projection grouping and summary', () => {
             attempt_id: `${name}${index}`,
             bead_id: `${name}${index}`,
             model: name,
-            receipt_check: null,
+            receipt_check: VERIFIED_MAIN,
             usage_segments: [{ model: name }]
           })
         )
@@ -5287,7 +5717,7 @@ describe('worker/compare-projection grouping and summary', () => {
             model: name,
             status,
             done_kind: 'no_delta',
-            receipt_check: null,
+            receipt_check: VERIFIED_MAIN,
             usage_segments: [{ model: name, usage: { input_tokens: 1 } }]
           })
         );

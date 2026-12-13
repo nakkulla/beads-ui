@@ -133,7 +133,7 @@ function mountComparison(payload = {}) {
     tasks: [comparisonTask(rows ? { sessions: rows } : {})],
     filter_options: { orchestrators: [], reviewers: [] },
     workspaces: [{ root_dir: '/repo', name: '저장소 A' }],
-    warnings: [],
+    warnings: /** @type {string[]} */ ([]),
     criteria: {
       effective: DEFAULT_PROBLEM_CRITERIA,
       is_default: true,
@@ -196,6 +196,207 @@ function changeDate(root, label, value) {
   input.value = value;
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
+
+describe('compare snapshot reuse', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    localStorage.clear();
+  });
+
+  test('shows the previous table only when returning to the same condition', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    await view.refresh();
+    /** @type {(value: any) => void} */
+    let reply = () => {};
+    transport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+    );
+
+    changeSelect(root, '기간', '7d');
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+    expect(root.querySelector('.cmp-head__summary')?.textContent).not.toContain(
+      '작업 4건'
+    );
+    reply({ payload: { ...snapshot, tasks: [], groups: [] } });
+    await settle();
+    transport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+    );
+    changeSelect(root, '기간', '30d');
+
+    expect(root.querySelector('.cmp-grid')).not.toBeNull();
+    expect(root.querySelector('[role="status"]')?.textContent).toContain(
+      '갱신 중'
+    );
+    reply({ payload: snapshot });
+    await settle();
+  });
+
+  test('keeps a successful table and its time when refresh fails', async () => {
+    const { root, view, transport } = mountComparison();
+    await view.refresh();
+    const first = root.querySelector('[role="status"]')?.textContent;
+    transport.mockRejectedValueOnce(new Error('offline'));
+
+    await view.refresh();
+
+    expect(root.querySelector('.cmp-grid')).not.toBeNull();
+    expect(root.querySelector('[role="status"]')?.textContent).toBe(first);
+    expect(root.querySelector('[role="alert"] button')?.textContent).toContain(
+      '새로고침'
+    );
+  });
+
+  test('rejects a reply received after leaving the tab', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    /** @type {(value: any) => void} */
+    let reply = () => {};
+    transport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+    );
+    view.load();
+    view.pause();
+
+    reply({ payload: snapshot });
+    await settle();
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+  });
+
+  test('keeps the reentry result when the previous request rejects', async () => {
+    const { root, view, transport } = mountComparison();
+    await view.refresh();
+    /** @type {(reason: Error) => void} */
+    let fail = () => {};
+    transport.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        })
+    );
+    const old = view.refresh();
+    view.pause();
+    view.load();
+    await settle();
+
+    fail(new Error('previous visit'));
+    await old;
+
+    expect(root.querySelector('.cmp-grid')).not.toBeNull();
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  test('drops previous conditions after the default criteria change', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    await view.refresh();
+    transport.mockResolvedValueOnce({
+      payload: {
+        ...snapshot,
+        criteria: {
+          ...snapshot.criteria,
+          effective: {
+            ...DEFAULT_PROBLEM_CRITERIA,
+            retry: {
+              ...DEFAULT_PROBLEM_CRITERIA.retry,
+              on: !DEFAULT_PROBLEM_CRITERIA.retry.on
+            }
+          }
+        }
+      }
+    });
+    changeSelect(root, '기간', '7d');
+    await settle();
+    transport.mockImplementationOnce(() => new Promise(() => {}));
+
+    changeSelect(root, '기간', '30d');
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+  });
+
+  test('evicts the oldest of nine successful conditions', async () => {
+    const { root, view, transport } = mountComparison();
+    await view.refresh();
+    changeSelect(root, '기간', 'custom');
+    await settle();
+    for (let day = 1; day <= 7; day += 1) {
+      changeDate(root, '시작일', '2026-12-0' + day);
+      await settle();
+    }
+    transport.mockImplementationOnce(() => new Promise(() => {}));
+
+    changeSelect(root, '기간', '30d');
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+  });
+
+  test('invalidates retained tables when the visible workspace set changes', async () => {
+    const { root, view, transport } = mountComparison();
+    view.setWorkspaceScope(['/repo']);
+    await view.refresh();
+    transport.mockImplementationOnce(() => new Promise(() => {}));
+
+    view.setWorkspaceScope(['/repo', '/other']);
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+  });
+
+  test('clears a retained table when its refresh returns no tasks', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    await view.refresh();
+    transport.mockResolvedValueOnce({
+      payload: { ...snapshot, tasks: [], groups: [] }
+    });
+
+    await view.refresh();
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+    expect(root.textContent).toContain('견줄 수 없습니다');
+  });
+
+  test('keeps a destroyed view empty when a request finishes', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    /** @type {(value: any) => void} */
+    let reply = () => {};
+    transport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        })
+    );
+    const refreshing = view.refresh();
+
+    view.destroy();
+    reply({ payload: snapshot });
+    await refreshing;
+
+    expect(root.textContent).toBe('');
+  });
+
+  test('drops an oversized snapshot when leaving its condition', async () => {
+    const { root, view, transport, snapshot } = mountComparison();
+    transport.mockResolvedValueOnce({
+      payload: { ...snapshot, warnings: ['x'.repeat(8 * 1024 * 1024)] }
+    });
+    await view.refresh();
+    expect(root.querySelector('.cmp-grid')).not.toBeNull();
+    changeSelect(root, '기간', '7d');
+    await settle();
+    transport.mockImplementationOnce(() => new Promise(() => {}));
+
+    changeSelect(root, '기간', '30d');
+
+    expect(root.querySelector('.cmp-grid')).toBeNull();
+  });
+});
 
 describe('compare group cards', () => {
   test('shows the observed versions and moves each expanded task into its effort row', async () => {
@@ -272,7 +473,7 @@ describe('compare group cards', () => {
     expect(root.querySelector('.cmp-filter__date')).toBeNull();
   });
 
-  test('keeps the previous table and skips a reversed custom request', async () => {
+  test('hides the previous table and skips a reversed custom request', async () => {
     const { root, view, transport } = mountComparison();
     await view.refresh();
     changeSelect(root, '기간', 'custom');
@@ -288,7 +489,7 @@ describe('compare group cards', () => {
     expect(root.querySelector('.cmp-filter__error')?.textContent).toContain(
       '시작일이 종료일보다 늦습니다'
     );
-    expect(root.querySelector('.cmp-card')).not.toBeNull();
+    expect(root.querySelector('.cmp-card')).toBeNull();
   });
 
   test('sends valid custom dates as epoch boundaries', async () => {
