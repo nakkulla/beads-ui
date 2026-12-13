@@ -57934,20 +57934,24 @@ describe('scheduler quick_fix deploy condition wait (dotfiles-rnyd9)', () => {
     });
     env.worktree.exists.mockReturnValue(false);
 
-    await env.scheduler.reconcile(WS);
+    env.scheduler.observeQuickfixDeployWaits(WS);
     await settleRecheck();
 
     expect(env.settle).toHaveBeenCalledTimes(1);
     expect(env.settle).toHaveBeenCalledWith({
       attempt_id: 'quickfix-wait',
       bead_id: 'S1',
-      target_base: 'main'
+      target_base: 'main',
+      observe_current: expect.any(Function)
     });
   });
 
-  test('leaves a pending recheck alone while its deploy still runs', async () => {
+  test('observes a pending recheck while its deploy still runs', async () => {
     const clock = { now: 52_000 };
-    const env = waitEnv({ now: () => clock.now });
+    const env = waitEnv({
+      now: () => clock.now,
+      settle: vi.fn(async () => ({ ok: true, pending: true }))
+    });
     seedConditionWait(env.store, 'head', 50_000);
     env.store.ensureRepoOperation(WS, {
       operation_id: 'running-next',
@@ -57973,10 +57977,73 @@ describe('scheduler quick_fix deploy condition wait (dotfiles-rnyd9)', () => {
       }
     });
 
-    await env.scheduler.reconcile(WS);
+    env.scheduler.observeQuickfixDeployWaits(WS);
     await settleRecheck();
 
-    expect(env.settle).not.toHaveBeenCalled();
+    expect(env.settle).toHaveBeenCalledExactlyOnceWith({
+      attempt_id: 'quickfix-wait',
+      bead_id: 'S1',
+      target_base: 'main',
+      observe_current: expect.any(Function)
+    });
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+  });
+
+  test('observes another persisted deployment while the first settlement waits on cleanup', async () => {
+    let end_first_job = () => {};
+    const first_job = new Promise((resolve) => {
+      end_first_job = () => resolve(null);
+    });
+    const settle = vi.fn(async (/** @type {{attempt_id: string}} */ input) => {
+      if (input.attempt_id === 'first') {
+        await first_job;
+      }
+      return { ok: true, pending: /** @type {const} */ (true) };
+    });
+    const env = setup({
+      config: { S1: {}, S2: {} },
+      slots: 1,
+      quickfixLanding: { settle }
+    });
+    for (const [attempt_id, bead_id] of [
+      ['first', 'S1'],
+      ['second', 'S2']
+    ]) {
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id,
+          status: 'waiting',
+          cause: 'landing_deploy_wait',
+          repo: '/repo',
+          target_base: 'main',
+          quickfix_lane: true,
+          quickfix_landing: {
+            cursor: 'repo_operations',
+            head_sha: HEAD_SHA,
+            reason: null
+          }
+        }
+      });
+    }
+
+    env.scheduler.observeQuickfixDeployWaits(WS);
+    env.scheduler.observeQuickfixDeployWaits(WS);
+    const duplicate = await env.scheduler.resume(WS, 'first', {
+      job_retry_authorized: true
+    });
+    end_first_job();
+    await settleRecheck();
+
+    expect(duplicate).toMatchObject({
+      ok: false,
+      reason: 'landing_deploy_wait'
+    });
+    expect(settle.mock.calls.map(([input]) => input.attempt_id)).toEqual([
+      'first',
+      'second'
+    ]);
   });
 
   test('waits without a settlement before the recheck time', async () => {

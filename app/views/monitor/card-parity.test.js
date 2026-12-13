@@ -2647,6 +2647,73 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
   });
 });
 
+test.each([
+  ['queued', '배포 대기', null],
+  ['running', '배포 중', NOW - HOUR],
+  ['running', '배포 중', null],
+  ['succeeded', '착지 정리 중', null]
+])(
+  'renders a direct landing deploy in both tabs (%s, %s, %s)',
+  async (state, label, started_at) => {
+    const bead_id = 'DW-1';
+    const attempt_id = 'att-dw1';
+    const head_sha = 'c'.repeat(40);
+    extra_rows = [row(bead_id, { status: 'resolved' })];
+    const raw = rawQueue();
+    const { worker, monitor } = await drawBothTabs(
+      undefined,
+      {
+        queue: [...raw.queue, { bead_id, added_at: NOW - 2 * HOUR }],
+        attempts: {
+          ...raw.attempts,
+          [attempt_id]: makeAttempt({
+            attempt_id,
+            bead_id,
+            status: 'waiting',
+            cause: 'landing_deploy_wait',
+            quickfix_lane: true,
+            started_at: NOW - 2 * HOUR,
+            finished_at: NOW - HOUR,
+            quickfix_landing: {
+              cursor:
+                state === 'succeeded' ? 'post_merge_jobs' : 'repo_operations',
+              head_sha,
+              reason: null,
+              deploy_wait: {
+                state: /** @type {'queued'|'running'|'succeeded'} */ (state),
+                started_at,
+                repo: WS,
+                target_base: 'main',
+                bead_id,
+                attempt_id,
+                merged_sha: head_sha,
+                operation_id: 'deploy-wait'
+              }
+            }
+          })
+        }
+      },
+      undefined,
+      [bead_id]
+    );
+
+    for (const view of [worker, monitor]) {
+      expect(view.querySelectorAll(`[data-bead-id="${bead_id}"]`)).toHaveLength(
+        1
+      );
+      const card = cardsByBead(view).get(bead_id);
+      expect(card?.textContent).toContain(label);
+      expect(card?.textContent).not.toMatch(/실패|정리 재시도|선행 대기/);
+      expect(
+        card?.querySelector('.rtile__resolve, .rtile__handoff, .rtile__resume')
+      ).toBeNull();
+      expect(
+        card?.querySelector('.rtile__elapsed')?.getAttribute('data-ts') ?? null
+      ).toBe(started_at === null ? null : String(started_at));
+    }
+  }
+);
+
 describe('deploy condition wait card parity between the Worker and Monitor tabs (dotfiles-rnyd9)', () => {
   /**
    * CW-1's quick_fix landing stopped at its deploy step on a `[deploy]` exit

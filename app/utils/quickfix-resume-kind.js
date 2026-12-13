@@ -24,6 +24,37 @@
  */
 
 /**
+ * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean }|null|undefined} attempt
+ */
+export function isQuickfixDeployWait(attempt) {
+  return (
+    attempt?.quickfix_lane === true &&
+    attempt.status === 'waiting' &&
+    attempt.cause === 'landing_deploy_wait'
+  );
+}
+
+/**
+ * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean, quickfix_landing?: { deploy_wait?: { state: string, started_at: number|null } }|null }|null|undefined} attempt
+ */
+export function quickfixDeployProgress(attempt) {
+  if (!isQuickfixDeployWait(attempt)) {
+    return null;
+  }
+  const wait = attempt?.quickfix_landing?.deploy_wait;
+  if (wait?.state === 'running') {
+    return {
+      label: '배포 중',
+      started_at: Number.isFinite(wait.started_at) ? wait.started_at : null
+    };
+  }
+  return {
+    label: wait?.state === 'succeeded' ? '착지 정리 중' : '배포 대기',
+    started_at: null
+  };
+}
+
+/**
  * Reasons whose remedy is the session, written verbatim by
  * `server/worker/quickfix-landing.js`. `not_resolved` is retired (UI-5ym8 §5)
  * and appears only in historic records, but it is session-natured, so reading

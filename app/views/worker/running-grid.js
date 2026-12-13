@@ -143,6 +143,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {boolean} [waiting] - 선행 미충족으로 착수를 거부하고 정상 종료한
  * attempt (선행 대기 계층 §5.2). 실패도 파킹도 아니므로 `재시도`가 없다 — 선행이
  * 닫히면 보통 후보로 저절로 돌아온다.
+ * @property {{ label: string, started_at: number|null }} [deploy_wait] - Landing badge and verified execution clock.
  * @property {boolean} [provider_hold] - 공급자 회복을 기다리는 paused leaf.
  * 사용자 일시정지와 달리 슬롯 1 판정 뱃지와 슬롯 6 복구 액션을 얻는다.
  * @property {import('../../protocol.js').ExternalWaitObservation} [external_wait] - Consumer wait record.
@@ -2007,34 +2008,38 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     ? waitStatusBadge({ held_kind: 'retry_wait', label: '자동 재개 대기', now })
     : failure_tile
       ? ''
-      : external.badge ||
-        waitStatusBadge({
-          held_kind: parked
-            ? 'parked'
-            : retry_wait
-              ? 'retry_wait'
-              : waiting
-                ? 'waiting'
-                : provider_hold
-                  ? 'provider_hold'
-                  : null,
-          held: wait,
-          hold,
-          wait_reasons,
-          interactive_sessions: tile.interactive_sessions,
-          now,
-          // 재시도 대기 라벨은 회차와 예약 시각까지 말한다 (§5.2 "기존 문구").
-          ...(retry_wait
-            ? { label: retryWaitBadgeText(tile.retry).replace('↻ ', '') }
-            : {}),
-          ...(refusal_badge
-            ? {
-                text: refusal_badge.text,
-                verdict: refusal_badge.verdict,
-                release: refusal_badge.release
-              }
-            : {})
-        });
+      : tile.deploy_wait
+        ? html`<span class="worker-mini__badge"
+            >${tile.deploy_wait.label}</span
+          >`
+        : external.badge ||
+          waitStatusBadge({
+            held_kind: parked
+              ? 'parked'
+              : retry_wait
+                ? 'retry_wait'
+                : waiting
+                  ? 'waiting'
+                  : provider_hold
+                    ? 'provider_hold'
+                    : null,
+            held: wait,
+            hold,
+            wait_reasons,
+            interactive_sessions: tile.interactive_sessions,
+            now,
+            // 재시도 대기 라벨은 회차와 예약 시각까지 말한다 (§5.2 "기존 문구").
+            ...(retry_wait
+              ? { label: retryWaitBadgeText(tile.retry).replace('↻ ', '') }
+              : {}),
+            ...(refusal_badge
+              ? {
+                  text: refusal_badge.text,
+                  verdict: refusal_badge.verdict,
+                  release: refusal_badge.release
+                }
+              : {})
+          });
   // 재시도 중인 거절은 슬롯 7에 다음 시도 시각을 둔다 (D5). 시각 줄은 카드당
   // 하나이고, 이 배지가 카드를 대표하므로 다른 사유의 시각보다 앞선다.
   const refusal_times =
@@ -2259,9 +2264,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           ? html`${typeof tile.started_at === 'number' && !external_wait
               ? elapsed_el
               : ''}${sessionOpenButton(session_current)}`
-          : clock_live || elapsed
-            ? elapsed_el
-            : ''}
+          : typeof tile.deploy_wait?.started_at === 'number'
+            ? timeSpan(tile.deploy_wait.started_at, 'clock', now, {
+                cls: 'rtile__elapsed'
+              })
+            : clock_live || elapsed
+              ? elapsed_el
+              : ''}
         ${session || held
           ? ''
           : session_lane_running
@@ -2467,6 +2476,9 @@ function runningStatusLabel(item) {
     case 'retry_wait':
       return '재시도 대기';
     case 'waiting':
+      if (item.deploy_wait) {
+        return item.deploy_wait.label;
+      }
       if (item.wait?.recovery) {
         return item.wait.recovery.label || '';
       }

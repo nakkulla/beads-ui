@@ -471,7 +471,14 @@ export function createRepoOperationCoordinator(deps) {
       if (operation_id === except_operation_id) continue;
       if (
         operation.repo_id === deps.repo &&
-        (operation.state === 'running' || operation.state === 'retry_pending')
+        (operation.state === 'running' ||
+          operation.state === 'retry_pending' ||
+          (operation.state === 'queued' &&
+            runner.readLaunchMarker(
+              deps.workspace,
+              operation_id,
+              operation.attempt_id
+            )))
       ) {
         return operation_id;
       }
@@ -2710,7 +2717,15 @@ export function createRepoOperationCoordinator(deps) {
       typeof operations[operation_id].retry_of === 'string';
     // Durable per-repo serialization: while another operation runs, the queued
     // record waits for a later reconcile instead of racing the worktree.
-    if (runningOperationFor(operations, operation_id)) {
+    if (
+      subject.enqueue_only === true ||
+      runningOperationFor(operations, operation_id) ||
+      runner.readLaunchMarker(
+        workspace,
+        operation_id,
+        operations[operation_id].attempt_id
+      )
+    ) {
       return {
         ok: true,
         operation_id,
@@ -3920,8 +3935,9 @@ export function createRepoOperationCoordinator(deps) {
 
   /**
    * @param {{ target_base: string, bead_id: string, merged_sha: string }} subject
+   * @param {boolean} [automatic_only]
    */
-  async function findExactDeployOperation(subject) {
+  function findDeployForSubject(subject, automatic_only = false) {
     if (
       typeof subject.target_base !== 'string' ||
       typeof subject.bead_id !== 'string' ||
@@ -3931,13 +3947,13 @@ export function createRepoOperationCoordinator(deps) {
       return null;
     }
     const merged_sha = subject.merged_sha.toLowerCase();
-    const candidates = Object.entries(
-      deps.store.snapshot(deps.workspace).repo_operations
-    )
+    const operations = deps.store.snapshot(deps.workspace).repo_operations;
+    const candidates = Object.entries(operations)
       .filter(
         ([, operation]) =>
           operation.repo_id === deps.repo &&
           operation.kind === 'deploy' &&
+          (!automatic_only || operation.source !== 'manual') &&
           operation.target_base === subject.target_base &&
           operation.subjects.some(
             (entry) =>
@@ -3954,11 +3970,23 @@ export function createRepoOperationCoordinator(deps) {
     if (candidates.length === 0) {
       return null;
     }
+    const request_id = lookupStartOf(candidates);
+    return automatic_only ? request_id : retryTipOf(operations, request_id);
+  }
+
+  /**
+   * @param {{ target_base: string, bead_id: string, merged_sha: string }} subject
+   */
+  async function findExactDeployOperation(subject) {
+    const operation_id = findDeployForSubject(subject);
+    if (operation_id === null) {
+      return null;
+    }
     // The chain's tip, never a failure a person's retry already replaced
     // (UI-btsr §3.3): a boot resume must wait on the run in flight.
-    const operations = deps.store.snapshot(deps.workspace).repo_operations;
-    const operation_id = retryTipOf(operations, lookupStartOf(candidates));
-    const operation = operations[operation_id];
+    const operation = deps.store.snapshot(deps.workspace).repo_operations[
+      operation_id
+    ];
     const resolved = await resolveRepoOps({
       repo: deps.repo,
       sha: operation.effective_base_sha,
@@ -4055,22 +4083,65 @@ export function createRepoOperationCoordinator(deps) {
   /**
    * @param {string} requested_id - Resolved to its retry chain's tip
    * (UI-btsr §3.3); the evidence names the record it actually read.
-   * @param {{ target_base: string, merged_sha: string }} subject
+   * @param {{ target_base: string, merged_sha: string, bead_id?: string }} subject
    */
   async function deploymentEvidence(requested_id, subject) {
-    const operation_id = currentTipOf(requested_id);
-    const operation = observe(operation_id);
-    if (!operation) {
+    const operations = deps.store.snapshot(deps.workspace).repo_operations;
+    const operation_id = retryTipOf(operations, requested_id);
+    const operation = operations[operation_id];
+    const request = operations[requested_id];
+    if (!operation || (subject.bead_id !== undefined && !request)) {
       return { state: 'failed', code: 'repo_operation_missing' };
+    }
+    if (subject.bead_id !== undefined) {
+      for (const record of new Set([request, operation])) {
+        if (
+          record.repo_id !== deps.repo ||
+          record.kind !== 'deploy' ||
+          record.source === 'manual' ||
+          record.target_base !== subject.target_base ||
+          (record === request &&
+            !record.subjects.some(
+              (entry) =>
+                entry.bead_id === subject.bead_id &&
+                entry.merged_sha === subject.merged_sha.toLowerCase()
+            ))
+        ) {
+          return {
+            state: 'failed',
+            code: 'repo_operation_subject_not_contained'
+          };
+        }
+        if (
+          record.target_sha !== null &&
+          record.target_sha !== subject.merged_sha.toLowerCase()
+        ) {
+          const ancestry = await ancestryStatus(
+            subject.merged_sha,
+            record.target_sha
+          );
+          if (ancestry === 'unknown') {
+            throw new Error('repo_operation_ancestry_unobservable');
+          }
+          if (ancestry === 'not_ancestor') {
+            return {
+              state: 'failed',
+              code: 'repo_operation_subject_not_contained'
+            };
+          }
+        } else if (record.target_sha === null && record.state === 'succeeded') {
+          return {
+            state: 'failed',
+            code: 'repo_operation_subject_not_contained'
+          };
+        }
+      }
     }
     if (operation.state === 'succeeded') {
       return { state: 'succeeded', operation_id };
     }
     const failure = operation.failure;
-    const operations = Object.entries(
-      deps.store.snapshot(deps.workspace).repo_operations
-    );
-    for (const [candidate_id, candidate] of operations) {
+    for (const [candidate_id, candidate] of Object.entries(operations)) {
       if (
         candidate.kind !== 'deploy' ||
         candidate.repo_id !== deps.repo ||
@@ -4096,6 +4167,9 @@ export function createRepoOperationCoordinator(deps) {
           covered_operation_id: operation_id
         };
       }
+      if (subject.bead_id !== undefined && covered.code !== 1) {
+        throw new Error('repo_operation_ancestry_unobservable');
+      }
     }
     return operation.state === 'failed'
       ? {
@@ -4112,7 +4186,41 @@ export function createRepoOperationCoordinator(deps) {
             ? { log_path: operation.log_path }
             : {})
         }
-      : { state: operation.state, operation_id };
+      : {
+          state: operation.state,
+          operation_id,
+          ...(subject.bead_id === undefined
+            ? {}
+            : deployExecutionOf(operation_id, operation))
+        };
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  function deployExecutionOf(operation_id, operation) {
+    if (operation.state !== 'queued' && operation.state !== 'running') {
+      return { started_at: null };
+    }
+    const marker = runner.readLaunchMarker(
+      deps.workspace,
+      operation_id,
+      operation.attempt_id
+    );
+    const started_at =
+      marker &&
+      marker.target_sha === operation.target_sha &&
+      marker.target_sha !== null &&
+      Number.isFinite(marker.started_at) &&
+      (operation.state === 'queued' ||
+        operation.process_identity?.pid === marker.pid)
+        ? marker.started_at
+        : null;
+    return {
+      state: started_at === null ? operation.state : 'running',
+      started_at
+    };
   }
 
   /**
@@ -4286,12 +4394,6 @@ export function createRepoOperationCoordinator(deps) {
         continue;
       }
       if (operation.state !== 'queued') continue;
-      if (operation.retry?.consumed_key) {
-        await settleConsumedRetry(workspace, {
-          operation_id
-        });
-        continue;
-      }
       // A queued record with a launch handshake belongs to a process spawned
       // by a Worker that died before its queue write: adopt, never respawn.
       const launch = runner.readLaunchMarker(
@@ -4299,6 +4401,19 @@ export function createRepoOperationCoordinator(deps) {
         operation_id,
         operation.attempt_id
       );
+      const consumed_retry = operation.retry?.consumed_key;
+      if (
+        consumed_retry &&
+        (operation.kind !== 'deploy' ||
+          !launch ||
+          !Number.isFinite(operation.retry?.first_failed_at) ||
+          launch.started_at < Number(operation.retry?.first_failed_at) ||
+          launch.target_sha === null ||
+          launch.target_sha !== operation.target_sha)
+      ) {
+        await settleConsumedRetry(workspace, { operation_id });
+        continue;
+      }
       if (launch) {
         const marker = runner.readMarker(
           workspace,
@@ -4353,16 +4468,21 @@ export function createRepoOperationCoordinator(deps) {
             attempt_id: operation.attempt_id,
             process_identity: launch,
             log_path: operation.log_path || launch.log_path || '',
+            started_at: launch.started_at,
             ...(operation.target_sha || !launch.target_sha
               ? {}
               : { target_sha: launch.target_sha })
           });
         } else if (probe.state === 'gone' || probe.state === 'recycled') {
-          await settleFailure(workspace, operation, operation_id, {
-            code: 'interrupted',
-            detail: 'launch_lost',
-            interrupted: true
-          });
+          if (consumed_retry) {
+            await settleConsumedRetry(workspace, { operation_id });
+          } else {
+            await settleFailure(workspace, operation, operation_id, {
+              code: 'interrupted',
+              detail: 'launch_lost',
+              interrupted: true
+            });
+          }
         }
         continue;
       }
@@ -4439,6 +4559,7 @@ export function createRepoOperationCoordinator(deps) {
     waitForTerminal,
     hasConfig,
     findExactDeployOperation,
+    findDeployForSubject,
     findCleanupVerifyOperation,
     deploymentEvidence,
     waitForDeployTerminal,

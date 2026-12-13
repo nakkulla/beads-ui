@@ -2301,6 +2301,47 @@ describe('RepoOperation coordinator', () => {
     });
   });
 
+  test('proves a coalesced subject from its own request when the retry names only the other subject', async () => {
+    const { store, coordinator } = coordinatorFor({
+      gitRun: gitWithAncestry({ [`${HEAD}->${TARGET}`]: true })
+    });
+    const subject = { bead_id: 'UI-1', merged_sha: HEAD };
+    const other = { bead_id: 'UI-2', merged_sha: TARGET };
+    for (const operation_id of ['request', 'successor']) {
+      const retry = operation_id === 'successor';
+      store.ensureRepoOperation(root, {
+        operation_id,
+        kind: 'deploy',
+        repo_id: root,
+        target_base: 'main',
+        target_sha: TARGET,
+        effective_base_sha: TARGET,
+        script_mode: '100755',
+        script_blob_sha: 'd'.repeat(40),
+        subjects: retry ? [other] : [subject, other],
+        ...(retry ? { retry_of: 'request' } : {})
+      });
+      const operation = store.snapshot(root).repo_operations[operation_id];
+      store.settleRepoOperation(root, {
+        operation_id,
+        attempt_id: operation.attempt_id,
+        exit_code: retry ? 0 : 1,
+        signal: null
+      });
+    }
+
+    const binding = { ...subject, target_base: 'main' };
+    const operation_id = coordinator.findDeployForSubject(binding, true);
+
+    expect(operation_id).toBe('request');
+    expect(
+      await coordinator.deploymentEvidence(operation_id ?? '', binding)
+    ).toMatchObject({
+      state: 'succeeded',
+      operation_id: 'successor'
+    });
+  });
+
   test('supersedes an ancestor failed deploy when a descendant succeeds', async () => {
     const runner = {
       start: () => ({ ok: false, code: 'unused' }),
@@ -2773,6 +2814,98 @@ describe('RepoOperation coordinator', () => {
       { bead_id: 'UI-2', merged_sha: FINAL }
     ]);
   });
+
+  test.each([/** @type {const} */ ('verify'), /** @type {const} */ ('deploy')])(
+    'reserves the complete deploy execution window behind a long %s',
+    async (kind) => {
+      let clock = 1000;
+      let first_finished = false;
+      let deploy_finished = false;
+      const start = vi.fn(() => ({
+        ok: true,
+        process_identity: { pid: 2, pgid: 2, started_at: clock },
+        log_path: path.join(root, 'deploy.log')
+      }));
+      const { store, coordinator } = coordinatorFor({
+        now: () => clock,
+        storeNow: () => clock,
+        deployLock: async () => ({ ok: true, release: () => {} }),
+        verifyCheckout: {
+          verify: async () => ({ ok: true }),
+          cleanup: async () => {}
+        },
+        runner: {
+          start,
+          readLaunchMarker: () => null,
+          readMarker: (
+            /** @type {string} */ _workspace,
+            /** @type {string} */ operation_id
+          ) =>
+            (operation_id === 'first' ? first_finished : deploy_finished)
+              ? {
+                  attempt_id:
+                    store.snapshot(root).repo_operations[operation_id]
+                      .attempt_id,
+                  exit_code: 0,
+                  signal: null,
+                  started_at:
+                    operation_id === 'first' ? 1000 : 21 * 60_000 + 1000,
+                  finished_at: clock
+                }
+              : null,
+          processController: { probe: () => ({ state: 'owned' }) }
+        }
+      });
+      store.ensureRepoOperation(root, {
+        operation_id: 'first',
+        kind,
+        repo_id: root,
+        target_base: 'other',
+        target_sha: APPROVED,
+        effective_base_sha: APPROVED,
+        script_mode: '100755',
+        script_blob_sha: 'd'.repeat(40),
+        subjects: [{ bead_id: 'UI-first', merged_sha: APPROVED }]
+      });
+      const first = store.snapshot(root).repo_operations.first;
+      store.startRepoOperation(root, {
+        operation_id: 'first',
+        attempt_id: first.attempt_id,
+        log_path: path.join(root, 'first.log'),
+        process_identity: { pid: 1, pgid: 1, started_at: clock }
+      });
+      const subject = {
+        target_base: 'main',
+        bead_id: 'UI-second',
+        merged_sha: TARGET
+      };
+      const admitted = await coordinator.ensureDeploy({
+        target_base: 'main',
+        target_sha: TARGET,
+        subjects: [subject],
+        enqueue_only: true
+      });
+      clock += 21 * 60_000;
+
+      await coordinator.reconcile(root);
+      expect(start).not.toHaveBeenCalled();
+      expect(
+        await coordinator.deploymentEvidence(admitted.operation_id, subject)
+      ).toMatchObject({ state: 'queued', started_at: null });
+      first_finished = true;
+      await coordinator.reconcile(root);
+      clock += 6 * 60_000;
+      deploy_finished = true;
+      await coordinator.reconcile(root);
+
+      expect(start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ timeout_ms: 600_000 })
+      );
+      expect(
+        await coordinator.deploymentEvidence(admitted.operation_id, subject)
+      ).toMatchObject({ state: 'succeeded' });
+    }
+  );
 
   test('adopts a running deploy for the same synced target without another bind or spawn', async () => {
     const bindTarget = vi.fn(async () => ({ ok: true, target_sha: TARGET }));
@@ -3581,13 +3714,20 @@ describe('RepoOperation coordinator', () => {
     /** @type {object[]} */
     const start_calls = [];
     const { store, coordinator } = coordinatorFor({
+      now: () => 50_000,
       runner: {
         start: (/** @type {object} */ input) => {
           start_calls.push(input);
           return { ok: false, code: 'unused' };
         },
         readMarker: () => null,
-        readLaunchMarker: () => ({ pid: 42, pgid: 42, started_at: 1 }),
+        readLaunchMarker: () => ({
+          pid: 42,
+          pgid: 42,
+          started_at: 1,
+          target_sha: TARGET,
+          log_path: path.join(root, 'deploy.log')
+        }),
         processController: { probe: () => ({ state: 'owned' }) }
       }
     });
@@ -3598,6 +3738,7 @@ describe('RepoOperation coordinator', () => {
       subjects: [{ bead_id: 'UI-x', merged_sha: TARGET }],
       effective_base_sha: TARGET,
       target_base: 'main',
+      target_sha: TARGET,
       script_mode: '100755',
       script_blob_sha: 'd'.repeat(40)
     });
@@ -3607,8 +3748,16 @@ describe('RepoOperation coordinator', () => {
     const adopted = store.snapshot(root).repo_operations['op-1'];
     expect(adopted).toMatchObject({
       state: 'running',
+      started_at: 1,
       process_identity: { pid: 42, pgid: 42 }
     });
+    expect(
+      await coordinator.deploymentEvidence('op-1', {
+        target_base: 'main',
+        merged_sha: TARGET,
+        bead_id: 'UI-x'
+      })
+    ).toMatchObject({ state: 'running', started_at: 1 });
     expect(start_calls).toHaveLength(0);
   });
 
@@ -3985,58 +4134,81 @@ describe('RepoOperation coordinator', () => {
     });
   });
 
-  test('settles the first failure after restart between consumption and spawn', async () => {
-    const runner = {
-      start: vi.fn(),
-      readMarker: () => null,
-      readLaunchMarker: () => null,
-      processController: { probe: () => ({ state: 'gone' }) }
-    };
-    const { store, coordinator } = coordinatorFor({ runner });
-    store.ensureRepoOperation(root, {
-      operation_id: 'op-1',
-      repo_id: root,
-      kind: 'deploy',
-      subjects: [{ bead_id: 'UI-x', merged_sha: TARGET }],
-      effective_base_sha: TARGET,
-      target_base: 'main',
-      script_mode: '100755',
-      script_blob_sha: 'd'.repeat(40)
-    });
-    const attempt_id = store.snapshot(root).repo_operations['op-1'].attempt_id;
-    store.startRepoOperation(root, {
-      operation_id: 'op-1',
-      attempt_id,
-      process_identity: { pid: 1, pgid: 1, started_at: 1 },
-      log_path: path.join(root, 'operation.log'),
-      target_sha: TARGET
-    });
-    store.deferRepoOperationRetry(root, {
-      operation_id: 'op-1',
-      attempt_id,
-      exit_code: 2,
-      signal: null,
-      failure: {
-        code: 'script_failed',
-        fingerprint: 'f'.repeat(64),
-        detail: '',
-        interrupted: false
-      }
-    });
-    store.consumeRepoOperationRetry(root, {
-      operation_id: 'op-1',
-      attempt_id,
-      consumed_key: [attempt_id, TARGET, `${'d'.repeat(40)}:100755`]
-    });
+  test.each([false, true])(
+    'restores a consumed retry without granting another execution (launch recorded: %s)',
+    async (launched) => {
+      const runner = {
+        start: vi.fn(),
+        readMarker: () => null,
+        readLaunchMarker: () =>
+          launched
+            ? {
+                pid: 2,
+                pgid: 2,
+                started_at: 10_001,
+                target_sha: TARGET,
+                log_path: path.join(root, 'operation.log')
+              }
+            : null,
+        processController: {
+          probe: () => ({ state: launched ? 'owned' : 'gone' })
+        }
+      };
+      const { store } = coordinatorFor({ runner, storeNow: () => 10_000 });
+      store.ensureRepoOperation(root, {
+        operation_id: 'op-1',
+        repo_id: root,
+        kind: 'deploy',
+        subjects: [{ bead_id: 'UI-x', merged_sha: TARGET }],
+        effective_base_sha: TARGET,
+        target_base: 'main',
+        script_mode: '100755',
+        script_blob_sha: 'd'.repeat(40)
+      });
+      const attempt_id =
+        store.snapshot(root).repo_operations['op-1'].attempt_id;
+      store.startRepoOperation(root, {
+        operation_id: 'op-1',
+        attempt_id,
+        process_identity: { pid: 1, pgid: 1, started_at: 1 },
+        log_path: path.join(root, 'operation.log'),
+        target_sha: TARGET
+      });
+      store.deferRepoOperationRetry(root, {
+        operation_id: 'op-1',
+        attempt_id,
+        exit_code: 2,
+        signal: null,
+        failure: {
+          code: 'script_failed',
+          fingerprint: 'f'.repeat(64),
+          detail: '',
+          interrupted: false
+        }
+      });
+      store.consumeRepoOperationRetry(root, {
+        operation_id: 'op-1',
+        attempt_id,
+        consumed_key: [attempt_id, TARGET, `${'d'.repeat(40)}:100755`]
+      });
 
-    await coordinator.reconcile(root);
+      const restored = coordinatorFor({ runner, storeNow: () => 50_000 });
+      await restored.coordinator.reconcile(root);
+      await restored.coordinator.reconcile(root);
 
-    expect(store.snapshot(root).repo_operations['op-1']).toMatchObject({
-      state: 'failed',
-      failure: { code: 'script_failed' }
-    });
-    expect(runner.start).not.toHaveBeenCalled();
-  });
+      expect(
+        restored.store.snapshot(root).repo_operations['op-1']
+      ).toMatchObject({
+        ...(launched
+          ? { state: 'running', started_at: 10_001 }
+          : { state: 'failed', failure: { code: 'script_failed' } }),
+        retry: {
+          consumed_key: [attempt_id, TARGET, `${'d'.repeat(40)}:100755`]
+        }
+      });
+      expect(runner.start).not.toHaveBeenCalled();
+    }
+  );
 
   test('settles after restart between retry spawn and its terminal marker', async () => {
     const runner = {

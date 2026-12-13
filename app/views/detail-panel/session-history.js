@@ -4,6 +4,7 @@ import {
   formatAttemptTuple,
   formatContinuationLineage
 } from '../../utils/attempt-display.js';
+import { quickfixDeployProgress } from '../../utils/quickfix-resume-kind.js';
 import { sessionRefKey, sessionRefLabel } from '../../utils/session-ref.js';
 import {
   PRICE_BASIS_LABELS,
@@ -940,6 +941,8 @@ function usageDetail(usage, provider) {
  * @property {string} attempt_id
  * @property {string} [bead_id]
  * @property {string} [status] - running/done/failed/orphaned.
+ * @property {boolean} [quickfix_lane]
+ * @property {{ deploy_wait?: { state: string, started_at: number|null } }|null} [quickfix_landing]
  * @property {number|null} [started_at]
  * @property {string|null} [runner]
  * @property {string|null} [model]
@@ -1280,6 +1283,7 @@ export function sessionHistoryTemplate(
             catalog
           )
         );
+        const deploy_wait = quickfixDeployProgress(a);
         return html`<div class="detail-session-row">
           <button
             type="button"
@@ -1300,6 +1304,11 @@ export function sessionHistoryTemplate(
                 >`
               : ''}
             <span class="detail-session__meta">${formatAttemptTuple(a)}</span>
+            ${deploy_wait
+              ? html`<span class="detail-session__role"
+                  >${deploy_wait.label}</span
+                >`
+              : ''}
             ${total_badges.length > 0
               ? html`<span class="detail-session__role">부모·자식 합계</span>`
               : ''}

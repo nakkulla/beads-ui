@@ -798,6 +798,17 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   Successful dispositions emit `stale_work_auto` timeline events with summary
   `잔재 자동 처분 · <resume|continue|backup_fresh> · <cause>`; `detail` contains
   the backup path when applicable. They send no notification.
+- A direct `quick_fix` landing with an admitted deploy may return before landing
+  completes. Its attempt has `status: 'waiting'` and
+  `cause: 'landing_deploy_wait'` and does not occupy an implementation slot.
+  `quickfix_landing.deploy_wait` binds `repo`, `bead_id`, `attempt_id`,
+  `target_base`, `merged_sha` and the requested `operation_id`. Its `state` is
+  `queued`, `running`, `retry_pending` or `succeeded`. `started_at` is the
+  verified start time in Unix milliseconds or `null`. The landing `cursor`
+  advances from `repo_operations` to `post_merge_jobs` once deployment is proven
+  and stays durable through cleanup and close.
+  `quickfix_landing.deploy_operation_id` continues to name a terminal failed
+  run. The Worker resumes these waits regardless of auto-advance.
 - An unfinished implementation attempt may settle with `status: 'waiting'` and
   `cause_detail.recovery: { classification, disposition, reason, policy_schema: 1, no_progress?: { count, key } }`.
   Its original `cause`, summary, and other failure evidence remain intact. A

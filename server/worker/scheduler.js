@@ -66,7 +66,10 @@ import {
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
 import { laneMismatchOf, laneOfRoute } from '../../app/utils/quickfix-lane.js';
-import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
+import {
+  isQuickfixDeployWait,
+  resumeKindOf
+} from '../../app/utils/quickfix-resume-kind.js';
 import { createTranscriptReducer } from '../../app/utils/transcript-lines.js';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { runShell } from '../bd.js';
@@ -1154,7 +1157,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: Parameters<ReturnType<typeof import('./verify.js').createVerifier>['verifyPrSubmitted']>[0]) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
- * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: { attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }) => Promise<{ ok: boolean, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
+ * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: import('./quickfix-landing.js').QuickfixLandingInput) => Promise<{ ok: boolean, pending?: true, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
  * Worker-dispatched quick_fix landing settlement (design §6). An attachment
  * without this dep fails the landing attempt closed; it never falls back to PR
  * observation.
@@ -1996,6 +1999,7 @@ export function interactiveTurnState(running, attention) {
  *   rescanWaiting: (workspace: string) => Promise<{ checked: number, returned: number }>,
  *   reconcile: (workspace: string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
+ *   observeQuickfixDeployWaits: (workspace: string) => void,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
  *   conversationHandoff: (workspace: string, input: { bead_id: string, attempt_id: string|null }) => Promise<{ ok: boolean, reason: string|null, pending?: boolean }>,
  *   sweepClosedQueue: (workspace: string, statuses: Record<string, string>) => void,
@@ -8528,6 +8532,9 @@ export function createScheduler(deps) {
   function laneLaunchRefusal(workspace, input, excluded_token = null) {
     const coordinator = serialCoordinator(workspace);
     const q = deps.store.snapshot(workspace);
+    if (observesQuickfixDeploy(latestImplementationAttempt(q, input.bead_id))) {
+      return 'landing_deploy_wait';
+    }
     const launch_values = [...coordinator.launches.entries()]
       .filter(([token]) => token !== excluded_token)
       .map(([, launch]) => launch);
@@ -12026,8 +12033,8 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush }} [options]
-   * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
+   * @param {{ job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} [options]
+   * @returns {Promise<{ ok: true, pending?: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
     workspace,
@@ -12038,56 +12045,59 @@ export function createScheduler(deps) {
     repo_known,
     options = {}
   ) {
-    try {
-      await revertWorkflowMode(
-        bead_id,
-        prior,
-        workflowModeSourcePriorOf(workspace, attempt_id)
-      );
-    } catch (err) {
-      log(
-        'workflow_mode revert failed on quick_fix landing for %s: %o',
-        bead_id,
-        err
-      );
-      // An earlier landing failure's step and incident are not this stop's:
-      // the revert failed before any landing step ran, so the stop gets an
-      // incident of its own — a kept deploy run id must not name it either
-      // (UI-lx9o §4.2).
-      const landing = {
-        ...deps.store.snapshot(workspace).attempts[attempt_id]?.quickfix_landing
-      };
-      delete landing.failed_step;
-      deps.store.updateAttempt(workspace, {
-        attempt_id,
-        patch: {
-          quickfix_landing: {
-            cursor: null,
-            head_sha: null,
-            ...landing,
-            reason: 'workflow_mode_revert_failed',
-            incident: `${attempt_id}:landing:${now()}`
+    if (!options.observe_current) {
+      try {
+        await revertWorkflowMode(
+          bead_id,
+          prior,
+          workflowModeSourcePriorOf(workspace, attempt_id)
+        );
+      } catch (err) {
+        log(
+          'workflow_mode revert failed on quick_fix landing for %s: %o',
+          bead_id,
+          err
+        );
+        // An earlier landing failure's step and incident are not this stop's:
+        // the revert failed before any landing step ran, so the stop gets an
+        // incident of its own — a kept deploy run id must not name it either
+        // (UI-lx9o §4.2).
+        const landing = {
+          ...deps.store.snapshot(workspace).attempts[attempt_id]
+            ?.quickfix_landing
+        };
+        delete landing.failed_step;
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            quickfix_landing: {
+              cursor: null,
+              head_sha: null,
+              ...landing,
+              reason: 'workflow_mode_revert_failed',
+              incident: `${attempt_id}:landing:${now()}`
+            }
           }
-        }
-      });
-      await failAttempt(
-        workspace,
-        attempt_id,
+        });
+        await failAttempt(
+          workspace,
+          attempt_id,
+          bead_id,
+          prior,
+          'workflow_mode_revert_failed',
+          { reason: errorDetail(err) },
+          { quickfix_landing: true }
+        );
+        notifyChanged(workspace);
+        await tick(workspace);
+        return { ok: false, reason: 'workflow_mode_revert_failed' };
+      }
+      await revertExecStamps(
         bead_id,
-        prior,
-        'workflow_mode_revert_failed',
-        { reason: errorDetail(err) },
-        { quickfix_landing: true }
+        execStampedKeysOf(workspace, attempt_id),
+        execRestoreValuesOf(workspace, attempt_id)
       );
-      notifyChanged(workspace);
-      await tick(workspace);
-      return { ok: false, reason: 'workflow_mode_revert_failed' };
     }
-    await revertExecStamps(
-      bead_id,
-      execStampedKeysOf(workspace, attempt_id),
-      execRestoreValuesOf(workspace, attempt_id)
-    );
 
     if (!repo_known) {
       await failAttempt(
@@ -12125,12 +12135,18 @@ export function createScheduler(deps) {
         bead_id,
         target_base,
         ...(options.job_retry === true ? { job_retry: true } : {}),
+        ...(options.observe_current
+          ? { observe_current: options.observe_current }
+          : {}),
         ...(options.confirmed_push
           ? { confirmed_push: options.confirmed_push }
           : {})
       });
     } catch (err) {
       log('quick_fix landing threw for %s: %o', attempt_id, err);
+      if (options.observe_current) {
+        throw err;
+      }
       await failAttempt(
         workspace,
         attempt_id,
@@ -12145,6 +12161,15 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'quickfix_landing_failed:threw' };
     }
 
+    if (result.ok && result.pending === true) {
+      if (!options.observe_current) {
+        await tick(workspace);
+      }
+      return { ok: true, pending: true };
+    }
+    if (!result.ok && options.observe_current?.() === false) {
+      return { ok: true, pending: true };
+    }
     if (result.ok) {
       closeRetryLineage(workspace, bead_id);
       notifyChanged(workspace);
@@ -14038,12 +14063,7 @@ export function createScheduler(deps) {
    * alone grants the successor, from the durable chain. A row past its
    * deadline is rechecked no more; its failure records are left once.
    *
-   * A row the recheck already moved to `repo_operation_pending` — its
-   * successor was recorded, and this server then restarted before the
-   * settlement read the run's end — re-enters the same settlement once no
-   * deploy of its Bead is still in flight, so the run's outcome is adopted
-   * (close, the next wait, or an ordinary failure) without a click.
-   * Registered owners scan their own rows afterwards.
+   * Registered owners scan their own condition waits afterwards.
    *
    * @param {string} workspace
    */
@@ -14058,17 +14078,11 @@ export function createScheduler(deps) {
           record?.status !== 'failed' ||
           record.quickfix_lane !== true ||
           record.quickfix_landing?.cursor !== 'repo_operations' ||
-          (reason !== 'condition_wait' &&
-            reason !== 'repo_operation_pending') ||
+          record.quickfix_landing.deploy_submitting ||
+          reason !== 'condition_wait' ||
           latestImplementationAttempt(q, record.bead_id)?.attempt_id !==
             attempt_id
         ) {
-          continue;
-        }
-        if (reason === 'repo_operation_pending') {
-          if (!deployInFlightFor(q.repo_operations || {}, record.bead_id)) {
-            await resume(workspace, attempt_id);
-          }
           continue;
         }
         const schedule = conditionWaitTipFor(
@@ -14094,6 +14108,89 @@ export function createScheduler(deps) {
         log('condition wait listener failed for %s: %o', workspace, err);
       }
     }
+  }
+
+  /**
+   * Claim each deploy settlement before its first await. Job and cleanup
+   * completion can outlive the observation pass and the next repo operation.
+   *
+   * @param {string} workspace
+   */
+  function observeQuickfixDeployWaits(workspace) {
+    if (!deps.quickfixLanding) {
+      return;
+    }
+    for (const candidate of Object.values(
+      deps.store.snapshot(workspace).attempts
+    )) {
+      if (!observesQuickfixDeploy(candidate)) {
+        continue;
+      }
+      const { attempt_id } = candidate;
+      if (settling.has(attempt_id) || claimed.has(candidate.bead_id)) {
+        continue;
+      }
+      const { bead_id } = candidate;
+      const observe_current = () => {
+        const queue = deps.store.snapshot(workspace);
+        const attempt = queue.attempts[attempt_id];
+        return (
+          !!attempt &&
+          (observesQuickfixDeploy(attempt) ||
+            (attempt.status === 'failed' &&
+              candidate.status === 'failed' &&
+              attempt.cause === candidate.cause)) &&
+          attempt.repo === candidate.repo &&
+          attempt.target_base === candidate.target_base &&
+          attempt.dismissed_at === null &&
+          !isWithdrawnAttempt(attempt) &&
+          latestImplementationAttempt(queue, bead_id)?.attempt_id ===
+            attempt_id &&
+          !discardActive(queue, { bead_id, attempt_id }) &&
+          !deps.store.humanWaitBlocked?.(workspace, bead_id)
+        );
+      };
+      if (!observe_current()) {
+        continue;
+      }
+      settling.add(attempt_id);
+      claimed.add(bead_id);
+      void settleQuickfixLanding(
+        workspace,
+        attempt_id,
+        bead_id,
+        candidate.workflow_mode_prior,
+        candidate.target_base || 'main',
+        typeof candidate.repo === 'string' && candidate.repo.length > 0,
+        { observe_current }
+      )
+        .catch((err) => {
+          log(
+            'quick_fix deploy observation failed for %s: %o',
+            attempt_id,
+            err
+          );
+        })
+        .finally(() => {
+          settling.delete(attempt_id);
+          claimed.delete(bead_id);
+        });
+    }
+  }
+
+  /** @param {Attempt|null|undefined} attempt */
+  function observesQuickfixDeploy(attempt) {
+    const landing = attempt?.quickfix_landing;
+    return (
+      isQuickfixDeployWait(attempt) ||
+      (attempt?.status === 'failed' &&
+        attempt.quickfix_lane === true &&
+        landing?.cursor === 'repo_operations' &&
+        (landing.deploy_submitting === true ||
+          (landing.reason === 'repo_operation_pending' &&
+            (!landing.failed_step ||
+              landing.failed_step === 'repo_operations'))))
+    );
   }
 
   /**
@@ -28796,10 +28893,19 @@ export function createScheduler(deps) {
    * deploy a later success covered (UI-8ufc): it only passes a standing fix
    * wait and carries no job-retry authority, so the settlement adopts that
    * success instead of starting a new deploy run.
-   * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
+   * @returns {Promise<{ ok: boolean, pending?: true, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
    */
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
-    const subject = deps.store.snapshot(workspace).attempts[attempt_id];
+    const initial = deps.store.snapshot(workspace);
+    const subject = initial.attempts[attempt_id];
+    if (
+      subject &&
+      observesQuickfixDeploy(
+        latestImplementationAttempt(initial, subject.bead_id)
+      )
+    ) {
+      return { ok: false, reason: 'landing_deploy_wait' };
+    }
     if (subject && deps.store.humanWaitBlocked?.(workspace, subject.bead_id)) {
       return { ok: false, reason: 'human_wait' };
     }
@@ -28827,6 +28933,12 @@ export function createScheduler(deps) {
     }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts ? q.attempts[attempt_id] : null;
+    if (
+      prior &&
+      observesQuickfixDeploy(latestImplementationAttempt(q, prior.bead_id))
+    ) {
+      return { ok: false, reason: 'landing_deploy_wait' };
+    }
     const agy_review = continuation.agy_review;
     if (
       prior?.cause_detail?.agy_review &&
@@ -29172,7 +29284,11 @@ export function createScheduler(deps) {
           job_retry ? { job_retry: true } : {}
         );
         return result.ok
-          ? { ok: true, attempt_id }
+          ? {
+              ok: true,
+              attempt_id,
+              ...(result.pending ? { pending: result.pending } : {})
+            }
           : { ok: false, reason: result.reason };
       } finally {
         settling.delete(attempt_id);
@@ -35339,7 +35455,11 @@ export function createScheduler(deps) {
     let dispatched = false;
     for (const lineage of dueRetries(state, at)) {
       const bead_id = lineage.bead_id;
-      if (claimed.has(bead_id) || active.has(bead_id)) {
+      if (
+        claimed.has(bead_id) ||
+        active.has(bead_id) ||
+        observesQuickfixDeploy(latestImplementationAttempt(q, bead_id))
+      ) {
         // A bead the user removed mid-attempt may be running outside the
         // lanes. The rung stays unspent — the live attempt's settlement closes
         // or advances the lineage.
@@ -35652,6 +35772,9 @@ export function createScheduler(deps) {
     }
     if (latest.status === 'failed') {
       return 'failed_unhandled';
+    }
+    if (isQuickfixDeployWait(latest)) {
+      return 'landing_deploy_wait';
     }
     if (latest.status === 'parked') {
       return 'parked';
@@ -37947,6 +38070,7 @@ export function createScheduler(deps) {
     rescanWaiting,
     reconcile,
     onConditionRecheck,
+    observeQuickfixDeployWaits,
     reconcileInteractiveSessions,
     conversationHandoff,
     sweepClosedQueue,

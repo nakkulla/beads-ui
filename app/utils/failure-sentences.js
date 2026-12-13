@@ -162,6 +162,9 @@ export const FAILURE_SENTENCES = Object.freeze({
     'repo-ops/config.toml 선언을 읽지 못했거나 형식이 틀립니다.',
   repo_operation_failed: '배포·검증 같은 저장소 작업이 실패했습니다.',
   repo_operation_pending: '머지 후 저장소 작업이 아직 끝나지 않았습니다.',
+  repo_operation_missing: '착지에 연결된 배포 기록을 찾지 못했습니다.',
+  repo_operation_subject_not_contained:
+    '착지에서 확인한 대상과 배포 기록의 대상이 다릅니다.',
   worktree_remove_failed: '작업 워크트리를 지우지 못했습니다.',
   local_branch_delete_failed: '작업 로컬 브랜치를 지우지 못했습니다.',
   bd_close_failed: 'Bead를 닫지 못했습니다.',
