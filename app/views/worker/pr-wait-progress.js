@@ -56,7 +56,10 @@ function isExactOperation(operation, bead_id, merge_sha) {
   ) {
     return false;
   }
-  return operation.subjects.some(
+  return [
+    ...operation.subjects,
+    ...(operation.deployment?.subjects || [])
+  ].some(
     (subject) =>
       subject &&
       typeof subject === 'object' &&
@@ -147,11 +150,15 @@ function operationProgress(operation, force_failure = false) {
     return null;
   }
   const label =
-    step === 'deploy' && operation.condition_wait
-      ? '배포 조건 대기'
-      : state === 'running' && operation.retry?.status === 'consumed'
-        ? `${name} 재시도 중`
-        : `${name} ${suffix}`;
+    operation.deployment?.retry && ACTIVE_OPERATION_STATES.has(state)
+      ? state === 'running'
+        ? '재배포 중'
+        : '재배포 대기'
+      : step === 'deploy' && operation.condition_wait
+        ? '배포 조건 대기'
+        : state === 'running' && operation.retry?.status === 'consumed'
+          ? `${name} 재시도 중`
+          : `${name} ${suffix}`;
   const projected = mergeCardStepView(step, label);
   const active =
     ACTIVE_OPERATION_STATES.has(state) || !!operation.condition_wait;
@@ -194,7 +201,8 @@ function liveOperation(operation, state) {
       ? operation.requested_at
       : null,
     path: typeof operation.log_path === 'string' ? operation.log_path : null,
-    retried: operation.retry?.status === 'consumed'
+    retried: operation.retry?.status === 'consumed',
+    ...operation.deployment?.invocation
   };
 }
 
@@ -407,10 +415,35 @@ export function prWaitProgress(input) {
   /** @type {Record<string, any>[]} */
   const exact_operations = repo_operations_stage ? bound_operations : [];
 
+  const current = bound_operations.find((operation) =>
+    operation.deployment?.subjects.some(
+      (/** @type {any} */ subject) =>
+        subject.bead_id === bead_id && subject.merged_sha === merge_sha
+    )
+  );
+  if (
+    current &&
+    (!cleanup_failed ||
+      cleanup_failed.deploy_operation_id === current.operation_id)
+  ) {
+    return operationProgress(current);
+  }
+  if (cleanup_failed?.deploy_operation_id) {
+    const stopped = bound_operations.find(
+      (operation) =>
+        operation.operation_id === cleanup_failed.deploy_operation_id &&
+        operation.state === 'failed'
+    );
+    return stopped ? operationProgress(stopped) : null;
+  }
+
   const active_operation = exact_operations.find((operation) =>
     ACTIVE_OPERATION_STATES.has(operation.state)
   );
-  if (active_operation) {
+  if (
+    active_operation &&
+    (!cleanup_failed || cleanup_failed.step === 'repo_operations')
+  ) {
     return operationProgress(active_operation);
   }
 

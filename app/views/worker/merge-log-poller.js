@@ -6,7 +6,7 @@ const MAX_REQUESTS = 4;
  * @typedef {{ id: string|null, started_at: number|null, offset: number }} LogAttempt
  * @typedef {{ status: 'running'|'ended', attempt: LogAttempt|null, line: string|null, output_at: number|null, step: {name: string, index: number, total: number}|null, typical_ms: number|null }} MergeLogSummary
  * @typedef {{ summary: MergeLogSummary|null, delayed: boolean }} MergeLogState
- * @typedef {{invocation: string, attempt_id: string, first_failed_at: number|null}} LogIdentity
+ * @typedef {{invocation: string, attempt_id: string, first_failed_at: number|null, retried?:boolean}} LogIdentity
  * @typedef {{ workspace: string, id: string|null, version: string, identity?: LogIdentity, due: number, controller: AbortController|null, state: MergeLogState, listeners: Set<Subscription> }} PollEntry
  * @typedef {{ visible: boolean, notify: (state: MergeLogState) => void }} Subscription
  */
@@ -15,12 +15,24 @@ const MAX_REQUESTS = 4;
  * A summary GET can cross a retry transition before the next queue snapshot.
  * Reject it before even an ended status can stop the current subscription.
  *
- * @param {LogAttempt|null} attempt
+ * @param {MergeLogSummary} summary
  * @param {LogIdentity} [identity]
  */
-function matchesInvocation(attempt, identity) {
-  if (!identity || !attempt) {
+function matchesInvocation(summary, identity) {
+  if (!identity) {
     return true;
+  }
+  const { attempt } = summary;
+  if (!attempt) {
+    return (
+      (!identity.retried && identity.first_failed_at === null) ||
+      (summary.status === 'running' && !summary.line && !summary.step)
+    );
+  }
+  if (identity.retried && identity.first_failed_at === null) {
+    return (
+      attempt.id === identity.attempt_id && Number.isFinite(attempt.started_at)
+    );
   }
   return (
     (attempt.id === null || attempt.id === identity.attempt_id) &&
@@ -76,7 +88,7 @@ export function createMergeLogPoller() {
       const result = await response.json();
       if (
         !result.ok ||
-        !matchesInvocation(result.attempt, entry.identity) ||
+        !matchesInvocation(result, entry.identity) ||
         (result.status !== 'running' && result.status !== 'ended')
       ) {
         throw new Error('Invalid log summary');

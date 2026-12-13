@@ -901,7 +901,7 @@ describe('카드 로그 경로 인계 (UI-8w4t §4)', () => {
 
     expect(
       mount.querySelector('.worker-ev__copy')?.getAttribute('aria-label')
-    ).toBe('로그 경로 복사: /state/logs/op-1.log');
+    ).toBe('로그 경로 복사');
   });
 });
 
@@ -1218,6 +1218,7 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
               settled_at: null,
               launched_at: 1,
               // A bridged conversation answers the click (UI-9w5l §3.5).
+              discord_state: 'ready',
               discord_url: 'https://discord.com/channels/1/2',
               conversation
             }
@@ -1340,6 +1341,7 @@ describe('수동 배포 실패 행의 [세션에서 이어가기] (UI-jbl1 §3.3
             tmux_window: 'resolve-repo-op-op-1',
             state: 'live',
             closing: false,
+            discord_state: discord_url ? 'ready' : 'checking',
             discord_url
           }
         ]
@@ -1500,6 +1502,7 @@ describe('session-inquiry drawer row (UI-gske §3.4)', () => {
             state: 'live',
             settled_at: null,
             closing: false,
+            discord_state: 'ready',
             discord_url: 'https://discord.com/channels/1/3'
           }
         ]

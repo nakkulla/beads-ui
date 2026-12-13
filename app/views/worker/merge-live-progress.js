@@ -1,5 +1,7 @@
 import { html, nothing } from 'lit-html';
 import { AsyncDirective, directive } from 'lit-html/async-directive.js';
+import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
+import { reportedFailureSummary } from '../../utils/failure-sentences.js';
 import { createMergeLogPoller } from './merge-log-poller.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
 
@@ -27,13 +29,13 @@ function rememberEnd(key) {
 }
 
 /** @param {string|null|undefined} text */
-function cardText(text) {
+export function cardText(text) {
   if (typeof text !== 'string' || !text.trim()) {
     return '';
   }
   // The bounded summary can end partway through a JSON value. Short tokens
   // like [0] are also common in prose, where they identify a process.
-  const line = text.trim();
+  const line = sanitizeOutput(text).trim();
   let visible = line;
   const payload =
     /(\{\s*\}|\[\s*\d*\s*\])|\{\s*"|\[\s*(?:["{[]|true\b|false\b|null\b|-?\d+[\s,.eE\]])/g;
@@ -45,7 +47,24 @@ function cardText(text) {
     visible = prefix.replace(/[:=]$/, '').trimEnd();
     break;
   }
-  return visible.replace(/\S*\/\S{24,}/g, '…') || '구조화된 출력';
+  return (
+    visible.replace(
+      /\S*\/\S{24,}|(?:^|(?<=[\s=:(]))(?:~?\/|\.{1,2}\/|[\w.-]+\/[a-zA-Z_.-])\S*/g,
+      '…'
+    ) || '구조화된 출력'
+  );
+}
+
+/**
+ * @param {any} operation
+ * @param {string} [summary]
+ */
+export function deploymentFailure(operation, summary) {
+  const failure = operation?.failure;
+  const cause = [failure?.detail, summary]
+    .map((value) => cardText(reportedFailureSummary(value, failure?.code)))
+    .find((text) => text && !['구조화된 출력', '…'].includes(text));
+  return `배포 실패 · ${cause ? cause.split('\n')[0] : '상세 로그 확인'}`;
 }
 
 /** @type {WeakMap<Element, { intersecting: boolean, refresh: () => void }>} */
@@ -123,8 +142,8 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
   }
   const can_open = workspace && operation.id && operation.path;
   const step = running ? summary?.step : null;
-  const name = direct ? cardText(step?.name) : step?.name;
-  const line = direct ? cardText(summary?.line) : summary?.line;
+  const name = cardText(step?.name);
+  const line = cardText(summary?.line);
   const unavailable = direct && (delayed || !can_open);
   // Direct deployments already exclude stale starts in the server projection.
   // A merge operation can still carry the first launch time across a retry.
@@ -229,7 +248,11 @@ class MergeLiveProgress extends AsyncDirective {
       operation && 'invocation' in operation
         ? JSON.stringify([workspace, operation.id, operation.invocation])
         : '';
-    if (this.invocation && operation?.state !== 'running') {
+    if (
+      this.invocation &&
+      !('label' in progress) &&
+      operation?.state !== 'running'
+    ) {
       rememberEnd(this.invocation);
     }
     const key = JSON.stringify([

@@ -1,0 +1,369 @@
+import { render } from 'lit-html';
+import { expect, test } from 'vitest';
+import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
+import { createMonitorView } from '../monitor/index.js';
+import { createWorkerView } from './index.js';
+import { buildLanes } from './lane-model.js';
+import { miniRow, repoOpsStripModel } from './lanes.js';
+import { prWaitRowsOf } from './pr-wait-row.js';
+import {
+  repoOpsTimelineTemplate,
+  timelineEvents
+} from './repo-ops-timeline.js';
+import { conversationPayload } from './tile-resolve.js';
+
+const sha = 'a'.repeat(40);
+const base = {
+  schema: 1,
+  kind: 'deploy',
+  repo_id: 'repo',
+  target_base: 'main',
+  target_sha: sha,
+  subjects: [{ bead_id: 'A', merged_sha: sha }]
+};
+const retry = { ...base, state: 'running', attempt_id: 'two', retry_of: 'old' };
+const queue = {
+  root_dir: 'repo',
+  revision: 4,
+  pr_wait: [
+    {
+      bead_id: 'A',
+      merge_sha: sha,
+      cleanup_cursor: 'repo_operations',
+      target_base: 'main'
+    }
+  ],
+  pr_observations: { A: { gate: { tier: 'merged' } } },
+  cleanup_failed: {
+    A: {
+      step: 'repo_operations',
+      deploy_operation_id: 'old',
+      reason: '{"old":"/tmp/log"}'
+    }
+  }
+};
+
+/** @param {any} snapshot */
+function card(snapshot) {
+  const model = buildLanes([snapshot], []);
+  const group = model.groups_by_root.get('repo');
+  const [row] = prWaitRowsOf({
+    root_dir: 'repo',
+    queue: snapshot,
+    group: group || null,
+    model,
+    isPending: () => false,
+    dependencyChipsOf: () => null
+  });
+  const host = document.createElement('div');
+  render(miniRow(row), host);
+  return {
+    row,
+    host,
+    strip: repoOpsStripModel(group?.repo_operations, group?.cleanup_failures)
+  };
+}
+
+test.each(['worker', 'monitor'])(
+  'keeps a newer deployment across reversed responses in %s',
+  async (tab) => {
+    const initial = {
+      ...queue,
+      root_dir: '/repo',
+      name: 'repo',
+      revision: 1,
+      queue: [{ bead_id: 'B' }, { bead_id: 'C' }],
+      slots: 2,
+      serial_lanes: [],
+      attempts: {},
+      done: [],
+      runnable: [],
+      cleanup_failed: {}
+    };
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    const queueStore = createWorkerQueueStore();
+    queueStore.setSnapshot({
+      root_dir: '/repo',
+      queue: /** @type {any} */ (initial)
+    });
+    /** @type {Array<(response:any)=>void>} */
+    const replies = [];
+    const options = {
+      getWorkspacePath: () => '/repo',
+      transport: (/** @type {string} */ type) =>
+        type === 'worker-queue-remove'
+          ? new Promise((resolve) => replies.push(resolve))
+          : Promise.resolve({})
+    };
+    const view =
+      tab === 'worker'
+        ? createWorkerView(mount, { ...options, queueStore })
+        : createMonitorView(mount, {
+            ...options,
+            gotoIssue: () => {},
+            pipelineStore: /** @type {any} */ ({
+              get: () => [initial],
+              getWorkspacesState: () => [initial],
+              subscribe: () => () => {}
+            })
+          });
+    try {
+      view.load();
+      for (const button of Array.from(
+        mount.querySelectorAll('.worker-mini__rowops-remove')
+      )) {
+        button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      }
+      expect(replies).toHaveLength(2);
+      for (const revision of [3, 2]) {
+        const operation = {
+          ...retry,
+          operation_id: 'retry',
+          state: revision === 3 ? 'succeeded' : 'running',
+          deployment: { subjects: base.subjects, retry: true }
+        };
+        replies[revision - 2]({
+          applied: true,
+          queue: { ...initial, revision, repo_operations: [operation] }
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+
+      expect(mount.textContent).toContain('배포 완료');
+      expect(mount.textContent).not.toContain('재배포 중');
+    } finally {
+      if ('clear' in view) {
+        view.clear();
+      } else {
+        view.destroy();
+      }
+      mount.remove();
+    }
+  }
+);
+
+test('keeps focus and history for a legacy URL with unknown relay health', () => {
+  const record = {
+    kind: 'resolve',
+    state: 'live',
+    bead_id: 'A',
+    session_id: 'a',
+    discord_url: 'https://discord.com/channels/1/2'
+  };
+
+  const { row, host } = card({ ...queue, interactive_sessions: { a: record } });
+
+  expect(row.resolve_action).toBe(true);
+  expect(host.textContent).toContain('연결 확인 중');
+  expect(host.textContent).toContain('Discord 기록 보기');
+});
+
+test('keeps window identity before the session id and through bridge recovery', () => {
+  const first = {
+    kind: 'resolve',
+    bead_id: 'A',
+    tmux_window: 'first',
+    state: 'live',
+    settled_at: null,
+    session_id: 'id'
+  };
+  const second = {
+    ...first,
+    kind: 'inquiry',
+    tmux_window: 'second',
+    session_id: null
+  };
+  /** @param {any} other */
+  function draw(other) {
+    return card({
+      ...queue,
+      interactive_sessions: {
+        first: {
+          ...first,
+          discord_url: 'https://discord.com/channels/1/2',
+          discord_state: 'ready'
+        },
+        second: {
+          ...other,
+          discord_state: other.session_id ? 'ready' : 'pending'
+        }
+      }
+    });
+  }
+
+  const { host, row } = draw(second);
+
+  expect(
+    host.querySelectorAll('.worker-mini__head .resolve-discord')
+  ).toHaveLength(2);
+  expect(host.querySelectorAll('a.interactive-session-discord')).toHaveLength(
+    1
+  );
+  expect(host.textContent).toContain('Discord 연결 중');
+  expect(row.resolve_action).toBe(true);
+  expect(
+    draw({
+      ...second,
+      session_id: 'late',
+      discord_url: 'https://discord.com/channels/1/3'
+    }).host.querySelectorAll('a.interactive-session-discord')
+  ).toHaveLength(2);
+  expect(
+    draw({ ...second, state: 'exiting' }).host.querySelectorAll(
+      '.resolve-discord'
+    )
+  ).toHaveLength(1);
+});
+
+test('pins a focus request to the unconnected window beside a healthy conversation', () => {
+  const first = {
+    kind: 'resolve',
+    bead_id: 'A',
+    state: 'live',
+    discord_url: 'https://discord.com/channels/1/2',
+    discord_state: 'ready'
+  };
+  const second = {
+    ...first,
+    kind: 'inquiry',
+    launched_at: 3,
+    discord_state: 'stopped'
+  };
+
+  const request = conversationPayload(
+    { interactive_sessions: { first, second } },
+    'A',
+    { bead_id: 'A' }
+  );
+
+  expect(request).toEqual({
+    bead_id: 'A',
+    focus_only: 'inquiry',
+    focus_started: 3
+  });
+});
+
+test('keeps focus available when a stopped bridge has a readable thread', () => {
+  const record = {
+    kind: 'resolve',
+    bead_id: 'A',
+    state: 'live',
+    settled_at: null,
+    session_id: 'id'
+  };
+
+  const { host, row } = card({
+    ...queue,
+    interactive_sessions: {
+      first: {
+        ...record,
+        discord_url: 'https://discord.com/channels/1/2',
+        discord_state: 'stopped'
+      }
+    }
+  });
+
+  expect(row.resolve_action).toBe(true);
+  expect(host.textContent).toContain('Discord 연결 실패');
+  expect(
+    host.querySelector('a.interactive-session-discord')?.textContent
+  ).toContain('기록');
+});
+
+test.each([
+  ['queued', '재배포 대기'],
+  ['running', '재배포 중'],
+  ['succeeded', '배포 완료'],
+  ['failed', '배포 실패']
+])('agrees on the current deploy in the row and strip (%s)', (state, label) => {
+  const operation = {
+    ...retry,
+    state,
+    operation_id: 'retry',
+    deployment: {
+      retry: true,
+      subjects: base.subjects,
+      evidence: ['{"old":"/tmp/log"}']
+    }
+  };
+  const stopped = { ...queue.cleanup_failed.A, deploy_operation_id: 'retry' };
+  const snapshot = {
+    ...queue,
+    repo_operations: [operation],
+    cleanup_failed: state === 'failed' ? { A: stopped } : {}
+  };
+
+  const { host, row, strip } = card(snapshot);
+
+  expect(row.merge_action).toBe(state === 'failed');
+  expect(strip?.unresolved).toBe(state === 'failed' ? 1 : 0);
+  expect(host.textContent).toContain(label);
+  expect(host.innerHTML).not.toContain('/tmp/log');
+});
+
+test('keeps history inside a closed disclosure without duplicating the stopped action', () => {
+  const operation = {
+    ...retry,
+    state: 'failed',
+    log_path: '/tmp/current',
+    operation_id: 'retry',
+    deployment: { subjects: base.subjects, evidence: ['{"old":"/tmp/log"}'] }
+  };
+  const stopped = {
+    ...queue.cleanup_failed.A,
+    deploy_operation_id: 'retry',
+    summary: '최종 점검이 중단됐습니다.'
+  };
+  const model = buildLanes(
+    [
+      { ...queue, repo_operations: [operation], cleanup_failed: { A: stopped } }
+    ],
+    []
+  );
+  const group = model.groups_by_root.get('repo');
+  const events = timelineEvents(
+    group?.repo_operations,
+    group?.cleanup_failures
+  );
+  const host = document.createElement('div');
+
+  render(repoOpsTimelineTemplate({ events, repo: 'repo' }), host);
+
+  expect(host.querySelectorAll('.worker-ev')).toHaveLength(1);
+  expect(host.querySelectorAll('.worker-cleanup__resume')).toHaveLength(1);
+  expect(host.querySelector('details [data-log-id="retry"]')).not.toBeNull();
+  expect(host.querySelector('.worker-ev__cause')?.textContent).toContain(
+    stopped.summary
+  );
+  expect(host.querySelector('details:not([open])')?.textContent).toContain(
+    '/tmp/log'
+  );
+  host.querySelector('details')?.remove();
+  expect(host.innerHTML).not.toContain('/tmp/log');
+});
+
+test('keeps ambiguous deployment failure dumps inside details', () => {
+  const reason = '{"old":"/tmp/log"}';
+  const operation = {
+    ...retry,
+    operation_id: 'retry',
+    state: 'failed',
+    failure: { code: reason },
+    retry: { blocked_reason: reason }
+  };
+  const events = timelineEvents(
+    [operation],
+    [{ bead_id: 'A', step: 'repo_operations', reason }]
+  );
+  const host = document.createElement('div');
+
+  render(repoOpsTimelineTemplate({ events, repo: 'repo' }), host);
+
+  expect(host.querySelectorAll('details')).toHaveLength(2);
+  for (const detail of Array.from(host.querySelectorAll('details'))) {
+    expect(detail.textContent).toContain(reason);
+    detail.remove();
+  }
+  expect(host.innerHTML).not.toContain('/tmp/log');
+});

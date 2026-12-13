@@ -154,7 +154,11 @@ import {
 import { runSessionFinishAction } from './session-finish-action.js';
 import { startWithSessionReview } from './session-review-start.js';
 import { createSessionToggle } from './session-toggle.js';
-import { sessionFinishBoundaryMs, tileResolveFields } from './tile-resolve.js';
+import {
+  conversationPayload,
+  sessionFinishBoundaryMs,
+  tileResolveFields
+} from './tile-resolve.js';
 import { createTranscriptDrawer } from './transcript-drawer.js';
 import { createWorkspaceAdapter } from './workspace-adapter.js';
 
@@ -1352,12 +1356,17 @@ export function createWorkerView(mount_element, options = {}) {
     doRender();
     try {
       const res = /** @type {any} */ (
-        await startWithSessionReview(op, payload, (request) =>
-          transport(op, {
-            ...request,
-            ...(root_dir ? { root_dir } : {}),
-            expected_revision: revision
-          })
+        await startWithSessionReview(
+          op,
+          op === 'worker-resolve-in-session'
+            ? conversationPayload(currentQueue(), bead_id, payload)
+            : payload,
+          (request) =>
+            transport(op, {
+              ...request,
+              ...(root_dir ? { root_dir } : {}),
+              expected_revision: revision
+            })
         )
       );
       if (!res) {

@@ -43,6 +43,7 @@ import {
   resolvesConflict
 } from './lane-model.js';
 import { discardProjection, reviewSessionRowState } from './lanes.js';
+import { cardText, deploymentFailure } from './merge-live-progress.js';
 import {
   MERGE_STEPS,
   cleanupStalledReason,
@@ -840,7 +841,14 @@ export function prStatusBadge(input) {
   ) {
     const step = input.merge_step?.label || input.cleanup_stopped?.label;
     return badge(step || '조치 필요', {
-      title: ['머지됨', input.cleanup_failed.reason].filter(Boolean).join('\n'),
+      title: [
+        '머지됨',
+        input.cleanup_failed.deploy_operation_id
+          ? input.cleanup_stopped?.summary
+          : cardText(input.cleanup_failed.reason)
+      ]
+        .filter(Boolean)
+        .join('\n'),
       alert: true
     });
   }
@@ -953,7 +961,11 @@ export function prStatusBadge(input) {
         input.gate?.tier === 'merged' ? '머지됨' : '',
         input.merge_step.detail,
         !input.merge_step.active &&
-          (input.cleanup_failed?.summary || input.cleanup_failed?.reason)
+          (input.cleanup_failed?.deploy_operation_id
+            ? input.cleanup_stopped?.summary
+            : cardText(
+                input.cleanup_failed?.summary || input.cleanup_failed?.reason
+              ))
       ]
         .filter(Boolean)
         .join('\n'),
@@ -1379,14 +1391,16 @@ function prWaitRow(
     cleanup_stopped = {
       step: cleanup_failed.step,
       label: cleanupStalledReason(cleanup_failed.step),
-      summary: [
-        label && `${label} 실패`,
-        cause,
-        retry_clock && `다음 재시도 ${retry_clock}`
-      ]
-        .filter(Boolean)
-        .join(' · ')
-        .replace(/\s+/g, ' ')
+      summary: cleanup_failed.deploy_operation_id
+        ? deploymentFailure(operation, cleanup_failed.summary)
+        : [
+            label && `${label} 실패`,
+            cardText(cause),
+            retry_clock && `다음 재시도 ${retry_clock}`
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .replace(/\s+/g, ' ')
     };
   }
   // An already-merged PR whose cleanup stopped: the click re-runs the cleanup

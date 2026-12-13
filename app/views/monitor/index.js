@@ -137,10 +137,12 @@ import { runSessionFinishAction } from '../worker/session-finish-action.js';
 import { startWithSessionReview } from '../worker/session-review-start.js';
 import { createSessionToggle } from '../worker/session-toggle.js';
 import {
+  conversationPayload,
   sessionFinishBoundaryMs,
   tileResolveFields
 } from '../worker/tile-resolve.js';
 import { createTranscriptDrawer } from '../worker/transcript-drawer.js';
+import { pruneAdopted } from './adopted-queue.js';
 import { createRepoDeck } from './deck.js';
 import { createMonitorPlacementPanel } from './placement-panel.js';
 
@@ -524,7 +526,7 @@ export function createMonitorView(mount_element, options) {
         confirm: confirmFn,
         adopt: (res) => {
           if (res?.queue) {
-            exec_adopted.set(root_dir, res.queue);
+            adoptResponse(root_dir, res.queue);
           }
         }
       });
@@ -674,6 +676,16 @@ export function createMonitorView(mount_element, options) {
    * @type {Map<string, any>}
    */
   const exec_adopted = new Map();
+
+  /**
+   * @param {string} root_dir
+   * @param {any} queue
+   */
+  function adoptResponse(root_dir, queue) {
+    if (queue && !(queue.revision < queueOf(root_dir).revision)) {
+      exec_adopted.set(root_dir, queue);
+    }
+  }
   /**
    * This render's PR 대기 rows — the shared projection per repository
    * (UI-f2sy §4).
@@ -850,7 +862,7 @@ export function createMonitorView(mount_element, options) {
     showToast,
     requestRender: () => doRender(),
     adoptQueue: (root_dir, queue) => {
-      exec_adopted.set(root_dir, queue);
+      adoptResponse(root_dir, queue);
     },
     onDragBegin: () => {
       place_menu_bead = null;
@@ -898,7 +910,7 @@ export function createMonitorView(mount_element, options) {
     });
     if (res && res.conflict && retry_conflict) {
       if (res.queue) {
-        exec_adopted.set(root_dir, res.queue);
+        adoptResponse(root_dir, res.queue);
         adopted = true;
       }
       const fresh =
@@ -912,7 +924,7 @@ export function createMonitorView(mount_element, options) {
       });
     }
     if (res && res.queue) {
-      exec_adopted.set(root_dir, res.queue);
+      adoptResponse(root_dir, res.queue);
       adopted = true;
     }
     if (adopted) {
@@ -946,7 +958,7 @@ export function createMonitorView(mount_element, options) {
     candidatesOf: (root_dir) =>
       lanes.runnable.filter((item) => item.root_dir === root_dir),
     adopt: (root_dir, queue) => {
-      exec_adopted.set(root_dir, queue);
+      adoptResponse(root_dir, queue);
     },
     requestRender: () => doRender(),
     showToast
@@ -961,17 +973,14 @@ export function createMonitorView(mount_element, options) {
    * @returns {Record<string, any>}
    */
   function queueOf(root_dir) {
-    const adopted = exec_adopted.get(root_dir);
-    if (adopted) {
-      return adopted;
-    }
     const workspaces =
       pipelineStore && pipelineStore.get ? pipelineStore.get() : null;
-    return (
+    const pushed =
       (Array.isArray(workspaces) ? workspaces : []).find(
         (item) => item?.root_dir === root_dir
-      ) || {}
-    );
+      ) || {};
+    const adopted = exec_adopted.get(root_dir);
+    return adopted && !(adopted.revision < pushed.revision) ? adopted : pushed;
   }
 
   /**
@@ -1227,8 +1236,12 @@ export function createMonitorView(mount_element, options) {
     resolve_pending.add(key);
     doRender();
     try {
-      const res = await startWithSessionReview(op, payload, (request) =>
-        sendCas(op, request, root_dir, revision, false)
+      const res = await startWithSessionReview(
+        op,
+        op === 'worker-resolve-in-session'
+          ? conversationPayload(queueOf(root_dir), bead_id, payload)
+          : payload,
+        (request) => sendCas(op, request, root_dir, revision, false)
       );
       if (!res) {
         return;
@@ -1532,14 +1545,14 @@ export function createMonitorView(mount_element, options) {
           (entry) => entry.root_dir === root_dir
         );
         const deferred = workspace && workspace.deferred;
-        exec_adopted.set(root_dir, {
+        adoptResponse(root_dir, {
           ...queue,
           deferred: Array.isArray(deferred)
             ? deferred.filter((row) => row.bead_id !== bead_id)
             : []
         });
       } else {
-        exec_adopted.set(root_dir, queue);
+        adoptResponse(root_dir, queue);
       }
       doRender();
     }
@@ -1709,7 +1722,7 @@ export function createMonitorView(mount_element, options) {
       },
       adopt: (reply) => {
         if (reply && reply.queue) {
-          exec_adopted.set(root_dir, reply.queue);
+          adoptResponse(root_dir, reply.queue);
         }
       }
     });
@@ -2666,6 +2679,10 @@ export function createMonitorView(mount_element, options) {
     }
     return workspaces.map((entry) => {
       const adopted = entry ? exec_adopted.get(entry.root_dir) : undefined;
+      if (adopted && adopted.revision < entry.revision) {
+        exec_adopted.delete(entry.root_dir);
+        return entry;
+      }
       if (!adopted || typeof adopted !== 'object') {
         return entry;
       }
@@ -3108,7 +3125,7 @@ export function createMonitorView(mount_element, options) {
       })
     );
     if (res && res.queue) {
-      exec_adopted.set(root_dir, res.queue);
+      adoptResponse(root_dir, res.queue);
     }
     if (res && res.ok === false) {
       showToast(
@@ -3137,7 +3154,7 @@ export function createMonitorView(mount_element, options) {
       await transport('worker-queue-start-now', { bead_id, root_dir })
     );
     if (res && res.queue) {
-      exec_adopted.set(root_dir, res.queue);
+      adoptResponse(root_dir, res.queue);
     }
     if (res && res.ok === false) {
       showToast(
@@ -4272,8 +4289,12 @@ export function createMonitorView(mount_element, options) {
   if (pipelineStore && typeof pipelineStore.subscribe === 'function') {
     unsubscribe_pipeline = pipelineStore.subscribe(() => {
       try {
-        // 새 스냅샷이 권위다 — mutation 응답으로 임시 채택했던 queue는 버린다.
-        exec_adopted.clear();
+        const rows = pipelineStore.get();
+        if (Array.isArray(rows)) {
+          pruneAdopted(exec_adopted, rows);
+        } else {
+          exec_adopted.clear();
+        }
         doRender();
       } catch {
         // ignore

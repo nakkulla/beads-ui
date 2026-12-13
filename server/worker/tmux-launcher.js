@@ -702,6 +702,8 @@ export function createTmuxLauncher(deps = {}) {
   let threads_mtime = null;
   /** @type {Map<string, { thread_id: string|number, url: string|null, guild_id: string|number|null }>} */
   let threads_cache = new Map();
+  /** @type {WeakSet<Map<string,unknown>>} */
+  const unreadable_threads = new WeakSet();
 
   /** Read bridge-owned thread records, reusing the last mtime's projection. */
   function readBridgeThreads() {
@@ -736,10 +738,13 @@ export function createTmuxLauncher(deps = {}) {
                 : null
           });
         }
+      } else {
+        unreadable_threads.add(threads_cache);
       }
     } catch {
       threads_mtime = null;
       threads_cache = new Map();
+      unreadable_threads.add(threads_cache);
     }
     return threads_cache;
   }
@@ -1804,6 +1809,8 @@ export function createTmuxLauncher(deps = {}) {
     capturePaneTail,
     capturePaneText,
     readBridgeThreads,
+    bridgeThreadsReadable: (/** @type {Map<string,unknown>} */ threads) =>
+      !unreadable_threads.has(threads),
     launch,
     focusRunning,
     locateSession,

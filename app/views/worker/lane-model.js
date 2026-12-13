@@ -468,10 +468,11 @@ const DONE_KIND_LABELS = {
  * @property {string|null} attempt_id
  * @property {string} tmux_session
  * @property {string} tmux_window
- * @property {'live'|'exiting'} state
+ * @property {'starting'|'live'|'exiting'} state
  * @property {number|null} settled_at
  * @property {number} launched_at
  * @property {string|null} discord_url
+ * @property {import('../../protocol.js').DiscordConnection} [discord_state]
  * @property {boolean} [discord_pending] - The server's `discord_pending`
  * (UI-vviq): live, no thread yet, and the bridge beats. Absent reads as false.
  * @property {boolean} closing
@@ -3554,13 +3555,14 @@ export function buildLanes(workspaces, workspaces_state, options) {
         settled_at: record.settled_at,
         launched_at: record.launched_at,
         discord_url: record.discord_url ?? null,
+        discord_state: record.discord_state,
         discord_pending: record.discord_pending === true,
         turn_state: record.turn_state ?? null,
         turn_state_since: record.turn_state_since ?? null,
         last_message: record.last_message ?? null,
         conversation: record.conversation ?? null,
         startup_wait: normalizeStartupWait(record.startup_wait),
-        closing: record.state === 'exiting' || record.settled_at !== null
+        closing: record.state === 'exiting' || record.settled_at != null
       });
       interactive_by_bead.set(identity, views);
     }
@@ -3643,6 +3645,25 @@ export function buildLanes(workspaces, workspaces_state, options) {
       root_dir,
       Object.entries(cleanup_failed).map(([bead_id, rec]) => ({
         bead_id,
+        ...(interactive_by_bead.has(`${root_dir}\u0000${bead_id}`)
+          ? {
+              interactive_sessions: interactive_by_bead.get(
+                `${root_dir}\u0000${bead_id}`
+              )
+            }
+          : {}),
+        ...(rec?.deploy_operation_id
+          ? {
+              summary: rec.summary,
+              deployment: repo_operations_by_root
+                .get(root_dir)
+                ?.find(
+                  (operation) =>
+                    operation.deployment &&
+                    operation.operation_id === rec.deploy_operation_id
+                )
+            }
+          : {}),
         step: rec && rec.step ? rec.step : '',
         reason: rec && rec.reason ? rec.reason : '',
         // 언제 멈췄나 — 타임라인이 이 값으로 정렬한다 (§4.2). 값이 없는 기록은

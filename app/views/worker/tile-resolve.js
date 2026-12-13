@@ -1,3 +1,4 @@
+import { isDiscordThread, isResolveWindow } from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
@@ -217,7 +218,14 @@ export function hasLiveConversation(interactive_sessions) {
 function liveConversations(interactive_sessions) {
   return (
     Array.isArray(interactive_sessions) ? interactive_sessions : []
-  ).filter((view) => !!view && view.state === 'live' && !view.closing);
+  ).filter(
+    (view) =>
+      isResolveWindow(view) ||
+      (!!view &&
+        view.state === 'live' &&
+        !view.closing &&
+        view.settled_at == null)
+  );
 }
 
 /**
@@ -229,12 +237,56 @@ function liveConversations(interactive_sessions) {
  * @returns {boolean}
  */
 function hasDiscordConversation(interactive_sessions) {
-  return liveConversations(interactive_sessions).some(
-    (view) => typeof view.discord_url === 'string' && view.discord_url !== ''
-  );
+  const live = liveConversations(interactive_sessions);
+  const windows = live.filter(isResolveWindow);
+  return windows.length
+    ? windows.every((view) => resolveConnection(view).ready)
+    : live.some((view) => !!view.discord_url);
+}
+
+/** @param {any} view */
+export function resolveConnection(view) {
+  const url = isDiscordThread(view.discord_url) ? view.discord_url : null;
+  const state =
+    view.discord_url && !url
+      ? 'invalid'
+      : (view.discord_state ??
+        (!url && view.discord_pending ? 'pending' : 'checking'));
+  const reason =
+    state === 'stopped'
+      ? '중계 중단'
+      : state === 'unreadable'
+        ? '연결 기록 읽기 오류'
+        : state === 'invalid'
+          ? '잘못된 주소'
+          : '';
+  return {
+    url,
+    ready: !!url && state === 'ready',
+    reason,
+    pending: state === 'pending'
+  };
 }
 
 const DISCORD_RESOLUTION = '↗ Discord에서 대화를 이어간다';
+
+/**
+ * Keep a focus click pinned across the review round trip and CAS retries.
+ *
+ * @param {any} queue
+ * @param {string} bead_id
+ * @param {Record<string,any>} payload
+ */
+export function conversationPayload(queue, bead_id, payload) {
+  const windows = Object.values(queue.interactive_sessions || {}).filter(
+    (view) => view.bead_id === bead_id && isResolveWindow(view)
+  );
+  const window =
+    windows.find((view) => !resolveConnection(view).ready) || windows[0];
+  return window
+    ? { ...payload, focus_only: window.kind, focus_started: window.launched_at }
+    : payload;
+}
 const DISCORD_PENDING_RESOLUTION =
   'Discord 스레드 준비 중 — 세션의 첫 답 뒤 생긴다';
 const WINDOW_RESOLUTION =
@@ -258,9 +310,13 @@ export function liveConversationResolution(interactive_sessions) {
   }
   // The bridge is up but has not made the thread yet (UI-vviq): the thread
   // comes after the session's first answer, so the window sentence would lie.
-  return liveConversations(interactive_sessions).some(
-    (view) => view.discord_pending === true
-  )
+  const live = liveConversations(interactive_sessions);
+  if (
+    live.some((view) => isResolveWindow(view) && !resolveConnection(view).ready)
+  ) {
+    return '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다';
+  }
+  return live.some((view) => view.discord_pending === true)
     ? DISCORD_PENDING_RESOLUTION
     : WINDOW_RESOLUTION;
 }

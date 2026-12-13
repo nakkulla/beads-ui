@@ -1620,7 +1620,7 @@ describe('shared PR 대기 projection — 이어가기 대화 (UI-vviq)', () => 
     expect(link?.getAttribute('href')).toBe('https://discord.com/channels/1/2');
   });
 
-  test('draws a disabled Discord 준비 중 while the thread is pending', () => {
+  test('draws a disabled connection control while the thread is pending', () => {
     const host = document.createElement('div');
 
     render(
@@ -1635,7 +1635,7 @@ describe('shared PR 대기 projection — 이어가기 대화 (UI-vviq)', () => 
     );
     expect([pending?.disabled, pending?.textContent?.trim()]).toEqual([
       true,
-      'Discord 준비 중'
+      'Discord 연결 중'
     ]);
   });
 });
