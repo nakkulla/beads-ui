@@ -28,17 +28,24 @@ function rememberEnd(key) {
 
 /** @param {string|null|undefined} text */
 function cardText(text) {
-  if (typeof text !== 'string') {
+  if (typeof text !== 'string' || !text.trim()) {
     return '';
   }
-  // The bounded summary can end partway through a JSON value.
-  return text
-    .replace(
-      /(?:\{\s*["}]|\[\s*(?:["{[\]]|(?:-?\d+(?:\.\d+)?|true|false|null)\s*[,\]])).*$/,
-      ''
-    )
-    .replace(/\S*\/\S{24,}/g, '…')
-    .trim();
+  // The bounded summary can end partway through a JSON value. Short tokens
+  // like [0] are also common in prose, where they identify a process.
+  const line = text.trim();
+  let visible = line;
+  const payload =
+    /(\{\s*\}|\[\s*\d*\s*\])|\{\s*"|\[\s*(?:["{[]|true\b|false\b|null\b|-?\d+[\s,.eE\]])/g;
+  for (const match of line.matchAll(payload)) {
+    const prefix = line.slice(0, match.index).trimEnd();
+    if (match[1] && match[1] !== line && !/[:=]$/.test(prefix)) {
+      continue;
+    }
+    visible = prefix.replace(/[:=]$/, '').trimEnd();
+    break;
+  }
+  return visible.replace(/\S*\/\S{24,}/g, '…') || '구조화된 출력';
 }
 
 /** @type {WeakMap<Element, { intersecting: boolean, refresh: () => void }>} */

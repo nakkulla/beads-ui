@@ -321,6 +321,51 @@ describe('live summary updates', () => {
     expect(mount.textContent).toContain('current output');
   });
 
+  test.each([
+    ['[0] Server listening on :3000', '[0] Server listening on :3000'],
+    ['[ ] pending check', '[ ] pending check'],
+    ['Restarted service [1]', 'Restarted service [1]'],
+    ['deploy ok {} done', 'deploy ok {} done'],
+    ['{"internal":true}', '구조화된 출력'],
+    ['[{"internal":true}]', '구조화된 출력'],
+    ['[0]', '구조화된 출력'],
+    ['{}', '구조화된 출력'],
+    ['status: [0]', 'status'],
+    ['done {"internal":"truncated', 'done']
+  ])(
+    'distinguishes progress tokens from structured output in %s',
+    (line, expected) => {
+      const operation = {
+        ...PROGRESS.operation,
+        invocation: 'text',
+        attempt_id: 'a',
+        first_failed_at: null
+      };
+      const summary = {
+        ...SUMMARY,
+        line,
+        step: { name: line, index: 1, total: 2 }
+      };
+
+      render(
+        mergeLiveProgressContent(
+          { operation },
+          '/repo',
+          { summary, delayed: false },
+          NOW
+        ),
+        mount
+      );
+
+      expect(mount.querySelector('.merge-live__line')?.textContent).toBe(
+        expected
+      );
+      expect(mount.querySelector('.merge-live__stage-name')?.textContent).toBe(
+        expected
+      );
+    }
+  );
+
   test('keeps bracketed progress without exposing embedded JSON or long paths', () => {
     const operation = {
       ...PROGRESS.operation,
