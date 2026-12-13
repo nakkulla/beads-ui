@@ -308,17 +308,30 @@ function isInterrupted(operation, failure) {
  * them: a timeout carries `exit 124`, and an interruption carries whatever the
  * wrapper last saw. Nothing usable means no line rather than a guess.
  *
- * `timeout_ms` is the LANE DECLARATION's limit (`repo_ops.<kind>.timeout_ms`),
- * not a field of the card — a caller that does not have the declaration in hand
- * omits it and the line says only that the limit was exceeded.
- *
  * @param {any} operation - One projected `repo_operations[]` card.
- * @param {unknown} [timeout_ms] - The lane declaration's limit, when known.
+ * @param {unknown} [timeout_ms] - Legacy job limit.
  * @returns {string}
  */
 export function terminationText(operation, timeout_ms) {
   if (!operation || typeof operation !== 'object') {
     return '';
+  }
+  const limit = operation.timeout_ms ?? timeout_ms;
+  const label =
+    operation.timeout_mode === 'progress' ? '진행 없음' : '타임아웃';
+  const timeout =
+    typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+      ? `${label} ${limit / 1000}초 초과`
+      : `${label} 초과`;
+  if (operation.execution_hold === 'cleanup_unconfirmed') {
+    return operation.exit_code === 124
+      ? `정리 미확인 · ${timeout}`
+      : '정리 미확인 · 프로세스 종료 확인 대기';
+  }
+  if (operation.execution_hold === 'deployment_unconfirmed') {
+    return operation.exit_code === 124
+      ? `배포 결과 미확인 · ${timeout}`
+      : '배포 결과 미확인 · 종료 기록과 대상 커밋 확인 필요';
   }
   const failure = operation.failure;
   if (!failure || typeof failure !== 'object') {
@@ -328,10 +341,7 @@ export function terminationText(operation, timeout_ms) {
     return '';
   }
   if (failure.code === 'timeout') {
-    const limit = Number(timeout_ms);
-    return Number.isFinite(limit) && limit > 0
-      ? `타임아웃 ${Math.round(limit / 1000)}초 초과`
-      : '타임아웃 초과';
+    return timeout;
   }
   if (isInterrupted(operation, failure)) {
     return '종료 기록 없음 — 중단됨';

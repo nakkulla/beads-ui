@@ -27,8 +27,8 @@ import { REPO_OPS_CONFIG_PATH, resolveRepoOps } from './repo-ops-resolver.js';
  * @property {string} source_path - The declaration path that was read.
  * @property {string|null} base_ref - Declared target base, when known.
  * @property {string|null} base_sha - The exact SHA the declaration was read at.
- * @property {{ script: string, timeout_ms: number }|null} verify
- * @property {{ script: string, timeout_ms: number }|null} deploy
+ * @property {{ script: string, timeout_ms: number, timeout_mode?: 'progress'|'total' }|null} verify
+ * @property {{ script: string, timeout_ms: number, timeout_mode?: 'progress'|'total' }|null} deploy
  * @property {string|null} error_code - Resolver code on `error`, else null.
  */
 
@@ -182,7 +182,7 @@ export function repoOpsVerifyReceiptState(policy, receipt) {
  * identity it verified, which is an execution fact, not a display one.
  *
  * @param {any} declaration
- * @returns {{ script: string, timeout_ms: number }|null}
+ * @returns {RepoOpsDisplay['verify']}
  */
 function laneOf(declaration) {
   if (
@@ -192,7 +192,13 @@ function laneOf(declaration) {
   ) {
     return null;
   }
-  return { script: declaration.script, timeout_ms: declaration.timeout_ms };
+  return {
+    script: declaration.script,
+    timeout_ms: declaration.timeout_ms,
+    ...(declaration.timeout_mode === 'progress'
+      ? { timeout_mode: /** @type {const} */ ('progress') }
+      : {})
+  };
 }
 
 /**

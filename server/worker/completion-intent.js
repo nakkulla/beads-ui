@@ -3913,6 +3913,18 @@ export function createCompletionActionDriver(deps) {
       typeof wait.base_op_id === 'string'
         ? queue.repo_operations?.[wait.base_op_id]
         : null;
+    if (
+      typeof wait.base_op_id === 'string' &&
+      (!operation ||
+        operation.execution_hold ||
+        operation.kind !== 'verify' ||
+        operation.target !== 'base_only' ||
+        operation.target_sha !== wait.base_sha ||
+        operation.effective_base_sha !== wait.base_sha)
+    ) {
+      endWaitInHold(root_bead_id, '기준 커밋 검증 결과 미확인');
+      return;
+    }
     if (operation?.state === 'succeeded' || operation?.state === 'failed') {
       await settleBaseVerify(
         root_bead_id,
@@ -3992,13 +4004,16 @@ export function createCompletionActionDriver(deps) {
       followup_pass_checked.delete(root_bead_id);
       return;
     }
-    // Counted from the wait's start until the base-only verify failed, so a
-    // stage that never settles is bounded too.
+    // Only the script supervisor can expire an active progress verification.
+    const progress_verify =
+      wait.stage === 'base_verifying' &&
+      typeof wait.base_op_id === 'string' &&
+      queue.repo_operations?.[wait.base_op_id]?.timeout_mode === 'progress';
     const deadline_at =
       typeof wait.deadline_at === 'number'
         ? wait.deadline_at
         : wait.at + PRE_MERGE_WAIT_LIMIT_MS;
-    if (now() >= deadline_at) {
+    if (!progress_verify && now() >= deadline_at) {
       endWaitInHold(
         root_bead_id,
         wait.from_hold === true

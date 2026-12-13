@@ -666,10 +666,12 @@ describe('operation card 종료 원인 · 재시도 결과 (UI-s582 §2)', () =>
     );
   });
 
-  test('names the declared lane timeout on a timed-out card', () => {
+  test('uses the recorded idle interval despite a changed deployment declaration', () => {
     expect(
       whyLines(
         projected({
+          timeout_mode: 'progress',
+          timeout_ms: 120_000,
           exit_code: null,
           failure: {
             code: 'timeout',
@@ -681,10 +683,10 @@ describe('operation card 종료 원인 · 재시도 결과 (UI-s582 §2)', () =>
         }),
         { deploy: { script: 'repo-ops/script/deploy', timeout_ms: 600_000 } }
       )[0]
-    ).toBe('타임아웃 600초 초과');
+    ).toBe('진행 없음 120초 초과');
   });
 
-  test('reads the verify lane timeout for a verify card', () => {
+  test('does not reinterpret a historical verify using the current progress policy', () => {
     expect(
       whyLines(
         projected({
@@ -699,11 +701,21 @@ describe('operation card 종료 원인 · 재시도 결과 (UI-s582 §2)', () =>
           failure_kind: 'timeout'
         }),
         {
-          verify: { script: 'repo-ops/script/verify', timeout_ms: 300_000 },
+          verify: {
+            script: 'repo-ops/script/verify',
+            timeout_ms: 300_000,
+            timeout_mode: 'progress'
+          },
           deploy: { script: 'repo-ops/script/deploy', timeout_ms: 600_000 }
         }
       )[0]
-    ).toBe('타임아웃 300초 초과');
+    ).toBe('타임아웃 초과');
+  });
+
+  test('shows when cleanup is blocking the repository', () => {
+    const why = whyLines(projected({ execution_hold: 'cleanup_unconfirmed' }));
+
+    expect(why[0]).toContain('정리 미확인');
   });
 
   test('says only 타임아웃 초과 when no declaration reaches the drawer', () => {

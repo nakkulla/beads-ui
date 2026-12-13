@@ -18,7 +18,7 @@ const CHILD_PATH = fileURLToPath(
 );
 
 /**
- * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
+ * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
  */
 export function createRepoOperationRunner(deps = {}) {
   const fs = deps.fs || nodeFs;
@@ -28,7 +28,7 @@ export function createRepoOperationRunner(deps = {}) {
   const markerPath = deps.markerPath || repoOperationMarkerPath;
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string }} input
    */
   async function start(input) {
     const log_path = path.join(
@@ -61,6 +61,11 @@ export function createRepoOperationRunner(deps = {}) {
       REPO_OPS_TARGET_BASE: input.target_base,
       REPO_OPS_REPO_ROOT: input.cwd
     };
+    const progress_kind =
+      input.timeout_mode === 'progress' &&
+      (input.kind === 'verify' || input.kind === 'deploy')
+        ? input.kind
+        : null;
     const operator_name = process.env.USER || os.userInfo().username;
     const child = spawn_impl(
       process.execPath,
@@ -74,6 +79,9 @@ export function createRepoOperationRunner(deps = {}) {
           marker_path,
           launch_marker_path,
           timeout_ms: input.timeout_ms,
+          progress_kind,
+          term_grace_ms: deps.term_grace_ms,
+          repo: input.repo ?? input.cwd,
           // Reference only on the log's boundary lines (UI-i8cy §5.1): an
           // automatic retry re-uses the id, so it never tells attempts apart.
           attempt_id: input.attempt_id
@@ -107,6 +115,19 @@ export function createRepoOperationRunner(deps = {}) {
       captured = controller.capture(child.pid);
     }
     if (!captured.ok) {
+      if (progress_kind) {
+        const launch = readLaunchMarker(
+          input.workspace,
+          input.operation_id,
+          input.attempt_id
+        );
+        if (
+          launch?.pid === child.pid &&
+          launch.target_sha === input.target_sha
+        ) {
+          return { ok: true, process_identity: launch, log_path, marker_path };
+        }
+      }
       return { ok: false, code: 'repo_operation_identity_failed' };
     }
     return {
@@ -140,7 +161,20 @@ export function createRepoOperationRunner(deps = {}) {
         typeof marker.started_at !== 'number'
       )
         return null;
+      const script = marker.script_identity;
       return {
+        script_identity:
+          script &&
+          Number.isInteger(script.pid) &&
+          script.pid > 1 &&
+          script.pgid === script.pid &&
+          Number.isFinite(script.started_at)
+            ? {
+                pid: Number(script.pid),
+                pgid: Number(script.pgid),
+                started_at: Number(script.started_at)
+              }
+            : null,
         pid: Number(marker.pid),
         pgid: Number(marker.pgid),
         started_at: marker.started_at,
@@ -178,6 +212,13 @@ export function createRepoOperationRunner(deps = {}) {
         return null;
       return {
         exit_code: Number.isInteger(marker.exit_code) ? marker.exit_code : null,
+        raw_exit_code: Number.isInteger(marker.raw_exit_code)
+          ? Number(marker.raw_exit_code)
+          : null,
+        timed_out: marker.timed_out === true,
+        cleanup_unconfirmed: marker.cleanup_unconfirmed === true,
+        target_sha:
+          typeof marker.target_sha === 'string' ? marker.target_sha : null,
         signal: typeof marker.signal === 'string' ? marker.signal : null,
         started_at: marker.started_at,
         finished_at: marker.finished_at

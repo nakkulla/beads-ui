@@ -99,6 +99,27 @@ describe('worker/deploy-lock', () => {
     await second.release();
   });
 
+  test('distinguishes lock contention from an acquisition error without waiting for release', async () => {
+    const first = await acquireDeployLock({
+      repo: root,
+      timeout_ms: ACQUIRE_BUDGET_MS
+    });
+    if (!first.ok) {
+      throw new Error(first.code);
+    }
+    try {
+      const second = await acquireDeployLock({
+        repo: root,
+        timeout_ms: 1500,
+        nonblocking: true
+      });
+
+      expect(second).toMatchObject({ ok: false, code: 'deploy_lock_busy' });
+    } finally {
+      await first.release();
+    }
+  });
+
   test('returns a stable timeout failure when bounded waiting expires', async () => {
     const first = await acquireDeployLock({
       repo: root,

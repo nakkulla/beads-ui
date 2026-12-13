@@ -3923,6 +3923,12 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       script_path: raw.script_path ?? null,
       script_blob_sha: raw.script_blob_sha,
       script_mode: raw.script_mode,
+      ...(raw.timeout_mode
+        ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
+        : {}),
+      ...(raw.execution_hold
+        ? { execution_hold: raw.execution_hold, hold_reason: raw.hold_reason }
+        : {}),
       state: raw.state,
       requested_at: raw.requested_at,
       started_at: raw.started_at,
@@ -3963,11 +3969,12 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       verify_stage:
         raw.kind !== 'verify'
           ? null
-          : typeof raw.target_sha === 'string' &&
-              typeof raw.verify_head_sha === 'string' &&
-              raw.target_sha !== raw.verify_head_sha
-            ? 'post_merge'
-            : 'pre_merge',
+          : (raw.verify_stage ??
+            (typeof raw.target_sha === 'string' &&
+            typeof raw.verify_head_sha === 'string' &&
+            raw.target_sha !== raw.verify_head_sha
+              ? 'post_merge'
+              : 'pre_merge')),
       retry: {
         status: normalizeScriptRetry(raw).status,
         first_fingerprint: raw.retry?.first_fingerprint || null,

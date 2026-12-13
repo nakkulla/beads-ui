@@ -51,6 +51,29 @@ function outputTailOf(content) {
 }
 
 describe('operation card output tail (UI-i8cy §5.2)', () => {
+  test('projects the invocation budget and unresolved cleanup on its own card', () => {
+    const operation = {
+      kind: 'verify',
+      state: 'failed',
+      timeout_mode: 'progress',
+      timeout_ms: 2500,
+      execution_hold: 'cleanup_unconfirmed'
+    };
+
+    const result = /** @type {any} */ (
+      decorateQueue(tmp, {
+        revision: 1,
+        queue: [],
+        pr_wait: [],
+        done: [],
+        attempts: {},
+        repo_operations: { op: { schema: 1, ...operation } }
+      })
+    );
+
+    expect(result.repo_operations[0]).toMatchObject(operation);
+  });
+
   test('drops a boundary line the tail window cut in half', () => {
     const end_line = formatBoundaryLine(
       {

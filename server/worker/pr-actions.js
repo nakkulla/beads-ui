@@ -1604,11 +1604,13 @@ export function createPrActions(deps) {
         verify_attempted: true
       };
     }
-    const receipt =
-      (await repo_operations.waitForTerminal(ensured.operation_id, {
+    const receipt = await repo_operations.waitForTerminal(
+      ensured.operation_id,
+      {
         head_sha: pr.head_sha,
         timeout_ms: ensured.timeout_ms
-      })) || repo_operations.verifyReceipt(ensured.operation_id, pr.head_sha);
+      }
+    );
     if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
       deps.observations.recordVerify(workspace, bead_id, receipt, verify_order);
     }
@@ -1878,11 +1880,13 @@ export function createPrActions(deps) {
           receipt_state
         };
       }
-      const receipt =
-        (await repo_operations.waitForTerminal(ensured.operation_id, {
+      const receipt = await repo_operations.waitForTerminal(
+        ensured.operation_id,
+        {
           head_sha: pr.head_sha,
           timeout_ms: ensured.timeout_ms
-        })) || repo_operations.verifyReceipt(ensured.operation_id, pr.head_sha);
+        }
+      );
       if (basis) {
         const op =
           deps.store.snapshot(workspace).repo_operations[ensured.operation_id];
@@ -2353,6 +2357,8 @@ export function createPrActions(deps) {
     });
     if (
       !receipt ||
+      receipt.head_sha !== input.base_sha.toLowerCase() ||
+      receipt.effective_base_sha !== input.base_sha.toLowerCase() ||
       (receipt.state !== 'succeeded' && receipt.state !== 'failed')
     ) {
       return null;

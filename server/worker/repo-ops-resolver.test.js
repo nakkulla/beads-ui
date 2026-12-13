@@ -57,6 +57,10 @@ describe('resolveRepoOps', () => {
     ['bad TOML', '[deploy'],
     ['unknown key', 'unknown = true'],
     ['bad path', '[deploy]\nscript = "nope"'],
+    [
+      'bad timeout mode',
+      '[verify]\nscript = "repo-ops/script/run"\ntimeout_mode = "clock"'
+    ],
     ['bad timeout', '[deploy]\nscript = "repo-ops/script/run"\ntimeout_ms = 0'],
     ['bad mode', '[deploy]\nscript = "repo-ops/script/run"\nmode = "100644"']
   ])('fails closed for %s', async (_name, text) => {
@@ -190,7 +194,7 @@ describe('resolveEffectiveRepoOps', () => {
   it('classifies a verify config-only change as transition and pins the previous policy', async () => {
     const gitRun = gitForTrees({
       [PREVIOUS]: {
-        config: `${CONFIG}\ntimeout_ms = 1000`,
+        config: `${CONFIG}\ntimeout_ms = 1000\ntimeout_mode = "progress"`,
         config_blob: `100644 blob ${'c'.repeat(40)}\trepo-ops/config.toml`,
         script_entry: SCRIPT_755
       },
@@ -211,7 +215,7 @@ describe('resolveEffectiveRepoOps', () => {
 
     expect(result).toMatchObject({
       classification: 'transition',
-      policy: { verify: { timeout_ms: 1000 } }
+      policy: { verify: { timeout_ms: 1000, timeout_mode: 'progress' } }
     });
   });
 
@@ -281,7 +285,7 @@ describe('resolveEffectiveRepoOps', () => {
         script_entry: DEPLOY_SCRIPT_755
       },
       [TARGET]: {
-        config: `${DEPLOY_CONFIG}\ntimeout_ms = 2000`,
+        config: `${DEPLOY_CONFIG}\ntimeout_mode = "progress"`,
         config_blob: `100644 blob ${'e'.repeat(40)}\trepo-ops/config.toml`,
         script_entry: `100755 blob ${'f'.repeat(40)}\trepo-ops/script/deploy`
       }
@@ -296,7 +300,13 @@ describe('resolveEffectiveRepoOps', () => {
 
     expect(result).toMatchObject({
       classification: 'normal',
-      policy: { deploy: { blob_sha: 'f'.repeat(40), timeout_ms: 2000 } }
+      policy: {
+        deploy: {
+          blob_sha: 'f'.repeat(40),
+          timeout_ms: 600_000,
+          timeout_mode: 'progress'
+        }
+      }
     });
   });
 

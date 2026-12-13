@@ -85,7 +85,8 @@ function commitDeclaration(name, lanes) {
       '',
       `[${lane}]`,
       `script = "repo-ops/script/${lane}"`,
-      `timeout_ms = ${lane === 'verify' ? 300_000 : 600_000}`
+      `timeout_ms = ${lane === 'verify' ? 300_000 : 600_000}`,
+      ...(lane === 'verify' ? ['timeout_mode = "progress"'] : [])
     );
   }
   fs.writeFileSync(
@@ -252,6 +253,7 @@ describe('GET /api/repo-ops-script', () => {
       lane: 'verify',
       path: 'repo-ops/script/verify',
       timeout_ms: 300_000,
+      timeout_mode: 'progress',
       content: '#!/bin/sh\necho verify\n'
     });
   });

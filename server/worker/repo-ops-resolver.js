@@ -68,7 +68,12 @@ function configInvalid(value) {
       return `bad_${kind}`;
     }
     for (const key of Object.keys(declaration)) {
-      if (key !== 'script' && key !== 'timeout_ms' && key !== 'mode') {
+      if (
+        key !== 'script' &&
+        key !== 'timeout_ms' &&
+        key !== 'timeout_mode' &&
+        key !== 'mode'
+      ) {
         return 'unknown_key';
       }
     }
@@ -80,10 +85,16 @@ function configInvalid(value) {
     ) {
       return `bad_${kind}_script`;
     }
+    if (
+      declaration.timeout_mode !== undefined &&
+      declaration.timeout_mode !== 'progress'
+    ) {
+      return `bad_${kind}_timeout_mode`;
+    }
     const timeout_ms = declaration.timeout_ms;
     if (
       timeout_ms !== undefined &&
-      (!Number.isInteger(timeout_ms) ||
+      (!Number.isSafeInteger(timeout_ms) ||
         typeof timeout_ms !== 'number' ||
         timeout_ms <= 0)
     ) {
@@ -173,6 +184,8 @@ export async function resolveRepoOps(input) {
     if (declaration === undefined) {
       return null;
     }
+    const timeout_ms = declaration.timeout_ms ?? DEFAULT_TIMEOUT_MS;
+    const timeout_mode = declaration.timeout_mode ?? 'total';
     const tree = await input.gitRun(
       ['ls-tree', input.sha, '--', declaration.script],
       { cwd: input.repo }
@@ -189,7 +202,8 @@ export async function resolveRepoOps(input) {
       if (input.lenient_script_identity) {
         return {
           script: declaration.script,
-          timeout_ms: declaration.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+          timeout_ms,
+          timeout_mode,
           mode: entry ? entry.mode : null,
           blob_sha: entry ? entry.blob_sha : null,
           object_type: entry ? entry.type : null,
@@ -200,7 +214,8 @@ export async function resolveRepoOps(input) {
     }
     return {
       script: declaration.script,
-      timeout_ms: declaration.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+      timeout_ms,
+      timeout_mode,
       mode: entry.mode,
       blob_sha: entry.blob_sha,
       object_type: entry.type

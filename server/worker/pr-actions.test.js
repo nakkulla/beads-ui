@@ -5017,9 +5017,31 @@ describe('worker/pr-actions completion base-only verify (UI-ty6k §3 결정 2)',
     );
   });
 
+  test('rejects a completion receipt for another base', async () => {
+    const repoOperations = failedVerifyOperations();
+    repoOperations.waitForTerminal.mockResolvedValueOnce({
+      state: 'succeeded',
+      ok: true,
+      head_sha: 'a'.repeat(40),
+      effective_base_sha: 'a'.repeat(40)
+    });
+    const env = makeActions({ repoOperations });
+
+    const verdict = await env.actions.awaitCompletionBaseVerify(
+      'verify-failed',
+      { base_sha: PINNED_BASE }
+    );
+
+    expect(verdict).toBeNull();
+  });
+
   test('reads the base-only verify result bound to the base', async () => {
     const repoOperations = failedVerifyOperations();
     const env = makeActions({ repoOperations });
+    await env.actions.startCompletionBaseVerify(BEAD, {
+      target_base: 'main',
+      base_sha: PINNED_BASE
+    });
 
     const verdict = await env.actions.awaitCompletionBaseVerify(
       'verify-failed',

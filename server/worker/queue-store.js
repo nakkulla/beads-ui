@@ -1100,6 +1100,11 @@
  * @property {string|null} target_sha
  * @property {string|null} target_tree
  * @property {string|null} verify_head_sha
+ * @property {'pre_merge'|'post_merge'} [verify_stage]
+ * @property {'progress'|'total'} [timeout_mode] - Effective policy at registration, absent on legacy records.
+ * @property {number} [timeout_ms]
+ * @property {'cleanup_unconfirmed'|'deployment_unconfirmed'} [execution_hold]
+ * @property {string} [hold_reason]
  * @property {number} [verify_wait_timeout_ms] - Pinned timeout only while awaiting first launch.
  * @property {string[]} verify_head_shas
  * @property {string|null} deploy_worktree
@@ -6261,6 +6266,39 @@ function normalizeRepoOperation(value) {
     kind: value.kind,
     subjects,
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
+    ...(value.kind === 'verify' &&
+    (value.verify_stage === 'pre_merge' || value.verify_stage === 'post_merge')
+      ? {
+          verify_stage: /** @type {RepoOperation['verify_stage']} */ (
+            value.verify_stage
+          )
+        }
+      : {}),
+    ...(value.kind !== 'job' &&
+    (value.timeout_mode === 'progress' || value.timeout_mode === 'total') &&
+    typeof value.timeout_ms === 'number' &&
+    Number.isSafeInteger(value.timeout_ms) &&
+    value.timeout_ms > 0
+      ? {
+          timeout_mode: /** @type {RepoOperation['timeout_mode']} */ (
+            value.timeout_mode
+          ),
+          timeout_ms: value.timeout_ms
+        }
+      : {}),
+    ...((state === 'queued' ||
+      state === 'running' ||
+      state === 'retry_pending') &&
+    (value.execution_hold === 'cleanup_unconfirmed' ||
+      value.execution_hold === 'deployment_unconfirmed')
+      ? {
+          execution_hold: /** @type {RepoOperation['execution_hold']} */ (
+            value.execution_hold
+          ),
+          hold_reason:
+            typeof value.hold_reason === 'string' ? value.hold_reason : ''
+        }
+      : {}),
     ...(value.kind === 'verify' &&
     state === 'queued' &&
     retry === null &&
@@ -11691,7 +11729,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_wait_timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -11816,6 +11854,12 @@ export function createQueueStore(options = {}) {
           target_tree: isSha(input.target_tree)
             ? input.target_tree.toLowerCase()
             : null,
+          ...(input.kind === 'verify' && input.verify_stage
+            ? { verify_stage: input.verify_stage }
+            : {}),
+          ...(input.kind !== 'job' && input.timeout_mode && input.timeout_ms
+            ? { timeout_mode: input.timeout_mode, timeout_ms: input.timeout_ms }
+            : {}),
           ...(input.kind === 'verify' &&
           input.verify_wait_timeout_ms !== undefined
             ? { verify_wait_timeout_ms: input.verify_wait_timeout_ms }
@@ -11864,6 +11908,41 @@ export function createQueueStore(options = {}) {
             : {}),
           dismissed: null
         };
+        return true;
+      });
+    },
+
+    /**
+     * Keep the invocation in place while the supervisor or deployment lacks
+     * terminal proof. This never creates a fresh retry or clears its key.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string, hold: NonNullable<RepoOperation['execution_hold']>, reason: string, exit_code?: number|null, signal?: string|null}} input
+     */
+    holdRepoOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          !operation ||
+          operation.attempt_id !== input.attempt_id ||
+          (operation.state !== 'queued' &&
+            operation.state !== 'running' &&
+            !(
+              operation.state === 'retry_pending' &&
+              operation.kind === 'deploy' &&
+              input.hold === 'deployment_unconfirmed'
+            )) ||
+          (operation.execution_hold === input.hold &&
+            operation.hold_reason === input.reason)
+        ) {
+          return false;
+        }
+        operation.execution_hold = input.hold;
+        operation.hold_reason = input.reason;
+        if (operation.state !== 'retry_pending') {
+          operation.exit_code = input.exit_code ?? null;
+          operation.signal = input.signal ?? null;
+        }
         return true;
       });
     },
@@ -11951,6 +12030,8 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'retry_pending';
+        delete operation.execution_hold;
+        delete operation.hold_reason;
         operation.exit_code = Number.isInteger(input.exit_code)
           ? input.exit_code
           : null;
@@ -11991,6 +12072,7 @@ export function createQueueStore(options = {}) {
           !operation ||
           operation.attempt_id !== input.attempt_id ||
           operation.state !== 'retry_pending' ||
+          operation.execution_hold ||
           !retry ||
           retry.consumed_key !== null ||
           !Array.isArray(input.consumed_key) ||
@@ -12033,6 +12115,8 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'failed';
+        delete operation.execution_hold;
+        delete operation.hold_reason;
         operation.failure = { ...retry.first_failure };
         // The copy stands in for a retry whose own output was never settled, so
         // it is not confirmed evidence of that retry (UI-ff7r §3.2).
@@ -12084,6 +12168,8 @@ export function createQueueStore(options = {}) {
           ? Number(input.finished_at)
           : now();
         operation.process_identity = null;
+        delete operation.execution_hold;
+        delete operation.hold_reason;
         // A settle that never went through `startRepoOperation` (the covered
         // shortcut) carries the SHA it proved on disk here; without it the
         // record stays `target_sha: null` and no coverage sweep can read it.
