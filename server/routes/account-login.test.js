@@ -2861,10 +2861,28 @@ describe('agy login window', () => {
   const empty_list = {
     ok: true,
     active: null,
+    active_state: 'unsaved',
     slots: [],
     checkpoint: null,
     capabilities: { save: true, switch: true, remove: true, restore: false }
   };
+
+  test('refuses an old unsaved row for a signed-out list at the same number', async () => {
+    const h = agyHarness({ isolated: true });
+    h.agy.list.mockResolvedValue({ ...empty_list, active_state: 'signed_out' });
+
+    const started = await h.manager.start({
+      provider: 'agy',
+      mode: 'relogin',
+      number: 1,
+      key: 'active',
+      active: true,
+      machine: true
+    });
+
+    expect(started).toEqual({ ok: false, error: 'account_not_found' });
+    expect(h.tmux.calls).toEqual([]);
+  });
 
   test('treats a saved slot named active as a managed slot', async () => {
     const h = agyHarness({ isolated: true });
@@ -3028,7 +3046,7 @@ describe('agy login window', () => {
     expect(h.tmux.calls).toEqual([]);
   });
 
-  test('starts the active agy relogin when the slot list is unavailable', async () => {
+  test('refuses an unsaved agy relogin when the current list is unavailable', async () => {
     const h = agyHarness();
     h.agy.list.mockResolvedValue({ ok: false });
 
@@ -3040,7 +3058,8 @@ describe('agy login window', () => {
       active: true
     });
 
-    expect(started.ok).toBe(true);
+    expect(started).toEqual({ ok: false, error: 'account_list_unavailable' });
+    expect(h.tmux.calls).toEqual([]);
   });
 
   test('refuses a saved agy slot named active when the slot list is unavailable', async () => {

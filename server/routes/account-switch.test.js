@@ -1324,9 +1324,10 @@ describe('strict in-use scan for account removal', () => {
 
 describe('agy account switch', () => {
   /**
-   * @param {{ busy?: boolean, capabilities?: { save: boolean, switch: boolean, remove: boolean }, switched?: any }} [options]
+   * @param {{ busy?: boolean, capabilities?: { save: boolean, switch: boolean, remove: boolean }, switched?: any, stale_after?: boolean, unsaved?: boolean }} [options]
    */
   function agySwitchHarness(options = {}) {
+    let switched_live = false;
     const listAccounts = vi.fn(async () => ({
       ok: /** @type {const} */ (true),
       capabilities: {
@@ -1337,12 +1338,15 @@ describe('agy account switch', () => {
           remove: true
         })
       },
-      active: 'main',
+      active_state: options.unsaved
+        ? /** @type {const} */ ('unsaved')
+        : /** @type {const} */ ('saved'),
+      active: options.unsaved ? null : switched_live ? 'spare' : 'main',
       slots: [
         {
           name: 'main',
           account: 'main@gmail.test',
-          active: true,
+          active: !options.unsaved && !switched_live,
           saved_at: null,
           usage: null,
           usage_at: null
@@ -1350,21 +1354,25 @@ describe('agy account switch', () => {
         {
           name: 'spare',
           account: 'spare@gmail.test',
-          active: false,
+          active: switched_live,
           saved_at: null,
           usage: null,
           usage_at: null
         }
       ]
     }));
-    const runSwitch = vi.fn(
-      async () =>
+    const runSwitch = vi.fn(async () => {
+      if (!options.stale_after && options.switched?.ok !== false) {
+        switched_live = true;
+      }
+      return (
         options.switched || {
           ok: true,
           active: 'spare',
           account: 'spare@gmail.test'
         }
-    );
+      );
+    });
     const invalidateModels = vi.fn();
     const invalidateUsage = vi.fn();
     let active = false;
@@ -1445,6 +1453,25 @@ describe('agy account switch', () => {
     expect(response.status).toBe(409);
     expect(response.body).toEqual({ ok: false, error: 'busy' });
     expect(h.runSwitch).not.toHaveBeenCalled();
+  });
+
+  test('protects a verified unsaved login from a separate switch', async () => {
+    const h = agySwitchHarness({ unsaved: true });
+
+    const response = await h.post({ number: 2, key: 'spare' });
+
+    expect(response.body).toEqual({ ok: false, error: 'active_unsaved' });
+    expect(h.runSwitch).not.toHaveBeenCalled();
+  });
+
+  test('reports an unconfirmed switch when a fresh list still shows the old slot', async () => {
+    const h = agySwitchHarness({ stale_after: true });
+
+    const response = await h.post({ number: 2, key: 'spare' });
+
+    expect(response.body).toEqual({ ok: false, error: 'switch_unverified' });
+    expect(h.clearDeparture).not.toHaveBeenCalled();
+    expect(h.invalidateUsage).toHaveBeenCalledOnce();
   });
 
   test('refuses a switch agy-auth does not support', async () => {

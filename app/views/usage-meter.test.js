@@ -4292,7 +4292,10 @@ describe('usage meter agy row (UI-qlxsw)', () => {
           Promise.resolve(
             url === '/api/agy-usage'
               ? agy_payload
-              : (actions[url] ?? { available: false, accounts: [] })
+              : (actions[url] ??
+                  (url === '/api/agy-usage?fresh=1'
+                    ? agy_payload
+                    : { available: false, accounts: [] }))
           )
       })
     );
@@ -4300,25 +4303,32 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     return fetchMock;
   }
 
-  /** @param {{ state: string, action: 'wait'|'retry'|'choose', error?: string, running?: boolean }} options */
+  /** @param {{ state: string, action: 'wait'|'retry'|'choose'|null, error?: string, running?: boolean, phase?: string, fresh?: unknown }} options */
   async function openAgyPreparation(options) {
     vi.useFakeTimers();
     const mount = mountMeter();
     const usage = agyPayload({ save: true, switch: true, remove: true });
+    const authorized = options.state === 'awaiting_user';
     const status = {
       ok: true,
       mode: 'relogin',
       number: 1,
       state: options.state,
       error: options.error,
+      url: authorized
+        ? 'https://accounts.google.com/o/oauth2/v2/auth?state=shared'
+        : null,
+      needs_code: authorized,
+      preparation_phase: options.phase,
+      preparation_elapsed_seconds: 0,
       preparation: {
         slot: 'main',
         email: 'main@gmail.test',
         isolated: 'ready',
         shared: options.action === 'wait' ? 'unverified' : 'ready',
-        stage: null,
+        stage: authorized ? 'shared' : null,
         action: options.action,
-        authorization_id: null,
+        authorization_id: authorized ? 'shared-approval' : null,
         revision: 5,
         running: options.running ?? false
       }
@@ -4326,7 +4336,8 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     /** @type {Record<string, unknown>} */
     const actions = {
       '/api/account-login': { ok: true, login_id: 'prep' },
-      '/api/account-login/prep': status
+      '/api/account-login/prep': status,
+      '/api/agy-usage?fresh=1': options.fresh
     };
     stubAgy(
       {
@@ -4640,6 +4651,140 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     }
   );
 
+  test.each(['code', 'cancel', 'pagehide'])(
+    'removes agy authorization from the DOM while %s waits for the server',
+    async (action) => {
+      const { meter } = await openAgyPreparation({
+        state: 'awaiting_user',
+        action: null,
+        running: true,
+        phase: 'awaiting_user'
+      });
+      const fetch = vi.mocked(globalThis.fetch);
+      let confirmRequest = () => {};
+      fetch.mockReturnValueOnce(
+        new Promise((resolve) => {
+          confirmRequest = () =>
+            resolve(
+              /** @type {Response} */ ({
+                ok: true,
+                json: async () => ({ ok: true })
+              })
+            );
+        })
+      );
+      const input = /** @type {HTMLInputElement} */ (
+        document.querySelector('.usage-meter__login-input')
+      );
+      input.value = 'fake-entered-code';
+      input.dispatchEvent(new Event('input'));
+
+      if (action === 'code') {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      } else if (action === 'cancel') {
+        /** @type {HTMLButtonElement} */ (
+          document.querySelector('.usage-meter__login-cancel')
+        ).click();
+      } else {
+        window.dispatchEvent(new Event('pagehide'));
+      }
+
+      expect(document.querySelector('.usage-meter__login-link')).toBeNull();
+      expect(document.querySelector('.usage-meter__login-input')).toBeNull();
+      expect(input.value).toBe('');
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(document.querySelector('.usage-meter__login-link')).toBeNull();
+      confirmRequest();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(document.querySelector('.usage-meter__login-link')).toBeNull();
+      meter.destroy();
+    }
+  );
+
+  test('waits for a new status after a lost request before restoring authorization', async () => {
+    const { meter, status } = await openAgyPreparation({
+      state: 'awaiting_user',
+      action: null,
+      running: true,
+      phase: 'awaiting_user'
+    });
+    const fetch = vi.mocked(globalThis.fetch);
+    let completeOldPoll = () => {};
+    fetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completeOldPoll = () =>
+          resolve(
+            /** @type {Response} */ ({ ok: true, json: async () => status })
+          );
+      })
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    fetch.mockRejectedValueOnce(new Error('request was lost'));
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__login-cancel')
+    ).click();
+    await vi.advanceTimersByTimeAsync(1);
+
+    completeOldPoll();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(document.querySelector('.usage-meter__login-link')).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(
+      document.querySelector('.usage-meter__login-link')?.getAttribute('href')
+    ).toBe(status.url);
+    expect(document.querySelector('.usage-meter__login-input')).toMatchObject({
+      value: ''
+    });
+    meter.destroy();
+  });
+
+  test.each(['cancelled', 'failed'])(
+    'refreshes a stale pending active list once when restoration ends as %s',
+    async (state) => {
+      const { meter, status, actions } = await openAgyPreparation({
+        state: 'verifying',
+        action: 'wait',
+        running: true,
+        phase: 'restoring',
+        fresh: {
+          active_state: 'pending',
+          accounts: [],
+          capabilities: { save: true }
+        }
+      });
+      const fetch = vi.mocked(globalThis.fetch);
+      const refreshes = () =>
+        fetch.mock.calls.filter(([url]) => url === '/api/agy-usage?fresh=1')
+          .length;
+      const initial_reads = refreshes();
+      actions['/api/agy-usage?fresh=1'] = {
+        active_state: 'signed_out',
+        accounts: [],
+        capabilities: { save: true }
+      };
+      actions['/api/account-login/prep'] = {
+        ...status,
+        state,
+        preparation_phase: null,
+        preparation: {
+          ...status.preparation,
+          action: 'retry',
+          running: false,
+          revision: 6
+        }
+      };
+
+      await vi.advanceTimersByTimeAsync(6_000);
+
+      expect(
+        document.querySelector('.usage-meter__section')?.textContent
+      ).toContain('공용 로그인 · 로그아웃');
+      expect(refreshes()).toBe(initial_reads + 1);
+      meter.destroy();
+    }
+  );
+
   test('rechecks restoration using the latest status after recovery stops running', async () => {
     const { meter, status, actions } = await openAgyPreparation({
       state: 'verifying',
@@ -4674,11 +4819,66 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     meter.destroy();
   });
 
+  test('shows a delayed start on the same revision without opening code input', async () => {
+    const { meter, status, actions } = await openAgyPreparation({
+      state: 'starting',
+      action: null,
+      running: true,
+      phase: 'starting'
+    });
+    actions['/api/account-login/prep'] = {
+      ...status,
+      preparation_elapsed_seconds: 10
+    };
+
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(
+      document.querySelector('.usage-meter__login-wait')?.textContent
+    ).toContain('지연');
+    expect(document.querySelector('.usage-meter__login-input')).toBeNull();
+    expect(document.querySelector('.usage-meter__login-cancel')).toMatchObject({
+      disabled: false
+    });
+    meter.destroy();
+  });
+
   test.each([
     {
       state: 'failed',
       error: 'account_mismatch',
       hint: '이메일과 로그인한 계정이 다릅니다'
+    },
+    {
+      state: 'failed',
+      error: 'login_code_expired',
+      hint: '유효 시간이 지났습니다'
+    },
+    {
+      state: 'failed',
+      error: 'login_code_rejected',
+      hint: '인증 코드를 거절했습니다'
+    },
+    {
+      state: 'failed',
+      error: 'login_start_timeout',
+      hint: '시간이 초과되었습니다'
+    },
+    {
+      state: 'failed',
+      error: 'login_prompt_unsupported',
+      hint: '지원 버전을 확인하세요'
+    },
+    {
+      state: 'failed',
+      error: 'login_store_mismatch',
+      hint: '저장을 다시 시도하세요'
+    },
+    { state: 'failed', error: 'shared_check_failed', hint: '사본을 다시 확인' },
+    {
+      state: 'failed',
+      error: 'login_unverified',
+      hint: '준비 상태를 다시 확인'
     },
     { state: 'cancelled', error: undefined, hint: '인증이 취소되었습니다' },
     { state: 'expired', error: undefined, hint: '인증 시간이 지났습니다' }
@@ -4735,8 +4935,8 @@ describe('usage meter agy row (UI-qlxsw)', () => {
   );
 
   test.each([
-    { label: '격리 실행 재인증', purpose: 'isolated' },
-    { label: '공용 자동 전환 재인증', purpose: 'shared' }
+    { label: '계정 지정 실행 재인증', purpose: 'isolated' },
+    { label: '공용 전환 재인증', purpose: 'shared' }
   ])(
     'posts only the selected $purpose reauthorization',
     async ({ label, purpose }) => {
@@ -4901,6 +5101,68 @@ describe('usage meter agy row (UI-qlxsw)', () => {
         method: 'POST',
         body: JSON.stringify({ number: 2, key: 'spare' })
       })
+    );
+    meter.destroy();
+  });
+
+  test('keeps addition and recovery reachable on an empty pending agy list', async () => {
+    const mount = mountMeter();
+    const fetchMock = stubAgy({
+      available: false,
+      active_state: 'pending',
+      accounts: [],
+      capabilities: { save: true, provision: true }
+    });
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+
+    const recheck = Array.from(document.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === '다시 확인'
+    );
+    recheck?.click();
+
+    expect(document.querySelector('.usage-meter__add')).not.toBeNull();
+    expect(document.querySelector('.usage-meter__account--active')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/agy-usage?fresh=1',
+      expect.anything()
+    );
+    meter.destroy();
+  });
+
+  test('asks to recheck agy when a successful switch response disagrees with the fresh list', async () => {
+    const mount = mountMeter();
+    const base = agyPayload({ save: true, switch: true, remove: true });
+    const payload = {
+      ...base,
+      active_state: 'saved',
+      accounts: [
+        { ...base.accounts[0], key: 'main' },
+        { ...base.accounts[1], key: 'spare' }
+      ]
+    };
+    const fetchMock = stubAgy(payload, {
+      '/api/agy-account/switch': {
+        ok: true,
+        active: payload.accounts[1].key,
+        account: 'spare@gmail.test'
+      }
+    });
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__switch')
+    ).click();
+
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector('.usage-meter__section-message')?.textContent
+      ).toContain('활성 계정을 다시 확인')
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/agy-usage?fresh=1',
+      expect.anything()
     );
     meter.destroy();
   });

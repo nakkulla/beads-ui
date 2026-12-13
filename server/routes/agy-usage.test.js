@@ -296,13 +296,14 @@ describe('GET /api/agy-usage', () => {
     });
   });
 
-  test('adds the signed-in account as the active row when no slot is active', async () => {
+  test('adds the active row only when the tool confirms an unsaved login', async () => {
     const h = usageHarness({
       list: parseAgyAuthList(
         JSON.stringify(
           authList({
             capabilities: { save: false, switch: false, remove: false },
             active: null,
+            active_state: 'unsaved',
             slots: []
           })
         )
@@ -328,12 +329,45 @@ describe('GET /api/agy-usage', () => {
     ]);
   });
 
+  test.each(['signed_out', 'pending', 'unknown', undefined])(
+    'reports the %s state without inventing an active row',
+    async (active_state) => {
+      const h = usageHarness({
+        list: parseAgyAuthList(
+          JSON.stringify(authList({ active: null, active_state, slots: [] }))
+        )
+      });
+
+      const res = await h.get();
+
+      expect(res.body).toMatchObject({
+        active_state: active_state ?? 'unknown',
+        accounts: []
+      });
+    }
+  );
+
+  test('suppresses every active marker when the saved slot conflicts with the list', async () => {
+    const h = usageHarness({
+      list: parseAgyAuthList(
+        JSON.stringify(authList({ active: 'spare', active_state: 'saved' }))
+      )
+    });
+
+    const res = await h.get();
+
+    expect(res.body.active_state).toBe('unknown');
+    expect(
+      res.body.accounts.every((/** @type {any} */ row) => !row.active)
+    ).toBe(true);
+  });
+
   test('turns every capability off when agy-auth list fails', async () => {
     const h = usageHarness({ list: { ok: false } });
 
     const res = await h.get();
 
-    expect(res.body.available).toBe(true);
+    expect(res.body.available).toBe(false);
     expect(res.body.capabilities).toEqual({
       save: false,
       switch: false,
@@ -347,16 +381,21 @@ describe('GET /api/agy-usage', () => {
 
     const res = await h.get();
 
-    expect(res.body).toEqual({ available: false });
+    expect(res.body).toMatchObject({
+      available: false,
+      active_state: 'unknown',
+      list_available: false,
+      accounts: []
+    });
   });
 
   test('answers available false when the usage read throws', async () => {
-    const h = usageHarness({ list: { ok: false } });
+    const h = usageHarness();
     h.readUsage.mockRejectedValue(new Error('private detail'));
 
     const res = await h.get();
 
-    expect(res.body).toEqual({ available: false });
+    expect(res.body).toMatchObject({ available: false, active_state: 'saved' });
   });
 
   test('keeps the slot rows without windows when only the usage read fails', async () => {
@@ -419,6 +458,34 @@ describe('GET /api/agy-usage', () => {
 
     expect(stale.body.available).toBe(false);
     expect(stale.body.windows).toBeUndefined();
+  });
+
+  test('disowns a list response from before a cache invalidation', async () => {
+    const h = usageHarness();
+    const old = parseAgyAuthList(JSON.stringify(authList()));
+    const restored = parseAgyAuthList(
+      JSON.stringify(
+        authList({
+          active: null,
+          active_state: 'signed_out',
+          slots: []
+        })
+      )
+    );
+    let release = () => {};
+    const delayed = new Promise((resolve) => {
+      release = () => resolve(old);
+    });
+    h.listAccounts.mockReturnValueOnce(delayed).mockResolvedValue(restored);
+    const first = h.get();
+
+    invalidateCache();
+    const second = await h.get();
+    release();
+
+    expect((await first).body.accounts).toEqual([]);
+    expect(second.body.active_state).toBe('signed_out');
+    expect((await h.get()).body.active_state).toBe('signed_out');
   });
 
   test('expires a reused observation 180 seconds after it was observed', async () => {

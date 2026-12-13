@@ -14,8 +14,10 @@
  * @import { AgyAuthList } from './agy-usage.js'
  */
 import { activeLoginReturnStore } from '../active-login-return-store.js';
+import { agyEmail } from '../worker/agy-model-list.js';
 import { probeProviderAfterLogin } from '../worker/attach.js';
 import {
+  agyActiveOf,
   listAgyAccounts,
   runAgyCredentialChange,
   runAgyRemove,
@@ -86,27 +88,50 @@ export function createAgySwitchHandler(options = {}) {
       res.status(400).json({ ok: false, error: 'invalid_key' });
       return;
     }
-    const list = await listAccounts();
-    if (!list.ok) {
-      answer(res, { ok: false, error: 'account_list_unavailable' });
-      return;
-    }
-    if (!list.capabilities.switch) {
-      answer(res, { ok: false, error: 'not_supported' });
-      return;
-    }
-    const slot = list.slots[request.number - 1];
-    if (!slot || slot.name !== request.key) {
-      answer(res, { ok: false, error: 'account_changed' });
-      return;
-    }
     const result = await change(async () => {
+      const list = await listAccounts().catch(
+        () => /** @type {const} */ ({ ok: false })
+      );
+      if (!list.ok) {
+        return { ok: false, error: 'account_list_unavailable' };
+      }
+      if (!list.capabilities.switch) {
+        return { ok: false, error: 'not_supported' };
+      }
+      const slot = list.slots[request.number - 1];
+      const email = agyEmail(slot?.account);
+      if (!slot || slot.name !== request.key || !email) {
+        return { ok: false, error: 'account_changed' };
+      }
+      const before = agyActiveOf(list);
+      if (before.state === 'unsaved' || before.state === 'pending') {
+        return {
+          ok: false,
+          error:
+            before.state === 'unsaved' ? 'active_unsaved' : 'restore_pending'
+        };
+      }
       const switched = await runSwitch(slot.name);
-      if (switched.ok) {
+      if (!switched.ok) {
+        return switched;
+      }
+      const latest = agyActiveOf(
+        await listAccounts().catch(() => /** @type {const} */ ({ ok: false }))
+      );
+      const confirmed =
+        switched.active === slot.name &&
+        agyEmail(switched.account) === email &&
+        latest.slot?.name === slot.name &&
+        agyEmail(latest.slot.account) === email;
+      if (confirmed) {
         clearDeparture();
       }
-      return switched;
+      return { ...switched, active_confirmed: confirmed };
     });
+    if (result.ok && result.active_confirmed !== true) {
+      answer(res, { ok: false, error: 'switch_unverified' });
+      return;
+    }
     if (result.ok) {
       probeProviderAfterLogin('agy');
     }
