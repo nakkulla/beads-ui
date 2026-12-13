@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseAgyAuthList } from './agy-usage.js';
 
 /** @import { LoginMode, LoginResult, LoginState, RunCommand } from './account-login.js' */
 /** @import { AgyLoginDeps } from './account-login.js' */
@@ -10,6 +11,7 @@ import path from 'node:path';
  * @typedef {'ready'|'unverified'|'needs_login'} Readiness
  * @typedef {'isolated'|'shared'} AuthStage
  * @typedef {AuthStage|'verify'|'recover'} Stage
+ * @typedef {'starting'|'checking_copy'|'awaiting_user'|'verifying'|'restoring'} PreparationPhase
  * @typedef {{ slot: string, email: string }} Target
  * @typedef {Target & { mode: LoginMode, number: number|null }} RequestTarget
  * @typedef {{ isolated: Readiness, shared: Readiness }} ReadinessPair
@@ -18,7 +20,8 @@ import path from 'node:path';
  * @typedef {RequestTarget & {
  *   id: string, record: RecordEntry|null, running: boolean, stopped: 'cancelled'|'expired'|null,
  *   state: LoginState, error: string|null, result: LoginResult|null, revision: number,
- *   readiness: ReadinessPair, stage: Stage|null, action: 'choose'|'retry'|'wait'|null,
+ *   readiness: ReadinessPair, stage: Stage|null, action: 'choose'|'retry'|'wait'|'retry_shared'|null,
+ *   preparation_phase: PreparationPhase|null, phase_started_at: number,
  *   authorization: { id: string, url: string, send: (code: string) => boolean }|null,
  *   cancelChild: (() => void)|null, sent: boolean, timer: ReturnType<typeof setTimeout>|null
  * }} Job
@@ -35,18 +38,28 @@ const FAILURES = new Set([
   'account_in_other_slot',
   'account_mismatch',
   'bad_account_home',
+  'bad_ui_message',
   'busy',
   'cancelled',
   'checkpoint_pending',
   'keychain_unavailable',
+  'login_code_expired',
+  'login_code_rejected',
   'login_failed',
+  'login_prompt_unsupported',
+  'login_start_timeout',
+  'login_store_mismatch',
   'login_unverified',
   'provision_unsupported',
   'restore_pending',
+  'shared_check_failed',
   'slot_unreadable',
   'verification_required'
 ]);
 const MAX_OUTPUT = 16 * 1024;
+const START_TIMEOUT_MS = 30_000;
+const START_WATCHDOG_MS = 35_000;
+const CODE_TIMEOUT_MS = 300_000;
 
 const CLAIM_LOCK = `import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -156,7 +169,10 @@ function answerOf(output, target, stage) {
     }
     if (
       frame.status === 'incomplete' &&
-      frame.next === null &&
+      (frame.next === null ||
+        (stage === 'shared' &&
+          frame.error === 'shared_check_failed' &&
+          frame.next === 'shared')) &&
       !['restore_pending', 'checkpoint_pending', 'busy'].includes(frame.error)
     ) {
       return { ok: false, error: frame.error, next: null };
@@ -376,6 +392,8 @@ export function createAgyProvision(deps) {
       revision: 0,
       readiness: { isolated: 'unverified', shared: 'unverified' },
       stage: null,
+      preparation_phase: null,
+      phase_started_at: 0,
       action: null,
       authorization: null,
       cancelChild: null,
@@ -441,6 +459,27 @@ export function createAgyProvision(deps) {
     job.revision += 1;
   }
 
+  /** @param {Job} job - @param {PreparationPhase|null} phase @param {boolean} [new_phase] */
+  function showPhase(job, phase, new_phase = false) {
+    if (job.preparation_phase === phase && !new_phase) {
+      return;
+    }
+    job.preparation_phase = phase;
+    job.phase_started_at = performance.now();
+    job.revision += 1;
+    if (phase === 'restoring') {
+      invalidate();
+    }
+  }
+
+  function invalidate() {
+    try {
+      agy.invalidate();
+    } catch {
+      // A cache error cannot interrupt a credential transaction or recovery.
+    }
+  }
+
   /** @param {Job} job - @param {'cancelled'|'expired'} reason */
   async function stop(job, reason) {
     if (job.state === 'done') {
@@ -451,6 +490,7 @@ export function createAgyProvision(deps) {
     if (job.running) {
       job.action = 'wait';
       job.state = 'verifying';
+      showPhase(job, 'restoring');
       job.cancelChild?.();
       return;
     }
@@ -476,14 +516,22 @@ export function createAgyProvision(deps) {
   /** @param {string} bin */
   async function capable(bin) {
     try {
-      const answer = await run(bin, ['provision-capabilities', '--json'], {
-        timeout_ms: 10_000
-      });
-      const frame = jsonObject(answer.stdout);
+      const options = { timeout_ms: 10_000 };
+      const [reported, listed] = await Promise.all([
+        run(bin, ['provision-capabilities', '--json'], options),
+        run(bin, ['list', '--json'], options)
+      ]);
+      const frame = jsonObject(reported.stdout);
+      const list = parseAgyAuthList(listed.stdout);
       return (
-        answer.code === 0 &&
+        reported.code === 0 &&
         frame?.ok === true &&
-        frame.capabilities?.provision === true
+        frame.capabilities?.provision === true &&
+        frame.capabilities?.provision_progress === true &&
+        listed.code === 0 &&
+        list.ok &&
+        list.capabilities.provision === true &&
+        list.capabilities.provision_progress === true
       );
     } catch {
       return false;
@@ -535,7 +583,7 @@ export function createAgyProvision(deps) {
         '--stage',
         stage,
         '--json',
-        ...(auth ? ['--ui-fd', '3'] : []),
+        ...(auth ? ['--ui-fd', '3', '--progress'] : []),
         ...(reauth ? ['--reauth'] : [])
       ],
       {
@@ -550,16 +598,31 @@ export function createAgyProvision(deps) {
     const gate = /** @type {import('node:stream').Writable} */ (child.stdio[4]);
     let stdout = '';
     let input = '';
-    let framed = false;
+    /** @type {PreparationPhase|null} */
+    let phase = null;
+    let checked_copy = false;
+    let started_login = false;
+    let verified_login = false;
     let invalid = false;
     let ended = false;
+    /** @type {string|null} */
+    let timed_out = null;
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let watchdog;
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let deadline;
     job.sent = false;
+    const clearTimers = () => {
+      clearTimeout(watchdog);
+      clearTimeout(deadline);
+    };
     const exited = new Promise((resolve) => {
       child.once('error', () => {
         invalid = true;
       });
       child.once('close', (code) => {
         ended = true;
+        clearTimers();
         clearApproval(job);
         job.cancelChild = null;
         resolve(code);
@@ -568,13 +631,33 @@ export function createAgyProvision(deps) {
     job.cancelChild = () => {
       // Closing also cancels during provider usage verification, after the
       // producer has stopped reading authorization messages.
+      clearTimers();
+      input = '';
       ui?.destroy();
       gate.destroy();
     };
     const badOutput = () => {
       invalid = true;
       clearApproval(job);
+      job.state = 'verifying';
+      showPhase(job, 'restoring');
       job.cancelChild?.();
+    };
+    /** @param {string} error */
+    const timeout = (error) => {
+      timed_out = error;
+      badOutput();
+    };
+    const waitForStart = () => {
+      clearTimers();
+      deadline = setTimeout(() => {
+        job.error = 'login_start_timeout';
+        job.revision += 1;
+      }, START_TIMEOUT_MS);
+      watchdog = setTimeout(
+        () => timeout('login_start_timeout'),
+        START_WATCHDOG_MS
+      );
     };
     ui?.on('error', badOutput);
     gate.on('error', badOutput);
@@ -586,28 +669,29 @@ export function createAgyProvision(deps) {
         }
       }
     });
-    ui?.on('data', (chunk) => {
-      if (invalid || job.stopped) {
-        return;
+    /** @param {string} line */
+    function readFrame(line) {
+      const frame = jsonObject(line);
+      if (!auth || !ui || !matches(job, frame) || frame.stage !== stage) {
+        return false;
       }
-      input += String(chunk);
-      if (framed || input.length > MAX_OUTPUT) {
-        badOutput();
-        return;
+      if (frame.event === 'progress') {
+        return readProgress(frame.phase);
       }
-      if (!input.includes('\n')) {
-        return;
+      const url = authorizationUrl(frame, job, stage);
+      if (!url || phase !== 'starting' || job.error === 'login_start_timeout') {
+        if (job.error === 'login_start_timeout') {
+          timed_out = job.error;
+        }
+        return false;
       }
-      const url =
-        input.indexOf('\n') === input.length - 1 && auth
-          ? authorizationUrl(jsonObject(input), job, stage)
-          : null;
-      input = '';
-      framed = true;
-      if (!url) {
-        badOutput();
-        return;
-      }
+      clearTimers();
+      deadline = setTimeout(
+        () => timeout('login_code_expired'),
+        CODE_TIMEOUT_MS
+      );
+      phase = 'awaiting_user';
+      showPhase(job, phase);
       job.authorization = {
         id: randomUUID(),
         url,
@@ -615,6 +699,7 @@ export function createAgyProvision(deps) {
           if (ui.destroyed || ended) {
             return false;
           }
+          clearTimers();
           ui.write(`${JSON.stringify({ code })}\n`, (error) => {
             if (error) {
               badOutput();
@@ -623,8 +708,76 @@ export function createAgyProvision(deps) {
           return true;
         }
       };
-      job.revision += 1;
       job.state = 'awaiting_user';
+      return true;
+    }
+    /** @param {unknown} next */
+    function readProgress(next) {
+      if (next === phase && next !== null && next !== 'awaiting_user') {
+        return true;
+      }
+      if (
+        next === 'checking_copy' &&
+        phase === null &&
+        stage === 'shared' &&
+        !reauth
+      ) {
+        checked_copy = true;
+      } else if (
+        next === 'starting' &&
+        !started_login &&
+        (phase === null || (checked_copy && phase === 'restoring'))
+      ) {
+        started_login = true;
+      } else if (
+        next === 'verifying' &&
+        phase === 'awaiting_user' &&
+        job.sent
+      ) {
+        verified_login = true;
+      } else if (
+        next === 'restoring' &&
+        phase !== null &&
+        phase !== 'restoring'
+      ) {
+        clearApproval(job);
+      } else {
+        return false;
+      }
+      if (phase === null && job.error === 'login_start_timeout') {
+        job.error = null;
+      }
+      phase = next;
+      if (next === 'starting') {
+        waitForStart();
+      } else {
+        clearTimers();
+      }
+      showPhase(job, phase, next === 'starting');
+      job.state = next === 'starting' ? 'starting' : 'verifying';
+      return true;
+    }
+    ui?.setEncoding('utf8');
+    ui?.on('data', (chunk) => {
+      if (invalid || job.stopped) {
+        return;
+      }
+      const lines = (input + String(chunk)).split('\n');
+      input = lines.pop() ?? '';
+      for (const line of lines) {
+        if (Buffer.byteLength(line) > MAX_OUTPUT || !readFrame(line)) {
+          badOutput();
+          return;
+        }
+      }
+      if (Buffer.byteLength(input) > MAX_OUTPUT) {
+        badOutput();
+      }
+    });
+    ui?.on('end', () => {
+      if (input) {
+        badOutput();
+      }
     });
     try {
       if (child.pid === undefined) {
@@ -638,6 +791,10 @@ export function createAgyProvision(deps) {
         if (job.stopped && stage !== 'recover') {
           job.cancelChild?.();
         } else if (!invalid && !ended) {
+          if (auth) {
+            showPhase(job, 'starting');
+            waitForStart();
+          }
           gate.end('1');
         }
       }
@@ -654,13 +811,19 @@ export function createAgyProvision(deps) {
       job,
       stage
     );
-    return reauth && answer.ok && !job.sent
-      ? /** @type {const} */ ({
-          ok: false,
-          error: 'provision_response_invalid',
-          next: null
-        })
-      : answer;
+    if (
+      timed_out ||
+      (answer.ok &&
+        ((phase !== null && phase !== 'restoring') ||
+          ((reauth || started_login) && !verified_login)))
+    ) {
+      return /** @type {const} */ ({
+        ok: false,
+        error: timed_out ?? 'provision_response_invalid',
+        next: null
+      });
+    }
+    return answer;
   }
 
   /** @param {string} bin - @param {Job} job @param {Stage} stage @param {boolean} [reauth] */
@@ -672,7 +835,12 @@ export function createAgyProvision(deps) {
     const shared =
       stage === 'shared' || (stage === 'recover' && entry.stage === 'shared');
     job.stage = stage;
-    job.state = 'verifying';
+    const auth = stage === 'shared' || stage === 'isolated';
+    job.state = auth ? 'starting' : 'verifying';
+    showPhase(job, null);
+    if (!auth) {
+      showPhase(job, stage === 'recover' ? 'restoring' : 'verifying');
+    }
     clearApproval(job);
     if (shared && (await deps.reserveShared())) {
       return /** @type {const} */ ({ ok: false, error: 'busy', next: 'wait' });
@@ -685,11 +853,13 @@ export function createAgyProvision(deps) {
           next: null
         });
       }
+      invalidate();
       return await runStage(bin, job, entry, stage, reauth);
     } finally {
       if (shared) {
         agy.end();
       }
+      invalidate();
     }
   }
 
@@ -738,8 +908,19 @@ export function createAgyProvision(deps) {
       await setRecord(job, null);
     }
     job.state = job.stopped ?? (waiting ? 'verifying' : 'failed');
-    job.error = error ?? (answer.ok ? null : answer.error);
-    job.action = waiting ? 'wait' : 'retry';
+    job.error =
+      !answer.ok && answer.error === 'restore_pending'
+        ? answer.error
+        : (error ?? (answer.ok ? null : answer.error));
+    job.action = waiting
+      ? 'wait'
+      : !job.stopped &&
+          answer.ok &&
+          error === 'shared_check_failed' &&
+          answer.next === 'shared' &&
+          answer.shared === 'unverified'
+        ? 'retry_shared'
+        : 'retry';
   }
 
   /** @param {Job} job */
@@ -759,22 +940,28 @@ export function createAgyProvision(deps) {
     job.state = 'done';
     job.stage = null;
     job.revision += 1;
-    try {
-      agy.invalidate();
-    } catch {
-      // The meter still refreshes its account list on the validated result.
-    }
+    invalidate();
   }
 
   /**
    * @param {Job} job
    * @param {AuthStage|null} [reauth]
    * @param {boolean} [recovery_only]
+   * @param {boolean} [unverified_shared]
    */
-  async function advance(job, reauth = null, recovery_only = false) {
+  async function advance(
+    job,
+    reauth = null,
+    recovery_only = false,
+    unverified_shared = false
+  ) {
     try {
       const bin = resolveBin('agy-auth');
-      if (!bin || !(await capable(bin))) {
+      const supports_progress = bin && !recovery_only && (await capable(bin));
+      if (
+        !bin ||
+        (!supports_progress && !recovery_only && !job.record?.stage)
+      ) {
         await pause(
           job,
           {
@@ -800,6 +987,10 @@ export function createAgyProvision(deps) {
         await pause(job, state, null);
         return;
       }
+      if (!supports_progress) {
+        await pause(job, state, 'provision_unsupported');
+        return;
+      }
       if (job.record?.stage) {
         await setRecord(job, { ...job.record, stage: null });
       }
@@ -809,9 +1000,21 @@ export function createAgyProvision(deps) {
       }
       if (state.next === null && job.mode === 'relogin' && !reauth) {
         job.action = 'choose';
+        job.timer = setTimeout(() => {
+          job.timer = null;
+          void stop(job, 'expired').catch(() => {});
+        }, deps.timeout_ms);
+        job.timer.unref();
         return;
       }
-      if (reauth && state.next !== null) {
+      if (
+        reauth &&
+        (unverified_shared
+          ? state.isolated !== 'ready' ||
+            state.shared !== 'unverified' ||
+            state.next !== 'shared'
+          : state.next !== null)
+      ) {
         await pause(job, state, 'provision_stalled');
         return;
       }
@@ -859,6 +1062,12 @@ export function createAgyProvision(deps) {
     } finally {
       job.running = false;
       job.stage = null;
+      showPhase(
+        job,
+        job.action === 'wait' && job.error === 'restore_pending'
+          ? 'restoring'
+          : null
+      );
       clearApproval(job);
       if (job.action !== 'choose' && job.timer) {
         clearTimeout(job.timer);
@@ -868,10 +1077,16 @@ export function createAgyProvision(deps) {
     }
   }
 
-  /** @param {Job} job - @param {AuthStage|null} [reauth] @param {boolean} [recovery_only] */
-  function launch(job, reauth = null, recovery_only = false) {
+  /** @param {Job} job - @param {AuthStage|null} [reauth] @param {boolean} [recovery_only] @param {boolean} [unverified_shared] */
+  function launch(
+    job,
+    reauth = null,
+    recovery_only = false,
+    unverified_shared = false
+  ) {
     if (job.timer) {
       clearTimeout(job.timer);
+      job.timer = null;
     }
     job.running = true;
     job.stopped = null;
@@ -880,12 +1095,7 @@ export function createAgyProvision(deps) {
     job.error = null;
     job.result = null;
     clearApproval(job);
-    job.timer = setTimeout(() => {
-      job.timer = null;
-      void stop(job, 'expired').catch(() => {});
-    }, deps.timeout_ms);
-    job.timer.unref();
-    return advance(job, reauth, recovery_only);
+    return advance(job, reauth, recovery_only, unverified_shared);
   }
 
   return {
@@ -929,6 +1139,11 @@ export function createAgyProvision(deps) {
         url: job.authorization?.url ?? null,
         user_code: null,
         needs_code: job.authorization !== null && !job.sent,
+        preparation_phase: job.preparation_phase,
+        preparation_elapsed_seconds:
+          job.preparation_phase === null
+            ? null
+            : Math.floor((performance.now() - job.phase_started_at) / 1000),
         preparation: {
           slot: job.slot,
           email: job.email,
@@ -964,6 +1179,7 @@ export function createAgyProvision(deps) {
       const sent = job.authorization.send(code);
       clearApproval(job);
       job.state = 'verifying';
+      showPhase(job, 'verifying');
       return sent
         ? /** @type {const} */ ({ ok: true, state: job.state })
         : /** @type {const} */ ({ ok: false, error: 'code_send_failed' });
@@ -985,6 +1201,8 @@ export function createAgyProvision(deps) {
         (action === 'isolated' || action === 'shared')
       ) {
         void launch(job, action);
+      } else if (job.action === 'retry_shared' && action === 'shared') {
+        void launch(job, 'shared', false, true);
       } else if (job.action !== 'choose' && action === 'retry') {
         void launch(job);
       } else {

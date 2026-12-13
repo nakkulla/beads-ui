@@ -22,7 +22,6 @@ import path from 'node:path';
 import { runShell } from '../bd.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import {
-  activeAgySlot,
   agyCredentialGeneration,
   agyEmail,
   agyModelList,
@@ -39,16 +38,17 @@ import { hubPane } from '../worker/tmux-launcher.js';
 /**
  * @typedef {import('../worker/agy-model-list.js').AgyUsageWindow} AgyUsageWindow
  * @typedef {import('../worker/agy-model-list.js').AgyQuota} AgyQuota
- * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AgyCapabilities
+ * @typedef {'saved'|'unsaved'|'signed_out'|'pending'|'unknown'} AgyActiveState
+ * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean, provision_progress?: boolean }} AgyCapabilities
  * @typedef {{ name: string, account: string|null, active: boolean, saved_at: string|null, usage: unknown[]|null, usage_at: string|null, isolated?: boolean }} AgyAuthSlot
  * @typedef {{ slot: string, account: string, owner: string, created_at: string }} AgyAuthCheckpoint
- * @typedef {{ ok: true, capabilities: AgyCapabilities, active: string|null, slots: AgyAuthSlot[] }} AgyAuthSlots
+ * @typedef {{ ok: true, capabilities: AgyCapabilities, active: string|null, active_state?: AgyActiveState, slots: AgyAuthSlot[] }} AgyAuthSlots
  * @typedef {AgyAuthSlots | { ok: false }} AgyAuthList
  * @typedef {(AgyAuthSlots & { checkpoint: AgyAuthCheckpoint|null }) | { ok: false }} AgyAuthListWithCheckpoint
  * @typedef {{ quota: AgyQuota, groups: unknown, read_at: number, identity?:string|null }} AgyUsageRead
  * @typedef {{ key: string, number: number, email: string, policy_email?:string, isolated?:boolean, alias: string|null, plan: null, active: boolean, status: string, windows: AgyUsageWindow[], fetchedAt: string|null, ageSeconds: number|null }} AgyUsageAccount
- * @typedef {{ available: false, list_available?:boolean, capabilities?: AgyCapabilities, accounts?: AgyUsageAccount[] }
- *   | { available: true, list_available?:boolean, provider: 'agy', windows: AgyUsageWindow[], fetchedAt: string, ageSeconds: number, capabilities: AgyCapabilities, accounts: AgyUsageAccount[] }} AgyUsagePayload
+ * @typedef {{ active_state:AgyActiveState, list_available:boolean, capabilities: AgyCapabilities, accounts: AgyUsageAccount[] } & (
+ *   { available: false } | { available: true, provider: 'agy', windows: AgyUsageWindow[], fetchedAt: string, ageSeconds: number })} AgyUsagePayload
  * @typedef {(args: string[], options?: { timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} RunAgyAuth
  */
 
@@ -222,12 +222,58 @@ export function parseAgyAuthList(text) {
       switch: raw_capabilities.switch === true,
       remove: raw_capabilities.remove === true,
       restore: raw_capabilities.restore === true,
-      ...(raw_capabilities.provision === true ? { provision: true } : {})
+      ...(raw_capabilities.provision === true ? { provision: true } : {}),
+      ...(raw_capabilities.provision_progress === true
+        ? { provision_progress: true }
+        : {})
     },
     active: stringOrNull(root.active),
+    ...(root.active_state === undefined
+      ? {}
+      : {
+          active_state:
+            (root.active === null || typeof root.active === 'string') &&
+            ['saved', 'unsaved', 'signed_out', 'pending', 'unknown'].includes(
+              root.active_state
+            )
+              ? root.active_state
+              : 'unknown'
+        }),
     slots,
     checkpoint: parseCheckpoint(root.checkpoint)
   };
+}
+
+/**
+ * @param {AgyAuthList} list
+ * @returns {{ state: 'saved', slot: AgyAuthSlot } | { state: Exclude<AgyActiveState, 'saved'>, slot?: undefined }}
+ */
+export function agyActiveOf(list) {
+  if (!list.ok) {
+    return { state: 'unknown' };
+  }
+  const marked = list.slots.filter((slot) => slot.active);
+  if (list.active_state === undefined || list.active_state === 'saved') {
+    const slot = marked[0];
+    if (
+      marked.length === 1 &&
+      slot.name === list.active &&
+      agyEmail(slot.account) &&
+      list.slots.filter((item) => item.name === list.active).length === 1
+    ) {
+      return { state: 'saved', slot };
+    }
+  }
+  if (
+    list.active === null &&
+    marked.length === 0 &&
+    (list.active_state === 'signed_out' ||
+      list.active_state === 'pending' ||
+      list.active_state === 'unsaved')
+  ) {
+    return { state: list.active_state };
+  }
+  return { state: 'unknown' };
 }
 
 /**
@@ -239,6 +285,7 @@ export function parseAgyAuthList(text) {
 export async function listAgyAccounts(options = {}) {
   const run = options.run || runAgyAuth;
   const generation = agyCredentialGeneration();
+  const usage_generation = cache_generation;
   let list = /** @type {AgyAuthListWithCheckpoint} */ ({ ok: false });
   try {
     const result = await run(['list', '--json'], {
@@ -250,7 +297,11 @@ export async function listAgyAccounts(options = {}) {
   } catch {
     // A failed read invalidates the observed slot list for this generation.
   }
-  if (!options.run && generation === agyCredentialGeneration()) {
+  if (
+    !options.run &&
+    generation === agyCredentialGeneration() &&
+    usage_generation === cache_generation
+  ) {
     observed_slots = list.ok
       ? { list, expires_at: Date.now() + CACHE_TTL_MS }
       : null;
@@ -297,11 +348,9 @@ function snapshotAge(fetched_at, now) {
  * @returns {AgyUsagePayload}
  */
 export function normalizeAgyUsage(usage, list, now) {
-  if (usage === null && !list.ok) {
-    return { available: false };
-  }
+  const active = agyActiveOf(list);
   const live =
-    usage === null
+    usage === null || (active.state !== 'saved' && active.state !== 'unsaved')
       ? null
       : {
           windows: agyUsageWindows(agyUsageBuckets(usage.groups)),
@@ -326,7 +375,6 @@ export function normalizeAgyUsage(usage, list, now) {
   }
   /** @type {AgyUsageAccount[]} */
   const accounts = [];
-  let has_active = false;
   if (list.ok) {
     list.slots.forEach((slot, index) => {
       const identity = {
@@ -339,19 +387,16 @@ export function normalizeAgyUsage(usage, list, now) {
         alias: slot.name,
         ...(slot.isolated === undefined ? {} : { isolated: slot.isolated })
       };
-      if (slot.active || slot.name === list.active) {
-        has_active = true;
-        if (slot.isolated !== true) {
-          accounts.push(activeRow(identity));
-          return;
-        }
+      if (slot === active.slot && slot.isolated !== true) {
+        accounts.push(activeRow(identity));
+        return;
       }
       const windows = agyUsageWindows(slot.usage ?? []);
       const observed = windows.length > 0 && slot.usage_at !== null;
       accounts.push({
         ...identity,
         plan: null,
-        active: slot.active || slot.name === list.active,
+        active: slot === active.slot,
         status: observed ? 'ok' : 'no_usage',
         windows: observed ? windows : [],
         fetchedAt: observed ? slot.usage_at : null,
@@ -362,7 +407,7 @@ export function normalizeAgyUsage(usage, list, now) {
       });
     });
   }
-  if (!has_active) {
+  if (active.state === 'unsaved') {
     accounts.push(
       activeRow({
         key: SIGNED_IN_KEY,
@@ -372,24 +417,22 @@ export function normalizeAgyUsage(usage, list, now) {
       })
     );
   }
-  const capabilities = list.ok ? list.capabilities : { ...NO_CAPABILITIES };
+  const details = {
+    active_state: active.state,
+    list_available: list.ok,
+    capabilities: list.ok ? list.capabilities : { ...NO_CAPABILITIES },
+    accounts
+  };
   if (!live) {
-    return {
-      available: false,
-      list_available: list.ok,
-      capabilities,
-      accounts
-    };
+    return { available: false, ...details };
   }
   return {
     available: true,
     provider: 'agy',
-    list_available: list.ok,
+    ...details,
     windows: live.windows,
     fetchedAt: live.fetchedAt,
-    ageSeconds: snapshotAge(live.fetchedAt, now),
-    capabilities,
-    accounts
+    ageSeconds: snapshotAge(live.fetchedAt, now)
   };
 }
 
@@ -424,13 +467,15 @@ function cacheExpiry(payload, now) {
  * @returns {Promise<AgyUsagePayload>}
  */
 async function getAgyUsage(readUsage, listAccounts, now, isolated = false) {
+  const initial_generation = cache_generation;
   const before = await listAccounts().catch(
     () => /** @type {const} */ ({ ok: false })
   );
-  const identity = agySlotKey(activeAgySlot(before));
-  if (!before.ok && cache_identity) {
-    return { available: false, list_available: false };
+  if (initial_generation !== cache_generation) {
+    return normalizeAgyUsage(null, { ok: false }, now);
   }
+  const active = agyActiveOf(before);
+  const identity = agySlotKey(active.slot);
   const signature = JSON.stringify([isolated, before]);
   if (signature !== catalog_signature || identity !== cache_identity) {
     invalidateCache();
@@ -448,8 +493,10 @@ async function getAgyUsage(readUsage, listAccounts, now, isolated = false) {
   }
   const generation = cache_generation;
   const pending = Promise.all([
-    readUsage().catch(() => null),
-    isolated && before.ok
+    active.state === 'saved' || active.state === 'unsaved'
+      ? readUsage().catch(() => null)
+      : Promise.resolve(null),
+    isolated && before.ok && active.state !== 'pending'
       ? Promise.all(
           before.slots
             .filter((slot) => slot.isolated === true)
@@ -460,25 +507,32 @@ async function getAgyUsage(readUsage, listAccounts, now, isolated = false) {
     const after = await listAccounts().catch(
       () => /** @type {const} */ ({ ok: false })
     );
-    if (
-      generation !== cache_generation ||
-      (usage?.identity !== undefined && usage.identity !== identity) ||
-      agySlotKey(activeAgySlot(after)) !== identity ||
-      (before.ok && !after.ok)
-    ) {
-      return /** @type {AgyUsagePayload} */ ({
-        available: false,
-        list_available: false
-      });
+    if (generation !== cache_generation) {
+      return normalizeAgyUsage(null, { ok: false }, now);
     }
-    const payload = normalizeAgyUsage(usage, after, now);
+    const latest = agyActiveOf(after);
+    const same_active =
+      latest.state === active.state &&
+      latest.slot?.name === active.slot?.name &&
+      latest.slot?.account === active.slot?.account &&
+      agySlotKey(latest.slot) === identity;
+    const verified_usage =
+      same_active &&
+      (usage?.identity === undefined || usage.identity === identity);
+    const payload = normalizeAgyUsage(
+      verified_usage ? usage : null,
+      after,
+      now
+    );
     if (isolated) {
       payload.capabilities = {
         ...(payload.capabilities ?? NO_CAPABILITIES),
         isolated_login: true
       };
     }
-    if (generation === cache_generation) {
+    if (!verified_usage) {
+      invalidateCache();
+    } else {
       catalog_signature = JSON.stringify([isolated, after]);
       cached_payload = payload;
       cache_expires_at = cacheExpiry(payload, now);
@@ -523,6 +577,7 @@ export function invalidateCache() {
   cached_payload = null;
   cache_expires_at = 0;
   in_flight = null;
+  observed_slots = null;
 }
 
 /**
@@ -540,17 +595,28 @@ export function createAgyUsageHandler(options = {}) {
     (options.listAccounts ? async () => false : agyAccountIsolation);
 
   /**
-   * @param {Request} _req
+   * @param {Request} req
    * @param {Response} res
    */
-  async function handler(_req, res) {
-    const payload = withCurrentAge(
-      await getAgyUsage(readUsage, listAccounts, now, await isolation()),
-      now
-    );
+  async function handler(req, res) {
+    /** @type {AgyUsagePayload} */
+    let data;
+    if (req.query?.fresh === '1') {
+      const generation = cache_generation;
+      const list = await listAccounts().catch(
+        () => /** @type {const} */ ({ ok: false })
+      );
+      data = normalizeAgyUsage(
+        null,
+        generation === cache_generation ? list : { ok: false },
+        now
+      );
+    } else {
+      data = await getAgyUsage(readUsage, listAccounts, now, await isolation());
+    }
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
-    res.status(200).send(payload);
+    res.status(200).send(withCurrentAge(data, now));
   }
 
   return handler;
