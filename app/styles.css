@@ -9677,6 +9677,11 @@ button.detail-session__leg:focus-visible {
 }
 
 .preset-manage__profile-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-6);
   margin-bottom: var(--sp-4);
   color: var(--text-secondary);
   font-size: var(--fs-chip);
@@ -9723,6 +9728,8 @@ button.detail-session__leg:focus-visible {
 
 .preset-manage__editor {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-6);
   flex-basis: 100%;
   min-width: 0;
 }

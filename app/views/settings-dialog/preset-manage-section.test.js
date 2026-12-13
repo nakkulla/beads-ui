@@ -7,6 +7,120 @@ import {
   createPresetManageSection
 } from './preset-manage-section.js';
 
+/**
+ * @param {string} action
+ * @param {string} [profile]
+ */
+function button(action, profile = 'general') {
+  return /** @type {HTMLButtonElement} */ (
+    host.querySelector(`[data-profile="${profile}"] [data-action="${action}"]`)
+  );
+}
+
+/** @param {string} name */
+function enterName(name) {
+  const input = /** @type {HTMLInputElement} */ (
+    host.querySelector('.preset-manage__editor input')
+  );
+  input.value = name;
+  input.dispatchEvent(new Event('input'));
+  return input;
+}
+
+describe('프리셋 추가', () => {
+  test('keeps one draft through a conflict until cancellation', async () => {
+    const { transport } = mount(SNAPSHOT, {
+      ...SNAPSHOT,
+      revision: 6,
+      applied: false,
+      conflict: true
+    });
+    button('preset-create').click();
+    enterName('보존');
+    button('preset-create', 'quick_fix').click();
+
+    button('preset-values-save').click();
+    await settle();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      CONFLICT_TEXT
+    );
+    expect(host.querySelector('input')?.value).toBe('보존');
+    button('preset-values-cancel').click();
+    expect(host.querySelector('input')).toBeNull();
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+  test.each(['   ', ' 가벼운 수정 ', ' test '])(
+    'rejects the name "%s" locally',
+    async (name) => {
+      const { transport } = mount({
+        ...SNAPSHOT,
+        presets: [...SNAPSHOT.presets, { id: 'x', name: 'Test' }]
+      });
+      button('preset-create').click();
+      enterName(name);
+
+      button('preset-values-save').click();
+      await settle();
+
+      expect(transport).not.toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"]')).toBeTruthy();
+    }
+  );
+
+  test('waits for a delegation runtime before offering models', () => {
+    mount(SNAPSHOT);
+
+    button('preset-create').click();
+
+    expect(select('impl_model').disabled).toBe(true);
+  });
+  test.each(['general', 'quick_fix'])(
+    'creates one %s preset from an empty list',
+    async (profile) => {
+      const preset = {
+        id: 'new',
+        name: '새 설정',
+        applies_to: profile,
+        settings: { impl_dispatch: 'main' }
+      };
+      const { transport } = mount(
+        { ...SNAPSHOT, presets: [] },
+        { ...SNAPSHOT, revision: 6, applied: true, presets: [preset] }
+      );
+
+      button('preset-create', profile).click();
+      expect(
+        Array.from(
+          host.querySelectorAll('select,input'),
+          (field) => /** @type {HTMLInputElement} */ (field).value
+        ).every((value) => !value)
+      ).toBe(true);
+      enterName(' 새 설정 ');
+      choose('impl_dispatch', 'main');
+      const save = button('preset-values-save', profile);
+      save.click();
+      save.click();
+      await settle();
+
+      expect(transport.mock.calls).toEqual([
+        [
+          'impl-preset-create',
+          {
+            expected_revision: 5,
+            name: preset.name,
+            applies_to: profile,
+            settings: preset.settings
+          }
+        ]
+      ]);
+      expect(
+        host.querySelector(`[data-profile="${profile}"] [data-preset-id="new"]`)
+      ).toBeTruthy();
+      expect(host.querySelector('.preset-manage__editor')).toBeNull();
+    }
+  );
+});
 /** @type {HTMLElement} */
 let host;
 
@@ -398,8 +512,9 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
   });
 
   test.each([
-    ['opus', 'opus', false],
-    ['sol', 'astra', true]
+    ['opus', 'opus', 0],
+    ['sol', 'astra', 2],
+    ['sol', 'codex', 3]
   ])(
     'shows speed fields according to the %s runner',
     (model, reviewer, visible) => {
@@ -420,10 +535,33 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
       control('g1', 'preset-edit-values').click();
 
       expect(host.querySelectorAll('[data-preset-key$="_speed"]')).toHaveLength(
-        visible ? 3 : 0
+        visible
       );
     }
   );
+
+  test('saves a Gemini orchestration id and reviewer token without UI filters', async () => {
+    const { transport } = mount(SNAPSHOT);
+    button('preset-create').click();
+    enterName('Gemini');
+
+    for (const prefix of ['orchestration', 'impl_review']) {
+      choose(prefix + '_runtime', 'agy');
+      expect(
+        Array.from(select(prefix + '_model').options, (option) => option.value)
+      ).toEqual(['', 'neon']);
+      choose(prefix + '_model', 'neon');
+      choose(prefix + '_effort', 'medium');
+    }
+    button('preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual({
+      orchestration_model: 'gemini-4-neon-medium',
+      impl_review_model: 'neon',
+      impl_review_effort: 'medium'
+    });
+  });
 
   test('omits delegation values when saving a switch to main', async () => {
     const { transport } = mount({
@@ -615,19 +753,24 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
   test('stores a chosen agy model and its effort in the canonical keys', async () => {
     const { transport } = mount(SNAPSHOT);
     control('g1', 'preset-edit-values').click();
-    choose('impl_model', 'gemini-4-neon-high');
+    expect(document.activeElement?.tagName).not.toBe('SELECT');
+    choose('impl_runtime', 'agy');
+    expect(select('impl_model').value).toBe('');
+    choose('impl_model', 'neon');
+    choose('impl_effort', 'high');
 
     control('g1', 'preset-values-save').click();
     await settle();
 
     expect(transport.mock.calls[0][1].settings).toEqual({
+      impl_runtime: 'agy',
       impl_model: 'neon',
       impl_effort: 'high'
     });
   });
 
   test.each([
-    ['high', ['', 'auto', 'high']],
+    ['high', ['', 'auto', 'medium', 'high']],
     [undefined, ['', 'auto', 'medium', 'high']]
   ])(
     'offers catalog efforts for an agy family with effort %s',

@@ -1,6 +1,6 @@
 /**
  * The settings dialog `프리셋·모델` tab's `프리셋 관리` group: every server-global
- * execution preset, one row each under its profile, with direct value editing,
+ * execution preset, one row each under its profile, with creation, value editing,
  * rename, duplicate, and a two-step delete.
  *
  * The preset bars of the `워커`·`quick fix` tabs save the screen's run values
@@ -34,14 +34,13 @@ import {
   implEffortOptions,
   implModelOptions,
   isDelegationDisabled,
-  joinAgyWorkflowModels,
-  narrowImplTarget,
   normalizeAppliesTo,
   orchestrationEffortOptions,
   orchestrationModelOptions,
+  orchestrationRuntimeOptions,
   presetKeysFor,
   presetSpeedOptions,
-  speedVisible
+  rowRunner
 } from './session-model.js';
 
 /** The two profile blocks, in display order. */
@@ -55,6 +54,7 @@ const VALUE_GROUPS = [
     key: 'orchestration',
     label: '오케스트레이션',
     fields: [
+      ['orchestration_runtime', '런타임'],
       ['orchestration_model', '모델'],
       ['orchestration_effort', 'effort'],
       ['orchestration_speed', '속도']
@@ -65,7 +65,7 @@ const VALUE_GROUPS = [
     label: '구현',
     fields: [
       ['impl_dispatch', '실행 방식'],
-      ['impl_runtime', '위임 대상'],
+      ['impl_runtime', '위임 런타임'],
       ['impl_model', '모델'],
       ['impl_effort', 'effort'],
       ['impl_speed', '속도']
@@ -75,6 +75,7 @@ const VALUE_GROUPS = [
     key: 'review',
     label: '구현 리뷰',
     fields: [
+      ['impl_review_runtime', '런타임'],
       ['impl_review_model', '모델'],
       ['impl_review_effort', 'effort'],
       ['impl_review_speed', '속도']
@@ -125,10 +126,30 @@ function speedTargets(values, projection) {
     orchestration_speed: { model: values.orchestration_model },
     impl_speed: { runtime: values.impl_runtime, model: values.impl_model },
     impl_review_speed: {
-      model:
-        projection?.session?.review?.reviewers?.[reviewer]?.model ?? reviewer
+      model: reviewModel(reviewer, projection)
     }
   };
+}
+
+/**
+ * @param {string} token
+ * @param {Record<string,any>|null} projection
+ */
+function reviewModel(token, projection) {
+  return (
+    projection?.session?.review?.reviewers?.[token]?.model ??
+    (token === 'codex' ? 'sol' : token)
+  );
+}
+
+/**
+ * @param {any} catalog
+ * @param {string} model
+ */
+function modelRuntime(catalog, model) {
+  return AGY_WORKFLOW_FAMILIES.includes(model)
+    ? 'agy'
+    : rowRunner(catalog, { model });
 }
 
 /**
@@ -139,7 +160,7 @@ function speedTargets(values, projection) {
 function hiddenValueKeys(main, catalog, targets) {
   const hidden = main ? [...DELEGATION_KEYS] : [];
   for (const [key, target] of Object.entries(targets)) {
-    if (!speedVisible(catalog, target)) {
+    if (presetSpeedOptions(catalog, target).length < 2) {
       hidden.push(key);
     }
   }
@@ -148,7 +169,7 @@ function hiddenValueKeys(main, catalog, targets) {
 
 /**
  * @typedef {object} ValueEdit
- * @property {string} id
+ * @property {string|null} id
  * @property {string} name
  * @property {'general'|'quick_fix'} profile
  * @property {number} revision
@@ -177,36 +198,70 @@ export const DUPLICATE_NAME_TEXT = '같은 이름의 프리셋이 이미 있습�
 function valueChoices(edit, values, catalog, projection, disabled_models) {
   const quick_fix = edit.profile === 'quick_fix';
   const speed_targets = speedTargets(values, projection);
-  const impl_models = implModelOptions(catalog, values.impl_runtime).filter(
-    (model) => !quick_fix || model !== AUTO_LITERAL
-  );
-  let impl_efforts = implEffortOptions(
+  const impl_runtime =
+    values.impl_runtime || modelRuntime(catalog, values.impl_model);
+  const impl_models = implModelOptions(
     catalog,
-    values.impl_runtime,
-    values.impl_model
+    impl_runtime ?? undefined
+  ).filter((model) => !quick_fix || model !== AUTO_LITERAL);
+  const runtimes = orchestrationRuntimeOptions(catalog);
+  const orchestration_models = orchestrationModelOptions(
+    catalog,
+    values.orchestration_runtime
   );
-  if (AGY_WORKFLOW_FAMILIES.includes(values.impl_model)) {
-    const { choices: visible_models } = visibleChoicesForKey(
-      'impl_model',
-      impl_models,
-      disabled_models,
-      projection
-    );
-    impl_efforts = [
-      AUTO_LITERAL,
-      ...visible_models.flatMap((model) => {
-        const pair = agyWorkflowPair(model);
-        return pair && pair.family === values.impl_model ? [pair.effort] : [];
-      })
+  const agy_ids = visibleChoicesForKey(
+    'impl_model',
+    orchestrationModelOptions(catalog, 'agy'),
+    disabled_models,
+    projection
+  ).choices;
+  /** @param {string} family */
+  function familyEfforts(family) {
+    return agy_ids.flatMap((id) => {
+      const pair = agyWorkflowPair(id);
+      return pair && pair.family === family ? [pair.effort] : [];
+    });
+  }
+  /** @param {string[]} models */
+  function groupModels(models) {
+    return [
+      ...new Set(
+        models.flatMap((model) => {
+          const pair = agyWorkflowPair(model);
+          if (!pair) {
+            return [model];
+          }
+          return agy_ids.includes(model) ? [pair.family] : [];
+        })
+      )
     ];
   }
+  const review_models = REVIEW_STEP_MODELS.filter((token) => {
+    if (!values.impl_review_runtime) {
+      return token === 'self' || token === 'skip';
+    }
+    const model = reviewModel(token, projection);
+    return (
+      modelRuntime(catalog, model) === values.impl_review_runtime &&
+      (!AGY_WORKFLOW_FAMILIES.includes(model) ||
+        familyEfforts(model).length > 0)
+    );
+  });
+  const reviewer = reviewModel(values.impl_review_model, projection);
   return {
-    orchestration_model: orchestrationModelOptions(catalog, null),
-    orchestration_effort: orchestrationEffortOptions(
-      catalog,
-      null,
+    orchestration_runtime: runtimes,
+    orchestration_model: values.orchestration_runtime
+      ? groupModels(orchestration_models)
+      : [],
+    orchestration_effort: AGY_WORKFLOW_FAMILIES.includes(
       values.orchestration_model
-    ).filter((effort) => effort !== AUTO_LITERAL),
+    )
+      ? familyEfforts(values.orchestration_model)
+      : orchestrationEffortOptions(
+          catalog,
+          values.orchestration_runtime,
+          values.orchestration_model
+        ).filter((effort) => effort !== AUTO_LITERAL),
     orchestration_speed: presetSpeedOptions(
       catalog,
       speed_targets.orchestration_speed
@@ -215,11 +270,23 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
     impl_runtime: quick_fix
       ? IMPL_RUNTIMES.filter((runtime) => runtime !== AUTO_LITERAL)
       : IMPL_RUNTIMES,
-    impl_model: impl_models,
-    impl_effort: impl_efforts,
+    impl_model: impl_runtime ? groupModels(impl_models) : [],
+    impl_effort: AGY_WORKFLOW_FAMILIES.includes(values.impl_model)
+      ? [AUTO_LITERAL, ...familyEfforts(values.impl_model)]
+      : implEffortOptions(catalog, values.impl_runtime, values.impl_model),
     impl_speed: presetSpeedOptions(catalog, speed_targets.impl_speed),
-    impl_review_model: REVIEW_STEP_MODELS,
-    impl_review_effort: REVIEW_EFFORTS,
+    impl_review_runtime: runtimes.filter((runtime) =>
+      REVIEW_STEP_MODELS.some(
+        (token) =>
+          modelRuntime(catalog, reviewModel(token, projection)) === runtime
+      )
+    ),
+    impl_review_model: review_models,
+    impl_review_effort: AGY_WORKFLOW_FAMILIES.includes(reviewer)
+      ? familyEfforts(reviewer)
+      : ['self', 'skip'].includes(reviewer)
+        ? []
+        : REVIEW_EFFORTS,
     impl_review_speed: presetSpeedOptions(
       catalog,
       speed_targets.impl_review_speed
@@ -400,27 +467,44 @@ export function createPresetManageSection(host, options) {
     doRender();
   }
 
-  /** @param {any} preset */
-  function onStartValues(preset) {
+  /**
+   * @param {ValueEdit['profile']} profile
+   * @param {any} [preset]
+   */
+  function onStartValues(profile, preset) {
     const state = snapshot();
     if (!state) {
       return;
     }
+    const catalog = options.runnerCatalog?.() ?? null;
+    /** @type {Record<string,string>} */
+    const settings = { ...preset?.settings };
+    const pair = agyWorkflowPair(settings.orchestration_model);
+    if (pair) {
+      settings.orchestration_model = pair.family;
+      settings.orchestration_effort = pair.effort;
+    }
+    settings.orchestration_runtime =
+      modelRuntime(catalog, settings.orchestration_model) ?? '';
+    settings.impl_review_runtime =
+      modelRuntime(
+        catalog,
+        reviewModel(
+          settings.impl_review_model,
+          options.executionDefaults?.() ?? null
+        )
+      ) ?? '';
     value_edit = {
-      id: preset.id,
-      name: preset.name,
-      profile: normalizeAppliesTo(preset.applies_to),
+      id: preset?.id ?? null,
+      name: preset?.name ?? '',
+      profile,
       revision: state.revision,
-      settings: { ...preset.settings }
+      settings
     };
     editing_id = null;
     pending_delete_id = null;
     error = '';
     doRender();
-    const first = /** @type {HTMLSelectElement|null} */ (
-      host.querySelector('select[data-preset-key]')
-    );
-    first?.focus();
   }
 
   function onCancelValues() {
@@ -437,63 +521,43 @@ export function createPresetManageSection(host, options) {
   function onValueChange(edit, key, value) {
     const { settings } = edit;
     const catalog = options.runnerCatalog?.() ?? null;
-    const previous_model = joinAgyWorkflowModels(settings).impl_model;
+
     if (value === '') {
       delete settings[key];
     } else {
       settings[key] = value;
     }
 
-    // A stored agy family can omit effort, so it may have no full catalog id.
-    const keeps_family =
-      key === 'impl_runtime' &&
-      AGY_WORKFLOW_FAMILIES.includes(previous_model) &&
-      (!value || value === AUTO_LITERAL || value === 'agy');
-    if (
-      catalog &&
-      !keeps_family &&
-      (key === 'impl_runtime' || key === 'impl_model')
-    ) {
-      const narrowed = narrowImplTarget(
-        {
-          impl_runtime: settings.impl_runtime || AUTO_LITERAL,
-          impl_model:
-            key === 'impl_model' ? settings.impl_model : previous_model,
-          impl_effort: settings.impl_effort
-        },
-        catalog
-      );
-      const pair = agyWorkflowPair(narrowed.impl_model);
-      if (narrowed.impl_model) {
-        settings.impl_model = pair?.family ?? narrowed.impl_model;
-      } else {
-        delete settings.impl_model;
+    if (catalog && (key.endsWith('_runtime') || key.endsWith('_model'))) {
+      const prefix = key.slice(0, key.lastIndexOf('_'));
+      const model_key = prefix + '_model';
+      const projection = options.executionDefaults?.() ?? null;
+      if (key.endsWith('_runtime') && settings[model_key]) {
+        const model =
+          prefix === 'impl_review'
+            ? reviewModel(settings[model_key], projection)
+            : settings[model_key];
+        // A preset can leave delegation runtime implicit and derive it from its model.
+        if (
+          !(prefix === 'impl' && (!value || value === AUTO_LITERAL)) &&
+          modelRuntime(catalog, model) !== value
+        ) {
+          delete settings[model_key];
+        }
       }
-      if (narrowed.impl_effort) {
-        settings.impl_effort = narrowed.impl_effort;
-      } else {
-        delete settings.impl_effort;
-      }
-    }
-
-    if (catalog) {
-      const values = joinAgyWorkflowModels(settings);
       const choices = valueChoices(
         edit,
-        values,
+        settings,
         catalog,
-        options.executionDefaults?.() ?? null,
+        projection,
         disabledModelsOf(options.modelVisibilityStore)
       );
-      /** @type {Record<string, string[]>} */
-      const dependent_keys = {
-        orchestration_model: ['orchestration_effort', 'orchestration_speed'],
-        impl_runtime: ['impl_speed'],
-        impl_model: ['impl_speed'],
-        impl_review_model: ['impl_review_speed']
-      };
-      for (const dependent_key of dependent_keys[key] || []) {
-        if (!choices[dependent_key].includes(settings[dependent_key])) {
+      for (const suffix of ['_effort', '_speed']) {
+        const dependent_key = prefix + suffix;
+        if (
+          !settings[model_key] ||
+          !choices[dependent_key].includes(settings[dependent_key])
+        ) {
           delete settings[dependent_key];
         }
       }
@@ -504,26 +568,51 @@ export function createPresetManageSection(host, options) {
 
   /** @param {ValueEdit} edit */
   async function onSaveValues(edit) {
+    const state = snapshot();
+    if (!state || busy) {
+      return;
+    }
+    if (
+      edit.id === null &&
+      (!edit.name.trim() || nameTaken(state.presets, edit.name, null))
+    ) {
+      error = edit.name.trim()
+        ? DUPLICATE_NAME_TEXT
+        : '프리셋 이름을 입력하세요.';
+      doRender();
+      return;
+    }
     const settings = { ...edit.settings };
-    const values = joinAgyWorkflowModels(settings);
     const catalog = options.runnerCatalog?.() ?? null;
     const projection = options.executionDefaults?.() ?? null;
     const hidden_keys = hiddenValueKeys(
-      isMainPreset(edit, values, catalog, projection),
+      isMainPreset(edit, settings, catalog, projection),
       catalog,
-      speedTargets(values, projection)
+      speedTargets(settings, projection)
     );
     for (const key of hidden_keys) {
       delete settings[key];
     }
+    delete settings.orchestration_runtime;
+    delete settings.impl_review_runtime;
+    if (AGY_WORKFLOW_FAMILIES.includes(settings.orchestration_model)) {
+      if (!settings.orchestration_effort) {
+        error = 'Gemini 오케스트레이션의 effort를 선택하세요.';
+        doRender();
+        return;
+      }
+      settings.orchestration_model = `gemini-4-${settings.orchestration_model}-${settings.orchestration_effort}`;
+      delete settings.orchestration_effort;
+    }
     const applied = await send(
-      'impl-preset-update',
+      edit.id === null ? 'impl-preset-create' : 'impl-preset-update',
       {
-        id: edit.id,
-        name: edit.name,
+        ...(edit.id === null
+          ? { applies_to: edit.profile }
+          : { id: edit.id, keep_applied_records: true }),
+        name: edit.name.trim(),
         settings,
-        expected_revision: edit.revision,
-        keep_applied_records: true
+        expected_revision: edit.revision
       },
       '프리셋 값 저장 실패'
     );
@@ -721,7 +810,8 @@ export function createPresetManageSection(host, options) {
           data-action="preset-edit-values"
           aria-expanded=${value_edit?.id === preset.id ? 'true' : 'false'}
           ?disabled=${busy || value_edit !== null}
-          @click=${() => onStartValues(preset)}
+          @click=${() =>
+            onStartValues(normalizeAppliesTo(preset.applies_to), preset)}
         >
           값 편집
         </button>
@@ -760,7 +850,7 @@ export function createPresetManageSection(host, options) {
     const catalog = options.runnerCatalog?.() ?? null;
     const projection = options.executionDefaults?.() ?? null;
     const disabled_models = disabledModelsOf(options.modelVisibilityStore);
-    const values = joinAgyWorkflowModels(edit.settings);
+    const values = edit.settings;
     const choices = valueChoices(
       edit,
       values,
@@ -776,13 +866,30 @@ export function createPresetManageSection(host, options) {
       speedTargets(values, projection)
     );
     return html`<div class="preset-manage__editor">
+      ${edit.id === null
+        ? html`<label class="settings-dialog__row"
+            ><span class="settings-dialog__row-label">이름</span
+            ><span class="settings-dialog__controls"
+              ><input
+                type="text"
+                class="ui-input preset-manage__input"
+                required
+                .value=${live(edit.name)}
+                ?disabled=${busy}
+                @input=${(/** @type {Event} */ ev) => {
+                  edit.name = /** @type {HTMLInputElement} */ (ev.target).value;
+                }} /></span
+          ></label>`
+        : ''}
       ${VALUE_GROUPS.map(
         (group) =>
           html`<div class="settings-dialog__group">
             <div class="settings-dialog__group-title">${group.label}</div>
             ${group.fields
               .filter(
-                ([key]) => keys.includes(key) && !hidden_keys.includes(key)
+                ([key]) =>
+                  (keys.includes(key) || key.endsWith('_runtime')) &&
+                  !hidden_keys.includes(key)
               )
               .map(([key, label]) => {
                 const selected = values[key] ?? '';
@@ -803,7 +910,11 @@ export function createPresetManageSection(host, options) {
                       class="ui-select ui-select--bare"
                       data-preset-key=${key}
                       title=${selected}
-                      ?disabled=${busy}
+                      ?disabled=${busy ||
+                      (!selected &&
+                        (visible.length === 0 ||
+                          (key.endsWith('_effort') &&
+                            !values[key.replace(/_effort$/, '_model')])))}
                       .value=${live(selected)}
                       @change=${(/** @type {Event} */ ev) =>
                         onValueChange(
@@ -826,9 +937,11 @@ export function createPresetManageSection(host, options) {
                           value=${choice}
                           ?selected=${choice === selected}
                         >
-                          ${labels[choice] ?? choice}${hidden_choices.includes(
-                            choice
-                          )
+                          ${key.endsWith('_model') &&
+                          AGY_WORKFLOW_FAMILIES.includes(choice)
+                            ? choice[0].toUpperCase() + choice.slice(1)
+                            : (labels[choice] ??
+                              choice)}${hidden_choices.includes(choice)
                             ? ' (비활성)'
                             : ''}
                         </option>`;
@@ -855,8 +968,7 @@ export function createPresetManageSection(host, options) {
             data-role="preset-error"
             role="alert"
           >
-            ${error}
-            ${error === CONFLICT_TEXT ? '취소한 뒤 값 편집을 다시 여세요.' : ''}
+            ${error} ${error === CONFLICT_TEXT ? '취소한 뒤 다시 여세요.' : ''}
           </p>`
         : ''}
       <div class="preset-manage__actions">
@@ -922,7 +1034,11 @@ export function createPresetManageSection(host, options) {
     if (!presets.some((preset) => preset.id === pending_delete_id)) {
       pending_delete_id = null;
     }
-    if (value_edit && !presets.some((preset) => preset.id === value_edit?.id)) {
+    if (
+      value_edit &&
+      value_edit.id !== null &&
+      !presets.some((preset) => preset.id === value_edit?.id)
+    ) {
       value_edit = null;
     }
     const blocks = PROFILES.map(({ profile, label }) => ({
@@ -931,28 +1047,48 @@ export function createPresetManageSection(host, options) {
       presets: presets.filter(
         (preset) => normalizeAppliesTo(preset.applies_to) === profile
       )
-    })).filter((block) => block.presets.length > 0);
+    }));
     render(
       html`<section class="settings-dialog__group" data-group="preset-manage">
         <div class="settings-dialog__group-title">프리셋 관리</div>
         <p class="settings-dialog__hint-block">
-          값 편집은 프리셋에만 저장됩니다. 새 프리셋은 워커·quick fix 탭의
-          프리셋 바에서 만듭니다.
+          프리셋을 추가하거나 편집해도 저장소의 실행 설정은 바뀌지 않습니다.
         </p>
-        ${blocks.length === 0
+        ${presets.length === 0
           ? html`<p class="settings-dialog__hint-block">
               저장된 프리셋이 없습니다.
             </p>`
-          : blocks.map(
-              (block) =>
-                html`<div
-                  class="preset-manage__profile"
-                  data-profile=${block.profile}
+          : ''}
+        ${blocks.map(
+          (block) =>
+            html`<div
+              class="preset-manage__profile"
+              data-profile=${block.profile}
+            >
+              <div class="preset-manage__profile-title">
+                ${block.label}<button
+                  type="button"
+                  class="op-btn"
+                  data-action="preset-create"
+                  aria-expanded=${String(
+                    value_edit?.id === null &&
+                      value_edit.profile === block.profile
+                  )}
+                  ?disabled=${busy ||
+                  value_edit !== null ||
+                  editing_id !== null ||
+                  pending_delete_id !== null}
+                  @click=${() => onStartValues(block.profile)}
                 >
-                  <div class="preset-manage__profile-title">${block.label}</div>
-                  ${block.presets.map((preset) => rowTemplate(state, preset))}
-                </div>`
-            )}
+                  + 프리셋 추가
+                </button>
+              </div>
+              ${value_edit?.id === null && value_edit.profile === block.profile
+                ? valueEditor(value_edit)
+                : ''}
+              ${block.presets.map((preset) => rowTemplate(state, preset))}
+            </div>`
+        )}
         ${error && value_edit === null
           ? html`<p class="settings-chips__error" data-role="preset-error">
               ${error}
