@@ -18,6 +18,7 @@ import {
   STARTUP_WAIT_LABELS,
   normalizeStartupWait
 } from '../../../server/worker/startup-wait.js';
+import { isResolveWindow } from '../../protocol.js';
 import {
   AREA_LABELS,
   areaLabels,
@@ -66,7 +67,7 @@ import {
 } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
-import { waitResolutionLine } from './tile-resolve.js';
+import { resolveConnection, waitResolutionLine } from './tile-resolve.js';
 import {
   SUMMARY_CHIPS,
   WAIT_KINDS,
@@ -275,7 +276,15 @@ export function repoOpsStripModel(
   const unresolved =
     cards.filter(
       (/** @type {any} */ card) =>
-        card.state === 'failed' && !card.dismissed && !card.superseded_by
+        card.state === 'failed' &&
+        !card.dismissed &&
+        !card.superseded_by &&
+        !(
+          card.deployment &&
+          cleanup.some(
+            (entry) => entry.deployment?.operation_id === card.operation_id
+          )
+        )
     ).length +
     cleanup.length +
     inquiries.filter(
@@ -2047,25 +2056,23 @@ export function interactiveSessionBadgesTemplate(views, options) {
  * The `↗ Discord` link button of an anchor URL (slot-1 operation, UI-vviq).
  *
  * @param {string} url
+ * @param {string} [label]
  */
-function discordLinkButton(url) {
+function discordLinkButton(url, label = '↗ Discord') {
   return html`<a
     class="op-btn interactive-session-discord"
     href=${url}
     target="_blank"
     rel="noopener"
-    title="Discord 스레드에서 이 대화를 이어갑니다"
-    >↗ Discord</a
+    title=${label === 'Discord 기록 보기'
+      ? '이전 대화 기록을 엽니다'
+      : 'Discord 스레드에서 이 대화를 이어갑니다'}
+    >${label}</a
   >`;
 }
 
 /**
- * The slot-1 `↗ Discord` operation of a card's live conversation (UI-vviq):
- * the link button once the bridge made the thread, a disabled
- * `Discord 준비 중` while the server marks it `discord_pending`, nothing
- * otherwise (fail-quiet). A session-lane window speaks through
- * `sessionLaneDiscordTemplate` instead. A failed tile passes `pending: false`:
- * its detail box already says the thread is on its way (UI-lx9o §4.1).
+ * Resolve windows own individual slot-1 controls even before the first turn.
  *
  * @param {Pick<import('./lane-model.js').InteractiveSessionView, 'kind'|'state'|'closing'|'discord_url'|'discord_pending'>[]|undefined} views
  * @param {{ pending?: boolean }} [options] - `pending: false` drops the
@@ -2073,6 +2080,32 @@ function discordLinkButton(url) {
  * @returns {import('lit-html').TemplateResult|''}
  */
 export function interactiveSessionDiscordTemplate(views, options = {}) {
+  const windows = (views || []).filter(isResolveWindow);
+  if (windows.length) {
+    const other = (views || []).filter((view) => !isResolveWindow(view));
+    return html`${windows.map((/** @type {any} */ view) => {
+      const { url, ready, reason, pending } = resolveConnection(view);
+      return html`<span class="resolve-discord">
+        <span>${view.tmux_window || view.key || view.kind}</span>
+        ${ready
+          ? discordLinkButton(url, 'Discord 열기')
+          : html` <button
+                type="button"
+                class="op-btn interactive-session-discord-pending"
+                disabled
+              >
+                ${reason
+                  ? 'Discord 연결 실패'
+                  : pending
+                    ? 'Discord 연결 중'
+                    : '연결 확인 중'}</button
+              >${reason ? html`<span>${reason}</span>` : ''}
+              ${url ? discordLinkButton(url, 'Discord 기록 보기') : ''}`}
+      </span>`;
+    })}${other.length
+      ? interactiveSessionDiscordTemplate(other, options)
+      : ''}`;
+  }
   const live = (views || []).filter(
     (view) =>
       !!view &&

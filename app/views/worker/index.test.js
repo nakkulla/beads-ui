@@ -19409,6 +19409,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
         settled_at: null,
         launched_at: 1,
         // A bridged conversation answers the click itself (UI-9w5l §3.5).
+        discord_state: 'ready',
         discord_url: 'https://discord.com/channels/1/2'
       }
     };

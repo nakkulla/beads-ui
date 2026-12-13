@@ -87,7 +87,9 @@ describe('tileResolveFields', () => {
       test(`hides the continue button when a discord link exists (${name}, live ${kind})`, () => {
         const item = {
           id: 'UI-1',
-          interactive_sessions: [session(kind, { discord_url: DISCORD_URL })],
+          interactive_sessions: [
+            session(kind, { discord_state: 'ready', discord_url: DISCORD_URL })
+          ],
           ...material
         };
 
@@ -141,7 +143,9 @@ describe('tileResolveFields', () => {
         id: 'UI-1',
         run_state: 'waiting',
         wait_reasons: [],
-        interactive_sessions: [session(kind, { discord_url: DISCORD_URL })]
+        interactive_sessions: [
+          session(kind, { discord_state: 'ready', discord_url: DISCORD_URL })
+        ]
       };
 
       const fields = tileResolveFields(item, false);
@@ -371,7 +375,7 @@ describe('tileResolveFields takeover row (UI-9w5l §3.4)', () => {
 describe('liveConversationResolution (UI-9w5l §3.5)', () => {
   test('points at Discord when the live conversation has a link', () => {
     const line = liveConversationResolution([
-      session('resolve', { discord_url: DISCORD_URL })
+      session('resolve', { discord_state: 'ready', discord_url: DISCORD_URL })
     ]);
 
     expect(line).toBe('↗ Discord에서 대화를 이어간다');
@@ -383,16 +387,16 @@ describe('liveConversationResolution (UI-9w5l §3.5)', () => {
     ]);
 
     expect(line).toBe(
-      '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다'
+      '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     );
   });
 
-  test('says the Discord thread is coming while the bridge prepares it', () => {
+  test('keeps window guidance while the bridge prepares a thread', () => {
     const line = liveConversationResolution([
       session('resolve', { discord_url: null, discord_pending: true })
     ]);
 
-    expect(line).toBe('Discord 스레드 준비 중 — 세션의 첫 답 뒤 생긴다');
+    expect(line).toContain('[세션에서 이어가기]');
   });
 
   test('keeps [세션에서 이어가기] while the Discord thread is pending', () => {
@@ -681,7 +685,9 @@ describe('tileResolveFields conversation handoff', () => {
       id: 'UI-1',
       run_state: 'parked',
       wait_reasons: [handoffReason({ kind: 'awaiting_user' })],
-      interactive_sessions: [session('inquiry', { discord_url: DISCORD_URL })]
+      interactive_sessions: [
+        session('inquiry', { discord_state: 'ready', discord_url: DISCORD_URL })
+      ]
     };
 
     const fields = tileResolveFields(item, false, false);
@@ -976,6 +982,7 @@ describe('repoOperationResolveFields (UI-jbl1 §3.3)', () => {
   test('shows a linked live conversation instead of the button', () => {
     const live = session('resolve', {
       tmux_window: 'resolve-repo-op-op-1',
+      discord_state: 'ready',
       discord_url: DISCORD_URL
     });
 

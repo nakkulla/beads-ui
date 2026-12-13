@@ -43,6 +43,7 @@ import {
   resolvesConflict
 } from './lane-model.js';
 import { discardProjection, reviewSessionRowState } from './lanes.js';
+import { cardText, deploymentFailure } from './merge-live-progress.js';
 import {
   MERGE_STEPS,
   cleanupStalledReason,
@@ -840,7 +841,14 @@ export function prStatusBadge(input) {
   ) {
     const step = input.merge_step?.label || input.cleanup_stopped?.label;
     return badge(step || '조치 필요', {
-      title: ['머지됨', input.cleanup_failed.reason].filter(Boolean).join('\n'),
+      title: [
+        '머지됨',
+        input.cleanup_failed.deploy_operation_id
+          ? input.cleanup_stopped?.summary
+          : cardText(input.cleanup_failed.reason)
+      ]
+        .filter(Boolean)
+        .join('\n'),
       alert: true
     });
   }
@@ -953,7 +961,11 @@ export function prStatusBadge(input) {
         input.gate?.tier === 'merged' ? '머지됨' : '',
         input.merge_step.detail,
         !input.merge_step.active &&
-          (input.cleanup_failed?.summary || input.cleanup_failed?.reason)
+          (input.cleanup_failed?.deploy_operation_id
+            ? input.cleanup_stopped?.summary
+            : cardText(
+                input.cleanup_failed?.summary || input.cleanup_failed?.reason
+              ))
       ]
         .filter(Boolean)
         .join('\n'),
@@ -1379,14 +1391,16 @@ function prWaitRow(
     cleanup_stopped = {
       step: cleanup_failed.step,
       label: cleanupStalledReason(cleanup_failed.step),
-      summary: [
-        label && `${label} 실패`,
-        cause,
-        retry_clock && `다음 재시도 ${retry_clock}`
-      ]
-        .filter(Boolean)
-        .join(' · ')
-        .replace(/\s+/g, ' ')
+      summary: cleanup_failed.deploy_operation_id
+        ? deploymentFailure(operation, cleanup_failed.summary)
+        : [
+            label && `${label} 실패`,
+            cardText(cause),
+            retry_clock && `다음 재시도 ${retry_clock}`
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .replace(/\s+/g, ' ')
     };
   }
   // An already-merged PR whose cleanup stopped: the click re-runs the cleanup
@@ -1716,7 +1730,9 @@ function prWaitRow(
       // A stalled verify/deploy script leaves its failed step on the row; that
       // is the very state the `… 재시도 후 정리` click exists for, not a step in
       // flight.
-      (!merge_step || stalled_script !== null) &&
+      (!merge_step ||
+        stalled_script !== null ||
+        merge_step.cleanup_pending === true) &&
       // The click is still in flight. It used to be the fake merge step that
       // held the button; the lock has to survive that step going away.
       !queueing &&
@@ -1786,48 +1802,50 @@ function prWaitRow(
           ? '요청을 보내는 중 — 서버 응답을 기다립니다'
           : stalled_script
             ? `머지 완료 — ${stalled_script === 'deploy' ? '배포' : '검증'} 스크립트가 실패해 정리가 멈췄습니다. 클릭하면 Worker가 ${stalled_script === 'deploy' ? '배포를' : '검증을'} 새로 한 번 돌린 뒤 저장소 작업부터 정리를 잇습니다`
-            : merge_step
-              ? `머지 진행 중 — ${merge_step.label}`
-              : external_cleanup
-                ? '머지 완료 — 클릭하면 Worker가 실패한 정리를 다시 돌립니다'
-                : external_conflict_unresolvable
-                  ? '워크트리 없음 — 세션에서 직접 해소하세요'
-                  : conflict_session === 'running'
-                    ? '충돌 해소 세션 실행 중 — 완료 후 다시 머지하세요'
-                    : conflict_session === 'paused'
-                      ? '충돌 해소 세션 일시정지 — 재개 후 완료되면 머지하세요'
-                      : cleanup_retry
-                        ? `머지 완료 — 클릭하면 Worker가 남은 정리를 ${cleanup_failed ? `${cleanupStepLabel(cleanup_failed.step)} 단계` : '실패 단계'}부터 다시 돌립니다`
-                        : conflicting
-                          ? '충돌 — 큐에 넣으면 해소 세션을 띄우고 완료 후 자동으로 재머지합니다'
-                          : gate?.reason === 'base_behind'
-                            ? 'base를 자동 갱신한 뒤 머지합니다'
-                            : review_session.active === true
-                              ? review_session.origin === 'auto'
-                                ? '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
-                                : '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
-                              : review_reason === 'review_receipt_missing'
-                                ? '리뷰 영수증 없음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 리뷰만 수행시키고, 영수증이 최종 head에 유효해지면 큐가 머지합니다'
-                                : review_reason === 'review_receipt_stale'
-                                  ? 'head 재작성됨(영수증이 현재 head의 조상이 아님) — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
-                                  : review_reason === 'review_receipt_invalid'
-                                    ? '리뷰 영수증 기록이 성립하지 않음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
-                                    : review_reason ===
-                                        'review_receipt_undetermined'
-                                      ? '리뷰 영수증 ancestry probe 미완료 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 새 영수증이 최종 head에 유효해지면 큐가 머지합니다'
-                                      : gate?.reason === 'spec_id_missing'
-                                        ? 'native spec_id 미기록 — bd update --spec-id로 기록한 뒤 다시 머지하세요'
-                                        : followup_waiting
-                                          ? '후속 착지 대기를 끝내고 지금 다시 판정합니다 — 이 head는 다시 대기하지 않습니다'
-                                          : verify_failed
-                                            ? `머지 전 검증 실패 (${gate.reason || '원인 미상'}) — 클릭하면 같은 head에서 검증을 새로 한 번 돌리고, 통과하면 큐가 머지합니다`
-                                            : enabled
-                                              ? `머지 (${gate.gate_badge}) — 큐에 넣어 순서대로 머지합니다 (차례가 되면 다시 확인)`
-                                              : gate && gate.tier === 'merged'
-                                                ? // Already merged with no cleanup failure recorded: the cleanup
-                                                  // is running, so "머지 불가: 관측 대기" would be a lie about why.
-                                                  '머지됨 — 머지 후 정리 진행 중'
-                                                : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
+            : merge_step?.cleanup_pending
+              ? '배포 성공 — 남은 정리를 이어갑니다'
+              : merge_step
+                ? `머지 진행 중 — ${merge_step.label}`
+                : external_cleanup
+                  ? '머지 완료 — 클릭하면 Worker가 실패한 정리를 다시 돌립니다'
+                  : external_conflict_unresolvable
+                    ? '워크트리 없음 — 세션에서 직접 해소하세요'
+                    : conflict_session === 'running'
+                      ? '충돌 해소 세션 실행 중 — 완료 후 다시 머지하세요'
+                      : conflict_session === 'paused'
+                        ? '충돌 해소 세션 일시정지 — 재개 후 완료되면 머지하세요'
+                        : cleanup_retry
+                          ? `머지 완료 — 클릭하면 Worker가 남은 정리를 ${cleanup_failed ? `${cleanupStepLabel(cleanup_failed.step)} 단계` : '실패 단계'}부터 다시 돌립니다`
+                          : conflicting
+                            ? '충돌 — 큐에 넣으면 해소 세션을 띄우고 완료 후 자동으로 재머지합니다'
+                            : gate?.reason === 'base_behind'
+                              ? 'base를 자동 갱신한 뒤 머지합니다'
+                              : review_session.active === true
+                                ? review_session.origin === 'auto'
+                                  ? '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
+                                  : '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
+                                : review_reason === 'review_receipt_missing'
+                                  ? '리뷰 영수증 없음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 리뷰만 수행시키고, 영수증이 최종 head에 유효해지면 큐가 머지합니다'
+                                  : review_reason === 'review_receipt_stale'
+                                    ? 'head 재작성됨(영수증이 현재 head의 조상이 아님) — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
+                                    : review_reason === 'review_receipt_invalid'
+                                      ? '리뷰 영수증 기록이 성립하지 않음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
+                                      : review_reason ===
+                                          'review_receipt_undetermined'
+                                        ? '리뷰 영수증 ancestry probe 미완료 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 새 영수증이 최종 head에 유효해지면 큐가 머지합니다'
+                                        : gate?.reason === 'spec_id_missing'
+                                          ? 'native spec_id 미기록 — bd update --spec-id로 기록한 뒤 다시 머지하세요'
+                                          : followup_waiting
+                                            ? '후속 착지 대기를 끝내고 지금 다시 판정합니다 — 이 head는 다시 대기하지 않습니다'
+                                            : verify_failed
+                                              ? `머지 전 검증 실패 (${gate.reason || '원인 미상'}) — 클릭하면 같은 head에서 검증을 새로 한 번 돌리고, 통과하면 큐가 머지합니다`
+                                              : enabled
+                                                ? `머지 (${gate.gate_badge}) — 큐에 넣어 순서대로 머지합니다 (차례가 되면 다시 확인)`
+                                                : gate && gate.tier === 'merged'
+                                                  ? // Already merged with no cleanup failure recorded: the cleanup
+                                                    // is running, so "머지 불가: 관측 대기" would be a lie about why.
+                                                    '머지됨 — 머지 후 정리 진행 중'
+                                                  : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
   };
   return pinned_foreign
     ? foreignPrRow(row, pinned_foreign, foreign_handoff)

@@ -298,6 +298,13 @@ describe('live summary updates', () => {
         })
       )
       .mockResolvedValueOnce(
+        summaryResponse({
+          attempt: null,
+          status: 'ended',
+          line: 'previous output'
+        })
+      )
+      .mockResolvedValueOnce(
         summaryResponse({ attempt: null, line: null, step: null })
       )
       .mockResolvedValueOnce(
@@ -315,9 +322,11 @@ describe('live summary updates', () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(mount.textContent).not.toMatch(/vite|번들 생성|째/);
     await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).not.toMatch(/previous output|결과 확인 중/);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(mount.textContent).toContain('아직 출력 없음');
     await vi.advanceTimersByTimeAsync(3000);
-    expect(mount.textContent).toContain('7초째');
+    expect(mount.textContent).toContain('10초째');
     expect(mount.textContent).toContain('current output');
   });
 

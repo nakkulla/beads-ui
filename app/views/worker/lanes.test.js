@@ -445,7 +445,7 @@ describe('interactive session badges', () => {
     }
   );
 
-  test('draws a disabled Discord 준비 중 for a pending thread', () => {
+  test('draws a disabled connection control for a pending thread', () => {
     const view = interactiveView({ discord_pending: true });
 
     render(interactiveSessionDiscordTemplate([view]), mount);
@@ -455,7 +455,7 @@ describe('interactive session badges', () => {
     );
     expect([pending?.disabled, pending?.textContent?.trim()]).toEqual([
       true,
-      'Discord 준비 중'
+      'Discord 연결 중'
     ]);
   });
 
@@ -9501,7 +9501,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
     );
 
     expect(popupLines()[0]).toBe(
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다'
+      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     );
   });
 
@@ -9516,7 +9516,10 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
           })
         ],
         interactive_sessions: [
-          interactiveView({ discord_url: 'https://discord.com/channels/1/2' })
+          interactiveView({
+            discord_state: 'ready',
+            discord_url: 'https://discord.com/channels/1/2'
+          })
         ]
       }),
       mount
@@ -9602,6 +9605,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
         interactive_sessions: [
           interactiveView({
             kind: 'resolve',
+            discord_state: 'ready',
             discord_url: 'https://discord.com/channels/1/2'
           })
         ]

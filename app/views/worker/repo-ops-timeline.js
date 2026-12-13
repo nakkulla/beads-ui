@@ -15,6 +15,7 @@
  * @import { TemplateResult } from 'lit-html'
  */
 import { html, render } from 'lit-html';
+import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import {
   failureText,
@@ -32,7 +33,9 @@ import {
 // One template for the log path, shared with the Worker row's completion card
 // (UI-8w4t §4) so both surfaces offer the same affordance and the same toast.
 import { logPathTemplate } from './log-path.js';
+import { cardText, deploymentFailure } from './merge-live-progress.js';
 import { cleanupStepLabel, cleanupStepperTemplate } from './merge-steps.js';
+import { DEPLOYED_CLEANUP_WAIT } from './pr-wait-progress.js';
 import {
   repoOperationResolveFields,
   sessionInquiryResolveFields
@@ -166,7 +169,16 @@ export function timelineEvents(
   /** @type {any[]} */
   const events = [];
   for (const card of Array.isArray(operations) ? operations : []) {
-    if (!card || typeof card !== 'object') {
+    if (
+      !card ||
+      typeof card !== 'object' ||
+      (card.deployment &&
+        (card.state === 'failed' || card.state === 'succeeded') &&
+        Array.isArray(cleanup_failures) &&
+        cleanup_failures.some(
+          (entry) => entry.deployment?.operation_id === card.operation_id
+        ))
+    ) {
       continue;
     }
     events.push({
@@ -358,6 +370,12 @@ function stateWordOf(event) {
   if (event.type === 'session_inquiry') {
     return INQUIRY_STATE_WORDS[event.inquiry.state] || event.inquiry.state;
   }
+  if (
+    event.operation.deployment?.retry &&
+    ['queued', 'retry_pending', 'running'].includes(event.operation.state)
+  ) {
+    return event.operation.state === 'running' ? '재배포 중' : '재배포 대기';
+  }
   switch (event.operation.state) {
     case 'succeeded':
       return '성공';
@@ -395,11 +413,13 @@ function detailsTemplate(rows) {
     return '';
   }
   return html`<details class="worker-ev__details">
-    <summary>세부</summary>
+    <summary class="op-btn op-btn--ghost">세부</summary>
     <dl class="worker-ev__kv">
       ${kept.map((row) => {
         const value =
-          row.copy === true ? logPathTemplate(row.value, row.log) : row.value;
+          row.copy === true
+            ? logPathTemplate(row.value, row.log)
+            : sanitizeOutput(row.value);
         return html`<div>
           <dt>${row.term}</dt>
           <dd>${value}</dd>
@@ -410,9 +430,7 @@ function detailsTemplate(rows) {
 }
 
 /**
- * The failure explanation block. Known failures read as a sentence; an unknown
- * contract token falls back to the raw string (§4.3), which the 세부 block
- * repeats verbatim either way.
+ * The failure explanation block. Raw evidence belongs in the disclosure.
  *
  * @param {string} text - Already-resolved human text for this failure.
  * @param {string} [suffix] - Optional second line of context.
@@ -477,8 +495,8 @@ function laneTimeoutMs(repo_ops, operation) {
  * @returns {TemplateResult|string}
  */
 function operationWhyTemplate(operation, timeout_ms) {
-  const termination = terminationText(operation, timeout_ms);
-  const retry = retryOutcomeText(operation);
+  const termination = cardText(terminationText(operation, timeout_ms));
+  const retry = cardText(retryOutcomeText(operation));
   if (!termination && !retry) {
     return '';
   }
@@ -531,9 +549,6 @@ function operationActionsTemplate(operation) {
           [{ ...resolve.conversation, session_id: null }],
           { bead_id: '' }
         )
-      : ''}
-    ${resolve.conversation
-      ? interactiveSessionDiscordTemplate([resolve.conversation])
       : ''}
     <button
       type="button"
@@ -600,6 +615,9 @@ function operationEventTemplate(event, repo_ops, repo = '') {
     <div class="worker-ev__body">
       <div class="worker-ev__line1">
         <span class="worker-ev__what">${operationLabel(operation)}</span>
+        ${interactiveSessionDiscordTemplate(
+          operation.resolve?.interactive_sessions
+        )}
         <span class="worker-ev__meta"
           >${operation.target_base}@${shortSha(
             operation.target_sha
@@ -635,12 +653,19 @@ function operationEventTemplate(event, repo_ops, repo = '') {
           </ul>`
         : ''}
       ${failed
-        ? explainTemplate(operationFailureText(operation.failure_kind, code))
+        ? explainTemplate(
+            cardText(operationFailureText(operation.failure_kind, code))
+          )
         : ''}
-      ${operationWhyTemplate(operation, laneTimeoutMs(repo_ops, operation))}
+      ${operation.deployment
+        ? ''
+        : operationWhyTemplate(operation, laneTimeoutMs(repo_ops, operation))}
       ${operationActionsTemplate(operation)}
       ${detailsTemplate([
         { term: '실패 코드', value: failed ? code : '' },
+        { term: '실행 결과', value: operation.failure?.detail || '' },
+        { term: '재시도 중단', value: operation.retry?.blocked_reason || '' },
+        { term: '이전 실패', value: deploymentEvidence(operation) },
         {
           term: 'script',
           value: [
@@ -667,6 +692,16 @@ function operationEventTemplate(event, repo_ops, repo = '') {
   </li>`;
 }
 
+/** @param {any} operation */
+function deploymentEvidence(operation) {
+  return [
+    ...(operation?.deployment?.evidence || []),
+    operation?.retry?.first_failure?.detail
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /**
  * One stopped-cleanup event: the cursor stepper showing WHERE it stopped, the
  * cause sentence, and the two exits a person has for it. This absorbs the old
@@ -688,6 +723,9 @@ function operationEventTemplate(event, repo_ops, repo = '') {
  */
 function cleanupEventTemplate(event, repo = '') {
   const cleanup = event.cleanup;
+  const deployed =
+    cleanup.step === 'repo_operations' &&
+    cleanup.deployment?.state === 'succeeded';
   const step_label = cleanupStepLabel(cleanup.step);
   const pair = cleanup.pair || {};
   return html`<li
@@ -706,16 +744,23 @@ function cleanupEventTemplate(event, repo = '') {
     <div class="worker-ev__body">
       <div class="worker-ev__line1">
         <span class="worker-ev__what">${cleanup.bead_id} 머지 후 정리</span>
-        <span class="worker-ev__st worker-ev__st--warn">멈춤</span>
+        ${interactiveSessionDiscordTemplate(cleanup.interactive_sessions)}
+        <span class="worker-ev__st worker-ev__st--warn"
+          >${deployed ? DEPLOYED_CLEANUP_WAIT : '멈춤'}</span
+        >
       </div>
-      ${cleanupStepperTemplate(cleanup.step)}
-      ${explainTemplate(
-        failureText(cleanup.reason),
-        typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
-          ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
-          : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
-        true
-      )}
+      ${deployed ? '' : cleanupStepperTemplate(cleanup.step)}
+      ${deployed
+        ? ''
+        : explainTemplate(
+            cleanup.deployment
+              ? deploymentFailure(cleanup.deployment, cleanup.summary)
+              : cardText(failureText(cleanup.reason)),
+            typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
+              ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
+              : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
+            true
+          )}
       ${pair.resolve_action === true || pair.merge_action !== false
         ? html`<div class="worker-ev__acts">
             ${pair.resolve_action === true
@@ -735,9 +780,11 @@ function cleanupEventTemplate(event, repo = '') {
                   type="button"
                   class="op-btn worker-ev__btn worker-ev__btn--warn worker-cleanup__resume"
                   data-bead-id=${cleanup.bead_id}
-                  title=${step_label
-                    ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
-                    : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
+                  title=${deployed
+                    ? '배포 성공 — 남은 정리를 이어갑니다'
+                    : step_label
+                      ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
+                      : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
                 >
                   정리 재시도
                 </button>`
@@ -746,10 +793,26 @@ function cleanupEventTemplate(event, repo = '') {
         : ''}
       ${detailsTemplate([
         { term: '실패 코드', value: cleanup.reason || '' },
+        { term: '실패 요약', value: cleanup.summary || '' },
+        { term: '이전 실패', value: deploymentEvidence(cleanup.deployment) },
+        {
+          term: '실행 결과',
+          value: deployed ? '' : cleanup.deployment?.failure?.detail || ''
+        },
+        { term: '실행 출력', value: cleanup.deployment?.output_tail || '' },
         { term: '진단', value: cleanup.detail || '' },
         {
+          term: '실행 로그',
+          value: cleanup.deployment?.log_path || '',
+          copy: true,
+          log: logMaterial(repo, 'operation', cleanup.deployment?.operation_id)
+        },
+        {
           term: '로그',
-          value: cleanup.log_path || '',
+          value:
+            cleanup.log_path === cleanup.deployment?.log_path
+              ? ''
+              : cleanup.log_path || '',
           copy: true,
           log: logMaterial(repo, 'cleanup', cleanup.bead_id)
         },
@@ -797,6 +860,9 @@ function sessionInquiryEventTemplate(event) {
         <span class="worker-ev__what"
           >🙋 사람 필요 · 보관 ref ${inquiryRefTail(row.ref)}</span
         >
+        ${open
+          ? interactiveSessionDiscordTemplate(row.interactive_sessions)
+          : ''}
         <span class="worker-ev__st worker-ev__st--${toneOf(event)}"
           >${stateWordOf(event)}</span
         >
@@ -852,9 +918,6 @@ function sessionInquiryEventTemplate(event) {
                   [{ ...resolve.conversation, session_id: null }],
                   { bead_id: '' }
                 )
-              : ''}
-            ${resolve.conversation
-              ? interactiveSessionDiscordTemplate([resolve.conversation])
               : ''}
           </div>`
         : ''}

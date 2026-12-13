@@ -5411,7 +5411,8 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
       {
         key: 'UI-t1:resolve',
         kind: 'resolve',
-        discord_url: 'https://discord.com/y'
+        discord_state: 'ready',
+        discord_url: 'https://discord.com/channels/1/2'
       },
       { exec: undefined }
     );
@@ -5425,7 +5426,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
           link.getAttribute('href')
         ]
       )
-    ).toEqual([[true, true, 'https://discord.com/y']]);
+    ).toEqual([[true, true, 'https://discord.com/channels/1/2']]);
   });
 
   test('draws the answer wait and the last answer in slot 3', () => {
@@ -5828,7 +5829,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     );
   });
 
-  test('draws no wait headline or Discord-pending button on a failed tile', () => {
+  test('keeps the pending Discord control on a failed tile without a wait headline', () => {
     const tile = failedTile(
       {},
       {
@@ -5857,7 +5858,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     );
 
     expect(collapsedText(tile)).not.toContain('응답 대기');
-    expect(collapsedText(tile)).not.toContain('Discord 준비 중');
+    expect(collapsedText(tile)).toContain('Discord 연결 중');
   });
 
   test('keeps the same operations as before on a failed tile with a wait reason', () => {
@@ -6319,7 +6320,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     });
 
     expect(nextLines(tile)).toEqual([
-      '해결 — Discord 스레드 준비 중 — 세션의 첫 답 뒤 생긴다',
+      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다',
       '실패한 스크립트의 출력에서 원인을 확인하고 고치는 것이 먼저입니다. [정리 재시도]를 눌러 실패한 착지 후 절차를 다시 실행하세요.',
       '사용자의 답변이 필요함',
       '착지 실패를 세션에서 고친 뒤 — 이어갈 지시 또는 폐기를 결정합니다.',
@@ -6333,11 +6334,14 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       'a tmux window',
       conversation(),
       { resolve_action: true, resolve_enabled: true },
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다'
+      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     ],
     [
       'a Discord link',
-      conversation({ discord_url: 'https://discord.com/channels/1/2' }),
+      conversation({
+        discord_state: 'ready',
+        discord_url: 'https://discord.com/channels/1/2'
+      }),
       {},
       '해결 — ↗ Discord에서 대화를 이어간다'
     ],
@@ -6345,13 +6349,13 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       'a pending Discord thread',
       conversation({ discord_pending: true }),
       { resolve_action: true, resolve_enabled: true },
-      '해결 — Discord 스레드 준비 중 — 세션의 첫 답 뒤 생긴다'
+      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     ],
     [
       'a tmux window during a handoff',
       conversation({ conversation: { handoff: { at: 1 }, result: null } }),
       { pair_anchor: /** @type {const} */ ('handoff'), pair_held: true },
-      '해결 — 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다'
+      '해결 — 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     ]
   ])('leads 다음 with the guidance of %s', (_name, view, fields, guidance) => {
     const tile = failedTile(
@@ -6393,9 +6397,14 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     ],
     [
       'a conversation with a link',
-      [conversation({ discord_url: 'https://discord.com/channels/1/2' })],
+      [
+        conversation({
+          discord_state: 'ready',
+          discord_url: 'https://discord.com/channels/1/2'
+        })
+      ],
       { handoff_action: true, handoff_enabled: true },
-      ['↗ Discord', '워커로 이어가기']
+      ['Discord 열기', '워커로 이어가기']
     ],
     [
       'a handoff in progress',

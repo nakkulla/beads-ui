@@ -76,7 +76,7 @@ function copyButtonTemplate(value) {
     class="op-btn op-btn--icon worker-ev__copy"
     data-seam="log-path-copy"
     title="로그 경로 복사"
-    aria-label=${`로그 경로 복사: ${value}`}
+    aria-label="로그 경로 복사"
     @click=${() => void copyPath(value)}
   >
     ⧉
@@ -116,7 +116,7 @@ export function logPathTemplate(value, material) {
         data-log-source=${material.source}
         data-log-id=${material.id}
         data-log-path=${value}
-        title=${`로그 보기 — ${value}`}
+        title="로그 보기"
       >
         로그 보기</button
       >${copyButtonTemplate(value)}</span

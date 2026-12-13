@@ -922,3 +922,26 @@ export function decodeReply(json) {
   }
   return json;
 }
+/** @typedef {'checking'|'pending'|'ready'|'stopped'|'unreadable'|'invalid'} DiscordConnection */
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isDiscordThread(value) {
+  return (
+    typeof value === 'string' &&
+    /^https:\/\/discord\.com\/channels\/[1-9]\d*\/[1-9]\d*$/.test(value)
+  );
+}
+
+/** @param {any} record */
+export function isResolveWindow(record) {
+  return (
+    !!record &&
+    ['resolve', 'inquiry', 'external_resume'].includes(record.kind) &&
+    ['starting', 'live'].includes(record.state) &&
+    !record.closing &&
+    record.settled_at == null
+  );
+}

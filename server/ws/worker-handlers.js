@@ -29,7 +29,12 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
-import { makeError, makeOk } from '../../app/protocol.js';
+import {
+  isDiscordThread,
+  isResolveWindow,
+  makeError,
+  makeOk
+} from '../../app/protocol.js';
 import {
   activeAttemptStates,
   isImplementationAttempt,
@@ -3488,6 +3493,384 @@ function operationOutputTail(log_path) {
 }
 
 /**
+ * Read each bridge source once per queue snapshot.
+ *
+ * @param {any} launcher
+ */
+export function bridgeProjection(launcher) {
+  /** @type {Map<string,any>|undefined} */
+  let threads;
+  let unreadable = false;
+  try {
+    threads = launcher?.readBridgeThreads?.();
+    unreadable = launcher?.bridgeThreadsReadable?.(threads) === false;
+  } catch {
+    unreadable = true;
+  }
+  /** @type {boolean|null|undefined} */
+  let active;
+  /** @param {any} record */
+  function sessionDiscord(record) {
+    const thread =
+      typeof record.session_id === 'string' && record.session_id
+        ? threads?.get(record.session_id)
+        : null;
+    const url = thread?.url || null;
+    const resolve = isResolveWindow(record);
+    if (
+      active === undefined &&
+      (resolve || (record.state === 'live' && !url))
+    ) {
+      try {
+        active = launcher?.bridgeActive?.() ?? null;
+      } catch {
+        active = null;
+      }
+    }
+    if (!resolve) {
+      return {
+        discord_url: url,
+        discord_pending: !url && record.state === 'live' && active === true
+      };
+    }
+    // A numeric snowflake may have lost precision in JSON. Compare only
+    // identifiers whose original decimal spelling is known.
+    const discord_url =
+      isDiscordThread(url) &&
+      [thread.guild_id, thread.thread_id].every(
+        (value, index) =>
+          (typeof value !== 'string' && !Number.isSafeInteger(value)) ||
+          String(value) === url.split('/')[index + 4]
+      )
+        ? url
+        : null;
+    const discord_state = unreadable
+      ? 'unreadable'
+      : url && !discord_url
+        ? 'invalid'
+        : active === false
+          ? 'stopped'
+          : !threads || active !== true || (thread && !url)
+            ? 'checking'
+            : discord_url
+              ? 'ready'
+              : 'pending';
+    return {
+      discord_url,
+      discord_state,
+      discord_pending: discord_state === 'pending'
+    };
+  }
+  return { threads, sessionDiscord };
+}
+
+/**
+ * Bind a stopped cleanup to a unique deployment chain in the untrimmed ledger.
+ * A later successful deployment may have covered it without being its retry.
+ *
+ * @param {any} queue
+ * @param {string|null} repo
+ * @param {Record<string,any>} retained
+ * @param {Record<string,any>} [sessions]
+ */
+export function deploymentProjection(queue, repo, retained, sessions = {}) {
+  /** @type {Record<string,any>} */
+  const operations = queue.repo_operations || {};
+  const selected = { ...retained };
+  const cleanup_failed = { ...queue.cleanup_failed };
+  /** @type {Map<string,string[]>} */
+  const successors = new Map();
+  /** @type {Map<string,any>} */
+  const displays = new Map();
+  /** @type {Set<string>} */
+  const history = new Set();
+  for (const [id, record] of Object.entries(operations)) {
+    if (record?.retry_of) {
+      const ids = successors.get(record.retry_of) || [];
+      ids.push(id);
+      successors.set(record.retry_of, ids);
+    }
+  }
+  const rows = Array.isArray(queue.pr_wait) ? [...queue.pr_wait] : [];
+  const pending_beads = new Set(rows.map((row) => row?.bead_id));
+  // After cleanup the retained operations are the only remaining witnesses.
+  // Never bring a completely trimmed chain back into the history.
+  for (const [id, record] of Object.entries(operations)) {
+    if (
+      record?.kind !== 'deploy' ||
+      record.repo_id !== repo ||
+      record.retry_of ||
+      !Array.isArray(record.subjects) ||
+      !(
+        successors.has(id) ||
+        record.superseded_by ||
+        record.retry?.consumed_key
+      )
+    ) {
+      continue;
+    }
+    for (const subject of record.subjects) {
+      if (subject?.bead_id && !pending_beads.has(subject.bead_id)) {
+        rows.push({
+          bead_id: subject.bead_id,
+          merge_sha: subject.merged_sha,
+          target_base: record.target_base,
+          history_root: id
+        });
+      }
+    }
+  }
+  for (const row of rows) {
+    if (!row || !repo || !/^[0-9a-f]{40}$/.test(row.merge_sha)) {
+      continue;
+    }
+    const { bead_id, merge_sha } = row;
+    const failure = cleanup_failed[bead_id];
+    const stop =
+      !row.history_root &&
+      failure?.step === 'repo_operations' &&
+      failure.deploy_operation_id
+        ? failure
+        : null;
+    // A retry may outlive the cleanup failure entry. Only a unique root
+    // bearing the exact subject can anchor such an unpinned display.
+    let origin = row.history_root || stop?.deploy_operation_id;
+    if (!origin) {
+      const roots = Object.keys(operations).filter((id) => {
+        const candidate = operations[id];
+        return (
+          candidate?.repo_id === repo &&
+          candidate.kind === 'deploy' &&
+          !candidate.retry_of &&
+          candidate.source !== 'manual' &&
+          (!row.target_base || candidate.target_base === row.target_base) &&
+          (successors.has(id) ||
+            candidate.retry?.consumed_key ||
+            candidate.state === 'retry_pending' ||
+            candidate.superseded_by) &&
+          Array.isArray(candidate.subjects) &&
+          candidate.subjects.some(
+            (/** @type {any} */ subject) =>
+              subject?.bead_id === bead_id && subject.merged_sha === merge_sha
+          )
+        );
+      });
+      if (roots.length !== 1) {
+        continue;
+      }
+      [origin] = roots;
+    }
+    const parents = new Set();
+    while (operations[origin]?.retry_of && !parents.has(origin)) {
+      parents.add(origin);
+      origin = operations[origin].retry_of;
+    }
+    const request = operations[origin];
+    if (
+      !origin ||
+      !request ||
+      parents.has(origin) ||
+      (row.target_base && row.target_base !== request.target_base)
+    ) {
+      continue;
+    }
+    const { target_base, target_sha } = request;
+    /** @param {any} record */
+    const valid = (record) =>
+      record?.schema === 1 &&
+      record.repo_id === repo &&
+      record.kind === 'deploy' &&
+      record.target_base === target_base &&
+      !!record.attempt_id &&
+      /^[0-9a-f]{40}$/.test(record.target_sha);
+    /** @type {Set<string>} */
+    const seen = new Set();
+    let id = origin;
+    let covered = false;
+    while (valid(operations[id]) && !seen.has(id)) {
+      const record = operations[id];
+      const next = successors.get(id) || [];
+      if (
+        next.length > 1 ||
+        record.source === 'manual' ||
+        (record.target_sha !== target_sha && record.target_sha !== merge_sha) ||
+        !Array.isArray(record.subjects) ||
+        record.subjects.some(
+          (/** @type {any} */ subject) =>
+            subject?.bead_id === bead_id && subject.merged_sha !== merge_sha
+        )
+      ) {
+        break;
+      }
+      seen.add(id);
+      if (record.superseded_by && record.superseded_by !== next[0]) {
+        const success = operations[record.superseded_by];
+        if (
+          record.state !== 'failed' ||
+          next.length ||
+          !valid(success) ||
+          success.state !== 'succeeded' ||
+          success.superseded_by ||
+          seen.has(record.superseded_by)
+        ) {
+          break;
+        }
+        id = record.superseded_by;
+        covered = true;
+      } else if (next.length) {
+        if (record.state !== 'failed') {
+          break;
+        }
+        id = next[0];
+        continue;
+      }
+      const current = operations[id];
+      if (
+        row.history_root &&
+        !selected[id] &&
+        ![...seen].some((past) => selected[past])
+      ) {
+        break;
+      }
+      if (
+        !['queued', 'running', 'retry_pending', 'failed', 'succeeded'].includes(
+          current.state
+        )
+      ) {
+        break;
+      }
+      // Adapt the PR request to the shared deployment identity check. The
+      // cleanup is pinned to the original operation, not to the latest log.
+      const attempt_id = request.attempt_id;
+      const display = quickfixDeployDisplay(
+        operations,
+        /** @type {any} */ ({
+          attempt_id,
+          bead_id,
+          target_base,
+          repo,
+          quickfix_landing: {
+            head_sha: merge_sha,
+            deploy_operation_id: origin,
+            deploy_wait: {
+              repo,
+              bead_id,
+              attempt_id,
+              target_base,
+              merged_sha: merge_sha,
+              operation_id: origin,
+              state: 'queued'
+            }
+          }
+        }),
+        repo
+      );
+      if (
+        !display ||
+        (!covered && display.id !== id) ||
+        (stop && !seen.has(stop.deploy_operation_id))
+      ) {
+        break;
+      }
+      const previous = displays.get(id);
+      const evidence = previous?.evidence || [];
+      for (const past of seen) {
+        if (past !== id && !history.has(past)) {
+          history.add(past);
+          const failed = operations[past];
+          evidence.push(
+            sanitizeOutput(
+              [
+                past,
+                failed.failure?.code,
+                failed.failure?.detail,
+                failed.log_path
+              ]
+                .filter(Boolean)
+                .join('\n')
+            )
+          );
+        }
+      }
+      if (
+        stop &&
+        (stop.deploy_operation_id !== id || current.state !== 'failed')
+      ) {
+        evidence.push(
+          sanitizeOutput(
+            [
+              stop.reason,
+              stop.summary,
+              stop.detail,
+              stop.output_tail,
+              stop.log_path
+            ]
+              .filter(Boolean)
+              .join('\n')
+          )
+        );
+      }
+      selected[id] = current;
+      displays.set(id, {
+        subjects: [
+          ...(previous?.subjects || []),
+          { bead_id, merged_sha: merge_sha }
+        ],
+        evidence,
+        covered,
+        retry:
+          !covered &&
+          (origin !== id ||
+            display.retried ||
+            current.state === 'retry_pending' ||
+            !!current.retry_of),
+        invocation: covered ? null : display
+      });
+      if (!stop) {
+        break;
+      }
+      if (current.state === 'failed' && stop.deploy_operation_id !== id) {
+        cleanup_failed[bead_id] = {
+          ...stop,
+          deploy_operation_id: id,
+          reason: current.failure?.code || 'deploy_failed',
+          failure_code: current.failure?.code,
+          summary: sanitizeOutput(current.failure?.detail),
+          detail: null,
+          output_tail: null,
+          log_path: current.log_path
+        };
+      } else if (current.state === 'succeeded') {
+        // Only the cleanup owner can clear the stop. A successful run settles
+        // the deployment, but its continuation may not have been claimed.
+        cleanup_failed[bead_id] = {
+          step: stop.step,
+          at: stop.at,
+          deploy_operation_id: id,
+          reason: ''
+        };
+      } else if (
+        ['queued', 'running', 'retry_pending'].includes(current.state)
+      ) {
+        delete cleanup_failed[bead_id];
+      }
+      break;
+    }
+  }
+  for (const id of history) {
+    delete selected[id];
+  }
+  const repo_operations = projectRepoOperations(selected, sessions);
+  for (const card of repo_operations) {
+    const display = displays.get(card.operation_id);
+    if (display) {
+      card.deployment = display;
+    }
+  }
+  return { repo_operations, cleanup_failed };
+}
+
+/**
  * Project the durable RepoOperation records as UI cards (master spec §10).
  *
  * Each card carries kind, target SHA/tree, script path and blob, elapsed time,
@@ -3702,6 +4085,7 @@ function projectSessionInquiries(raw, interactive_sessions, threads) {
           settled_at: record.settled_at ?? null,
           launched_at: record.launched_at,
           discord_url: record.discord_url ?? null,
+          discord_state: record.discord_state,
           discord_pending: record.discord_pending === true,
           turn_state: record.turn_state ?? null,
           turn_state_since: record.turn_state_since ?? null,
@@ -3749,6 +4133,7 @@ function repoOperationResolveMaterial(operation_id, raw, interactive_sessions) {
         settled_at: record.settled_at ?? null,
         launched_at: record.launched_at,
         discord_url: record.discord_url ?? null,
+        discord_state: record.discord_state,
         discord_pending: record.discord_pending === true,
         turn_state: record.turn_state ?? null,
         turn_state_since: record.turn_state_since ?? null,
@@ -4222,34 +4607,9 @@ export function decorateQueue(
       records: human_wait_records
     };
   }
-  const launcher = getWorkerRuntime().interactiveLauncher;
-  const threads = launcher?.readBridgeThreads();
-  /** @type {boolean|null} */
-  let bridge_active = null;
-  // A live record without a thread yet waits on the bridge's first relayed
-  // event (UI-vviq): the card says `Discord 준비 중` only while the bridge
-  // beats, so a stopped bridge keeps the tmux sentence. Read once, lazily.
-  const discordPending = (/** @type {Record<string, any>} */ record) => {
-    if (record?.state !== 'live') {
-      return false;
-    }
-    if (bridge_active === null) {
-      try {
-        bridge_active = launcher?.bridgeActive?.() === true;
-      } catch {
-        bridge_active = false;
-      }
-    }
-    return bridge_active;
-  };
-  /** @param {Record<string, any>} record */
-  const sessionDiscord = (record) => {
-    const discord_url = threads?.get(record.session_id)?.url || null;
-    return {
-      discord_url,
-      discord_pending: discord_url === null && discordPending(record)
-    };
-  };
+  const { threads, sessionDiscord } = bridgeProjection(
+    getWorkerRuntime().interactiveLauncher
+  );
   public_queue.interactive_sessions = Object.fromEntries(
     Object.entries(
       /** @type {Record<string, any>} */ (overlaid.interactive_sessions || {})
@@ -4342,12 +4702,16 @@ export function decorateQueue(
     deploy: /** @type {any} */ (overlaid).repo_ops_opt_out?.deploy === true
   };
   // Only the OPERATIONS are trimmed (UI-qbbg §4.3).
-  public_queue.repo_operations = projectRepoOperations(
-    public_queue.repo_operations,
-    public_queue.interactive_sessions
+  Object.assign(
+    public_queue,
+    deploymentProjection(
+      overlaid,
+      repo_id,
+      public_queue.repo_operations,
+      public_queue.interactive_sessions
+    )
   );
   public_queue.repo_operation_policy = projectRepoOperationPolicy();
-  public_queue.cleanup_failed = overlaid.cleanup_failed || {};
   public_queue.landing_deploy_failures = landingDeployFailuresOf(overlaid);
   // Session-owned human-needed rows (UI-gske §3.1): an unattached workspace
   // stores them only, so its snapshot carries none.
@@ -9566,6 +9930,7 @@ export async function handleWorkerResolveInSession(ws, req) {
       for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
         const record = current.interactive_sessions?.[`${p.bead_id}:${kind}`];
         if (
+          !matchesFocus(p, kind, record) ||
           !record ||
           record.state !== 'live' ||
           typeof record.settled_at === 'number'
@@ -9590,6 +9955,7 @@ export async function handleWorkerResolveInSession(ws, req) {
       live_window = await focusLiveConversation(
         current,
         p.bead_id,
+        p,
         Object.hasOwn(p, 'review_target')
           ? (pane_id) => review(null, 'conversation', pane_id)
           : undefined
@@ -9620,6 +9986,19 @@ export async function handleWorkerResolveInSession(ws, req) {
           tmux_window: live_window.tmux_window ?? null,
           row: 'conversation',
           queue: decorateQueue(key, current)
+        })
+      )
+    );
+    return;
+  }
+  if (p.focus_only !== undefined) {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          launched: false,
+          session: 'not_launched',
+          reason: 'window_unavailable',
+          message: '기존 대화 창을 확인하지 못했습니다.'
         })
       )
     );
@@ -10114,6 +10493,20 @@ export async function handleWorkerSessionFinish(ws, req) {
 }
 
 /**
+ * @param {any} payload
+ * @param {string} kind
+ * @param {any} record
+ */
+function matchesFocus(payload, kind, record) {
+  return (
+    payload.focus_only === undefined ||
+    (payload.focus_only === kind &&
+      record?.launched_at === payload.focus_started &&
+      isResolveWindow(record))
+  );
+}
+
+/**
  * Focus the window of the Bead's live conversation, whatever its kind, the
  * way a click focuses one (`placement: 'user'`). Null when no live record
  * has a live window or tmux cannot be read — the click then takes the row
@@ -10122,13 +10515,15 @@ export async function handleWorkerSessionFinish(ws, req) {
  * @param {any} queue - The queue snapshot the click was validated against.
  * @param {string} bead_id - A Bead id, or a repo-operation row key
  * (`repo-op:<operation_id>`) whose records are keyed the same way.
+ * @param {any} payload
  * @param {(pane_id:string|null) => Promise<unknown>} [beforeFocus] - Recheck the observed target before focusing it.
  * @returns {Promise<{ placement?: string|null, tmux_session?: string|null, tmux_window?: string|null }|null>}
  */
-async function focusLiveConversation(queue, bead_id, beforeFocus) {
+async function focusLiveConversation(queue, bead_id, payload, beforeFocus) {
   for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
     const record = queue.interactive_sessions?.[`${bead_id}:${kind}`];
     if (
+      !matchesFocus(payload, kind, record) ||
       !record ||
       record.state !== 'live' ||
       typeof record.settled_at === 'number'
@@ -10229,7 +10624,7 @@ async function resolveRepoOperationInSession(ws, req, p) {
   }
   // The row's live conversation answers the click the way a Bead's does
   // (UI-9w5l §3.5): its window comes forward, nothing launches or changes.
-  const live_window = await focusLiveConversation(current, row_key);
+  const live_window = await focusLiveConversation(current, row_key, p);
   if (live_window !== null) {
     reply(
       {
@@ -10245,6 +10640,17 @@ async function resolveRepoOperationInSession(ws, req, p) {
         tmux_session: live_window.tmux_session ?? null,
         tmux_window: live_window.tmux_window ?? null,
         row: 'conversation'
+      },
+      current
+    );
+    return;
+  }
+  if (p.focus_only !== undefined) {
+    reply(
+      {
+        launched: false,
+        session: 'not_launched',
+        reason: 'window_unavailable'
       },
       current
     );
@@ -10398,7 +10804,7 @@ async function resolveSessionInquiryInSession(ws, req, p) {
   }
   // The row's one conversation answers the click (UI-9w5l §3.5): its window
   // comes forward, nothing launches or changes.
-  const live_window = await focusLiveConversation(current, row_key);
+  const live_window = await focusLiveConversation(current, row_key, p);
   if (live_window !== null) {
     reply(
       {
@@ -10416,6 +10822,10 @@ async function resolveSessionInquiryInSession(ws, req, p) {
       },
       current
     );
+    return;
+  }
+  if (p.focus_only !== undefined) {
+    refuse('window_unavailable', current);
     return;
   }
   /** @type {any} */

@@ -3,11 +3,12 @@ import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
- * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, operation?: MergeOperation }} PrWaitProgress
+ * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, operation?: MergeOperation }} PrWaitProgress
  */
 
 const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
 const TERMINAL_OPERATION_STATES = new Set(['failed', 'succeeded']);
+export const DEPLOYED_CLEANUP_WAIT = '배포 성공 · 정리 대기';
 
 /** @type {Record<string, string>} */
 const OPERATION_STATE_LABELS = {
@@ -56,7 +57,10 @@ function isExactOperation(operation, bead_id, merge_sha) {
   ) {
     return false;
   }
-  return operation.subjects.some(
+  return [
+    ...operation.subjects,
+    ...(operation.deployment?.subjects || [])
+  ].some(
     (subject) =>
       subject &&
       typeof subject === 'object' &&
@@ -147,11 +151,15 @@ function operationProgress(operation, force_failure = false) {
     return null;
   }
   const label =
-    step === 'deploy' && operation.condition_wait
-      ? '배포 조건 대기'
-      : state === 'running' && operation.retry?.status === 'consumed'
-        ? `${name} 재시도 중`
-        : `${name} ${suffix}`;
+    operation.deployment?.retry && ACTIVE_OPERATION_STATES.has(state)
+      ? state === 'running'
+        ? '재배포 중'
+        : '재배포 대기'
+      : step === 'deploy' && operation.condition_wait
+        ? '배포 조건 대기'
+        : state === 'running' && operation.retry?.status === 'consumed'
+          ? `${name} 재시도 중`
+          : `${name} ${suffix}`;
   const projected = mergeCardStepView(step, label);
   const active =
     ACTIVE_OPERATION_STATES.has(state) || !!operation.condition_wait;
@@ -194,7 +202,8 @@ function liveOperation(operation, state) {
       ? operation.requested_at
       : null,
     path: typeof operation.log_path === 'string' ? operation.log_path : null,
-    retried: operation.retry?.status === 'consumed'
+    retried: operation.retry?.status === 'consumed',
+    ...operation.deployment?.invocation
   };
 }
 
@@ -344,13 +353,12 @@ export function prWaitProgress(input) {
   // `post_merge_jobs` at the head of that closure). Past this line the
   // verify/deploy stage is over, so its operation cards are history rather than
   // current progress.
-  const cursor_after_repo_operations = [
-    'post_merge_jobs',
-    'branch_cleanup',
-    'parent_close'
-  ].includes(
-    typeof input.cleanup_cursor === 'string' ? input.cleanup_cursor : ''
-  );
+  const closure_steps = ['post_merge_jobs', 'branch_cleanup', 'parent_close'];
+  const cursor_after_repo_operations =
+    closure_steps.includes(
+      typeof input.cleanup_cursor === 'string' ? input.cleanup_cursor : ''
+    ) ||
+    (!cleanup_failed && closure_steps.includes(transient_progress.step));
   // 현재 단계 양립성은 cursor와 일시 활동만 증명한다. 남아 있는 실패 기록은
   // 실패 이름을 구체화하는 보조 근거일 뿐이어서, 그것으로 후보 풀을 열면 이미
   // 지나간 operation이 현재 진행으로 읽힌다.
@@ -407,10 +415,40 @@ export function prWaitProgress(input) {
   /** @type {Record<string, any>[]} */
   const exact_operations = repo_operations_stage ? bound_operations : [];
 
+  const current = bound_operations.find((operation) =>
+    operation.deployment?.subjects.some(
+      (/** @type {any} */ subject) =>
+        subject.bead_id === bead_id && subject.merged_sha === merge_sha
+    )
+  );
+  if (
+    current &&
+    (!cleanup_failed ||
+      cleanup_failed.deploy_operation_id === current.operation_id)
+  ) {
+    const progress = operationProgress(current);
+    return progress &&
+      current.state === 'succeeded' &&
+      cleanup_failed?.step === 'repo_operations'
+      ? { ...progress, label: DEPLOYED_CLEANUP_WAIT, cleanup_pending: true }
+      : progress;
+  }
+  if (cleanup_failed?.deploy_operation_id) {
+    const stopped = bound_operations.find(
+      (operation) =>
+        operation.operation_id === cleanup_failed.deploy_operation_id &&
+        operation.state === 'failed'
+    );
+    return stopped ? operationProgress(stopped) : null;
+  }
+
   const active_operation = exact_operations.find((operation) =>
     ACTIVE_OPERATION_STATES.has(operation.state)
   );
-  if (active_operation) {
+  if (
+    active_operation &&
+    (!cleanup_failed || cleanup_failed.step === 'repo_operations')
+  ) {
     return operationProgress(active_operation);
   }
 
@@ -456,14 +494,26 @@ export function prWaitProgress(input) {
     return operationProgress(terminal_operation);
   }
 
-  if (transient_progress.step === 'post_merge_jobs') {
+  const job_running = transient_progress.step === 'post_merge_jobs';
+  const job_waiting =
+    !merge_progress &&
+    input.cleanup_cursor === 'post_merge_jobs' &&
+    merge_sha &&
+    Array.isArray(input.repo_operations) &&
+    input.repo_operations.some(
+      (operation) =>
+        operation?.deployment &&
+        operation.state === 'succeeded' &&
+        isExactOperation(operation, bead_id, merge_sha)
+    );
+  if (job_running || job_waiting) {
     return {
       step: 'job',
-      label: '머지 후 작업 실행 중',
+      label: job_running ? '머지 후 작업 실행 중' : '머지 후 작업 대기',
       index: 0,
       total: MERGE_STEPS.length,
       percent: 0,
-      active: true,
+      active: job_running,
       failed: false
     };
   }
