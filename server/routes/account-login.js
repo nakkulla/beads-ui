@@ -37,6 +37,7 @@ import { createAgyProvision } from './agy-provision.js';
 import {
   DEFAULT_AGY_CHANGE_DEPS,
   agyAccountIsolation,
+  agyActiveOf,
   listAgyAccounts,
   rereadAgyUsage
 } from './agy-usage.js';
@@ -2436,30 +2437,20 @@ export function createAccountLoginManager(options = {}) {
    */
   function isSyntheticAgyRow(list, number) {
     return (
-      number === list.slots.length + 1 &&
-      !list.slots.some((slot) => slot.active || slot.name === list.active)
+      number === list.slots.length + 1 && agyActiveOf(list).state === 'unsaved'
     );
   }
 
   /**
    * @param {LoginSession} session
    * @param {string|null} expected_key
-   * @param {boolean} active_row
    * @param {boolean} synthetic_only
    * @returns {Promise<LoginEnd|null>}
    */
-  async function prepareAgyRelogin(
-    session,
-    expected_key,
-    active_row,
-    synthetic_only
-  ) {
+  async function prepareAgyRelogin(session, expected_key, synthetic_only) {
     const list = await readAgyReloginList();
     if (!list.ok) {
-      // A saved slot may also be named `active`; only the active row can fall back.
-      return active_row && !synthetic_only
-        ? null
-        : { state: 'failed', error: 'account_list_unavailable' };
+      return { state: 'failed', error: 'account_list_unavailable' };
     }
     const number = /** @type {number} */ (session.number);
     if (synthetic_only) {
@@ -2469,11 +2460,7 @@ export function createAccountLoginManager(options = {}) {
     }
     const target = list.slots[number - 1];
     if (!target) {
-      // Usage appends a synthetic active row when there is no saved active slot.
-      if (
-        isSyntheticAgyRow(list, number) &&
-        (expected_key === null || expected_key === 'active')
-      ) {
+      if (isSyntheticAgyRow(list, number) && expected_key === 'active') {
         return null;
       }
       return { state: 'failed', error: 'account_not_found' };
@@ -2481,7 +2468,7 @@ export function createAccountLoginManager(options = {}) {
     if (expected_key !== null && expected_key !== target.name) {
       return { state: 'failed', error: 'account_not_found' };
     }
-    if (target.active || target.name === list.active) {
+    if (agyActiveOf(list).slot === target) {
       return null;
     }
     if (!list.capabilities.restore || target.account === null) {
@@ -2811,18 +2798,22 @@ export function createAccountLoginManager(options = {}) {
         email
       });
     }
-    if (managed && number !== null) {
+    if (
+      (managed || (provider === 'agy' && body.machine === true)) &&
+      number !== null
+    ) {
       const listed = await readAgyReloginList();
       if (!listed.ok) {
         return { ok: false, error: 'account_list_unavailable' };
       }
-      if (
-        !(
-          body.key === 'active' &&
-          body.active === true &&
-          isSyntheticAgyRow(listed, number)
-        )
-      ) {
+      const synthetic =
+        body.key === 'active' &&
+        body.active === true &&
+        isSyntheticAgyRow(listed, number);
+      if (body.machine === true && !synthetic) {
+        return { ok: false, error: 'account_not_found' };
+      }
+      if (!synthetic) {
         const slot = listed.slots[number - 1];
         const target_email = agyEmail(slot?.account);
         if (
@@ -2871,7 +2862,6 @@ export function createAccountLoginManager(options = {}) {
       const failure = await prepareAgyRelogin(
         session,
         nonEmptyString(body.key),
-        body.active === true,
         managed || body.machine === true
       );
       session.finishing = false;

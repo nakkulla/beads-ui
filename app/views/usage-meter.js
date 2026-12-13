@@ -19,8 +19,9 @@ import { showToast } from '../utils/toast.js';
  * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string, prepare?: true, machine?: true }} LoginOptions
- * @typedef {{ slot: string, email: string, isolated: string, shared: string, stage: string|null, action: 'choose'|'retry'|'wait'|null, authorization_id: string|null, revision: number, running: boolean }} Preparation
- * @typedef {{ available: boolean, windows: UsageWindow[], ageSeconds: number | null, accounts: UsageAccount[], receivedAtMs: number, held: boolean, capabilities: AccountCapabilities | null }} ProviderSnapshot
+ * @typedef {{ slot: string, email: string, isolated: string, shared: string, stage: string|null, action: 'choose'|'retry'|'wait'|'retry_shared'|null, authorization_id: string|null, revision: number, running: boolean }} Preparation
+ * @typedef {{ id: string|null, action: 'code'|'cancel', outcome: 'sending'|'sent'|'unconfirmed' }} ApprovalRequest
+ * @typedef {{ available: boolean, windows: UsageWindow[], ageSeconds: number | null, accounts: UsageAccount[], receivedAtMs: number, held: boolean, capabilities: AccountCapabilities | null, active_state?: string }} ProviderSnapshot
  * @typedef {{ key: string, label: string, endpoint: string, switch_endpoint: string, remove_endpoint: string, login_tools: string }} ProviderDescriptor
  * @typedef {{ number: number, key: string, name: string }} RemoveTarget
  * @typedef {{ kind: 'ok' | 'warn' | 'error', text: string } | { kind: 'confirm', text: string, key: string | null } | { kind: 'remove_confirm', text: string, target: RemoveTarget }} RowMessage
@@ -40,7 +41,10 @@ import { showToast } from '../utils/toast.js';
  *   error_text: string | null,
  *   options: LoginOptions,
  *   preparation: Preparation|null,
- *   preparation_error: string|null
+ *   preparation_error: string|null,
+ *   preparation_phase: string|null,
+ *   preparation_elapsed_seconds: number,
+ *   approval_request: ApprovalRequest|null
  * }} LoginPanel
  * @typedef {{ kind: 'ok', snapshot: ProviderSnapshot } | { kind: 'empty' } | { kind: 'error' }} ProviderRead
  * @typedef {import('../data/limit-policy-settings-store.js').LimitPolicySettingsState} LimitPolicySettingsState
@@ -114,8 +118,21 @@ const LOGIN_FAILURE_TEXT = {
   save_failed: '로그인한 계정을 슬롯으로 저장하지 못함',
   invalid_email: '로그인할 이메일을 입력하세요',
   account_in_other_slot: '같은 이메일이 다른 agy 자리에 저장되어 있습니다',
-  account_mismatch: '입력한 이메일과 로그인한 계정이 다릅니다',
-  login_unverified: '로그인한 계정의 사용량을 확인하지 못했습니다',
+  account_mismatch:
+    '입력한 이메일과 로그인한 계정이 다릅니다. Google에서 대상 계정을 다시 선택하세요',
+  login_unverified:
+    '로그인한 계정의 사용량을 확인하지 못했습니다. 준비 상태를 다시 확인하세요',
+  login_code_expired: '인증 코드의 유효 시간이 지났습니다. 새 링크를 받으세요',
+  login_code_rejected:
+    'Google에서 인증 코드를 거절했습니다. 새 링크를 받으세요',
+  login_start_timeout:
+    '로그인 링크를 준비하는 데 시간이 초과되었습니다. 확인이 끝나면 다시 시작하세요',
+  login_prompt_unsupported:
+    '코드를 입력할 수 있는 로그인 화면이 열리지 않았습니다. Agy 실행기와 agy-auth의 지원 버전을 확인하세요',
+  login_store_mismatch:
+    '예상한 위치에 로그인 정보가 저장되지 않았습니다. 공용 전환용 로그인 저장을 다시 시도하세요',
+  shared_check_failed:
+    '공용 전환용 사본을 확인하지 못했습니다. 사본을 다시 확인하거나 새로 인증하세요',
   keychain_unavailable: '이 agy 자리의 키체인을 열지 못했습니다',
   provision_unsupported:
     'Agy 실행기와 agy-auth를 계정 준비 기능이 있는 판본으로 업데이트한 뒤 다시 확인하세요',
@@ -349,14 +366,16 @@ export function removeConfirmText(refs_input, unchecked_input) {
  *
  * @param {string} url
  * @param {unknown} body
+ * @param {boolean} [keepalive]
  * @returns {Promise<any>}
  */
-async function postJson(url, body) {
+async function postJson(url, body, keepalive = false) {
   try {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      ...(keepalive ? { keepalive } : {})
     });
     return await response.json();
   } catch {
@@ -735,11 +754,14 @@ function normalizeSnapshot(input, received_at_ms) {
   const available =
     payload.available === true && Array.isArray(payload.windows);
   const capabilities = normalizeCapabilities(payload.capabilities);
+  const active_state =
+    typeof payload.active_state === 'string' ? payload.active_state : undefined;
   if (
     !available &&
     accounts.length === 0 &&
     !capabilities?.isolated_login &&
-    !capabilities?.provision
+    !capabilities?.provision &&
+    active_state === undefined
   ) {
     return null;
   }
@@ -754,7 +776,8 @@ function normalizeSnapshot(input, received_at_ms) {
     accounts,
     receivedAtMs: received_at_ms,
     held: false,
-    capabilities
+    capabilities,
+    ...(active_state === undefined ? {} : { active_state })
   };
 }
 
@@ -763,7 +786,8 @@ function canOpenAccountCard(snapshot) {
   return (
     snapshot.accounts.length > 0 ||
     snapshot.capabilities?.isolated_login === true ||
-    snapshot.capabilities?.provision === true
+    snapshot.capabilities?.provision === true ||
+    snapshot.active_state !== undefined
   );
 }
 
@@ -1147,6 +1171,12 @@ export function createUsageMeter(mount_element, options = {}) {
             (account) => account.number === account_number
           )?.key ?? null)
         : null;
+    const target_email =
+      provider.key === 'agy'
+        ? accountsOf(provider.key)
+            .find((account) => account.number === account_number)
+            ?.email.toLowerCase()
+        : undefined;
     switching_rows.set(provider.key, account_number);
     switch_starts.set(provider.key, (switch_starts.get(provider.key) ?? 0) + 1);
     row_messages.delete(row_key);
@@ -1171,7 +1201,11 @@ export function createUsageMeter(mount_element, options = {}) {
     if (destroyed) {
       return;
     }
-    if (provider.key !== 'claude' || !body || body.ok !== true) {
+    if (
+      !['agy', 'claude'].includes(provider.key) ||
+      !body ||
+      body.ok !== true
+    ) {
       switching_rows.delete(provider.key);
     }
 
@@ -1200,13 +1234,51 @@ export function createUsageMeter(mount_element, options = {}) {
         body && typeof body.error === 'string' && body.error.length > 0
           ? body.error
           : 'network_error';
-      row_messages.set(row_key, {
-        kind: 'error',
-        text:
-          provider.key === 'agy' && error_text === 'restore_pending'
-            ? `전환 실패 — ${AGY_RESTORE_PENDING_TEXT}`
-            : `전환 실패 — ${error_text}`
-      });
+      const unverified =
+        provider.key === 'agy' && error_text === 'switch_unverified';
+      (unverified ? section_messages : row_messages).set(
+        unverified ? provider.key : row_key,
+        {
+          kind: 'error',
+          text: unverified
+            ? '전환을 확인하지 못했습니다. 현재 활성 계정을 다시 확인하세요'
+            : provider.key === 'agy' && error_text === 'restore_pending'
+              ? `전환 실패 — ${AGY_RESTORE_PENDING_TEXT}`
+              : `전환 실패 — ${error_text}`
+        }
+      );
+      renderProviders();
+      if (unverified) {
+        await refreshAgyList(provider);
+      }
+      return;
+    }
+
+    if (provider.key === 'agy') {
+      const snapshot = await refreshAgyList(provider);
+      if (destroyed) {
+        return;
+      }
+      switching_rows.delete(provider.key);
+      const active =
+        snapshot?.accounts.filter((account) => account.active) ?? [];
+      if (
+        body.active !== slot_key ||
+        typeof body.account !== 'string' ||
+        body.account.toLowerCase() !== target_email ||
+        snapshot?.active_state !== 'saved' ||
+        active.length !== 1 ||
+        active[0].key !== slot_key ||
+        active[0].email.toLowerCase() !== target_email
+      ) {
+        section_messages.set(provider.key, {
+          kind: 'warn',
+          text: '전환을 확인하지 못했습니다. 현재 활성 계정을 다시 확인하세요'
+        });
+      } else {
+        section_messages.delete(provider.key);
+        void refreshProvider(provider, refresh_generation, 0);
+      }
       renderProviders();
       return;
     }
@@ -1605,35 +1677,120 @@ export function createUsageMeter(mount_element, options = {}) {
     );
   }
 
+  /** @param {LoginPanel} panel - @param {ApprovalRequest['action']} action */
+  function hidePreparationApproval(panel, action) {
+    /** @type {ApprovalRequest} */
+    const request = {
+      id: panel.preparation?.authorization_id ?? null,
+      action,
+      outcome: 'sending'
+    };
+    panel.approval_request = request;
+    panel.url = null;
+    panel.code = '';
+    panel.needs_code = false;
+    const input = /** @type {HTMLInputElement|null|undefined} */ (
+      layer_element?.querySelector(
+        '[data-login-provider="agy"] .usage-meter__login-input'
+      )
+    );
+    if (input) {
+      input.value = '';
+    }
+    return request;
+  }
+
   /**
    * Adopt one status snapshot into the panel, or end the panel on a final
    * state.
    *
    * @param {LoginPanel} panel
    * @param {any} status
+   * @param {ApprovalRequest|null} polled_request
    */
-  async function adoptLoginStatus(panel, status) {
+  async function adoptLoginStatus(panel, status, polled_request) {
     const preparation =
       panel.provider === 'agy' &&
       status.preparation &&
       Number.isSafeInteger(status.preparation.revision)
         ? /** @type {Preparation} */ (status.preparation)
         : null;
+    const request = panel.approval_request;
+    // A poll started before the POST settled cannot confirm the active approval.
+    const can_show_approval =
+      request === null ||
+      (request === polled_request &&
+        status.state === 'awaiting_user' &&
+        status.needs_code === true &&
+        typeof status.url === 'string' &&
+        preparation?.authorization_id != null &&
+        (request.outcome === 'unconfirmed' ||
+          (request.outcome === 'sent' &&
+            request.action === 'code' &&
+            request.id !== preparation.authorization_id)));
     if (preparation) {
       const previous = panel.preparation;
+      const prior_phase = panel.preparation_phase;
+      const phase =
+        typeof status.preparation_phase === 'string'
+          ? status.preparation_phase
+          : null;
+      const seconds = Number.isFinite(status.preparation_elapsed_seconds)
+        ? status.preparation_elapsed_seconds
+        : 0;
       if (previous && preparation.revision <= previous.revision) {
+        if (
+          preparation.revision === previous.revision &&
+          request &&
+          can_show_approval &&
+          previous.authorization_id === preparation.authorization_id
+        ) {
+          panel.approval_request = null;
+          panel.state = 'awaiting_user';
+          panel.url = status.url;
+          panel.needs_code = true;
+          renderProviders();
+          return;
+        }
+        if (
+          preparation.revision === previous.revision &&
+          phase === prior_phase &&
+          panel.preparation_elapsed_seconds < 10 &&
+          seconds >= 10
+        ) {
+          panel.preparation_elapsed_seconds = seconds;
+          renderProviders();
+        }
         return;
       }
+      panel.preparation_phase = phase;
+      panel.preparation_elapsed_seconds = seconds;
       if (previous?.authorization_id !== preparation.authorization_id) {
         panel.code = '';
         panel.error_text = null;
       }
       panel.preparation = preparation;
+      if (can_show_approval) {
+        panel.approval_request = null;
+      }
       panel.preparation_error =
         typeof status.error === 'string'
           ? (LOGIN_FAILURE_TEXT[status.error] ??
             LOGIN_FAILURE_TEXT.provision_response_invalid)
           : null;
+      const changed_phase =
+        phase !== prior_phase &&
+        (prior_phase === 'restoring' ||
+          phase === 'restoring' ||
+          (phase !== null && preparation.stage === 'shared'));
+      const failed_or_cancelled =
+        status.state !== 'done' &&
+        LOGIN_END_STATES.includes(status.state) &&
+        (panel.state !== status.state ||
+          (previous?.running && !preparation.running));
+      if ((changed_phase && status.state !== 'done') || failed_or_cancelled) {
+        void refreshAgyList(providerOf('agy'));
+      }
     } else if (isPreparationPanel(panel)) {
       losePreparationSession(
         panel,
@@ -1656,16 +1813,19 @@ export function createUsageMeter(mount_element, options = {}) {
     if (typeof status.state === 'string') {
       panel.state = status.state;
     }
-    panel.url = typeof status.url === 'string' ? status.url : null;
+    panel.url =
+      can_show_approval && typeof status.url === 'string' ? status.url : null;
     panel.user_code =
       typeof status.user_code === 'string' ? status.user_code : null;
-    panel.needs_code = status.needs_code === true;
+    panel.needs_code = can_show_approval && status.needs_code === true;
     if (
       preparation &&
       (panel.state !== 'done' ||
         preparation.isolated !== 'ready' ||
         preparation.shared !== 'ready' ||
         preparation.stage !== null ||
+        panel.preparation_phase !== null ||
+        preparation.running ||
         preparation.action !== null ||
         status.result?.key !== preparation.slot ||
         status.result?.email !== preparation.email)
@@ -1696,6 +1856,7 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     const login_id = panel.login_id;
+    const polled_request = panel.approval_request;
     login_poll_busy = true;
     /** @type {any} */
     let body = null;
@@ -1713,7 +1874,7 @@ export function createUsageMeter(mount_element, options = {}) {
       return;
     }
     if (body.ok === true) {
-      await adoptLoginStatus(panel, body);
+      await adoptLoginStatus(panel, body, polled_request);
       return;
     }
     if (body.error === 'login_not_found') {
@@ -1739,6 +1900,9 @@ export function createUsageMeter(mount_element, options = {}) {
     panel.code = '';
     panel.needs_code = false;
     panel.preparation_error = message;
+    panel.preparation_phase = null;
+    panel.preparation_elapsed_seconds = 0;
+    panel.approval_request = null;
     if (panel.preparation) {
       panel.preparation = {
         ...panel.preparation,
@@ -1829,7 +1993,10 @@ export function createUsageMeter(mount_element, options = {}) {
       error_text: null,
       options,
       preparation: null,
-      preparation_error: null
+      preparation_error: null,
+      preparation_phase: null,
+      preparation_elapsed_seconds: 0,
+      approval_request: null
     };
     login_panels.set(provider.key, panel);
     section_messages.delete(provider.key);
@@ -1897,20 +2064,30 @@ export function createUsageMeter(mount_element, options = {}) {
     const revision = panel.preparation?.revision;
     panel.busy = true;
     panel.error_text = null;
-    if (authorization_id) {
-      panel.code = '';
-    }
+    const approval_request = authorization_id
+      ? hidePreparationApproval(panel, 'code')
+      : null;
     renderProviders();
     const body = await postJson(
       `/api/account-login/${encodeURIComponent(login_id)}/code`,
       { code, ...(authorization_id ? { authorization_id } : {}) }
     );
-    if (!isCurrentPanel(panel, login_id)) {
+    if (
+      !isCurrentPanel(panel, login_id) ||
+      (approval_request && panel.approval_request !== approval_request)
+    ) {
       return;
     }
     panel.busy = false;
+    if (approval_request) {
+      panel.approval_request = {
+        ...approval_request,
+        outcome: body?.ok === true ? 'sent' : 'unconfirmed'
+      };
+    }
     if (authorization_id && panel.preparation?.revision !== revision) {
       renderProviders();
+      void pollLogin();
       return;
     }
     if (body && body.ok === true) {
@@ -1919,6 +2096,8 @@ export function createUsageMeter(mount_element, options = {}) {
       panel.code = '';
       if (authorization_id) {
         panel.url = null;
+        panel.preparation_phase = 'verifying';
+        panel.preparation_elapsed_seconds = 0;
       }
     } else {
       const error = errorCodeOf(body);
@@ -1928,15 +2107,19 @@ export function createUsageMeter(mount_element, options = {}) {
           : (CODE_ERROR_TEXT[error] ?? `코드를 보내지 못함 — ${error}`);
     }
     renderProviders();
+    if (approval_request) {
+      void pollLogin();
+    }
   }
 
   /**
    * Cancel a panel's session; the server's answer ends the panel.
    *
    * @param {LoginPanel} panel
+   * @param {boolean} [keepalive]
    */
-  async function cancelLogin(panel) {
-    if (panel.login_id === null || panel.busy) {
+  async function cancelLogin(panel, keepalive = false) {
+    if (panel.login_id === null || (panel.busy && !keepalive)) {
       return;
     }
     const login_id = panel.login_id;
@@ -1944,24 +2127,34 @@ export function createUsageMeter(mount_element, options = {}) {
     const revision = panel.preparation?.revision;
     panel.busy = true;
     panel.error_text = null;
-    if (prepare) {
-      panel.code = '';
-    }
+    const approval_request = prepare
+      ? hidePreparationApproval(panel, 'cancel')
+      : null;
     renderProviders();
     const body = await postJson(
       `/api/account-login/${encodeURIComponent(login_id)}/cancel`,
-      {}
+      {},
+      keepalive
     );
-    if (!isCurrentPanel(panel, login_id)) {
+    if (
+      !isCurrentPanel(panel, login_id) ||
+      (approval_request && panel.approval_request !== approval_request)
+    ) {
       return;
     }
     panel.busy = false;
-    if (prepare) {
+    if (approval_request) {
+      panel.approval_request = {
+        ...approval_request,
+        outcome: body?.ok === true ? 'sent' : 'unconfirmed'
+      };
       if (panel.preparation?.revision === revision) {
         if (body?.ok === true) {
           panel.url = null;
           panel.needs_code = false;
           panel.state = 'verifying';
+          panel.preparation_phase = 'restoring';
+          panel.preparation_elapsed_seconds = 0;
         } else {
           panel.error_text =
             '취소 요청을 확인하지 못했습니다. 상태를 다시 확인합니다';
@@ -2037,6 +2230,7 @@ export function createUsageMeter(mount_element, options = {}) {
     }
     panel.busy = true;
     panel.error_text = null;
+    panel.approval_request = null;
     renderProviders();
     const body = await postJson('/api/account-login', {
       provider: panel.provider,
@@ -2579,7 +2773,10 @@ export function createUsageMeter(mount_element, options = {}) {
       classes.push('usage-meter__account--stale');
     }
 
-    const name = accountDisplayName(accounts, account.key, account.email);
+    const name =
+      agy && account.key === 'active' && account.alias === null
+        ? account.email
+        : accountDisplayName(accounts, account.key, account.email);
     return html`<div class=${classes.join(' ')}>
       <div class="usage-meter__account-head">
         ${defaultStarTemplate(provider, account, name)}
@@ -2728,7 +2925,9 @@ export function createUsageMeter(mount_element, options = {}) {
               ? panel.number === null
                 ? provider.label
                 : `#${panel.number}`
-              : accountDisplayName(accounts, target_row.key, target_row.email)
+              : panel.options.machine === true
+                ? target_row.email
+                : accountDisplayName(accounts, target_row.key, target_row.email)
           }${panel.phase === 'session' ? ' · 세션 로그인' : ''}`;
     const awaiting =
       panel.state === 'awaiting_user' &&
@@ -2806,23 +3005,37 @@ export function createUsageMeter(mount_element, options = {}) {
     const terminal = preparing && LOGIN_END_STATES.includes(panel.state);
     const action = preparation?.action ?? (terminal ? 'retry' : null);
     if (preparing && !awaiting) {
+      const phase_text = {
+        starting:
+          panel.preparation_elapsed_seconds >= 10
+            ? '로그인 링크 준비가 지연되고 있습니다. 기다리거나 취소할 수 있습니다'
+            : '로그인 링크를 준비하는 중…',
+        checking_copy: '저장된 공용 전환용 로그인을 확인하는 중…',
+        verifying: '로그인한 계정을 확인하는 중…',
+        restoring: '원래 공용 로그인을 복구하는 중…'
+      };
       const current =
         action === 'choose'
           ? '다시 인증할 용도를 선택하세요'
-          : action === 'wait'
-            ? '복구나 다른 계정 준비가 끝나면 상태를 다시 확인하세요'
-            : terminal
-              ? panel.state === 'cancelled'
-                ? '인증이 취소되었습니다'
-                : panel.state === 'expired'
-                  ? '인증 시간이 지났습니다'
-                  : '계정 준비를 마치지 못했습니다'
-              : preparation?.stage === 'shared'
-                ? '공용 자동 전환을 확인하는 중…'
-                : preparation?.stage === 'isolated' ||
-                    preparation?.stage === 'verify'
-                  ? '격리 실행을 확인하는 중…'
-                  : '계정 준비 상태를 확인하는 중…';
+          : panel.preparation_phase !== null &&
+              Object.hasOwn(phase_text, panel.preparation_phase)
+            ? phase_text[
+                /** @type {keyof typeof phase_text} */ (panel.preparation_phase)
+              ]
+            : action === 'wait'
+              ? '복구나 다른 계정 준비가 끝나면 상태를 다시 확인하세요'
+              : terminal
+                ? panel.state === 'cancelled'
+                  ? '인증이 취소되었습니다'
+                  : panel.state === 'expired'
+                    ? '인증 시간이 지났습니다'
+                    : '계정 준비를 마치지 못했습니다'
+                : preparation?.stage === 'shared'
+                  ? '공용 전환을 확인하는 중…'
+                  : preparation?.stage === 'isolated' ||
+                      preparation?.stage === 'verify'
+                    ? '계정 지정 실행을 확인하는 중…'
+                    : '계정 준비 상태를 확인하는 중…';
       body = html`<p class="usage-meter__login-wait">${current}</p>`;
     }
     return html`<div
@@ -2834,18 +3047,17 @@ export function createUsageMeter(mount_element, options = {}) {
       ${preparing
         ? html`<div class="usage-meter__login-row">
               <span data-preparation-purpose="isolated"
-                >격리 실행 · ${readinessLabel(preparation?.isolated)}</span
+                >계정 지정 실행 · ${readinessLabel(preparation?.isolated)}</span
               >
               <span data-preparation-purpose="shared"
-                >공용 자동 전환 · ${readinessLabel(preparation?.shared)}</span
+                >공용 전환 · ${readinessLabel(preparation?.shared)}</span
               >
             </div>
             ${awaiting
               ? html`<p class="usage-meter__login-hint">
                   ${preparation?.stage === 'shared'
-                    ? '공용 자동 전환'
-                    : '격리 실행'}
-                  인증
+                    ? '공용 전환은 Mac 열쇠고리에 따로 저장돼 Google 인증이 한 번 더 필요합니다'
+                    : '계정 지정 실행용 Google 인증'}
                 </p>`
               : ''}`
         : ''}
@@ -2872,7 +3084,7 @@ export function createUsageMeter(mount_element, options = {}) {
                 ?disabled=${panel.busy}
                 @click=${() => void continuePreparation(panel, 'isolated')}
               >
-                격리 실행 재인증
+                계정 지정 실행 재인증
               </button>
               <button
                 type="button"
@@ -2880,18 +3092,27 @@ export function createUsageMeter(mount_element, options = {}) {
                 ?disabled=${panel.busy}
                 @click=${() => void continuePreparation(panel, 'shared')}
               >
-                공용 자동 전환 재인증
+                공용 전환 재인증
               </button>`
-          : action === 'retry' || action === 'wait'
-            ? html`<button
-                type="button"
-                class="op-btn op-btn--primary usage-meter__login-retry"
-                ?disabled=${panel.busy ||
-                (panel.login_id !== null && preparation?.running === true)}
-                @click=${() => void continuePreparation(panel, 'retry')}
-              >
-                다시 확인
-              </button>`
+          : action === 'retry' || action === 'wait' || action === 'retry_shared'
+            ? html`${action === 'retry_shared'
+                  ? html`<button
+                      type="button"
+                      class="op-btn"
+                      ?disabled=${panel.busy || preparation?.running === true}
+                      @click=${() => void continuePreparation(panel, 'shared')}
+                    >
+                      공용 전환 재인증
+                    </button>`
+                  : ''}<button
+                  type="button"
+                  class="op-btn op-btn--primary usage-meter__login-retry"
+                  ?disabled=${panel.busy ||
+                  (panel.login_id !== null && preparation?.running === true)}
+                  @click=${() => void continuePreparation(panel, 'retry')}
+                >
+                  다시 확인
+                </button>`
             : ''}
         <button
           type="button"
@@ -2999,6 +3220,18 @@ export function createUsageMeter(mount_element, options = {}) {
     );
     const managing = manage_providers.has(provider.key);
     const section_message = section_messages.get(provider.key);
+    const agy_active_text = {
+      signed_out: '공용 로그인 · 로그아웃',
+      pending: '공용 로그인 · 준비 또는 복구 중',
+      unknown: '공용 로그인 · 활성 계정을 확인할 수 없음'
+    };
+    const active_text =
+      snapshot.active_state &&
+      Object.hasOwn(agy_active_text, snapshot.active_state)
+        ? agy_active_text[
+            /** @type {keyof typeof agy_active_text} */ (snapshot.active_state)
+          ]
+        : null;
     return html`<section class="usage-meter__section">
       <div class="usage-meter__section-head">
         <h2 class="usage-meter__section-title">
@@ -3037,6 +3270,18 @@ export function createUsageMeter(mount_element, options = {}) {
             : ''}
         </div>
       </div>
+      ${active_text
+        ? html`<p class="usage-meter__account-message">
+            ${active_text}
+            <button
+              type="button"
+              class="op-btn"
+              @click=${() => void refreshAgyList(provider)}
+            >
+              다시 확인
+            </button>
+          </p>`
+        : ''}
       ${policyLineTemplate(provider, snapshot.accounts)}
       ${provider.key === 'agy' && agy_email_open ? agyEmailForm(provider) : ''}
       ${loginPanelTemplate(provider, snapshot.accounts)}
@@ -3223,6 +3468,14 @@ export function createUsageMeter(mount_element, options = {}) {
     button?.focus();
   }
 
+  /** @param {ProviderDescriptor} provider */
+  function refreshAgyList(provider) {
+    provider_requests.get(provider.key)?.abort();
+    clearTimeout(provider_retries.get(provider.key));
+    provider_retries.delete(provider.key);
+    return refreshProvider(provider, refresh_generation, 0, true);
+  }
+
   /**
    * @param {ProviderDescriptor} provider
    * @param {number} generation
@@ -3279,7 +3532,23 @@ export function createUsageMeter(mount_element, options = {}) {
     } else {
       const previous = provider_snapshots.get(key);
       if (previous !== undefined) {
-        provider_snapshots.set(key, { ...previous, held: true });
+        provider_snapshots.set(
+          key,
+          key === 'agy'
+            ? {
+                ...previous,
+                held: true,
+                active_state: 'unknown',
+                accounts: previous.accounts
+                  .filter(
+                    (account) => !(account.active && account.alias === null)
+                  )
+                  .map((account) =>
+                    account.active ? { ...account, active: false } : account
+                  )
+              }
+            : { ...previous, held: true }
+        );
       } else {
         provider_status.set(
           key,
@@ -3354,6 +3623,19 @@ export function createUsageMeter(mount_element, options = {}) {
     }
   }
 
+  /** Cancel the browser's managed attempt when the page closes. */
+  function onPageHide() {
+    const panel = login_panels.get('agy');
+    if (
+      !panel?.login_id ||
+      !isPreparationPanel(panel) ||
+      LOGIN_END_STATES.includes(panel.state)
+    ) {
+      return;
+    }
+    void cancelLogin(panel, true);
+  }
+
   hide();
   if (options.limitPolicy) {
     bindLimitPolicy(options.limitPolicy);
@@ -3361,6 +3643,7 @@ export function createUsageMeter(mount_element, options = {}) {
   onTick();
   interval_id = setInterval(onTick, POLL_MS);
   doc.addEventListener('visibilitychange', onVisibilityChange);
+  doc.defaultView?.addEventListener('pagehide', onPageHide);
 
   return {
     bindLimitPolicy,
@@ -3374,6 +3657,7 @@ export function createUsageMeter(mount_element, options = {}) {
         interval_id = null;
       }
       doc.removeEventListener('visibilitychange', onVisibilityChange);
+      doc.defaultView?.removeEventListener('pagehide', onPageHide);
       unsubscribe_limit_policy?.();
       unsubscribe_limit_policy = null;
       closeCard();

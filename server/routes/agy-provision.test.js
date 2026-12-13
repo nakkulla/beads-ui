@@ -41,6 +41,11 @@ const pending = (error, next, code) => {
   console.log(JSON.stringify({ ok: false, status: code === 75 ? 'busy' : 'restore_pending', error,
     slot, account, isolated: 'unverified', shared: 'unverified', stage: cmd === 'provision' ? stage : null, next }));
 };
+const reject = (error, next = null) => {
+  process.exitCode = 2;
+  console.log(JSON.stringify({ ok: false, status: 'incomplete', error,
+    slot, account, isolated: 'unverified', shared: 'unverified', stage, next }));
+};
 const answer = () => {
   const state = readState();
   const isolated = state.isolated ?? 'needs_login';
@@ -51,7 +56,14 @@ const answer = () => {
     account, isolated, shared, next, ...(cmd === 'provision' ? { stage } : {}) }));
 };
 if (cmd === 'provision-capabilities') {
-  console.log(JSON.stringify({ ok: true, capabilities: { provision: !fs.existsSync(path.join(__dirname, 'old')) } }));
+  console.log(JSON.stringify({ ok: true, capabilities: {
+    provision: failure() !== 'no-provision', provision_progress: failure() !== 'no-progress'
+  } }));
+} else if (cmd === 'list') {
+  console.log(JSON.stringify({ ok: true, active: null, slots: [], capabilities: {
+    ...(failure() === 'list-no-provision' ? {} : { provision: true }),
+    ...(failure() === 'list-no-progress' ? {} : { provision_progress: true })
+  } }));
 } else if (stage === 'recover') {
   if (fs.existsSync(journal)) {
     if (read('--owner') !== fs.readFileSync(journal, 'utf8')) {
@@ -86,13 +98,42 @@ if (cmd === 'provision-capabilities') {
   answer();
 } else if (cmd === 'provision') {
   const fd = new stream.Socket({fd: Number(read('--ui-fd')), readable: true, writable: true});
-  fd.write(JSON.stringify({ event: 'authorization', url: '${LINK}',
-    slot, account: failure() === 'wrong-event' ? 'foreign@example.test' : account, stage }) + '\\n');
+  const progress = (phase) => JSON.stringify({ event: 'progress', slot, account, stage, phase }) + '\\n';
+  const authorize = JSON.stringify({ event: 'authorization', url: '${LINK}',
+    slot, account: failure() === 'wrong-event' ? 'foreign@example.test' : account, stage }) + '\\n';
+  const finish = (frames, result) => fd.end(frames, () => {
+    fd.destroy();
+    result();
+  });
+  const start = (before = '') => {
+    const first = progress('starting');
+    fd.write(before + first.slice(0, 9));
+    const duplicate = failure() === 'duplicate-authorization' ? authorize : '';
+    setTimeout(() => fd.write(first.slice(9) + first + authorize + duplicate), 5);
+  };
+  if (failure() === 'silent') {
+    fs.writeFileSync(path.join(__dirname, 'running'), '');
+  } else if (failure() === 'long-copy') {
+    fd.write(progress('checking_copy'));
+    const timer = setInterval(() => {
+      if (fs.existsSync(path.join(__dirname, 'release-copy'))) {
+        clearInterval(timer);
+        start(progress('restoring'));
+      }
+    }, 5);
+    fd.on('close', () => clearInterval(timer));
+  } else if (failure() === 'shared-check-failed' && !args.includes('--reauth')) {
+    finish(progress('checking_copy') + progress('restoring'), () => reject('shared_check_failed', 'shared'));
+  } else if (args.includes('--progress')) {
+    start();
+  } else {
+    fd.write(authorize);
+  }
   fd.on('end', () => {
     const restore = () => {
       fd.destroy();
       process.exitCode = 2;
-      console.log(JSON.stringify({ ok: false, error: 'cancelled', status: 'incomplete', slot, account, stage, isolated: 'unverified', shared: 'unverified', next: null }));
+      reject('cancelled');
     };
     if (failure() === 'delay-cancel') {
       setTimeout(restore, 500);
@@ -105,11 +146,20 @@ if (cmd === 'provision-capabilities') {
     if (frame.code !== ('test-' + stage)) {
       process.exit(3);
     }
+    if (['login_code_expired', 'login_code_rejected'].includes(failure())) {
+      finish(progress('restoring'), () => reject(failure()));
+      return;
+    }
     fs.writeFileSync(stored, JSON.stringify({ ...readState(), [stage]: 'ready',
+      ...(stage === 'isolated' && failure() === 'both-ready' ? { shared: 'ready' } : {}),
       ...(stage === 'shared' && failure() === 'lost-isolated' ? { isolated: 'needs_login' } : {}) }));
     process.stderr.write('opaque-token\\n');
-    fd.destroy();
-    answer();
+    if (args.includes('--progress')) {
+      finish(progress('verifying') + progress('restoring'), answer);
+    } else {
+      fd.destroy();
+      answer();
+    }
   });
 }
 `,
@@ -401,6 +451,178 @@ test('rejects an authorization frame for another account', async () => {
     'foreign@example.test'
   );
 });
+
+test.each([
+  'no-progress',
+  'no-provision',
+  'list-no-progress',
+  'list-no-provision'
+])(
+  'refuses a new authorization without both capabilities (%s)',
+  async (fault) => {
+    const h = fakeTool();
+    inject(h, fault);
+
+    const id = await start(h.manager, RELOGIN);
+
+    await vi.waitFor(() =>
+      expect(h.manager.status(id)).toMatchObject({
+        state: 'failed',
+        error: 'provision_unsupported',
+        url: null
+      })
+    );
+  }
+);
+
+test('processes split and combined progress events before authorization', async () => {
+  const h = fakeTool();
+  savedState(h, { isolated: 'ready' });
+
+  const id = await start(h.manager, RELOGIN);
+  const auth = await prompt(h.manager, id, 'shared');
+
+  expect(h.manager.status(id)).toMatchObject({
+    preparation_phase: 'awaiting_user',
+    preparation_elapsed_seconds: expect.any(Number)
+  });
+  await h.manager.submitCode(id, 'test-shared', auth.authorization_id);
+  await vi.waitFor(() => expect(h.manager.status(id)?.state).toBe('done'));
+});
+
+test('skips a second authorization when both purposes are ready after the first', async () => {
+  const h = fakeTool();
+  inject(h, 'both-ready');
+  const id = await start(h.manager, { mode: 'add', email: 'new@example.test' });
+  const auth = await prompt(h.manager, id, 'isolated');
+
+  await h.manager.submitCode(id, 'test-isolated', auth.authorization_id);
+
+  await vi.waitFor(() => expect(h.manager.status(id)?.state).toBe('done'));
+  expect(h.begin).not.toHaveBeenCalled();
+});
+
+test('allows explicit shared reauthentication only after a verified copy check failure', async () => {
+  const h = fakeTool();
+  savedState(h, { isolated: 'ready', shared: 'unverified' });
+  inject(h, 'shared-check-failed');
+  const id = await start(h.manager, RELOGIN);
+  const revision = await vi.waitFor(() => {
+    const status = h.manager.status(id);
+    expect(status).toMatchObject({
+      error: 'shared_check_failed',
+      preparation: { action: 'retry_shared', shared: 'unverified' }
+    });
+    return status && 'preparation' in status ? status.preparation.revision : -1;
+  });
+
+  await h.manager.start({
+    provider: 'agy',
+    login_id: id,
+    action: 'shared',
+    revision
+  });
+
+  const auth = await prompt(h.manager, id, 'shared');
+  await h.manager.submitCode(id, 'test-shared', auth.authorization_id);
+  await vi.waitFor(() => expect(h.manager.status(id)?.state).toBe('done'));
+});
+
+test('waits beyond the starting watchdog for a copy check before a second restoration', async () => {
+  const h = fakeTool();
+  savedState(h, { isolated: 'ready', shared: 'unverified' });
+  inject(h, 'long-copy');
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const id = await start(h.manager, RELOGIN);
+  try {
+    await vi.waitFor(() =>
+      expect(h.manager.status(id)).toMatchObject({
+        preparation_phase: 'checking_copy',
+        url: null
+      })
+    );
+    await vi.advanceTimersByTimeAsync(36_000);
+    expect(h.manager.status(id)).toMatchObject({
+      preparation_phase: 'checking_copy'
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+
+  fs.writeFileSync(path.join(h.dir, 'release-copy'), '');
+  const auth = await prompt(h.manager, id, 'shared');
+  await h.manager.submitCode(id, 'test-shared', auth.authorization_id);
+
+  await vi.waitFor(() => expect(h.manager.status(id)?.state).toBe('done'));
+});
+
+test('closes the socket on a second authorization event', async () => {
+  const h = fakeTool();
+  savedState(h, { isolated: 'ready' });
+  inject(h, 'duplicate-authorization');
+
+  const id = await start(h.manager, RELOGIN);
+
+  await vi.waitFor(() =>
+    expect(h.manager.status(id)).toMatchObject({
+      state: 'failed',
+      error: 'provision_response_invalid',
+      url: null
+    })
+  );
+});
+
+test('closes a silent child at 35 seconds and reports start timeout after restoration', async () => {
+  const h = fakeTool();
+  savedState(h, { isolated: 'ready' });
+  inject(h, 'silent');
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const id = await start(h.manager, RELOGIN);
+  try {
+    await vi.waitFor(() =>
+      expect(fs.existsSync(path.join(h.dir, 'running'))).toBe(true)
+    );
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.manager.status(id)).toMatchObject({
+      preparation_phase: 'starting',
+      error: 'login_start_timeout',
+      url: null
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  await vi.waitFor(() =>
+    expect(h.manager.status(id)).toMatchObject({
+      state: 'failed',
+      error: 'login_start_timeout',
+      preparation: { action: 'retry' }
+    })
+  );
+});
+
+test.each(['login_code_expired', 'login_code_rejected'])(
+  'keeps a distinct retry for %s',
+  async (fault) => {
+    const h = fakeTool();
+    savedState(h, { isolated: 'ready' });
+    inject(h, fault);
+    const id = await start(h.manager, RELOGIN);
+    const auth = await prompt(h.manager, id, 'shared');
+
+    await h.manager.submitCode(id, 'test-shared', auth.authorization_id);
+
+    await vi.waitFor(() =>
+      expect(h.manager.status(id)).toMatchObject({
+        error: fault,
+        url: null,
+        preparation: { action: 'retry' }
+      })
+    );
+  }
+);
 
 test('joins the same local slot and refuses to share its approval with another server', async () => {
   const h = fakeTool();
