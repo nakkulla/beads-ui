@@ -18,6 +18,7 @@ import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDepartureStore } from '../active-login-return-store.js';
+import * as bdModule from '../bd.js';
 import * as conversationSettings from '../conversation-settings.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -21603,6 +21604,21 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
    * @param {{ isolation?: string, unready?: boolean, email?: string|null, controllers?: boolean, config?: Record<string, any>, defaults?: Record<string, string> }} [options]
    */
   function repoAgySetup(options = {}) {
+    // Keep the credential-change guard, but give it no host conversations.
+    const runShell = bdModule.runShell;
+    const shell = vi
+      .spyOn(bdModule, 'runShell')
+      .mockImplementation((bin, args, opts) => {
+        if (
+          bin === path.join(os.homedir(), 'bin', 'session-hub') &&
+          (args[0] === 'windows' || args[0] === 'list')
+        ) {
+          return Promise.resolve(hubReply({ windows: [], sessions: [] }));
+        }
+        return runShell(bin, args, opts);
+      });
+    onTestFinished(() => shell.mockRestore());
+
     const models = {
       ...agyModels(),
       settle: async () => {},
