@@ -1,4 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
+import { createBeadDetailStore } from '../../data/bead-detail-store.js';
 import { createExecPresetStore } from '../../data/exec-preset-store.js';
 import { createSessionLogStore } from '../../data/session-log-store.js';
 import { createSubscriptionIssueStores } from '../../data/subscription-issue-stores.js';
@@ -1841,6 +1850,56 @@ describe('views/detail-panel', () => {
 
     panel.destroy();
   });
+
+  test.each([
+    ['queued', null, '배포 대기'],
+    ['running', 123, '배포 중']
+  ])(
+    'renders a %s deployment from the bead-detail snapshot',
+    async (state, started_at, label) => {
+      const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+      const beadDetailStore = createBeadDetailStore(async (_type, request) => ({
+        ...request,
+        attempts: {
+          items: [
+            {
+              attempt_id: 'deploy-wait',
+              bead_id: 'UI-1',
+              status: 'waiting',
+              cause: 'landing_deploy_wait',
+              quickfix_lane: true,
+              session_id: 'sid-1',
+              quickfix_landing: { deploy_wait: { state, started_at } }
+            }
+          ],
+          cursor: null
+        }
+      }));
+      const panel = createDetailPanel(mount, {
+        beadDetailStore,
+        getWorkspacePath: () => '/repo',
+        transport: vi.fn().mockResolvedValue({ ok: true }),
+        onClose: vi.fn()
+      });
+      onTestFinished(() => panel.destroy());
+
+      panel.load('UI-1');
+      await Promise.resolve();
+
+      const row = mount.querySelector(
+        '.detail-session--waiting[data-attempt-id="deploy-wait"]'
+      );
+      expect(row).not.toBeNull();
+      expect(
+        row?.querySelector('.detail-session__role')?.textContent?.trim()
+      ).toBe(label);
+      expect(
+        mount.querySelector(
+          '.detail-session__resume, .detail-session__cause, .detail-session--failed'
+        )
+      ).toBeNull();
+    }
+  );
 
   test('session-history includes an attempt the queue no longer holds', async () => {
     // §7: a transferred record is not in the client queue store at all, so the

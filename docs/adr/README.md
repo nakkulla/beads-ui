@@ -6,13 +6,14 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-qjiq | [비교 탭의 과거 리뷰어 출처와 dotfiles 계약 소비](UI-qjiq-compare-historical-reviewer.md) | 2026-12-13 | dotfiles 계약 키 부재 시 표시를 생략한다. 비교 탭의 과거 리뷰어 이름은 검증된 읽기 전용 증거와 출처를 표시할 수 있으며 계약 키·품질 통계는 기존 규칙으로 읽는다. |
+| UI-cgtk-2 | [자동 구현 창의 결과 줄 정산과 공급자 거절](UI-cgtk-2-auto-hub-result-line-settlement.md) | 2026-12-13 | 자동 구현 창은 성공만 확인된 결과로 닫고, 그 밖의 정식 결과 줄과 살아 있는 창의 공급자 거절은 끝난 세션과 같은 정산으로 닫는다 |
+| UI-cgtk | [직접 반영 뒤 배포 대기와 정리 재개](UI-cgtk-quickfix-deploy-wait.md) | 2026-12-13 | 직접 반영 뒤 배포 대기를 저장하고 실제 시작부터 실행 시간을 세며 성공 확인 뒤 자동으로 정리를 잇는다 |
 | UI-wksu | [agy 실행별 계정 지정과 머신 로그인 대체 금지](UI-wksu-agy-per-run-account-pin.md) | 2026-12-10 | agy 실행은 저장소가 정한 계정을 실행별로 받아 계정별 홈에서 돌고, 계정 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다 |
 | UI-kfu5 | [하위 실행 한도 질문 창의 보류와 같은 세션 재개](UI-kfu5-leaf-limit-question-window-resume.md) | 2026-12-10 | 하위 실행 한도로 질문 중인 자동 창은 닫지 않고, 원래 모델이 회복되면 답 없는 창만 끝내 같은 세션을 재개한다 |
 | UI-wgnb | [리뷰 영수증 보류 행의 큐 등록과 자동 self 리뷰](UI-wgnb-review-hold-auto-self-review.md) | 2026-12-09 | 자동 머지 저장소의 리뷰 영수증 보류 행은 큐에 등록된 채 양보하며 head당 1회 자동 self 리뷰를 받고, 사람이 취소한 head는 자동 등록에서 빠진다 |
 | UI-xy9xl | [작업 레인 배지와 대화 알림의 사이드바 어휘 통일](UI-xy9xl-worker-lane-sidebar-words.md) | 2026-12-08 | 작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다. |
 | UI-sw8k4 | [Worker 대화 결과의 형식 고정과 둘째 줄 기록 판정](UI-sw8k4-conversation-result-record-format.md) | 2026-12-08 | Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다. |
 | UI-db973 | [충돌 후보의 레인 배치와 슬롯 선택](UI-db973-placement-conflict-selection.md) | 2026-12-08 | Worker와 모니터는 충돌 후보를 레인에 두고 카드에 경고하며 슬롯의 체크로 적용 여부를 정한다. |
-| UI-83wd | [자동 구현 창의 결과 줄 정산과 공급자 거절](UI-83wd-auto-hub-result-line-settlement.md) | 2026-12-08 | 자동 구현 창은 성공만 확인된 결과로 닫고, 그 밖의 정식 결과 줄과 살아 있는 창의 공급자 거절은 끝난 세션과 같은 정산으로 닫는다 |
 | UI-z23a3 | [유지보수 탭의 개인망 클릭 결정 경계](UI-z23a3-maintenance-tab-tailnet-decision.md) | 2026-12-06 | 유지보수 탭은 개인망에서 항목과 판본을 확인한 클릭을 사용자 결정으로 받고, 결정의 기록과 고침 생성은 dotfiles가 소유한다 |
 | UI-sk2kj-3 | [PR 충돌 해소의 원본 설정 재개와 새 세션 대체](UI-sk2kj-3-conflict-resume-original-settings.md) | 2026-12-06 | PR 충돌은 원본 실행 설정으로 재개하고 재개 불가 시 현재 서버 기본값으로 새 세션을 자동 시작한다. |
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |

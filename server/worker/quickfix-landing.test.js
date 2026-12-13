@@ -9,7 +9,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { resumeKindOf } from '../../app/utils/quickfix-resume-kind.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { createQueueStore } from './queue-store.js';
@@ -56,8 +55,10 @@ afterEach(() => {
  *   containmentCode?: number,
  *   config?: any,
  *   deploy?: any,
- *   recordsRetry?: boolean,
  *   evidence?: any,
+ *   lookupDeploy?: string,
+ *   attemptStatus?: string,
+ *   attemptCause?: string,
  *   repoOperations?: boolean,
  *   removeResult?: { ok: boolean, removed: boolean, reason: string|null },
  *   discardResult?: { ok: boolean, removed: boolean, reason: string|null, worktree_removed?: boolean, branch_removed?: boolean, backup?: { path: string, manifest_sha256: string, file_count: number }|null },
@@ -197,6 +198,8 @@ function makeLanding(options = {}) {
       attempts: {
         [ATTEMPT]: {
           bead_id: BEAD,
+          status: options.attemptStatus,
+          cause: options.attemptCause,
           ...(options.landingProgress
             ? { quickfix_landing: options.landingProgress }
             : {})
@@ -352,14 +355,14 @@ function makeLanding(options = {}) {
       calls.push('repoOperations:hasConfig');
       return options.config || { ok: true, present: false };
     }),
-    ensureDeploy: vi.fn(async (/** @type {any} */ subject) => {
-      calls.push('repoOperations:ensureDeploy');
-      // The coordinator calls this right after it records a retry successor.
-      if (options.recordsRetry === true) {
-        subject.on_retry_recorded?.();
-      }
-      return options.deploy || { ok: true, inert: true };
-    }),
+    ensureDeploy: vi.fn(
+      /** @type {(subject: any) => Promise<any>} */ (
+        async () => {
+          calls.push('repoOperations:ensureDeploy');
+          return options.deploy || { ok: true, inert: true };
+        }
+      )
+    ),
     waitForDeployTerminal: vi.fn(async () => {
       calls.push('repoOperations:waitForDeployTerminal');
       return options.evidence || { state: 'succeeded' };
@@ -368,6 +371,7 @@ function makeLanding(options = {}) {
       calls.push('repoOperations:findExactDeployOperation');
       return options.exactDeploy ?? null;
     }),
+    findDeployForSubject: vi.fn(() => options.lookupDeploy ?? null),
     deploymentEvidence: vi.fn(async () => {
       calls.push('repoOperations:deploymentEvidence');
       return options.evidence || { state: 'succeeded' };
@@ -1384,7 +1388,8 @@ test('delegates deployment with reviewed target and subject', async () => {
   expect(repoOperations.ensureDeploy).toHaveBeenCalledWith({
     target_base: 'main',
     target_sha: HEAD_SHA,
-    subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }]
+    subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }],
+    enqueue_only: true
   });
 });
 
@@ -1415,6 +1420,198 @@ test('skips deployment when repository config is absent', async () => {
 
   expect(result).toEqual({ ok: true });
   expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+});
+
+test('persists a queued deploy as a nonfailure and returns without polling', async () => {
+  const { landing, store, calls, repoOperations } = makeLanding({
+    config: { ok: true, present: true },
+    deploy: { ok: true, operation_id: 'deploy-1' },
+    evidence: { state: 'queued', operation_id: 'deploy-1' }
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(store.updateAttempt).toHaveBeenLastCalledWith(WORKSPACE, {
+    attempt_id: ATTEMPT,
+    patch: expect.objectContaining({
+      status: 'waiting',
+      cause: 'landing_deploy_wait',
+      quickfix_landing: expect.objectContaining({
+        cursor: 'repo_operations',
+        head_sha: HEAD_SHA,
+        reason: null,
+        deploy_wait: expect.objectContaining({
+          operation_id: 'deploy-1',
+          repo: REPO,
+          target_base: 'main',
+          state: 'queued',
+          started_at: null
+        })
+      })
+    })
+  });
+  expect(repoOperations.waitForDeployTerminal).not.toHaveBeenCalled();
+  expect(calls).not.toContain('worktree:removeCompleted');
+  expect(calls).not.toContain('bd:setStatus:closed');
+});
+
+const SAVED_DEPLOY = Object.freeze({
+  bead_id: BEAD,
+  attempt_id: ATTEMPT,
+  target_base: 'main',
+  merged_sha: HEAD_SHA,
+  repo: REPO,
+  operation_id: 'deploy-1',
+  state: /** @type {const} */ ('queued'),
+  started_at: null
+});
+
+const SAVED_WAIT = Object.freeze({
+  cursor: 'repo_operations',
+  head_sha: HEAD_SHA,
+  reason: null,
+  deploy_wait: SAVED_DEPLOY
+});
+
+test('adopts a deploy already admitted before the attempt wait was saved', async () => {
+  const { landing, repoOperations } = makeLanding({
+    landingProgress: {
+      cursor: 'repo_operations',
+      head_sha: HEAD_SHA,
+      reason: null,
+      deploy_submitting: true
+    },
+    lookupDeploy: 'deploy-1',
+    evidence: { state: 'running' }
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+});
+
+test('keeps an admitted deployment waiting when the evidence is temporarily unavailable', async () => {
+  const { landing, store, repoOperations } = makeLanding({
+    landingProgress: SAVED_WAIT,
+    attemptStatus: 'waiting',
+    attemptCause: 'landing_deploy_wait'
+  });
+  repoOperations.deploymentEvidence.mockRejectedValueOnce(
+    new Error('temporary read error')
+  );
+
+  const result = await settle(landing);
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(store.updateAttempt).not.toHaveBeenCalled();
+  expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+});
+
+test('retains confirmed deployment progress when the Bead read fails', async () => {
+  const { landing, store } = makeLanding({
+    landingProgress: SAVED_WAIT,
+    attemptStatus: 'waiting',
+    attemptCause: 'landing_deploy_wait',
+    evidence: { state: 'succeeded' },
+    readIssueThrows: true
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toMatchObject({ ok: false, reason: 'bd_read_failed' });
+  expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+    quickfix_landing: {
+      cursor: 'post_merge_jobs',
+      head_sha: HEAD_SHA,
+      reason: 'bd_read_failed',
+      deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+    }
+  });
+});
+
+test.each([
+  [
+    'lost operation',
+    SAVED_WAIT,
+    { state: 'failed', code: 'repo_operation_missing' },
+    'repo_operation_missing'
+  ],
+  [
+    'changed branch',
+    { ...SAVED_WAIT, deploy_wait: { ...SAVED_DEPLOY, target_base: 'other' } },
+    { state: 'succeeded' },
+    'repo_operation_subject_not_contained'
+  ]
+])(
+  'stops an admitted deployment on %s',
+  async (_name, progress, evidence, reason) => {
+    const { landing, repoOperations, bd } = makeLanding({
+      landingProgress: progress,
+      evidence
+    });
+
+    const result = await settle(landing);
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason,
+      step: 'repo_operations'
+    });
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+    expect(bd.setStatus).not.toHaveBeenCalled();
+  }
+);
+
+test('refuses to acknowledge a deploy wait the queue could not save', async () => {
+  const { landing, store, bd } = makeLanding({
+    landingProgress: SAVED_WAIT,
+    evidence: { state: 'running' }
+  });
+  store.updateAttempt.mockReturnValueOnce({ ok: false });
+
+  await expect(settle(landing)).rejects.toThrow(
+    'landing progress could not be saved'
+  );
+
+  expect(bd.setStatus).not.toHaveBeenCalled();
+});
+
+test('skips deploy success when the implementation attempt changed during observation', async () => {
+  const { landing, store, bd } = makeLanding({
+    landingProgress: SAVED_WAIT,
+    evidence: { state: 'succeeded' }
+  });
+
+  const result = await landing.settle({
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    target_base: 'main',
+    observe_current: () => false
+  });
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(store.updateAttempt).not.toHaveBeenCalled();
+  expect(bd.setStatus).not.toHaveBeenCalled();
+});
+
+test('continues at parent close after restoring a confirmed deploy and completed cleanup', async () => {
+  const { landing, repoOperations, worktree, bd } = makeLanding({
+    attemptStatus: 'waiting',
+    attemptCause: 'landing_deploy_wait',
+    landingProgress: {
+      ...SAVED_WAIT,
+      cursor: 'parent_close',
+      deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+    }
+  });
+
+  expect(await settle(landing)).toEqual({ ok: true });
+
+  expect(repoOperations.deploymentEvidence).not.toHaveBeenCalled();
+  expect(worktree.removeCompleted).not.toHaveBeenCalled();
+  expect(bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
 });
 
 test('propagates terminal deployment failure', async () => {
@@ -1552,50 +1749,97 @@ test('authorizes one deploy retry when a person resumes a repo_operations failur
     target_base: 'main',
     target_sha: HEAD_SHA,
     subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }],
-    retry_authorized: true,
-    on_retry_recorded: expect.any(Function)
+    enqueue_only: true,
+    retry_authorized: true
   });
 });
 
-test('keeps a retried deploy row on the settlement resume while the new run is out', async () => {
+test.each([
+  { reason: 'deploy_script_failed', deploy_operation_id: 'deploy-1' },
+  { reason: 'condition_wait' }
+])(
+  'refuses a changed review head on deploy recovery ($reason)',
+  async (failure) => {
+    const { landing, repoOperations, store } = makeLanding({
+      landingProgress: { ...FAILED_DEPLOY_PROGRESS, ...failure },
+      attemptStatus: 'failed',
+      receipt: `reviewer@${'f'.repeat(40)}`,
+      config: { ok: true, present: true },
+      deploy: { ok: true, inert: true }
+    });
+
+    const result = await settleRetry(landing);
+
+    expect(result).toMatchObject({ ok: false, reason: 'head_mismatch' });
+    expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+      quickfix_landing: { cursor: 'repo_operations', head_sha: HEAD_SHA }
+    });
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+  }
+);
+
+test('keeps a retried deploy row waiting while the new run is out', async () => {
   const { landing, store } = makeLanding({
     landingProgress: FAILED_DEPLOY_PROGRESS,
     config: { ok: true, present: true },
     deploy: { ok: true, inert: false, operation_id: 'deploy-2' },
-    recordsRetry: true,
-    evidence: { state: 'running' }
+    evidence: { state: 'running', started_at: 432 }
   });
 
   await settleRetry(landing);
-  const pending = store.updateAttempt.mock.calls
-    .map((/** @type {any[]} */ call) => call[1].patch.quickfix_landing)
-    .find(
-      (/** @type {any} */ record) => record.reason === 'repo_operation_pending'
-    );
-
-  expect(pending).toEqual({
-    cursor: 'repo_operations',
-    head_sha: HEAD_SHA,
-    reason: 'repo_operation_pending'
+  expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+    status: 'waiting',
+    quickfix_landing: {
+      cursor: 'repo_operations',
+      head_sha: HEAD_SHA,
+      reason: null,
+      deploy_wait: {
+        operation_id: 'deploy-2',
+        state: 'running',
+        started_at: 432
+      }
+    }
   });
-  expect(resumeKindOf(pending)).toBe('settlement');
 });
 
-test('authorizes the deploy retry again from a pending retried row', async () => {
+test('adopts a legacy pending deployment without issuing another retry', async () => {
   const { landing, repoOperations } = makeLanding({
     landingProgress: {
       ...FAILED_DEPLOY_PROGRESS,
       reason: 'repo_operation_pending'
     },
-    config: { ok: true, present: true },
-    deploy: { ok: true, inert: true }
+    lookupDeploy: 'deploy-2',
+    evidence: { state: 'queued' }
   });
 
-  await settleRetry(landing);
+  const result = await settleRetry(landing);
 
-  expect(repoOperations.ensureDeploy).toHaveBeenCalledWith(
-    expect.objectContaining({ retry_authorized: true })
-  );
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+});
+
+test('reports a legacy pending deploy whose operation record is missing', async () => {
+  const { landing, repoOperations } = makeLanding({
+    landingProgress: {
+      ...FAILED_DEPLOY_PROGRESS,
+      reason: 'repo_operation_pending'
+    },
+    attemptStatus: 'failed'
+  });
+
+  const result = await landing.settle({
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    target_base: 'main',
+    observe_current: () => true
+  });
+
+  expect(result).toMatchObject({
+    ok: false,
+    reason: 'repo_operation_missing',
+    step: 'repo_operations'
+  });
+  expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
 });
 
 test('closes the Bead after an authorized deploy retry succeeds', async () => {
@@ -1622,13 +1866,11 @@ test('withholds deploy retry authority from a resume without the person click', 
 
   await settle(landing);
 
-  // The pending-record hook rides along for the coordinator's own
-  // condition-wait recheck (dotfiles-rnyd9); the person's authority does not.
   expect(repoOperations.ensureDeploy).toHaveBeenCalledWith({
     target_base: 'main',
     target_sha: HEAD_SHA,
     subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }],
-    on_retry_recorded: expect.any(Function)
+    enqueue_only: true
   });
 });
 
@@ -1648,7 +1890,8 @@ test('withholds deploy retry authority when the person resumes an earlier step',
   expect(repoOperations.ensureDeploy).toHaveBeenCalledWith({
     target_base: 'main',
     target_sha: HEAD_SHA,
-    subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }]
+    subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }],
+    enqueue_only: true
   });
 });
 
@@ -1733,22 +1976,18 @@ describe('deploy condition wait recheck (dotfiles-rnyd9)', () => {
       landingProgress: CONDITION_WAIT_PROGRESS,
       config: { ok: true, present: true },
       deploy: { ok: true, inert: false, operation_id: 'deploy-2' },
-      recordsRetry: true,
       evidence: { state: 'running' }
     });
 
     await settle(landing);
-    const pending = store.updateAttempt.mock.calls
-      .map((/** @type {any[]} */ call) => call[1].patch.quickfix_landing)
-      .find(
-        (/** @type {any} */ record) =>
-          record.reason === 'repo_operation_pending'
-      );
-
-    expect(pending).toEqual({
-      cursor: 'repo_operations',
-      head_sha: HEAD_SHA,
-      reason: 'repo_operation_pending'
+    expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+      status: 'waiting',
+      quickfix_landing: {
+        cursor: 'repo_operations',
+        head_sha: HEAD_SHA,
+        reason: null,
+        deploy_wait: { operation_id: 'deploy-2', state: 'running' }
+      }
     });
   });
 
@@ -1757,7 +1996,6 @@ describe('deploy condition wait recheck (dotfiles-rnyd9)', () => {
       landingProgress: CONDITION_WAIT_PROGRESS,
       config: { ok: true, present: true },
       deploy: { ok: true, inert: false, operation_id: 'deploy-2' },
-      recordsRetry: true,
       evidence: { state: 'succeeded' }
     });
 
@@ -2736,16 +2974,22 @@ test('expands a ~ foreign path against the home directory', async () => {
   expect(result).toEqual({ ok: true });
 });
 
-test('preserves quickfix fields through queue normalization', () => {
+test('restores a deploy wait and its confirmed start from the persisted queue', () => {
   const state_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-qfl-'));
   temp_dirs.push(state_dir);
-  const store = createQueueStore({
+  const options = {
     filePathFor: () => path.join(state_dir, 'queue.json')
-  });
+  };
+  const store = createQueueStore(options);
   const progress = {
-    cursor: /** @type {const} */ ('base_containment'),
+    cursor: /** @type {const} */ ('repo_operations'),
     head_sha: HEAD_SHA,
-    reason: null
+    reason: null,
+    deploy_wait: {
+      ...SAVED_DEPLOY,
+      state: /** @type {const} */ ('running'),
+      started_at: 123
+    }
   };
 
   store.appendAttempt(WORKSPACE, {
@@ -2754,12 +2998,16 @@ test('preserves quickfix fields through queue normalization', () => {
       attempt_id: ATTEMPT,
       bead_id: BEAD,
       quickfix_lane: true,
+      status: 'waiting',
+      cause: 'landing_deploy_wait',
       quickfix_landing: progress
     }
   });
-  const attempt = store.snapshot(WORKSPACE).attempts[ATTEMPT];
+  const restored = createQueueStore(options);
+  const attempt = restored.snapshot(WORKSPACE).attempts[ATTEMPT];
 
   expect(attempt.quickfix_lane).toBe(true);
+  expect(attempt.status).toBe('waiting');
   expect(attempt.quickfix_landing).toEqual(progress);
 });
 

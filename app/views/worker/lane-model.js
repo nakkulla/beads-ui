@@ -51,7 +51,10 @@ import {
   RESUME_REFUSALS,
   priorWindowDelayLines
 } from '../../utils/failure-sentences.js';
-import { resumeKindOf } from '../../utils/quickfix-resume-kind.js';
+import {
+  quickfixDeployProgress,
+  resumeKindOf
+} from '../../utils/quickfix-resume-kind.js';
 import { formatClockLocal } from '../../utils/relative-time.js';
 import {
   overlapPrefixes,
@@ -493,6 +496,7 @@ const DONE_KIND_LABELS = {
  *   non_occupying?: boolean,
  *   attempt_id?: string|null,
  *   run_state?: 'running'|'paused'|'failed'|'parked'|'retry_wait'|'waiting'|'provider_hold',
+ *   deploy_wait?: NonNullable<ReturnType<typeof quickfixDeployProgress>>,
  *   status_label?: string,
  *   can_pause?: boolean,
  *   can_resume?: boolean,
@@ -4055,22 +4059,26 @@ export function buildLanes(workspaces, workspaces_state, options) {
         quickfix_landing.reason.length > 0
           ? quickfix_landing.reason
           : null;
-      const landing = quickfix_landing
-        ? prWaitProgress({
-            bead_id,
-            merge_sha: quickfix_landing.head_sha,
-            cleanup_cursor: quickfix_landing.cursor,
-            merge_progress:
-              attempt?.status === 'running' && landing_reason === null
-                ? { step: quickfix_landing.cursor }
+      const deploy_wait = quickfixDeployProgress(attempt);
+      const landing =
+        quickfix_landing && !deploy_wait
+          ? prWaitProgress({
+              bead_id,
+              merge_sha: quickfix_landing.head_sha,
+              cleanup_cursor: quickfix_landing.cursor,
+              merge_progress:
+                attempt?.status === 'running' && landing_reason === null
+                  ? { step: quickfix_landing.cursor }
+                  : null,
+              cleanup_failed: landing_reason
+                ? { step: quickfix_landing.cursor, reason: landing_reason }
                 : null,
-            cleanup_failed: landing_reason
-              ? { step: quickfix_landing.cursor, reason: landing_reason }
-              : null,
-            repo_operations
-          })
-        : null;
-      const blocker_fields = blockedByFields(bead_id, live.wait);
+              repo_operations
+            })
+          : null;
+      const blocker_fields = deploy_wait
+        ? {}
+        : blockedByFields(bead_id, live.wait);
       running.push({
         ...base(bead_id),
         lane: 'running',
@@ -4082,6 +4090,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
           ? { human_wait: human_wait_records[bead_id] }
           : {}),
         run_state: live.run_state,
+        ...(deploy_wait ? { deploy_wait } : {}),
         ...(live.exec === 'session' ? { exec: 'session' } : {}),
         status: live.status || undefined,
         ...(live.status_label ? { status_label: live.status_label } : {}),
@@ -4119,7 +4128,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         hold: live.hold || null,
         // 선행 대기의 재료 (선행 대기 계층 §5.1). 실패와 별개 키이므로 타일이
         // 실패 팝오버를 얻지 않고, 없으면 held 본문이 그려지지 않는다.
-        wait: blocker_fields.wait || live.wait || null,
+        wait: deploy_wait ? null : blocker_fields.wait || live.wait || null,
         // backoff 사실은 실패와 별개 키다 (UI-5ym8 §6): `retry_wait` 타일의
         // 배지가 이것만으로 그려지고, `failed` 타일에서는 팝오버의 재시도 이력
         // 줄이 같은 값을 읽는다.
@@ -4134,17 +4143,20 @@ export function buildLanes(workspaces, workspaces_state, options) {
             live.runner || null
           )
         },
-        discard: discardProjection(discard_operations, bead_id, {
-          attempt_id: live.attempt_id,
-          merged:
-            live.failure?.confirmation === 'merged' ||
-            objectOf(observations[bead_id]).pr?.state === 'MERGED'
-        }),
+        discard: deploy_wait
+          ? undefined
+          : discardProjection(discard_operations, bead_id, {
+              attempt_id: live.attempt_id,
+              merged:
+                live.failure?.confirmation === 'merged' ||
+                objectOf(observations[bead_id]).pr?.state === 'MERGED'
+            }),
         ...(conflict_resolution ? { conflict_resolution: true } : {}),
         ...(base_exception ? { base_exception } : {}),
         ...(landing ? { landing } : {}),
-        badges:
-          live.run_state === 'paused'
+        badges: deploy_wait
+          ? [deploy_wait.label]
+          : live.run_state === 'paused'
             ? ['⏸ 일시정지']
             : live.run_state === 'failed'
               ? ['⚠ 실패']
@@ -5545,6 +5557,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
     ...model.done
   ]) {
     const key = `${item.root_dir}\u0000${item.id}`;
+    if (item.deploy_wait) {
+      continue;
+    }
     const reasons = reasons_by_subject.get(key);
     if (reasons) {
       const queued = item.lane === 'queue' || /^s[1-5]$/.test(item.lane);

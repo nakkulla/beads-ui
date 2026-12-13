@@ -1813,11 +1813,13 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       Promise.resolve(scheduler.reconcile(ws_key)).catch((err) => {
         log('reconcile pass failed for %s: %o', ws_key, err);
       });
-      Promise.resolve(repoOperationCoordinator.reconcile(ws_key)).catch(
-        (err) => {
+      Promise.resolve(repoOperationCoordinator.reconcile(ws_key))
+        .then(() => {
+          scheduler.observeQuickfixDeployWaits(ws_key);
+        })
+        .catch((err) => {
           log('repo-operation reconcile pass failed for %s: %o', ws_key, err);
-        }
-      );
+        });
     }
   });
   // The session-owned human-needed rows of this workspace (UI-gske §3.2):
@@ -3545,6 +3547,7 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
   }
   try {
     await att.repoOperationCoordinator.reconcile(key);
+    att.scheduler.observeQuickfixDeployWaits(key);
   } catch (err) {
     log('repo-operation startup reconcile failed for %s: %o', key, err);
   }
@@ -4300,6 +4303,7 @@ export async function reconcileWorkerRepoOperations(workspace_root) {
     return;
   }
   await att.repoOperationCoordinator.reconcile(key);
+  att.scheduler.observeQuickfixDeployWaits(key);
 }
 
 /**

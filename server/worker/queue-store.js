@@ -335,7 +335,7 @@
  * @property {ExecPresetRecord|null} [exec_preset] - Observed dispatch preset, independent of workflow receipts.
  * @property {Record<string, string|null>|null} exec_profile - Recorded selector inputs at dispatch.
  * @property {boolean} observation_checked - A terminal transcript fold already ran successfully.
- * @property {{ cursor: 'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null, head_sha: string|null, reason: string|null, resolved_by?: string, cleanup_backup?: { path: string, manifest_sha256: string, file_count: number }, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: { path: string, manifest_sha256: string, file_count: number } }, deploy_operation_id?: string, incident?: string, failed_step?: string }|null} quickfix_landing -
+ * @property {{ cursor: 'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null, head_sha: string|null, reason: string|null, resolved_by?: string, cleanup_backup?: { path: string, manifest_sha256: string, file_count: number }, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: { path: string, manifest_sha256: string, file_count: number } }, deploy_operation_id?: string, deploy_wait?: QuickfixDeployWait, deploy_submitting?: true, incident?: string, failed_step?: string }|null} quickfix_landing -
  * Durable landing progress. `cursor` reuses the cleanup step vocabulary (null
  * before the first cleanup step) plus `no_change_close` for either kind of
  * contract no-change close (`refuted:`·`no-delta:`) settled without a delta
@@ -346,7 +346,10 @@
  * (UI-w2ou §3.4). Its shape is directly
  * consumable by the existing `prWaitProgress` projection.
  * `deploy_operation_id` names the deploy run whose terminal failure this
- * record wrote (UI-1fss §4.2); absent on every other write. `incident` and
+ * record wrote (UI-1fss §4.2); absent on every other write. `deploy_wait` binds
+ * a pending or confirmed deploy to the attempt and its landing cursor.
+ * `deploy_submitting` checkpoints a retry before its operation id is known.
+ * `incident` and
  * `failed_step` are written by a failing write only: the failure's incident id
  * and the step it actually stopped at (UI-lx9o §4.2), which a head-bound
  * `cursor` need not name.
@@ -5187,6 +5190,10 @@ const QUICKFIX_LANDING_CURSORS = new Set([
   'parent_close',
   'no_change_close'
 ]);
+
+/**
+ * @typedef {{ repo: string, bead_id: string, attempt_id: string, target_base: string, merged_sha: string, operation_id: string, state: 'queued'|'running'|'retry_pending'|'succeeded', started_at: number|null }} QuickfixDeployWait
+ */
 
 /**
  * Normalize one durable `quickfix_landing` record. A stored `cursor` outside
@@ -11868,11 +11875,9 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'running';
-        operation.started_at =
-          operation.started_at ??
-          (Number.isFinite(input.started_at)
-            ? Number(input.started_at)
-            : now());
+        operation.started_at = Number.isFinite(input.started_at)
+          ? Number(input.started_at)
+          : (operation.started_at ?? now());
         operation.process_identity = input.process_identity;
         operation.log_path = input.log_path;
         if (isSha(input.target_sha))

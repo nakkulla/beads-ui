@@ -641,7 +641,7 @@ export function tileResolveFields(
   resolve_pending = false,
   handoff_pending = false
 ) {
-  if (!item || !item.id) {
+  if (!item || !item.id || item.deploy_wait) {
     return {};
   }
   // A running session-lane attempt opens its transcript through `▤ 세션`
