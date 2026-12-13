@@ -35,18 +35,29 @@ export function isQuickfixDeployWait(attempt) {
 }
 
 /**
- * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean, quickfix_landing?: { deploy_wait?: { state: string, started_at: number|null } }|null }|null|undefined} attempt
+ * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean, quickfix_landing?: { deploy_wait?: { state: string, started_at: number|null } }|null, quickfix_deploy?: {state: string, started_at: number|null, retry_wait: boolean} }|null|undefined} attempt
+ * @param {{ card?: boolean }} [options] - History reads the stored wait only.
  */
-export function quickfixDeployProgress(attempt) {
+export function quickfixDeployProgress(attempt, { card = false } = {}) {
   if (!isQuickfixDeployWait(attempt)) {
     return null;
   }
   const wait = attempt?.quickfix_landing?.deploy_wait;
-  if (wait?.state === 'running') {
+  const deployment = card ? attempt?.quickfix_deploy : null;
+  const current = deployment ?? wait;
+  if (current?.state === 'running') {
     return {
       label: '배포 중',
-      started_at: Number.isFinite(wait.started_at) ? wait.started_at : null
+      started_at: Number.isFinite(current.started_at)
+        ? current.started_at
+        : null
     };
+  }
+  if (card && (current?.state === 'retry_pending' || deployment?.retry_wait)) {
+    return { label: '배포 재시도 대기', started_at: null };
+  }
+  if (deployment && current?.state !== 'queued') {
+    return { label: '결과 확인 중', started_at: null };
   }
   return {
     label: wait?.state === 'succeeded' ? '착지 정리 중' : '배포 대기',

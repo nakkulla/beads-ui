@@ -2648,22 +2648,42 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
 });
 
 test.each([
-  ['queued', '배포 대기', null],
-  ['running', '배포 중', NOW - HOUR],
-  ['running', '배포 중', null],
-  ['succeeded', '착지 정리 중', null]
+  ['queued', '배포 대기', null, null],
+  ['retry_pending', '배포 재시도 대기', null, null],
+  ['running', '배포 중', NOW - HOUR, null],
+  ['running', '배포 중', null, null],
+  ['running', '배포 재시도 대기', null, 'retry_pending'],
+  ['running', '결과 확인 중', null, 'failed'],
+  ['running', '결과 확인 중', null, 'succeeded'],
+  ['succeeded', '착지 정리 중', null, null]
 ])(
-  'renders a direct landing deploy in both tabs (%s, %s, %s)',
-  async (state, label, started_at) => {
+  'renders a direct landing deploy in both tabs (%s, %s, %s, record %s)',
+  async (state, label, started_at, operation_state) => {
     const bead_id = 'DW-1';
     const attempt_id = 'att-dw1';
     const head_sha = 'c'.repeat(40);
+    vi.mocked(workerRepoId).mockReturnValue(WS);
+    teardown.push(() => vi.mocked(workerRepoId).mockReset());
     extra_rows = [row(bead_id, { status: 'resolved' })];
     const raw = rawQueue();
     const { worker, monitor } = await drawBothTabs(
       undefined,
       {
         queue: [...raw.queue, { bead_id, added_at: NOW - 2 * HOUR }],
+        repo_operations: operation_state
+          ? {
+              'deploy-wait': {
+                schema: 1,
+                kind: 'deploy',
+                repo_id: WS,
+                target_base: 'main',
+                target_sha: head_sha,
+                subjects: [{ bead_id, merged_sha: head_sha }],
+                state: operation_state,
+                attempt_id: 'deploy-attempt'
+              }
+            }
+          : {},
         attempts: {
           ...raw.attempts,
           [attempt_id]: makeAttempt({
@@ -2680,8 +2700,11 @@ test.each([
               head_sha,
               reason: null,
               deploy_wait: {
-                state: /** @type {'queued'|'running'|'succeeded'} */ (state),
-                started_at,
+                state:
+                  /** @type {'queued'|'running'|'succeeded'|'retry_pending'} */ (
+                    state
+                  ),
+                started_at: operation_state ? NOW - HOUR : started_at,
                 repo: WS,
                 target_base: 'main',
                 bead_id,
@@ -2703,7 +2726,9 @@ test.each([
       );
       const card = cardsByBead(view).get(bead_id);
       expect(card?.textContent).toContain(label);
-      expect(card?.textContent).not.toMatch(/실패|정리 재시도|선행 대기/);
+      expect(card?.textContent).not.toMatch(
+        /실패|정리 재시도|선행 대기|🚀|상세 로그/
+      );
       expect(
         card?.querySelector('.rtile__resolve, .rtile__handoff, .rtile__resume')
       ).toBeNull();
@@ -2713,6 +2738,151 @@ test.each([
     }
   }
 );
+
+test('opens only the current quick_fix deployment from either tab', async () => {
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  vi.mocked(workerRepoId).mockReturnValue(WS);
+  teardown.push(() => vi.mocked(workerRepoId).mockReset());
+  const bead_id = 'DW-2';
+  const attempt_id = 'att-dw2';
+  const head_sha = 'e'.repeat(40);
+  const log_path = path.join(tmp_root, 'current.log');
+  const request = {
+    schema: 1,
+    kind: 'deploy',
+    repo_id: WS,
+    target_base: 'main',
+    target_sha: head_sha,
+    subjects: [{ bead_id, merged_sha: head_sha }],
+    state: 'failed',
+    attempt_id: 'previous',
+    log_path: path.join(tmp_root, 'old.log')
+  };
+  const current = {
+    ...request,
+    state: 'running',
+    retry_of: 'original',
+    attempt_id: 'current',
+    started_at: NOW - 50000,
+    log_path
+  };
+  const raw = rawQueue();
+  extra_rows = [row(bead_id, { status: 'resolved' })];
+  const queue = {
+    queue: [...raw.queue, { bead_id, added_at: NOW - HOUR }],
+    attempts: {
+      ...raw.attempts,
+      [attempt_id]: makeAttempt({
+        attempt_id,
+        bead_id,
+        status: 'waiting',
+        cause: 'landing_deploy_wait',
+        quickfix_lane: true,
+        repo: WS,
+        target_base: 'main',
+        quickfix_landing: {
+          cursor: 'repo_operations',
+          head_sha,
+          reason: null,
+          deploy_wait: {
+            repo: WS,
+            target_base: 'main',
+            attempt_id,
+            bead_id,
+            merged_sha: head_sha,
+            state: 'running',
+            operation_id: 'original',
+            started_at: NOW - HOUR
+          }
+        }
+      })
+    },
+    repo_operations: { original: request, successor: current }
+  };
+  const get = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async (input) => {
+      const query = new URL(String(input), 'http://localhost').searchParams;
+      return Response.json(
+        query.get('view') === 'summary'
+          ? {
+              ok: true,
+              status: 'running',
+              attempt: { id: 'current', started_at: NOW - 12000, offset: 0 },
+              line: 'building bundle',
+              step: { name: '번들 생성', index: 2, total: 5 }
+            }
+          : {
+              ok: true,
+              path: log_path,
+              running: true,
+              attempts: [],
+              preamble: []
+            }
+      );
+    });
+
+  const { worker, monitor } = await drawBothTabs(undefined, queue, undefined, [
+    bead_id
+  ]);
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get(bead_id);
+    expect(card?.textContent).toContain('🚀 배포 중');
+    await vi.waitFor(() =>
+      expect(card?.textContent).toContain('building bundle')
+    );
+    expect(card?.textContent).toMatch(/번들 생성\s*2\/5.*12초째/s);
+    expect(card?.querySelector('.rtile__elapsed')).toBeNull();
+    const button = card?.querySelector('button.merge-live__open');
+    expect(button?.getAttribute('data-log-path')).toBe(log_path);
+    expect(button?.textContent).toContain('상세 로그');
+    /** @type {HTMLButtonElement} */ (button).click();
+  }
+  expect(
+    get.mock.calls
+      .map(([input]) => new URL(String(input), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/repo-ops-log')
+      .map((url) => url.searchParams.get('id'))
+  ).toEqual(['successor', 'successor', 'successor']);
+  const consumed = /** @type {any} */ (
+    decorateQueue(WS, {
+      ...queue,
+      repo_operations: {
+        original: request,
+        successor: {
+          ...current,
+          retry: { consumed_key: ['a', 'b', 'c'], first_failed_at: NOW - 30000 }
+        }
+      }
+    })
+  );
+  expect(consumed.attempts[attempt_id].quickfix_deploy.started_at).toBeNull();
+  expect(consumed.attempts[attempt_id].quickfix_deploy).toMatchObject({
+    attempt_id: 'current',
+    first_failed_at: NOW - 30000
+  });
+  for (const mismatch of [
+    { repo_id: '/other' },
+    { attempt_id: ['current'] },
+    { attempt_id: ' ' },
+    { target_sha: 'f'.repeat(40) },
+    { target_base: 'other' },
+    { kind: 'verify' }
+  ]) {
+    const projected = /** @type {any} */ (
+      decorateQueue(WS, {
+        ...queue,
+        repo_operations: {
+          original: request,
+          successor: { ...current, ...mismatch }
+        }
+      })
+    );
+    expect(projected.attempts[attempt_id].quickfix_deploy).toBeUndefined();
+  }
+  expect(queue.attempts[attempt_id]).not.toHaveProperty('quickfix_deploy');
+});
 
 describe('deploy condition wait card parity between the Worker and Monitor tabs (dotfiles-rnyd9)', () => {
   /**

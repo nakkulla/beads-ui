@@ -2865,6 +2865,10 @@ input.inline-edit:focus {
     gap: 0;
   }
 
+  .repo-ops-log-viewer .repo-ops-script-viewer__path {
+    max-width: 100%;
+  }
+
   .repo-ops-script-viewer__row {
     grid-template-columns: 3.5em max-content;
   }

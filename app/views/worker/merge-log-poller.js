@@ -6,9 +6,29 @@ const MAX_REQUESTS = 4;
  * @typedef {{ id: string|null, started_at: number|null, offset: number }} LogAttempt
  * @typedef {{ status: 'running'|'ended', attempt: LogAttempt|null, line: string|null, output_at: number|null, step: {name: string, index: number, total: number}|null, typical_ms: number|null }} MergeLogSummary
  * @typedef {{ summary: MergeLogSummary|null, delayed: boolean }} MergeLogState
- * @typedef {{ workspace: string, id: string|null, version: string, due: number, controller: AbortController|null, state: MergeLogState, listeners: Set<Subscription> }} PollEntry
+ * @typedef {{invocation: string, attempt_id: string, first_failed_at: number|null}} LogIdentity
+ * @typedef {{ workspace: string, id: string|null, version: string, identity?: LogIdentity, due: number, controller: AbortController|null, state: MergeLogState, listeners: Set<Subscription> }} PollEntry
  * @typedef {{ visible: boolean, notify: (state: MergeLogState) => void }} Subscription
  */
+
+/**
+ * A summary GET can cross a retry transition before the next queue snapshot.
+ * Reject it before even an ended status can stop the current subscription.
+ *
+ * @param {LogAttempt|null} attempt
+ * @param {LogIdentity} [identity]
+ */
+function matchesInvocation(attempt, identity) {
+  if (!identity || !attempt) {
+    return true;
+  }
+  return (
+    (attempt.id === null || attempt.id === identity.attempt_id) &&
+    (identity.first_failed_at === null ||
+      (typeof attempt.started_at === 'number' &&
+        attempt.started_at >= identity.first_failed_at))
+  );
+}
 
 export function createMergeLogPoller() {
   /** @type {Map<string, PollEntry>} */
@@ -56,6 +76,7 @@ export function createMergeLogPoller() {
       const result = await response.json();
       if (
         !result.ok ||
+        !matchesInvocation(result.attempt, entry.identity) ||
         (result.status !== 'running' && result.status !== 'ended')
       ) {
         throw new Error('Invalid log summary');
@@ -133,9 +154,10 @@ export function createMergeLogPoller() {
    * @param {string|null} id
    * @param {string} version
    * @param {Subscription['notify']} onState
+   * @param {LogIdentity} [identity] - Independent cards can follow the same operation.
    */
-  function subscribe(workspace, id, version, onState) {
-    const key = JSON.stringify([workspace, id]);
+  function subscribe(workspace, id, version, onState, identity) {
+    const key = JSON.stringify([workspace, id, identity?.invocation]);
     let entry = entries.get(key);
     if (!entry || (id !== null && entry.version !== version)) {
       if (entry) {
@@ -145,6 +167,7 @@ export function createMergeLogPoller() {
         workspace,
         id,
         version,
+        identity,
         due: 0,
         controller: null,
         state: { summary: null, delayed: false },

@@ -144,6 +144,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * attempt (선행 대기 계층 §5.2). 실패도 파킹도 아니므로 `재시도`가 없다 — 선행이
  * 닫히면 보통 후보로 저절로 돌아온다.
  * @property {{ label: string, started_at: number|null }} [deploy_wait] - Landing badge and verified execution clock.
+ * @property {import('./merge-live-progress.js').DirectDeployment} [deployment]
  * @property {boolean} [provider_hold] - 공급자 회복을 기다리는 paused leaf.
  * 사용자 일시정지와 달리 슬롯 1 판정 뱃지와 슬롯 6 복구 액션을 얻는다.
  * @property {import('../../protocol.js').ExternalWaitObservation} [external_wait] - Consumer wait record.
@@ -1735,6 +1736,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 선행 대기는 셋째 held 상태다 (선행 대기 계층 §5.2). 앞의 둘과 배타로 판정해
   // 하나의 배타 자리(상태 뱃지)를 두 상태가 동시에 차지하지 못하게 한다.
   const waiting = tile.waiting === true && !failed && !parked && !retry_wait;
+  const deployment = tile.deployment;
   const provider_hold =
     tile.provider_hold === true &&
     !failed &&
@@ -2006,7 +2008,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // backoff·선행·공급자 대기가 선다. 다섯은 배타적이라 폭이 늘지 않는다.
   const wait_status_badge = failure_resume_wait
     ? waitStatusBadge({ held_kind: 'retry_wait', label: '자동 재개 대기', now })
-    : failure_tile
+    : failure_tile || deployment
       ? ''
       : tile.deploy_wait
         ? html`<span class="worker-mini__badge"
@@ -2264,7 +2266,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           ? html`${typeof tile.started_at === 'number' && !external_wait
               ? elapsed_el
               : ''}${sessionOpenButton(session_current)}`
-          : typeof tile.deploy_wait?.started_at === 'number'
+          : !deployment && typeof tile.deploy_wait?.started_at === 'number'
             ? timeSpan(tile.deploy_wait.started_at, 'clock', now, {
                 cls: 'rtile__elapsed'
               })
@@ -2329,7 +2331,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${humanWaitProgress(tile.human_wait)}${failure &&
+    ${deployment
+      ? mergeLiveProgressTemplate({ operation: deployment }, tile.root_dir)
+      : ''}${humanWaitProgress(tile.human_wait)}${failure &&
     (failure_tile || failure_resume_wait)
       ? failureCauseTemplate(failure, tile.status)
       : wait_body_lines.body}${parked || waiting || paused

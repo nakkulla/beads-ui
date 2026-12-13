@@ -120,6 +120,153 @@ export function failedBeforeRequest(operation, requested_at) {
 }
 
 /**
+ * The record that re-runs `operation_id` on a person's cleanup retry, if one
+ * was recorded (UI-btsr §3.2). One is recorded per failed tip under the
+ * repo-operation lock; should two ever exist, the earliest wins so every
+ * reader agrees.
+ *
+ * @param {Record<string, any>} operations
+ * @param {string} operation_id
+ * @returns {string|null}
+ */
+function retrySuccessorOf(operations, operation_id) {
+  /** @type {string|null} */
+  let found_id = null;
+  /** @type {any} */
+  let found = null;
+  for (const [candidate_id, candidate] of Object.entries(operations)) {
+    if (candidate?.retry_of !== operation_id) {
+      continue;
+    }
+    const earlier =
+      found === null ||
+      candidate.requested_at < found.requested_at ||
+      (candidate.requested_at === found.requested_at &&
+        candidate_id.localeCompare(String(found_id)) < 0);
+    if (earlier) {
+      found_id = candidate_id;
+      found = candidate;
+    }
+  }
+  return found_id;
+}
+
+/**
+ * Follow `retry_of` successors to the end of the chain (UI-btsr §3.2). A
+ * terminal record never reopens — a retry records a successor naming it —
+ * so the CURRENT state of one identity is the chain's tip. A record without
+ * a successor is its own tip, which leaves every chain-free read unchanged.
+ *
+ * @param {Record<string, any>} operations
+ * @param {string} operation_id
+ * @returns {string}
+ */
+function retryTipOf(operations, operation_id) {
+  const seen = new Set([operation_id]);
+  let tip = operation_id;
+  while (true) {
+    const successor = retrySuccessorOf(operations, tip);
+    if (successor === null || seen.has(successor) || !operations[successor]) {
+      return tip;
+    }
+    seen.add(successor);
+    tip = successor;
+  }
+}
+
+/**
+ * Resolve from a single snapshot before retention. Only the original request
+ * must name the subject. A successor can be shared by other beads deploying
+ * the same pinned target.
+ *
+ * @param {Record<string, import('./queue-store.js').RepoOperation>} operations
+ * @param {import('./queue-store.js').Attempt} attempt
+ * @param {string|null} repo
+ */
+export function quickfixDeployDisplay(operations, attempt, repo) {
+  const landing = attempt.quickfix_landing;
+  const wait = landing?.deploy_wait;
+  if (
+    !repo ||
+    !wait ||
+    !['running', 'queued', 'retry_pending'].includes(wait.state) ||
+    wait.repo !== repo ||
+    (attempt.repo && attempt.repo !== repo) ||
+    wait.attempt_id !== attempt.attempt_id ||
+    wait.bead_id !== attempt.bead_id ||
+    ![wait.attempt_id, wait.bead_id, wait.operation_id, wait.target_base].every(
+      (value) => typeof value === 'string' && /^\S+$/.test(value)
+    ) ||
+    (attempt.target_base && attempt.target_base !== wait.target_base) ||
+    typeof wait.merged_sha !== 'string' ||
+    !/^[0-9a-f]{40}$/i.test(wait.merged_sha) ||
+    wait.merged_sha !== landing.head_sha ||
+    (landing.deploy_operation_id !== undefined &&
+      landing.deploy_operation_id !== wait.operation_id)
+  ) {
+    return null;
+  }
+  const request = operations[wait.operation_id];
+  if (
+    !Array.isArray(request?.subjects) ||
+    !request.subjects.some(
+      (subject) =>
+        subject?.bead_id === wait.bead_id &&
+        subject.merged_sha === wait.merged_sha.toLowerCase()
+    )
+  ) {
+    return null;
+  }
+  const id = retryTipOf(operations, wait.operation_id);
+  const current = operations[id];
+  if (
+    ![request, current].every(
+      (record) =>
+        record.schema === 1 &&
+        record.repo_id === repo &&
+        record.kind === 'deploy' &&
+        record.source !== 'manual' &&
+        record.target_base === wait.target_base
+    ) ||
+    !/^\S+$/.test(id) ||
+    typeof current.attempt_id !== 'string' ||
+    !/^\S+$/.test(current.attempt_id) ||
+    (id !== wait.operation_id &&
+      current.target_sha !== request.target_sha &&
+      current.target_sha !== wait.merged_sha.toLowerCase())
+  ) {
+    return null;
+  }
+  const retried = !!current.retry?.consumed_key;
+  // The first launch time survives automatic retry. The landing marker is
+  // usable for the original request only, and must postdate any first failure.
+  const first_failure = current.retry?.first_failed_at;
+  const marker =
+    id === wait.operation_id && wait.state === 'running'
+      ? wait.started_at
+      : null;
+  const started_at = [marker, current.started_at].find(
+    (time) =>
+      typeof time === 'number' &&
+      Number.isFinite(time) &&
+      (!retried || (typeof first_failure === 'number' && time > first_failure))
+  );
+  return {
+    id,
+    invocation: JSON.stringify([wait.attempt_id, current.attempt_id, retried]),
+    attempt_id: current.attempt_id,
+    first_failed_at:
+      retried && Number.isFinite(first_failure) ? Number(first_failure) : null,
+    state: current.state,
+    retried,
+    retry_wait:
+      current.state === 'queued' && (retried || id !== wait.operation_id),
+    started_at: started_at ?? null,
+    path: current.log_path || null
+  };
+}
+
+/**
  * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, autoAdvanceRestore?: { beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
@@ -274,61 +421,6 @@ export function createRepoOperationCoordinator(deps) {
       )
       .digest('hex')
       .slice(0, 24);
-  }
-
-  /**
-   * The record that re-runs `operation_id` on a person's cleanup retry, if one
-   * was recorded (UI-btsr §3.2). One is recorded per failed tip under the
-   * repo-operation lock; should two ever exist, the earliest wins so every
-   * reader agrees.
-   *
-   * @param {Record<string, any>} operations
-   * @param {string} operation_id
-   * @returns {string|null}
-   */
-  function retrySuccessorOf(operations, operation_id) {
-    /** @type {string|null} */
-    let found_id = null;
-    /** @type {any} */
-    let found = null;
-    for (const [candidate_id, candidate] of Object.entries(operations)) {
-      if (candidate?.retry_of !== operation_id) {
-        continue;
-      }
-      const earlier =
-        found === null ||
-        candidate.requested_at < found.requested_at ||
-        (candidate.requested_at === found.requested_at &&
-          candidate_id.localeCompare(String(found_id)) < 0);
-      if (earlier) {
-        found_id = candidate_id;
-        found = candidate;
-      }
-    }
-    return found_id;
-  }
-
-  /**
-   * Follow `retry_of` successors to the end of the chain (UI-btsr §3.2). A
-   * terminal record never reopens — a retry records a successor naming it —
-   * so the CURRENT state of one identity is the chain's tip. A record without
-   * a successor is its own tip, which leaves every chain-free read unchanged.
-   *
-   * @param {Record<string, any>} operations
-   * @param {string} operation_id
-   * @returns {string}
-   */
-  function retryTipOf(operations, operation_id) {
-    const seen = new Set([operation_id]);
-    let tip = operation_id;
-    while (true) {
-      const successor = retrySuccessorOf(operations, tip);
-      if (successor === null || seen.has(successor) || !operations[successor]) {
-        return tip;
-      }
-      seen.add(successor);
-      tip = successor;
-    }
   }
 
   /**
