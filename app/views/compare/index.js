@@ -7,7 +7,7 @@
  * `get-compare` → `compare-snapshot` 요청·응답 한 쌍이고 실시간 push는 없다 —
  * 탭을 열 때·필터를 바꿀 때·`새로고침`을 누를 때만 다시 읽는다(§3.5).
  */
-import { html, nothing, render } from 'lit-html';
+import { html, noChange, nothing, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import {
   COMPARE_RANGE_OPTIONS,
@@ -489,10 +489,12 @@ export function createCompareView(root, options = {}) {
       ...(saved_criteria === null ? {} : { problem_criteria: saved_criteria }),
       ...(filters.range === 'custom' ? customRangeBounds() : {})
     };
-    restoreSnapshot(conditionKey(request));
+    const key = conditionKey(request);
+    const keep_table = key === displayed_key && success_at !== null;
+    restoreSnapshot(key);
     loading = true;
     error = null;
-    doRender();
+    render(template(keep_table), root);
     try {
       const reply = await transport('get-compare', request);
       if (seq !== request_seq) {
@@ -1651,7 +1653,8 @@ export function createCompareView(root, options = {}) {
     `;
   }
 
-  function template() {
+  /** @param {boolean} [keep_table] */
+  function template(keep_table = false) {
     const summary = model.summary;
     const range_label =
       filters.range !== 'custom'
@@ -1770,7 +1773,7 @@ export function createCompareView(root, options = {}) {
               </button>
             </div>`
           : nothing}
-        ${bodyTemplate()}
+        ${keep_table ? noChange : bodyTemplate()}
         <p class="cmp-legend">
           초록 칸은 표본이 충분한 그룹 중 유일한 최고 값입니다.
           ${PROBLEM_KEYS.filter((key) => model.criteria.effective[key]?.on).map(
