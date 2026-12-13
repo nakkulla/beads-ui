@@ -22,7 +22,11 @@ CHECK_TIMEOUT = "launchd did not confirm the current health watch check"
 
 
 def launchctl(*args, allow_missing=False, deadline=None):
-    timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+    timeout = 10
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        # launchd may defer the next start beyond the control command timeout.
+        timeout = remaining if args[0] == "kickstart" else min(timeout, remaining)
     if timeout <= 0:
         raise RuntimeError(CHECK_TIMEOUT)
     try:

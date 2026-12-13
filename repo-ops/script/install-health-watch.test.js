@@ -75,6 +75,9 @@ elif cmd == "kickstart":
         print(200)
         sys.exit()
     plist = job["plist"]
+    if mode == "delayed-start":
+        import time
+        time.sleep(10.2)
     pid = run_job(job)
     if mode == "exit-failed":
         job["code"] = 9
@@ -278,6 +281,14 @@ test.each(['never-runs', 'old-completion'])(
     );
   }
 );
+
+test('verifies a launch delayed beyond ten seconds within the current check window', async () => {
+  const f = await fixture();
+
+  const result = await f.install({ mode: 'delayed-start' });
+
+  expect(result.status, result.stderr).toBe(0);
+}, 35000);
 
 test('checks the exit code of the task that produced the new record', async () => {
   const env = await fixture();

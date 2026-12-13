@@ -189,8 +189,7 @@ const CLOSURE_STEPS = CLEANUP_STEPS.slice(
  * @property {boolean} [head_unread] - The gate's first PR read failed, so no
  * head could be pinned (UI-aui8 §3.6).
  * @property {boolean} [prior_cleanup_failure] - The `already_merged` failure
- * is the poller's earlier cleanup failure, reported without a rerun
- * (UI-aui8 §3.3).
+ * was already recorded and needs a person rather than another cleanup.
  */
 
 /**
@@ -4452,14 +4451,24 @@ export function createPrActions(deps) {
             : refuse('external_deployment_promote_failed');
         }
         const prior_failure = q.cleanup_failed?.[bead_id];
-        if (prior_failure && options.retry_failed_cleanup === false) {
+        // A self-deploy can restart the Worker with the merge still prepared.
+        // Replaying that merge is not a new cleanup click (UI-btsr §3.1).
+        const replaying_operation =
+          prior_failure?.step === 'repo_operations' &&
+          q.completion_intents?.[bead_id]?.active_op?.kind === 'merge_subject';
+        if (
+          prior_failure &&
+          (options.retry_failed_cleanup === false || replaying_operation)
+        ) {
           return {
             ok: false,
             action: 'already_merged',
             reason: prior_failure.reason || 'merged_cleanup_failed',
             cleanup_step: prior_failure.step || null,
             head_sha: first.pr.head_sha,
-            prior_cleanup_failure: true
+            // A condition wait belongs to the completion driver's timed recheck.
+            prior_cleanup_failure:
+              !replaying_operation || prior_failure.reason !== 'condition_wait'
           };
         }
         const c = prior_failure

@@ -8819,6 +8819,88 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     return { world, store, rig };
   }
 
+  test.each([
+    { exit_code: 1, reason: 'script_failed', phase: 'needs_human', runs: 2 },
+    { exit_code: 75, reason: 'condition_wait', phase: 'cleaning', runs: 1 }
+  ])(
+    'settles a restored merge on $reason without launching a successor',
+    async ({ exit_code, reason, phase, runs }) => {
+      const world = processWorld();
+      const store = seedStore();
+      seedPreviousDeploy(store, REPO);
+      const first = cleanupRig({ store, config: DEPLOY_ONLY, world });
+      store.enqueueCompletionIntent(WS, {
+        root_bead_id: BEAD,
+        source_attempt_id: 'a1',
+        target_base: 'main',
+        subject: {
+          role: 'root',
+          bead_id: BEAD,
+          pr_url: prOf().url,
+          head_sha: PR_HEAD,
+          base_sha: 'b'.repeat(40),
+          merged_sha: null
+        }
+      });
+      const driver = createCompletionActionDriver({
+        workspace: WS,
+        store,
+        prActions: first.env.actions
+      });
+      await driver.onAction(
+        BEAD,
+        { kind: 'merge_subject' },
+        store.snapshot(WS).completion_intents[BEAD]
+      );
+      world.marker.current = { exit_code, signal: null };
+      await first.env.actions.merge(BEAD);
+      // The deploy outlives its caller. Boot must restore the cleanup failure
+      // from the settled operation before the merge queue resumes.
+      store.clearCleanupFailure(WS, BEAD);
+      const restored = createQueueStore();
+      const { env } = cleanupRig({
+        store: restored,
+        config: DEPLOY_ONLY,
+        world
+      });
+      const completion = createCompletionActionDriver({
+        workspace: WS,
+        store: restored,
+        prActions: env.actions
+      });
+      const mq = createMergeQueue({
+        workspace: WS,
+        store: restored,
+        merge: (id, options) => env.actions.merge(id, options),
+        observePr: (id) => env.actions.prState(id),
+        headSha: () => PR_HEAD,
+        onCompletionResult: (root, subject, result) =>
+          completion.onMergeResult(root, subject, result)
+      });
+
+      await env.actions.resumeRepoOperations();
+      const before = restored.snapshot(WS);
+      expect(before.cleanup_failed[BEAD]).toMatchObject({
+        step: 'repo_operations',
+        reason
+      });
+
+      await mq.kick();
+
+      const after = restored.snapshot(WS);
+      expect(after.repo_operations).toEqual(before.repo_operations);
+      expect(after.cleanup_failed[BEAD]).toEqual(before.cleanup_failed[BEAD]);
+      expect(world.start).toHaveBeenCalledTimes(runs);
+      expect(after.completion_intents[BEAD]).toMatchObject({
+        phase,
+        active_op: null
+      });
+      expect(after.merge_queue.map((row) => row.bead_id)).toEqual(
+        phase === 'cleaning' ? [BEAD] : []
+      );
+    }
+  );
+
   test('reruns the failed deploy once on a human retry and closes the bead', async () => {
     const { world, store, rig } = await deployFailedRow();
     world.marker.current = { exit_code: 0, signal: null };
