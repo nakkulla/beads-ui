@@ -11,6 +11,7 @@ import {
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { codexRolloutDateDirs } from './codex-effort-observer.js';
 import {
   buildCompareModel,
   collectCompareWorkspaces,
@@ -1451,6 +1452,378 @@ describe('worker/compare-projection review attribution', () => {
 });
 
 describe('worker/compare-projection filters', () => {
+  test('preserves Worker history and reports an incomplete snapshot when collection fails', async () => {
+    const root_dir = '/repo/one';
+    const attempt = makeAttempt({ observation_checked: true });
+    const model = await prepareCompareSnapshot(
+      {},
+      {
+        roots: [root_dir],
+        queueStore: {
+          snapshot: () => ({ attempts: { 'at-1': attempt } }),
+          readAttemptsForBead: () => [attempt]
+        },
+        peek: () => null,
+        requestSnapshot: async () => ({ ok: false }),
+        presets: [],
+        catalog: null,
+        observations: createWorkerSessionObservationStore()
+      }
+    );
+
+    expect(model).toMatchObject({
+      warnings: ['workspace_snapshot_incomplete'],
+      tasks: [{ bead_id: 'UI-1', session_count: 1 }]
+    });
+  });
+
+  test('folds completed Claude responses only, excluding design and merge usage', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-claude-'));
+    const file = path.join(dir, 'sample.jsonl');
+    const sessionId = 'claude-sample';
+    const session_ref = `claude:${sessionId}@test`;
+    const exec_receipt = `main:bead@${SHA}`;
+    /**
+     * @param {number} at
+     * @param {string} id
+     * @param {number} input_tokens
+     * @param {string} effort
+     * @param {any[]} [content]
+     */
+    const assistant = (at, id, input_tokens, effort, content = []) => ({
+      type: 'assistant',
+      sessionId,
+      cwd: dir,
+      timestamp: new Date(at).toISOString(),
+      effort,
+      message: {
+        id,
+        model: 'claude-opus-5-5',
+        content,
+        usage: {
+          input_tokens,
+          output_tokens: 1,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0
+        }
+      }
+    });
+    /**
+     * @param {number} at
+     * @param {string} id
+     * @param {any} evidence
+     */
+    const result = (at, id, evidence) => ({
+      type: 'user',
+      sessionId,
+      timestamp: new Date(at).toISOString(),
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: id,
+            is_error: false,
+            content: JSON.stringify(evidence)
+          }
+        ]
+      }
+    });
+    /**
+     * @param {string} id
+     * @param {string} command
+     */
+    const call = (id, command) => [
+      { type: 'tool_use', id, name: 'Bash', input: { command } }
+    ];
+    const rows = [
+      assistant(0, 'design', 100, 'max'),
+      assistant(
+        1000,
+        'claim',
+        100,
+        'max',
+        call('claim', 'bd update UI-1 --status in_progress --json')
+      ),
+      result(2000, 'claim', {
+        id: 'UI-1',
+        status: 'in_progress',
+        metadata: { session_ref }
+      }),
+      assistant(2500, 'write', 2, 'medium'),
+      assistant(2500, 'write', 2, 'medium'),
+      assistant(
+        3000,
+        'receipt',
+        3,
+        'high',
+        call(
+          'receipt',
+          `python3 write-exec-receipt.py --bead UI-1 --receipt main:bead --repo ${dir}`
+        )
+      ),
+      result(4000, 'receipt', {
+        bead: 'UI-1',
+        session_ref,
+        exec_receipt,
+        head: SHA
+      }),
+      assistant(
+        4300,
+        'review',
+        4,
+        'high',
+        call('review', 'python3 record-review.py --bead UI-1 --review final')
+      ),
+      result(5000, 'review', {
+        bead: 'UI-1',
+        anchor: SHA,
+        impl_review: `self@${SHA}`,
+        verdict: 'APPROVE'
+      }),
+      assistant(6000, 'merge', 100, 'max')
+    ];
+    fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+    try {
+      const model = await prepareCompareSnapshot(
+        { since: 4500, until: 5100 },
+        {
+          workspaces: [
+            makeWorkspace({
+              root_dir: dir,
+              issues: {
+                'UI-1': makeIssue({
+                  status: 'closed',
+                  session_ref,
+                  exec_receipt
+                })
+              }
+            })
+          ],
+          presets: [],
+          catalog: null,
+          direct: { locate: async () => file }
+        }
+      );
+
+      expect(model.tasks).toMatchObject([
+        {
+          session_count: 1,
+          finished_at: 5000,
+          duration_ms: 3000,
+          model_pair: 'opus 직접 구현',
+          effort_combo: '여러 강도',
+          usage: { tokens: 12 }
+        }
+      ]);
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test('shows an undated completed agy interval only in an unrestricted comparison', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-agy-'));
+    const file = path.join(dir, 'sample.jsonl');
+    const conversation_id = 'agy-sample';
+    const session_ref = `agy:${conversation_id}@test`;
+    const exec_receipt = `main:bead@${SHA}`;
+    /**
+     * @param {number} step_index
+     * @param {string} id
+     * @param {string} CommandLine
+     */
+    const planner = (step_index, id, CommandLine) => ({
+      conversation_id,
+      step_index,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-4-pro',
+      tool_calls: [{ id, name: 'run_command', args: { CommandLine, Cwd: dir } }]
+    });
+    /**
+     * @param {string} tool_call_id
+     * @param {any} evidence
+     */
+    const result = (tool_call_id, evidence) => ({
+      conversation_id,
+      type: 'GENERIC',
+      status: 'DONE',
+      tool_call_id,
+      content: { exit_code: 0, stdout: JSON.stringify(evidence) }
+    });
+    fs.writeFileSync(
+      file,
+      [
+        planner(1, 'claim', 'bd update UI-1 --status in_progress --json'),
+        result('claim', {
+          id: 'UI-1',
+          status: 'in_progress',
+          metadata: { session_ref }
+        }),
+        planner(
+          3,
+          'receipt',
+          `python3 write-exec-receipt.py --bead UI-1 --receipt main:bead --repo ${dir}`
+        ),
+        result('receipt', {
+          bead: 'UI-1',
+          session_ref,
+          exec_receipt,
+          head: SHA
+        })
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n')
+    );
+    const options = {
+      workspaces: [
+        makeWorkspace({
+          root_dir: dir,
+          issues: {
+            'UI-1': makeIssue({ status: 'closed', session_ref, exec_receipt })
+          }
+        })
+      ],
+      presets: [],
+      catalog: null,
+      direct: { locate: async () => file }
+    };
+    try {
+      const all = await prepareCompareSnapshot({}, options);
+      const dated = await prepareCompareSnapshot({ until: 10000 }, options);
+
+      expect(all.tasks).toMatchObject([
+        {
+          finished_at: null,
+          duration_ms: null,
+          model_pair: 'gemini-4-pro 직접 구현',
+          effort_combo: '미기록',
+          usage: null
+        }
+      ]);
+      expect(dated.tasks).toEqual([]);
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test('loads a cold workspace generation and counts only the confirmed direct Codex interval', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-direct-'));
+    const session_id = 'sample-direct-session';
+    const ref = `codex:${session_id}@test`;
+    const receipt = `main:quick_fix_default@${SHA}`;
+    const file = path.join(dir, 'direct.jsonl');
+    const issue = {
+      ...makeIssue(),
+      id: 'UI-1',
+      status: 'closed',
+      metadata: {
+        route: 'quick_fix',
+        session_ref: `${ref}; ${ref}`,
+        exec_receipt: receipt
+      }
+    };
+    /** @type {Record<string, any>[]} */
+    const records = [
+      { type: 'session_meta', payload: { id: session_id, cwd: dir } },
+      {
+        type: 'turn_context',
+        payload: {
+          turn_id: 'turn',
+          model: 'gpt-6.2-sol',
+          effort: 'high',
+          cwd: dir
+        }
+      },
+      ...[0, 2, 4, 6].map((index) => ({
+        type: 'token_usage_record',
+        timestamp: new Date(index * 1000).toISOString(),
+        payload: {
+          turn_id: 'turn',
+          thread_id: session_id,
+          model: 'gpt-6.2-sol',
+          response_id: `r${index}`,
+          usage: { input_tokens: index, output_tokens: 0 }
+        }
+      })),
+      ...[
+        [
+          'claim',
+          `bd update UI-1 --status in_progress --set-metadata session_ref=${ref} --json`,
+          { id: 'UI-1', status: 'in_progress', metadata: { session_ref: ref } }
+        ],
+        [
+          'receipt',
+          `python3 write-exec-receipt.py --bead UI-1 --receipt main:quick_fix_default --repo ${dir}`,
+          {
+            bead: 'UI-1',
+            head: SHA,
+            exec_receipt: receipt,
+            session_ref: ref,
+            session_ref_readback: ref
+          }
+        ]
+      ].flatMap(([call_id, cmd, result], index) => [
+        {
+          type: 'response_item',
+          timestamp: new Date((index * 4 + 0.5) * 1000).toISOString(),
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            call_id,
+            arguments: JSON.stringify({ cmd, workdir: dir })
+          }
+        },
+        {
+          type: 'response_item',
+          timestamp: new Date((index * 4 + 1) * 1000).toISOString(),
+          payload: {
+            type: 'function_call_output',
+            call_id,
+            output: `Process exited with code 0\nOutput:\n${JSON.stringify(result)}`
+          }
+        }
+      ])
+    ];
+    records.sort((a, b) =>
+      String(a.timestamp ?? '').localeCompare(String(b.timestamp ?? ''))
+    );
+    fs.writeFileSync(
+      file,
+      records.map((row) => JSON.stringify(row)).join('\n')
+    );
+    try {
+      const model = await prepareCompareSnapshot(
+        {},
+        {
+          roots: [dir],
+          queueStore: { snapshot: () => ({}), readAttemptsForBead: () => [] },
+          peek: () => null,
+          requestSnapshot: async () => ({
+            ok: true,
+            snapshot: { id_index: new Map([[issue.id, issue]]) }
+          }),
+          direct: { locate: async () => file },
+          presets: [],
+          catalog: null
+        }
+      );
+
+      expect(model.tasks).toMatchObject([
+        {
+          bead_id: 'UI-1',
+          session_count: 1,
+          duration_ms: 4000,
+          model_pair: 'sol 직접 구현',
+          effort_combo: 'high',
+          usage: { tokens: 6 }
+        }
+      ]);
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
   test('recovers model versions from a checked attempt log without changing usage', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-model-'));
     const file = path.join(dir, 'attempt.jsonl.gz');
@@ -1862,6 +2235,500 @@ describe('worker/compare-projection filters', () => {
     expect(rowsOf(model)).toEqual([]);
   });
 });
+
+describe('direct implementation evidence', () => {
+  test('combines distinct direct and Worker sessions in the same model group', async () => {
+    await withDirectCodex(async (fixture) => {
+      const { source, run, issue } = fixture;
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'r1', 5);
+      source.complete(4000);
+      const model = await run({
+        attempts: [
+          makeAttempt({
+            bead_id: 'UI-2',
+            runner: 'codex',
+            model: 'gpt-6.2-sol',
+            effort: 'high',
+            receipt_check: null,
+            observation_checked: true,
+            started_at: 5000,
+            finished_at: 7000,
+            usage_segments: [
+              {
+                model: 'gpt-6.2-sol',
+                usage: { input_tokens: 7, output_tokens: 0 }
+              }
+            ]
+          })
+        ],
+        issues: { 'UI-1': issue(), 'UI-2': makeIssue() }
+      });
+
+      expect(model.groups).toMatchObject([
+        { name: 'sol 직접 구현', n: 2, session_count: 2 }
+      ]);
+    });
+  });
+
+  test('keeps a partially overlapping direct interval and gives shared responses to Worker', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'r1', 5);
+      source.tokens(5000, 'r2', 9);
+      source.complete(6000);
+      const model = await run({
+        attempts: [
+          makeAttempt({
+            bead_id: 'UI-2',
+            runner: 'codex',
+            session_id: source.id,
+            observation_checked: true,
+            started_at: 500,
+            finished_at: 3500,
+            usage_segments: [
+              {
+                turn_id: 'first',
+                observed_from: 3000,
+                observed_through: 3000,
+                model: 'gpt-6.2-sol',
+                usage: { input_tokens: 5, output_tokens: 0 }
+              }
+            ]
+          })
+        ],
+        issues: { 'UI-1': issue(), 'UI-2': makeIssue() }
+      });
+
+      expect(model.tasks).toMatchObject([
+        {
+          bead_id: 'UI-1',
+          duration_ms: 4000,
+          usage: { tokens: 9, partial: true }
+        },
+        { bead_id: 'UI-2', usage: { tokens: 5 } }
+      ]);
+    });
+  });
+
+  test('preserves separated runs of the same conversation and drops the exact Worker duplicate', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'r1', 5);
+      source.complete(4000);
+      source.turn(5000, 'resumed', 'gpt-6.2-astra', 'medium');
+      source.claim(6000);
+      source.tokens(7000, 'r2', 9);
+      source.complete(8000);
+      source.turn(9000, 'unfinished');
+      source.claim(10000);
+      source.tokens(11000, 'out', 1000);
+      const model = await run(
+        {
+          attempts: [
+            makeAttempt({
+              runner: 'codex',
+              session_id: source.id,
+              observation_checked: true,
+              started_at: 2000,
+              finished_at: 4000,
+              model: 'gpt-6.2-sol',
+              effort: 'high',
+              receipt_check: null,
+              usage_segments: [
+                {
+                  model: 'gpt-6.2-sol',
+                  usage: { input_tokens: 5, output_tokens: 0 }
+                }
+              ]
+            })
+          ],
+          issues: {
+            'UI-1': issue({ session_ref: `${source.ref}; ${source.ref}` })
+          }
+        },
+        { since: 7900, until: 8100 }
+      );
+
+      expect(model.tasks).toMatchObject([
+        {
+          session_count: 2,
+          duration_ms: 4000,
+          finished_at: 8000,
+          orchestrator: '여러 오케스트레이터',
+          effort_combo: '여러 강도',
+          usage: { tokens: 14 }
+        }
+      ]);
+    });
+  });
+
+  test('does not extend the interval through landing and still preserves first and final review evidence', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      const pr_url = 'https://github.com/sample/project/pull/10';
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'r1', 5);
+      source.complete(4000);
+      source.tool(5000, 'gh pr create --base main', pr_url);
+      source.tokens(6000, 'review', 50);
+      source.tool(7000, 'python3 record-review.py --bead UI-1 --review final', {
+        bead: 'UI-1',
+        anchor: SHA,
+        impl_review: `self@${SHA}`,
+        verdict: 'APPROVE'
+      });
+      const model = await run({
+        issues: {
+          'UI-1': issue({
+            pr_url,
+            impl_review_first: `codex:b1/m2:c3/p1/x0:REVISE@${SHA}`,
+            impl_review: `self@${SHA}`,
+            impl_review_stats: {
+              round: 2,
+              blocking: 0,
+              minor: 0,
+              verdict: 'APPROVE',
+              anchor: SHA
+            }
+          })
+        },
+        merge_observations: { 'UI-1': { pr_url, merge_sha: 'b'.repeat(40) } }
+      });
+
+      expect(model.tasks).toMatchObject([
+        {
+          finished_at: 4000,
+          outcome: { kind: 'landed', pr_url },
+          usage: { tokens: 5 },
+          first_review: { verdict: 'revise', reviewer: 'codex' },
+          review: { verdict: 'APPROVE' }
+        }
+      ]);
+    });
+  });
+
+  test('omits usage and duration for two Beads that shared an unassigned turn', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      source.turn(1000, 'shared');
+      source.claim(2000);
+      source.claim(3000, 'UI-2');
+      source.tokens(4000, 'shared-response', 99);
+      source.complete(5000);
+      source.complete(6000, 'UI-2');
+      const model = await run({ issues: { 'UI-1': issue(), 'UI-2': issue() } });
+
+      expect(model.tasks).toMatchObject([
+        { bead_id: 'UI-2', duration_ms: null, usage: null },
+        { bead_id: 'UI-1', duration_ms: null, usage: null }
+      ]);
+    });
+  });
+
+  test('does not count an earlier end when the same task finished again after the requested period', async () => {
+    await withDirectCodex(async ({ makeSource, run, issue }) => {
+      const at = Date.UTC(2026, 11, 1);
+      const first = makeSource('first-session');
+      first.turn(at - 10000, 'first');
+      first.claim(at - 9000);
+      first.complete(at - 5000);
+      const second = makeSource(
+        `${at
+          .toString(16)
+          .padStart(12, '0')
+          .replace(/^(.{8})(.{4})$/u, '$1-$2')}-7001-8000-000000000001`
+      );
+      second.turn(at + 1000, 'second');
+      second.claim(at + 2000);
+      second.complete(at + 3000);
+      const model = await run(
+        {
+          issues: {
+            'UI-1': issue({ session_ref: `${first.ref}; ${second.ref}` })
+          }
+        },
+        { until: at }
+      );
+
+      expect(model.tasks).toEqual([]);
+    });
+  });
+
+  test('refreshes a damaged or replaced source and counts only committed, owned response records', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      const input = { issues: { 'UI-1': issue() } };
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'r1', 0);
+      source.tokens(3200, 'copied', 999, 'other-session');
+      source.push({
+        type: 'event_msg',
+        timestamp: new Date(3300).toISOString(),
+        payload: {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 9999 } }
+        }
+      });
+      source.complete(4000, 'UI-1', 'b'.repeat(40));
+      const mismatched = await run(input);
+      source.complete(5000);
+      const recovered = await run(input);
+      const missing = await run(input, {}, async () => null);
+
+      expect(mismatched.tasks).toEqual([]);
+      expect(recovered.tasks).toMatchObject([
+        { finished_at: 5000, usage: { tokens: 0 } }
+      ]);
+      expect(missing.tasks).toEqual([]);
+    });
+  });
+
+  test('counts a fork only from its own claim after creation', async () => {
+    await withDirectCodex(async ({ makeSource, run, issue }) => {
+      const at = Date.UTC(2026, 11, 1);
+      const fork = makeSource(
+        `${at
+          .toString(16)
+          .padStart(12, '0')
+          .replace(/^(.{8})(.{4})$/u, '$1-$2')}-7001-8000-000000000002`
+      );
+      fork.turn(at - 10000, 'copied');
+      fork.claim(at - 9000);
+      fork.tokens(at - 8000, 'copied', 1000);
+      fork.complete(at - 7000);
+      fork.turn(at + 1000, 'new');
+      fork.claim(at + 2000);
+      fork.tokens(at + 3000, 'new', 12);
+      fork.complete(at + 4000);
+      const model = await run({
+        issues: { 'UI-1': issue({ session_ref: fork.ref }) }
+      });
+
+      expect(model.tasks).toMatchObject([
+        { session_count: 1, duration_ms: 2000, usage: { tokens: 12 } }
+      ]);
+    });
+  });
+
+  test('selects the sole completed receipt-matched child when an equally configured review child also ran', async () => {
+    await withDirectCodex(async ({ makeSource, run, issue }) => {
+      const at = Date.UTC(2026, 11, 1);
+      const root = makeSource('root-session', undefined, undefined, at);
+      const actor = 'delegated:gpt-6.2-sol:xhigh';
+      root.turn(at + 100, 'root');
+      root.claim(at + 1000);
+      root.tokens(at + 1500, 'root-first', 7);
+      for (const [offset, name] of [
+        [2000, 'review'],
+        [3000, 'unit-01']
+      ]) {
+        const created = at + Number(offset);
+        const id = `${created
+          .toString(16)
+          .padStart(12, '0')
+          .replace(/^(.{8})(.{4})$/u, '$1-$2')}-7001-8000-000000000003`;
+        root.event(created - 100, 'response_item', {
+          type: 'function_call',
+          name: 'spawn_agent',
+          call_id: `spawn-${offset}`,
+          arguments: JSON.stringify({ task_name: name, model: 'gpt-6.2-sol' })
+        });
+        const child = makeSource(id, root.id, `/root/${name}`, created);
+        child.turn(created + 100, `child-${offset}`, 'gpt-6.2-sol', 'xhigh');
+        child.tokens(created + 200, `child-response-${offset}`, 3);
+        child.event(created + 300, 'event_msg', { type: 'task_complete' });
+      }
+      root.complete(at + 5000, 'UI-1', SHA, actor);
+      const model = await run({
+        issues: {
+          'UI-1': issue({
+            session_ref: root.ref,
+            exec_receipt: `${actor}@${SHA}`
+          })
+        }
+      });
+
+      expect(model.tasks).toMatchObject([
+        {
+          model_pair: 'sol → sol',
+          effort_combo: 'high → xhigh',
+          usage: { tokens: 13 }
+        }
+      ]);
+    });
+  });
+});
+
+/**
+ * @param {(fixture: ReturnType<typeof directCodexFixture>) => Promise<void>} check
+ */
+async function withDirectCodex(check) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-codex-'));
+  try {
+    await check(directCodexFixture(dir));
+  } finally {
+    removeTempDir(dir);
+  }
+}
+
+/** @param {string} dir */
+function directCodexFixture(dir) {
+  /** @type {Map<string, { file: string, rows: Record<string, any>[] }>} */
+  const transcripts = new Map();
+  /**
+   * @param {string} id
+   * @param {string} [parent]
+   * @param {string} [agent_path]
+   * @param {number} [created_at]
+   */
+  function makeSource(id, parent, agent_path, created_at) {
+    const ref = `codex:${id}@test`;
+    const file =
+      created_at === undefined
+        ? path.join(dir, `${id}.jsonl`)
+        : path.join(
+            dir,
+            'sessions',
+            codexRolloutDateDirs(created_at)[0],
+            `rollout-fake-${id}.jsonl`
+          );
+    /** @type {Record<string, any>[]} */
+    const rows = [
+      {
+        type: 'session_meta',
+        payload: { id, cwd: dir, parent_thread_id: parent, agent_path }
+      }
+    ];
+    transcripts.set(id, { file, rows });
+    let turn_id = '';
+    let index = 0;
+    /**
+     * @param {number} at
+     * @param {string} type
+     * @param {Record<string, any>} payload
+     */
+    const event = (at, type, payload) =>
+      rows.push({ type, timestamp: new Date(at).toISOString(), payload });
+    /**
+     * @param {number} at
+     * @param {string} cmd
+     * @param {any} result
+     */
+    const tool = (at, cmd, result) => {
+      const call_id = `call-${index++}`;
+      event(at - 100, 'response_item', {
+        type: 'function_call',
+        name: 'exec_command',
+        call_id,
+        arguments: JSON.stringify({ cmd, workdir: dir })
+      });
+      event(at, 'response_item', {
+        type: 'function_call_output',
+        call_id,
+        output: `Process exited with code 0\nOutput:\n${JSON.stringify(result)}`
+      });
+    };
+    return {
+      id,
+      ref,
+      tool,
+      event,
+      /** @param {Record<string, any>} row */
+      push(row) {
+        rows.push(row);
+      },
+      /**
+       * @param {number} at
+       * @param {string} value
+       * @param {string} [model]
+       * @param {string} [effort]
+       */
+      turn(at, value, model = 'gpt-6.2-sol', effort = 'high') {
+        turn_id = value;
+        event(at, 'turn_context', { turn_id, model, effort });
+      },
+      /**
+       * @param {number} at
+       * @param {string} response_id
+       * @param {number} input_tokens
+       * @param {string} [owner]
+       */
+      tokens(at, response_id, input_tokens, owner = id) {
+        event(at, 'token_usage_record', {
+          turn_id,
+          thread_id: owner,
+          response_id,
+          usage: { input_tokens, output_tokens: 0 }
+        });
+      },
+      /**
+       * @param {number} at
+       * @param {string} [bead]
+       */
+      claim(at, bead = 'UI-1') {
+        tool(at, `bd update ${bead} --status in_progress --json`, {
+          id: bead,
+          status: 'in_progress',
+          metadata: { session_ref: ref }
+        });
+      },
+      /**
+       * @param {number} at
+       * @param {string} [bead]
+       * @param {string} [head]
+       * @param {string} [actor]
+       */
+      complete(at, bead = 'UI-1', head = SHA, actor = 'main:bead') {
+        tool(
+          at,
+          `python3 write-exec-receipt.py --bead ${bead} --receipt ${actor} --repo ${dir}`,
+          { bead, head, exec_receipt: `${actor}@${head}`, session_ref: ref }
+        );
+      }
+    };
+  }
+  const source = makeSource('local-codex');
+  return {
+    source,
+    makeSource,
+    /** @param {Record<string, any>} [overrides] */
+    issue(overrides = {}) {
+      return makeIssue({
+        status: 'closed',
+        session_ref: source.ref,
+        exec_receipt: `main:bead@${SHA}`,
+        ...overrides
+      });
+    },
+    /**
+     * @param {Record<string, any>} workspace
+     * @param {Record<string, any>} [filters]
+     * @param {(entry: { session_id: string }) => Promise<string|null>} [locate]
+     */
+    async run(
+      workspace,
+      filters = {},
+      locate = async (entry) => transcripts.get(entry.session_id)?.file ?? null
+    ) {
+      for (const { file, rows } of transcripts.values()) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(
+          file,
+          `${rows.map((row) => JSON.stringify(row)).join('\n')}\n{torn`
+        );
+      }
+      return prepareCompareSnapshot(filters, {
+        workspaces: [makeWorkspace({ root_dir: dir, ...workspace })],
+        presets: [],
+        catalog: null,
+        direct: { locate }
+      });
+    }
+  };
+}
 
 /**
  * @param {Record<string, any>[]} attempts

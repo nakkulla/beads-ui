@@ -1053,7 +1053,11 @@ export function createCompareView(root, options = {}) {
               >${formatCoverage(coverage)}</span
             >`
           : null}
-        <span class="cmp-task__time">${formatDuration(task.duration_ms)}</span>
+        <span class="cmp-task__time"
+          >${task.duration_ms == null
+            ? '미기록'
+            : formatDuration(task.duration_ms)}</span
+        >
         <span
           class="cmp-task__cost"
           title=${costTooltipLines(task.usage || null).join('\n')}
@@ -1182,7 +1186,9 @@ export function createCompareView(root, options = {}) {
           >`
         : null}
       <span class="cmp-session__time"
-        >${formatDuration(row.duration_ms)}${row.finished_at
+        >${row.duration_ms == null
+          ? '미기록'
+          : formatDuration(row.duration_ms)}${row.finished_at
           ? html` · <span>${formatTimestampLocal(row.finished_at)}</span>`
           : null}</span
       >
@@ -1619,6 +1625,11 @@ export function createCompareView(root, options = {}) {
               묶었습니다
             </div>`
           : null}
+        ${model.warnings.includes('workspace_snapshot_incomplete')
+          ? html`<div class="cmp-warning">
+              일부 저장소의 최신 작업을 읽지 못해 비교 집계가 불완전합니다.
+            </div>`
+          : null}
         ${bodyTemplate()}
         <p class="cmp-legend">
           초록 칸은 표본이 충분한 그룹 중 유일한 최고 값입니다.
@@ -1642,13 +1653,16 @@ export function createCompareView(root, options = {}) {
             <dt>작업</dt>
             <dd>Bead 하나입니다. 세션이 여럿이어도 한 줄로 셉니다.</dd>
             <dt>세션</dt>
-            <dd>작업을 위해 한 번 실행한 Worker 시도입니다.</dd>
+            <dd>
+              작업에 귀속된 구현 실행입니다. Worker 시도와 직접 연 대화에서
+              확인된 구현 구간을 셉니다.
+            </dd>
             <dt>오케스트레이터</dt>
             <dd>전체 작업을 조율한 모델입니다.</dd>
             <dt>구현 모델</dt>
             <dd>구현을 위임받아 실제로 구현한 모델입니다.</dd>
             <dt>직접 구현</dt>
-            <dd>구현 위임 없이 오케스트레이터가 직접 구현했습니다.</dd>
+            <dd>오케스트레이터가 구현을 맡은 구간입니다.</dd>
             <dt>auto 묶음</dt>
             <dd>
               여러 구현 모델을 쓴 작업은 claude auto·codex auto·모든 런타임

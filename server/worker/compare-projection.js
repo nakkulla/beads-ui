@@ -24,8 +24,12 @@ import {
   parseReceipt,
   parseReviewStats
 } from '../workflow-enrich.js';
-import { peekWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
+import {
+  peekWorkspaceSnapshot,
+  requestWorkspaceSnapshot
+} from '../workspace-snapshot-runtime.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { prepareDirectIntervals } from './compare-direct-sessions.js';
 import { REVIEW_STEP_MODELS } from './exec-enums.js';
 import { visibleWorkspaceRoots } from './foreign-blocker-status.js';
 import { TERMINAL_ATTEMPT_STATUSES } from './queue-store.js';
@@ -116,6 +120,10 @@ const INDEPENDENT_REVIEWERS = new Set(
  * @property {string|null} [impl_review] - The raw `impl_review` receipt.
  * @property {string|null} [impl_review_first] - The raw first-round record,
  * parsed only by `parseImplReviewFirst`.
+ * @property {string|null} [session_ref]
+ * @property {string|null} [exec_receipt]
+ * @property {string|null} [pr_url]
+ * @property {string|null} [created_at]
  */
 
 /**
@@ -127,6 +135,8 @@ const INDEPENDENT_REVIEWERS = new Set(
  * @property {Record<string, CompareIssueInput>} [issues]
  * @property {Record<string, any[]>} [timeline_events]
  * @property {Record<string, string>} [pr_urls]
+ * @property {Record<string, any>} [pr_observations]
+ * @property {Record<string, any>} [merge_observations]
  * @property {Record<string, { ok: boolean }|null>} [verify_receipts] - The
  * merge-candidate `[verify]` receipt per bead (§3.2).
  */
@@ -751,7 +761,13 @@ function taskScopeOf(sessions, issue) {
     }
   }
   return {
-    finished_at: latest?.finished_at ?? null,
+    finished_at: sessions.some(
+      (session) =>
+        (session.direct_sha || session.attempt?.direct_sha) &&
+        session.finished_at === null
+    )
+      ? null
+      : (latest?.finished_at ?? null),
     route: str(issue?.route) ?? latest?.route ?? null,
     latest
   };
@@ -841,6 +857,9 @@ function outcomeOf(row, issue, pr_url) {
   }
   if (!row.representative) {
     return { kind: 'superseded', evidence: 'later_done' };
+  }
+  if (row.attempt.direct_outcome) {
+    return row.attempt.direct_outcome;
   }
   if (
     row.attempt.done_kind === 'no_delta' ||
@@ -1692,6 +1711,9 @@ export function executedOf(attempt, catalog = null) {
     }
   }
   for (const child of attempt.codex_children || []) {
+    if (attempt.direct_sha) {
+      continue;
+    }
     const agent_path = str(child.agent_path) || '';
     if (/review/i.test(agent_path) && !/spec|plan/i.test(agent_path)) {
       const { model, effort, versions } = codexChildPart(
@@ -1715,22 +1737,34 @@ export function executedOf(attempt, catalog = null) {
   }
   const versions = parentVersions(attempt, catalog);
   const families = observedFamilies(versions, catalog);
+  /** @type {Map<string, { model: string|null, effort: string|null }>} */
+  const parts = new Map();
+  for (const fact of Array.isArray(attempt.direct_models)
+    ? attempt.direct_models
+    : []) {
+    const model = executionModel(str(fact.model), catalog);
+    const effort = str(fact.effort);
+    parts.set(JSON.stringify([model, effort]), { model, effort });
+  }
   return {
     orchestrator: {
       model: families[0] ?? executionModel(str(attempt.model), catalog),
       ...(versions.length > 0 ? { versions } : {}),
       ...(families.length > 1 ? { families } : {}),
       effort: str(attempt.effort),
+      ...(parts.size > 0 ? { parts: [...parts.values()] } : {}),
       fast: attempt.exec_values?.orchestration_speed === 'fast'
     },
     leaves,
     reviewers,
-    observed: [
-      'usage_segments',
-      'usage_legs',
-      'codex_children',
-      'model_observations'
-    ].some((key) => Array.isArray(attempt[key]) && attempt[key].length > 0)
+    observed: attempt.direct_sha
+      ? families.length > 0 || leaves.length > 0
+      : [
+          'usage_segments',
+          'usage_legs',
+          'codex_children',
+          'model_observations'
+        ].some((key) => Array.isArray(attempt[key]) && attempt[key].length > 0)
   };
 }
 
@@ -2108,6 +2142,8 @@ function taskModelsOf(sessions) {
         .filter((effort) => effort !== null)
     )
   ];
+  const mixed_effort =
+    orch_efforts.length > 1 || orch_efforts.includes('여러 강도');
   const leaf_efforts = [
     ...new Set(
       leaves
@@ -2116,7 +2152,7 @@ function taskModelsOf(sessions) {
     )
   ];
   const effort_combo =
-    orch_efforts.length > 1 || leaf_efforts.length > 1
+    mixed_effort || leaf_efforts.length > 1
       ? '여러 강도'
       : leaves.length > 0
         ? `${orch_efforts[0] ?? UNRECORDED} → ${leaf_efforts[0] ?? UNRECORDED}`
@@ -2129,8 +2165,9 @@ function taskModelsOf(sessions) {
         ? `${orchestrator} 직접 구현`
         : `${orchestrator} → ${impl_model}`,
     effort_combo,
-    orchestrator_effort:
-      orch_efforts.length > 1 ? '여러 강도' : (orch_efforts[0] ?? UNRECORDED)
+    orchestrator_effort: mixed_effort
+      ? '여러 강도'
+      : (orch_efforts[0] ?? UNRECORDED)
   };
 }
 
@@ -2165,16 +2202,7 @@ function foldTask(sessions, issue, catalog) {
     : null;
   const first = parseImplReviewFirst(issue?.impl_review_first);
   const receipt = parseReceipt(issue?.impl_review);
-  const durations = ordered
-    .map((session) => session.duration_ms)
-    .filter((value) => value !== null);
-  let duration_ms = null;
-  if (durations.length > 0) {
-    duration_ms = 0;
-    for (const value of durations) {
-      duration_ms += value;
-    }
-  }
+  const duration_ms = taskDuration(ordered);
   return {
     key: JSON.stringify([first_row.root_dir, first_row.bead_id]),
     bead_id: first_row.bead_id,
@@ -2200,6 +2228,30 @@ function foldTask(sessions, issue, catalog) {
     observed: ordered.some((session) => session.executed.observed),
     sessions: ordered
   };
+}
+
+/** @param {Array<Record<string, any>>} ordered */
+function taskDuration(ordered) {
+  const known = ordered.filter((row) => row.duration_ms !== null);
+  if (
+    known.length === 0 ||
+    ordered.some((row) => row.attempt.direct_sha && row.duration_ms === null)
+  ) {
+    return null;
+  }
+  if (!known.some((row) => row.attempt.direct_sha)) {
+    return known.reduce((total, row) => total + row.duration_ms, 0);
+  }
+  let covered_until = -Infinity;
+  let total = 0;
+  for (const row of known) {
+    total += Math.max(
+      0,
+      row.finished_at - Math.max(row.started_at, covered_until)
+    );
+    covered_until = Math.max(covered_until, row.finished_at);
+  }
+  return total;
 }
 
 /**
@@ -2307,7 +2359,10 @@ export function buildCompareModel(input) {
         row.executed,
         isDelegatedActor(row.impl_actor)
       );
-      row.composition = `${executionLabel(row.executed.orchestrator)} → ${leaf_name === '직접 구현' || leaf_name === '관측 기록 없음' || leaf_name.includes('auto') ? leaf_name : [...new Set(row.executed.leaves.map(executionLabel))].join(', ')}`;
+      const parent_labels = row.executed.orchestrator.parts?.map(
+        executionLabel
+      ) ?? [executionLabel(row.executed.orchestrator)];
+      row.composition = `${[...new Set(parent_labels)].join(', ')} → ${leaf_name === '직접 구현' || leaf_name === '관측 기록 없음' || leaf_name.includes('auto') ? leaf_name : [...new Set(row.executed.leaves.map(executionLabel))].join(', ')}`;
       row.problems = judgeProblems(row, criteria, SESSION_BASELINES);
       const list = by_bead.get(row.bead_id) || [];
       list.push(row);
@@ -2505,7 +2560,15 @@ export function compareIssueIndex(root_dir, seams = {}) {
       close_reason: str(issue.close_reason),
       impl_review_stats: parseReviewStats('impl', metadata.impl_review_stats),
       impl_review: str(metadata.impl_review),
-      impl_review_first: str(metadata[IMPL_REVIEW_FIRST_KEY.key])
+      impl_review_first: str(metadata[IMPL_REVIEW_FIRST_KEY.key]),
+      ...(str(metadata.session_ref)
+        ? { session_ref: str(metadata.session_ref) }
+        : {}),
+      ...(str(metadata.exec_receipt)
+        ? { exec_receipt: str(metadata.exec_receipt) }
+        : {}),
+      ...(str(metadata.pr_url) ? { pr_url: str(metadata.pr_url) } : {}),
+      ...(str(issue.created_at) ? { created_at: str(issue.created_at) } : {})
     };
   }
   return out;
@@ -2588,15 +2651,13 @@ export function compareVerifyReceipts(root_dir, seams = {}) {
 /**
  * Collect the first PR URL found in queue lane order, then completion intents.
  *
- * @param {string} root_dir
- * @param {any} store
+ * @param {any} queue
  * @returns {Record<string, string>}
  */
-function comparePrUrls(root_dir, store) {
+function comparePrUrls(queue) {
   /** @type {Record<string, string>} */
   const out = {};
   try {
-    const queue = store.snapshot(root_dir);
     const lanes = [
       queue.queue,
       ...(queue.serial_lanes || []).map(
@@ -2687,14 +2748,44 @@ export function collectCompareWorkspaces(seams = {}) {
     } catch {
       // A workspace without a readable timeline keeps attempt-local evidence.
     }
+    /** @type {Record<string, any>} */
+    let pr_observations = {};
+    try {
+      pr_observations = (
+        seams.prObservations ?? getWorkerRuntime().prObservations
+      ).snapshot(root_dir);
+    } catch {
+      // An unattached workspace can still provide local transcript evidence.
+    }
+    /** @type {Record<string, any>} */
+    let queue = {};
+    try {
+      queue = store.snapshot(root_dir);
+    } catch {
+      // Archived attempts and independent transcript evidence remain available.
+    }
     out.push({
       root_dir,
       name: path.basename(root_dir),
       attempts,
       timeline_events,
-      pr_urls: comparePrUrls(root_dir, store),
+      pr_urls: comparePrUrls(queue),
       issues: compareIssueIndex(root_dir, seams),
-      verify_receipts: compareVerifyReceipts(root_dir, seams)
+      pr_observations,
+      merge_observations: Object.fromEntries(
+        (queue.done || [])
+          .filter(
+            (/** @type {any} */ row) => str(row.merge_sha) && str(row.pr_url)
+          )
+          .map((/** @type {any} */ row) => [
+            row.bead_id,
+            { pr_url: row.pr_url, merge_sha: row.merge_sha }
+          ])
+      ),
+      verify_receipts: compareVerifyReceipts(root_dir, {
+        ...seams,
+        prObservations: { snapshot: () => pr_observations }
+      })
     });
   }
   return out;
@@ -2704,13 +2795,13 @@ export function collectCompareWorkspaces(seams = {}) {
  * The `compare-snapshot` payload: collect, then project.
  *
  * @param {unknown} filters
- * @param {{ roots?: string[], workspaces?: CompareWorkspaceInput[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, presets?: any[], catalog?: ResolvedCatalog|null }} [seams]
+ * @param {{ roots?: string[], workspaces?: CompareWorkspaceInput[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, presets?: any[], catalog?: ResolvedCatalog|null, warnings?: string[] }} [seams]
  */
 export function compareSnapshot(filters, seams = {}) {
   /** @type {any[]} */
   let presets = [];
   /** @type {string[]} */
-  const warnings = [];
+  const warnings = [...(seams.warnings ?? [])];
   if (Array.isArray(seams.presets)) {
     presets = seams.presets;
   } else {
@@ -2792,6 +2883,7 @@ function selectedSessions(workspace, filters) {
       attempts.map((attempt) => ({
         attempt_id: String(attempt.attempt_id),
         finished_at: num(attempt.finished_at),
+        direct_sha: attempt.direct_sha,
         route: attemptRoute(attempt, issue)
       })),
       issue
@@ -2804,60 +2896,268 @@ function selectedSessions(workspace, filters) {
 }
 
 /**
- * Prepare ended Codex attempts before projecting the comparison response. The
- * observation store single-flights identical attempts across simultaneous
- * detail and compare requests.
+ * Keep the same provider response from becoming usage for distinct tasks.
+ *
+ * @param {Map<Record<string, any>, Record<string, any>>} prepared
+ * @param {Map<Record<string, any>, string>} task_keys
+ * @param {CompareWorkspaceInput[]} workspaces
+ */
+function discardSharedDirectResponses(prepared, task_keys, workspaces) {
+  /** @type {Map<string, Set<string>>} */
+  const owners = new Map();
+  /** @type {Map<string, Record<string, any>[]>} */
+  const worker_sessions = new Map();
+  /** @param {Record<string, any>} worker */
+  const registerWorker = (worker) => {
+    const key = JSON.stringify([worker.runner, worker.session_id]);
+    const sessions = worker_sessions.get(key) ?? [];
+    sessions.push(worker);
+    worker_sessions.set(key, sessions);
+  };
+  for (const workspace of workspaces) {
+    for (const original of workspace.attempts) {
+      const worker = prepared.get(original) ?? original;
+      if (worker.direct_sha || !worker.session_id) {
+        continue;
+      }
+      registerWorker(worker);
+      for (const child of Array.isArray(worker.codex_children)
+        ? worker.codex_children
+        : []) {
+        if (child?.thread_id) {
+          registerWorker({
+            runner: 'codex',
+            session_id: child.thread_id,
+            usage_segments: child.usage_segments
+          });
+        }
+      }
+    }
+  }
+  for (const [original, attempt] of prepared) {
+    if (!attempt.direct_sha) {
+      continue;
+    }
+    const key = task_keys.get(original);
+    const segments = [
+      ...(attempt.usage_segments ?? []),
+      ...(attempt.codex_children ?? []).flatMap(
+        (/** @type {any} */ child) => child.usage_segments ?? []
+      )
+    ];
+    for (const segment of segments) {
+      const scope = segment.scope_id;
+      const tasks = owners.get(scope) ?? new Set();
+      if (key) {
+        tasks.add(key);
+      }
+      owners.set(scope, tasks);
+    }
+  }
+  /**
+   * @param {string} runner
+   * @param {string} session_id
+   * @param {Record<string, any>[]} segments
+   */
+  const uniqueSegments = (runner, session_id, segments) => {
+    const workers =
+      worker_sessions.get(JSON.stringify([runner, session_id])) ?? [];
+    const kept = segments.filter(
+      (/** @type {any} */ segment) =>
+        (owners.get(segment.scope_id)?.size ?? 0) < 2 &&
+        !workers.some((worker) => workerIncludesResponse(worker, segment))
+    );
+    if (kept.length > 0 && kept.length < segments.length) {
+      const segment = kept[0];
+      segment.partial = true;
+      segment.partial_reasons = [
+        ...new Set([...(segment.partial_reasons ?? []), 'usage_missing'])
+      ];
+    }
+    return kept;
+  };
+  for (const attempt of prepared.values()) {
+    if (!attempt.direct_sha) {
+      continue;
+    }
+    attempt.usage_segments = uniqueSegments(
+      attempt.runner,
+      attempt.session_id,
+      attempt.usage_segments ?? []
+    );
+    for (const child of attempt.codex_children ?? []) {
+      const before = child.usage_segments ?? [];
+      child.usage_segments = uniqueSegments('codex', child.thread_id, before);
+      if (child.usage_segments.length < before.length) {
+        child.usage_partial = true;
+        child.usage_partial_reasons = [
+          ...new Set([...(child.usage_partial_reasons ?? []), 'usage_missing'])
+        ];
+      }
+    }
+  }
+}
+
+/**
+ * @param {Record<string, any>} worker
+ * @param {Record<string, any>} segment
+ */
+function workerIncludesResponse(worker, segment) {
+  return (
+    Array.isArray(worker.usage_segments) ? worker.usage_segments : []
+  ).some((/** @type {any} */ recorded) => {
+    if (!isRecord(recorded)) {
+      return false;
+    }
+    if (recorded.scope_id && recorded.scope_id === segment.scope_id) {
+      return true;
+    }
+    if (worker.runner === 'claude' && recorded.turn_id === segment.turn_id) {
+      return true;
+    }
+    return Boolean(
+      segment.source_turn_id &&
+      recorded.turn_id === segment.source_turn_id &&
+      num(segment.observed_at) !== null &&
+      num(recorded.observed_from) !== null &&
+      num(recorded.observed_through) !== null &&
+      segment.observed_at >= recorded.observed_from &&
+      segment.observed_at <= recorded.observed_through
+    );
+  });
+}
+
+/**
+ * Prepare implementation boundaries, then observe all sessions of selected tasks.
  *
  * @param {unknown} filters - User-selected row restrictions.
- * @param {{ roots?: string[], workspaces?: CompareWorkspaceInput[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, presets?: any[], catalog?: ResolvedCatalog|null, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore> }} [seams]
+ * @param {NonNullable<Parameters<typeof compareSnapshot>[1]> & { requestSnapshot?: (root_dir: string, cause: string) => Promise<any>, direct?: import('./compare-direct-sessions.js').DirectSources, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore> }} [seams]
  */
 export async function prepareCompareSnapshot(filters, seams = {}) {
-  const workspaces = seams.workspaces || collectCompareWorkspaces(seams);
   const normalized = normalizeCompareFilters(filters);
-  const observations =
-    seams.observations || getWorkerRuntime().workerSessionObservations;
-  /** @type {Map<Record<string, any>, Record<string, any>>} */
-  const prepared_attempts = new Map();
-  await Promise.all(
-    workspaces.flatMap((workspace) =>
-      selectedSessions(workspace, normalized).map(async (attempt) => {
-        const earlier =
-          attempt.observation_checked === true
-            ? null
-            : await observations.prepareHistorical(workspace.root_dir, attempt);
-        const prepared =
-          attempt.observation_checked === true
-            ? null
-            : (earlier ??
-              observations.get(workspace.root_dir, attempt.attempt_id));
-        const previous = normalizeModelObservations([
-          ...(attempt.model_observations || []),
-          ...(prepared?.model_observations || [])
-        ]);
-        const models =
-          (await observations.prepareModels?.(workspace.root_dir, {
-            ...attempt,
-            ...prepared,
-            model_observations: previous
-          })) ?? [];
-        if (prepared || models.length > 0) {
-          prepared_attempts.set(attempt, {
-            ...attempt,
-            ...prepared,
-            model_observations: normalizeModelObservations([
-              ...previous,
-              ...models
-            ])
-          });
+  const roots =
+    seams.roots ?? (seams.workspaces ? [] : visibleWorkspaceRoots());
+  const selected_roots = roots.filter(
+    (root_dir) =>
+      normalized.root_dirs.length === 0 ||
+      normalized.root_dirs.includes(path.resolve(root_dir))
+  );
+  const request = seams.requestSnapshot ?? requestWorkspaceSnapshot;
+  const snapshots = new Map(
+    await Promise.all(
+      selected_roots.map(async (root_dir) => {
+        try {
+          return /** @type {const} */ ([
+            root_dir,
+            await request(root_dir, 'compare')
+          ]);
+        } catch {
+          return /** @type {const} */ ([root_dir, null]);
         }
       })
     )
   );
+  const warnings = [...(seams.warnings ?? [])];
+  if ([...snapshots.values()].some((result) => !result?.ok || result.stale)) {
+    warnings.push('workspace_snapshot_incomplete');
+  }
+  const selected_workspaces =
+    seams.workspaces ??
+    collectCompareWorkspaces({
+      ...seams,
+      roots: selected_roots,
+      peek: (root_dir) =>
+        snapshots.get(root_dir)?.snapshot ??
+        (seams.peek ?? peekWorkspaceSnapshot)(root_dir)
+    });
+  const workspaces = (
+    seams.workspaces ??
+    roots.map(
+      (root_dir) =>
+        selected_workspaces.find(
+          (workspace) => workspace.root_dir === root_dir
+        ) ?? { root_dir, name: path.basename(root_dir), attempts: [] }
+    )
+  ).map((workspace) => ({ ...workspace, attempts: [...workspace.attempts] }));
+  const direct = await prepareDirectIntervals(
+    workspaces.filter(
+      (workspace) =>
+        normalized.root_dirs.length === 0 ||
+        normalized.root_dirs.includes(path.resolve(workspace.root_dir))
+    ),
+    normalized,
+    seams.direct
+  );
+  const observations =
+    seams.observations || getWorkerRuntime().workerSessionObservations;
+  /** @type {Map<Record<string, any>, Record<string, any>>} */
+  const prepared_attempts = new Map();
+  /** @type {Map<Record<string, any>, string>} */
+  const direct_tasks = new Map();
+  await Promise.all(
+    workspaces.flatMap((workspace) =>
+      selectedSessions(workspace, normalized).map(async (attempt) => {
+        const observe = direct.get(attempt);
+        if (observe) {
+          direct_tasks.set(
+            attempt,
+            JSON.stringify([workspace.root_dir, attempt.bead_id])
+          );
+          try {
+            prepared_attempts.set(attempt, {
+              ...attempt,
+              ...(await observe())
+            });
+          } catch {
+            // Preserve the verified interval when its optional observation fails.
+          }
+          return;
+        }
+        try {
+          const earlier =
+            attempt.observation_checked === true
+              ? null
+              : await observations.prepareHistorical(
+                  workspace.root_dir,
+                  attempt
+                );
+          const prepared =
+            attempt.observation_checked === true
+              ? null
+              : (earlier ??
+                observations.get(workspace.root_dir, attempt.attempt_id));
+          const previous = normalizeModelObservations([
+            ...(attempt.model_observations || []),
+            ...(prepared?.model_observations || [])
+          ]);
+          const models =
+            (await observations.prepareModels?.(workspace.root_dir, {
+              ...attempt,
+              ...prepared,
+              model_observations: previous
+            })) ?? [];
+          if (prepared || models.length > 0) {
+            prepared_attempts.set(attempt, {
+              ...attempt,
+              ...prepared,
+              model_observations: normalizeModelObservations([
+                ...previous,
+                ...models
+              ])
+            });
+          }
+        } catch {
+          // Keep the existing record when optional observation preparation fails.
+        }
+      })
+    )
+  );
+  discardSharedDirectResponses(prepared_attempts, direct_tasks, workspaces);
   const prepared = workspaces.map((workspace) => ({
     ...workspace,
     attempts: workspace.attempts.map(
       (attempt) => prepared_attempts.get(attempt) ?? attempt
     )
   }));
-  return compareSnapshot(filters, { ...seams, workspaces: prepared });
+  return compareSnapshot(filters, { ...seams, workspaces: prepared, warnings });
 }
