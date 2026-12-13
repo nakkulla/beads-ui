@@ -11,6 +11,7 @@
  * session's transcript on THIS machine, and what would resume it.
  */
 import fs from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { debug } from '../logging.js';
@@ -320,6 +321,68 @@ export function resolveSessionFile(entry, options = {}) {
     log('session transcript stat failed for %s: %o', entry.session_id, err);
   }
   return { locality: 'local', file, last_event_at };
+}
+
+/**
+ * Locate comparison sources without blocking concurrent requests on disk reads.
+ *
+ * @param {SessionRefEntry} entry
+ * @param {{ home_dir?: string, sessions_root?: string, now?: () => number }} [options]
+ * @returns {Promise<string|null>}
+ */
+export async function locateCompareSessionFile(entry, options = {}) {
+  const id = entry.session_id;
+  if (!isSafeSessionId(id) || id === '.' || id === '..') {
+    return null;
+  }
+  const home_dir = options.home_dir || os.homedir();
+  if (entry.provider === 'agy') {
+    return path.join(
+      home_dir,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      id,
+      '.system_generated',
+      'logs',
+      'transcript_full.jsonl'
+    );
+  }
+  if (entry.provider === 'claude') {
+    const projects = path.join(home_dir, '.claude', 'projects');
+    for (const name of await readdir(projects).catch(() => [])) {
+      const file = path.join(projects, name, `${id}.jsonl`);
+      if ((await stat(file).catch(() => null))?.isFile()) {
+        return file;
+      }
+    }
+    return null;
+  }
+  if (entry.provider !== 'codex') {
+    return null;
+  }
+  const sessions_root =
+    options.sessions_root || path.join(home_dir, '.codex', 'sessions');
+  const date = uuidV7StartedAt(id);
+  const now = options.now?.() ?? Date.now();
+  const days =
+    date === null
+      ? Array.from(
+          { length: CODEX_SCAN_DAYS },
+          (_, back) => codexRolloutDateDirs(now - back * DAY_MS)[0]
+        )
+      : codexRolloutDateDirs(date);
+  for (const day of days) {
+    const dir = path.join(sessions_root, day);
+    const names = await readdir(dir).catch(() => []);
+    const name = names.find(
+      (item) => item.startsWith('rollout-') && item.endsWith(`-${id}.jsonl`)
+    );
+    if (name !== undefined) {
+      return path.join(dir, name);
+    }
+  }
+  return null;
 }
 
 /**

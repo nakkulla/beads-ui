@@ -1207,7 +1207,7 @@ function objectOf(value) {
 }
 
 /** @param {unknown} raw */
-function codexUsage(raw) {
+export function codexUsage(raw) {
   const usage = normalizeCodexChildUsage(raw);
   if (!usage) {
     return null;
@@ -1235,7 +1235,7 @@ function codexUsage(raw) {
 }
 
 /** @param {any} message - Claude assistant message. */
-function claudeMessageUsage(message) {
+export function claudeMessageUsage(message) {
   if (!message?.usage || typeof message.usage !== 'object') {
     return null;
   }

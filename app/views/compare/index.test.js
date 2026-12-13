@@ -1127,6 +1127,21 @@ describe('compare group cards', () => {
     expect(root.querySelector('.cmp-warning')).toBeNull();
   });
 
+  test('explains direct implementation intervals while showing the incomplete collection warning', async () => {
+    const { root, view } = mountComparison({
+      warnings: ['workspace_snapshot_incomplete']
+    });
+
+    await view.refresh();
+
+    expect(
+      root.querySelector('.cmp-glossary')?.textContent?.replace(/\s+/gu, ' ')
+    ).toContain('직접 연 대화에서 확인된 구현 구간');
+    expect(root.querySelector('.cmp-warning')?.textContent).toContain(
+      '비교 집계가 불완전합니다'
+    );
+  });
+
   test('ends the view with a collapsed glossary', async () => {
     const { root, view } = mountComparison();
 

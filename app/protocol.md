@@ -2142,7 +2142,8 @@ CheckerError = { kind, file, line: number|null, adr: number|string|null, detail 
 ## Execution settings comparison channel
 
 Spec:
-`docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`.
+`docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`,
+`docs/superpowers/specs/2026-12-13-compare-direct-session-integration-design.md`.
 
 - `get-compare` → `compare-snapshot` is a request/response pair, with no push.
   Payload:
@@ -2163,12 +2164,19 @@ Spec:
   after the chosen end date as `until`. Preset ranges ignore explicit bounds.
   `root_dirs` restricts absolute registry paths; legacy `issue_types` is
   ignored.
-- One task is one Bead, keyed `(root_dir, bead_id)`, folding its terminal
-  implementation attempts (sessions; review sessions and retired kinds stay
-  out). Filter order: repository → fold → period on the task's last session
-  finish → work type. A task inside the period keeps every session, including
-  ones that finished before the period; observation preparation selects tasks
-  the same way and then prepares all of their sessions.
+- One task is one Bead, keyed `(root_dir, bead_id)`, folding terminal Worker
+  implementation attempts and completed implementation intervals of interactive
+  sessions. Review-only conversations do not count as sessions. Worker evidence
+  takes precedence when it covers the same execution. Comparison requests wait
+  for the selected repositories' shared snapshots. The
+  `workspace_snapshot_incomplete` warning accompanies results from available
+  snapshots and Worker history when a selected snapshot cannot refresh. Filter
+  order: repository → fold → period on the task's last session finish → work
+  type. A task inside the period keeps every session, including ones that
+  finished before the period; observation preparation selects tasks the same way
+  and then prepares all of their sessions. A task with no confirmed finish time
+  appears only without date bounds. Transcript bodies, source file paths,
+  provider conversation IDs and tool arguments stay on the server.
 - `tasks[]` rows carry `key`, `bead_id`, `root_dir`, `workspace_name`, `title`,
   `issue_type`, `route`, `started_at`, `finished_at`, `session_count`,
   `outcome`, `verify`, `review`, `duration_ms`, `usage`, `orchestrator`,
@@ -2177,9 +2185,11 @@ Spec:
   - `route` is the current Bead route, else the latest session's. `outcome` is
     the last successful session's, else the latest session's (`outcome.kind` is
     `landed|failed|aborted|parked|superseded|waiting|unknown|in_flight`).
-    `duration_ms` sums session durations (null when none has one). `usage`
-    passes every session to `sumAttemptUsage` at once, so resumed segments count
-    once; it is `partial` when any session is partial or has no usage.
+    `duration_ms` sums known nonoverlapping session intervals. It is null when
+    no duration is known or an unmeasured direct interval prevents a task total.
+    `usage` passes every session to `sumAttemptUsage` at once, so resumed
+    segments count once; it is `partial` when any session is partial or has no
+    usage.
   - `orchestrator` is the one session model, `여러 오케스트레이터`, or
     `관측 기록 없음`. `impl_model` applies the leaf naming rule over every
     session's implementation legs (one model,
