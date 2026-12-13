@@ -2961,7 +2961,7 @@ describe('direct implementation evidence', () => {
 });
 
 describe('implementation recovery from original Codex turns', () => {
-  /** @param {{ failed?: boolean, foreign?: boolean, repaired?: boolean, unlinked?: boolean, quoted?: boolean, unchanged?: boolean, wrong_turn?: boolean, direct?: boolean, unreachable?: boolean, context_conflict?: boolean }} [options] */
+  /** @param {{ failed?: boolean, foreign?: boolean, repaired?: boolean, unlinked?: boolean, quoted?: boolean, unchanged?: boolean, wrong_turn?: boolean, direct?: boolean, unreachable?: boolean, context_conflict?: boolean, account?: boolean, verify_only?: boolean }} [options] */
   async function recover(options = {}) {
     const root_dir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'compare-original-')
@@ -3032,6 +3032,52 @@ describe('implementation recovery from original Codex turns', () => {
             aggregated_output: output
           }
         });
+      /**
+       * @param {number} offset
+       * @param {string} command
+       * @param {string} output
+       */
+      function verifyCommand(offset, command, output) {
+        const call_id = 'verify-' + offset;
+        return [
+          row(offset, 'response_item', {
+            type: 'custom_tool_call',
+            name: 'exec',
+            call_id,
+            input:
+              'text(await tools.exec_command({cmd:' +
+              JSON.stringify(command) +
+              '}))'
+          }),
+          row(offset + 1, 'event_msg', {
+            type: 'item_completed',
+            turn_id: 'b',
+            item: {
+              type: 'CommandExecution',
+              id: 'command-' + offset,
+              status: 'completed',
+              cwd: 'file://' + cwd,
+              command: ['/bin/zsh', '-lc', command],
+              exit_code: 0,
+              aggregated_output: output
+            }
+          }),
+          row(offset + 2, 'response_item', {
+            type: 'custom_tool_call_output',
+            call_id,
+            output: [
+              {
+                type: 'input_text',
+                text: 'Script completed\nWall time 0.1 seconds\nOutput:\n'
+              },
+              {
+                type: 'input_text',
+                text: JSON.stringify({ exit_code: 0, output })
+              }
+            ]
+          })
+        ];
+      }
       /**
        * @param {number} offset
        * @param {boolean} patch
@@ -3127,7 +3173,13 @@ describe('implementation recovery from original Codex turns', () => {
               status(350, options.unchanged ? '' : ' M src/bounded.js\n')
             ]
           : []),
-        context(1210, 'b'),
+        options.verify_only
+          ? row(1210, 'turn_context', {
+              turn_id: 'b',
+              model: 'gpt-6.3-astra',
+              effort: 'high'
+            })
+          : context(1210, 'b'),
         ...(options.context_conflict
           ? [
               row(1211, 'turn_context', {
@@ -3137,9 +3189,24 @@ describe('implementation recovery from original Codex turns', () => {
               })
             ]
           : []),
-        status(1250, ''),
-        ...write(1300, !!options.repaired),
-        status(1350, options.unchanged ? '' : ' M src/bounded.js\n')
+        ...(options.verify_only
+          ? [
+              ...verifyCommand(
+                1250,
+                'git status --short',
+                'M  src/bounded.js\n'
+              ),
+              ...verifyCommand(
+                1300,
+                "git commit -m 'Record staged changes'",
+                '[UI-1 aaaaaaa] Record staged changes\n 1 file changed, 1 insertion(+)\n'
+              )
+            ]
+          : [
+              status(1250, ''),
+              ...write(1300, !!options.repaired),
+              status(1350, options.unchanged ? '' : ' M src/bounded.js\n')
+            ])
       ];
       fs.writeFileSync(
         root_file,
@@ -3153,19 +3220,23 @@ describe('implementation recovery from original Codex turns', () => {
         attempt_id: 'initial',
         session_id: root,
         runner: 'codex',
+        codex_account: 'original-account',
         started_at: at + 100,
         finished_at: at + 900,
         status: 'waiting',
         receipt_check: null,
+        usage: { input_tokens: 10, total_cost_usd: 1.25 },
         cause: 'session_recovery_wait'
       });
       const second = makeAttempt({
         attempt_id: 'later',
         session_id: root,
         runner: 'codex',
+        codex_account: options.account ? 'other-account' : 'original-account',
         started_at: at + 1100,
         finished_at: at + 1900,
         receipt_check: null,
+        usage: { input_tokens: 20, total_cost_usd: 2.5 },
         resumed_from: options.unlinked ? null : 'initial',
         verify_repair: !!options.repaired
       });
@@ -3210,6 +3281,37 @@ describe('implementation recovery from original Codex turns', () => {
     ]);
     expect(task.sessions[0].version_composition).toContain('gpt-6.3-astra');
     expect(task.sessions[0].version_composition).toContain('gpt-6.2-sol');
+  });
+
+  test('rejects otherwise valid resumed writes when the previous attempt used another account', async () => {
+    const task = await recover({ account: true });
+
+    expect(
+      task.sessions.map(
+        (/** @type {any} */ session) => session.executed.implementation_status
+      )
+    ).toEqual(['confirmed', 'unconfirmed']);
+  });
+
+  test('keeps verification and commit time and cost while excluding that turn from implementation', async () => {
+    const task = await recover({ verify_only: true });
+
+    expect(task).toMatchObject({
+      session_count: 2,
+      duration_ms: 1600,
+      usage: { total_cost_usd: 3.75 },
+      impl_model: 'sol',
+      sessions: [
+        { executed: { implementation_status: 'confirmed' } },
+        {
+          duration_ms: 800,
+          usage: { total_cost_usd: 2.5 },
+          executed: { implementation_status: 'non_implementation', leaves: [] },
+          version_composition: expect.stringContaining('검증·정리')
+        }
+      ]
+    });
+    expect(task.sessions[1].executed.direct).toBeUndefined();
   });
 
   test.each([
