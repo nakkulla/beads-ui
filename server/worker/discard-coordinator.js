@@ -430,8 +430,17 @@ export function createDiscardCoordinator(deps, options = {}) {
     // no less a successor for having settled.
     if (
       [...Object.values(queue.attempts || {}), ...bead_attempts].some(
-        (candidate) =>
-          /** @type {any} */ (candidate).resumed_from === record.attempt_id
+        (candidate) => {
+          // A settled verify repair borrowed the session without taking over
+          // the implementation. A live repair still needs the worktree.
+          const settled_repair =
+            candidate.bead_id === bead_id &&
+            candidate.verify_repair === true &&
+            (candidate.status === 'done' || candidate.status === 'stopped');
+          return (
+            candidate.resumed_from === record.attempt_id && !settled_repair
+          );
+        }
       )
     ) {
       return { ok: false, reason: 'attempt_not_leaf' };

@@ -1533,6 +1533,62 @@ describe('worker discard coordinator unmerged lifecycle', () => {
     expect(env.worktree.withTopologyLock).toHaveBeenCalledTimes(3);
   });
 
+  test.each(['done', 'stopped'])(
+    'discards the original implementation after a completed verify repair (%s)',
+    async (status) => {
+      const env = setup();
+      env.store.appendAttempt(workspace, {
+        expected_revision: env.store.snapshot(workspace).revision,
+        attempt: {
+          attempt_id: 'repair-1',
+          bead_id: 'UI-1',
+          resumed_from: 'att-1',
+          verify_repair: true,
+          status,
+          finished_at: 200
+        }
+      });
+
+      const result = await env.coordinator.discard({
+        bead_id: 'UI-1',
+        expected_revision: env.store.snapshot(workspace).revision
+      });
+
+      expect(result).toEqual(expect.objectContaining({ ok: true }));
+      expect(
+        env.store.snapshot(workspace).discard_operations['discard-1'].attempt_id
+      ).toBe('att-1');
+    }
+  );
+
+  test.each([
+    { status: 'running', verify_repair: true },
+    { status: 'done', verify_repair: false }
+  ])(
+    'protects a $status successor from discard (verify_repair=$verify_repair)',
+    async ({ status, verify_repair }) => {
+      const env = setup();
+      env.store.appendAttempt(workspace, {
+        expected_revision: env.store.snapshot(workspace).revision,
+        attempt: {
+          attempt_id: 'att-2',
+          bead_id: 'UI-1',
+          resumed_from: 'att-1',
+          status,
+          ...(verify_repair ? { verify_repair: true } : {})
+        }
+      });
+
+      const result = await env.coordinator.discard({
+        bead_id: 'UI-1',
+        attempt_id: 'att-1',
+        expected_revision: env.store.snapshot(workspace).revision
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'attempt_not_leaf' });
+    }
+  );
+
   test('discards the implementation attempt, not a later review attempt', async () => {
     const env = setup();
     // A head review attempt for the SAME bead, recorded after the one that
