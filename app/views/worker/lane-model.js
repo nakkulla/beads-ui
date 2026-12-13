@@ -547,8 +547,7 @@ const DONE_KIND_LABELS = {
  *   deferred?: boolean,
  *   hygiene_kind?: string,
  *   filter_match?: boolean,
- *   human_wait?: import('./human-wait.js').HumanWaitDisplay,
- *   human_wait_owner?: import('./human-wait.js').HumanWaitOwner
+ *   human_wait?: import('./human-wait.js').HumanWaitDisplay
  * }} LaneItem
  */
 
@@ -4003,7 +4002,6 @@ export function buildLanes(workspaces, workspaces_state, options) {
     // (UI-68r5 §3.4): its serial-lane occupancy stays the server's lease, but
     // no occupant row repeats it.
     const human_wait = objectOf(Reflect.get(workspace, 'human_wait'));
-    const human_wait_owners = objectOf(human_wait.owners);
     const session_wait_owners = objectOf(human_wait.sessions);
     const human_wait_records = objectOf(human_wait.records);
     const { yielded_bead_ids } = activeAttemptStates(
@@ -4079,9 +4077,6 @@ export function buildLanes(workspaces, workspaces_state, options) {
         ...blocker_fields,
         ...laneOriginFields(attempt),
         attempt_id: live.attempt_id,
-        ...(human_wait_owners[live.attempt_id]
-          ? { human_wait_owner: human_wait_owners[live.attempt_id] }
-          : {}),
         ...(human_wait_records[bead_id]?.attempt_id === live.attempt_id &&
         ['accepted', 'rejected'].includes(human_wait_records[bead_id].stage)
           ? { human_wait: human_wait_records[bead_id] }
@@ -4271,7 +4266,6 @@ export function buildLanes(workspaces, workspaces_state, options) {
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'running',
         kind: 'session',
-        ...(human_wait_owner ? { human_wait_owner } : {}),
         ...(show_human_wait ? { human_wait: human_wait_record } : {}),
         status: entry.status === 'open' ? 'open' : 'in_progress',
         // 세션 타일의 경과는 시작 시각이 없으면 마지막 갱신 시각으로 물러나고,

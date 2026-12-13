@@ -4016,6 +4016,41 @@ describe('direct session tile finish button parity between the Worker and Monito
   });
 });
 
+test.each([false, true])(
+  'omits manual defer on running and direct session tiles in both tabs (mobile=%s)',
+  async (mobile) => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: mobile,
+      addEventListener() {},
+      removeEventListener() {}
+    }));
+    teardown.push(() => vi.unstubAllGlobals());
+    const session_ref = 'claude:current@host';
+    extra_rows = [
+      row('HW-1', {
+        status: 'in_progress',
+        metadata: { route: 'quick_fix', session_ref }
+      })
+    ];
+    const owner = { execution_generation: '42', origin_status: 'in_progress' };
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      human_wait: {
+        owners: { 'att-r1': { ...owner, attempt_id: 'att-r1' } },
+        sessions: { 'HW-1': { ...owner, session_ref } }
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      for (const id of ['R-1', 'HW-1']) {
+        const tile = mount.querySelector(`.rtile[data-bead-id="${id}"]`);
+        expect(tile).not.toBeNull();
+        expect(tile?.textContent).not.toContain('보류로 전환');
+      }
+    }
+  }
+);
+
 test.each([
   ['fact', '사실 대기', '배포 로그에 성공 결과가 생길 때'],
   ['response', '응답 대기', '담당 기관 회신 대기']

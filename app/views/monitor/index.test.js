@@ -5186,7 +5186,7 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
     );
   });
 
-  test('renders human-wait control on the mobile running tile', () => {
+  test('omits manual defer on the mobile running tile', () => {
     const { mount, view } = setup({
       workspaces: [
         workspace({
@@ -5207,38 +5207,43 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
 
     view.load();
 
-    expect(
-      mount.querySelector(
-        '.rtile[data-attempt-id="t1"] .rtile__hd-actions .op-btn[data-human-wait-op="defer"]'
-      )
-    ).not.toBeNull();
+    const tile = mount.querySelector('.rtile[data-attempt-id="t1"]');
+    expect(tile).not.toBeNull();
+    expect(tile?.querySelector('[data-human-wait-op="defer"]')).toBeNull();
   });
 
-  test('displays the human-wait refusal on its mobile execution card', () => {
-    const { mount, view } = setup({
-      workspaces: [
-        workspace({
-          attempts: RUNNING,
-          human_wait: {
-            records: {
-              'A-5': {
-                attempt_id: 't1',
-                stage: 'rejected',
-                rejection_reason: 'execution_owner_changed'
+  test.each([
+    ['accepted', 't1', '보류 처리 중'],
+    ['rejected', 't1', '실행 소유자가 바뀌었습니다'],
+    ['accepted', 'previous', '보류 처리 중'],
+    ['rejected', 'previous', '실행 소유자가 바뀌었습니다']
+  ])(
+    'scopes %s wait progress to mobile execution %s',
+    (stage, attempt_id, message) => {
+      const { mount, view } = setup({
+        workspaces: [
+          workspace({
+            attempts: RUNNING,
+            human_wait: {
+              records: {
+                'A-5': {
+                  attempt_id,
+                  stage,
+                  rejection_reason: 'execution_owner_changed'
+                }
               }
             }
-          }
-        })
-      ],
-      workspaces_state: [state()]
-    });
+          })
+        ],
+        workspaces_state: [state()]
+      });
 
-    view.load();
+      view.load();
 
-    expect(
-      mount.querySelector('.rtile[data-attempt-id="t1"]')?.textContent
-    ).toContain('실행 소유자가 바뀌었습니다');
-  });
+      const tile = mount.querySelector('.rtile[data-attempt-id="t1"]');
+      expect(tile?.textContent.includes(message)).toBe(attempt_id === 't1');
+    }
+  );
 
   test.each([
     ['42', 'claude:current@host', false],
@@ -5246,7 +5251,7 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
     ['42', 'claude:previous@host', true]
   ])(
     'scopes a directly owned tile refusal to generation %s and ref %s',
-    (generation, ref, can_defer) => {
+    (generation, ref, stale) => {
       const { mount, view } = setup({
         workspaces: [
           workspace({
@@ -5280,10 +5285,8 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
 
       const tile = mount.querySelector('.rtile[data-bead-id="A-5"]');
       expect(tile).not.toBeNull();
-      expect(Boolean(tile?.querySelector('[data-human-wait-op="defer"]'))).toBe(
-        can_defer
-      );
-      expect(tile?.textContent.includes('보류 거절')).toBe(!can_defer);
+      expect(tile?.querySelector('[data-human-wait-op="defer"]')).toBeNull();
+      expect(tile?.textContent.includes('보류 거절')).toBe(!stale);
     }
   );
 
