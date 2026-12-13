@@ -15,7 +15,7 @@ import { showToast } from '../utils/toast.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
- * @typedef {{ key: string, number: number, email: string, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
+ * @typedef {{ key: string, number: number, email: string, policy_email: string | null, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
  * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string, prepare?: true, machine?: true }} LoginOptions
@@ -633,6 +633,21 @@ function canDo(snapshot, action) {
 }
 
 /**
+ * @param {ProviderSnapshot} snapshot
+ * @param {UsageAccount} account
+ */
+function canReloginAgy(snapshot, account) {
+  return (
+    account.active ||
+    snapshot.capabilities?.restore === true ||
+    (account.alias !== null &&
+      (snapshot.capabilities?.isolated_login === true ||
+        snapshot.capabilities?.provision === true ||
+        account.isolated !== undefined))
+  );
+}
+
+/**
  * Keep only the windows the meter can actually draw.
  *
  * @param {unknown[]} input
@@ -690,6 +705,10 @@ function normalizeAccountRow(input) {
       typeof row.key === 'string' && row.key.length > 0 ? row.key : row.email,
     number: row.number,
     email: row.email,
+    policy_email:
+      typeof row.policy_email === 'string' && row.policy_email.trim() !== ''
+        ? row.policy_email
+        : null,
     alias:
       typeof row.alias === 'string' && row.alias.length > 0 ? row.alias : null,
     plan: typeof row.plan === 'string' && row.plan.length > 0 ? row.plan : null,
@@ -880,20 +899,35 @@ function rowKey(provider_key, account_number) {
 }
 
 /**
+ * Agy uses slot keys for actions, but only saved slots with a policy email
+ * can be named in settings.
+ *
+ * @param {string} provider_key
+ * @param {UsageAccount} account
+ */
+function policyKey(provider_key, account) {
+  if (provider_key === 'agy') {
+    return account.alias === null ? null : account.policy_email;
+  }
+  return account.key;
+}
+
+/**
  * Order one provider's account rows the way the settings dialog orders its
  * switch list: the default account first, then the `accounts` allow list in
  * its order, then the rest by number. The active account keeps its place, so
  * a switch never moves a row. Without a settings entry the server order stays.
  *
+ * @param {string} provider_key
  * @param {UsageAccount[]} accounts
  * @param {{ default_account?: string|null, accounts?: unknown }|null} entry
  * @returns {UsageAccount[]}
  */
-function orderAccounts(accounts, entry) {
+function orderAccounts(provider_key, accounts, entry) {
   if (!entry) {
     return accounts;
   }
-  /** @type {Map<string, number>} */
+  /** @type {Map<string|null, number>} */
   const rank = new Map();
   if (
     typeof entry.default_account === 'string' &&
@@ -909,8 +943,8 @@ function orderAccounts(accounts, entry) {
     }
   }
   return [...accounts].sort((a, b) => {
-    const rank_a = rank.get(a.key);
-    const rank_b = rank.get(b.key);
+    const rank_a = rank.get(policyKey(provider_key, a));
+    const rank_b = rank.get(policyKey(provider_key, b));
     if (rank_a !== undefined && rank_b !== undefined && rank_a !== rank_b) {
       return rank_a - rank_b;
     }
@@ -930,7 +964,7 @@ function orderAccounts(accounts, entry) {
  * With the active-login settings bound (at creation or later through
  * `bindLimitPolicy`), each provider section says `자동 전환 켬/끔 · default
  * <이름>` and the active row can show how it switched and when it can return.
- * Every account row gets a ★ that makes it that runner's default account, or
+ * Each row with a policy key gets a ★ that makes it the default account, or
  * clears the default when it already is (UI-32oq §4.4). Without a settings
  * snapshot neither is drawn (fail-quiet).
  *
@@ -1319,7 +1353,12 @@ export function createUsageMeter(mount_element, options = {}) {
    */
   function limitEntryOf(provider_key) {
     const state = limitPolicyState();
-    if (!state || (provider_key !== 'claude' && provider_key !== 'codex')) {
+    if (
+      !state ||
+      (provider_key !== 'claude' &&
+        provider_key !== 'codex' &&
+        provider_key !== 'agy')
+    ) {
       return null;
     }
     return state.runners[provider_key] ?? null;
@@ -1393,7 +1432,7 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
-   * A ★ click: save the default, and once a new default is saved switch to
+   * A ★ click saves the default. Only Claude and Codex also switch to
    * that account through the same path as its [전환] button, so the in-use
    * confirm and the row messages apply. Clearing the default, a refused or
    * failed save, and an account that is already active switch nothing; nor
@@ -1402,13 +1441,18 @@ export function createUsageMeter(mount_element, options = {}) {
    *
    * @param {ProviderDescriptor} provider
    * @param {UsageAccount} account - The clicked row.
-   * @param {boolean} is_default - The row already is the default (clear).
+   * @param {string|null} next - The policy key to save or null to clear.
    */
-  async function onDefaultStarClick(provider, account, is_default) {
-    const next = is_default ? null : account.key;
+  async function onDefaultStarClick(provider, account, next) {
     const switches_before = switch_starts.get(provider.key) ?? 0;
     const saved = await setDefaultAccount(provider.key, next);
-    if (!saved || next === null || account.active || destroyed) {
+    if (
+      !saved ||
+      provider.key === 'agy' ||
+      next === null ||
+      account.active ||
+      destroyed
+    ) {
       return;
     }
     if ((switch_starts.get(provider.key) ?? 0) !== switches_before) {
@@ -1432,10 +1476,11 @@ export function createUsageMeter(mount_element, options = {}) {
    */
   function defaultStarTemplate(provider, account, name) {
     const entry = limitEntryOf(provider.key);
-    if (!entry) {
+    const key = policyKey(provider.key, account);
+    if (!entry || key === null) {
       return '';
     }
-    const is_default = entry.default_account === account.key;
+    const is_default = entry.default_account === key;
     const label = is_default
       ? `default 계정 비우기 — ${name}`
       : `default 계정으로 — ${name}`;
@@ -1447,9 +1492,10 @@ export function createUsageMeter(mount_element, options = {}) {
       aria-pressed=${String(is_default)}
       aria-label=${label}
       title=${label}
-      data-default-account=${account.key}
+      data-default-account=${key}
       ?disabled=${default_saving.has(provider.key)}
-      @click=${() => void onDefaultStarClick(provider, account, is_default)}
+      @click=${() =>
+        void onDefaultStarClick(provider, account, is_default ? null : key)}
     >
       ${is_default ? '★' : '☆'}
     </button>`;
@@ -1466,11 +1512,14 @@ export function createUsageMeter(mount_element, options = {}) {
     if (!entry) {
       return '';
     }
+    const default_row = accounts.find(
+      (account) => policyKey(provider.key, account) === entry.default_account
+    );
     const parts = [
       `자동 전환 ${entry.auto_switch === true ? '켬' : '끔'}`,
       typeof entry.default_account !== 'string' || entry.default_account === ''
         ? 'default 비움'
-        : `default ${accountDisplayName(accounts, entry.default_account)}`
+        : `default ${accountDisplayName(accounts, default_row?.key, entry.default_account)}`
     ];
     return html`<p
       class="usage-meter__policy"
@@ -2557,8 +2606,7 @@ export function createUsageMeter(mount_element, options = {}) {
   }
 
   /**
-   * The status line of a row without usage; an expired login says only
-   * `토큰 만료` because the row carries its [재로그인] (UI-xm29 §4.5).
+   * The status line of a row without usage.
    *
    * @param {string} status
    */
@@ -2735,29 +2783,11 @@ export function createUsageMeter(mount_element, options = {}) {
     const managing = manage_providers.has(provider.key);
     const agy = provider.key === 'agy';
     const ready_required = agy && account.isolated === false;
-    const slot_login =
-      agy &&
-      account.alias !== null &&
-      (snapshot.capabilities?.isolated_login === true ||
-        snapshot.capabilities?.provision === true ||
-        account.isolated !== undefined);
     const managed_relogin =
-      managing &&
-      (!agy ||
-        account.active ||
-        slot_login ||
-        snapshot.capabilities?.restore === true);
+      managing && (!agy || canReloginAgy(snapshot, account));
     const remove = managing && canDo(snapshot, 'remove');
     const login_held = !agy && account.loginHeld;
-    const standing_relogin =
-      agy &&
-      (account.active || slot_login || ready_required) &&
-      !managed_relogin;
-    const status_relogin =
-      !managed_relogin &&
-      !login_held &&
-      !standing_relogin &&
-      (!agy || account.active);
+    const status_relogin = !agy && !managed_relogin && !login_held;
     const expiry_notice = is_ok
       ? loginExpiryNotice(account.loginExpiresAt, now_ms)
       : null;
@@ -2797,10 +2827,6 @@ export function createUsageMeter(mount_element, options = {}) {
           : html`<span class="usage-meter__account-age"
               >${formatAge(account.ageSeconds)}</span
             >`}
-        ${standing_relogin ? reloginButtonTemplate(provider, account) : ''}
-        ${standing_relogin && ready_required
-          ? html`<span class="usage-meter__account-status">재로그인 필요</span>`
-          : ''}
         ${account.active ||
         message?.kind === 'confirm' ||
         !canDo(snapshot, 'switch')
@@ -2822,7 +2848,7 @@ export function createUsageMeter(mount_element, options = {}) {
             ${return_text}
           </p>`
         : ''}
-      ${managed_relogin || remove
+      ${managed_relogin || remove || ready_required
         ? html`<div class="usage-meter__account-ops">
             ${managed_relogin
               ? reloginButtonTemplate(
@@ -2831,7 +2857,7 @@ export function createUsageMeter(mount_element, options = {}) {
                   provider.key === 'claude' ? 'both' : undefined
                 )
               : ''}
-            ${managed_relogin && ready_required
+            ${ready_required
               ? html`<span class="usage-meter__account-status"
                   >재로그인 필요</span
                 >`
@@ -3258,7 +3284,11 @@ export function createUsageMeter(mount_element, options = {}) {
                 + 계정 추가
               </button>`
             : ''}
-          ${canDo(snapshot, 'remove') || snapshot.capabilities?.restore === true
+          ${canDo(snapshot, 'remove') ||
+          (provider.key === 'agy' &&
+            snapshot.accounts.some((account) =>
+              canReloginAgy(snapshot, account)
+            ))
             ? html`<button
                 type="button"
                 class=${`op-btn usage-meter__manage${managing ? ' is-active' : ''}`}
@@ -3295,7 +3325,11 @@ export function createUsageMeter(mount_element, options = {}) {
             ${section_message.text}
           </p>`}
       ${repeat(
-        orderAccounts(snapshot.accounts, limitEntryOf(provider.key)),
+        orderAccounts(
+          provider.key,
+          snapshot.accounts,
+          limitEntryOf(provider.key)
+        ),
         // Keyed by account so a row never reuses another account's nodes: a
         // mobile browser that wraps the email text in a link leaves the old
         // email behind when lit only updates that text in place.

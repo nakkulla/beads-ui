@@ -1,6 +1,9 @@
 import { render } from 'lit-html';
 import fs from 'node:fs';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, onTestFinished, test, vi } from 'vitest';
+import { createLimitPolicySettingsStore as createServerStore } from '../../server/limit-policy-settings.js';
 import {
   createLimitPolicySettingsStore,
   limitPolicyStateOf
@@ -590,6 +593,16 @@ function toggleButton(mount, label) {
 async function openCard(mount, label) {
   await vi.waitFor(() => expect(toggleButton(mount, label)).not.toBeNull());
   /** @type {HTMLButtonElement} */ (toggleButton(mount, label)).click();
+}
+
+/**
+ * @param {string} key
+ * @returns {HTMLButtonElement}
+ */
+function star(key) {
+  return /** @type {HTMLButtonElement} */ (
+    document.querySelector(`[data-default-account="${key}"]`)
+  );
 }
 
 describe('usage meter account badge', () => {
@@ -1843,16 +1856,6 @@ describe('usage meter default account (UI-32oq §4.4)', () => {
     });
   }
 
-  /**
-   * @param {string} key
-   * @returns {HTMLButtonElement}
-   */
-  function star(key) {
-    return /** @type {HTMLButtonElement} */ (
-      document.querySelector(`[data-default-account="${key}"]`)
-    );
-  }
-
   test('draws no star without a settings snapshot', async () => {
     const mount = mountMeter();
     serveTwoClaudeAccounts();
@@ -2438,31 +2441,43 @@ describe('usage meter default account (UI-32oq §4.4)', () => {
     meter.destroy();
   });
 
-  test('switches to an inactive account once its star is saved', async () => {
-    const mount = mountMeter();
-    const fetchMock = serveClaudeWithSwitch(() => fourClaudeAccounts(1));
-    const transport = vi.fn(async () => ({ ok: true }));
-    const meter = createUsageMeter(mount, {
-      limitPolicy: { store: settingsStore(), transport }
-    });
-    await openCard(mount);
-    await vi.waitFor(() =>
-      expect(star('account-3@example.com')).not.toBeNull()
-    );
+  test.each(['Claude', 'Codex'])(
+    'switches to an inactive %s account once its star is saved',
+    async (label) => {
+      const mount = mountMeter();
+      const runner = label.toLowerCase();
+      const fetchMock = stubProviders(
+        fourClaudeAccounts(1),
+        fourClaudeAccounts(1)
+      );
+      const transport = vi.fn(async () => ({ ok: true }));
+      const meter = createUsageMeter(mount, {
+        limitPolicy: { store: settingsStore(), transport }
+      });
+      await openCard(mount, label);
 
-    star('account-3@example.com').click();
+      star('account-3@example.com').click();
 
-    await vi.waitFor(() => expect(switchCalls(fetchMock)).toHaveLength(1));
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/claude-account/switch',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ number: 3 })
-      })
-    );
-    meter.destroy();
-  });
+      const endpoint = `/api/${runner}-account/switch`;
+      await vi.waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(([url]) => url === endpoint)
+        ).toHaveLength(1)
+      );
+      expect(transport).toHaveBeenCalledWith('limit-policy-settings-set', {
+        expected_revision: 5,
+        runners: { [runner]: { default_account: 'account-3@example.com' } }
+      });
+      expect(fetchMock).toHaveBeenCalledWith(
+        endpoint,
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ number: 3 })
+        })
+      );
+      meter.destroy();
+    }
+  );
 
   test('leaves a switch made while the star save was in flight alone', async () => {
     const mount = mountMeter();
@@ -4351,6 +4366,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     );
     const meter = createUsageMeter(mount);
     await openCard(mount, 'agy');
+    toggleAgyManage();
     /** @type {HTMLButtonElement} */ (
       document.querySelector('.usage-meter__relogin')
     ).click();
@@ -5004,6 +5020,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     const fetchMock = stubAgy(payload, actions);
     const meter = createUsageMeter(mount);
     await openCard(mount, 'agy');
+    toggleAgyManage();
     const row = document.querySelector('[title="Spare@Gmail.Test"]');
     const relogin = /** @type {HTMLButtonElement | null | undefined} */ (
       row
@@ -5058,9 +5075,10 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     meter.destroy();
   });
 
-  test('hides add, switch and manage when agy-auth supports none of them', async () => {
+  test('hides add, switch and manage when no agy action is available', async () => {
     const mount = mountMeter();
-    stubAgy(agyPayload({ save: false, switch: false, remove: false }));
+    const payload = agyPayload({ save: false, switch: false, remove: false });
+    stubAgy({ ...payload, accounts: [payload.accounts[1]] });
     const meter = createUsageMeter(mount);
 
     await openCard(mount, 'agy');
@@ -5073,15 +5091,185 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     meter.destroy();
   });
 
-  test('posts the slot key with the row number when switching agy', async () => {
+  function agyPolicyPayload() {
+    const payload = agyPayload({ save: true, switch: true, remove: true });
+    return {
+      ...payload,
+      accounts: [
+        {
+          ...accountRow({ email: 'legacy', alias: 'legacy' }),
+          key: 'legacy'
+        },
+        {
+          ...payload.accounts[0],
+          number: 2,
+          key: 'main',
+          alias: 'main',
+          policy_email: 'main@gmail.test'
+        },
+        {
+          ...payload.accounts[1],
+          number: 3,
+          key: 'spare',
+          alias: 'spare',
+          email: 'Spare@Gmail.Test',
+          policy_email: 'spare@gmail.test'
+        }
+      ]
+    };
+  }
+
+  function agyDefaultStore() {
+    const store = createLimitPolicySettingsStore();
+    const entry = { auto_switch: false, accounts: [], default_account: null };
+    store.set({
+      revision: 5,
+      runners: {
+        claude: entry,
+        codex: entry,
+        agy: {
+          ...entry,
+          accounts: ['main@gmail.test'],
+          default_account: 'spare@gmail.test'
+        }
+      }
+    });
+    return store;
+  }
+
+  test('orders and names agy defaults by policy email and skips unidentifiable rows', async () => {
     const mount = mountMeter();
-    const payload = /** @type {any} */ (
-      agyPayload({ save: true, switch: true, remove: true })
-    );
-    payload.accounts[0].key = 'main';
-    payload.accounts[1].key = 'spare';
-    const fetchMock = stubAgy(payload);
-    const meter = createUsageMeter(mount);
+    stubAgy(agyPolicyPayload());
+    const store = agyDefaultStore();
+    const meter = createUsageMeter(mount, {
+      limitPolicy: { store, transport: vi.fn() }
+    });
+
+    await openCard(mount, 'agy');
+
+    expect(
+      Array.from(document.querySelectorAll('.usage-meter__account'), (row) => [
+        row.querySelector('.usage-meter__account-label')?.textContent?.trim(),
+        row.querySelector('.usage-meter__default')?.textContent?.trim()
+      ])
+    ).toEqual([
+      ['Spare@Gmail.Test (spare)', '★'],
+      ['main@gmail.test (main)', '☆'],
+      ['legacy (legacy)', undefined]
+    ]);
+    expect(
+      document.querySelector('[data-limit-policy-line="agy"]')?.textContent
+    ).toContain('default Spare@Gmail.Test (spare)');
+    meter.destroy();
+  });
+
+  function isolatedSettings() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-meter-'));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return () =>
+      createServerStore({ filePath: () => path.join(dir, 'settings.json') });
+  }
+
+  test.each([
+    [null, 'spare@gmail.test'],
+    ['main@gmail.test', 'spare@gmail.test'],
+    ['spare@gmail.test', null]
+  ])(
+    'persists the agy star change from %s to %s without switching',
+    async (previous, next) => {
+      const mount = mountMeter();
+      const fetchMock = stubAgy(agyPolicyPayload());
+      const readSettings = isolatedSettings();
+      const settings = readSettings();
+      const initial = {
+        auto_switch: true,
+        accounts: ['main@gmail.test'],
+        default_account: previous
+      };
+      settings.set({ expected_revision: 0, runners: { agy: initial } });
+      const store = createLimitPolicySettingsStore();
+      store.set(settings.snapshot());
+      const transport = vi.fn(async (_type, patch) => settings.set(patch));
+      const meter = createUsageMeter(mount, {
+        limitPolicy: { store, transport }
+      });
+      await openCard(mount, 'agy');
+
+      star('spare@gmail.test').click();
+      await vi.waitFor(() =>
+        expect(star('spare@gmail.test').disabled).toBe(false)
+      );
+
+      expect(transport.mock.calls).toEqual([
+        [
+          'limit-policy-settings-set',
+          {
+            expected_revision: 1,
+            runners: { agy: { default_account: next } }
+          }
+        ]
+      ]);
+      expect(store.get()?.runners.agy).toMatchObject({
+        ...initial,
+        default_account: next
+      });
+      meter.destroy();
+      const reloaded = createLimitPolicySettingsStore();
+      reloaded.set(readSettings().snapshot());
+      const refreshed = createUsageMeter(mount, {
+        limitPolicy: { store: reloaded, transport }
+      });
+      await openCard(mount, 'agy');
+      expect(star('spare@gmail.test').getAttribute('aria-pressed')).toBe(
+        String(next !== null)
+      );
+      expect(star('main@gmail.test').getAttribute('aria-pressed')).toBe(
+        'false'
+      );
+      expect(
+        fetchMock.mock.calls.filter(([url]) => url === AGY.switch_endpoint)
+      ).toHaveLength(0);
+      refreshed.destroy();
+    }
+  );
+
+  test('restores the latest agy star without resending a conflicted change', async () => {
+    const mount = mountMeter();
+    const fetchMock = stubAgy(agyPolicyPayload());
+    const readSettings = isolatedSettings();
+    const settings = readSettings();
+    const store = createLimitPolicySettingsStore();
+    store.set(settings.snapshot());
+    const transport = vi.fn(async (_type, patch) => settings.set(patch));
+    const toast = vi.fn();
+    const meter = createUsageMeter(mount, {
+      limitPolicy: { store, transport, toast }
+    });
+    await openCard(mount, 'agy');
+    settings.set({
+      expected_revision: 0,
+      runners: { agy: { default_account: 'main@gmail.test' } }
+    });
+
+    star('spare@gmail.test').click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(store.get()?.revision).toBe(1);
+    expect(star('main@gmail.test').textContent?.trim()).toBe('★');
+    expect(star('spare@gmail.test').textContent?.trim()).toBe('☆');
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url === AGY.switch_endpoint)
+    ).toHaveLength(0);
+    meter.destroy();
+  });
+
+  test('posts the slot key with the original number when switching the reordered agy default', async () => {
+    const mount = mountMeter();
+    const fetchMock = stubAgy(agyPolicyPayload());
+    const meter = createUsageMeter(mount, {
+      limitPolicy: { store: agyDefaultStore(), transport: vi.fn() }
+    });
     await openCard(mount, 'agy');
 
     /** @type {HTMLButtonElement} */ (
@@ -5099,7 +5287,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
       '/api/agy-account/switch',
       expect.objectContaining({
         method: 'POST',
-        body: JSON.stringify({ number: 2, key: 'spare' })
+        body: JSON.stringify({ number: 3, key: 'spare' })
       })
     );
     meter.destroy();
@@ -5204,32 +5392,81 @@ describe('usage meter agy row (UI-qlxsw)', () => {
     }
   );
 
-  test('keeps 재로그인 on the active agy row', async () => {
+  function toggleAgyManage() {
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.usage-meter__manage')
+    ).click();
+  }
+
+  test('keeps agy login notices but offers relogin only during management on mobile', async () => {
+    vi.stubGlobal('innerWidth', 390);
     const mount = mountMeter();
-    stubAgy(agyPayload({ save: false, switch: false, remove: false }));
+    const payload = agyPayload({ save: true, switch: true, remove: true });
+    stubAgy({
+      ...payload,
+      accounts: [
+        {
+          ...payload.accounts[0],
+          key: 'main',
+          alias: 'main',
+          loginExpiresAt: new Date(Date.now() + 3600_000).toISOString()
+        },
+        {
+          ...payload.accounts[1],
+          key: 'spare',
+          alias: 'spare',
+          isolated: true,
+          status: 'token_expired'
+        },
+        {
+          ...accountRow({ number: 3, email: 'third@gmail.test' }),
+          key: 'third',
+          alias: 'third',
+          isolated: false
+        }
+      ]
+    });
     const meter = createUsageMeter(mount);
-
     await openCard(mount, 'agy');
+    function rowState() {
+      return Array.from(
+        document.querySelectorAll('.usage-meter__account'),
+        (row) => [
+          row.querySelectorAll('.usage-meter__relogin').length,
+          row.querySelector('.usage-meter__account-status')?.textContent?.trim()
+        ]
+      );
+    }
 
-    const buttons = document.querySelectorAll('.usage-meter__relogin');
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0].closest('.usage-meter__account')?.textContent).toContain(
-      'main@gmail.test'
-    );
+    const before = rowState();
+    toggleAgyManage();
+    const during = rowState();
+    toggleAgyManage();
+
+    const notices = [
+      expect.stringContaining('로그인 만료'),
+      '토큰 만료',
+      '재로그인 필요'
+    ];
+    expect(before).toEqual(notices.map((notice) => [0, notice]));
+    expect(during).toEqual(notices.map((notice) => [1, notice]));
+    expect(rowState()).toEqual(before);
     meter.destroy();
   });
 
-  test('identifies an active agy relogin in the start request', async () => {
+  test('allows managed active agy relogin even without remove or restore', async () => {
     const mount = mountMeter();
-    const payload = agyPayload({ save: true, switch: true, remove: true });
+    const payload = agyPayload({ save: false, switch: false, remove: false });
     const fetchMock = stubAgy(payload);
     const meter = createUsageMeter(mount);
     await openCard(mount, 'agy');
 
+    toggleAgyManage();
     /** @type {HTMLButtonElement} */ (
       document.querySelector('.usage-meter__relogin')
     ).click();
 
+    expect(document.querySelector('.usage-meter__remove')).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/account-login',
       expect.objectContaining({
@@ -5247,10 +5484,7 @@ describe('usage meter agy row (UI-qlxsw)', () => {
       const meter = createUsageMeter(mount);
       await openCard(mount, 'agy');
 
-      const manage = /** @type {HTMLButtonElement} */ (
-        document.querySelector('.usage-meter__manage')
-      );
-      manage.click();
+      toggleAgyManage();
 
       const rows = Array.from(
         document.querySelectorAll('.usage-meter__account')
