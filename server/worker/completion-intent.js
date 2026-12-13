@@ -3774,6 +3774,10 @@ export function createCompletionActionDriver(deps) {
           ? holdExitTail('base_verify_not_script_failed')
           : null
       );
+    if (verdict?.reason === 'repo_operation_cancelled') {
+      writeHold(root_bead_id, { ...hold, reason: verdict.reason });
+      return;
+    }
     if (wait.from_hold === true || !deps.verifyRepair) {
       writeHold(root_bead_id, hold);
       return;
@@ -3923,6 +3927,18 @@ export function createCompletionActionDriver(deps) {
         operation.effective_base_sha !== wait.base_sha)
     ) {
       endWaitInHold(root_bead_id, '기준 커밋 검증 결과 미확인');
+      return;
+    }
+    if (operation?.state === 'cancelled') {
+      await settleBaseVerify(
+        root_bead_id,
+        wait.head_sha,
+        {
+          state: 'failed',
+          reason: 'repo_operation_cancelled'
+        },
+        null
+      );
       return;
     }
     if (operation?.state === 'succeeded' || operation?.state === 'failed') {

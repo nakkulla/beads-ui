@@ -18,6 +18,7 @@ import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDepartureStore } from '../active-login-return-store.js';
+import * as bdModule from '../bd.js';
 import * as conversationSettings from '../conversation-settings.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -7888,7 +7889,8 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
           attempt_id: 'quickfix-land',
           bead_id: BEAD,
           target_base: 'main',
-          job_retry: true
+          job_retry: true,
+          automatic_retry: true
         });
         expect(env.notify.conversationResumed).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -8942,7 +8944,9 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       await env.scheduler.reconcileInteractiveSessions(WS);
       await flush();
 
-      expect(env.exits.retryCleanup).toHaveBeenCalledExactlyOnceWith(WS, BEAD);
+      expect(env.exits.retryCleanup).toHaveBeenCalledExactlyOnceWith(WS, BEAD, {
+        automatic_retry: true
+      });
     });
 
     test('holds an observed rerun when the observation cannot be read', async () => {
@@ -21600,6 +21604,21 @@ describe('scheduler agy pre-run gate (UI-h0hwo Phase 2)', () => {
    * @param {{ isolation?: string, unready?: boolean, email?: string|null, controllers?: boolean, config?: Record<string, any>, defaults?: Record<string, string> }} [options]
    */
   function repoAgySetup(options = {}) {
+    // Keep the credential-change guard, but give it no host conversations.
+    const runShell = bdModule.runShell;
+    const shell = vi
+      .spyOn(bdModule, 'runShell')
+      .mockImplementation((bin, args, opts) => {
+        if (
+          bin === path.join(os.homedir(), 'bin', 'session-hub') &&
+          (args[0] === 'windows' || args[0] === 'list')
+        ) {
+          return Promise.resolve(hubReply({ windows: [], sessions: [] }));
+        }
+        return runShell(bin, args, opts);
+      });
+    onTestFinished(() => shell.mockRestore());
+
     const models = {
       ...agyModels(),
       settle: async () => {},
@@ -57775,6 +57794,54 @@ describe('scheduler quick_fix deployment continuation', () => {
     };
   }
 
+  async function cancelledQuickfix() {
+    const env = deploymentWorkspace();
+    await env.settle();
+    const queue = env.worker.store.snapshot(WS);
+    const id = String(
+      queue.attempts[ATTEMPT].quickfix_landing?.deploy_wait?.operation_id
+    );
+    await env.worker.repoOperations.cancel(id, queue.revision);
+
+    const restored = env.openWorker();
+    await restored.repoOperations.reconcile(WS);
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+
+    await vi.waitFor(() => {
+      expect(restored.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+        status: 'failed',
+        quickfix_landing: {
+          reason: 'repo_operation_cancelled',
+          deploy_operation_id: id
+        }
+      });
+    });
+    return { env, restored, id };
+  }
+
+  test('stops a restored quick fix on deploy cancellation before jobs, cleanup and close', async () => {
+    const { env } = await cancelledQuickfix();
+
+    expect(env.runner.start).not.toHaveBeenCalled();
+    expect(env.worktree.removeCompleted).not.toHaveBeenCalled();
+    expect(env.bd.setStatus).not.toHaveBeenCalled();
+  });
+
+  test('queues a new deployment when a person resumes a cancelled quick fix', async () => {
+    const { restored, id } = await cancelledQuickfix();
+
+    const result = await restored.scheduler.resume(WS, ATTEMPT, {
+      job_retry_authorized: true
+    });
+
+    expect(result).toMatchObject({ ok: true, pending: true });
+    expect(
+      Object.values(restored.store.snapshot(WS).repo_operations)
+    ).toContainEqual(
+      expect.objectContaining({ retry_of: id, state: 'queued' })
+    );
+  });
+
   test('continues restored deploy success once through job, cleanup and close', async () => {
     const env = deploymentWorkspace();
     expect(await env.settle()).toEqual({ ok: true, pending: true });
@@ -58274,7 +58341,8 @@ describe('scheduler quick_fix deploy condition wait (dotfiles-rnyd9)', () => {
       attempt_id: 'quickfix-wait',
       bead_id: 'S1',
       target_base: 'main',
-      job_retry: true
+      job_retry: true,
+      automatic_retry: true
     });
   });
 
@@ -58916,7 +58984,8 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
         attempt_id: 'quickfix-land',
         bead_id: 'S1',
         target_base: 'main',
-        job_retry: true
+        job_retry: true,
+        automatic_retry: true
       });
       expect(env.store.snapshot(WS).repo_operations['dep-2']).toMatchObject({
         retry_of: 'dep-1',

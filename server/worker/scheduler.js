@@ -1078,7 +1078,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {any} store - Queue store (queue-store.js).
  * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
- * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
+ * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string, automatic_retry?: boolean }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
  * The Worker exits a failure conversation's `인계` runs (UI-18a5 §3.4): the
  * same cleanup retry, discard retry and `[머지]` merge-queue re-enqueue the
  * row's own buttons call, and a repo-operation row's one `[배포 실행]`
@@ -12033,7 +12033,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} [options]
+   * @param {{ job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} [options]
    * @returns {Promise<{ ok: true, pending?: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
@@ -12135,6 +12135,7 @@ export function createScheduler(deps) {
         bead_id,
         target_base,
         ...(options.job_retry === true ? { job_retry: true } : {}),
+        ...(options.automatic_retry ? { automatic_retry: true } : {}),
         ...(options.observe_current
           ? { observe_current: options.observe_current }
           : {}),
@@ -16433,7 +16434,8 @@ export function createScheduler(deps) {
                         )
                       : await deps.conversationExits?.retryCleanup(
                           workspace,
-                          bead_id
+                          bead_id,
+                          { automatic_retry: true }
                         );
               // A successor deploy run that failed is judged by the next
               // pass from its record — the same cause exhausts the wait,
@@ -29281,7 +29283,10 @@ export function createScheduler(deps) {
           prior.workflow_mode_prior ?? null,
           prior.target_base || 'main',
           repo.length > 0,
-          job_retry ? { job_retry: true } : {}
+          {
+            job_retry,
+            automatic_retry: self_repair_retry || auto_proceed_retry
+          }
         );
         return result.ok
           ? {

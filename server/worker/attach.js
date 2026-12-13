@@ -4240,6 +4240,13 @@ export function probeProviderAfterLogin(runner, account) {
   }
 }
 
+/** @param {string} workspace_root */
+export function workerRepoOperationCoordinator(workspace_root) {
+  return (
+    ATTACHMENTS.get(keyFor(workspace_root))?.repoOperationCoordinator ?? null
+  );
+}
+
 /**
  * @param {string} workspace_root
  * @param {import('./repo-operation-coordinator.js').DeploymentConfirmation} input

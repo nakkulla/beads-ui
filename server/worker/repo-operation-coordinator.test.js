@@ -26,6 +26,7 @@ import {
 } from './repo-ops-display.js';
 import { conditionWaitSchedule, scriptIdentity } from './resolution-ladder.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
+import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import * as recoveryPolicy from './work-recovery-policy.js';
 
 const TARGET = 'b'.repeat(40);
@@ -2203,6 +2204,44 @@ describe('RepoOperation coordinator', () => {
       operation_id: expect.not.stringMatching(initial.operation_id)
     });
     expect(runner.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('observes cancellation during a descendant deployment evidence check', async () => {
+    const { store, coordinator } = coordinatorFor({
+      gitRun: async () => {
+        await coordinator.cancel('waiting', store.snapshot(root).revision);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+    });
+    for (const operation_id of ['waiting', 'later']) {
+      store.ensureRepoOperation(root, {
+        operation_id,
+        repo_id: root,
+        kind: 'deploy',
+        subjects: [{ bead_id: 'UI-1', merged_sha: HEAD }],
+        effective_base_sha: BASE,
+        target_base: 'main',
+        script_mode: '100755',
+        script_blob_sha: '5'.repeat(40)
+      });
+    }
+    store.settleRepoOperation(root, {
+      operation_id: 'later',
+      attempt_id: store.snapshot(root).repo_operations.later.attempt_id,
+      exit_code: 0,
+      signal: null,
+      target_sha: TARGET
+    });
+
+    const evidence = await coordinator.deploymentEvidence('waiting', {
+      target_base: 'main',
+      merged_sha: HEAD
+    });
+
+    expect(evidence).toMatchObject({
+      state: 'failed',
+      code: 'repo_operation_cancelled'
+    });
   });
 
   test('lets a successful descendant cover an earlier failed deploy', async () => {
@@ -7633,7 +7672,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
    */
   function retryHarness(options = {}) {
     const deploy = { head: /** @type {string|null} */ (null) };
-    /** @type {{ current: { exit_code: number, signal: null, raw_exit_code?: number, finished_at?: number }|null }} */
+    /** @type {{ current: { exit_code: number, signal: null, started_at?: number, raw_exit_code?: number, finished_at?: number }|null }} */
     const marker = { current: null };
     const start = vi.fn(() => ({
       ok: true,
@@ -7647,11 +7686,11 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     const repo = options.repo ?? root;
     /** @type {Map<string, object>} */
     const launches = new Map();
+    const cleanup = vi.fn(async () => {});
     const materialize = vi.fn(async () => ({
       ok: true,
       path: path.join(root, 'script')
     }));
-    const cleanup = vi.fn(async () => {});
     const coordinator = createRepoOperationCoordinator({
       workspace: root,
       repo,
@@ -7831,6 +7870,266 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     );
     return String(failed.operation_id);
   }
+
+  test.each([
+    ['deploy', 'queued'],
+    ['verify', 'queued'],
+    ['deploy', 'retry_pending'],
+    ['verify', 'retry_pending']
+  ])(
+    'cancels %s in %s and ends its wait after restart without launching it',
+    async (kind, state) => {
+      const { coordinator, store, marker, start, cleanup } = retryHarness();
+      const verify = kind === 'verify';
+      if (verify && state === 'queued') {
+        await coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      }
+      const request = verify
+        ? await coordinator.ensureVerify(verifyCandidate())
+        : await coordinator.ensureDeploy({
+            ...DEPLOY_SUBJECT,
+            enqueue_only: state === 'queued'
+          });
+      const operation_id = String(request.operation_id);
+      if (state === 'retry_pending') {
+        marker.current = { exit_code: 1, signal: null };
+        await coordinator.reconcile(root);
+        marker.current = null;
+      }
+      const queue = store.snapshot(root);
+      expect(queue.repo_operations[operation_id].state).toBe(state);
+      start.mockClear();
+
+      const result = await coordinator.cancel(operation_id, queue.revision);
+      const restored = retryHarness();
+      const receipt = verify
+        ? await restored.coordinator.waitForTerminal(operation_id, {
+            head_sha: HEAD
+          })
+        : await restored.coordinator.waitForDeployTerminal(operation_id, {
+            target_base: 'main',
+            merged_sha: HEAD,
+            timeout_ms: 1
+          });
+      const duplicate = verify
+        ? await restored.coordinator.ensureVerify(verifyCandidate())
+        : await restored.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      await restored.coordinator.reconcile(root);
+
+      expect(result.ok).toBe(true);
+      expect(receipt).toMatchObject({
+        operation_id,
+        state: 'failed',
+        [verify ? 'reason' : 'code']: 'repo_operation_cancelled'
+      });
+      expect(duplicate.operation_id).toBe(operation_id);
+      expect(restored.coordinator.observe(operation_id)).toMatchObject({
+        state: 'cancelled',
+        retry: queue.repo_operations[operation_id].retry,
+        failure: null
+      });
+      expect(cleanup).toHaveBeenCalledTimes(verify ? 1 : 0);
+      expect(start).not.toHaveBeenCalled();
+      expect(restored.start).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['deploy', 'cleanup verify', 'merge verify'])(
+    'restarts a cancelled %s only on fresh human authority',
+    async (kind) => {
+      const { coordinator, store, marker, start } = retryHarness({
+        now: () => 20
+      });
+      /** @param {object} options */
+      const request = (options) =>
+        kind === 'deploy'
+          ? coordinator.ensureDeploy({ ...DEPLOY_SUBJECT, ...options })
+          : coordinator.ensureVerify(
+              kind === 'cleanup verify'
+                ? cleanupVerifyCandidate(options)
+                : verifyCandidate(options)
+            );
+      const id = String((await request({})).operation_id);
+      marker.current = { exit_code: 1, signal: null };
+      await coordinator.reconcile(root);
+      marker.current = null;
+      const cancelled = await coordinator.cancel(
+        id,
+        store.snapshot(root).revision
+      );
+      expect(cancelled.ok).toBe(true);
+      start.mockClear();
+
+      const automatic = await request(
+        kind === 'merge verify'
+          ? { retry_requested_at: 20 }
+          : { retry_authorized: true, automatic_retry: true }
+      );
+      const fresh = await request(
+        kind === 'merge verify'
+          ? { retry_requested_at: 21 }
+          : { retry_authorized: true }
+      );
+      const replay = await request({});
+
+      expect(automatic.operation_id).toBe(id);
+      expect(fresh.operation_id).not.toBe(id);
+      expect(replay.operation_id).toBe(fresh.operation_id);
+      expect(coordinator.observe(id)).toMatchObject({
+        state: 'cancelled',
+        retry: cancelled.queue.repo_operations[id].retry
+      });
+      expect(coordinator.observe(String(fresh.operation_id))).toMatchObject({
+        state: 'running',
+        retry_of: id,
+        retry: null
+      });
+      expect(start).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('rejects cancellation after deploy launch begins even if the runner never returns its identity', async () => {
+    const { coordinator, start } = retryHarness();
+    start.mockImplementationOnce(() => {
+      throw new Error('runner response lost');
+    });
+    await expect(coordinator.ensureDeploy(DEPLOY_SUBJECT)).rejects.toThrow(
+      'repo_operation_spawn_failed'
+    );
+    const restored = retryHarness();
+    const queue = restored.store.snapshot(root);
+    const id = Object.keys(queue.repo_operations).find(
+      (key) => key !== 'previous-deploy'
+    );
+
+    const result = await restored.coordinator.cancel(
+      String(id),
+      queue.revision
+    );
+
+    expect(result.ok).toBe(false);
+    expect(restored.store.snapshot(root)).toEqual(queue);
+  });
+
+  test.each([true, false])(
+    'serializes launch and cancellation while allowing the next operation (cancel first %s)',
+    async (cancel_first) => {
+      const { coordinator, store, start } = retryHarness();
+      const request = await coordinator.ensureDeploy({
+        ...DEPLOY_SUBJECT,
+        enqueue_only: true
+      });
+      const id = String(request.operation_id);
+      const other = await coordinator.ensureDeploy({
+        ...DEPLOY_SUBJECT,
+        target_sha: ADVANCED_HEAD,
+        enqueue_only: true
+      });
+      const revision = store.snapshot(root).revision;
+      const cancel = () => coordinator.cancel(id, revision);
+      const launch = () => coordinator.reconcile(root);
+
+      const result = cancel_first
+        ? (await Promise.all([cancel(), launch()]))[0]
+        : (await Promise.all([launch(), cancel()]))[1];
+
+      expect(result.ok).toBe(cancel_first);
+      expect(result.conflict).toBe(!cancel_first);
+      expect(start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          operation_id: cancel_first ? other.operation_id : id
+        })
+      );
+    }
+  );
+
+  test('leaves an unrelated directory intact when cancelling a stored verification', async () => {
+    const { coordinator, store } = coordinatorFor();
+    const unrelated = fs.mkdtempSync(path.join(root, 'unrelated-'));
+    const queue = store.ensureRepoOperation(root, {
+      operation_id: 'verify-temp',
+      repo_id: root,
+      kind: 'verify',
+      subjects: [{ bead_id: 'UI-1', merged_sha: HEAD }],
+      effective_base_sha: BASE,
+      target_base: 'main',
+      target_sha: HEAD,
+      script_mode: '100755',
+      script_blob_sha: TREE,
+      verify_wait_timeout_ms: 5000,
+      deploy_worktree: unrelated
+    }).queue;
+
+    const result = await coordinator.cancel('verify-temp', queue.revision);
+
+    expect(result.ok).toBe(true);
+    expect(fs.existsSync(unrelated)).toBe(true);
+  });
+
+  test.each([
+    { exit: 1, launch_at: 10, allowed: true },
+    { exit: 1, launch_at: 21, allowed: false },
+    { exit: 124, launch_at: 10, allowed: false }
+  ])(
+    'checks retry markers against the completed first invocation %j',
+    async ({ exit, launch_at, allowed }) => {
+      const { coordinator, store, marker, launches } = retryHarness({
+        now: () => 20
+      });
+      const request = await coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      const id = String(request.operation_id);
+      marker.current = {
+        exit_code: exit,
+        signal: null,
+        started_at: 10,
+        finished_at: 19
+      };
+      await coordinator.reconcile(root);
+      const queue = store.snapshot(root);
+      expect(queue.repo_operations[id].state).toBe('retry_pending');
+      launches.set(id, {
+        pid: 1,
+        pgid: 1,
+        started_at: launch_at,
+        target_sha: TARGET,
+        log_path: queue.repo_operations[id].log_path
+      });
+
+      const result = await coordinator.cancel(id, queue.revision);
+
+      expect(result.ok).toBe(allowed);
+      expect(result.queue.revision).toBe(queue.revision + Number(allowed));
+    }
+  );
+
+  test('rejects a damaged launch handshake without changing the queue', async () => {
+    const { coordinator, store } = retryHarness();
+    const request = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      enqueue_only: true
+    });
+    const id = String(request.operation_id);
+    const queue = store.snapshot(root);
+    const file = repoOperationLaunchMarkerPath(
+      root,
+      id,
+      queue.repo_operations[id].attempt_id
+    );
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}');
+    const restored = createRepoOperationCoordinator({
+      workspace: root,
+      repo: root,
+      store,
+      locks: createLockManager(),
+      gitRun: retryGit
+    });
+
+    const result = await restored.cancel(id, queue.revision);
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(root)).toEqual(queue);
+  });
 
   test('keeps automatic, manual and verify ids byte-identical without retry_of', async () => {
     const harness = retryHarness({ repo: '/' });
@@ -8357,6 +8656,22 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       'deployment_unconfirmed'
     );
     expect(harness.start).not.toHaveBeenCalled();
+  });
+
+  test('refuses queue cancellation while deployment evidence needs confirmation', async () => {
+    const harness = retryHarness({ progress: true });
+    harness.deploy.head = TARGET;
+    const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const queue = harness.store.snapshot(root);
+
+    const result = await harness.coordinator.cancel(id, queue.revision);
+
+    expect(result.ok).toBe(false);
+    expect(harness.coordinator.observe(id)).toMatchObject({
+      state: 'queued',
+      execution_hold: 'deployment_unconfirmed'
+    });
   });
 
   test('checks the deployment lock without waiting even when alignment prevented a launch', async () => {

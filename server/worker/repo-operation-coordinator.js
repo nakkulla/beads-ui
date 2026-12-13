@@ -101,7 +101,7 @@ export function failureFingerprint(input) {
 }
 
 /**
- * Whether a failed verify record settled before a person's `[머지]` authority
+ * Whether a failed or cancelled verify settled before a person's `[머지]` authority
  * was granted (UI-6i6ws). Only such a failure is one the person could have
  * seen, so only it is re-run; the failure of that very re-run settles after
  * the grant and is adopted. A record with no settle time is never re-run.
@@ -611,6 +611,7 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (
         operation.state === 'running' ||
+        operation.deploy_launch_requested_at !== undefined ||
         (operation.state === 'queued' &&
           runner.readLaunchMarker(
             deps.workspace,
@@ -2315,16 +2316,17 @@ export function createRepoOperationCoordinator(deps) {
     if (!foreign) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
-      if (operations[operation_id]?.state === 'failed') {
+      const original = operations[operation_id];
+      if (original?.state === 'failed' || original?.state === 'cancelled') {
         const tip_id = retryTipOf(operations, operation_id);
+        const tip = operations[tip_id];
         if (
-          operations[tip_id].state === 'failed' &&
+          (tip.state === 'failed' ||
+            (tip.state === 'cancelled' &&
+              candidate.automatic_retry !== true)) &&
           ((candidate.retry_chain === true &&
             candidate.retry_authorized === true) ||
-            failedBeforeRequest(
-              operations[tip_id],
-              candidate.retry_requested_at
-            ))
+            failedBeforeRequest(tip, candidate.retry_requested_at))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({
@@ -2539,7 +2541,7 @@ export function createRepoOperationCoordinator(deps) {
     if (waiting) {
       if (
         operationBlocked(deps.store.snapshot(workspace), operation_id) ||
-        !deps.store.claimWaitingVerify(workspace, {
+        !deps.store.claimRepoOperationLaunch(workspace, {
           operation_id,
           attempt_id: operation.attempt_id
         }).ok
@@ -2942,6 +2944,19 @@ export function createRepoOperationCoordinator(deps) {
         operation_id
       };
     }
+    if (
+      !plan.retry &&
+      !deps.store.claimRepoOperationLaunch(workspace, {
+        operation_id,
+        attempt_id: operation.attempt_id
+      }).ok
+    ) {
+      return {
+        ok: false,
+        code: 'repo_operation_launch_claim_failed',
+        operation_id
+      };
+    }
     return spawnRecorded(workspace, operation_id, operation, {
       script_path: path.join(aligned.path, plan.declaration.script),
       cwd: aligned.path,
@@ -3123,7 +3138,8 @@ export function createRepoOperationCoordinator(deps) {
           )
         : null;
     if (
-      (existing && existing.state === 'failed' && !manual) ||
+      (!manual &&
+        (existing?.state === 'failed' || existing?.state === 'cancelled')) ||
       old_rule_failure
     ) {
       // A failed automatic identity is never reopened (UI-btsr §3.2): its
@@ -3145,9 +3161,15 @@ export function createRepoOperationCoordinator(deps) {
       );
       const recheck_due =
         schedule !== null && conditionWaitState(schedule, now()) === 'due';
+      const tip = operations[tip_id];
+      // Repair and auto-proceed share the normal cleanup retry path. Neither
+      // can grant a new run after a person cancelled the previous one.
       if (
-        operations[tip_id].state === 'failed' &&
-        (subject.retry_authorized === true || recheck_due)
+        (tip.state === 'failed' &&
+          (subject.retry_authorized === true || recheck_due)) ||
+        (tip.state === 'cancelled' &&
+          subject.retry_authorized === true &&
+          subject.automatic_retry !== true)
       ) {
         retry_of = tip_id;
         operation_id = operationId({ ...identity, retry_of: tip_id });
@@ -3223,6 +3245,7 @@ export function createRepoOperationCoordinator(deps) {
     if (
       operations[operation_id].execution_hold ||
       subject.enqueue_only === true ||
+      operations[operation_id].deploy_launch_requested_at !== undefined ||
       operationBlocked(prerecord.queue, operation_id) ||
       runner.readLaunchMarker(
         workspace,
@@ -4224,6 +4247,119 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  function canCancel(operation_id, operation) {
+    if (
+      operation.repo_id !== deps.repo ||
+      (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
+      operation.execution_hold ||
+      operation.process_identity ||
+      operation.finished_at !== null ||
+      operation.superseded_by ||
+      operation.recovery?.outcome_uncertain
+    ) {
+      return false;
+    }
+    if (operation.state === 'queued') {
+      if (
+        operation.retry ||
+        operation.started_at !== null ||
+        operation.deploy_launch_requested_at !== undefined ||
+        (operation.kind === 'verify' &&
+          operation.verify_wait_timeout_ms === undefined)
+      ) {
+        return false;
+      }
+    } else if (
+      operation.state !== 'retry_pending' ||
+      operation.retry?.outcome !== 'pending' ||
+      !operation.retry.first_failure ||
+      operation.retry.first_failure.interrupted ||
+      operation.retry.first_failure.code === 'timeout' ||
+      (operation.exit_code === null && operation.signal === null) ||
+      operation.retry.absorbed ||
+      operation.retry.consumed_key !== null ||
+      operation.retry.first_failed_at === null
+    ) {
+      return false;
+    }
+    const { workspace } = deps;
+    let launch;
+    let marker;
+    try {
+      launch = runner.readLaunchMarker(
+        workspace,
+        operation_id,
+        operation.attempt_id,
+        true
+      );
+      marker = runner.readMarker(
+        workspace,
+        operation_id,
+        operation.attempt_id,
+        true
+      );
+    } catch {
+      return false;
+    }
+    if (!launch && !marker) {
+      return true;
+    }
+    // An automatic retry reuses both marker paths. Only a matching, completed
+    // first invocation can still have its handshake while waiting for retry.
+    return (
+      operation.state === 'retry_pending' &&
+      !!launch &&
+      !!marker &&
+      launch.started_at === marker.started_at &&
+      launch.target_sha === operation.target_sha &&
+      launch.log_path === operation.log_path &&
+      marker.finished_at >= marker.started_at &&
+      marker.finished_at <= (operation.retry?.first_failed_at ?? 0) &&
+      marker.exit_code === operation.exit_code &&
+      marker.signal === operation.signal
+    );
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {number} expected_revision
+   */
+  async function cancel(operation_id, expected_revision) {
+    const release = await deps.locks.repoOperationLock(deps.repo);
+    try {
+      const result = deps.store.cancelRepoOperation(deps.workspace, {
+        operation_id,
+        expected_revision,
+        repo_id: deps.repo,
+        canCancel: (operation) => canCancel(operation_id, operation)
+      });
+      const operation = result.queue.repo_operations[operation_id];
+      if (result.ok && operation.kind === 'verify') {
+        try {
+          transition.reclaim(deps.workspace, operation_id);
+          await verify_checkout.cleanup({
+            repo: deps.repo,
+            path: operation.deploy_worktree,
+            cancelled: true
+          });
+        } catch (error) {
+          log(
+            'cancelled verify cleanup failed for %s: %o',
+            operation_id,
+            error
+          );
+        }
+      }
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * The record a result read stands for: the end of the retry chain the given
    * id starts (UI-btsr §3.3), so a wait handed a failure a person's retry
    * already replaced reads the run in flight. Identity for every record
@@ -4270,12 +4406,14 @@ export function createRepoOperationCoordinator(deps) {
       script_blob_sha: operation.script_blob_sha,
       ok: operation.state === 'succeeded',
       reason:
-        operation.state === 'failed'
-          ? operation.failure?.code || 'verify_failed'
-          : operation.state,
+        operation.state === 'cancelled'
+          ? 'repo_operation_cancelled'
+          : operation.state === 'failed'
+            ? operation.failure?.code || 'verify_failed'
+            : operation.state,
       at:
         operation.finished_at || operation.started_at || operation.requested_at,
-      state: operation.state,
+      state: operation.state === 'cancelled' ? 'failed' : operation.state,
       ...(typeof operation.log_path === 'string'
         ? { log_path: operation.log_path }
         : {})
@@ -4336,7 +4474,11 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         return null;
       }
-      if (operation.state === 'succeeded' || operation.state === 'failed') {
+      if (
+        operation.state === 'succeeded' ||
+        operation.state === 'failed' ||
+        operation.state === 'cancelled'
+      ) {
         return receipt;
       }
       if (
@@ -4645,6 +4787,14 @@ export function createRepoOperationCoordinator(deps) {
     if (!operation || (subject.bead_id !== undefined && !request)) {
       return { state: 'failed', code: 'repo_operation_missing' };
     }
+    const cancelled = {
+      state: 'failed',
+      operation_id,
+      code: 'repo_operation_cancelled'
+    };
+    if (operation.state === 'cancelled') {
+      return cancelled;
+    }
     if (subject.bead_id !== undefined) {
       for (const record of new Set([request, operation])) {
         if (
@@ -4730,6 +4880,9 @@ export function createRepoOperationCoordinator(deps) {
         { cwd: deps.repo }
       );
       if (covered.code === 0) {
+        if (observe(operation_id)?.state === 'cancelled') {
+          return cancelled;
+        }
         return {
           state: 'succeeded',
           operation_id: candidate_id,
@@ -5119,6 +5272,19 @@ export function createRepoOperationCoordinator(deps) {
         }
         continue;
       }
+      if (operation.deploy_launch_requested_at !== undefined) {
+        if (
+          now() - operation.deploy_launch_requested_at >=
+          RECONCILE_GRACE_MS
+        ) {
+          await settleFailure(workspace, operation, operation_id, {
+            code: 'interrupted',
+            detail: 'deploy_launch_missing',
+            interrupted: true
+          });
+        }
+        continue;
+      }
       if (operation.kind === 'verify') {
         if (operation.verify_wait_timeout_ms !== undefined) {
           if (!operationBlocked(deps.store.snapshot(workspace), operation_id)) {
@@ -5369,6 +5535,8 @@ export function createRepoOperationCoordinator(deps) {
     ensureDeploy,
     runManualDeploy,
     ensureVerify,
+    canCancel,
+    cancel,
     observe,
     verifyReceipt,
     waitForTerminal,
@@ -5561,10 +5729,21 @@ function createVerifyCheckout(deps) {
      * `worktree prune`), so the call needs no repo of its own and can never
      * reach a path outside `bdui-verify/` (UI-k467 §3.5).
      *
-     * @param {{ repo: string, path: string|null }} input
+     * @param {{ repo: string, path: string|null, cancelled?: boolean }} input
      */
     async cleanup(input) {
       if (!input.path) {
+        return;
+      }
+      // A cancellation only has a persisted path. Require a local candidate
+      // and let Git refuse one this repository no longer owns.
+      if (
+        input.cancelled &&
+        (path.dirname(input.path) !== path.resolve(os.tmpdir()) ||
+          !/^bdui-verify-(candidate|final)-[A-Za-z0-9]{6}$/.test(
+            path.basename(input.path)
+          ))
+      ) {
         return;
       }
       const common = foreignCandidateCommonDir(input.path);
@@ -5580,9 +5759,15 @@ function createVerifyCheckout(deps) {
         });
         return;
       }
-      await deps.gitRun(['worktree', 'remove', '--force', input.path], {
-        cwd: input.repo
-      });
+      const removed = await deps.gitRun(
+        ['worktree', 'remove', '--force', input.path],
+        {
+          cwd: input.repo
+        }
+      );
+      if (input.cancelled && removed.code !== 0) {
+        throw new Error('verify_checkout_remove_failed');
+      }
       deps.fs.rmSync(input.path, { recursive: true, force: true });
     }
   };

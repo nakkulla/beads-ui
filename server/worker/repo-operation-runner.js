@@ -144,8 +144,14 @@ export function createRepoOperationRunner(deps = {}) {
    * @param {string} workspace
    * @param {string} operation_id
    * @param {string} attempt_id
+   * @param {boolean} [strict] - Only absence proves no marker for cancellation.
    */
-  function readLaunchMarker(workspace, operation_id, attempt_id) {
+  function readLaunchMarker(
+    workspace,
+    operation_id,
+    attempt_id,
+    strict = false
+  ) {
     try {
       const marker = JSON.parse(
         fs.readFileSync(
@@ -159,8 +165,9 @@ export function createRepoOperationRunner(deps = {}) {
         !Number.isInteger(marker.pid) ||
         !Number.isInteger(marker.pgid) ||
         typeof marker.started_at !== 'number'
-      )
-        return null;
+      ) {
+        throw new Error('invalid_launch_marker');
+      }
       const script = marker.script_identity;
       return {
         script_identity:
@@ -188,7 +195,13 @@ export function createRepoOperationRunner(deps = {}) {
             ? marker.target_sha
             : null
       };
-    } catch {
+    } catch (error) {
+      if (
+        strict &&
+        /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT'
+      ) {
+        throw error;
+      }
       return null;
     }
   }
@@ -197,8 +210,9 @@ export function createRepoOperationRunner(deps = {}) {
    * @param {string} workspace
    * @param {string} operation_id
    * @param {string} attempt_id
+   * @param {boolean} [strict] - Only absence proves no marker for cancellation.
    */
-  function readMarker(workspace, operation_id, attempt_id) {
+  function readMarker(workspace, operation_id, attempt_id, strict = false) {
     try {
       const marker = JSON.parse(
         fs.readFileSync(markerPath(workspace, operation_id, attempt_id), 'utf8')
@@ -208,8 +222,9 @@ export function createRepoOperationRunner(deps = {}) {
         typeof marker !== 'object' ||
         typeof marker.started_at !== 'number' ||
         typeof marker.finished_at !== 'number'
-      )
-        return null;
+      ) {
+        throw new Error('invalid_exit_marker');
+      }
       return {
         exit_code: Number.isInteger(marker.exit_code) ? marker.exit_code : null,
         raw_exit_code: Number.isInteger(marker.raw_exit_code)
@@ -223,7 +238,13 @@ export function createRepoOperationRunner(deps = {}) {
         started_at: marker.started_at,
         finished_at: marker.finished_at
       };
-    } catch {
+    } catch (error) {
+      if (
+        strict &&
+        /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT'
+      ) {
+        throw error;
+      }
       return null;
     }
   }

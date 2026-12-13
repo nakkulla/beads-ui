@@ -76,7 +76,7 @@ describe('RepoOperation store', () => {
       timeout_ms: 4321
     }).queue.repo_operations.v;
 
-    store.claimWaitingVerify(workspace, {
+    store.claimRepoOperationLaunch(workspace, {
       operation_id: 'v',
       attempt_id: record.attempt_id
     });
@@ -92,6 +92,39 @@ describe('RepoOperation store', () => {
       timeout_ms: 4321
     });
     expect(restored).not.toHaveProperty('verify_wait_timeout_ms');
+  });
+
+  it('keeps cancellation terminal across restart, stale settlement and duplicate submission', () => {
+    const workspace = mkdtempSync(path.join(os.tmpdir(), 'cancel-store-'));
+    const filePathFor = () => path.join(workspace, 'queue.json');
+    const store = createQueueStore({ filePathFor });
+    const { queue } = prerecord(store, workspace, 'deploy-a');
+    const { attempt_id } = queue.repo_operations['deploy-a'];
+
+    const result = store.cancelRepoOperation(workspace, {
+      operation_id: 'deploy-a',
+      repo_id: 'repo-a',
+      expected_revision: queue.revision,
+      canCancel: () => true
+    });
+    const restored = createQueueStore({ filePathFor });
+    restored.settleRepoOperation(workspace, {
+      operation_id: 'deploy-a',
+      attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+    prerecord(restored, workspace, 'deploy-a');
+
+    expect(result.ok).toBe(true);
+    expect(
+      restored.snapshot(workspace).repo_operations['deploy-a']
+    ).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'user_request',
+      finished_at: expect.any(Number),
+      exit_code: null
+    });
   });
 
   it('adopts exact input, coalesces only queued subjects, and persists it', () => {

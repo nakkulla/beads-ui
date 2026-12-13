@@ -51,6 +51,7 @@ import {
   workerQueuePlaceHandler,
   workerQueueRecommendHandler,
   workerQueueRemoveHandler,
+  workerRepoOperationCancelHandler,
   workerResolveOpeningHandler
 } from './routes/worker-queue.js';
 import { workerIncidentsHandler } from './worker/incidents.js';
@@ -239,6 +240,10 @@ export function createApp(config) {
   app.post('/api/worker/queue/place', workerQueuePlaceHandler);
   app.post('/api/worker/queue/place-bundle', workerQueuePlaceBundleHandler);
   app.post('/api/worker/queue/remove', workerQueueRemoveHandler);
+  app.post(
+    '/api/worker/repo-operations/cancel',
+    workerRepoOperationCancelHandler
+  );
   registerHumanWaitRoutes(app);
   app.post('/api/worker/external-wait', externalWaitRegisterHandler);
   app.post('/api/worker/external-wait/:id/hold', externalWaitHoldHandler);

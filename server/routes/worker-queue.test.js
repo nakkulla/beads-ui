@@ -22,6 +22,7 @@ import {
 import { placePayload } from '../../app/utils/placement/apply.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { __setPlacementServiceForTest } from '../placement/service.js';
+import { createRepoOperationCoordinator } from '../worker/repo-operation-coordinator.js';
 import { createKeyedFrameNormalizer } from '../ws/keyed-frames-fixture.js';
 
 const external_wait_metadata = vi.hoisted(() => ({
@@ -101,6 +102,13 @@ beforeEach(async () => {
     stderr: ''
   }));
   __resetWorkerQueueForTest();
+  __setWorkerAccountCatalogForTest({
+    listClaude: async () => ({ ok: true, accounts: [] })
+  });
+  __setWorkspaceAccountsReaderForTest(async () => null);
+  // The subscribe-time account refresh can otherwise race the HTTP mutation
+  // and publish a separate snapshot in the middle of the assertion.
+  await __refreshWorkerAccountCatalogForTest();
   __setUnattachedAdmissionCheckForTest(async () => ({ ok: true }));
   verifyAuthoringPlacement.mockReset().mockResolvedValue(false);
 
@@ -771,11 +779,6 @@ test('reports not_found for an absent bead', async () => {
  * @returns {Promise<any>}
  */
 async function subscribePlacementSocket() {
-  __setWorkspaceAccountsReaderForTest(async () => ({ ok: true, value: null }));
-  __setWorkerAccountCatalogForTest({
-    listClaude: async () => ({ ok: true, accounts: [] }),
-    listCodex: async () => ({ ok: true, accounts: [] })
-  });
   // Prime workspace defaults before the first snapshot. The catalog refresh
   // is started by subscription and can be joined before measuring HTTP pushes.
   await __refreshWorkspaceAccountDefaultsForTest(workspace);
@@ -944,7 +947,7 @@ test('identifies the unplaced members after a partial plan bundle placement', as
   expect(bundle.filter((id) => !active.includes(id))).toEqual(['UI-remaining']);
 });
 
-test('keeps the six existing GET keys unchanged alongside attempts', async () => {
+test('keeps the existing GET keys alongside pending repository operations', async () => {
   seedQueueFile({
     revision: 9,
     serial_lane_count: 1,
@@ -960,6 +963,7 @@ test('keeps the six existing GET keys unchanged alongside attempts', async () =>
     'lanes',
     'ok',
     'pr_wait',
+    'repo_operations',
     'revision',
     'running',
     'serial_lane_count'
@@ -968,10 +972,223 @@ test('keeps the six existing GET keys unchanged alongside attempts', async () =>
     ok: true,
     revision: 9,
     serial_lane_count: 1,
+    repo_operations: [],
     running: [],
     pr_wait: []
   });
 });
+
+function attachOperations() {
+  const { queueStore: store, locks } = getWorkerRuntime();
+  const coordinator = createRepoOperationCoordinator({
+    workspace,
+    repo: workspace,
+    store,
+    locks,
+    gitRun: async () => {
+      throw new Error('unexpected git');
+    }
+  });
+  __registerWorkerAttachmentForTest(
+    workspace,
+    /** @type {never} */ ({
+      repo: workspace,
+      repoOperationCoordinator: coordinator,
+      scheduler: { observeQuickfixDeployWaits: () => {} }
+    })
+  );
+  return store;
+}
+
+/** @param {string} operation_id
+ * @param {'verify'|'deploy'|'job'} kind
+ * @param {string} [repo_id]
+ */
+function queueOperation(operation_id, kind, repo_id = workspace) {
+  const sha = 'c'.repeat(40);
+  return getWorkerRuntime().queueStore.ensureRepoOperation(workspace, {
+    repo_id,
+    kind,
+    operation_id,
+    subjects: [
+      { bead_id: 'UI-a', merged_sha: sha },
+      { bead_id: 'UI-b', merged_sha: sha }
+    ],
+    target_base: 'main',
+    effective_base_sha: sha,
+    script_blob_sha: sha,
+    script_mode: '100755',
+    ...(kind === 'verify' ? { verify_wait_timeout_ms: 1000 } : {})
+  }).queue;
+}
+
+test('projects only local waiting operations and affected Beads from the same revision', async () => {
+  attachOperations();
+  queueOperation('foreign', 'verify', tmp_state);
+  queueOperation('job', 'job');
+  queueOperation('deploy', 'deploy');
+  const queue = queueOperation('verify', 'verify');
+
+  const { body } = await getQueue(
+    new URLSearchParams({ root_dir: workspace }).toString()
+  );
+
+  expect(body.revision).toBe(queue.revision);
+  expect(body.repo_operations).toEqual([
+    {
+      operation_id: 'deploy',
+      kind: 'deploy',
+      state: 'queued',
+      bead_ids: ['UI-a', 'UI-b']
+    },
+    {
+      operation_id: 'verify',
+      kind: 'verify',
+      state: 'queued',
+      bead_ids: ['UI-a', 'UI-b']
+    }
+  ]);
+});
+
+test('includes Beads following a shared deployment retry from its predecessor', async () => {
+  const store = attachOperations();
+  const prior = queueOperation('original', 'deploy').repo_operations.original;
+  store.settleRepoOperation(workspace, {
+    operation_id: 'original',
+    attempt_id: prior.attempt_id,
+    exit_code: 1,
+    signal: null
+  });
+  store.ensureRepoOperation(workspace, {
+    operation_id: 'successor',
+    retry_of: 'original',
+    repo_id: workspace,
+    kind: 'deploy',
+    subjects: [prior.subjects[0]],
+    effective_base_sha: prior.effective_base_sha,
+    target_base: prior.target_base,
+    script_mode: prior.script_mode,
+    script_blob_sha: prior.script_blob_sha
+  });
+
+  const { body } = await getQueue(
+    new URLSearchParams({ root_dir: workspace }).toString()
+  );
+
+  expect(body.repo_operations).toMatchObject([
+    { operation_id: 'successor', bead_ids: ['UI-a', 'UI-b'] }
+  ]);
+});
+
+/** @param {Record<string, unknown>} body */
+async function cancelOperation(body) {
+  const response = await fetch(
+    `${base_url}/api/worker/repo-operations/cancel`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ root_dir: workspace, ...body })
+    }
+  );
+  return {
+    status: response.status,
+    body: await response.json().catch(() => null),
+    cache_control: response.headers.get('cache-control'),
+    cors: response.headers.get('access-control-allow-origin')
+  };
+}
+
+test('cancels exactly one operation at the current revision and refuses both forms of replay', async () => {
+  const store = attachOperations();
+  const { revision } = queueOperation('deploy', 'deploy');
+  const request = { operation_id: 'deploy', expected_revision: revision };
+
+  const applied = await cancelOperation(request);
+  const stale = await cancelOperation(request);
+  const duplicate = await cancelOperation({
+    ...request,
+    expected_revision: revision + 1
+  });
+
+  expect(applied).toEqual({
+    status: 200,
+    cache_control: 'no-store',
+    cors: null,
+    body: { ok: true, applied: true, revision: revision + 1 }
+  });
+  expect(stale.body).toEqual({
+    ok: true,
+    applied: false,
+    conflict: true,
+    revision: revision + 1
+  });
+  expect(duplicate.body).toEqual({
+    ok: true,
+    applied: false,
+    conflict: false,
+    reason: 'rejected'
+  });
+  expect(store.snapshot(workspace).revision).toBe(revision + 1);
+});
+
+test.each([
+  { operation_id: 'x' },
+  { expected_revision: 1 },
+  { operation_id: ' ', expected_revision: 0 },
+  { operation_id: 7, expected_revision: 0 },
+  { operation_id: 'x', expected_revision: -1 },
+  { operation_id: 'x', expected_revision: 0.1 },
+  { operation_id: 'x', expected_revision: '0' },
+  { root_dir: 'relative/unregistered', operation_id: 'x', expected_revision: 0 }
+])('refuses malformed cancellation %j', async (input) => {
+  const response = await cancelOperation(input);
+
+  expect(response).toMatchObject({
+    status: 400,
+    body: { ok: false, error: 'bad_request' }
+  });
+});
+
+test.each(['other', 'job', 'unknown', 'constructor', 'running', 'done'])(
+  'rejects cancellation of %s without a write',
+  async (operation_id) => {
+    const store = attachOperations();
+    queueOperation('other', 'deploy', tmp_state);
+    queueOperation('job', 'job');
+    for (const id of ['running', 'done']) {
+      const { repo_operations } = queueOperation(id, 'deploy');
+      const run = {
+        operation_id: id,
+        attempt_id: repo_operations[id].attempt_id
+      };
+      store.startRepoOperation(workspace, {
+        ...run,
+        process_identity: { pid: 1, pgid: 1, started_at: 1 },
+        log_path: 'test.log'
+      });
+      if (id === 'done') {
+        store.settleRepoOperation(workspace, {
+          ...run,
+          exit_code: 0,
+          signal: null
+        });
+      }
+    }
+    const before = store.snapshot(workspace);
+
+    const response = await cancelOperation({
+      operation_id,
+      expected_revision: before.revision
+    });
+
+    expect(response.body).toMatchObject({
+      ok: true,
+      applied: false,
+      conflict: false
+    });
+    expect(store.snapshot(workspace)).toEqual(before);
+  }
+);
 
 test('projects one running row per bead from that bead last running attempt', async () => {
   seedQueueFile({
