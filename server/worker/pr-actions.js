@@ -3008,7 +3008,7 @@ export function createPrActions(deps) {
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null, target_base?: string|null, verify_operation_id?: string|null, verified_base_sha?: string, verified_head_sha?: string }} [refs]
    * - What the click-time gate observed on GitHub (UI-7agi §3). Load-bearing
    * for an external PR, which has no attempt to read a target base from.
-   * @param {{ retry_authorized?: boolean, settled_verify?: string, expected_target_sha?: string }} [options]
+   * @param {{ retry_authorized?: boolean, automatic_retry?: boolean, settled_verify?: string, expected_target_sha?: string }} [options]
    * - `retry_authorized`: a person's cleanup retry of a `repo_operations` stop
    * (UI-btsr §3.1). Only {@link retryCleanupLocked} passes it; it lets that
    * step's verify and deploy record one new run of a failed operation instead
@@ -3023,6 +3023,9 @@ export function createPrActions(deps) {
    */
   async function runCleanup(bead_id, refs = {}, options = {}) {
     const retry_authorized = options.retry_authorized === true;
+    const automatic_retry =
+      options.automatic_retry === true ||
+      typeof options.expected_target_sha === 'string';
     let q = deps.store.snapshot(workspace);
     if (discardActive(q, bead_id)) {
       return {
@@ -3310,6 +3313,7 @@ export function createPrActions(deps) {
               script_path: verify_policy.verify_script_path,
               receipt_operation_id: receipt_operation_id || null,
               retry_chain: true,
+              ...(automatic_retry ? { automatic_retry: true } : {}),
               ...(retry_authorized
                 ? {
                     retry_authorized: true,
@@ -3364,6 +3368,7 @@ export function createPrActions(deps) {
           target_sha: wait_target ?? synced.sha,
           subjects: [{ bead_id, merged_sha: merge_sha }],
           ...(retry_authorized ? { retry_authorized: true } : {}),
+          ...(automatic_retry ? { automatic_retry: true } : {}),
           // A `자동 진행` rerun's pin (UI-19sj §3.2): the coordinator checks
           // the tip again under its lock and refuses to queue the run.
           ...(typeof options.expected_target_sha === 'string'
@@ -5451,7 +5456,7 @@ export function createPrActions(deps) {
    *
    * @param {string} bead_id
    * @param {{ base_ref?: string|null, head_ref?: string|null, merge_sha?: string|null, pr_url?: string|null }} [refs]
-   * @param {{ expected_target_sha?: string }} [options] - A `자동 진행`
+   * @param {{ expected_target_sha?: string, automatic_retry?: boolean }} [options] - A `자동 진행`
    * rerun's pinned target (UI-19sj §3.2): the failed deploy's commit for a
    * `repo_operations` stop, the merged commit for a branch cleanup or
    * parent close stop. It reruns no `base_containment` or `post_merge_jobs`
@@ -5514,6 +5519,7 @@ export function createPrActions(deps) {
     // reach `runCleanup` without it.
     return await runCleanup(bead_id, refs, {
       retry_authorized: cleanup_failure.step === 'repo_operations',
+      automatic_retry: options.automatic_retry,
       ...(typeof options.expected_target_sha === 'string'
         ? { expected_target_sha: options.expected_target_sha }
         : {})
@@ -5525,7 +5531,7 @@ export function createPrActions(deps) {
    * This entry deliberately has no retry policy of its own.
    *
    * @param {string} bead_id
-   * @param {{ expected_target_sha?: string }} [options] - A `자동 진행`
+   * @param {{ expected_target_sha?: string, automatic_retry?: boolean }} [options] - A `자동 진행`
    * rerun's pinned target (UI-19sj §3.2).
    * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync?: BaseSyncOutcome|null }>}
    */

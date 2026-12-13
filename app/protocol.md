@@ -1456,11 +1456,12 @@ Every queue mutation replies `{ applied, conflict, queue }`; a stale
 보내며, 그 사이 큐 버전이 바뀌면 새 스냅샷을 읽어 다시 판단한다. 응답은
 `Cache-Control: no-store`이며 CORS 헤더는 제공하지 않는다.
 
-| 요청                                             | 입력                                                      | 성공 응답 (HTTP 200)                                                          |
-| ------------------------------------------------ | --------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `GET /api/worker/queue?root_dir=<absolute-path>` | 필수 쿼리 `root_dir`                                      | `{ ok:true, revision, serial_lane_count, lanes, running, pr_wait, attempts }` |
-| `POST /api/worker/queue/place`                   | `{ root_dir, bead_id, expected_revision, lane?, index? }` | `{ ok:true, applied:true, lane, index, revision }`                            |
-| `POST /api/worker/queue/remove`                  | `{ root_dir, bead_id, expected_revision }`                | `{ ok:true, applied:true, revision }`                                         |
+| 요청                                             | 입력                                                      | 성공 응답 (HTTP 200)                                                                           |
+| ------------------------------------------------ | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET /api/worker/queue?root_dir=<absolute-path>` | 필수 쿼리 `root_dir`                                      | `{ ok:true, revision, serial_lane_count, lanes, running, pr_wait, attempts, repo_operations }` |
+| `POST /api/worker/queue/place`                   | `{ root_dir, bead_id, expected_revision, lane?, index? }` | `{ ok:true, applied:true, lane, index, revision }`                                             |
+| `POST /api/worker/queue/remove`                  | `{ root_dir, bead_id, expected_revision }`                | `{ ok:true, applied:true, revision }`                                                          |
+| `POST /api/worker/repo-operations/cancel`        | `{ root_dir, operation_id, expected_revision }`           | `{ ok:true, applied:true, revision }`                                                          |
 
 `lanes`는 병렬 레인부터 직렬 레인 순으로 나열한 `{ id, entries }[]`다.
 `running`과 `pr_wait`는 `{ bead_id, serial_lane_id }[]`이며 병렬·기존 기록의
@@ -1484,6 +1485,60 @@ Every queue mutation replies `{ applied, conflict, queue }`; a stale
 
 없는 항목의 제거는 큐 버전을 바꾸지 않는다. 적용된 배치·제거는 웹소켓 구독자에게
 갱신된 스냅샷을 알리고 다음 대기 항목의 실행 판단을 요청한다.
+
+#### 대기 중인 검증·배포 취소
+
+`repo_operations`는 이 저장소에서 첫 실행을 기다리는 `queued`와 첫 실패 뒤
+재시도를 기다리는 `retry_pending` 중 취소 가능한 작업을 보여 준다.
+검증(`verify`)과 배포(`deploy`)만 포함한다. 기동이 시작됐거나 결과가 불확실한
+작업, 후속 잡(`job`), 다른 저장소의 검증은 제외한다. Worker가 연결되지 않았거나
+대기 작업이 없으면 빈 배열이다.
+
+먼저 아래 요청으로 목록과 큐 버전을 함께 읽는다.
+
+```http
+GET /api/worker/queue?root_dir=%2Frepos%2Fdemo
+```
+
+응답에서 취소할 작업 하나를 고른다. 여러 Bead가 같은 작업을 기다리면
+`bead_ids`에 나열된 모두에게 취소가 적용된다. 수동 배포는 목록이 비어 있을 수
+있다.
+
+```json
+{
+  "revision": 42,
+  "repo_operations": [
+    {
+      "operation_id": "8b2c4e0d9a1f5b7c3d6e2a90",
+      "kind": "verify",
+      "state": "queued",
+      "bead_ids": ["UI-a", "UI-b"]
+    }
+  ]
+}
+```
+
+```http
+POST /api/worker/repo-operations/cancel
+Content-Type: application/json
+
+{"root_dir":"/repos/demo","operation_id":"8b2c4e0d9a1f5b7c3d6e2a90","expected_revision":42}
+```
+
+- 적용하면 HTTP 200 `{"ok":true,"applied":true,"revision":43}`을 돌려준다.
+  작업은 `cancelled`로 남고 재시작해도 자동으로 다시 실행되지 않는다. 취소 뒤
+  사람이 머지나 정리 재시도를 새로 승인하면 별도 작업 ID로 실행한다. 대기자는
+  `repo_operation_cancelled`를 받아 머지와 성공 후 정리를 멈춘다. 취소 요청은
+  PR, 보관 여부, Bead 상태를 바꾸지 않는다.
+- 버전이 달라졌으면 HTTP 200
+  `{"ok":true,"applied":false,"conflict":true,"revision":43}`을 돌려준다. 새
+  목록에서 대상과 영향을 다시 확인한다.
+- 없는 ID, 다른 저장소, 기동·종료·취소된 작업 등은 HTTP 200
+  `{"ok":true,"applied":false,"conflict":false,"reason":"rejected"}`로 거절한다.
+  연결된 Worker가 없으면 `reason`은 `no_attachment`다. 거절은 버전을 올리지
+  않는다.
+- 미등록 경로, 공백이 든 ID, 0 이상의 안전한 정수가 아닌 버전 등은 HTTP 400
+  `{"ok":false,"error":"bad_request"}`를 돌려준다.
 
 ### HTTP 외부 작업 대기 API
 

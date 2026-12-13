@@ -6673,6 +6673,38 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     }
   );
 
+  test('ends a cancelled base-only verification after restart without starting repair', async () => {
+    const kick = vi.fn();
+    const h = waitHarness({
+      store: await baseVerifyingStore(
+        { base_op_id: 'base-op' },
+        {
+          'base-op': failedVerifyOperation({
+            target: 'base_only',
+            state: 'cancelled',
+            failure: null,
+            retry: null,
+            cancellation_reason: 'user_request'
+          })
+        }
+      ),
+      verifyRepair: {
+        headRef: vi.fn(async () => 'UI-root'),
+        refusal: vi.fn(async () => null),
+        kick
+      }
+    });
+
+    await coordinatorOver(h).reconcile();
+
+    expect(rootIntent(h)).toMatchObject({
+      phase: 'holding',
+      hold: { reason: 'repo_operation_cancelled' }
+    });
+    expect(h.startCompletionBaseVerify).not.toHaveBeenCalled();
+    expect(kick).not.toHaveBeenCalled();
+  });
+
   test('leaves a running base-only verify to the operation ledger', async () => {
     const h = waitHarness({
       store: await baseVerifyingStore(

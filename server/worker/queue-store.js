@@ -1108,7 +1108,9 @@
  * display alongside the pinned blob. Null on records written before it existed.
  * @property {string} script_mode
  * @property {string} script_blob_sha
- * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'} state
+ * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
+ * @property {'user_request'} [cancellation_reason]
+ * @property {number} [deploy_launch_requested_at] - First spawn claimed, runner identity not yet recorded.
  * @property {string} attempt_id
  * @property {number} requested_at
  * @property {number|null} started_at
@@ -6157,6 +6159,7 @@ function normalizeRepoOperation(value) {
       'succeeded',
       'failed',
       'repairing',
+      'cancelled',
       'retry_pending'
     ].includes(String(value.state)) ||
     typeof value.attempt_id !== 'string'
@@ -6290,6 +6293,13 @@ function normalizeRepoOperation(value) {
     script_mode: value.script_mode,
     script_blob_sha: value.script_blob_sha.toLowerCase(),
     state: /** @type {RepoOperation['state']} */ (state),
+    ...(state === 'cancelled' && value.cancellation_reason === 'user_request'
+      ? { cancellation_reason: /** @type {const} */ ('user_request') }
+      : {}),
+    ...(state === 'queued' &&
+    typeof value.deploy_launch_requested_at === 'number'
+      ? { deploy_launch_requested_at: value.deploy_launch_requested_at }
+      : {}),
     attempt_id: value.attempt_id,
     requested_at:
       typeof value.requested_at === 'number' ? value.requested_at : 0,
@@ -11869,25 +11879,60 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Clear the wait before spawn. A crash after this write must use the
+     * Only the coordinator holding the launch lock can check the runner's
+     * handshake. Check it on the exact queue revision being committed.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, repo_id: string, expected_revision: number, canCancel: (operation: RepoOperation) => boolean }} input
+     */
+    cancelRepoOperation(workspace, input) {
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          !operation ||
+          operation.repo_id !== input.repo_id ||
+          (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
+          (operation.state !== 'queued' &&
+            operation.state !== 'retry_pending') ||
+          !input.canCancel(operation)
+        ) {
+          return false;
+        }
+        operation.state = 'cancelled';
+        operation.cancellation_reason = 'user_request';
+        operation.finished_at = now();
+        delete operation.verify_wait_timeout_ms;
+        return true;
+      });
+    },
+
+    /**
+     * Claim the initial launch before spawn. A crash after this write must use the
      * launch handshake or the existing missing-launch recovery.
      *
      * @param {string} workspace
      * @param {{operation_id: string, attempt_id: string}} input
      */
-    claimWaitingVerify(workspace, input) {
+    claimRepoOperationLaunch(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const operation = next.repo_operations[input.operation_id];
         if (
-          operation?.kind !== 'verify' ||
+          !operation ||
+          (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
           operation.state !== 'queued' ||
           operation.attempt_id !== input.attempt_id ||
           operation.retry ||
-          operation.verify_wait_timeout_ms === undefined
+          operation.deploy_launch_requested_at !== undefined ||
+          (operation.kind === 'verify' &&
+            operation.verify_wait_timeout_ms === undefined)
         ) {
           return false;
         }
-        delete operation.verify_wait_timeout_ms;
+        if (operation.kind === 'deploy') {
+          operation.deploy_launch_requested_at = now();
+        } else {
+          delete operation.verify_wait_timeout_ms;
+        }
         return true;
       });
     },
@@ -11912,6 +11957,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'running';
+        delete operation.deploy_launch_requested_at;
         delete operation.verify_wait_timeout_ms;
         operation.started_at = Number.isFinite(input.started_at)
           ? Number(input.started_at)
@@ -12070,10 +12116,16 @@ export function createQueueStore(options = {}) {
     settleRepoOperation(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const operation = next.repo_operations[input.operation_id];
-        if (!operation || operation.attempt_id !== input.attempt_id)
+        if (
+          !operation ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.state === 'cancelled'
+        ) {
           return false;
+        }
         if (operation.state === 'succeeded' || operation.state === 'failed')
           return true;
+        delete operation.deploy_launch_requested_at;
         operation.exit_code = Number.isInteger(input.exit_code)
           ? input.exit_code
           : null;

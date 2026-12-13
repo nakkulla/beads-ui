@@ -3774,6 +3774,10 @@ export function createCompletionActionDriver(deps) {
           ? holdExitTail('base_verify_not_script_failed')
           : null
       );
+    if (verdict?.reason === 'repo_operation_cancelled') {
+      writeHold(root_bead_id, { ...hold, reason: verdict.reason });
+      return;
+    }
     if (wait.from_hold === true || !deps.verifyRepair) {
       writeHold(root_bead_id, hold);
       return;
@@ -3913,6 +3917,18 @@ export function createCompletionActionDriver(deps) {
       typeof wait.base_op_id === 'string'
         ? queue.repo_operations?.[wait.base_op_id]
         : null;
+    if (operation?.state === 'cancelled') {
+      await settleBaseVerify(
+        root_bead_id,
+        wait.head_sha,
+        {
+          state: 'failed',
+          reason: 'repo_operation_cancelled'
+        },
+        null
+      );
+      return;
+    }
     if (operation?.state === 'succeeded' || operation?.state === 'failed') {
       await settleBaseVerify(
         root_bead_id,

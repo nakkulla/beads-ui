@@ -216,7 +216,7 @@ function isHygieneBead(issue) {
  */
 
 /**
- * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} QuickfixLandingInput
+ * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} QuickfixLandingInput
  * @typedef {{ ok: true, pending?: true }|{ ok: false, reason: string, step: string|null, incident?: string, detail?: any }} QuickfixLandingResult
  */
 
@@ -1986,6 +1986,7 @@ export function createQuickfixLanding(deps) {
             target_sha: head_sha,
             subjects: [{ bead_id, merged_sha: head_sha }],
             enqueue_only: true,
+            ...(input.automatic_retry ? { automatic_retry: true } : {}),
             ...(deploy_retry ? { retry_authorized: true } : {})
           });
         } catch (err) {

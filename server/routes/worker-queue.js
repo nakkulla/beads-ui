@@ -8,10 +8,13 @@
  */
 import path from 'node:path';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
+import { debug } from '../logging.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import {
   announceWorkerSessionInquiry,
-  workerAttached
+  reconcileWorkerRepoOperations,
+  workerAttached,
+  workerRepoOperationCoordinator
 } from '../worker/attach.js';
 import {
   AUTHORING_DEPLOY_PROBE,
@@ -38,6 +41,8 @@ import {
   makeInquiryId,
   validateInquiryRequest
 } from '../worker/session-inquiry/contract.js';
+
+const log = debug('worker:queue');
 
 /**
  * Resolve a request-supplied `root_dir` to a workspace key.
@@ -300,6 +305,55 @@ function checkAuthoringPlacement(root, raw, revision, members, res) {
 }
 
 /**
+ * Shared verification can gain PR bindings after its initial subjects freeze.
+ * A retry also serves waiters that still name its predecessor.
+ *
+ * @param {string} workspace
+ * @param {Queue} queue
+ */
+function projectRepoOperations(workspace, queue) {
+  const coordinator = workerRepoOperationCoordinator(workspace);
+  if (!coordinator) {
+    return [];
+  }
+  return Object.entries(queue.repo_operations).flatMap(
+    ([operation_id, operation]) => {
+      if (!coordinator.canCancel(operation_id, operation)) {
+        return [];
+      }
+      const chain = new Set([operation]);
+      for (const record of chain) {
+        const prior = record.retry_of && queue.repo_operations[record.retry_of];
+        if (
+          prior &&
+          prior.repo_id === operation.repo_id &&
+          prior.kind === operation.kind
+        ) {
+          chain.add(prior);
+        }
+      }
+      const bead_ids = new Set(
+        [...chain].flatMap((record) => [
+          ...record.subjects.map((subject) => subject.bead_id),
+          ...Object.keys(record.pr_verifications ?? {})
+        ])
+      );
+      if (operation.source === 'manual') {
+        bead_ids.delete('manual');
+      }
+      return [
+        {
+          operation_id,
+          kind: operation.kind,
+          state: operation.state,
+          bead_ids: [...bead_ids]
+        }
+      ];
+    }
+  );
+}
+
+/**
  * GET /api/worker/queue?root_dir=<abs>
  *
  * Projects the queue snapshot a session needs to choose a lane: the waiting
@@ -325,7 +379,8 @@ export function workerQueueGetHandler(req, res) {
     lanes: projectLanes(queue),
     running: projectRunning(queue),
     pr_wait: projectPrWait(queue),
-    attempts: projectAttempts(queue)
+    attempts: projectAttempts(queue),
+    repo_operations: projectRepoOperations(workspace_key, queue)
   });
 }
 
@@ -580,6 +635,52 @@ export function workerQueueRemoveHandler(req, res) {
     bead_id: body.bead_id,
     expected_revision: body.expected_revision
   });
+  sendQueueResult(res, result);
+}
+
+/**
+ * @param {Request} req
+ * @param {Response} res
+ */
+export async function workerRepoOperationCancelHandler(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const { root_dir, operation_id, expected_revision } = req.body || {};
+  const workspace = workspaceKeyOf(root_dir);
+  if (
+    workspace === null ||
+    typeof operation_id !== 'string' ||
+    !/^\S+$/.test(operation_id) ||
+    !Number.isSafeInteger(expected_revision) ||
+    expected_revision < 0
+  ) {
+    res.status(400).json({ ok: false, error: 'bad_request' });
+    return;
+  }
+  const coordinator = workerRepoOperationCoordinator(workspace);
+  if (!coordinator) {
+    res.json({
+      ok: true,
+      applied: false,
+      conflict: false,
+      reason: 'no_attachment'
+    });
+    return;
+  }
+  const result = await coordinator.cancel(operation_id, expected_revision);
+  sendQueueResult(res, result);
+  if (result.ok) {
+    emitQueueChanged(workspace);
+    void reconcileWorkerRepoOperations(workspace).catch((error) => {
+      log('reconcile after cancellation failed for %s: %o', workspace, error);
+    });
+  }
+}
+
+/**
+ * @param {Response} res
+ * @param {import('../worker/queue-store.js').QueueOpResult} result
+ */
+function sendQueueResult(res, result) {
   if (result.ok) {
     res
       .status(200)

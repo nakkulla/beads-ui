@@ -8901,6 +8901,66 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     }
   );
 
+  async function cancelledDeployCleanup() {
+    const world = processWorld();
+    const store = seedStore();
+    seedPreviousDeploy(store, REPO);
+    store.setCleanupCursor(WS, {
+      bead_id: BEAD,
+      cursor: 'base_containment',
+      merge_sha: MERGED,
+      head_ref: BEAD,
+      pr_url: prOf().url
+    });
+    store.setCleanupCursor(WS, { bead_id: BEAD, cursor: 'repo_operations' });
+    const { coordinator } = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    const queued = await coordinator.ensureDeploy({
+      target_base: 'main',
+      target_sha: BASE_SHA,
+      enqueue_only: true,
+      subjects: [{ bead_id: BEAD, merged_sha: MERGED }]
+    });
+    await coordinator.cancel(
+      String(queued.operation_id),
+      store.snapshot(WS).revision
+    );
+
+    const restored = createQueueStore();
+    const { env } = cleanupRig({ store: restored, config: DEPLOY_ONLY, world });
+    return { restored, world, env };
+  }
+
+  test('stops restored post-merge cleanup on deploy cancellation without closing the Bead', async () => {
+    const { restored, world, env } = await cancelledDeployCleanup();
+
+    await env.actions.resumeRepoOperations();
+
+    expect(restored.snapshot(WS).cleanup_failed[BEAD]).toMatchObject({
+      step: 'repo_operations',
+      reason: 'repo_operation_cancelled'
+    });
+    expect(restored.snapshot(WS).done).toEqual([]);
+    expect(world.start).not.toHaveBeenCalled();
+  });
+
+  test('admits a new cleanup click after cancellation but refuses an automatic repair', async () => {
+    const { env, world } = await cancelledDeployCleanup();
+    await env.actions.resumeRepoOperations();
+    world.marker.current = { exit_code: 0, signal: null };
+
+    const automatic = await env.actions.retryCleanup(BEAD, {
+      automatic_retry: true
+    });
+    const manual = await env.actions.retryCleanup(BEAD);
+
+    expect(automatic).toMatchObject({
+      ok: false,
+      reason: 'repo_operation_cancelled'
+    });
+    expect(manual.ok).toBe(true);
+    expect(world.start).toHaveBeenCalledTimes(1);
+  });
+
   test('reruns the failed deploy once on a human retry and closes the bead', async () => {
     const { world, store, rig } = await deployFailedRow();
     world.marker.current = { exit_code: 0, signal: null };

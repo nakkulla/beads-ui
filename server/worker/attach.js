@@ -4240,6 +4240,13 @@ export function probeProviderAfterLogin(runner, account) {
   }
 }
 
+/** @param {string} workspace_root */
+export function workerRepoOperationCoordinator(workspace_root) {
+  return (
+    ATTACHMENTS.get(keyFor(workspace_root))?.repoOperationCoordinator ?? null
+  );
+}
+
 /**
  * Acknowledge one FAILED RepoOperation row (UI-q0uy §4.6-2). The row stays
  * failed and auditable; only the 해결 필요 tally and its action buttons drop it.
