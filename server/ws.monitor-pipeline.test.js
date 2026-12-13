@@ -1,25 +1,35 @@
+import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { WebSocket } from 'ws';
 import { MESSAGE_TYPES } from '../app/protocol.js';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 import * as registry from './registry-watcher.js';
 import { sharedVisibleWorkspacesStore } from './visible-workspaces-store.js';
 import { __resetWorkerAttachmentsForTest } from './worker/attach.js';
 import { getWorkerRuntime } from './worker/runtime.js';
+import { createWorkerSessionObservationStore } from './worker/session-observation.js';
+import { queueFilePath } from './worker/state-paths.js';
 import {
   __resetRegistriesForTest,
   __resetWorkerQueueForTest,
   attachWsServer,
   handleMessage
 } from './ws.js';
-import { setConnWorkspace } from './ws/context.js';
+import {
+  registryFor,
+  setCachedSnapshot,
+  setConnWorkspace
+} from './ws/context.js';
 import {
   __resetMonitorPipelineForTest,
   buildMonitorPipeline,
-  buildMonitorWorkspacesState
+  buildMonitorWorkspacesState,
+  notifyMonitorVisibilityChanged
 } from './ws/monitor-handlers.js';
 import { decorateQueue, detachWorkerQueue } from './ws/worker-handlers.js';
 
@@ -100,6 +110,164 @@ afterEach(() => {
     removeTempDir(tmp_state);
   } catch {
     /* ignore */
+  }
+});
+
+test('delivers the queue, issues and HTTP while the rollout body is being read on a worker thread', async () => {
+  const sessions = path.join(tmp_state, 'sessions', '2026', '09', '15');
+  const attempt = {
+    attempt_id: 'history',
+    bead_id: 'UI-1',
+    runner: 'codex',
+    status: 'done',
+    session_id: 'a',
+    started_at: Date.parse('2026-09-15T00:00:00Z'),
+    finished_at: Date.parse('2026-09-15T00:01:00Z'),
+    usage: { input_tokens: 1 }
+  };
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessions, 'rollout-a.jsonl'),
+    `${JSON.stringify({ timestamp: '2026-09-15T00:00:01Z', type: 'turn_context', payload: { turn_id: 't1', model: 'gpt-5.6-sol' } })}\n${JSON.stringify({ timestamp: '2026-09-15T00:00:02Z', type: 'token_usage_record', payload: { thread_id: 'a', turn_id: 't1', response_id: 'r1', usage: { input_tokens: 40, output_tokens: 4 } } })}\n`
+  );
+  const queue = queueFilePath(tmp_state);
+  fs.mkdirSync(path.dirname(queue), { recursive: true });
+  fs.writeFileSync(
+    queue,
+    JSON.stringify({
+      attempts: { history: attempt },
+      done: [{ bead_id: 'UI-1', added_at: Date.now() }]
+    })
+  );
+  registryFor(tmp_state).ensure({ type: 'all-issues' });
+  setCachedSnapshot(tmp_state, 'all-issues', [
+    { id: 'UI-1', title: 'issue', status: 'open' }
+  ]);
+
+  const phase = new Int32Array(new SharedArrayBuffer(4));
+  const runtime = getWorkerRuntime();
+  const original = runtime.workerSessionObservations;
+  const observations = createWorkerSessionObservationStore({
+    sessionsRootFor: () => path.join(tmp_state, 'sessions'),
+    historical: {
+      createThread: () =>
+        new Worker(
+          `
+        const { parentPort, workerData } = require('node:worker_threads');
+        const fs = require('node:fs');
+        const phase = new Int32Array(workerData.phase);
+        import(workerData.rollout).then(({ readHistoricalRollout }) => {
+          parentPort.on('message', (input) => parentPort.postMessage(readHistoricalRollout(input, {
+            ...fs,
+            readFileSync(...args) {
+              Atomics.store(phase, 0, 1);
+              Atomics.wait(phase, 0, 1, 5000);
+              return fs.readFileSync(...args);
+            }
+          })));
+        });
+      `,
+          {
+            eval: true,
+            workerData: {
+              phase: phase.buffer,
+              rollout: new URL(
+                './worker/historical/rollout.js',
+                import.meta.url
+              ).href
+            }
+          }
+        )
+    }
+  });
+  runtime.workerSessionObservations = observations;
+  const server = createServer((_req, res) => res.end('ready'));
+  const { wss } = attachWsServer(server, { path: '/ws', root_dir: tmp_state });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = /** @type {import('node:net').AddressInfo} */ (server.address())
+    .port;
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  /** @type {any[]} */
+  const frames = [];
+  socket.on('message', (data) => frames.push(JSON.parse(data.toString())));
+
+  try {
+    await once(socket, 'open');
+    socket.send(
+      JSON.stringify({
+        id: 'queue-on',
+        type: 'subscribe-worker-queue',
+        payload: { id: 'queue' }
+      })
+    );
+    socket.send(
+      JSON.stringify({
+        id: 'second-on',
+        type: 'subscribe-worker-queue',
+        payload: { id: 'second' }
+      })
+    );
+    socket.send(
+      JSON.stringify({
+        id: 'issues-on',
+        type: 'subscribe-list',
+        payload: { id: 'issues', type: 'all-issues' }
+      })
+    );
+    await vi.waitFor(() => expect(Atomics.load(phase, 0)).toBe(1));
+    const response = await fetch(`http://127.0.0.1:${port}/healthz`);
+    await vi.waitFor(() =>
+      expect(frames.some((frame) => frame.type === 'snapshot')).toBe(true)
+    );
+    socket.send(
+      JSON.stringify({
+        id: 'issues-off',
+        type: 'unsubscribe-list',
+        payload: { id: 'issues' }
+      })
+    );
+
+    const initial = frames.find(
+      (frame) =>
+        frame.type === 'worker-queue-snapshot' && frame.payload.id === 'queue'
+    );
+    expect(frames.indexOf(initial)).toBeGreaterThan(
+      frames.findIndex((frame) => frame.id === 'queue-on' && frame.ok)
+    );
+    expect(initial.payload.queue.attempts.history.usage.input_tokens).toBe(1);
+    expect(
+      frames.find(
+        (frame) =>
+          frame.type === 'worker-queue-snapshot' &&
+          frame.payload.id === 'second'
+      )?.payload.queue.attempts.history.usage.input_tokens
+    ).toBe(1);
+    expect(
+      frames.find((frame) => frame.type === 'snapshot').payload.issues[0].id
+    ).toBe('UI-1');
+    expect(await response.text()).toBe('ready');
+    expect(observations.historicalStats().body_reads).toBe(0);
+
+    Atomics.store(phase, 0, 2);
+    Atomics.notify(phase, 0);
+    await vi.waitFor(() =>
+      expect(
+        frames.filter(
+          (frame) =>
+            frame.type === 'worker-queue-patch' &&
+            frame.payload.set['attempts/history']?.usage.input_tokens === 40
+        )
+      ).toHaveLength(2)
+    );
+    expect(observations.historicalStats().body_reads).toBe(1);
+  } finally {
+    socket.close();
+    await once(socket, 'close');
+    wss.close();
+    server.close();
+    observations.clear();
+    runtime.workerSessionObservations = original;
   }
 });
 
@@ -213,6 +381,85 @@ describe.each(['unsubscribe', 'disconnect'])(
     );
   }
 );
+
+test('retires active historical values when the last monitor hides its workspace', async () => {
+  const root = path.join(tmp_state, 'sessions');
+  const dir = path.join(root, '2026', '09', '15');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'rollout-a.jsonl'),
+    `${JSON.stringify({ timestamp: '2026-09-15T00:00:01Z', type: 'turn_context', payload: { turn_id: 't1', model: 'gpt-5.6-sol' } })}\n${JSON.stringify({ timestamp: '2026-09-15T00:00:02Z', type: 'token_usage_record', payload: { thread_id: 'a', turn_id: 't1', response_id: 'r1', usage: { input_tokens: 40, output_tokens: 4 } } })}\n`
+  );
+  const attempt = {
+    attempt_id: 'history',
+    bead_id: 'UI-1',
+    runner: 'codex',
+    status: 'done',
+    session_id: 'a',
+    started_at: Date.parse('2026-09-15T00:00:00Z'),
+    finished_at: Date.parse('2026-09-15T00:01:00Z')
+  };
+  const runtime = getWorkerRuntime();
+  const original = runtime.workerSessionObservations;
+  const observations = createWorkerSessionObservationStore({
+    sessionsRootFor: () => root
+  });
+  runtime.workerSessionObservations = observations;
+  vi.spyOn(registry, 'getAvailableWorkspaces').mockReturnValue([
+    {
+      path: tmp_state,
+      database: path.join(tmp_state, '.beads'),
+      pid: process.pid,
+      version: 'test'
+    }
+  ]);
+  const hidden = vi
+    .spyOn(sharedVisibleWorkspacesStore(), 'listHidden')
+    .mockReturnValue([]);
+  vi.spyOn(runtime.queueStore, 'snapshot').mockReturnValue(
+    /** @type {any} */ ({ attempts: { history: attempt } })
+  );
+  const worker = fakeSocket();
+  setConnWorkspace(/** @type {any} */ (worker), {
+    root_dir: tmp_state,
+    db_path: path.join(tmp_state, '.beads')
+  });
+  const monitor = fakeSocket();
+
+  try {
+    await send(worker, 'worker-on', 'subscribe-worker-queue', { id: 'worker' });
+    await send(monitor, 'monitor-on', 'subscribe-monitor-pipeline', {
+      passive: true
+    });
+    await send(worker, 'worker-off', 'unsubscribe-worker-queue', {
+      id: 'worker'
+    });
+    await vi.waitFor(() =>
+      expect(observations.get(tmp_state, 'history')?.usage.input_tokens).toBe(
+        40
+      )
+    );
+
+    hidden.mockReturnValue([tmp_state]);
+    notifyMonitorVisibilityChanged();
+
+    expect(observations.get(tmp_state, 'history')).toBeNull();
+    expect(observations.historicalStats().entries).toBe(1);
+    hidden.mockReturnValue([]);
+    notifyMonitorVisibilityChanged();
+    await vi.waitFor(() =>
+      expect(observations.get(tmp_state, 'history')?.usage.input_tokens).toBe(
+        40
+      )
+    );
+    await send(monitor, 'monitor-off', 'unsubscribe-monitor-pipeline');
+    expect(observations.get(tmp_state, 'history')).toBeNull();
+    expect(observations.historicalStats().body_reads).toBe(1);
+  } finally {
+    observations.clear();
+    runtime.workerSessionObservations = original;
+  }
+});
 
 describe('monitor pipeline done retention (UI-qbbg §4.6)', () => {
   const DAY_MS = 86_400_000;

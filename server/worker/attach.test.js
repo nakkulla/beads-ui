@@ -1223,9 +1223,7 @@ describe('worker/attach construction + live loop (F1)', () => {
             runtime.queueStore.snapshot(WS).attempts['review-live']
           ).toEqual(cancelled_attempt);
           await observations.prepareHistorical(WS, cancelled_attempt);
-          expect(
-            observations.prepareHistorical(WS, cancelled_attempt)
-          ).toBeNull();
+          expect(observations.get(WS, 'review-live')).toBeNull();
         }
       } finally {
         finish({ success: false, reason: 'test_cleanup', exit: 1 });

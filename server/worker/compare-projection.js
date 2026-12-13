@@ -3240,18 +3240,13 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
           return;
         }
         try {
-          const earlier =
+          const prepared =
             attempt.observation_checked === true
               ? null
               : await observations.prepareHistorical(
                   workspace.root_dir,
                   attempt
                 );
-          const prepared =
-            attempt.observation_checked === true
-              ? null
-              : (earlier ??
-                observations.get(workspace.root_dir, attempt.attempt_id));
           const previous = normalizeModelObservations([
             ...(attempt.model_observations || []),
             ...(prepared?.model_observations || [])

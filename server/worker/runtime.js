@@ -503,6 +503,11 @@ export function getWorkerRuntime() {
   return RUNTIME;
 }
 
+/** Release the history thread even when a server closes with work pending. */
+export function closeWorkerSessionObservations() {
+  RUNTIME?.workerSessionObservations.clear();
+}
+
 /**
  * Test-only: drop the singleton so the next access rebuilds fresh state.
  */
@@ -510,6 +515,7 @@ export function __resetWorkerRuntimeForTest() {
   if (RUNTIME) {
     RUNTIME.externalWaitObserver.stop();
   }
+  closeWorkerSessionObservations();
   RUNTIME = null;
   externalWaitRunForTest = null;
 }

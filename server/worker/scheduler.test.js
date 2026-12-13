@@ -36569,6 +36569,7 @@ describe('scheduler token usage (UI-raqh §1)', () => {
         usage: { input_tokens: 150, output_tokens: 15 },
         usage_segments
       })),
+      releaseLive: vi.fn(),
       delete: vi.fn()
     };
     const env = setup({
@@ -36585,7 +36586,8 @@ describe('scheduler token usage (UI-raqh §1)', () => {
     const attempt = Object.values(env.store.snapshot(WS).attempts)[0];
     expect(attempt.usage).toEqual({ input_tokens: 150, output_tokens: 15 });
     expect(attempt.usage_segments).toEqual(usage_segments);
-    expect(observations.delete).toHaveBeenCalledTimes(1);
+    expect(observations.releaseLive).toHaveBeenCalledTimes(1);
+    expect(observations.delete).not.toHaveBeenCalled();
   });
 
   test('persists the tallied usage onto the attempt when the session ends', async () => {

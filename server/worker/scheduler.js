@@ -5402,7 +5402,7 @@ export function createScheduler(deps) {
     clearDelegationPolling(attempt_id);
     if (prepared) {
       queueMicrotask(() =>
-        deps.workerSessionObservations?.delete(workspace, attempt_id)
+        deps.workerSessionObservations?.releaseLive(workspace, attempt_id)
       );
     }
     if (usage && Array.isArray(prepared?.usage_segments)) {
