@@ -2333,8 +2333,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     <div class="rtile__title">${tile.title}</div>
     ${deployment
       ? mergeLiveProgressTemplate({ operation: deployment }, tile.root_dir)
-      : ''}
-    ${humanWaitProgress(tile.human_wait)}${failure &&
+      : ''}${humanWaitProgress(tile.human_wait)}${failure &&
     (failure_tile || failure_resume_wait)
       ? failureCauseTemplate(failure, tile.status)
       : wait_body_lines.body}${parked || waiting || paused
