@@ -1853,6 +1853,7 @@ describe('views/detail-panel', () => {
 
   test.each([
     ['queued', null, '배포 대기'],
+    ['retry_pending', null, '배포 대기'],
     ['running', 123, '배포 중']
   ])(
     'renders a %s deployment from the bead-detail snapshot',
@@ -1864,6 +1865,7 @@ describe('views/detail-panel', () => {
           items: [
             {
               attempt_id: 'deploy-wait',
+              quickfix_deploy: { state: 'failed', started_at: null },
               bead_id: 'UI-1',
               status: 'waiting',
               cause: 'landing_deploy_wait',

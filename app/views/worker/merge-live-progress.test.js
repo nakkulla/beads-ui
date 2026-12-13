@@ -207,6 +207,149 @@ describe('live summary updates', () => {
     vi.stubGlobal('IntersectionObserver', undefined);
   });
 
+  test('keeps a direct deployment ended until an explicit new invocation', async () => {
+    const operation = {
+      ...PROGRESS.operation,
+      id: 'direct',
+      attempt_id: 'a',
+      first_failed_at: null,
+      invocation: 'first'
+    };
+    const progress = { operation };
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(summaryResponse({ line: null, step: null }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(summaryResponse({ line: 'first line' }))
+      .mockResolvedValueOnce(summaryResponse({ line: 'second line' }))
+      .mockResolvedValueOnce(summaryResponse({ status: 'ended' }))
+      .mockResolvedValueOnce(
+        summaryResponse({
+          attempt: { id: 'a', started_at: NOW + 16000, offset: 120 }
+        })
+      );
+    vi.stubGlobal('fetch', get);
+
+    render(mergeLiveProgressTemplate(progress, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mount.textContent).toContain('아직 출력 없음');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).toContain('로그 확인 불가');
+    expect(mount.textContent).toContain('3분 3초째');
+    for (const line of ['first line', 'second line']) {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mount.textContent).toContain(line);
+    }
+    await vi.advanceTimersByTimeAsync(3000);
+    render(nothing, mount);
+    render(mergeLiveProgressTemplate(progress, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(mount.textContent.trim()).toBe('결과 확인 중');
+    expect(get).toHaveBeenCalledTimes(5);
+    const next = {
+      ...progress,
+      operation: {
+        ...operation,
+        invocation: 'second',
+        retried: true,
+        started_at: null
+      }
+    };
+    render(mergeLiveProgressTemplate(next, '/repo'), mount);
+    expect(mount.textContent).not.toContain('째');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mount.textContent).toContain('2초째');
+    expect(mount.textContent).not.toContain('%');
+    render(
+      mergeLiveProgressTemplate(
+        { ...next, operation: { ...next.operation, state: 'succeeded' } },
+        '/repo'
+      ),
+      mount
+    );
+    render(mergeLiveProgressTemplate(next, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent.trim()).toBe('결과 확인 중');
+    expect(get).toHaveBeenCalledTimes(6);
+  });
+
+  test('accepts only the current direct deployment boundary while polling', async () => {
+    const operation = {
+      ...PROGRESS.operation,
+      id: 'retry',
+      invocation: 'retry-2',
+      attempt_id: 'current',
+      retried: true,
+      first_failed_at: NOW - 5000,
+      started_at: null
+    };
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(
+        summaryResponse({
+          status: 'ended',
+          attempt: { id: 'other', started_at: NOW, offset: 0 }
+        })
+      )
+      .mockResolvedValueOnce(
+        summaryResponse({
+          attempt: { id: 'current', started_at: NOW - 6000, offset: 0 }
+        })
+      )
+      .mockResolvedValueOnce(
+        summaryResponse({ attempt: null, line: null, step: null })
+      )
+      .mockResolvedValueOnce(
+        summaryResponse({
+          attempt: { id: 'current', started_at: NOW + 2000, offset: 100 },
+          line: 'current output'
+        })
+      );
+    vi.stubGlobal('fetch', get);
+
+    render(mergeLiveProgressTemplate({ operation }, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mount.textContent).toContain('🚀 배포 중');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).not.toMatch(/vite|번들 생성|째/);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).toContain('아직 출력 없음');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mount.textContent).toContain('7초째');
+    expect(mount.textContent).toContain('current output');
+  });
+
+  test('keeps bracketed progress without exposing embedded JSON or long paths', () => {
+    const operation = {
+      ...PROGRESS.operation,
+      invocation: 'text',
+      attempt_id: 'a',
+      first_failed_at: null
+    };
+    const summary = {
+      ...SUMMARY,
+      line:
+        '[1/3] building /work/' + 'x'.repeat(60) + ' payload={"internal":true}',
+      step: { name: '[2/3] deploy', index: 2, total: 3 }
+    };
+
+    render(
+      mergeLiveProgressContent(
+        { operation },
+        '/repo',
+        { summary, delayed: false },
+        NOW
+      ),
+      mount
+    );
+
+    expect(mount.textContent).toContain('[1/3] building');
+    expect(mount.textContent).toContain('[2/3] deploy');
+    expect(mount.textContent).not.toMatch(/internal|\/work|xxx/);
+  });
+
   test('resets the age when polling returns the same line with a new time', async () => {
     const get = vi
       .fn()

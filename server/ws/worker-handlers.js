@@ -47,6 +47,7 @@ import {
   movablePositions,
   waitingLayout
 } from '../../app/utils/placement/compute.js';
+import { isQuickfixDeployWait } from '../../app/utils/quickfix-resume-kind.js';
 import { sessionPreferredReason } from '../../app/utils/session-preferred.js';
 import {
   sumAttemptUsage,
@@ -186,6 +187,7 @@ import {
   orderLaneByBlocks
 } from '../worker/queue-store.js';
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
+import { quickfixDeployDisplay } from '../worker/repo-operation-coordinator.js';
 import { stripBoundaryLines } from '../worker/repo-operation-log.js';
 import {
   classifyRepoOperationFailure,
@@ -4253,9 +4255,32 @@ export function decorateQueue(
       /** @type {Record<string, any>} */ (overlaid.interactive_sessions || {})
     ).map(([key, record]) => [key, { ...record, ...sessionDiscord(record) }])
   );
+  // The canonical repository the attachment operates on (UI-s582 §3). It rides
+  // the declaration rather than a key of its own because every consumer that
+  // needs it — the 배포 실행 click — is already reading the declaration, and a
+  // workspace with no attachment projects `null` instead of guessing.
+  /** @type {string|null} */
+  let repo_id = null;
+  try {
+    repo_id = workerRepoId(workspace_key);
+  } catch {
+    repo_id = null;
+  }
   // 실제 구현 주체는 내부 필드 제거 전에 파생한다 (UI-ys18 §5.1): trimming이
   // `receipt_check`를 지운 뒤에는 어떤 종료 attempt도 `missing`으로만 읽힌다.
   public_queue.attempts = attemptsWithImplActor(overlaid.attempts);
+  for (const [id, attempt] of Object.entries(public_queue.attempts)) {
+    if (isQuickfixDeployWait(attempt) && attempt.attempt_id === id) {
+      const display = quickfixDeployDisplay(
+        public_queue.repo_operations || {},
+        attempt,
+        repo_id
+      );
+      if (display) {
+        public_queue.attempts[id] = { ...attempt, quickfix_deploy: display };
+      }
+    }
+  }
   // Push-projection retention (UI-qbbg §4.1), applied BEFORE every lane-based
   // decoration below so the operation cards, the title/time/label maps and the
   // client's own classifier all read the same trimmed projection. The judgment
@@ -4355,17 +4380,6 @@ export function decorateQueue(
   queue.session_ownership = sessionOwnershipFor(workspace_key, queue);
   const repo_ops = repoOpsDisplayFor(workspace_key);
   const verify_policy = effectiveVerifyPolicy(repo_ops, queue);
-  // The canonical repository the attachment operates on (UI-s582 §3). It rides
-  // the declaration rather than a key of its own because every consumer that
-  // needs it — the 배포 실행 click — is already reading the declaration, and a
-  // workspace with no attachment projects `null` instead of guessing.
-  /** @type {string|null} */
-  let repo_id = null;
-  try {
-    repo_id = workerRepoId(workspace_key);
-  } catch {
-    repo_id = null;
-  }
   /** @type {number|null} */
   let slots = null;
   try {

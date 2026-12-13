@@ -497,6 +497,7 @@ const DONE_KIND_LABELS = {
  *   attempt_id?: string|null,
  *   run_state?: 'running'|'paused'|'failed'|'parked'|'retry_wait'|'waiting'|'provider_hold',
  *   deploy_wait?: NonNullable<ReturnType<typeof quickfixDeployProgress>>,
+ *   deployment?: import('./merge-live-progress.js').DirectDeployment,
  *   status_label?: string,
  *   can_pause?: boolean,
  *   can_resume?: boolean,
@@ -4059,7 +4060,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
         quickfix_landing.reason.length > 0
           ? quickfix_landing.reason
           : null;
-      const deploy_wait = quickfixDeployProgress(attempt);
+      const deploy_wait = quickfixDeployProgress(attempt, { card: true });
+      const deployment = deploy_wait && attempt?.quickfix_deploy;
       const landing =
         quickfix_landing && !deploy_wait
           ? prWaitProgress({
@@ -4091,6 +4093,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : {}),
         run_state: live.run_state,
         ...(deploy_wait ? { deploy_wait } : {}),
+        ...(deployment &&
+        !['queued', 'retry_pending'].includes(deployment.state)
+          ? { deployment }
+          : {}),
         ...(live.exec === 'session' ? { exec: 'session' } : {}),
         status: live.status || undefined,
         ...(live.status_label ? { status_label: live.status_label } : {}),
