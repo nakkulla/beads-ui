@@ -7441,6 +7441,7 @@ describe('foreign verify candidate location (UI-k467 §3.5)', () => {
       operations[String(foreign.operation_id)].target_tree
     );
     expect(foreign.operation_id).not.toBe(local.operation_id);
+    expect(operations[String(foreign.operation_id)].state).toBe('running');
     removeTempDir(operations[String(local.operation_id)].deploy_worktree);
   });
 
@@ -7644,6 +7645,8 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       ...(options.now ? { now: options.now } : {})
     });
     const repo = options.repo ?? root;
+    /** @type {Map<string, object>} */
+    const launches = new Map();
     const materialize = vi.fn(async () => ({
       ok: true,
       path: path.join(root, 'script')
@@ -7657,7 +7660,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       runner: /** @type {never} */ ({
         start,
         readMarker: () => marker.current,
-        readLaunchMarker: () => null,
+        readLaunchMarker: (
+          /** @type {string} */ _workspace,
+          /** @type {string} */ id
+        ) => launches.get(id) ?? null,
         processController: { probe: () => ({ state: 'owned' }) }
       }),
       transition: /** @type {never} */ ({
@@ -7734,7 +7740,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       exit_code: 0,
       signal: null
     });
-    return { store, coordinator, start, deploy, marker, materialize };
+    return { store, coordinator, start, deploy, marker, materialize, launches };
   }
 
   /**
@@ -8022,6 +8028,47 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     };
   }
 
+  test('serializes initial verification across restart, duplicates and an automatic retry', async () => {
+    const harness = retryHarness();
+    const second_candidate = verifyCandidate({
+      base_sha: APPROVED,
+      head_sha: ADVANCED_HEAD,
+      bead_id: 'UI-2',
+      pr_number: 8
+    });
+    const [first, second, duplicate] = await Promise.all([
+      harness.coordinator.ensureVerify(verifyCandidate()),
+      harness.coordinator.ensureVerify(second_candidate),
+      harness.coordinator.ensureVerify(second_candidate)
+    ]);
+
+    const { coordinator, start, marker, store } = retryHarness();
+    await coordinator.reconcile(root);
+    const waiting = store.snapshot(root).repo_operations;
+    marker.current = { exit_code: 1, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    await coordinator.reconcile(root);
+    const retrying = store.snapshot(root).repo_operations;
+    marker.current = { exit_code: 0, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    await coordinator.reconcile(root);
+
+    expect(harness.start).toHaveBeenCalledTimes(1);
+    expect(second.operation_id).toBe(duplicate.operation_id);
+    const id = String(second.operation_id);
+    expect(waiting[id].state).toBe('queued');
+    expect(retrying[String(first.operation_id)].state).toBe('running');
+    expect(retrying[id].state).toBe('queued');
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(store.snapshot(root).repo_operations[id]).toMatchObject({
+      state: 'running',
+      target_sha: ADVANCED_HEAD,
+      retry: null
+    });
+  });
+
   /** @param {ReturnType<typeof retryHarness>} harness */
   async function pendingVerifications(harness) {
     const { coordinator, marker } = harness;
@@ -8037,6 +8084,15 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         head_sha: ADVANCED_HEAD
       })
     );
+    // Restore the legacy overlap: both processes had started before either failed.
+    const id = String(second.operation_id);
+    harness.store.startRepoOperation(root, {
+      operation_id: id,
+      attempt_id: harness.store.snapshot(root).repo_operations[id].attempt_id,
+      process_identity: { pid: 2, pgid: 2, started_at: 2 },
+      log_path: path.join(root, 'second.log'),
+      target_sha: ADVANCED_HEAD
+    });
     marker.current = { exit_code: 1, signal: null };
     await coordinator.reconcile(root);
     marker.current = null;
@@ -8119,6 +8175,65 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(
       store.snapshot(root).repo_operations[String(run.operation_id)].state
     ).toBe('running');
+  });
+
+  test('excludes queue time from the verification execution deadline', async () => {
+    const { coordinator, marker } = retryHarness();
+    await coordinator.ensureVerify(verifyCandidate());
+    const second = await coordinator.ensureVerify(
+      verifyCandidate({
+        base_sha: APPROVED,
+        head_sha: ADVANCED_HEAD
+      })
+    );
+    vi.useFakeTimers();
+    try {
+      const receipt = coordinator.waitForTerminal(String(second.operation_id), {
+        head_sha: ADVANCED_HEAD,
+        poll_ms: 1000,
+        timeout_ms: 100
+      });
+
+      await vi.advanceTimersByTimeAsync(7000);
+      marker.current = { exit_code: 0, signal: null };
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(await receipt).toMatchObject({ state: 'succeeded' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('adopts a live verification retry before launching the next queued candidate', async () => {
+    const harness = retryHarness();
+    const first = await harness.coordinator.ensureVerify(verifyCandidate());
+    const id = String(first.operation_id);
+    const next = await harness.coordinator.ensureVerify(
+      verifyCandidate({ base_sha: APPROVED })
+    );
+    harness.marker.current = { exit_code: 1, signal: null };
+    await harness.coordinator.reconcile(root);
+    const op = harness.store.snapshot(root).repo_operations[id];
+    harness.store.consumeRepoOperationRetry(root, {
+      operation_id: id,
+      attempt_id: op.attempt_id,
+      consumed_key: [op.attempt_id, HEAD, String(scriptIdentity(op))]
+    });
+    const { coordinator, store, launches, start } = retryHarness();
+    launches.set(id, {
+      pid: 2,
+      pgid: 2,
+      started_at: Date.now() + 1,
+      target_sha: HEAD,
+      log_path: op.log_path
+    });
+
+    await coordinator.reconcile(root);
+
+    const restored = store.snapshot(root).repo_operations;
+    expect(restored[id].state).toBe('running');
+    expect(restored[String(next.operation_id)].state).toBe('queued');
+    expect(start).not.toHaveBeenCalled();
   });
 
   test('records one pre-merge verify successor for a merge authority granted after the failure', async () => {

@@ -1100,6 +1100,7 @@
  * @property {string|null} target_sha
  * @property {string|null} target_tree
  * @property {string|null} verify_head_sha
+ * @property {number} [verify_wait_timeout_ms] - Pinned timeout only while awaiting first launch.
  * @property {string[]} verify_head_shas
  * @property {string|null} deploy_worktree
  * @property {string} script_object_type
@@ -6260,6 +6261,14 @@ function normalizeRepoOperation(value) {
     kind: value.kind,
     subjects,
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
+    ...(value.kind === 'verify' &&
+    state === 'queued' &&
+    retry === null &&
+    typeof value.verify_wait_timeout_ms === 'number' &&
+    Number.isFinite(value.verify_wait_timeout_ms) &&
+    value.verify_wait_timeout_ms > 0
+      ? { verify_wait_timeout_ms: value.verify_wait_timeout_ms }
+      : {}),
     effective_base_sha: value.effective_base_sha.toLowerCase(),
     target_base: value.target_base,
     target_sha: isSha(value.target_sha) ? value.target_sha.toLowerCase() : null,
@@ -11682,7 +11691,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_wait_timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -11807,6 +11816,10 @@ export function createQueueStore(options = {}) {
           target_tree: isSha(input.target_tree)
             ? input.target_tree.toLowerCase()
             : null,
+          ...(input.kind === 'verify' &&
+          input.verify_wait_timeout_ms !== undefined
+            ? { verify_wait_timeout_ms: input.verify_wait_timeout_ms }
+            : {}),
           verify_head_sha: isSha(input.verify_head_sha)
             ? input.verify_head_sha.toLowerCase()
             : null,
@@ -11856,6 +11869,30 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Clear the wait before spawn. A crash after this write must use the
+     * launch handshake or the existing missing-launch recovery.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string}} input
+     */
+    claimWaitingVerify(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          operation?.kind !== 'verify' ||
+          operation.state !== 'queued' ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.retry ||
+          operation.verify_wait_timeout_ms === undefined
+        ) {
+          return false;
+        }
+        delete operation.verify_wait_timeout_ms;
+        return true;
+      });
+    },
+
+    /**
      * Bind a live detached process to the pre-recorded operation.
      *
      * @param {string} workspace
@@ -11875,6 +11912,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'running';
+        delete operation.verify_wait_timeout_ms;
         operation.started_at = Number.isFinite(input.started_at)
           ? Number(input.started_at)
           : (operation.started_at ?? now());

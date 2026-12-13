@@ -581,19 +581,18 @@ export function createRepoOperationCoordinator(deps) {
   /**
    * @param {import('./queue-store.js').Queue} queue
    * @param {string|null} except_operation_id
+   * @param {string} [new_verify_repo] - Target before the initial prerecord.
    */
-  function operationBlocked(queue, except_operation_id) {
+  function operationBlocked(queue, except_operation_id, new_verify_repo) {
     const operations = queue.repo_operations;
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
+    const repo = new_verify_repo ?? candidate?.repo_id ?? deps.repo;
     if (candidate && shelvedVerifyRetry(queue, candidate)) {
       return true;
     }
     for (const [operation_id, operation] of Object.entries(operations)) {
-      if (
-        operation_id === except_operation_id ||
-        operation.repo_id !== deps.repo
-      ) {
+      if (operation_id === except_operation_id || operation.repo_id !== repo) {
         continue;
       }
       if (
@@ -608,6 +607,22 @@ export function createRepoOperationCoordinator(deps) {
         return true;
       }
       if (
+        operation.state === 'queued' &&
+        operation.verify_wait_timeout_ms !== undefined
+      ) {
+        if (
+          new_verify_repo ||
+          (candidate?.verify_wait_timeout_ms !== undefined &&
+            except_operation_id !== null &&
+            (operation.requested_at < candidate.requested_at ||
+              (operation.requested_at === candidate.requested_at &&
+                operation_id < except_operation_id)))
+        ) {
+          return true;
+        }
+        continue;
+      }
+      if (
         operation.state !== 'retry_pending' ||
         shelvedVerifyRetry(queue, operation)
       ) {
@@ -617,8 +632,7 @@ export function createRepoOperationCoordinator(deps) {
       // deploy/job retries and to earlier verifies under the same repo lock.
       if (
         operation.kind === 'verify' &&
-        candidate?.repo_id === deps.repo &&
-        candidate.state === 'retry_pending' &&
+        candidate?.state === 'retry_pending' &&
         except_operation_id !== null &&
         (candidate.kind !== 'verify' ||
           candidate.requested_at < operation.requested_at ||
@@ -2108,6 +2122,36 @@ export function createRepoOperationCoordinator(deps) {
       }
       materialized.path = placed.path;
     }
+    const inherited = candidate.receipt_operation_id
+      ? deps.store.snapshot(deps.workspace).repo_operations[
+          candidate.receipt_operation_id
+        ]
+      : null;
+    if (
+      inherited &&
+      inherited.kind === 'verify' &&
+      inherited.state === 'succeeded' &&
+      inherited.effective_base_sha === candidate.base_sha.toLowerCase() &&
+      inherited.verify_head_shas.includes(candidate.head_sha.toLowerCase()) &&
+      inherited.target_tree === materialized.tree_sha.toLowerCase() &&
+      inherited.script_object_type === declaration.object_type &&
+      inherited.script_mode === declaration.mode &&
+      inherited.script_blob_sha === declaration.blob_sha
+    ) {
+      await verify_checkout.cleanup({
+        repo: deps.repo,
+        path: materialized.path
+      });
+      return {
+        ok: true,
+        operation_id: candidate.receipt_operation_id,
+        adopted: true,
+        inherited: true
+      };
+    }
+    const waiting =
+      !existing_before &&
+      operationBlocked(deps.store.snapshot(deps.workspace), null, op_repo);
     const prerecord = deps.store.ensureRepoOperation(deps.workspace, {
       operation_id,
       // A foreign verify is recorded under the TARGET checkout, so the
@@ -2123,6 +2167,8 @@ export function createRepoOperationCoordinator(deps) {
       ],
       effective_base_sha: candidate.base_sha,
       target_base: candidate.target_base,
+      target_sha: candidate.final_sha || candidate.head_sha,
+      ...(waiting ? { verify_wait_timeout_ms: declaration.timeout_ms } : {}),
       target_tree: materialized.tree_sha,
       verify_head_sha: candidate.head_sha,
       deploy_worktree: materialized.path,
@@ -2151,33 +2197,6 @@ export function createRepoOperationCoordinator(deps) {
       return { ok: false, code: 'repo_operation_prerecord_failed' };
     }
     const operation = prerecord.queue.repo_operations[operation_id];
-    const inherited = candidate.receipt_operation_id
-      ? deps.store.snapshot(deps.workspace).repo_operations[
-          candidate.receipt_operation_id
-        ]
-      : null;
-    if (
-      inherited &&
-      inherited.kind === 'verify' &&
-      inherited.state === 'succeeded' &&
-      inherited.effective_base_sha === candidate.base_sha.toLowerCase() &&
-      inherited.verify_head_shas.includes(candidate.head_sha.toLowerCase()) &&
-      inherited.target_tree === materialized.tree_sha.toLowerCase() &&
-      inherited.script_object_type === declaration.object_type &&
-      inherited.script_mode === declaration.mode &&
-      inherited.script_blob_sha === declaration.blob_sha
-    ) {
-      await verify_checkout.cleanup({
-        repo: deps.repo,
-        path: materialized.path
-      });
-      return {
-        ok: true,
-        operation_id: candidate.receipt_operation_id,
-        adopted: true,
-        inherited: true
-      };
-    }
     if (existing_before) {
       await verify_checkout.cleanup({
         repo: deps.repo,
@@ -2195,59 +2214,90 @@ export function createRepoOperationCoordinator(deps) {
     if (retry_of !== null) {
       recordRetrySuccessor(retry_of, operation_id, candidate.on_retry_recorded);
     }
+    if (waiting) {
+      return {
+        ok: true,
+        queued: true,
+        operation_id,
+        timeout_ms: declaration.timeout_ms
+      };
+    }
+    return launchInitialVerify(operation_id, operation, declaration.timeout_ms);
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {number} timeout_ms
+   */
+  async function launchInitialVerify(operation_id, operation, timeout_ms) {
+    const { workspace } = deps;
+    const {
+      repo_id: repo,
+      deploy_worktree: cwd,
+      target_sha,
+      target_tree
+    } = operation;
+    const waiting = operation.verify_wait_timeout_ms !== undefined;
+    if (
+      !cwd ||
+      !target_sha ||
+      !target_tree ||
+      (waiting &&
+        !(
+          await verify_checkout.verify({
+            repo,
+            path: cwd,
+            target_tree
+          })
+        ).ok)
+    ) {
+      await settleFailure(workspace, operation, operation_id, {
+        code: 'verify_candidate_mismatch'
+      });
+      return { ok: false, code: 'verify_candidate_mismatch', operation_id };
+    }
     const script = await transition.materialize({
-      workspace: deps.workspace,
-      repo: op_repo,
+      workspace,
+      repo,
       operation_id,
-      blob_sha: declaration.blob_sha,
-      mode: declaration.mode
+      blob_sha: operation.script_blob_sha,
+      mode: operation.script_mode
     });
     if (!script.ok || typeof script.path !== 'string') {
-      await settleFailure(deps.workspace, operation, operation_id, {
+      await settleFailure(workspace, operation, operation_id, {
         code: 'verify_script_materialize_failed'
       });
-      await verify_checkout.cleanup({
-        repo: deps.repo,
-        path: materialized.path
-      });
+      await verify_checkout.cleanup({ repo, path: cwd });
       return {
         ok: false,
         code: 'verify_script_materialize_failed',
         operation_id
       };
     }
-    const started = await runner.start({
-      workspace: deps.workspace,
-      operation_id,
-      attempt_id: operation.attempt_id,
-      script_path: script.path,
-      cwd: materialized.path,
-      target_sha: candidate.final_sha || candidate.head_sha,
-      target_base: candidate.target_base,
-      timeout_ms: declaration.timeout_ms
-    });
-    if (!started.ok || !started.process_identity) {
-      await settleFailure(deps.workspace, operation, operation_id, {
-        code: started.code || 'repo_operation_spawn_failed'
-      });
-      await verify_checkout.cleanup({
-        repo: deps.repo,
-        path: materialized.path
-      });
-      return { ok: false, code: started.code, operation_id };
+    if (waiting) {
+      if (
+        operationBlocked(deps.store.snapshot(workspace), operation_id) ||
+        !deps.store.claimWaitingVerify(workspace, {
+          operation_id,
+          attempt_id: operation.attempt_id
+        }).ok
+      ) {
+        return { ok: true, queued: true, operation_id, timeout_ms };
+      }
     }
-    const running = deps.store.startRepoOperation(deps.workspace, {
-      operation_id,
-      attempt_id: operation.attempt_id,
-      process_identity: started.process_identity,
-      log_path: started.log_path,
-      target_sha: candidate.final_sha || candidate.head_sha,
-      target_tree: materialized.tree_sha,
-      deploy_worktree: materialized.path
+    const result = await spawnRecorded(workspace, operation_id, operation, {
+      script_path: script.path,
+      cwd,
+      target_sha,
+      target_tree,
+      deploy_worktree: cwd,
+      timeout_ms
     });
-    return running.ok
-      ? { ok: true, operation_id, timeout_ms: declaration.timeout_ms }
-      : { ok: false, code: 'repo_operation_start_record_failed', operation_id };
+    if (!result.ok && result.code !== 'repo_operation_start_record_failed') {
+      await verify_checkout.cleanup({ repo, path: cwd });
+    }
+    return result;
   }
 
   /**
@@ -3932,11 +3982,23 @@ export function createRepoOperationCoordinator(deps) {
     if (initial === null) {
       return null;
     }
-    const deadline = Date.now() + (options.timeout_ms ?? 600_000) + 5000;
+    const pending = observe(initial.operation_id);
+    const budget =
+      (options.timeout_ms ?? pending?.verify_wait_timeout_ms ?? 600_000) + 5000;
+    let deadline =
+      pending?.verify_wait_timeout_ms === undefined
+        ? Date.now() + budget
+        : null;
     const poll_ms = options.poll_ms ?? 100;
-    while (Date.now() <= deadline) {
+    while (deadline === null || Date.now() <= deadline) {
       await reconcile(deps.workspace);
       const operation = observe(currentTipOf(operation_id));
+      if (
+        deadline === null &&
+        operation?.verify_wait_timeout_ms === undefined
+      ) {
+        deadline = Date.now() + budget;
+      }
       if (
         operation &&
         (operation.state === 'succeeded' || operation.state === 'failed')
@@ -4549,7 +4611,7 @@ export function createRepoOperationCoordinator(deps) {
       const consumed_retry = operation.retry?.consumed_key;
       if (
         consumed_retry &&
-        (operation.kind !== 'deploy' ||
+        ((operation.kind !== 'deploy' && operation.kind !== 'verify') ||
           !launch ||
           !Number.isFinite(operation.retry?.first_failed_at) ||
           launch.started_at < Number(operation.retry?.first_failed_at) ||
@@ -4632,6 +4694,16 @@ export function createRepoOperationCoordinator(deps) {
         continue;
       }
       if (operation.kind === 'verify') {
+        if (operation.verify_wait_timeout_ms !== undefined) {
+          if (!operationBlocked(deps.store.snapshot(workspace), operation_id)) {
+            await launchInitialVerify(
+              operation_id,
+              operation,
+              operation.verify_wait_timeout_ms
+            );
+          }
+          continue;
+        }
         await settleFailure(workspace, operation, operation_id, {
           code: 'interrupted',
           detail: 'verify_launch_missing',
