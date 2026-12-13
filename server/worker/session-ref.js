@@ -327,10 +327,11 @@ export function resolveSessionFile(entry, options = {}) {
  * Locate comparison sources without blocking concurrent requests on disk reads.
  *
  * @param {SessionRefEntry} entry
- * @param {{ home_dir?: string, sessions_root?: string, now?: () => number }} [options]
+ * @param {{ home_dir?: string, sessions_root?: string, now?: () => number, listDirectory?: (dir: string) => Promise<string[]>, hasEntry?: (dir: string, name: string) => boolean|Promise<boolean>, unique?: boolean }} [options]
  * @returns {Promise<string|null>}
  */
 export async function locateCompareSessionFile(entry, options = {}) {
+  const listDirectory = options.listDirectory ?? readdir;
   const id = entry.session_id;
   if (!isSafeSessionId(id) || id === '.' || id === '..') {
     return null;
@@ -350,8 +351,16 @@ export async function locateCompareSessionFile(entry, options = {}) {
   }
   if (entry.provider === 'claude') {
     const projects = path.join(home_dir, '.claude', 'projects');
-    for (const name of await readdir(projects).catch(() => [])) {
-      const file = path.join(projects, name, `${id}.jsonl`);
+    for (const name of await listDirectory(projects).catch(() => [])) {
+      const project = path.join(projects, name);
+      const filename = `${id}.jsonl`;
+      if (options.hasEntry) {
+        const has_entry = options.hasEntry(project, filename);
+        if (!(typeof has_entry === 'boolean' ? has_entry : await has_entry)) {
+          continue;
+        }
+      }
+      const file = path.join(project, filename);
       if ((await stat(file).catch(() => null))?.isFile()) {
         return file;
       }
@@ -372,17 +381,25 @@ export async function locateCompareSessionFile(entry, options = {}) {
           (_, back) => codexRolloutDateDirs(now - back * DAY_MS)[0]
         )
       : codexRolloutDateDirs(date);
-  for (const day of days) {
+  /** @type {string|null} */
+  let match = null;
+  for (const day of new Set(days)) {
     const dir = path.join(sessions_root, day);
-    const names = await readdir(dir).catch(() => []);
-    const name = names.find(
-      (item) => item.startsWith('rollout-') && item.endsWith(`-${id}.jsonl`)
-    );
-    if (name !== undefined) {
-      return path.join(dir, name);
+    const names = await listDirectory(dir).catch(() => []);
+    for (const name of names) {
+      if (!name.startsWith('rollout-') || !name.endsWith(`-${id}.jsonl`)) {
+        continue;
+      }
+      if (!options.unique) {
+        return path.join(dir, name);
+      }
+      if (match !== null) {
+        return null;
+      }
+      match = path.join(dir, name);
     }
   }
-  return null;
+  return match;
 }
 
 /**

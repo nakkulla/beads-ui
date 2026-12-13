@@ -115,8 +115,9 @@ export function modelsFromAttemptText(text, attempt, dedicated) {
 /**
  * @param {any} attempt
  * @param {string} [sessions_root]
+ * @param {Pick<typeof fs, 'readdirSync'|'statSync'>} [file_system]
  */
-function providerModelFile(attempt, sessions_root) {
+function providerModelFile(attempt, sessions_root, file_system = fs) {
   if (
     typeof attempt.session_id !== 'string' ||
     !/^[\w-]+$/.test(attempt.session_id) ||
@@ -126,7 +127,7 @@ function providerModelFile(attempt, sessions_root) {
     return null;
   }
   if (attempt.runner === 'claude') {
-    return findClaudeSessionFile(attempt.session_id);
+    return findClaudeSessionFile(attempt.session_id, { fs: file_system });
   }
   if (attempt.runner === 'codex') {
     return codexRolloutFilePath({
@@ -134,7 +135,7 @@ function providerModelFile(attempt, sessions_root) {
       started_at: uuidV7StartedAt(attempt.session_id) ?? attempt.started_at,
       sessions_root: sessions_root ?? codexSessionsRootFor(attempt),
       home_dir: os.homedir(),
-      fs
+      fs: file_system
     });
   }
   if (attempt.runner === 'agy') {
@@ -410,14 +411,23 @@ export function createWorkerSessionObservationStore(options = {}) {
     return ready;
   }
 
-  /** @param {any} attempt */
-  function resolveProviderModelFile(attempt) {
+  /**
+   * @param {any} attempt
+   * @param {import('./compare-direct-sessions.js').CompareSources} [sources]
+   */
+  function resolveProviderModelFile(attempt, sources) {
     try {
       return providerModelFile(
         attempt,
         attempt.runner === 'codex'
           ? options.sessionsRootFor?.(attempt)
-          : undefined
+          : undefined,
+        sources
+          ? /** @type {typeof fs} */ ({
+              readdirSync: sources.listDirectory,
+              statSync: sources.candidateStat
+            })
+          : fs
       );
     } catch {
       return null;
@@ -427,8 +437,9 @@ export function createWorkerSessionObservationStore(options = {}) {
   /**
    * @param {string} workspace
    * @param {any} attempt
+   * @param {import('./compare-direct-sessions.js').CompareSources} [sources]
    */
-  async function prepareModels(workspace, attempt) {
+  async function prepareModels(workspace, attempt, sources) {
     if (!['claude', 'codex', 'agy'].includes(attempt.runner)) {
       return [];
     }
@@ -480,6 +491,8 @@ export function createWorkerSessionObservationStore(options = {}) {
     }
     const signature = JSON.stringify([
       workspace,
+      attempt.bead_id,
+      attempt.codex_account,
       attempt.attempt_id,
       attempt.runner,
       attempt.session_id,
@@ -491,7 +504,7 @@ export function createWorkerSessionObservationStore(options = {}) {
       children
     ]);
     const pending = pending_model_preparations.get(signature);
-    if (pending) {
+    if (pending && !sources) {
       return pending;
     }
     const ready = (async () => {
@@ -501,6 +514,37 @@ export function createWorkerSessionObservationStore(options = {}) {
         model_reads += 1;
       }
       try {
+        /**
+         * @param {any} input
+         * @param {string|null} file
+         * @param {boolean} gzipped
+         * @param {boolean} dedicated
+         * @param {boolean} provider_file
+         */
+        function readFacts(input, file, gzipped, dedicated, provider_file) {
+          if (!sources || !file) {
+            return readModelFacts(input, file, gzipped, dedicated);
+          }
+          const owner = provider_file
+            ? input.runner === 'codex'
+              ? path.resolve(
+                  options.sessionsRootFor?.(input) ??
+                    codexSessionsRootFor(input)
+                )
+              : path.dirname(file)
+            : JSON.stringify([
+                path.resolve(workspace),
+                input.codex_account ?? null
+              ]);
+          return sources.models(
+            input,
+            file,
+            owner,
+            gzipped,
+            dedicated,
+            !provider_file
+          );
+        }
         /** @type {ReturnType<typeof normalizeModelObservations>} */
         const observations = [];
         if (needs_log) {
@@ -515,8 +559,29 @@ export function createWorkerSessionObservationStore(options = {}) {
           const natural_name = `${attempt.session_id}.jsonl`;
           const dedicated =
             filename !== natural_name && !filename.endsWith(`-${natural_name}`);
+          const provider_file =
+            sources !== undefined &&
+            file !== null &&
+            !log.gzipped &&
+            !dedicated &&
+            (attempt.runner === 'codex'
+              ? path.resolve(path.dirname(file), '../../..') ===
+                path.resolve(
+                  options.sessionsRootFor?.(attempt) ??
+                    codexSessionsRootFor(attempt)
+                )
+              : attempt.runner === 'claude'
+                ? path.dirname(path.dirname(file)) ===
+                  path.join(os.homedir(), '.claude', 'projects')
+                : false);
           observations.push(
-            ...(await readModelFacts(attempt, file, log.gzipped, dedicated))
+            ...(await readFacts(
+              attempt,
+              file,
+              log.gzipped,
+              dedicated,
+              provider_file
+            ))
           );
           if (
             (parent_missing &&
@@ -533,18 +598,24 @@ export function createWorkerSessionObservationStore(options = {}) {
                 )
             )
           ) {
-            const fallback = resolveProviderModelFile(attempt);
+            const fallback = resolveProviderModelFile(attempt, sources);
             if (fallback !== file) {
               observations.push(
-                ...(await readModelFacts(attempt, fallback, false, false))
+                ...(await readFacts(attempt, fallback, false, false, true))
               );
             }
           }
         }
         for (const thread_id of children) {
           const child_attempt = { ...attempt, session_id: thread_id };
-          const file = resolveProviderModelFile(child_attempt);
-          const facts = await readModelFacts(child_attempt, file, false, false);
+          const file = resolveProviderModelFile(child_attempt, sources);
+          const facts = await readFacts(
+            child_attempt,
+            file,
+            false,
+            false,
+            true
+          );
           observations.push(
             ...facts.map((fact) => ({ ...fact, execution_id: thread_id }))
           );
@@ -561,8 +632,11 @@ export function createWorkerSessionObservationStore(options = {}) {
         }
       }
     })();
-    pending_model_preparations.set(signature, ready);
-    return ready.finally(() => pending_model_preparations.delete(signature));
+    if (!sources) {
+      pending_model_preparations.set(signature, ready);
+      return ready.finally(() => pending_model_preparations.delete(signature));
+    }
+    return ready;
   }
   /** @param {any} attempt - Bounded ended attempt. */
   function readBoundedAttempt(attempt) {
@@ -881,7 +955,45 @@ export function createWorkerSessionObservationStore(options = {}) {
       return value;
     },
     prepareModels,
-    prepareHistorical: historical.prepareHistorical,
+    /**
+     * @param {any} attempt
+     * @param {import('./compare-direct-sessions.js').DirectWorkspace} workspace
+     * @param {import('./compare-direct-sessions.js').CompareSources} sources
+     */
+    prepareImplementation(attempt, workspace, sources) {
+      return sources.implementation(
+        attempt,
+        workspace,
+        path.resolve(
+          options.sessionsRootFor?.(attempt) ?? codexSessionsRootFor(attempt)
+        )
+      );
+    },
+    /**
+     * @param {string} workspace
+     * @param {any} attempt
+     * @param {import('./compare-direct-sessions.js').CompareSources} [sources]
+     */
+    prepareHistorical(workspace, attempt, sources) {
+      if (!sources) {
+        return historical.prepareHistorical(workspace, attempt);
+      }
+      if (
+        attempt.runner !== 'codex' ||
+        attempt.status === 'running' ||
+        typeof attempt.attempt_id !== 'string' ||
+        typeof attempt.session_id !== 'string' ||
+        !attempt.session_id
+      ) {
+        return null;
+      }
+      return sources.historical(
+        attempt,
+        path.resolve(
+          options.sessionsRootFor?.(attempt) ?? codexSessionsRootFor(attempt)
+        )
+      );
+    },
     trackHistoricalQueue: historical.trackHistoricalQueue,
     trackHistoricalDetail: historical.trackHistoricalDetail,
     releaseHistorical: historical.releaseHistorical,

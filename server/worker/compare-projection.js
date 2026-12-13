@@ -30,7 +30,10 @@ import {
   requestWorkspaceSnapshot
 } from '../workspace-snapshot-runtime.js';
 import { createBeadTimeline } from './bead-timeline.js';
-import { prepareDirectIntervals } from './compare-direct-sessions.js';
+import {
+  createCompareSources,
+  prepareDirectIntervals
+} from './compare-direct-sessions.js';
 import {
   historicalReviewKey,
   historicalReviewStatus,
@@ -1540,6 +1543,21 @@ function delegatedCodexChild(attempt) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+/** @param {Record<string, any>} attempt */
+function verifiedMain(attempt) {
+  const receipt = attempt.receipt_check?.checks?.exec_receipt;
+  const parsed =
+    typeof receipt === 'string' ? parseExecReceipt(receipt) : receipt;
+  return (
+    attempt.receipt_check?.ok === true &&
+    !Array.isArray(attempt.receipt_check.checks.units) &&
+    parsed?.kind === 'main' &&
+    str(parsed.actor) !== null &&
+    typeof parsed.sha === 'string' &&
+    /^[a-f0-9]{40}$/i.test(parsed.sha)
+  );
+}
+
 /**
  * @param {unknown} value
  * @param {ResolvedCatalog|null} catalog
@@ -1731,11 +1749,6 @@ export function executedOf(attempt, catalog = null) {
         catalog
       );
       reviewers.push({ model, effort, ...(versions ? { versions } : {}) });
-    } else if (
-      /implement|(?:^|\/)impl(?:[-/]|$)/i.test(agent_path) &&
-      !/review/i.test(agent_path)
-    ) {
-      leaves.push(codexChildPart(child, attempt, catalog));
     }
   }
   if (leaves.length === 0) {
@@ -1746,6 +1759,47 @@ export function executedOf(attempt, catalog = null) {
   }
   const versions = parentVersions(attempt, catalog);
   const families = observedFamilies(versions, catalog);
+  const recorded_leaves = leaves.length > 0;
+  /** @type {Array<{ runtime: string, model: string|null, effort: string|null, versions: Array<string|null>, proof?: string }>} */
+  const direct = [];
+  if (Array.isArray(attempt.implementation?.executors)) {
+    for (const executor of attempt.implementation.executors) {
+      const part = {
+        runtime: 'codex',
+        model: executionModel(executor.model, catalog),
+        effort: executor.effort,
+        versions: [versionModel(executor.model, catalog)],
+        proof: executor.proof
+      };
+      if (executor.delegated) {
+        if (!recorded_leaves) {
+          leaves.push({ ...part, runtime: 'codex', cost_usd: null });
+        }
+      } else {
+        direct.push(part);
+      }
+    }
+  }
+  const main_receipt = verifiedMain(attempt);
+  if (main_receipt && direct.length === 0) {
+    direct.push({
+      runtime: str(attempt.runner) ?? '',
+      model: families[0] ?? null,
+      effort: versions.length > 0 ? str(attempt.effort) : null,
+      versions: versions.length > 0 ? versions : [null]
+    });
+  }
+  const implementation_status =
+    leaves.length > 0 || direct.length > 0
+      ? 'confirmed'
+      : attempt.implementation?.non_implementation
+        ? 'non_implementation'
+        : 'unconfirmed';
+  const source = [
+    ...new Set(
+      [...leaves, ...direct].flatMap((part) => (part.proof ? [part.proof] : []))
+    )
+  ];
   /** @type {Map<string, { model: string|null, effort: string|null }>} */
   const parts = new Map();
   for (const fact of Array.isArray(attempt.direct_models)
@@ -1766,6 +1820,19 @@ export function executedOf(attempt, catalog = null) {
     },
     leaves,
     reviewers,
+    implementation_status,
+    ...(direct.length > 0 ? { direct } : {}),
+    ...(source.length > 0
+      ? { implementation_source: source }
+      : recorded_leaves || main_receipt
+        ? {
+            implementation_source: [
+              main_receipt || delegatedCodexChild(attempt)
+                ? 'receipt'
+                : 'observation'
+            ]
+          }
+        : {}),
     observed: attempt.direct_sha
       ? families.length > 0 || leaves.length > 0
       : [
@@ -1782,14 +1849,11 @@ function versionInputs(session) {
   const { attempt, executed } = session;
   const leaves = executed.leaves;
   const orchestrator = executed.orchestrator.versions ?? [null];
-  const delegated = leaves.length > 0 || isDelegatedActor(session.impl_actor);
-  const direct = executed.observed && !delegated;
-  const implementation =
-    leaves.length > 0
-      ? leaves.flatMap((/** @type {any} */ leaf) => leaf.versions ?? [null])
-      : direct
-        ? orchestrator
-        : [null];
+  const delegated = leaves.length > 0;
+  const direct = Boolean(executed.direct?.length);
+  const implementation = [...leaves, ...(executed.direct ?? [])].flatMap(
+    (/** @type {any} */ part) => part.versions ?? [null]
+  );
   const no_response =
     orchestrator.every((/** @type {any} */ model) => model === null) &&
     leaves.length === 0 &&
@@ -1798,7 +1862,14 @@ function versionInputs(session) {
         /^(?:spawn_failed|session_launch_failed|stale_work_unresolved|attempt_prerecord_failed)(?::|$)/.test(
           attempt.cause || ''
         )));
-  return { orchestrator, implementation, delegated, direct, no_response };
+  return {
+    orchestrator,
+    implementation,
+    delegated,
+    direct,
+    no_response,
+    status: executed.implementation_status
+  };
 }
 
 /** @param {Array<Record<string, any>>} sessions */
@@ -1806,13 +1877,12 @@ function taskVersionPair(sessions) {
   const runs = sessions.map(versionInputs).filter((run) => !run.no_response);
   const orchestrators = new Set(runs.flatMap((run) => run.orchestrator));
   const implementers = new Set(runs.flatMap((run) => run.implementation));
-  const missing =
-    runs.length === 0 || orchestrators.delete(null) || implementers.has(null);
+  orchestrators.delete(null);
   implementers.delete(null);
   if (orchestrators.size > 1 || implementers.size > 1) {
     return MIXED_VERSION;
   }
-  if (missing || orchestrators.size === 0 || implementers.size === 0) {
+  if (orchestrators.size === 0 || implementers.size === 0) {
     return MISSING_VERSION;
   }
   return runs.some((run) => run.delegated)
@@ -1822,8 +1892,14 @@ function taskVersionPair(sessions) {
 
 /** @param {Record<string, any>} session */
 function versionComposition(session) {
-  const { orchestrator, implementation, delegated, direct, no_response } =
-    versionInputs(session);
+  const {
+    orchestrator,
+    implementation,
+    delegated,
+    direct,
+    no_response,
+    status
+  } = versionInputs(session);
   if (no_response) {
     return '실행 응답 없음';
   }
@@ -1831,42 +1907,41 @@ function versionComposition(session) {
   const label = (models) =>
     [...new Set(models.map((model) => model ?? MISSING_VERSION))].join(', ');
   const parent = label(orchestrator);
-  if (direct) {
-    return `${parent} 직접 구현`;
+  if (status === 'non_implementation') {
+    return `${parent} · 검증·정리`;
+  }
+  if (status === 'unconfirmed') {
+    return parent === MISSING_VERSION
+      ? '구현 미확인'
+      : `${parent} → 구현 미확인`;
+  }
+  if (direct && !delegated) {
+    return `${label(implementation)} 직접 구현`;
   }
   return delegated || parent !== MISSING_VERSION
     ? `${parent} → ${label(implementation)}`
     : MISSING_VERSION;
 }
 
-/** @param {ImplActor} actor */
-function isDelegatedActor(actor) {
-  return actor.kind === 'delegated' || actor.kind === 'mixed';
-}
-
 /**
  * @param {any} executed
- * @param {boolean} delegated
  */
-function leafLabel(executed, delegated) {
-  if (!executed.observed) {
-    return '관측 기록 없음';
+function leafLabel(executed) {
+  const { leaves, direct = [] } = executed;
+  if (leaves.length === 0) {
+    return direct.length ? '직접 구현' : '관측 기록 없음';
   }
+  const actors = [...leaves, ...direct];
   const models = [
     ...new Set(
-      executed.leaves.flatMap(
-        (/** @type {any} */ leaf) => leaf.families ?? [leaf.model]
-      )
+      actors.flatMap((/** @type {any} */ leaf) => leaf.families ?? [leaf.model])
     )
   ];
-  if (models.length === 0) {
-    return delegated ? '관측 기록 없음' : '직접 구현';
-  }
   if (models.length === 1) {
     return models[0] || '관측 기록 없음';
   }
   const runtimes = [
-    ...new Set(executed.leaves.map((/** @type {any} */ leaf) => leaf.runtime))
+    ...new Set(actors.map((/** @type {any} */ actor) => actor.runtime))
   ];
   return `${runtimes.length === 1 ? runtimes[0] : '모든 런타임'} auto`;
 }
@@ -2137,13 +2212,8 @@ function taskModelsOf(sessions) {
         ? orch_models[0]
         : '여러 오케스트레이터';
   const leaves = sessions.flatMap((session) => session.executed.leaves);
-  const impl_model = leafLabel(
-    {
-      observed: sessions.some((session) => session.executed.observed),
-      leaves
-    },
-    sessions.some((session) => isDelegatedActor(session.impl_actor))
-  );
+  const direct = sessions.flatMap((session) => session.executed.direct ?? []);
+  const impl_model = leafLabel({ leaves, direct });
   const orch_efforts = [
     ...new Set(
       sessions
@@ -2155,7 +2225,7 @@ function taskModelsOf(sessions) {
     orch_efforts.length > 1 || orch_efforts.includes('여러 강도');
   const leaf_efforts = [
     ...new Set(
-      leaves
+      [...leaves, ...direct]
         .map((/** @type {any} */ leaf) => leaf.effort)
         .filter((/** @type {any} */ effort) => effort !== null)
     )
@@ -2165,7 +2235,7 @@ function taskModelsOf(sessions) {
       ? '여러 강도'
       : leaves.length > 0
         ? `${orch_efforts[0] ?? UNRECORDED} → ${leaf_efforts[0] ?? UNRECORDED}`
-        : (orch_efforts[0] ?? UNRECORDED);
+        : (leaf_efforts[0] ?? UNRECORDED);
   return {
     orchestrator,
     impl_model,
@@ -2174,6 +2244,16 @@ function taskModelsOf(sessions) {
         ? `${orchestrator} 직접 구현`
         : `${orchestrator} → ${impl_model}`,
     effort_combo,
+    ...(sessions.some(
+      (session) => session.executed.implementation_status === 'unconfirmed'
+    )
+      ? {
+          implementation_unconfirmed: sessions.filter(
+            (session) =>
+              session.executed.implementation_status === 'unconfirmed'
+          ).length
+        }
+      : {}),
     orchestrator_effort: mixed_effort
       ? '여러 강도'
       : (orch_efforts[0] ?? UNRECORDED)
@@ -2388,14 +2468,16 @@ export function buildCompareModel(input) {
         : null;
       row.executed = executedOf(row.attempt, catalog);
       row.version_composition = versionComposition(row);
-      const leaf_name = leafLabel(
-        row.executed,
-        isDelegatedActor(row.impl_actor)
-      );
+      const leaf_name = leafLabel(row.executed);
       const parent_labels = row.executed.orchestrator.parts?.map(
         executionLabel
       ) ?? [executionLabel(row.executed.orchestrator)];
-      row.composition = `${[...new Set(parent_labels)].join(', ')} → ${leaf_name === '직접 구현' || leaf_name === '관측 기록 없음' || leaf_name.includes('auto') ? leaf_name : [...new Set(row.executed.leaves.map(executionLabel))].join(', ')}`;
+      const actors = [...row.executed.leaves, ...(row.executed.direct ?? [])];
+      const implementation =
+        row.executed.leaves.length && !leaf_name.includes('auto')
+          ? [...new Set(actors.map(executionLabel))].join(', ')
+          : leaf_name;
+      row.composition = `${[...new Set(parent_labels)].join(', ')} → ${implementation}`;
       row.problems = judgeProblems(row, criteria, SESSION_BASELINES);
       const list = by_bead.get(row.bead_id) || [];
       list.push(row);
@@ -3205,6 +3287,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
         ) ?? { root_dir, name: path.basename(root_dir), attempts: [] }
     )
   ).map((workspace) => ({ ...workspace, attempts: [...workspace.attempts] }));
+  const sources = createCompareSources(seams.direct);
   const direct = await prepareDirectIntervals(
     workspaces.filter(
       (workspace) =>
@@ -3212,7 +3295,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
         normalized.root_dirs.includes(path.resolve(workspace.root_dir))
     ),
     normalized,
-    seams.direct
+    sources
   );
   const observations =
     seams.observations || getWorkerRuntime().workerSessionObservations;
@@ -3245,7 +3328,8 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
               ? null
               : await observations.prepareHistorical(
                   workspace.root_dir,
-                  attempt
+                  attempt,
+                  sources
                 );
           // A Codex supplement is usable only after this request revalidates it.
           const prepared =
@@ -3261,16 +3345,42 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
             ...(attempt.model_observations || []),
             ...(prepared?.model_observations || [])
           ]);
+          /** @type {Record<string, any>} */
+          const candidate = {
+            ...attempt,
+            ...prepared,
+            model_observations: previous
+          };
+          // Runtime observations and execution receipts belong to the original attempt.
+          if (
+            !verifiedMain(attempt) &&
+            !delegatedCodexChild(candidate) &&
+            !(attempt.usage_legs || []).some(
+              (/** @type {any} */ leg) =>
+                leg.role === 'implementation' ||
+                /^impl-/.test(leg.agent_type ?? '')
+            )
+          ) {
+            try {
+              candidate.implementation =
+                await observations.prepareImplementation?.(
+                  attempt,
+                  workspace,
+                  sources
+                );
+            } catch {
+              // Missing source evidence cannot change the independent observations.
+            }
+          }
           const models =
-            (await observations.prepareModels?.(workspace.root_dir, {
-              ...attempt,
-              ...prepared,
-              model_observations: previous
-            })) ?? [];
-          if (prepared || models.length > 0) {
+            (await observations.prepareModels?.(
+              workspace.root_dir,
+              candidate,
+              sources
+            )) ?? [];
+          if (prepared || candidate.implementation || models.length > 0) {
             prepared_attempts.set(attempt, {
-              ...attempt,
-              ...prepared,
+              ...candidate,
               model_observations: normalizeModelObservations([
                 ...previous,
                 ...models

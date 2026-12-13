@@ -1558,6 +1558,9 @@ export function bootstrap(root_element) {
       return parts.length > 0 ? parts[parts.length - 1] : 'Unknown';
     }
 
+    /** @type {((roots: string[]) => void)|undefined} */
+    let setCompareWorkspaceScope;
+
     /**
      * Load available workspaces from server and update state.
      */
@@ -1566,6 +1569,7 @@ export function bootstrap(root_element) {
         const result = await client.send('list-workspaces', {});
         log('workspaces loaded: %o', result);
         if (result && Array.isArray(result.workspaces)) {
+          /** @type {import('./state.js').WorkspaceInfo[]} */
           const available = result.workspaces.map((/** @type {any} */ ws) => ({
             path: ws.path,
             database: ws.database,
@@ -1583,6 +1587,11 @@ export function bootstrap(root_element) {
                 (/** @type {unknown} */ p) => typeof p === 'string'
               )
             : [];
+          setCompareWorkspaceScope?.(
+            available
+              .filter((workspace) => !hidden.includes(workspace.path))
+              .map((workspace) => workspace.path)
+          );
           store.setState({ workspace: { current, available, hidden } });
 
           // The saved manual pick wins over the configured default_workspace;
@@ -1633,10 +1642,15 @@ export function bootstrap(root_element) {
     // --- WebSocket connectivity toasts ---
     /** @type {boolean} */
     let had_disconnect = false;
+    let compare_connected = true;
+    /** @type {((known: boolean) => void)|undefined} */
+    let setCompareConnection;
     if (typeof client.onConnection === 'function') {
       /** @type {(s: 'connecting'|'open'|'closed'|'reconnecting') => void} */
       const onConn = (s) => {
         log('ws state %s', s);
+        compare_connected = s === 'open';
+        setCompareConnection?.(compare_connected);
         if (s === 'reconnecting' || s === 'closed') {
           had_disconnect = true;
           showToast('Connection lost. Reconnecting…', 'error', 4000);
@@ -2014,6 +2028,9 @@ export function bootstrap(root_element) {
       transport,
       gotoIssue: (id) => router.gotoIssue(id)
     });
+    setCompareConnection = compare_view.setConnection;
+    setCompareConnection(compare_connected);
+    setCompareWorkspaceScope = compare_view.setWorkspaceScope;
 
     // 유지보수 탭(UI-z23a3)은 작업공간을 바꿔도 같은 보고를 표시한다.
     const maintenance_view = createMaintenanceView(maintenance_root, {
