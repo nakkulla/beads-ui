@@ -2202,6 +2202,35 @@ describe('worker/compare-projection filters', () => {
     expect(prepareHistorical).toHaveBeenCalledTimes(1);
   });
 
+  test('keeps durable Codex usage when fresh history preparation returns no supplement', async () => {
+    const attempt = makeAttempt({
+      runner: 'codex',
+      session_id: 'history-session',
+      usage_segments: [
+        { model: 'sol', usage: { input_tokens: 40, output_tokens: 4 } }
+      ]
+    });
+
+    const model = await prepareCompareSnapshot(
+      {},
+      {
+        workspaces: [makeWorkspace({ attempts: [attempt] })],
+        observations: /** @type {any} */ ({
+          prepareHistorical: async () => null,
+          get: () => ({
+            usage_segments: [
+              { model: 'sol', usage: { input_tokens: 90, output_tokens: 9 } }
+            ]
+          })
+        }),
+        presets: [],
+        catalog: null
+      }
+    );
+
+    expect(rowsOf(model)[0].usage.tokens).toBe(44);
+  });
+
   test('does not prepare an ended attempt excluded by compare filters', async () => {
     const prepareHistorical = vi.fn(async () => null);
 

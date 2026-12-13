@@ -3240,13 +3240,23 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
           return;
         }
         try {
-          const prepared =
+          const historical =
             attempt.observation_checked === true
               ? null
               : await observations.prepareHistorical(
                   workspace.root_dir,
                   attempt
                 );
+          // A Codex supplement is usable only after this request revalidates it.
+          const prepared =
+            historical ??
+            (attempt.observation_checked !== true && attempt.runner !== 'codex'
+              ? observations.get(
+                  workspace.root_dir,
+                  attempt.attempt_id,
+                  attempt
+                )
+              : null);
           const previous = normalizeModelObservations([
             ...(attempt.model_observations || []),
             ...(prepared?.model_observations || [])
