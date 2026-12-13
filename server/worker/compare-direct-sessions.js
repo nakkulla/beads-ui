@@ -244,13 +244,85 @@ function toolsOf(event, entry, calls) {
 }
 
 /**
- * @param {string} command
+ * @param {string} argument
  * @returns {string|null}
  */
+function literalRepo(argument) {
+  const quote = argument[0];
+  const quoted = quote === "'" || quote === '"';
+  if (quoted && (!argument.endsWith(quote) || argument.length < 2)) {
+    return null;
+  }
+  const value = quoted ? argument.slice(1, -1) : argument;
+  return value.startsWith('/') &&
+    (quote === "'" || !/[$`\\]/u.test(value)) &&
+    (quoted || !/[!"'*?[\]{}]/u.test(value))
+    ? path.resolve(value)
+    : null;
+}
+
+/**
+ * @param {string} command
+ * @returns {string|null|false}
+ */
 function commandRepo(command) {
-  const option =
-    /(?:\bbd\s+-C\s+|\bWORKFLOW_REPO_ROOT=|\bworkdir:\s*|(?:^|[\n;&])\s*cd\s+|--repo\s+)["'\x60]?(\/[^\s"'\x60;,]+)/gu;
-  return [...command.matchAll(option)][0]?.[1] ?? null;
+  const bd_repos = [
+    ...command.matchAll(
+      /\bbd\s+-C\s+("[^"\n]*"|'[^'\n]*'|[^\s;&|]+)(?=[\s;&|]|$)/gu
+    )
+  ].map((match) => literalRepo(match[1]));
+  if (bd_repos.includes(null)) {
+    return false;
+  }
+  const receipt_repos = (
+    command.match(/(?:"[^"\n]*"|'[^'\n]*'|[^"'\n;&|])+/gu) ?? []
+  )
+    .filter(
+      (part) =>
+        /\bland-quick-fix\.py\b|\bwrite-exec-receipt\.py\b/u.test(part) ||
+        (/--bead\s/u.test(part) && /--receipt\s/u.test(part))
+    )
+    .flatMap((part) => [
+      ...part.matchAll(
+        /--repo(?:=|\s+)("[^"\n]*"|'[^'\n]*'|[^\s;&|,]+)(?=[\s;&|,]|$)/gu
+      )
+    ])
+    .map((match) => match[1]);
+  // Recorded receipt scripts can pass a shell variable and carry the root in
+  // the tool cwd or transport locator.
+  const receipt_literals = receipt_repos
+    .filter(
+      (argument) =>
+        !/^(?:"\$(?:\w+|\{\w+\})"|\$(?:\w+|\{\w+\}))$/u.test(argument)
+    )
+    .map(literalRepo);
+  if (receipt_literals.includes(null)) {
+    return false;
+  }
+  const transport = [
+    ...command.matchAll(
+      /\bWORKFLOW_REPO_ROOT=("[^"\n]*"|'[^'\n]*'|[^\s;&|,`]+)/gu
+    )
+  ].map((match) => literalRepo(match[1]));
+  const explicit = new Set(
+    [...bd_repos, ...receipt_literals, ...transport].filter(Boolean)
+  );
+  if (explicit.size > 0) {
+    return explicit.size === 1 ? [...explicit][0] : false;
+  }
+  const shell_dirs = [
+    ...command.matchAll(
+      /(?:^|[\n;&|])[ \t]*cd[ \t]+("[^"\n]*"|'[^'\n]*'|[^\s;&|,`]+)/gu
+    )
+  ].map((match) => literalRepo(match[1]));
+  if (shell_dirs.includes(null)) {
+    return false;
+  }
+  const tool_dirs = [
+    ...command.matchAll(/\bworkdir:\s*("[^"\n]*"|'[^'\n]*'|[^\s;&|,`]+)/gu)
+  ].map((match) => literalRepo(match[1]));
+  const fallback = new Set([...shell_dirs, ...tool_dirs].filter(Boolean));
+  return fallback.size > 1 ? false : ([...fallback][0] ?? null);
 }
 
 /**
@@ -264,7 +336,7 @@ function workflowCall(command, cwd, turn) {
     ...new Set(
       [
         ...command.matchAll(
-          /\bbd\s+(?:-C\s+["']?[^\s"']+["']?\s+)?update\s+["']?([\w.-]+)["']?(?=[\s;])/gu
+          /\bbd\s+(?:-C\s+(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]+)\s+)?update\s+["']?([\w.-]+)["']?(?=[\s;])/gu
         )
       ].map((match) => match[1])
     )
@@ -292,8 +364,12 @@ function workflowCall(command, cwd, turn) {
   ) {
     return null;
   }
+  const repo = commandRepo(command);
+  if (repo === false) {
+    return null;
+  }
   return {
-    repo: commandRepo(command) ?? cwd,
+    repo: repo ?? cwd,
     turn,
     updates,
     receipt_beads,

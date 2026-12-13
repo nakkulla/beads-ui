@@ -1477,7 +1477,7 @@ describe('worker/compare-projection filters', () => {
     });
   });
 
-  test('folds completed Claude responses only, excluding design and merge usage', async () => {
+  test.each([false, true])('bounds Claude work, resume=%s', async (resume) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-claude-'));
     const file = path.join(dir, 'sample.jsonl');
     const sessionId = 'claude-sample';
@@ -1580,12 +1580,29 @@ describe('worker/compare-projection filters', () => {
         impl_review: `self@${SHA}`,
         verdict: 'APPROVE'
       }),
-      assistant(6000, 'merge', 100, 'max')
+      assistant(6000, 'merge', 100, 'max'),
+      ...(resume
+        ? [
+            assistant(
+              7000,
+              'resume',
+              100,
+              'max',
+              call('resume', 'bd update UI-1 --status in_progress --json')
+            ),
+            result(8000, 'resume', {
+              id: 'UI-1',
+              status: 'in_progress',
+              metadata: { session_ref }
+            }),
+            assistant(9000, 'unfinished', 1000, 'max')
+          ]
+        : [])
     ];
     fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
     try {
       const model = await prepareCompareSnapshot(
-        { since: 4500, until: 5100 },
+        resume ? {} : { since: 4500, until: 5100 },
         {
           workspaces: [
             makeWorkspace({
@@ -2237,6 +2254,121 @@ describe('worker/compare-projection filters', () => {
 });
 
 describe('direct implementation evidence', () => {
+  test('uses explicit repository arguments for Bead updates and receipts despite the shell directory', async () => {
+    await withDirectCodex(async ({ source, run, issue, root_dir }) => {
+      source.turn(1000, 'first');
+      source.tool(
+        2000,
+        `cd /tmp && bd -C '${root_dir}' update UI-1 --status in_progress --json`,
+        {
+          id: 'UI-1',
+          status: 'in_progress',
+          metadata: { session_ref: source.ref }
+        }
+      );
+      source.tokens(3000, 'implementation', 5);
+      source.tool(
+        4000,
+        `cd /tmp && python3 write-exec-receipt.py --bead UI-1 --receipt main:bead --repo '${root_dir}'`,
+        {
+          bead: 'UI-1',
+          head: SHA,
+          exec_receipt: `main:bead@${SHA}`,
+          session_ref: source.ref
+        }
+      );
+      const model = await run({ issues: { 'UI-1': issue() } });
+
+      expect(model.tasks).toMatchObject([
+        { bead_id: 'UI-1', finished_at: 4000, usage: { tokens: 5 } }
+      ]);
+    });
+  });
+
+  test.each(
+    /** @type {const} */ ([
+      'foreign explicit repository',
+      'conflicting explicit repositories',
+      'unverified subdirectory',
+      'unverified external worktree',
+      'conflicting shell directories'
+    ])
+  )('keeps the claim unconfirmed with %s', async (kind) => {
+    await withDirectCodex(async ({ source, run, issue, root_dir }) => {
+      source.turn(1000, 'first');
+      const update = 'update UI-1 --status in_progress --json';
+      const commands = {
+        'foreign explicit repository': `cd '${root_dir}' && bd -C /other ${update}`,
+        'conflicting explicit repositories': `bd -C '${root_dir}' ${update} && bd -C /other ${update}`,
+        'unverified subdirectory': `cd '${root_dir}/unverified' && bd ${update}`,
+        'unverified external worktree': `cd /other/UI-1 && bd ${update}`,
+        'conflicting shell directories': `cd '${root_dir}' && cd /other && bd ${update}`
+      };
+      source.tool(2000, commands[kind], {
+        id: 'UI-1',
+        status: 'in_progress',
+        metadata: { session_ref: source.ref }
+      });
+      source.tokens(3000, 'implementation', 5);
+      source.complete(4000);
+      const model = await run({ issues: { 'UI-1': issue() } });
+
+      expect(model.tasks).toEqual([]);
+    });
+  });
+
+  test('leaves an interval open when its receipt explicitly targets another repository', async () => {
+    await withDirectCodex(async ({ source, run, issue, root_dir }) => {
+      source.turn(1000, 'first');
+      source.claim(2000);
+      source.tokens(3000, 'implementation', 5);
+      source.tool(
+        4000,
+        `cd '${root_dir}' && python3 write-exec-receipt.py --bead UI-1 --receipt main:bead --repo /other`,
+        {
+          bead: 'UI-1',
+          head: SHA,
+          exec_receipt: `main:bead@${SHA}`,
+          session_ref: source.ref
+        }
+      );
+      const model = await run({ issues: { 'UI-1': issue() } });
+
+      expect(model.tasks).toEqual([]);
+    });
+  });
+
+  test('extends a Codex interval through the same commit’s implementation review', async () => {
+    await withDirectCodex(async ({ source, run, issue }) => {
+      source.turn(1000, 'implementation');
+      source.claim(2000);
+      source.tokens(3000, 'implementation', 5);
+      source.complete(4000);
+      source.turn(4500, 'review');
+      source.tokens(5000, 'review', 7);
+      source.tool(6000, 'python3 record-review.py --bead UI-1 --review final', {
+        bead: 'UI-1',
+        anchor: SHA,
+        impl_review: `self@${SHA}`,
+        verdict: 'APPROVE'
+      });
+      source.tokens(7000, 'post-implementation', 100);
+      const model = await run(
+        { issues: { 'UI-1': issue() } },
+        { since: 5900, until: 6100 }
+      );
+
+      expect(model.tasks).toMatchObject([
+        {
+          session_count: 1,
+          finished_at: 6000,
+          duration_ms: 4000,
+          usage: { tokens: 12 }
+        }
+      ]);
+    });
+  });
+
   test('combines distinct direct and Worker sessions in the same model group', async () => {
     await withDirectCodex(async (fixture) => {
       const { source, run, issue } = fixture;
@@ -2694,6 +2826,7 @@ function directCodexFixture(dir) {
   return {
     source,
     makeSource,
+    root_dir: dir,
     /** @param {Record<string, any>} [overrides] */
     issue(overrides = {}) {
       return makeIssue({
