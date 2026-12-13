@@ -1515,7 +1515,8 @@ export function createCompareSources(sources = {}) {
       );
       if (
         trees.some((tree) => !tree) ||
-        trees[0]?.identity?.parent_thread_id !== null ||
+        // Older root logs can have thread-scoped usage without session_meta.
+        trees[0]?.identity?.parent_thread_id ||
         files.some(({ file }, index) => {
           const tree = trees[index];
           const before = identities_before[index - 1];
