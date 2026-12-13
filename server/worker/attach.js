@@ -1632,6 +1632,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         ? completionIntent.attemptSettled(input)
         : Promise.resolve();
     },
+    recoverConflict: (root) =>
+      completionActionDriver?.recoverConflict?.(root) ??
+      Promise.resolve('wait'),
     verifyRepair: {
       readPr: (bead_id, pr_url) =>
         prActions?.readVerifyRepairPr(bead_id, pr_url) ??
@@ -2477,6 +2480,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       store: runtime.queueStore,
       timeline,
       prActions,
+      ownerRefusal: (id) =>
+        scheduler.sessionOwnerRefusal(keyFor(workspace_root), id),
       bd,
       notifyChanged: (/** @type {string} */ ws_key) => emitQueueChanged(ws_key),
       kickMerge: () => mergeQueue.kick(),
@@ -2516,6 +2521,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       observe: resolvedCompletionActionDriver.observe,
       onAction: resolvedCompletionActionDriver.onAction,
       adoptLegacy: resolvedCompletionActionDriver.adoptLegacyTimeout,
+      recoverConflict: resolvedCompletionActionDriver.recoverConflict,
       onAttemptSettled: resolvedCompletionActionDriver.onAttemptSettled,
       log
     });

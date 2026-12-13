@@ -58,7 +58,9 @@ import {
   AUTO_REVERIFY_CANCELLED,
   AUTO_REVIEW_HOLD_REASONS,
   REVIEW_HOLD_REASONS,
-  completionReviewWaitReason
+  completionReviewWaitReason,
+  conflictConversationOwns,
+  conflictRetryValid
 } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
@@ -532,6 +534,133 @@ export function endGithubHold(ctx, bead_id, started) {
 }
 
 /**
+ * Resolve one persisted wait to its exact linear resume leaf.
+ *
+ * @param {any} q
+ * @param {any} entry
+ * @returns {{ state: 'active'|'retry'|'terminal'|'invalid', leaf: any|null, reason: string|null }}
+ */
+export function resolutionLineage(q, entry) {
+  const resolution = entry?.resolution;
+  if (!resolution || resolution.state === 'invalid') {
+    return {
+      state: 'invalid',
+      leaf: null,
+      reason: 'resolution_wait_invalid'
+    };
+  }
+  const attempts = Object.values(q?.attempts || {});
+  let leaf = q?.attempts?.[resolution.attempt_id];
+  if (!leaf) {
+    return {
+      state: 'invalid',
+      leaf: null,
+      reason: 'resolution_attempt_missing'
+    };
+  }
+  const visited = new Set();
+  const initial = leaf;
+  let origin = initial.retry?.origin_attempt_id ?? null;
+  while (leaf) {
+    if (visited.has(leaf.attempt_id)) {
+      return {
+        state: 'invalid',
+        leaf,
+        reason: 'resolution_lineage_ambiguous'
+      };
+    }
+    visited.add(leaf.attempt_id);
+    if (leaf.bead_id !== resolution.subject_bead_id) {
+      return {
+        state: 'invalid',
+        leaf,
+        reason: 'resolution_subject_mismatch'
+      };
+    }
+    if (leaf.conflict_resolution !== true) {
+      return {
+        state: 'invalid',
+        leaf,
+        reason: 'resolution_attempt_not_conflict'
+      };
+    }
+    // The first environmental failure may be on a resumed child.
+    if (origin === null && leaf.retry?.origin_attempt_id) {
+      origin = leaf.retry.origin_attempt_id;
+      if (!visited.has(origin)) {
+        return {
+          state: 'invalid',
+          leaf,
+          reason: 'resolution_lineage_ambiguous'
+        };
+      }
+    }
+    if (
+      (initial.repo && leaf.repo && leaf.repo !== initial.repo) ||
+      (resolution.base_ref &&
+        leaf.target_base &&
+        leaf.target_base !== resolution.base_ref) ||
+      (initial.pr_url && leaf.pr_url && initial.pr_url !== leaf.pr_url) ||
+      (leaf.retry?.origin_attempt_id && leaf.retry.origin_attempt_id !== origin)
+    ) {
+      return { state: 'invalid', leaf, reason: 'resolution_subject_mismatch' };
+    }
+    // A fresh retry can carry only the ladder origin. Accept a single
+    // successor of the spent rung, never a sibling picked by insertion order.
+    const children = attempts.filter(
+      (/** @type {any} */ attempt) =>
+        attempt?.resumed_from === leaf.attempt_id ||
+        (origin !== null &&
+          !attempt.resumed_from &&
+          attempt.attempt_id !== origin &&
+          !visited.has(attempt.attempt_id) &&
+          attempt.retry?.origin_attempt_id === origin &&
+          attempt.retry.attempts ===
+            leaf.retry?.attempts +
+              (attempt.retry.next_at === null && !attempt.retry.exhausted
+                ? 0
+                : 1))
+    );
+    if (children.length > 1) {
+      return {
+        state: 'invalid',
+        leaf,
+        reason: 'resolution_lineage_ambiguous'
+      };
+    }
+    if (children.length === 0) {
+      break;
+    }
+    leaf = children[0];
+  }
+  if (leaf.status === 'retry_wait') {
+    if (
+      !conflictRetryValid(q, leaf, true) ||
+      !visited.has(origin) ||
+      attempts.some(
+        (/** @type {any} */ item) =>
+          item.retry?.origin_attempt_id === origin &&
+          !visited.has(item.attempt_id)
+      )
+    ) {
+      return { state: 'invalid', leaf, reason: 'resolution_lineage_ambiguous' };
+    }
+    return { state: 'retry', leaf, reason: null };
+  }
+  if (leaf.status === 'running' || leaf.status === 'paused') {
+    return { state: 'active', leaf, reason: null };
+  }
+  if (TERMINAL_ATTEMPT_STATUSES.has(leaf.status || '')) {
+    return { state: 'terminal', leaf, reason: null };
+  }
+  return {
+    state: 'invalid',
+    leaf,
+    reason: 'resolution_attempt_status_invalid'
+  };
+}
+
+/**
  * Build a workspace's merge driver.
  *
  * @param {{
@@ -886,84 +1015,6 @@ export function createMergeQueue(deps) {
   }
 
   /**
-   * Resolve one persisted wait to its exact linear resume leaf.
-   *
-   * @param {any} q
-   * @param {any} entry
-   * @returns {{ state: 'active'|'terminal'|'invalid', leaf: any|null, reason: string|null }}
-   */
-  function resolutionLineage(q, entry) {
-    const resolution = entry?.resolution;
-    if (!resolution || resolution.state === 'invalid') {
-      return {
-        state: 'invalid',
-        leaf: null,
-        reason: 'resolution_wait_invalid'
-      };
-    }
-    const attempts = Object.values(q?.attempts || {});
-    let leaf = q?.attempts?.[resolution.attempt_id];
-    if (!leaf) {
-      return {
-        state: 'invalid',
-        leaf: null,
-        reason: 'resolution_attempt_missing'
-      };
-    }
-    const visited = new Set();
-    while (leaf) {
-      if (visited.has(leaf.attempt_id)) {
-        return {
-          state: 'invalid',
-          leaf,
-          reason: 'resolution_lineage_ambiguous'
-        };
-      }
-      visited.add(leaf.attempt_id);
-      if (leaf.bead_id !== resolution.subject_bead_id) {
-        return {
-          state: 'invalid',
-          leaf,
-          reason: 'resolution_subject_mismatch'
-        };
-      }
-      if (leaf.conflict_resolution !== true) {
-        return {
-          state: 'invalid',
-          leaf,
-          reason: 'resolution_attempt_not_conflict'
-        };
-      }
-      const children = attempts.filter(
-        (/** @type {any} */ attempt) =>
-          attempt?.resumed_from === leaf.attempt_id
-      );
-      if (children.length > 1) {
-        return {
-          state: 'invalid',
-          leaf,
-          reason: 'resolution_lineage_ambiguous'
-        };
-      }
-      if (children.length === 0) {
-        break;
-      }
-      leaf = children[0];
-    }
-    if (leaf.status === 'running' || leaf.status === 'paused') {
-      return { state: 'active', leaf, reason: null };
-    }
-    if (TERMINAL_ATTEMPT_STATUSES.has(leaf.status || '')) {
-      return { state: 'terminal', leaf, reason: null };
-    }
-    return {
-      state: 'invalid',
-      leaf,
-      reason: 'resolution_attempt_status_invalid'
-    };
-  }
-
-  /**
    * Find one unbound live resolution leaf left by a pre-journal process.
    *
    * @param {string} subject_bead_id
@@ -981,7 +1032,9 @@ export function createMergeQueue(deps) {
       (/** @type {any} */ attempt) =>
         attempt?.bead_id === subject_bead_id &&
         attempt.conflict_resolution === true &&
-        (attempt.status === 'running' || attempt.status === 'paused') &&
+        (attempt.status === 'running' ||
+          attempt.status === 'paused' ||
+          attempt.status === 'retry_wait') &&
         !parents.has(attempt.attempt_id)
     );
     if (live.length === 0) {
@@ -993,7 +1046,10 @@ export function createMergeQueue(deps) {
         reason: 'resolution_lineage_ambiguous'
       };
     }
-    return { attempt_id: live[0].attempt_id, reason: null };
+    return {
+      attempt_id: live[0].retry?.origin_attempt_id || live[0].attempt_id,
+      reason: null
+    };
   }
 
   /**
@@ -1040,7 +1096,7 @@ export function createMergeQueue(deps) {
     return lane.some(
       (/** @type {any} */ entry) =>
         entry.resolution?.state === 'yielded' &&
-        resolutionLineage(q, entry).state === 'active'
+        ['active', 'retry'].includes(resolutionLineage(q, entry).state)
     );
   }
 
@@ -1413,6 +1469,7 @@ export function createMergeQueue(deps) {
     const lane = Array.isArray(q?.merge_queue) ? q.merge_queue : [];
     return lane.some(
       (/** @type {any} */ entry) =>
+        held_this_pass.has(entry.bead_id) ||
         !!entry.hold ||
         completionReviewWaitReason(q.completion_intents?.[entry.bead_id]) !==
           null
@@ -1865,6 +1922,16 @@ export function createMergeQueue(deps) {
         continue;
       }
       const lineage = resolutionLineage(q, entry);
+      if (lineage.state === 'retry' && !conflictRetryValid(q, lineage.leaf)) {
+        const restored = deps.store.restoreRetryLineage(workspace, {
+          attempt_id: lineage.leaf.attempt_id,
+          at: now()
+        });
+        if (restored.ok) {
+          changed = true;
+        }
+        continue;
+      }
       if (lineage.state !== 'terminal') {
         continue;
       }
@@ -1937,7 +2004,10 @@ export function createMergeQueue(deps) {
       if (lineage.state === 'terminal') {
         return true;
       }
-      if (resolution.state === 'waiting' && resolution.deadline_at <= now()) {
+      if (
+        resolution.state === 'waiting' &&
+        (lineage.state === 'retry' || resolution.deadline_at <= now())
+      ) {
         return true;
       }
     }
@@ -1960,6 +2030,19 @@ export function createMergeQueue(deps) {
       }
       let resolution = entry.resolution;
       if (!resolution) {
+        if (
+          conflictConversationOwns(
+            workspace,
+            snapshot(),
+            subject_bead_id,
+            queue_bead_id,
+            entry.authority?.requested_head_sha ||
+              completionIntent(queue_bead_id)?.subject.head_sha
+          )
+        ) {
+          held_this_pass.add(queue_bead_id);
+          return { kind: 'yielded' };
+        }
         const restored = restorableResolutionAttempt(subject_bead_id);
         if (restored.reason) {
           await failResolution(queue_bead_id, subject_bead_id, restored.reason);
@@ -2037,7 +2120,7 @@ export function createMergeQueue(deps) {
         return { kind: 'yielded' };
       }
       const left = resolution.deadline_at - now();
-      if (left <= 0) {
+      if (left <= 0 || lineage.state === 'retry') {
         let ok = false;
         try {
           ok = deps.store.yieldResolutionWait(workspace, {
@@ -3006,6 +3089,10 @@ export function createMergeQueue(deps) {
           return;
         }
         if (!result.ok) {
+          if (result.reason === 'resolution_owner_busy') {
+            held_this_pass.add(root_bead_id);
+            return;
+          }
           if (result.reason === 'worker_sessions_busy') {
             halted = true;
             halted_on_conflict = {
@@ -3447,6 +3534,10 @@ export function createMergeQueue(deps) {
           return;
         }
         if (!result.ok) {
+          if (result.reason === 'resolution_owner_busy') {
+            held_this_pass.add(bead_id);
+            return;
+          }
           if (result.reason === 'worker_sessions_busy') {
             halted = true;
             halted_on_conflict = {

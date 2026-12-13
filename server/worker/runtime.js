@@ -288,6 +288,7 @@ export function createWorkerRuntime() {
   const resolveSession = createResolveSession({
     getConfig,
     store: {
+      snapshot: (ws) => queueStore.snapshot(ws),
       recordTimelineEvent: (ws, input) =>
         queueStore.recordTimelineEvent(ws, input),
       recordInteractiveSession: (ws, rec) =>

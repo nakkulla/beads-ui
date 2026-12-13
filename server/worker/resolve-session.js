@@ -55,7 +55,11 @@ import {
   foreignHandoffReason
 } from './foreign-handoff.js';
 import { isImplementationSource } from './implementation-attempt.js';
-import { holdsHandoffReservation, sameReverifyPair } from './queue-store.js';
+import {
+  conflictAttemptOwns,
+  holdsHandoffReservation,
+  sameReverifyPair
+} from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   conditionWaitTipFor,
@@ -1414,7 +1418,7 @@ export function failedDiscardOperation(queue, bead_id) {
  * @property {(runner: string) => string|null} [resolveRunner]
  * @property {(file_path: string) => { mtimeMs: number }} [statFile]
  * @property {() => number} [now]
- * @property {{ recordInteractiveSession: (workspace: string, record: any) => ({ok: boolean}|void), recordTimelineEvent?: (workspace: string, input: import('./bead-timeline.js').TimelineAppendInput) => void }} [store]
+ * @property {{ snapshot?: (workspace: string) => import('./queue-store.js').Queue, recordInteractiveSession: (workspace: string, record: any) => ({ok: boolean}|void), recordTimelineEvent?: (workspace: string, input: import('./bead-timeline.js').TimelineAppendInput) => void }} [store]
  * @property {(...args: any[]) => void} [log]
  * @property {string} [heartbeatPath]
  * @property {{ home_dir?: string, hostname?: string, fs?: any, now?: () => number }} [sessionRefOptions]
@@ -1814,6 +1818,16 @@ export function createResolveSession(deps) {
           ? freshArgs(runner, launch_session_id, prompt)
           : forkArgs(fork_runner, session_id, prompt, launch_session_id, cwd);
       const opened_at = deps.now ? deps.now() : Date.now();
+      const failure_intent = deps.store?.snapshot?.(input.workspace)
+        .completion_intents?.[input.bead_id];
+      const conflict_target =
+        failure_intent?.terminal_reason?.stage === 'conflict_resolution' &&
+        failure_intent.terminal_reason.reason === input.failure.reason
+          ? {
+              pr_url: failure_intent.subject.pr_url,
+              head_sha: failure_intent.subject.head_sha
+            }
+          : null;
       const launch_record = {
         opening_id,
         provider: runner,
@@ -1828,6 +1842,7 @@ export function createResolveSession(deps) {
         cwd,
         conversation: {
           ...newConversation(input.failure, input.verify_hold ?? null),
+          ...(conflict_target ? { conflict_target } : {}),
           ...result_format
         }
       };
@@ -1841,17 +1856,23 @@ export function createResolveSession(deps) {
                 }
               }
             : {}),
-          beforeOpen: () =>
-            reserveConversationOpening(
+          beforeOpen: () => {
+            const opening = {
+              ...launch_record,
+              bead_id: input.bead_id,
+              kind: 'resolve',
+              launched_at: opened_at
+            };
+            const queue = deps.store?.snapshot?.(input.workspace);
+            if (queue && conflictAttemptOwns(queue, opening)) {
+              throw new Error('resolution_owner_busy');
+            }
+            return reserveConversationOpening(
               input.workspace,
-              {
-                ...launch_record,
-                bead_id: input.bead_id,
-                kind: 'resolve',
-                launched_at: opened_at
-              },
+              opening,
               result_format.result_record_version
-            ),
+            );
+          },
           marker: RESOLVE_PANE_MARKER,
           key: input.bead_id,
           tmux_session: tmuxSessionName(),

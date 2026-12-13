@@ -4,6 +4,7 @@
  * process runner are fakes, so the ledger CAS, the coordinator's exact
  * alignment and its prepare/launch refusals are the production code.
  */
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import { createLockManager } from './locks.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
+import { queueFilePath } from './state-paths.js';
 
 const BEAD = 'UI-row';
 const OLDER = '0'.repeat(40);
@@ -74,6 +76,140 @@ function isAncestor(ancestor, descendant) {
   }
   return false;
 }
+
+describe('read-only PR 492 recovery check', () => {
+  test.each([
+    ['requeued', 0],
+    ['reused', 0],
+    ['merged', 0],
+    ['failed', 0],
+    ['other', 0],
+    ['disabled', 0],
+    ['stale', 1],
+    ['unknown', 1],
+    ['blocked', 1]
+  ])('distinguishes %s without editing the queue', (mode, exit) => {
+    const id = 'UI-wi8a';
+    const pr_url = 'https://github.com/nakkulla/beads-ui/pull/492';
+    const repo = mode === 'other' ? 'other/other' : 'nakkulla/beads-ui';
+    const file = queueFilePath(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const stub = (/** @type {string} */ name, /** @type {string} */ body) =>
+      fs.writeFileSync(path.join(root, name), '#!/bin/sh\n' + body, {
+        mode: 0o755
+      });
+    stub(
+      'git',
+      `case "$*" in
+      *HEAD*) echo ${TIP};;
+      *--git-common-dir*) echo "${root}/.git";;
+      *get-url*) echo https://github.com/${repo}.git;;
+      *ls-remote*) echo '${MERGED} refs/heads/main';;
+      *) exit 1;;
+    esac`
+    );
+    stub(
+      'gh',
+      `echo '${JSON.stringify({
+        url: pr_url,
+        headRefName: id,
+        headRefOid: NEWER,
+        baseRefName: 'main',
+        baseRefOid: mode === 'requeued' ? OLDER : MERGED,
+        state: mode === 'merged' ? 'MERGED' : 'OPEN',
+        mergeCommit: { oid: ADVANCED }
+      })}'`
+    );
+    const active = mode === 'stale';
+    const op = ['reused', 'failed'].includes(String(mode));
+    const authorized = !['disabled', 'blocked'].includes(String(mode));
+    const beaded = { bead_id: id };
+    const head = { head_sha: NEWER, base_sha: MERGED };
+    const queue = {
+      auto_merge: authorized,
+      attempts: {
+        res: {
+          ...beaded,
+          conflict_resolution: true,
+          status: active ? 'retry_wait' : 'superseded',
+          retry: { origin_attempt_id: 'res', next_at: active ? 1 : null }
+        }
+      },
+      lineages: active
+        ? [{ ...beaded, origin_attempt_id: 'res', next_at: 1 }]
+        : [],
+      completion_intents: {
+        [id]: {
+          target_base: 'main',
+          phase:
+            mode === 'merged'
+              ? 'completed'
+              : mode === 'blocked'
+                ? 'needs_human'
+                : 'gating',
+          subject: {
+            ...beaded,
+            ...head,
+            pr_url,
+            merged_sha: mode === 'merged' ? ADVANCED : null
+          },
+          terminal_reason:
+            mode === 'blocked'
+              ? {
+                  stage: 'conflict_resolution',
+                  reason:
+                    'conflict_unresolved:resolution_attempt_status_invalid'
+                }
+              : null,
+          conflict_recoveries:
+            mode === 'unknown' || op
+              ? []
+              : [{ origin_attempt_id: 'res', ...head }]
+        }
+      },
+      done: mode === 'merged' ? [beaded] : [],
+      merge_queue: mode === 'requeued' || active ? [beaded] : [],
+      repo_operations: op
+        ? {
+            op: {
+              kind: 'verify',
+              subjects: [beaded],
+              state: mode === 'failed' ? 'failed' : 'succeeded',
+              target_base: 'main',
+              effective_base_sha: MERGED,
+              verify_head_shas: [NEWER]
+            }
+          }
+        : {}
+    };
+    fs.writeFileSync(file, JSON.stringify(queue));
+    const script = path.resolve(
+      'repo-ops/post-merge.d/2026-12-14-ui-2kl2-pr492-recovery'
+    );
+
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'data:text/javascript,globalThis.setTimeout%3Dfn%3D%3Efn()',
+        script
+      ],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          REPO_OPS_TARGET_SHA: TIP,
+          PATH: root + path.delimiter + process.env.PATH
+        }
+      }
+    );
+
+    expect(result.status, result.stderr).toBe(exit);
+    expect(result.stdout).toContain(TIP);
+    expect(fs.readFileSync(file, 'utf8')).toBe(JSON.stringify(queue));
+  });
+});
 
 /**
  * @typedef {{ name: string, sha: string, mode?: string, type?: string }} TreeEntry

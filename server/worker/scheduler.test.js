@@ -28301,6 +28301,88 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     });
   });
 
+  function conflictConversation() {
+    return {
+      bead_id: 'X1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%1',
+      tmux_session: 'interactive',
+      tmux_window: 'resolve-X1',
+      launched_at: 10,
+      last_seen_alive_at: 10,
+      state: 'live',
+      source: 'attempt',
+      mode: 'fork',
+      conversation: {
+        stop: 'verify',
+        verify_hold: { pr_url: EXT_ROW.pr_url, head_sha: 'a'.repeat(40) }
+      }
+    };
+  }
+
+  test('keeps the verify conversation as the only resolver until handoff settles', async () => {
+    const env = extEnv();
+    const record = conflictConversation();
+    env.store.recordInteractiveSession(WS, record);
+
+    const blocked = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+
+    expect(blocked).toMatchObject({
+      ok: false,
+      reason: 'resolution_owner_busy'
+    });
+    expect(env.runner.spawnOrder).toEqual([]);
+    env.store.updateInteractiveSession(WS, 'X1:resolve', { settled_at: 11 });
+    expect(
+      await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main')
+    ).toMatchObject({ ok: true });
+    expect(env.runner.spawnOrder).toEqual(['X1']);
+  });
+
+  test('excludes a matching conversation while the conflict launch owns the row', async () => {
+    const env = extEnv();
+    await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
+
+    const opened = env.store.recordInteractiveSession(
+      WS,
+      conflictConversation()
+    );
+
+    expect(opened.ok).toBe(false);
+  });
+
+  test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
+    const env = extEnv();
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+
+    await Promise.all([
+      env.scheduler.retryNow(WS, 'X1'),
+      env.scheduler.retryNow(WS, 'X1')
+    ]);
+
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    expect(Object.values(env.store.snapshot(WS).attempts).at(-1)).toMatchObject(
+      {
+        conflict_resolution: true,
+        external_conflict: true,
+        status: 'running',
+        retry: { attempts: 1, origin_attempt_id: original.attempt_id }
+      }
+    );
+  });
+
   test('preserves the failed resolution session as a recovery wait', async () => {
     const env = extEnv();
     const res = await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
