@@ -307,6 +307,7 @@
  * Durable action-required descriptor when a background relaunch cannot choose
  * across runners. Null on ordinary attempts.
  * @property {string} [conflict_fallback_reason] - Reason the resolver opened a fresh session.
+ * @property {string} [conflict_queue_bead_id] - A removed queue seat cannot authorize another retry.
  * @property {boolean} conflict_resolution - Whether this attempt was dispatched
  * to RESOLVE a PR conflict (worker-phase2 §6). It is the single input that
  * relaxes the session-side base-into-branch `git merge` guard, so it is
@@ -743,6 +744,7 @@
  * handoff may go back to the Worker: the last observed Bead status was
  * `open` (UI-3713 §3.3). Absent reads as false; only `true` is kept.
  * @property {ReverifyBasis} [reverify]
+ * @property {ReverifyPair} [conflict_target] - PR pinned by a conflict failure conversation.
  * @property {{ pr_url: string|null, head_sha: string }} [verify_hold] - The
  * hold a verify-failure conversation opened for (UI-nqbx §4.2); a
  * `수정 대기` line is judged against it. Absent for every other conversation.
@@ -1508,6 +1510,10 @@
  * parked by an `auto_merge` OFF boundary, restored verbatim on resume so a
  * pause never refunds the retry budget.
  * @property {CompletionResumedTerminal} [resumed_terminal]
+ * @property {ConflictRecovery[]} [conflict_recoveries]
+ */
+/**
+ * @typedef {{origin_attempt_id:string, head_sha:string, base_sha:string, at:number, hold:CompletionHold|null, op:CompletionOperation|null}} ConflictRecovery
  */
 /**
  * @typedef {Object} QueueOpResult
@@ -1629,6 +1635,7 @@ import {
   beadsRootDir,
   queueFilePath
 } from './state-paths.js';
+import { recoverConversationOpening } from './tmux-launcher.js';
 import {
   consumeUsageReceiptFiles,
   normalizeUsageLegs,
@@ -2298,6 +2305,28 @@ function normalizeCompletionIntent(root_bead_id, value) {
     value.hold_exit_notices
   );
   const hold_return = normalizeCompletionHoldReturn(value.hold_return);
+  /** @type {ConflictRecovery[]} */
+  const recoveries = [];
+  for (const item of Array.isArray(value.conflict_recoveries)
+    ? value.conflict_recoveries
+    : []) {
+    if (
+      isRecord(item) &&
+      typeof item.origin_attempt_id === 'string' &&
+      isSha(item.head_sha) &&
+      isSha(item.base_sha) &&
+      typeof item.at === 'number'
+    ) {
+      recoveries.push({
+        origin_attempt_id: item.origin_attempt_id,
+        head_sha: item.head_sha,
+        base_sha: item.base_sha,
+        at: item.at,
+        hold: normalizeCompletionHold(item.hold),
+        op: normalizeCompletionOperation(item.op)
+      });
+    }
+  }
   if (
     typeof value.target_base !== 'string' ||
     value.target_base.length === 0 ||
@@ -2335,6 +2364,7 @@ function normalizeCompletionIntent(root_bead_id, value) {
     ...(followup_waits.length > 0 ? { followup_waits } : {}),
     ...(hold_exit_notices.length > 0 ? { hold_exit_notices } : {}),
     ...(hold_return ? { hold_return } : {}),
+    ...(recoveries.length ? { conflict_recoveries: recoveries } : {}),
     ...(value.session_pr === true
       ? { session_pr: /** @type {const} */ (true) }
       : {}),
@@ -4711,8 +4741,10 @@ function normalizeConversation(raw) {
       : null;
   const opened_failure = normalizeOpenedFailure(raw.opened_failure);
   const reverify = normalizeReverifyBasis(raw.reverify);
+  const conflict_target = normalizeReverifyPair(raw.conflict_target);
   return {
     stop: raw.stop,
+    ...(conflict_target ? { conflict_target } : {}),
     ...(raw.early_diagnosis === true ? { early_diagnosis: true } : {}),
     wait_id: stringOrNullValue(raw.wait_id),
     processed_message_at: finiteOrNull(raw.processed_message_at),
@@ -4912,6 +4944,178 @@ export function holdsHandoffReservation(record) {
 export function beadHoldsHandoffReservation(sessions, bead_id) {
   return Object.values(sessions || {}).some(
     (record) => record.bead_id === bead_id && holdsHandoffReservation(record)
+  );
+}
+
+/**
+ * Only the PR failure conversation can take this resolver's place. The
+ * reservation survives the pane's disappearance until handoff settlement.
+ *
+ * @param {any} record
+ * @param {string|null|undefined} url
+ * @param {string|null|undefined} head
+ */
+function matchesConflictConversation(record, url, head) {
+  if (!record || record.kind !== 'resolve' || record.settled_at != null) {
+    return false;
+  }
+  const conversation = record.conversation;
+  const hold =
+    conversation?.conflict_target ??
+    conversation?.verify_hold ??
+    conversation?.reverify;
+  if (hold) {
+    return (
+      (!url || !hold.pr_url || hold.pr_url === url) &&
+      (!head || hold.head_sha === head)
+    );
+  }
+  const target =
+    conversation?.handoff?.target ?? conversation?.opened_failure?.target;
+  return (
+    target?.kind === 'merge_gate' &&
+    (!head || target.identity === 'merge_gate:' + head)
+  );
+}
+
+/**
+ * Check the opening journal and the live record in the same synchronous
+ * turn as the attempt write. An unconfirmed opening is still an owner.
+ *
+ * @param {string} workspace
+ * @param {Queue} q
+ * @param {string} subject
+ * @param {string} [root]
+ * @param {string|null} [head]
+ * @param {string|null} [url]
+ */
+export function conflictConversationOwns(
+  workspace,
+  q,
+  subject,
+  root = subject,
+  head = null,
+  url = null
+) {
+  const intent = q.completion_intents?.[root];
+  const pr_url = url || intent?.subject.pr_url;
+  for (const id of new Set([root, subject])) {
+    const key = id + ':resolve';
+    const opening = recoverConversationOpening(workspace, key);
+    if (
+      opening === 'pending' ||
+      matchesConflictConversation(opening, pr_url, head) ||
+      matchesConflictConversation(q.interactive_sessions?.[key], pr_url, head)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The reverse check runs just before the launcher reserves its window.
+ *
+ * @param {Queue} q
+ * @param {any} record
+ */
+export function conflictAttemptOwns(q, record) {
+  if (record.kind !== 'resolve') {
+    return false;
+  }
+  return Object.values(q.attempts).some((attempt) => {
+    if (
+      !attempt.conflict_resolution ||
+      !(
+        attempt.status === 'running' ||
+        attempt.status === 'paused' ||
+        hubWindowPending(attempt)
+      )
+    ) {
+      return false;
+    }
+    const entry = q.merge_queue.find(
+      (item) =>
+        item.resolution?.state !== 'invalid' &&
+        item.resolution?.subject_bead_id === attempt.bead_id
+    );
+    const root = entry?.bead_id || attempt.bead_id;
+    if (root !== record.bead_id && attempt.bead_id !== record.bead_id) {
+      return false;
+    }
+    const resolution = entry?.resolution;
+    const head =
+      resolution && resolution.state !== 'invalid'
+        ? resolution.dispatch_head_sha
+        : attempt.head_oid;
+    return matchesConflictConversation(
+      record,
+      attempt.pr_url || q.completion_intents[root]?.subject.pr_url,
+      head
+    );
+  });
+}
+
+/**
+ * A retry click may have changed only the ledger's due time. The origin
+ * and the consumed count, never that timestamp, identify the same rung.
+ *
+ * @param {Queue} queue
+ * @param {Attempt} attempt
+ * @param {boolean} [allow_missing]
+ */
+export function conflictRetryValid(queue, attempt, allow_missing = false) {
+  const retry = attempt.retry;
+  if (
+    !attempt.conflict_resolution ||
+    attempt.verify_repair ||
+    attempt.status !== 'retry_wait' ||
+    attempt.withdrawn ||
+    !retry?.origin_attempt_id ||
+    !Number.isFinite(retry.next_at) ||
+    retry.exhausted ||
+    !Number.isInteger(retry.max) ||
+    !Number.isInteger(retry.attempts) ||
+    retry.attempts <= 0 ||
+    retry.attempts > Math.min(retry.max, RETRY_MAX) ||
+    (retry.base_moved_count ?? 0) >= 3
+  ) {
+    return false;
+  }
+  const origin = queue.attempts[retry.origin_attempt_id];
+  if (
+    !origin?.conflict_resolution ||
+    origin.bead_id !== attempt.bead_id ||
+    origin.retry?.origin_attempt_id !== origin.attempt_id ||
+    origin.repo !== attempt.repo ||
+    origin.target_base !== attempt.target_base
+  ) {
+    return false;
+  }
+  const matches = queue.lineages.filter(
+    (row) => row.bead_id === attempt.bead_id
+  );
+  if (!matches.length) {
+    return (
+      allow_missing &&
+      !Object.values(queue.attempts).some(
+        (other) =>
+          other.bead_id === attempt.bead_id &&
+          other.attempt_id !== attempt.attempt_id &&
+          (other.status === 'retry_wait' ||
+            other.status === 'running' ||
+            hubWindowPending(other))
+      )
+    );
+  }
+  const [lineage] = matches;
+  return (
+    matches.length === 1 &&
+    lineage.origin_attempt_id === retry.origin_attempt_id &&
+    lineage.attempts === retry.attempts &&
+    (lineage.base_moved_count ?? 0) === (retry.base_moved_count ?? 0) &&
+    lineage.cause === retry.cause &&
+    Number.isFinite(lineage.next_at)
   );
 }
 
@@ -5702,6 +5906,9 @@ export function makeAttempt(fields) {
       ? { conflict_fallback_reason: fields.conflict_fallback_reason }
       : {}),
     conflict_resolution: fields.conflict_resolution === true,
+    ...(typeof fields.conflict_queue_bead_id === 'string'
+      ? { conflict_queue_bead_id: fields.conflict_queue_bead_id }
+      : {}),
     ...(fields.verify_repair === true
       ? { verify_repair: /** @type {const} */ (true) }
       : {}),
@@ -10151,6 +10358,12 @@ export function createQueueStore(options = {}) {
           return false;
         }
         for (const record of Object.values(records)) {
+          if (
+            record.source !== 'recovered' &&
+            conflictAttemptOwns(next, record)
+          ) {
+            return false;
+          }
           if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
             return false;
           }
@@ -12901,7 +13114,17 @@ export function createQueueStore(options = {}) {
           !attempt ||
           typeof attempt.attempt_id !== 'string' ||
           typeof attempt.bead_id !== 'string' ||
-          humanWaitBlocked(workspace, attempt.bead_id)
+          humanWaitBlocked(workspace, attempt.bead_id) ||
+          (attempt.conflict_resolution &&
+            attempt.status === 'running' &&
+            conflictConversationOwns(
+              workspace,
+              next,
+              attempt.bead_id,
+              attempt.conflict_queue_bead_id,
+              attempt.head_oid,
+              attempt.pr_url
+            ))
         ) {
           return false;
         }
@@ -12914,6 +13137,25 @@ export function createQueueStore(options = {}) {
             hasFailureResumeLaunchEvidence(next, attempt.attempt_id)
           ) {
             return false;
+          }
+        }
+        if (
+          attempt.conflict_resolution &&
+          attempt.retry &&
+          attempt.resumed_from &&
+          attempt.status === 'running'
+        ) {
+          const prior = next.attempts[attempt.resumed_from];
+          if (prior?.status === 'retry_wait') {
+            if (
+              !conflictRetryValid(next, prior) ||
+              prior.retry?.origin_attempt_id !==
+                attempt.retry.origin_attempt_id ||
+              prior.retry?.attempts !== attempt.retry.attempts
+            ) {
+              return false;
+            }
+            prior.status = 'superseded';
           }
         }
         next.attempts[attempt.attempt_id] = makeAttempt(attempt);
@@ -13022,6 +13264,14 @@ export function createQueueStore(options = {}) {
         );
         if (
           humanWaitBlocked(workspace, subject_bead_id) ||
+          conflictConversationOwns(
+            workspace,
+            next,
+            subject_bead_id,
+            queue_bead_id,
+            input.dispatch_head_sha,
+            attempt?.pr_url
+          ) ||
           !entry ||
           !identity ||
           entry.resolution !== null ||
@@ -13039,7 +13289,10 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
-        next.attempts[attempt.attempt_id] = makeAttempt(attempt);
+        next.attempts[attempt.attempt_id] = makeAttempt({
+          ...attempt,
+          conflict_queue_bead_id: queue_bead_id
+        });
         entry.resolution = {
           attempt_id: attempt.attempt_id,
           subject_bead_id,
@@ -16455,6 +16708,8 @@ export function createQueueStore(options = {}) {
           attempt.status !== 'retry_wait' ||
           attempt.withdrawn ||
           !attempt.retry ||
+          (attempt.conflict_resolution &&
+            !conflictRetryValid(next, attempt, true)) ||
           typeof attempt.retry.next_at !== 'number' ||
           next.lineages.some((lineage) => lineage.bead_id === attempt.bead_id)
         ) {
@@ -16482,7 +16737,7 @@ export function createQueueStore(options = {}) {
           ...(retry.base_moved_count
             ? { base_moved_count: retry.base_moved_count }
             : {}),
-          next_at: input.at
+          next_at: attempt.conflict_resolution ? retry.next_at : input.at
         });
         return true;
       });
@@ -18562,6 +18817,111 @@ export function createQueueStore(options = {}) {
         next.merge_queue = next.merge_queue.filter(
           (entry) => entry.bead_id !== root_bead_id
         );
+        return true;
+      });
+    },
+
+    /**
+     * Commit the observed successor, retire its exact retry, and restore
+     * queue ownership in one revision. No gate may run before this lands.
+     *
+     * @param {string} workspace
+     * @param {{expected_revision:number,root:string,attempt_id:string,subject:CompletionSubject,legacy_rounds:number,legacy_rebases:number,manual_op:CompletionOperation|null}} input
+     * @returns {QueueOpResult}
+     */
+    resumeResolvedConflict(workspace, input) {
+      const { root, attempt_id, subject } = input;
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        const attempt = next.attempts[attempt_id];
+        const origin = attempt?.retry?.origin_attempt_id;
+        const intent = next.completion_intents[root];
+        const entry = next.merge_queue.find((row) => row.bead_id === root);
+        const authority = entry?.authority;
+        if (
+          !origin ||
+          !attempt.retry ||
+          !conflictRetryValid(next, attempt) ||
+          !subject.head_sha ||
+          !subject.base_sha ||
+          subject.bead_id !== attempt.bead_id ||
+          (next.auto_merge !== true && authority?.source !== 'manual') ||
+          authority?.source === AUTO_REVERIFY ||
+          (!entry &&
+            (!intent ||
+              intent.phase !== 'needs_human' ||
+              !enqueueMember(next, root, intent.session_pr === true))) ||
+          [root, attempt.bead_id].some(
+            (id) =>
+              isMergeShelved(next, id) ||
+              hasActiveDiscardOperation(next, id) ||
+              next.auto_merge_skips[id]
+          ) ||
+          conflictConversationOwns(
+            workspace,
+            next,
+            attempt.bead_id,
+            root,
+            attempt.head_oid,
+            subject.pr_url
+          ) ||
+          intent?.conflict_recoveries?.some(
+            (item) => item.origin_attempt_id === origin
+          )
+        ) {
+          return false;
+        }
+        const at = now();
+        const evidence = {
+          origin_attempt_id: origin,
+          head_sha: subject.head_sha,
+          base_sha: subject.base_sha,
+          at,
+          hold: intent?.hold ?? null,
+          op: intent?.active_op ?? null
+        };
+        if (intent) {
+          (intent.conflict_recoveries ??= []).push(evidence);
+          if (intent.terminal_reason) {
+            intent.resumed_terminal = {
+              ...intent.terminal_reason,
+              resumed_at: at
+            };
+          }
+          intent.phase = input.manual_op ? 'merging' : 'gating';
+          intent.terminal_reason = null;
+          intent.active_op = input.manual_op;
+          intent.hold = null;
+          delete intent.hold_return;
+          intent.subject = subject;
+        } else {
+          attempt.cause_detail = {
+            ...attempt.cause_detail,
+            conflict_recovery: evidence
+          };
+        }
+        attempt.status = 'superseded';
+        attempt.retry.next_at = null;
+        next.lineages = next.lineages.filter(
+          (row) =>
+            row.bead_id !== attempt.bead_id || row.origin_attempt_id !== origin
+        );
+        if (entry) {
+          entry.resolution = null;
+          if (authority?.source !== 'manual') {
+            Object.assign(
+              entry,
+              automaticAuthorityFields(subject.head_sha, attempt.target_base)
+            );
+          }
+        } else {
+          insertRunnableMergeEntry(next, {
+            bead_id: root,
+            resolution: null,
+            resolution_rounds: input.legacy_rounds,
+            rebase_rounds: input.legacy_rebases,
+            ...automaticAuthorityFields(subject.head_sha, attempt.target_base)
+          });
+        }
         return true;
       });
     },

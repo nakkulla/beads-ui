@@ -32,12 +32,15 @@ import {
   foreignHandoffReason
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
+import { hubWindowPending } from './hub-attempt.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
 import {
   MOVED_CANDIDATE_LIMIT,
+  RESOLUTION_REBASE_CAP,
   RESOLUTION_ROUND_CAP,
   endGithubHold,
   queuedGithubHold,
+  resolutionLineage,
   resolutionWaitSettingMs,
   writeGithubHold
 } from './merge-queue.js';
@@ -47,6 +50,8 @@ import {
   COMPLETION_RETRY_MAX,
   completionHoldReturnState,
   completionReviewWaitReason,
+  conflictConversationOwns,
+  conflictRetryValid,
   reverifyAuthority
 } from './queue-store.js';
 import { RECEIPT_HOLD_RESOLUTION } from './receipt-check.js';
@@ -59,6 +64,7 @@ import {
   conditionWaitState,
   isCleanupResolutionFailure
 } from './resolution-ladder.js';
+import { branchForBead } from './worktree.js';
 
 const OUTPUT_TAIL_MAX = 4_000;
 const REASON_MAX = 500;
@@ -902,6 +908,7 @@ export function decideCompletionAction(input) {
  *   observe?: (root_bead_id: string, intent: any, queue: any) => Promise<CompletionFact>|CompletionFact,
  *   onAction?: (root_bead_id: string, action: CompletionAction, intent: any) => Promise<void>|void,
  *   adoptLegacy?: (root_bead_id: string, intent: any, queue: any) => Promise<boolean>|boolean,
+ *   recoverConflict?: (root: string) => Promise<string>,
  *   onAttemptSettled?: (input: any) => Promise<void>|void,
  *   now?: () => number,
  *   conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null,
@@ -999,6 +1006,23 @@ export function createCompletionIntentCoordinator(deps) {
       queue.completion_intents && typeof queue.completion_intents === 'object'
         ? queue.completion_intents
         : {};
+    if (deps.recoverConflict) {
+      const candidates = new Set(
+        (queue.merge_queue || [])
+          .filter((/** @type {any} */ entry) => entry.resolution)
+          .map((/** @type {any} */ entry) => entry.bead_id)
+      );
+      for (const [root, intent] of Object.entries(intents)) {
+        if (interruptedConflict(intent)) {
+          candidates.add(root);
+        }
+      }
+      for (const root of candidates) {
+        if ((await deps.recoverConflict(String(root))) === 'recovered') {
+          return;
+        }
+      }
+    }
     if (queue.auto_merge !== true) {
       for (const [root_bead_id, intent] of Object.entries(intents)) {
         if (queue.verify_repairs?.[intent?.subject?.pr_url]?.reservation) {
@@ -1071,6 +1095,16 @@ export function createCompletionIntentCoordinator(deps) {
       ? queue.merge_queue.filter(
           (/** @type {any} */ entry) =>
             entry?.resolution?.state !== 'yielded' &&
+            (intents[entry.bead_id]?.phase !== 'merging' ||
+              !conflictConversationOwns(
+                workspace,
+                queue,
+                intents[entry.bead_id]?.subject?.bead_id || entry.bead_id,
+                entry.bead_id,
+                entry.resolution?.dispatch_head_sha ||
+                  intents[entry.bead_id]?.subject?.head_sha ||
+                  entry.authority?.requested_head_sha
+              )) &&
             !cleanupRetryParked(queue, entry?.bead_id, now(), conditionWait())
         )
       : [];
@@ -1691,6 +1725,16 @@ function operationIdentity(root_bead_id, kind, failure_key) {
   return `completion-${digest}`;
 }
 
+/** @param {any} intent */
+function interruptedConflict(intent) {
+  return (
+    intent?.phase === 'needs_human' &&
+    intent.terminal_reason?.stage === 'conflict_resolution' &&
+    intent.terminal_reason.reason ===
+      'conflict_unresolved:resolution_attempt_status_invalid'
+  );
+}
+
 /**
  * Live effect owner for the coordinator kernel. The kernel decides one action;
  * this adapter pins gate evidence, journals external effects, and returns every
@@ -1704,7 +1748,8 @@ function operationIdentity(root_bead_id, kind, failure_key) {
  * @param {{
  *   workspace: string,
  *   store: any,
- *   prActions: { completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
+ *   ownerRefusal?: (bead_id:string)=>Promise<string|null>,
+ *   prActions: { observeConflict?: (bead_id:string,url:string,head:string)=>Promise<any>, completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
  *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null> },
  *   timeline?: { append: (input: any) => unknown },
  *   notifyChanged?: (workspace: string) => void,
@@ -1970,6 +2015,194 @@ export function createCompletionActionDriver(deps) {
       base_sha: subject.base_sha,
       evidence: { output_tail: root_bead_id }
     });
+  }
+
+  /**
+   * A handoff, a poll and boot can recover a clean successor. Only the
+   * scheduler can launch or refuse a queued retry on the other verdicts.
+   *
+   * @param {string} root
+   * @returns {Promise<'recovered'|'retry'|'wait'|'resolution_subject_mismatch'|'resolution_history_replaced'>}
+   */
+  async function recoverConflict(root) {
+    const workspace = deps.workspace;
+    /** @type {import('./queue-store.js').Queue} */
+    const queue = deps.store.snapshot(workspace);
+    const intent = queue.completion_intents[root];
+    const entry = queue.merge_queue.find((row) => row.bead_id === root);
+    const legacy = interruptedConflict(intent);
+    const wait = entry?.resolution;
+    if (
+      (!legacy && (!wait || !['waiting', 'yielded'].includes(wait.state))) ||
+      wait?.state === 'invalid' ||
+      (legacy && entry) ||
+      (intent && !legacy && intent.phase !== 'merging') ||
+      (!queue.auto_merge && entry?.authority?.source !== 'manual') ||
+      entry?.hold ||
+      entry?.authority?.source === 'auto_reverify'
+    ) {
+      return 'wait';
+    }
+    const id = wait?.subject_bead_id || intent?.subject.bead_id;
+    const attempts = Object.values(queue.attempts);
+    const pending = attempts.filter(
+      (a) =>
+        a.bead_id === id && a.conflict_resolution && a.status === 'retry_wait'
+    );
+    const [attempt] = pending;
+    if (
+      pending.length !== 1 ||
+      !conflictRetryValid(queue, attempt) ||
+      !attempt.retry ||
+      attempts.some(
+        (a) =>
+          (a.bead_id === root || a.bead_id === id) &&
+          (a.status === 'running' ||
+            a.status === 'paused' ||
+            hubWindowPending(a))
+      ) ||
+      attempt.repo !== (deps.repo || workspace) ||
+      !attempt.target_base ||
+      (intent &&
+        (intent.subject.bead_id !== id ||
+          intent.subject.merged_sha ||
+          intent.target_base !== attempt.target_base)) ||
+      (entry?.authority &&
+        entry.authority.target_base !== attempt.target_base) ||
+      [root, id].some(
+        (key) => queue.merge_shelved[key] || queue.auto_merge_skips[key]
+      )
+    ) {
+      return 'wait';
+    }
+    const origin = attempt.retry.origin_attempt_id;
+    const lineage = resolutionLineage(
+      queue,
+      entry || { resolution: { attempt_id: origin, subject_bead_id: id } }
+    );
+    const head = wait?.dispatch_head_sha || intent?.subject.head_sha;
+    const url = intent?.subject.pr_url || attempt.pr_url;
+    const head_ref = wait?.head_ref || branchForBead(id);
+    const op = intent?.active_op;
+    const failure = op?.failure_key;
+    const terminal = intent?.terminal_reason;
+    if (
+      lineage.state !== 'retry' ||
+      lineage.leaf.attempt_id !== attempt.attempt_id ||
+      !url ||
+      queue.verify_repairs[url]?.reservation ||
+      !head ||
+      !/^[0-9a-f]{40}$/i.test(head) ||
+      (attempt.pr_url && attempt.pr_url !== url) ||
+      (attempt.conflict_queue_bead_id &&
+        attempt.conflict_queue_bead_id !== root) ||
+      (wait && wait.base_ref !== attempt.target_base) ||
+      (intent &&
+        (intent.subject.head_sha !== head ||
+          (intent.hold && intent.hold.head_sha !== head))) ||
+      (op &&
+        (op.kind !== 'merge_subject' ||
+          op.status !== 'prepared' ||
+          op.attempt_id !== null ||
+          failure?.stage !== 'merge_subject' ||
+          failure.reason !== 'merge_ready' ||
+          failure.subject_sha !== head ||
+          failure.base_sha !== intent.subject.base_sha ||
+          op.op_id !== operationIdentity(root, 'merge_subject', failure))) ||
+      (legacy &&
+        (!op ||
+          !terminal ||
+          !sameFailure(terminal.failure_key, failure) ||
+          (terminal.op_id && terminal.op_id !== op.op_id) ||
+          !attempt.finished_at ||
+          attempt.finished_at > terminal.at ||
+          attempt.head_oid !== head ||
+          (intent.hold && intent.hold.at > attempt.finished_at) ||
+          (intent.session_pr && !attempt.external_conflict))) ||
+      conflictConversationOwns(workspace, queue, id, root, head, url)
+    ) {
+      return 'wait';
+    }
+    try {
+      const pr = await deps.prActions.observeConflict?.(id, url, head);
+      if (
+        !pr ||
+        !pr.url ||
+        pr.state !== 'OPEN' ||
+        !pr.head_ref ||
+        !pr.base_ref ||
+        !/^[0-9a-f]{40}$/i.test(pr.head_sha) ||
+        !/^[0-9a-f]{40}$/i.test(pr.base_sha) ||
+        (await deps.ownerRefusal?.(id)) ||
+        (id !== root && (await deps.ownerRefusal?.(root))) ||
+        deps.store.snapshot(workspace).revision !== queue.revision
+      ) {
+        return 'wait';
+      }
+      if (
+        pr.url !== url ||
+        pr.head_ref !== head_ref ||
+        pr.base_ref !== attempt.target_base
+      ) {
+        return legacy ? 'wait' : 'resolution_subject_mismatch';
+      }
+      const same_head = pr.head_sha === head;
+      if (!same_head && pr.ancestry !== 'ancestor') {
+        return !legacy && pr.ancestry === 'non_ancestor'
+          ? 'resolution_history_replaced'
+          : 'wait';
+      }
+      const dirty =
+        pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY';
+      if (!dirty && pr.mergeable !== 'MERGEABLE') {
+        return 'wait';
+      }
+      // A base-only change or a partial conflict fix belongs to the same
+      // bounded retry. A dropped row has no such authority.
+      if (same_head || dirty) {
+        return legacy ? 'wait' : 'retry';
+      }
+      const subject = {
+        role: /** @type {const} */ ('root'),
+        bead_id: id,
+        pr_url: url,
+        head_sha: pr.head_sha,
+        base_sha: pr.base_sha,
+        merged_sha: null
+      };
+      // A manual seat keeps its queue turn even with automation off. Its
+      // receipt waiver stays pinned to the click's original head.
+      const manual = entry?.authority?.source === 'manual';
+      const failure_key = mergeFailureKey(root, intent, { gated: { subject } });
+      const result = deps.store.resumeResolvedConflict(workspace, {
+        expected_revision: queue.revision,
+        root,
+        attempt_id: attempt.attempt_id,
+        subject,
+        manual_op:
+          manual && intent
+            ? {
+                op_id: operationIdentity(root, 'merge_subject', failure_key),
+                kind: 'merge_subject',
+                status: 'prepared',
+                attempt_id: null,
+                failure_key
+              }
+            : null,
+        legacy_rounds: RESOLUTION_ROUND_CAP,
+        legacy_rebases: RESOLUTION_REBASE_CAP
+      });
+      if (result.ok) {
+        notify();
+        if (!intent || manual) {
+          void deps.kickMerge?.();
+        }
+        return 'recovered';
+      }
+    } catch (error) {
+      log('conflict observation failed for %s: %o', root, error);
+    }
+    return 'wait';
   }
 
   /**
@@ -4935,6 +5168,7 @@ export function createCompletionActionDriver(deps) {
     observe,
     holdVerifyRepair,
     onAction,
+    recoverConflict,
     adoptLegacyTimeout,
     onAttemptSettled,
     onIssuesChanged,

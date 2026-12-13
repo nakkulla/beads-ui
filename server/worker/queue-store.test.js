@@ -19311,6 +19311,28 @@ describe('worker/queue-store stall-reconcile records (2026-10-01)', () => {
     expect(result.ok).toBe(true);
   });
 
+  test('keeps the remaining delay when restoring a conflict retry after restart', () => {
+    const store = createQueueStore();
+    seed(store, 'r1', 'B1', {
+      conflict_resolution: true,
+      status: 'retry_wait',
+      cause: 'session_failed:no_result',
+      retry: {
+        cause: 'session_failed:no_result',
+        attempts: 1,
+        max: 3,
+        next_at: 900,
+        origin_attempt_id: 'r1'
+      }
+    });
+
+    store.restoreRetryLineage(WS, { attempt_id: 'r1', at: 77 });
+
+    expect(createQueueStore().snapshot(WS).lineages).toMatchObject([
+      { origin_attempt_id: 'r1', attempts: 1, next_at: 900 }
+    ]);
+  });
+
   test('restores the lineage of the latest retry_wait attempt from its stamp', () => {
     const store = createQueueStore();
     seed(store, 'r1', 'B1', {

@@ -1114,6 +1114,23 @@ export function createPrPoller(deps) {
    * @param {string} head_sha
    */
   function verifySuppressed(queue, bead_id, head_sha) {
+    // The merge queue must first confirm the successor and retire the
+    // resolver retry in the same durable write.
+    if (
+      queue.merge_queue?.some(
+        (row) =>
+          row.resolution?.state !== 'invalid' &&
+          row.resolution?.subject_bead_id === bead_id
+      ) &&
+      Object.values(queue.attempts || {}).some(
+        (attempt) =>
+          attempt.bead_id === bead_id &&
+          attempt.conflict_resolution &&
+          attempt.status === 'retry_wait'
+      )
+    ) {
+      return true;
+    }
     const intent = queue.completion_intents?.[bead_id];
     const pr_url = intent?.subject?.pr_url;
     if (pr_url && queue.verify_repairs?.[pr_url]?.reservation) {

@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+// UI-2kl2 소스가 배포되고 이 작업의 성공이 기록된 뒤 제거한다.
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { hubWindowPending } from '../../server/worker/hub-attempt.js';
+import { queueFilePath } from '../../server/worker/state-paths.js';
+
+const ID = 'UI-wi8a';
+const URL = 'https://github.com/nakkulla/beads-ui/pull/492';
+const SHA = /^[0-9a-f]{40}$/;
+const target = process.env.REPO_OPS_TARGET_SHA;
+
+/**
+ * @param {string} command
+ * @param {string[]} args
+ * @param {string} [cwd]
+ */
+function read(command, args, cwd) {
+  return execFileSync(command, args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 10000,
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim();
+}
+
+/**
+ * @param {any} q
+ * @param {any} pr
+ */
+function proof(q, pr) {
+  const intent = q.completion_intents?.[ID];
+  const subject = intent?.subject;
+  if (
+    !subject ||
+    subject.pr_url !== URL ||
+    subject.bead_id !== ID ||
+    pr.url !== URL ||
+    !SHA.test(pr.headRefOid) ||
+    !SHA.test(pr.baseRefOid)
+  ) {
+    return null;
+  }
+  const rows = q.merge_queue.filter((row) => row.bead_id === ID);
+  const resolvers = Object.values(q.attempts).filter(
+    (a) => a.bead_id === ID && a.conflict_resolution
+  );
+  const unresolved = resolvers.some(
+    (a) =>
+      ['running', 'paused', 'retry_wait'].includes(a.status) ||
+      hubWindowPending(a)
+  );
+  if (
+    rows.length > 1 ||
+    unresolved ||
+    q.lineages.some((row) => row.bead_id === ID) ||
+    intent.terminal_reason?.reason ===
+      'conflict_unresolved:resolution_attempt_status_invalid'
+  ) {
+    return null;
+  }
+  if (pr.state === 'MERGED') {
+    return SHA.test(pr.mergeCommit?.oid) &&
+      subject.merged_sha === pr.mergeCommit.oid &&
+      (intent.phase === 'cleaning' ||
+        (intent.phase === 'completed' &&
+          q.done.some((row) => row.bead_id === ID)))
+      ? 'merged_observed'
+      : null;
+  }
+  const authorized =
+    q.auto_merge === true || rows[0]?.authority?.source === 'manual';
+  if (
+    !pr.headRefName ||
+    !pr.baseRefName ||
+    !intent.target_base ||
+    !['OPEN', 'CLOSED'].includes(pr.state) ||
+    typeof q.auto_merge !== 'boolean'
+  ) {
+    return null;
+  }
+  const restricted =
+    pr.state === 'CLOSED'
+      ? 'pr_closed'
+      : q.merge_shelved?.[ID]
+        ? 'shelved'
+        : q.auto_merge_skips?.[ID]
+          ? 'cancelled'
+          : !authorized
+            ? 'authority_lost'
+            : pr.baseRefName !== intent.target_base || pr.headRefName !== ID
+              ? 'target_changed'
+              : null;
+  if (restricted) {
+    return rows.length === 0 ? restricted : null;
+  }
+  if (
+    pr.state !== 'OPEN' ||
+    subject.head_sha !== pr.headRefOid ||
+    subject.base_sha !== pr.baseRefOid ||
+    (intent.hold &&
+      (intent.hold.head_sha !== pr.headRefOid ||
+        intent.hold.base_sha !== pr.baseRefOid))
+  ) {
+    return null;
+  }
+  const records = (intent.conflict_recoveries || []).filter(
+    (item) => item.head_sha === pr.headRefOid && item.base_sha === pr.baseRefOid
+  );
+  if (records.length > 1) {
+    return null;
+  }
+  const verifications = Object.values(q.repo_operations).filter(
+    (op) =>
+      op.kind === 'verify' &&
+      op.target_base === pr.baseRefName &&
+      op.effective_base_sha === pr.baseRefOid &&
+      op.verify_head_shas.includes(pr.headRefOid) &&
+      op.subjects.some((row) => row.bead_id === ID)
+  );
+  const live = verifications.filter((op) =>
+    ['queued', 'running', 'retry_pending'].includes(op.state)
+  );
+  if (live.length > 1) {
+    return null;
+  }
+  if (live.length === 1) {
+    return 'verify_in_progress';
+  }
+  if (verifications.some((op) => op.state === 'succeeded')) {
+    return 'verify_reused';
+  }
+  if (verifications.some((op) => op.state === 'failed')) {
+    return 'verify_failed';
+  }
+  if (
+    records.length === 1 &&
+    rows.length === 1 &&
+    !rows[0].resolution &&
+    (!rows[0].authority || rows[0].authority.target_base === pr.baseRefName) &&
+    resolvers.some(
+      (a) =>
+        a.status === 'superseded' &&
+        a.retry?.origin_attempt_id === records[0].origin_attempt_id &&
+        a.retry.next_at === null
+    )
+  ) {
+    return 'queued';
+  }
+  return null;
+}
+
+async function check() {
+  if (!SHA.test(target) || read('git', ['rev-parse', 'HEAD']) !== target) {
+    return { result: 'target_mismatch' };
+  }
+  const root = path.dirname(
+    read('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+  );
+  const remote = read('git', ['remote', 'get-url', '--push', 'origin'], root);
+  const slug = remote.match(
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)(nakkulla\/beads-ui)(?:\.git)?\/?$/i
+  )?.[1];
+  if (!slug) {
+    return { ok: true, result: 'other_repository' };
+  }
+  let head = null;
+  for (let i = 0; i < 12; i += 1) {
+    if (i) {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+    try {
+      const pr = JSON.parse(
+        read(
+          'gh',
+          [
+            'pr',
+            'view',
+            '492',
+            '--repo',
+            slug,
+            '--json',
+            'url,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit'
+          ],
+          root
+        )
+      );
+      head = SHA.test(pr.headRefOid) ? pr.headRefOid : null;
+      // GitHub can retain the PR's previous base OID after main advances.
+      // Match the verification candidate's observedOriginBase lookup.
+      if (pr.state === 'OPEN' && pr.baseRefName === 'main') {
+        const ref = 'refs/heads/main';
+        const [sha, name] = read(
+          'git',
+          ['ls-remote', '--refs', 'origin', ref],
+          root
+        ).split(/\s+/);
+        if (name !== ref || !SHA.test(sha)) {
+          continue;
+        }
+        pr.baseRefOid = sha;
+      }
+      const q = JSON.parse(readFileSync(queueFilePath(root), 'utf8'));
+      const result = proof(q, pr);
+      if (result) {
+        return { ok: true, head, result };
+      }
+    } catch {
+      // A read can overlap boot. Never repeat an operation to obtain proof.
+    }
+  }
+  return { head, result: 'unconfirmed' };
+}
+
+const outcome = await check().catch(() => ({ result: 'unconfirmed' }));
+console.log(JSON.stringify({ target, ...outcome }));
+process.exitCode = outcome.ok ? 0 : 1;

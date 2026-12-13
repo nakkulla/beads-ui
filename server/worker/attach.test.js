@@ -1763,6 +1763,178 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
   });
 
+  test('coalesces a clean conflict observation at boot with handoff wakeups before verification', async () => {
+    const runtime = createWorkerRuntime();
+    vi.spyOn(runtime.failureConversation, 'launchForBead').mockResolvedValue({
+      session: 'not_launched',
+      reason: 'disabled',
+      tmux_session: null,
+      tmux_window: null
+    });
+    const store = runtime.queueStore;
+    const bead_id = 'UI-wi8a';
+    const pr_url = 'https://github.com/nakkulla/beads-ui/pull/492';
+    const old = 'bf547a702db28be8372725418fb6efe832ec7853';
+    const head_sha = '2598978dba4fc85009505afae18dd7fcbbf2dddc';
+    const base_sha = '5159161edc7f0a0a66a7e5310b8006f61fe79915';
+    const failure_key = {
+      stage: 'merge_subject',
+      reason: 'merge_ready',
+      subject_sha: old,
+      base_sha,
+      result_digest:
+        '68df8c5e11e486cd212d5ef06fe7bd7ddd4129df07361c08e5ceadc6960ed5c4'
+    };
+    const cause = 'session_failed:no_result';
+    const retry = {
+      attempts: 1,
+      max: 3,
+      next_at: 100,
+      origin_attempt_id: 'res',
+      cause
+    };
+    fs.mkdirSync(path.dirname(queueFilePath(WS)), { recursive: true });
+    fs.writeFileSync(
+      queueFilePath(WS),
+      JSON.stringify({
+        auto_merge: true,
+        attempts: {
+          res: {
+            attempt_id: 'res',
+            bead_id,
+            repo: WS,
+            conflict_resolution: true,
+            external_conflict: true,
+            target_base: 'main',
+            head_oid: old,
+            cause,
+            retry,
+            status: 'retry_wait',
+            finished_at: 10
+          }
+        },
+        lineages: [{ ...retry, bead_id }],
+        completion_intents: {
+          [bead_id]: {
+            session_pr: true,
+            phase: 'needs_human',
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id,
+              pr_url,
+              base_sha,
+              head_sha: old,
+              merged_sha: null
+            },
+            active_op: {
+              kind: 'merge_subject',
+              op_id: 'completion-7c7e0700bdb4b263569c2395',
+              failure_key,
+              attempt_id: null,
+              status: 'prepared'
+            },
+            terminal_reason: {
+              stage: 'conflict_resolution',
+              reason: 'conflict_unresolved:resolution_attempt_status_invalid',
+              failure_key,
+              at: 11
+            }
+          }
+        }
+      })
+    );
+    const readIssue = async () => ({
+      id: bead_id,
+      status: 'resolved',
+      metadata: { pr_url }
+    });
+    const att = createWorkerAttachment(WS, {
+      runtime,
+      bd: { ...fakeBd(), readIssue },
+      notify: {},
+      worktree: fakeWorktree,
+      verify: okVerify,
+      spawn_impl: makeFixtureSpawn({ lines: [] }),
+      gh: /** @type {any} */ ({
+        repoSlug: async () => 'nakkulla/beads-ui',
+        prDetail: async () => ({
+          state: 'ok',
+          data: {
+            url: pr_url,
+            head_sha,
+            head_ref: bead_id,
+            base_ref: 'main',
+            is_cross_repository: false,
+            state: 'OPEN',
+            mergeable: 'MERGEABLE'
+          }
+        })
+      }),
+      gitRun: async () => ({
+        code: 0,
+        stdout: base_sha + ' refs/heads/main',
+        stderr: ''
+      })
+    });
+    let finish = () => {};
+    const pending = new Promise((resolve) => {
+      finish = () => resolve(undefined);
+    });
+    const verify = vi
+      .spyOn(att.prActions, 'completionGate')
+      .mockImplementation(async () => {
+        await pending;
+        return {
+          ok: true,
+          target_base: 'main',
+          base_sha,
+          subject: {
+            role: 'root',
+            bead_id,
+            pr_url,
+            base_sha,
+            head_sha,
+            merged_sha: null
+          },
+          verdict: {
+            enabled: false,
+            tier: 'verify',
+            reason: 'verify_cmd_failed'
+          },
+          evidence: {
+            verify: {
+              head_sha,
+              ok: false,
+              reason: 'verify_cmd_failed',
+              output_tail: 'failure'
+            }
+          }
+        };
+      });
+
+    att.completionIntent.start();
+    emitQueueChanged(WS);
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+    const queued = store.snapshot(WS);
+    emitQueueChanged(WS);
+    finish();
+    await att.completionIntent.idle();
+    emitQueueChanged(WS);
+    await att.completionIntent.idle();
+    att.completionIntent.stop();
+
+    expect(queued.merge_queue).toMatchObject([{ bead_id }]);
+    expect(queued.attempts.res.status).toBe('superseded');
+    expect(store.snapshot(WS).lineages).toEqual([]);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(store.snapshot(WS).completion_intents[bead_id]).toMatchObject({
+      phase: 'holding',
+      hold: { head_sha },
+      conflict_recoveries: [{ head_sha }]
+    });
+  });
+
   test('wires the completion action driver into the default coordinator', async () => {
     const runtime = createWorkerRuntime();
     const completionActionDriver = {

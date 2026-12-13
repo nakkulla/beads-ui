@@ -43,6 +43,7 @@ import {
 } from './agy-model-list.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
+import { createCompletionActionDriver } from './completion-intent.js';
 import { normalizeDelegationSessions } from './delegation-monitor.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
@@ -2319,7 +2320,7 @@ function makeFakeBd(config) {
 }
 
 /**
- * @param {{ config: Record<string, any>, reviewSession?: any, store?: any, slots?: number, verifyOk?: boolean, verify?: any, quickfixLanding?: any, worktree?: any, probePid?: (pid: number|null) => { alive: boolean, started_at: number|null }, processController?: any, makeRunner?: (name: string) => any, accountCatalog?: any, providerHealth?: any, kvGet?: any, resolveCswapPath?: () => string|null, prepareCodexAccountHome?: any, codexAccountHomeDir?: (key: string) => string, codexRoot?: string, homeDir?: string, admission?: any, resolveBase?: any, notify?: any, disposition?: any, directionInquiry?: any, externalPrs?: Record<string, any>, execPresetCoordinator?: any, notifyQueueChanged?: (workspace: string) => void, usage?: null, workerSessionObservations?: any, usageReceipts?: any, delegationMonitor?: any, observeClaudeEffort?: (input: { cwd: string, session_id: string }) => string|null, observeClaudeSubagentEffort?: (input: { cwd: string, session_id: string, agent_id: string }) => string|null, delegation?: any, observeCodexEffort?: (input: { session_id: string, started_at: number|null }) => string|null, sessionLog?: any, sessionMonitors?: any, guardHook?: any, gitRun?: any, fs?: { existsSync: (path: string) => boolean }, resolveSessionFile?: (entry: any, options?: any) => any, onCompletionAttemptSettled?: any, onDeploymentRecoveryAttemptSettled?: any, timeline?: any, now?: () => number, publishActivity?: (workspace: string) => void, waitingRescan?: { cover_ms: number, max_wait_ms: number } }} opts
+ * @param {{ config: Record<string, any>, reviewSession?: any, store?: any, slots?: number, verifyOk?: boolean, verify?: any, quickfixLanding?: any, worktree?: any, probePid?: (pid: number|null) => { alive: boolean, started_at: number|null }, processController?: any, recoverConflict?: (root: string) => Promise<string>, makeRunner?: (name: string) => any, accountCatalog?: any, providerHealth?: any, kvGet?: any, resolveCswapPath?: () => string|null, prepareCodexAccountHome?: any, codexAccountHomeDir?: (key: string) => string, codexRoot?: string, homeDir?: string, admission?: any, resolveBase?: any, notify?: any, disposition?: any, directionInquiry?: any, externalPrs?: Record<string, any>, execPresetCoordinator?: any, notifyQueueChanged?: (workspace: string) => void, usage?: null, workerSessionObservations?: any, usageReceipts?: any, delegationMonitor?: any, observeClaudeEffort?: (input: { cwd: string, session_id: string }) => string|null, observeClaudeSubagentEffort?: (input: { cwd: string, session_id: string, agent_id: string }) => string|null, delegation?: any, observeCodexEffort?: (input: { session_id: string, started_at: number|null }) => string|null, sessionLog?: any, sessionMonitors?: any, guardHook?: any, gitRun?: any, fs?: { existsSync: (path: string) => boolean }, resolveSessionFile?: (entry: any, options?: any) => any, onCompletionAttemptSettled?: any, onDeploymentRecoveryAttemptSettled?: any, timeline?: any, now?: () => number, publishActivity?: (workspace: string) => void, waitingRescan?: { cover_ms: number, max_wait_ms: number } }} opts
  */
 function setup(opts) {
   const store = /** @type {ReturnType<typeof createQueueStore>} */ (
@@ -2411,6 +2412,7 @@ function setup(opts) {
     });
   const scheduler = createScheduler({
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
+    recoverConflict: opts.recoverConflict,
     toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
     workspace: /** @type {any} */ (opts).workspace,
     store,
@@ -26988,7 +26990,7 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
    * An external bead as bd really holds it: `resolved`, hence blocked and not
    * ready — the two verdicts this dispatch must NOT consult.
    *
-   * @param {{ bead?: Record<string, any>, registry?: boolean, externalPrs?: Record<string, any>, defaults?: Record<string, string>, store?: any, execPresetCoordinator?: any, notify?: any, homeDir?: string, guardHook?: any, makeRunner?: (name: string) => any }} [over]
+   * @param {{ bead?: Record<string, any>, registry?: boolean, externalPrs?: Record<string, any>, defaults?: Record<string, string>, store?: any, execPresetCoordinator?: any, notify?: any, homeDir?: string, guardHook?: any, recoverConflict?: (root: string) => Promise<string>, makeRunner?: (name: string) => any }} [over]
    */
   function extEnv(over = {}) {
     const env = setup({
@@ -27009,6 +27011,7 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
       execPresetCoordinator: over.execPresetCoordinator,
       guardHook: over.guardHook,
       makeRunner: over.makeRunner,
+      recoverConflict: over.recoverConflict,
       externalPrs:
         over.registry === false
           ? undefined
@@ -28299,6 +28302,194 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
       bead_id: 'X1',
       key: 'workflow_mode'
     });
+  });
+
+  function conflictConversation() {
+    return {
+      bead_id: 'X1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%1',
+      tmux_session: 'interactive',
+      tmux_window: 'resolve-X1',
+      launched_at: 10,
+      last_seen_alive_at: 10,
+      state: 'live',
+      source: 'attempt',
+      mode: 'fork',
+      conversation: {
+        stop: 'verify',
+        verify_hold: { pr_url: EXT_ROW.pr_url, head_sha: 'a'.repeat(40) }
+      }
+    };
+  }
+
+  test('keeps the verify conversation as the only resolver until handoff settles', async () => {
+    const env = extEnv();
+    const record = conflictConversation();
+    env.store.recordInteractiveSession(WS, record);
+
+    const blocked = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+
+    expect(blocked).toMatchObject({
+      ok: false,
+      reason: 'resolution_owner_busy'
+    });
+    expect(env.runner.spawnOrder).toEqual([]);
+    env.store.updateInteractiveSession(WS, 'X1:resolve', { settled_at: 11 });
+    expect(
+      await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main')
+    ).toMatchObject({ ok: true });
+    expect(env.runner.spawnOrder).toEqual(['X1']);
+  });
+
+  test('excludes a matching conversation while the conflict launch owns the row', async () => {
+    const env = extEnv();
+    await env.scheduler.dispatchExternalConflict(WS, 'X1', 'main');
+
+    const opened = env.store.recordInteractiveSession(
+      WS,
+      conflictConversation()
+    );
+
+    expect(opened.ok).toBe(false);
+  });
+
+  test.each([
+    [
+      'base moved',
+      { head_sha: RESOLUTION_DISPATCH_HEAD, ancestry: 'equal' },
+      'retry'
+    ],
+    ['dirty descendant', { mergeable: 'CONFLICTING' }, 'retry'],
+    [
+      'rewritten history',
+      { ancestry: 'non_ancestor', mergeable: 'CONFLICTING' },
+      'resolution_history_replaced'
+    ],
+    ['changed branch', { head_ref: 'other' }, 'resolution_subject_mismatch'],
+    [
+      'unknown ancestry',
+      { ancestry: 'probe_error', mergeable: 'CONFLICTING' },
+      'wait'
+    ]
+  ])(
+    'settles a due conflict rung for %s under the same manual authority',
+    async (_scenario, observation, outcome) => {
+      const store = makeQueueStore();
+      const driver = createCompletionActionDriver({
+        workspace: WS,
+        repo: '/repo',
+        store,
+        prActions: {
+          completionGate: vi.fn(),
+          observeConflict: async () => ({
+            state: 'OPEN',
+            url: EXT_ROW.pr_url,
+            head_ref: 'X1',
+            base_ref: 'main',
+            head_sha: 'e'.repeat(40),
+            base_sha: 'f'.repeat(40),
+            ancestry: 'ancestor',
+            mergeable: 'MERGEABLE',
+            ...observation
+          })
+        }
+      });
+      const env = extEnv({ store, recoverConflict: driver.recoverConflict });
+      store.enqueueMergeManual(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        entries: [
+          {
+            bead_id: 'X1',
+            external: true,
+            head_sha: RESOLUTION_DISPATCH_HEAD,
+            target_base: 'main'
+          }
+        ]
+      });
+      const original = await env.scheduler.dispatchExternalConflict(
+        WS,
+        'X1',
+        'main',
+        {
+          queue_bead_id: 'X1',
+          wait_ms: 100,
+          dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+          base_ref: 'main',
+          head_ref: 'X1'
+        }
+      );
+      env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+      await flush();
+      await flush();
+      const before = store.snapshot(WS);
+      expect(before.lineages).toMatchObject([
+        { origin_attempt_id: original.attempt_id, attempts: 1 }
+      ]);
+
+      await env.scheduler.retryNow(WS, 'X1');
+
+      const after = store.snapshot(WS);
+      expect(after.merge_queue[0].authority).toEqual(
+        before.merge_queue[0].authority
+      );
+      const attempted = after.attempts[String(original.attempt_id)];
+      if (outcome === 'retry') {
+        expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+        expect(Object.values(after.attempts).at(-1)).toMatchObject({
+          status: 'running',
+          conflict_resolution: true,
+          retry: { origin_attempt_id: original.attempt_id, attempts: 1, max: 3 }
+        });
+      } else {
+        expect(env.runner.spawnOrder).toEqual(['X1']);
+        if (outcome === 'wait') {
+          expect(after.lineages).toMatchObject([
+            { attempts: 1, next_at: expect.any(Number) }
+          ]);
+          expect(attempted.status).toBe('retry_wait');
+        } else {
+          expect(after.lineages).toEqual([]);
+          expect(attempted).toMatchObject({
+            status: 'failed',
+            cause_detail: { retry_refused: outcome },
+            retry: { attempts: 1, max: 3 }
+          });
+        }
+      }
+    }
+  );
+
+  test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
+    const env = extEnv();
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+
+    await Promise.all([
+      env.scheduler.retryNow(WS, 'X1'),
+      env.scheduler.retryNow(WS, 'X1')
+    ]);
+
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    expect(Object.values(env.store.snapshot(WS).attempts).at(-1)).toMatchObject(
+      {
+        conflict_resolution: true,
+        external_conflict: true,
+        status: 'running',
+        retry: { attempts: 1, origin_attempt_id: original.attempt_id }
+      }
+    );
   });
 
   test('preserves the failed resolution session as a recovery wait', async () => {

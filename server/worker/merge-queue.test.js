@@ -1943,6 +1943,82 @@ describe('worker/merge-queue — conflict resolution rounds', () => {
     expect(dispatchConflict).toHaveBeenCalledTimes(1);
   });
 
+  test.each(['fresh', 'resume'])(
+    'yields an environment retry through its %s replacement and restart',
+    async (mode) => {
+      const store = seed(['UI-1', 'UI-2']);
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on: true
+      });
+      dispatchResolution(store, 'UI-1', 'res');
+      store.bindResolutionWait(WS, {
+        dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+        base_ref: 'main',
+        head_ref: 'UI-1',
+        bead_id: 'UI-1',
+        subject_bead_id: 'UI-1',
+        attempt_id: 'res',
+        wait_ms: 999
+      });
+      const retry = {
+        origin_attempt_id: 'res',
+        cause: 'session_failed:no_result',
+        attempts: 1,
+        max: 3,
+        next_at: 500
+      };
+      store.updateAttempt(WS, {
+        attempt_id: 'res',
+        patch: {
+          status: 'retry_wait',
+          cause: retry.cause,
+          retry,
+          finished_at: 5
+        }
+      });
+      store.restoreRetryLineage(WS, { attempt_id: 'res', at: 500 });
+      const live = createQueueStore();
+      const merge = vi.fn(async (/** @type {string} */ id) => {
+        landMerge(live, id);
+        return { ok: true, action: 'merged', reason: null };
+      });
+      const timer = vi.fn();
+      const mq = driver(live, { merge }, timer);
+
+      await mq.kick();
+      expect(live.snapshot(WS).merge_queue).toMatchObject([
+        { bead_id: 'UI-1', resolution: { state: 'yielded' } }
+      ]);
+      expect(timer).not.toHaveBeenCalled();
+      live.appendAttempt(WS, {
+        expected_revision: live.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'child',
+          bead_id: 'UI-1',
+          conflict_resolution: true,
+          status: 'running',
+          resumed_from: mode === 'resume' ? 'res' : null,
+          retry: { ...retry, next_at: null }
+        }
+      });
+      await mq.kick();
+      live.updateAttempt(WS, {
+        attempt_id: 'res',
+        patch: { status: 'superseded' }
+      });
+      live.updateAttempt(WS, {
+        attempt_id: 'child',
+        patch: { status: 'done', finished_at: 601 }
+      });
+      await mq.kick();
+
+      expect(merge.mock.calls.map(([id]) => id)).toEqual(['UI-2', 'UI-1']);
+      expect(live.snapshot(WS).attempts.child.retry?.attempts).toBe(1);
+      expect(mq.state().failures).toEqual({});
+    }
+  );
+
   test('uses the persisted absolute deadline after restart', async () => {
     const store = seed(['UI-1']);
     dispatchResolution(store, 'UI-1', 'res-restart');

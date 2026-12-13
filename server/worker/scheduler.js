@@ -249,6 +249,7 @@ import {
   parseConversationResult,
   parseReverifyChoice
 } from './interactive-progress.js';
+import { resolutionLineage } from './merge-queue.js';
 import { resolvePrRef } from './pr-poller.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
@@ -262,6 +263,8 @@ import {
   activeLaneLineages,
   attemptHoldsSerialLane,
   beadHoldsHandoffReservation,
+  conflictConversationOwns,
+  conflictRetryValid,
   hasFailureResumeLaunchEvidence,
   heldSerialLaneOf,
   holdsHandoffReservation,
@@ -1076,6 +1079,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @typedef {Object} SchedulerDeps
  * @property {Pick<typeof default_work_recovery_policy, 'workRecoveryReady'|'workRecoveryClassification'|'workRecoveryReadinessEnv'|'recoveryResultLineReasons'>} [workRecoveryPolicy]
  * @property {any} store - Queue store (queue-store.js).
+ * @property {(root:string)=>Promise<string>} [recoverConflict]
  * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
  * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string, automatic_retry?: boolean }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
@@ -31110,7 +31114,7 @@ export function createScheduler(deps) {
    * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }} [_continuation]
    * @param {string|null} [head_ref] - The PR head branch the caller OBSERVED.
    * A deleted worktree is restored from it rather than refused (UI-p49g §5.2).
-   * @param {{ source: any, retry?: boolean }|null} [worker_pr]
+   * @param {{ source: any, retry?: boolean, ladder?: any }|null} [worker_pr]
    * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string }>}
    */
   async function dispatchExternalConflict(
@@ -31148,6 +31152,53 @@ export function createScheduler(deps) {
       initial_queue.merge_queue.find(
         (row) => row.bead_id === resolution_wait.queue_bead_id
       )?.resolution;
+    const ladder = worker_pr?.ladder;
+    const root =
+      resolution_wait?.queue_bead_id ||
+      worker_pr?.source?.conflict_queue_bead_id ||
+      bead_id;
+    const url = pr_ref?.url || worker_pr?.source?.pr_url;
+    const dispatch_head =
+      resolution_wait?.dispatch_head_sha || worker_pr?.source?.head_oid;
+    const conversationOwns = () =>
+      conflictConversationOwns(
+        workspace,
+        deps.store.snapshot(workspace),
+        bead_id,
+        root,
+        dispatch_head,
+        url
+      );
+    if (conversationOwns()) {
+      return { ok: false, reason: 'resolution_owner_busy' };
+    }
+    // A direct re-click after spawn refusal still belongs to its first
+    // request. Route it through the ladder so it cannot reset the budget.
+    if (!worker_pr && !resolution_wait) {
+      const last = latestImplementationAttempt(initial_queue, bead_id);
+      if (
+        last?.conflict_resolution &&
+        last.status === 'retry_wait' &&
+        !last.conflict_queue_bead_id &&
+        last.cause === 'spawn_failed' &&
+        last.pr_url === url &&
+        last.target_base === (target_base || 'main')
+      ) {
+        const retried = await retryNow(workspace, bead_id);
+        const child = latestImplementationAttempt(
+          deps.store.snapshot(workspace),
+          bead_id
+        );
+        if (
+          retried.ok &&
+          child?.resumed_from === last.attempt_id &&
+          child.status === 'running'
+        ) {
+          return { ok: true, attempt_id: child.attempt_id };
+        }
+        return { ok: false, reason: retried.reason || 'resolution_owner_busy' };
+      }
+    }
     if (
       binding &&
       binding.state !== 'invalid' &&
@@ -31156,35 +31207,20 @@ export function createScheduler(deps) {
       binding.head_ref === resolution_wait?.head_ref &&
       binding.base_ref === resolution_wait?.base_ref
     ) {
-      let leaf = initial_queue.attempts[binding.attempt_id];
-      const visited = new Set();
-      while (
-        leaf?.bead_id === bead_id &&
-        leaf.conflict_resolution &&
-        !visited.has(leaf.attempt_id)
+      const { state, leaf } = resolutionLineage(initial_queue, {
+        resolution: binding
+      });
+      if (state === 'invalid' || state === 'retry') {
+        return { ok: false, reason: 'resolution_owner_busy' };
+      }
+      if (
+        state === 'active' &&
+        (running.has(leaf.attempt_id) ||
+          hubWindowPending(leaf) ||
+          (leaf.status === 'running' &&
+            (claimed.has(bead_id) || !isDeadAttempt(leaf))))
       ) {
-        visited.add(leaf.attempt_id);
-        const children = Object.values(initial_queue.attempts).filter(
-          (attempt) =>
-            attempt.bead_id === bead_id &&
-            attempt.conflict_resolution &&
-            attempt.resumed_from === leaf.attempt_id
-        );
-        if (children.length === 0) {
-          if (
-            running.has(leaf.attempt_id) ||
-            hubWindowPending(leaf) ||
-            (leaf.status === 'running' &&
-              (claimed.has(bead_id) || !isDeadAttempt(leaf)))
-          ) {
-            return { ok: true, attempt_id: leaf.attempt_id };
-          }
-          break;
-        }
-        if (children.length !== 1) {
-          break;
-        }
-        leaf = children[0];
+        return { ok: true, attempt_id: leaf.attempt_id };
       }
     }
     if (
@@ -31202,6 +31238,31 @@ export function createScheduler(deps) {
     /** @param {boolean} [reserved] */
     function prepare(reserved = false) {
       const queue = deps.store.snapshot(workspace);
+      if (conversationOwns()) {
+        return { ok: false, reason: 'resolution_owner_busy' };
+      }
+      if (ladder) {
+        const source = queue.attempts[worker_pr?.source.attempt_id];
+        if (
+          !source ||
+          !conflictRetryMayLaunch(workspace, queue, source) ||
+          source.retry.origin_attempt_id !== ladder.origin_attempt_id ||
+          source.retry.attempts !== ladder.attempts
+        ) {
+          return { ok: false, reason: 'resolution_owner_busy' };
+        }
+      } else if (
+        Object.values(queue.attempts).some(
+          (a) =>
+            a.bead_id === bead_id &&
+            a.conflict_resolution &&
+            (a.status === 'retry_wait' ||
+              a.status === 'paused' ||
+              hubWindowPending(a))
+        )
+      ) {
+        return { ok: false, reason: 'resolution_owner_busy' };
+      }
       if (
         worker_pr?.retry &&
         (queue.attempts[worker_pr.source.attempt_id]?.cause !==
@@ -31225,7 +31286,7 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'discard_in_progress' };
       }
       if (
-        claimed.has(bead_id) ||
+        (!ladder && claimed.has(bead_id)) ||
         Object.values(queue.attempts).some(
           (a) =>
             a.bead_id === bead_id &&
@@ -31347,6 +31408,19 @@ export function createScheduler(deps) {
       effort: launch_effort,
       speed: launch_speed
     } = launch;
+    if (
+      ladder &&
+      (
+        await providerDispatchHeld(
+          workspace,
+          runner_name,
+          resolved_exec.accounts,
+          launch_model
+        )
+      ).held
+    ) {
+      return { ok: false, reason: 'provider_gate' };
+    }
     const stamped_keys = resume && prior_attempt ? [] : exec.stamped_keys;
     const exec_values = execValuesFor({
       ...exec,
@@ -31461,6 +31535,13 @@ export function createScheduler(deps) {
         exec_restore_values,
         serial_lane_id: final_lane_id,
         conflict_resolution: true,
+        ...(url ? { pr_url: url } : {}),
+        ...(ladder || worker_pr?.retry
+          ? {
+              retry: ladder ?? prior_attempt.retry,
+              conflict_queue_bead_id: prior_attempt.conflict_queue_bead_id
+            }
+          : {}),
         session_id: resume_session_id,
         external_conflict: !worker_pr || !!prior_attempt?.external_conflict,
         resumed_from: prior_attempt?.attempt_id ?? null,
@@ -31575,6 +31656,33 @@ export function createScheduler(deps) {
       attempt_facts: conflict_facts,
       hygiene: snap.hygiene === true,
       launch_kind: 'conflict',
+      before_spawn: async () => null,
+      before_spawn_sync: () => {
+        if (conversationOwns()) {
+          return 'resolution_owner_busy';
+        }
+        if (ladder && prior_attempt.conflict_queue_bead_id) {
+          const queue = deps.store.snapshot(workspace);
+          const entry = queue.merge_queue.find(
+            (/** @type {any} */ row) => row.bead_id === root
+          );
+          if (
+            !entry ||
+            entry.hold ||
+            (entry.authority?.source !== 'manual' && !queue.auto_merge) ||
+            resolutionLineage(queue, entry).leaf?.attempt_id !== attempt_id ||
+            [root, bead_id].some(
+              (id) =>
+                queue.merge_shelved[id] ||
+                queue.auto_merge_skips[id] ||
+                discardActive(queue, { bead_id: id })
+            )
+          ) {
+            return 'resolution_owner_busy';
+          }
+        }
+        return null;
+      },
       cli_default_speed: !resume
         ? !settings.codex_speed
         : !prior_attempt?.speed,
@@ -31592,6 +31700,13 @@ export function createScheduler(deps) {
       }
     });
     if (!launched.ok) {
+      if (resolution_wait) {
+        const queue = deps.store.snapshot(workspace);
+        const pending = queue.attempts[attempt_id];
+        if (pending && conflictRetryValid(queue, pending)) {
+          return { ok: true, attempt_id };
+        }
+      }
       return { ok: false, reason: launched.reason || 'spawn_failed' };
     }
     return { ok: true, attempt_id };
@@ -35313,6 +35428,25 @@ export function createScheduler(deps) {
    * @returns {Promise<string|null>}
    */
   async function dispatchForRetry(workspace, bead_id, options) {
+    const source = options.retry_source;
+    if (source?.conflict_resolution) {
+      const result = await dispatchExternalConflict(
+        workspace,
+        bead_id,
+        source.target_base,
+        null,
+        {},
+        null,
+        { source, ladder: options.retry }
+      );
+      if (!result.ok) {
+        claimed.delete(bead_id);
+        return result.reason === 'resolution_owner_busy'
+          ? null
+          : result.reason || null;
+      }
+      return null;
+    }
     retry_skip_watch.set(bead_id, null);
     try {
       await dispatch(workspace, bead_id, null, options);
@@ -35424,6 +35558,68 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A queue resolver retry inherits only its original seat. A plain conflict
+   * launch has no seat and continues under the existing retry policy.
+   *
+   * @param {string} workspace
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {Attempt} source
+   */
+  function conflictRetryMayLaunch(workspace, queue, source) {
+    const id = source.bead_id;
+    const entry = queue.merge_queue.find(
+      (item) =>
+        item.resolution?.state !== 'invalid' &&
+        item.resolution?.subject_bead_id === id
+    );
+    const root = entry?.bead_id || source.conflict_queue_bead_id || id;
+    const resolution = entry?.resolution;
+    const lineage = resolutionLineage(
+      queue,
+      entry || {
+        resolution: {
+          subject_bead_id: id,
+          attempt_id: source.retry?.origin_attempt_id
+        }
+      }
+    );
+    return (
+      lineage.state === 'retry' &&
+      lineage.leaf.attempt_id === source.attempt_id &&
+      conflictRetryValid(queue, source) &&
+      !Object.values(queue.attempts).some(
+        (other) =>
+          other.bead_id === id &&
+          other.attempt_id !== source.attempt_id &&
+          (other.status === 'retry_wait' || hubWindowPending(other))
+      ) &&
+      !hubWindowPending(source) &&
+      ![root, id].some(
+        (key) =>
+          queue.merge_shelved[key] ||
+          queue.auto_merge_skips[key] ||
+          discardActive(queue, { bead_id: key })
+      ) &&
+      (!source.conflict_queue_bead_id ||
+        source.conflict_queue_bead_id === entry?.bead_id) &&
+      (!entry ||
+        (!entry.hold &&
+          (entry.authority?.source === 'manual' || queue.auto_merge))) &&
+      !queue.completion_intents[root]?.terminal_reason &&
+      !conflictConversationOwns(
+        workspace,
+        queue,
+        id,
+        root,
+        resolution && resolution.state !== 'invalid'
+          ? resolution.dispatch_head_sha
+          : source.head_oid,
+        source.pr_url
+      )
+    );
+  }
+
+  /**
    * Dispatch every lineage whose backoff has elapsed (spec §3.3). The retry is a
    * NEW attempt of the same bead carrying the lineage's origin, and it bypasses
    * the candidate fence {@link runPass} applies — the whole point of the ladder
@@ -35494,6 +35690,52 @@ export function createScheduler(deps) {
       // nothing to show for it — the ladder would silently stop climbing.
       const latest_attempt = latestImplementationAttempt(q, bead_id);
       const before_attempt_id = latest_attempt?.attempt_id ?? null;
+      if (latest_attempt?.conflict_resolution) {
+        const entry = q.merge_queue.find(
+          (/** @type {any} */ item) =>
+            item.resolution?.subject_bead_id === bead_id
+        );
+        const root =
+          entry?.bead_id || latest_attempt.conflict_queue_bead_id || bead_id;
+        const result =
+          (entry || q.completion_intents[root]) && deps.recoverConflict
+            ? await deps.recoverConflict(root)
+            : 'retry';
+        const current = deps.store.snapshot(workspace);
+        const source = current.attempts[before_attempt_id];
+        if (
+          !source ||
+          source.status !== 'retry_wait' ||
+          claimed.has(bead_id) ||
+          latestImplementationAttempt(current, bead_id)?.attempt_id !==
+            before_attempt_id ||
+          !current.lineages.some(
+            (/** @type {any} */ item) =>
+              item.bead_id === bead_id &&
+              item.origin_attempt_id === lineage.origin_attempt_id &&
+              item.attempts === lineage.attempts &&
+              item.next_at !== null &&
+              item.next_at <= at
+          )
+        ) {
+          continue;
+        }
+        const eligible = conflictRetryMayLaunch(workspace, current, source);
+        if (result !== 'retry' || !eligible) {
+          const refusal =
+            eligible &&
+            entry &&
+            (result === 'resolution_subject_mismatch' ||
+              result === 'resolution_history_replaced')
+              ? result
+              : null;
+          settleRefusedRetry(workspace, bead_id, refusal, at);
+          if (refusal) {
+            notifyChanged(workspace);
+          }
+          continue;
+        }
+      }
       // A residue disposition failure never launched, so its record holds no
       // runner or model to replay: that rung resolves its settings afresh,
       // the way a new dispatch does (UI-68r5 §3.1).
@@ -35551,15 +35793,26 @@ export function createScheduler(deps) {
       // Re-read in the same synchronous step that takes the claim: once the
       // claim is held, ✕ waits for this rung instead.
       if (
+        claimed.has(bead_id) ||
         !retryStateOf(workspace).lineages.some(
-          (entry) => entry.bead_id === bead_id
+          (entry) =>
+            entry.bead_id === bead_id &&
+            entry.origin_attempt_id === lineage.origin_attempt_id &&
+            entry.attempts === lineage.attempts &&
+            entry.next_at !== null &&
+            entry.next_at <= at
         )
       ) {
         continue;
       }
       claimed.add(bead_id);
       try {
-        if (
+        if (latest_attempt?.conflict_resolution) {
+          refusal = await dispatchForRetry(workspace, bead_id, {
+            retry,
+            retry_source
+          });
+        } else if (
           base_moved ||
           (session_retry && local_session) ||
           keep_prior_attempt ||
@@ -35610,7 +35863,14 @@ export function createScheduler(deps) {
           });
         }
         dispatched = true;
-      } else {
+      } else if (
+        after_queue.lineages.some(
+          (/** @type {any} */ item) =>
+            item.bead_id === bead_id &&
+            item.origin_attempt_id === lineage.origin_attempt_id &&
+            item.attempts === lineage.attempts
+        )
+      ) {
         settleRefusedRetry(workspace, bead_id, refusal, at);
       }
     }
@@ -37541,6 +37801,23 @@ export function createScheduler(deps) {
       return { ok: false, reason: owner_refusal };
     }
     const at = now();
+    const current = deps.store.snapshot(workspace);
+    const source = latestImplementationAttempt(current, bead_id);
+    if (
+      source?.conflict_resolution &&
+      (claimed.has(bead_id) ||
+        source.status !== 'retry_wait' ||
+        conflictConversationOwns(
+          workspace,
+          current,
+          bead_id,
+          source.conflict_queue_bead_id,
+          source.head_oid,
+          source.pr_url
+        ))
+    ) {
+      return { ok: false, reason: 'resolution_owner_busy' };
+    }
     if (
       !retryStateOf(workspace).lineages.some(
         (lineage) => lineage.bead_id === bead_id

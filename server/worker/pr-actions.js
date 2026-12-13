@@ -823,10 +823,42 @@ export function createPrActions(deps) {
   }
 
   /**
+   * Read only the remote facts. completionGate may start verification, so
+   * it is only safe once the queue has durably accepted the new input.
+   *
    * @param {string} bead_id
    * @param {string} pr_url
+   * @param {string} dispatch_head
    */
-  async function readVerifyRepairPr(bead_id, pr_url) {
+  async function observeConflict(bead_id, pr_url, dispatch_head) {
+    const { pr } = await readVerifyRepairPr(bead_id, pr_url, true);
+    if (
+      !pr ||
+      pr.is_cross_repository !== false ||
+      pr.state !== 'OPEN' ||
+      !pr.base_ref ||
+      !normalizeSha(pr.head_sha)
+    ) {
+      return null;
+    }
+    const base_sha = await observedOriginBase(deps.gitRun, repo, pr.base_ref);
+    if (!base_sha) {
+      return null;
+    }
+    const ancestry = await probeAncestry(dispatch_head, pr.head_sha);
+    return { ...pr, base_sha, ancestry };
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @param {boolean} [include_head_repository]
+   */
+  async function readVerifyRepairPr(
+    bead_id,
+    pr_url,
+    include_head_repository = false
+  ) {
     const member = await laneMembership(
       deps.store.snapshot(workspace),
       bead_id
@@ -851,7 +883,9 @@ export function createPrActions(deps) {
     if (number === null) {
       return { pr: null, reason: 'pr_ref_unknown' };
     }
-    const detail = await deps.gh.prDetail(repo, number);
+    const detail = include_head_repository
+      ? await deps.gh.prDetail(repo, number, true)
+      : await deps.gh.prDetail(repo, number);
     return detail.state === 'ok' && detail.data.url === pr_url
       ? { pr: detail.data, reason: null }
       : { pr: null, reason: 'pr_observation_unavailable' };
@@ -5959,6 +5993,7 @@ export function createPrActions(deps) {
     completionGate,
     legacySessionSeed,
     sameRepositoryPr,
+    observeConflict,
     readVerifyRepairPr,
     enqueueAutoReverify,
     startCompletionBaseVerify,

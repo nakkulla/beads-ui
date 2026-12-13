@@ -742,6 +742,293 @@ function terminalizeResolutionTimeout(store) {
   });
 }
 
+describe('a conflict that stopped on retry_wait', () => {
+  /** @param {boolean} [manual] */
+  function interrupted(manual = false) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-'));
+    tmp_dirs.push(dir);
+    const file = path.join(dir, 'queue.json');
+    const open = () =>
+      createQueueStore({ filePathFor: () => file, now: () => 200 });
+    const active_op = mergeOperation();
+    const cause = 'session_failed:no_result';
+    const scheduled = {
+      bead_id: 'UI-root',
+      origin_attempt_id: 'res',
+      attempts: 1,
+      cause,
+      next_at: 180
+    };
+    const head_sha = 'a'.repeat(40);
+    const seat = {
+      bead_id: 'UI-root',
+      resolution_rounds: 1,
+      rebase_rounds: 1,
+      authority: {
+        id: 'click',
+        source: 'manual',
+        target_base: 'main',
+        requested_head_sha: head_sha,
+        granted_at: 1
+      },
+      resolution: {
+        state: 'yielded',
+        yielded_at: 120,
+        deadline_at: 500,
+        settled_at: null,
+        attempt_id: 'res',
+        subject_bead_id: 'UI-root',
+        dispatch_head_sha: head_sha,
+        head_ref: 'UI-root',
+        base_ref: 'main'
+      }
+    };
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        auto_merge: !manual,
+        merge_queue: manual ? [seat] : [],
+        pr_wait: [],
+        completion_intents: {
+          'UI-root': intent({
+            session_pr: true,
+            phase: manual ? 'merging' : 'needs_human',
+            active_op,
+            hold: {
+              cause: 'verify_failure',
+              head_sha,
+              base_sha: 'e'.repeat(40),
+              reason: 'script_failed',
+              at: 50
+            },
+            terminal_reason: manual
+              ? null
+              : {
+                  stage: 'conflict_resolution',
+                  reason:
+                    'conflict_unresolved:resolution_attempt_status_invalid',
+                  failure_key: active_op.failure_key,
+                  evidence: 'resolution_attempt_status_invalid',
+                  at: 110
+                }
+          })
+        },
+        attempts: {
+          res: {
+            attempt_id: 'res',
+            bead_id: 'UI-root',
+            repo: DRIVER_WS,
+            conflict_resolution: true,
+            external_conflict: true,
+            target_base: 'main',
+            head_oid: head_sha,
+            cause,
+            status: 'retry_wait',
+            finished_at: 100,
+            retry: { ...scheduled, max: 3, next_at: 300 }
+          }
+        },
+        lineages: [scheduled]
+      })
+    );
+    return { store: open(), open };
+  }
+  const successor = {
+    url: intent().subject.pr_url,
+    state: 'OPEN',
+    head_ref: 'UI-root',
+    base_ref: 'main',
+    head_sha: 'c'.repeat(40),
+    base_sha: 'd'.repeat(40),
+    mergeable: 'MERGEABLE',
+    ancestry: 'ancestor'
+  };
+
+  test('settles the dropped row once and retains the old verification and retry evidence across reload', async () => {
+    const { store, open } = interrupted();
+    const driver = actionDriver(store, {
+      prActions: { observeConflict: async () => successor }
+    });
+
+    const first = await driver.recoverConflict('UI-root');
+    await driver.recoverConflict('UI-root');
+
+    expect(first).toBe('recovered');
+    const queue = open().snapshot(DRIVER_WS);
+    expect(queue).toMatchObject({
+      lineages: [],
+      pr_wait: [],
+      attempts: {
+        res: {
+          status: 'superseded',
+          retry: { attempts: 1, max: 3, next_at: null }
+        }
+      },
+      merge_queue: [
+        {
+          bead_id: 'UI-root',
+          resolution_rounds: 2,
+          rebase_rounds: 3,
+          authority: { source: 'automatic' }
+        }
+      ],
+      completion_intents: {
+        'UI-root': {
+          phase: 'gating',
+          active_op: null,
+          subject: {
+            head_sha: successor.head_sha,
+            base_sha: successor.base_sha
+          },
+          hold: null,
+          terminal_reason: null,
+          resumed_terminal: { evidence: 'resolution_attempt_status_invalid' },
+          conflict_recoveries: [
+            {
+              origin_attempt_id: 'res',
+              head_sha: successor.head_sha,
+              base_sha: successor.base_sha,
+              hold: { reason: 'script_failed' },
+              op: { op_id: mergeOperation().op_id }
+            }
+          ]
+        }
+      }
+    });
+  });
+
+  test('preserves a live manual seat and its old receipt pin with automation off', async () => {
+    const { store, open } = interrupted(true);
+    const driver = actionDriver(store, {
+      prActions: { observeConflict: async () => successor }
+    });
+
+    await driver.recoverConflict('UI-root');
+
+    expect(open().snapshot(DRIVER_WS)).toMatchObject({
+      auto_merge: false,
+      lineages: [],
+      completion_intents: {
+        'UI-root': {
+          phase: 'merging',
+          subject: { head_sha: successor.head_sha },
+          active_op: {
+            status: 'prepared',
+            failure_key: { subject_sha: successor.head_sha }
+          }
+        }
+      },
+      merge_queue: [
+        {
+          resolution: null,
+          resolution_rounds: 1,
+          rebase_rounds: 1,
+          authority: {
+            id: 'click',
+            source: 'manual',
+            requested_head_sha: 'a'.repeat(40)
+          }
+        }
+      ]
+    });
+  });
+
+  test('keeps the interrupted input available after a failed queue write', async () => {
+    const { store, open } = interrupted();
+    const before = store.snapshot(DRIVER_WS);
+    vi.spyOn(store, 'resumeResolvedConflict').mockImplementationOnce(() => {
+      throw new Error('write failed');
+    });
+    const driver = actionDriver(store, {
+      prActions: { observeConflict: async () => successor }
+    });
+
+    const result = await driver.recoverConflict('UI-root');
+
+    expect(result).toBe('wait');
+    expect(open().snapshot(DRIVER_WS)).toEqual(before);
+  });
+
+  test.each([
+    [{ head_sha: 'a'.repeat(40), ancestry: 'equal' }, 'retry'],
+    [
+      { head_sha: 'a'.repeat(40), ancestry: 'equal', mergeable: 'CONFLICTING' },
+      'retry'
+    ],
+    [{ mergeable: 'CONFLICTING' }, 'retry'],
+    [{ mergeable: 'UNKNOWN', merge_state_status: 'DIRTY' }, 'retry'],
+    [{ ancestry: 'non_ancestor' }, 'resolution_history_replaced'],
+    [
+      { ancestry: 'non_ancestor', mergeable: 'CONFLICTING' },
+      'resolution_history_replaced'
+    ],
+    [{ head_ref: 'other' }, 'resolution_subject_mismatch'],
+    [{ base_ref: 'other' }, 'resolution_subject_mismatch'],
+    [{ mergeable: 'CONFLICTING', ancestry: 'probe_error' }, 'wait'],
+    [{ mergeable: 'UNKNOWN' }, 'wait'],
+    [{ base_sha: null }, 'wait']
+  ])(
+    'classifies a queued conflict observation %j as %s without spending the retry',
+    async (patch, expected) => {
+      const { store } = interrupted(true);
+      const before = store.snapshot(DRIVER_WS);
+      const driver = actionDriver(store, {
+        prActions: { observeConflict: async () => ({ ...successor, ...patch }) }
+      });
+
+      const result = await driver.recoverConflict('UI-root');
+
+      expect(result).toBe(expected);
+      expect(store.snapshot(DRIVER_WS)).toEqual(before);
+    }
+  );
+
+  test.each([
+    { head_sha: 'a'.repeat(40) },
+    { head_ref: 'other' },
+    { base_ref: 'other' },
+    { url: 'https://github.com/o/r/pull/2' },
+    { ancestry: 'non_ancestor' },
+    { mergeable: 'CONFLICTING' },
+    { state: 'MERGED' },
+    { base_sha: null }
+  ])('keeps the terminal and retry intact for %j', async (patch) => {
+    const { store } = interrupted();
+    const before = store.snapshot(DRIVER_WS);
+    const driver = actionDriver(store, {
+      prActions: { observeConflict: async () => ({ ...successor, ...patch }) }
+    });
+
+    const result = await driver.recoverConflict('UI-root');
+
+    expect(result).toBe('wait');
+    expect(store.snapshot(DRIVER_WS)).toEqual(before);
+  });
+
+  test('honors a loss of authority while the PR is being read', async () => {
+    const { store } = interrupted();
+    const driver = actionDriver(store, {
+      prActions: {
+        observeConflict: async () => {
+          store.toggleAutoMerge(DRIVER_WS, {
+            expected_revision: store.snapshot(DRIVER_WS).revision,
+            on: false
+          });
+          return successor;
+        }
+      }
+    });
+
+    await driver.recoverConflict('UI-root');
+
+    expect(store.snapshot(DRIVER_WS)).toMatchObject({
+      auto_merge: false,
+      merge_queue: [],
+      lineages: [{ attempts: 1 }]
+    });
+  });
+});
+
 describe('verify-failure hold conversation (UI-gske §3.5)', () => {
   /** A failure-conversation fake that records each automatic launch. */
   function makeConversation() {
