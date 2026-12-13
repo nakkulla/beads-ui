@@ -7644,6 +7644,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       ...(options.now ? { now: options.now } : {})
     });
     const repo = options.repo ?? root;
+    const materialize = vi.fn(async () => ({
+      ok: true,
+      path: path.join(root, 'script')
+    }));
     const coordinator = createRepoOperationCoordinator({
       workspace: root,
       repo,
@@ -7657,10 +7661,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         processController: { probe: () => ({ state: 'owned' }) }
       }),
       transition: /** @type {never} */ ({
-        materialize: async () => ({
-          ok: true,
-          path: path.join(root, 'script')
-        }),
+        materialize,
         reclaim: () => {}
       }),
       deployWorktree: /** @type {never} */ ({
@@ -7733,7 +7734,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       exit_code: 0,
       signal: null
     });
-    return { store, coordinator, start, deploy, marker };
+    return { store, coordinator, start, deploy, marker, materialize };
   }
 
   /**
@@ -8020,6 +8021,105 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       finished_at: Number(record.finished_at ?? record.requested_at)
     };
   }
+
+  /** @param {ReturnType<typeof retryHarness>} harness */
+  async function pendingVerifications(harness) {
+    const { coordinator, marker } = harness;
+    const first = await coordinator.ensureVerify(
+      verifyCandidate({ pr_url: 'https://github.com/o/r/pull/7' })
+    );
+    const second = await coordinator.ensureVerify(
+      verifyCandidate({
+        base_sha: APPROVED,
+        bead_id: 'UI-2',
+        pr_number: 8,
+        pr_url: 'https://github.com/o/r/pull/8',
+        head_sha: ADVANCED_HEAD
+      })
+    );
+    marker.current = { exit_code: 1, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    return [String(first.operation_id), String(second.operation_id)];
+  }
+
+  test('retries only the unshelved verification after restart', async () => {
+    const harness = retryHarness();
+    const [first, second] = await pendingVerifications(harness);
+    harness.store.setMergeShelved(root, {
+      expected_revision: harness.store.snapshot(root).revision,
+      bead_id: 'UI-1',
+      overlay: true,
+      on: true
+    });
+    const { coordinator, store, start, marker } = retryHarness();
+
+    await coordinator.reconcile(root);
+    marker.current = { exit_code: 0, signal: null };
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+
+    const operations = store.snapshot(root).repo_operations;
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(operations[second].state).toBe('succeeded');
+    expect(operations[first]).toMatchObject({
+      state: 'retry_pending',
+      retry: { consumed_key: null }
+    });
+  });
+
+  test('serializes pending verifications by request time across repeated reconciliation', async () => {
+    let time = 100;
+    const harness = retryHarness({ now: () => ++time });
+    const [first, second] = await pendingVerifications(harness);
+    const { start, coordinator, store, marker } = retryHarness();
+
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+    const active = store.snapshot(root).repo_operations;
+    marker.current = { exit_code: 1, signal: null };
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+
+    expect(active[first].state).toBe('running');
+    expect(active[second].retry?.consumed_key).toBeNull();
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(store.snapshot(root).repo_operations[second].state).toBe('failed');
+  });
+
+  test('resumes a retry shelved during script preparation only after unshelving', async () => {
+    const { coordinator, store, start, marker, materialize } = retryHarness();
+    const run = await coordinator.ensureVerify(
+      verifyCandidate({ pr_url: 'https://github.com/o/r/pull/7' })
+    );
+    marker.current = { exit_code: 1, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    /** @param {boolean} on */
+    const setShelf = (on) =>
+      store.setMergeShelved(root, {
+        expected_revision: store.snapshot(root).revision,
+        bead_id: 'UI-1',
+        overlay: true,
+        on
+      });
+    materialize.mockImplementationOnce(async () => {
+      setShelf(true);
+      return { ok: true, path: path.join(root, 'script') };
+    });
+
+    await coordinator.reconcile(root);
+    const held = store.snapshot(root).repo_operations[String(run.operation_id)];
+    setShelf(false);
+    await coordinator.reconcile(root);
+
+    expect(held.retry?.consumed_key).toBeNull();
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(
+      store.snapshot(root).repo_operations[String(run.operation_id)].state
+    ).toBe('running');
+  });
 
   test('records one pre-merge verify successor for a merge authority granted after the failure', async () => {
     const harness = retryHarness();

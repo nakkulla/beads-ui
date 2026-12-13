@@ -555,27 +555,81 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * @param {Record<string, any>} operations
-   * @param {string|null} [except_operation_id]
+   * A shared verify can acquire another PR binding after launch, when
+   * subjects no longer grow. Only defer a retry if every PR is shelved.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {import('./queue-store.js').RepoOperation} operation
    */
-  function runningOperationFor(operations, except_operation_id) {
-    for (const [operation_id, operation] of Object.entries(operations)) {
-      if (operation_id === except_operation_id) continue;
-      if (
-        operation.repo_id === deps.repo &&
-        (operation.state === 'running' ||
-          operation.state === 'retry_pending' ||
-          (operation.state === 'queued' &&
-            runner.readLaunchMarker(
-              deps.workspace,
-              operation_id,
-              operation.attempt_id
-            )))
-      ) {
-        return operation_id;
-      }
+  function shelvedVerifyRetry(queue, operation) {
+    if (
+      operation.repo_id !== deps.repo ||
+      operation.kind !== 'verify' ||
+      operation.state !== 'retry_pending' ||
+      operation.target === 'base_only' ||
+      operation.target_sha !== operation.verify_head_sha
+    ) {
+      return false;
     }
-    return null;
+    const ids = Object.keys(operation.pr_verifications ?? {});
+    return (
+      ids.length > 0 &&
+      ids.every((id) => Object.hasOwn(queue.merge_shelved, id))
+    );
+  }
+
+  /**
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string|null} except_operation_id
+   */
+  function operationBlocked(queue, except_operation_id) {
+    const operations = queue.repo_operations;
+    const candidate =
+      except_operation_id === null ? null : operations[except_operation_id];
+    if (candidate && shelvedVerifyRetry(queue, candidate)) {
+      return true;
+    }
+    for (const [operation_id, operation] of Object.entries(operations)) {
+      if (
+        operation_id === except_operation_id ||
+        operation.repo_id !== deps.repo
+      ) {
+        continue;
+      }
+      if (
+        operation.state === 'running' ||
+        (operation.state === 'queued' &&
+          runner.readLaunchMarker(
+            deps.workspace,
+            operation_id,
+            operation.attempt_id
+          ))
+      ) {
+        return true;
+      }
+      if (
+        operation.state !== 'retry_pending' ||
+        shelvedVerifyRetry(queue, operation)
+      ) {
+        continue;
+      }
+      // A waiting verify reserves priority over new work, but yields to
+      // deploy/job retries and to earlier verifies under the same repo lock.
+      if (
+        operation.kind === 'verify' &&
+        candidate?.repo_id === deps.repo &&
+        candidate.state === 'retry_pending' &&
+        except_operation_id !== null &&
+        (candidate.kind !== 'verify' ||
+          candidate.requested_at < operation.requested_at ||
+          (candidate.requested_at === operation.requested_at &&
+            except_operation_id < operation_id))
+      ) {
+        continue;
+      }
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -2579,12 +2633,7 @@ export function createRepoOperationCoordinator(deps) {
     if (resolved.base_oid.toLowerCase() !== expected) {
       return 'target_moved';
     }
-    if (
-      runningOperationFor(
-        deps.store.snapshot(deps.workspace).repo_operations,
-        operation_id
-      )
-    ) {
+    if (operationBlocked(deps.store.snapshot(deps.workspace), operation_id)) {
       return 'repo_operation_busy';
     }
     return null;
@@ -2811,7 +2860,7 @@ export function createRepoOperationCoordinator(deps) {
     // record waits for a later reconcile instead of racing the worktree.
     if (
       subject.enqueue_only === true ||
-      runningOperationFor(operations, operation_id) ||
+      operationBlocked(prerecord.queue, operation_id) ||
       runner.readLaunchMarker(
         workspace,
         operation_id,
@@ -3139,11 +3188,12 @@ export function createRepoOperationCoordinator(deps) {
       return { ok: false, code: timeout.code || 'repo_ops_config_invalid' };
     }
     const timeout_ms = Number(timeout.timeout_ms);
-    const operations = deps.store.snapshot(workspace).repo_operations;
+    const queue = deps.store.snapshot(workspace);
+    const operations = queue.repo_operations;
     // Durable per-repo serialization, refused BEFORE any record exists: a job
     // that queued behind another operation would have nothing to launch it,
     // because a queued job is never auto-launched (see the reconcile).
-    if (runningOperationFor(operations, null)) {
+    if (operationBlocked(queue, null)) {
       return { ok: false, code: 'repo_operation_busy' };
     }
     const aligned = await alignJobWorktree(target_sha, timeout_ms);
@@ -3786,6 +3836,10 @@ export function createRepoOperationCoordinator(deps) {
       });
       return;
     }
+    // Shelving can change while policy and script materialization await.
+    if (operationBlocked(deps.store.snapshot(workspace), operation_id)) {
+      return;
+    }
     await spawnRecorded(workspace, operation_id, operation, {
       script_path: script.path,
       cwd: operation.deploy_worktree,
@@ -4422,8 +4476,7 @@ export function createRepoOperationCoordinator(deps) {
           });
           continue;
         }
-        const operations_now = current_queue.repo_operations || {};
-        if (!runningOperationFor(operations_now, operation_id)) {
+        if (!operationBlocked(current_queue, operation_id)) {
           if (operation.kind === 'verify') {
             await launchVerifyRetry(workspace, operation_id, operation);
           } else if (operation.kind === 'job') {
@@ -4603,9 +4656,7 @@ export function createRepoOperationCoordinator(deps) {
         });
         continue;
       }
-      const operations_now =
-        deps.store.snapshot(workspace).repo_operations || {};
-      if (!runningOperationFor(operations_now, operation_id)) {
+      if (!operationBlocked(deps.store.snapshot(workspace), operation_id)) {
         await launchQueued(workspace, operation_id, operation);
       }
     }
