@@ -21,5 +21,7 @@ script = "repo-ops/script/verify"
 timeout_ms = 600000
 
 [deploy]
+# 공유 서비스의 과거 리뷰어 증거는 재시작 전에 설치하고, 기동 확인 뒤
+# 고정 범위의 get-compare 응답으로 행과 기존 집계를 확인한다.
 script = "repo-ops/script/deploy"
 timeout_ms = 600000

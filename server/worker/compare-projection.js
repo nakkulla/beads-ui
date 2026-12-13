@@ -7,6 +7,7 @@
  */
 import node_fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   PROBLEM_BASELINE_MIN_SAMPLE,
   PROBLEM_KEYS,
@@ -30,6 +31,12 @@ import {
 } from '../workspace-snapshot-runtime.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { prepareDirectIntervals } from './compare-direct-sessions.js';
+import {
+  historicalReviewKey,
+  historicalReviewStatus,
+  historicalReviewerName,
+  readHistoricalReviewEvidence
+} from './compare-review-evidence.js';
 import { REVIEW_STEP_MODELS } from './exec-enums.js';
 import { visibleWorkspaceRoots } from './foreign-blocker-status.js';
 import { TERMINAL_ATTEMPT_STATUSES } from './queue-store.js';
@@ -44,7 +51,7 @@ import {
   observedModelId
 } from './runner/model-observation.js';
 import { getWorkerRuntime } from './runtime.js';
-import { beadsRootDir } from './state-paths.js';
+import { beadsRootDir, historicalReviewEvidencePath } from './state-paths.js';
 
 /**
  * Attempt statuses that ended the run, read from the queue store's own set
@@ -118,6 +125,7 @@ const INDEPENDENT_REVIEWERS = new Set(
  * landed outcome.
  * @property {{ round: number, blocking: number, minor: number, verdict: string, anchor: string }|null} impl_review_stats
  * @property {string|null} [impl_review] - The raw `impl_review` receipt.
+ * @property {boolean} [invalid_impl_review] - A present, malformed receipt.
  * @property {string|null} [impl_review_first] - The raw first-round record,
  * parsed only by `parseImplReviewFirst`.
  * @property {string|null} [session_ref]
@@ -139,6 +147,7 @@ const INDEPENDENT_REVIEWERS = new Set(
  * @property {Record<string, any>} [merge_observations]
  * @property {Record<string, { ok: boolean }|null>} [verify_receipts] - The
  * merge-candidate `[verify]` receipt per bead (§3.2).
+ * @property {ReturnType<typeof readHistoricalReviewEvidence>} [review_evidence]
  */
 
 /**
@@ -2178,9 +2187,11 @@ function taskModelsOf(sessions) {
  * @param {Array<Record<string, any>>} sessions
  * @param {CompareIssueInput|null} issue
  * @param {ResolvedCatalog|null} catalog
+ * @param {import('./compare-review-evidence.js').HistoricalReviewRow|undefined} evidence
+ * @param {Map<string, string>|undefined} audit
  * @returns {Record<string, any>}
  */
-function foldTask(sessions, issue, catalog) {
+function foldTask(sessions, issue, catalog, evidence, audit) {
   const ordered = [...sessions].sort(
     (left, right) =>
       (left.started_at ?? left.finished_at ?? 0) -
@@ -2202,9 +2213,26 @@ function foldTask(sessions, issue, catalog) {
     : null;
   const first = parseImplReviewFirst(issue?.impl_review_first);
   const receipt = parseReceipt(issue?.impl_review);
+  const reviewer = taskReviewerOf(ordered, first, receipt, stats !== null);
+  const invalid_receipt =
+    issue?.invalid_impl_review ||
+    (issue?.impl_review != null && receipt === null);
+  const evidence_status = evidence
+    ? historicalReviewStatus(
+        evidence,
+        ordered,
+        stats,
+        invalid_receipt ? false : issue?.impl_review,
+        reviewer === REVIEWER_UNCONFIRMED
+      )
+    : null;
+  const key = JSON.stringify([first_row.root_dir, first_row.bead_id]);
+  if (audit && evidence_status !== null) {
+    audit.set(key, evidence_status);
+  }
   const duration_ms = taskDuration(ordered);
   return {
-    key: JSON.stringify([first_row.root_dir, first_row.bead_id]),
+    key,
     bead_id: first_row.bead_id,
     root_dir: first_row.root_dir,
     workspace_name: first_row.workspace_name,
@@ -2222,7 +2250,12 @@ function foldTask(sessions, issue, catalog) {
     usage: taskUsageSummary(ordered, catalog),
     ...taskModelsOf(ordered),
     version_pair: taskVersionPair(ordered),
-    reviewer: taskReviewerOf(ordered, first, receipt, stats !== null),
+    ...(evidence && evidence_status === 'applied'
+      ? {
+          reviewer: historicalReviewerName(evidence),
+          reviewer_source: 'historical_evidence'
+        }
+      : { reviewer }),
     first_review: firstReviewOf(first, receipt, stats),
     preset: ordered.find((session) => session.preset)?.preset ?? null,
     observed: ordered.some((session) => session.executed.observed),
@@ -2323,7 +2356,7 @@ function taskPassesPicks(task, filters) {
  * and the filters run in the §4.1 order: repo, fold, period, route; then the
  * orchestrator and reviewer picks narrow the tasks before grouping (§4.4).
  *
- * @param {{ workspaces: CompareWorkspaceInput[], presets?: Array<{ id?: string, name?: string, settings?: Record<string, any> }>, catalog?: ResolvedCatalog|null, filters?: unknown, warnings?: string[] }} input
+ * @param {{ workspaces: CompareWorkspaceInput[], presets?: Array<{ id?: string, name?: string, settings?: Record<string, any> }>, catalog?: ResolvedCatalog|null, filters?: unknown, warnings?: string[], review_audit?: Map<string, string> }} input
  * @returns {{ tasks: Array<Record<string, any>>, groups: Array<Record<string, any>>, summary: Record<string, any>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, warnings: string[], criteria: Record<string, any> }}
  */
 export function buildCompareModel(input) {
@@ -2376,7 +2409,15 @@ export function buildCompareModel(input) {
       if (
         taskInScope(workspace.root_dir, scope, filters, { ignore_route: true })
       ) {
-        scoped.push(foldTask(sessions, issue, catalog));
+        scoped.push(
+          foldTask(
+            sessions,
+            issue,
+            catalog,
+            workspace.review_evidence?.get(bead_id),
+            input.review_audit
+          )
+        );
       }
     }
   }
@@ -2551,6 +2592,7 @@ export function compareIssueIndex(root_dir, seams = {}) {
       continue;
     }
     const metadata = isRecord(issue.metadata) ? issue.metadata : {};
+    const impl_review = str(metadata.impl_review);
     out[id] = {
       title: str(issue.title) ?? '',
       issue_type: str(issue.issue_type),
@@ -2559,7 +2601,11 @@ export function compareIssueIndex(root_dir, seams = {}) {
       status: str(issue.status),
       close_reason: str(issue.close_reason),
       impl_review_stats: parseReviewStats('impl', metadata.impl_review_stats),
-      impl_review: str(metadata.impl_review),
+      impl_review,
+      ...(Object.hasOwn(metadata, 'impl_review') &&
+      (impl_review === null || impl_review !== metadata.impl_review)
+        ? { invalid_impl_review: true }
+        : {}),
       impl_review_first: str(metadata[IMPL_REVIEW_FIRST_KEY.key]),
       ...(str(metadata.session_ref)
         ? { session_ref: str(metadata.session_ref) }
@@ -2795,7 +2841,7 @@ export function collectCompareWorkspaces(seams = {}) {
  * The `compare-snapshot` payload: collect, then project.
  *
  * @param {unknown} filters
- * @param {{ roots?: string[], workspaces?: CompareWorkspaceInput[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, presets?: any[], catalog?: ResolvedCatalog|null, warnings?: string[] }} [seams]
+ * @param {{ roots?: string[], workspaces?: CompareWorkspaceInput[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, presets?: any[], catalog?: ResolvedCatalog|null, warnings?: string[], auditHistoricalReview?: boolean, incompleteRoots?: ReadonlySet<string> }} [seams]
  */
 export function compareSnapshot(filters, seams = {}) {
   /** @type {any[]} */
@@ -2828,19 +2874,94 @@ export function compareSnapshot(filters, seams = {}) {
     }
   }
   const workspaces = seams.workspaces || collectCompareWorkspaces(seams);
-  const model = buildCompareModel({
-    workspaces,
-    presets,
-    catalog,
-    filters,
-    warnings
-  });
+  const input = { workspaces, presets, catalog, filters, warnings };
+  const audit = seams.auditHistoricalReview ? new Map() : undefined;
+  const model = buildCompareModel({ ...input, review_audit: audit });
   return {
     ...model,
     workspaces: workspaces.map((workspace) => ({
       root_dir: workspace.root_dir,
       name: workspace.name
+    })),
+    ...(audit
+      ? {
+          historical_review_audit: compareHistoricalReviewAudit(
+            input,
+            model,
+            audit,
+            seams.incompleteRoots
+          )
+        }
+      : {})
+  };
+}
+
+/** @param {Record<string, any>} group */
+function withoutGroupReviewerLabels(group) {
+  const copy = { ...group };
+  delete copy.reviewers;
+  delete copy.version_reviewers;
+  if (copy.children) {
+    copy.children = copy.children.map(withoutGroupReviewerLabels);
+  }
+  if (copy.version_groups) {
+    copy.version_groups = copy.version_groups.map(withoutGroupReviewerLabels);
+  }
+  return copy;
+}
+
+/** @param {ReturnType<typeof buildCompareModel>} model */
+function withoutHistoricalReviewerLabels(model) {
+  const filter_options = { ...model.filter_options, reviewers: [] };
+  return {
+    ...model,
+    filter_options,
+    summary: withoutGroupReviewerLabels(model.summary),
+    groups: model.groups.map(withoutGroupReviewerLabels),
+    tasks: model.tasks.map((task) => {
+      const copy = { ...task };
+      delete copy.reviewer;
+      delete copy.reviewer_source;
+      return copy;
+    })
+  };
+}
+
+/**
+ * Audit the actual response against a second projection of the exact same input.
+ *
+ * @param {Parameters<typeof buildCompareModel>[0]} input
+ * @param {ReturnType<typeof buildCompareModel>} model
+ * @param {Map<string, string>} audit
+ * @param {ReadonlySet<string>} [incomplete_roots]
+ */
+function compareHistoricalReviewAudit(input, model, audit, incomplete_roots) {
+  const before = buildCompareModel({
+    ...input,
+    workspaces: input.workspaces.map((workspace) => ({
+      ...workspace,
+      review_evidence: undefined
     }))
+  });
+  const scope = new Set(model.tasks.map((task) => task.key));
+  return {
+    preserved: isDeepStrictEqual(
+      withoutHistoricalReviewerLabels(before),
+      withoutHistoricalReviewerLabels(model)
+    ),
+    rows: input.workspaces.flatMap(({ root_dir, review_evidence }) =>
+      [...(review_evidence?.keys() ?? [])].map((bead_id) => {
+        const key = JSON.stringify([root_dir, bead_id]);
+        return {
+          key: historicalReviewKey(root_dir, bead_id),
+          result: incomplete_roots?.has(root_dir)
+            ? 'workspace_snapshot_incomplete'
+            : scope.has(key)
+              ? audit.get(key)
+              : 'task_outside_scope'
+        };
+      })
+    )
   };
 }
 
@@ -3031,7 +3152,7 @@ function workerIncludesResponse(worker, segment) {
  * Prepare implementation boundaries, then observe all sessions of selected tasks.
  *
  * @param {unknown} filters - User-selected row restrictions.
- * @param {NonNullable<Parameters<typeof compareSnapshot>[1]> & { requestSnapshot?: (root_dir: string, cause: string) => Promise<any>, direct?: import('./compare-direct-sessions.js').DirectSources, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore> }} [seams]
+ * @param {NonNullable<Parameters<typeof compareSnapshot>[1]> & { requestSnapshot?: (root_dir: string, cause: string) => Promise<any>, direct?: import('./compare-direct-sessions.js').DirectSources, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore>, evidencePath?: typeof historicalReviewEvidencePath }} [seams]
  */
 export async function prepareCompareSnapshot(filters, seams = {}) {
   const normalized = normalizeCompareFilters(filters);
@@ -3058,7 +3179,12 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
     )
   );
   const warnings = [...(seams.warnings ?? [])];
-  if ([...snapshots.values()].some((result) => !result?.ok || result.stale)) {
+  const incomplete_roots = new Set(
+    [...snapshots]
+      .filter(([, result]) => !result?.ok || result.stale)
+      .map(([root_dir]) => root_dir)
+  );
+  if (incomplete_roots.size > 0) {
     warnings.push('workspace_snapshot_incomplete');
   }
   const selected_workspaces =
@@ -3153,11 +3279,32 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
     )
   );
   discardSharedDirectResponses(prepared_attempts, direct_tasks, workspaces);
+  /** @type {Map<string, ReturnType<typeof readHistoricalReviewEvidence>>} */
+  const evidence = new Map();
+  const evidencePath = seams.evidencePath ?? historicalReviewEvidencePath;
+  for (const { root_dir } of selected_workspaces) {
+    if (
+      !evidence.has(root_dir) &&
+      (normalized.root_dirs.length === 0 ||
+        normalized.root_dirs.includes(path.resolve(root_dir)))
+    ) {
+      evidence.set(
+        root_dir,
+        readHistoricalReviewEvidence(evidencePath(root_dir))
+      );
+    }
+  }
   const prepared = workspaces.map((workspace) => ({
     ...workspace,
+    review_evidence: evidence.get(workspace.root_dir),
     attempts: workspace.attempts.map(
       (attempt) => prepared_attempts.get(attempt) ?? attempt
     )
   }));
-  return compareSnapshot(filters, { ...seams, workspaces: prepared, warnings });
+  return compareSnapshot(filters, {
+    ...seams,
+    workspaces: prepared,
+    warnings,
+    incompleteRoots: incomplete_roots
+  });
 }

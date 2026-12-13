@@ -5,6 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-qjiq | [비교 탭의 과거 리뷰어 출처와 dotfiles 계약 소비](UI-qjiq-compare-historical-reviewer.md) | 2026-12-13 | dotfiles 계약 키 부재 시 표시를 생략한다. 비교 탭의 과거 리뷰어 이름은 검증된 읽기 전용 증거와 출처를 표시할 수 있으며 계약 키·품질 통계는 기존 규칙으로 읽는다. |
 | UI-wksu | [agy 실행별 계정 지정과 머신 로그인 대체 금지](UI-wksu-agy-per-run-account-pin.md) | 2026-12-10 | agy 실행은 저장소가 정한 계정을 실행별로 받아 계정별 홈에서 돌고, 계정 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다 |
 | UI-kfu5 | [하위 실행 한도 질문 창의 보류와 같은 세션 재개](UI-kfu5-leaf-limit-question-window-resume.md) | 2026-12-10 | 하위 실행 한도로 질문 중인 자동 창은 닫지 않고, 원래 모델이 회복되면 답 없는 창만 끝내 같은 세션을 재개한다 |
 | UI-wgnb | [리뷰 영수증 보류 행의 큐 등록과 자동 self 리뷰](UI-wgnb-review-hold-auto-self-review.md) | 2026-12-09 | 자동 머지 저장소의 리뷰 영수증 보류 행은 큐에 등록된 채 양보하며 head당 1회 자동 self 리뷰를 받고, 사람이 취소한 head는 자동 등록에서 빠진다 |
@@ -18,7 +19,6 @@
 | UI-8wpal | [후속 작업의 배치 요청 보존](UI-8wpal-followup-placement-recovery.md) | 2026-12-06 | Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다. |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
 | UI-y7h1 | [auto 구현 리프 후보는 beads-ui 서버 전역 설정이다](UI-y7h1-auto-pool-server-global-setting.md) | 2026-11-11 | auto 구현 리프의 후보 모델과 effort 범위는 beads-ui 서버 전역 설정이 정본이고 저장소별 값 없이 dotfiles가 GET /api/auto-pool로만 읽으며, 빠진 런타임은 dotfiles 출하 기본값을 따른다 |
-| UI-jlov | [dotfiles 계약 소비와 설치본 체커 소비](UI-jlov-dotfiles-contract-and-checker-consumption.md) | 2026-11-11 | beads-ui는 dotfiles 계약을 런타임에 읽지 않고 필요한 subset만 코드 registry로 복제하며 계약 키 부재는 fail-quiet 표시 생략이다; ADR 탭 신호와 Worker 착지 알림의 보호 경로 표시는 설치본 체커를 비동기로 spawn해 --json을 소비하고 규칙을 JS로 복제하지 않으며, 보호 경로 판정 실패는 생략하지 않고 확인 못 함으로 적는다 |
 | UI-ny0h | [Worker 머지 큐·머지 자격·독립 스위치와 해소 대기 설정](UI-ny0h-merge-queue-and-resolution-wait-setting.md) | 2026-10-03 | PR 랜딩 작업의 머지는 Worker의 단일 순차 큐만 실행하고 완료는 MERGED 관측이다; 머지 자격은 저장소 안의 입력(PR·base·head identity, mergeability, 리뷰·실행 영수증, [verify])만 보고 GitHub checks는 읽지 않는다; auto_merge와 auto_advance는 독립 스위치이고 어떤 클릭도 둘을 함께 바꾸지 않는다; 해소 세션의 큐 점유는 실패가 아니라 queue-yield deadline이고 그 길이는 서버 전역 타이밍 설정이 정하며 충돌 해소 fence는 수동 권한 면제·슬롯 여유로 판정한다 |
 | UI-u6ud-9 | [사용량 집계](UI-u6ud-9-usage-aggregation.md) | 2026-09-23 | 사용량은 검증된 직접 사용량만 부모·자식 중복 없이 합산하고 입증되지 않은 값은 추정 가산하지 않으며 미관측 범위는 부분 집계로 표시한다; 직접 세션 카드는 현재 참조 대화 전체를 보이되 Bead별 배분·워크스페이스 합계 가산을 하지 않는다 |
 | UI-u6ud | [데이터 계층과 스냅샷 투영](UI-u6ud-data-layer-snapshot-projection.md) | 2026-09-23 | 데이터 계층은 bd CLI shell-out(스냅샷 세대당 기본 2회 read, legacy 3회)이고 DB 직결·daemon·batch RPC는 없다; issue-detail을 포함한 모든 목록은 같은 워크스페이스 스냅샷 세대에서 투영하고 상세 전용 bd read는 없다; 워크스페이스·후보 투영은 비동기 준비 컨텍스트만 읽고 동기 자식 프로세스는 title-cache 외에 띄우지 않는다; 구독별 store는 전체 issue push를 받아 내용 변경만 통지하고 registry가 구독 출처를 전달한다 |
@@ -125,7 +125,7 @@
 | UI-l48z | [세션 소유 외부 대기는 실행 중 레인의 세션 타일이다](history/UI-l48z-session-external-wait-is-running-lane-session-tile.md) | superseded | [UI-ri8n](history/UI-ri8n-live-inquiry-session-decides-stall-verdict-and-resolve-exit.md) |
 | UI-u6ud-10 | [실행 프리셋과 판정 칩](history/UI-u6ud-10-exec-presets-and-chips.md) | superseded | [UI-rd2m](history/UI-rd2m-exec-presets-and-chips-by-route.md) |
 | UI-u6ud-11 | [Worker 주소와 저장소 defaults 소비](history/UI-u6ud-11-worker-url-and-defaults.md) | superseded | [UI-32oq-2](history/UI-32oq-2-settings-one-window-target-and-server-tabs.md) |
-| UI-u6ud-2 | [dotfiles 계약 소비와 ADR 탭 체커 소비](history/UI-u6ud-2-dotfiles-contract-consumption.md) | superseded | [UI-jlov](UI-jlov-dotfiles-contract-and-checker-consumption.md) |
+| UI-u6ud-2 | [dotfiles 계약 소비와 ADR 탭 체커 소비](history/UI-u6ud-2-dotfiles-contract-consumption.md) | superseded | UI-jlov |
 | UI-u6ud-3 | [Worker 머지 큐와 머지 자격](history/UI-u6ud-3-worker-merge-queue.md) | superseded | [UI-6mpl](history/UI-6mpl-merge-queue-and-independent-toggles.md) |
 | UI-u6ud-4 | [머지 게이트 보류](history/UI-u6ud-4-merge-gate-holds.md) | superseded | [UI-18a5-3](history/UI-18a5-3-merge-gate-holds-and-failure-exits.md) |
 | UI-u6ud-5 | [배포 실행과 프런트엔드 빌드](history/UI-u6ud-5-deploy-and-build.md) | superseded | [UI-izba](history/UI-izba-jev-queue-placement-and-deploy-build.md) |

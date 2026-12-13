@@ -1017,6 +1017,9 @@ export function createCompareView(root, options = {}) {
     const key = `task:${unit_key}:${task.key}`;
     const open = expanded.has(key);
     const coverage = task.first_review?.coverage ?? null;
+    const reviewer_source =
+      task.reviewer_source === 'historical_evidence' ? ' · 원본 확인' : '';
+    const reviewer = `리뷰어 ${task.reviewer || EMPTY_CELL}${reviewer_source}`;
     return html`<div
       class="cmp-task ${open ? 'is-open' : ''}"
       data-task-key=${task.key}
@@ -1042,9 +1045,7 @@ export function createCompareView(root, options = {}) {
           >세션 ${task.session_count ?? task.sessions?.length ?? 0}
           ${open ? '▴' : '▾'}</span
         >
-        <span class="cmp-task__reviewer"
-          >리뷰어 ${task.reviewer || EMPTY_CELL}</span
-        >
+        <span class="cmp-task__reviewer">${reviewer}</span>
         <span class="cmp-task__first"
           >첫 리뷰 ${formatFirstReview(task.first_review)}</span
         >

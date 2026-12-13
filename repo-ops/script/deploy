@@ -8,6 +8,8 @@ fail() {
 
 # Step classes follow the repo-onboarding skill's `references/repo-ops-steps.md`.
 # Git hook installation and health-watch registration and readback are blocking.
+# Historical reviewer evidence installation and readback block the registered
+# shared service deployment.
 # The bd workspace probe (`bd_workspace_probe_red`) and the independently
 # installed dotfiles compatibility check are warnings. The remaining diagnostics
 # prove the newly deployed code can read what bd emits and still block, as do the source SHA,
@@ -161,6 +163,7 @@ marker_started=0
 marker_started_at=0
 marker_result='failed'
 marker_instance_id=''
+review_readback_pending=0
 
 # A reader may open this file at any moment, so every write lands atomically
 # through a same-directory temp file.
@@ -185,7 +188,11 @@ finish_deploy() {
             [ -n "$marker_instance_id" ]; then
             write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"result\": \"ok\", \"instance_id\": \"$marker_instance_id\", \"finished_at\": $marker_finished_at}" || true
         else
-            write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"result\": \"failed\", \"finished_at\": $marker_finished_at}" || true
+            review_checkpoint=''
+            if [ "$review_readback_pending" -eq 1 ]; then
+                review_checkpoint=", \"review_evidence_instance\": \"$marker_instance_id\""
+            fi
+            write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"result\": \"failed\", \"finished_at\": $marker_finished_at$review_checkpoint}" || true
         fi
     fi
     if [ "$deploy_exit_status" -ne 0 ] && [ "${REPO_OPS_DEPLOY_OWNER:-unknown}" = 'session' ]; then
@@ -212,8 +219,36 @@ deploy_step() {
     printf 'repo-ops deploy: step %s/6: %s\n' "$1" "$deploy_stage"
 }
 
+research_dir="${HOME:-}/.local/share/beads-ui-research/UI-qjiq"
+research_step="$(dirname "$0")/../../scripts/compare-review-evidence.js"
+shared_service=0
+shared_agent="${HOME:-}/Library/LaunchAgents/com.beads-ui.server.plist"
+# The installed projectmgr definition points the canonical shared launch agent
+# at the persistent deploy checkout.
+if [ "$repo_root" = "$marker_dir/.repo-ops-deploy" ] && [ -f "$shared_agent" ]; then
+    shared_service="$(python3 -I -c '
+import os
+import plistlib
+import sys
+try:
+    with open(sys.argv[1], "rb") as source:
+        service = plistlib.load(source)
+    configured = os.path.expanduser(service["EnvironmentVariables"]["BDUI_REPO_DIR"])
+    print(int(service["Label"] == "com.beads-ui.server" and os.path.realpath(configured) == sys.argv[2]))
+except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+    sys.exit(1)
+' "$shared_agent" "$repo_root")" || fail "cannot identify the shared service evidence target"
+fi
+prepare_and_restart() {
 deploy_step 1 '의존성 설치'
 npm ci || fail "npm ci failed"
+
+if [ "$shared_service" -eq 1 ]; then
+    deploy_stage='과거 리뷰어 증거 설치'
+    node "$research_step" install "$research_dir" ||
+        fail "historical reviewer evidence preparation failed"
+fi
+
 deploy_step 2 '번들 생성'
 npm run build || fail "npm run build failed"
 
@@ -299,6 +334,7 @@ marker_started=1
 # executor is detached precisely so it outlives that and still records the exit
 # code and log marker below.
 bdui-shared restart || fail "bdui-shared restart failed"
+}
 
 # Health identity is the whole success condition: the live process must report
 # THIS target SHA and must be running out of THIS worktree. Anything else means
@@ -438,6 +474,49 @@ report("ok");
 '
 }
 
+# Resume only the comparison step this deployment left pending on a verified
+# instance. A successful marker remains exclusively a full-deploy receipt.
+resume_review_readback() {
+    prior_health="$(python3 -I -c '
+import json
+import re
+import sys
+try:
+    with open(sys.argv[1], "rb") as source:
+        marker = json.load(source)
+    instance = marker.get("review_evidence_instance")
+    started_at = marker.get("started_at")
+    if (marker.get("schema") == 1
+        and marker.get("target_sha") == sys.argv[2]
+        and marker.get("target_base") == sys.argv[3]
+        and marker.get("result") in (None, "failed")
+        and type(started_at) is int and started_at > 0
+        and isinstance(instance, str)
+        and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", instance)):
+        print(f"{started_at} {instance}")
+except (OSError, ValueError, AttributeError):
+    pass
+' "$marker_file" "$REPO_OPS_TARGET_SHA" "$REPO_OPS_TARGET_BASE")" || return 1
+    [ -n "$prior_health" ] || return 1
+    prior_instance="${prior_health#* }"
+    resume_probe="$(health_probe)" || return 1
+    case "$resume_probe" in
+        "ok $prior_instance"|"ok $prior_instance "*) ;;
+        *) return 1 ;;
+    esac
+    node "$research_step" check-installed "$research_dir" || return 1
+    marker_started_at="${prior_health%% *}"
+    marker_started=1
+    return 0
+}
+
+if [ "$shared_service" -eq 1 ] && resume_review_readback; then
+    printf '%s\n' 'repo-ops deploy: resuming historical reviewer evidence readback'
+else
+    resume_probe=''
+    prepare_and_restart
+fi
+
 # The first target-SHA runtime this poll observes is the one whose `ok` counts.
 # Pinning its id is what makes the end marker provable: a manual restart or a
 # crash reboot mid-poll answers with a different id and fails the deploy instead
@@ -449,7 +528,10 @@ probe_warning=""
 pinned_instance_id=""
 deploy_step 5 '상태 확인'
 while [ "$attempt" -lt "$HEALTH_ATTEMPTS" ]; do
-    probe_output="$(health_probe)" || probe_output="unreachable"
+    probe_output="${resume_probe:-}"
+    if [ -z "$probe_output" ]; then
+        probe_output="$(health_probe)" || probe_output="unreachable"
+    fi
     probe_reason="${probe_output%% *}"
     probe_rest=""
     case "$probe_output" in
@@ -477,6 +559,17 @@ while [ "$attempt" -lt "$HEALTH_ATTEMPTS" ]; do
 done
 [ "$probe_reason" = "ok" ] || fail "runtime health readback failed: $probe_reason"
 marker_instance_id="$pinned_instance_id"
+
+if [ "$shared_service" -eq 1 ]; then
+    deploy_stage='과거 리뷰어 응답 확인'
+    review_readback_pending=1
+    write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"restart_run_id\": \"${REPO_OPS_DEPLOY_RESTART_RUN_ID:-}\", \"review_evidence_instance\": \"$marker_instance_id\"}" ||
+        fail "cannot write the historical reviewer evidence checkpoint"
+    node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" ||
+        fail "historical reviewer evidence readback failed"
+    review_readback_pending=0
+    deploy_stage='상태 확인'
+fi
 
 opening_url="$(node --input-type=module - "$health_url" "$repo_root" "$REPO_OPS_TARGET_SHA" <<'JS'
 const [, , health, root, sha] = process.argv;

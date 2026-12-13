@@ -11,8 +11,9 @@
   `CHANGES.md`는 갱신하지 않는다.
 - 이 저장소가 읽고 표시하는 workflow 계약 표면(라벨·metadata 키·`status` 어휘)의
   정본은 dotfiles `docs/contracts/workflow-state.yaml`이다. beads-ui는
-  소비자이며 정의자가 아니다(ADR UI-jlov) — 계약 키 부재를 관측하면 표시를
-  생략(fail-quiet)하고 계약 쪽 정정을 별도로 제기한다.
+  소비자이며 정의자가 아니다(ADR UI-qjiq). 계약 키가 없으면 표시를 생략하고 계약
+  쪽 정정을 별도로 제기한다. 비교 탭의 과거 리뷰어 이름에 한해 검증된 읽기 전용
+  증거와 출처를 표시할 수 있다.
 
 ## Coding Standards
 

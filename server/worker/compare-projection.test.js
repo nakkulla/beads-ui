@@ -35,6 +35,235 @@ import { createWorkerSessionObservationStore } from './session-observation.js';
 
 const SHA = 'a'.repeat(40);
 
+describe('historical compare reviewer evidence', () => {
+  const stats = {
+    round: 2,
+    blocking: 0,
+    minor: 1,
+    verdict: 'APPROVE',
+    anchor: SHA
+  };
+  const evidence = {
+    bead_id: 'UI-1',
+    attempt_ids: ['at-1', 'at-2'],
+    anchor: 'b'.repeat(40),
+    reviewer: 'neon',
+    verdict: 'REVISE',
+    stats: `r2:b0/m1:APPROVE@${SHA}`,
+    receipt: `self@${SHA}`
+  };
+
+  /**
+   * @param {object} [options]
+   * @param {any[]} [options.rows]
+   * @param {string} [options.contents]
+   * @param {any[]} [options.attempts]
+   * @param {Record<string, any>} [options.issue]
+   * @param {Record<string, any>} [options.filters]
+   * @param {boolean} [options.other]
+   * @param {boolean} [options.audit]
+   * @param {'evidence'|'other'} [options.incomplete]
+   */
+  async function snapshot({
+    rows,
+    contents,
+    attempts = [makeAttempt(), makeAttempt({ attempt_id: 'at-2' })],
+    issue = {},
+    filters = {},
+    other = false,
+    audit = false,
+    incomplete
+  } = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-review-'));
+    try {
+      const filename = path.join(dir, 'evidence.json');
+      if (rows || contents !== undefined) {
+        fs.writeFileSync(
+          filename,
+          contents ?? JSON.stringify({ version: 1, rows })
+        );
+      }
+      const input = makeWorkspace({
+        root_dir: path.join(dir, 'repo'),
+        attempts,
+        issues: {
+          'UI-1': makeIssue({
+            impl_review_stats: stats,
+            impl_review: evidence.receipt,
+            ...issue
+          }),
+          'UI-2': makeIssue({
+            impl_review_stats: stats,
+            impl_review: evidence.receipt
+          })
+        }
+      });
+      return await prepareCompareSnapshot(filters, {
+        workspaces: other
+          ? [input, { ...input, root_dir: path.join(dir, 'other') }]
+          : [input],
+        ...(incomplete
+          ? {
+              roots: [
+                input.root_dir,
+                ...(other ? [path.join(dir, 'other')] : [])
+              ],
+              requestSnapshot: async (/** @type {string} */ root) => ({
+                ok:
+                  incomplete === 'evidence'
+                    ? root !== input.root_dir
+                    : root === input.root_dir
+              })
+            }
+          : {}),
+        evidencePath: (/** @type {string} */ root) =>
+          root === input.root_dir ? filename : path.join(dir, 'missing.json'),
+        auditHistoricalReview: audit,
+        presets: [],
+        catalog: null
+      });
+    } finally {
+      removeTempDir(dir);
+    }
+  }
+
+  test('restores only the matching workspace and bead even when the SHA is shared', async () => {
+    const attempts = [
+      makeAttempt(),
+      makeAttempt({ attempt_id: 'at-2' }),
+      makeAttempt({ bead_id: 'UI-2' }),
+      makeAttempt({ bead_id: 'UI-2', attempt_id: 'at-2' })
+    ];
+
+    const result = await snapshot({ rows: [evidence], attempts, other: true });
+
+    expect(result.tasks.filter((task) => task.reviewer_source)).toEqual([
+      expect.objectContaining({
+        root_dir: result.workspaces[0].root_dir,
+        bead_id: 'UI-1',
+        reviewer: 'neon',
+        reviewer_source: 'historical_evidence',
+        first_review: expect.objectContaining({ reviewer: null })
+      })
+    ]);
+  });
+
+  test.each([
+    ['a missing Worker attempt', { attempts: [makeAttempt()] }],
+    [
+      'a changed latest review',
+      { issue: { impl_review_stats: { ...stats, minor: 3 } } }
+    ],
+    ['a changed receipt', { issue: { impl_review: `self@${'c'.repeat(40)}` } }],
+    [
+      'a malformed receipt',
+      {
+        issue: { impl_review: 'malformed' },
+        rows: [{ ...evidence, receipt: null }]
+      }
+    ],
+    [
+      'a conflicting duplicate',
+      { rows: [evidence, { ...evidence, reviewer: 'opus' }] }
+    ],
+    [
+      'an unsupported reviewer',
+      { rows: [{ ...evidence, reviewer: 'unknown' }] }
+    ],
+    ['a broken file', { rows: undefined, contents: '{torn' }],
+    ['an absent file', { rows: undefined }]
+  ])('keeps the reviewer unconfirmed after %s', async (_label, options) => {
+    const result = await snapshot({ rows: [evidence], ...options });
+
+    expect(result.tasks[0].reviewer).toBe('리뷰어 미확인');
+  });
+
+  test('keeps a newly available first record ahead of the historical reviewer', async () => {
+    const issue = { impl_review_first: `opus:b0/m0:APPROVE@${SHA}` };
+
+    const result = await snapshot({ rows: [evidence], issue });
+
+    expect(result.tasks[0].reviewer).toBe('opus');
+  });
+
+  test.each([
+    `self@${SHA.slice(0, 7)}`,
+    `self@${SHA.toUpperCase()}`,
+    `unknown@${SHA}`,
+    `skipped@${SHA}`,
+    ` self@${SHA}`
+  ])(
+    'keeps the reviewer unconfirmed when both receipts use invalid evidence %s',
+    async (receipt) => {
+      const result = await snapshot({
+        rows: [{ ...evidence, receipt }],
+        issue: { impl_review: receipt }
+      });
+
+      expect(result.tasks[0].reviewer).toBe('리뷰어 미확인');
+    }
+  );
+
+  test('audits both projections from the same input without changing quality values', async () => {
+    const result = await snapshot({ rows: [evidence], audit: true });
+
+    expect(result.historical_review_audit).toEqual({
+      preserved: true,
+      rows: [
+        { key: expect.stringMatching(/^[a-f0-9]{64}$/), result: 'applied' }
+      ]
+    });
+    expect(result.summary.reviewers).toEqual([{ name: 'neon', count: 1 }]);
+    expect(result.filter_options.reviewers).toEqual([
+      { name: 'neon', count: 1 }
+    ]);
+    expect(result.tasks[0].review).toEqual(stats);
+  });
+
+  test.each(
+    /** @type {const} */ ([
+      ['evidence', 'workspace_snapshot_incomplete'],
+      ['other', 'applied']
+    ])
+  )(
+    'detects an incomplete snapshot from the %s workspace',
+    async (incomplete, result) => {
+      const model = await snapshot({
+        rows: [evidence],
+        audit: true,
+        other: true,
+        incomplete
+      });
+
+      expect(model.historical_review_audit?.rows).toEqual([
+        { key: expect.stringMatching(/^[a-f0-9]{64}$/), result }
+      ]);
+      expect(model.warnings).toContain('workspace_snapshot_incomplete');
+    }
+  );
+
+  test('accepts the same evidence twice and preserves attribution after a direct session is added', async () => {
+    const attempts = [
+      makeAttempt(),
+      makeAttempt({ attempt_id: 'at-2' }),
+      makeAttempt({ attempt_id: 'direct-session', direct_sha: SHA })
+    ];
+
+    const result = await snapshot({
+      rows: [
+        evidence,
+        { ...evidence, attempt_ids: [...evidence.attempt_ids].reverse() }
+      ],
+      attempts,
+      filters: { reviewers: ['neon'] }
+    });
+
+    expect(result.tasks).toEqual([
+      expect.objectContaining({ reviewer: 'neon', session_count: 3 })
+    ]);
+  });
+});
+
 /**
  * @param {Record<string, any>} [overrides]
  * @returns {Record<string, any>}

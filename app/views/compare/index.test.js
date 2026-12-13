@@ -1599,6 +1599,26 @@ describe('compare group cards', () => {
     expect(root.querySelector('.cmp-session')).toBeNull();
   });
 
+  test('labels the restored reviewer with the verified source', async () => {
+    const { root, view } = mountComparison({
+      tasks: [
+        comparisonTask({
+          reviewer: 'neon',
+          reviewer_source: 'historical_evidence'
+        })
+      ]
+    });
+
+    await view.refresh();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('.cmp-expand')
+    ).click();
+
+    expect(root.querySelector('.cmp-task__reviewer')?.textContent).toBe(
+      '리뷰어 neon · 원본 확인'
+    );
+  });
+
   test('shows the sessions of a task in session rows when its row is pressed', async () => {
     const second = { ...sessionRow(), attempt_id: 'session-2' };
     const { root, view } = mountComparison({

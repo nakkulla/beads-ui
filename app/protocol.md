@@ -2143,13 +2143,20 @@ CheckerError = { kind, file, line: number|null, adr: number|string|null, detail 
 
 Spec:
 `docs/superpowers/specs/2026-12-03-compare-task-unit-impl-model-view-design.md`,
-`docs/superpowers/specs/2026-12-13-compare-direct-session-integration-design.md`.
+`docs/superpowers/specs/2026-12-13-compare-direct-session-integration-design.md`,
+`docs/superpowers/specs/2026-12-13-compare-first-review-evidence-design.md`.
 
 - `get-compare` → `compare-snapshot` is a request/response pair, with no push.
   Payload:
   `{ range?, since?, until?, root_dirs?, routes?, group_by?, orchestrators?, reviewers?, problem_criteria? }`.
   Response:
   `{ summary, groups, tasks, filter_options, workspaces, warnings, criteria }`.
+- The deploy check may request `historical_review_audit: true` with the fixed
+  range and routes from the historical review evidence spec, all workspaces,
+  default grouping and criteria, and no reviewer or orchestrator picks.
+  `historical_review_audit` in the response reports `preserved` and row checks
+  keyed by a digest of the workspace and Bead ID. Both projections use the same
+  prepared comparison input.
 - `group_by`: `impl_model` (default) or `preset`. Every other value, the old
   `setting`, `orchestration`, `impl_actor` and `reviewer` included, reads as
   `impl_model`. The client selects general work with
@@ -2205,7 +2212,12 @@ Spec:
     `model · effort`, else `여러 리뷰어`); the `impl_review_first` reviewer
     token (`self` → `자체 리뷰`); an independent `impl_review` receipt token
     (`REVIEW_STEP_MODELS` minus `self`/`skip`); `리뷰어 미확인` with review
-    stats alone; `리뷰 기록 없음`.
+    stats alone; `리뷰 기록 없음`. A workspace's historical evidence can replace
+    `리뷰어 미확인` when the task includes the recorded Worker attempts and its
+    latest stats and full receipt match. Such tasks carry
+    `reviewer_source: 'historical_evidence'`. This changes reviewer names,
+    distributions and filters while preserving the first-review and quality
+    inputs.
   - `first_review: { verdict: 'pass'|'revise'|'unknown', source: 'record'|'inferred', reviewer, blocking, minor, coverage: { met, partial, missing }|null }|null`.
     A well-formed `impl_review_first` is the record; a malformed one is absent.
     Without it the verdict is inferred from `impl_review_stats` and the receipt
