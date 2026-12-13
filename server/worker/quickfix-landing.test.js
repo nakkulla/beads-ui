@@ -1509,6 +1509,28 @@ test('keeps an admitted deployment waiting when the evidence is temporarily unav
   expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
 });
 
+test('retains confirmed deployment progress when the Bead read fails', async () => {
+  const { landing, store } = makeLanding({
+    landingProgress: SAVED_WAIT,
+    attemptStatus: 'waiting',
+    attemptCause: 'landing_deploy_wait',
+    evidence: { state: 'succeeded' },
+    readIssueThrows: true
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toMatchObject({ ok: false, reason: 'bd_read_failed' });
+  expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+    quickfix_landing: {
+      cursor: 'post_merge_jobs',
+      head_sha: HEAD_SHA,
+      reason: 'bd_read_failed',
+      deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+    }
+  });
+});
+
 test.each([
   [
     'lost operation',
@@ -1732,6 +1754,30 @@ test('authorizes one deploy retry when a person resumes a repo_operations failur
   });
 });
 
+test.each([
+  { reason: 'deploy_script_failed', deploy_operation_id: 'deploy-1' },
+  { reason: 'condition_wait' }
+])(
+  'refuses a changed review head on deploy recovery ($reason)',
+  async (failure) => {
+    const { landing, repoOperations, store } = makeLanding({
+      landingProgress: { ...FAILED_DEPLOY_PROGRESS, ...failure },
+      attemptStatus: 'failed',
+      receipt: `reviewer@${'f'.repeat(40)}`,
+      config: { ok: true, present: true },
+      deploy: { ok: true, inert: true }
+    });
+
+    const result = await settleRetry(landing);
+
+    expect(result).toMatchObject({ ok: false, reason: 'head_mismatch' });
+    expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+      quickfix_landing: { cursor: 'repo_operations', head_sha: HEAD_SHA }
+    });
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+  }
+);
+
 test('keeps a retried deploy row waiting while the new run is out', async () => {
   const { landing, store } = makeLanding({
     landingProgress: FAILED_DEPLOY_PROGRESS,
@@ -1769,6 +1815,30 @@ test('adopts a legacy pending deployment without issuing another retry', async (
   const result = await settleRetry(landing);
 
   expect(result).toEqual({ ok: true, pending: true });
+  expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+});
+
+test('reports a legacy pending deploy whose operation record is missing', async () => {
+  const { landing, repoOperations } = makeLanding({
+    landingProgress: {
+      ...FAILED_DEPLOY_PROGRESS,
+      reason: 'repo_operation_pending'
+    },
+    attemptStatus: 'failed'
+  });
+
+  const result = await landing.settle({
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    target_base: 'main',
+    observe_current: () => true
+  });
+
+  expect(result).toMatchObject({
+    ok: false,
+    reason: 'repo_operation_missing',
+    step: 'repo_operations'
+  });
   expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
 });
 

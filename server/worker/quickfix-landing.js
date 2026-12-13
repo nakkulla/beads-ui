@@ -78,7 +78,7 @@ const HEAD_BOUND_CURSORS = Object.freeze(
  * The head-bound durable cursor a resumed settlement pass started from,
  * with the 40-hex head it is bound to.
  *
- * @typedef {{ cursor: 'post_merge_jobs'|'branch_cleanup'|'parent_close', head_sha: string }} BoundPosition
+ * @typedef {{ cursor: 'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close', head_sha: string }} BoundPosition
  */
 
 /**
@@ -1422,6 +1422,7 @@ export function createQuickfixLanding(deps) {
     const attempt = snapshot.attempts?.[attempt_id];
     const durable_landing = attempt?.quickfix_landing;
     const saved_wait = durable_landing?.deploy_wait;
+    const saved_deploy_cursor = durable_landing?.cursor === 'repo_operations';
     /** @type {BoundPosition['cursor']|null} */
     const durable_cursor =
       durable_landing?.cursor && HEAD_BOUND_CURSORS.has(durable_landing.cursor)
@@ -1438,8 +1439,7 @@ export function createQuickfixLanding(deps) {
     // coordinator record one `retry_of` successor: a person's retry always
     // (UI-btsr §3.2), and the automatic recheck of a `condition_wait` tip
     // whose time came (dotfiles-rnyd9), which the coordinator alone judges.
-    const resumes_deploy_failure =
-      resumes_failure && durable_landing?.cursor === 'repo_operations';
+    const resumes_deploy_failure = resumes_failure && saved_deploy_cursor;
     const old_pending =
       resumes_deploy_failure &&
       durable_landing?.reason === 'repo_operation_pending' &&
@@ -1457,16 +1457,33 @@ export function createQuickfixLanding(deps) {
       typeof durable_landing?.head_sha === 'string'
         ? durable_landing.head_sha
         : null;
+    const recorded_deploy =
+      saved_deploy_cursor && !saved_wait && durable_head_sha !== null
+        ? repo_operations?.findDeployForSubject?.(
+            { bead_id, target_base, merged_sha: durable_head_sha },
+            true
+          )
+        : null;
+    const bind_deploy =
+      saved_deploy_cursor &&
+      (durable_landing.deploy_submitting === true ||
+        Boolean(
+          saved_wait || recorded_deploy || durable_landing.deploy_operation_id
+        ) ||
+        durable_landing.reason === 'condition_wait' ||
+        missing_deploy_proof);
+    const binding_cursor =
+      durable_cursor ?? (bind_deploy ? 'repo_operations' : null);
     // The binding outlives this pass whatever it stops on: every record below
     // at a step that is not itself head-bound stores this cursor and head
     // (see storedPosition). A bound cursor without a well-formed head is not a
     // binding; it stops on `head_mismatch` as before.
     /** @type {BoundPosition|null} */
-    const bound =
-      durable_cursor !== null &&
+    let bound =
+      binding_cursor !== null &&
       durable_head_sha !== null &&
       /^[0-9a-f]{40}$/i.test(durable_head_sha)
-        ? { cursor: durable_cursor, head_sha: durable_head_sha }
+        ? { cursor: binding_cursor, head_sha: durable_head_sha }
         : null;
     // Fields every later landing record must carry, read at each write — a
     // step that rewrites `quickfix_landing` whole would otherwise erase them.
@@ -1498,22 +1515,13 @@ export function createQuickfixLanding(deps) {
       };
     }
     const find_admitted =
-      durable_landing?.cursor === 'repo_operations' &&
+      saved_deploy_cursor &&
       (old_pending ||
         missing_deploy_proof ||
         durable_landing.deploy_submitting === true ||
         !resumes_failure);
     const admitted_id =
-      saved_wait?.operation_id ??
-      (find_admitted && durable_head_sha !== null
-        ? repo_operations?.findDeployForSubject?.(
-            { bead_id, target_base, merged_sha: durable_head_sha },
-            true
-          )
-        : null);
-    if (old_pending && !admitted_id && input.observe_current) {
-      return { ok: true, pending: true };
-    }
+      saved_wait?.operation_id ?? (find_admitted ? recorded_deploy : null);
     if (
       (!admitted_id &&
         (old_pending ||
@@ -1582,6 +1590,10 @@ export function createQuickfixLanding(deps) {
           return { ok: true, pending: true };
         }
         landing_extra.deploy_wait = observed.wait;
+        bound = {
+          cursor: 'post_merge_jobs',
+          head_sha: observed.wait.merged_sha
+        };
       }
     }
     const resumed_deploy = landing_extra.deploy_wait?.state === 'succeeded';
@@ -1746,18 +1758,13 @@ export function createQuickfixLanding(deps) {
       }
       receipt_head_sha = receipt.sha;
     }
-    const head_sha =
-      durable_cursor || resumed_deploy || durable_landing?.deploy_submitting
-        ? durable_head_sha
-        : receipt_head_sha;
+    const checks_recorded_head = binding_cursor !== null || resumed_deploy;
+    const head_sha = checks_recorded_head ? durable_head_sha : receipt_head_sha;
 
     if (
       head_sha === null ||
       !/^[0-9a-f]{40}$/i.test(head_sha) ||
-      ((durable_cursor ||
-        resumed_deploy ||
-        durable_landing?.deploy_submitting) &&
-        receipt_head_sha !== head_sha) ||
+      (checks_recorded_head && receipt_head_sha !== head_sha) ||
       (input.confirmed_push &&
         head_sha.toLowerCase() !== input.confirmed_push.sha)
     ) {
@@ -1951,7 +1958,7 @@ export function createQuickfixLanding(deps) {
         );
       }
       if (config.present) {
-        if (bound === null) {
+        if (bound === null || bound.cursor === 'repo_operations') {
           assertLandingSaved(
             deps.store.updateAttempt(workspace, {
               attempt_id,
@@ -2050,6 +2057,10 @@ export function createQuickfixLanding(deps) {
             return { ok: true, pending: true };
           }
           landing_extra.deploy_wait = observed.wait;
+          bound = {
+            cursor: 'post_merge_jobs',
+            head_sha: observed.wait.merged_sha
+          };
         }
       }
     }

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { ChildProcess, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -60,6 +60,7 @@ import {
   writeHubRecord
 } from './hub-attempt.js';
 import { readLastAssistantMessage } from './interactive-progress.js';
+import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
 import * as processController from './process-controller.js';
 import { createProviderHealth } from './provider-health.js';
@@ -71,6 +72,7 @@ import {
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
+import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import * as operationPolicy from './repo-operation-policy.js';
 import { selfRepairFailureIdentity } from './resolution-ladder.js';
 import {
@@ -57566,6 +57568,366 @@ describe('settling an error right after a Claude switch', () => {
     });
 
     expect(accounts).toEqual([PINNED]);
+  });
+});
+
+describe('scheduler quick_fix deployment continuation', () => {
+  const ATTEMPT = 'quickfix-deploy';
+  const HEAD = 'a'.repeat(40);
+  const DEPLOY_SCRIPT = 'repo-ops/script/deploy';
+  const JOB_SCRIPT = 'repo-ops/post-merge.d/reindex';
+  const CONFIG_PATH = 'repo-ops/config.toml';
+
+  function deploymentWorkspace() {
+    const repo = path.join(tmp_state, 'repo');
+    const deploy_path = path.join(repo, '.worktrees', '.repo-ops-deploy');
+    const queue_path = path.join(tmp_state, 'queue.json');
+    const clock = { at: 1_000 };
+    const now = () => clock.at;
+    const deploy_exit = { code: /** @type {number|null} */ (null) };
+    /** @type {Map<string, { launch: { pid: number, pgid: number, started_at: number, log_path: string, target_sha: string }, is_job: boolean }>} */
+    const invocations = new Map();
+    const runner = {
+      start: vi.fn(
+        async (
+          /** @type {{ operation_id: string, script_path: string, target_sha: string }} */ input
+        ) => {
+          const pid = invocations.size + 1;
+          const launch = {
+            pid,
+            pgid: pid,
+            started_at: now(),
+            log_path: path.join(tmp_state, `${input.operation_id}.log`),
+            target_sha: input.target_sha
+          };
+          invocations.set(input.operation_id, {
+            launch,
+            is_job: input.script_path.endsWith(JOB_SCRIPT)
+          });
+          return {
+            ok: true,
+            process_identity: { pid, pgid: pid, started_at: launch.started_at },
+            log_path: launch.log_path
+          };
+        }
+      ),
+      readLaunchMarker: (
+        /** @type {string} */ _workspace,
+        /** @type {string} */ id
+      ) => invocations.get(id)?.launch ?? null,
+      readMarker: (
+        /** @type {string} */ _workspace,
+        /** @type {string} */ id
+      ) => {
+        const invocation = invocations.get(id);
+        if (!invocation || (!invocation.is_job && deploy_exit.code === null)) {
+          return null;
+        }
+        return {
+          exit_code: invocation.is_job ? 0 : deploy_exit.code,
+          signal: null,
+          started_at: invocation.launch.started_at,
+          finished_at: now()
+        };
+      },
+      processController: { probe: () => ({ state: 'owned' }) }
+    };
+    const gitRun = async (/** @type {string[]} */ args) => {
+      const [verb, arg] = args;
+      const success = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+      if (verb === 'fetch' || verb === 'merge-base') {
+        return success();
+      }
+      if (verb === 'rev-parse') {
+        return arg === '--verify'
+          ? { code: 1, stdout: '', stderr: '' }
+          : success(`${HEAD}\n`);
+      }
+      if (verb === 'ls-tree') {
+        switch (args.at(-1)) {
+          case CONFIG_PATH:
+            return success(`100644 blob ${'c'.repeat(40)}\t${CONFIG_PATH}\n`);
+          case DEPLOY_SCRIPT:
+            return success(`100755 blob ${'d'.repeat(40)}\t${DEPLOY_SCRIPT}\n`);
+          case 'repo-ops/post-merge.d/':
+            return success(`100755 blob ${'e'.repeat(40)}\t${JOB_SCRIPT}\0`);
+        }
+      }
+      if (verb === 'show' && arg === `${HEAD}:${CONFIG_PATH}`) {
+        return success(`[deploy]\nscript = "${DEPLOY_SCRIPT}"`);
+      }
+      if (verb === 'cat-file' && arg === 'blob') {
+        return success('#!/bin/sh\nexit 0\n');
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    };
+    const deployWorktree = {
+      bindTarget: async () => ({ ok: true, target_sha: HEAD }),
+      readState: async () => ({ ok: true, head: null, clean: true }),
+      ensureAligned: async () => ({
+        ok: true,
+        path: deploy_path,
+        target_sha: HEAD
+      }),
+      verifyCovered: async () => ({ ok: true }),
+      verifyAligned: async () => ({ ok: true })
+    };
+    const worktree = {
+      exists: vi.fn(() => false),
+      pathFor: () => path.join(repo, '.worktrees', 'S1'),
+      withTopologyLock: async (
+        /** @type {string} */ _repo,
+        /** @type {() => any} */ run
+      ) => run(),
+      removeIfDiscardable: async () => {
+        throw new Error('deployment settlement must use completed cleanup');
+      },
+      removeCompleted: vi.fn(async () => ({
+        ok: true,
+        removed: true,
+        reason: null
+      }))
+    };
+    const notify = { attemptFailed: vi.fn(), needsHuman: vi.fn() };
+    let status = 'resolved';
+    const bd = {
+      readIssue: async () => ({ status }),
+      readStatus: async () => status,
+      readMetadata: async (
+        /** @type {string} */ _bead,
+        /** @type {string} */ key
+      ) => (key === 'impl_review' ? `reviewer@${HEAD}` : null),
+      setStatus: vi.fn(
+        async (/** @type {string} */ _bead, /** @type {string} */ next) => {
+          status = next;
+        }
+      )
+    };
+
+    function openWorker() {
+      const store = createQueueStore({ filePathFor: () => queue_path, now });
+      const repoOperations = createRepoOperationCoordinator({
+        workspace: WS,
+        repo,
+        store,
+        locks: createLockManager(),
+        gitRun,
+        runner: /** @type {never} */ (runner),
+        deployWorktree: /** @type {never} */ (deployWorktree),
+        deployLock: async () => ({
+          ok: true,
+          release: async () => {},
+          child: new ChildProcess()
+        }),
+        policySupported: () => false,
+        now
+      });
+      const quickfixLanding = createQuickfixLanding({
+        workspace: WS,
+        repo,
+        store,
+        bd,
+        gitRun,
+        worktree,
+        repoOperations,
+        now
+      });
+      const { scheduler } = setup({
+        config: { S1: { repo, route: 'quick_fix' } },
+        store,
+        quickfixLanding,
+        notify,
+        worktree,
+        now
+      });
+      return { store, scheduler, quickfixLanding, repoOperations };
+    }
+
+    const worker = openWorker();
+    seedQueue(worker.store, ['S1']);
+    worker.store.appendAttempt(WS, {
+      expected_revision: worker.store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: ATTEMPT,
+        bead_id: 'S1',
+        status: 'running',
+        repo,
+        target_base: 'main',
+        quickfix_lane: true
+      }
+    });
+    const settle = () =>
+      worker.quickfixLanding.settle({
+        attempt_id: ATTEMPT,
+        bead_id: 'S1',
+        target_base: 'main'
+      });
+    return {
+      worker,
+      openWorker,
+      settle,
+      clock,
+      deploy_exit,
+      runner,
+      worktree,
+      notify,
+      bd
+    };
+  }
+
+  test('continues restored deploy success once through job, cleanup and close', async () => {
+    const env = deploymentWorkspace();
+    expect(await env.settle()).toEqual({ ok: true, pending: true });
+    const started = env.openWorker();
+    env.clock.at += 21 * 60_000;
+    expect(started.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+      status: 'waiting',
+      quickfix_landing: { deploy_wait: { state: 'queued', started_at: null } }
+    });
+    expect(env.runner.start).not.toHaveBeenCalled();
+    await started.repoOperations.reconcile(WS);
+    started.scheduler.observeQuickfixDeployWaits(WS);
+    started.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() => {
+      expect(started.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+        status: 'waiting',
+        quickfix_landing: {
+          deploy_wait: { state: 'running', started_at: env.clock.at }
+        }
+      });
+    });
+
+    env.clock.at += 360_000;
+    env.deploy_exit.code = 0;
+    const finished = env.openWorker();
+    await finished.repoOperations.reconcile(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    const duplicate = await finished.scheduler.resume(WS, ATTEMPT, {
+      job_retry_authorized: true
+    });
+    await vi.waitFor(() => {
+      expect(finished.store.snapshot(WS).attempts[ATTEMPT].status).toBe('done');
+    });
+    const restored = env.openWorker();
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+
+    const queue = restored.store.snapshot(WS);
+    expect(duplicate).toMatchObject({
+      ok: false,
+      reason: 'landing_deploy_wait'
+    });
+    expect(queue.attempts[ATTEMPT]).toMatchObject({
+      status: 'done',
+      cause: null
+    });
+    expect(queue.done.filter((row) => row.bead_id === 'S1')).toHaveLength(1);
+    expect(Object.values(queue.post_merge_jobs)).toEqual([
+      expect.objectContaining({ state: 'applied' })
+    ]);
+    expect(
+      env.runner.start.mock.calls.map(([input]) => input.script_path)
+    ).toEqual([
+      expect.stringContaining(DEPLOY_SCRIPT),
+      expect.stringContaining(JOB_SCRIPT)
+    ]);
+    expect(env.worktree.removeCompleted).toHaveBeenCalledTimes(1);
+    expect(env.bd.setStatus).toHaveBeenCalledExactlyOnceWith('S1', 'closed');
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+    expect(env.notify.needsHuman).not.toHaveBeenCalled();
+  });
+
+  test('reports a restored terminal deploy timeout once', async () => {
+    const env = deploymentWorkspace();
+    expect(await env.settle()).toEqual({ ok: true, pending: true });
+    const started = env.openWorker();
+    await started.repoOperations.reconcile(WS);
+    const started_at = env.clock.at;
+    env.clock.at += 600_000;
+
+    const finished = env.openWorker();
+    await finished.repoOperations.reconcile(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() => {
+      expect(finished.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+        status: 'waiting',
+        quickfix_landing: { deploy_wait: { state: 'running', started_at } }
+      });
+    });
+    expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+    expect(env.notify.needsHuman).not.toHaveBeenCalled();
+    env.deploy_exit.code = 124;
+    await finished.repoOperations.reconcile(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() => {
+      expect(finished.store.snapshot(WS).attempts[ATTEMPT].status).toBe(
+        'failed'
+      );
+      expect(
+        env.notify.attemptFailed.mock.calls.length +
+          env.notify.needsHuman.mock.calls.length
+      ).toBe(1);
+    });
+    const restored = env.openWorker();
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+
+    expect(restored.store.snapshot(WS).attempts[ATTEMPT]).toMatchObject({
+      status: 'failed',
+      quickfix_landing: {
+        reason: 'timeout',
+        deploy_operation_id: expect.any(String)
+      }
+    });
+    expect(
+      env.notify.attemptFailed.mock.calls.length +
+        env.notify.needsHuman.mock.calls.length
+    ).toBe(1);
+    expect(env.runner.start).toHaveBeenCalledTimes(1);
+    expect(env.worktree.removeCompleted).not.toHaveBeenCalled();
+    expect(env.bd.setStatus).not.toHaveBeenCalled();
+  });
+
+  test('unblocks manual recovery after reporting a missing legacy deployment once', async () => {
+    const env = deploymentWorkspace();
+    env.worker.store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: {
+        status: 'failed',
+        cause: 'quickfix_landing_failed:repo_operation_pending',
+        quickfix_landing: {
+          cursor: 'repo_operations',
+          head_sha: HEAD,
+          reason: 'repo_operation_pending'
+        }
+      }
+    });
+    const restored = env.openWorker();
+
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() => {
+      expect(restored.store.snapshot(WS).attempts[ATTEMPT].cause).toBe(
+        'quickfix_landing_failed:repo_operation_missing'
+      );
+      expect(env.notify.attemptFailed).toHaveBeenCalledTimes(1);
+    });
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+
+    expect(env.notify.attemptFailed).toHaveBeenCalledTimes(1);
+    expect(
+      await restored.scheduler.resume(WS, ATTEMPT, {
+        job_retry_authorized: true
+      })
+    ).toMatchObject({
+      ok: false,
+      reason: 'repo_operation_missing'
+    });
+    expect(restored.store.snapshot(WS).repo_operations).toEqual({});
+    expect(env.runner.start).not.toHaveBeenCalled();
   });
 });
 
