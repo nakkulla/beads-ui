@@ -950,6 +950,40 @@ describe('a conflict that stopped on retry_wait', () => {
   });
 
   test.each([
+    [{ head_sha: 'a'.repeat(40), ancestry: 'equal' }, 'retry'],
+    [
+      { head_sha: 'a'.repeat(40), ancestry: 'equal', mergeable: 'CONFLICTING' },
+      'retry'
+    ],
+    [{ mergeable: 'CONFLICTING' }, 'retry'],
+    [{ mergeable: 'UNKNOWN', merge_state_status: 'DIRTY' }, 'retry'],
+    [{ ancestry: 'non_ancestor' }, 'resolution_history_replaced'],
+    [
+      { ancestry: 'non_ancestor', mergeable: 'CONFLICTING' },
+      'resolution_history_replaced'
+    ],
+    [{ head_ref: 'other' }, 'resolution_subject_mismatch'],
+    [{ base_ref: 'other' }, 'resolution_subject_mismatch'],
+    [{ mergeable: 'CONFLICTING', ancestry: 'probe_error' }, 'wait'],
+    [{ mergeable: 'UNKNOWN' }, 'wait'],
+    [{ base_sha: null }, 'wait']
+  ])(
+    'classifies a queued conflict observation %j as %s without spending the retry',
+    async (patch, expected) => {
+      const { store } = interrupted(true);
+      const before = store.snapshot(DRIVER_WS);
+      const driver = actionDriver(store, {
+        prActions: { observeConflict: async () => ({ ...successor, ...patch }) }
+      });
+
+      const result = await driver.recoverConflict('UI-root');
+
+      expect(result).toBe(expected);
+      expect(store.snapshot(DRIVER_WS)).toEqual(before);
+    }
+  );
+
+  test.each([
     { head_sha: 'a'.repeat(40) },
     { head_ref: 'other' },
     { base_ref: 'other' },
@@ -965,8 +999,9 @@ describe('a conflict that stopped on retry_wait', () => {
       prActions: { observeConflict: async () => ({ ...successor, ...patch }) }
     });
 
-    await driver.recoverConflict('UI-root');
+    const result = await driver.recoverConflict('UI-root');
 
+    expect(result).toBe('wait');
     expect(store.snapshot(DRIVER_WS)).toEqual(before);
   });
 

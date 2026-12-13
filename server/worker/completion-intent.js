@@ -2018,12 +2018,11 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * A handoff, a poll and boot all reach this read-only probe. Only the
-   * retry owner may interpret a confirmed, still dirty PR as permission to
-   * continue its existing rung.
+   * A handoff, a poll and boot can recover a clean successor. Only the
+   * scheduler can launch or refuse a queued retry on the other verdicts.
    *
    * @param {string} root
-   * @returns {Promise<'recovered'|'retry'|'wait'>}
+   * @returns {Promise<'recovered'|'retry'|'wait'|'resolution_subject_mismatch'|'resolution_history_replaced'>}
    */
   async function recoverConflict(root) {
     const workspace = deps.workspace;
@@ -2128,10 +2127,10 @@ export function createCompletionActionDriver(deps) {
       const pr = await deps.prActions.observeConflict?.(id, url, head);
       if (
         !pr ||
-        pr.url !== url ||
+        !pr.url ||
         pr.state !== 'OPEN' ||
-        pr.head_ref !== head_ref ||
-        pr.base_ref !== attempt.target_base ||
+        !pr.head_ref ||
+        !pr.base_ref ||
         !/^[0-9a-f]{40}$/i.test(pr.head_sha) ||
         !/^[0-9a-f]{40}$/i.test(pr.base_sha) ||
         (await deps.ownerRefusal?.(id)) ||
@@ -2140,15 +2139,28 @@ export function createCompletionActionDriver(deps) {
       ) {
         return 'wait';
       }
-      if (pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY') {
-        return !legacy && pr.head_sha === head ? 'retry' : 'wait';
-      }
       if (
-        pr.mergeable !== 'MERGEABLE' ||
-        pr.head_sha === head ||
-        pr.ancestry !== 'ancestor'
+        pr.url !== url ||
+        pr.head_ref !== head_ref ||
+        pr.base_ref !== attempt.target_base
       ) {
+        return legacy ? 'wait' : 'resolution_subject_mismatch';
+      }
+      const same_head = pr.head_sha === head;
+      if (!same_head && pr.ancestry !== 'ancestor') {
+        return !legacy && pr.ancestry === 'non_ancestor'
+          ? 'resolution_history_replaced'
+          : 'wait';
+      }
+      const dirty =
+        pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY';
+      if (!dirty && pr.mergeable !== 'MERGEABLE') {
         return 'wait';
+      }
+      // A base-only change or a partial conflict fix belongs to the same
+      // bounded retry. A dropped row has no such authority.
+      if (same_head || dirty) {
+        return legacy ? 'wait' : 'retry';
       }
       const subject = {
         role: /** @type {const} */ ('root'),

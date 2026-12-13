@@ -35703,25 +35703,35 @@ export function createScheduler(deps) {
             : 'retry';
         const current = deps.store.snapshot(workspace);
         const source = current.attempts[before_attempt_id];
-        if (!source || source.status !== 'retry_wait' || claimed.has(bead_id)) {
+        if (
+          !source ||
+          source.status !== 'retry_wait' ||
+          claimed.has(bead_id) ||
+          latestImplementationAttempt(current, bead_id)?.attempt_id !==
+            before_attempt_id ||
+          !current.lineages.some(
+            (/** @type {any} */ item) =>
+              item.bead_id === bead_id &&
+              item.origin_attempt_id === lineage.origin_attempt_id &&
+              item.attempts === lineage.attempts &&
+              item.next_at !== null &&
+              item.next_at <= at
+          )
+        ) {
           continue;
         }
-        if (
-          result !== 'retry' ||
-          !conflictRetryMayLaunch(workspace, current, source)
-        ) {
-          if (
-            current.lineages.some(
-              (/** @type {any} */ item) =>
-                item.bead_id === bead_id &&
-                item.origin_attempt_id === lineage.origin_attempt_id &&
-                item.attempts === lineage.attempts
-            )
-          ) {
-            deps.store.applyRetryEvent(workspace, {
-              event: { kind: 'retry_deferred', bead_id, at },
-              now: at
-            });
+        const eligible = conflictRetryMayLaunch(workspace, current, source);
+        if (result !== 'retry' || !eligible) {
+          const refusal =
+            eligible &&
+            entry &&
+            (result === 'resolution_subject_mismatch' ||
+              result === 'resolution_history_replaced')
+              ? result
+              : null;
+          settleRefusedRetry(workspace, bead_id, refusal, at);
+          if (refusal) {
+            notifyChanged(workspace);
           }
           continue;
         }
