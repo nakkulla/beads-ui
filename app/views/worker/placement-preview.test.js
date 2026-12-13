@@ -367,21 +367,30 @@ test('keeps an unchecked new candidate as a reference in the replan preview', ()
   ).not.toBeNull();
 });
 
-test('refreshes judgments for the open replan without applying it', async () => {
-  const send = vi.fn().mockResolvedValue({ cleared: 3 });
-  const { mount, queueStore } = mountView(send);
-  click(mount.querySelector('.worker-plan__replan'));
-  send.mockClear();
-  const before = queueStore.get();
+test.each(['closed', 'append', 'replan'])(
+  'refreshes all judgments without applying a plan (%s)',
+  async (mode) => {
+    const send = vi.fn().mockResolvedValue({ cleared: 3 });
+    const { mount, queueStore } = mountView(send);
+    if (mode !== 'closed') {
+      click(
+        mount.querySelector(
+          mode === 'append' ? '.worker-plan__open' : '.worker-plan__replan'
+        )
+      );
+    }
+    send.mockClear();
+    const before = queueStore.get();
 
-  click(mount.querySelector('.worker-plan__rejudge'));
-  await flush();
+    click(mount.querySelector('.worker-plan__rejudge'));
+    await flush();
 
-  expect(send.mock.calls).toEqual([
-    ['worker-placement-rejudge', expect.objectContaining({ mode: 'replan' })]
-  ]);
-  expect(queueStore.get()).toBe(before);
-});
+    expect(send.mock.calls).toEqual([
+      ['worker-placement-rejudge', expect.objectContaining({ mode: 'replan' })]
+    ]);
+    expect(queueStore.get()).toBe(before);
+  }
+);
 
 describe('placement refresh progress', () => {
   test.each(['append', 'replan'])(

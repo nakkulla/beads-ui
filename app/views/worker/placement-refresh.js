@@ -70,10 +70,8 @@ export function createPlacementRefresh(options) {
     requestRender();
   }
 
-  /** @param {RefreshRepo[]} targets
-   * @param {'append'|'replan'} mode
-   */
-  function start(targets, mode) {
+  /** @param {RefreshRepo[]} targets */
+  function start(targets) {
     if (!transport || active || targets.length === 0) {
       return;
     }
@@ -116,7 +114,7 @@ export function createPlacementRefresh(options) {
           const receipt = await transport('worker-placement-rejudge', {
             request_id,
             ...(root_dir ? { root_dir } : {}),
-            ...(mode === 'replan' ? { mode } : {})
+            mode: 'replan'
           });
           if (active !== requests) {
             return;

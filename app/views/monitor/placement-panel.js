@@ -395,7 +395,7 @@ export function createMonitorPlacementPanel(options) {
     const targets = materialRepos().filter(
       (repo) => !open || isTarget(repo.root_dir)
     );
-    refresh.start(targets, open ? mode : 'append');
+    refresh.start(targets);
   }
 
   /**
@@ -639,7 +639,7 @@ export function createMonitorPlacementPanel(options) {
           class="op-btn mon-plan__rejudge"
           ?disabled=${refresh_button.locked}
           aria-live="polite"
-          title="대상 저장소의 쌍별 판정과 기반 판정을 다시 받습니다"
+          title="대상 저장소에서 미배치 후보와 이동 가능한 대기 이슈의 쌍별 판정과 기반 판정을 다시 받습니다"
         >
           ${refresh_button.label}
         </button>

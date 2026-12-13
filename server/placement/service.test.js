@@ -872,6 +872,41 @@ function controlledJudgments() {
 }
 
 describe('refresh progress', () => {
+  test('compares running work without requesting its foundation on refresh', async () => {
+    const fetch = vi.fn(async (_url, init) =>
+      JSON.parse(init.body).questions.foundation
+        ? foundationReply(0.95)
+        : { ok: true, status: 200, json: async () => validAnswer() }
+    );
+    const { service } = serviceWith({ fetch });
+    const material = input(
+      ['A'],
+      ['B', 'R'],
+      rowMap({ A: row('A'), B: row('B'), R: row('R') }),
+      { waiting: ['B'] }
+    );
+    const progress = vi.fn();
+    service.project(WS, material, OBSERVE);
+
+    await service.preview(WS, 'replan', true, progress);
+    await service.idle();
+    const wire = service.project(WS, material, OBSERVE);
+
+    expect(wire.placement_foundation).toEqual(['A', 'B']);
+    expect(Object.keys(wire.placement_waiting_status || {})).toEqual(['B']);
+    expect(Object.keys(wire.placement_relations).sort()).toEqual([
+      'A|B',
+      'A|R',
+      'B|R'
+    ]);
+    expect(progress.mock.lastCall?.[0]).toEqual({
+      total: 5,
+      done: 5,
+      failed: 0,
+      changed: 0
+    });
+  });
+
   test('counts a pair and both foundations, including a failed attempt once', async () => {
     const { service, pending } = controlledJudgments();
     const rows = rowMap({ A: row('A'), B: row('B') });

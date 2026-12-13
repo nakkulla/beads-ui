@@ -1788,7 +1788,7 @@ export function createPlacementPreview(options) {
           class="op-btn worker-plan__rejudge"
           ?disabled=${refresh_button.locked}
           aria-live="polite"
-          title="이 배치에 쓰는 쌍별 판정과 기반 판정을 다시 받습니다"
+          title="미배치 후보와 이동 가능한 대기 이슈의 쌍별 판정과 기반 판정을 다시 받습니다"
         >
           ${refresh_button.label}
         </button>
@@ -1921,10 +1921,7 @@ export function createPlacementPreview(options) {
         return true;
       }
       if (target.closest('.worker-plan__rejudge')) {
-        refresh.start(
-          [{ root_dir: rootDir(), name: '' }],
-          full_open ? mode : 'append'
-        );
+        refresh.start([{ root_dir: rootDir(), name: '' }]);
         return true;
       }
       // The box, the plan lines and a dotted card's checkbox are not the

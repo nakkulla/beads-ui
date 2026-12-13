@@ -1111,29 +1111,40 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
 });
 
 describe('monitor placement rejudge (UI-hf8v §3.5)', () => {
-  test('sends one rejudge per repository with placement material', async () => {
-    const bare = repo('C', 'repo-c', WS_C);
-    delete bare.placement_status;
-    const { mount, send } = setup([
-      repo('A', 'repo-a', WS_A),
-      repo('B', 'repo-b', WS_B, { placement_status: {} }),
-      bare
-    ]);
+  test.each(['closed', 'append', 'replan'])(
+    'refreshes all judgments for targeted repositories (%s)',
+    async (mode) => {
+      const bare = repo('C', 'repo-c', WS_C);
+      delete bare.placement_status;
+      const { mount, send } = setup([
+        repo('A', 'repo-a', WS_A),
+        repo('B', 'repo-b', WS_B, {
+          placement_status: {},
+          queue: [{ bead_id: 'W', added_at: 1 }]
+        }),
+        bare
+      ]);
+      if (mode !== 'closed') {
+        click(
+          mount,
+          mode === 'append' ? '.mon-plan__open' : '.mon-plan__replan'
+        );
+        setTarget(mount, WS_A, false);
+        send.mockClear();
+      }
 
-    click(mount, '.mon-plan__rejudge');
-    await flush();
+      click(mount, '.mon-plan__rejudge');
+      await flush();
 
-    expect(send.mock.calls).toEqual([
-      [
-        'worker-placement-rejudge',
-        { root_dir: WS_A, request_id: expect.any(String) }
-      ],
-      [
-        'worker-placement-rejudge',
-        { root_dir: WS_B, request_id: expect.any(String) }
-      ]
-    ]);
-  });
+      const targets = mode === 'closed' ? [WS_A, WS_B] : [WS_B];
+      expect(send.mock.calls).toEqual(
+        targets.map((root_dir) => [
+          'worker-placement-rejudge',
+          { root_dir, request_id: expect.any(String), mode: 'replan' }
+        ])
+      );
+    }
+  );
 
   test('names the repositories whose rejudge failed in the toast', async () => {
     const { mount } = setup(
