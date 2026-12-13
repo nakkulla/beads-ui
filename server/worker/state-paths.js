@@ -59,6 +59,14 @@ export function workspaceStateDir(workspace_root) {
   return path.join(stateHome(), 'bdui', workspaceSlug(workspace_root));
 }
 
+/** @param {string} workspace_root */
+export function historicalReviewEvidencePath(workspace_root) {
+  return path.join(
+    workspaceStateDir(workspace_root),
+    'historical-review-evidence.json'
+  );
+}
+
 /**
  * @param {string} workspace_root
  * @returns {string} Absolute directory containing durable discard archives.

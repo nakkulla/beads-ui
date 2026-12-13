@@ -11,10 +11,12 @@
  */
 import { compareRangeSince } from '../../app/data/closed-range.js';
 import { makeError } from '../../app/protocol.js';
+import { isDefaultProblemCriteria } from '../../app/utils/compare-problem-criteria.js';
 import {
   normalizeCompareFilters,
   prepareCompareSnapshot
 } from '../worker/compare-projection.js';
+import { HISTORICAL_REVIEW_RANGE } from '../worker/compare-review-evidence.js';
 import { log } from './context.js';
 
 export { compareRangeSince };
@@ -55,7 +57,21 @@ export async function handleGetCompare(ws, req, seams = {}) {
   let model;
   try {
     const normalized = normalizeCompareFilters(payload);
-    model = await build({
+    const audit =
+      payload.historical_review_audit === true &&
+      payload.range === HISTORICAL_REVIEW_RANGE.range &&
+      bounds.since === HISTORICAL_REVIEW_RANGE.since &&
+      bounds.until === HISTORICAL_REVIEW_RANGE.until &&
+      normalized.routes.length === HISTORICAL_REVIEW_RANGE.routes.length &&
+      HISTORICAL_REVIEW_RANGE.routes.every((route) =>
+        normalized.routes.includes(route)
+      ) &&
+      normalized.root_dirs.length === 0 &&
+      normalized.reviewers.length === 0 &&
+      normalized.orchestrators.length === 0 &&
+      normalized.group_by === 'impl_model' &&
+      isDefaultProblemCriteria(normalized.problem_criteria);
+    const filters = {
       root_dirs: payload.root_dirs,
       group_by: normalized.group_by,
       orchestrators: normalized.orchestrators,
@@ -64,7 +80,10 @@ export async function handleGetCompare(ws, req, seams = {}) {
       problem_criteria: payload.problem_criteria,
       since: bounds.since,
       until: bounds.until
-    });
+    };
+    model = audit
+      ? await build(filters, { auditHistoricalReview: true })
+      : await build(filters);
   } catch (err) {
     log('compare snapshot failed: %o', err);
     ws.send(

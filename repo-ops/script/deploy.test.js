@@ -4,6 +4,7 @@
  * `bdui-shared` / health responses on `PATH`.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,12 @@ import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
+import {
+  installHistoricalReviewResearch,
+  validateHistoricalReviewResearch,
+  verifyHistoricalReviewResponse
+} from '../../scripts/compare-review-evidence.js';
+import { HISTORICAL_REVIEW_RANGE } from '../../server/worker/compare-review-evidence.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // Every test below runs the REAL deploy script, which spawns `git`, a shell,
@@ -159,6 +166,14 @@ esac
   fs.writeFileSync(
     path.join(root, 'node'),
     `#!/bin/sh
+case "$1" in
+  */compare-review-evidence.js)
+    printf 'review evidence %s\\n' "$2" >> "$CALL_LOG"
+    if [ "$2" = readback ] && [ -f "$BDUI_TEST_TOOL_ROOT/fail-evidence-readback" ]; then exit 1; fi
+    test -d "$3"
+    exit $?
+    ;;
+esac
 if [ "$2" = "-" ] && [ "$#" = 4 ]; then
   printf 'node resolve\\n' >> "$CALL_LOG"
 elif [ "$2" = "-" ]; then
@@ -166,7 +181,11 @@ elif [ "$2" = "-" ]; then
   printf '%s' 'http://127.0.0.1:3000/api/worker/authoring-opening'
 else
   printf 'node health\\n' >> "$CALL_LOG"
-  printf '%s' '${health}'
+  if [ -f "$BDUI_TEST_TOOL_ROOT/current-health" ]; then
+    cat "$BDUI_TEST_TOOL_ROOT/current-health"
+  else
+    printf '%s' '${health}'
+  fi
 fi
 `,
     'utf8'
@@ -224,6 +243,312 @@ exec "$BDUI_TEST_PYTHON" "$@"
 
   return { root, repo, sha, bin, log, home };
 }
+
+/** @param {string} home */
+function researchDir(home) {
+  return path.join(home, '.local', 'share', 'beads-ui-research', 'UI-qjiq');
+}
+
+function sharedReviewFixture() {
+  const env = fixture();
+  const repo = path.join(env.repo, '.worktrees', '.repo-ops-deploy');
+  git(env.repo, 'worktree', 'add', '--detach', repo, env.sha);
+  const agents = path.join(env.home, 'Library', 'LaunchAgents');
+  fs.mkdirSync(agents, { recursive: true });
+  fs.writeFileSync(
+    path.join(agents, 'com.beads-ui.server.plist'),
+    `<plist version="1.0"><dict>
+<key>Label</key><string>com.beads-ui.server</string>
+<key>EnvironmentVariables</key><dict><key>BDUI_REPO_DIR</key><string>${repo}</string></dict>
+</dict></plist>`
+  );
+  return { env, repo };
+}
+
+function reviewFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-research-'));
+  created_roots.push(root);
+  const repo = path.join(root, 'repo');
+  const sha = 'a'.repeat(40);
+  const id = 'UI-example';
+  const range = HISTORICAL_REVIEW_RANGE;
+  const row = {
+    id,
+    root: repo,
+    first_anchor: sha,
+    first_verdict: 'APPROVE',
+    reviewer: 'neon',
+    first_comment: 'first-comment',
+    work_report: 'work-report',
+    attempt_ids: ['attempt-1'],
+    stats: `r1:b0/m0:APPROVE@${sha}`,
+    receipt: null
+  };
+  const audit = [
+    '| id | reviewer | verdict | sha | comment | report |',
+    '| --- | --- | --- | --- | --- | --- |',
+    `| ${id} | neon | APPROVE | \`${sha}\` | first-comment | work-report |`
+  ].join('\n');
+  const reference = {
+    version: 1,
+    range,
+    recent_since: 1796310000000,
+    tasks: [
+      {
+        root_dir: repo,
+        id,
+        started_at: range.since,
+        finished_at: range.since,
+        route: 'spec_backed',
+        reviewer: '리뷰어 미확인',
+        attempt_ids: ['attempt-1'],
+        review: {
+          round: 1,
+          blocking: 0,
+          minor: 0,
+          anchor: sha,
+          verdict: 'APPROVE'
+        }
+      }
+    ]
+  };
+  const sources = {
+    'audit-44.md': audit,
+    'evidence-44.json': JSON.stringify({
+      version: 1,
+      as_of: range.until,
+      rows: [row]
+    }),
+    'compare-670.json': JSON.stringify(reference)
+  };
+  /** @param {string} contents */
+  const hash = (contents) =>
+    createHash('sha256').update(contents).digest('hex');
+  const hashes = {
+    'audit-44.md': hash(sources['audit-44.md']),
+    'evidence-44.json': hash(sources['evidence-44.json']),
+    'compare-670.json': hash(sources['compare-670.json'])
+  };
+  for (const [name, contents] of Object.entries(sources)) {
+    fs.writeFileSync(path.join(root, name), contents, { mode: 0o600 });
+  }
+  const file = path.join(root, 'state', 'evidence.json');
+  const validate = () =>
+    validateHistoricalReviewResearch(root, {
+      hashes,
+      tasks: 1,
+      rows: 1,
+      recent: 0
+    });
+  const install = () =>
+    installHistoricalReviewResearch(validate(), [repo], () => file);
+  return { root, repo, id, file, validate, install };
+}
+
+describe('historical reviewer deployment', () => {
+  test('installs the verified rows atomically and leaves the same input intact on retry', () => {
+    const env = reviewFixture();
+
+    const first = env.install();
+    const inode = fs.statSync(env.file).ino;
+    const repeated = env.install();
+
+    expect([first, repeated, fs.statSync(env.file).ino]).toEqual([1, 0, inode]);
+    const installed = JSON.parse(fs.readFileSync(env.file, 'utf8'));
+    expect(installed.rows).toEqual([
+      {
+        bead_id: env.id,
+        attempt_ids: ['attempt-1'],
+        reviewer: 'neon',
+        anchor: 'a'.repeat(40),
+        verdict: 'APPROVE',
+        stats: `r1:b0/m0:APPROVE@${'a'.repeat(40)}`,
+        receipt: null
+      }
+    ]);
+  });
+
+  test('retains the installed input when the source digest changes', () => {
+    const env = reviewFixture();
+    env.install();
+    const original = fs.readFileSync(env.file);
+    fs.appendFileSync(path.join(env.root, 'audit-44.md'), '\n');
+
+    expect(env.install).toThrow('audit-44.md: digest_mismatch');
+
+    expect(fs.readFileSync(env.file)).toEqual(original);
+  });
+
+  test('rejects a pinned source whose audit describes another reviewer', () => {
+    const env = reviewFixture();
+    const filename = path.join(env.root, 'audit-44.md');
+    fs.writeFileSync(
+      filename,
+      fs.readFileSync(filename, 'utf8').replace('neon', 'opus')
+    );
+    const hashes = {
+      'audit-44.md': '',
+      'evidence-44.json': '',
+      'compare-670.json': ''
+    };
+    for (const name of /** @type {Array<keyof typeof hashes>} */ (
+      Object.keys(hashes)
+    )) {
+      hashes[name] = createHash('sha256')
+        .update(fs.readFileSync(path.join(env.root, name)))
+        .digest('hex');
+    }
+
+    expect(() =>
+      validateHistoricalReviewResearch(env.root, {
+        hashes,
+        tasks: 1,
+        rows: 1,
+        recent: 0
+      })
+    ).toThrow('research sources disagree at row 1');
+  });
+
+  test('checks the restored reviewer against the actual response row', () => {
+    const env = reviewFixture();
+    const rows = env.validate();
+    const audit = {
+      preserved: true,
+      rows: [{ key: rows[0].key, result: 'applied' }]
+    };
+    const task = {
+      root_dir: env.repo,
+      bead_id: env.id,
+      reviewer: 'neon',
+      reviewer_source: 'historical_evidence'
+    };
+
+    const result = verifyHistoricalReviewResponse(rows, {
+      warnings: ['preset_store_unreadable', 'workspace_snapshot_incomplete'],
+      tasks: [task],
+      historical_review_audit: audit
+    });
+
+    expect(result).toEqual({ applied: 1, exclusions: [] });
+  });
+
+  test('rejects a snapshot that could not refresh the evidence workspace', () => {
+    const env = reviewFixture();
+    const rows = env.validate();
+    const snapshot = {
+      warnings: ['workspace_snapshot_incomplete'],
+      tasks: [],
+      historical_review_audit: {
+        preserved: true,
+        rows: [{ key: rows[0].key, result: 'workspace_snapshot_incomplete' }]
+      }
+    };
+
+    expect(() => verifyHistoricalReviewResponse(rows, snapshot)).toThrow(
+      'comparison disagrees with evidence row 1'
+    );
+  });
+
+  test('rejects a readback that omitted a verified evidence row', () => {
+    const env = reviewFixture();
+    const rows = env.validate();
+    const snapshot = {
+      warnings: [],
+      tasks: [],
+      historical_review_audit: { preserved: true, rows: [] }
+    };
+
+    expect(() => verifyHistoricalReviewResponse(rows, snapshot)).toThrow(
+      'comparison audit missing'
+    );
+  });
+
+  test('runs evidence installation before restart and readback after service health', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+
+    const result = run(env, { root: repo, cwd: repo });
+
+    expect(result.status).toBe(0);
+    expect(calls(env)).toEqual([
+      'npm ci',
+      'review evidence install',
+      'npm run build',
+      'bdui-shared restart',
+      'node health',
+      'review evidence readback',
+      'node authoring',
+      'node resolve',
+      'install health-watch http://127.0.0.1:3000/healthz'
+    ]);
+  });
+
+  test('resumes failed evidence readback on the same healthy instance and restarts on a subsequent deployment', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+    const fail = path.join(env.root, 'fail-evidence-readback');
+    fs.writeFileSync(fail, '');
+
+    const failed = run(env, { root: repo, cwd: repo });
+    fs.unlinkSync(fail);
+    const after_failure = calls(env).length;
+    const resumed = run(env, { root: repo, cwd: repo });
+    const after_resume = calls(env).length;
+    const regular = run(env, { root: repo, cwd: repo });
+
+    expect([failed.status, resumed.status, regular.status]).toEqual([1, 0, 0]);
+    expect(calls(env).slice(after_failure, after_resume)).toEqual([
+      'node health',
+      'review evidence check-installed',
+      'review evidence readback',
+      'node authoring',
+      'node resolve',
+      'install health-watch http://127.0.0.1:3000/healthz'
+    ]);
+    expect(calls(env).slice(after_resume)).toContain('bdui-shared restart');
+  });
+
+  test('restarts on retry after a different runtime takes over the same target', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+    const fail = path.join(env.root, 'fail-evidence-readback');
+    fs.writeFileSync(fail, '');
+
+    const failed = run(env, { root: repo, cwd: repo });
+    fs.unlinkSync(fail);
+    fs.writeFileSync(
+      path.join(env.root, 'current-health'),
+      'ok other-instance'
+    );
+    const after_failure = calls(env).length;
+    const restarted = run(env, { root: repo, cwd: repo });
+
+    expect([failed.status, restarted.status]).toEqual([1, 0]);
+    expect(calls(env).slice(after_failure)).toContain('bdui-shared restart');
+  });
+
+  test('stops before restart when the registered shared service has no research directory', () => {
+    const { env, repo } = sharedReviewFixture();
+
+    const result = run(env, { root: repo, cwd: repo });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      'historical reviewer evidence preparation failed'
+    );
+    expect(calls(env)).toEqual(['npm ci', 'review evidence install']);
+  });
+
+  test('leaves supplied research alone in a general installation', () => {
+    const env = fixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(calls(env)).not.toContain('review evidence install');
+  });
+});
 
 /**
  * @param {ReturnType<typeof fixture>} env
