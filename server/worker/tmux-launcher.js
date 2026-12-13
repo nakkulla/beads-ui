@@ -741,10 +741,13 @@ export function createTmuxLauncher(deps = {}) {
       } else {
         unreadable_threads.add(threads_cache);
       }
-    } catch {
+    } catch (error) {
       threads_mtime = null;
       threads_cache = new Map();
-      unreadable_threads.add(threads_cache);
+      // The bridge creates threads.json only when it records its first thread.
+      if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') {
+        unreadable_threads.add(threads_cache);
+      }
     }
     return threads_cache;
   }

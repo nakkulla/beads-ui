@@ -302,6 +302,127 @@ test.each([
   expect(host.innerHTML).not.toContain('/tmp/log');
 });
 
+test.each([true, false])(
+  'keeps the stopped cleanup actionable after deployment success (covered=%s)',
+  (covered) => {
+    const operation = {
+      ...retry,
+      operation_id: 'success',
+      state: 'succeeded',
+      deployment: {
+        subjects: base.subjects,
+        retry: !covered,
+        covered,
+        evidence: ['previous output']
+      }
+    };
+    const snapshot = {
+      ...queue,
+      repo_operations: [operation],
+      cleanup_failed: {
+        A: {
+          step: 'repo_operations',
+          deploy_operation_id: 'success',
+          reason: ''
+        }
+      }
+    };
+    const group = buildLanes([snapshot], []).groups_by_root.get('repo');
+    const events = timelineEvents(
+      group?.repo_operations,
+      group?.cleanup_failures
+    );
+    const drawer = document.createElement('div');
+
+    const { row, host, strip } = card(snapshot);
+    render(repoOpsTimelineTemplate({ events, repo: 'repo' }), drawer);
+
+    expect(row).toMatchObject({
+      merge_action: true,
+      merge_enabled: true,
+      merge_label: '정리 재시도',
+      cleanup_stopped: null,
+      alert: false
+    });
+    expect(strip?.unresolved).toBe(1);
+    expect(drawer.querySelectorAll('.worker-cleanup__resume')).toHaveLength(1);
+    expect(drawer.querySelectorAll('.worker-ev')).toHaveLength(1);
+    expect(drawer.querySelector('details:not([open])')?.textContent).toContain(
+      'previous output'
+    );
+    for (const element of [host, drawer]) {
+      expect(element.textContent).toContain('배포 성공 · 정리 대기');
+      expect(element.textContent).not.toMatch(/배포 실패|재배포/);
+    }
+  }
+);
+
+test('follows an advancing cleanup after the stopped entry clears', () => {
+  const operation = {
+    ...retry,
+    operation_id: 'success',
+    state: 'succeeded',
+    deployment: { subjects: base.subjects, retry: true }
+  };
+  const snapshot = {
+    ...queue,
+    repo_operations: [operation],
+    cleanup_failed: {},
+    pr_activity: { A: { merge_progress: { step: 'branch_cleanup' } } }
+  };
+
+  const { row, strip } = card(snapshot);
+
+  expect(row.merge_step).toMatchObject({ step: 'branch', active: true });
+  expect(row.merge_action).toBe(false);
+  expect(strip?.unresolved).toBe(0);
+});
+
+test('keeps a cleanup request in flight locked after the deployment succeeds', () => {
+  const operation = {
+    ...retry,
+    operation_id: 'success',
+    state: 'succeeded',
+    deployment: { subjects: base.subjects, retry: true }
+  };
+  const snapshot = {
+    ...queue,
+    repo_operations: [operation],
+    cleanup_failed: {
+      A: { step: 'repo_operations', deploy_operation_id: 'success', reason: '' }
+    },
+    pr_activity: { A: { queueing: 'cleanup' } }
+  };
+
+  const { row } = card(snapshot);
+
+  expect(row.merge_enabled).toBe(false);
+});
+
+test('shows remaining post-merge work while waiting for the next activity update', () => {
+  const operation = {
+    ...retry,
+    operation_id: 'success',
+    state: 'succeeded',
+    deployment: { subjects: base.subjects, retry: true }
+  };
+  const snapshot = {
+    ...queue,
+    repo_operations: [operation],
+    cleanup_failed: {},
+    pr_wait: [{ ...queue.pr_wait[0], cleanup_cursor: 'post_merge_jobs' }]
+  };
+
+  const { row } = card(snapshot);
+
+  expect(row.merge_step).toMatchObject({
+    step: 'job',
+    active: false,
+    failed: false
+  });
+  expect(row.merge_action).toBe(false);
+});
+
 test('keeps history inside a closed disclosure without duplicating the stopped action', () => {
   const operation = {
     ...retry,

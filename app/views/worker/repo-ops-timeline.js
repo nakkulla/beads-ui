@@ -35,6 +35,7 @@ import {
 import { logPathTemplate } from './log-path.js';
 import { cardText, deploymentFailure } from './merge-live-progress.js';
 import { cleanupStepLabel, cleanupStepperTemplate } from './merge-steps.js';
+import { DEPLOYED_CLEANUP_WAIT } from './pr-wait-progress.js';
 import {
   repoOperationResolveFields,
   sessionInquiryResolveFields
@@ -172,7 +173,7 @@ export function timelineEvents(
       !card ||
       typeof card !== 'object' ||
       (card.deployment &&
-        card.state === 'failed' &&
+        (card.state === 'failed' || card.state === 'succeeded') &&
         Array.isArray(cleanup_failures) &&
         cleanup_failures.some(
           (entry) => entry.deployment?.operation_id === card.operation_id
@@ -722,6 +723,9 @@ function deploymentEvidence(operation) {
  */
 function cleanupEventTemplate(event, repo = '') {
   const cleanup = event.cleanup;
+  const deployed =
+    cleanup.step === 'repo_operations' &&
+    cleanup.deployment?.state === 'succeeded';
   const step_label = cleanupStepLabel(cleanup.step);
   const pair = cleanup.pair || {};
   return html`<li
@@ -741,18 +745,22 @@ function cleanupEventTemplate(event, repo = '') {
       <div class="worker-ev__line1">
         <span class="worker-ev__what">${cleanup.bead_id} 머지 후 정리</span>
         ${interactiveSessionDiscordTemplate(cleanup.interactive_sessions)}
-        <span class="worker-ev__st worker-ev__st--warn">멈춤</span>
+        <span class="worker-ev__st worker-ev__st--warn"
+          >${deployed ? DEPLOYED_CLEANUP_WAIT : '멈춤'}</span
+        >
       </div>
-      ${cleanupStepperTemplate(cleanup.step)}
-      ${explainTemplate(
-        cleanup.deployment
-          ? deploymentFailure(cleanup.deployment, cleanup.summary)
-          : cardText(failureText(cleanup.reason)),
-        typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
-          ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
-          : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
-        true
-      )}
+      ${deployed ? '' : cleanupStepperTemplate(cleanup.step)}
+      ${deployed
+        ? ''
+        : explainTemplate(
+            cleanup.deployment
+              ? deploymentFailure(cleanup.deployment, cleanup.summary)
+              : cardText(failureText(cleanup.reason)),
+            typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
+              ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
+              : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
+            true
+          )}
       ${pair.resolve_action === true || pair.merge_action !== false
         ? html`<div class="worker-ev__acts">
             ${pair.resolve_action === true
@@ -772,9 +780,11 @@ function cleanupEventTemplate(event, repo = '') {
                   type="button"
                   class="op-btn worker-ev__btn worker-ev__btn--warn worker-cleanup__resume"
                   data-bead-id=${cleanup.bead_id}
-                  title=${step_label
-                    ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
-                    : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
+                  title=${deployed
+                    ? '배포 성공 — 남은 정리를 이어갑니다'
+                    : step_label
+                      ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
+                      : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
                 >
                   정리 재시도
                 </button>`
@@ -785,7 +795,10 @@ function cleanupEventTemplate(event, repo = '') {
         { term: '실패 코드', value: cleanup.reason || '' },
         { term: '실패 요약', value: cleanup.summary || '' },
         { term: '이전 실패', value: deploymentEvidence(cleanup.deployment) },
-        { term: '실행 결과', value: cleanup.deployment?.failure?.detail || '' },
+        {
+          term: '실행 결과',
+          value: deployed ? '' : cleanup.deployment?.failure?.detail || ''
+        },
         { term: '실행 출력', value: cleanup.deployment?.output_tail || '' },
         { term: '진단', value: cleanup.detail || '' },
         {

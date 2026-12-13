@@ -3546,11 +3546,11 @@ export function bridgeProjection(launcher) {
         : null;
     const discord_state = unreadable
       ? 'unreadable'
-      : thread && !discord_url
+      : url && !discord_url
         ? 'invalid'
         : active === false
           ? 'stopped'
-          : !threads || active !== true
+          : !threads || active !== true || (thread && !url)
             ? 'checking'
             : discord_url
               ? 'ready'
@@ -3840,7 +3840,18 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
           output_tail: null,
           log_path: current.log_path
         };
-      } else if (current.state !== 'failed') {
+      } else if (current.state === 'succeeded') {
+        // Only the cleanup owner can clear the stop. A successful run settles
+        // the deployment, but its continuation may not have been claimed.
+        cleanup_failed[bead_id] = {
+          step: stop.step,
+          at: stop.at,
+          deploy_operation_id: id,
+          reason: ''
+        };
+      } else if (
+        ['queued', 'running', 'retry_pending'].includes(current.state)
+      ) {
         delete cleanup_failed[bead_id];
       }
       break;

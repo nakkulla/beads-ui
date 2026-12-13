@@ -114,6 +114,38 @@ test('folds retry history after cleanup removes the PR row', () => {
   );
 });
 
+test.each([true, false])(
+  'distinguishes a missing thread file from a thread without its URL (active=%s)',
+  (active) => {
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-'));
+    try {
+      const launcher = createTmuxLauncher({ bridgeStateDir: dir });
+      const record = { kind: 'resolve', state: 'live', session_id: 'id' };
+      const read = () =>
+        bridgeProjection({
+          ...launcher,
+          bridgeActive: () => active
+        }).sessionDiscord(record);
+      const file = join(dir, 'threads.json');
+
+      expect(read()).toMatchObject({
+        discord_state: active ? 'pending' : 'stopped'
+      });
+      writeFileSync(file, '{"id":{"thread_id":"2","url":null}}');
+      expect(read()).toMatchObject({
+        discord_state: active ? 'checking' : 'stopped'
+      });
+      rmSync(file);
+      expect(read()).toMatchObject({
+        discord_state: active ? 'pending' : 'stopped',
+        discord_url: null
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);
+
 test('distinguishes unreadable bridge records, empty records, invalid addresses and recovery', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-'));
   try {
@@ -172,7 +204,7 @@ test.each(['queued', 'running', 'succeeded', 'failed'])(
       'retry'
     ]);
     expect(snapshot.cleanup_failed.A?.deploy_operation_id).toBe(
-      state === 'failed' ? 'retry' : undefined
+      ['failed', 'succeeded'].includes(state) ? 'retry' : undefined
     );
     expect(JSON.stringify(snapshot.repo_operations)).toContain('[redacted]');
     expect(raw.cleanup_failed.A.deploy_operation_id).toBe('old');
@@ -197,7 +229,11 @@ test('recognizes coverage without treating the covering operation as a retry', (
     repo_operations
   );
 
-  expect(projection.cleanup_failed).toEqual({});
+  expect(projection.cleanup_failed.A).toMatchObject({
+    step: 'repo_operations',
+    deploy_operation_id: 'success'
+  });
+  expect(JSON.stringify(projection.cleanup_failed)).not.toContain('/tmp/log');
   expect(projection.repo_operations[0].deployment).toMatchObject({
     covered: true,
     retry: false
