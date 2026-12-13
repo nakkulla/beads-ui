@@ -189,13 +189,8 @@ export function watchProgress(input) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
       expire();
-    } else if (result && gone()) {
-      finish(false);
     } else {
-      timer = setTimeout(
-        arm,
-        Math.min(result ? 100 : 2_147_483_647, Math.ceil(remaining))
-      );
+      timer = setTimeout(arm, Math.min(2_147_483_647, Math.ceil(remaining)));
     }
   }
 
@@ -263,10 +258,11 @@ export function watchProgress(input) {
    */
   function exited(code, signal) {
     result = { code, signal };
-    releaseObserver();
-    if (!timed_out) {
-      arm();
-    } else if (gone()) {
+    // The timer can run after an exit callback for an already expired budget.
+    // Only expiration requires the entire group to disappear.
+    if (!timed_out && !paused && performance.now() >= deadline) {
+      expire();
+    } else if (!timed_out || gone()) {
       finish(false);
     }
   }

@@ -177,6 +177,7 @@ import {
   handleWorkerQueueSetSlots,
   handleWorkerQueueStartNow,
   handleWorkerQueueToggle,
+  handleWorkerRepoOperationConfirmDeployment,
   handleWorkerRepoOperationDeployRun,
   handleWorkerRepoOperationDismiss,
   handleWorkerRepoOpsOptOutToggle,
@@ -742,6 +743,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-repo-ops-opt-out-toggle':
       handleWorkerRepoOpsOptOutToggle(ws, req);
+      return;
+    case 'worker-repo-operation-confirm-deployment':
+      await handleWorkerRepoOperationConfirmDeployment(ws, req);
       return;
     case 'worker-repo-operation-dismiss':
       await handleWorkerRepoOperationDismiss(ws, req);

@@ -72,6 +72,10 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
  * @typedef {{ createIssue: (input: { title: string, description: string, type: string, priority: number, metadata: Record<string, string> }) => Promise<string>, addDependency: (from_id: string, to_id: string, type: string) => Promise<void>, issueStatus: (bead_id: string) => Promise<string|null>, readIssue: (bead_id: string) => Promise<{ issue_type: string, description: string, metadata: Record<string, any>, status: string }>, pinQuickFix: (bead_id: string, receipt: string) => Promise<void> }} RepairHandoffAdapter
  */
 
+/**
+ * @typedef {{ repo_id: string, operation_id: string, attempt_id: string, target_sha: string, confirmed: boolean }} DeploymentConfirmation
+ */
+
 const default_log = debug('worker:repo-ops');
 
 const RECONCILE_GRACE_MS = 5000;
@@ -5157,6 +5161,180 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * A launch may have produced a terminal marker while its supervisor is
+   * still draining output from a service. Without that marker both process
+   * groups must be known to have exited.
+   *
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof runner.readLaunchMarker>} launch
+   * @param {ReturnType<typeof runner.readMarker>} marker
+   */
+  function deploymentEnded(operation, launch, marker) {
+    if (operation.hold_reason === 'deployment_exit_missing') {
+      // Alignment stopped before spawn. A pending retry can retain the first
+      // failed invocation's files, but no new launch or consumption.
+      if (operation.process_identity || operation.retry?.consumed_key) {
+        return false;
+      }
+      if (operation.state === 'queued') {
+        return !launch && !marker && operation.started_at === null;
+      }
+      const failed_at = operation.retry?.first_failed_at;
+      return (
+        operation.state === 'retry_pending' &&
+        operation.retry?.outcome === 'pending' &&
+        !!operation.retry.first_failure &&
+        typeof failed_at === 'number' &&
+        (!launch ||
+          (launch.target_sha === operation.target_sha &&
+            launch.started_at <= failed_at)) &&
+        (!marker ||
+          (marker.target_sha === operation.target_sha &&
+            marker.finished_at <= failed_at &&
+            marker.exit_code === operation.exit_code &&
+            (!marker.cleanup_unconfirmed || scriptGone(launch))))
+      );
+    }
+    if (
+      operation.state !== 'running' ||
+      !launch ||
+      launch.pid !== operation.process_identity?.pid ||
+      launch.target_sha !== operation.target_sha ||
+      (operation.retry?.consumed_key &&
+        (!Number.isFinite(operation.retry.first_failed_at) ||
+          launch.started_at < Number(operation.retry.first_failed_at)))
+    ) {
+      return false;
+    }
+    if (!marker) {
+      const supervisor = runner.processController.probe(launch);
+      return (
+        (supervisor.state === 'gone' || supervisor.state === 'recycled') &&
+        scriptGone(launch)
+      );
+    }
+    return (
+      marker.started_at === launch.started_at &&
+      marker.finished_at >= marker.started_at &&
+      marker.target_sha === operation.target_sha &&
+      marker.exit_code === operation.exit_code &&
+      marker.signal === operation.signal &&
+      (!marker.cleanup_unconfirmed || scriptGone(launch))
+    );
+  }
+
+  /**
+   * A human has checked the service and deployment history. The only write
+   * this permits is a failed settlement of the held attempt.
+   *
+   * @param {DeploymentConfirmation} input
+   */
+  async function confirmDeployment(input) {
+    const { operation_id, attempt_id, repo_id, target_sha } = input;
+    const release = await deps.locks.repoOperationLock(deps.repo);
+    try {
+      const operation = observe(operation_id);
+      if (
+        input.confirmed !== true ||
+        repo_id !== deps.repo ||
+        !/^[a-f0-9]{40}$/.test(target_sha) ||
+        !operation ||
+        operation.kind !== 'deploy' ||
+        operation.repo_id !== repo_id ||
+        operation.attempt_id !== attempt_id ||
+        operation.target_sha !== target_sha ||
+        operation.superseded_by ||
+        operation.timeout_mode !== 'progress' ||
+        operation.execution_hold !== 'deployment_unconfirmed' ||
+        !operation.hold_reason
+      ) {
+        return { ok: false, code: 'deployment_confirmation_stale' };
+      }
+      const acquired = await deployLock({
+        repo: deps.repo,
+        nonblocking: true,
+        timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+      });
+      if (!acquired.ok) {
+        return { ok: false, code: acquired.code };
+      }
+      try {
+        const launch = runner.readLaunchMarker(
+          deps.workspace,
+          operation_id,
+          attempt_id
+        );
+        const marker = runner.readMarker(
+          deps.workspace,
+          operation_id,
+          attempt_id
+        );
+        if (!deploymentEnded(operation, launch, marker)) {
+          return { ok: false, code: 'cleanup_unconfirmed' };
+        }
+        const reason = operation.hold_reason;
+        const prior =
+          operation.state === 'retry_pending'
+            ? operation.retry?.first_failure
+            : null;
+        const code =
+          prior?.code ??
+          (reason.startsWith('timeout:')
+            ? 'timeout'
+            : reason === 'deployment_readback_failed'
+              ? 'deploy_worktree_residue'
+              : 'interrupted');
+        const evidence =
+          operation.log_path && !prior
+            ? logEvidence(operation.log_path, marker?.started_at, code)
+            : null;
+        const log_digest = evidence?.digest ?? operation.log_digest;
+        const detail = [
+          prior?.detail,
+          reason,
+          'checked_by_user',
+          Number.isInteger(marker?.raw_exit_code)
+            ? `raw_exit_code=${marker?.raw_exit_code}`
+            : null
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const applied = deps.store.confirmDeploymentFailure(deps.workspace, {
+          operation_id,
+          attempt_id,
+          repo_id,
+          target_sha,
+          hold_reason: reason,
+          log_digest,
+          finished_at: marker?.finished_at,
+          failure: prior
+            ? { ...prior, detail }
+            : {
+                code,
+                detail,
+                interrupted: code === 'interrupted',
+                fingerprint: failureFingerprint({
+                  code,
+                  exit_code: operation.exit_code,
+                  signal: operation.signal,
+                  log_digest
+                }),
+                ...(evidence?.summary ? { summary: evidence.summary } : {}),
+                ...(evidence?.confirmed ? { evidence_confirmed: true } : {})
+              }
+        });
+        return applied.ok
+          ? { ok: true, operation_id }
+          : { ok: false, code: 'deployment_confirmation_stale' };
+      } finally {
+        await acquired.release();
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * Acknowledge one failed row (UI-q0uy §4.6-2). Not a transition: the record
    * keeps its state and its whole evidence trail. Under the repo-operation lock
    * like every other write here, so it cannot race a launch that is about to
@@ -5206,6 +5384,7 @@ export function createRepoOperationCoordinator(deps) {
     reconcileJob,
     waitForJobTerminal,
     reconcile,
+    confirmDeployment,
     dismiss,
     refreshDisplay,
     sweepForeignCandidates

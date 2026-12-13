@@ -17,6 +17,7 @@
 import { html, render } from 'lit-html';
 import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
+import { showToast } from '../../utils/toast.js';
 import {
   failureText,
   operationFailureText,
@@ -466,6 +467,48 @@ function operationWhyTemplate(operation, timeout_ms) {
 }
 
 /**
+ * @param {HTMLElement} button
+ * @param {(type: 'worker-repo-operation-confirm-deployment', payload: Record<string, unknown>) => Promise<any>} send
+ * @param {(message: string) => boolean} [confirmCheck]
+ */
+export async function confirmDeploymentHold(button, send, confirmCheck) {
+  const {
+    repoId: repo_id,
+    operationId: operation_id,
+    attemptId: attempt_id,
+    targetSha: target_sha
+  } = button.dataset;
+  if (!repo_id || !operation_id || !attempt_id || !target_sha) {
+    return;
+  }
+  const message = `${repo_id}\n${target_sha}\n\n이 커밋의 배포 기록과 실제 서비스 상태를 확인했나요?\n이 실행을 실패로 기록하고 보류를 해제합니다. 이 실행은 재시도하지 않으며, 대기 중인 다음 배포가 시작될 수 있습니다.`;
+  const checked = confirmCheck
+    ? confirmCheck(message)
+    : typeof globalThis.confirm === 'function' && globalThis.confirm(message);
+  if (checked !== true) {
+    return;
+  }
+  const result = await send('worker-repo-operation-confirm-deployment', {
+    repo_id,
+    operation_id,
+    attempt_id,
+    target_sha,
+    confirmed: true
+  });
+  if (result?.ok === false) {
+    showToast(
+      result.reason === 'deploy_lock_busy'
+        ? '다른 배포가 진행 중입니다. 끝난 뒤 다시 확인해 주세요.'
+        : result.reason === 'cleanup_unconfirmed'
+          ? '실행 종료를 확인하지 못해 배포 보류를 유지합니다.'
+          : '배포 보류를 해제하지 못했습니다. 최신 실행 기록을 확인해 주세요.',
+      'error',
+      4000
+    );
+  }
+}
+
+/**
  * The actions on a failed operation (§4.2). A failed script is a terminal
  * record: a reader can accept it (`기록 닫기`), which takes the row out of the
  * attention count without erasing the evidence. A failed MANUAL deploy also
@@ -478,6 +521,30 @@ function operationWhyTemplate(operation, timeout_ms) {
  * @returns {TemplateResult|string}
  */
 function operationActionsTemplate(operation) {
+  if (
+    operation.kind === 'deploy' &&
+    operation.execution_hold === 'deployment_unconfirmed' &&
+    ['queued', 'running', 'retry_pending'].includes(operation.state) &&
+    !operation.superseded_by &&
+    operation.repo_id &&
+    operation.operation_id &&
+    operation.attempt_id &&
+    operation.target_sha
+  ) {
+    return html`<div class="worker-ev__acts">
+      <button
+        type="button"
+        class="op-btn op-btn--warn worker-ev__btn worker-repo-op__confirm-deployment"
+        data-operation-id=${operation.operation_id}
+        data-repo-id=${operation.repo_id}
+        data-attempt-id=${operation.attempt_id}
+        data-target-sha=${operation.target_sha}
+        title="배포 기록과 서비스 상태를 확인한 뒤 실패로 기록하고 보류를 해제합니다"
+      >
+        배포 확인 후 보류 해제
+      </button>
+    </div>`;
+  }
   if (
     operation.state !== 'failed' ||
     operation.superseded_by ||

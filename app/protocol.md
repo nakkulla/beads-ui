@@ -1161,6 +1161,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   that failed before the click arrived (`authority.clicked_at`, else
   `granted_at`) once as a `retry_of` successor; any other read adopts the chain
   tip. A pinned foreign PR row is excluded.
+- `worker-repo-operation-confirm-deployment` requires
+  `{ repo_id, operation_id, attempt_id, target_sha, confirmed: true }` for a
+  deployment the operator has checked. The server verifies that the held attempt
+  ended and takes the shared deploy lock without waiting. Only
+  `deployment_unconfirmed` can move to `failed`. The operation retains its
+  evidence and retry history. No deployment is launched by the confirmation. A
+  refusal returns `{ ok: false, reason, queue }`.
 - `worker-repo-operation-deploy-run` payload: `{ repo_id }` — the 배포 실행
   click (UI-s582 §3): run the DECLARED deploy script once, now. There is no
   target SHA input and no `expected_revision`: the server pins remote, base and

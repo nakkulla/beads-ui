@@ -4241,6 +4241,18 @@ export function probeProviderAfterLogin(runner, account) {
 }
 
 /**
+ * @param {string} workspace_root
+ * @param {import('./repo-operation-coordinator.js').DeploymentConfirmation} input
+ */
+export async function confirmWorkerDeployment(workspace_root, input) {
+  const att = ATTACHMENTS.get(keyFor(workspace_root));
+  if (!att?.repoOperationCoordinator) {
+    return { ok: false, code: 'no_attachment' };
+  }
+  return att.repoOperationCoordinator.confirmDeployment(input);
+}
+
+/**
  * Acknowledge one FAILED RepoOperation row (UI-q0uy §4.6-2). The row stays
  * failed and auditable; only the 해결 필요 tally and its action buttons drop it.
  *

@@ -4,7 +4,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { formatBoundaryLine } from '../worker/repo-operation-log.js';
-import { decorateQueue } from './worker-handlers.js';
+import {
+  decorateQueue,
+  handleWorkerRepoOperationConfirmDeployment
+} from './worker-handlers.js';
 
 /** The projection's tail window, `OPERATION_TAIL_BYTES` in worker-handlers. */
 const TAIL_BYTES = 2000;
@@ -51,6 +54,53 @@ function outputTailOf(content) {
 }
 
 describe('operation card output tail (UI-i8cy §5.2)', () => {
+  test('projects the exact deployment attempt for a human check', () => {
+    const operation = {
+      kind: 'deploy',
+      state: 'running',
+      timeout_mode: 'progress',
+      attempt_id: 'try-1',
+      target_sha: 'c'.repeat(40),
+      repo_id: tmp,
+      execution_hold: 'deployment_unconfirmed'
+    };
+
+    const result = /** @type {any} */ (
+      decorateQueue(tmp, {
+        revision: 1,
+        queue: [],
+        pr_wait: [],
+        done: [],
+        attempts: {},
+        repo_operations: { op: { schema: 1, ...operation } }
+      })
+    );
+
+    expect(result.repo_operations[0]).toMatchObject(operation);
+  });
+
+  test('rejects a deployment check without explicit confirmation at the transport boundary', async () => {
+    const replies = /** @type {any[]} */ ([]);
+    const ws = /** @type {never} */ ({
+      send: (/** @type {string} */ raw) => replies.push(JSON.parse(raw))
+    });
+
+    await handleWorkerRepoOperationConfirmDeployment(ws, {
+      id: 'one',
+      type: 'worker-repo-operation-confirm-deployment',
+      payload: {
+        repo_id: tmp,
+        operation_id: 'op',
+        attempt_id: 'try-1',
+        target_sha: 'c'.repeat(40)
+      }
+    });
+
+    expect(replies).toMatchObject([
+      { ok: false, error: { code: 'bad_request' } }
+    ]);
+  });
+
   test('projects the invocation budget and unresolved cleanup on its own card', () => {
     const operation = {
       kind: 'verify',

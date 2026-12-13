@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
@@ -15,6 +16,7 @@ import {
   scanBoundaryLines,
   stripBoundaryLines
 } from './repo-operation-log.js';
+import { watchProgress } from './repo-operation-runner-watchdog.js';
 import { createRepoOperationRunner } from './repo-operation-runner.js';
 import { repoOperationLogDir, repoOperationMarkerPath } from './state-paths.js';
 
@@ -177,6 +179,28 @@ setTimeout(() => {}, 1200);`,
     expect(run.marker()).toMatchObject({ exit_code: 124, timed_out: true });
   });
 
+  test('records a late leader exit as a timeout before the timer callback runs', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const settle = vi.fn();
+    try {
+      const watcher = watchProgress({
+        child: /** @type {never} */ ({ stdio: [] }),
+        kind: 'deploy',
+        script_start: 100,
+        timeout_ms: 900,
+        repo: root,
+        settle
+      });
+
+      clock.mockReturnValue(1000);
+      watcher.exited(0, null);
+
+      expect(settle).toHaveBeenCalledExactlyOnceWith(0, null, true, false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test('records timeout once even when TERM yields exit zero and a child ignores it', async () => {
     const run = await launchScript(
       `const fs = require('node:fs');
@@ -320,28 +344,34 @@ writeSync(1, 'stdout\\n'); writeSync(2, 'stderr\\n'); writeSync(1, Buffer.from([
     expect(scanBoundaryLines(bytes).at(-1)?.end).toBe(bytes.length);
   });
 
-  test('settles at script exit while a descendant still owns stdout', async () => {
-    const gate = path.join(root, 'release-descendant');
-    const descendant = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { console.log('descendant output'); clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 8000).unref();`;
-    const run =
-      await launchScript(`require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }).unref();
-console.log('before exit');`);
+  test.each(/** @type {const} */ ([undefined, 'deploy']))(
+    'settles at script exit while a descendant still owns stdout (%s)',
+    async (kind) => {
+      const gate = path.join(root, 'release-descendant');
+      const descendant = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { console.log('descendant output'); clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 8000).unref();`;
+      const run = await launchScript(
+        `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }).unref();
+console.log('before exit');`,
+        'live',
+        kind
+      );
 
-    try {
-      await eventually(() => expect(run.marker()?.exit_code).toBe(0), 3000);
-    } finally {
-      fs.writeFileSync(gate, '');
+      try {
+        await eventually(() => expect(run.marker()?.exit_code).toBe(0), 3000);
+      } finally {
+        fs.writeFileSync(gate, '');
+      }
+
+      expect(
+        parseRepoOperationLog(fs.readFileSync(run.log)).attempts[0]?.lines
+      ).toContain('before exit');
+      await eventually(() =>
+        expect(fs.readFileSync(run.log, 'utf8')).toMatch(
+          /"event":"end"[^\n]+\ndescendant output\n$/
+        )
+      );
     }
-
-    expect(
-      parseRepoOperationLog(fs.readFileSync(run.log)).attempts[0]?.lines
-    ).toContain('before exit');
-    await eventually(() =>
-      expect(fs.readFileSync(run.log, 'utf8')).toMatch(
-        /"event":"end"[^\n]+\ndescendant output\n$/
-      )
-    );
-  });
+  );
 
   test('keeps copying output when the timestamp publication fails', async () => {
     const log_path = path.join(repoOperationLogDir(root), 'live.log');

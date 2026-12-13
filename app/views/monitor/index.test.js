@@ -7641,6 +7641,53 @@ describe('views/monitor 저장소 작업 서랍 (UI-f2sy §7)', () => {
     expect(el(mount, '.worker-repo-drawer__hint').textContent).toBe(WS_B);
   });
 
+  test('confirms a checked deployment on the monitor drawer repository only', () => {
+    const confirm = vi.fn(() => true);
+    const { mount, view, sent } = twoRepos({
+      confirm,
+      workspaces: [
+        workspace(),
+        workspace({
+          root_dir: WS_B,
+          name: 'repo-b',
+          revision: 7,
+          repo_operations: [
+            {
+              ...FAILED_OP,
+              repo_id: WS_B,
+              attempt_id: 'try-1',
+              state: 'retry_pending',
+              timeout_mode: 'progress',
+              execution_hold: 'deployment_unconfirmed',
+              finished_at: null,
+              failure: null
+            }
+          ]
+        })
+      ]
+    });
+
+    view.load();
+    openDrawer(mount, WS_B);
+    click(mount, '.worker-repo-op__confirm-deployment');
+
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(WS_B));
+    expect(sent).toEqual([
+      {
+        type: 'worker-repo-operation-confirm-deployment',
+        payload: {
+          root_dir: WS_B,
+          expected_revision: 7,
+          repo_id: WS_B,
+          operation_id: 'op-1',
+          attempt_id: 'try-1',
+          target_sha: FAILED_OP.target_sha,
+          confirmed: true
+        }
+      }
+    ]);
+  });
+
   test('sends 기록 닫기 with the drawer repository and its revision', () => {
     const { mount, view, sent } = twoRepos();
 

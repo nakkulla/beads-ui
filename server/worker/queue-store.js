@@ -11948,6 +11948,44 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * A checked deployment is a terminal failure. Do not enter the automatic
+     * retry ladder or replace evidence left by the previous invocation.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string, repo_id: string, target_sha: string, hold_reason: string, failure: NonNullable<RepoOperation['failure']>, log_digest?: string|null, finished_at?: number}} input
+     */
+    confirmDeploymentFailure(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          !operation ||
+          operation.kind !== 'deploy' ||
+          operation.repo_id !== input.repo_id ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.target_sha !== input.target_sha ||
+          operation.execution_hold !== 'deployment_unconfirmed' ||
+          operation.hold_reason !== input.hold_reason ||
+          operation.superseded_by ||
+          !['running', 'queued', 'retry_pending'].includes(operation.state)
+        ) {
+          return false;
+        }
+        if (operation.retry?.outcome === 'pending') {
+          operation.retry.outcome = 'not_applicable';
+          operation.retry.blocked_reason = input.hold_reason;
+        }
+        operation.state = 'failed';
+        operation.failure = { ...input.failure };
+        operation.log_digest = input.log_digest ?? operation.log_digest;
+        operation.finished_at = input.finished_at ?? now();
+        operation.process_identity = null;
+        delete operation.execution_hold;
+        delete operation.hold_reason;
+        return true;
+      });
+    },
+
+    /**
      * Clear the wait before spawn. A crash after this write must use the
      * launch handshake or the existing missing-launch recovery.
      *

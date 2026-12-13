@@ -7629,11 +7629,11 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
    * to, the way the shared worktree does: after the first run aligned the
    * target, HEAD already holds it.
    *
-   * @param {{ progress?: boolean, lockBusy?: () => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
+   * @param {{ progress?: boolean, lockBusy?: (options:any) => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
    */
   function retryHarness(options = {}) {
     const deploy = { head: /** @type {string|null} */ (null) };
-    /** @type {{ current: { exit_code: number, signal: null, finished_at?: number }|null }} */
+    /** @type {{ current: { exit_code: number, signal: null, raw_exit_code?: number, finished_at?: number }|null }} */
     const marker = { current: null };
     const start = vi.fn(() => ({
       ok: true,
@@ -7723,8 +7723,8 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         verifyAligned: async () => ({ ok: true })
       }),
       deployLock: /** @type {never} */ (
-        async () =>
-          options.lockBusy?.()
+        async (/** @type {any} */ input) =>
+          options.lockBusy?.(input)
             ? { ok: false, code: 'deploy_lock_busy' }
             : { ok: true, release: async () => {} }
       ),
@@ -8273,6 +8273,198 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(lockBusy).not.toHaveBeenCalled();
     expect(first.start).toHaveBeenCalledOnce();
     expect(next.start).not.toHaveBeenCalled();
+  });
+
+  /**
+   * @param {ReturnType<typeof retryHarness>} harness
+   * @param {string} operation_id
+   */
+  function deploymentCheck(harness, operation_id) {
+    const row = harness.store.snapshot(root).repo_operations[operation_id];
+    return {
+      repo_id: root,
+      operation_id,
+      attempt_id: row.attempt_id,
+      target_sha: TARGET,
+      confirmed: true
+    };
+  }
+
+  test('confirms a checked deployment as failed without spending or resetting its consumed retry', async () => {
+    const first = retryHarness({ progress: true, now: () => 12345 });
+    const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    first.marker.current = { exit_code: 1, signal: null };
+    await first.coordinator.reconcile(root);
+    first.marker.current = null;
+    await first.coordinator.reconcile(root);
+    first.marker.current = { exit_code: 124, signal: null, raw_exit_code: 0 };
+    await first.coordinator.reconcile(root);
+    const held = first.store.snapshot(root).repo_operations[id];
+    const next = retryHarness({ progress: true });
+    next.marker.current = first.marker.current;
+    const request = deploymentCheck(next, id);
+
+    const result = await next.coordinator.confirmDeployment(request);
+    await next.coordinator.reconcile(root);
+    const duplicate = await next.coordinator.confirmDeployment(request);
+    const closed = next.store.snapshot(root).repo_operations[id];
+
+    expect(result.ok).toBe(true);
+    expect(duplicate.ok).toBe(false);
+    expect(held.retry?.outcome).toBe('consumed');
+    expect(closed).toMatchObject({
+      state: 'failed',
+      attempt_id: held.attempt_id,
+      target_sha: TARGET,
+      exit_code: 124,
+      log_path: held.log_path,
+      retry: held.retry,
+      failure: {
+        code: 'timeout',
+        detail: expect.stringContaining('timeout:aligned')
+      }
+    });
+    expect(closed.failure?.detail).toContain('raw_exit_code=0');
+    expect(closed.execution_hold).toBeUndefined();
+    expect(next.start).not.toHaveBeenCalled();
+    expect((await next.coordinator.runManualDeploy()).ok).toBe(true);
+    expect(next.start).toHaveBeenCalledOnce();
+  });
+
+  test('refuses stale or unconfirmed checks against a held deployment', async () => {
+    const harness = retryHarness({ progress: true });
+    harness.deploy.head = TARGET;
+    const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const input = deploymentCheck(harness, id);
+
+    for (const patch of [
+      { confirmed: false },
+      { attempt_id: 'stale' },
+      { target_sha: FINAL },
+      { operation_id: 'previous-deploy' },
+      { repo_id: root + '-other' }
+    ]) {
+      const result = await harness.coordinator.confirmDeployment({
+        ...input,
+        ...patch
+      });
+
+      expect(result.ok).toBe(false);
+    }
+    expect(harness.coordinator.observe(id)?.execution_hold).toBe(
+      'deployment_unconfirmed'
+    );
+    expect(harness.start).not.toHaveBeenCalled();
+  });
+
+  test('checks the deployment lock without waiting even when alignment prevented a launch', async () => {
+    let busy = false;
+    const lockBusy = vi.fn(() => busy);
+    const harness = retryHarness({ progress: true, lockBusy });
+    harness.deploy.head = TARGET;
+    const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const input = deploymentCheck(harness, id);
+    busy = true;
+
+    const blocked = await harness.coordinator.confirmDeployment(input);
+    const held = harness.coordinator.observe(id);
+    busy = false;
+    const confirmed = await harness.coordinator.confirmDeployment(input);
+    await harness.coordinator.reconcile(root);
+
+    expect(blocked).toMatchObject({ ok: false, code: 'deploy_lock_busy' });
+    expect(held?.execution_hold).toBe('deployment_unconfirmed');
+    expect(confirmed.ok).toBe(true);
+    expect(lockBusy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ nonblocking: true })
+    );
+    expect(harness.coordinator.observe(id)).toMatchObject({
+      state: 'failed',
+      failure: {
+        code: 'interrupted',
+        detail: expect.stringContaining('deployment_exit_missing')
+      },
+      retry: null
+    });
+    expect(harness.start).not.toHaveBeenCalled();
+  });
+
+  test('refuses a deployment check while cleanup or execution is unconfirmed', async () => {
+    let state = 'owned';
+    const harness = retryHarness({
+      progress: true,
+      probe: (identity) => ({ state: identity.pid === 1 ? 'gone' : state })
+    });
+    const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const row = harness.store.snapshot(root).repo_operations[id];
+    harness.launches.set(id, {
+      ...row.process_identity,
+      started_at: row.started_at,
+      log_path: row.log_path,
+      target_sha: TARGET,
+      script_identity: { pid: 44, pgid: 44, started_at: 2 }
+    });
+    await harness.coordinator.reconcile(root);
+    const input = deploymentCheck(harness, id);
+
+    const cleanup = await harness.coordinator.confirmDeployment(input);
+    const initial = harness.coordinator.observe(id);
+    state = 'gone';
+    await harness.coordinator.reconcile(root);
+    state = 'unknown';
+    const uncertain = await harness.coordinator.confirmDeployment(input);
+    const held = harness.coordinator.observe(id);
+    state = 'gone';
+    const checked = await harness.coordinator.confirmDeployment(input);
+
+    expect(cleanup.ok).toBe(false);
+    expect(initial?.execution_hold).toBe('cleanup_unconfirmed');
+    expect(uncertain.ok).toBe(false);
+    expect(held?.execution_hold).toBe('deployment_unconfirmed');
+    expect(checked.ok).toBe(true);
+    expect(harness.coordinator.observe(id)).toMatchObject({
+      state: 'failed',
+      failure: { code: 'interrupted' }
+    });
+    expect(harness.start).toHaveBeenCalledOnce();
+  });
+
+  test('confirms a deployment blocked before retry and preserves the first failure', async () => {
+    const harness = retryHarness({ progress: true });
+    const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    harness.marker.current = { exit_code: 1, signal: null };
+    await harness.coordinator.reconcile(root);
+    const pending = harness.store.snapshot(root).repo_operations[id];
+    harness.marker.current = null;
+    harness.deploy.head = FINAL;
+    await harness.coordinator.reconcile(root);
+
+    const checked = await harness.coordinator.confirmDeployment(
+      deploymentCheck(harness, id)
+    );
+    await harness.coordinator.reconcile(root);
+
+    expect(checked.ok).toBe(true);
+    expect(harness.coordinator.observe(id)).toMatchObject({
+      state: 'failed',
+      attempt_id: pending.attempt_id,
+      exit_code: 1,
+      failure: {
+        code: 'script_failed',
+        detail: expect.stringContaining('deployment_exit_missing')
+      },
+      retry: {
+        first_failure: pending.retry?.first_failure,
+        consumed_key: null,
+        outcome: 'not_applicable'
+      }
+    });
+    expect(harness.start).toHaveBeenCalledOnce();
   });
 
   test('blocks a repeated or later deploy after an ambiguous exit even on a clean target', async () => {

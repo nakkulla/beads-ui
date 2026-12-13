@@ -144,7 +144,10 @@ import { deriveWorkerOverlaps } from './queue-overlaps.js';
 import { createRepoOpsLogViewer } from './repo-ops-log-viewer.js';
 import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
 import { createRepoOpsSettings } from './repo-ops-settings.js';
-import { createRepoOpsDrawer } from './repo-ops-timeline.js';
+import {
+  confirmDeploymentHold,
+  createRepoOpsDrawer
+} from './repo-ops-timeline.js';
 import {
   drawsRunningTile,
   runningGridTemplate,
@@ -3908,6 +3911,17 @@ export function createWorkerView(mount_element, options = {}) {
     }
     if (target?.closest?.('.worker-repo-strip')) {
       openRepoOpsDrawer();
+      return;
+    }
+    const deploy_check = /** @type {HTMLElement|null} */ (
+      target?.closest?.('.worker-repo-op__confirm-deployment')
+    );
+    if (deploy_check && transport) {
+      void confirmDeploymentHold(deploy_check, async (type, payload) => {
+        const res = await transport(type, payload);
+        adopt(res);
+        return res;
+      });
       return;
     }
     const repoOpDismiss = /** @type {HTMLElement|null} */ (
