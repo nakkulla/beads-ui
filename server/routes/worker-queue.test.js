@@ -464,6 +464,175 @@ test.each([true, false])(
   }
 );
 
+describe.each(['single', 'bundle'])('automatic %s', (kind) => {
+  const members = kind === 'single' ? ['UI-target'] : ['UI-target', 'UI-next'];
+  const submit = (/** @type {number} */ expected_revision) => {
+    const request = {
+      root_dir: workspace,
+      expected_revision,
+      authoring_verification: AUTHORING_PROOF
+    };
+    return kind === 'single'
+      ? postPlace({ ...request, bead_id: members[0], index: 0 })
+      : postPlaceBundle({
+          ...request,
+          lane: 's1',
+          binds: [],
+          steps: members.map((bead_id, index) => ({ bead_id, index }))
+        });
+  };
+
+  test.each(['before', 'admission', 'verification'])(
+    'accepts automatic placement after an unrelated queue write during %s',
+    async (phase) => {
+      const store = getWorkerRuntime().queueStore;
+      const revision = store.snapshot(workspace).revision;
+      const update = () =>
+        store.recordAdmission(workspace, {
+          bead_id: 'UI-other',
+          reason: 'grace_period'
+        });
+      if (phase === 'before') {
+        update();
+      }
+      __setUnattachedAdmissionCheckForTest(async () => {
+        if (phase === 'admission') {
+          update();
+        }
+        return { ok: true };
+      });
+      verifyAuthoringPlacement.mockImplementationOnce(async () => {
+        if (phase === 'verification') {
+          update();
+        }
+        return true;
+      });
+
+      const { body } = await submit(revision);
+
+      expect(body).toMatchObject({ applied: true });
+      const queue = store.snapshot(workspace);
+      const rows =
+        kind === 'single' ? queue.queue : queue.serial_lanes[0].entries;
+      expect(rows.map((row) => row.bead_id)).toEqual(members);
+      expect(queue.admission).toHaveProperty('UI-other');
+      expect(queue.authoring_placements).toEqual(
+        Object.fromEntries(members.map((id) => [id, AUTHORING_PROOF]))
+      );
+    }
+  );
+
+  test.each([true, false])(
+    'rejects evidence changed during admission (admitted %s)',
+    async (ok) => {
+      const store = getWorkerRuntime().queueStore;
+      const before = store.snapshot(workspace);
+      let current = true;
+      verifyAuthoringPlacement.mockImplementationOnce(async () => current);
+      __setUnattachedAdmissionCheckForTest(async () => {
+        current = false;
+        return ok ? { ok: true } : { ok: false, reason: 'worker_ineligible' };
+      });
+
+      const { body } = await submit(before.revision);
+
+      expect(body).toEqual({
+        ok: true,
+        applied: false,
+        conflict: false,
+        reason: 'authoring_verification_invalid'
+      });
+      expect(store.snapshot(workspace)).toEqual(before);
+    }
+  );
+
+  test.each(['admission', 'verification'])(
+    'rejects a prefix change during %s without publishing a placement',
+    async (phase) => {
+      const store = getWorkerRuntime().queueStore;
+      const sock = fakeSocket();
+      setConnWorkspace(sock, /** @type {any} */ ({ root_dir: workspace }));
+      handleSubscribeWorkerQueue(sock, {
+        id: 's1',
+        type: 'subscribe-worker-queue',
+        payload: { id: 'wq' }
+      });
+      sock.sent = [];
+      const revision = store.snapshot(workspace).revision;
+      const change = () =>
+        store.place(workspace, {
+          expected_revision: revision,
+          bead_id: 'UI-first'
+        });
+      __setUnattachedAdmissionCheckForTest(async () => {
+        if (phase === 'admission') {
+          change();
+        }
+        return { ok: true };
+      });
+      verifyAuthoringPlacement.mockImplementationOnce(async () => {
+        if (phase === 'verification') {
+          change();
+        }
+        return phase === 'verification';
+      });
+
+      const { body } = await submit(revision);
+
+      expect(body).toEqual({
+        ok: true,
+        applied: false,
+        conflict: true,
+        revision: revision + 1
+      });
+      const queue = store.snapshot(workspace);
+      expect(queue.queue.map((row) => row.bead_id)).toEqual(['UI-first']);
+      expect(queue.serial_lanes[0].entries).toEqual([]);
+      expect(queue.authoring_placements).toEqual({});
+      expect(sock.sent).toEqual([]);
+    }
+  );
+
+  test('rejects evidence based on a temporary prefix even after the original seats return', async () => {
+    const store = getWorkerRuntime().queueStore;
+    const revision = store.snapshot(workspace).revision;
+    __setUnattachedAdmissionCheckForTest(async () => {
+      store.place(workspace, {
+        expected_revision: revision,
+        bead_id: 'UI-first'
+      });
+      return { ok: true };
+    });
+    verifyAuthoringPlacement.mockImplementationOnce(async () => {
+      store.remove(workspace, {
+        expected_revision: revision + 1,
+        bead_id: 'UI-first'
+      });
+      return true;
+    });
+
+    const { body } = await submit(revision);
+
+    expect(body).toMatchObject({ applied: false, conflict: true });
+    expect(store.snapshot(workspace).authoring_placements).toEqual({});
+  });
+
+  test('rejects an unknown older revision before admission', async () => {
+    seedQueueFile({ revision: 7 });
+    verifyAuthoringPlacement.mockResolvedValueOnce(true);
+
+    const { body } = await submit(6);
+
+    expect(body).toEqual({
+      ok: true,
+      applied: false,
+      conflict: true,
+      revision: 7
+    });
+    expect(verifyAuthoringPlacement).not.toHaveBeenCalled();
+  });
+});
+
 test('places a bead manually after a previous automatic seat was retired', async () => {
   const bead_id = AUTHORING_PROOF.target;
   seedQueueFile({ authoring_placements: { [bead_id]: AUTHORING_PROOF } });

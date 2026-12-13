@@ -10890,8 +10890,7 @@ export function createQueueStore(options = {}) {
      */
     place(workspace, input) {
       const { expected_revision, bead_id, lane, index } = input;
-      const writePlacement = input.authoring ? applyMutation : applyPlacement;
-      return writePlacement(workspace, expected_revision, (next) => {
+      return applyPlacement(workspace, expected_revision, (next) => {
         const request = Object.hasOwn(next.followup_requests, bead_id)
           ? next.followup_requests[bead_id]
           : null;
@@ -11345,8 +11344,7 @@ export function createQueueStore(options = {}) {
       const { expected_revision, lane } = input;
       /** @type {string|null} */
       let reason = null;
-      const writePlacement = input.authoring ? applyMutation : applyPlacement;
-      const result = writePlacement(workspace, expected_revision, (next) => {
+      const result = applyPlacement(workspace, expected_revision, (next) => {
         const index = serialLaneIndex(lane);
         if (index === null || index >= next.serial_lane_count) {
           reason = 'lane_invalid';

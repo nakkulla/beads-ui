@@ -13,13 +13,14 @@
  *
  * @import { Queue } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
- * @import { AuthoringVerification } from './authoring-evidence.js'
+ * @import { PlacementAuthorization } from './authoring-placement.js'
  */
 import { debug } from '../logging.js';
 // Import cycle accepted for the same reason `queue-place.js` accepts it: both
 // symbols are function declarations called only after both modules load.
 import { fanout, laneBlocksEdges } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
+import { authoringFailure } from './authoring-placement.js';
 import { getWorkerRuntime } from './runtime.js';
 
 const log = debug('worker:queue-place-bundle');
@@ -33,7 +34,7 @@ const log = debug('worker:queue-place-bundle');
  * the bound bead's own row.
  * @property {number} expected_revision
  * @property {(queue: Queue) => boolean} [matches_preview]
- * @property {AuthoringVerification} [authoring]
+ * @property {PlacementAuthorization} [authoring]
  */
 
 /**
@@ -170,24 +171,42 @@ export async function placeBundleInQueue(workspace_key, input) {
   }
   /** @type {Array<{ id: string, admission: AdmissionResult }>} */
   const added = [];
+  let refusal;
   for (const step of steps) {
     if (isWaiting(before, step.bead_id)) {
       continue;
     }
     const admission = await admitBead(workspace_key, step.bead_id);
     if (!admission.ok) {
-      return {
-        applied: false,
-        conflict: false,
+      refusal = {
         admission_reason: admission.reason || 'git_error',
-        bead_id: step.bead_id,
-        queue: queueStore().snapshot(workspace_key)
+        bead_id: step.bead_id
       };
+      break;
     }
     added.push({ id: step.bead_id, admission });
   }
+  if (input.authoring) {
+    const store = queueStore();
+    const checked = store.snapshot(workspace_key);
+    const valid = await input.authoring.verify(checked);
+    const failure = authoringFailure(
+      store,
+      workspace_key,
+      expected_revision,
+      input.authoring.proof.session,
+      checked,
+      valid
+    );
+    if (failure) {
+      return failure;
+    }
+  }
   const incoming = [...binds, ...steps.map((step) => step.bead_id)];
   const current = queueStore().snapshot(workspace_key);
+  if (refusal) {
+    return { applied: false, conflict: false, ...refusal, queue: current };
+  }
   if (input.matches_preview && !input.matches_preview(current)) {
     return { applied: false, conflict: true, queue: current };
   }
@@ -197,7 +216,7 @@ export async function placeBundleInQueue(workspace_key, input) {
     lane,
     binds,
     steps,
-    authoring: input.authoring,
+    authoring: input.authoring?.proof,
     append_only: !!input.matches_preview,
     blocks_edges
   });

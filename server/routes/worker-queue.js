@@ -263,28 +263,21 @@ function rejectResolveVerification(res) {
  * @param {number} revision
  * @param {string[]} members
  * @param {Response} res
+ * @returns {import('../worker/authoring-placement.js').PlacementAuthorization|null}
  */
-async function checkAuthoringPlacement(root, raw, revision, members, res) {
+function checkAuthoringPlacement(root, raw, revision, members, res) {
   const proof = authoringVerification(raw);
-  const queue = getWorkerRuntime().queueStore.snapshot(root);
-  if (queue.revision !== revision) {
+  const store = getWorkerRuntime().queueStore;
+  if (!store.placementRevisionMatches(root, revision)) {
     res.json({
       ok: true,
       applied: false,
       conflict: true,
-      revision: queue.revision
+      revision: store.snapshot(root).revision
     });
     return null;
   }
-  const placed = [
-    ...projectLanes(queue).flatMap((lane) => lane.entries),
-    ...projectRunning(queue),
-    ...projectPrWait(queue)
-  ].map((row) => row.bead_id);
-  if (
-    !proof ||
-    !(await verifyAuthoringPlacement(root, queue, proof, members, { placed }))
-  ) {
+  if (!proof) {
     res.json({
       ok: true,
       applied: false,
@@ -293,7 +286,17 @@ async function checkAuthoringPlacement(root, raw, revision, members, res) {
     });
     return null;
   }
-  return proof;
+  return {
+    proof,
+    verify: (queue) => {
+      const placed = [
+        ...projectLanes(queue).flatMap((lane) => lane.entries),
+        ...projectRunning(queue),
+        ...projectPrWait(queue)
+      ].map((row) => row.bead_id);
+      return verifyAuthoringPlacement(root, queue, proof, members, { placed });
+    }
+  };
 }
 
 /**
@@ -360,8 +363,7 @@ export function workerQueueRecommendHandler(req, res) {
  *
  * `expected_revision` is REQUIRED here, unlike the WS payload's tolerant
  * default: the session chose this seat from a snapshot it fetched separately,
- * so a revision that moved in between invalidates the judgement, not just the
- * ordering.
+ * so the placement fingerprint at that revision must still match.
  *
  * @param {Request} req
  * @param {Response} res
@@ -403,7 +405,7 @@ export async function workerQueuePlaceHandler(req, res) {
     return;
   }
   const proof = automatic
-    ? await checkAuthoringPlacement(
+    ? checkAuthoringPlacement(
         workspace_key,
         body.authoring_verification,
         body.expected_revision,
@@ -448,7 +450,12 @@ export async function workerQueuePlaceHandler(req, res) {
             conflict: true,
             revision: outcome.queue.revision
           }
-        : { ok: true, applied: false, conflict: false, reason: 'rejected' }
+        : {
+            ok: true,
+            applied: false,
+            conflict: false,
+            reason: outcome.reason || 'rejected'
+          }
     );
     return;
   }
@@ -497,7 +504,7 @@ export async function workerQueuePlaceBundleHandler(req, res) {
   res.set('Cache-Control', 'no-store');
   const automatic = Object.hasOwn(body, 'authoring_verification');
   const proof = automatic
-    ? await checkAuthoringPlacement(
+    ? checkAuthoringPlacement(
         workspace_key,
         body.authoring_verification,
         body.expected_revision,

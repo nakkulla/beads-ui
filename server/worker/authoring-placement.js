@@ -10,6 +10,52 @@ import { authoringVerification } from './authoring-evidence.js';
 /** @import { AuthoringVerification } from './authoring-evidence.js' */
 /** @import { Queue } from './queue-store.js' */
 
+/** @typedef {{proof: AuthoringVerification, verify: (queue: Queue) => Promise<boolean>}} PlacementAuthorization */
+
+/**
+ * Run synchronously after the last await, including before recording a refusal.
+ * Openings are outside the placement fingerprint.
+ *
+ * @param {ReturnType<typeof import('./queue-store.js').createQueueStore>} store
+ * @param {string} root
+ * @param {number} revision
+ * @param {string} session
+ * @param {Queue} checked
+ * @param {boolean} valid
+ */
+export function authoringFailure(
+  store,
+  root,
+  revision,
+  session,
+  checked,
+  valid
+) {
+  const queue = store.snapshot(root);
+  // The verifier may have seen a temporary prefix between two identical seats.
+  if (
+    !store.placementRevisionMatches(root, revision) ||
+    !store.placementRevisionMatches(root, checked.revision)
+  ) {
+    return { applied: false, conflict: true, queue };
+  }
+  if (
+    !valid ||
+    !isDeepStrictEqual(
+      checked.authoring_openings[session],
+      queue.authoring_openings[session]
+    )
+  ) {
+    return {
+      applied: false,
+      conflict: false,
+      reason: 'authoring_verification_invalid',
+      queue
+    };
+  }
+  return null;
+}
+
 const log = debug('worker:authoring-placement');
 const verifier = fileURLToPath(
   new URL('./verify-authoring-placement.py', import.meta.url)

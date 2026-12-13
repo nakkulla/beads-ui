@@ -9,7 +9,8 @@
  *
  * @import { Queue, FollowupRequest } from './queue-store.js'
  * @import { AdmissionResult } from './admission.js'
- * @import { AuthoringVerification, ResolveOpening } from './authoring-evidence.js'
+ * @import { ResolveOpening } from './authoring-evidence.js'
+ * @import { PlacementAuthorization } from './authoring-placement.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { planGroupForPath } from '../list-adapters.js';
@@ -27,6 +28,7 @@ import {
 } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
 import { resolveSourceId } from './authoring-evidence.js';
+import { authoringFailure } from './authoring-placement.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -492,7 +494,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: AuthoringVerification, resolve?: ResolveOpening }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: PlacementAuthorization, resolve?: ResolveOpening }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -527,6 +529,22 @@ export async function placeBeadInQueue(
     bead_id,
     submitted || !!resolve
   );
+  if (input.authoring) {
+    const store = queueStore();
+    const checked = store.snapshot(workspace_key);
+    const valid = await input.authoring.verify(checked);
+    const failure = authoringFailure(
+      store,
+      workspace_key,
+      input.expected_revision,
+      input.authoring.proof.session,
+      checked,
+      valid
+    );
+    if (failure) {
+      return failure;
+    }
+  }
   if (
     resolve &&
     (!admission.issue ||
@@ -687,7 +705,7 @@ export async function placeBeadInQueue(
       bead_id,
       lane: place_lane,
       index: typeof input.index === 'number' ? input.index : undefined,
-      authoring: input.authoring,
+      authoring: input.authoring?.proof,
       resolve_opening_id: resolve?.opening_id,
       append_only: !!input.matches_preview,
       blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
