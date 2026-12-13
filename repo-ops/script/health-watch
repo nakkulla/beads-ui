@@ -19,6 +19,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Requ
 
 
 HEALTH_SECONDS = 5
+HEALTH_TIMEOUT = "health request timed out"
 NOTIFY_SECONDS = 10
 RESTART_GRACE_MS = 90_000
 OUTAGE_THRESHOLD = 3
@@ -75,13 +76,25 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def probe_timeout(_signal, _frame):
-    raise TimeoutError("health request timed out")
+    raise TimeoutError(HEALTH_TIMEOUT)
 
 
 def health_probe(url):
     # A socket timeout alone restarts on each read of a slowly streamed response.
     signal.signal(signal.SIGALRM, probe_timeout)
-    signal.setitimer(signal.ITIMER_REAL, HEALTH_SECONDS)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, HEALTH_SECONDS)
+        try:
+            return read_health(url)
+        finally:
+            # The alarm can arrive while unwinding a socket timeout or disarming it.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    except TimeoutError:
+        return False, HEALTH_TIMEOUT
+
+
+def read_health(url):
     try:
         request = Request(url, headers={"Accept": "application/json"})
         opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -97,12 +110,10 @@ def health_probe(url):
         return False, f"HTTP {error.code}"
     except (TimeoutError, URLError) as error:
         if isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError):
-            return False, "health request timed out"
+            return False, HEALTH_TIMEOUT
         return False, "could not connect to health endpoint"
     except (HTTPException, OSError, ValueError):
         return False, "could not read health response"
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def held(lock):

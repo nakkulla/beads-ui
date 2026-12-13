@@ -82,11 +82,15 @@ ${options.discord_body ?? ''}
     stall() {
       stalled = true;
     },
-    run() {
-      return execute(['-I', WATCH, state_dir, url, marker_dir, VERSION], {
-        ...process.env,
-        HOME: home
-      });
+    /** @param {string[]} [python_args] */
+    run(python_args = []) {
+      return execute(
+        ['-I', ...python_args, WATCH, state_dir, url, marker_dir, VERSION],
+        {
+          ...process.env,
+          HOME: home
+        }
+      );
     },
     alerts() {
       if (!fs.existsSync(delivery)) {
@@ -215,6 +219,29 @@ test('counts a response that stalls after sending its headers as a failure', asy
   expect(result.status, result.stderr).toBe(0);
   expect(Date.now() - started).toBeLessThan(15_000);
   expect(env.state()).toMatchObject({ failures: 1, incident: null });
+});
+
+test('counts one failure when the deadline fires as the socket timeout is cleaned up', async () => {
+  const env = await fixture();
+  env.stall();
+  const delayed_alarm = `
+import runpy, signal, sys
+
+# Let the real socket time out first, then deliver the alarm at cancellation.
+def setitimer(which, seconds):
+    if seconds == 0:
+        signal.raise_signal(signal.SIGALRM)
+
+signal.setitimer = setitimer
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+
+  const result = await env.run(['-c', delayed_alarm]);
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(env.state()).toMatchObject({ failures: 1, incident: null });
+  expect(env.alerts()).toEqual([]);
 });
 
 test.each([
