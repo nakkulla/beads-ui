@@ -57,7 +57,7 @@ export const MAX_CHILD_CANDIDATES = 512;
  *
  * @type {number}
  */
-const HEAD_BYTES = 64 * 1024;
+export const HEAD_BYTES = 64 * 1024;
 
 /**
  * Observe a proven root's linked child files incrementally.
@@ -384,34 +384,34 @@ function windowDateDirs(from, to) {
 }
 
 /**
- * Read the root rollout and every rollout file in the attempt's activity window
- * whose parent chain reaches the root, as records tagged with the thread that
- * wrote them.
- *
- * Fail-quiet throughout: an unreadable directory, a missing root file or a
- * torn line yields fewer records, never a throw — a display observation must
- * not be able to interrupt a session's settlement.
- *
- * @param {{
+ * @typedef {{
  *   root_thread_id: string,
  *   sessions_root: string,
  *   started_at?: number|null,
  *   ended_at?: number|null,
  *   fs?: Pick<typeof node_fs, 'readdirSync'|'readFileSync'|'statSync'> & Partial<Pick<typeof node_fs, 'openSync'|'readSync'|'closeSync'>>,
  *   now?: () => number
- * }} input
- * @returns {{ root_file: string|null, files: string[], records: Array<{ thread_id: string, ordinal: number, record: Record<string, unknown> }> }}
+ * }} RolloutWindow
  */
-export function readCodexChildRecords(input) {
+
+/**
+ * Discover the root and every bounded child whose parent chain reaches it.
+ *
+ * @param {RolloutWindow} input
+ * @param {{ listDirectory?: (dir: string) => string[], candidateMtime?: (file: string) => number, readIdentity?: (file: string) => ReturnType<typeof rolloutHeadIdentity> }} [evidence]
+ * @returns {{ root_file: string|null, linked: Array<{ thread_id: string, file: string }> }}
+ */
+export function discoverCodexChildFiles(input, evidence = {}) {
   const file_system = input.fs || node_fs;
+  const listDirectory =
+    evidence.listDirectory ??
+    ((/** @type {string} */ dir) => file_system.readdirSync(dir));
   const now = input.now || (() => Date.now());
-  /** @type {Array<{ thread_id: string, ordinal: number, record: Record<string, unknown> }>} */
-  const records = [];
   if (
     typeof input.root_thread_id !== 'string' ||
     input.root_thread_id.length === 0
   ) {
-    return { root_file: null, files: [], records };
+    return { root_file: null, linked: [] };
   }
   const attempt_started_at = finiteOrNull(input.started_at);
   // The rollout DIRECTORY is named by the thread's own creation date, which the
@@ -425,37 +425,24 @@ export function readCodexChildRecords(input) {
     root_file = codexRolloutFilePath({
       session_id: input.root_thread_id,
       started_at: thread_started_at,
-      fs: file_system,
+      fs: {
+        readdirSync: /** @type {typeof node_fs.readdirSync} */ (listDirectory)
+      },
       home_dir: '',
       sessions_root: input.sessions_root,
       now: input.now
     });
   } catch (err) {
     log('root rollout lookup failed for %s: %o', input.root_thread_id, err);
-    return { root_file: null, files: [], records };
+    return { root_file: null, linked: [] };
   }
   if (root_file === null) {
-    return { root_file: null, files: [], records };
-  }
-
-  /**
-   * @param {string} file
-   * @returns {string|null}
-   */
-  function textOf(file) {
-    try {
-      return file_system.readFileSync(file, 'utf8');
-    } catch (err) {
-      log('rollout read failed for %s: %o', file, err);
-      return null;
-    }
+    return { root_file: null, linked: [] };
   }
 
   /**
    * The first {@link HEAD_BYTES} of a candidate, enough for `session_meta`.
-   * A day directory can hold hundreds of megabytes of unrelated transcripts,
-   * and this scan runs on the event loop for every ended attempt: reading each
-   * candidate in full stalled the server for seconds per attempt (UI-1j5v).
+   * A day directory can hold hundreds of megabytes of unrelated transcripts.
    * A fake fs without positional reads keeps the whole-file path.
    *
    * @param {string} file
@@ -467,7 +454,12 @@ export function readCodexChildRecords(input) {
       typeof file_system.readSync !== 'function' ||
       typeof file_system.closeSync !== 'function'
     ) {
-      return textOf(file);
+      try {
+        return file_system.readFileSync(file, 'utf8');
+      } catch (err) {
+        log('rollout head read failed for %s: %o', file, err);
+        return null;
+      }
     }
     /** @type {number|undefined} */
     let fd;
@@ -490,15 +482,6 @@ export function readCodexChildRecords(input) {
     }
   }
 
-  const root_text = textOf(root_file);
-  for (const entry of parseRolloutText(root_text ?? '')) {
-    records.push({
-      thread_id: input.root_thread_id,
-      ordinal: entry.ordinal,
-      record: entry.record
-    });
-  }
-
   // Children are created THROUGH the attempt's activity, so the window is the
   // attempt's own — the root thread's directory alone misses a child spawned
   // after midnight.
@@ -517,7 +500,7 @@ export function readCodexChildRecords(input) {
     /** @type {string[]} */
     let names = [];
     try {
-      names = file_system.readdirSync(dir);
+      names = listDirectory(dir);
     } catch (err) {
       log('rollout directory unreadable (%s): %o', dir, err);
       continue;
@@ -533,7 +516,9 @@ export function readCodexChildRecords(input) {
       /** @type {number} */
       let mtime;
       try {
-        mtime = file_system.statSync(file).mtimeMs;
+        mtime = evidence.candidateMtime
+          ? evidence.candidateMtime(file)
+          : file_system.statSync(file).mtimeMs;
       } catch {
         continue;
       }
@@ -551,11 +536,9 @@ export function readCodexChildRecords(input) {
   for (const candidate of candidates.slice(0, MAX_CHILD_CANDIDATES)) {
     // HEAD ONLY: the link lives in `session_meta`, so an unrelated transcript
     // costs one bounded read and is never parsed further (§6.1).
-    const text = headOf(candidate.file);
-    if (text === null) {
-      continue;
-    }
-    const identity = rolloutHeadIdentity(text);
+    const identity = evidence.readIdentity
+      ? evidence.readIdentity(candidate.file)
+      : rolloutHeadIdentity(headOf(candidate.file) ?? '');
     if (identity === null || !identity.subagent) {
       continue;
     }
@@ -591,24 +574,62 @@ export function readCodexChildRecords(input) {
     return false;
   }
 
-  /** @type {string[]} */
-  const files = [root_file];
-  let linked = 0;
+  /** @type {Array<{ thread_id: string, file: string }>} */
+  const linked = [];
   for (const [thread_id, held] of by_thread) {
-    if (!reachesRoot(thread_id) || linked >= MAX_CHILD_FILES) {
+    if (!reachesRoot(thread_id) || linked.length >= MAX_CHILD_FILES) {
       continue;
     }
-    linked += 1;
-    files.push(held.file);
-    const text = textOf(held.file);
-    if (text === null) {
-      continue;
-    }
-    for (const entry of parseRolloutText(text)) {
+    linked.push({ thread_id, file: held.file });
+  }
+  return { root_file, linked };
+}
+
+/**
+ * Read a discovered rollout tree as records tagged with their source thread.
+ *
+ * @param {{ root_file: string|null, linked: Array<{ thread_id: string, file: string }> }} discovery
+ * @param {string} root_thread_id
+ * @param {(file: string) => string} readText
+ */
+export function readDiscoveredCodexChildRecords(
+  discovery,
+  root_thread_id,
+  readText
+) {
+  const { root_file, linked } = discovery;
+  /** @type {Array<{ thread_id: string, ordinal: number, record: Record<string, unknown> }>} */
+  const records = [];
+  if (root_file === null) {
+    return { root_file, files: [], records };
+  }
+  const files = [{ thread_id: root_thread_id, file: root_file }, ...linked];
+  for (const { thread_id, file } of files) {
+    for (const entry of parseRolloutText(readText(file))) {
       records.push({ thread_id, ordinal: entry.ordinal, record: entry.record });
     }
   }
-  return { root_file, files, records };
+  return { root_file, files: files.map(({ file }) => file), records };
+}
+
+/**
+ * Read the bounded rollout tree while tolerating unavailable files at settlement.
+ *
+ * @param {RolloutWindow} input
+ */
+export function readCodexChildRecords(input) {
+  return readDiscoveredCodexChildRecords(
+    discoverCodexChildFiles(input),
+    input.root_thread_id,
+    (file) => {
+      try {
+        return (input.fs || node_fs).readFileSync(file, 'utf8');
+      } catch (err) {
+        log('rollout read failed for %s: %o', file, err);
+        return '';
+      }
+    }
+  );
 }
 
 /**

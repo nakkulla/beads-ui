@@ -15,6 +15,7 @@ import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest
 } from '../worker/attach.js';
+import { prepareCompareSnapshot } from '../worker/compare-projection.js';
 import { createExecPresetCoordinator } from '../worker/exec-preset-coordinator.js';
 import {
   __resetForeignBlockerCachesForTest,
@@ -38,7 +39,6 @@ import {
 } from '../workspace-snapshot-runtime.js';
 import { setConnWorkspace } from './context.js';
 import {
-  attemptsWithUsage,
   decorateQueue,
   detachBeadDetails,
   handleBeadDetail,
@@ -260,140 +260,85 @@ function mockSessionRows(rows) {
   ).mockReturnValue(/** @type {any} */ (rows));
 }
 
-describe('historical usage projection', () => {
-  test('settles queue fanout for an ended attempt with an attached observer', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-history-fanout-'));
-    const dir = path.join(root, '2026', '09', '15');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      path.join(dir, 'rollout-history-session.jsonl'),
-      `${JSON.stringify({ timestamp: '2026-09-15T00:00:01Z', type: 'turn_context', payload: { turn_id: 't1', model: 'astra' } })}\n${JSON.stringify({ timestamp: '2026-09-15T00:00:02Z', type: 'token_usage_record', payload: { thread_id: 'history-session', turn_id: 't1', response_id: 'r1', usage: { input_tokens: 40, output_tokens: 4 } } })}\n`
-    );
-    const observations = createWorkerSessionObservationStore({
-      sessionsRootFor: () => root,
-      createReader: () => ({
-        start() {},
-        pump() {},
-        drain() {},
-        stop() {},
-        offset: () => 0
-      })
-    });
-    const running = {
-      attempt_id: 'history',
-      runner: 'codex',
-      session_id: 'history-session',
-      status: 'running',
-      started_at: Date.parse('2026-09-15T00:00:00Z')
-    };
-    observations.observe(WS, running);
-    const queue = {
-      attempts: {
-        history: {
-          ...running,
-          status: 'done',
-          finished_at: Date.parse('2026-09-15T00:01:00Z')
-        }
-      }
-    };
-    const runtime = getWorkerRuntime();
-    const preparations = vi
-      .spyOn(runtime.workerSessionObservations, 'prepareHistorical')
-      .mockImplementation((workspace, attempt) => {
-        // Bound a regression so runaway microtasks cannot starve the test timer.
-        if (preparations.mock.calls.length > 4) {
-          return null;
-        }
-        return observations.prepareHistorical(workspace, attempt);
-      });
-    vi.spyOn(runtime.workerSessionObservations, 'get').mockImplementation(
-      observations.get
-    );
-    vi.spyOn(runtime.queueStore, 'snapshot').mockReturnValue(
-      /** @type {any} */ (queue)
-    );
-    const listener = vi.fn();
-    const unsubscribe = onWorkerSnapshotRefresh(listener);
-
-    try {
-      attemptsWithUsage(queue, WS);
-      await new Promise((resolve) => setImmediate(resolve));
-
-      expect(listener).toHaveBeenCalled();
-      expect(
-        preparations.mock.results.filter((result) => result.value !== null)
-      ).toHaveLength(1);
-    } finally {
-      unsubscribe();
-      observations.clear();
-      removeTempDir(root);
-    }
+test('retains a transferred usage supplement across queue projections and comparison reads', async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'bdui-transferred-usage-')
+  );
+  const sessions = path.join(root, '.codex', 'sessions', '2026', '09', '15');
+  const attempt = {
+    attempt_id: 'history',
+    bead_id: 'UI-history',
+    runner: 'codex',
+    session_id: 'history-session',
+    status: 'done',
+    started_at: Date.parse('2026-09-15T00:00:00Z'),
+    finished_at: Date.parse('2026-09-15T00:01:00Z')
+  };
+  const file = attemptRecordPath(WS, attempt.bead_id, attempt.attempt_id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(attempt));
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessions, 'rollout-history-session.jsonl'),
+    `${JSON.stringify({ timestamp: '2026-09-15T00:00:01Z', type: 'turn_context', payload: { turn_id: 't1', model: 'gpt-5.6-sol' } })}\n${JSON.stringify({ timestamp: '2026-09-15T00:00:02Z', type: 'token_usage_record', payload: { thread_id: 'history-session', turn_id: 't1', response_id: 'r1', usage: { input_tokens: 40, output_tokens: 4 } } })}\n`
+  );
+  const runtime = getWorkerRuntime();
+  const original = runtime.workerSessionObservations;
+  const observations = createWorkerSessionObservationStore({
+    sessionsRootFor: () => path.resolve(sessions, '../../..')
   });
+  runtime.workerSessionObservations = observations;
+  const ws = /** @type {any} */ ({ send: vi.fn(), readyState: 1, OPEN: 1 });
+  const payload = {
+    id: 'detail',
+    root_dir: WS,
+    bead_id: attempt.bead_id,
+    attempt_id: attempt.attempt_id
+  };
 
-  test.each([false, true])(
-    'fans out only changed historical values (changed=%s)',
-    async (changed) => {
-      const runtime = getWorkerRuntime();
-      const attempt = {
-        attempt_id: 'history',
-        runner: 'codex',
-        status: 'done',
-        usage: { input_tokens: 40, output_tokens: 4 },
-        usage_segments: [
-          { model: 'astra', usage: { input_tokens: 40, output_tokens: 4 } }
-        ],
-        codex_children: [
-          { thread_id: 'child', usage: { input_tokens: 2, output_tokens: 1 } }
-        ]
-      };
-      const queue = { attempts: { history: attempt } };
-      const pending = Promise.resolve({
-        usage: { output_tokens: changed ? 5 : 4, input_tokens: 40 },
-        usage_segments: [
-          { usage: { output_tokens: 4, input_tokens: 40 }, model: 'astra' }
-        ],
-        codex_children: [
-          { usage: { output_tokens: 1, input_tokens: 2 }, thread_id: 'child' }
-        ]
-      });
-      vi.spyOn(runtime.workerSessionObservations, 'prepareHistorical')
-        .mockReturnValue(null)
-        .mockReturnValueOnce(pending);
-      vi.spyOn(runtime.queueStore, 'snapshot').mockReturnValue(
-        /** @type {any} */ (queue)
+  try {
+    await handleBeadDetail(ws, {
+      id: 'detail-on',
+      type: 'subscribe-bead-detail',
+      payload
+    });
+    decorateQueue(WS, runtime.queueStore.snapshot(WS));
+    await handleBeadDetail(ws, {
+      id: 'detail-again',
+      type: 'page-bead-detail',
+      payload
+    });
+    const attempts = runtime.queueStore.readAttemptsForBead(
+      WS,
+      attempt.bead_id,
+      true
+    );
+    for (let index = 0; index < 2; index += 1) {
+      const comparison = await prepareCompareSnapshot(
+        {},
+        {
+          workspaces: [{ root_dir: WS, name: 'history', attempts }],
+          observations
+        }
       );
-      const listener = vi.fn();
-      const unsubscribe = onWorkerSnapshotRefresh(listener);
-
-      try {
-        attemptsWithUsage(queue, WS);
-        await pending;
-
-        expect(listener).toHaveBeenCalledTimes(changed ? 1 : 0);
-      } finally {
-        unsubscribe();
-      }
+      expect(comparison.tasks[0]?.sessions[0]?.usage?.tokens).toBe(44);
     }
-  );
 
-  test.each([['history'], []])(
-    'prunes historical observations using current queue ids (%j)',
-    (...ids) => {
-      const prune = vi.spyOn(
-        getWorkerRuntime().workerSessionObservations,
-        'pruneHistorical'
-      );
-      const attempts = Object.fromEntries(
-        ids.map((id) => [id, { attempt_id: id, status: 'done' }])
-      );
-
-      attemptsWithUsage({ attempts }, WS);
-
-      expect(prune).toHaveBeenCalledWith(WS, new Set(ids));
-    }
-  );
+    const reply = ws.send.mock.calls
+      .map((/** @type {any[]} */ [raw]) => JSON.parse(raw))
+      .find((/** @type {any} */ row) => row.id === 'detail-again');
+    expect(reply.payload.attempt.usage).toMatchObject({ input_tokens: 40 });
+    expect(observations.historicalStats()).toMatchObject({
+      body_reads: 1,
+      entries: 1
+    });
+  } finally {
+    detachBeadDetails(ws);
+    observations.clear();
+    runtime.workerSessionObservations = original;
+    removeTempDir(root);
+  }
 });
-
 beforeEach(() => {
   original_home = process.env.HOME;
   original_state_home = process.env.XDG_STATE_HOME;

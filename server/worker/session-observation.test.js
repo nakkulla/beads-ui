@@ -623,13 +623,14 @@ describe('historical observation retention', () => {
     const value = await store.prepareHistorical('/workspace', ended);
 
     await vi.advanceTimersByTimeAsync(100);
-    const retry = store.prepareHistorical('/workspace', ended);
-    await retry;
+    const retry = await store.prepareHistorical('/workspace', ended);
 
     expect(value?.usage).toMatchObject({ input_tokens: 40 });
-    expect(store.get('/workspace', ended.attempt_id)).toEqual(value);
-    expect(retry).toBeNull();
-    expect(sessionsRootFor).toHaveBeenCalledTimes(1);
+    expect(retry).toEqual(value);
+    expect(store.historicalStats()).toMatchObject({
+      entries: 1,
+      body_reads: 1
+    });
   });
 
   test('retains a missing ended rollout without rereading after the TTL', async () => {
@@ -637,12 +638,26 @@ describe('historical observation retention', () => {
     await store.prepareHistorical('/workspace', missing);
 
     await vi.advanceTimersByTimeAsync(100);
-    const retry = store.prepareHistorical('/workspace', missing);
-    await retry;
+    const retry = await store.prepareHistorical('/workspace', missing);
 
     expect(store.get('/workspace', missing.attempt_id)).toBeNull();
     expect(retry).toBeNull();
-    expect(sessionsRootFor).toHaveBeenCalledTimes(1);
+    expect(store.historicalStats()).toMatchObject({
+      entries: 1,
+      body_reads: 0
+    });
+  });
+
+  test('revalidates an ended rollout on a later independent request', async () => {
+    await store.prepareHistorical('/workspace', ended);
+    fs.appendFileSync(
+      path.join(root, '2026', '09', '15', 'rollout-history-session.jsonl'),
+      `${JSON.stringify({ timestamp: '2026-09-15T00:00:03Z', type: 'token_usage_record', payload: { thread_id: 'history-session', turn_id: 't1', response_id: 'r2', usage: { input_tokens: 20, output_tokens: 2 } } })}\n`
+    );
+
+    const value = await store.prepareHistorical('/workspace', ended);
+
+    expect(value?.usage).toMatchObject({ input_tokens: 60 });
   });
 
   test.each(['before', 'during'])(
@@ -660,13 +675,12 @@ describe('historical observation retention', () => {
       sessionsRootFor.mockClear();
 
       const value = await pending;
-      const retry = store.prepareHistorical('/workspace', ended);
-      await retry;
-
-      expect(value?.usage).toMatchObject({ input_tokens: 40 });
+      if (timing === 'before') {
+        expect(value?.usage).toMatchObject({ input_tokens: 40 });
+      } else {
+        expect(value).toBeNull();
+      }
       expect(store.get('/workspace', attempt.attempt_id)).toBe(live_value);
-      expect(retry).toBeNull();
-      expect(sessionsRootFor).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -689,7 +703,9 @@ describe('historical observation retention', () => {
   });
 
   test('keeps the last paused observation while allowing a TTL refresh', async () => {
-    const value = await store.prepareHistorical('/workspace', attempt);
+    const [value] = await Promise.all(
+      store.trackHistoricalQueue('/workspace', [attempt], () => {})
+    );
 
     await vi.advanceTimersByTimeAsync(11);
     const retained = store.get('/workspace', attempt.attempt_id);
@@ -698,27 +714,32 @@ describe('historical observation retention', () => {
 
     expect(retained).toEqual(value);
     expect(retry).not.toBeNull();
-    expect(sessionsRootFor).toHaveBeenCalledTimes(2);
+    expect(store.historicalStats()).toMatchObject({
+      entries: 0,
+      body_reads: 2
+    });
   });
 
   test('retries a missing paused rollout after the TTL', async () => {
     const missing = { ...attempt, session_id: 'missing-session' };
-    await store.prepareHistorical('/workspace', missing);
+    await Promise.all(
+      store.trackHistoricalQueue('/workspace', [missing], () => {})
+    );
 
     await vi.advanceTimersByTimeAsync(11);
     const retry = store.prepareHistorical('/workspace', missing);
     await retry;
 
     expect(retry).not.toBeNull();
-    expect(sessionsRootFor).toHaveBeenCalledTimes(2);
+    expect(store.historicalStats()).toMatchObject({ entries: 0 });
   });
 
   test('bounds retained values across repeated queue transfers', async () => {
     for (let index = 0; index < 5; index += 1) {
       const current = { ...ended, attempt_id: `history-${index}` };
-      await store.prepareHistorical('/workspace', current);
-
-      store.pruneHistorical('/workspace', new Set([current.attempt_id]));
+      await Promise.all(
+        store.trackHistoricalQueue('/workspace', [current], () => {})
+      );
 
       for (let old = 0; old < index; old += 1) {
         expect(store.get('/workspace', `history-${old}`)).toBeNull();
@@ -727,50 +748,65 @@ describe('historical observation retention', () => {
     }
   });
 
-  test('prunes missing results so a removed attempt can be prepared again', async () => {
-    const missing = { ...ended, session_id: 'missing-session' };
-    await store.prepareHistorical('/workspace', missing);
+  test('evicts a missing result when deletion from both stores is confirmed', async () => {
+    const missing = {
+      ...ended,
+      bead_id: 'UI-1',
+      session_id: 'missing-session'
+    };
+    await Promise.all(
+      store.trackHistoricalQueue('/workspace', [missing], () => {})
+    );
 
-    store.pruneHistorical('/workspace', new Set());
-    const retry = store.prepareHistorical('/workspace', missing);
-    await retry;
+    store.trackHistoricalQueue(
+      '/workspace',
+      [],
+      () => {},
+      () => true
+    );
 
-    expect(retry).not.toBeNull();
-    expect(sessionsRootFor).toHaveBeenCalledTimes(2);
+    expect(store.historicalStats().entries).toBe(0);
   });
 
   test('prunes paused values retained past their TTL', async () => {
-    await store.prepareHistorical('/workspace', attempt);
+    await Promise.all(
+      store.trackHistoricalQueue('/workspace', [attempt], () => {})
+    );
     await vi.advanceTimersByTimeAsync(11);
 
-    store.pruneHistorical('/workspace', new Set());
+    store.trackHistoricalQueue('/workspace', [], () => {});
 
     expect(store.get('/workspace', attempt.attempt_id)).toBeNull();
   });
 
   test('preserves another workspace with the same path prefix', async () => {
-    await store.prepareHistorical('/workspace-other', ended);
+    await Promise.all(
+      store.trackHistoricalQueue('/workspace-other', [ended], () => {})
+    );
 
-    store.pruneHistorical('/workspace', new Set());
+    store.trackHistoricalQueue('/workspace', [], () => {});
 
     expect(store.get('/workspace-other', ended.attempt_id)).not.toBeNull();
-    expect(store.prepareHistorical('/workspace-other', ended)).toBeNull();
   });
 
   test('preserves a value held by a live observer during pruning', () => {
     store.observe('/workspace', { ...attempt, status: 'running' });
     const value = store.get('/workspace', attempt.attempt_id);
 
-    store.pruneHistorical('/workspace', new Set());
+    store.trackHistoricalQueue('/workspace', [], () => {});
 
     expect(value).not.toBeNull();
     expect(store.get('/workspace', attempt.attempt_id)).toBe(value);
   });
 
   test('prevents a pending preparation from restoring a pruned attempt', async () => {
-    const pending = store.prepareHistorical('/workspace', ended);
+    const [pending] = store.trackHistoricalQueue(
+      '/workspace',
+      [ended],
+      () => {}
+    );
 
-    store.pruneHistorical('/workspace', new Set());
+    store.trackHistoricalQueue('/workspace', [], () => {});
     await pending;
 
     expect(store.get('/workspace', ended.attempt_id)).toBeNull();
@@ -2188,7 +2224,11 @@ describe('worker/session-observation', () => {
       status: 'done'
     };
 
-    const first = store.prepareHistorical('/workspace', attempt);
+    const [first] = store.trackHistoricalQueue(
+      '/workspace',
+      [attempt],
+      () => {}
+    );
     const second = store.prepareHistorical('/workspace', attempt);
     expect(second).toBe(first);
     await first;
@@ -2198,7 +2238,6 @@ describe('worker/session-observation', () => {
       output_tokens: 4
     });
     expect(stopped).toBe(0);
-    expect(store.prepareHistorical('/workspace', attempt)).toBeNull();
     store.releaseHistorical('/workspace');
     expect(store.get('/workspace', 'a-history')).toBeNull();
     store.clear();
@@ -2228,9 +2267,9 @@ describe('worker/session-observation', () => {
       codex_children: [{ thread_id: 'stored-child' }]
     };
 
-    await store.prepareHistorical('/workspace', attempt);
+    const value = await store.prepareHistorical('/workspace', attempt);
 
-    expect(store.get('/workspace', 'a-truncated')).toMatchObject({
+    expect(value).toMatchObject({
       usage: { input_tokens: 12, output_tokens: 3 },
       codex_children: [{ thread_id: 'stored-child' }]
     });
@@ -2288,11 +2327,9 @@ describe('worker/session-observation', () => {
       ]
     };
 
-    await store.prepareHistorical('/workspace', attempt);
+    const value = await store.prepareHistorical('/workspace', attempt);
 
-    const children = /** @type {any[]} */ (
-      store.get('/workspace', 'a-merge')?.codex_children || []
-    );
+    const children = /** @type {any[]} */ (value?.codex_children || []);
     expect(
       children.find(
         (/** @type {any} */ child) => child.thread_id === 'observed-child'
@@ -2477,13 +2514,13 @@ describe('worker/session-observation', () => {
       ])
     );
     store.delete('/workspace', 'a-owner');
-    await store.prepareHistorical('/workspace', attempt);
+    const value = await store.prepareHistorical('/workspace', attempt);
 
-    expect(store.get('/workspace', 'a-owner')?.usage).toMatchObject({
+    expect(value?.usage).toMatchObject({
       input_tokens: 5,
       output_tokens: 1
     });
-    expect(store.get('/workspace', 'a-owner')?.usage_segments).toEqual(
+    expect(value?.usage_segments).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           usage: { input_tokens: 5, output_tokens: 1 }
@@ -2494,10 +2531,9 @@ describe('worker/session-observation', () => {
         })
       ])
     );
-    expect(
-      store.get('/workspace', 'a-owner')?.codex_children[0]
-        .usage_partial_reasons
-    ).toContain('response_conflict');
+    expect(value?.codex_children[0].usage_partial_reasons).toContain(
+      'response_conflict'
+    );
     store.clear();
     removeTempDir(root);
   });
@@ -2512,17 +2548,23 @@ describe('worker/session-observation', () => {
       runner: 'codex',
       session_id: 'missing-session',
       started_at: Date.parse('2026-09-15T00:00:00.000Z'),
+      finished_at: Date.parse('2026-09-15T00:01:00.000Z'),
       status: 'done'
     };
 
-    const pending = store.prepareHistorical('/workspace', attempt);
+    const [pending] = store.trackHistoricalQueue(
+      '/workspace',
+      [attempt],
+      () => {}
+    );
     store.releaseHistorical('/workspace');
     expect(await pending).toBeNull();
     expect(store.get('/workspace', 'a-missing')).toBeNull();
+    expect(store.historicalStats().entries).toBe(0);
 
     const completed = store.prepareHistorical('/workspace', attempt);
     expect(await completed).toBeNull();
-    expect(store.prepareHistorical('/workspace', attempt)).toBeNull();
+    expect(store.historicalStats().entries).toBe(1);
     store.clear();
     removeTempDir(root);
   });
@@ -2547,14 +2589,21 @@ describe('worker/session-observation', () => {
       status: 'done'
     };
 
-    const first_pending = store.prepareHistorical('/workspace-first', first);
-    const second_pending = store.prepareHistorical('/workspace-second', second);
+    const [first_pending] = store.trackHistoricalQueue(
+      '/workspace-first',
+      [first],
+      () => {}
+    );
+    const [second_pending] = store.trackHistoricalQueue(
+      '/workspace-second',
+      [second],
+      () => {}
+    );
     store.releaseHistorical('/workspace-first');
 
     expect(await first_pending).toBeNull();
     expect(await second_pending).toBeNull();
-    expect(store.prepareHistorical('/workspace-second', second)).toBeNull();
-    expect(store.prepareHistorical('/workspace-first', first)).not.toBeNull();
+    expect(store.get('/workspace-first', first.attempt_id)).toBeNull();
     store.clear();
     removeTempDir(root);
   });

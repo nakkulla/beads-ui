@@ -243,7 +243,7 @@ import {
   specAuthoringEvidence,
   specAuthoringRoots
 } from '../worker/spec-authoring.js';
-import { codexSessionsRoot } from '../worker/state-paths.js';
+import { attemptRecordPath, codexSessionsRoot } from '../worker/state-paths.js';
 import { readDeclaredBase } from '../worker/target-base.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
@@ -360,6 +360,48 @@ let monitorRetainsHistoricalUsage = () => false;
  */
 export function setHistoricalUsageRetainer(shouldRetain) {
   monitorRetainsHistoricalUsage = shouldRetain;
+}
+
+/** Release workspaces that are no longer visible to either queue channel. */
+export function releaseUnobservedQueueHistory() {
+  getWorkerRuntime().workerSessionObservations.releaseHistoricalUnless?.(
+    queueHistoryIsObserved
+  );
+}
+
+/** @param {string} workspace */
+function queueHistoryIsObserved(workspace) {
+  return (
+    (SUBSCRIBERS.get(workspace)?.size ?? 0) > 0 ||
+    monitorRetainsHistoricalUsage(workspace)
+  );
+}
+
+/** @param {string} workspace */
+function historyChanged(workspace) {
+  try {
+    if (queueHistoryIsObserved(workspace)) {
+      fanout(workspace, queueStore().snapshot(workspace));
+    } else {
+      refreshBeadDetails(workspace);
+    }
+  } catch (err) {
+    log('historical usage fanout failed for %s: %o', workspace, err);
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} id
+ * @param {string} bead_id
+ */
+function transferredAttemptIsMissing(workspace, id, bead_id) {
+  try {
+    nodeFs.statSync(attemptRecordPath(workspace, bead_id, id));
+    return false;
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT';
+  }
 }
 
 /** @type {(workspace: string) => boolean} */
@@ -2897,16 +2939,13 @@ function attemptLegs(attempt, delegation_sessions) {
  * attempt's last session-log line (UI-53es §1), which the monitor row turns
  * into its heartbeat. Both apply to RUNNING attempts only — a terminated one
  * keeps whatever was persisted onto its record. A pure read of the shared
- * stores. Ended Codex attempts schedule one shared bounded rollout preparation;
- * its completion wakes the queue subscribers so historical cards gain the same
- * projection without making snapshot assembly block on disk.
+ * stores. The queue and detail channels register their own history demand.
  *
  * @param {Record<string, unknown>} queue
  * @param {string} workspace_key
- * @param {{ pruneHistorical?: boolean }} [options]
  * @returns {Record<string, unknown>}
  */
-export function attemptsWithUsage(queue, workspace_key, options = {}) {
+export function attemptsWithUsage(queue, workspace_key) {
   const attempts = /** @type {Record<string, any>} */ (queue.attempts || {});
   const handoff_facts = laneHoldFacts({ attempts });
   /** @type {ReturnType<typeof import('../worker/usage-store.js').createUsageStore>|null} */
@@ -2930,31 +2969,6 @@ export function attemptsWithUsage(queue, workspace_key, options = {}) {
   const out = {};
   for (const [attempt_id, attempt] of Object.entries(attempts)) {
     const running = Boolean(attempt) && attempt.status === 'running';
-    if (!running && attempt?.runner === 'codex') {
-      const pending = observations?.prepareHistorical(workspace_key, attempt);
-      if (pending) {
-        void pending.then(
-          (value) => {
-            if (
-              value &&
-              canonicalJson({
-                usage: attempt.usage ?? null,
-                usage_segments: attempt.usage_segments ?? [],
-                codex_children: attempt.codex_children ?? []
-              }) !==
-                canonicalJson({
-                  usage: value.usage ?? null,
-                  usage_segments: value.usage_segments ?? [],
-                  codex_children: value.codex_children ?? []
-                })
-            ) {
-              fanout(workspace_key, queueStore().snapshot(workspace_key));
-            }
-          },
-          (err) => log('historical usage preparation failed: %o', err)
-        );
-      }
-    }
     const live = running && store ? store.get(workspace_key, attempt_id) : null;
     const last_event_at =
       running && session_log && typeof session_log.lastEventAt === 'function'
@@ -2962,7 +2976,7 @@ export function attemptsWithUsage(queue, workspace_key, options = {}) {
         : null;
     /** @type {any} */
     let projected = stripPrompts(attempt);
-    const prepared = observations?.get(workspace_key, attempt_id);
+    const prepared = observations?.get(workspace_key, attempt_id, attempt);
     if (prepared) {
       projected = {
         ...projected,
@@ -3116,12 +3130,6 @@ export function attemptsWithUsage(queue, workspace_key, options = {}) {
       };
     }
     out[attempt_id] = projected;
-  }
-  if (options.pruneHistorical !== false) {
-    observations?.pruneHistorical(
-      workspace_key,
-      new Set(Object.keys(attempts))
-    );
   }
   return out;
 }
@@ -4277,6 +4285,17 @@ export function decorateQueue(
     public_queue.repo_operations = trimmed.repo_operations;
   } catch (err) {
     log('snapshot retention failed for %s: %o', workspace_key, err);
+  }
+  if (queueHistoryIsObserved(workspace_key)) {
+    getWorkerRuntime().workerSessionObservations.trackHistoricalQueue?.(
+      workspace_key,
+      Object.values({
+        ...public_queue.attempts,
+        .../** @type {Record<string, any>} */ (raw_queue.attempts)
+      }),
+      () => historyChanged(workspace_key),
+      (id, bead_id) => transferredAttemptIsMissing(workspace_key, id, bead_id)
+    );
   }
   public_queue.admission = publicAdmissions(overlaid.admission);
   // The memberships already ride `provider_hold` as each target's
@@ -5566,20 +5585,23 @@ export async function handleGetBeadTimeline(ws, req) {
   const events = readBeadTimeline(key, bead_id).slice().reverse();
   const attempts = transferredAttemptsFor(key, bead_id);
   const observations = getWorkerRuntime().workerSessionObservations;
-  await Promise.all(
-    attempts.map(async (attempt) => {
-      await observations.prepareHistorical(key, attempt);
-    })
+  const prepared = await Promise.all(
+    attempts.map((attempt) => observations.prepareHistorical(key, attempt))
   );
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id,
         events,
-        attempts: attempts.map((attempt) => {
-          const prepared = observations.get(key, attempt.attempt_id);
-          return stripPrompts(prepared ? { ...attempt, ...prepared } : attempt);
-        })
+        attempts: attempts.map((attempt, index) =>
+          stripPrompts({
+            ...attempt,
+            ...(prepared[index] ??
+              (attempt.status === 'running'
+                ? observations.get(key, attempt.attempt_id)
+                : null))
+          })
+        )
       })
     )
   );
@@ -5597,9 +5619,33 @@ const BEAD_DETAIL_PAGE_SIZE = 20;
 export function detachBeadDetails(ws) {
   for (const sub of BEAD_DETAILS) {
     if (sub.ws === ws) {
-      BEAD_DETAILS.delete(sub);
+      releaseBeadDetail(sub);
     }
   }
+}
+
+/** @param {BeadDetailSubscription} sub */
+function releaseBeadDetail(sub) {
+  BEAD_DETAILS.delete(sub);
+  getWorkerRuntime().workerSessionObservations.releaseHistoricalDetail?.(
+    sub.root_dir,
+    sub
+  );
+}
+
+/**
+ * @param {BeadDetailSubscription} sub
+ * @param {any[]} recorded
+ * @param {boolean} [revalidate]
+ */
+function trackBeadDetailHistory(sub, recorded, revalidate = false) {
+  return getWorkerRuntime().workerSessionObservations.trackHistoricalDetail(
+    sub.root_dir,
+    sub,
+    recorded,
+    () => historyChanged(sub.root_dir),
+    revalidate
+  );
 }
 
 /**
@@ -5615,7 +5661,7 @@ function beadDetailRecords(
   const live = sub.live || {};
   const attempts = recorded.map((attempt) => {
     const id = attempt.attempt_id;
-    const prepared = observations.get(sub.root_dir, id);
+    const prepared = observations.get(sub.root_dir, id, attempt);
     const activity = live[id];
     if (attempt.status === 'running' && activity?.status === 'running') {
       const {
@@ -5670,8 +5716,16 @@ function refreshBeadDetails(root_dir, queue, bead_id) {
           )
         );
       }
-      const fingerprint = beadDetailFingerprint(beadDetailRecords(sub));
-      if (fingerprint !== sub.fingerprint) {
+      const recorded = queueStore().readAttemptsForBead(
+        root_dir,
+        sub.bead_id,
+        true
+      );
+      trackBeadDetailHistory(sub, recorded);
+      const fingerprint = beadDetailFingerprint(
+        beadDetailRecords(sub, recorded)
+      );
+      if (sub.fingerprint !== undefined && fingerprint !== sub.fingerprint) {
         sub.fingerprint = fingerprint;
         sub.ws.send(
           JSON.stringify({
@@ -5732,7 +5786,7 @@ export async function handleBeadDetail(ws, req) {
   let sub = [...BEAD_DETAILS].find((row) => row.ws === ws && row.id === p.id);
   if (req.type === 'unsubscribe-bead-detail') {
     if (sub) {
-      BEAD_DETAILS.delete(sub);
+      releaseBeadDetail(sub);
     }
     ws.send(JSON.stringify(makeOk(req, { id: p.id })));
     return;
@@ -5752,7 +5806,7 @@ export async function handleBeadDetail(ws, req) {
       return;
     }
     if (sub) {
-      BEAD_DETAILS.delete(sub);
+      releaseBeadDetail(sub);
     }
     sub = {
       ws,
@@ -5786,16 +5840,11 @@ export async function handleBeadDetail(ws, req) {
   }
 
   try {
-    const observations = getWorkerRuntime().workerSessionObservations;
     const { root_dir, bead_id } = sub;
     const recorded = queueStore().readAttemptsForBead(root_dir, bead_id, true);
     // Observations can reconcile delegated or native child usage for older rows.
     // Include them in the total even when the detailed row lies outside the page.
-    await Promise.all(
-      recorded.map((attempt) =>
-        observations.prepareHistorical(root_dir, attempt)
-      )
-    );
+    await Promise.all(trackBeadDetailHistory(sub, recorded, true));
     if (!BEAD_DETAILS.has(sub)) {
       ws.send(
         JSON.stringify(
@@ -5807,15 +5856,14 @@ export async function handleBeadDetail(ws, req) {
     // Read after preparation so the reply reflects a queue transition that
     // happened while historical observations were being prepared.
     const current = queueStore().readAttemptsForBead(root_dir, bead_id, true);
+    trackBeadDetailHistory(sub, current);
     if (sub.live === undefined) {
       const running = Object.fromEntries(
         current
           .filter((attempt) => attempt.status === 'running')
           .map((attempt) => [attempt.attempt_id, attempt])
       );
-      sub.live = attemptsWithUsage({ attempts: running }, root_dir, {
-        pruneHistorical: false
-      });
+      sub.live = attemptsWithUsage({ attempts: running }, root_dir);
     }
     const records = beadDetailRecords(sub, current);
     sub.fingerprint = beadDetailFingerprint(records);
@@ -5948,6 +5996,7 @@ export function __resetWorkerQueueForTest() {
   getWorkerRuntime().titleCache.clear();
   // ...and for cached REVISE-parking observations (UI-hs11).
   getWorkerRuntime().reviseParked.clear();
+  getWorkerRuntime().workerSessionObservations.clear?.();
 }
 
 /**

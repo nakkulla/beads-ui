@@ -24,6 +24,7 @@ import {
 import { normalizeCodexChildUsage } from './codex-children/rollout.js';
 import { codexRolloutFilePath } from './codex-effort-observer.js';
 import { createDelegationStore } from './delegation-store.js';
+import { createHistoricalObservationStore } from './historical/store.js';
 import { agyUsage, liftUsage as liftAgyUsage } from './runner/agy.js';
 import {
   liftUsage as liftClaudeUsage,
@@ -320,14 +321,17 @@ export function hasSessionObservation(attempt) {
 }
 
 /** Prepared asynchronous observations consumed by synchronous queue projection. */
-/** @param {{ createReader?: typeof createTailReader, readSnapshot?: typeof readSessionSnapshot, sessionsRootFor?: (attempt: any) => string, historicalTtlMs?: number }} [options] */
+/** @param {{ createReader?: typeof createTailReader, readSnapshot?: typeof readSessionSnapshot, sessionsRootFor?: (attempt: any) => string, historicalTtlMs?: number, historical?: import('./historical/store.js').HistoricalOptions }} [options] */
 export function createWorkerSessionObservationStore(options = {}) {
   /** @type {Map<string, Record<string, any>>} */
   const values = new Map();
   /** @type {Map<string, any>} */
   const observers = new Map();
-  /** @type {Map<string, Promise<Record<string, any>|null>>} */
-  const historical_preparations = new Map();
+  const historical = createHistoricalObservationStore({
+    ...options.historical,
+    sessionsRootFor: options.sessionsRootFor,
+    historicalTtlMs: options.historicalTtlMs
+  });
   /** @type {Map<string, Promise<ReturnType<typeof normalizeModelObservations>>>} */
   const pending_model_preparations = new Map();
   /** @type {Map<string, { ready: Promise<ReturnType<typeof normalizeModelObservations>>, settled: boolean }>} */
@@ -335,15 +339,6 @@ export function createWorkerSessionObservationStore(options = {}) {
   /** @type {Array<() => void>} */
   const model_waiters = [];
   let model_reads = 0;
-  /** @type {Set<string>} */
-  const historical_keys = new Set();
-  /** @type {Set<string>} */
-  const historical_completed = new Set();
-  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
-  const historical_expiry = new Map();
-  let clear_generation = 0;
-  /** @type {Map<string, number>} */
-  const workspace_generations = new Map();
   const make_reader = options.createReader || createTailReader;
   const read_snapshot = options.readSnapshot || readSessionSnapshot;
   /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. */
@@ -580,82 +575,21 @@ export function createWorkerSessionObservationStore(options = {}) {
       started_at: attempt.started_at ?? null,
       ended_at: attempt.finished_at ?? null
     });
-    if (observed.root_file === null) {
-      return null;
-    }
-    const response_ledger = createCodexResponseLedger();
-    for (const entry of observed.records) {
-      const at =
-        typeof entry.record.timestamp === 'string'
-          ? Date.parse(entry.record.timestamp)
-          : NaN;
-      if (
-        !Number.isFinite(at) ||
-        (Number.isFinite(attempt.started_at) && at < attempt.started_at) ||
-        (Number.isFinite(attempt.finished_at) && at >= attempt.finished_at)
-      ) {
-        continue;
-      }
-      registerCodexResponseRecord(
-        response_ledger,
-        entry.thread_id,
-        entry.record
-      );
-    }
-    const root_records = observed.records
-      .filter((entry) => entry.thread_id === attempt.session_id)
-      .map((entry) => entry.record);
-    const usage_segments = /** @type {Array<Record<string, any>>} */ (
-      foldCodexAttemptUsage(
-        root_records,
-        Number.isFinite(attempt.started_at) ? attempt.started_at : null,
-        Number.isFinite(attempt.finished_at) ? attempt.finished_at : null,
-        response_ledger,
-        attempt.session_id
-      )
-    );
-    const usage = sumUsage(
-      usage_segments.map((/** @type {any} */ leg) => leg.usage)
-    );
-    const codex_children = accumulateCodexChildren({
-      root_thread_id: attempt.session_id,
-      records: observed.records,
-      attempt_started_at: attempt.started_at ?? null,
-      attempt_ended_at: attempt.finished_at ?? null,
-      parent_terminated: true,
-      responseLedger: response_ledger
-    });
-    const merged_children = mergeHistoricalChildren(
-      Array.isArray(attempt.codex_children) ? attempt.codex_children : [],
-      codex_children
-    );
-    const model_observations = normalizeModelObservations(
-      root_records.map((record) => {
-        const at =
-          typeof record.timestamp === 'string'
-            ? Date.parse(record.timestamp)
-            : NaN;
-        return Number.isFinite(at) &&
-          (!Number.isFinite(attempt.started_at) || at >= attempt.started_at) &&
-          (!Number.isFinite(attempt.finished_at) || at < attempt.finished_at)
-          ? liftModelObservation('codex', record)
-          : null;
-      })
-    );
-    return {
-      ...(model_observations.length > 0 ? { model_observations } : {}),
-      usage:
-        usage_segments.length > 0 || !attempt.usage ? usage : attempt.usage,
-      usage_segments:
-        usage_segments.length > 0 || !Array.isArray(attempt.usage_segments)
-          ? usage_segments
-          : attempt.usage_segments,
-      codex_children:
-        merged_children.length > 0 || !Array.isArray(attempt.codex_children)
-          ? merged_children
-          : attempt.codex_children
-    };
+    return projectBoundedCodexAttempt(attempt, observed);
   }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function releaseLive(workspace, attempt_id) {
+    const key = keyOf(workspace, attempt_id);
+    observers.get(key)?.reader.stop?.();
+    observers.get(key)?.children.stop();
+    observers.delete(key);
+    values.delete(key);
+  }
+
   const api = {
     /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. @param {Record<string, any>} value - Observation. */
     set(workspace, attempt_id, value) {
@@ -677,11 +611,12 @@ export function createWorkerSessionObservationStore(options = {}) {
         return null;
       }
       const key = keyOf(workspace, attempt.attempt_id);
-      if (observation_options.parent_terminated !== true) {
-        clearTimeout(historical_expiry.get(key));
-        historical_expiry.delete(key);
-        historical_keys.delete(key);
-        historical_completed.delete(key);
+      if (
+        attempt.status === 'running' &&
+        observation_options.parent_terminated !== true &&
+        !observers.has(key)
+      ) {
+        historical.invalidate(workspace, attempt.attempt_id);
       }
       if (
         observation_options.parent_terminated === true &&
@@ -946,182 +881,127 @@ export function createWorkerSessionObservationStore(options = {}) {
       return value;
     },
     prepareModels,
-    /**
-     * Read one ended rollout asynchronously and retain only its bounded
-     * projection. Concurrent detail, compare and queue consumers share the
-     * same preparation; the temporary readers are released when it settles.
-     *
-     * @param {string} workspace - Workspace root containing the attempt.
-     * @param {any} attempt - Ended Codex attempt.
-     * @returns {Promise<Record<string, any>|null>|null}
-     */
-    prepareHistorical(workspace, attempt) {
-      if (
-        attempt?.runner !== 'codex' ||
-        attempt.status === 'running' ||
-        typeof attempt.session_id !== 'string'
-      ) {
-        return null;
-      }
-      const key = keyOf(workspace, attempt.attempt_id);
-      if (historical_completed.has(key)) {
-        return null;
-      }
-      const pending = historical_preparations.get(key);
-      if (pending) {
-        return pending;
-      }
-      const resolved_workspace = path.resolve(workspace);
-      const generation = workspace_generations.get(resolved_workspace) || 0;
-      const global_generation = clear_generation;
-      /** @type {Promise<Record<string, any>|null>} */
-      let preparation;
-      preparation = Promise.resolve()
-        .then(() => readBoundedAttempt(attempt))
-        .then((value) => {
-          if (
-            global_generation !== clear_generation ||
-            generation !==
-              (workspace_generations.get(resolved_workspace) || 0) ||
-            historical_preparations.get(key) !== preparation
-          ) {
-            return null;
-          }
-          historical_completed.add(key);
-          if (observers.has(key)) {
-            return value;
-          }
-          if (value) {
-            historical_keys.add(key);
-            values.set(key, { ...(values.get(key) || {}), ...value });
-          }
-          if (Number.isFinite(attempt.finished_at)) {
-            return value;
-          }
-          const timer = setTimeout(
-            () => {
-              if (historical_expiry.get(key) !== timer) {
-                return;
-              }
-              if (!observers.has(key)) {
-                historical_completed.delete(key);
-              }
-              historical_expiry.delete(key);
-            },
-            Number.isFinite(options.historicalTtlMs)
-              ? options.historicalTtlMs
-              : 60_000
-          );
-          timer.unref?.();
-          historical_expiry.set(key, timer);
-          return value;
-        })
-        .finally(() => {
-          if (historical_preparations.get(key) === preparation) {
-            historical_preparations.delete(key);
-          }
-        });
-      historical_preparations.set(key, preparation);
-      return preparation;
-    },
-    /**
-     * Release historical entries that have left this workspace's queue.
-     *
-     * @param {string} workspace - Workspace root.
-     * @param {Set<string>} live_attempt_ids - Attempts still in the queue.
-     */
-    pruneHistorical(workspace, live_attempt_ids) {
-      const prefix = `${path.resolve(workspace)}\0`;
-      const keys = new Set([
-        ...historical_keys,
-        ...historical_completed,
-        ...historical_expiry.keys(),
-        ...historical_preparations.keys(),
-        ...values.keys()
-      ]);
-      for (const key of keys) {
-        if (
-          !key.startsWith(prefix) ||
-          live_attempt_ids.has(key.slice(prefix.length)) ||
-          observers.has(key)
-        ) {
-          continue;
-        }
-        historical_keys.delete(key);
-        historical_completed.delete(key);
-        historical_preparations.delete(key);
-        clearTimeout(historical_expiry.get(key));
-        historical_expiry.delete(key);
-        values.delete(key);
-      }
-    },
-    /** @param {string} workspace - Workspace whose last card subscriber left. */
-    releaseHistorical(workspace) {
-      const resolved_workspace = path.resolve(workspace);
-      workspace_generations.set(
-        resolved_workspace,
-        (workspace_generations.get(resolved_workspace) || 0) + 1
-      );
-      const prefix = `${resolved_workspace}\0`;
-      for (const key of historical_keys) {
-        if (!key.startsWith(prefix)) {
-          continue;
-        }
-        historical_keys.delete(key);
-        historical_completed.delete(key);
-        values.delete(key);
-        clearTimeout(historical_expiry.get(key));
-        historical_expiry.delete(key);
-      }
-      for (const key of historical_completed) {
-        if (key.startsWith(prefix)) {
-          historical_completed.delete(key);
-          clearTimeout(historical_expiry.get(key));
-          historical_expiry.delete(key);
-        }
-      }
-    },
+    prepareHistorical: historical.prepareHistorical,
+    trackHistoricalQueue: historical.trackHistoricalQueue,
+    trackHistoricalDetail: historical.trackHistoricalDetail,
+    releaseHistorical: historical.releaseHistorical,
+    releaseHistoricalDetail: historical.releaseHistoricalDetail,
+    releaseHistoricalUnless: historical.releaseHistoricalUnless,
+    invalidateHistorical: historical.invalidate,
+    historicalStats: historical.historicalStats,
     /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. */
     drain(workspace, attempt_id) {
       const held = observers.get(keyOf(workspace, attempt_id));
       held?.reader.drain?.({ flush: false });
       held?.children.drain();
     },
-    /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. */
-    get(workspace, attempt_id) {
-      return values.get(keyOf(workspace, attempt_id)) ?? null;
+    /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. @param {any} [attempt] */
+    get(workspace, attempt_id, attempt) {
+      const key = keyOf(workspace, attempt_id);
+      if (attempt?.status === 'running' || (!attempt && observers.has(key))) {
+        return values.get(key) ?? null;
+      }
+      if (attempt?.runner === 'codex') {
+        return historical.get(workspace, attempt_id, attempt);
+      }
+      return values.get(key) ?? historical.get(workspace, attempt_id, attempt);
     },
+    releaseLive,
     /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. */
     delete(workspace, attempt_id) {
-      const key = keyOf(workspace, attempt_id);
-      observers.get(key)?.reader.stop?.();
-      observers.get(key)?.children.stop();
-      observers.delete(key);
-      historical_keys.delete(key);
-      historical_completed.delete(key);
-      clearTimeout(historical_expiry.get(key));
-      historical_expiry.delete(key);
-      values.delete(key);
+      releaseLive(workspace, attempt_id);
+      historical.invalidate(workspace, attempt_id);
     },
     clear() {
-      clear_generation += 1;
-      workspace_generations.clear();
       for (const held of observers.values()) {
         held.reader.stop?.();
         held.children.stop();
       }
       observers.clear();
-      historical_preparations.clear();
-      historical_keys.clear();
-      historical_completed.clear();
-      for (const timer of historical_expiry.values()) {
-        clearTimeout(timer);
-      }
-      historical_expiry.clear();
+      historical.clear();
       values.clear();
     }
   };
   return api;
+}
+
+/**
+ * Project the same bounded facts for persisted settlement and past runs.
+ *
+ * @param {any} attempt
+ * @param {ReturnType<typeof readCodexChildRecords>} observed
+ */
+export function projectBoundedCodexAttempt(attempt, observed) {
+  if (observed.root_file === null) {
+    return null;
+  }
+  const response_ledger = createCodexResponseLedger();
+  for (const entry of observed.records) {
+    const at =
+      typeof entry.record.timestamp === 'string'
+        ? Date.parse(entry.record.timestamp)
+        : NaN;
+    if (
+      !Number.isFinite(at) ||
+      (Number.isFinite(attempt.started_at) && at < attempt.started_at) ||
+      (Number.isFinite(attempt.finished_at) && at >= attempt.finished_at)
+    ) {
+      continue;
+    }
+    registerCodexResponseRecord(response_ledger, entry.thread_id, entry.record);
+  }
+  const root_records = observed.records
+    .filter((entry) => entry.thread_id === attempt.session_id)
+    .map((entry) => entry.record);
+  const usage_segments = /** @type {Array<Record<string, any>>} */ (
+    foldCodexAttemptUsage(
+      root_records,
+      Number.isFinite(attempt.started_at) ? attempt.started_at : null,
+      Number.isFinite(attempt.finished_at) ? attempt.finished_at : null,
+      response_ledger,
+      attempt.session_id
+    )
+  );
+  const usage = sumUsage(
+    usage_segments.map((/** @type {any} */ leg) => leg.usage)
+  );
+  const codex_children = accumulateCodexChildren({
+    root_thread_id: attempt.session_id,
+    records: observed.records,
+    attempt_started_at: attempt.started_at ?? null,
+    attempt_ended_at: attempt.finished_at ?? null,
+    parent_terminated: true,
+    responseLedger: response_ledger
+  });
+  const merged_children = mergeHistoricalChildren(
+    Array.isArray(attempt.codex_children) ? attempt.codex_children : [],
+    codex_children
+  );
+  const model_observations = normalizeModelObservations(
+    root_records.map((record) => {
+      const at =
+        typeof record.timestamp === 'string'
+          ? Date.parse(record.timestamp)
+          : NaN;
+      return Number.isFinite(at) &&
+        (!Number.isFinite(attempt.started_at) || at >= attempt.started_at) &&
+        (!Number.isFinite(attempt.finished_at) || at < attempt.finished_at)
+        ? liftModelObservation('codex', record)
+        : null;
+    })
+  );
+  return {
+    ...(model_observations.length > 0 ? { model_observations } : {}),
+    usage: usage_segments.length > 0 || !attempt.usage ? usage : attempt.usage,
+    usage_segments:
+      usage_segments.length > 0 || !Array.isArray(attempt.usage_segments)
+        ? usage_segments
+        : attempt.usage_segments,
+    codex_children:
+      merged_children.length > 0 || !Array.isArray(attempt.codex_children)
+        ? merged_children
+        : attempt.codex_children
+  };
 }
 
 /** @param {Record<string, any>|null|undefined} child */

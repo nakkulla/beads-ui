@@ -82,7 +82,10 @@ import { createNotifier } from './worker/notify.js';
 import { emitQueueChanged } from './worker/queue-events.js';
 import { resolveCatalog } from './worker/runner-catalog.js';
 import { dispatchCatalog } from './worker/runner/index.js';
-import { getWorkerRuntime } from './worker/runtime.js';
+import {
+  closeWorkerSessionObservations,
+  getWorkerRuntime
+} from './worker/runtime.js';
 import { CODEX_EXHAUSTED_WINDOW_PCT } from './worker/scheduler.js';
 import {
   discoverWorkspaces,
@@ -638,6 +641,8 @@ server.listen(config.port, config.host, async () => {
     log('automation schedule start failed: %o', err);
   }
 });
+
+server.on('close', closeWorkerSessionObservations);
 
 server.on('error', (err) => {
   log('server error %o', err);

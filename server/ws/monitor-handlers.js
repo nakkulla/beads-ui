@@ -63,6 +63,7 @@ import {
   decorateQueue,
   fanout,
   onWorkerSnapshotRefresh,
+  releaseUnobservedQueueHistory,
   setHistoricalUsageRetainer,
   setPlacementMonitorObserver,
   workerQueueSubscribedWorkspaces,
@@ -1641,6 +1642,7 @@ export function ensureRunnableScanWired() {
  * the single registry watcher).
  */
 export function notifyMonitorRegistryChanged() {
+  releaseUnobservedQueueHistory();
   refreshExternalPrsForVisible();
   schedulePush();
 }
@@ -1658,6 +1660,7 @@ export function notifyMonitorCatalogChanged() {
  * that just became visible has never been polled.
  */
 export function notifyMonitorVisibilityChanged() {
+  releaseUnobservedQueueHistory();
   refreshExternalPrsForVisible();
   schedulePush();
 }
@@ -1761,6 +1764,7 @@ export function handleUnsubscribeMonitorPipeline(ws, req) {
     }
   }
   stopDriverIfIdle();
+  releaseUnobservedQueueHistory();
   runnableCache().releaseObservationsIfIdle?.();
   ws.send(
     JSON.stringify(makeOk(req, { id: client_id, unsubscribed: removed }))
@@ -1779,6 +1783,7 @@ export function detachMonitorPipeline(ws) {
     }
   }
   stopDriverIfIdle();
+  releaseUnobservedQueueHistory();
   runnableCache().releaseObservationsIfIdle?.();
 }
 
@@ -1789,6 +1794,7 @@ export function detachMonitorPipeline(ws) {
 export function __resetMonitorPipelineForTest() {
   __resetForeignBlockerCachesForTest();
   SUBSCRIBERS.clear();
+  releaseUnobservedQueueHistory();
   if (push_timer !== null) {
     clearTimeout(push_timer);
     push_timer = null;
