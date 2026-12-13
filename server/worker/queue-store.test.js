@@ -19333,6 +19333,93 @@ describe('worker/queue-store stall-reconcile records (2026-10-01)', () => {
     ]);
   });
 
+  const corrected = /** @type {const} */ ({
+    status: 'retry_wait',
+    conflict_resolution: true,
+    cause: 'session_failed:no_result',
+    runner: 'codex',
+    transport: 'hub',
+    hub_phase: 'closed',
+    hub_retry_excluded: true,
+    retry: {
+      cause: 'session_failed:no_result',
+      origin_attempt_id: 'r1',
+      attempts: 0,
+      recorded_attempts: 1,
+      max: 3,
+      next_at: 900
+    }
+  });
+
+  test.each([
+    { hub_retry_excluded: false },
+    { transport: /** @type {const} */ ('headless') },
+    { runner: 'claude' },
+    { exec: /** @type {const} */ ('session') },
+    { cause: 'session_failed:turn_failed' },
+    { exit: 1 },
+    { verify_result: { ok: false } },
+    { retry: { cause: 'base_moved' } },
+    { retry: { recorded_attempts: undefined } },
+    { retry: { recorded_attempts: 0 } },
+    { retry: { recorded_attempts: 0.5 } },
+    { retry: { recorded_attempts: 2 } },
+    { retry: { recorded_attempts: 4 } },
+    { retry: { base_moved_count: 1 } },
+    { retry: { origin_attempt_id: 'other' } },
+    { retry: { attempts: -1 } },
+    { retry: { attempts: 4 } },
+    { retry: { exhausted: true } }
+  ])(
+    'refuses to restore a corrected conflict retry contradicted by %j',
+    (patch) => {
+      const store = createQueueStore();
+      const { retry, ...fields } = patch;
+      seed(store, 'r1', 'B1', {
+        ...corrected,
+        ...fields,
+        retry: { ...corrected.retry, ...retry }
+      });
+
+      store.restoreRetryLineage(WS, { attempt_id: 'r1', at: 77 });
+
+      expect(store.snapshot(WS).lineages).toEqual([]);
+    }
+  );
+
+  test.each([
+    { status: 'superseded', counts: [1, 2], valid: true },
+    { status: 'superseded', counts: [2, 2], valid: false },
+    { status: 'failed', counts: [1, 2], valid: false },
+    { status: 'superseded', counts: [1, 2, 3], valid: true },
+    { status: 'superseded', counts: [1, 1, 2], valid: true },
+    { status: 'superseded', counts: [1, 3, 3], valid: false },
+    { status: 'superseded', counts: [1, 1, 3], valid: false }
+  ])(
+    'checks the $status origin and recorded counts $counts before restoring Hub exclusions',
+    ({ status, counts, valid }) => {
+      const store = createQueueStore();
+      for (const [index, recorded_attempts] of counts.entries()) {
+        seed(store, 'r' + (index + 1), 'B1', {
+          ...corrected,
+          status: index === counts.length - 1 ? 'retry_wait' : status,
+          started_at: 10 * (index + 1),
+          resumed_from: index ? 'r' + index : null,
+          retry: { ...corrected.retry, recorded_attempts }
+        });
+      }
+
+      store.restoreRetryLineage(WS, {
+        attempt_id: 'r' + counts.length,
+        at: 77
+      });
+
+      expect(store.snapshot(WS).lineages).toMatchObject(
+        valid ? [{ origin_attempt_id: 'r1', attempts: 0, next_at: 900 }] : []
+      );
+    }
+  );
+
   test('restores the lineage of the latest retry_wait attempt from its stamp', () => {
     const store = createQueueStore();
     seed(store, 'r1', 'B1', {

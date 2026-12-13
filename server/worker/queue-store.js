@@ -5057,6 +5057,58 @@ export function conflictAttemptOwns(q, record) {
 }
 
 /**
+ * Match correctHubRetryHistory's start order. A restart can lower the next
+ * recorded count, but a single retry can only raise it by one.
+ *
+ * @param {Queue} queue
+ * @param {Attempt} attempt
+ * @param {string} origin
+ */
+function correctedConflictRetry(queue, attempt, origin) {
+  const previous = Object.values(queue.attempts).filter(
+    (item) =>
+      item.attempt_id !== attempt.attempt_id &&
+      item.bead_id === attempt.bead_id &&
+      item.retry?.origin_attempt_id === origin
+  );
+  const history = [...previous, attempt].sort(
+    (a, b) => (a.started_at ?? 0) - (b.started_at ?? 0)
+  );
+  if (history[0].attempt_id !== origin || history.at(-1) !== attempt) {
+    return false;
+  }
+  return history.every((item, index) => {
+    const retry = item.retry;
+    const recorded = retry?.recorded_attempts;
+    const prior = history[index - 1]?.retry?.recorded_attempts ?? 0;
+    return (
+      (item === attempt || item.status === 'superseded') &&
+      item.conflict_resolution &&
+      item.repo === attempt.repo &&
+      item.target_base === attempt.target_base &&
+      item.hub_retry_excluded === true &&
+      item.transport === 'hub' &&
+      item.runner === 'codex' &&
+      item.exec !== 'session' &&
+      item.cause === 'session_failed:no_result' &&
+      item.exit == null &&
+      !item.verify_result &&
+      !item.quickfix_landing &&
+      !item.merge_sha &&
+      !item.receipt_check &&
+      retry?.cause === item.cause &&
+      !retry.exhausted &&
+      (retry.base_moved_count ?? 0) === 0 &&
+      retry.attempts === 0 &&
+      typeof recorded === 'number' &&
+      Number.isInteger(recorded) &&
+      recorded > 0 &&
+      recorded <= Math.min(retry.max, RETRY_MAX, prior + 1)
+    );
+  });
+}
+
+/**
  * A retry click may have changed only the ledger's due time. The origin
  * and the consumed count, never that timestamp, identify the same rung.
  *
@@ -5076,7 +5128,7 @@ export function conflictRetryValid(queue, attempt, allow_missing = false) {
     retry.exhausted ||
     !Number.isInteger(retry.max) ||
     !Number.isInteger(retry.attempts) ||
-    retry.attempts <= 0 ||
+    retry.attempts < 0 ||
     retry.attempts > Math.min(retry.max, RETRY_MAX) ||
     (retry.base_moved_count ?? 0) >= 3
   ) {
@@ -5088,7 +5140,9 @@ export function conflictRetryValid(queue, attempt, allow_missing = false) {
     origin.bead_id !== attempt.bead_id ||
     origin.retry?.origin_attempt_id !== origin.attempt_id ||
     origin.repo !== attempt.repo ||
-    origin.target_base !== attempt.target_base
+    origin.target_base !== attempt.target_base ||
+    (retry.attempts === 0 &&
+      !correctedConflictRetry(queue, attempt, retry.origin_attempt_id))
   ) {
     return false;
   }

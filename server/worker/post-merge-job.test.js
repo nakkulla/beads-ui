@@ -78,6 +78,36 @@ function isAncestor(ancestor, descendant) {
 }
 
 describe('read-only PR 492 recovery check', () => {
+  const name = '2026-12-14-ui-2kl2-pr492-recovery';
+  const script = path.resolve('repo-ops/post-merge.d', name);
+
+  test('supersedes only the failed PR 492 check and keeps its failed operation', async () => {
+    const old = '3dff00943897dbcfabfc78109d11412d16a84daf';
+    const rig = rigFor({
+      head: ADVANCED,
+      trees: {
+        [MERGED]: [{ name, sha: old }],
+        [ADVANCED]: [{ name, sha: BLOB_REVISION }]
+      },
+      sources: { [BLOB_REVISION]: fs.readFileSync(script, 'utf8') }
+    });
+    seedFailedOldKey(rig.store, name, old);
+
+    const result = await runJobs(rig);
+    const replay = await runJobs(rig);
+
+    expect([result, replay]).toEqual([null, null]);
+    expect(rig.world.spawns).toEqual([
+      { blob: BLOB_REVISION, target_sha: ADVANCED }
+    ]);
+    const queue = rig.store.snapshot(root);
+    expect(queue.post_merge_jobs[`${name}@${old}`]).toMatchObject({
+      state: 'superseded',
+      repair: { key: `${name}@${BLOB_REVISION}` }
+    });
+    expect(queue.repo_operations['job-old'].state).toBe('failed');
+  });
+
   test.each([
     ['requeued', 0],
     ['reused', 0],
@@ -183,9 +213,6 @@ describe('read-only PR 492 recovery check', () => {
         : {}
     };
     fs.writeFileSync(file, JSON.stringify(queue));
-    const script = path.resolve(
-      'repo-ops/post-merge.d/2026-12-14-ui-2kl2-pr492-recovery'
-    );
 
     const result = spawnSync(
       process.execPath,
@@ -391,7 +418,7 @@ function movingAfter(rig, phase, next) {
  * Seed one job operation that already failed, with or without a spawn.
  *
  * @param {any} store
- * @param {{ operation_id: string, blob: string, target_sha: string, started: boolean }} input
+ * @param {{ operation_id: string, blob: string, target_sha: string, started: boolean, name?: string }} input
  */
 function seedFailedOperation(store, input) {
   seedQueuedOperation(store, input);
@@ -400,7 +427,7 @@ function seedFailedOperation(store, input) {
 
 /**
  * @param {any} store
- * @param {{ operation_id: string, blob: string, target_sha: string }} input
+ * @param {{ operation_id: string, blob: string, target_sha: string, name?: string }} input
  */
 function seedQueuedOperation(store, input) {
   store.ensureRepoOperation(root, {
@@ -411,7 +438,7 @@ function seedQueuedOperation(store, input) {
     effective_base_sha: input.target_sha,
     target_base: 'main',
     target_sha: input.target_sha,
-    script_path: `repo-ops/post-merge.d/${NAME}`,
+    script_path: `repo-ops/post-merge.d/${input.name ?? NAME}`,
     script_mode: '100755',
     script_blob_sha: input.blob
   });
@@ -450,16 +477,19 @@ function settleSeeded(store, input) {
  * reaches when its job broke at its own merged commit.
  *
  * @param {any} store
+ * @param {string} [name]
+ * @param {string} [blob]
  */
-function seedFailedOldKey(store) {
+function seedFailedOldKey(store, name = NAME, blob = BLOB_OLD) {
   seedFailedOperation(store, {
     operation_id: 'job-old',
-    blob: BLOB_OLD,
+    name,
+    blob,
     target_sha: MERGED,
     started: true
   });
   store.recordPostMergeJobIntent(root, {
-    key: KEY_OLD,
+    key: `${name}@${blob}`,
     operation_id: 'job-old',
     repo_id: root
   });

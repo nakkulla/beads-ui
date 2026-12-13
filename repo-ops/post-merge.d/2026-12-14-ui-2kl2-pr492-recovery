@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+/*
+# repo-ops-replaces: 2026-12-14-ui-2kl2-pr492-recovery@3dff00943897dbcfabfc78109d11412d16a84daf
+*/
 // UI-2kl2 소스가 배포되고 이 작업의 성공이 기록된 뒤 제거한다.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';

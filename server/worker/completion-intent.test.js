@@ -743,8 +743,11 @@ function terminalizeResolutionTimeout(store) {
 }
 
 describe('a conflict that stopped on retry_wait', () => {
-  /** @param {boolean} [manual] */
-  function interrupted(manual = false) {
+  /**
+   * @param {boolean} [manual]
+   * @param {boolean} [corrected]
+   */
+  function interrupted(manual = false, corrected = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-'));
     tmp_dirs.push(dir);
     const file = path.join(dir, 'queue.json');
@@ -755,7 +758,7 @@ describe('a conflict that stopped on retry_wait', () => {
     const scheduled = {
       bead_id: 'UI-root',
       origin_attempt_id: 'res',
-      attempts: 1,
+      attempts: corrected ? 0 : 1,
       cause,
       next_at: 180
     };
@@ -825,7 +828,18 @@ describe('a conflict that stopped on retry_wait', () => {
             cause,
             status: 'retry_wait',
             finished_at: 100,
-            retry: { ...scheduled, max: 3, next_at: 300 }
+            ...(corrected && {
+              transport: 'hub',
+              hub_phase: 'closed',
+              runner: 'codex',
+              hub_retry_excluded: true
+            }),
+            retry: {
+              ...scheduled,
+              ...(corrected && { recorded_attempts: 1 }),
+              max: 3,
+              next_at: 300
+            }
           }
         },
         lineages: [scheduled]
@@ -891,6 +905,63 @@ describe('a conflict that stopped on retry_wait', () => {
               hold: { reason: 'script_failed' },
               op: { op_id: mergeOperation().op_id }
             }
+          ]
+        }
+      }
+    });
+  });
+
+  test('rechecks the successor once after a Hub correction and keeps its new failure across restarts', async () => {
+    const { open } = interrupted(false, true);
+    const observeConflict = vi.fn(async () => successor);
+    const { head_sha, base_sha } = successor;
+    const completionGate = vi.fn(async () =>
+      holdGate({
+        base_sha,
+        subject: { ...intent().subject, head_sha, base_sha }
+      })
+    );
+
+    for (let pass = 0; pass < 3; pass++) {
+      const store = open();
+      const driver = actionDriver(store, {
+        prActions: { observeConflict, completionGate }
+      });
+      const coordinator = createCompletionIntentCoordinator({
+        workspace: DRIVER_WS,
+        store,
+        recoverConflict: driver.recoverConflict,
+        observe: driver.observe,
+        onAction: driver.onAction
+      });
+      await coordinator.reconcile();
+      await driver.commentsIdle();
+    }
+
+    expect(observeConflict).toHaveBeenCalledTimes(1);
+    expect(completionGate).toHaveBeenCalledTimes(1);
+    expect(open().snapshot(DRIVER_WS)).toMatchObject({
+      lineages: [],
+      merge_queue: [],
+      attempts: {
+        res: {
+          status: 'superseded',
+          hub_retry_excluded: true,
+          retry: {
+            origin_attempt_id: 'res',
+            recorded_attempts: 1,
+            attempts: 0,
+            max: 3,
+            next_at: null
+          }
+        }
+      },
+      completion_intents: {
+        'UI-root': {
+          phase: 'holding',
+          hold: { head_sha, base_sha, reason: 'script_failed' },
+          conflict_recoveries: [
+            { origin_attempt_id: 'res', hold: { head_sha: 'a'.repeat(40) } }
           ]
         }
       }
