@@ -46933,6 +46933,30 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     };
   }
 
+  test('discards a released hub session with an untouched replacement shell', async () => {
+    const { env, owner, read, launcher } = releasedHub({
+      exec: 'session',
+      status: 'running'
+    });
+
+    const result = await env.scheduler.finalizeDiscardAttempt(
+      WS,
+      owner.attempt_id
+    );
+
+    expect(result).toEqual({ ok: true });
+    expect(launcher.herdrWindowClosePane.mock.calls).toEqual([
+      [owner.pane_id, read.ticket]
+    ]);
+    expect(launcher.paneAlive.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
+      launcher.herdrWindowClosePane.mock.invocationCallOrder[0]
+    );
+    expect(env.store.snapshot(WS).attempts.prior).toMatchObject({
+      hub_phase: 'closed',
+      status: 'discarded'
+    });
+  });
+
   test('reclaims the released replacement shell and opens one continuation', async () => {
     const { env, owner, read, launcher, group } = releasedHub();
     await env.scheduler.tick(WS);
@@ -47100,6 +47124,90 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       }
     ]
   ];
+
+  test.each(
+    /** @type {[string, (state: ReleasedHub) => void][]} */ ([
+      [
+        'another owner',
+        ({ rows }) => {
+          rows[0].attempt_id = 'other';
+        }
+      ],
+      [
+        'another session',
+        ({ rows }) => {
+          rows[0].session_id = 'other';
+        }
+      ],
+      [
+        'shell input',
+        ({ read }) => {
+          read.input_gen = 1;
+        }
+      ],
+      [
+        'a failed listing',
+        ({ launcher }) => {
+          launcher.listPanesExtended.mockResolvedValue({
+            ok: false,
+            error: 'unavailable'
+          });
+        }
+      ],
+      [
+        'a changed owner during read',
+        ({ launcher, env, read }) => {
+          launcher.herdrWindowRead.mockImplementation(async () => {
+            env.store.updateAttempt(WS, {
+              attempt_id: 'prior',
+              patch: {
+                interactive: {
+                  pane_id: 'other',
+                  mux: 'herdr',
+                  tmux_session: null,
+                  tmux_window: null
+                }
+              }
+            });
+            return { ok: true, result: read };
+          });
+        }
+      ]
+    ])
+  )('blocks hub session discard with %s', async (_case, arrange) => {
+    const state = releasedHub({ exec: 'session', status: 'running' });
+    arrange(state);
+
+    const result = await state.env.scheduler.finalizeDiscardAttempt(
+      WS,
+      'prior'
+    );
+
+    expect(result.ok).toBe(false);
+    expect(state.launcher.herdrWindowClosePane).not.toHaveBeenCalled();
+    expect(state.env.store.snapshot(WS).attempts.prior.status).toBe('running');
+  });
+
+  test('blocks hub session discard until the pane disappears', async () => {
+    const { env, launcher } = releasedHub({
+      exec: 'session',
+      status: 'running'
+    });
+    launcher.herdrWindowClosePane.mockResolvedValue({
+      ok: true,
+      result: { code: 'applied' }
+    });
+
+    const result = await env.scheduler.finalizeDiscardAttempt(WS, 'prior');
+
+    expect(launcher.herdrWindowClosePane).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    expect(env.store.snapshot(WS).attempts.prior).toMatchObject({
+      hub_phase: 'closing',
+      status: 'running',
+      hub_close_hold: { reason: 'close_unconfirmed' }
+    });
+  });
 
   test.each(hub_hold_cases)(
     'preserves the released pane with %s',

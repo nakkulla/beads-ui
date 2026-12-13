@@ -20113,6 +20113,7 @@ export function createScheduler(deps) {
    * @param {Record<string, any>} owner
    * @param {Record<string, any>|null} exit
    * @param {Record<string, any>|null} released
+   * @param {boolean} discard_session
    */
   async function reclaimReleasedHubPane(
     workspace,
@@ -20122,7 +20123,8 @@ export function createScheduler(deps) {
     dir,
     owner,
     exit,
-    released
+    released,
+    discard_session
   ) {
     const { attempt_id } = attempt;
     const pane_id = /** @type {string} */ (owner.pane_id);
@@ -20159,6 +20161,9 @@ export function createScheduler(deps) {
     if (
       !row ||
       row.mux !== 'herdr' ||
+      (discard_session &&
+        row.session_id &&
+        row.session_id !== attempt.session_id) ||
       (row.key && row.key !== attempt.bead_id)
     ) {
       return hold('marker_mismatch');
@@ -20274,7 +20279,13 @@ export function createScheduler(deps) {
     }
     const current = deps.store.snapshot(workspace).attempts[attempt_id];
     if (
-      !automaticImplementationHub(current) ||
+      (discard_session
+        ? !hubWindowPending(current) ||
+          current.exec !== 'session' ||
+          current.bead_id !== attempt.bead_id ||
+          current.interactive?.pane_id !== pane_id ||
+          current.session_id !== attempt.session_id
+        : !automaticImplementationHub(current)) ||
       current.hub_phase === 'closed'
     ) {
       return { ok: false, reason: 'hub_window_closing' };
@@ -20303,11 +20314,16 @@ export function createScheduler(deps) {
   /**
    * @param {string} workspace
    * @param {Attempt} attempt
+   * @param {'stop'|'withdraw'|'discard'} [intent]
    */
-  async function closeOwnedHubWindow(workspace, attempt) {
-    const automatic = automaticImplementationHub(attempt);
-    if (!automatic) {
-      return closeHubWindow(workspace, attempt, false);
+  async function closeOwnedHubWindow(workspace, attempt, intent) {
+    const mode = automaticImplementationHub(attempt)
+      ? 'automatic'
+      : intent === 'discard' && attempt.exec === 'session'
+        ? 'discard'
+        : 'manual';
+    if (mode === 'manual') {
+      return closeHubWindow(workspace, attempt, mode);
     }
     const flight = JSON.stringify([workspace, attempt.attempt_id]);
     if (hub_close_in_flight.has(flight)) {
@@ -20317,7 +20333,7 @@ export function createScheduler(deps) {
     try {
       const current =
         deps.store.snapshot(workspace).attempts[attempt.attempt_id];
-      return await closeHubWindow(workspace, current ?? attempt, true);
+      return await closeHubWindow(workspace, current ?? attempt, mode);
     } finally {
       hub_close_in_flight.delete(flight);
     }
@@ -20328,9 +20344,10 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {Attempt} attempt
-   * @param {boolean} automatic
+   * @param {'automatic'|'manual'|'discard'} mode
    */
-  async function closeHubWindow(workspace, attempt, automatic) {
+  async function closeHubWindow(workspace, attempt, mode) {
+    const automatic = mode === 'automatic';
     const { attempt_id } = attempt;
     if (attempt.hub_phase === 'closed') {
       return { ok: true };
@@ -20352,7 +20369,7 @@ export function createScheduler(deps) {
     if (
       !owner ||
       owner.bead_id !== attempt.bead_id ||
-      (automatic &&
+      (mode !== 'manual' &&
         attempt.interactive?.pane_id &&
         owner.pane_id !== attempt.interactive.pane_id)
     ) {
@@ -20362,7 +20379,11 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
     const request = readHubRecord(dir, 'stop.json', attempt_id);
-    if (automatic && exit?.pane_id && !matchesHubBootstrap(exit, owner)) {
+    if (
+      mode !== 'manual' &&
+      exit?.pane_id &&
+      !matchesHubBootstrap(exit, owner)
+    ) {
       holdUnconfirmed('marker_mismatch');
       return { ok: false, reason: 'hub_owner_unconfirmed' };
     }
@@ -20436,7 +20457,7 @@ export function createScheduler(deps) {
       (typeof exit.pane_group === 'number' &&
         processGroupAlive(exit.pane_group) !== false)
     ) {
-      if (!automatic) {
+      if (mode === 'manual') {
         return { ok: false, reason: 'hub_window_closing' };
       }
       const reclaimed = await reclaimReleasedHubPane(
@@ -20447,7 +20468,8 @@ export function createScheduler(deps) {
         dir,
         owner,
         exit_receipt,
-        released
+        released,
+        mode === 'discard'
       );
       if (!reclaimed.ok) {
         return reclaimed;
@@ -37065,12 +37087,12 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {any} attempt
-   * @param {'stop'|'withdraw'} [intent]
+   * @param {'stop'|'withdraw'|'discard'} intent
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
    */
   async function closeSessionLaneWindow(workspace, attempt, intent) {
     if (attempt.transport === 'hub') {
-      if (intent && attempt.hub_close_intent !== intent) {
+      if (intent !== 'discard' && attempt.hub_close_intent !== intent) {
         if (
           attempt.hub_close_intent ||
           !deps.store.updateAttempt(workspace, {
@@ -37081,7 +37103,7 @@ export function createScheduler(deps) {
           return { ok: false, reason: 'control_conflict' };
         }
       }
-      const closed = await closeOwnedHubWindow(workspace, attempt);
+      const closed = await closeOwnedHubWindow(workspace, attempt, intent);
       return closed.ok
         ? { ok: true }
         : { ok: false, reason: closed.reason ?? 'hub_window_unconfirmed' };
@@ -37562,7 +37584,11 @@ export function createScheduler(deps) {
       hubWindowPending(attempt) ||
       (attempt.exec === 'session' && attempt.status === 'running')
     ) {
-      const closed = await closeSessionLaneWindow(workspace, attempt);
+      const closed = await closeSessionLaneWindow(
+        workspace,
+        attempt,
+        'discard'
+      );
       if (!closed.ok) {
         return { ok: false, reason: closed.reason };
       }
