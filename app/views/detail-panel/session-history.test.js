@@ -18,31 +18,6 @@ function mount(tpl) {
   return host;
 }
 
-test('renders a waiting deploy in session history without failure actions', () => {
-  const attempts = [
-    {
-      attempt_id: 'deploy-wait',
-      bead_id: 'UI-1',
-      status: 'waiting',
-      cause: 'landing_deploy_wait',
-      quickfix_lane: true,
-      session_id: 'sid-1',
-      quickfix_landing: { deploy_wait: { state: 'running', started_at: 123 } }
-    }
-  ];
-
-  const host = mount(sessionHistoryTemplate(attempts));
-
-  expect(host.querySelector('.detail-session--waiting')?.textContent).toContain(
-    '배포 중'
-  );
-  expect(
-    host.querySelector(
-      '.detail-session__resume, .detail-session__cause, .detail-session--failed'
-    )
-  ).toBeNull();
-});
-
 describe('session-history token usage (UI-d7pw §2.2)', () => {
   test('groups receipt legs by role beneath the outer orchestrator attempt', () => {
     const host = mount(

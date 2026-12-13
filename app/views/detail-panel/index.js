@@ -855,6 +855,8 @@ export function createDetailPanel(mount_element, options) {
         attempt_id: a.attempt_id,
         bead_id: a.bead_id,
         status: a.status,
+        quickfix_lane: a.quickfix_lane === true,
+        quickfix_landing: a.quickfix_landing ?? null,
         started_at: typeof a.started_at === 'number' ? a.started_at : null,
         runner: a.runner || null,
         model: a.model || null,

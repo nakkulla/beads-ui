@@ -16,7 +16,7 @@ bead: 'UI-kfu5'
 
 검토한 대안은 둘이다. 알림만 보내는 안은 사람이 없으면 작업이 계속 멈춘다. 창에 답을 대신 입력하는 안은 새 입력 기능과, 사람이 동시에 입력할 때의 충돌 보호가 필요하다. 두 안 모두 기각했다(사용자 선택 2026-12-09).
 
-질문 태그·재개 줄·준비 신호의 문법은 dotfiles `docs/contracts/workflow-state.yaml`이 정의하고 beads-ui는 핀 사본 `generated/contracts/work-recovery-policy.json`으로 읽기만 한다(ADR UI-jlov). 결과 줄 정산과 하위 한도의 귀속 규칙은 ADR UI-83wd를 따른다.
+질문 태그·재개 줄·준비 신호의 문법은 dotfiles `docs/contracts/workflow-state.yaml`이 정의하고 beads-ui는 핀 사본 `generated/contracts/work-recovery-policy.json`으로 읽기만 한다(ADR UI-jlov). 결과 줄 정산과 하위 한도의 귀속 규칙은 [ADR UI-cgtk-2](UI-cgtk-2-auto-hub-result-line-settlement.md)를 따른다.
 
 ## Decision
 
