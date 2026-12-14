@@ -162,6 +162,70 @@ afterEach(() => {
 });
 
 describe('worker-queue snapshot workspace guard', () => {
+  test('loads settings opened before the connected workspace is known', async () => {
+    CLIENT = makeClient({ current: '/repo-a' });
+    bootstrap(setupShell());
+
+    document.getElementById('display-settings-btn')?.click();
+    await settle();
+
+    expect(CLIENT.send).toHaveBeenCalledWith('get-workspace-accounts', {
+      root_dir: '/repo-a',
+      with_revision: true
+    });
+    expect(CLIENT.send).toHaveBeenCalledWith('get-session-defaults', {
+      root_dir: '/repo-a',
+      with_revision: true
+    });
+  });
+
+  test('allows an independent server setting during worker queue recovery', async () => {
+    CLIENT = makeClient({ current: '/repo-a' });
+    const original = CLIENT.send.getMockImplementation();
+    CLIENT.send.mockImplementation(
+      (/** @type {string} */ type, /** @type {any} */ payload) => {
+        if (type === 'relay-defaults-get') {
+          return Promise.resolve({
+            ok: true,
+            snapshot: {
+              revision: 0,
+              allowed: { 'claude.effort': ['low', 'high'] },
+              overrides: {},
+              effective: { 'claude.effort': 'high' }
+            }
+          });
+        }
+        return original(type, payload);
+      }
+    );
+    bootstrap(setupShell());
+    await settle();
+    CLIENT.trigger('worker-queue-snapshot', queueSnapshotFor('/repo-a'));
+    document.getElementById('display-settings-btn')?.click();
+    /** @type {HTMLElement} */ (
+      document.querySelector('#settings-dialog [data-tab="session"]')
+    ).click();
+    await settle();
+
+    CLIENT.trigger('worker-queue-patch', {
+      root_dir: '/repo-a',
+      seq: 3,
+      set: {},
+      unset: []
+    });
+    const select = /** @type {HTMLSelectElement} */ (
+      document.querySelector('[data-key="claude.effort"] select')
+    );
+    select.value = 'low';
+    select.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(CLIENT.send).toHaveBeenCalledWith('relay-defaults-set', {
+      expected_revision: 0,
+      values: { 'claude.effort': 'low' }
+    });
+  });
+
   test('ignores a snapshot addressed to another workspace', async () => {
     CLIENT = makeClient({ current: '/repo-a' });
     bootstrap(setupShell());

@@ -388,13 +388,7 @@ export function bootstrap(root_element) {
       if (isReadRequest(type)) {
         return client.send(type, payload);
       }
-      if (
-        restoring ||
-        (worker_queue_store.retained() &&
-          (worker_queue_unsub || store.getState().view === 'worker')) ||
-        (monitor_pipeline_store.retained() &&
-          (monitor_pipeline_unsub || store.getState().view === 'monitor'))
-      ) {
+      if (restoring) {
         return Promise.reject(new Error('상태 갱신 중에는 변경할 수 없습니다'));
       }
       const owner = owner_generation;
@@ -1371,6 +1365,9 @@ export function bootstrap(root_element) {
 
     // --- Workspace management ---
     function resetWorkspaceDisplay() {
+      if (!workspace_bootstrap_done) {
+        return;
+      }
       owner_generation += 1;
       logs.reset();
       settings_dialog.close();
@@ -1401,11 +1398,7 @@ export function bootstrap(root_element) {
         }
       }
       const current_state = store.getState();
-      ensureWorkerSubscriptions(current_state.view === 'worker');
-      ensureMonitorPipelineChannel(pipelineChannelWanted(current_state));
-      ensureWorkerQueueChannel(
-        current_state.view === 'worker' || Boolean(current_state.selected_id)
-      );
+      syncSubscriptionsToView();
       if (current_state.selected_id) {
         scheduleDetailSubscription(current_state.selected_id);
       }
@@ -1829,9 +1822,13 @@ export function bootstrap(root_element) {
     /**
      * @param {string} type
      * @param {unknown} payload
+     * @param {{ retained: () => unknown }} [source] - The channel the action's card reads.
      */
-    const transport = async (type, payload) => {
+    const transport = async (type, payload, source) => {
       try {
+        if (source?.retained() && !isReadRequest(type)) {
+          throw new Error('상태 갱신 중에는 변경할 수 없습니다');
+        }
         return await tracked_send(/** @type {MessageType} */ (type), payload);
       } catch (err) {
         if (PROPAGATED_ERROR_TYPES.has(type)) {
@@ -1907,7 +1904,11 @@ export function bootstrap(root_element) {
       codexCreditStore: codex_credit_store,
       transport: createSettingsTransport({
         send: tracked_send,
-        connectedRoot: () => store.getState().workspace.current?.path,
+        connectedRoot: () =>
+          workspace_bootstrap_done
+            ? store.getState().workspace.current?.path
+            : undefined,
+        initialWorkspace: workspace_bootstrap_ready,
         queueFor: (root) =>
           root === store.getState().workspace.current?.path
             ? worker_queue_store.get()
@@ -1936,6 +1937,12 @@ export function bootstrap(root_element) {
               id: EXEC_PRESETS_CLIENT_ID
             });
           }
+          if (type === 'auto-pool-set') {
+            return tracked_send('subscribe-auto-pool', {
+              schema: AUTO_POOL_SCHEMA,
+              id: AUTO_POOL_CLIENT_ID
+            });
+          }
           const channel = type.replace(/-set$/, '');
           return tracked_send(
             /** @type {MessageType} */ (`subscribe-${channel}`),
@@ -1947,7 +1954,10 @@ export function bootstrap(root_element) {
       // (UI-nu43 §4.1). 레포 카드 ⚙도 같은 창을 `scope: 'repo'`로 열므로 일괄
       // 적용 뒤 열린 패널을 다시 읽던 경로는 없다 (UI-e1ta §7).
       monitorRows: () => monitor_pipeline_store.getWorkspacesState(),
-      connectedRoot: () => store.getState().workspace.current?.path ?? null,
+      connectedRoot: () =>
+        workspace_bootstrap_done
+          ? (store.getState().workspace.current?.path ?? null)
+          : null,
       // 레포 `⚙`의 `저장소` 탭은 그 저장소의 파이프라인 항목과 저장소 작업 서랍을
       // 읽는다 (UI-f2sy §7). `monitor_view`는 아래에서 만들어지지만 서랍은 창이
       // 열린 뒤의 클릭에서만 열린다.
@@ -2052,7 +2062,8 @@ export function bootstrap(root_element) {
     // Worker `?issue=` deep link opens the same overlay (UI-p7s2 §7.1).
     const worker_view = createWorkerView(worker_root, {
       beadDetailStore: bead_detail_store,
-      transport,
+      transport: (type, payload) =>
+        transport(type, payload, worker_queue_store),
       subscribePlacementRefresh,
       issueStores: sub_issue_stores,
       queueStore: {
@@ -2094,7 +2105,8 @@ export function bootstrap(root_element) {
         settings_dialog.open(undefined, { scope: 'repo', root_dir }),
       closeRepoSettings: () => settings_dialog.close(),
       repoSettingsRoot: () => settings_dialog.repoRoot(),
-      transport,
+      transport: (type, payload) =>
+        transport(type, payload, monitor_pipeline_store),
       subscribePlacementRefresh,
       pipelineStore: {
         ...monitor_pipeline_store,
@@ -2166,7 +2178,20 @@ export function bootstrap(root_element) {
     // Shared detail overlay.
     const detail_panel = createDetailPanel(detail_mount, {
       issueStores: sub_issue_stores,
-      transport,
+      transport: (type, payload) => {
+        const root = /** @type {any} */ (payload)?.root_dir;
+        const queue =
+          root && root !== store.getState().workspace.current?.path
+            ? monitor_pipeline_store
+            : worker_queue_store;
+        return transport(
+          type,
+          payload,
+          type.startsWith('worker-') || type.startsWith('external_wait_')
+            ? queue
+            : undefined
+        );
+      },
       beadDetailStore: bead_detail_store,
       queueStore: worker_queue_store,
       pipelineStore: monitor_pipeline_store,
@@ -2360,6 +2385,9 @@ export function bootstrap(root_element) {
     void loadWorkspaces().finally(() => {
       workspace_bootstrap_done = true;
       resolve_workspace_bootstrap();
+      if (settings_dialog_open) {
+        settings_dialog.refreshTarget();
+      }
     });
 
     // Keyboard shortcut: Ctrl/Cmd+N opens the new-issue dialog.

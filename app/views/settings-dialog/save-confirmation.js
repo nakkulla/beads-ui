@@ -9,11 +9,10 @@ import { canonicalJson } from '../../data/keyed-patch.js';
 /** @param {unknown} error */
 export function lostReply(error) {
   const reason = /** @type {any} */ (error);
-  return (
-    reason?.code === 'bd_readback_failed' ||
-    reason?.code === 'timeout' ||
-    /ws disconnected|time(?:d out|out)/i.test(reason?.message || '')
-  );
+  if (reason?.code) {
+    return reason.code === 'bd_readback_failed' || reason.code === 'timeout';
+  }
+  return /ws disconnected|time(?:d out|out)/i.test(reason?.message || '');
 }
 
 /**
@@ -139,7 +138,7 @@ function matchesQueue(type, request, observed) {
  * One boundary for the settings dialog. The server still accepts legacy
  * unversioned clients. This client only edits a version it actually read.
  *
- * @param {{ send: Send, connectedRoot: () => string|undefined, queueFor: (root: string) => any, refresh: (type: string) => Promise<any> }} options
+ * @param {{ send: Send, connectedRoot: () => string|undefined, initialWorkspace?: Promise<unknown>, queueFor: (root: string) => any, refresh: (type: string) => Promise<any> }} options
  * @returns {(type: string, payload?: unknown) => Promise<any>}
  */
 export function createSettingsTransport(options) {
@@ -171,9 +170,22 @@ export function createSettingsTransport(options) {
   }
   return async (type, payload) => {
     const request = /** @type {Record<string, any>} */ (payload || {});
-    const root_dir = request.root_dir ?? options.connectedRoot();
     if (type === 'get-session-defaults' || type === 'get-workspace-accounts') {
-      return read(type, root_dir);
+      if (
+        !request.root_dir &&
+        !options.connectedRoot() &&
+        options.initialWorkspace
+      ) {
+        await options.initialWorkspace;
+      }
+      return read(type, request.root_dir ?? options.connectedRoot());
+    }
+    const root_dir = request.root_dir ?? options.connectedRoot();
+    if (
+      type === 'worker-repo-operation-deploy-run' &&
+      (!root_dir || !hasRevision(options.queueFor(root_dir)))
+    ) {
+      return { ok: false, reason: missing };
     }
     if (isReadRequest(type) || type === 'worker-repo-operation-deploy-run') {
       return options.send(type, request);
@@ -253,6 +265,7 @@ export function createSettingsTransport(options) {
           return {
             ...reply,
             ok: false,
+            code: 'unconfirmed',
             message: '저장 결과 미확인 · 최신값을 확인하세요'
           };
         }

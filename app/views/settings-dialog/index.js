@@ -1223,6 +1223,7 @@ export function createSettingsDialog(mount_element, options) {
   return {
     open,
     close,
+    refreshTarget: doRender,
     /**
      * The repository a monitor repo strip ⚙ or the picker bound the window
      * to, or `null` (closed, several repositories, or the connected workspace
