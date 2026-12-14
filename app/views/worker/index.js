@@ -146,7 +146,8 @@ import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
 import { createRepoOpsSettings } from './repo-ops-settings.js';
 import {
   confirmDeploymentHold,
-  createRepoOpsDrawer
+  createRepoOpsDrawer,
+  deploymentIdentity
 } from './repo-ops-timeline.js';
 import {
   drawsRunningTile,
@@ -159,6 +160,7 @@ import { startWithSessionReview } from './session-review-start.js';
 import { createSessionToggle } from './session-toggle.js';
 import {
   conversationPayload,
+  resolveRowKey,
   sessionFinishBoundaryMs,
   tileResolveFields
 } from './tile-resolve.js';
@@ -1356,6 +1358,7 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     resolve_pending.add(bead_id);
+    pr_wait_memo = null;
     doRender();
     try {
       const res = /** @type {any} */ (
@@ -1379,6 +1382,7 @@ export function createWorkerView(mount_element, options = {}) {
       await showResolveToast(res);
     } finally {
       resolve_pending.delete(bead_id);
+      pr_wait_memo = null;
       doRender();
     }
   }
@@ -2225,7 +2229,7 @@ export function createWorkerView(mount_element, options = {}) {
           open_failure_detail:
             item.root_dir === failure_root ? open_failure_detail : null,
           card_history,
-          resolve_pending: resolve_pending.has(item.id),
+          resolve_pending: resolve_pending.has(resolveRowKey(item)),
           handoff_pending: handoff_pending.has(item.id)
         })
       );
@@ -3939,7 +3943,10 @@ export function createWorkerView(mount_element, options = {}) {
     if (repoOpResolve) {
       const operation_id = repoOpResolve.dataset.operationId;
       if (operation_id) {
-        void resolveInSession(`repo-op:${operation_id}`, { operation_id });
+        void resolveInSession(
+          `repo-op:${operation_id}`,
+          deploymentIdentity(repoOpResolve) ?? { operation_id }
+        );
       }
       return;
     }

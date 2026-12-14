@@ -405,6 +405,36 @@ export function failedManualDeploy(queue, operation_id) {
 }
 
 /**
+ * @param {any} queue
+ * @param {string} operation_id
+ * @returns {ResolveFailureContext|null}
+ */
+export function deploymentDiagnosisContext(queue, operation_id) {
+  const held = queue.repo_operations?.[operation_id];
+  if (
+    held?.kind !== 'deploy' ||
+    held.execution_hold !== 'deployment_unconfirmed' ||
+    !['running', 'queued', 'retry_pending'].includes(held.state) ||
+    held.superseded_by ||
+    !held.target_sha
+  ) {
+    return null;
+  }
+  return {
+    early_diagnosis: true,
+    failure_class: '배포 결과 미확인',
+    reason: held.hold_reason,
+    stage: 'deploy',
+    detail:
+      '종료 기록과 실제 서비스 반영 상태를 읽기 전용으로 대조한다. 미확정이면 재실행·보류 해제·수정 없이 확인할 사항을 알린다. 반영 상태를 확인하고 코드 결함을 입증하면 기존 자가 수리 절차를 따른다.',
+    log_path: held.log_path,
+    operation_id,
+    target_sha: held.target_sha,
+    deploy_worktree: held.deploy_worktree
+  };
+}
+
+/**
  * The terminal failure a repo-operation row's conversation is about (UI-jbl1
  * §3.3, dotfiles `Worker 세션 대화` Bead-less row): the manual deploy failure
  * class and cause code, with the operation id, target SHA and deploy worktree
@@ -2433,34 +2463,9 @@ export function createFailureConversationLauncher(deps) {
       if (gate) {
         return gate;
       }
-      /** @type {ResolveFailureContext|null} */
-      let failure;
-      if (input.early_diagnosis) {
-        const held = queue.repo_operations?.[input.operation_id];
-        if (
-          held?.kind !== 'deploy' ||
-          held.execution_hold !== 'deployment_unconfirmed' ||
-          !['running', 'queued', 'retry_pending'].includes(held.state) ||
-          held.superseded_by ||
-          !held.target_sha
-        ) {
-          return notLaunched('no_terminal_failure');
-        }
-        failure = {
-          early_diagnosis: true,
-          failure_class: '배포 결과 미확인',
-          reason: held.hold_reason,
-          stage: 'deploy',
-          detail:
-            '종료 기록과 실제 서비스 반영 상태를 읽기 전용으로 대조한다. 미확정이면 재실행·보류 해제·수정 없이 확인할 사항을 알린다. 반영 상태를 확인하고 코드 결함을 입증하면 기존 자가 수리 절차를 따른다.',
-          log_path: held.log_path,
-          operation_id: input.operation_id,
-          target_sha: held.target_sha,
-          deploy_worktree: held.deploy_worktree
-        };
-      } else {
-        failure = repoOperationFailureContext(queue, input.operation_id);
-      }
+      const failure = input.early_diagnosis
+        ? deploymentDiagnosisContext(queue, input.operation_id)
+        : repoOperationFailureContext(queue, input.operation_id);
       if (!failure) {
         return notLaunched('no_terminal_failure');
       }

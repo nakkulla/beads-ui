@@ -4134,6 +4134,15 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : {}),
         run_state: live.run_state,
         ...(deploy_wait ? { deploy_wait } : {}),
+        ...(deployment?.execution_hold === 'deployment_unconfirmed'
+          ? {
+              held_deploy: repo_operations.find(
+                (op) =>
+                  op.operation_id === deployment.id &&
+                  op.attempt_id === deployment.attempt_id
+              )
+            }
+          : {}),
         ...(deployment &&
         !deployment.execution_hold &&
         !['queued', 'retry_pending'].includes(deployment.state)

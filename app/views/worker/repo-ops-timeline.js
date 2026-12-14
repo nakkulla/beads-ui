@@ -25,6 +25,7 @@ import {
   terminationText
 } from './failure-labels.js';
 import {
+  confirmDeployButton,
   formatClock,
   formatElapsed,
   interactiveSessionBadgesTemplate,
@@ -38,6 +39,7 @@ import { cardText, deploymentFailure } from './merge-live-progress.js';
 import { cleanupStepLabel, cleanupStepperTemplate } from './merge-steps.js';
 import { DEPLOYED_CLEANUP_WAIT } from './pr-wait-progress.js';
 import {
+  canCheckDeployment,
   repoOperationResolveFields,
   sessionInquiryResolveFields
 } from './tile-resolve.js';
@@ -466,21 +468,30 @@ function operationWhyTemplate(operation, timeout_ms) {
   </p>`;
 }
 
-/**
- * @param {HTMLElement} button
- * @param {(type: 'worker-repo-operation-confirm-deployment', payload: Record<string, unknown>) => Promise<any>} send
- * @param {(message: string) => boolean} [confirmCheck]
- */
-export async function confirmDeploymentHold(button, send, confirmCheck) {
+/** @param {HTMLElement} button */
+export function deploymentIdentity(button) {
   const {
     repoId: repo_id,
     operationId: operation_id,
     attemptId: attempt_id,
     targetSha: target_sha
   } = button.dataset;
-  if (!repo_id || !operation_id || !attempt_id || !target_sha) {
+  return repo_id && operation_id && attempt_id && target_sha
+    ? { repo_id, operation_id, attempt_id, target_sha }
+    : null;
+}
+
+/**
+ * @param {HTMLElement} button
+ * @param {(type: 'worker-repo-operation-confirm-deployment', payload: Record<string, unknown>) => Promise<any>} send
+ * @param {(message: string) => boolean} [confirmCheck]
+ */
+export async function confirmDeploymentHold(button, send, confirmCheck) {
+  const identity = deploymentIdentity(button);
+  if (!identity) {
     return;
   }
+  const { repo_id, target_sha } = identity;
   const message = `${repo_id}\n${target_sha}\n\n이 커밋의 배포 기록과 실제 서비스 상태를 확인했나요?\n이 실행을 실패로 기록하고 보류를 해제합니다. 이 실행은 재시도하지 않으며, 대기 중인 다음 배포가 시작될 수 있습니다.`;
   const checked = confirmCheck
     ? confirmCheck(message)
@@ -489,10 +500,7 @@ export async function confirmDeploymentHold(button, send, confirmCheck) {
     return;
   }
   const result = await send('worker-repo-operation-confirm-deployment', {
-    repo_id,
-    operation_id,
-    attempt_id,
-    target_sha,
+    ...identity,
     confirmed: true
   });
   if (result?.ok === false) {
@@ -521,28 +529,9 @@ export async function confirmDeploymentHold(button, send, confirmCheck) {
  * @returns {TemplateResult|string}
  */
 function operationActionsTemplate(operation) {
-  if (
-    operation.kind === 'deploy' &&
-    operation.execution_hold === 'deployment_unconfirmed' &&
-    ['queued', 'running', 'retry_pending'].includes(operation.state) &&
-    !operation.superseded_by &&
-    operation.repo_id &&
-    operation.operation_id &&
-    operation.attempt_id &&
-    operation.target_sha
-  ) {
+  if (canCheckDeployment(operation)) {
     return html`<div class="worker-ev__acts">
-      <button
-        type="button"
-        class="op-btn op-btn--warn worker-ev__btn worker-repo-op__confirm-deployment"
-        data-operation-id=${operation.operation_id}
-        data-repo-id=${operation.repo_id}
-        data-attempt-id=${operation.attempt_id}
-        data-target-sha=${operation.target_sha}
-        title="배포 기록과 서비스 상태를 확인한 뒤 실패로 기록하고 보류를 해제합니다"
-      >
-        배포 확인 후 보류 해제
-      </button>
+      ${confirmDeployButton(operation)}
     </div>`;
   }
   if (

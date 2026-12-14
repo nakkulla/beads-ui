@@ -2235,6 +2235,37 @@ export function sessionLaneChipTemplate(item) {
   >`;
 }
 
+/** @param {Record<string,any>} operation */
+export function confirmDeployButton(operation) {
+  return html`<button
+    type="button"
+    class="op-btn op-btn--warn worker-ev__btn worker-repo-op__confirm-deployment"
+    data-operation-id=${operation.operation_id}
+    data-repo-id=${operation.repo_id}
+    data-attempt-id=${operation.attempt_id}
+    data-target-sha=${operation.target_sha}
+    title="배포 기록과 서비스 상태를 확인한 뒤 실패로 기록하고 보류를 해제합니다"
+  >
+    배포 확인 후 보류 해제
+  </button>`;
+}
+
+/** @param {import('./tile-resolve.js').DeployActions} actions */
+export function deployActionsTemplate(actions) {
+  const { operation, focus, disabled } = actions;
+  return html`<button
+      type="button"
+      class="op-btn worker-repo-op__resolve"
+      data-operation-id=${operation.operation_id}
+      data-repo-id=${operation.repo_id}
+      data-attempt-id=${operation.attempt_id}
+      data-target-sha=${operation.target_sha}
+      ?disabled=${disabled}
+    >
+      ${focus ? '진단 세션 열기' : '세션에서 해결'}</button
+    >${focus ? '' : confirmDeployButton(operation)}`;
+}
+
 /**
  * The `[세션에서 이어가기]` button (UI-18a5 §3.2), one part for every card
  * that carries `resolve_action` — the caller decides where it stands
@@ -2418,6 +2449,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {boolean} [merge_action] - Render the [머지] action (`pr_wait` rows
  * only, worker-phase2 §6).
  * @property {boolean} [discard_action] - Render the [폐기] action.
+ * @property {import('./tile-resolve.js').DeployActions} [deploy_actions]
  * @property {boolean} [resolve_action] - Render the [세션에서 이어가기] action
  * (UI-jw27 §4, UI-18a5 §3.2). 슬롯 6 액션 foot에서 그 행의 [워커로 이어가기]
  * 바로 앞에 서고, 재료(확인 필요·실패·외부 작업 완료 행)가 없으면 필드도
@@ -4688,9 +4720,11 @@ export function miniRow(item, options = {}) {
   // 이어가기]`인지(`pair_anchor`)는 `tileResolveFields` 하나가 정하고, 여기는
   // 그 바로 앞에 세션 버튼을 둘 뿐이다 — 확인 필요의 대화 인계, 정리 실패의 주
   // 버튼, 폐기 실패의 재시도, 외부 작업 완료의 fork 재개.
-  const resolve_only = item.resolve_action
-    ? resolveSessionButton(item, 'worker-mini__resolve')
-    : '';
+  const resolve_only = item.deploy_actions
+    ? deployActionsTemplate(item.deploy_actions)
+    : item.resolve_action
+      ? resolveSessionButton(item, 'worker-mini__resolve')
+      : '';
   const anchor = item.pair_anchor ?? null;
   // [워커로 이어가기] (UI-nuwy §3.6) for a 확인 필요 row: the conversation
   // handoff, server-projected.
@@ -4829,6 +4863,7 @@ export function miniRow(item, options = {}) {
     item.cancel_action ||
     item.shelve_action ||
     item.defer_action ||
+    item.deploy_actions ||
     item.resolve_action ||
     item.handoff_action ||
     item.discard_action ||

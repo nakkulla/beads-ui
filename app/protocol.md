@@ -1199,6 +1199,11 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `diagnosing: true`. An inquiry does not authorize a retry or release. A failed
   comparison with a verified live instance may spend the existing retry on
   readback only. The adapter refuses a changed checkpoint.
+- For an unresolved deployment, `worker-resolve-in-session` takes
+  `{ operation_id, repo_id, attempt_id, target_sha, expected_revision }`. A
+  matching hold opens the same diagnostic context as an automatic inquiry. A
+  live inquiry uses `focus_only` and `focus_started` to select the original
+  window. Neither action releases the hold or retries the deployment.
 - `worker-repo-operation-confirm-deployment` requires
   `{ repo_id, operation_id, attempt_id, target_sha, confirmed: true }` for a
   deployment the operator has checked. The server verifies that the held attempt
