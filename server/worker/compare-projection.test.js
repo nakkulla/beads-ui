@@ -408,17 +408,20 @@ describe('role evidence repair sources', () => {
         started_at: 5000,
         resumed_from: 'prior',
         head_oid: SHA,
-        receipt_check: {
-          ok: true,
-          checks: {
-            exec_receipt: {
-              kind: 'delegated',
-              actor: child.model,
-              effort: 'high',
-              sha: SHA
-            }
-          }
-        }
+        receipt_check:
+          kind === 'split'
+            ? {
+                ok: true,
+                checks: {
+                  exec_receipt: {
+                    kind: 'delegated',
+                    actor: child.model,
+                    effort: 'high',
+                    sha: SHA
+                  }
+                }
+              }
+            : null
       });
       const issues = {
         'UI-1': makeIssue({
@@ -438,9 +441,7 @@ describe('role evidence repair sources', () => {
       expect(model.tasks[0].attribution.status).toBe(
         ['split', 'local'].includes(kind) ? 'confirmed' : 'unconfirmed'
       );
-      expect(model.tasks[0].attribution.scope).toBe(
-        kind === 'split' ? 'task' : 'session'
-      );
+      expect(model.tasks[0].attribution.scope).toBe('session');
       expect(model.tasks[0].sessions[0].attribution.status).toBe(
         kind === 'local' ? 'confirmed' : 'unconfirmed'
       );
@@ -475,6 +476,7 @@ test('role evidence repair keeps tied valid pairs out of best marks while counti
                   units: [
                     {
                       unit: 'missing',
+                      malformed: true,
                       kind: 'delegated',
                       actor: model,
                       sha: SHA,
@@ -3965,6 +3967,53 @@ describe('direct implementation evidence', () => {
     });
   });
 
+  test.each(['complete', 'partial', 'unavailable'])(
+    'checks the direct readback against the %s unit plan',
+    async (kind) => {
+      await withDirectCodex(async ({ source, run, issue, root_dir }) => {
+        const value =
+          'one:delegated:gpt-6.3-astra:high@' +
+          'b'.repeat(40) +
+          '; two:main:bead@' +
+          SHA;
+        source.turn(1000, 'one');
+        source.claim(2000);
+        source.tool(
+          3000,
+          `python3 write-exec-receipt.py --bead UI-1 --receipt "${value}" --repo ${root_dir}`,
+          {
+            bead: 'UI-1',
+            head: SHA,
+            exec_receipt: value,
+            session_ref: source.ref
+          }
+        );
+
+        const result = await run({
+          issues: {
+            'UI-1': issue({
+              exec_receipt: value,
+              unit_plan:
+                kind === 'unavailable'
+                  ? null
+                  : 'split | one:first; two:second' +
+                    (kind === 'partial' ? '; three:third' : '')
+            })
+          }
+        });
+
+        expect(result.tasks).toMatchObject([
+          {
+            attribution: {
+              status: kind === 'complete' ? 'mixed' : 'unconfirmed',
+              implementers: kind === 'complete' ? ['astra', 'sol'] : []
+            }
+          }
+        ]);
+      });
+    }
+  );
+
   test('selects the sole completed receipt-matched child when an equally configured review child also ran', async () => {
     await withDirectCodex(async ({ makeSource, run, issue }) => {
       const at = Date.UTC(2026, 11, 1);
@@ -4015,7 +4064,7 @@ describe('direct implementation evidence', () => {
 });
 
 describe('implementation recovery from original Codex turns', () => {
-  /** @param {{ failed?: boolean, foreign?: boolean, repaired?: boolean, unlinked?: boolean, quoted?: boolean, unchanged?: boolean, wrong_turn?: boolean, direct?: boolean, unreachable?: boolean, context_conflict?: boolean, account?: boolean, verify_only?: boolean }} [options] */
+  /** @param {{ failed?: boolean, foreign?: boolean, repaired?: boolean, unlinked?: boolean, quoted?: boolean, unchanged?: boolean, wrong_turn?: boolean, direct?: boolean, unreachable?: boolean, context_conflict?: boolean, account?: boolean, verify_only?: boolean, writer?: string }} [options] */
   async function recover(options = {}) {
     const root_dir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'compare-original-')
@@ -4198,6 +4247,34 @@ describe('implementation recovery from original Codex turns', () => {
         }),
         ...(!options.repaired ? [link(190, 'started')] : []),
         ...(options.direct ? write(400, true) : []),
+        ...(options.writer
+          ? [
+              row(500, 'event_msg', {
+                type: 'item_completed',
+                thread_id: root,
+                item: {
+                  type: 'CommandExecution',
+                  cwd: `file://${cwd}`,
+                  status: 'completed',
+                  exit_code: options.writer === 'failed' ? 1 : 0,
+                  command: [
+                    '/bin/zsh',
+                    '-lc',
+                    'python3 write-exec-receipt.py --bead UI-1 --receipt delegated:gpt-6.3-astra:medium --repo "$PWD"'
+                  ],
+                  aggregated_output: JSON.stringify({
+                    bead: options.writer === 'other' ? 'UI-2' : 'UI-1',
+                    head: options.writer === 'mismatch' ? 'b'.repeat(40) : SHA,
+                    exec_receipt:
+                      (options.writer === 'partial' ? 'one:' : '') +
+                      'delegated:gpt-6.3-astra:medium@' +
+                      SHA,
+                    session_ref_readback: true
+                  })
+                }
+              })
+            ]
+          : []),
         row(1110, 'turn_context', {
           turn_id: 'later',
           model: 'gpt-6.3-astra',
@@ -4272,6 +4349,10 @@ describe('implementation recovery from original Codex turns', () => {
       );
       const first = makeAttempt({
         attempt_id: 'initial',
+        receipt_baseline:
+          options.writer === 'partial'
+            ? { unit_plan: 'split | one:a; two:b' }
+            : null,
         session_id: root,
         runner: 'codex',
         codex_account: 'original-account',
@@ -4309,6 +4390,19 @@ describe('implementation recovery from original Codex turns', () => {
       removeTempDir(root_dir);
     }
   }
+
+  test.each(['success', 'failed', 'other', 'mismatch', 'partial'])(
+    'binds the writer result only in its own Worker interval (%s)',
+    async (writer) => {
+      const task = await recover({ writer, unchanged: true });
+
+      expect(
+        task.sessions.map(
+          (/** @type {any} */ session) => session.attribution.implementation
+        )
+      ).toEqual([writer === 'success' ? 'astra' : null, null]);
+    }
+  );
 
   test('attributes each successful command to the attempt that ran it across a resume', async () => {
     const task = await recover();
@@ -4822,7 +4916,8 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
     });
   });
 
-  const unobserved_cases = [
+  test.each([
+    { reason: 'no observations', codex_children: [] },
     {
       reason: 'two matching children',
       codex_children: [child, { ...child, agent_path: '/root/p2' }]
@@ -4858,7 +4953,103 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
     ...['reviewer', 'advisor_1', 'write-spec', 'plan'].map((role) => ({
       reason: `a ${role} path`,
       codex_children: [{ ...child, agent_path: `/root/${role}` }]
-    })),
+    }))
+  ])(
+    'uses the verified receipt independently of $reason',
+    ({ codex_children }) => {
+      const attempt = makeCodexAttempt({ codex_children });
+
+      const comparison = projectAttempts([attempt]);
+
+      expect(comparison.tasks[0].attribution).toMatchObject({
+        status: 'confirmed',
+        sources: ['receipt'],
+        implementation: 'sol',
+        implementation_versions: ['gpt-6.2-sol'],
+        effort_pair: '미기록 → medium'
+      });
+    }
+  );
+
+  test.each([
+    { ok: false, checks: passed_check.checks },
+    {
+      ok: true,
+      checks: {
+        units: [{ ...receipt, unit: 'one' }],
+        unit_plan: ['one', 'two']
+      }
+    },
+    {
+      ok: true,
+      checks: {
+        units: [
+          { ...receipt, unit: 'one' },
+          { ...receipt, unit: 'one' }
+        ]
+      }
+    },
+    { ok: true, checks: { exec_receipt: { ...receipt, sha: '123' } } }
+  ])('rejects incomplete checks for comparison %j', (receipt_check) => {
+    const attempt = makeCodexAttempt({ receipt_check });
+
+    const comparison = projectAttempts([attempt]);
+
+    expect(comparison.tasks[0].attribution.implementers).toEqual([]);
+    expect(comparison.tasks[0].attribution.status).toBe('unconfirmed');
+  });
+
+  test('keeps a readable failed check on the queue without confirming it for comparison', () => {
+    const receipt_check = { ...passed_check, ok: false };
+
+    const comparison = projectAttempts([makeCodexAttempt({ receipt_check })]);
+
+    expect(implActorOf(receipt_check).label).toBe('gpt-6.2-sol/medium');
+    expect(comparison.tasks[0].attribution.status).toBe('unconfirmed');
+  });
+
+  test.each(['delegated', 'main'])(
+    'uses every checked unit including %s without child logs',
+    (kind) => {
+      const second =
+        kind === 'main'
+          ? { kind, actor: 'bead', sha: SHA }
+          : { ...receipt, actor: 'astra', effort: 'high' };
+      const attempt = makeCodexAttempt({
+        codex_children: [],
+        model_observations: [
+          {
+            provider: 'codex',
+            turn_id: 't',
+            source: 'turn_context',
+            model: 'gpt-6.3-astra'
+          }
+        ],
+        receipt_check: {
+          ok: true,
+          checks: {
+            units: [
+              { ...receipt, unit: 'one' },
+              { ...second, unit: 'two' }
+            ],
+            unit_plan: ['one', 'two']
+          }
+        }
+      });
+
+      const comparison = projectAttempts([attempt]);
+
+      expect(comparison.tasks[0].attribution).toMatchObject({
+        status: 'mixed',
+        implementers: ['sol', 'astra'],
+        implementation_versions:
+          kind === 'main' ? ['gpt-6.2-sol', 'gpt-6.3-astra'] : ['gpt-6.2-sol'],
+        sources: ['receipt']
+      });
+    }
+  );
+
+  const unobserved_cases = [
     {
       reason: 'a rejected check',
       receipt_check: { ...passed_check, ok: false }
@@ -4878,13 +5069,6 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
       }
     },
     {
-      reason: 'per-unit delegated receipts',
-      receipt_check: {
-        ok: true,
-        checks: { units: [{ ...receipt, unit: 'unit-01' }] }
-      }
-    },
-    {
       reason: 'both single and per-unit receipt fields',
       receipt_check: {
         ok: true,
@@ -4893,20 +5077,7 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
           units: [{ ...receipt, unit: 'unit-01' }]
         }
       }
-    },
-    {
-      reason: 'mixed per-unit receipts',
-      receipt_check: {
-        ok: true,
-        checks: {
-          units: [
-            { ...receipt, unit: 'unit-01' },
-            { kind: 'main', actor: 'bead', unit: 'unit-02', sha: SHA }
-          ]
-        }
-      }
-    },
-    { reason: 'no observations', codex_children: [] }
+    }
   ];
   test.each(
     unobserved_cases.map(({ reason, ...overrides }) => ({ reason, overrides }))
@@ -4945,6 +5116,153 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
     }
   );
 
+  test.each(['missing', 'contradiction'])(
+    'keeps a main receipt unresolved with %s direct model evidence',
+    (kind) => {
+      const attempt = makeCodexAttempt({
+        receipt_check: VERIFIED_MAIN,
+        implementation: {
+          executors: [],
+          reason: kind === 'missing' ? 'source_missing' : 'conflict'
+        },
+        model_observations:
+          kind === 'missing'
+            ? []
+            : [
+                {
+                  provider: 'codex',
+                  source: 'turn_context',
+                  model: 'gpt-6.3-astra',
+                  turn_id: 't'
+                }
+              ]
+      });
+
+      const result = projectAttempts([attempt]);
+
+      expect(result.tasks[0]).toMatchObject({
+        attribution: { status: 'unconfirmed', comparable: false },
+        sessions: [{ executed: { implementation_status: 'unconfirmed' } }]
+      });
+    }
+  );
+
+  test('preserves the actor version supplied by a matching implementation turn', () => {
+    const attempt = makeCodexAttempt({
+      receipt_check: {
+        ok: true,
+        checks: { exec_receipt: { ...receipt, actor: 'sol' } }
+      },
+      usage_legs: [
+        {
+          provider: 'codex',
+          role: 'implementation',
+          model: 'gpt-6.2-sol',
+          effort: 'medium'
+        }
+      ]
+    });
+
+    const comparison = projectAttempts([attempt]);
+
+    expect(comparison.tasks[0].attribution).toMatchObject({
+      status: 'confirmed',
+      implementation_versions: ['gpt-6.2-sol'],
+      sources: ['observation', 'receipt']
+    });
+  });
+
+  test('rejects a delegated receipt contradicted by the same implementation version evidence', () => {
+    const attempt = makeCodexAttempt({
+      usage_legs: [
+        {
+          provider: 'codex',
+          role: 'implementation',
+          model: 'gpt-6.1-sol',
+          effort: 'medium'
+        }
+      ]
+    });
+
+    const result = projectAttempts([attempt]);
+
+    expect(result.tasks[0].attribution).toMatchObject({
+      status: 'unconfirmed',
+      reason: 'conflict',
+      implementation: null
+    });
+  });
+
+  test.each(['baseline', 'direct', 'retry'])(
+    'refuses to borrow a receipt from another execution (%s)',
+    (kind) => {
+      const value = 'delegated:gpt-6.2-sol:medium@' + SHA;
+      const attempt = makeCodexAttempt({
+        head_oid: SHA,
+        ...(kind === 'direct'
+          ? { direct_sha: 'b'.repeat(40) }
+          : kind === 'retry'
+            ? { receipt_check: null, retry: { origin_attempt_id: 'other' } }
+            : { receipt_baseline: { exec_receipt: value } })
+      });
+
+      const comparison = projectAttempts([attempt], {
+        issues: { 'UI-1': makeIssue({ exec_receipt: value }) }
+      });
+
+      expect(comparison.tasks[0].attribution.status).toBe('unconfirmed');
+    }
+  );
+
+  test.each([false, true])(
+    'attributes an inherited check only to the paused original (account switch %s)',
+    (switched) => {
+      const original = makeCodexAttempt({
+        status: 'paused',
+        codex_account: 'first',
+        attempt_id: 'prior',
+        session_id: 's',
+        finished_at: 2000,
+        model_observations: [
+          {
+            provider: 'codex',
+            source: 'turn_context',
+            model: 'gpt-6.3-astra',
+            turn_id: 't'
+          }
+        ]
+      });
+      const resumed = makeCodexAttempt({
+        started_at: 3000,
+        codex_account: switched ? 'second' : 'first',
+        ...(switched
+          ? {
+              auto_resume_kind: 'account_switch',
+              account_switched_from: 'first'
+            }
+          : {}),
+        resumed_from: 'prior',
+        session_id: 's',
+        receipt_baseline: {
+          exec_receipt: 'delegated:gpt-6.2-sol:medium@' + SHA
+        }
+      });
+
+      const comparison = projectAttempts([original, resumed]);
+
+      expect(comparison.tasks[0]).toMatchObject({
+        session_count: 1,
+        attribution: {
+          status: 'confirmed',
+          scope: 'task',
+          implementation: 'sol',
+          comparable: true
+        },
+        sessions: [{ attribution: { status: 'unconfirmed', implementers: [] } }]
+      });
+    }
+  );
+
   test('keeps receipt and child evidence within their own sessions', () => {
     const attempts = [
       makeCodexAttempt({ codex_children: [] }),
@@ -4959,9 +5277,9 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
     const comparison = projectAttempts(attempts);
 
     expect(comparison.tasks[0]).toMatchObject({
-      impl_model: '관측 기록 없음',
+      impl_model: 'sol',
       sessions: [
-        { composition: 'astra · high → 관측 기록 없음' },
+        { composition: 'astra · high → sol · medium' },
         { composition: 'astra · high → 관측 기록 없음' }
       ]
     });
@@ -4979,8 +5297,8 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
       }
     },
     {
-      source: 'implementation leg',
-      model: 'terra',
+      source: 'conflicting implementation leg',
+      model: null,
       overrides: {
         usage_legs: [
           {
@@ -4999,10 +5317,14 @@ describe('worker/compare-projection unnamed Codex implementation', () => {
 
       const comparison = projectAttempts([attempt]);
 
-      expect(comparison.tasks[0]).toMatchObject({
-        impl_model: model,
-        sessions: [{ composition: `astra · high → ${model} · medium` }]
-      });
+      expect(comparison.tasks[0].attribution).toMatchObject(
+        model
+          ? {
+              status: 'confirmed',
+              implementation: model
+            }
+          : { status: 'unconfirmed', reason: 'conflict', comparable: false }
+      );
     }
   );
 });

@@ -2415,18 +2415,19 @@ Spec:
     timestamps, usage, `executed`, `composition`, `preset`, own problem
     evidence). `version_composition` shows observed model IDs for the session's
     identified roles and marks missing version evidence. The raw records,
-    provider session IDs and transcript paths stay on the server. With no
-    explicitly identified implementation leg, `executed.leaves` can include a
-    single `done` Codex child from the same attempt. This requires
-    `receipt_check.ok === true` and a single parsed or legacy `delegated`
-    receipt with a 40-digit hexadecimal SHA, a model, and an effort. Per-unit
-    receipts are ineligible. Exactly one child with a recorded path must match
-    the full model ID (allowing the `codex:` prefix) and effort after excluding
-    review, advisor, spec, and plan roles. The displayed model and effort come
-    from that child. A session without an implementation leg shows
-    `관측 기록 없음` when unobserved or when its `impl_actor` is `delegated` or
-    `mixed`, regardless of receipt verification or unit count. Other observed
-    sessions without a leg show `직접 구현`.
+    provider session IDs and transcript paths stay on the server. Implementation
+    attribution uses the attempt's successful receipt check or the matching
+    writer readback within the execution interval. Direct sessions require a
+    claim and a session-linked readback. A receipt already present at dispatch
+    does not establish a new execution. A linked paused attempt contributes once
+    to the task. A delegated receipt supplies the model and effort without a
+    child log. Each entry needs a full 40-digit hexadecimal commit ID. Unit
+    lists must agree with the recorded plan when present. A writer readback for
+    multiple units requires that plan. A main receipt identifies direct work and
+    needs an observed model for attribution. Aliases alone supply no version.
+    Session evidence can identify work without a receipt. Conflicting evidence
+    for the same role leaves attribution unconfirmed. Distinct implementations
+    contribute to mixed attribution.
 - Groups: under `impl_model` the key is `impl_model:<model_pair>`, using model
   families. The optional `version_groups` partitions the family's tasks into
   observed model-ID pairs, direct implementation by observed model ID, `혼합`

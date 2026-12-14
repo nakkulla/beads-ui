@@ -27,11 +27,13 @@ import {
 import { codexRolloutDateDirs } from './codex-effort-observer.js';
 import { evidenceKey, knownEfforts } from './compare-evidence-store.js';
 import {
+  commandDirectory,
   createEditFacts,
   createImplementationFacts,
   implementationIn,
   predecessors
 } from './compare-implementation.js';
+import { parseUnitPlanNames, parseUnitReceipts } from './receipt-check.js';
 import { agyUsage } from './runner/agy.js';
 import {
   liftModelObservation,
@@ -56,8 +58,8 @@ import {
  * @typedef {{ root_dir: string, attempts: RecordData[], issues?: Record<string, RecordData>, pr_observations?: Record<string, RecordData>, merge_observations?: Record<string, RecordData> }} DirectWorkspace
  * @typedef {{ locate?: (entry: SessionRefEntry) => Promise<string|null>, reuse?: boolean }} DirectSources
  * @typedef {{ index: number, at: number|null, turn: string|null, row: RecordData }} Event
- * @typedef {{ index: number, at: number|null, turn: string|null, bead: string, repo: string|null, result: RecordData[], kind: 'claim'|'receipt'|'review'|'landing'|'handoff' }} Evidence
- * @typedef {{ repo: string|null, turn: string|null, updates: string[], receipt_beads: string[], claim: boolean, receipt: boolean, review: boolean, save_pr: boolean, read_pr: boolean, push: boolean, handoff: boolean }} PendingCall
+ * @typedef {{ index: number, at: number|null, turn: string|null, bead: string, repo: string|null, result: RecordData[], kind: 'claim'|'receipt'|'review'|'landing'|'handoff'|'writer' }} Evidence
+ * @typedef {{ repo: string|null, turn: string|null, updates: string[], receipt_beads: string[], claim: boolean, receipt: boolean, writer: boolean, review: boolean, save_pr: boolean, read_pr: boolean, push: boolean, handoff: boolean }} PendingCall
  * @typedef {{ entry: SessionRefEntry, file: string, version: string, events: Event[], evidence: Evidence[], cwd: string|null, identified: boolean, identity: ReturnType<typeof rolloutThreadIdentity>, history: Array<{ ordinal: number, record: RecordData }>, models: Array<{ at: number|null, fact: NonNullable<ReturnType<typeof liftModelObservation>> }>, implementation: ReturnType<typeof createImplementationFacts>['facts']|null }} Transcript
  * @typedef {ReturnType<typeof createCompareSources>} CompareSources
  * @typedef {{ attempt: RecordData, observe: () => Promise<RecordData> }} DirectInterval
@@ -406,6 +408,10 @@ function workflowCall(command, cwd, turn) {
     handoff,
     claim: /(?:--status(?:=|\s+)["']?in_progress\b|--claim\b)/u.test(command),
     receipt: /\bexec_receipt=|--receipt\s/u.test(command),
+    writer:
+      /^\s*python3\s+\S*\bwrite-exec-receipt\.py["']?\s/u.test(command) &&
+      /--receipt\s/u.test(command) &&
+      receipt_beads.length === 1,
     review: /\bimpl_review(?:_stats|_first)?=/u.test(command),
     save_pr: /\bpr_url=/u.test(command)
   };
@@ -421,6 +427,40 @@ function workflowCall(command, cwd, turn) {
  * @param {Evidence[]} evidence
  */
 function collectExecutionEvidence(event, entry, calls, evidence) {
+  // Codex's outer tool can omit the exit status. Only the completed
+  // command itself binds its stdout and exit code to this thread.
+  const payload = event.row.payload;
+  const completed = payload?.item;
+  if (
+    entry.provider === 'codex' &&
+    event.row.type === 'event_msg' &&
+    payload?.type === 'item_completed' &&
+    (!payload.thread_id || payload.thread_id === entry.session_id) &&
+    (!payload.turn_id || payload.turn_id === event.turn) &&
+    completed?.type === 'CommandExecution' &&
+    completed.status === 'completed' &&
+    completed.exit_code === 0 &&
+    Array.isArray(completed.command) &&
+    typeof completed.aggregated_output === 'string'
+  ) {
+    const command = string(completed.command.at(-1));
+    const cwd = commandDirectory(completed.cwd);
+    const call =
+      command?.includes('write-exec-receipt.py') && cwd
+        ? workflowCall(command, cwd, event.turn)
+        : null;
+    if (call?.writer && call.repo === cwd) {
+      evidence.push({
+        index: event.index,
+        at: event.at,
+        turn: event.turn,
+        repo: cwd,
+        bead: call.receipt_beads[0],
+        kind: 'writer',
+        result: jsonOutput(completed.aggregated_output).map(evidenceFields)
+      });
+    }
+  }
   for (const item of toolsOf(event, entry, calls)) {
     if (!string(item.id)) {
       continue;
@@ -493,7 +533,7 @@ function collectExecutionEvidence(event, entry, calls, evidence) {
       if (call.save_pr) {
         for (const row of result) {
           const metadata = row.metadata;
-          const receipt = parseExecReceipt(metadata?.exec_receipt);
+          const receipt = writtenReceipt(metadata?.exec_receipt);
           if (
             row.id === bead &&
             receipt &&
@@ -515,6 +555,9 @@ function collectExecutionEvidence(event, entry, calls, evidence) {
       for (const row of result.filter((data) => data.bead === bead)) {
         if (call.receipt && typeof row.exec_receipt === 'string') {
           evidence.push({ ...base, result: [row], bead, kind: 'receipt' });
+          if (call.writer) {
+            evidence.push({ ...base, result: [row], bead, kind: 'writer' });
+          }
         }
         if (
           typeof row.impl_review === 'string' &&
@@ -560,6 +603,7 @@ function evidenceFields(row) {
     'anchor',
     'verdict',
     'exec_receipt',
+    'unit_plan',
     'session_ref',
     'session_ref_readback',
     'impl_review',
@@ -580,7 +624,13 @@ function evidenceFields(row) {
     ...(row.metadata
       ? {
           metadata: Object.fromEntries(
-            ['session_ref', 'exec_receipt', 'impl_review', 'pr_url']
+            [
+              'session_ref',
+              'exec_receipt',
+              'unit_plan',
+              'impl_review',
+              'pr_url'
+            ]
               .filter((key) => typeof row.metadata[key] === 'string')
               .map((key) => [key, row.metadata[key]])
           )
@@ -1186,6 +1236,8 @@ function codexRootOf(file) {
 
 /** @param {DirectSources} [sources] */
 export function createCompareSources(sources = {}) {
+  /** @type {WeakMap<RecordData,RecordData>} */
+  const written = new WeakMap();
   /** @type {Map<string, string[]>} */
   const directories = new Map();
   /** @type {Map<string, Promise<string[]>>} */
@@ -1400,6 +1452,7 @@ export function createCompareSources(sources = {}) {
     return !failed && discovery.root_file ? discovery : null;
   }
   return {
+    written,
     listDirectory,
     listDirectoryAsync,
     candidateStat,
@@ -1546,6 +1599,18 @@ export function createCompareSources(sources = {}) {
         )
       ) {
         return null;
+      }
+      if (!attempt.receipt_check) {
+        const check = workerReadback(
+          parent,
+          attempt,
+          start,
+          end,
+          workspace.issues?.[attempt.bead_id]?.unit_plan
+        );
+        if (check) {
+          written.set(attempt, check);
+        }
       }
       return attributeImplementation(
         parent,
@@ -1905,10 +1970,90 @@ function referencesSession(value, entry) {
 }
 
 /**
+ * The writer returns the full value and HEAD. A unit list is in commit
+ * order, with its last unit anchoring the interval.
+ *
+ * @param {unknown} value
+ * @param {unknown} [plan]
+ */
+function writtenReceipt(value, plan) {
+  const unit_plan = parseUnitPlanNames(plan);
+  const single = parseExecReceipt(value);
+  if (single) {
+    return { sha: single.sha, checks: { exec_receipt: single, unit_plan } };
+  }
+  const items = typeof value === 'string' ? parseUnitReceipts(value) : null;
+  if (!items) {
+    return null;
+  }
+  /** @type {RecordData[]} */
+  const units = [];
+  for (const { unit, receipt } of items) {
+    const parsed = parseExecReceipt(receipt);
+    if (!parsed) {
+      return null;
+    }
+    units.push({ unit, ...parsed });
+  }
+  // Unlike a preserved successful check, a writer alone cannot attest
+  // that the unit list is complete.
+  return {
+    sha: units[units.length - 1].sha,
+    checks: { units, unit_plan: unit_plan ?? [] }
+  };
+}
+
+/**
+ * @param {Transcript} transcript
+ * @param {RecordData} attempt
+ * @param {number} start
+ * @param {number} end
+ * @param {unknown} plan
+ */
+function workerReadback(transcript, attempt, start, end, plan) {
+  /** @type {Map<string,RecordData>} */
+  const receipts = new Map();
+  for (const event of transcript.evidence) {
+    if (
+      event.kind !== 'writer' ||
+      event.bead !== attempt.bead_id ||
+      event.at === null ||
+      event.at < start ||
+      event.at >= end ||
+      (event.repo ?? transcript.cwd) !== transcript.cwd
+    ) {
+      continue;
+    }
+    for (const row of event.result) {
+      const receipt = writtenReceipt(
+        row.exec_receipt,
+        row.unit_plan ?? attempt.receipt_baseline?.unit_plan ?? plan
+      );
+      if (
+        row.bead === attempt.bead_id &&
+        row.session_ref_readback !== false &&
+        receipt &&
+        receipt.sha === row.head
+      ) {
+        receipts.set(row.exec_receipt, receipt.checks);
+      }
+    }
+  }
+  if (!receipts.size) {
+    return null;
+  }
+  return {
+    ok: true,
+    checks: receipts.size === 1 ? [...receipts.values()][0] : {}
+  };
+}
+
+/**
  * @param {Evidence} evidence
  * @param {SessionRefEntry} entry
+ * @param {unknown} [plan]
  */
-function receiptAt(evidence, entry) {
+function receiptAt(evidence, entry, plan) {
   for (const row of evidence.result) {
     const metadata = row.metadata ?? row;
     if (
@@ -1919,9 +2064,9 @@ function receiptAt(evidence, entry) {
       continue;
     }
     const value = string(metadata.exec_receipt);
-    const parsed = parseExecReceipt(value);
+    const parsed = writtenReceipt(value, metadata.unit_plan ?? plan);
     if (parsed && (row.head === undefined || row.head === parsed.sha)) {
-      return { value, parsed };
+      return { value, ...parsed };
     }
   }
   return null;
@@ -1954,7 +2099,10 @@ export function observedByWorker(workspace, attempt) {
     ) {
       return false;
     }
-    const receipt = worker.receipt_check?.checks?.exec_receipt;
+    const checks = worker.receipt_check?.checks;
+    const receipt =
+      checks?.exec_receipt ??
+      (Array.isArray(checks?.units) ? checks.units.at(-1) : null);
     const sha =
       typeof receipt === 'string'
         ? parseExecReceipt(receipt)?.sha
@@ -2011,11 +2159,11 @@ function transcriptIntervals(transcript, workspace, beads, sources) {
         (!next || event.index < next.index)
     );
     for (const end of candidates.reverse()) {
-      const receipt = receiptAt(end, entry);
+      const receipt = receiptAt(end, entry, issue.unit_plan);
       if (!receipt) {
         continue;
       }
-      const sha = receipt.parsed.sha;
+      const sha = receipt.sha;
       const cached = workspace.pr_observations?.[claim.bead]?.pr;
       const landings = local
         .filter((event) => event.kind === 'landing' && event.index >= end.index)
@@ -2141,7 +2289,7 @@ function transcriptIntervals(transcript, workspace, beads, sources) {
                 evidence: pr?.state === 'OPEN' ? 'pr_open' : null,
                 ...(pr ? { pr_url: pr.url } : {})
               },
-        receipt_check: { ok: true, checks: { exec_receipt: receipt.parsed } }
+        receipt_check: { ok: true, checks: receipt.checks }
       };
       if (!observedByWorker(workspace, attempt)) {
         intervals.push({

@@ -378,7 +378,7 @@ export function summarizeReceiptCheck(result) {
  * @param {string} value
  * @returns {{ unit: string, receipt: string }[]|null}
  */
-function parseUnitReceipts(value) {
+export function parseUnitReceipts(value) {
   const parts = value.split(';');
   /** @type {{ unit: string, receipt: string }[]} */
   const items = [];
@@ -402,7 +402,7 @@ function parseUnitReceipts(value) {
  * @param {unknown} value
  * @returns {string[]|null}
  */
-function parseUnitPlanNames(value) {
+export function parseUnitPlanNames(value) {
   const raw = str(value);
   if (!raw) {
     return null;

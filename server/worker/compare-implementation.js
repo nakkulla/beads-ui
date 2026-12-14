@@ -19,8 +19,9 @@ import { observedModelId } from './runner/model-observation.js';
  *
  * @param {Row} current
  * @param {Row[]} attempts
+ * @param {(current:Row, previous:Row)=>boolean} [ownsReceipt]
  */
-export function predecessors(current, attempts) {
+export function predecessors(current, attempts, ownsReceipt) {
   const seen = new Set([current.attempt_id]);
   /** @type {Row[]} */
   const chain = [];
@@ -75,7 +76,18 @@ export function predecessors(current, attempts) {
       !current.session_id ||
       previous.runner !== current.runner ||
       ['codex_account', 'claude_account', 'agy_slot_key'].some(
-        (key) => (current[key] ?? null) !== (previous[key] ?? null)
+        (key) =>
+          (current[key] ?? null) !== (previous[key] ?? null) &&
+          !(
+            key === current.runner + '_account' &&
+            current.auto_resume_kind === 'account_switch' &&
+            current.account_switched_from &&
+            current.account_switched_from === previous[key] &&
+            current.resumed_from === previous.attempt_id &&
+            current.session_id === previous.session_id &&
+            previous.status === 'paused' &&
+            ownsReceipt?.(current, previous)
+          )
       ) ||
       (fork && fork !== previous.session_id) ||
       (retry &&
@@ -134,7 +146,7 @@ function commandId(command) {
 }
 
 /** @param {unknown} value */
-function commandDirectory(value) {
+export function commandDirectory(value) {
   if (typeof value !== 'string') {
     return null;
   }

@@ -19,6 +19,7 @@ import {
   sumAttemptUsage
 } from '../../app/utils/token-usage.js';
 import {
+  DELEGATED_EFFORT_TOKENS,
   IMPL_REVIEW_FIRST_KEY,
   parseExecReceipt,
   parseImplReviewFirst,
@@ -143,6 +144,7 @@ const INDEPENDENT_REVIEWERS = new Set(
  * parsed only by `parseImplReviewFirst`.
  * @property {string|null} [session_ref]
  * @property {string|null} [exec_receipt]
+ * @property {string|null} [unit_plan]
  * @property {string|null} [pr_url]
  * @property {string|null} [created_at]
  */
@@ -660,7 +662,8 @@ function workspaceRows(workspace, catalog) {
       : null;
     const started_at = num(attempt.started_at);
     const finished_at = num(attempt.finished_at);
-    const impl_actor = implActorOf(attempt.receipt_check);
+    const check = linkedCheck(attempt);
+    const impl_actor = implActorOf(checkedEntries(check).length ? check : null);
     const model = str(attempt.model);
     const effort = str(attempt.effort);
     rows.push({
@@ -1506,71 +1509,198 @@ function executionLabel(part) {
 }
 
 /**
- * Match this attempt's verified single receipt to one completed native child
- * using the full model ID and effort before display normalization.
- *
- * @param {Record<string, any>} attempt
- * @returns {Record<string, any>|null}
+ * @param {unknown} entry
  */
-function delegatedCodexChild(attempt) {
-  const check = attempt.receipt_check;
+function receiptEntry(entry) {
+  const value = typeof entry === 'string' ? parseExecReceipt(entry) : entry;
   if (
-    !isRecord(check) ||
-    check.ok !== true ||
-    !isRecord(check.checks) ||
-    Array.isArray(check.checks.units)
+    !isRecord(value) ||
+    value.malformed ||
+    typeof value.sha !== 'string' ||
+    !/^[a-f0-9]{40}$/iu.test(value.sha) ||
+    !str(value.actor) ||
+    value.actor !== value.actor.trim() ||
+    /[@;\n]/u.test(value.actor) ||
+    (value.ancestry !== undefined &&
+      !['equal', 'ancestor', 'unproven'].includes(value.ancestry))
   ) {
     return null;
   }
-  const entry = check.checks.exec_receipt;
-  const receipt = typeof entry === 'string' ? parseExecReceipt(entry) : entry;
-  if (
-    !isRecord(receipt) ||
-    receipt.kind !== 'delegated' ||
-    typeof receipt.sha !== 'string' ||
-    !/^[a-f0-9]{40}$/i.test(receipt.sha) ||
-    str(receipt.actor) === null ||
-    str(receipt.effort) === null
-  ) {
-    return null;
+  if (value.kind === 'main') {
+    return value.effort == null ? value : null;
   }
-  const model = receipt.actor.replace(/^codex:/, '');
-  if (str(model) === null) {
-    return null;
-  }
-  const matches = (attempt.codex_children || []).filter(
-    (/** @type {Record<string, any>} */ child) => {
-      const agent_path = str(child.agent_path);
-      return (
-        child.status === 'done' &&
-        agent_path !== null &&
-        (!child.parent_thread_id ||
-          child.parent_thread_id === attempt.session_id) &&
-        !/review|(?:^|[-_:/])(?:advisor|spec|plan)(?:[-_:/]|$)/i.test(
-          agent_path
-        ) &&
-        typeof child.model === 'string' &&
-        child.model.replace(/^codex:/, '') === model &&
-        child.effort === receipt.effort
-      );
-    }
-  );
-  return matches.length === 1 ? matches[0] : null;
+  return value.kind === 'delegated' &&
+    DELEGATED_EFFORT_TOKENS.has(value.effort) &&
+    /^(?:(?:codex|claude|agy):)?[a-z\d][a-z\d._/-]*$/iu.test(value.actor)
+    ? value
+    : null;
 }
 
-/** @param {Record<string, any>} attempt */
-function verifiedMain(attempt) {
-  const receipt = attempt.receipt_check?.checks?.exec_receipt;
-  const parsed =
-    typeof receipt === 'string' ? parseExecReceipt(receipt) : receipt;
-  return (
-    attempt.receipt_check?.ok === true &&
-    !Array.isArray(attempt.receipt_check.checks.units) &&
-    parsed?.kind === 'main' &&
-    str(parsed.actor) !== null &&
-    typeof parsed.sha === 'string' &&
-    /^[a-f0-9]{40}$/i.test(parsed.sha)
-  );
+/**
+ * @param {Record<string,any>} receipt
+ * @param {ResolvedCatalog|null} catalog
+ */
+function receiptPart(receipt, catalog) {
+  const actor = receipt.actor.replace(/^(claude|codex|agy):/u, '');
+  const model = executionModel(actor, catalog);
+  const version = versionModel(actor, catalog);
+  return {
+    runtime:
+      receipt.actor.match(/^(claude|codex|agy):/u)?.[1] ??
+      catalog?.model_index[model ?? ''] ??
+      (actor.startsWith('gpt-')
+        ? 'codex'
+        : actor.startsWith('claude-')
+          ? 'claude'
+          : null),
+    model,
+    effort: receipt.effort,
+    cost_usd: null,
+    proof: 'receipt',
+    ...(version ? { versions: [version] } : {})
+  };
+}
+
+/**
+ * A partial plan cannot identify the implementation, even when all its
+ * surviving entries agree.
+ *
+ * @param {Record<string,any>|null|undefined} check
+ * @returns {Record<string,any>[]}
+ */
+function checkedEntries(check) {
+  if (
+    check?.ok !== true ||
+    !isRecord(check.checks) ||
+    check.probe_error ||
+    check.violations?.length
+  ) {
+    return [];
+  }
+  const { exec_receipt, units, unit_plan } = check.checks;
+  if (units === undefined) {
+    const single = receiptEntry(exec_receipt);
+    return single && unit_plan == null && single.unit === undefined
+      ? [single]
+      : [];
+  }
+  if (exec_receipt !== undefined || !Array.isArray(units) || !units.length) {
+    return [];
+  }
+  const names = new Set();
+  for (const entry of units) {
+    if (
+      !receiptEntry(entry) ||
+      !str(entry.unit) ||
+      /[:@;\s]/u.test(entry.unit) ||
+      names.has(entry.unit)
+    ) {
+      return [];
+    }
+    names.add(entry.unit);
+  }
+  if (
+    unit_plan != null &&
+    (!Array.isArray(unit_plan) ||
+      unit_plan.length !== names.size ||
+      new Set(unit_plan).size !== names.size ||
+      unit_plan.some((name) => !names.has(name)))
+  ) {
+    return [];
+  }
+  return units;
+}
+
+/**
+ * A Worker check may repeat a value that already existed at dispatch.
+ * Direct intervals have their own claim and readback anchor.
+ *
+ * @param {Record<string,any>} attempt
+ */
+function linkedCheck(attempt) {
+  const check = attempt.receipt_check;
+  const entries = checkedEntries(check);
+  if (!entries.length) {
+    return check;
+  }
+  if (attempt.direct_sha != null) {
+    return entries.at(-1)?.sha === attempt.direct_sha ? check : null;
+  }
+  const baseline = str(attempt.receipt_baseline?.exec_receipt);
+  if (baseline) {
+    const prior = new Set(
+      baseline
+        .split(';')
+        .map((part) =>
+          part.trim().replace(/@[a-f0-9]{40}$/iu, (sha) => sha.toLowerCase())
+        )
+    );
+    if (
+      entries.every(({ unit, kind, actor, effort, sha }) => {
+        const token =
+          kind === 'main' ? `main:${actor}` : `delegated:${actor}:${effort}`;
+        return prior.has(
+          `${unit ? unit + ':' : ''}${token}@${sha.toLowerCase()}`
+        );
+      })
+    ) {
+      return null;
+    }
+  }
+  return check;
+}
+
+/**
+ * Only evidence already attributed to the implementation role can contradict
+ * a receipt. An arbitrary child with a similar name cannot.
+ *
+ * @param {any[]} leaves
+ * @param {Record<string,any>[]} entries
+ * @param {ResolvedCatalog|null} catalog
+ */
+function reconcileDelegates(leaves, entries, catalog) {
+  const receipts = entries
+    .filter((entry) => entry.kind === 'delegated')
+    .map((entry) => receiptPart(entry, catalog));
+  if (!receipts.length) {
+    return true;
+  }
+  for (const leaf of leaves) {
+    const matches = receipts.filter(
+      (part) =>
+        (!leaf.model || part.model === leaf.model) &&
+        (!leaf.effort || part.effort === leaf.effort) &&
+        (!part.versions ||
+          !leaf.versions?.some(Boolean) ||
+          leaf.versions.includes(part.versions[0]))
+    );
+    if (!matches.length) {
+      leaves.length = 0;
+      return false;
+    }
+    if (matches.length === 1) {
+      const [match] = matches;
+      leaf.model = match.model;
+      leaf.effort = match.effort;
+      leaf.proof = 'receipt';
+      if (!leaf.versions?.some(Boolean) && match.versions) {
+        leaf.versions = match.versions;
+      }
+    }
+  }
+  for (const part of receipts) {
+    if (
+      !leaves.some(
+        (leaf) =>
+          leaf.model === part.model &&
+          leaf.effort === part.effort &&
+          (!part.versions || leaf.versions?.includes(part.versions[0]))
+      )
+    ) {
+      leaves.push(part);
+    }
+  }
+  return true;
 }
 
 /**
@@ -1776,42 +1906,8 @@ export function executedOf(attempt, catalog = null) {
     }
   }
   const has_leg = leaves.length > 0;
-  const receipt_child = delegatedCodexChild(attempt);
-  if (receipt_child && !has_leg) {
-    leaves.push(codexChildPart(receipt_child, attempt, catalog));
-  }
-  const units = attempt.receipt_check?.checks?.units;
-  let incomplete_units = false;
-  if (
-    attempt.receipt_check?.ok === true &&
-    Array.isArray(units) &&
-    units.length > 0
-  ) {
-    const seen = new Set();
-    for (const entry of units) {
-      if (attempt.receipt_check.checks.exec_receipt || !str(entry?.unit)) {
-        incomplete_units = true;
-        continue;
-      }
-      const child = delegatedCodexChild({
-        ...attempt,
-        codex_children: (attempt.codex_children ?? []).filter(
-          (/** @type {any} */ item) =>
-            item.thread_id && item.agent_path?.split('/').at(-1) === entry.unit
-        ),
-        receipt_check: { ok: true, checks: { exec_receipt: entry } }
-      });
-      if (!child || seen.has(child.thread_id)) {
-        incomplete_units = true;
-        continue;
-      }
-      seen.add(child.thread_id);
-      leaves.push({
-        ...codexChildPart(child, attempt, catalog),
-        proof: 'receipt'
-      });
-    }
-  }
+  const check = linkedCheck(attempt);
+  const entries = checkedEntries(check);
   const versions = parentVersions(attempt, catalog);
   const families = observedFamilies(versions, catalog);
   /** @type {Array<{ runtime: string, model: string|null, effort: string|null, versions: Array<string|null>, proof?: string }>} */
@@ -1848,8 +1944,15 @@ export function executedOf(attempt, catalog = null) {
       }
     }
   }
-  const main_receipt = verifiedMain(attempt);
-  if (main_receipt && direct.length === 0) {
+  const main_receipt = entries.some((entry) => entry.kind === 'main');
+  const incomplete_units =
+    (check?.ok === true && !entries.length) ||
+    (main_receipt && implementation?.reason === 'conflict') ||
+    (attempt.direct_sha != null &&
+      attempt.receipt_check?.ok === true &&
+      !check) ||
+    !reconcileDelegates(leaves, entries, catalog);
+  if (main_receipt && direct.length === 0 && !incomplete_units) {
     direct.push({
       runtime: str(attempt.runner) ?? '',
       model: families[0] ?? null,
@@ -1858,15 +1961,17 @@ export function executedOf(attempt, catalog = null) {
     });
   }
   const implementation_status =
-    leaves.length > 0 || direct.length > 0
-      ? 'confirmed'
-      : implementation?.non_implementation
-        ? 'non_implementation'
-        : 'unconfirmed';
+    incomplete_units || direct.some((part) => !part.model)
+      ? 'unconfirmed'
+      : leaves.length > 0 || direct.length > 0
+        ? 'confirmed'
+        : implementation?.non_implementation
+          ? 'non_implementation'
+          : 'unconfirmed';
   const source = [
     ...new Set([
       ...(has_leg ? ['observation'] : []),
-      ...(main_receipt || receipt_child ? ['receipt'] : []),
+      ...(entries.length ? ['receipt'] : []),
       ...[...leaves, ...direct, ...(implementation?.executors ?? [])].flatMap(
         (part) => (part.proof ? [part.proof] : [])
       )
@@ -1897,6 +2002,7 @@ export function executedOf(attempt, catalog = null) {
     ...(direct.length > 0 ? { direct } : {}),
     ...(source.length ? { implementation_source: source } : {}),
     observed:
+      entries.length > 0 ||
       implementation?.executors?.length > 0 ||
       attempt.role_evidence?.responses?.length > 0
         ? true
@@ -2378,7 +2484,19 @@ function foldTask(sessions, issue, catalog, evidence, audit, attempts) {
   const linked = new Set();
   let broken = false;
   for (const row of ordered) {
-    const chain = predecessors(row.attempt, attempts);
+    // Account switches can carry a checked value across the pause. Only
+    // aggregate the original's own evidence, never share transcript turns.
+    const chain = predecessors(
+      row.attempt,
+      attempts,
+      (current, previous) =>
+        checkedEntries(linkedCheck(previous)).length > 0 &&
+        linkedCheck(current) === null &&
+        isDeepStrictEqual(
+          checkedEntries(current.receipt_check),
+          checkedEntries(previous.receipt_check)
+        )
+    );
     if (!chain) {
       broken = true;
       continue;
@@ -2391,27 +2509,6 @@ function foldTask(sessions, issue, catalog, evidence, audit, attempts) {
           linked.add(attempt.attempt_id);
         }
       }
-    }
-    const proof = chain.length
-      ? committedChild(row.attempt, chain, issue, catalog)
-      : null;
-    const child = proof?.child;
-    if (
-      child &&
-      !row.executed.leaves.some(
-        (/** @type {any} */ item) =>
-          item.model === child.model && item.effort === child.effort
-      )
-    ) {
-      const executed = {
-        ...executedOf(proof.origin, catalog),
-        leaves: [child],
-        direct: [],
-        implementation_source: ['command', 'commit', 'receipt'],
-        implementation_status: 'confirmed'
-      };
-      roles.push({ attempt: proof.origin, executed });
-      linked.add(proof.origin.attempt_id);
     }
   }
   const attribution = attributionOf(roles, linked.size > 0, broken);
@@ -2450,84 +2547,45 @@ function foldTask(sessions, issue, catalog, evidence, audit, attempts) {
 }
 
 /**
- * A command executed in a child and a later parent commit are complementary
- * evidence. Neither the receipt nor a model match by itself proves authorship.
+ * When no receipt exists a completed local child command, the observed
+ * change and the parent commit together can still establish the executor.
  *
- * @param {Record<string,any>} final
- * @param {Record<string,any>[]} chain
- * @param {CompareIssueInput|null} issue
+ * @param {Record<string,any>} attempt
  * @param {ResolvedCatalog|null} catalog
  */
-function committedChild(final, chain, issue, catalog) {
-  const checked = final.receipt_check;
-  if (
-    (checked && checked.ok !== true) ||
-    Array.isArray(checked?.checks?.units)
-  ) {
+function committedChild(attempt, catalog) {
+  if (attempt.receipt_check) {
     return null;
   }
-  const members = [final, ...chain];
-  const proof = members.map((item) =>
-    item.implementation?.commands?.length ||
-    item.implementation?.commits?.length
-      ? item.implementation
-      : (item.role_evidence?.implementation ?? item.implementation)
+  const proof = implementationOf(attempt);
+  const commands = proof?.commands ?? [];
+  const changes = proof?.changes ?? [];
+  const commits = proof?.commits ?? [];
+  if (!commands.length || commits.length !== 1) {
+    return null;
+  }
+  const children = (attempt.codex_children ?? []).filter(
+    (/** @type {any} */ child) =>
+      child.status === 'done' &&
+      child.thread_id &&
+      child.parent_thread_id === attempt.session_id &&
+      child.agent_path &&
+      !/review|advisor|consult|(?:^|[-_:/])(?:spec|plan)(?:[-_:/]|$)/iu.test(
+        child.agent_path
+      ) &&
+      observedModelId(child.model) &&
+      str(child.effort)
   );
-  const commands = proof.flatMap((item) => item?.commands ?? []);
-  if (!commands.length) {
-    return null;
-  }
-  const commits = proof.flatMap((item) => item?.commits ?? []);
-  const candidate =
-    checked?.checks?.exec_receipt ??
-    (chain.length ? null : issue?.exec_receipt);
-  const receipt =
-    typeof candidate === 'string' ? parseExecReceipt(candidate) : candidate;
   if (
-    receipt
-      ? receipt.kind !== 'delegated' ||
-        !observedModelId(receipt.actor) ||
-        !str(receipt.effort) ||
-        !/^[a-f0-9]{40}$/u.test(receipt.sha)
-      : candidate || chain.length || checked
+    new Set(children.map((/** @type {any} */ child) => child.thread_id))
+      .size !== 1
   ) {
-    return null;
-  }
-  if (checked && final.head_oid && final.head_oid !== receipt?.sha) {
-    return null;
-  }
-  const children = members.flatMap((attempt) =>
-    (attempt.codex_children ?? []).filter(
-      (/** @type {any} */ child) =>
-        child.status === 'done' &&
-        child.thread_id &&
-        child.parent_thread_id === attempt.session_id &&
-        child.agent_path &&
-        !/review|advisor|consult|(?:^|[-_:/])(?:spec|plan)(?:[-_:/]|$)/iu.test(
-          child.agent_path
-        ) &&
-        observedModelId(child.model) &&
-        str(child.effort) &&
-        (!receipt ||
-          (child.model === receipt.actor.replace(/^codex:/u, '') &&
-            child.effort === receipt.effort))
-    )
-  );
-  const unique = new Map(children.map((child) => [child.thread_id, child]));
-  if (unique.size !== 1) {
     return null;
   }
   const child = children[0];
-  const changes = proof.flatMap((item) => item?.changes ?? []);
-  const matched = commits.filter(
-    (item) => !receipt || item.commit === evidenceKey(receipt.sha)
-  );
-  if (matched.length !== 1) {
-    return null;
-  }
-  const commit = matched[0];
+  const commit = commits[0];
   const verified = commands.find(
-    (command) =>
+    (/** @type {any} */ command) =>
       command.execution === evidenceKey(child.thread_id) &&
       command.model === child.model &&
       command.effort === child.effort &&
@@ -2535,42 +2593,30 @@ function committedChild(final, chain, issue, catalog) {
         (/** @type {string} */ target) =>
           commit.paths.includes(target) &&
           changes.some(
-            (item) =>
+            (/** @type {any} */ item) =>
               item.at > command.at &&
               item.at < commit.at &&
               item.paths.includes(target)
           ) &&
           !commands.some(
-            (other) =>
+            (/** @type {any} */ other) =>
               other.execution !== command.execution &&
               other.targets.includes(target)
           )
       )
   );
-  if (!verified) {
-    return null;
-  }
-  const origin =
-    members[proof.findIndex((item) => item?.commands?.includes(verified))];
   if (
-    child.parent_thread_id !== origin.session_id ||
-    !origin.codex_children?.some(
-      (/** @type {any} */ item) =>
-        item.thread_id === child.thread_id && item.status === 'done'
-    ) ||
-    verified.at < origin.started_at ||
-    verified.at >= origin.finished_at ||
-    commit.at >= final.finished_at
+    !verified ||
+    verified.at < attempt.started_at ||
+    verified.at >= attempt.finished_at ||
+    commit.at >= attempt.finished_at
   ) {
     return null;
   }
   return {
-    origin,
-    child: {
-      ...codexChildPart(child, origin, catalog),
-      versions: [child.model],
-      proof: 'command'
-    }
+    ...codexChildPart(child, attempt, catalog),
+    versions: [child.model],
+    proof: 'command'
   };
 }
 
@@ -2741,21 +2787,23 @@ function attributionOf(sessions, linked = false, broken = false) {
     (direct && delegated) ||
     families.length > 1 ||
     (parents.length > 1 && families.length > 0);
-  const status = mixed
-    ? 'mixed'
-    : families.length && !incomplete
-      ? 'confirmed'
-      : sessions.every(
-            ({ attempt }) =>
-              attempt.process_started === false ||
-              attempt.cause === 'stale_work_unresolved'
-          )
-        ? 'before_implementation'
-        : !observed
-          ? 'no_execution'
-          : versions.every((item) => item.status === 'non_implementation')
-            ? 'verification_only'
-            : 'unconfirmed';
+  const status = incomplete
+    ? 'unconfirmed'
+    : mixed
+      ? 'mixed'
+      : families.length
+        ? 'confirmed'
+        : sessions.every(
+              ({ attempt }) =>
+                attempt.process_started === false ||
+                attempt.cause === 'stale_work_unresolved'
+            )
+          ? 'before_implementation'
+          : !observed
+            ? 'no_execution'
+            : versions.every((item) => item.status === 'non_implementation')
+              ? 'verification_only'
+              : 'unconfirmed';
   const reason =
     status === 'unconfirmed'
       ? incomplete || reasons.includes('conflict')
@@ -3036,21 +3084,15 @@ export function buildCompareModel(input) {
       const local =
         !has_commands || continued
           ? null
-          : committedChild(
-              row.attempt,
-              [],
-              issues[row.bead_id] ?? null,
-              catalog
-            );
+          : committedChild(row.attempt, catalog);
       if (local) {
         if (
           !row.executed.leaves.some(
             (/** @type {any} */ item) =>
-              item.model === local.child.model &&
-              item.effort === local.child.effort
+              item.model === local.model && item.effort === local.effort
           )
         ) {
-          row.executed.leaves.push(local.child);
+          row.executed.leaves.push(local);
         }
         row.executed.implementation_status = 'confirmed';
         row.executed.observed = true;
@@ -3299,6 +3341,9 @@ export function compareIssueIndex(root_dir, seams = {}) {
       impl_review_first: str(metadata[IMPL_REVIEW_FIRST_KEY.key]),
       ...(str(metadata.session_ref)
         ? { session_ref: str(metadata.session_ref) }
+        : {}),
+      ...(str(metadata.unit_plan)
+        ? { unit_plan: str(metadata.unit_plan) }
         : {}),
       ...(str(metadata.exec_receipt)
         ? { exec_receipt: str(metadata.exec_receipt) }
@@ -3956,6 +4001,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
             if (
               !seams.workspaces &&
               !incomplete_roots.has(workspace.root_dir) &&
+              !attempt.receipt_check?.checks?.units &&
               (!attempt.role_evidence ||
                 interval.implementation?.executors?.length >
                   attempt.role_evidence.implementation.executors.length)
@@ -4000,7 +4046,8 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
           // Runtime observations and execution receipts belong to the original attempt.
           if (
             attempt.session_id &&
-            !attempt.role_evidence?.implementation?.executors?.length
+            (!attempt.receipt_check ||
+              !attempt.role_evidence?.implementation?.executors?.length)
           ) {
             try {
               candidate.implementation =
@@ -4039,6 +4086,9 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
               };
             }
             candidate.implementation = implementationOf(candidate);
+            if (sources.written.has(attempt)) {
+              candidate.receipt_check = sources.written.get(attempt);
+            }
           }
           const models =
             (await observations.prepareModels?.(
