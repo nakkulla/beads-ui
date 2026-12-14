@@ -104,14 +104,16 @@ function fixture(options = {}) {
 
 /**
  * @param {ReturnType<typeof fixture>} env
- * @param {{ sha?: string, root?: string, cwd?: string, notify_seconds?: string }} [overrides]
+ * @param {{ sha?: string, root?: string, cwd?: string, notify_seconds?: string, progress?: Record<string,string> }} [overrides]
  */
 function run(env, overrides = {}) {
   return spawnSync(ADAPTER, [], {
     cwd: overrides.cwd || env.repo,
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     encoding: 'utf8',
     env: {
       ...process.env,
+      ...overrides.progress,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
       CALL_LOG: env.log,
@@ -183,6 +185,53 @@ function porcelain(repo) {
 }
 
 describe('repo-ops/script/verify', () => {
+  test('advances once per completed test module even if the suite stalls then fails', () => {
+    const env = fixture({
+      npm_body: `if [ "$1" = test ]; then
+  for arg do
+    case "$arg" in --reporter=/*) reporter=\${arg#--reporter=} ;; esac
+  done
+  node --input-type=module -e '
+    const {default: Reporter} = await import(process.argv[1]);
+    const reporter = new Reporter();
+    for (const id of ["a", "a", "b"]) { reporter.onTestModuleEnd({id}); }
+  ' "$reporter" || exit 3
+  printf 'waiting\\nwaiting\\n'
+  exit 2
+fi`
+    });
+
+    const result = run(env, {
+      progress: {
+        REPO_OPS_VERIFY_PROGRESS_FD: '3',
+        REPO_OPS_VERIFY_IDLE_MS: '600000'
+      }
+    });
+
+    expect(result.output[3]).toBe('1\n2\n3\n4\n5\n6\n7\n');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('npm test failed');
+  });
+
+  test('reports only completed checks before a red build and isolates npm', () => {
+    const env = fixture({
+      npm_body: `if env | grep -Eq '^REPO_OPS_VERIFY_(PROGRESS_FD|IDLE_MS)='; then exit 3; fi
+if (printf '999\\n' >&3) 2>/dev/null; then exit 4; fi
+if [ "$2" = build ]; then exit 2; fi`
+    });
+
+    const result = run(env, {
+      progress: {
+        REPO_OPS_VERIFY_PROGRESS_FD: '3',
+        REPO_OPS_VERIFY_IDLE_MS: '600000'
+      }
+    });
+
+    expect(result.output[3]).toBe('1\n2\n3\n4\n');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('npm run build failed');
+  });
+
   test('reports the five verify stages in order', () => {
     const env = fixture();
 

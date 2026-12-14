@@ -1,8 +1,8 @@
 /**
  * Preset comparison channel (preset-compare §3.5).
  *
- * One request/response pair, `get-compare` → `compare-snapshot`, and no push at
- * all: the answer is dozens of record files wide and nothing a Worker tick
+ * The tab gets one response, `get-compare` → `compare-snapshot`. Only the
+ * deployment audit can opt into progress. Nothing a Worker tick
  * changes needs to redraw a comparison table, so the tab asks on open, on a
  * filter change, and on 새로고침.
  *
@@ -89,8 +89,22 @@ export async function handleGetCompare(ws, req, seams = {}) {
       since: bounds.since,
       until: bounds.until
     };
+    let completed = 0;
+    function onProgress() {
+      ws.send(
+        JSON.stringify({
+          id: req.id,
+          ok: true,
+          type: 'compare-progress',
+          payload: { completed: ++completed }
+        })
+      );
+    }
     model = audit
-      ? await build(filters, { auditHistoricalReview: true })
+      ? await build(filters, {
+          auditHistoricalReview: true,
+          ...(payload.historical_review_progress === true ? { onProgress } : {})
+        })
       : await build(filters);
   } catch (err) {
     log('compare snapshot failed: %o', err);

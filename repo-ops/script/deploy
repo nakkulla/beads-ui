@@ -6,6 +6,15 @@ fail() {
     exit 1
 }
 
+# The coordinator must reconcile an expired deployment before any retry.
+probe_failed() {
+    if [ -n "$progress_idle" ] && [ "$1" -eq 124 ]; then
+        printf 'repo-ops deploy: %s: idle_timeout\n' "$2" >&2
+        exit 124
+    fi
+    fail "$2"
+}
+
 # Step classes follow the repo-onboarding skill's `references/repo-ops-steps.md`.
 # Git hook installation and health-watch registration and readback are blocking.
 # Historical reviewer evidence installation and readback block the registered
@@ -89,6 +98,31 @@ notify_deploy_warnings() {
 # until its timeout. Closing stdin makes that a loud failure instead.
 exec </dev/null
 
+progress_idle=''
+progress_deadline=''
+progress_seq=1
+if [ -n "${REPO_OPS_DEPLOY_PROGRESS_FD+x}${REPO_OPS_DEPLOY_IDLE_MS+x}" ]; then
+    progress_idle="${REPO_OPS_DEPLOY_IDLE_MS:-}"
+    case "$progress_idle" in
+        0*|*[!0-9]*|'') fail "invalid deploy progress channel" ;;
+    esac
+    [ "${REPO_OPS_DEPLOY_PROGRESS_FD:-}" = 3 ] &&
+        [ "$progress_idle" -le 9007199254740991 ] && (: >&3) ||
+        fail "invalid deploy progress channel"
+    unset REPO_OPS_DEPLOY_PROGRESS_FD REPO_OPS_DEPLOY_IDLE_MS REPO_OPS_DEPLOY_LOCKED
+elif [ "${REPO_OPS_DEPLOY_LOCKED:-}" = 1 ]; then
+    progress_idle="${1:-}"
+    progress_deadline="${2:-}"
+fi
+
+progress() {
+    [ -n "$progress_idle" ] || return 0
+    progress_seq=$((progress_seq + 1))
+    progress_deadline="$(python3 -I -c 'import time; print(time.monotonic_ns() // 1000000)' 3>&-)"
+    progress_deadline=$((progress_deadline + progress_idle))
+    printf '%s\n' "$progress_seq" >&3 || fail "cannot report deploy progress"
+}
+
 : "${REPO_OPS_TARGET_SHA:?REPO_OPS_TARGET_SHA is required}"
 : "${REPO_OPS_TARGET_BASE:?REPO_OPS_TARGET_BASE is required}"
 : "${REPO_OPS_REPO_ROOT:?REPO_OPS_REPO_ROOT is required}"
@@ -111,13 +145,14 @@ cwd="$(pwd -P)"
 # `.worktrees/.repo-ops-deploy.lock`; assembling the path from segments keeps the
 # gate shut even though the resolved path is identical.
 if [ "${REPO_OPS_DEPLOY_LOCKED:-}" != "1" ]; then
-    common_dir="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)" ||
+    common_dir="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir 3>&-)" ||
         fail "cannot resolve the main repository directory"
-    lock_file="$(dirname "$common_dir")/.worktrees/.repo-ops-deploy.lock"
-    exec python3 -c '
+    lock_file="${common_dir%/*}/.worktrees/.repo-ops-deploy.lock"
+    exec python3 -I -c '
 import fcntl
 import os
 import sys
+import time
 import uuid
 
 script = sys.argv[1]
@@ -129,8 +164,23 @@ except OSError:
     print("repo-ops deploy: warn: notify: cannot determine the process session", file=sys.stderr)
 
 os.makedirs(os.path.dirname(lock_file), exist_ok=True)
+idle = sys.argv[3]
+# Keep both lock descriptors above 3 even on the legacy path. Ordinary
+# commands close fd 3, but must continue to inherit both locks.
+if not idle:
+    os.open(os.devnull, os.O_RDONLY)
 fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
+deadline = ""
+if idle:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.write(3, b"lock-wait\n")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    deadline = str(time.monotonic_ns() // 1000000 + int(idle))
+    os.write(3, b"1\n")
+else:
+    fcntl.flock(fd, fcntl.LOCK_EX)
 os.set_inheritable(fd, True)
 # The direct runner also flocks the shared file while aligning the worktree.
 # Only the script can hold this second lock and write its restart identity.
@@ -147,17 +197,17 @@ env = dict(os.environ)
 env["REPO_OPS_DEPLOY_LOCKED"] = "1"
 env["REPO_OPS_DEPLOY_OWNER"] = owner
 env["REPO_OPS_DEPLOY_RESTART_RUN_ID"] = restart_run_id
-os.execve(script, [script, *sys.argv[3:]], env)
-' "$0" "$lock_file" "$@"
+os.execve(script, [script, idle, deadline], env)
+' "$0" "$lock_file" "$progress_idle"
 fi
 
 # The restart marker is this deploy's only durable trace for a consumer that
 # never saw the operation. It lives beside the lockfile, under the same owner
 # root; the lock branch above resolved that root before the re-exec, so the
 # locked body resolves it again.
-marker_common_dir="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)" ||
+marker_common_dir="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir 3>&-)" ||
     fail "cannot resolve the main repository directory"
-marker_dir="$(dirname "$marker_common_dir")/.worktrees"
+marker_dir="${marker_common_dir%/*}/.worktrees"
 marker_file="$marker_dir/.repo-ops-deploy.restart.json"
 marker_started=0
 marker_started_at=0
@@ -168,14 +218,14 @@ review_readback_pending=0
 # A reader may open this file at any moment, so every write lands atomically
 # through a same-directory temp file.
 write_marker() {
-    mkdir -p "$marker_dir" || return 1
+    mkdir -p "$marker_dir" 3>&- || return 1
     marker_tmp="$marker_file.tmp.$$"
     printf '%s\n' "$1" >"$marker_tmp" || return 1
-    mv -f "$marker_tmp" "$marker_file" || return 1
+    mv -f "$marker_tmp" "$marker_file" 3>&- || return 1
 }
 
 epoch_millis() {
-    python3 -I -c 'import time; print(time.time_ns() // 1_000_000)'
+    python3 -I -c 'import time; print(time.time_ns() // 1_000_000)' 3>&-
 }
 
 # Record the terminal marker before attempting to report a session failure.
@@ -205,14 +255,14 @@ finish_deploy() {
 }
 
 read_head() {
-    git -C "$repo_root" rev-parse --verify HEAD^{commit}
+    git -C "$repo_root" rev-parse --verify HEAD^{commit} 3>&-
 }
 
 start_head="$(read_head)" || fail "cannot read start HEAD"
 [ "$start_head" = "$REPO_OPS_TARGET_SHA" ] || fail "start HEAD differs from REPO_OPS_TARGET_SHA"
 
 deploy_stage='의존성 설치'
-trap finish_deploy EXIT
+trap 'finish_deploy 3>&-' EXIT
 
 deploy_step() {
     deploy_stage="$2"
@@ -220,7 +270,7 @@ deploy_step() {
 }
 
 research_dir="${HOME:-}/.local/share/beads-ui-research/UI-qjiq"
-research_step="$(dirname "$0")/../../scripts/compare-review-evidence.js"
+research_step="$(dirname "$0" 3>&-)/../../scripts/compare-review-evidence.js"
 shared_service=0
 shared_agent="${HOME:-}/Library/LaunchAgents/com.beads-ui.server.plist"
 # The installed projectmgr definition points the canonical shared launch agent
@@ -237,25 +287,28 @@ try:
     print(int(service["Label"] == "com.beads-ui.server" and os.path.realpath(configured) == sys.argv[2]))
 except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
     sys.exit(1)
-' "$shared_agent" "$repo_root")" || fail "cannot identify the shared service evidence target"
+' "$shared_agent" "$repo_root" 3>&-)" || fail "cannot identify the shared service evidence target"
 fi
 prepare_and_restart() {
 deploy_step 1 '의존성 설치'
-npm ci || fail "npm ci failed"
+npm ci 3>&- || fail "npm ci failed"
+progress
 
 if [ "$shared_service" -eq 1 ]; then
     deploy_stage='과거 리뷰어 증거 설치'
-    node "$research_step" install "$research_dir" ||
+    node "$research_step" install "$research_dir" 3>&- ||
         fail "historical reviewer evidence preparation failed"
+    progress
 fi
 
 deploy_step 2 '번들 생성'
-npm run build || fail "npm run build failed"
+npm run build 3>&- || fail "npm run build failed"
+progress
 
 # Write the shared setting only after bd has installed both required shims.
 # A relative hooksPath would be resolved separately in each worktree.
 deploy_step 3 'Git 훅 설치'
-python3 -I - "$marker_common_dir" "$repo_root" <<'PY'
+python3 -I - "$marker_common_dir" "$repo_root" 3>&- <<'PY'
 import os
 from pathlib import Path
 import stat
@@ -323,6 +376,7 @@ try:
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f"repo-ops deploy: Git hook installation failed: {error}")
 PY
+progress
 
 deploy_step 4 '서비스 재시작'
 marker_started_at="$(epoch_millis)" || fail "cannot read the restart timestamp"
@@ -333,7 +387,8 @@ marker_started=1
 # The restart kills the server this operation was launched from. The one-shot
 # executor is detached precisely so it outlives that and still records the exit
 # code and log marker below.
-bdui-shared restart || fail "bdui-shared restart failed"
+bdui-shared restart 3>&- || fail "bdui-shared restart failed"
+progress
 }
 
 # Health identity is the whole success condition: the live process must report
@@ -343,7 +398,7 @@ health_url="${BDUI_DEPLOY_HEALTH_URL:-}"
 if [ -z "$health_url" ]; then
     health_host="${BDUI_HOST:-}"
     if [ -z "$health_host" ] && command -v ts-ip >/dev/null 2>&1; then
-        health_host="$(ts-ip 2>/dev/null || true)"
+        health_host="$(ts-ip 3>&- 2>/dev/null || true)"
     fi
     [ -n "$health_host" ] || health_host="127.0.0.1"
     health_url="http://${health_host}:3000/healthz"
@@ -356,6 +411,7 @@ HEALTH_POLL_SECONDS="${REPO_OPS_HEALTH_POLL_SECONDS:-1}"
 # and resolves the reported repo path with it rather than adding jq/curl to the
 # contract. It prints nothing but `ok` or a stable reason.
 health_probe() {
+    REPO_OPS_PROBE_DEADLINE="$progress_deadline" \
     REPO_OPS_HEALTH_URL="$health_url" \
     REPO_OPS_EXPECT_SHA="$REPO_OPS_TARGET_SHA" \
     REPO_OPS_EXPECT_ROOT="$repo_root" \
@@ -364,6 +420,14 @@ import fs from "node:fs";
 const url = process.env.REPO_OPS_HEALTH_URL;
 const expect_sha = process.env.REPO_OPS_EXPECT_SHA;
 const expect_root = process.env.REPO_OPS_EXPECT_ROOT;
+const deadline = Number(process.env.REPO_OPS_PROBE_DEADLINE);
+function remaining() {
+  const ms = deadline - Number(process.hrtime.bigint() / 1000000n);
+  if (deadline && ms <= 0) {
+    report("idle_timeout");
+  }
+  return deadline ? ms : 2000;
+}
 // The caller pins the identity of the first target-SHA runtime it sees, so
 // every verdict from that point on carries the id. The reason word itself must
 // stay byte-identical because the shell surfaces it verbatim. An `ok` verdict
@@ -385,12 +449,16 @@ let body = null;
 try {
   const response = await fetch(url, {
     headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(2000)
+    signal: AbortSignal.timeout(remaining())
   });
   body = response.ok ? await response.json() : null;
-} catch {
+} catch (error) {
+  if (deadline && error.name === "TimeoutError") {
+    report("idle_timeout");
+  }
   body = null;
 }
+remaining();
 const runtime = body && typeof body === "object" ? body.runtime : null;
 if (!runtime || typeof runtime !== "object") {
   report("unreachable");
@@ -461,12 +529,16 @@ let human_wait = null;
 try {
   const response = await fetch(new URL("/api/worker/human-wait/capabilities", url), {
     headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(2000)
+    signal: AbortSignal.timeout(remaining())
   });
   human_wait = response.ok ? await response.json() : null;
-} catch {
+} catch (error) {
+  if (deadline && error.name === "TimeoutError") {
+    report("idle_timeout");
+  }
   human_wait = null;
 }
+remaining();
 if (!Array.isArray(human_wait?.wait_kinds) || !human_wait.wait_kinds.includes("fact")) {
   report("human_wait_fact_unsupported");
 }
@@ -501,6 +573,7 @@ except (OSError, ValueError, AttributeError):
     prior_instance="${prior_health#* }"
     resume_probe="$(health_probe)" || return 1
     case "$resume_probe" in
+        idle_timeout*) probe_failed 124 "runtime health readback failed" ;;
         "ok $prior_instance"|"ok $prior_instance "*) ;;
         *) return 1 ;;
     esac
@@ -510,7 +583,7 @@ except (OSError, ValueError, AttributeError):
     return 0
 }
 
-if [ "$shared_service" -eq 1 ] && resume_review_readback; then
+if [ "$shared_service" -eq 1 ] && resume_review_readback 3>&-; then
     printf '%s\n' 'repo-ops deploy: resuming historical reviewer evidence readback'
 else
     resume_probe=''
@@ -530,9 +603,10 @@ deploy_step 5 '상태 확인'
 while [ "$attempt" -lt "$HEALTH_ATTEMPTS" ]; do
     probe_output="${resume_probe:-}"
     if [ -z "$probe_output" ]; then
-        probe_output="$(health_probe)" || probe_output="unreachable"
+        probe_output="$(health_probe 3>&-)" || probe_output="unreachable"
     fi
     probe_reason="${probe_output%% *}"
+    [ "$probe_reason" != idle_timeout ] || probe_failed 124 "runtime health readback failed"
     probe_rest=""
     case "$probe_output" in
         *' '*) probe_rest="${probe_output#* }" ;;
@@ -555,50 +629,80 @@ while [ "$attempt" -lt "$HEALTH_ATTEMPTS" ]; do
         break
     fi
     attempt=$((attempt + 1))
-    sleep "$HEALTH_POLL_SECONDS"
+    sleep "$HEALTH_POLL_SECONDS" 3>&-
 done
 [ "$probe_reason" = "ok" ] || fail "runtime health readback failed: $probe_reason"
 marker_instance_id="$pinned_instance_id"
+progress
 
 if [ "$shared_service" -eq 1 ]; then
     deploy_stage='과거 리뷰어 응답 확인'
     review_readback_pending=1
     write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"restart_run_id\": \"${REPO_OPS_DEPLOY_RESTART_RUN_ID:-}\", \"review_evidence_instance\": \"$marker_instance_id\"}" ||
         fail "cannot write the historical reviewer evidence checkpoint"
-    node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" ||
-        fail "historical reviewer evidence readback failed"
+    if [ -n "$progress_idle" ]; then
+        # Only this dedicated reporter shares fd 3. Resume its sequence after
+        # the snapshot and runtime identity have both been checked.
+        audit_seq="$(node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" \
+            "$progress_idle" "$progress_deadline" "$progress_seq")" ||
+            probe_failed "$?" "historical reviewer evidence readback failed"
+        [ "$audit_seq" -gt "$progress_seq" ] || fail "invalid comparison progress"
+        progress_seq="$audit_seq"
+        progress
+    else
+        node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" ||
+            fail "historical reviewer evidence readback failed"
+    fi
     review_readback_pending=0
     deploy_stage='상태 확인'
 fi
 
-opening_url="$(node --input-type=module - "$health_url" "$repo_root" "$REPO_OPS_TARGET_SHA" <<'JS'
-const [, , health, root, sha] = process.argv;
-const endpoint = new URL('/api/worker/authoring-opening', health);
+opening_probe() {
+    REPO_OPS_PROBE_DEADLINE="$progress_deadline" node --input-type=module - "$health_url" "$REPO_OPS_TARGET_SHA" "$@" 3>&- <<'JS'
+const [, , health, sha, root] = process.argv;
+const kind = root ? 'authoring' : 'resolve';
+const endpoint = new URL(`/api/worker/${kind}-opening`, health);
 const probe = new URL(endpoint);
-probe.searchParams.set('root_dir', root);
-probe.searchParams.set('session', 'repo-ops-deploy-probe');
-const response = await fetch(probe, { signal: AbortSignal.timeout(2000) });
-const body = await response.json();
-if (!response.ok || body.version !== 'authoring-v1' || body.revision !== sha) {
-  process.exit(1);
+if (root) {
+  probe.searchParams.set('root_dir', root);
 }
-console.log(endpoint.href);
+probe.searchParams.set('session', 'repo-ops-deploy-probe');
+const deadline = Number(process.env.REPO_OPS_PROBE_DEADLINE);
+const now = () => Number(process.hrtime.bigint() / 1000000n);
+const ms = deadline ? deadline - now() : 2000;
+if (ms <= 0) {
+  process.exit(124);
+}
+try {
+  const response = await fetch(probe, { signal: AbortSignal.timeout(ms) });
+  const body = await response.json();
+  if (deadline && now() >= deadline) {
+    process.exit(124);
+  }
+  if (!response.ok || body.version !== `${kind}-v1` || body.revision !== sha) {
+    process.exit(1);
+  }
+} catch (error) {
+  if (deadline && (error.name === 'TimeoutError' || now() >= deadline)) {
+    process.exit(124);
+  }
+  throw error;
+}
+if (root) {
+  console.log(endpoint.href);
+}
 JS
-)" || fail "authoring opening readback failed for $REPO_OPS_TARGET_SHA"
+}
+
+opening_url="$(opening_probe "$repo_root")" ||
+    probe_failed "$?" "authoring opening readback failed for $REPO_OPS_TARGET_SHA"
+progress
 
 # Blocking: the restarted runtime must serve the resolve opening contract.
-node --input-type=module - "$health_url" "$REPO_OPS_TARGET_SHA" <<'JS' ||
-const [, , health, sha] = process.argv;
-const probe = new URL('/api/worker/resolve-opening', health);
-probe.searchParams.set('session', 'repo-ops-deploy-probe');
-const response = await fetch(probe, { signal: AbortSignal.timeout(2000) });
-const body = await response.json();
-if (!response.ok || body.version !== 'resolve-v1' || body.revision !== sha) {
-  process.exit(1);
-}
-JS
-    fail "resolve opening readback failed for $REPO_OPS_TARGET_SHA"
+opening_probe || probe_failed "$?" "resolve opening readback failed for $REPO_OPS_TARGET_SHA"
+progress
 
+{
 dotfiles_root=''
 dotfiles_sha=''
 compat_impact='작성 창을 자동으로 열 수 있는지 확인하지 못했습니다.'
@@ -635,10 +739,13 @@ end_head="$(read_head)" || fail "cannot read end HEAD"
 [ "$end_head" = "$REPO_OPS_TARGET_SHA" ] || fail "end HEAD differs from REPO_OPS_TARGET_SHA"
 end_status="$(git -C "$repo_root" status --porcelain --untracked-files=all)" || fail "cannot read end worktree status"
 [ -z "$end_status" ] || fail "worktree is not tracked-clean"
+} 3>&-
+progress
 
 deploy_step 6 '서비스 감시 설치·확인'
-python3 -I "$(dirname "$0")/install-health-watch" "$health_url" "$marker_dir" ||
+python3 -I "$(dirname "$0" 3>&-)/install-health-watch" "$health_url" "$marker_dir" 3>&- ||
     fail "shared service health watch installation failed"
+progress
 
 marker_result='ok'
 
@@ -657,6 +764,6 @@ case "$probe_warning" in
             '배포 로그에서 상태 점검 경고를 확인하세요.'
         ;;
 esac
-notify_deploy_warnings
+notify_deploy_warnings 3>&-
 
 printf 'repo-ops deploy ok: base=%s target=%s\n' "$REPO_OPS_TARGET_BASE" "$REPO_OPS_TARGET_SHA"

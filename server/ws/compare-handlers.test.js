@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { compareSnapshot } from '../worker/compare-projection.js';
+import { HISTORICAL_REVIEW_RANGE } from '../worker/compare-review-evidence.js';
 import { compareRangeSince, handleGetCompare } from './compare-handlers.js';
 
 function makeSocket() {
@@ -12,6 +13,44 @@ function makeSocket() {
 }
 
 describe('ws/compare-handlers', () => {
+  test('sends numbered completions only to an opted-in fixed-range audit', async () => {
+    const ws = makeSocket();
+    const audit = { ...HISTORICAL_REVIEW_RANGE, historical_review_audit: true };
+    const opted = { ...audit, historical_review_progress: true };
+    const snapshot = async (
+      /** @type {unknown} */ _filters,
+      /** @type {any} */ options
+    ) => {
+      options?.onProgress?.();
+      options?.onProgress?.();
+      return {};
+    };
+
+    for (const [id, payload] of Object.entries({
+      audit,
+      opted,
+      filtered: { ...opted, root_dirs: ['/repo'] }
+    })) {
+      await handleGetCompare(
+        /** @type {any} */ (ws),
+        /** @type {any} */ ({ id, payload }),
+        {
+          snapshot: /** @type {any} */ (snapshot)
+        }
+      );
+    }
+
+    expect(
+      ws.sent.map(({ id, type, payload }) => [id, type, payload.completed])
+    ).toEqual([
+      ['audit', 'compare-snapshot', undefined],
+      ['opted', 'compare-progress', 1],
+      ['opted', 'compare-progress', 2],
+      ['opted', 'compare-snapshot', undefined],
+      ['filtered', 'compare-snapshot', undefined]
+    ]);
+  });
+
   test('replies with a compare-snapshot envelope', async () => {
     const ws = makeSocket();
     const snapshot = vi.fn(() => ({ rows: [], groups: [], workspaces: [] }));

@@ -3428,7 +3428,7 @@ function comparePrUrls(queue) {
  * Read every visible workspace into {@link buildCompareModel}'s input shape.
  * The ONLY impure half of this module.
  *
- * @param {{ roots?: string[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] } }} [seams]
+ * @param {{ roots?: string[], queueStore?: any, peek?: (root_dir: string) => any, prObservations?: any, timeline?: (root_dir: string) => { readTimeline: (bead_id: string) => any[] }, onProgress?: () => void }} [seams]
  * @returns {CompareWorkspaceInput[]}
  */
 export function collectCompareWorkspaces(seams = {}) {
@@ -3517,6 +3517,7 @@ export function collectCompareWorkspaces(seams = {}) {
         prObservations: { snapshot: () => pr_observations }
       })
     });
+    seams.onProgress?.();
   }
   return out;
 }
@@ -3848,7 +3849,7 @@ function workerIncludesResponse(worker, segment) {
  * Prepare implementation boundaries, then observe all sessions of selected tasks.
  *
  * @param {unknown} filters - User-selected row restrictions.
- * @param {NonNullable<Parameters<typeof compareSnapshot>[1]> & { requestSnapshot?: (root_dir: string, cause: string) => Promise<any>, direct?: import('./compare-direct-sessions.js').DirectSources, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore>, evidencePath?: typeof historicalReviewEvidencePath }} [seams]
+ * @param {NonNullable<Parameters<typeof compareSnapshot>[1]> & { onProgress?: () => void, requestSnapshot?: (root_dir: string, cause: string) => Promise<any>, direct?: import('./compare-direct-sessions.js').DirectSources, observations?: ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore>, evidencePath?: typeof historicalReviewEvidencePath }} [seams]
  */
 export async function prepareCompareSnapshot(filters, seams = {}) {
   const normalized = normalizeCompareFilters(filters);
@@ -3863,14 +3864,16 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
   const snapshots = new Map(
     await Promise.all(
       selected_roots.map(async (root_dir) => {
+        let result;
         try {
-          return /** @type {const} */ ([
-            root_dir,
-            await request(root_dir, 'compare')
-          ]);
+          result = await request(root_dir, 'compare');
         } catch {
           return /** @type {const} */ ([root_dir, null]);
         }
+        if (result?.ok) {
+          seams.onProgress?.();
+        }
+        return /** @type {const} */ ([root_dir, result]);
       })
     )
   );
@@ -3911,6 +3914,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
     normalized,
     sources
   );
+  seams.onProgress?.();
   const observations =
     seams.observations || getWorkerRuntime().workerSessionObservations;
   if (!seams.workspaces) {
@@ -3919,6 +3923,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
         const workspace = workspaces.find((item) => item.root_dir === root_dir);
         if (workspace) {
           await restoreDirectHistory(workspace, direct);
+          seams.onProgress?.();
         }
       })
     );
@@ -3954,6 +3959,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
           } catch {
             // Preserve the verified interval when its optional observation fails.
           }
+          seams.onProgress?.();
           return;
         }
         try {
@@ -4046,6 +4052,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
         } catch {
           // Keep the existing record when optional observation preparation fails.
         }
+        seams.onProgress?.();
       })
     )
   );

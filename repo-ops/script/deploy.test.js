@@ -12,8 +12,10 @@ import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
 import {
   installHistoricalReviewResearch,
+  requestCompareAudit,
   validateHistoricalReviewResearch,
   verifyHistoricalReviewResponse
 } from '../../scripts/compare-review-evidence.js';
@@ -170,6 +172,11 @@ case "$1" in
   */compare-review-evidence.js)
     printf 'review evidence %s\\n' "$2" >> "$CALL_LOG"
     if [ "$2" = readback ] && [ -f "$BDUI_TEST_TOOL_ROOT/fail-evidence-readback" ]; then exit 1; fi
+    if [ "$2" = readback ] && [ "$#" = 8 ]; then
+      if [ -f "$BDUI_TEST_TOOL_ROOT/stalled-audit" ]; then exit 124; fi
+      printf '%s\\n' "$(($8 + 1))" "$(($8 + 2))" >&3
+      printf '%s\\n' "$(($8 + 2))"
+    fi
     test -d "$3"
     exit $?
     ;;
@@ -345,7 +352,116 @@ function reviewFixture() {
   return { root, repo, id, file, validate, install };
 }
 
+async function auditServer() {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.once('listening', () => resolve(null));
+  });
+  const address = /** @type {import('node:net').AddressInfo} */ (
+    server.address()
+  );
+  return { server, url: `http://127.0.0.1:${address.port}` };
+}
+
 describe('historical reviewer deployment', () => {
+  test('stops a silent comparison at the remaining idle deadline', async () => {
+    const { server, url } = await auditServer();
+    const progress = {
+      idle_ms: 30000,
+      deadline: Number(process.hrtime.bigint() / 1000000n) + 500,
+      advance: vi.fn()
+    };
+    const start = Date.now();
+    try {
+      const reply = requestCompareAudit(url, progress);
+
+      await expect(reply).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(Date.now() - start).toBeLessThan(1800);
+      expect(progress.advance).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  }, 5000);
+
+  test('rejects a late snapshot even when the idle timer has not run yet', async () => {
+    const { server, url } = await auditServer();
+    const progress = {
+      idle_ms: 10000,
+      deadline: Number(process.hrtime.bigint() / 1000000n) + 10000,
+      advance: vi.fn()
+    };
+    server.on('connection', (socket) => {
+      socket.once('message', (data) => {
+        const { id } = JSON.parse(data.toString());
+        progress.deadline = 0;
+        socket.send(
+          JSON.stringify({
+            id,
+            ok: true,
+            type: 'compare-snapshot',
+            payload: { tasks: [] }
+          })
+        );
+      });
+    });
+    try {
+      const reply = requestCompareAudit(url, progress);
+
+      await expect(reply).rejects.toThrow('timed out');
+      expect(progress.advance).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+
+  test('extends a slow audit only for new completions and still waits for the snapshot', async () => {
+    const { server, url } = await auditServer();
+    const advance = vi.fn();
+    server.on('connection', (socket) => {
+      socket.once('message', async (data) => {
+        const { id, payload } = JSON.parse(data.toString());
+        if (!payload.historical_review_progress) {
+          socket.close();
+          return;
+        }
+        for (const completed of [1, 1, 0, 2]) {
+          if (completed > 0) {
+            await delay(600);
+          }
+          socket.send(
+            JSON.stringify({
+              id,
+              type: 'compare-progress',
+              ok: true,
+              payload: { completed }
+            })
+          );
+        }
+        socket.send(
+          JSON.stringify({
+            id,
+            ok: true,
+            type: 'compare-snapshot',
+            payload: { tasks: [] }
+          })
+        );
+      });
+    });
+    try {
+      const reply = await requestCompareAudit(url, {
+        idle_ms: 1650,
+        deadline: Number(process.hrtime.bigint() / 1000000n) + 1650,
+        advance
+      });
+
+      expect(reply).toEqual({ tasks: [] });
+      expect(advance).toHaveBeenCalledTimes(2);
+    } finally {
+      server.close();
+    }
+  });
+
   test('installs the verified rows atomically and leaves the same input intact on retry', () => {
     const env = reviewFixture();
 
@@ -463,6 +579,49 @@ describe('historical reviewer deployment', () => {
     );
   });
 
+  test('propagates a comparison timeout without repeating the restart', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+    fs.writeFileSync(path.join(env.root, 'stalled-audit'), '');
+    const options = {
+      root: repo,
+      cwd: repo,
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '600000'
+      }
+    };
+
+    const stalled = run(env, options);
+    fs.unlinkSync(path.join(env.root, 'stalled-audit'));
+    const resumed = run(env, options);
+
+    expect(stalled.status).toBe(124);
+    expect(resumed.status).toBe(0);
+    expect(
+      calls(env).filter((line) => line === 'bdui-shared restart')
+    ).toHaveLength(1);
+  });
+
+  test('continues the deploy sequence after the audit reports completed work', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+
+    const result = run(env, {
+      root: repo,
+      cwd: repo,
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '600000'
+      }
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.output[3]).toBe(
+      Array.from({ length: 14 }, (_, i) => `${i + 1}\n`).join('')
+    );
+  });
+
   test('runs evidence installation before restart and readback after service health', () => {
     const { env, repo } = sharedReviewFixture();
     fs.mkdirSync(researchDir(env.home), { recursive: true });
@@ -552,15 +711,17 @@ describe('historical reviewer deployment', () => {
 
 /**
  * @param {ReturnType<typeof fixture>} env
- * @param {{ sha?: string, root?: string, cwd?: string, attempts?: string, notify_seconds?: string, detached?: boolean }} [overrides]
+ * @param {{ sha?: string, root?: string, cwd?: string, attempts?: string, notify_seconds?: string, detached?: boolean, progress?: Record<string,string> }} [overrides]
  */
 function run(env, overrides = {}) {
   return spawnSync(ADAPTER, [], {
     cwd: overrides.cwd || env.repo,
     detached: overrides.detached ?? true,
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     encoding: 'utf8',
     env: {
       ...FIXTURE_ENV,
+      ...overrides.progress,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
       CALL_LOG: env.log,
@@ -600,7 +761,7 @@ function runAsync(env, extra_env = {}) {
       BDUI_DEPLOY_HEALTH_URL: 'http://127.0.0.1:3000/healthz',
       ...extra_env
     },
-    stdio: 'ignore'
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe']
   });
 }
 
@@ -638,6 +799,47 @@ function calls(env) {
 }
 
 describe('repo-ops/script/deploy', () => {
+  test('rejects a non-decimal idle limit before any deploy action', () => {
+    const env = fixture();
+
+    const result = run(env, {
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '+600000'
+      }
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('invalid deploy progress channel');
+    expect(calls(env)).toEqual([]);
+  });
+
+  test('counts lock acquisition and finished deploy steps without counting failed polls or leaking the channel', () => {
+    const check = `if env | grep -Eq '^REPO_OPS_DEPLOY_(PROGRESS_FD|IDLE_MS)='; then exit 3; fi
+if (printf '999\\n' >&3) 2>/dev/null; then exit 4; fi
+exit 0`;
+    const env = fixture({
+      npm_body: check,
+      restart_body: check,
+      health: 'unreachable'
+    });
+
+    const result = run(env, {
+      attempts: '3',
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '600000'
+      }
+    });
+
+    expect(result.output[3]).toBe('1\n2\n3\n4\n5\n');
+    expect(calls(env).filter((line) => line === 'node health')).toHaveLength(3);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      'runtime health readback failed: unreachable'
+    );
+  });
+
   test('reports the locked deploy stages in order', () => {
     const env = fixture();
 
@@ -734,24 +936,36 @@ describe('repo-ops/script/deploy', () => {
   });
 
   test('holds the shared flock for the whole deploy execution', async () => {
-    const release_file = path.join(os.tmpdir(), `deploy-release-${Date.now()}`);
     const env = fixture({
       npm_body:
         'if [ "$1" = "ci" ]; then while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done; fi'
     });
+    const release_file = path.join(env.root, 'deploy-release');
     const first = runAsync(env, { RELEASE_FILE: release_file });
     await waitFor(
       () => calls(env).filter((line) => line === 'npm ci').length === 1
     );
 
-    const second = runAsync(env, { RELEASE_FILE: release_file });
-    await delay(75);
-
-    expect(calls(env).filter((line) => line === 'npm ci')).toHaveLength(1);
-    fs.writeFileSync(release_file, 'release');
-    await Promise.all([exited(first), exited(second)]);
+    const second = runAsync(env, {
+      RELEASE_FILE: release_file,
+      REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+      REPO_OPS_DEPLOY_IDLE_MS: '600000'
+    });
+    const done = Promise.all([exited(first), exited(second)]);
+    let progress = '';
+    second.stdio[3]?.on('data', (bytes) => {
+      progress += bytes;
+    });
+    try {
+      await waitFor(() => progress.includes('\n'));
+      expect(progress).toBe('lock-wait\n');
+      expect(calls(env).filter((line) => line === 'npm ci')).toHaveLength(1);
+    } finally {
+      fs.writeFileSync(release_file, 'release');
+      await done;
+    }
+    expect(progress.startsWith('lock-wait\n1\n2\n')).toBe(true);
     expect(calls(env).filter((line) => line === 'npm ci')).toHaveLength(2);
-    fs.rmSync(release_file, { force: true });
   });
 
   test('refuses a target SHA that is not the local HEAD', () => {

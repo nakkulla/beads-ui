@@ -1108,6 +1108,7 @@ describe('historical compare reviewer evidence', () => {
    * @param {Record<string, any>} [options.filters]
    * @param {boolean} [options.other]
    * @param {boolean} [options.audit]
+   * @param {() => void} [options.onProgress]
    * @param {'evidence'|'other'} [options.incomplete]
    */
   async function snapshot({
@@ -1118,6 +1119,7 @@ describe('historical compare reviewer evidence', () => {
     filters = {},
     other = false,
     audit = false,
+    onProgress,
     incomplete
   } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-review-'));
@@ -1165,6 +1167,7 @@ describe('historical compare reviewer evidence', () => {
         evidencePath: (/** @type {string} */ root) =>
           root === input.root_dir ? filename : path.join(dir, 'missing.json'),
         auditHistoricalReview: audit,
+        onProgress,
         presets: [],
         catalog: null
       });
@@ -1172,6 +1175,19 @@ describe('historical compare reviewer evidence', () => {
       removeTempDir(dir);
     }
   }
+
+  test('marks completed preparation and each selected session without changing the audit', async () => {
+    const onProgress = vi.fn();
+    const options = { rows: [evidence], audit: true };
+
+    const observed = await snapshot({ ...options, onProgress });
+
+    expect(onProgress).toHaveBeenCalledTimes(3);
+    expect(observed.historical_review_audit).toMatchObject({
+      preserved: true,
+      rows: [{ result: 'applied' }]
+    });
+  });
 
   test('restores only the matching workspace and bead even when the SHA is shared', async () => {
     const attempts = [

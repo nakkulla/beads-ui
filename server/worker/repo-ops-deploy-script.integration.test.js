@@ -156,15 +156,23 @@ function healthyBody(instance_id) {
  * @param {(index: number) => unknown} responder - Null answers 503.
  * @param {string} [authoring_sha]
  * @param {string} [resolve_version]
+ * @param {string} [stalled_opening]
  * @returns {Promise<string>} The health URL to hand the script.
  */
 async function startHealthServer(
   responder,
   authoring_sha = target_sha,
-  resolve_version = 'resolve-v1'
+  resolve_version = 'resolve-v1',
+  stalled_opening
 ) {
   let index = 0;
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
+    if (
+      stalled_opening &&
+      req.url?.startsWith(`/api/worker/${stalled_opening}-opening?`)
+    ) {
+      return;
+    }
     if (req.url?.startsWith('/api/worker/authoring-opening?')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -188,7 +196,7 @@ async function startHealthServer(
       res.end(JSON.stringify({ version: 1, wait_kinds: ['response', 'fact'] }));
       return;
     }
-    const body = responder(index);
+    const body = await responder(index);
     index += 1;
     if (body === null) {
       res.writeHead(503, { 'content-type': 'application/json' });
@@ -216,15 +224,22 @@ async function startHealthServer(
  * process's event loop, leaving the fixture server unable to answer.
  *
  * @param {string} health_url
- * @param {{ attempts?: string }} [options]
+ * @param {{ attempts?: string, idle_ms?: string }} [options]
  * @returns {Promise<{ status: number|null, stdout: string, stderr: string }>}
  */
 function runDeploy(health_url, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(DEPLOY_SCRIPT, [], {
       cwd: repo,
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
       env: {
         ...FIXTURE_ENV,
+        ...(options.idle_ms
+          ? {
+              REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+              REPO_OPS_DEPLOY_IDLE_MS: options.idle_ms
+            }
+          : {}),
         HOME: root,
         BDUI_TEST_PYTHON: PYTHON,
         PATH: `${bin}${path.delimiter}${FIXTURE_ENV.PATH}`,
@@ -236,6 +251,10 @@ function runDeploy(health_url, options = {}) {
         BDUI_DEPLOY_HEALTH_URL: health_url
       }
     });
+    if (!child.stdout || !child.stderr) {
+      throw new Error('deploy output pipes unavailable');
+    }
+    child.stdio[3]?.on('data', () => {});
     /** @type {string[]} */
     const out = [];
     /** @type {string[]} */
@@ -259,6 +278,55 @@ function readMarker(file) {
 }
 
 describe('repo-ops/script/deploy restart marker', () => {
+  test.each(['authoring', 'resolve'])(
+    'preserves timeout status for a stalled %s opening',
+    async (opening) => {
+      const health_url = await startHealthServer(
+        () => healthyBody(INSTANCE_ID),
+        target_sha,
+        'resolve-v1',
+        opening
+      );
+
+      const result = await runDeploy(health_url, { idle_ms: '2500' });
+
+      expect(result.status).toBe(124);
+      expect(result.stderr).toContain(`${opening} opening readback failed`);
+      expect(readMarker(marker_path).result).toBe('failed');
+    }
+  );
+
+  test('keeps one idle deadline across unsuccessful health polls', async () => {
+    const health_url = await startHealthServer(async (index) => {
+      await new Promise((resolve) => setTimeout(resolve, 1150));
+      return index === 0 ? null : healthyBody(INSTANCE_ID);
+    });
+
+    const result = await runDeploy(health_url, {
+      attempts: '3',
+      idle_ms: '2000'
+    });
+
+    expect(result.status).toBe(124);
+    expect(result.stderr).toContain('idle_timeout');
+    expect(readMarker(marker_path).result).toBe('failed');
+  });
+
+  test('accepts a slow matching service within the progress window on the first poll', async () => {
+    const health_url = await startHealthServer(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      return healthyBody(INSTANCE_ID);
+    });
+
+    const result = await runDeploy(health_url, {
+      attempts: '1',
+      idle_ms: '15000'
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readMarker(marker_path).instance_id).toBe(INSTANCE_ID);
+  });
+
   test('refuses an authoring endpoint serving a different revision', async () => {
     const health_url = await startHealthServer(
       () => healthyBody(INSTANCE_ID),

@@ -305,18 +305,55 @@ export function installHistoricalReviewResearch(
   }
 }
 
-/** @param {string} health_url */
-async function requestCompareAudit(health_url) {
+/** @typedef {{idle_ms: number, deadline: number, advance: () => void}} AuditProgress */
+
+function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
+
+/** @param {AuditProgress} progress */
+function remaining(progress) {
+  const ms = progress.deadline - monotonicMs();
+  if (ms <= 0) {
+    throw new DOMException('comparison readback timed out', 'TimeoutError');
+  }
+  return ms;
+}
+
+/** @param {AuditProgress} progress */
+function advanceAudit(progress) {
+  remaining(progress);
+  progress.deadline = monotonicMs() + progress.idle_ms;
+  progress.advance();
+}
+
+/**
+ * @param {string} health_url
+ * @param {AuditProgress} [progress]
+ */
+export async function requestCompareAudit(health_url, progress) {
   const url = new URL('/ws', health_url);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return new Promise((resolve, reject) => {
     const id = 'deployment-historical-review';
-    const socket = new WebSocket(url, { handshakeTimeout: 5000 });
-    let settled = false;
-    const timer = setTimeout(
-      () => finish(new Error('comparison readback timed out')),
-      90_000
+    const timeout_ms = progress ? remaining(progress) : 90_000;
+    // In progress mode the idle timer also covers the handshake. A second
+    // timer would turn that same expiry into an ordinary connection failure.
+    const socket = new WebSocket(
+      url,
+      progress ? {} : { handshakeTimeout: 5000 }
     );
+    let settled = false;
+    let completed = 0;
+    const expire = () => {
+      const message = 'comparison readback timed out';
+      finish(
+        progress
+          ? new DOMException(message, 'TimeoutError')
+          : new Error(message)
+      );
+    };
+    let timer = setTimeout(expire, timeout_ms);
 
     /**
      * @param {Error|null} error
@@ -345,22 +382,46 @@ async function requestCompareAudit(health_url) {
         JSON.stringify({
           id,
           type: 'get-compare',
-          payload: { ...HISTORICAL_REVIEW_RANGE, historical_review_audit: true }
+          payload: {
+            ...HISTORICAL_REVIEW_RANGE,
+            historical_review_audit: true,
+            ...(progress ? { historical_review_progress: true } : {})
+          }
         })
       )
     );
     socket.on('message', (data) => {
+      let reply;
       try {
-        const reply = JSON.parse(data.toString());
-        if (reply.id === id) {
-          if (reply.ok !== true || reply.type !== 'compare-snapshot') {
-            finish(new Error('comparison did not return a snapshot'));
-          } else {
-            finish(null, reply.payload);
-          }
-        }
+        reply = JSON.parse(data.toString());
       } catch {
         finish(new Error('comparison replied with invalid JSON'));
+        return;
+      }
+      if (settled || reply?.id !== id) {
+        return;
+      }
+      if (progress && monotonicMs() >= progress.deadline) {
+        expire();
+        return;
+      }
+      if (progress && reply.ok === true && reply.type === 'compare-progress') {
+        if (reply.payload?.completed === completed + 1) {
+          try {
+            advanceAudit(progress);
+            completed++;
+            clearTimeout(timer);
+            timer = setTimeout(expire, remaining(progress));
+          } catch (error) {
+            finish(/** @type {Error} */ (error));
+          }
+        }
+        return;
+      }
+      if (reply.ok !== true || reply.type !== 'compare-snapshot') {
+        finish(new Error('comparison did not return a snapshot'));
+      } else {
+        finish(null, reply.payload);
       }
     });
   });
@@ -422,7 +483,15 @@ export function verifyHistoricalReviewResponse(rows, snapshot) {
 }
 
 /** @param {string[]} args */
-async function main([action, directory, health_url, instance]) {
+async function main([
+  action,
+  directory,
+  health_url,
+  instance,
+  idle,
+  deadline,
+  sequence
+]) {
   const rows = validateHistoricalReviewResearch(directory);
   if (action === 'validate') {
     console.log(`review evidence validated: ${rows.length} rows`);
@@ -444,25 +513,45 @@ async function main([action, directory, health_url, instance]) {
       historicalReviewDocuments(rows, historicalReviewEvidencePath)
     );
   } else if (action === 'readback') {
+    let seq = Number(sequence);
+    const progress = idle
+      ? {
+          idle_ms: Number(idle),
+          deadline: Number(deadline),
+          advance() {
+            fs.writeSync(3, `${++seq}\n`);
+          }
+        }
+      : undefined;
     verifyInstalledHistoricalReviewResearch(
       historicalReviewDocuments(rows, historicalReviewEvidencePath)
     );
     const result = verifyHistoricalReviewResponse(
       rows,
-      await requestCompareAudit(health_url)
+      await requestCompareAudit(health_url, progress)
     );
+    if (progress) {
+      advanceAudit(progress);
+    }
     const health = await fetch(health_url, {
-      signal: AbortSignal.timeout(2000)
+      signal: AbortSignal.timeout(progress ? remaining(progress) : 2000)
     }).then((response) => (response.ok ? response.json() : null));
+    if (progress) {
+      remaining(progress);
+    }
     if (health?.runtime?.instance_id !== instance) {
       throw new Error('runtime identity changed during comparison readback');
     }
+    const report = progress ? console.error : console.log;
     for (const { row, reason } of result.exclusions) {
-      console.log(`review evidence row ${row} excluded: ${reason}`);
+      report(`review evidence row ${row} excluded: ${reason}`);
     }
-    console.log(
+    report(
       `review evidence readback: applied=${result.applied}, excluded=${result.exclusions.length}`
     );
+    if (progress) {
+      console.log(seq);
+    }
   } else {
     throw new Error('unknown evidence action');
   }
@@ -473,6 +562,15 @@ if (
   pathToFileURL(process.argv[1]).href === import.meta.url
 ) {
   main(process.argv.slice(2)).catch((error) => {
+    if (
+      process.argv[2] === 'readback' &&
+      process.argv[6] &&
+      error?.name === 'TimeoutError'
+    ) {
+      console.error('review evidence: comparison readback timed out');
+      process.exitCode = 124;
+      return;
+    }
     console.error(`review evidence: ${publicReason(error)}`);
     process.exitCode = 1;
   });
