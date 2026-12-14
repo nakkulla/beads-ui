@@ -603,18 +603,44 @@ describe('repo-ops/config.toml verify declaration', () => {
     });
   });
 
-  // The eligibility RULE moved out of `AGENTS.md` with the 2026-09-09
-  // harness-reduction spec D7: restating the merge gate's five inputs and the
-  // `impl_review` ancestry bind here made a second copy of a dotfiles-owned
-  // judgment, and a session that read the copy read it as the rule. What the
-  // project file still owes a session is the one BEHAVIOUR the rule implies —
-  // do not wait on checks — plus the pointer to the ADR that decided it.
-  test('states the check-free behaviour the declaration implies', () => {
+  function actionInstructions() {
     const agents = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
+    return agents.split('## GitHub Actions')[1]?.split('\n## ')[0] || '';
+  }
 
-    expect(agents).not.toContain('저장소는 `[verify]`를 선언하지 않는다');
-    expect(agents).toContain('`gh pr checks`를 호출하지 않는다');
-    expect(agents).toContain('ADR UI-ny0h');
-    expect(agents).toContain('repo-ops/script/verify');
+  test('links the GitHub Actions instructions to an accepted decision in the active index', () => {
+    const directory = path.join(REPO_ROOT, 'docs', 'adr');
+    const index = fs.readFileSync(path.join(directory, 'README.md'), 'utf8');
+    const active =
+      index.split('## 현재 유효한 결정')[1]?.split('\n## ')[0] || '';
+
+    const id = /\bADR (UI-[a-z0-9-]+)\b/u.exec(actionInstructions())?.[1];
+    const row = active
+      .split('\n')
+      .find((line) => line.split('|')[1]?.trim() === id);
+    const file = /\]\(([^/)]+\.md)\)/u.exec(row || '')?.[1];
+
+    expect(id).toBeTruthy();
+    expect(file).toBeTruthy();
+    const decision = fs
+      .readFileSync(path.join(directory, file || ''), 'utf8')
+      .split('\n---')[0];
+    expect(/^id:\s*['"]?([\w-]+)['"]?\s*$/mu.exec(decision)?.[1]).toBe(id);
+    expect(decision).toMatch(/^status:\s*['"]?accepted['"]?\s*$/mu);
+  });
+
+  test('names the declared verification script in the GitHub Actions instructions', async () => {
+    const resolved = await resolveRepoOps({
+      repo: REPO_ROOT,
+      sha: headSha(),
+      gitRun
+    });
+
+    const script = /`\[verify\]`\s*\(`([^`]+)`\)/u.exec(
+      actionInstructions()
+    )?.[1];
+
+    expect(script).toBe(path.relative(REPO_ROOT, ADAPTER));
+    expect(script).toBe(resolved.verify?.script);
   });
 });

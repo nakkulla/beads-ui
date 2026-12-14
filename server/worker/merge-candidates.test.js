@@ -205,6 +205,8 @@ describe('worker/merge-candidates — automatic review holds', () => {
   test.each([
     { state: 'missing', eligible: true },
     { state: 'stale', eligible: true },
+    { state: 'shared_spec_unavailable', eligible: true },
+    { state: 'shared_spec_changed', eligible: true },
     { state: 'invalid', eligible: true },
     { state: 'undetermined', eligible: false },
     { state: 'spec_id_missing', eligible: false }

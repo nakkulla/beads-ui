@@ -2056,6 +2056,7 @@ export function createWorkerView(mount_element, options = {}) {
     const plan_path = item.plan_group ? item.plan_group.plan_path : '';
     return {
       root_dir,
+      transport: transport || undefined,
       lanes: planPlaceLanesOf(currentQueue()),
       skipped: plan_skips.get(root_dir, String(plan_path))
     };

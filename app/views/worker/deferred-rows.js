@@ -1,4 +1,5 @@
 import { resolveSpecEvidence } from '../../../server/spec-id.js';
+import { sharedSpecState } from '../../utils/plan-group.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import {
   APPLIED_EXEC_PRESET_KEY,
@@ -109,7 +110,7 @@ export function deferredRows(deferred) {
       title: it.title || it.id,
       route,
       spec_id: spec.conflict ? '' : spec.path,
-      published: spec.evidence === 'published',
+      published: (sharedSpecState(it) || spec.evidence) === 'published',
       blocked: blocker_ids.length > 0,
       blocked_by: blocker_ids,
       labels: Array.isArray(it.labels) ? it.labels : [],

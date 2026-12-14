@@ -101,6 +101,38 @@ consumer omits the chip and sorts the row last (fail-quiet).
   carry no such key and compare as `''`, except an item that belongs to a plan
   group (below), whose `plan_group` fingerprint is appended.
 
+### Shared specifications and optional plans (UI-q8h7)
+
+`GET /api/worker/queue?root_dir=…` returns `shared_spec_version: 1`. A session
+placing a shared issue through `/place` or `/place-bundle` supplies that numeric
+version and the registered member's full `shared_spec_revision`. The server
+rechecks the owner, source, ordered membership, revision, actual dependency
+edges and each issue's admission. These fields grant no authority. Unmarked
+issues and historical `full_plan` groups keep their existing protocol.
+
+For a confirmed shared design, `plan_group` carries `shared_spec_version`,
+`owner`, `origin`, `source`, `spec_id`, `spec_sha`, `revision`, `plan_path`
+(empty without a plan), `index`, `total`, `repositories`, `scope`, `accepted`
+and `members` in the original task order. Each member reports its task `anchor`,
+workspace, ID, status (including `unknown`), prerequisites, known PR and waiting
+reason. Positions remain stable when a list is filtered. A group without a
+readable registered `source_workspace` supplies no document link. A registered
+source can be opened as plain text with `/api/doc` using its existing workspace
+and path parameters plus `shared_owner`, `shared_origin` and `shared_revision`.
+Only the current approved documents qualify. An unconfirmed source appears as
+`shared_unavailable` in the admission display.
+
+The shared variant of `worker-queue-place-plan` carries `root_dir`, `bead_id`,
+`shared_spec_version`, the group's `shared_spec_revision` and `shared_action`.
+`preview` returns a server-owned `shared_placement` with `request_id`,
+exclusions and an ordered list of workspaces, queue revisions, lanes and
+targets. `apply` adds the exact `request_id` and ordered `choices`, each
+containing `root_dir`, `queue_revision`, `targets` (ordered IDs) and `lane`. The
+response distinguishes `placed`, `pending`, `excluded` and `unknown`. Send
+`resume` with the original choices after an interrupted response. The server
+reconciles previous writes and attempts before acting on any remaining target. A
+changed selection or source needs a new preview.
+
 ### `plan_group` on snapshot-projected list items (UI-ruwu §1)
 
 A confirmed full_plan lands as several top-level issues that share

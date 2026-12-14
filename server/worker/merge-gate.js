@@ -20,6 +20,8 @@
  * @import { GithubFailureClass } from './gh.js'
  */
 import { GH_CALL_TIMEOUT_MS, classifyGithubFailure } from './gh.js';
+import { sharedMarked } from './shared-design.js';
+import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 
 /**
  * `spec_id_missing` is deliberately distinct from `missing`: a review receipt
@@ -35,7 +37,7 @@ import { GH_CALL_TIMEOUT_MS, classifyGithubFailure } from './gh.js';
  * display fails quiet on it while the gate still fails closed (the contract's
  * "fails closed stale at merge and fails quiet undetermined in display").
  *
- * @typedef {'current'|'missing'|'stale'|'invalid'|'spec_id_missing'|'undetermined'} CurrentState
+ * @typedef {'current'|'missing'|'stale'|'invalid'|'spec_id_missing'|'undetermined'|'shared_spec_unavailable'|'shared_spec_changed'} CurrentState
  */
 
 /**
@@ -237,9 +239,17 @@ export function createAncestryProbe(deps) {
  * @param {Record<string, any>|null|undefined} issue
  * @param {string} head_sha
  * @param {AncestryProbe} [probeAncestry] - Absent probe is fail-closed.
+ * @param {string} [workspace]
+ * @param {typeof resolveSharedSpec} [resolve]
  * @returns {Promise<CurrentState>}
  */
-export async function reviewReceiptState(issue, head_sha, probeAncestry) {
+export async function reviewReceiptState(
+  issue,
+  head_sha,
+  probeAncestry,
+  workspace,
+  resolve = resolveSharedSpec
+) {
   if (!issue || typeof issue !== 'object' || Array.isArray(issue)) {
     return 'invalid';
   }
@@ -251,6 +261,29 @@ export async function reviewReceiptState(issue, head_sha, probeAncestry) {
       : null;
   if (!metadata) {
     return 'missing';
+  }
+  const shared = sharedMarked(metadata);
+  if (shared) {
+    if (!workspace) {
+      return 'shared_spec_unavailable';
+    }
+    try {
+      const checked = await resolve(workspace, issue);
+      if (
+        !checked.ready ||
+        checked.row.metadata.impl_review !== metadata.impl_review
+      ) {
+        return 'shared_spec_changed';
+      }
+    } catch (error) {
+      const reason = sharedFailure(error);
+      if (reason === 'shared_spec_renew') {
+        return 'stale';
+      }
+      return reason === 'shared_spec_changed'
+        ? 'shared_spec_changed'
+        : 'shared_spec_unavailable';
+    }
   }
   if (metadata.route === 'quick_fix') {
     return 'current';
@@ -269,7 +302,7 @@ export async function reviewReceiptState(issue, head_sha, probeAncestry) {
     typeof metadata.impl_review === 'string'
       ? REVIEW_RECEIPT_RE.exec(metadata.impl_review.trim())
       : null;
-  if (!spec_review || !impl_review) {
+  if ((!shared && !spec_review) || !impl_review) {
     return 'missing';
   }
   const receipt_sha = impl_review[1].toLowerCase();
@@ -420,6 +453,20 @@ export function evaluateMergeGate(entry, input) {
     );
   }
 
+  if (
+    input.review_receipt_state === 'shared_spec_changed' ||
+    input.review_receipt_state === 'shared_spec_unavailable'
+  ) {
+    return verdict(
+      false,
+      'review',
+      input.review_receipt_state === 'shared_spec_changed'
+        ? '공유 스펙 재검토 대기'
+        : '공유 스펙 원본 확인 대기',
+      base_badge,
+      input.review_receipt_state
+    );
+  }
   if (input.review_receipt_state === 'spec_id_missing') {
     return verdict(
       false,

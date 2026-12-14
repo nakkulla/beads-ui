@@ -327,6 +327,11 @@ export function planGroupIndexFor(snapshot) {
     Array.isArray(record.all) ? record.all : [],
     (id) => blockers_by_id.get(id) ?? []
   );
+  for (const row of Array.isArray(record.all) ? record.all : []) {
+    if (row?.shared_group?.shared_spec_version === 1) {
+      index.set(row.id, row.shared_group);
+    }
+  }
   plan_group_index_by_snapshot.set(snapshot, index);
   return index;
 }
@@ -341,7 +346,7 @@ export function planGroupIndexFor(snapshot) {
  */
 export function planGroupForPath(snapshot, plan_path) {
   for (const group of planGroupIndexFor(snapshot).values()) {
-    if (group.plan_path === plan_path) {
+    if (!group.shared_spec_version && group.plan_path === plan_path) {
       return group;
     }
   }
@@ -357,6 +362,9 @@ export function planGroupForPath(snapshot, plan_path) {
  * @returns {string}
  */
 function planGroupRev(plan_group) {
+  if (plan_group.shared_spec_version) {
+    return JSON.stringify(plan_group);
+  }
   const members = plan_group.members
     .map(
       (member) =>
@@ -375,20 +383,23 @@ function planGroupRev(plan_group) {
  */
 function attachPlanGroups(items, snapshot) {
   const index = planGroupIndexFor(snapshot);
-  if (index.size === 0) {
+  if (index.size === 0 && !items.some((item) => item.shared_error)) {
     return items;
   }
   return items.map((item) => {
     const plan_group = index.get(item.id);
-    if (!plan_group) {
+    if (!plan_group && !item.shared_error) {
       return item;
     }
     const previous_rev =
       typeof item.decoration_rev === 'string' ? item.decoration_rev : '';
     return {
       ...item,
-      plan_group,
-      decoration_rev: [previous_rev, planGroupRev(plan_group)]
+      ...(plan_group ? { plan_group } : {}),
+      decoration_rev: [
+        previous_rev,
+        plan_group ? planGroupRev(plan_group) : String(item.shared_error)
+      ]
         .filter((part) => part.length > 0)
         .join(DECORATION_FIELD_SEPARATOR)
     };

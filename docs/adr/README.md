@@ -6,6 +6,7 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-wi8a | [검증과 배포의 진행 신호와 성공 판정을 분리한다](UI-wi8a-repo-operation-progress.md) | 2026-12-14 | 검증과 배포의 시간 연장은 각 작업의 기준 커밋이 정한 스크립트가 전용 통로로 알린 진전만 인정하며 성공은 종료 결과와 대상 확인으로 판정한다 |
+| UI-q8h7 | [공유 스펙의 원본 승인판을 병합 직전에 대조한다](UI-q8h7-shared-spec-merge.md) | 2026-12-14 | 공유 스펙을 쓰는 PR은 기존 단일 병합 대기열에서 원본 승인판도 대조하고 각 저장소의 검증·병합 권한을 그대로 지킨다 |
 | UI-jkxc-2 | [직접 반영 뒤 배포 대기와 정리 재개](UI-jkxc-2-quickfix-deploy-wait.md) | 2026-12-14 | 직접 반영 뒤 배포 대기를 저장하고 실제 시작부터 실행 시간을 세며 성공 확인 뒤 자동으로 정리를 잇는다 |
 | UI-jkxc | [저장소별 작업 배치 전략과 공통 추천](UI-jkxc-placement-strategy.md) | 2026-12-14 | beads-ui가 작업 관계를 저장소 전략에 따라 해석하고 화면과 대화가 그 추천을 공유한다 |
 | UI-1800 | [자동 구현 후보를 세 등급으로 나눠 서버 전역에서 관리한다](UI-1800-delegation-tier-settings.md) | 2026-12-14 | 자동 구현 설정은 beads-ui 서버가 전역으로 소유하고 공통 등급별 후보와 기존 설정을 함께 제공하며 dotfiles는 조회 API로 읽는다 |
@@ -22,7 +23,6 @@
 | UI-sk2kj-2 | [agy 대화 세션의 추론 강도는 모델 ID와 별도다](UI-sk2kj-2-agy-session-effort.md) | 2026-12-06 | agy 대화 세션은 CLI 모델 ID와 별도의 추론 강도를 실행에 전달한다. |
 | UI-8wpal | [후속 작업의 배치 요청 보존](UI-8wpal-followup-placement-recovery.md) | 2026-12-06 | Worker는 같은 저장소의 후속에 대해 제출된 배치 요청을 영속 큐에서 한 번만 마치며 사용자 보류와 취소를 우선한다. |
 | UI-lruxt | [agy 비활성 재로그인의 복귀 기록과 시작 정리 복귀](UI-lruxt-agy-relogin-checkpoint-restore.md) | 2026-12-05 | agy 비활성 계정 재로그인의 원래 활성 자리는 agy-auth의 디스크 복귀 기록(소유자 표지 포함)에 남고, 복귀는 다른 계정의 지금 로그인을 어디에도 저장하지 않고 버린 채 그 자리로 되돌린다; 로그인 도중 서버가 죽어 남은 기록은 다음 beads-ui 서버 시작 정리가 소유 서버가 죽은 것만 골라 되돌리며, 일반 switch의 저장 안 된 로그인 보호는 그대로다 |
-| UI-ny0h | [Worker 머지 큐·머지 자격·독립 스위치와 해소 대기 설정](UI-ny0h-merge-queue-and-resolution-wait-setting.md) | 2026-10-03 | PR 랜딩 작업의 머지는 Worker의 단일 순차 큐만 실행하고 완료는 MERGED 관측이다; 머지 자격은 저장소 안의 입력(PR·base·head identity, mergeability, 리뷰·실행 영수증, [verify])만 보고 GitHub checks는 읽지 않는다; auto_merge와 auto_advance는 독립 스위치이고 어떤 클릭도 둘을 함께 바꾸지 않는다; 해소 세션의 큐 점유는 실패가 아니라 queue-yield deadline이고 그 길이는 서버 전역 타이밍 설정이 정하며 충돌 해소 fence는 수동 권한 면제·슬롯 여유로 판정한다 |
 | UI-u6ud-9 | [사용량 집계](UI-u6ud-9-usage-aggregation.md) | 2026-09-23 | 사용량은 검증된 직접 사용량만 부모·자식 중복 없이 합산하고 입증되지 않은 값은 추정 가산하지 않으며 미관측 범위는 부분 집계로 표시한다; 직접 세션 카드는 현재 참조 대화 전체를 보이되 Bead별 배분·워크스페이스 합계 가산을 하지 않는다 |
 | UI-u6ud | [데이터 계층과 스냅샷 투영](UI-u6ud-data-layer-snapshot-projection.md) | 2026-09-23 | 데이터 계층은 bd CLI shell-out(스냅샷 세대당 기본 2회 read, legacy 3회)이고 DB 직결·daemon·batch RPC는 없다; issue-detail을 포함한 모든 목록은 같은 워크스페이스 스냅샷 세대에서 투영하고 상세 전용 bd read는 없다; 워크스페이스·후보 투영은 비동기 준비 컨텍스트만 읽고 동기 자식 프로세스는 title-cache 외에 띄우지 않는다; 구독별 store는 전체 issue push를 받아 내용 변경만 통지하고 registry가 구독 출처를 전달한다 |
 
@@ -139,7 +139,7 @@
 | UI-ri8n | [멈춤 판정과 [세션에서 해결]은 살아 있는 문의 세션이 정한다](history/UI-ri8n-live-inquiry-session-decides-stall-verdict-and-resolve-exit.md) | superseded | [UI-nuwy](history/UI-nuwy-same-worker-session-conversation-and-return.md) |
 | UI-nuwy | [사람 대화는 같은 Worker 세션에서 하고 인계 뒤 Worker가 이어간다](history/UI-nuwy-same-worker-session-conversation-and-return.md) | superseded | [UI-q15q](history/UI-q15q-external-spawned-jobs-and-same-session-conversation.md) |
 | UI-nuwy-2 | [Worker 이력 기록·세션 생존과 대화 세션 원천](history/UI-nuwy-2-worker-history-liveness-and-conversation-source.md) | superseded | [UI-18a5-2](history/UI-18a5-2-conversation-records-three-kinds.md) |
-| UI-6mpl | [Worker 머지 큐·머지 자격과 독립 자동화 스위치](history/UI-6mpl-merge-queue-and-independent-toggles.md) | superseded | [UI-ny0h](UI-ny0h-merge-queue-and-resolution-wait-setting.md) |
+| UI-6mpl | [Worker 머지 큐·머지 자격과 독립 자동화 스위치](history/UI-6mpl-merge-queue-and-independent-toggles.md) | superseded | UI-ny0h |
 | UI-18a5 | [대화형 세션 이어가기 짝과 인계·인수·보류](history/UI-18a5-session-worker-continue-pair.md) | superseded | [UI-qbgj](history/UI-qbgj-slurm-wait-capacity-and-local-takeover.md) |
 | UI-18a5-2 | [대화형 레코드 원천과 정산 세 종류](history/UI-18a5-2-conversation-records-three-kinds.md) | superseded | [UI-jbl1](history/UI-jbl1-failure-conversation-auto-launch.md) |
 | UI-18a5-3 | [머지 게이트 보류와 실패 행 출구](history/UI-18a5-3-merge-gate-holds-and-failure-exits.md) | superseded | [UI-jbl1](history/UI-jbl1-failure-conversation-auto-launch.md) |

@@ -704,6 +704,9 @@ export async function warmWorkflowProbes(items, workspace_root, generation) {
       continue;
     }
     const md = issue.metadata || {};
+    if (Object.hasOwn(md, 'shared_spec')) {
+      continue;
+    }
     const cursor = validCursor(md.last_checked_sha);
     if (cursor === null) {
       continue;
@@ -738,7 +741,11 @@ export async function warmWorkflowProbes(items, workspace_root, generation) {
     const md = issue.metadata || {};
     const spec_receipt = parseReceipt(md.spec_review);
     const spec_path = resolveSpecId(issue).path;
-    if (spec_receipt && spec_path.length > 0) {
+    if (
+      !Object.hasOwn(md, 'shared_spec') &&
+      spec_receipt &&
+      spec_path.length > 0
+    ) {
       const anchor = cachedFreshnessAnchor(
         workspace_root,
         captured_head,
@@ -769,7 +776,11 @@ export async function warmWorkflowProbes(items, workspace_root, generation) {
 
     const plan_receipt = planApprovalReceipt(md);
     const plan_path = nonEmptyPath(md.plan_path);
-    if (plan_receipt && plan_path !== null) {
+    if (
+      !Object.hasOwn(md, 'shared_spec') &&
+      plan_receipt &&
+      plan_path !== null
+    ) {
       const anchor = cachedFreshnessAnchor(
         workspace_root,
         captured_head,
@@ -2028,7 +2039,9 @@ export function enrichIssueWorkflow(
 ) {
   const md = (issue && issue.metadata) || {};
   const spec = resolveSpecEvidence(issue);
-  const published_spec_path = resolveSpecId(issue).path;
+  const shared = Object.hasOwn(md, 'shared_spec');
+  const group = /** @type {any} */ (issue)?.shared_group;
+  const published_spec_path = shared ? '' : resolveSpecId(issue).path;
   const status = String((issue && issue.status) || 'open');
   const bead_id = (issue && issue.id) || null;
   const resolved_head = probes
@@ -2074,14 +2087,32 @@ export function enrichIssueWorkflow(
 
   /** @type {WorkflowSummary['stages']} */
   const stages = {
-    spec: specStage(spec, md, spec_receipt, spec_stale, workspace_root),
+    spec: shared
+      ? makeStage(
+          group ? 'full' : 'dim',
+          classifyGlyph(parseReceipt(group?.spec_review)),
+          !!group?.reason?.startsWith('shared_spec_'),
+          group?.spec_review || null
+        )
+      : specStage(spec, md, spec_receipt, spec_stale, workspace_root),
     impl: implStage(md, status, impl_receipt, impl_stale),
     // pr is a binary fact; the wait-for-merge state lives in merge's `dim`
     // (spec §4.2), so this stage never uses `dim`.
     pr: makeStage(md.pr_url ? 'full' : 'none', null, false, null),
     merge: mergeStage(md, status)
   };
-  if (route === 'full_plan') {
+  if (shared && route === 'spec_backed' && md.plan_path) {
+    stages.plan = {
+      ...makeStage(
+        group ? 'full' : 'dim',
+        classifyGlyph(parsePlanReviewReceipt(group?.plan_review)),
+        !!group?.reason?.startsWith('shared_spec_'),
+        group?.plan_review || null
+      ),
+      approval_state: group ? 'fresh' : 'unknown',
+      approval_receipt: group?.plan_approval || null
+    };
+  } else if (route === 'full_plan') {
     stages.plan = planStage(md, status, workspace_root, resolved_head, probes);
   } else if (route === 'quick_fix') {
     stages.close = makeStage(

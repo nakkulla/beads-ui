@@ -57,6 +57,13 @@ family가 곧 projector이므로 소비자가 projector를 직접 고르거나 �
 | `kv set` / write command | `update`, `comment`, `label`, `dep add`, `kv set` … | 없음                                                                      | JSON stdout을 소비하지 않는다                                               | 각 mutation handler                                                                                                                                                                                                                                                                                                                             | exit/stderr 계약(`runBd`)                                                                           |
 | `create --json`          | repair 경로                                         | 없음                                                                      | stdout을 authority로 쓰지 않는다                                            | `server/worker/bd-metadata.js`                                                                                                                                                                                                                                                                                                                  | 생성 뒤 exact-id readback이 authority                                                               |
 
+공유 스펙의 작업 공간은 `server/worker/shared-repository.js`가
+`config list --json`의 `issue_prefix`로 확인한다.
+`server/worker/shared-spec.js`는 `show <id> --json`으로 원래 이슈와 작업 이슈의
+ID를 대조하고 `dep list <id> --json`으로 필수 선행의 `blocks` 연결을 확인한다.
+조회나 형식 검증에 실패하거나 접두사·ID·연결이 맞지 않으면 해당 작업의
+배치·실행·병합을 보류한다.
+
 `scripts/bd-json-smoke.js`는 이 경계의 소비자가 아니라 검증 도구다. 실제 bd를 두
 producer 모드로 돌려 원시 payload를 직접 대조하는 것이 목적이므로 projector를
 스스로 호출하며, 그래서 ownership guard의 명시 예외에 올라 있다.

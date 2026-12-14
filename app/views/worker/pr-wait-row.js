@@ -197,6 +197,12 @@ export function mergeFailureText(reason) {
       return 'PR 닫힘';
     case 'merge_error':
       return '머지 오류';
+    case 'shared_spec_changed':
+      return '공유 스펙 재검토 대기';
+    case 'shared_spec_unavailable':
+      return '공유 스펙 원본 확인 대기';
+    case 'shared_spec_result':
+      return '공유 스펙 인수 기록 확인 필요';
     case 'spec_id_missing':
       return '스펙 ID 기록 없음';
     default:
@@ -872,6 +878,22 @@ export function prStatusBadge(input) {
   ) {
     return badge('대상 브랜치 반영 필요', { alert: true });
   }
+  const shared_reason = [input.review_hold_reason, input.gate?.reason].find(
+    (reason) =>
+      reason === 'shared_spec_changed' || reason === 'shared_spec_unavailable'
+  );
+  if (shared_reason) {
+    return badge(
+      shared_reason === 'shared_spec_changed'
+        ? '공유 스펙 재검토 대기'
+        : '공유 스펙 원본 확인 대기',
+      {
+        alert: true,
+        title:
+          '원래 이슈의 승인판과 해당 작업의 등록·검토 근거를 다시 확인합니다.'
+      }
+    );
+  }
   const review_reason = [
     input.review_hold_reason,
     input.review_action?.reason
@@ -934,7 +956,12 @@ export function prStatusBadge(input) {
         }
       );
     }
-    return badge('리뷰 필요', { title: hold_title, alert: true });
+    return badge(
+      input.review_dispatch?.state === 'exhausted'
+        ? '수동 리뷰 대기'
+        : '리뷰 필요',
+      { title: hold_title, alert: true }
+    );
   }
   if (input.gate?.reason === 'spec_id_missing') {
     // Not a review problem: only a Bead metadata write can repair it, so the
@@ -1607,6 +1634,11 @@ function prWaitRow(
     queue_position: merge_queue ? merge_queue.position : 0,
     review_session,
     review_hold_reason:
+      (queue_review_hold?.reason?.startsWith('shared_spec_') &&
+      (!queue_review_hold.head_sha ||
+        queue_review_hold.head_sha === pr?.head_sha)
+        ? queue_review_hold.reason
+        : null) ||
       current_review_hold ||
       current_review_wait ||
       (!pr ? review_wait_reason : null),

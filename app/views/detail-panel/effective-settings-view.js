@@ -44,6 +44,7 @@ import {
   speedVisible
 } from '../settings-dialog/session-model.js';
 import { judgementPopoverContent, planChipLabel } from '../worker/lanes.js';
+import { reasonText, repositoryLabel } from '../worker/shared-spec.js';
 import {
   EFFECTIVE_GROUPS,
   SETTING_LABELS,
@@ -952,17 +953,23 @@ export function summaryHeaderTemplate(data, handlers = {}) {
           >`
         : ''}
       ${plan_label.length > 0
-        ? detailJudgementChip({
-            chip_key: 'plan',
-            label: plan_label,
-            title: `${data.plan_group.plan_path} — 같은 plan에서 나온 이슈 ${data.plan_group.total}개 중 ${data.plan_group.index}번째`,
-            modifier: 'plan',
-            open: plan_open,
-            metadata,
-            route,
-            data,
-            handlers
-          })
+        ? [plan_label, repositoryLabel(data.plan_group)]
+            .filter(Boolean)
+            .map((label) =>
+              detailJudgementChip({
+                chip_key: 'plan',
+                label,
+                title: data.plan_group.shared_spec_version
+                  ? data.plan_group.spec_id
+                  : `${data.plan_group.plan_path} — 같은 plan에서 나온 이슈 ${data.plan_group.total}개 중 ${data.plan_group.index}번째`,
+                modifier: 'plan',
+                open: plan_open,
+                metadata,
+                route,
+                data,
+                handlers
+              })
+            )
         : ''}
       ${metadata.workflow_mode === 'fast_track'
         ? html`<span class="detail-summary__chip detail-summary__chip--mode"
@@ -1025,13 +1032,18 @@ export function summaryHeaderTemplate(data, handlers = {}) {
         })
       )}
     </div>
+    ${data?.shared_error
+      ? html`<div role="status">${reasonText(data.shared_error)}</div>`
+      : ''}
     ${chip_popover ? chipPopoverTemplate(chip_popover) : ''}
     <div
       class="detail-summary__gates"
       role="group"
       aria-label="워크플로 게이트"
     >
-      ${routeGates(route).map((stage) =>
+      ${routeGates(
+        route === 'spec_backed' && stages.plan ? 'full_plan' : route
+      ).map((stage) =>
         gateTemplate(stage, metadata, stages, {
           label: stage.id === 'pr' ? pr_label : stage.label,
           href: stage.id === 'pr' ? pr_url : ''

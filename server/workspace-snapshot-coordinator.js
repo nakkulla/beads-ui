@@ -34,6 +34,7 @@ const log = debug('workspace-snapshot');
 /**
  * @typedef {Object} WorkspaceSnapshot
  * @property {number} generation
+ * @property {Set<string>} [shared_peers]
  * @property {NormalizedIssue[]} all
  * @property {Map<string, NormalizedIssue>} id_index
  * @property {{ ready: Record<string, unknown>[], blocked: Record<string, unknown>[] }} ready_explain
@@ -445,6 +446,28 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
         blocks_in: blocks_index.blocks_in,
         edges_in: blocks_index.edges_in
       };
+      if (
+        all.some(
+          (issue) =>
+            issue.metadata && Object.hasOwn(issue.metadata, 'shared_spec')
+        )
+      ) {
+        try {
+          const { sharedSnapshot } =
+            await import('./worker/shared-snapshot.js');
+          await sharedSnapshot(workspace, snapshot, cause);
+        } catch (error) {
+          log('shared design unavailable for %s: %o', workspace, error);
+          for (const row of all) {
+            if (row.metadata && Object.hasOwn(row.metadata, 'shared_spec')) {
+              row.shared_error = 'shared_spec_location';
+            }
+          }
+        }
+        if (request_epoch !== state.request_epoch) {
+          return fencedResult(state.snapshot);
+        }
+      }
       state.generation = snapshot.generation;
       const previous = state.snapshot;
       state.snapshot = snapshot;

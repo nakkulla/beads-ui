@@ -1215,6 +1215,7 @@ export function createMergeQueue(deps) {
     //    carried none cannot be told apart from any other.
     if (
       !REVIEW_HOLD_REASONS.has(reason) ||
+      reason.startsWith('shared_spec_') ||
       typeof raw_head_sha !== 'string' ||
       !SHA40_RE.test(raw_head_sha)
     ) {

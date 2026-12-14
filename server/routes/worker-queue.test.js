@@ -966,10 +966,12 @@ test('keeps the existing GET keys alongside pending repository operations', asyn
     'repo_operations',
     'revision',
     'running',
-    'serial_lane_count'
+    'serial_lane_count',
+    'shared_spec_version'
   ]);
   expect(body).toMatchObject({
     ok: true,
+    shared_spec_version: 1,
     revision: 9,
     serial_lane_count: 1,
     repo_operations: [],

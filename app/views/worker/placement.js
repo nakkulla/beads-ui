@@ -43,6 +43,7 @@ import {
   movablePositions,
   serialLaneNumber
 } from '../../utils/placement/compute.js';
+import { sharedSpecState } from '../../utils/plan-group.js';
 import {
   formatClockLocal,
   formatTimestampLocal
@@ -66,7 +67,7 @@ import { createPlacementRefresh } from './placement-refresh.js';
 /**
  * @typedef {Object} CandidateFacts
  * @property {string} route
- * @property {'published'|'draft'|'none'|'conflict'|'n/a'} spec_state
+ * @property {'published'|'draft'|'none'|'conflict'|'n/a'|'shared_unavailable'} spec_state
  * @property {boolean} has_description
  * @property {boolean} awaiting_user
  * @property {string} [awaiting_user_reason]
@@ -93,7 +94,7 @@ import { createPlacementRefresh } from './placement-refresh.js';
  * @property {boolean} worker_ineligible
  * @property {boolean} awaiting_user
  * @property {boolean} missing_description - quick_fix인데 description이 없다.
- * @property {'published'|'draft'|'none'|'conflict'|'n/a'} spec - `n/a`는 spec을
+ * @property {'published'|'draft'|'none'|'conflict'|'n/a'|'shared_unavailable'} spec - `n/a`는 spec을
  * 자격 입력으로 쓰지 않는 route(quick_fix)다.
  * @property {PlacementLocation|null} location - 이미 서 있는 레인, 없으면 null.
  */
@@ -265,7 +266,7 @@ export function candidatePlacement(issue, queue) {
         ? 'n/a'
         : evidence.conflict
           ? 'conflict'
-          : evidence.evidence,
+          : sharedSpecState(row) || evidence.evidence,
       has_description,
       awaiting_user,
       worker_ineligible
@@ -313,6 +314,9 @@ export function placementTitle(placement) {
   }
   if (placement.missing_description) {
     return 'description이 없어 대기 큐에 넣을 수 없습니다';
+  }
+  if (placement.spec === 'shared_unavailable') {
+    return '원래 이슈의 공유 스펙 위치와 승인판, 작업 등록을 확인해 주세요';
   }
   if (placement.spec === 'conflict') {
     return 'spec 경로가 충돌해 대기 큐에 넣을 수 없습니다';

@@ -1232,8 +1232,11 @@ export function createCompareView(root, options = {}) {
         <span
           class="cmp-task__title"
           title=${`${task.bead_id} ${task.title || ''}`}
-          ><span class="cmp-issue-id">${task.bead_id}</span>${task.title ||
-          ''}</span
+          ><span class="cmp-issue-id">${task.bead_id}</span>${task.shared_design
+            ? task.shared_design + ' · '
+            : task.route === 'full_plan'
+              ? 'full_plan · '
+              : ''}${task.title || ''}</span
         >
         <span class="cmp-task__outcome">${formatOutcomeText(task)}</span>
         <span class="cmp-task__sessions"
@@ -1369,8 +1372,11 @@ export function createCompareView(root, options = {}) {
       <span
         class="cmp-session__title"
         title=${`${row.bead_id} ${row.title || ''}`}
-        ><span class="cmp-issue-id">${row.bead_id}</span>${row.title ||
-        ''}</span
+        ><span class="cmp-issue-id">${row.bead_id}</span>${row.shared_design
+          ? row.shared_design + ' · '
+          : row.route === 'full_plan'
+            ? 'full_plan · '
+            : ''}${row.title || ''}</span
       >
       ${compositionLineTemplate(row)}
       <span class="cmp-session__outcome"

@@ -254,6 +254,8 @@ import {
   SessionReviewReply,
   manualReviewGate
 } from '../worker/session-review.js';
+import { sharedPlacement } from '../worker/shared-placement.js';
+import { sharedFailure } from '../worker/shared-spec.js';
 import {
   createSpecAuthoring,
   projectSpecAuthoring,
@@ -2339,6 +2341,14 @@ function beadScopeFor(workspace_key, queue) {
    * @param {string[]} artifacts
    */
   const readInto = (bead_id, artifacts) => {
+    const row = peekWorkspaceSnapshot(workspace_key)?.id_index.get(bead_id);
+    if (/** @type {any} */ (row?.metadata)?.shared_spec) {
+      const group = /** @type {any} */ (row?.shared_group);
+      out[bead_id] = group?.scope
+        ? { scope: group.scope, artifacts: [] }
+        : null;
+      return;
+    }
     const peeked = scopes.peek(workspace_key, artifacts);
     if (peeked.state === 'hit') {
       out[bead_id] = { scope: peeked.scope, artifacts };
@@ -2377,6 +2387,10 @@ function beadScopeFor(workspace_key, queue) {
     for (const item of runnableRows(workspace_key, queue)) {
       const bead_id = typeof item.bead_id === 'string' ? item.bead_id : '';
       if (bead_id.length === 0 || bead_id in out) {
+        continue;
+      }
+      if (item.plan_group?.shared_spec_version) {
+        out[bead_id] = item.scope ? { scope: item.scope, artifacts: [] } : null;
         continue;
       }
       // 행의 scope 원천은 `scope_spec_id`가 정한다 — admission `spec_id`는
@@ -6708,6 +6722,19 @@ export async function handleWorkerQueuePlace(ws, req) {
  */
 export async function handleWorkerQueuePlacePlan(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
+  if (Object.hasOwn(p, 'shared_action')) {
+    const key = mutationWorkspaceOf(ws, req);
+    if (!key) {
+      return;
+    }
+    try {
+      const result = await sharedPlacement(key, p);
+      ws.send(JSON.stringify(makeOk(req, { shared_placement: result })));
+    } catch (error) {
+      ws.send(JSON.stringify(makeOk(req, { reason: sharedFailure(error) })));
+    }
+    return;
+  }
   if (typeof p.plan_path !== 'string' || p.plan_path.trim().length === 0) {
     ws.send(
       JSON.stringify(

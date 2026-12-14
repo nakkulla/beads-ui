@@ -379,6 +379,7 @@ import {
   qualifySessionFork
 } from './session-ref.js';
 import { isSessionStalledRecovery } from './session-stall.js';
+import { sharedMarked } from './shared-design.js';
 import {
   createSpecAuthoring,
   readSpecAuthoringIssue,
@@ -32059,11 +32060,24 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'bd_snapshot_failed' };
       }
     }
+    if (sharedMarked(bead_snapshot.placement_issue?.metadata)) {
+      const admission = await checkAdmission(bead_snapshot, undefined, {
+        allow_external_wait_resume: !!wait_receipt,
+        allow_conversation_return: options.conversation_return === true
+      });
+      if (!admission.ok) {
+        return {
+          ok: false,
+          reason: admission.reason || 'shared_spec_unavailable'
+        };
+      }
+    }
     const authoring = await queuedAuthoringVerification(
       workspace,
       deps.store.snapshot(workspace),
       bead_id,
-      bead_snapshot.base_oid || bead_snapshot.target_base
+      bead_snapshot.base_oid || bead_snapshot.target_base,
+      sharedMarked(bead_snapshot.placement_issue?.metadata)
     );
     if (authoring === false) {
       return { ok: false, reason: 'authoring_verification_invalid' };

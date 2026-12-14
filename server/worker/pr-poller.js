@@ -689,7 +689,8 @@ export function createPrPoller(deps) {
         review_receipt_state = await reviewReceiptState(
           issue,
           pr.head_sha,
-          probeAncestry
+          probeAncestry,
+          workspace
         );
       } catch {
         review_receipt_state = 'undetermined';
@@ -1002,7 +1003,8 @@ export function createPrPoller(deps) {
             gitRun: git,
             repo: bound.target.path,
             remote: bound.target.remote
-          })
+          }),
+          workspace
         );
       } catch {
         review_receipt_state = 'undetermined';

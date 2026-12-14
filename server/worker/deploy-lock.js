@@ -9,7 +9,7 @@ import os
 import sys
 
 mode = sys.argv[2]
-fd = os.open(sys.argv[1], os.O_RDWR | (0 if mode == "observe" else os.O_CREAT), 0o600)
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | (0 if mode == "observe" else os.O_CREAT), 0o600)
 if mode == "wait":
     fcntl.flock(fd, fcntl.LOCK_EX)
 else:
@@ -81,15 +81,19 @@ export function observeDeployLock(repo, onChange) {
  * holder. Closing the holder's stdin releases the lock; process death provides
  * the same guarantee through normal file-descriptor cleanup.
  *
- * @param {{ repo: string, timeout_ms: number, nonblocking?: boolean, spawn?: typeof spawn, fs?: typeof import('node:fs') }} input
+ * @param {{ repo: string, timeout_ms: number, nonblocking?: boolean, shared_spec?: boolean, spawn?: typeof spawn, fs?: typeof import('node:fs') }} input
  * @returns {Promise<{ ok: true, release: () => Promise<void>, child: import('node:child_process').ChildProcess }|{ ok: false, code: 'deploy_lock_timeout'|'deploy_lock_unavailable'|'deploy_lock_busy' }>}
  */
 export async function acquireDeployLock(input) {
   try {
     const fs_impl = input.fs || fs;
     const spawn_impl = input.spawn || spawn;
-    const lock_path = deployLockPath(input.repo);
-    prepareWorktreeContainer(input.repo, fs_impl);
+    const lock_path = input.shared_spec
+      ? path.join(input.repo, '.git', 'shared-spec.lock')
+      : deployLockPath(input.repo);
+    if (!input.shared_spec) {
+      prepareWorktreeContainer(input.repo, fs_impl);
+    }
     const timeout_ms = Math.max(1, Math.floor(input.timeout_ms));
 
     return await new Promise((resolve) => {

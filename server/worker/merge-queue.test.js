@@ -3970,7 +3970,7 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
    * Real enrollment, completion coordination and queue persistence; the PR
    * gate, merge effect and review runner are supplied at their boundaries.
    *
-   * @param {{ later?: boolean, enroll_review?: boolean, launch_fails?: boolean, slotBlocked?: () => boolean }} [input]
+   * @param {{ later?: boolean, enroll_review?: boolean, shared_hold?:'shared_spec_unavailable'|'shared_spec_changed', launch_fails?: boolean, slotBlocked?: () => boolean }} [input]
    */
   function completionReviewHarness(input = {}) {
     const bead_id = 'UI-root';
@@ -4012,7 +4012,11 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
         review_receipt: { state, head_sha }
       });
     }
-    observe(bead_id, MANUAL_HEAD, input.enroll_review ? 'missing' : 'current');
+    observe(
+      bead_id,
+      MANUAL_HEAD,
+      input.shared_hold || (input.enroll_review ? 'missing' : 'current')
+    );
     if (input.later) {
       observe('UI-next', MANUAL_HEAD, 'current');
     }
@@ -4123,6 +4127,65 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
       }
     };
   }
+
+  test('retains shared approval waits across enrollment and honors cancellation at the same head', async () => {
+    const run = completionReviewHarness({
+      later: true,
+      shared_hold: 'shared_spec_unavailable'
+    });
+    run.setRootVerdict({
+      enabled: false,
+      tier: 'review',
+      reason: 'shared_spec_unavailable'
+    });
+
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+
+    expect(run.store.snapshot(WS).merge_queue).toMatchObject([
+      { bead_id: run.bead_id, hold: { reason: 'shared_spec_unavailable' } }
+    ]);
+    expect(run.store.snapshot(WS).done).toMatchObject([{ bead_id: 'UI-next' }]);
+    expect(run.startAuto).not.toHaveBeenCalled();
+    run.store.cancelMerge(WS, {
+      expected_revision: run.store.snapshot(WS).revision,
+      bead_id: run.bead_id
+    });
+    run.observe(run.bead_id, MANUAL_HEAD, 'shared_spec_changed');
+    run.auto.enroll();
+    expect(run.store.snapshot(WS).merge_queue).toEqual([]);
+    expect(run.store.snapshot(WS).auto_merge_skips[run.bead_id]?.reason).toBe(
+      'review_hold_cancelled'
+    );
+  });
+
+  test('preserves a spent automatic review through source changes at one PR head', async () => {
+    const run = completionReviewHarness({
+      launch_fails: true,
+      enroll_review: true
+    });
+    await run.coordinator.reconcile();
+    await run.mq.kick();
+    expect(run.startAuto).toHaveBeenCalledOnce();
+
+    run.setRootVerdict({
+      enabled: false,
+      tier: 'review',
+      reason: 'shared_spec_changed'
+    });
+    await run.mq.kick();
+    run.setRootVerdict({
+      enabled: false,
+      tier: 'review',
+      reason: 'review_receipt_stale'
+    });
+    await run.mq.kick();
+
+    expect(run.startAuto).toHaveBeenCalledOnce();
+    expect(run.store.snapshot(WS).merge_queue[0].review_dispatch?.state).toBe(
+      'exhausted'
+    );
+  });
 
   test('starts review for the first auto-enrolled root while the following root merges in one pass', async () => {
     const run = completionReviewHarness({ later: true, enroll_review: true });

@@ -41,6 +41,7 @@ import {
   makeInquiryId,
   validateInquiryRequest
 } from '../worker/session-inquiry/contract.js';
+import { SHARED_SPEC_VERSION } from '../worker/shared-design.js';
 
 const log = debug('worker:queue');
 
@@ -268,9 +269,17 @@ function rejectResolveVerification(res) {
  * @param {number} revision
  * @param {string[]} members
  * @param {Response} res
+ * @param {boolean} [shared]
  * @returns {import('../worker/authoring-placement.js').PlacementAuthorization|null}
  */
-function checkAuthoringPlacement(root, raw, revision, members, res) {
+function checkAuthoringPlacement(
+  root,
+  raw,
+  revision,
+  members,
+  res,
+  shared = false
+) {
   const proof = authoringVerification(raw);
   const store = getWorkerRuntime().queueStore;
   if (!store.placementRevisionMatches(root, revision)) {
@@ -299,7 +308,10 @@ function checkAuthoringPlacement(root, raw, revision, members, res) {
         ...projectRunning(queue),
         ...projectPrWait(queue)
       ].map((row) => row.bead_id);
-      return verifyAuthoringPlacement(root, queue, proof, members, { placed });
+      return verifyAuthoringPlacement(root, queue, proof, members, {
+        placed,
+        shared
+      });
     }
   };
 }
@@ -375,6 +387,7 @@ export function workerQueueGetHandler(req, res) {
   res.status(200).json({
     ok: true,
     revision: queue.revision,
+    shared_spec_version: SHARED_SPEC_VERSION,
     serial_lane_count: queue.serial_lane_count,
     lanes: projectLanes(queue),
     running: projectRunning(queue),
@@ -467,7 +480,8 @@ export async function workerQueuePlaceHandler(req, res) {
         body.authoring_verification,
         body.expected_revision,
         [body.bead_id],
-        res
+        res,
+        body.shared_spec_version === SHARED_SPEC_VERSION
       )
     : null;
   if (automatic && !proof) {
@@ -477,6 +491,10 @@ export async function workerQueuePlaceHandler(req, res) {
     workspace_key,
     {
       bead_id: body.bead_id,
+      shared_request: {
+        version: body.shared_spec_version,
+        revision: body.shared_spec_revision
+      },
       lane: body.lane,
       index: body.index,
       expected_revision: body.expected_revision,
@@ -566,7 +584,8 @@ export async function workerQueuePlaceBundleHandler(req, res) {
         body.authoring_verification,
         body.expected_revision,
         shape.steps.map((step) => step.bead_id),
-        res
+        res,
+        body.shared_spec_version === SHARED_SPEC_VERSION
       )
     : null;
   if (automatic && !proof) {
@@ -576,6 +595,10 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     lane: body.lane,
     binds: shape.binds,
     steps: shape.steps,
+    shared_request: {
+      version: body.shared_spec_version,
+      revision: body.shared_spec_revision
+    },
     expected_revision: body.expected_revision,
     ...(proof ? { authoring: proof } : {})
   });

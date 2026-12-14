@@ -137,6 +137,8 @@ import { getWorkerRuntime } from './runtime.js';
 import { createScheduler } from './scheduler.js';
 import { createSessionInquiryRuntime } from './session-inquiry/service.js';
 import { createSessionMonitors } from './session-monitor.js';
+import { sharedMarked } from './shared-design.js';
+import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 import { baseUnresolvedReason, resolveTargetBase } from './target-base.js';
 import { replayUsage } from './usage-replay.js';
 import { runVerifyAtSha } from './verify-cmd.js';
@@ -708,7 +710,9 @@ export function createLiveBd(config) {
       return {
         bead_id,
         ready,
-        ...(include_issue ? { placement_issue: issue } : {}),
+        ...(include_issue || sharedMarked(md)
+          ? { placement_issue: issue }
+          : {}),
         blocked,
         repo: config.repo,
         target_base: resolved.ok ? resolved.base : '',
@@ -1112,14 +1116,59 @@ export function createWorkerAttachment(workspace_root, options = {}) {
           reason: /** @type {any} */ (snap.base_unresolved)
         };
       }
-      const base_ref = base || snap.base_oid || snap.target_base;
+      let base_ref = base || snap.base_oid || snap.target_base;
+      let shared;
+      if (sharedMarked(snap.placement_issue?.metadata)) {
+        try {
+          const checked = await resolveSharedSpec(
+            workspace_root,
+            snap.placement_issue,
+            resume_options.check_queued_authoring !== false
+          );
+          const {
+            group,
+            index,
+            revision,
+            base_sha,
+            scope,
+            ready,
+            work,
+            comparison,
+            tip,
+            root
+          } = checked;
+          shared = {
+            group,
+            index,
+            revision,
+            base_sha,
+            scope,
+            ready,
+            work,
+            comparison,
+            tip,
+            root
+          };
+          if (work !== root) {
+            base_ref = tip;
+          }
+        } catch (error) {
+          return {
+            ok: false,
+            reason: /** @type {`shared_spec_${string}`} */ (
+              sharedFailure(error)
+            )
+          };
+        }
+      }
       const proof =
         snap.bead_id && resume_options.check_queued_authoring !== false
           ? await queuedAuthoringVerification(
               workspace_root,
               runtime.queueStore.snapshot(workspace_root),
               snap.bead_id,
-              base_ref
+              base_ref,
+              !!shared
             )
           : null;
       if (proof === false) {
@@ -1129,6 +1178,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         };
       }
       return validateAdmission({
+        shared,
+        placing: resume_options.check_queued_authoring === false,
         allow_external_wait_resume:
           resume_options.allow_external_wait_resume === true,
         allow_conversation_return:
@@ -1145,6 +1196,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         base_label: snap.target_base,
         bead: {
           route: snap.route,
+          ...(shared
+            ? { shared_spec: snap.placement_issue?.metadata.shared_spec }
+            : {}),
           description: snap.description,
           spec_id: snap.spec_id,
           spec_id_conflict: snap.spec_id_conflict,
@@ -2654,6 +2708,26 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         prewarmIssuePrefix(key);
         if (activity_unsubscribe === null) {
           activity_unsubscribe = onWorkspaceActivity((root) => {
+            if (
+              root !== key &&
+              peekWorkspaceSnapshot(key)?.shared_peers?.has(root)
+            ) {
+              void requestWorkspaceSnapshot(root, 'shared-peer')
+                .then(async (result) => {
+                  if (!result.ok || result.stale) {
+                    return;
+                  }
+                  runtime.runnableCache.invalidate(key);
+                  runtime.runnableCache.refresh(key);
+                  const { scheduleListRefresh } =
+                    await import('../ws/refresh.js');
+                  scheduleListRefresh('shared-peer', key);
+                  await mergeQueue.kick();
+                })
+                .catch((error) =>
+                  log('shared source refresh failed for %s: %o', key, error)
+                );
+            }
             if (root === key || !holdsWaitingOn(root)) {
               return;
             }
@@ -3780,6 +3854,9 @@ async function checkUnattachedWorkerAdmission(
   });
   if (!shown || shown.ok !== true) {
     return { ok: false, reason: 'bd_snapshot_failed' };
+  }
+  if (sharedMarked(shown.data.metadata)) {
+    return { ok: false, reason: 'shared_spec_unavailable', issue: shown.data };
   }
   return {
     ok: true,

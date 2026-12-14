@@ -33,6 +33,7 @@ import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { launchOnActiveLogin } from './session-launch-accounts.js';
 import { SessionReviewReply } from './session-review.js';
+import { sharedMarked } from './shared-design.js';
 import { resolveTargetBase } from './target-base.js';
 import {
   SPEC_AUTHORING_PANE_MARKER,
@@ -287,6 +288,7 @@ function availableForAuthoring({ issue, queue, ready, root }) {
   if (
     !root ||
     !issue ||
+    sharedMarked(issue.metadata) ||
     issue.status !== 'open' ||
     issue.is_gate === true ||
     issue.issue_type === 'gate'

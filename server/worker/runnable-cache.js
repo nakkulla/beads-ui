@@ -31,6 +31,7 @@
 import path from 'node:path';
 import { awaitingUserReason } from '../../app/utils/awaiting-user-reason.js';
 import { complexReason } from '../../app/utils/complex-judgement.js';
+import { sharedSpecState } from '../../app/utils/plan-group.js';
 import { sessionPreferredReason } from '../../app/utils/session-preferred.js';
 import { specAfterBlockerActive } from '../../app/utils/spec-after-blocker.js';
 import {
@@ -114,7 +115,8 @@ export const RUNNABLE_ROUTES = new Set(WORKFLOW_ROUTES);
  * @property {string} route - The projected `metadata.route`, or `''`.
  * @property {boolean} admitted - Whether the row satisfies the legacy narrow
  * runnable qualification.
- * @property {'published'|'draft'|'none'|'conflict'|'n/a'} spec_state
+ * @property {'published'|'draft'|'none'|'conflict'|'n/a'|'shared_unavailable'} spec_state
+ * @property {string} [shared_error]
  * @property {boolean} has_description
  * @property {boolean} awaiting_user
  * @property {string} [awaiting_user_reason]
@@ -407,11 +409,12 @@ function qualify(row, blocked_by, context) {
   const is_quick_fix = route === 'quick_fix';
   const spec = resolveSpecId(row);
   const evidence = resolveSpecEvidence(row);
+  const shared = sharedSpecState(row);
   const spec_state = is_quick_fix
     ? 'n/a'
     : spec.conflict
       ? 'conflict'
-      : evidence.evidence;
+      : shared || evidence.evidence;
   const has_description =
     typeof row.description === 'string' && row.description.trim().length > 0;
   const awaiting_user = Object.hasOwn(meta, 'awaiting_user');
@@ -426,7 +429,8 @@ function qualify(row, blocked_by, context) {
     RUNNABLE_ROUTES.has(route) &&
     (is_quick_fix ? has_description : spec_state === 'published');
   const normalized_spec_review =
-    typeof meta.spec_review === 'string' ? meta.spec_review.trim() : '';
+    plan_group?.spec_review ||
+    (typeof meta.spec_review === 'string' ? meta.spec_review.trim() : '');
   const spec_id = !is_quick_fix && spec_state === 'published' ? spec.path : '';
   const spec_reviewer =
     !is_quick_fix &&
@@ -440,11 +444,11 @@ function qualify(row, blocked_by, context) {
   // (UI-f1qy §4.4): quick_fix 행의 `spec_id`는 admission 의미상 언제나 빈
   // 문자열이라, 그것을 재사용하면 스펙이 실제로 해석되는 quick_fix bead가
   // 아티팩트-우선 규칙을 어기고 description으로 떨어진다.
-  const scope_spec_id = spec.conflict ? '' : spec.path;
+  const scope_spec_id = spec.conflict || shared ? '' : spec.path;
   // 발행 여부도 route와 무관하게 판정한다 (UI-vb7u §2·§3): 위 `spec_id`는
   // quick_fix 행에서 admission 의미상 비어 있으므로, "이 bead에 발행된 spec이
   // 있는가"를 묻는 소비자가 그것을 읽으면 안 된다.
-  const published = evidence.evidence === 'published';
+  const published = (shared || evidence.evidence) === 'published';
   const complex_reason = complexReason(row.labels, meta);
   const hygiene_kind =
     typeof meta.hygiene_kind === 'string' ? meta.hygiene_kind.trim() : '';
@@ -455,6 +459,9 @@ function qualify(row, blocked_by, context) {
     route,
     admitted,
     spec_state,
+    ...(typeof row.shared_error === 'string'
+      ? { shared_error: row.shared_error }
+      : {}),
     has_description,
     awaiting_user,
     ...(awaiting_user_reason ? { awaiting_user_reason } : {}),
@@ -475,7 +482,9 @@ function qualify(row, blocked_by, context) {
     plan_state:
       is_quick_fix || spec_state !== 'published'
         ? 'none'
-        : planState(meta, route),
+        : shared && plan_group?.plan_path
+          ? 'approved'
+          : planState(meta, route),
     blocked: blocked_by !== null,
     blocked_by: blocked_by || [],
     ...(blocked_by !== null && blocked_by.length === 0
@@ -495,7 +504,9 @@ function qualify(row, blocked_by, context) {
     ...(complex_reason ? { complex_reason } : {}),
     ...(hygiene_kind ? { hygiene_kind } : {})
   };
-  if (scope_spec_id.length === 0) {
+  if (shared) {
+    item.scope = plan_group?.scope;
+  } else if (scope_spec_id.length === 0) {
     item.description_scope = parseDescriptionScope(row.description);
   }
   return item;
