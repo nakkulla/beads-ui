@@ -34,6 +34,10 @@ def verify(request):
 
     target = read_bead(opening["target"])
     metadata = source_metadata_dict(target)
+    # Shared placements are checked natively against the source. A race cannot
+    # turn this legacy call into a second, independently installed validator.
+    if any(key in metadata for key in ("shared_spec", "shared_registration", "shared_source", "shared_result")):
+        return None
     decision = authoring_decision(metadata)
     if continuing:
         # Earlier plan members may already have left the queue. The stored

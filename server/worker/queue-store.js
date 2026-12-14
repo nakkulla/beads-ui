@@ -20,6 +20,9 @@
  * @typedef {Object} QueueEntry
  * @property {string} bead_id - The bead placed in this lane.
  * @property {number} added_at - Epoch ms the bead entered this lane.
+ * @property {string} [shared_placement_id] - Opaque evidence of the CAS which created this seat.
+ * @property {string} [cleanup_target_sha] - Containing deployment target observed during cleanup.
+ * @property {string} [cleanup_head_sha] - PR head associated with that cleanup.
  * @property {string|null} [merge_sha] - Observed merge commit for this row.
  * @property {string|null} [cleanup_cursor] - Next post-merge cleanup step.
  * @property {string|null} [head_ref] - Branch identity retained for deferred cleanup.
@@ -40,6 +43,7 @@
  * fills the runtime fields at dispatch time. Runtime fields default to null.
  *
  * @typedef {Object} Attempt
+ * @property {string} [shared_placement_id]
  * @property {string|null} agy_slot_key
  * @property {string} [agy_account]
  * @property {boolean} [agy_isolated]
@@ -5677,6 +5681,9 @@ export function makeAttempt(fields) {
   return {
     attempt_id: fields.attempt_id,
     bead_id: fields.bead_id,
+    ...(typeof fields.shared_placement_id === 'string'
+      ? { shared_placement_id: fields.shared_placement_id }
+      : {}),
     ...(typeof fields.dispatch_route === 'string' ||
     fields.dispatch_route === null
       ? { dispatch_route: fields.dispatch_route }
@@ -11868,7 +11875,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -12037,7 +12044,12 @@ export function createQueueStore(options = {}) {
           target.entries.splice(
             clampIndex(step.index, target.entries.length),
             0,
-            makeQueueEntry(step.bead_id, added_at)
+            {
+              ...makeQueueEntry(step.bead_id, added_at),
+              ...(input.shared_placement_id
+                ? { shared_placement_id: input.shared_placement_id }
+                : {})
+            }
           );
           rebindLineageLane(next, step.bead_id, lane_id);
           if (input.authoring && !already_waiting.has(step.bead_id)) {
@@ -13545,7 +13557,14 @@ export function createQueueStore(options = {}) {
             prior.status = 'superseded';
           }
         }
-        next.attempts[attempt.attempt_id] = makeAttempt(attempt);
+        const placement = next.serial_lanes
+          .flatMap((lane) => lane.entries)
+          .find((row) => row.bead_id === attempt.bead_id)?.shared_placement_id;
+        next.attempts[attempt.attempt_id] = makeAttempt(
+          placement && isImplementationAttempt(attempt)
+            ? { ...attempt, shared_placement_id: placement }
+            : attempt
+        );
         return true;
       });
     },
@@ -16309,7 +16328,7 @@ export function createQueueStore(options = {}) {
      * monotonic sequence is accepted; retries may repeat the current step.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, cursor: string, merge_sha?: string, head_ref?: string|null, pr_url?: string|null }} input
+     * @param {{ bead_id: string, cursor: string, merge_sha?: string, head_ref?: string|null, pr_url?: string|null, cleanup_target_sha?:string, cleanup_head_sha?:string }} input
      * @returns {QueueOpResult}
      */
     setCleanupCursor(workspace, input) {
@@ -16341,6 +16360,12 @@ export function createQueueStore(options = {}) {
           return false;
         }
         entry.cleanup_cursor = input.cursor;
+        if (input.cleanup_target_sha && isSha(input.cleanup_target_sha)) {
+          entry.cleanup_target_sha = input.cleanup_target_sha.toLowerCase();
+        }
+        if (input.cleanup_head_sha && isSha(input.cleanup_head_sha)) {
+          entry.cleanup_head_sha = input.cleanup_head_sha.toLowerCase();
+        }
         if (isSha(input.merge_sha)) {
           entry.merge_sha = input.merge_sha.toLowerCase();
         }

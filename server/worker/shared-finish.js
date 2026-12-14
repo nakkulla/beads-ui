@@ -1,0 +1,388 @@
+import { isDeepStrictEqual } from 'node:util';
+import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
+import { runBd } from '../bd.js';
+import { acquireDeployLock } from './deploy-lock.js';
+import { SHA, nonempty, requireShared } from './shared-design.js';
+import { contained } from './shared-repository.js';
+import {
+  readSharedGroup,
+  readSharedIssue,
+  validRenewal
+} from './shared-spec.js';
+
+/** @typedef {{landing:string,verify:string,deploy:string}} LandingEvidence */
+
+/**
+ * A reused verification can name the pre-merge head. Its tree and script
+ * must still be the exact ones selected by the merge's first parent.
+ *
+ * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any}} input
+ * @returns {Promise<LandingEvidence>}
+ */
+export async function sharedLandingEvidence(input) {
+  const {
+    work,
+    base,
+    landing,
+    bead_id,
+    foreign,
+    queue,
+    gitRun,
+    resolveRepoOps,
+    operations
+  } = input;
+  requireShared(SHA.test(landing), 'shared_spec_result');
+  /** @param {string} expression */
+  async function resolve(expression) {
+    const result = await gitRun(['rev-parse', '--verify', expression], {
+      cwd: work
+    });
+    const sha = result.stdout.trim();
+    requireShared(result.code === 0 && SHA.test(sha), 'shared_spec_result');
+    return sha;
+  }
+  /** @param {string} sha */
+  async function declaration(sha) {
+    const policy = await resolveRepoOps({ repo: work, sha, gitRun });
+    requireShared(
+      policy &&
+        policy.ok !== false &&
+        Object.hasOwn(policy, 'verify') &&
+        Object.hasOwn(policy, 'deploy'),
+      'shared_spec_result'
+    );
+    return policy;
+  }
+  /** @param {string} kind
+   * @param {string} sha
+   * @param {any} policy */
+  async function exemption(kind, sha, policy) {
+    if (policy[kind] === null) {
+      return sha + ':repo-ops/config.toml#' + kind + '-absent';
+    }
+    if (!foreign && operations) {
+      const effective = await operations.hasConfig(sha);
+      if (effective.ok && effective[kind + '_opted_out'] === true) {
+        return sha + ':worker-opt-out#' + kind;
+      }
+    }
+    return null;
+  }
+  /** @param {import('./queue-store.js').RepoOperation} operation
+   * @param {any} policy */
+  function matches(operation, policy) {
+    return (
+      operation?.repo_id === work &&
+      operation.target_base === base &&
+      operation.state === 'succeeded' &&
+      !operation.execution_hold &&
+      operation.script_path === policy?.script &&
+      operation.script_blob_sha === policy?.blob_sha &&
+      operation.script_mode === policy?.mode &&
+      operation.script_object_type === policy?.object_type
+    );
+  }
+  const parent = await resolve(landing + '^1');
+  const before = await declaration(parent);
+  let verify = await exemption('verify', parent, before);
+  if (!verify) {
+    const tree = await resolve(landing + '^{tree}');
+    const head = input.head_sha;
+    const verified = Object.entries(queue.repo_operations).find(
+      ([, op]) =>
+        op.kind === 'verify' &&
+        matches(op, before.verify) &&
+        op.effective_base_sha === parent &&
+        op.target_tree === tree &&
+        (!head || op.verify_head_shas.includes(head)) &&
+        op.subjects.some(
+          (subject) =>
+            subject.bead_id === bead_id &&
+            (subject.merged_sha === landing ||
+              (head && subject.merged_sha === head))
+        )
+    );
+    if (!verified) {
+      throw new Error('shared_spec_result');
+    }
+    verify = 'repo-op:' + verified[0];
+  }
+  const subject = { target_base: base, merged_sha: landing, bead_id };
+  const exact =
+    !foreign && operations
+      ? await operations.findExactDeployOperation(subject)
+      : null;
+  const selected = exact?.operation_id
+    ? queue.repo_operations[exact.operation_id]?.target_sha
+    : input.target_sha;
+  if (!selected || !SHA.test(selected)) {
+    throw new Error('shared_spec_result');
+  }
+  if (selected !== landing) {
+    requireShared(
+      (
+        await gitRun(['merge-base', '--is-ancestor', landing, selected], {
+          cwd: work
+        })
+      ).code === 0,
+      'shared_spec_result'
+    );
+  }
+  const target = await declaration(selected);
+  let deploy = await exemption('deploy', selected, target);
+  if (!deploy) {
+    requireShared(!foreign && exact?.operation_id, 'shared_spec_result');
+    const evidence = await operations.deploymentEvidence(
+      exact.operation_id,
+      subject
+    );
+    const op = queue.repo_operations[evidence?.operation_id];
+    if (
+      !op ||
+      evidence.state !== 'succeeded' ||
+      op.kind !== 'deploy' ||
+      !op.target_sha ||
+      !SHA.test(op.target_sha)
+    ) {
+      throw new Error('shared_spec_result');
+    }
+    if (op.target_sha !== selected) {
+      requireShared(
+        (
+          await gitRun(
+            ['merge-base', '--is-ancestor', landing, op.target_sha],
+            { cwd: work }
+          )
+        ).code === 0,
+        'shared_spec_result'
+      );
+    }
+    const policy =
+      op.target_sha === selected ? target : await declaration(op.target_sha);
+    requireShared(
+      matches(op, policy.deploy) && op.effective_base_sha === op.target_sha,
+      'shared_spec_result'
+    );
+    deploy = 'repo-op:' + evidence.operation_id;
+  }
+  return { landing, verify, deploy };
+}
+
+/** @param {string} root
+ * @param {string} id
+ * @param {string} key
+ * @param {any} value */
+async function write(root, id, key, value) {
+  requireShared(
+    (await requireBdJsonCapabilityForWorkspace('write', root)).ok,
+    'shared_spec_write'
+  );
+  await runBd(
+    [
+      'update',
+      id,
+      '--set-metadata-json',
+      key + '=' + JSON.stringify(value),
+      '--json'
+    ],
+    { cwd: root }
+  );
+}
+
+/** @param {any} row */
+function cancelled(row) {
+  return /cancel|취소|duplicate|refuted|no-delta/iu.test(
+    row.close_reason || ''
+  );
+}
+
+/** Only reached after containment, required verification, deployment and closure.
+ * The same flock and approval-SHA key serialize direct-session and Worker acceptance.
+ *
+ * @param {string} root
+ * @param {any} issue
+ * @param {LandingEvidence|((work:string,base:string,foreign:boolean)=>Promise<LandingEvidence>)} source
+ * @param {import('./shared-spec.js').SharedInputs & {write?:typeof write}} [options] */
+export async function finishSharedSpec(root, issue, source, options = {}) {
+  const read = options.read || readSharedIssue;
+  const save = options.write || write;
+  const before = await readSharedGroup(issue, options);
+  const lock = await acquireDeployLock({
+    repo: before.owner,
+    shared_spec: true,
+    timeout_ms: 10000
+  });
+  if (!lock.ok) {
+    throw new Error('shared_spec_write');
+  }
+  try {
+    const group = await readSharedGroup(await read(root, issue.id), options);
+    requireShared(
+      group.owner === before.owner &&
+        group.revision === before.revision &&
+        isDeepStrictEqual(group.ref, before.ref),
+      'shared_spec_changed'
+    );
+    const { owner, ref, ledger, design, approved, revision } = group;
+    /** @param {string} target
+     * @param {string} id
+     * @param {string} key
+     * @param {any} value */
+    async function confirm(target, id, key, value) {
+      requireShared(
+        lock.ok &&
+          lock.child.exitCode === null &&
+          lock.child.signalCode === null,
+        'shared_spec_write'
+      );
+      try {
+        await save(target, id, key, value);
+      } catch {
+        /* An interrupted write needs a readback too. */
+      }
+      const current = await read(target, id);
+      requireShared(
+        isDeepStrictEqual(current.metadata[key], value),
+        'shared_spec_write'
+      );
+      return current;
+    }
+    const current = await group.check(root, await read(root, issue.id));
+    const member = group.registration(ref.task);
+    requireShared(
+      member.impact === approved.get(ref.task),
+      'shared_spec_result'
+    );
+    const evidence =
+      typeof source === 'function'
+        ? await source(
+            current.work,
+            member.work_base,
+            !!design.tasks.get(ref.task).foreign
+          )
+        : source;
+    requireShared(
+      current.status === 'closed' &&
+        !cancelled(current.row) &&
+        SHA.test(evidence.landing) &&
+        nonempty(evidence.verify) &&
+        nonempty(evidence.deploy),
+      'shared_spec_result'
+    );
+    await contained(current.work, evidence.landing, current.tip);
+    const previous = current.row.metadata.shared_result;
+    requireShared(
+      previous === undefined ||
+        (previous?.revision === current.revision &&
+          (!Object.hasOwn(previous, 'landing') ||
+            previous.landing === evidence.landing) &&
+          (!Object.hasOwn(previous, 'deployed') ||
+            previous.deployed === true) &&
+          (!Object.hasOwn(previous, 'verified') ||
+            previous.verified === true) &&
+          (!Object.hasOwn(previous, 'deploy') ||
+            previous.deploy === evidence.deploy) &&
+          (!Object.hasOwn(previous, 'review') ||
+            validRenewal(current.row.metadata, current.revision)) &&
+          (!Object.hasOwn(previous, 'verify') ||
+            previous.verify === evidence.verify ||
+            (member.renew &&
+              validRenewal(current.row.metadata, current.revision)))),
+      'shared_spec_result'
+    );
+    const latest = await read(current.root, issue.id);
+    requireShared(
+      latest.status === 'closed' &&
+        !cancelled(latest) &&
+        ['shared_result', 'shared_spec', 'impl_review'].every((key) =>
+          isDeepStrictEqual(latest.metadata[key], current.row.metadata[key])
+        ),
+      'shared_spec_result'
+    );
+    const result = {
+      ...previous,
+      revision: current.revision,
+      landing: evidence.landing,
+      verify: previous?.verify || evidence.verify,
+      verified: true,
+      deploy: previous?.deploy || evidence.deploy,
+      deployed: true
+    };
+    if (!isDeepStrictEqual(previous, result)) {
+      await confirm(current.root, issue.id, 'shared_result', result);
+    }
+    if (group.pending) {
+      return false;
+    }
+    /** @type {Record<string,any>} */
+    const results = Object.create(null);
+    for (const [name, task] of design.tasks) {
+      if (
+        !Object.hasOwn(ledger.members, name) ||
+        Object.hasOwn(ledger.holds || {}, name)
+      ) {
+        return false;
+      }
+      const member = ledger.members[name];
+      if (approved.get(name) !== member.impact) {
+        return false;
+      }
+      const target = await group.locations.rig(task.workspace, task.prefix);
+      const row = await read(target, member.id);
+      const proof = row.metadata.shared_result;
+      if (
+        row.status !== 'closed' ||
+        cancelled(row) ||
+        proof?.revision !== member.revision ||
+        (Object.hasOwn(proof, 'review') &&
+          !validRenewal(row.metadata, member.revision)) ||
+        !SHA.test(proof.landing) ||
+        !nonempty(proof.verify) ||
+        !nonempty(proof.deploy) ||
+        proof.verified !== true ||
+        proof.deployed !== true ||
+        (task.common && proof.common !== true)
+      ) {
+        return false;
+      }
+      const checked = await group.check(target, row);
+      await contained(checked.work, proof.landing, checked.tip);
+      results[name] = { id: member.id, result: proof };
+    }
+    const acceptance = { ...(ledger.acceptance || {}) };
+    const records = { ...results };
+    if (Object.hasOwn(acceptance, revision)) {
+      requireShared(
+        isDeepStrictEqual(acceptance[revision], records),
+        'shared_spec_result'
+      );
+      return true;
+    }
+    const fresh = await read(owner, ref.origin);
+    requireShared(
+      [
+        'shared_registration',
+        'shared_source',
+        'spec_review',
+        'plan_path',
+        'plan_approval',
+        'plan_review'
+      ].every((key) =>
+        isDeepStrictEqual(fresh.metadata[key], group.original.metadata[key])
+      ),
+      'shared_spec_changed'
+    );
+    acceptance[revision] = records;
+    const confirmed = await confirm(owner, ref.origin, 'shared_registration', {
+      ...ledger,
+      acceptance
+    });
+    requireShared(
+      isDeepStrictEqual(confirmed.metadata.shared_source, group.pin),
+      'shared_spec_changed'
+    );
+    return true;
+  } finally {
+    await lock.release();
+  }
+}

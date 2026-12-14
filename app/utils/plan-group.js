@@ -19,6 +19,12 @@
  * @property {string} id
  * @property {string} anchor - Trimmed `plan_task_anchor`, e.g. `Phase 2-3`.
  * @property {string} status
+ * @property {string} [workspace]
+ * @property {string} [root_dir]
+ * @property {string} [pr_url]
+ * @property {string} [reason]
+ * @property {string} [revision]
+ * @property {boolean} [cancelled]
  * @property {string[]} blocked_by - Open `blocks` blocker ids; empty when unknown.
  */
 
@@ -33,12 +39,40 @@
  * The per-row projection: the group plus where this row stands in it.
  *
  * @typedef {Object} PlanGroup
+ * @property {number} [shared_spec_version]
+ * @property {string} [spec_id]
+ * @property {string} [spec_sha]
+ * @property {string} [source_workspace]
+ * @property {string} [source]
+ * @property {string} [owner]
+ * @property {string} [origin]
+ * @property {string} [revision]
+ * @property {number} [repositories]
+ * @property {string[]} [scope]
+ * @property {string} [reason]
+ * @property {string} [spec_review]
+ * @property {string} [plan_review]
+ * @property {string} [plan_approval]
+ * @property {boolean} [accepted]
  * @property {string} plan_path
  * @property {string} slug
  * @property {number} index - 1-based position of the row among `members`.
  * @property {number} total - `members.length`.
  * @property {PlanGroupMember[]} members
  */
+
+/** @param {any} row
+ * @returns {'published'|'shared_unavailable'|null} */
+export function sharedSpecState(row) {
+  if (!row?.metadata || !Object.hasOwn(row.metadata, 'shared_spec')) {
+    return null;
+  }
+  const group = row.shared_group || row.plan_group;
+  return group?.shared_spec_version === 1 &&
+    !group.reason?.startsWith('shared_spec_')
+    ? 'published'
+    : 'shared_unavailable';
+}
 
 const ANCHOR_RE = /^Phase (\d+)(?:-(\d+))?$/;
 const SLUG_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}-/;
@@ -108,7 +142,8 @@ export function buildPlanGroups(issues, blockedByOf) {
       id.length === 0 ||
       seen_ids.has(id) ||
       !meta ||
-      typeof meta !== 'object'
+      typeof meta !== 'object' ||
+      Object.hasOwn(meta, 'shared_spec')
     ) {
       continue;
     }

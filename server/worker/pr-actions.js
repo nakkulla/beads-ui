@@ -103,6 +103,8 @@ import {
   conditionWaitState,
   conditionWaitTipFor
 } from './resolution-ladder.js';
+import { sharedMarked } from './shared-design.js';
+import { finishSharedSpec, sharedLandingEvidence } from './shared-finish.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:pr-actions');
@@ -281,6 +283,7 @@ function authoritativeMergeSha(pr) {
  * @param {{
  *   workspace: string,
  *   repo: string,
+ *   resolveShared?: typeof import('./shared-spec.js').resolveSharedSpec,
  *   store: any,
  *   gh: any,
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
@@ -515,6 +518,8 @@ export function createPrActions(deps) {
    * @type {Set<string>}
    */
   const in_flight = new Set();
+  /** @type {Set<string>} */
+  const shared_subjects = new Set();
 
   const activity = deps.activity || null;
   const external = deps.external || null;
@@ -1236,7 +1241,9 @@ export function createPrActions(deps) {
     } catch (err) {
       log('review receipt read failed for %s: %o', bead_id, err);
       return {
-        review_receipt_state: 'invalid',
+        review_receipt_state: shared_subjects.has(bead_id)
+          ? 'shared_spec_unavailable'
+          : 'invalid',
         receipt_state: { state: 'probe_error', codes: [], details: [] },
         authority_unreadable: true,
         fetch_failure_class
@@ -1248,13 +1255,30 @@ export function createPrActions(deps) {
       !Array.isArray(issue.metadata)
         ? issue.metadata
         : null;
+    if (sharedMarked(metadata)) {
+      shared_subjects.add(bead_id);
+    } else if (shared_subjects.has(bead_id)) {
+      return {
+        review_receipt_state: 'shared_spec_unavailable',
+        receipt_state: { state: 'probe_error', codes: [], details: [] },
+        authority_unreadable: false,
+        fetch_failure_class
+      };
+    }
     const receipt_state = await duringStage(bead_id, 'execution_receipt', () =>
       receiptGateStateOf(metadata, bead_id, head_sha, tracked)
     );
     const review_receipt_state = await duringStage(
       bead_id,
       'review_receipt',
-      () => reviewReceiptState(issue, head_sha, tracked)
+      () =>
+        reviewReceiptState(
+          issue,
+          head_sha,
+          tracked,
+          workspace,
+          deps.resolveShared
+        )
     );
     return {
       authority_unreadable: false,
@@ -1789,7 +1813,10 @@ export function createPrActions(deps) {
         ) {
           return cancelled('pr_base_changed');
         }
-        if (!preliminary.enabled) {
+        if (
+          !preliminary.enabled &&
+          !preliminary.reason?.startsWith('shared_spec_')
+        ) {
           return cancelled(preliminary.reason || 'gate_blocked');
         }
         if (config.verify_script_path !== basis.script_path) {
@@ -2995,15 +3022,73 @@ export function createPrActions(deps) {
       cursor: 'parent_close'
     });
     markStep(bead_id, 'parent_close');
-    const closed = await closeBead(bead_id);
+    // Restart loses in-memory membership. Read before closing so an interrupted
+    // acceptance can resume without touching an already closed shared issue.
+    let issue;
+    try {
+      issue = await deps.bd.readIssue?.(bead_id);
+      if (
+        (deps.bd.readIssue && !issue) ||
+        (shared_subjects.has(bead_id) && !sharedMarked(issue?.metadata))
+      ) {
+        throw new Error('shared_spec_unavailable');
+      }
+    } catch (error) {
+      log('closure membership unavailable for %s: %o', bead_id, error);
+      return failCleanup(
+        bead_id,
+        'parent_close',
+        'bd_read_failed',
+        null,
+        false
+      );
+    }
+    const shared = sharedMarked(issue?.metadata);
+    const closed =
+      shared && issue?.status === 'closed'
+        ? { ok: true, wrote: false }
+        : await closeBead(bead_id);
     if (!closed.ok) {
       return failCleanup(
         bead_id,
         'parent_close',
         'bd_close_failed',
         null,
-        closed.wrote
+        closed.wrote && !shared
       );
+    }
+    if (shared) {
+      try {
+        const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
+        await finishSharedSpec(workspace, issue, (work, base, foreign) =>
+          sharedLandingEvidence({
+            work,
+            base,
+            foreign,
+            bead_id,
+            queue,
+            landing: row.merge_sha,
+            target_sha: row.cleanup_target_sha,
+            head_sha:
+              row.cleanup_head_sha ||
+              queue.completion_intents[bead_id]?.merge_head_sha ||
+              deps.observations.get(workspace, bead_id)?.pr?.head_sha,
+            operations: repo_operations,
+            gitRun: deps.gitRun,
+            resolveRepoOps
+          })
+        );
+        shared_subjects.delete(bead_id);
+      } catch (error) {
+        log('shared acceptance unavailable for %s: %o', bead_id, error);
+        return failCleanup(
+          bead_id,
+          'parent_close',
+          'shared_spec_result',
+          null,
+          false
+        );
+      }
     }
     if (external && typeof external.drop === 'function') {
       try {
@@ -3231,7 +3316,11 @@ export function createPrActions(deps) {
       }
       deps.store.setCleanupCursor?.(workspace, {
         bead_id,
-        cursor: 'repo_operations'
+        cursor: 'repo_operations',
+        cleanup_target_sha: synced.sha,
+        cleanup_head_sha:
+          refs.verified_head_sha ||
+          deps.observations.get(workspace, bead_id)?.pr?.head_sha
       });
       markStep(bead_id, 'repo_operations');
       const config = repo_operations
@@ -3619,7 +3708,11 @@ export function createPrActions(deps) {
     }
     deps.store.setCleanupCursor?.(workspace, {
       bead_id,
-      cursor: 'repo_operations'
+      cursor: 'repo_operations',
+      cleanup_target_sha: merge_sha,
+      cleanup_head_sha:
+        refs.verified_head_sha ||
+        deps.observations.get(workspace, bead_id)?.pr?.head_sha
     });
     markStep(bead_id, 'repo_operations');
     const judged = await judgeForeignPostMerge({
@@ -4741,6 +4834,43 @@ export function createPrActions(deps) {
       );
       if (stale) {
         return stale;
+      }
+    }
+    // Candidate verification may outlive the approved source even when the PR head is unchanged.
+    if (shared_subjects.has(bead_id)) {
+      const probe = target
+        ? createAncestryProbe({
+            gitRun: deps.gitRun,
+            repo: target.path,
+            remote: target.remote
+          })
+        : probeAncestry;
+      const current = await readGateAuthority(bead_id, head_sha, probe);
+      if (
+        current.authority_unreadable ||
+        current.review_receipt_state !== 'current'
+      ) {
+        const state = current.review_receipt_state;
+        const reason =
+          !current.authority_unreadable && ['stale', 'missing'].includes(state)
+            ? 'review_receipt_' + state
+            : state === 'shared_spec_changed'
+              ? state
+              : 'shared_spec_unavailable';
+        return { ok: false, action: 'refused', reason, head_sha };
+      }
+      if (!['waived', 'ok'].includes(current.receipt_state.state)) {
+        return {
+          ok: false,
+          action: 'refused',
+          reason:
+            'receipt_unbacked:' +
+            (current.receipt_state.codes[0] || current.receipt_state.state),
+          head_sha
+        };
+      }
+      if (discardActive(deps.store.snapshot(workspace), bead_id)) {
+        return refuse('discard_in_progress');
       }
     }
     if (

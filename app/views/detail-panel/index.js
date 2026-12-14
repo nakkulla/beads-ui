@@ -1540,6 +1540,7 @@ export function createDetailPanel(mount_element, options) {
     const plan_path = item.plan_group ? String(item.plan_group.plan_path) : '';
     return {
       root_dir,
+      transport: transport || undefined,
       lanes: queue ? planPlaceLanesOf(queue) : [],
       skipped: plan_skips.get(root_dir, plan_path)
     };
@@ -3075,11 +3076,13 @@ export function createDetailPanel(mount_element, options) {
         ? html`<div class="detail-kv">
             <span class="detail-kv__k">spec_review</span>
             <span class="detail-kv__v"
-              >${md.spec_review || '없음'}${specStale ? ' · stale' : ''}</span
+              >${stages.spec?.receipt || md.spec_review || '없음'}${specStale
+                ? ' · stale'
+                : ''}</span
             >
           </div>`
         : ''}
-      ${wf.route === 'full_plan'
+      ${wf.route === 'full_plan' || plan
         ? html`<div class="detail-kv">
               <span class="detail-kv__k">plan_review</span>
               <span class="detail-kv__v"

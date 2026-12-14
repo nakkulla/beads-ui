@@ -6,6 +6,7 @@ import { runShell } from '../bd.js';
 import { debug } from '../logging.js';
 import { resolveDotfilesRoot, resolveWorkflowPython } from './attempt-facts.js';
 import { authoringVerification } from './authoring-evidence.js';
+import { verifySharedAuthoring } from './shared-authoring.js';
 
 /** @import { AuthoringVerification } from './authoring-evidence.js' */
 /** @import { Queue } from './queue-store.js' */
@@ -69,7 +70,7 @@ const verifier = fileURLToPath(
  * @param {Queue} queue
  * @param {AuthoringVerification} proof
  * @param {string[]} members
- * @param {{ placed?: string[], base?: string, continuing?: boolean }} [context]
+ * @param {{ placed?: string[], base?: string, continuing?: boolean, shared?: boolean }} [context]
  */
 export async function verifyAuthoringPlacement(
   root,
@@ -85,6 +86,9 @@ export async function verifyAuthoringPlacement(
     opening.target !== proof.target
   ) {
     return false;
+  }
+  if (context.shared) {
+    return verifySharedAuthoring(root, opening, proof, members, context);
   }
   const dotfiles = await resolveDotfilesRoot({
     homeDir: os.homedir(),
@@ -135,9 +139,16 @@ export async function verifyAuthoringPlacement(
  * @param {Queue} queue
  * @param {string} bead_id
  * @param {string} base
+ * @param {boolean} [shared]
  * @returns {Promise<AuthoringVerification|null|false>} null for ordinary placements.
  */
-export async function queuedAuthoringVerification(root, queue, bead_id, base) {
+export async function queuedAuthoringVerification(
+  root,
+  queue,
+  bead_id,
+  base,
+  shared = false
+) {
   if (!Object.hasOwn(queue.authoring_placements, bead_id)) {
     return null;
   }
@@ -145,7 +156,8 @@ export async function queuedAuthoringVerification(root, queue, bead_id, base) {
   return proof &&
     (await verifyAuthoringPlacement(root, queue, proof, [bead_id], {
       base,
-      continuing: true
+      continuing: true,
+      shared
     }))
     ? proof
     : false;

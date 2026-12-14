@@ -296,7 +296,9 @@ export function mergeQueueCandidates(
       !record?.foreign &&
       (!external || typeof record?.session_base_sha === 'string') &&
       gate.reason !== null &&
-      AUTO_REVIEW_HOLD_REASONS.has(gate.reason);
+      (AUTO_REVIEW_HOLD_REASONS.has(gate.reason) ||
+        gate.reason === 'shared_spec_changed' ||
+        gate.reason === 'shared_spec_unavailable');
     const eligible =
       gate.enabled === true ||
       (conflicting &&

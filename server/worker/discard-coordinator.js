@@ -818,7 +818,12 @@ export function createDiscardCoordinator(deps, options = {}) {
       'plan_path',
       'spec_review',
       'plan_review',
-      'plan_approval'
+      'plan_approval',
+      'shared_spec',
+      'shared_source',
+      'shared_registration',
+      'shared_result',
+      'planned_execution'
     ]) {
       const source = key === 'spec_id' ? parent_issue : parent_metadata;
       parent_authority[key] = Object.hasOwn(source, key)
@@ -2080,7 +2085,12 @@ export function createDiscardCoordinator(deps, options = {}) {
       'plan_path',
       'spec_review',
       'plan_review',
-      'plan_approval'
+      'plan_approval',
+      'shared_spec',
+      'shared_source',
+      'shared_registration',
+      'shared_result',
+      'planned_execution'
     ]) {
       const source = key === 'spec_id' ? issue : metadata;
       authority[key] = Object.hasOwn(source, key)
@@ -2100,8 +2110,20 @@ export function createDiscardCoordinator(deps, options = {}) {
       'plan_path',
       'spec_review',
       'plan_review',
-      'plan_approval'
+      'plan_approval',
+      'shared_spec',
+      'shared_source',
+      'shared_registration',
+      'shared_result',
+      'planned_execution'
     ]) {
+      if (
+        !Object.hasOwn(left, key) &&
+        right?.[key]?.present === false &&
+        (key.startsWith('shared_') || key === 'planned_execution')
+      ) {
+        continue;
+      }
       if (!isAuthorityValue(left?.[key]) || !isAuthorityValue(right?.[key])) {
         return false;
       }

@@ -11,6 +11,8 @@ export const AUTO_REVIEW_HOLD_REASONS = new Set([
 ]);
 export const REVIEW_HOLD_REASONS = new Set([
   ...AUTO_REVIEW_HOLD_REASONS,
+  'shared_spec_unavailable',
+  'shared_spec_changed',
   'review_receipt_undetermined'
 ]);
 

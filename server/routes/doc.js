@@ -39,7 +39,7 @@ function errorCode(status) {
  * @param {Request} req
  * @param {Response} res
  */
-export function docHandler(req, res) {
+export async function docHandler(req, res) {
   const workspace =
     typeof req.query.workspace === 'string' ? req.query.workspace : '';
   const rel = typeof req.query.path === 'string' ? req.query.path : '';
@@ -89,6 +89,59 @@ export function docHandler(req, res) {
     return;
   }
 
+  if (Object.hasOwn(req.query, 'shared_revision')) {
+    try {
+      const { repositories } = await import('../worker/shared-repository.js');
+      const { readSharedIssue, readSharedGroup } =
+        await import('../worker/shared-spec.js');
+      const { ISSUE_ID } = await import('../worker/shared-design.js');
+      const { shared_owner, shared_origin, shared_revision } = req.query;
+      if (
+        typeof shared_owner !== 'string' ||
+        typeof shared_origin !== 'string' ||
+        !ISSUE_ID.test(shared_origin)
+      ) {
+        throw new Error('invalid reference');
+      }
+      const locations = await repositories({ registered: [...allowed] });
+      const owner = await locations.rig(
+        shared_owner,
+        shared_origin.slice(0, shared_origin.lastIndexOf('-'))
+      );
+      const group = await readSharedGroup(
+        await readSharedIssue(owner, shared_origin),
+        { locations }
+      );
+      const document =
+        rel === group.spec_id
+          ? group.content
+          : rel === group.plan_path
+            ? group.plan
+            : null;
+      if (
+        group.owner !== owner ||
+        group.ref.origin !== shared_origin ||
+        group.revision !== shared_revision ||
+        group.source.root !== (await locations.canonical(ws_resolved)) ||
+        !document ||
+        !resolved.path.startsWith(group.source.root + path.sep)
+      ) {
+        throw new Error('unapproved document');
+      }
+      if (Buffer.byteLength(document) > MAX_DOC_BYTES) {
+        res.status(413).json({ ok: false, error: errorCode(413) });
+        return;
+      }
+      res
+        .set('Cache-Control', 'no-store')
+        .set('X-Content-Type-Options', 'nosniff')
+        .type('text/plain')
+        .send(document);
+    } catch {
+      res.status(403).json({ ok: false, error: errorCode(403) });
+    }
+    return;
+  }
   let content;
   try {
     content = fs.readFileSync(resolved.path, 'utf8');

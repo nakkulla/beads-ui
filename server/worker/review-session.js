@@ -177,6 +177,9 @@ export function foreignReviewPromptSection(target) {
  * @returns {string}
  */
 function holdReasonFor(state) {
+  if (state.startsWith('shared_spec_')) {
+    return state;
+  }
   return state === 'spec_id_missing'
     ? 'spec_id_missing'
     : `review_receipt_${state}`;

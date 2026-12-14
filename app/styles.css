@@ -7814,6 +7814,24 @@ summary.repo-ops-log-viewer__attempt-head {
   font-family: inherit;
 }
 
+.shared-placement {
+  box-sizing: border-box;
+  max-height: calc(100dvh - 2 * var(--sp-16));
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.shared-placement label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-6);
+}
+
+.shared-placement .ui-select {
+  max-width: 100%;
+}
+
 /* 모바일 (UI-qm12 §5.5): 팝업은 카드 폭 전체를 쓰는 블록으로 줄 아래에 펼친다 —
    별도 시트 컴포넌트를 두지 않는다. */
 @media (max-width: 640px) {

@@ -1710,6 +1710,7 @@ export function createMonitorView(mount_element, options) {
     const plan_path = item.plan_group ? String(item.plan_group.plan_path) : '';
     return {
       root_dir,
+      transport: transport || undefined,
       lanes: planPlaceLanesOf(queueOf(root_dir)),
       skipped: plan_skips.get(root_dir, plan_path)
     };

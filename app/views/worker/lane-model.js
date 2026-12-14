@@ -241,12 +241,14 @@ export const READINESS_FILTER_OPTIONS = [
  * 후보 route 필터의 네 값 (UI-q1tg §3.2). 준비도와 달리 **다중 선택**이고 빈
  * 배열이 "전체"이므로, 저장값 없는 사용자는 지금 화면 그대로다.
  *
- * @type {ReadonlyArray<{ value: 'quick_fix'|'spec_backed'|'full_plan'|'unset', label: string }>}
+ * @type {ReadonlyArray<{ value: 'quick_fix'|'spec_backed'|'full_plan'|'shared_spec'|'shared_plan'|'unset', label: string }>}
  */
 export const ROUTE_FILTER_OPTIONS = [
   { value: 'quick_fix', label: 'quick_fix' },
   { value: 'spec_backed', label: 'spec_backed' },
   { value: 'full_plan', label: 'full_plan' },
+  { value: 'shared_spec', label: '공유 스펙' },
+  { value: 'shared_plan', label: 'plan' },
   { value: 'unset', label: 'unset' }
 ];
 
@@ -2861,6 +2863,9 @@ function rowLocationLabel(bead_id, locations, states) {
  * @returns {import('../../utils/scope-overlap.js').ScopeSource}
  */
 function runnableSourceOf(item, bead_scope_by_root, runnable_source_by_bead) {
+  if (item.plan_group?.shared_spec_version) {
+    return { spec_path: '', plan_path: '' };
+  }
   const own = runnable_source_by_bead.get(item.id) || {};
   const record = bead_scope_by_root.get(item.root_dir);
   const entry = record ? record[item.id] : undefined;
@@ -4802,7 +4807,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
             route_ok: placement.route_ok,
             awaiting_user: placement.awaiting_user,
             missing_description: placement.missing_description,
-            placement_spec: placement.spec
+            placement_spec: placement.spec,
+            ...(entry.shared_error ? { shared_error: entry.shared_error } : {})
           }
         : null;
       /** @type {string[]} */
@@ -5815,7 +5821,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
   /** @param {LaneItem} item */
   const routePass = (item) =>
     filter_routes.length === 0 ||
-    filter_routes.includes(routeFilterValueOf(item));
+    filter_routes.includes(routeFilterValueOf(item)) ||
+    (item.plan_group?.shared_spec_version === 1 &&
+      filter_routes.includes(
+        item.plan_group.plan_path ? 'shared_plan' : 'shared_spec'
+      ));
   // 우선순위·타입·라벨 세 축 (UI-p7s2 §6). **판정할 필드가 없는 행은 일치로
   // 본다** — 서버 큐 스냅샷에서 온 행은 오버레이가 닿지 않으면 그 필드를 아예
   // 모르고, 모름을 불일치로 읽으면 대기 레인이 통째로 흐려진다 (fail-quiet).

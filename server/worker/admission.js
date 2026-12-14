@@ -57,6 +57,7 @@
 import { parseArtifactScope, parseNameOnlyLog } from './artifact-scope.js';
 import { EXTERNAL_WAIT_KEY } from './external-wait/contract.js';
 import { WORKFLOW_ROUTES } from './routes.js';
+import { sharedMarked } from './shared-design.js';
 
 /**
  * Admission receipt: any reviewer token + EXACTLY 40 hex.
@@ -83,7 +84,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  * base there is nothing for this validator to ask git about
  * (worker-base-scope-alignment §1).
  *
- * @typedef {'worker_ineligible'|'awaiting_user'|'external_wait'|'bd_snapshot_failed'|'gh_unavailable'|'invalid_route'|'missing_description'|'spec_id_conflict'|'spec_missing'|'plan_missing'|`spec_missing_at_base:${string}`|`base_unresolved:${string}`|'receipt_missing_or_malformed'|'receipt_unreachable'|'git_error'|'authoring_verification_invalid'} AdmissionReason
+ * @typedef {'worker_ineligible'|'awaiting_user'|'external_wait'|'bd_snapshot_failed'|'gh_unavailable'|'invalid_route'|'missing_description'|'spec_id_conflict'|'spec_missing'|'plan_missing'|`spec_missing_at_base:${string}`|`base_unresolved:${string}`|'receipt_missing_or_malformed'|'receipt_unreachable'|'git_error'|'authoring_verification_invalid'|`shared_spec_${string}`} AdmissionReason
  */
 
 /**
@@ -110,7 +111,11 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  */
 
 /**
+ * @typedef {{group:string,index:number,revision:string,work:string,base_sha:string,scope:string[],ready:boolean,comparison?:string[],root?:string,tip?:string}} SharedAdmission
+ */
+/**
  * @typedef {Object} AdmissionResult
+ * @property {SharedAdmission} [shared]
  * @property {Record<string, any>} [issue] - Same authoritative read, requested by HTTP follow-up placement.
  * @property {boolean} ok - True when the bead may auto-run.
  * @property {AdmissionReason} [reason]
@@ -148,6 +153,8 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  *   repo: string,
  *   base: string,
  *   base_label?: string,
+ *   shared?: SharedAdmission,
+ *   placing?: boolean,
  *   allow_external_wait_resume?: boolean,
  *   allow_conversation_return?: boolean,
  *   bead: {
@@ -208,6 +215,10 @@ export async function validateAdmission(input) {
   if (!ADMISSIBLE_ROUTES.includes(/** @type {any} */ (bead && bead.route))) {
     return { ok: false, reason: 'invalid_route' };
   }
+  const shared = input.shared;
+  if (sharedMarked(bead) && (!shared || bead.route !== 'spec_backed')) {
+    return { ok: false, reason: 'shared_spec_unavailable' };
+  }
   if (bead.route === 'quick_fix') {
     if (
       typeof bead.description !== 'string' ||
@@ -238,7 +249,7 @@ export async function validateAdmission(input) {
    * @returns {Promise<{ code: number, stdout: string }>}
    */
   const git = async (args) => {
-    const r = await gitRun(args, { cwd: repo });
+    const r = await gitRun(args, { cwd: shared?.work || repo });
     return { code: r.code, stdout: r.stdout };
   };
 
@@ -296,7 +307,7 @@ export async function validateAdmission(input) {
    * @returns {Promise<{ delta_shas: string[], changed_paths: string[] }|null>}
    */
   const probeArtifact = async (artifact_path, scope, anchor_sha) => {
-    const pathspecs = [artifact_path];
+    const pathspecs = artifact_path ? [artifact_path] : [];
     for (const item of scope) {
       if (!pathspecs.includes(item)) {
         pathspecs.push(item);
@@ -315,6 +326,38 @@ export async function validateAdmission(input) {
   };
 
   try {
+    if (shared) {
+      if (!shared.ready && !input.placing) {
+        return { ok: false, reason: 'shared_spec_prerequisite' };
+      }
+      const anchor = shared.base_sha;
+      if (
+        (await git(['merge-base', '--is-ancestor', anchor, base])).code !== 0
+      ) {
+        return { ok: false, reason: 'shared_spec_base' };
+      }
+      const cursor = await resolveCursor(bead.last_checked_sha);
+      if (cursor.error) {
+        return { ok: false, reason: 'git_error' };
+      }
+      const from =
+        cursor.sha &&
+        (await git(['merge-base', '--is-ancestor', anchor, cursor.sha]))
+          .code === 0
+          ? cursor.sha
+          : anchor;
+      const delta = await probeArtifact('', shared.scope, from);
+      if (!delta) {
+        return { ok: false, reason: 'git_error' };
+      }
+      return {
+        ok: true,
+        shared,
+        ...(delta.delta_shas.length
+          ? { stale: { receipt_sha: from, ...delta } }
+          : {})
+      };
+    }
     // Base must resolve as a commit FIRST — this is what lets a later non-zero
     // cat-file be read as "spec path missing" instead of "bad revision".
     const base_ok = await git([

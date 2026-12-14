@@ -25,6 +25,7 @@ import { placeMenuLanes } from './placement.js';
  * `세션 필요` marks.
  *
  * @typedef {Object} PlanPlaceContext
+ * @property {(type:string,payload:any)=>any} [transport]
  * @property {string} root_dir - The repository the placement targets; always sent.
  * @property {PlanPlaceLane[]} lanes - Serial lanes only. Empty means no exit line.
  * @property {PlanSkip[]} skipped - The last reply's refusals for this plan.

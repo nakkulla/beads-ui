@@ -67,6 +67,7 @@ import {
 } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
+import { reasonText, repositoryLabel, sharedPopover } from './shared-spec.js';
 import { resolveConnection, waitResolutionLine } from './tile-resolve.js';
 import {
   SUMMARY_CHIPS,
@@ -994,6 +995,18 @@ function readinessJudgement(item) {
   }
   if (label.length === 0 && item.missing_description === true) {
     label = '본문 필요';
+  } else if (
+    label.length === 0 &&
+    item.placement_spec === 'shared_unavailable'
+  ) {
+    return {
+      label: '공유 스펙 확인 필요',
+      title: reasonText(
+        item.shared_error ||
+          item.plan_group?.reason ||
+          'shared_spec_unavailable'
+      )
+    };
   } else if (label.length === 0 && item.placement_spec === 'conflict') {
     label = '스펙 충돌';
   } else if (
@@ -1634,6 +1647,11 @@ function planGroupOf(item) {
     typeof group.slug !== 'string' ||
     group.slug.length === 0 ||
     typeof group.plan_path !== 'string' ||
+    (Object.hasOwn(group, 'shared_spec_version') &&
+      (group.shared_spec_version !== 1 ||
+        typeof group.spec_id !== 'string' ||
+        !group.spec_id ||
+        !/^[a-f0-9]{40}$/u.test(group.revision))) ||
     !Number.isInteger(group.index) ||
     !Number.isInteger(group.total) ||
     !Array.isArray(group.members)
@@ -1652,6 +1670,24 @@ function planGroupOf(item) {
  */
 export function planChipLabel(item) {
   const group = planGroupOf(item);
+  if (group?.shared_spec_version === 1) {
+    if (
+      group.index < 1 ||
+      group.index > group.total ||
+      group.members.length !== group.total
+    ) {
+      return '';
+    }
+    if (group.total === 1) {
+      return group.plan_path ? 'plan' : '';
+    }
+    return (
+      (group.plan_path ? 'plan ' : '공유 스펙 ') +
+      group.index +
+      '/' +
+      group.total
+    );
+  }
   return group ? `plan ${group.slug} ${group.index}/${group.total}` : '';
 }
 
@@ -1672,6 +1708,26 @@ export function planChipTemplate(item, open = false) {
     return '';
   }
   const label = planChipLabel(item);
+  if (!label) {
+    return '';
+  }
+  if (group.shared_spec_version === 1) {
+    return html`${[label, repositoryLabel(group)]
+      .filter(Boolean)
+      .map(
+        (text) =>
+          html`<button
+            type="button"
+            class="ui-chip ctl-chip ctl-chip--label judgement-chip worker-card__plan"
+            data-chip-key="plan"
+            data-bead-id=${item.id}
+            aria-expanded=${open ? 'true' : 'false'}
+            title=${group.spec_id}
+          >
+            ${text}
+          </button>`
+      )}`;
+  }
   return html`<button
     type="button"
     class="ui-chip ctl-chip ctl-chip--label judgement-chip worker-card__plan"
@@ -2376,7 +2432,8 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {boolean} [route_ok] - Placement route validity, when facts exist.
  * @property {boolean} [awaiting_user] - Placement waits for user input.
  * @property {boolean} [missing_description] - quick_fix description is absent.
- * @property {'published'|'draft'|'none'|'conflict'|'n/a'} [placement_spec] -
+ * @property {string} [shared_error]
+ * @property {'published'|'draft'|'none'|'conflict'|'n/a'|'shared_unavailable'} [placement_spec] -
  * Placement spec judgment, when facts exist.
  * @property {'candidate'|'queue'|'running'|'runnable'|'pr_wait'|'done'|'s1'|'s2'|'s3'|'s4'|'s5'} lane -
  * Owning lane. `running`/`runnable` exist only for the monitor tab, which mixes
@@ -5409,6 +5466,9 @@ function planPopoverContent(item, plan_context) {
     return null;
   }
   const context = plan_context ? plan_context(item) : null;
+  if (group.shared_spec_version === 1) {
+    return sharedPopover(group, item.id, context);
+  }
   const root_dir =
     context?.root_dir ||
     (typeof item.root_dir === 'string' ? item.root_dir : '');

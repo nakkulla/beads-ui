@@ -286,6 +286,8 @@ function completionRetryDelayMs(attempts) {
 export const COMPLETION_FAILURE_POLICY = Object.freeze({
   receipt_unbacked: 'metadata_watch',
   spec_id_missing: 'metadata_watch',
+  shared_spec_unavailable: 'metadata_watch',
+  shared_spec_changed: 'metadata_watch',
   review_receipt_missing: 'metadata_watch',
   review_receipt_stale: 'metadata_watch',
   // A malformed receipt joins the other three (2026-08-28 auto-review-dispatch

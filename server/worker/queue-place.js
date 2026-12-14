@@ -33,6 +33,7 @@ import { beadDeferLockKey } from './bead-defer.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { getWorkerRuntime } from './runtime.js';
+import { matchesSharedRequest, sharedMarked } from './shared-design.js';
 import {
   discoveredFromSources,
   readSpecAuthoringIssue
@@ -494,7 +495,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -517,7 +518,11 @@ export async function placeBeadInQueue(
       queue: queueStore().snapshot(workspace_key)
     };
   }
-  if (submitted) {
+  if (
+    submitted &&
+    input.shared_request?.version === undefined &&
+    input.shared_request?.revision === undefined
+  ) {
     const prior =
       queueStore().snapshot(workspace_key).followup_requests[bead_id];
     if (sameSubmission(prior, input)) {
@@ -527,8 +532,25 @@ export async function placeBeadInQueue(
   const admission = await admitBead(
     workspace_key,
     bead_id,
-    submitted || !!resolve
+    submitted || !!resolve || !!input.shared_request
   );
+  if (
+    (input.shared_request &&
+      sharedMarked(admission.issue?.metadata) &&
+      !admission.shared) ||
+    (admission.shared &&
+      input.shared_request &&
+      admission.issue?.status !== 'open' &&
+      !waitingSeatOf(queueStore().snapshot(workspace_key), bead_id)) ||
+    !matchesSharedRequest(input.shared_request, [admission])
+  ) {
+    return {
+      applied: false,
+      conflict: false,
+      admission_reason: admission.reason || 'shared_spec_version',
+      queue: queueStore().snapshot(workspace_key)
+    };
+  }
   if (input.authoring) {
     const store = queueStore();
     const checked = store.snapshot(workspace_key);

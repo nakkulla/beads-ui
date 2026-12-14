@@ -275,8 +275,10 @@ export function stepperTemplate(workflow, status, options = {}) {
   }
   const onOpenDoc = options.onOpenDoc;
   const order =
-    /** @type {Record<string, string[]>} */ (ROUTE_ORDER)[workflow.route] ||
-    ROUTE_ORDER.spec_backed;
+    workflow.route === 'spec_backed' && workflow.stages.plan
+      ? ROUTE_ORDER.full_plan
+      : /** @type {Record<string, string[]>} */ (ROUTE_ORDER)[workflow.route] ||
+        ROUTE_ORDER.spec_backed;
   const stages = workflow.stages;
   const current_key = currentStageKey(order, stages, String(status || 'open'));
   // With `role="img"` the container label is the whole accessible name (child

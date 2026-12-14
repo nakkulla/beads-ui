@@ -3170,6 +3170,38 @@ describe('worker/pr-actions — merge progress (UI-raqh §4)', () => {
   });
 });
 
+test('retains the closure cursor when membership cannot be read after a restart', async () => {
+  const env = makeActions();
+  for (const cursor of [
+    'base_containment',
+    'repo_operations',
+    'post_merge_jobs',
+    'branch_cleanup',
+    'parent_close'
+  ]) {
+    env.store.setCleanupCursor(WS, {
+      bead_id: BEAD,
+      cursor,
+      merge_sha: 'a'.repeat(40)
+    });
+  }
+  env.store.recordCleanupFailure(WS, {
+    bead_id: BEAD,
+    step: 'parent_close',
+    reason: 'bd_close_failed'
+  });
+  env.bd.readIssue.mockRejectedValue(new Error('offline'));
+
+  await env.actions.retryCleanup(BEAD);
+
+  expect(env.store.snapshot(WS).pr_wait).toContainEqual(
+    expect.objectContaining({ bead_id: BEAD, cleanup_cursor: 'parent_close' })
+  );
+  expect(env.store.snapshot(WS).cleanup_failed[BEAD]).toMatchObject({
+    step: 'parent_close'
+  });
+});
+
 describe('worker/pr-actions — RepoOperation cleanup lane', () => {
   function repoOperations(overrides = {}) {
     return {

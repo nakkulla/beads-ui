@@ -22,6 +22,7 @@ import { fanout, laneBlocksEdges } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
 import { authoringFailure } from './authoring-placement.js';
 import { getWorkerRuntime } from './runtime.js';
+import { matchesSharedRequest } from './shared-design.js';
 
 const log = debug('worker:queue-place-bundle');
 
@@ -36,6 +37,9 @@ const log = debug('worker:queue-place-bundle');
  * @property {(queue: Queue) => boolean} [matches_preview]
  * @property {Queue['placement_strategy']} [placement_strategy]
  * @property {PlacementAuthorization} [authoring]
+ * @property {import('./shared-design.js').SharedRequest} [shared_request]
+ * @property {string} [shared_placement_id]
+ * @property {{group:string,targets:Array<{id:string,revision:string,needs:string[]}>}} [shared_selection]
  */
 
 /**
@@ -67,7 +71,7 @@ function queueStore() {
  */
 async function admitBead(workspace_key, bead_id) {
   try {
-    return await checkWorkerQueueAdmission(workspace_key, bead_id);
+    return await checkWorkerQueueAdmission(workspace_key, bead_id, true);
   } catch (err) {
     log('admission check failed for %s/%s: %o', workspace_key, bead_id, err);
     return { ok: false, reason: 'git_error' };
@@ -173,19 +177,60 @@ export async function placeBundleInQueue(workspace_key, input) {
   /** @type {Array<{ id: string, admission: AdmissionResult }>} */
   const added = [];
   let refusal;
+  /** @type {AdmissionResult[]} */
+  const checked_steps = [];
   for (const step of steps) {
-    if (isWaiting(before, step.bead_id)) {
+    const waiting = isWaiting(before, step.bead_id);
+    if (waiting && !input.shared_request) {
       continue;
     }
     const admission = await admitBead(workspace_key, step.bead_id);
-    if (!admission.ok) {
+    checked_steps.push(admission);
+    if (
+      waiting &&
+      !admission.shared &&
+      !admission.reason?.startsWith('shared_spec_')
+    ) {
+      continue;
+    }
+    if (
+      !admission.ok ||
+      (admission.shared && !waiting && admission.issue?.status !== 'open')
+    ) {
       refusal = {
         admission_reason: admission.reason || 'git_error',
         bead_id: step.bead_id
       };
       break;
     }
-    added.push({ id: step.bead_id, admission });
+    if (!waiting) {
+      added.push({ id: step.bead_id, admission });
+    }
+  }
+  const selection = input.shared_selection;
+  if (
+    !refusal &&
+    ((selection
+      ? !checked_steps.every(
+          (entry, i) =>
+            entry.shared?.group === selection.group &&
+            entry.shared.revision === selection.targets[i]?.revision &&
+            steps[i].bead_id === selection.targets[i]?.id
+        )
+      : !matchesSharedRequest(input.shared_request, checked_steps)) ||
+      (checked_steps.some((entry) => entry.shared) &&
+        (binds.length ||
+          checked_steps.length !== steps.length ||
+          steps.some(
+            (step, index) => index > 0 && step.index <= steps[index - 1].index
+          ))))
+  ) {
+    return {
+      applied: false,
+      conflict: false,
+      reason: 'shared_spec_version',
+      queue: before
+    };
   }
   if (input.authoring) {
     const store = queueStore();
@@ -212,13 +257,25 @@ export async function placeBundleInQueue(workspace_key, input) {
     return { applied: false, conflict: true, queue: current };
   }
   const blocks_edges = laneBlocksEdges(workspace_key, current, lane, incoming);
+  for (const target of selection?.targets || []) {
+    for (const blocker of target.needs) {
+      if (
+        !blocks_edges.some(
+          (edge) => edge.blocker === blocker && edge.blockee === target.id
+        )
+      ) {
+        blocks_edges.push({ blocker, blockee: target.id });
+      }
+    }
+  }
   const result = queueStore().placeBundle(workspace_key, {
     expected_revision,
     lane,
     binds,
     steps,
     authoring: input.authoring?.proof,
-    append_only: !!input.matches_preview,
+    append_only: !!input.matches_preview && !selection,
+    ...(selection ? { shared_placement_id: input.shared_placement_id } : {}),
     placement_strategy: input.placement_strategy,
     blocks_edges
   });

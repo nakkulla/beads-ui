@@ -325,7 +325,9 @@ export function createWorkspaceAdapter(options = {}) {
         placements.get(it.id)
       );
       const spec = resolveSpecEvidence(it);
-      const has_spec = spec.evidence === 'published';
+      const has_spec = it.metadata?.shared_spec
+        ? placement.spec === 'published'
+        : spec.evidence === 'published';
       const route =
         (it.workflow?.route_source === 'explicit' &&
           typeof it.workflow.route === 'string' &&
@@ -389,6 +391,9 @@ export function createWorkspaceAdapter(options = {}) {
           : {}),
         observation: true,
         spec_state: placement.spec,
+        ...(typeof it.shared_error === 'string'
+          ? { shared_error: it.shared_error }
+          : {}),
         has_description: !placement.missing_description,
         awaiting_user: placement.awaiting_user,
         ...(awaiting_user_reason ? { awaiting_user_reason } : {}),

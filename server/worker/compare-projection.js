@@ -128,6 +128,7 @@ const INDEPENDENT_REVIEWERS = new Set(
 
 /**
  * @typedef {Object} CompareIssueInput
+ * @property {string} [shared_design]
  * @property {string} title
  * @property {string|null} issue_type
  * @property {string|null} route
@@ -670,6 +671,7 @@ function workspaceRows(workspace, catalog) {
       title: issue ? (str(issue.title) ?? '') : '',
       issue_type: issue ? str(issue.issue_type) : null,
       route: attemptRoute(attempt, issue),
+      ...(issue?.shared_design ? { shared_design: issue.shared_design } : {}),
       started_at,
       finished_at,
       duration_ms:
@@ -2421,6 +2423,7 @@ function foldTask(sessions, issue, catalog, evidence, audit, attempts) {
     title: first_row.title,
     issue_type: first_row.issue_type,
     route: scope.route,
+    ...(issue?.shared_design ? { shared_design: issue.shared_design } : {}),
     started_at: first_row.started_at,
     finished_at: scope.finished_at,
     session_count: ordered.length,
@@ -3281,6 +3284,9 @@ export function compareIssueIndex(root_dir, seams = {}) {
       title: str(issue.title) ?? '',
       issue_type: str(issue.issue_type),
       route: str(metadata.route),
+      ...(issue.shared_group?.shared_spec_version === 1
+        ? { shared_design: issue.shared_group.plan_path ? 'plan' : '공유 스펙' }
+        : {}),
       labels: stringList(issue.labels),
       status: str(issue.status),
       close_reason: str(issue.close_reason),
