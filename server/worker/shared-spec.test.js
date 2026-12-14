@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from 'vitest';
-import { publish, sharedFixture } from './__fixtures__/shared-group.js';
+import { publish, sharedFixture } from '../../test/shared-group.js';
 import { validateAdmission } from './admission.js';
 import { refreshColdPeers } from './shared-snapshot.js';
 import { resolveSharedSpec } from './shared-spec.js';

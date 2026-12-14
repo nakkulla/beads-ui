@@ -1,5 +1,5 @@
 import { expect, test, vi } from 'vitest';
-import { publish, sharedFixture } from './__fixtures__/shared-group.js';
+import { publish, sharedFixture } from '../../test/shared-group.js';
 import { completionReviewWaitReason } from './completion-wait-reason.js';
 import { evaluateMergeGate, reviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';

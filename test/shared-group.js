@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import { onTestFinished, vi } from 'vitest';
-import { removeTempDir } from '../../../test/remove-temp-dir.js';
+import { removeTempDir } from './remove-temp-dir.js';
 
 /** @param {string} root
  * @param {string[]} args
@@ -212,7 +213,7 @@ export function sharedFixture(planned = false) {
       if ((root === owner ? ids[0] : root === client ? ids[1] : '') !== id) {
         throw new Error('wrong rig');
       }
-      return structuredClone(rows[id]);
+      return globalThis.structuredClone(rows[id]);
     },
     /** @param {string} _root
      * @param {any} row */
