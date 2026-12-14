@@ -249,13 +249,19 @@ const TAB_TARGETS = {
     toolbar_label: 'deck controls'
   },
   compare: {
-    // The group grid is drawn only after a `get-compare` reply with groups landed.
-    ready: '.cmp-grid',
+    ready: '.cmp-analysis:has(.cmp-matrix-cell) .cmp-pair-detail',
     containers: [
       '.cmp',
       '.cmp-head',
       '.cmp-controls',
       '.cmp-filters',
+      '.cmp-analysis',
+      '.cmp-matrix',
+      '.cmp-matrix-cell',
+      '.cmp-matrix-panel',
+      '.cmp-alternatives',
+      '.cmp-pair-detail',
+      '.cmp-measures',
       '.cmp-grid',
       '.cmp-card',
       '.cmp-tasks',

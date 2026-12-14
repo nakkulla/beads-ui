@@ -352,6 +352,10 @@ a {
    밖에 그려 토글의 포커스 링이 잘리지 않는다. 한 그룹만으로 줄을 넘는 폭이면 그
    그룹은 줄 폭으로 줄고 창을 그룹 안에서 다음 줄로 넘긴다. */
 @media (min-width: 901px) {
+  .header-actions > .usage-meter-mount:not(:empty) {
+    padding-inline-start: calc(var(--sp-12) + var(--sp-1) - var(--sp-6));
+  }
+
   .usage-meter {
     margin-left: calc(var(--sp-6) - var(--sp-12) - var(--sp-1));
     clip-path: inset(
@@ -10994,6 +10998,194 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
   }
 }
 
+.cmp-analysis,
+.cmp-matrix-split,
+.cmp-winners,
+.cmp-measures {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-10);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cmp-analysis .op-btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.cmp-analysis h3,
+.cmp-analysis h4,
+.cmp-analysis p {
+  margin: 0;
+}
+.cmp-analysis h3 {
+  font-size: var(--fs-body-lg);
+  color: var(--text-title);
+}
+.cmp-analysis h4 {
+  font-size: var(--fs-body-sm);
+  margin-block: var(--sp-8);
+}
+.cmp-analysis small,
+.cmp-analysis p,
+.cmp-task-evidence {
+  display: block;
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+}
+.cmp-task-evidence {
+  margin-top: var(--sp-8);
+}
+.cmp-analysis strong {
+  display: block;
+  font-size: var(--fs-body-lg);
+  color: var(--text-title);
+}
+.cmp-matrix-panel,
+.cmp-winners > div,
+.cmp-measures > div {
+  min-width: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-8);
+  padding: var(--sp-12);
+}
+.cmp-matrix-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-10);
+}
+.cmp-winners {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.cmp-winners > div,
+.cmp-measures > div {
+  text-align: center;
+}
+.cmp-measures {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.cmp-winner,
+.cmp-matrix-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  color: var(--text-primary);
+}
+.cmp-matrix-cell {
+  min-inline-size: 7rem;
+}
+.cmp-winner,
+.cmp-matrix-cell.is-high {
+  background: color-mix(in srgb, var(--accent-success) 16%, var(--bg-panel));
+}
+.cmp-matrix-cell.is-low {
+  background: color-mix(in srgb, var(--accent-warn) 12%, var(--bg-panel));
+}
+.cmp-measure-picker {
+  display: flex;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+.cmp-analysis [aria-pressed='true'],
+.cmp-analysis .is-measure {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.cmp-analysis [aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.cmp-matrix-split {
+  grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+}
+.cmp-matrix-scroll {
+  overflow: auto;
+  max-height: 60vh;
+  max-width: 100%;
+  min-width: 0;
+}
+.cmp-matrix-scroll table {
+  border-collapse: separate;
+  border-spacing: var(--sp-4);
+  width: 100%;
+  text-align: center;
+  font-size: var(--fs-body-sm);
+}
+.cmp-matrix-scroll th {
+  background: var(--bg-card);
+  position: sticky;
+  z-index: 1;
+  padding: var(--sp-6);
+  min-width: 5rem;
+  max-width: 13rem;
+}
+.cmp-matrix-scroll td {
+  min-width: 6rem;
+}
+.cmp-matrix-scroll thead th {
+  top: 0;
+  z-index: 2;
+}
+.cmp-matrix-scroll th:first-child {
+  left: 0;
+  text-align: left;
+}
+.cmp-matrix-scroll thead th:first-child {
+  z-index: 3;
+}
+.cmp-alternative {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-6);
+  width: 100%;
+  text-align: left;
+}
+.cmp-alternative span:last-child {
+  text-align: right;
+}
+.cmp-alternative meter {
+  width: 100%;
+  min-width: 0;
+}
+.cmp-disclosure {
+  min-width: 0;
+}
+.cmp-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-4);
+}
+.cmp-scope .cmp-disclosure:first-child > button:first-child {
+  color: var(--accent-warn);
+}
+@media (max-width: 900px) {
+  .cmp-matrix-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cmp-measures {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .cmp-winners,
+  .cmp-measures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cmp .cmp-views {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .cmp-matrix-panel {
+    padding: var(--sp-8);
+  }
+  .cmp-matrix-scroll th:first-child {
+    max-width: 7rem;
+  }
+}
 /* --- 비교 탭 (compare-redesign §3): 그룹 카드와 접힌 실험 표 --- */
 .cmp {
   display: flex;

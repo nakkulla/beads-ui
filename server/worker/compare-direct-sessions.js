@@ -25,9 +25,12 @@ import {
   rolloutThreadIdentity
 } from './codex-children/rollout.js';
 import { codexRolloutDateDirs } from './codex-effort-observer.js';
+import { evidenceKey, knownEfforts } from './compare-evidence-store.js';
 import {
+  createEditFacts,
   createImplementationFacts,
-  implementationIn
+  implementationIn,
+  predecessors
 } from './compare-implementation.js';
 import { agyUsage } from './runner/agy.js';
 import {
@@ -35,6 +38,7 @@ import {
   normalizeModelObservations,
   observedModelId
 } from './runner/model-observation.js';
+import { resolveSessionLogRead } from './session-log.js';
 import {
   claudeMessageUsage,
   codexUsage,
@@ -646,7 +650,11 @@ async function readTranscript(
     let is_child = false;
     /** @type {Transcript['identity']} */
     let first_identity = null;
-    /** @type {{ implementation: ReturnType<typeof createImplementationFacts>|null }} */
+    const agent =
+      entry.provider === 'claude'
+        ? /^agent-([\w-]+)\.jsonl$/u.exec(path.basename(file))?.[1]
+        : null;
+    /** @type {{ implementation: ReturnType<typeof createImplementationFacts>|ReturnType<typeof createEditFacts>|null }} */
     const analysis = { implementation: null };
     /** @type {Transcript['history']} */
     const history = [];
@@ -721,9 +729,10 @@ async function readTranscript(
       }
       if (
         entry.provider === 'claude' &&
-        (row.sessionId !== entry.session_id ||
-          row.isSidechain === true ||
-          row.parent_tool_use_id)
+        ((row.sessionId ?? row.session_id) !== entry.session_id ||
+          (agent
+            ? row.isSidechain !== true || row.agentId !== agent
+            : row.isSidechain === true && !row.parent_tool_use_id))
       ) {
         return true;
       }
@@ -733,6 +742,16 @@ async function readTranscript(
         row.conversation_id !== entry.session_id
       ) {
         return true;
+      }
+      if (entry.provider === 'claude' || entry.provider === 'agy') {
+        const directory = string(row.cwd);
+        if (!cwd && directory && path.isAbsolute(directory)) {
+          cwd = directory;
+          analysis.implementation = createEditFacts(cwd, entry.provider);
+          if (agent) {
+            analysis.implementation.facts.parent = entry.session_id;
+          }
+        }
       }
       if (
         entry.provider === 'codex' &&
@@ -747,7 +766,12 @@ async function readTranscript(
         at,
         turn: entry.provider === 'claude' ? string(row.promptId) : turn
       };
-      analysis.implementation?.apply(row, at, turn);
+      if (entry.provider === 'codex' || !row.cwd || cwd === row.cwd) {
+        analysis.implementation?.apply(row, at, turn);
+      }
+      if (entry.provider === 'claude' && (agent || row.parent_tool_use_id)) {
+        return true;
+      }
       if (
         identified &&
         (created_at === null || (event.at !== null && event.at >= created_at))
@@ -1390,7 +1414,7 @@ export function createCompareSources(sources = {}) {
     async implementation(attempt, workspace, sessions_root) {
       const { session_id, started_at: start, finished_at: end } = attempt;
       if (
-        attempt.runner !== 'codex' ||
+        !['codex', 'claude', 'agy'].includes(attempt.runner) ||
         !Number.isFinite(start) ||
         !Number.isFinite(end) ||
         start >= end ||
@@ -1398,8 +1422,33 @@ export function createCompareSources(sources = {}) {
       ) {
         return null;
       }
+      /** @type {Transcript|null} */
+      let parent = null;
       /** @param {string} thread_id */
       async function load(thread_id) {
+        if (attempt.runner !== 'codex') {
+          const entry = {
+            provider: attempt.runner,
+            session_id,
+            host: '',
+            index: 0
+          };
+          const file = parent
+            ? path.join(
+                path.dirname(parent.file),
+                session_id,
+                'subagents',
+                'agent-' + thread_id + '.jsonl'
+              )
+            : await locate(entry);
+          return file
+            ? read(
+                entry,
+                file,
+                parent ? path.dirname(parent.file) : path.dirname(file)
+              )
+            : null;
+        }
         const entry = {
           provider: /** @type {const} */ ('codex'),
           session_id: thread_id,
@@ -1413,7 +1462,32 @@ export function createCompareSources(sources = {}) {
         });
         return file ? read(entry, file, sessions_root) : null;
       }
-      const parent = await load(session_id);
+      parent = await load(session_id);
+      if (!parent && attempt.runner !== 'codex' && attempt.attempt_id) {
+        const log = resolveSessionLogRead({
+          workspace: workspace.root_dir,
+          bead_id: attempt.bead_id,
+          attempt_id: attempt.attempt_id,
+          log_path: attempt.log_path
+        });
+        if (log.status === 'unreadable') {
+          return { executors: [], reason: 'read_failure' };
+        }
+        if (log.status === 'ok' && log.path) {
+          parent = await read(
+            { provider: attempt.runner, session_id, host: '', index: 0 },
+            log.path,
+            JSON.stringify([workspace.root_dir, attempt.codex_account ?? null]),
+            log.gzipped
+          );
+          if (!parent) {
+            return { executors: [], reason: 'read_failure' };
+          }
+        }
+      }
+      if (!parent) {
+        return { executors: [], reason: 'source_missing' };
+      }
       if (
         !parent?.implementation ||
         parent.implementation.parent !== null ||
@@ -1425,16 +1499,19 @@ export function createCompareSources(sources = {}) {
       const relative = path.relative(workspace.root_dir, parent.cwd);
       if (
         relative !== '' &&
-        relative !== path.join('.worktrees', attempt.bead_id)
+        relative !== path.join('.worktrees', attempt.bead_id) &&
+        relative !== path.join('.worktrees.nosync', attempt.bead_id)
       ) {
         return null;
       }
       const peers = workspace.attempts.filter(
         (entry) =>
           !entry.direct_sha &&
-          entry.runner === 'codex' &&
+          entry.runner === attempt.runner &&
           entry.session_id === session_id &&
-          (entry.codex_account ?? null) === (attempt.codex_account ?? null)
+          (entry.codex_account ?? null) === (attempt.codex_account ?? null) &&
+          (entry.claude_account ?? null) === (attempt.claude_account ?? null) &&
+          (entry.agy_slot_key ?? null) === (attempt.agy_slot_key ?? null)
       );
       if (
         peers.some(
@@ -1449,30 +1526,14 @@ export function createCompareSources(sources = {}) {
       ) {
         return null;
       }
-      /** @type {Array<[number, number]>} */
-      const ancestors = [];
-      const seen = new Set([attempt.attempt_id]);
-      let current = attempt;
-      while (typeof current.resumed_from === 'string') {
-        const matches = peers.filter(
-          (peer) => peer.attempt_id === current.resumed_from
-        );
-        const prior = matches[0];
-        if (
-          matches.length !== 1 ||
-          prior.bead_id !== attempt.bead_id ||
-          seen.has(prior.attempt_id) ||
-          !Number.isFinite(prior.started_at) ||
-          !Number.isFinite(prior.finished_at) ||
-          prior.started_at >= prior.finished_at ||
-          prior.finished_at > current.started_at
-        ) {
-          return null;
-        }
-        ancestors.push([prior.started_at, prior.finished_at]);
-        seen.add(prior.attempt_id);
-        current = prior;
+      const chain = predecessors(attempt, workspace.attempts);
+      if (!chain) {
+        return null;
       }
+      /** @type {Array<[number, number]>} */
+      const ancestors = chain
+        .filter((item) => item.session_id === session_id)
+        .map((item) => [item.started_at, item.finished_at]);
       // A reused root needs the recorded predecessor, even when a new child
       // was created during the new turn.
       if (
@@ -1486,7 +1547,15 @@ export function createCompareSources(sources = {}) {
       ) {
         return null;
       }
-      return attributeImplementation(parent, start, end, ancestors, load);
+      return attributeImplementation(
+        parent,
+        start,
+        end,
+        ancestors,
+        load,
+        null,
+        attempt
+      );
     },
     /**
      * @param {RecordData} attempt
@@ -1601,6 +1670,7 @@ export function createCompareSources(sources = {}) {
  * @param {Array<[number, number]>} ancestors
  * @param {(thread_id: string) => Promise<Transcript|null>} load
  * @param {Set<string|null>|null} [owned]
+ * @param {RecordData} [attempt]
  */
 async function attributeImplementation(
   root,
@@ -1608,13 +1678,17 @@ async function attributeImplementation(
   end,
   ancestors,
   load,
-  owned = null
+  owned = null,
+  attempt
 ) {
   /** @type {import('./compare-implementation.js').Implementer[]} */
   const executors = [];
+  /** @type {RecordData[]} */
+  const commands = [];
   const seen = new Set();
   let ambiguous = false;
-  let read_only = false;
+  let verified = false;
+  let missing_link = false;
   /**
    * @param {Transcript} transcript
    * @param {number} began
@@ -1627,11 +1701,11 @@ async function attributeImplementation(
       return;
     }
     const { session_id } = transcript.entry;
-    if (seen.has(session_id) || seen.size >= MAX_CHILD_FILES) {
+    if (seen.has(transcript.file) || seen.size >= MAX_CHILD_FILES) {
       ambiguous = true;
       return;
     }
-    seen.add(session_id);
+    seen.add(transcript.file);
     const owned_turns = delegated ? null : owned;
     const observed = implementationIn(
       facts,
@@ -1640,7 +1714,40 @@ async function attributeImplementation(
       delegated,
       owned_turns
     );
-    executors.push(...observed.found);
+    executors.push(
+      ...observed.found.map((item) => ({
+        ...item,
+        execution: evidenceKey(
+          transcript.entry.provider === 'claude' && delegated
+            ? path.basename(transcript.file)
+            : session_id
+        )
+      }))
+    );
+    if (delegated && attempt && root.entry.provider === 'codex') {
+      for (const write of facts.commands) {
+        const models = facts.turns.filter((item) => item.id === write.turn);
+        const model = models[0];
+        if (
+          write.started >= began &&
+          write.finished < end &&
+          model?.model &&
+          model.at <= write.started &&
+          models.every(
+            (item) => item.model === model.model && item.effort === model.effort
+          )
+        ) {
+          commands.push({
+            execution: evidenceKey(session_id),
+            model: model.model,
+            effort: model.effort,
+            at: write.finished,
+            turn: evidenceKey(write.turn),
+            targets: write.targets
+          });
+        }
+      }
+    }
     ambiguous ||= observed.ambiguous;
     for (const activity of facts.activity) {
       if (
@@ -1648,8 +1755,10 @@ async function attributeImplementation(
         activity.at < end &&
         (!owned_turns || owned_turns.has(activity.turn))
       ) {
-        read_only ||= activity.kind === 'read';
-        ambiguous ||= activity.kind === 'unknown';
+        verified ||= activity.kind === 'verify';
+        missing_link ||= activity.kind === 'missing';
+        ambiguous ||=
+          activity.kind === 'unknown' || activity.kind === 'missing';
       }
     }
     const children = new Map();
@@ -1681,7 +1790,24 @@ async function attributeImplementation(
       }
     }
     for (const [thread_id, at] of children) {
+      const role = attempt?.codex_children?.find(
+        (/** @type {RecordData} */ item) => item.thread_id === thread_id
+      )?.agent_path;
+      if (
+        /review|advisor|consult|(?:^|[-_:/])(?:spec|plan)(?:[-_:/]|$)/iu.test(
+          role ?? ''
+        )
+      ) {
+        continue;
+      }
       const child = await load(thread_id);
+      if (
+        /review|advisor|consult|(?:^|[-_:/])(?:spec|plan)(?:[-_:/]|$)/iu.test(
+          child?.identity?.agent_path ?? ''
+        )
+      ) {
+        continue;
+      }
       if (
         !child?.implementation ||
         child.implementation.parent !== session_id ||
@@ -1699,8 +1825,56 @@ async function attributeImplementation(
   );
   return {
     executors: [...distinct.values()],
-    non_implementation: executors.length === 0 && read_only && !ambiguous
+    commands,
+    commits:
+      root.implementation?.commits
+        .filter((item) => item.at >= start && item.at < end)
+        .map(({ sha, ...item }) => ({ ...item, commit: evidenceKey(sha) })) ??
+      [],
+    changes:
+      root.implementation?.changes.filter(
+        (item) => item.at >= start && item.at < end
+      ) ?? [],
+    efforts: knownEfforts(
+      root.implementation?.turns
+        .filter((item) => item.at >= start && item.at < end)
+        .map((item) => item.effort) ?? []
+    ),
+    responses:
+      root.implementation?.turns
+        .filter(
+          (item) =>
+            item.at >= start && item.at < end && (!owned || owned.has(item.id))
+        )
+        .map((item) => ({
+          turn_id: item.id,
+          at: item.at,
+          model: item.model,
+          effort: item.effort,
+          source: root.entry.provider === 'codex' ? 'turn_context' : 'response'
+        })) ?? [],
+    reason: executors.length
+      ? null
+      : missing_link
+        ? 'link_missing'
+        : observedConflict(root)
+          ? 'conflict'
+          : 'insufficient_change',
+    non_implementation: executors.length === 0 && verified && !ambiguous
   };
+}
+
+/** @param {Transcript} transcript */
+function observedConflict(transcript) {
+  const facts = transcript.implementation;
+  return facts?.writes.some(
+    (write) =>
+      new Set(
+        facts.turns
+          .filter((turn) => turn.id === write.turn)
+          .map((turn) => turn.model)
+      ).size > 1
+  );
 }
 
 /**
@@ -1712,7 +1886,11 @@ function repositoryMatches(root_dir, cwd) {
     return false;
   }
   const relative = path.relative(root_dir, cwd);
-  return relative === '' || relative.startsWith(`.worktrees${path.sep}`);
+  return (
+    relative === '' ||
+    relative.startsWith('.worktrees' + path.sep) ||
+    relative.startsWith('.worktrees.nosync' + path.sep)
+  );
 }
 
 /**
@@ -1766,7 +1944,7 @@ function reviewedCommit(evidence, sha) {
  * @param {DirectWorkspace} workspace
  * @param {RecordData} attempt
  */
-function observedByWorker(workspace, attempt) {
+export function observedByWorker(workspace, attempt) {
   return workspace.attempts.some((worker) => {
     if (
       worker.bead_id !== attempt.bead_id ||
@@ -1949,6 +2127,7 @@ function transcriptIntervals(transcript, workspace, beads, sources) {
         finished_at: finish.at,
         observation_checked: true,
         direct_sha: sha,
+        source_version: evidenceKey(transcript.version),
         direct_outcome: pushed
           ? { kind: 'landed', evidence: 'push', head_sha: sha }
           : merged
@@ -2078,7 +2257,7 @@ async function observeInterval(
   for (const [id, response] of responses) {
     const context = contexts.get(response.turn_id);
     const model = response.model ?? observedModelId(context?.model);
-    const effort = response.effort ?? string(context?.effort);
+    const effort = knownEfforts([response.effort, context?.effort])[0];
     if (effort) {
       efforts.add(effort);
     }
@@ -2118,8 +2297,9 @@ async function observeInterval(
           turn_id: turn,
           model: observedModelId(context.model)
         });
-        if (context.effort) {
-          efforts.add(context.effort);
+        const effort = knownEfforts([context.effort])[0];
+        if (effort) {
+          efforts.add(effort);
         }
       }
     }
@@ -2148,12 +2328,12 @@ async function observeInterval(
     const context = contexts.get(response.turn_id);
     const model = observedModelId(context?.model) ?? response.model;
     if (model) {
-      const effort = response.effort ?? string(context?.effort);
+      const effort =
+        knownEfforts([response.effort, context?.effort])[0] ?? null;
       direct_models.set(JSON.stringify([model, effort]), { model, effort });
     }
   }
   const implementation =
-    provider === 'codex' &&
     claim.at !== null &&
     finish.at !== null &&
     transcript.implementation?.parent === null &&
@@ -2165,6 +2345,19 @@ async function observeInterval(
           finish.at,
           [],
           async (session_id) => {
+            if (provider === 'claude') {
+              const owner = path.dirname(transcript.file);
+              return sources.read(
+                transcript.entry,
+                path.join(
+                  owner,
+                  transcript.entry.session_id,
+                  'subagents',
+                  'agent-' + session_id + '.jsonl'
+                ),
+                owner
+              );
+            }
             const owner = codexRootOf(transcript.file);
             const entry = { ...transcript.entry, session_id };
             const file = await locateCompareSessionFile(entry, {

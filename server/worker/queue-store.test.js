@@ -1473,6 +1473,47 @@ beforeEach(() => {
   process.env.XDG_STATE_HOME = tmp_state;
 });
 
+test('keeps late role evidence with its original agy account after transfer and restart', () => {
+  const store = createQueueStore({
+    timeline: createBeadTimeline({ workspace_root: WS })
+  });
+  const attempt = {
+    attempt_id: 'late',
+    bead_id: 'B1',
+    runner: 'agy',
+    session_id: 'isolated-test',
+    started_at: 1000,
+    agy_slot_key: 'original'
+  };
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt
+  });
+  store.updateAttempt(WS, {
+    attempt_id: 'late',
+    patch: { finished_at: 4000, status: 'done' }
+  });
+  const settled = { ...attempt, finished_at: 4000 };
+  const evidence = {
+    executors: [
+      { model: 'gemini-3', effort: null, proof: 'edit', delegated: false }
+    ]
+  };
+
+  store.retainRoleEvidence(
+    WS,
+    { ...settled, agy_slot_key: 'wrong' },
+    { executors: [{ ...evidence.executors[0], model: 'gemini-9' }] }
+  );
+  store.retainRoleEvidence(WS, settled, evidence);
+  store.retainRoleEvidence(WS, settled, { executors: [] });
+  const restored = createQueueStore().readAttempt(WS, 'B1', 'late');
+
+  expect(fs.existsSync(attemptRecordPath(WS, 'B1', 'late'))).toBe(true);
+  expect(restored?.role_evidence?.implementation.executors).toMatchObject([
+    { model: 'gemini-3' }
+  ]);
+});
 describe('attempt execution profiles and terminal observations', () => {
   test('reads legacy attempts with a null execution profile', () => {
     const attempt = makeAttempt({ attempt_id: 'old', bead_id: 'B1' });

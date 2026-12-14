@@ -196,6 +196,7 @@
  * @property {string|null} [requested_model_id] - Exact id passed to the runner. Null records argv without a model option.
  * @property {boolean} [process_started] - False when the launch did not start a runner.
  * @property {import('./runner/model-observation.js').ModelObservation[]} [model_observations] - Bounded turn and response evidence for this attempt.
+ * @property {Record<string,any>} [role_evidence] - Versioned role evidence scoped to this execution.
  * @property {UsageLeg[]} usage_legs - Completed nested provider usage receipts
  * (Codex delegation units and Claude subagents alike). Legacy attempts
  * normalize this optional field to an empty list.
@@ -1572,6 +1573,7 @@ import {
 } from './claude-hub-continuation.js';
 import { normalizeCodexChildren } from './codex-children/normalize.js';
 import { observeCodexChildren } from './codex-children/reader.js';
+import { executionKey, roleEvidence } from './compare-evidence-store.js';
 // The `needs_human` vocabulary is the KERNEL's (UI-5ym8 §7), so the store
 // consumes it rather than re-stating it. This is a module cycle —
 // `completion-intent.js` imports two constants back from here — and it is safe
@@ -5757,6 +5759,10 @@ export function makeAttempt(fields) {
       ? { requested_model_id: fields.requested_model_id }
       : {}),
     ...(fields.process_started === false ? { process_started: false } : {}),
+    ...(fields.role_evidence?.version === 1 &&
+    fields.role_evidence.execution === executionKey(fields)
+      ? { role_evidence: fields.role_evidence }
+      : {}),
     ...(Array.isArray(fields.model_observations)
       ? {
           model_observations: normalizeModelObservations(
@@ -9454,6 +9460,17 @@ export function createQueueStore(options = {}) {
       return prior.queue;
     }
     const out = { ...q, provider_hold: deepFreeze(holds) };
+    for (const attempt of Object.values(q.attempts)) {
+      if (!attempt.role_evidence) {
+        continue;
+      }
+      if (out.attempts === q.attempts) {
+        out.attempts = { ...q.attempts };
+      }
+      const copy = { ...attempt };
+      delete copy.role_evidence;
+      out.attempts[attempt.attempt_id] = Object.freeze(copy);
+    }
     if (q.auto_advance_restart_pending === true) {
       Object.defineProperty(out, 'auto_advance_restart_pending', {
         enumerable: false
@@ -9474,7 +9491,7 @@ export function createQueueStore(options = {}) {
           out.attempts = { ...q.attempts };
         }
         out.attempts[failed.attempt_id] = Object.freeze({
-          ...failed,
+          ...out.attempts[failed.attempt_id],
           attempt_failure_resume_pending: /** @type {const} */ (true)
         });
       }
@@ -9922,14 +9939,25 @@ export function createQueueStore(options = {}) {
    */
   function persistMutation(workspace, cur, next) {
     const observe = attempt_settlement_observers.get(keyFor(workspace));
-    const settled = observe
-      ? Object.values(next.attempts).filter(
-          (attempt) =>
-            isImplementationAttempt(attempt) &&
-            typeof attempt.finished_at === 'number' &&
-            cur.attempts[attempt.attempt_id]?.finished_at == null
-        )
-      : [];
+    const settled = Object.values(next.attempts).filter(
+      (attempt) =>
+        isImplementationAttempt(attempt) &&
+        typeof attempt.finished_at === 'number' &&
+        cur.attempts[attempt.attempt_id]?.finished_at == null
+    );
+    const recording = settled.filter(
+      (attempt) =>
+        !attempt.role_evidence &&
+        attempt.session_id &&
+        ['codex', 'claude', 'agy'].includes(attempt.runner ?? '') &&
+        Number.isFinite(attempt.started_at)
+    );
+    for (const attempt of recording) {
+      attempt.role_evidence = roleEvidence({
+        ...attempt,
+        implementation: { reason: 'source_missing' }
+      });
+    }
     next.revision = cur.revision + 1;
     if (next.auto_advance === true) {
       delete next.auto_advance_restart_pending;
@@ -9938,6 +9966,11 @@ export function createQueueStore(options = {}) {
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    for (const attempt of recording) {
+      void recordRoleEvidence(workspace, attempt).catch(() =>
+        log('attempt role evidence unavailable')
+      );
+    }
     if (observe) {
       for (const attempt of settled) {
         Promise.resolve()
@@ -9946,6 +9979,78 @@ export function createQueueStore(options = {}) {
       }
     }
     return { ok: true, conflict: false, queue: exportQueue(workspace, next) };
+  }
+
+  /**
+   * The original write already settled the execution. Re-check its owner after
+   * asynchronous observation, including when retention has transferred it.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function recordRoleEvidence(workspace, attempt) {
+    const { createCompareSources } =
+      await import('./compare-direct-sessions.js');
+    const { codexSessionsRootFor } = await import('./codex-children/reader.js');
+    const { attempt_id, bead_id } = attempt;
+    const attempts = [
+      ...Object.values(ensureLoaded(workspace).attempts),
+      ...readTransferredAttempts(workspace, bead_id).filter(
+        (item) => !ensureLoaded(workspace).attempts[item.attempt_id]
+      )
+    ];
+    const original = attempts.find((row) => row.attempt_id === attempt_id);
+    if (!original) {
+      return;
+    }
+    const implementation = await createCompareSources().implementation(
+      original,
+      { root_dir: workspace, attempts },
+      codexSessionsRootFor(original)
+    );
+    if (!implementation || implementation.reason === 'source_missing') {
+      return;
+    }
+    retainRoleEvidence(workspace, attempt, implementation);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Record<string,any>} attempt
+   * @param {Record<string,any>} implementation
+   */
+  function retainRoleEvidence(workspace, attempt, implementation) {
+    const { attempt_id, bead_id } = attempt;
+    const current = ensureLoaded(workspace).attempts[attempt_id];
+    const row =
+      current ?? readTransferredAttempt(workspace, bead_id, attempt_id);
+    if (
+      !row ||
+      row.role_evidence?.version !== 1 ||
+      row.bead_id !== bead_id ||
+      row.started_at !== attempt.started_at ||
+      row.finished_at !== attempt.finished_at ||
+      executionKey(row) !== executionKey(attempt) ||
+      row.role_evidence?.implementation?.executors?.length ||
+      (row.role_evidence.implementation?.commands?.length &&
+        !implementation.commands?.length)
+    ) {
+      return;
+    }
+    const evidence = roleEvidence({ ...row, implementation });
+    if (isDeepStrictEqual(row.role_evidence, evidence)) {
+      return;
+    }
+    if (current) {
+      applyUnconditional(workspace, (next) => {
+        next.attempts[attempt_id].role_evidence = evidence;
+        return true;
+      });
+    } else if (
+      !writeAttemptRecord(workspace, { ...row, role_evidence: evidence })
+    ) {
+      log('transferred role evidence unavailable');
+    }
   }
 
   /**
@@ -11115,6 +11220,7 @@ export function createQueueStore(options = {}) {
       }
       return readTransferredAttempt(workspace, bead_id, attempt_id);
     },
+    retainRoleEvidence,
 
     /**
      * Every attempt of one bead: the live queue's rows plus the transferred

@@ -294,9 +294,9 @@ node scripts/ui-overflow-probe.mjs http://127.0.0.1:<port> '#/worker?issue=<id>'
   `#/worker?issue=<id>`는 어느 id든 이슈 상세 패널을 잰다. `#`이 없는 인자는
   `#/`를 앞에 붙인다.
 - 탭마다 실제 데이터가 그려진 뒤를 기다린다 — Worker 툴바, Monitor 데크 타일,
-  비교 요약 줄, ADR 저장소 절, 상세 패널의 키값 줄. 탭·selector 표는
-  `scripts/lib/ui-overflow.js`의 `probeTarget`이 가진다(표에 없는 hash는 문서와
-  헤더만 잰다).
+  비교 조합 표의 셀과 선택 상세, ADR 저장소 절, 상세 패널의 키값 줄. 탭·selector
+  표는 `scripts/lib/ui-overflow.js`의 `probeTarget`이 가진다(표에 없는 hash는
+  문서와 헤더만 잰다).
 - 재는 것: 문서 `scrollWidth - innerWidth`, 보이는 컨테이너(모든 탭이 같이 쓰는
   헤더와 그 탭의 컨테이너 — Worker 콘솔·툴바·필터·레인·카드·타일, Monitor
   데크·레인·섹션·카드, 비교 컨트롤·요약·그룹 카드·KPI, ADR 툴바·저장소 절·점검

@@ -82,6 +82,7 @@ describe('ws/compare-handlers', () => {
       'criteria',
       'filter_options',
       'groups',
+      'pairs',
       'summary',
       'tasks',
       'warnings',
