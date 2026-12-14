@@ -40,9 +40,15 @@ const REQUIRED_ENTRIES = [
  * Build outputs `prepack` creates, which `package.json#files` declares but this
  * check's `--ignore-scripts` pack never produces. They are untracked
  * (UI-47y7), so a fresh checkout may not have them on disk at all: assert the
- * DECLARATION for these two and exclude them from the on-disk pack set.
+ * DECLARATION for these files and exclude them from the on-disk pack set.
  */
-const PREPACK_OUTPUTS = ['app/main.bundle.js', 'app/main.bundle.js.map'];
+const PREPACK_OUTPUTS = [
+  'app/main.bundle.js',
+  'app/main.bundle.js.map',
+  'app/next/index.html.gz',
+  'app/next/main.bundle.js.gz',
+  'app/next/main.bundle.css.gz'
+];
 
 /**
  * Collect the paths `npm pack` would actually publish.

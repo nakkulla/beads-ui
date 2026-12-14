@@ -272,8 +272,9 @@ function createAdrStore() {
  * shared detail overlay.
  *
  * @param {HTMLElement} root_element - The container element to render into.
+ * @param {{ client: ReturnType<typeof createWsClient>, ready: (getState: () => import('./state.js').AppState) => void }} [preview]
  */
-export function bootstrap(root_element) {
+export function bootstrap(root_element, preview) {
   const log = debug('main');
   log('bootstrap start');
 
@@ -380,7 +381,7 @@ export function bootstrap(root_element) {
       fatal_dialog.open(title, message, detail);
     }
 
-    const client = createWsClient();
+    const client = preview?.client ?? createWsClient();
 
     let restoring = false;
     let owner_generation = 0;
@@ -1450,6 +1451,9 @@ export function bootstrap(root_element) {
           }
           return true;
         }
+        if (preview) {
+          throw new Error('선택한 저장소를 확인하지 못했습니다');
+        }
         return false;
       } catch (err) {
         log('workspace switch failed: %o', err);
@@ -2061,6 +2065,7 @@ export function bootstrap(root_element) {
     // sets the selection directly instead of routing, so the hash stays put; a
     // Worker `?issue=` deep link opens the same overlay (UI-p7s2 §7.1).
     const worker_view = createWorkerView(worker_root, {
+      preview: Boolean(preview),
       beadDetailStore: bead_detail_store,
       transport: (type, payload) =>
         transport(type, payload, worker_queue_store),
@@ -2079,7 +2084,8 @@ export function bootstrap(root_element) {
       execPresetStore: exec_preset_store,
       modelVisibilityStore: model_visibility_store,
       timingSettingsStore: timing_settings_store,
-      gotoIssue: (id) => store.setState({ selected_id: id }),
+      gotoIssue: (id) =>
+        preview ? router.gotoIssue(id) : store.setState({ selected_id: id }),
       getWorkspacePath: () => store.getState().workspace.current?.path,
       // blocked 칩이 타 레포 blocker를 열 때 쓰는 전환 경로 (UI-u6zf §5.3) —
       // 모니터에 넘기는 것과 같은 함수다.
@@ -2100,6 +2106,7 @@ export function bootstrap(root_element) {
     // the workspace its card belongs to. A card from another repo switches the
     // workspace through the picker's own path before opening the issue.
     const monitor_view = createMonitorView(monitor_root, {
+      preview: Boolean(preview),
       beadDetailStore: bead_detail_store,
       openRepoSettings: (root_dir) =>
         settings_dialog.open(undefined, { scope: 'repo', root_dir }),
@@ -2235,7 +2242,7 @@ export function bootstrap(root_element) {
         const goto = () => {
           // On the Worker view the overlay is opened by direct selection (the
           // hash stays put); other views route through the hash.
-          if (store.getState().view === 'worker') {
+          if (!preview && store.getState().view === 'worker') {
             store.setState({ selected_id: id });
           } else {
             router.gotoIssue(id);
@@ -2261,7 +2268,10 @@ export function bootstrap(root_element) {
       },
       onClose: () => {
         const s = store.getState();
-        store.setState({ selected_id: null });
+        store.setState({
+          selected_id: null,
+          ...(preview ? { worker: { selected_parent_id: null } } : {})
+        });
         try {
           router.gotoView(
             s.view === 'monitor' || s.view === 'maintenance' ? s.view : 'worker'
@@ -2385,10 +2395,25 @@ export function bootstrap(root_element) {
     void loadWorkspaces().finally(() => {
       workspace_bootstrap_done = true;
       resolve_workspace_bootstrap();
+      preview?.ready(store.getState);
       if (settings_dialog_open) {
         settings_dialog.refreshTarget();
       }
     });
+
+    if (preview) {
+      window.addEventListener(
+        'pagehide',
+        () => {
+          router.stop();
+          logs.reset();
+          worker_view.destroy();
+          monitor_view.clear();
+          client.close();
+        },
+        { once: true }
+      );
+    }
 
     // Keyboard shortcut: Ctrl/Cmd+N opens the new-issue dialog.
     window.addEventListener('keydown', (ev) => {
@@ -2404,7 +2429,7 @@ export function bootstrap(root_element) {
         (target &&
           typeof target.isContentEditable === 'boolean' &&
           target.isContentEditable);
-      if (is_modifier && key === 'n') {
+      if (!preview && is_modifier && key === 'n') {
         if (!is_editable && store.getState().view !== 'monitor') {
           ev.preventDefault();
           new_issue_dialog.open();

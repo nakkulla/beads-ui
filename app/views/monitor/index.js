@@ -427,6 +427,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
 
 /**
  * @typedef {Object} MonitorViewOptions
+ * @property {boolean} [preview]
  * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(id: string) => void} gotoIssue
  * @property {{ get: () => Array<Record<string, any>>|null, getWorkspacesState?: () => Array<Record<string, any>>, subscribe?: (fn: () => void) => () => void }} [pipelineStore]
@@ -4338,11 +4339,13 @@ export function createMonitorView(mount_element, options) {
   document.addEventListener('click', onDocumentClick);
   document.addEventListener('keydown', /** @type {any} */ (onDocumentKeyDown));
   chip_popover.attach();
-  lane_drag.attach(mount_element);
+  if (!options.preview) {
+    lane_drag.attach(mount_element);
+  }
 
   // 모바일 분기 추적 (§4.7). watcher는 등록 시 현재 값을 동기적으로 한 번
   // 콜백하는데, 그 첫 콜백은 다시 그리면 안 된다 — 콘솔이 아직 조립되기 전이다.
-  {
+  if (!options.preview) {
     let first = true;
     unsubscribe_viewport = watchMobile((next) => {
       is_mobile = next;

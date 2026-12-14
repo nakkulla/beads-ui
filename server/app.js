@@ -5,6 +5,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { registerPreview } from './app-preview.js';
 import { checkHealth } from './health.js';
 import { registerWorkspace } from './registry-watcher.js';
 import {
@@ -375,6 +376,8 @@ export function createApp(config) {
       }
     });
   }
+
+  registerPreview(app, config.app_dir, use_live_bundle);
 
   // Pre-compressed `.js`/`.css` built by `npm run build` (UI-j2h3 §4.5). A
   // missing or older `.gz` falls through to the plain static file.
