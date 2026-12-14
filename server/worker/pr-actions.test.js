@@ -3783,9 +3783,14 @@ describe('post-merge cleanup — verify absent builds no verify stage (§7.2/§8
    * failed and was superseded by `dep-cover` settling `cover_exit`
    * (UI-8ufc). `recorded` is the run the stop names.
    *
-   * @param {{ cover_exit?: number, recorded?: string|null }} [options]
+   * @param {{ cover_exit?: number, recorded?: string|null, retry_bead?: string, retry_target?: string }} [options]
    */
-  function coveredCleanupEnv({ cover_exit = 0, recorded = 'dep-fail' } = {}) {
+  function coveredCleanupEnv({
+    cover_exit = 0,
+    recorded = 'dep-fail',
+    retry_bead,
+    retry_target = 'b'.repeat(40)
+  } = {}) {
     const operations = coordinatorFor(null);
     const env = makeActions({ ...ON_BASE, repoOperations: operations });
     seedResumableRow(env.store);
@@ -3793,11 +3798,14 @@ describe('post-merge cleanup — verify absent builds no verify stage (§7.2/§8
       ['dep-fail', 1],
       ['dep-cover', cover_exit]
     ])) {
+      const retry = operation_id === 'dep-cover' && retry_bead;
       env.store.ensureRepoOperation(WS, {
         operation_id,
         repo_id: WS,
         kind: 'deploy',
-        subjects: [{ bead_id: BEAD, merged_sha: 'c'.repeat(40) }],
+        subjects: [{ bead_id: retry || BEAD, merged_sha: 'c'.repeat(40) }],
+        target_sha: retry ? retry_target : 'b'.repeat(40),
+        ...(retry ? { retry_of: 'dep-fail' } : {}),
         effective_base_sha: 'b'.repeat(40),
         target_base: 'main',
         script_mode: '100755',
@@ -3842,6 +3850,32 @@ describe('post-merge cleanup — verify absent builds no verify stage (§7.2/§8
     expect(result.ok).toBe(true);
     expect(operations.ensureDeploy).not.toHaveBeenCalled();
     expect(env.store.snapshot(WS).pr_wait).toEqual([]);
+  });
+
+  test('closes only once without deploying when another row retries the same target', async () => {
+    const { env, operations } = coveredCleanupEnv({ retry_bead: 'UI-other' });
+
+    const first = await env.actions.resumeCoveredCleanup(BEAD, 'dep-fail');
+    const duplicate = await env.actions.resumeCoveredCleanup(BEAD, 'dep-fail');
+
+    expect(first.ok).toBe(true);
+    expect(duplicate.ok).toBe(false);
+    expect(operations.ensureDeploy).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).pr_wait).toEqual([]);
+  });
+
+  test('leaves the claim unspent when another row retries a different target', async () => {
+    const { env } = coveredCleanupEnv({
+      retry_bead: 'UI-other',
+      retry_target: 'e'.repeat(40)
+    });
+
+    const result = await env.actions.resumeCoveredCleanup(BEAD, 'dep-fail');
+
+    expect(result.reason).toBe('not_covered');
+    expect(
+      env.store.snapshot(WS).repo_operations['dep-fail'].coverage_resumed
+    ).toBeUndefined();
   });
 
   test('refuses a cleanup row whose covering deploy did not succeed', async () => {

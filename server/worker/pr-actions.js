@@ -89,7 +89,11 @@ import {
   prMatchesOrigin,
   resolvePrRef
 } from './pr-poller.js';
-import { AUTO_REVERIFY_CANCELLED, reverifyAuthority } from './queue-store.js';
+import {
+  AUTO_REVERIFY_CANCELLED,
+  deployCoversRow,
+  reverifyAuthority
+} from './queue-store.js';
 import {
   checkReceipts,
   receiptDefaultsFrom,
@@ -5395,8 +5399,8 @@ export function createPrActions(deps) {
    * succeeded deploy covered (UI-8ufc). This entry carries no retry
    * authority and starts no deploy. It is bound to the exact deploy run the
    * stop recorded: only when `operation_id` is that run, still failed, and
-   * the record its `superseded_by` names succeeded without being its own
-   * retry does it spend the row's one resume and run the idempotent closure
+   * the covering deploy succeeded without owning this row's retry
+   * does it spend the row's one resume and run the idempotent closure
    * half. A discard in progress or another action on the row refuses before
    * anything is spent; anything else refuses and leaves the row as it stands.
    *
@@ -5416,19 +5420,11 @@ export function createPrActions(deps) {
     const row = queue.pr_wait.find(
       (/** @type {any} */ entry) => entry.bead_id === bead_id
     );
-    const operation = queue.repo_operations?.[operation_id];
-    const successor =
-      typeof operation?.superseded_by === 'string'
-        ? queue.repo_operations[operation.superseded_by]
-        : null;
     if (
       failure?.step !== 'repo_operations' ||
       failure.deploy_operation_id !== operation_id ||
       typeof row?.merge_sha !== 'string' ||
-      operation?.kind !== 'deploy' ||
-      operation.state !== 'failed' ||
-      successor?.state !== 'succeeded' ||
-      successor.retry_of === operation_id
+      !deployCoversRow(queue, operation_id, bead_id)
     ) {
       return { ok: false, step: null, reason: 'not_covered' };
     }

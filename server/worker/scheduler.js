@@ -268,6 +268,7 @@ import {
   beadHoldsHandoffReservation,
   conflictConversationOwns,
   conflictRetryValid,
+  deployCoversRow,
   hasFailureResumeLaunchEvidence,
   heldSerialLaneOf,
   holdsHandoffReservation,
@@ -16797,9 +16798,12 @@ export function createScheduler(deps) {
       ) {
         continue;
       }
-      // Only the run this stop waited on: a verify stop records none, and a
-      // chain that moved past it is no longer this stop's.
-      if (coveredDeployTip(operations, recorded, bead_id) === recorded) {
+      // A cleanup stop belongs to the recorded run, even when a different
+      // row now owns the tip of its retry chain.
+      if (
+        deployCoversRow(q, recorded, bead_id) &&
+        typeof operations[recorded].coverage_resumed?.[bead_id] !== 'number'
+      ) {
         const exits = deps.conversationExits;
         due.push({
           bead_id,

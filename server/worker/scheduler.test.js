@@ -8642,12 +8642,12 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
      *
      * @param {ReturnType<typeof failureEnv>} env
      * @param {boolean} covered
-     * @param {{ beads?: string[], recorded?: string|null }} [options]
+     * @param {{ beads?: string[], recorded?: string|null, retry_bead?: string }} [options]
      */
     function seedDeployCleanupFailure(
       env,
       covered,
-      { beads = [BEAD], recorded = 'dep-fail' } = {}
+      { beads = [BEAD], recorded = 'dep-fail', retry_bead } = {}
     ) {
       for (const bead_id of beads) {
         env.real.recordCleanupFailure(WS, {
@@ -8659,13 +8659,14 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       }
       for (const [operation_id, subjects, ok] of /** @type {const} */ ([
         ['dep-fail', beads, false],
-        ['dep-cover', ['UI-other'], true]
+        ['dep-cover', [retry_bead ?? 'UI-other'], true]
       ])) {
         env.real.ensureRepoOperation(WS, {
           operation_id,
           repo_id: '/repo',
           kind: 'deploy',
           subjects: subjects.map((bead_id) => ({ bead_id, merged_sha: SHA })),
+          ...(ok && retry_bead ? { retry_of: 'dep-fail' } : {}),
           effective_base_sha: SHA,
           target_base: 'main',
           target_sha: SHA,
@@ -8742,6 +8743,26 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         'dep-fail'
       );
       expect(env.real.snapshot(WS).cleanup_failed[BEAD]).toBeUndefined();
+      expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+    });
+
+    test('resumes only the omitted row when another row retries a shared deployment', async () => {
+      const env = coverageEnv();
+      seedDeployCleanupFailure(env, true, {
+        beads: [BEAD, 'F2'],
+        retry_bead: 'F2'
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.resumeCoveredCleanup).toHaveBeenCalledExactlyOnceWith(
+        WS,
+        BEAD,
+        'dep-fail'
+      );
       expect(env.exits.retryCleanup).not.toHaveBeenCalled();
     });
 

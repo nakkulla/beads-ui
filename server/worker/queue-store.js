@@ -6404,6 +6404,88 @@ function normalizeRepoOperationRecovery(value) {
 }
 
 /**
+ * A retry owns cleanup only for its own subjects. For a different PR the
+ * recorded stop and merge must still identify the original deploy, and the
+ * retry must prove delivery of that exact target. Ordinary descendant
+ * coverage is already proved by the coordinator before it links the runs.
+ *
+ * @param {Queue} queue
+ * @param {string} operation_id
+ * @param {string} bead_id
+ */
+export function deployCoversRow(queue, operation_id, bead_id) {
+  const operation = queue.repo_operations[operation_id];
+  if (
+    operation?.kind !== 'deploy' ||
+    operation.state !== 'failed' ||
+    operation.dismissed ||
+    operation.execution_hold ||
+    !operation.superseded_by
+  ) {
+    return false;
+  }
+  const successor = queue.repo_operations[operation.superseded_by];
+  if (successor?.retry_of !== operation_id) {
+    return (
+      successor?.kind === 'deploy' &&
+      successor.state === 'succeeded' &&
+      !successor.execution_hold &&
+      successor.repo_id === operation.repo_id &&
+      successor.target_base === operation.target_base
+    );
+  }
+  const failure = queue.cleanup_failed[bead_id];
+  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+  if (
+    failure?.step !== 'repo_operations' ||
+    failure.deploy_operation_id !== operation_id ||
+    !isSha(row?.merge_sha) ||
+    operation.source === 'manual' ||
+    !operation.repo_id ||
+    !operation.target_base ||
+    !isSha(operation.target_sha) ||
+    !operation.subjects.some(
+      (subject) =>
+        subject.bead_id === bead_id && subject.merged_sha === row.merge_sha
+    )
+  ) {
+    return false;
+  }
+  // A condition wait can take several rechecks. Every link must still
+  // describe this deployment and leave the stopped PR to its own cleanup.
+  let id = operation_id;
+  const seen = new Set([id]);
+  while (true) {
+    const next_id = queue.repo_operations[id].superseded_by;
+    if (!next_id || seen.has(next_id)) {
+      return false;
+    }
+    const retry = queue.repo_operations[next_id];
+    if (
+      retry?.retry_of !== id ||
+      retry.kind !== 'deploy' ||
+      retry.source === 'manual' ||
+      retry.repo_id !== operation.repo_id ||
+      retry.target_base !== operation.target_base ||
+      retry.target_sha !== operation.target_sha ||
+      retry.dismissed ||
+      retry.execution_hold ||
+      retry.subjects.length === 0 ||
+      retry.subjects.some(
+        (subject) => !subject.bead_id || subject.bead_id === bead_id
+      )
+    ) {
+      return false;
+    }
+    if (retry.state !== 'failed') {
+      return retry.state === 'succeeded';
+    }
+    seen.add(next_id);
+    id = next_id;
+  }
+}
+
+/**
  * The per-subject coverage resume marks (UI-8ufc), or null when none is valid.
  *
  * @param {unknown} value
@@ -10511,7 +10593,7 @@ export function createQueueStore(options = {}) {
     /**
      * Spend one subject row's coverage resume of a failed deploy (UI-8ufc):
      * only a failed record a succeeded record superseded qualifies — never
-     * its own retry, whose flow owns what follows — and only once per
+     * a retry that owns this row's cleanup — and only once per
      * subject Bead, so rows sharing one deploy run each keep their own.
      *
      * @param {string} workspace
@@ -10521,18 +10603,10 @@ export function createQueueStore(options = {}) {
     claimCoverageResume(workspace, operation_id, bead_id) {
       return applyUnconditional(workspace, (next) => {
         const operation = next.repo_operations[operation_id];
-        const successor =
-          operation && typeof operation.superseded_by === 'string'
-            ? next.repo_operations[operation.superseded_by]
-            : null;
         if (
-          !operation ||
-          operation.kind !== 'deploy' ||
-          operation.state !== 'failed' ||
-          successor?.state !== 'succeeded' ||
-          successor.retry_of === operation_id ||
           typeof bead_id !== 'string' ||
           bead_id.length === 0 ||
+          !deployCoversRow(next, operation_id, bead_id) ||
           typeof operation.coverage_resumed?.[bead_id] === 'number'
         ) {
           return false;

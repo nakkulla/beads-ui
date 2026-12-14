@@ -20,6 +20,7 @@ import {
   failureFingerprint
 } from './repo-operation-coordinator.js';
 import { formatBoundaryLine } from './repo-operation-log.js';
+import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   __resetRepoOpsDisplayForTest,
   repoOpsDisplayFor
@@ -9703,6 +9704,56 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       expect(operations[tip_id].superseded_by).toBe(rechecked.operation_id);
       expect(harness.deploy.head).toBe(TARGET);
       expect(harness.start).toHaveBeenCalledTimes(2);
+    });
+
+    test('preserves one cleanup claim across restarts when another row retries through exit 75', async () => {
+      const policy = conditionWaitPolicy();
+      const harness = waitHarness({ policy });
+      const other = {
+        ...DEPLOY_SUBJECT,
+        subjects: [{ bead_id: 'UI-2', merged_sha: ADVANCED_HEAD }]
+      };
+      const original = await settleRun(harness, 75);
+      harness.store.promoteMergedExternal(root, {
+        bead_id: 'UI-1',
+        merge_sha: HEAD,
+        head_ref: 'UI-1',
+        pr_url: 'https://github.com/o/r/pull/851'
+      });
+      harness.store.recordCleanupFailure(root, {
+        bead_id: 'UI-1',
+        step: 'repo_operations',
+        reason: 'condition_wait',
+        deploy_operation_id: original
+      });
+      const first_exit = harness.clock.now;
+      harness.clock.now += 30 * 60_000;
+      const waiting = await settleRun(harness, 75, other);
+      const pending = harness.store.claimCoverageResume(root, original, 'UI-1');
+
+      const restarted = waitHarness({ policy });
+      restarted.clock.now = first_exit + 60 * 60_000;
+      const success = await settleRun(restarted, 0, other);
+      const operations = restarted.store.snapshot(root).repo_operations;
+      const claim = restarted.store.claimCoverageResume(root, original, 'UI-1');
+      const duplicate = waitHarness({ policy }).store.claimCoverageResume(
+        root,
+        original,
+        'UI-1'
+      );
+
+      expect(operations[waiting].retry_of).toBe(original);
+      expect(operations[success]).toMatchObject({
+        retry_of: waiting,
+        state: 'succeeded',
+        subjects: other.subjects
+      });
+      expect([pending.ok, claim.ok, duplicate.ok]).toEqual([
+        false,
+        true,
+        false
+      ]);
+      expect(restarted.start).toHaveBeenCalledOnce();
     });
 
     test('calls the retry hook when the automatic recheck records its successor', async () => {
