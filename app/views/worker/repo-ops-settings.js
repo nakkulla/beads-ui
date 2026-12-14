@@ -88,28 +88,29 @@ export function createRepoOpsSettings(options) {
   /**
    * Format a timeout for display. `10분` reads; `600000` does not.
    *
-   * @param {unknown} timeout_ms
+   * @param {{timeout_ms: number, timeout_mode?: string}} declaration
    * @returns {string}
    */
-  function formatLaneTimeout(timeout_ms) {
+  function formatLaneTimeout({ timeout_ms, timeout_mode }) {
     if (typeof timeout_ms !== 'number' || !Number.isFinite(timeout_ms)) {
       return '';
     }
     const minutes = timeout_ms / 60000;
+    const label = timeout_mode === 'progress' ? '진행 없음' : 'timeout';
     return Number.isInteger(minutes)
-      ? `timeout ${minutes}분`
-      : `timeout ${Math.round(timeout_ms / 1000)}초`;
+      ? `${label} ${minutes}분`
+      : `${label} ${timeout_ms / 1000}초`;
   }
 
   /**
    * The timeout badge for one declared lane, or nothing when the declaration
    * carries no readable timeout — an empty badge is a shape with no fact in it.
    *
-   * @param {unknown} timeout_ms
+   * @param {{timeout_ms: number, timeout_mode?: string}} declaration
    * @returns {import('lit-html').TemplateResult|string}
    */
-  function laneTimeoutBadge(timeout_ms) {
-    const text = formatLaneTimeout(timeout_ms);
+  function laneTimeoutBadge(declaration) {
+    const text = formatLaneTimeout(declaration);
     return text ? badge('config', text) : '';
   }
 
@@ -280,7 +281,7 @@ export function createRepoOpsSettings(options) {
         <span class="worker-repo-ops__lane-v"
           >${repo_ops.verify
             ? html`${laneScriptButton('verify', repo_ops, repo_ops.verify)}
-              ${laneTimeoutBadge(repo_ops.verify.timeout_ms)}
+              ${laneTimeoutBadge(repo_ops.verify)}
               ${verify_skipped
                 ? badge('skipped', '이 workspace에서 건너뜀')
                 : ''}`
@@ -305,7 +306,7 @@ export function createRepoOpsSettings(options) {
         <span class="worker-repo-ops__lane-v"
           >${repo_ops.deploy
             ? html`${laneScriptButton('deploy', repo_ops, repo_ops.deploy)}
-              ${laneTimeoutBadge(repo_ops.deploy.timeout_ms)}
+              ${laneTimeoutBadge(repo_ops.deploy)}
               ${deploy_skipped
                 ? badge('skipped', '이 workspace에서 건너뜀')
                 : deployRunButton()}`

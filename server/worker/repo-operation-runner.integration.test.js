@@ -2,9 +2,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { acquireDeployLock } from './deploy-lock.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
@@ -14,6 +16,7 @@ import {
   scanBoundaryLines,
   stripBoundaryLines
 } from './repo-operation-log.js';
+import { watchProgress } from './repo-operation-runner-watchdog.js';
 import { createRepoOperationRunner } from './repo-operation-runner.js';
 import { repoOperationLogDir, repoOperationMarkerPath } from './state-paths.js';
 
@@ -83,8 +86,9 @@ async function eventually(check, timeout_ms = PROCESS_WAIT_MS) {
 /**
  * @param {string|null} code
  * @param {string} [id]
+ * @param {'verify'|'deploy'} [kind]
  */
-async function launchScript(code, id = 'live') {
+async function launchScript(code, id = 'live', kind) {
   const script = path.join(root, 'live.cjs');
   if (code !== null) {
     fs.writeFileSync(script, `#!${process.execPath}\n${code}\n`, {
@@ -92,6 +96,7 @@ async function launchScript(code, id = 'live') {
     });
   }
   const runner = createRepoOperationRunner({
+    term_grace_ms: 300,
     processController: {
       capture: () => ({
         ok: true,
@@ -110,7 +115,8 @@ async function launchScript(code, id = 'live') {
     cwd: root,
     target_sha: 'a'.repeat(40),
     target_base: 'main',
-    timeout_ms: SCRIPT_BUDGET_MS
+    timeout_ms: kind ? 900 : SCRIPT_BUDGET_MS,
+    ...(kind ? { kind, timeout_mode: /** @type {const} */ ('progress') } : {})
   });
   if (!started.ok || typeof started.log_path !== 'string') {
     throw new Error('runner did not start');
@@ -119,11 +125,179 @@ async function launchScript(code, id = 'live') {
   return {
     log,
     marker: () => runner.readMarker(root, id, 'one'),
+    launch: () => runner.readLaunchMarker(root, id, 'one'),
     times: () => JSON.parse(fs.readFileSync(liveLogTimesPath(log), 'utf8'))
   };
 }
 
 describe('RepoOperation runner', () => {
+  test('extends only verification on split and batched progress beyond two budgets', async () => {
+    const run = await launchScript(
+      `const { writeSync } = require('node:fs');
+console.log(process.env.REPO_OPS_VERIFY_PROGRESS_FD, process.env.REPO_OPS_VERIFY_IDLE_MS, process.env.REPO_OPS_DEPLOY_PROGRESS_FD);
+writeSync(3, '1');
+setTimeout(() => writeSync(3, '\\n2\\n'), 300);
+setTimeout(() => writeSync(3, '3\\n'), 900);
+setTimeout(() => writeSync(3, '9\\n'), 1500);
+setTimeout(() => {}, 2050);`,
+      'progress',
+      'verify'
+    );
+
+    await eventually(() => expect(run.marker()).not.toBeNull());
+    const bytes = fs.readFileSync(run.log);
+
+    expect(run.marker()).toMatchObject({ exit_code: 0 });
+    expect(run.launch()?.script_identity).toMatchObject({
+      pgid: expect.any(Number),
+      started_at: expect.any(Number)
+    });
+    expect(stripBoundaryLines(bytes).toString()).toBe('3 900 undefined\n');
+    expect(scanBoundaryLines(bytes)[0].payload).toMatchObject({
+      timeout_mode: 'progress',
+      timeout_ms: 900
+    });
+  });
+
+  test('does not credit noise, malformed numbers, stale steps or a closed channel', async () => {
+    const run = await launchScript(
+      `const fs = require('node:fs');
+fs.writeSync(3, '1\\n4\\n');
+setTimeout(() => {
+  fs.writeSync(3, '4\\n3\\nlock-wait\\n-5\\n5.0\\n9007199254740992\\n1111111111111111111111');
+  fs.writeSync(3, '7\\n');
+  fs.closeSync(3);
+}, 500);
+setInterval(() => { console.log('5'); console.error('6'); }, 100).unref();
+setTimeout(() => {}, 1200);`,
+      'noise',
+      'verify'
+    );
+
+    await eventually(() => expect(run.marker()).not.toBeNull());
+
+    expect(run.marker()).toMatchObject({ exit_code: 124, timed_out: true });
+  });
+
+  test('records a late leader exit as a timeout before the timer callback runs', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const settle = vi.fn();
+    try {
+      const watcher = watchProgress({
+        child: /** @type {never} */ ({ stdio: [] }),
+        kind: 'deploy',
+        script_start: 100,
+        timeout_ms: 900,
+        repo: root,
+        settle
+      });
+
+      clock.mockReturnValue(1000);
+      watcher.exited(0, null);
+
+      expect(settle).toHaveBeenCalledExactlyOnceWith(0, null, true, false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test('records timeout once even when TERM yields exit zero and a child ignores it', async () => {
+    const run = await launchScript(
+      `const fs = require('node:fs');
+const child = require('node:child_process').spawn(process.execPath, ['-e',
+  "process.on('SIGTERM', () => {}); setTimeout(() => {}, 6500);"
+], { stdio: 'ignore' });
+process.on('SIGTERM', () => process.exit(0));
+fs.writeSync(3, '1\\n');
+setTimeout(() => {}, 6000);`,
+      'orphan',
+      'verify'
+    );
+
+    await eventually(() => expect(run.marker()).not.toBeNull());
+
+    expect(run.marker()).toMatchObject({
+      exit_code: 124,
+      raw_exit_code: 0,
+      timed_out: true
+    });
+    const pgid = run.launch()?.script_identity?.pgid;
+    expect(pgid).toBeGreaterThan(1);
+    expect(() => process.kill(-Number(pgid), 0)).toThrow();
+    expect(
+      scanBoundaryLines(fs.readFileSync(run.log)).map((line) => line.event)
+    ).toEqual(['start', 'end']);
+  });
+
+  test('excludes actual deploy lock contention before the first step', async () => {
+    const held = await acquireDeployLock({
+      repo: root,
+      timeout_ms: SCRIPT_BUDGET_MS
+    });
+    if (!held.ok) {
+      throw new Error(held.code);
+    }
+    const run = await launchScript(
+      `const fs = require('node:fs');
+console.log(process.env.REPO_OPS_DEPLOY_PROGRESS_FD, process.env.REPO_OPS_DEPLOY_IDLE_MS, process.env.REPO_OPS_VERIFY_PROGRESS_FD);
+fs.writeSync(3,'lock-wait\\n');
+const timer = setInterval(() => {
+  if (fs.existsSync('released')) {
+    clearInterval(timer);
+    fs.writeSync(3, '1\\n');
+    setTimeout(() => fs.writeSync(3, '2\\n'), 500);
+    setTimeout(() => {}, 1100);
+  }
+}, 20);
+setTimeout(() => clearInterval(timer), 5000).unref();`,
+      'locked',
+      'deploy'
+    );
+    try {
+      await eventually(() => expect(run.launch()).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 1450));
+    } finally {
+      await held.release();
+      fs.writeFileSync(path.join(root, 'released'), '');
+    }
+    await eventually(() => expect(run.marker()).not.toBeNull());
+
+    expect(run.marker()?.exit_code).toBe(0);
+    expect(stripBoundaryLines(fs.readFileSync(run.log)).toString()).toBe(
+      '3 900 undefined\n'
+    );
+  });
+
+  test('times out when a released deploy lock never leads to acquisition', async () => {
+    const held = await acquireDeployLock({
+      repo: root,
+      timeout_ms: SCRIPT_BUDGET_MS
+    });
+    if (!held.ok) {
+      throw new Error(held.code);
+    }
+    const run = await launchScript(
+      `const fs = require('node:fs');
+fs.writeSync(3,'lock-wait\\n');
+setInterval(() => { fs.writeSync(3, 'lock-wait\\n'); console.log('1'); }, 150).unref();
+setTimeout(() => {}, 4000);`,
+      'stuck',
+      'deploy'
+    );
+    try {
+      await eventually(() => expect(run.launch()).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    } finally {
+      await held.release();
+    }
+    await eventually(() => expect(run.marker()).not.toBeNull());
+
+    expect(run.marker()).toMatchObject({ exit_code: 124, timed_out: true });
+    expect(
+      Number(run.marker()?.finished_at) - Number(run.marker()?.started_at)
+    ).toBeGreaterThan(1500);
+  });
+
   test('records a new output time when the same line is written again', async () => {
     const gate = path.join(root, 'continue');
     const run = await launchScript(`const fs = require('node:fs');
@@ -170,28 +344,34 @@ writeSync(1, 'stdout\\n'); writeSync(2, 'stderr\\n'); writeSync(1, Buffer.from([
     expect(scanBoundaryLines(bytes).at(-1)?.end).toBe(bytes.length);
   });
 
-  test('settles at script exit while a descendant still owns stdout', async () => {
-    const gate = path.join(root, 'release-descendant');
-    const descendant = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { console.log('descendant output'); clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 8000).unref();`;
-    const run =
-      await launchScript(`require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }).unref();
-console.log('before exit');`);
+  test.each(/** @type {const} */ ([undefined, 'deploy']))(
+    'settles at script exit while a descendant still owns stdout (%s)',
+    async (kind) => {
+      const gate = path.join(root, 'release-descendant');
+      const descendant = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { console.log('descendant output'); clearInterval(timer); } }, 25); setTimeout(() => clearInterval(timer), 8000).unref();`;
+      const run = await launchScript(
+        `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }).unref();
+console.log('before exit');`,
+        'live',
+        kind
+      );
 
-    try {
-      await eventually(() => expect(run.marker()?.exit_code).toBe(0), 3000);
-    } finally {
-      fs.writeFileSync(gate, '');
+      try {
+        await eventually(() => expect(run.marker()?.exit_code).toBe(0), 3000);
+      } finally {
+        fs.writeFileSync(gate, '');
+      }
+
+      expect(
+        parseRepoOperationLog(fs.readFileSync(run.log)).attempts[0]?.lines
+      ).toContain('before exit');
+      await eventually(() =>
+        expect(fs.readFileSync(run.log, 'utf8')).toMatch(
+          /"event":"end"[^\n]+\ndescendant output\n$/
+        )
+      );
     }
-
-    expect(
-      parseRepoOperationLog(fs.readFileSync(run.log)).attempts[0]?.lines
-    ).toContain('before exit');
-    await eventually(() =>
-      expect(fs.readFileSync(run.log, 'utf8')).toMatch(
-        /"event":"end"[^\n]+\ndescendant output\n$/
-      )
-    );
-  });
+  );
 
   test('keeps copying output when the timestamp publication fails', async () => {
     const log_path = path.join(repoOperationLogDir(root), 'live.log');

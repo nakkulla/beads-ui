@@ -232,7 +232,7 @@ export function formatClock(at) {
  * deployment, its freshness and the outstanding count WITHOUT expanding
  * anything — and nothing here ever forces an expansion.
  *
- * 해결 필요 counts unresolved failures only: a `failed` row a human already
+ * 해결 필요 includes deployments awaiting confirmation. A `failed` row a human already
  * acknowledged (§4.6-2 `dismissed`) is out, and a stopped cleanup is in, and
  * so is an open session-inquiry row (UI-gske §3.4).
  *
@@ -276,7 +276,8 @@ export function repoOpsStripModel(
   const unresolved =
     cards.filter(
       (/** @type {any} */ card) =>
-        card.state === 'failed' &&
+        (card.state === 'failed' ||
+          card.execution_hold === 'deployment_unconfirmed') &&
         !card.dismissed &&
         !card.superseded_by &&
         !(

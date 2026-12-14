@@ -780,6 +780,16 @@ describe('worker/pr-poller — optional verification binding (§5)', () => {
     }
   );
 
+  test('leaves the merge gate undecided after verification observation is lost', async () => {
+    const operations = repoOperations();
+    operations.waitForTerminal.mockResolvedValueOnce(null);
+    const { poller, observations } = makePoller({ repoOperations: operations });
+
+    await poller.tick();
+
+    expect(observations.get('/ws', 'UI-1')?.verify).toBeNull();
+  });
+
   test('starts the durable verification pinned to base and head', async () => {
     const operations = repoOperations();
     const { poller, observations } = makePoller({

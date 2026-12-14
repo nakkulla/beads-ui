@@ -7031,6 +7031,20 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     }
   );
 
+  test('holds a lost base verification without starting another operation', async () => {
+    const h = waitHarness({
+      store: await baseVerifyingStore({
+        base_op_id: 'missing',
+        from_hold: true
+      })
+    });
+
+    await coordinatorOver(h).reconcile();
+
+    expect(h.startCompletionBaseVerify).not.toHaveBeenCalled();
+    expect(rootIntent(h).phase).toBe('holding');
+  });
+
   test('ends a cancelled base-only verification after restart without starting repair', async () => {
     const kick = vi.fn();
     const h = waitHarness({
@@ -7039,6 +7053,8 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         {
           'base-op': failedVerifyOperation({
             target: 'base_only',
+            target_sha: RED_BASE,
+            verify_head_sha: RED_BASE,
             state: 'cancelled',
             failure: null,
             retry: null,
@@ -7070,6 +7086,10 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         {
           'base-op': failedVerifyOperation({
             target: 'base_only',
+            target_sha: RED_BASE,
+            verify_head_sha: RED_BASE,
+            timeout_mode: 'progress',
+            timeout_ms: 600_000,
             state: 'running',
             failure: null,
             retry: null,
@@ -7080,6 +7100,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       )
     });
 
+    h.clock.now += LIMIT_MS;
     await coordinatorOver(h).reconcile();
 
     expect(h.startCompletionBaseVerify).not.toHaveBeenCalled();

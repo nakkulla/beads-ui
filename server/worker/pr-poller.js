@@ -1306,11 +1306,13 @@ export function createPrPoller(deps) {
       if (!ensured.ok || typeof ensured.operation_id !== 'string') {
         return;
       }
-      const receipt =
-        (await repo_operations.waitForTerminal(ensured.operation_id, {
+      const receipt = await repo_operations.waitForTerminal(
+        ensured.operation_id,
+        {
           head_sha,
           timeout_ms: ensured.timeout_ms
-        })) || repo_operations.verifyReceipt(ensured.operation_id, head_sha);
+        }
+      );
       if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
         deps.observations.recordVerify(
           workspace,

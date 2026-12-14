@@ -15,11 +15,13 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
   createLiveLogLines,
   formatBoundaryLine,
   liveLogTimesPath
 } from './repo-operation-log.js';
+import { watchProgress } from './repo-operation-runner-watchdog.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -82,8 +84,7 @@ function copyOutput(reader, fd, log_path, times) {
     }
     changed = false;
   }
-  // The coordinator does not send the operation kind to this executor.
-  // Record both interpretations of a step line using the same classifier.
+  // Legacy invocations have no kind, so retain both interpretations.
   const lines = createLiveLogLines(
     times.body_offset,
     ({ offset, text, step }) => {
@@ -143,11 +144,12 @@ function copyOutput(reader, fd, log_path, times) {
     tracking = false;
   }
 
-  function afterEnd() {
-    if (!eof) {
+  /** @param {boolean} [abandon] */
+  function afterEnd(abandon = false) {
+    if (!eof && !abandon) {
       drain();
     }
-    if (eof) {
+    if (eof || abandon) {
       closeSync(reader);
       closeSync(fd);
     } else {
@@ -203,7 +205,7 @@ const encoded = process.argv[2];
 if (typeof encoded !== 'string') {
   process.exitCode = 64;
 } else {
-  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string }} */
+  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, repo?: string, term_grace_ms?: number }} */
   const input = JSON.parse(encoded);
   const attempt_id =
     typeof input.attempt_id === 'string' ? input.attempt_id : null;
@@ -212,6 +214,19 @@ if (typeof encoded !== 'string') {
   // whether the output ended its line. Writes still always append.
   const fd = openSync(input.log_path, 'a+');
   const started_at = Date.now();
+  const kind = input.progress_kind;
+  const budget = {
+    timeout_mode: kind ? 'progress' : 'total',
+    timeout_ms: input.timeout_ms
+  };
+  const launch = {
+    pid: process.pid,
+    pgid: process.pid,
+    started_at,
+    log_path: input.log_path,
+    target_sha: input.env.REPO_OPS_TARGET_SHA || null,
+    ...budget
+  };
   if (typeof input.launch_marker_path === 'string') {
     // Durable handshake BEFORE the script runs: a Worker that crashed between
     // spawn and its queue write re-adopts this process instead of respawning.
@@ -222,19 +237,14 @@ if (typeof encoded !== 'string') {
     // no proof it ever reached a script, so its failure would be read as a
     // pre-spawn one and silently lose the single script retry the contract
     // grants a real invocation.
-    writeMarker(input.launch_marker_path, {
-      pid: process.pid,
-      pgid: process.pid,
-      started_at,
-      log_path: input.log_path,
-      target_sha: input.env.REPO_OPS_TARGET_SHA || null
-    });
+    writeMarker(input.launch_marker_path, launch);
   }
   const start_offset = fstatSync(fd).size;
-  writeBoundary(fd, { event: 'start', attempt_id, at: started_at });
+  writeBoundary(fd, { event: 'start', attempt_id, at: started_at, ...budget });
   const body_offset = fstatSync(fd).size;
   const pipe = openOutputPipe();
   const out = pipe ? pipe.writer : fd;
+  const script_start = performance.now();
   const child = spawn(input.script_path, [], {
     cwd: input.cwd,
     env: {
@@ -242,11 +252,17 @@ if (typeof encoded !== 'string') {
       HOME: process.env.HOME || '',
       ...(process.env.USER ? { USER: process.env.USER } : {}),
       ...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
-      ...input.env
+      ...input.env,
+      ...(kind
+        ? {
+            [`REPO_OPS_${kind.toUpperCase()}_PROGRESS_FD`]: '3',
+            [`REPO_OPS_${kind.toUpperCase()}_IDLE_MS`]: String(input.timeout_ms)
+          }
+        : {})
     },
     shell: false,
     detached: process.platform !== 'win32',
-    stdio: ['ignore', out, out]
+    stdio: kind ? ['ignore', out, out, 'pipe'] : ['ignore', out, out]
   });
   if (pipe) {
     closeSync(pipe.writer);
@@ -260,53 +276,89 @@ if (typeof encoded !== 'string') {
         output: {}
       })
     : null;
-  let timed_out = false;
-  const timer = setTimeout(() => {
-    timed_out = true;
-    try {
-      if (typeof child.pid === 'number') {
-        process.kill(-child.pid, 'SIGKILL');
-      }
-    } catch {
-      child.kill('SIGKILL');
-    }
-  }, input.timeout_ms);
-  timer.unref();
+  let settled = false;
+  let fixed_timed_out = false;
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
   /**
    * @param {number|null} exit_code
    * @param {NodeJS.Signals|null} signal
+   * @param {boolean} [timed_out]
+   * @param {boolean} [cleanup_unconfirmed]
    */
-  function settle(exit_code, signal) {
+  function settle(
+    exit_code,
+    signal,
+    timed_out = fixed_timed_out,
+    cleanup_unconfirmed = false
+  ) {
+    if (settled) {
+      return;
+    }
+    settled = true;
     clearTimeout(timer);
     output?.beforeEnd();
-    writeBoundary(fd, {
-      event: 'end',
-      attempt_id,
-      at: Date.now(),
+    const result = {
       exit_code: timed_out ? 124 : exit_code,
+      raw_exit_code: exit_code,
       signal: signal || null,
-      timed_out
-    });
+      timed_out,
+      cleanup_unconfirmed,
+      ...budget
+    };
+    const finished_at = Date.now();
+    writeBoundary(fd, { event: 'end', attempt_id, at: finished_at, ...result });
     writeMarker(input.marker_path, {
-      exit_code: timed_out ? 124 : exit_code,
-      signal: signal || null,
+      ...result,
+      target_sha: launch.target_sha,
       started_at,
-      finished_at: Date.now()
+      finished_at
     });
     if (output) {
-      output.afterEnd();
+      output.afterEnd(cleanup_unconfirmed);
     } else {
       closeSync(fd);
     }
   }
+  let exited = settle;
+  if (kind) {
+    const watchdog = watchProgress({
+      child,
+      kind,
+      script_start,
+      timeout_ms: input.timeout_ms,
+      term_grace_ms: input.term_grace_ms,
+      repo: input.repo ?? input.cwd,
+      settle
+    });
+    exited = watchdog.exited;
+    if (input.launch_marker_path) {
+      writeMarker(input.launch_marker_path, {
+        ...launch,
+        script_identity: watchdog.script_identity
+      });
+    }
+  } else {
+    timer = setTimeout(() => {
+      fixed_timed_out = true;
+      try {
+        if (typeof child.pid === 'number') {
+          process.kill(-child.pid, 'SIGKILL');
+        }
+      } catch {
+        child.kill('SIGKILL');
+      }
+    }, input.timeout_ms);
+    timer.unref();
+  }
   child.once('error', () => {
     appendFileSync(input.log_path, 'repo operation spawn failed\n');
   });
-  child.once('exit', settle);
+  child.once('exit', exited);
   // A spawn error has no `exit` event. `close` preserves Node's failure code.
   child.once('close', (exit_code, signal) => {
     if (child.pid === undefined) {
-      settle(exit_code, signal);
+      exited(exit_code, signal);
     }
   });
 }

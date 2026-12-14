@@ -81,6 +81,7 @@ import {
   abandonWorkerDiscard,
   checkWorkerQueueAdmission,
   clickWorkerSessionInquiry,
+  confirmWorkerDeployment,
   conversationHandoffWorker,
   discardWorkerBead,
   dismissWorkerRepoOperation,
@@ -3923,6 +3924,15 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       script_path: raw.script_path ?? null,
       script_blob_sha: raw.script_blob_sha,
       script_mode: raw.script_mode,
+      ...(raw.timeout_mode
+        ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
+        : {}),
+      ...(raw.execution_hold === 'deployment_unconfirmed'
+        ? { attempt_id: raw.attempt_id }
+        : {}),
+      ...(raw.execution_hold
+        ? { execution_hold: raw.execution_hold, hold_reason: raw.hold_reason }
+        : {}),
       state: raw.state,
       requested_at: raw.requested_at,
       started_at: raw.started_at,
@@ -3963,11 +3973,12 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       verify_stage:
         raw.kind !== 'verify'
           ? null
-          : typeof raw.target_sha === 'string' &&
-              typeof raw.verify_head_sha === 'string' &&
-              raw.target_sha !== raw.verify_head_sha
-            ? 'post_merge'
-            : 'pre_merge',
+          : (raw.verify_stage ??
+            (typeof raw.target_sha === 'string' &&
+            typeof raw.verify_head_sha === 'string' &&
+            raw.target_sha !== raw.verify_head_sha
+              ? 'post_merge'
+              : 'pre_merge')),
       retry: {
         status: normalizeScriptRetry(raw).status,
         first_fingerprint: raw.retry?.first_fingerprint || null,
@@ -7299,6 +7310,62 @@ export function handleWorkerRepoOpsOptOutToggle(ws, req) {
       opted_out: p.opted_out
     })
   );
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (
+    p.confirmed !== true ||
+    ![p.repo_id, p.operation_id, p.attempt_id].every(
+      (value) => typeof value === 'string' && value.length > 0
+    ) ||
+    typeof p.target_sha !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(p.target_sha)
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload requires { repo_id, operation_id, attempt_id, target_sha, confirmed: true }'
+        )
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  /** @type {{ ok: boolean, code?: string }} */
+  let result;
+  try {
+    result = await confirmWorkerDeployment(key, {
+      repo_id: p.repo_id,
+      operation_id: p.operation_id,
+      attempt_id: p.attempt_id,
+      target_sha: p.target_sha,
+      confirmed: true
+    });
+  } catch (err) {
+    log('deployment confirmation failed for %s: %o', key, err);
+    result = { ok: false, code: 'deployment_confirmation_failed' };
+  }
+  const queue = queueStore().snapshot(key);
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        ok: result.ok,
+        reason: result.code,
+        queue: decorateQueue(key, queue)
+      })
+    )
+  );
+  fanout(key, queue);
 }
 
 /**

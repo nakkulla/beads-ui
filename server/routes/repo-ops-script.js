@@ -190,6 +190,7 @@ export async function repoOpsScriptHandler(request, response) {
     blob_sha,
     mode: declaration.mode,
     timeout_ms: declaration.timeout_ms,
+    timeout_mode: declaration.timeout_mode,
     content
   });
 }

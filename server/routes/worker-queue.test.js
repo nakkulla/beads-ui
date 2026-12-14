@@ -68,6 +68,7 @@ const { queueFilePath } = await import('../worker/state-paths.js');
 const { setConnWorkspace } = await import('../ws/context.js');
 const {
   __refreshWorkerAccountCatalogForTest,
+  __refreshWorkspaceAccountDefaultsForTest,
   __resetWorkerQueueForTest,
   __setWorkerAccountCatalogForTest,
   __setWorkspaceAccountsReaderForTest,
@@ -563,14 +564,7 @@ describe.each(['single', 'bundle'])('automatic %s', (kind) => {
     'rejects a prefix change during %s without publishing a placement',
     async (phase) => {
       const store = getWorkerRuntime().queueStore;
-      const sock = fakeSocket();
-      setConnWorkspace(sock, /** @type {any} */ ({ root_dir: workspace }));
-      handleSubscribeWorkerQueue(sock, {
-        id: 's1',
-        type: 'subscribe-worker-queue',
-        payload: { id: 'wq' }
-      });
-      sock.sent = [];
+      const sock = await subscribePlacementSocket();
       const revision = store.snapshot(workspace).revision;
       const change = () =>
         store.place(workspace, {
@@ -782,9 +776,12 @@ test('reports not_found for an absent bead', async () => {
 });
 
 /**
- * @returns {any}
+ * @returns {Promise<any>}
  */
-function fakeSocket() {
+async function subscribePlacementSocket() {
+  // Prime workspace defaults before the first snapshot. The catalog refresh
+  // is started by subscription and can be joined before measuring HTTP pushes.
+  await __refreshWorkspaceAccountDefaultsForTest(workspace);
   const normalize = createKeyedFrameNormalizer();
   /** @type {any} */
   const sock = {
@@ -796,6 +793,14 @@ function fakeSocket() {
       sock.sent.push(normalize(String(msg)));
     }
   };
+  setConnWorkspace(sock, /** @type {any} */ ({ root_dir: workspace }));
+  handleSubscribeWorkerQueue(sock, {
+    id: 's1',
+    type: 'subscribe-worker-queue',
+    payload: { id: 'wq' }
+  });
+  await __refreshWorkerAccountCatalogForTest();
+  sock.sent = [];
   return sock;
 }
 
@@ -1361,14 +1366,7 @@ test('reports a lane beyond the configured count as rejected', async () => {
 });
 
 test('pushes a fresh snapshot to ws subscribers after an http place', async () => {
-  const sock = fakeSocket();
-  setConnWorkspace(sock, /** @type {any} */ ({ root_dir: workspace }));
-  handleSubscribeWorkerQueue(sock, {
-    id: 's1',
-    type: 'subscribe-worker-queue',
-    payload: { id: 'wq' }
-  });
-  sock.sent = [];
+  const sock = await subscribePlacementSocket();
 
   await postPlace({
     root_dir: workspace,
@@ -1498,14 +1496,7 @@ test('reports a place-bundle admission refusal with its bead and writes nothing'
 });
 
 test('pushes a fresh snapshot to ws subscribers after an http place-bundle', async () => {
-  const sock = fakeSocket();
-  setConnWorkspace(sock, /** @type {any} */ ({ root_dir: workspace }));
-  handleSubscribeWorkerQueue(sock, {
-    id: 's1',
-    type: 'subscribe-worker-queue',
-    payload: { id: 'wq' }
-  });
-  sock.sent = [];
+  const sock = await subscribePlacementSocket();
 
   await postPlaceBundle({
     root_dir: workspace,

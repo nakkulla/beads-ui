@@ -50,6 +50,50 @@ describe('RepoOperation store', () => {
     expect(result.queue.repo_operations['deploy-a'].state).toBe('queued');
   });
 
+  it('preserves the original progress budget across claim, duplicate and reload', () => {
+    const workspace = mkdtempSync(
+      path.join(os.tmpdir(), 'repo-operation-store-')
+    );
+    const load = () =>
+      createQueueStore({
+        filePathFor: (root) => path.join(root, 'queue.json')
+      });
+    const store = load();
+    const input = {
+      operation_id: 'v',
+      repo_id: 'repo-a',
+      kind: /** @type {const} */ ('verify'),
+      subjects: [{ bead_id: 'UI-a', merged_sha: sha('a') }],
+      effective_base_sha: sha('b'),
+      target_base: 'main',
+      script_mode: '100755',
+      script_blob_sha: sha('c')
+    };
+    const record = store.ensureRepoOperation(workspace, {
+      ...input,
+      verify_wait_timeout_ms: 4321,
+      timeout_mode: 'progress',
+      timeout_ms: 4321
+    }).queue.repo_operations.v;
+
+    store.claimRepoOperationLaunch(workspace, {
+      operation_id: 'v',
+      attempt_id: record.attempt_id
+    });
+    store.ensureRepoOperation(workspace, {
+      ...input,
+      timeout_mode: 'total',
+      timeout_ms: 9999
+    });
+    const restored = load().snapshot(workspace).repo_operations.v;
+
+    expect(restored).toMatchObject({
+      timeout_mode: 'progress',
+      timeout_ms: 4321
+    });
+    expect(restored).not.toHaveProperty('verify_wait_timeout_ms');
+  });
+
   it('keeps cancellation terminal across restart, stale settlement and duplicate submission', () => {
     const workspace = mkdtempSync(path.join(os.tmpdir(), 'cancel-store-'));
     const filePathFor = () => path.join(workspace, 'queue.json');

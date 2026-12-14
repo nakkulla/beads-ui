@@ -75,7 +75,11 @@ describe('projectRepoOpsDisplay', () => {
       {
         base: 'main',
         verify: null,
-        deploy: { script: 'repo-ops/script/deploy', timeout_ms: 600_000 },
+        deploy: {
+          script: 'repo-ops/script/deploy',
+          timeout_ms: 600_000,
+          timeout_mode: 'progress'
+        },
         config_blob_sha: 'b'.repeat(40)
       },
       SHA
@@ -83,7 +87,11 @@ describe('projectRepoOpsDisplay', () => {
 
     expect([display.status, display.deploy, display.base_sha]).toEqual([
       'resolved',
-      { script: 'repo-ops/script/deploy', timeout_ms: 600_000 },
+      {
+        script: 'repo-ops/script/deploy',
+        timeout_ms: 600_000,
+        timeout_mode: 'progress'
+      },
       SHA
     ]);
   });

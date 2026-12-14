@@ -126,7 +126,10 @@ import {
   showProviderResumeDialog
 } from '../worker/provider-resume-dialog.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
-import { createRepoOpsDrawer } from '../worker/repo-ops-timeline.js';
+import {
+  confirmDeploymentHold,
+  createRepoOpsDrawer
+} from '../worker/repo-ops-timeline.js';
 import {
   drawsRunningTile,
   runningTile,
@@ -1393,7 +1396,7 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * The timeline drawer's three controls, each against the repository the drawer
+   * The timeline drawer's controls, each against the repository the drawer
    * is open on (UI-f2sy §7).
    *
    * @param {HTMLElement} target
@@ -1401,6 +1404,18 @@ export function createMonitorView(mount_element, options) {
   function onRepoOpsDrawerClick(target) {
     const root_dir = repo_ops_root;
     if (root_dir === null) {
+      return;
+    }
+    const deploy_check = /** @type {HTMLElement|null} */ (
+      target.closest('.worker-repo-op__confirm-deployment')
+    );
+    if (deploy_check && transport) {
+      void confirmDeploymentHold(
+        deploy_check,
+        (type, payload) =>
+          sendCas(type, payload, root_dir, revisionOf(root_dir), false),
+        options.confirm
+      );
       return;
     }
     const dismiss = /** @type {HTMLElement|null} */ (

@@ -458,6 +458,54 @@ describe('저장소 작업 타임라인 (UI-q0uy §4.2)', () => {
     expect(timeline.querySelector('.worker-ev__details')).not.toBeNull();
   });
 
+  test('requires a checked deployment before releasing the exact Worker hold', () => {
+    const confirm = vi
+      .fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    vi.stubGlobal('confirm', confirm);
+    const op = operationCard({
+      state: 'running',
+      attempt_id: 'try-1',
+      timeout_mode: 'progress',
+      execution_hold: 'deployment_unconfirmed',
+      failure: null,
+      finished_at: null
+    });
+    const { mount, transport } = mountWorker({
+      repo_operations: [
+        op,
+        { ...op, operation_id: 'op-2', execution_hold: 'cleanup_unconfirmed' }
+      ]
+    });
+    const drawer = openTimeline(mount);
+    const buttons = drawer.querySelectorAll(
+      '.worker-repo-op__confirm-deployment'
+    );
+
+    expect(buttons).toHaveLength(1);
+    expect(drawer.querySelector('.worker-repo-op__dismiss')).toBeNull();
+    const button = /** @type {HTMLElement} */ (buttons[0]);
+    button.click();
+    expect(transport).not.toHaveBeenCalled();
+    button.click();
+
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining(op.target_sha)
+    );
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('실패'));
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'worker-repo-operation-confirm-deployment',
+      {
+        repo_id: op.repo_id,
+        operation_id: op.operation_id,
+        attempt_id: 'try-1',
+        target_sha: op.target_sha,
+        confirmed: true
+      }
+    );
+  });
+
   test('sends the dismiss click as its own mutation', () => {
     const transport = vi.fn(async () => ({ ok: true, queue: queueOf() }));
     const { mount } = mountWorker(
@@ -873,6 +921,28 @@ describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
       dialog.querySelector('[data-lane="deploy"] .worker-repo-ops__vd-cmd')
         ?.textContent
     ).toBe('repo-ops/script/deploy');
+  });
+
+  test('marks idle intervals for opted-in lanes in settings', () => {
+    const { mount } = mountWorker({
+      workspace_info: {
+        verify_cmd: null,
+        repo_ops: repoOps({
+          verify: {
+            script: 'repo-ops/script/verify',
+            timeout_ms: 300_000,
+            timeout_mode: 'progress'
+          }
+        })
+      }
+    });
+
+    const dialog = openSettings(mount);
+
+    expect(
+      dialog.querySelector('[data-lane="verify"] .worker-repo-ops__vd-badge')
+        ?.textContent
+    ).toBe('진행 없음 5분');
   });
 
   test('shows the deploy timeout', () => {
@@ -1380,11 +1450,13 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
     ).toBeNull();
   });
 
-  test('names the declared timeout on a timed-out deploy card', () => {
+  test('names the original total timeout on a timed-out deploy card', () => {
     const { mount } = mountWorker({
       workspace_info: { verify_cmd: null, repo_ops: repoOps() },
       repo_operations: [
         operationCard({
+          timeout_mode: 'total',
+          timeout_ms: 420_000,
           exit_code: null,
           failure: {
             code: 'timeout',
@@ -1401,6 +1473,6 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
       Array.from(openTimeline(mount).querySelectorAll('.worker-ev__why-line'))
         .map((line) => line.textContent)
         .filter(Boolean)
-    ).toContain('타임아웃 600초 초과');
+    ).toContain('타임아웃 420초 초과');
   });
 });
