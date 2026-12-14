@@ -57,6 +57,7 @@ import {
   cardExternalWaitLabels,
   creationSourceChipsTemplate,
   dependencyChipsTemplate,
+  deployActionsTemplate,
   discardReceiptTemplate,
   execChipsTemplate,
   externalWaitCardParts,
@@ -145,6 +146,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * 닫히면 보통 후보로 저절로 돌아온다.
  * @property {{ label: string, started_at: number|null }} [deploy_wait] - Landing badge and verified execution clock.
  * @property {import('./merge-live-progress.js').DirectDeployment} [deployment]
+ * @property {import('./tile-resolve.js').DeployActions} [deploy_actions]
+ * @property {boolean} [landing_deploy_failure]
  * @property {boolean} [provider_hold] - 공급자 회복을 기다리는 paused leaf.
  * 사용자 일시정지와 달리 슬롯 1 판정 뱃지와 슬롯 6 복구 액션을 얻는다.
  * @property {import('../../protocol.js').ExternalWaitObservation} [external_wait] - Consumer wait record.
@@ -2075,18 +2078,23 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 타일 어디서나 날 수 있으므로 상태 분기 밖에서 한 번만 만든다. 유무와 어느
   // 버튼이 이 타일의 `[워커로 이어가기]`인지(`pair_anchor`)는
   // `tileResolveFields`가 정하고, 세션 버튼은 그 바로 앞에 선다.
-  const resolve_only = tile.resolve_action
-    ? html`<button
-        type="button"
-        class="op-btn rtile__resolve"
-        ?disabled=${tile.resolve_enabled === false}
-        title=${tile.resolve_title ||
-        '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
-        aria-label="세션에서 이어가기"
-      >
-        세션에서 이어가기
-      </button>`
-    : '';
+  const resolve_label = tile.landing_deploy_failure
+    ? '세션에서 해결'
+    : '세션에서 이어가기';
+  const resolve_only = tile.deploy_actions
+    ? deployActionsTemplate(tile.deploy_actions)
+    : tile.resolve_action
+      ? html`<button
+          type="button"
+          class="op-btn rtile__resolve"
+          ?disabled=${tile.resolve_enabled === false}
+          title=${tile.resolve_title ||
+          '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
+          aria-label=${resolve_label}
+        >
+          ${resolve_label}
+        </button>`
+      : '';
   // [워커로 이어가기] (UI-nuwy §3.6) of a 확인 필요 tile: the conversation
   // handoff, right after [세션에서 이어가기]; `tileResolveFields` alone decides
   // whether it stands.
@@ -2414,7 +2422,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 session ? '' : resume_label,
                 discard_button ? tile.discard?.label : '',
                 abandon_button ? tile.discard?.abandon?.label : '',
-                resolve_only ? '세션에서 이어가기' : '',
+                resolve_only ? resolve_label : '',
                 handoff_button ? '워커로 이어가기' : '',
                 ...wait_reasons.flatMap(cardExternalWaitLabels)
               ].filter((label) => typeof label === 'string' && label !== '')

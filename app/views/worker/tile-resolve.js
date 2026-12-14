@@ -2,6 +2,28 @@ import { isDiscordThread, isResolveWindow } from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
+/** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean}} DeployActions */
+
+/** @param {any} item */
+export function resolveRowKey(item) {
+  const held = item.held_deploy ?? item.merge_step?.held_deploy;
+  return canCheckDeployment(held) ? `repo-op:${held.operation_id}` : item.id;
+}
+
+/** @param {any} operation */
+export function canCheckDeployment(operation) {
+  return !!(
+    operation?.kind === 'deploy' &&
+    operation.execution_hold === 'deployment_unconfirmed' &&
+    ['queued', 'running', 'retry_pending'].includes(operation.state) &&
+    !operation.superseded_by &&
+    operation.repo_id &&
+    operation.operation_id &&
+    operation.attempt_id &&
+    operation.target_sha
+  );
+}
+
 /** The `[워커로 이어가기]` op the server projects for a conversation stop. */
 export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
 
@@ -690,14 +712,32 @@ function failureRow(item) {
  * `merge_action`).
  * @param {boolean} [resolve_pending]
  * @param {boolean} [handoff_pending]
- * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
+ * @returns {{ deploy_actions?: DeployActions, resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
  */
 export function tileResolveFields(
   item,
   resolve_pending = false,
   handoff_pending = false
 ) {
-  if (!item || !item.id || item.deploy_wait) {
+  if (!item || !item.id) {
+    return {};
+  }
+  const held_deploy = item.held_deploy ?? item.merge_step?.held_deploy;
+  if (canCheckDeployment(held_deploy)) {
+    const sessions = held_deploy.resolve?.interactive_sessions;
+    const live = liveConversations(sessions)[0];
+    return {
+      deploy_actions: {
+        operation: held_deploy,
+        focus: !!live,
+        disabled:
+          resolve_pending ||
+          holdsConversationOutcome(sessions) ||
+          live?.state === 'starting'
+      }
+    };
+  }
+  if (item.deploy_wait) {
     return {};
   }
   // A running session-lane attempt opens its transcript through `▤ 세션`

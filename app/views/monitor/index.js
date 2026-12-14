@@ -128,7 +128,8 @@ import {
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import {
   confirmDeploymentHold,
-  createRepoOpsDrawer
+  createRepoOpsDrawer,
+  deploymentIdentity
 } from '../worker/repo-ops-timeline.js';
 import {
   drawsRunningTile,
@@ -141,6 +142,7 @@ import { startWithSessionReview } from '../worker/session-review-start.js';
 import { createSessionToggle } from '../worker/session-toggle.js';
 import {
   conversationPayload,
+  resolveRowKey,
   sessionFinishBoundaryMs,
   tileResolveFields
 } from '../worker/tile-resolve.js';
@@ -1396,13 +1398,12 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * The timeline drawer's controls, each against the repository the drawer
-   * is open on (UI-f2sy §7).
+   * Dispatch against the card's workspace or the open timeline.
    *
    * @param {HTMLElement} target
+   * @param {string|null} [root_dir]
    */
-  function onRepoOpsDrawerClick(target) {
-    const root_dir = repo_ops_root;
+  function onRepoOpsClick(target, root_dir = repo_ops_root) {
     if (root_dir === null) {
       return;
     }
@@ -1436,7 +1437,7 @@ export function createMonitorView(mount_element, options) {
         `repo-op:${operation_id}`,
         root_dir,
         revisionOf(root_dir),
-        { operation_id }
+        deploymentIdentity(repo_op_resolve) ?? { operation_id }
       );
       return;
     }
@@ -2340,7 +2341,7 @@ export function createMonitorView(mount_element, options) {
                   item.root_dir === failure_root ? open_failure_detail : null,
                 card_history,
                 resolve_pending: resolve_pending.has(
-                  pendingKey(item.root_dir, item.id)
+                  pendingKey(item.root_dir, resolveRowKey(item))
                 ),
                 handoff_pending: handoff_pending.has(item.id)
               }),
@@ -3350,6 +3351,14 @@ export function createMonitorView(mount_element, options) {
     const attempt_id = item?.attempt_id || '';
     const cls = button.classList;
     if (
+      root_dir &&
+      (cls.contains('worker-repo-op__confirm-deployment') ||
+        cls.contains('worker-repo-op__resolve'))
+    ) {
+      onRepoOpsClick(button, root_dir);
+      return;
+    }
+    if (
       cls.contains('worker-mini__rowops-up') ||
       cls.contains('worker-mini__rowops-down')
     ) {
@@ -3816,7 +3825,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (target.closest('.worker-drawer-overlay')) {
-      onRepoOpsDrawerClick(target);
+      onRepoOpsClick(target);
       return;
     }
     if (target.closest('dialog')) {

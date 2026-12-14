@@ -1336,6 +1336,67 @@ function recordManualDeployFailure(operation_id = 'op-manual') {
 }
 
 describe('worker-resolve-in-session repo-operation row (UI-jbl1 §3.3)', () => {
+  test('opens only a matching held deployment as a read-only diagnosis', async () => {
+    const store = getWorkerRuntime().queueStore;
+    const identity = {
+      operation_id: 'op-held',
+      attempt_id: 'op-held:1',
+      repo_id: WS,
+      target_sha: 'a'.repeat(40)
+    };
+    store.ensureRepoOperation(WS, {
+      ...identity,
+      kind: 'deploy',
+      subjects: [{ bead_id: BEAD, merged_sha: identity.target_sha }],
+      effective_base_sha: identity.target_sha,
+      target_base: 'main',
+      script_mode: '100755',
+      script_blob_sha: 'b'.repeat(40),
+      timeout_mode: 'progress',
+      timeout_ms: 600000
+    });
+    store.startRepoOperation(WS, {
+      ...identity,
+      process_identity: { pid: 123, pgid: 123, started_at: 1 },
+      log_path: '/tmp/deploy.log'
+    });
+    store.holdRepoOperation(WS, {
+      ...identity,
+      hold: 'deployment_unconfirmed',
+      reason: 'timeout:aligned',
+      exit_code: 124
+    });
+    const request = { ...identity, expected_revision: revision() };
+
+    for (const patch of [
+      { repo_id: WS + '-other' },
+      { target_sha: 'c'.repeat(40) },
+      { attempt_id: 'stale' },
+      { expected_revision: 0 },
+      { focus_only: 'resolve', focus_started: 1 }
+    ]) {
+      await click({ ...request, ...patch });
+    }
+    const reply = await click(request);
+
+    expect(reply.payload).toMatchObject({
+      launched: true,
+      failure_class: '배포 결과 미확인'
+    });
+    expect(repo_launches).toEqual([
+      expect.objectContaining({
+        failure: expect.objectContaining({
+          early_diagnosis: true,
+          operation_id: identity.operation_id,
+          target_sha: identity.target_sha
+        })
+      })
+    ]);
+    expect(store.snapshot(WS).repo_operations['op-held'].execution_hold).toBe(
+      'deployment_unconfirmed'
+    );
+  });
+
   test('opens the manual deploy failure conversation by operation id', async () => {
     recordManualDeployFailure();
 

@@ -2648,6 +2648,203 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
   });
 });
 
+/**
+ * @param {string} state
+ * @param {number|null} started_at
+ * @param {string|null} operation_state
+ * @param {boolean} [live]
+ */
+async function drawDirectDeploy(
+  state,
+  started_at,
+  operation_state,
+  live = false
+) {
+  const bead_id = 'DW-1';
+  const attempt_id = 'att-dw1';
+  const head_sha = 'c'.repeat(40);
+  vi.mocked(workerRepoId).mockReturnValue(WS);
+  teardown.push(() => vi.mocked(workerRepoId).mockReset());
+  extra_rows = [row(bead_id, { status: 'resolved' })];
+  const raw = rawQueue();
+  const { worker, monitor } = await drawBothTabs(
+    undefined,
+    {
+      interactive_sessions: live
+        ? {
+            'repo-op:deploy-wait:resolve': {
+              bead_id: 'repo-op:deploy-wait',
+              kind: 'resolve',
+              state: 'live',
+              settled_at: null,
+              launched_at: NOW - HOUR,
+              tmux_session: 'inquiry',
+              tmux_window: 'deploy',
+              conversation: { early_diagnosis: true }
+            }
+          }
+        : {},
+      queue: [...raw.queue, { bead_id, added_at: NOW - 2 * HOUR }],
+      repo_operations: operation_state
+        ? {
+            'deploy-wait': {
+              schema: 1,
+              kind: 'deploy',
+              repo_id: WS,
+              target_base: 'main',
+              target_sha: head_sha,
+              subjects: [{ bead_id, merged_sha: head_sha }],
+              state: operation_state === 'held' ? 'running' : operation_state,
+              ...(operation_state === 'held'
+                ? {
+                    execution_hold: 'deployment_unconfirmed',
+                    hold_reason: 'timeout:aligned',
+                    exit_code: 124
+                  }
+                : {}),
+              attempt_id: 'deploy-attempt'
+            }
+          }
+        : {},
+      attempts: {
+        ...raw.attempts,
+        [attempt_id]: makeAttempt({
+          attempt_id,
+          bead_id,
+          status: 'waiting',
+          cause: 'landing_deploy_wait',
+          quickfix_lane: true,
+          started_at: NOW - 2 * HOUR,
+          finished_at: NOW - HOUR,
+          quickfix_landing: {
+            cursor:
+              state === 'succeeded' ? 'post_merge_jobs' : 'repo_operations',
+            head_sha,
+            reason: null,
+            deploy_wait: {
+              state:
+                /** @type {'queued'|'running'|'succeeded'|'retry_pending'} */ (
+                  state
+                ),
+              started_at: operation_state ? NOW - HOUR : started_at,
+              repo: WS,
+              target_base: 'main',
+              bead_id,
+              attempt_id,
+              merged_sha: head_sha,
+              operation_id: 'deploy-wait'
+            }
+          }
+        })
+      }
+    },
+    undefined,
+    [bead_id]
+  );
+  return { worker, monitor, bead_id };
+}
+
+test('releases only the confirmed deployment from the matching workspace in both tabs', async () => {
+  const { worker, monitor, bead_id } = await drawDirectDeploy(
+    'running',
+    null,
+    'held'
+  );
+  const confirm = vi.spyOn(globalThis, 'confirm');
+  teardown.push(() => confirm.mockRestore());
+
+  for (const view of [worker, monitor]) {
+    const send = view === worker ? workerTransport : monitorTransport;
+    const button = /** @type {HTMLButtonElement} */ (
+      cardsByBead(view)
+        .get(bead_id)
+        ?.querySelector('button.worker-repo-op__confirm-deployment')
+    );
+    confirm.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    send.mockClear();
+    button.click();
+    expect(send).not.toHaveBeenCalled();
+    button.click();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      'worker-repo-operation-confirm-deployment',
+      expect.objectContaining({
+        repo_id: WS,
+        operation_id: 'deploy-wait',
+        attempt_id: 'deploy-attempt',
+        target_sha: 'c'.repeat(40),
+        confirmed: true,
+        ...(view === monitor ? { root_dir: WS } : {})
+      })
+    );
+  }
+});
+
+test('focuses the existing diagnosis without opening a second session from either card', async () => {
+  const { worker, monitor, bead_id } = await drawDirectDeploy(
+    'running',
+    null,
+    'held',
+    true
+  );
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get(bead_id);
+    const button = /** @type {HTMLButtonElement} */ (
+      card?.querySelector('button.worker-repo-op__resolve')
+    );
+    expect(button.textContent?.trim()).toBe('진단 세션 열기');
+    expect(
+      card?.querySelector('.worker-repo-op__confirm-deployment')
+    ).toBeNull();
+    button.click();
+  }
+
+  for (const send of [workerTransport, monitorTransport]) {
+    expect(send).toHaveBeenCalledWith(
+      'worker-resolve-in-session',
+      expect.objectContaining({
+        operation_id: 'deploy-wait',
+        focus_only: 'resolve',
+        focus_started: NOW - HOUR
+      })
+    );
+  }
+});
+
+test('opens the exact held deployment for diagnosis from either card', async () => {
+  const { worker, monitor, bead_id } = await drawDirectDeploy(
+    'running',
+    null,
+    'held'
+  );
+
+  for (const view of [worker, monitor]) {
+    const button = cardsByBead(view)
+      .get(bead_id)
+      ?.querySelector('button.worker-repo-op__resolve');
+    /** @type {HTMLButtonElement} */ (button).click();
+    expect(
+      cardsByBead(view)
+        .get(bead_id)
+        ?.querySelector('button.worker-repo-op__resolve:disabled')
+    ).not.toBeNull();
+  }
+
+  for (const send of [workerTransport, monitorTransport]) {
+    expect(send).toHaveBeenCalledWith(
+      'worker-resolve-in-session',
+      expect.objectContaining({
+        repo_id: WS,
+        operation_id: 'deploy-wait',
+        attempt_id: 'deploy-attempt',
+        target_sha: 'c'.repeat(40),
+        expected_revision: expect.any(Number)
+      })
+    );
+  }
+});
+
 test.each([
   ['queued', '배포 대기', null, null],
   ['retry_pending', '배포 재시도 대기', null, null],
@@ -2661,72 +2858,10 @@ test.each([
 ])(
   'renders a direct landing deploy in both tabs (%s, %s, %s, record %s)',
   async (state, label, started_at, operation_state) => {
-    const bead_id = 'DW-1';
-    const attempt_id = 'att-dw1';
-    const head_sha = 'c'.repeat(40);
-    vi.mocked(workerRepoId).mockReturnValue(WS);
-    teardown.push(() => vi.mocked(workerRepoId).mockReset());
-    extra_rows = [row(bead_id, { status: 'resolved' })];
-    const raw = rawQueue();
-    const { worker, monitor } = await drawBothTabs(
-      undefined,
-      {
-        queue: [...raw.queue, { bead_id, added_at: NOW - 2 * HOUR }],
-        repo_operations: operation_state
-          ? {
-              'deploy-wait': {
-                schema: 1,
-                kind: 'deploy',
-                repo_id: WS,
-                target_base: 'main',
-                target_sha: head_sha,
-                subjects: [{ bead_id, merged_sha: head_sha }],
-                state: operation_state === 'held' ? 'running' : operation_state,
-                ...(operation_state === 'held'
-                  ? {
-                      execution_hold: 'deployment_unconfirmed',
-                      hold_reason: 'timeout:aligned',
-                      exit_code: 124
-                    }
-                  : {}),
-                attempt_id: 'deploy-attempt'
-              }
-            }
-          : {},
-        attempts: {
-          ...raw.attempts,
-          [attempt_id]: makeAttempt({
-            attempt_id,
-            bead_id,
-            status: 'waiting',
-            cause: 'landing_deploy_wait',
-            quickfix_lane: true,
-            started_at: NOW - 2 * HOUR,
-            finished_at: NOW - HOUR,
-            quickfix_landing: {
-              cursor:
-                state === 'succeeded' ? 'post_merge_jobs' : 'repo_operations',
-              head_sha,
-              reason: null,
-              deploy_wait: {
-                state:
-                  /** @type {'queued'|'running'|'succeeded'|'retry_pending'} */ (
-                    state
-                  ),
-                started_at: operation_state ? NOW - HOUR : started_at,
-                repo: WS,
-                target_base: 'main',
-                bead_id,
-                attempt_id,
-                merged_sha: head_sha,
-                operation_id: 'deploy-wait'
-              }
-            }
-          })
-        }
-      },
-      undefined,
-      [bead_id]
+    const { worker, monitor, bead_id } = await drawDirectDeploy(
+      state,
+      started_at,
+      operation_state
     );
 
     for (const view of [worker, monitor]) {
@@ -2735,6 +2870,17 @@ test.each([
       );
       const card = cardsByBead(view).get(bead_id);
       expect(card?.textContent).toContain(label);
+      const check = card?.querySelector(
+        'button.worker-repo-op__confirm-deployment'
+      );
+      const diagnose = card?.querySelector('button.worker-repo-op__resolve');
+      if (operation_state === 'held') {
+        expect(check?.textContent?.trim()).toBe('배포 확인 후 보류 해제');
+        expect(diagnose?.textContent?.trim()).toBe('세션에서 해결');
+      } else {
+        expect(check).toBeNull();
+        expect(diagnose).toBeNull();
+      }
       expect(card?.textContent).not.toMatch(
         /정리 재시도|선행 대기|🚀|상세 로그/
       );
@@ -3084,9 +3230,10 @@ describe('failed tile card parity between the Worker and Monitor tabs (UI-lx9o �
    * FT-1's quick_fix landing failed at its deploy step: the attempt stays
    * `failed`, and the card says it with one badge and one cause sentence.
    *
+   * @param {boolean} [confirmed]
    * @returns {Promise<{ worker: HTMLElement, monitor: HTMLElement }>}
    */
-  function drawFailedLanding() {
+  function drawFailedLanding(confirmed = false) {
     extra_rows = [
       row('FT-1', { status: 'resolved', metadata: { route: 'quick_fix' } })
     ];
@@ -3095,6 +3242,20 @@ describe('failed tile card parity between the Worker and Monitor tabs (UI-lx9o �
       undefined,
       {
         queue: [...raw.queue, { bead_id: 'FT-1', added_at: NOW - HOUR }],
+        ...(confirmed
+          ? {
+              repo_operations: {
+                'dep-f1': {
+                  schema: 1,
+                  kind: 'deploy',
+                  state: 'failed',
+                  repo_id: WS,
+                  subjects: [{ bead_id: 'FT-1', merged_sha: 'c'.repeat(40) }],
+                  failure: { code: 'script_failed' }
+                }
+              }
+            }
+          : {}),
         attempts: {
           ...raw.attempts,
           'att-f1': makeAttempt({
@@ -3108,6 +3269,7 @@ describe('failed tile card parity between the Worker and Monitor tabs (UI-lx9o �
               cursor: 'repo_operations',
               head_sha: 'c'.repeat(40),
               reason: 'script_failed',
+              ...(confirmed ? { deploy_operation_id: 'dep-f1' } : {}),
               failed_step: 'repo_operations'
             },
             cause: 'quickfix_landing_failed:script_failed'
@@ -3118,6 +3280,23 @@ describe('failed tile card parity between the Worker and Monitor tabs (UI-lx9o �
       ['FT-1']
     );
   }
+
+  test('offers session resolution and cleanup retry after confirmed deployment failure', async () => {
+    const { worker, monitor } = await drawFailedLanding(true);
+
+    for (const view of [worker, monitor]) {
+      const card = cardsByBead(view).get('FT-1');
+      expect(card?.querySelector('.rtile__resume')?.textContent).toContain(
+        '정리 재시도'
+      );
+      expect(card?.querySelector('.rtile__resolve')?.textContent).toContain(
+        '세션에서 해결'
+      );
+      expect(
+        card?.querySelector('.worker-repo-op__confirm-deployment')
+      ).toBeNull();
+    }
+  });
 
   test('draws the same failed card on the worker and monitor tabs', async () => {
     const { worker, monitor } = await drawFailedLanding();

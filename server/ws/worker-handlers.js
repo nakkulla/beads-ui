@@ -219,6 +219,7 @@ import {
   normalizeScriptRetry
 } from '../worker/resolution-ladder.js';
 import {
+  deploymentDiagnosisContext,
   failedManualDeploy,
   landingDeployFailure,
   repoOperationFailureContext,
@@ -10765,6 +10766,8 @@ async function resolveRepoOperationInSession(ws, req, p) {
   const operation_id = String(p.operation_id);
   const row_key = repoOperationRowKey(operation_id);
   const current = /** @type {any} */ (queueStore().snapshot(key));
+  const operation = current.repo_operations?.[operation_id];
+  const diagnosis = deploymentDiagnosisContext(current, operation_id);
   /**
    * @param {Record<string, unknown>} body
    * @param {any} queue
@@ -10776,7 +10779,7 @@ async function resolveRepoOperationInSession(ws, req, p) {
           bead_id: null,
           operation_id,
           row: 'failure',
-          failure_class: '수동 배포 실패',
+          failure_class: diagnosis?.failure_class ?? '수동 배포 실패',
           ...body,
           queue: decorateQueue(key, queue)
         })
@@ -10793,6 +10796,25 @@ async function resolveRepoOperationInSession(ws, req, p) {
         fallback_reason: null,
         command: null,
         bridge_active: false
+      },
+      current
+    );
+    return;
+  }
+  const repo = workerRepoId(key) ?? key;
+  if (
+    (diagnosis || p.target_sha !== undefined || p.attempt_id !== undefined) &&
+    (!diagnosis ||
+      operation.repo_id !== repo ||
+      p.repo_id !== repo ||
+      operation.target_sha !== p.target_sha ||
+      operation.attempt_id !== p.attempt_id)
+  ) {
+    reply(
+      {
+        launched: false,
+        session: 'not_launched',
+        reason: 'deployment_confirmation_stale'
       },
       current
     );
@@ -10832,7 +10854,8 @@ async function resolveRepoOperationInSession(ws, req, p) {
     );
     return;
   }
-  const failure = repoOperationFailureContext(current, operation_id);
+  const failure =
+    diagnosis ?? repoOperationFailureContext(current, operation_id);
   const refusal =
     failure === null
       ? 'no_terminal_failure'
@@ -10860,7 +10883,7 @@ async function resolveRepoOperationInSession(ws, req, p) {
   try {
     result = await getWorkerRuntime().resolveSession.resolveRepoOperation({
       workspace: key,
-      repo: key,
+      repo: diagnosis ? repo : key,
       operation_id,
       failure
     });

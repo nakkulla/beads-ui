@@ -4,7 +4,7 @@ import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
- * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, operation?: MergeOperation }} PrWaitProgress
+ * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, held_deploy?:Record<string,any>, operation?: MergeOperation }} PrWaitProgress
  */
 
 const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
@@ -151,7 +151,9 @@ function operationProgress(operation, force_failure = false) {
     step === 'deploy' && !force_failure && deployHoldLabel(operation);
   if (held) {
     const view = mergeCardStepView(step, held);
-    return view ? { ...view, active: true, failed: false } : null;
+    return view
+      ? { ...view, active: true, failed: false, held_deploy: operation }
+      : null;
   }
   const suffix = OPERATION_STATE_LABELS[state];
   if (!suffix) {

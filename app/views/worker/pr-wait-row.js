@@ -59,7 +59,7 @@ import {
   prWaitVerifyProgress
 } from './pr-wait-progress.js';
 import { operationLabel } from './repo-ops-timeline.js';
-import { tileResolveFields } from './tile-resolve.js';
+import { resolveRowKey, tileResolveFields } from './tile-resolve.js';
 
 /**
  * @import { LaneItem, LaneMergeQueue, LaneModel, LaneQueueGroup } from './lane-model.js'
@@ -2223,7 +2223,7 @@ export function prWaitRowsOf(input) {
             interactive_sessions: item?.interactive_sessions,
             conversation_refusal: item?.conversation_refusal
           },
-          input.isPending('resolve', root_dir, e.bead_id)
+          input.isPending('resolve', root_dir, resolveRowKey(pr_row))
         )
       };
       return {
