@@ -2193,16 +2193,19 @@ export function bootstrap(root_element, preview) {
      * @param {string} [root_dir]
      */
     function navigateIssue(id, root_dir) {
-      const state = store.getState();
       const open = () => {
-        if (!preview && state.view === 'worker') {
+        if (!preview && store.getState().view === 'worker') {
           store.setState({ selected_id: id });
         } else {
           gotoIssue(id);
         }
       };
-      const current = state.workspace.current?.path;
-      if (!root_dir || root_dir === current || (!preview && !current)) {
+      const current = store.getState().workspace.current?.path;
+      if (
+        !root_dir ||
+        root_dir === current ||
+        (!preview && (typeof root_dir !== 'string' || !current))
+      ) {
         open();
         return;
       }
@@ -2210,14 +2213,19 @@ export function bootstrap(root_element, preview) {
       void handleWorkspaceChange(root_dir)
         .then((ok) => {
           if (
-            ok &&
-            window.location.href === origin &&
-            store.getState().workspace.current?.path === root_dir
+            !preview ||
+            (ok &&
+              window.location.href === origin &&
+              store.getState().workspace.current?.path === root_dir)
           ) {
             open();
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!preview) {
+            showToast('레포 전환에 실패했습니다', 'error', 2400);
+          }
+        });
     }
 
     // 비교 탭 (네 번째 탭, preset-compare §3.1): 프리셋 저장소가 서버 전역이라
