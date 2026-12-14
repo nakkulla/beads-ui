@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
+  applyRevive,
   deferOriginRefusal,
   deferredUnblockedIds,
   hasBlocksEdge,
@@ -191,6 +192,34 @@ describe('revivalTargetOf (UI-0d9i §3.3)', () => {
     );
 
     expect(judged).toMatchObject({ ok: false, reason: 'pr_lookup_failed' });
+  });
+});
+
+test('refuses a resolved revival before any write when detail requests open', async () => {
+  const bd = {
+    show: vi.fn().mockResolvedValue({
+      ok: true,
+      data: { status: 'deferred', metadata: { pr_url: PR_URL } }
+    }),
+    run: vi.fn().mockResolvedValue({ code: 0 }),
+    deps: vi.fn(),
+    dependents: vi.fn(),
+    listByIds: vi.fn()
+  };
+
+  const result = await applyRevive(bd, {
+    bead_id: 'UI-1',
+    expected_target: 'open',
+    restore_edges: ['UI-2'],
+    readPrState: async () => ({ ok: true, state: 'MERGED' })
+  });
+
+  expect(bd.run).not.toHaveBeenCalled();
+  expect(result).toMatchObject({
+    outcome: 'refused',
+    reason: 'revive_target_mismatch',
+    target: 'resolved',
+    write_applied: false
   });
 });
 

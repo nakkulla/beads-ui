@@ -48,7 +48,7 @@ const UPDATE_STATUS_ALLOWED = new Set([
 
 /** The `use_defer_dialog` refusal text (UI-0d9i §3.6). */
 const USE_DEFER_DIALOG =
-  '보류는 이슈 상세 또는 보관 행에서, 되살리기는 Worker 탭에서';
+  '보류는 이슈 상세 또는 보관 행에서 지정하세요. 되살리려면 상세에서 open을 선택하거나 Worker 탭을 이용하세요.';
 
 /**
  * Resolve an optional dependency-mutation root. Explicit roots must be both

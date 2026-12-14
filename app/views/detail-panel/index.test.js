@@ -1579,7 +1579,7 @@ describe('views/detail-panel', () => {
     panel.destroy();
   });
 
-  test('disables the status select of a deferred issue and points at the Worker tab (UI-0d9i §3.6)', () => {
+  test('keeps deferred selected and offers only open for revival', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const deferred = { ...baseIssue, status: 'deferred' };
     const { panel } = seedPanel(
@@ -1592,12 +1592,190 @@ describe('views/detail-panel', () => {
       mount.querySelector('select[data-edit="status"]')
     );
 
-    expect(sel.disabled).toBe(true);
+    expect(sel.disabled).toBe(false);
     expect(sel.value).toBe('deferred');
+    expect(Array.from(sel.options, (option) => option.value).sort()).toEqual([
+      'deferred',
+      'open'
+    ]);
     expect(
       mount.querySelector('.detail-kv__defer-note')?.textContent?.trim()
-    ).toBe('되살리기는 Worker 탭에서');
+    ).toContain('open');
     panel.destroy();
+  });
+
+  /**
+   * @param {() => Promise<unknown>} write
+   */
+  function startRevival(write) {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const workspace = { root: '/repo' };
+    const transport = vi.fn(async (type) => {
+      if (type === 'worker-bead-revive-preview') {
+        return { ok: true, target: 'open' };
+      }
+      if (type === 'worker-bead-revive') {
+        return write();
+      }
+      return [];
+    });
+    const panel = createDetailPanel(mount, {
+      transport,
+      getWorkspacePath: () => workspace.root,
+      issueStores: {
+        snapshotFor: (key) => [
+          { ...baseIssue, id: key.slice(7), status: 'deferred' }
+        ]
+      },
+      onClose: vi.fn()
+    });
+    onTestFinished(() => panel.destroy());
+    panel.load('UI-1');
+    const statusSelect = () =>
+      /** @type {HTMLSelectElement} */ (
+        mount.querySelector('[data-edit="status"]')
+      );
+    const chooseOpen = () => {
+      const select = statusSelect();
+      select.value = 'open';
+      select.dispatchEvent(new Event('change'));
+    };
+    const confirmButton = () =>
+      /** @type {HTMLButtonElement} */ (
+        document.querySelector('.defer-dialog__confirm')
+      );
+
+    chooseOpen();
+    return {
+      mount,
+      transport,
+      panel,
+      workspace,
+      statusSelect,
+      chooseOpen,
+      confirmButton
+    };
+  }
+
+  test.each([390, 1280])(
+    'revives once and displays the server readback at width %i',
+    async (width) => {
+      vi.stubGlobal('innerWidth', width);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const { mount, transport, statusSelect, chooseOpen, confirmButton } =
+        startRevival(async () => ({
+          outcome: 'applied',
+          target: 'open',
+          issue: { ...baseIssue, status: 'open', title: '새로 읽은 제목' }
+        }));
+
+      chooseOpen();
+      expect(statusSelect().value).toBe('deferred');
+      expect(statusSelect().disabled).toBe(true);
+      await vi.waitFor(() => expect(confirmButton()?.disabled).toBe(false));
+      const confirm = confirmButton();
+      confirm.click();
+      confirm.click();
+      await vi.waitFor(() => expect(statusSelect().value).toBe('open'));
+
+      expect(mount.textContent).toContain('새로 읽은 제목');
+      expect(statusSelect().disabled).toBe(false);
+      expect(
+        transport.mock.calls.filter(
+          ([type]) =>
+            type.startsWith('worker-bead-') || type === 'update-status'
+        )
+      ).toEqual([
+        ['worker-bead-revive-preview', { bead_id: 'UI-1', root_dir: '/repo' }],
+        [
+          'worker-bead-revive',
+          {
+            bead_id: 'UI-1',
+            root_dir: '/repo',
+            restore_edges: [],
+            expected_target: 'open'
+          }
+        ]
+      ]);
+    }
+  );
+
+  test.each(['issue', 'workspace'])(
+    'isolates a late revival after a change of %s',
+    async (change) => {
+      /** @type {(result: unknown) => void} */
+      let finishWrite = () => {};
+      const write = new Promise((resolve) => {
+        finishWrite = resolve;
+      });
+      const { panel, workspace, statusSelect, confirmButton, mount } =
+        startRevival(() => write);
+      await vi.waitFor(() => expect(confirmButton()?.disabled).toBe(false));
+      confirmButton().click();
+
+      if (change === 'workspace') {
+        workspace.root = '/other';
+      }
+      panel.load(change === 'issue' ? 'UI-2' : 'UI-1');
+      const disabled = statusSelect().disabled;
+      const dialog = document.querySelector('.defer-dialog');
+      finishWrite({
+        outcome: 'applied',
+        target: 'open',
+        issue: { ...baseIssue, title: '이전 응답', status: 'open' }
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(disabled).toBe(false);
+      expect(dialog).toBeNull();
+      expect(statusSelect().value).toBe('deferred');
+      expect(mount.textContent).not.toContain('이전 응답');
+    }
+  );
+
+  test.each(['cancel', 'refuse'])(
+    'preserves deferred when leaving the revival dialog via %s',
+    async (action) => {
+      const write = vi.fn().mockResolvedValue({
+        outcome: 'refused',
+        reason: 'revive_target_mismatch'
+      });
+      const { statusSelect, confirmButton } = startRevival(write);
+      await vi.waitFor(() => expect(confirmButton()?.disabled).toBe(false));
+
+      if (action === 'refuse') {
+        confirmButton().click();
+        await vi.waitFor(() =>
+          expect(
+            document.querySelector('.defer-dialog__error')?.textContent
+          ).toContain('Worker')
+        );
+      }
+      document
+        .querySelector('.defer-dialog__cancel')
+        ?.dispatchEvent(new MouseEvent('click'));
+      await vi.waitFor(() => expect(statusSelect().disabled).toBe(false));
+
+      expect(statusSelect().value).toBe('deferred');
+      expect(write).toHaveBeenCalledTimes(action === 'cancel' ? 0 : 1);
+    }
+  );
+
+  test('keeps the confirmed status when refreshing restored dependencies fails', async () => {
+    const { statusSelect, confirmButton } = startRevival(async () => ({
+      outcome: 'applied',
+      status: 'open',
+      target: 'open',
+      issue: null
+    }));
+    await vi.waitFor(() => expect(confirmButton()?.disabled).toBe(false));
+
+    confirmButton().click();
+    await vi.waitFor(() => expect(statusSelect().disabled).toBe(false));
+
+    expect(statusSelect().value).toBe('open');
   });
 
   test('defers an open issue through the dedicated op without an empty confirmation', async () => {
@@ -1643,7 +1821,7 @@ describe('views/detail-panel', () => {
       /** @type {HTMLSelectElement} */ (
         mount.querySelector('[data-edit="status"]')
       ).disabled
-    ).toBe(true);
+    ).toBe(false);
     panel.destroy();
   });
 

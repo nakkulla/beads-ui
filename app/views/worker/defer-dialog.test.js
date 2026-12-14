@@ -221,6 +221,68 @@ describe('openDeferDialog — revive mode (UI-0d9i §3.5)', () => {
     shelved: true
   };
 
+  const detail = /** @type {const} */ ({
+    mode: 'revive',
+    source: 'detail',
+    bead_id: 'UI-1'
+  });
+
+  test.each(['OPEN', 'MERGED'])(
+    'directs detail to Worker for a %s PR without allowing confirmation',
+    async (pr_state) => {
+      const transport = transportOf({ ...REVIVE_PREVIEW, pr_state });
+
+      void openDeferDialog(detail, { transport });
+      await vi.waitFor(() =>
+        expect(dialog().querySelector('.defer-dialog__loading')).toBeNull()
+      );
+      confirmButton().click();
+
+      expect(confirmButton().disabled).toBe(true);
+      expect(dialog().querySelector('[role=alert]')?.textContent).toContain(
+        'Worker'
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('requests only explicitly selected edges when reviving to open in detail', async () => {
+    const transport = transportOf({
+      ...REVIVE_PREVIEW,
+      target: 'open',
+      pr_state: 'CLOSED',
+      restorable: [{ id: 'UI-2' }, { id: 'UI-3' }]
+    });
+    const pending = openDeferDialog(detail, { transport });
+    await vi.waitFor(() => expect(edgeBoxes()).toHaveLength(2));
+
+    edgeBoxes()[1].click();
+    confirmButton().click();
+    await pending;
+
+    expect(transport).toHaveBeenLastCalledWith('worker-bead-revive', {
+      bead_id: 'UI-1',
+      expected_target: 'open',
+      restore_edges: ['UI-3']
+    });
+  });
+
+  test('blocks resubmission after the transport returns an empty write response', async () => {
+    const transport = transportOf({ ok: true, target: 'open' }, []);
+    void openDeferDialog(detail, { transport });
+    await vi.waitFor(() => expect(confirmButton().disabled).toBe(false));
+
+    confirmButton().click();
+    await vi.waitFor(() =>
+      expect(dialog().querySelector('[role=alert]')).not.toBeNull()
+    );
+    confirmButton().click();
+
+    expect(dialog().textContent).toContain(UNKNOWN_OUTCOME_TEXT);
+    expect(confirmButton().disabled).toBe(true);
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
   test('ignores a late revive preview after cancellation', async () => {
     /** @type {(value: any) => void} */
     let replyPreview = () => {};

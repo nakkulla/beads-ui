@@ -9533,10 +9533,10 @@ function liftRevivedShelf(key, bead_id) {
 
 /**
  * Handle `worker-bead-revive`. Payload:
- * `{ bead_id, restore_edges[], root_dir? }`. Reply:
+ * `{ bead_id, restore_edges[], expected_target?: 'open', root_dir? }`. Reply:
  * `{ bead_id, applied, outcome, reason, message?, status?, target?,
  * pr_state?, write_applied?, retry_safe?, edges, failed_edges,
- * shelf_cleared, queue }`.
+ * shelf_cleared, issue?, queue }`.
  *
  * [되살리기] (UI-0d9i §3.5): the target is judged again (`resolved` while the
  * PR is open or merged, else `open`; nothing is written when the PR cannot be
@@ -9554,14 +9554,15 @@ export async function handleWorkerBeadRevive(ws, req) {
   if (
     typeof p.bead_id !== 'string' ||
     p.bead_id.length === 0 ||
-    restore_edges === null
+    restore_edges === null ||
+    (p.expected_target !== undefined && p.expected_target !== 'open')
   ) {
     ws.send(
       JSON.stringify(
         makeError(
           req,
           'bad_request',
-          'payload requires { bead_id: string, restore_edges?: string[] }'
+          "payload requires { bead_id: string, restore_edges?: string[], expected_target?: 'open' }"
         )
       )
     );
@@ -9594,6 +9595,7 @@ export async function handleWorkerBeadRevive(ws, req) {
     result = await applyRevive(beadDeferBd(ws, key), {
       bead_id: p.bead_id,
       restore_edges,
+      expected_target: p.expected_target,
       readPrState: revivalPrReader(key)
     });
     if (result.outcome === 'applied' || result.outcome === 'partial') {

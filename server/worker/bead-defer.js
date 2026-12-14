@@ -82,6 +82,7 @@ export function beadDeferLockKey(workspace, bead_id) {
  * @property {string[]} [skipped_edges] - Revive only: chosen dependents that
  * read `closed` right before the restore, so no edge was put back on them.
  * @property {'resolved'|'open'} [target]
+ * @property {Record<string, any>|null} [issue] - Detail readback after revival.
  * @property {string|null} [pr_state]
  */
 
@@ -526,7 +527,7 @@ export async function previewRevive(bd, bead_id, readPrState) {
  * target is judged again here; nothing is written when the PR cannot be read.
  *
  * @param {BeadDeferBd} bd
- * @param {{ bead_id: string, restore_edges: string[], readPrState: ReadPrState }} input
+ * @param {{ bead_id: string, restore_edges: string[], expected_target?: 'open', readPrState: ReadPrState }} input
  * @returns {Promise<TransitionResult>}
  */
 export async function applyRevive(bd, input) {
@@ -567,6 +568,17 @@ export async function applyRevive(bd, input) {
     };
   }
   const target = judged.target;
+  if (input.expected_target !== undefined && target !== input.expected_target) {
+    return {
+      outcome: 'refused',
+      reason: 'revive_target_mismatch',
+      write_applied: false,
+      target,
+      pr_state: judged.pr_state,
+      edges,
+      failed_edges
+    };
+  }
   const wrote = await bd.run(
     target === 'resolved'
       ? ['update', bead_id, '--status', 'resolved']
@@ -669,10 +681,14 @@ export async function applyRevive(bd, input) {
     }
     edges.push(dependent);
   }
+  // The status readback predates any restored dependencies.
+  const detail =
+    input.expected_target && chosen.length > 0 ? await bd.show(bead_id) : back;
   return {
     outcome: failed_edges.length > 0 ? 'partial' : 'applied',
     reason: null,
     status: target,
+    ...(input.expected_target ? { issue: detail.ok ? detail.data : null } : {}),
     write_applied: true,
     target,
     pr_state: judged.pr_state,

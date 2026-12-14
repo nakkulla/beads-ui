@@ -951,6 +951,36 @@ describe('worker-bead-revive (UI-0d9i §3.3, §3.5)', () => {
     expect(gh_state.reads).toEqual(['other/target#12']);
   });
 
+  test.each(['OPEN', 'MERGED'])(
+    'blocks detail revival when a closed PR turns %s after preview',
+    async (state) => {
+      reviveFixture();
+      gh_state.prs.set('o/r#7', 'CLOSED');
+      const ws = fakeSocket();
+      const preview = await call(ws, 'worker-bead-revive-preview', {
+        bead_id: 'UI-1'
+      });
+      expect(preview.payload.target).toBe('open');
+
+      gh_state.prs.set('o/r#7', state);
+      const reply = await call(ws, 'worker-bead-revive', {
+        bead_id: 'UI-1',
+        expected_target: 'open',
+        restore_edges: ['UI-2']
+      });
+
+      expect(reply.payload).toMatchObject({
+        outcome: 'refused',
+        reason: 'revive_target_mismatch',
+        applied: false
+      });
+      expect(bd.writes).toEqual([]);
+      expect(
+        Object.keys(getWorkerRuntime().queueStore.snapshot('').merge_shelved)
+      ).toEqual(['UI-1']);
+    }
+  );
+
   test('writes resolved for an open PR, restores the chosen edge and lifts the shelf', async () => {
     reviveFixture();
     gh_state.prs.set('o/r#7', 'OPEN');
@@ -992,6 +1022,29 @@ describe('worker-bead-revive (UI-0d9i §3.3, §3.5)', () => {
     ).toEqual(['UI-1']);
     expect(bd.issues.get('UI-1')?.status).toBe('resolved');
   });
+
+  test.each([null, 'CLOSED'])(
+    'returns the refreshed detail after revival with PR state %s',
+    async (state) => {
+      reviveFixture(state ? { pr_url: PR_URL } : {});
+      if (state) {
+        gh_state.prs.set('o/r#7', state);
+      }
+
+      const reply = await call(fakeSocket(), 'worker-bead-revive', {
+        bead_id: 'UI-1',
+        expected_target: 'open',
+        restore_edges: []
+      });
+
+      expect(reply.payload.issue).toMatchObject({
+        id: 'UI-1',
+        status: 'open',
+        title: 'UI-1 제목'
+      });
+      expect(bd.writes).toEqual([['undefer', 'UI-1']]);
+    }
+  );
 
   test('writes bd undefer for a closed PR', async () => {
     reviveFixture();

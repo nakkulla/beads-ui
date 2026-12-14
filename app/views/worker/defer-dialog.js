@@ -46,6 +46,8 @@ const REASON_TEXT = Object.freeze({
   attempt_active: '실행 중인 작업이 있어 보류로 전환하지 않았습니다',
   queue_withdraw_failed: '대기열에서 빼지 못해 보류로 전환하지 않았습니다',
   not_deferred: '보류된 이슈가 아닙니다',
+  revive_target_mismatch:
+    'open으로 되살릴 수 없습니다. Worker 탭에서 복귀 상태를 확인하세요.',
   pr_lookup_failed: 'PR 상태를 읽지 못해 아무것도 쓰지 않았습니다',
   bd_read_failed: 'bd를 읽지 못해 아무것도 쓰지 않았습니다',
   bd_write_failed: '이슈 상태를 쓰지 못했습니다',
@@ -57,7 +59,7 @@ const REASON_TEXT = Object.freeze({
  * @typedef {Object} DeferDialogMaterial
  * @property {'defer'|'revive'} mode
  * @property {string} bead_id
- * @property {'detail'|'shelved'} [source] - Defer action's origin for the default reason.
+ * @property {'detail'|'shelved'} [source] - Detail only offers revival to open.
  */
 
 /**
@@ -66,6 +68,7 @@ const REASON_TEXT = Object.freeze({
  * Sends one op to the target repository (the caller adds `root_dir`).
  * @property {(text: string, type: 'success'|'info'|'error') => void} [toast]
  * @property {Document} [document]
+ * @property {AbortSignal} [signal] - Dismiss a stale detail view without retrying an in-flight write.
  */
 
 /**
@@ -255,6 +258,7 @@ function edgeRowsOf(preview, mode) {
 export function openDeferDialog(material, deps) {
   const doc = deps.document || document;
   const defer_mode = material.mode === 'defer';
+  const detail_revival = !defer_mode && material.source === 'detail';
   /** @type {any} */
   let preview = null;
   let loading = true;
@@ -301,8 +305,15 @@ export function openDeferDialog(material, deps) {
         if (!res || res.ok !== true) {
           error = deferReasonText(res?.reason, res?.message);
           deps.toast?.(`${material.bead_id}: ${error}`, 'error');
+        } else if (detail_revival && res.target !== 'open') {
+          error = deferReasonText('revive_target_mismatch');
         } else {
           preview = res;
+          if (detail_revival) {
+            for (const row of edgeRowsOf(preview, material.mode)) {
+              unchecked.add(row.id);
+            }
+          }
           confirmable = true;
         }
       } catch (err) {
@@ -345,9 +356,20 @@ export function openDeferDialog(material, deps) {
                 source: material.source || 'shelved',
                 remove_edges: chosen
               }
-            : { bead_id: material.bead_id, restore_edges: chosen }
+            : {
+                bead_id: material.bead_id,
+                restore_edges: chosen,
+                ...(detail_revival ? { expected_target: 'open' } : {})
+              }
         );
+        // The app transport returns [] when it loses a reply.
+        if (!res?.outcome) {
+          throw new Error('서버 응답을 확인할 수 없습니다');
+        }
       } catch (err) {
+        if (finished) {
+          return;
+        }
         // A server refusal object (`{ code, message }`) is answered before any
         // write. Anything else — a lost connection — may or may not have
         // reached the server, so it is reported as unknown and never retried.
@@ -360,6 +382,9 @@ export function openDeferDialog(material, deps) {
         confirmable = refused;
         busy = false;
         draw();
+        return;
+      }
+      if (finished) {
         return;
       }
       const toast = deferResultToast(res, material);
@@ -490,6 +515,11 @@ export function openDeferDialog(material, deps) {
       }
     }
 
+    if (deps.signal?.aborted) {
+      finish(false);
+      return;
+    }
+    deps.signal?.addEventListener('abort', () => finish(false), { once: true });
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault();
       if (!busy) {

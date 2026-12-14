@@ -103,7 +103,7 @@ const STATUS_OPTIONS = [
 /**
  * The status select's guidance on a `deferred` issue (UI-ror1).
  */
-export const DEFER_STATUS_NOTE = '되살리기는 Worker 탭에서';
+export const DEFER_STATUS_NOTE = '되살리려면 open을 선택하세요.';
 
 /**
  * Offer `deferred` only at its current value or an allowed origin (UI-ror1).
@@ -113,8 +113,10 @@ export const DEFER_STATUS_NOTE = '되살리기는 Worker 탭에서';
  * @returns {string[]}
  */
 export function statusOptionsFor(status, pr_url) {
-  return status === 'deferred' ||
-    status === 'open' ||
+  if (status === 'deferred') {
+    return ['deferred', 'open'];
+  }
+  return status === 'open' ||
     (status === 'resolved' &&
       typeof pr_url === 'string' &&
       pr_url.trim().length > 0)
@@ -188,7 +190,13 @@ export function createDetailPanel(mount_element, options) {
   let current_id = null;
   /** @type {any} */
   let current = null;
-  let defer_pending = false;
+  /** @type {{ root_dir: string, controller: AbortController }|null} */
+  let defer_pending = null;
+
+  function dismissDeferDialog() {
+    defer_pending?.controller.abort();
+    defer_pending = null;
+  }
   /** @type {Record<string, string>} */
   let exec_local = {};
   let selected_preset_id = '';
@@ -1516,7 +1524,12 @@ export function createDetailPanel(mount_element, options) {
    * @param {KeyboardEvent} ev
    */
   function onKeydown(ev) {
-    if (ev.key === 'Escape' && !ev.defaultPrevented && current_id) {
+    if (
+      ev.key === 'Escape' &&
+      !ev.defaultPrevented &&
+      current_id &&
+      !defer_pending
+    ) {
       ev.preventDefault();
       onClose();
     }
@@ -2003,18 +2016,30 @@ export function createDetailPanel(mount_element, options) {
   function onStatusChange(ev) {
     const select = /** @type {HTMLSelectElement} */ (ev.target);
     const status = select.value;
-    if (status === 'deferred') {
+    const revive = current?.status === 'deferred';
+    if (revive || status === 'deferred' || defer_pending) {
       select.value = current?.status || '';
-      if (!transport || !current_id || defer_pending) {
+      if (
+        !transport ||
+        !current_id ||
+        defer_pending ||
+        (revive && status !== 'open')
+      ) {
         return;
       }
       const bead_id = current_id;
       const root_dir = options.getWorkspacePath?.() || '';
-      defer_pending = true;
+      if (revive && !root_dir) {
+        showToast('작업공간을 확인할 수 없습니다', 'error');
+        return;
+      }
+      const controller = new AbortController();
+      defer_pending = { root_dir, controller };
       doRender();
       void openDeferDialog(
-        { mode: 'defer', bead_id, source: 'detail' },
+        { mode: revive ? 'revive' : 'defer', bead_id, source: 'detail' },
         {
+          signal: controller.signal,
           transport: (type, payload) =>
             transport(type, {
               ...payload,
@@ -2024,21 +2049,40 @@ export function createDetailPanel(mount_element, options) {
         }
       )
         .then((result) => {
+          if (
+            controller.signal.aborted ||
+            current_id !== bead_id ||
+            !current ||
+            !result.ok ||
+            (options.getWorkspacePath?.() || '') !== root_dir
+          ) {
+            return;
+          }
           if (result.res?.queue && queueStore?.set) {
             queueStore.set(result.res.queue, root_dir || undefined);
           }
-          if (
-            current_id === bead_id &&
-            current &&
-            result.ok &&
-            (options.getWorkspacePath?.() || '') === root_dir
-          ) {
+          if (!revive) {
             current = { ...current, status: 'deferred' };
+          } else if (
+            result.res?.issue?.id === bead_id &&
+            result.res.issue.status
+          ) {
+            current = result.res.issue;
+          } else {
+            if (result.res?.issue === null && result.res.status === 'open') {
+              current = { ...current, status: result.res.status };
+            }
+            showToast(
+              '보류를 해제했지만 이슈 상세를 다시 읽지 못했습니다.',
+              'error'
+            );
           }
         })
         .finally(() => {
-          defer_pending = false;
-          doRender();
+          if (!controller.signal.aborted) {
+            defer_pending = null;
+            doRender();
+          }
         });
       return;
     }
@@ -3361,7 +3405,7 @@ export function createDetailPanel(mount_element, options) {
       class="ui-select ui-select--bare detail-kv__v detail-kv__v--sel"
       aria-label="status"
       data-edit="status"
-      ?disabled=${deferred || defer_pending}
+      ?disabled=${defer_pending !== null}
       @change=${onStatusChange}
     >
       ${statusOptionsFor(status, pr_url).map(
@@ -3752,6 +3796,13 @@ export function createDetailPanel(mount_element, options) {
      * @param {string} id
      */
     load(id) {
+      if (
+        defer_pending &&
+        (id !== current_id ||
+          defer_pending.root_dir !== (options.getWorkspacePath?.() || ''))
+      ) {
+        dismissDeferDialog();
+      }
       if (id !== current_id) {
         session_defaults = {};
         exec_local = {};
@@ -3781,6 +3832,7 @@ export function createDetailPanel(mount_element, options) {
       }
     },
     clear() {
+      dismissDeferDialog();
       current_id = null;
       defaults_request++;
       session_defaults = {};
@@ -3802,6 +3854,7 @@ export function createDetailPanel(mount_element, options) {
       render(html``, mount_element);
     },
     destroy() {
+      dismissDeferDialog();
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;

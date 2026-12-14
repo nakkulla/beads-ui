@@ -227,6 +227,7 @@ describe('ws mutation handlers', () => {
     const obj = JSON.parse(ws.sent[ws.sent.length - 1]);
     expect(obj.ok).toBe(false);
     expect(obj.error.code).toBe('use_defer_dialog');
+    expect(obj.error.message).toContain('open');
     expect(mRun).not.toHaveBeenCalled();
   });
 
