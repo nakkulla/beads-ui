@@ -64,6 +64,7 @@ export function createMdViewer(mount_element, options) {
 
   /** @type {string | null} */
   let current_path = null;
+  let generation = 0;
   /** @type {'loading'|'ready'|'pending'|'error'} */
   let state = 'loading';
   let body_html = '';
@@ -139,6 +140,7 @@ ${front_text}</pre
     error_message = '';
     doRender();
 
+    const request = ++generation;
     const workspace =
       open_options.workspace || (getWorkspacePath ? getWorkspacePath() : '');
     if (!workspace) {
@@ -161,6 +163,9 @@ ${front_text}</pre
     try {
       const resp = await doFetch(url);
       const data = await resp.json().catch(() => ({}));
+      if (request !== generation) {
+        return;
+      }
       if (!resp.ok || !data || data.ok !== true) {
         if (
           data?.error === 'not_found' &&
@@ -185,6 +190,9 @@ ${front_text}</pre
       state = 'ready';
       doRender();
     } catch {
+      if (request !== generation) {
+        return;
+      }
       state = 'error';
       error_message = '문서 요청 실패';
       doRender();
@@ -192,6 +200,7 @@ ${front_text}</pre
   }
 
   function close() {
+    generation++;
     current_path = null;
     render(html``, mount_element);
   }

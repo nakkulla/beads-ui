@@ -272,7 +272,13 @@ function createAdrStore() {
  * shared detail overlay.
  *
  * @param {HTMLElement} root_element - The container element to render into.
- * @param {{ client: ReturnType<typeof createWsClient>, gotoIssue: (id: string) => void, ready: (getState: () => import('./state.js').AppState, selectIssue: (id: string) => void) => void }} [preview]
+ * @param {{
+ *   client: ReturnType<typeof createWsClient>,
+ *   gotoIssue: (id: string) => void,
+ *   requestWorkspace: (id: string) => void,
+ *   closeIssue: () => boolean,
+ *   ready: (getState: () => import('./state.js').AppState, selectIssue: (id: string) => void, change: (root: string) => Promise<boolean>) => void
+ * }} [preview]
  */
 export function bootstrap(root_element, preview) {
   const log = debug('main');
@@ -609,6 +615,9 @@ export function bootstrap(root_element, preview) {
     // store read by the worker cards, the label filter, and the settings panel.
     client.on('display-policy-snapshot', (payload) => {
       const p = /** @type {any} */ (payload);
+      if (preview && p?.id !== displayPolicyId()) {
+        return;
+      }
       if (p && p.policy && typeof p.policy === 'object') {
         try {
           display_policy_store.set(p.policy);
@@ -687,6 +696,11 @@ export function bootstrap(root_element, preview) {
       return `${workspace_path}\0${id}`;
     }
 
+    /** @param {string} id */
+    function detailClientId(id) {
+      return preview ? `detail:${owner_generation}:${id}` : `detail:${id}`;
+    }
+
     function resetDetailSubscription() {
       if (unsub_detail) {
         void unsub_detail().catch(() => {});
@@ -705,7 +719,7 @@ export function bootstrap(root_element, preview) {
         return;
       }
       pending_detail_sub_key = key;
-      const client_id = `detail:${id}`;
+      const client_id = detailClientId(id);
       const spec = { type: 'issue-detail', params: { id } };
       try {
         sub_issue_stores.register(client_id, spec);
@@ -1107,6 +1121,12 @@ export function bootstrap(root_element, preview) {
     /** @type {(() => Promise<unknown>) | null} */
     let display_policy_unsub = null;
 
+    function displayPolicyId() {
+      return preview
+        ? DISPLAY_POLICY_CLIENT_ID + ':' + owner_generation
+        : DISPLAY_POLICY_CLIENT_ID;
+    }
+
     /**
      * Subscribe to the per-workspace display-policy channel exactly once. Not
      * tied to any tab — the worker cards, the label filter, and the settings
@@ -1116,15 +1136,12 @@ export function bootstrap(root_element, preview) {
       if (display_policy_unsub) {
         return;
       }
-      void tracked_send('subscribe-display-policy', {
-        id: DISPLAY_POLICY_CLIENT_ID
-      }).catch((err) => {
+      const id = displayPolicyId();
+      void tracked_send('subscribe-display-policy', { id }).catch((err) => {
         log('subscribe-display-policy failed: %o', err);
       });
       display_policy_unsub = () =>
-        tracked_send('unsubscribe-display-policy', {
-          id: DISPLAY_POLICY_CLIENT_ID
-        });
+        tracked_send('unsubscribe-display-policy', { id });
     }
 
     /**
@@ -1369,6 +1386,14 @@ export function bootstrap(root_element, preview) {
       if (!workspace_bootstrap_done) {
         return;
       }
+      const selected = store.getState().selected_id;
+      if (preview && selected) {
+        sub_issue_stores.unregister(detailClientId(selected));
+        store.setState({
+          selected_id: null,
+          worker: { selected_parent_id: null }
+        });
+      }
       owner_generation += 1;
       logs.reset();
       settings_dialog.close();
@@ -1393,7 +1418,7 @@ export function bootstrap(root_element, preview) {
       const s = store.getState();
       if (s.selected_id) {
         try {
-          sub_issue_stores.unregister(`detail:${s.selected_id}`);
+          sub_issue_stores.unregister(detailClientId(s.selected_id));
         } catch {
           // ignore
         }
@@ -1898,6 +1923,7 @@ export function bootstrap(root_element, preview) {
     // the loaded worker data, WITHOUT the policy applied — an already-hidden
     // label has to stay clickable, otherwise hiding one would be irreversible.
     const settings_dialog = createSettingsDialog(root_element, {
+      preview: Boolean(preview),
       policyStore: display_policy_store,
       queueStore: worker_queue_store,
       implPresetStore: exec_preset_store,
@@ -1934,7 +1960,7 @@ export function bootstrap(root_element, preview) {
           }
           if (type === 'display-policy-set') {
             return tracked_send('subscribe-display-policy', {
-              id: DISPLAY_POLICY_CLIENT_ID
+              id: displayPolicyId()
             });
           }
           if (type.startsWith('impl-preset-')) {
@@ -1986,6 +2012,15 @@ export function bootstrap(root_element, preview) {
       labelOptions: () => {
         /** @type {Set<string>} */
         const seen = new Set();
+        if (preview) {
+          const policy = display_policy_store.get();
+          for (const label of [
+            ...(policy?.visible_labels || []),
+            ...(policy?.hidden_labels || [])
+          ]) {
+            seen.add(label);
+          }
+        }
         for (const [client_id] of WORKER_SUBS) {
           for (const issue of sub_issue_stores.snapshotFor(client_id) || []) {
             const labels = /** @type {any} */ (issue).labels;
@@ -2012,7 +2047,7 @@ export function bootstrap(root_element, preview) {
         // 모든 ⚙는 같은 창을 열고 처음 대상만 다르다 (UI-32oq §4.4): 모니터
         // 탭의 헤더 ⚙는 여러 저장소, 다른 탭은 연결 저장소다.
         btn_settings.addEventListener('click', () => {
-          if (store.getState().view === 'monitor') {
+          if (!preview && store.getState().view === 'monitor') {
             settings_dialog.open(undefined, { scope: 'monitor' });
           } else {
             settings_dialog.open();
@@ -2153,11 +2188,52 @@ export function bootstrap(root_element, preview) {
       syncSubscriptionsToView();
     };
 
+    /**
+     * @param {string} id
+     * @param {string} [root_dir]
+     */
+    function navigateIssue(id, root_dir) {
+      const state = store.getState();
+      const open = () => {
+        if (!preview && state.view === 'worker') {
+          store.setState({ selected_id: id });
+        } else {
+          gotoIssue(id);
+        }
+      };
+      const current = state.workspace.current?.path;
+      if (!root_dir || root_dir === current || (!preview && !current)) {
+        open();
+        return;
+      }
+      const origin = window.location.href;
+      void handleWorkspaceChange(root_dir)
+        .then((ok) => {
+          if (
+            ok &&
+            window.location.href === origin &&
+            store.getState().workspace.current?.path === root_dir
+          ) {
+            open();
+          }
+        })
+        .catch(() => {});
+    }
+
     // 비교 탭 (네 번째 탭, preset-compare §3.1): 프리셋 저장소가 서버 전역이라
     // Monitor와 같은 global 마운트 쪽이고, 요청·응답 한 쌍만 쓰므로 구독이 없다.
     const compare_view = createCompareView(compare_root, {
       transport,
-      gotoIssue: (id) => router.gotoIssue(id)
+      gotoIssue: (id) => router.gotoIssue(id),
+      openSession: preview
+        ? (id, owner) => {
+            if (owner) {
+              navigateIssue(id, owner);
+            } else {
+              preview.requestWorkspace(id);
+            }
+          }
+        : undefined
     });
     setCompareConnection = compare_view.setConnection;
     setCompareConnection(compare_connected);
@@ -2165,7 +2241,7 @@ export function bootstrap(root_element, preview) {
 
     // 유지보수 탭(UI-z23a3)은 작업공간을 바꿔도 같은 보고를 표시한다.
     const maintenance_view = createMaintenanceView(maintenance_root, {
-      gotoIssue: (id) => router.gotoIssue(id),
+      gotoIssue,
       switchWorkspace: (root_dir) => handleWorkspaceChange(root_dir),
       getWorkspacePath: () => store.getState().workspace.current?.path
     });
@@ -2174,7 +2250,7 @@ export function bootstrap(root_element, preview) {
     // 문서 링크·bead 클릭은 Monitor 카드와 같은 경로를 그대로 쓴다.
     createAdrView(adr_root, {
       adrStore: adr_store,
-      gotoIssue: (id) => router.gotoIssue(id),
+      gotoIssue,
       getWorkspacePath: () => store.getState().workspace.current?.path,
       // ADR 스냅샷은 서버 전역이라 프로젝트 전환으로는 다시 오지 않는다 — 기본
       // 필터가 전환을 따라가려면 앱 상태 변경을 직접 들어야 한다(UI-a9ky).
@@ -2185,6 +2261,7 @@ export function bootstrap(root_element, preview) {
 
     // Shared detail overlay.
     const detail_panel = createDetailPanel(detail_mount, {
+      detailClientId,
       issueStores: sub_issue_stores,
       transport: (type, payload) => {
         const root = /** @type {any} */ (payload)?.root_dir;
@@ -2239,35 +2316,11 @@ export function bootstrap(root_element, preview) {
           view.recorrectSharedLane(type, a, b);
         }
       },
-      onNavigate: (id, root_dir) => {
-        const goto = () => {
-          // On the Worker view the overlay is opened by direct selection (the
-          // hash stays put); other views route through the hash.
-          if (!preview && store.getState().view === 'worker') {
-            store.setState({ selected_id: id });
-          } else {
-            gotoIssue(id);
-          }
-        };
-        const current = store.getState().workspace.current?.path;
-        // 타 레포 칩은 전환이 먼저다 (UI-lx45 §4.1, Worker `openBlocker`와 같은
-        // 순서) — 아니면 현재 레포에서 없는 ID를 찾는다.
-        if (
-          typeof root_dir !== 'string' ||
-          root_dir.length === 0 ||
-          !current ||
-          root_dir === current
-        ) {
-          goto();
+      onNavigate: navigateIssue,
+      onClose: () => {
+        if (preview?.closeIssue()) {
           return;
         }
-        void Promise.resolve(handleWorkspaceChange(root_dir))
-          .then(goto)
-          .catch(() => {
-            showToast('레포 전환에 실패했습니다', 'error', 2400);
-          });
-      },
-      onClose: () => {
         const s = store.getState();
         store.setState({
           selected_id: null,
@@ -2275,7 +2328,9 @@ export function bootstrap(root_element, preview) {
         });
         try {
           router.gotoView(
-            s.view === 'monitor' || s.view === 'maintenance' ? s.view : 'worker'
+            preview || s.view === 'monitor' || s.view === 'maintenance'
+              ? s.view
+              : 'worker'
           );
         } catch {
           // ignore
@@ -2396,7 +2451,7 @@ export function bootstrap(root_element, preview) {
     void loadWorkspaces().finally(() => {
       workspace_bootstrap_done = true;
       resolve_workspace_bootstrap();
-      preview?.ready(store.getState, router.gotoIssue);
+      preview?.ready(store.getState, router.gotoIssue, handleWorkspaceChange);
       if (settings_dialog_open) {
         settings_dialog.refreshTarget();
       }

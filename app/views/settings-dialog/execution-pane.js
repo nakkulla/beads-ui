@@ -57,6 +57,7 @@ import {
   executionSubtabs
 } from './execution-subtabs.js';
 import { createLimitPolicyEditor } from './limit-policy-editor.js';
+import { quickSettings } from './quick-settings.js';
 import {
   confirmedRevision,
   hasRevision,
@@ -194,6 +195,7 @@ function isRecord(value) {
  * pinned-empty warning.
  * @property {() => void} [onOpenActiveAccount] - Switch the dialog to the
  * `활성 계정` tab; without it the status line has no link.
+ * @property {(tab: string) => void} [openQuickDetail]
  */
 
 /**
@@ -2552,6 +2554,18 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {TemplateResult}
    */
   function paneTemplate() {
+    if (active_section === 'quick' && binding.openQuickDetail) {
+      return quickSettings({
+        queue: queueOf(),
+        accounts:
+          account_read && account_layer.state !== 'unusable'
+            ? account_baseline
+            : null,
+        catalog: account_catalog,
+        presets: presetState()?.presets,
+        open: binding.openQuickDetail
+      });
+    }
     const account = active_section === 'account';
     const state = account ? save_state.account : save_state.execution;
     const status =
@@ -2615,7 +2629,11 @@ export function createExecutionPane(mount_element, binding) {
      * @param {string} [section]
      */
     render(section) {
-      if (typeof section === 'string' && PANE_SECTIONS.includes(section)) {
+      if (
+        typeof section === 'string' &&
+        (PANE_SECTIONS.includes(section) ||
+          (section === 'quick' && binding.openQuickDetail))
+      ) {
         active_section = section;
       }
       doRender();

@@ -6,6 +6,10 @@ const READS = new Set([
   'list-workspaces',
   'get-session-defaults',
   'get-workspace-accounts',
+  'get-worker-system-prompt',
+  'conversation-settings-get',
+  'relay-defaults-get',
+  'get-compare',
   'get-comments',
   'get-session-refs',
   'get-bead-timeline',
@@ -16,6 +20,7 @@ const READS = new Set([
   'unsubscribe-list',
   ...[
     'worker-queue',
+    'adr',
     'monitor-pipeline',
     'display-policy',
     'impl-presets',
@@ -42,6 +47,8 @@ const LISTS = new Set([
 const ENDPOINTS = new Set([
   '/api/config',
   '/api/doc',
+  '/api/maintenance/report',
+  '/api/maintenance/schedule-settings',
   '/api/repo-ops-log',
   '/api/repo-ops-script',
   '/api/claude-usage',

@@ -33,6 +33,7 @@ import { createActiveLoginStatus } from './active-login-status.js';
 import { createAutoPoolSection } from './auto-pool-section.js';
 import { createBulkPane } from './bulk-pane.js';
 import { createChipBindingsTab } from './chip-bindings-tab.js';
+import { createCodexCreditControls } from './codex-credit-controls.js';
 import { createConversationSection } from './conversation-section.js';
 import { chipsSection, labelsSection, prefixesSection } from './display-tab.js';
 import { createExecutionPane } from './execution-pane.js';
@@ -42,6 +43,7 @@ import { createModelVisibilitySection } from './model-visibility-section.js';
 import { createPresetManageSection } from './preset-manage-section.js';
 import { createRelayDefaultsSection } from './relay-defaults-section.js';
 import { createRepoPane } from './repo-pane.js';
+import { hasRevision } from './save-confirmation.js';
 import { createTimingSection } from './timing-section.js';
 import { createWorkerUrlSection } from './worker-url-section.js';
 
@@ -78,6 +80,7 @@ export const PICK_ONE_REPO = '저장소 하나를 고르세요';
 
 /** The picker value standing for a connected repo the monitor rows lack. */
 const CONNECTED_VALUE = '';
+const QUICK_TAB = { id: 'quick', label: '빠른 설정', glyph: '◈' };
 
 /**
  * Per-tab pane heading and one-line subtitle; a target tab's subtitle differs
@@ -86,6 +89,10 @@ const CONNECTED_VALUE = '';
  * @type {Record<string, { title: string, sub: string, multi_sub?: string }>}
  */
 const TAB_COPY = {
+  quick: {
+    title: '빠른 설정',
+    sub: '이 저장소의 현재 값입니다. 실행 프리셋은 마지막으로 적용한 기록입니다.'
+  },
   execution: {
     title: '실행',
     sub: '이 저장소의 Worker와 quick fix가 어떤 모델로 도는지 정합니다.',
@@ -135,6 +142,7 @@ function baseName(root_dir) {
  *
  * @param {HTMLElement} mount_element
  * @param {{
+ *   preview?: boolean,
  *   transport: (type: import('../../protocol.js').MessageType, payload?: unknown) => Promise<any>,
  *   policyStore: { get: () => DisplayPolicy|null, set: (p: DisplayPolicy|null) => void, subscribe?: (fn: () => void) => () => void },
  *   queueStore?: { get: () => any, set?: (queue: any) => void, subscribe?: (fn: () => void) => () => void },
@@ -200,6 +208,8 @@ export function createSettingsDialog(mount_element, options) {
    * into `repo_queue` or the queue store.
    */
   let target_generation = 0;
+  /** @type {Record<string, any>|null} */
+  let observed_target = null;
 
   /**
    * @param {string} [class_name]
@@ -225,6 +235,8 @@ export function createSettingsDialog(mount_element, options) {
   let limit_policy_section = null;
   /** @type {ReturnType<typeof createActiveLoginStatus>|null} */
   let active_login_status = null;
+  /** @type {ReturnType<typeof createCodexCreditControls>|null} */
+  let preview_credits = null;
   /**
    * The `활성 계정` tab's host: the current status lines above the per-runner
    * groups (UI-32oq §4.4).
@@ -340,6 +352,23 @@ export function createSettingsDialog(mount_element, options) {
     return target_root ?? connectedPath();
   }
 
+  /** Compare only queue revisions for the same repository. */
+  function previewQueue() {
+    const root = targetPath();
+    if (!root) {
+      return null;
+    }
+    const connected = targetIsConnected() ? options.queueStore?.get() : null;
+    const row = rowOf(root);
+    if (
+      hasRevision(connected) &&
+      (!hasRevision(row) || connected.revision >= row?.revision)
+    ) {
+      return connected;
+    }
+    return hasRevision(row) ? row : null;
+  }
+
   /**
    * The queue snapshot supplying server-wide choices in `프리셋·모델`.
    *
@@ -370,16 +399,22 @@ export function createSettingsDialog(mount_element, options) {
     }
     const bound_root = targetIsConnected() ? null : target_root;
     const generation = target_generation;
+    if (options.preview) {
+      observed_target = rowOf(targetPath());
+    }
     execution_pane = createExecutionPane(pane_host, {
       executionSubtab: execution_subtab,
       onExecutionSubtabChange: (tab) => {
         execution_subtab = tab;
       },
       root_dir: bound_root,
-      queue: () =>
-        bound_root === null
-          ? (options.queueStore?.get() ?? null)
-          : (repo_queue ?? rowOf(bound_root)),
+      openQuickDetail: options.preview ? selectTab : undefined,
+      queue: options.preview
+        ? previewQueue
+        : () =>
+            bound_root === null
+              ? (options.queueStore?.get() ?? null)
+              : (repo_queue ?? rowOf(bound_root)),
       transport,
       implPresetStore: options.implPresetStore,
       modelVisibilityStore: options.modelVisibilityStore,
@@ -421,9 +456,11 @@ export function createSettingsDialog(mount_element, options) {
     repo_pane = createRepoPane(repo_host, {
       root_dir: bound_root,
       transport,
-      stateRow: () =>
-        rowOf(bound_root) ??
-        (connected ? (options.queueStore?.get() ?? null) : null),
+      stateRow: options.preview
+        ? previewQueue
+        : () =>
+            rowOf(bound_root) ??
+            (connected ? (options.queueStore?.get() ?? null) : null),
       pipelineItem: () =>
         (options.monitorPipeline?.() || []).find(
           (item) => item && item.root_dir === bound_root
@@ -472,8 +509,18 @@ export function createSettingsDialog(mount_element, options) {
   /** Draw the `활성 계정` tab's sections into their hosts. */
   function drawActiveAccount() {
     if (!active_login_status) {
+      if (options.preview) {
+        preview_credits = createCodexCreditControls({
+          store: options.codexCreditStore,
+          transport,
+          notify,
+          onChange: () => active_login_status?.render(),
+          disabled: () => true
+        });
+      }
       active_login_status = createActiveLoginStatus(active_login_status_host, {
-        limitPolicySettingsStore: options.limitPolicySettingsStore
+        limitPolicySettingsStore: options.limitPolicySettingsStore,
+        credits: preview_credits?.template
       });
     }
     active_login_status.render();
@@ -560,6 +607,7 @@ export function createSettingsDialog(mount_element, options) {
   /** Tear down the panes bound to the target, dropping their unsaved input. */
   function destroyTargetPanes() {
     target_generation += 1;
+    observed_target = null;
     execution_pane?.destroy();
     execution_pane = null;
     pane_host.remove();
@@ -577,6 +625,8 @@ export function createSettingsDialog(mount_element, options) {
   function destroyServerSections() {
     active_login_status?.destroy();
     active_login_status = null;
+    preview_credits?.destroy();
+    preview_credits = null;
     limit_policy_section?.destroy();
     limit_policy_section = null;
     active_account_host.remove();
@@ -621,6 +671,9 @@ export function createSettingsDialog(mount_element, options) {
       return;
     }
     target_mode = mode;
+    if (mode === 'multi' && active_tab === 'quick') {
+      active_tab = 'execution';
+    }
     rebindTarget();
   }
 
@@ -779,6 +832,9 @@ export function createSettingsDialog(mount_element, options) {
     if (target_mode === 'multi') {
       return noticeTemplate(PICK_ONE_REPO);
     }
+    if (options.preview && !connectedPath()) {
+      return noticeTemplate('연결된 저장소를 확인할 수 없습니다');
+    }
     if (!targetIsConnected()) {
       return noticeTemplate(
         `연결된 저장소(${nameOf(connectedPath())})에서만 바꿀 수 있습니다`
@@ -809,6 +865,7 @@ export function createSettingsDialog(mount_element, options) {
    */
   function activeSlot() {
     switch (active_tab) {
+      case 'quick':
       case 'execution':
       case 'account':
         return target_mode === 'multi' ? 'bulk' : 'execution';
@@ -928,7 +985,9 @@ export function createSettingsDialog(mount_element, options) {
             role="tablist"
             aria-orientation="vertical"
           >
-            <div class="settings-dialog__rail-title">설정</div>
+            <div class="settings-dialog__rail-title">
+              ${options.preview ? '설정 · 조회 전용' : '설정'}
+            </div>
             ${SETTINGS_TAB_GROUPS.map(
               (group) =>
                 html`<div
@@ -938,6 +997,11 @@ export function createSettingsDialog(mount_element, options) {
                   >
                     ${group.label}
                   </div>
+                  ${options.preview &&
+                  group.id === 'target' &&
+                  target_mode === 'single'
+                    ? tabButton(QUICK_TAB)
+                    : ''}
                   ${group.tabs.map(tabButton)}`
             )}
             <button
@@ -1118,6 +1182,23 @@ export function createSettingsDialog(mount_element, options) {
         if (!is_open) {
           return;
         }
+        if (options.preview && execution_pane && target_mode === 'single') {
+          const row = rowOf(targetPath());
+          // Versions are opaque. A changed version invalidates even a
+          // pending single-repo read. Queue ticks alone require no new read.
+          const previous = observed_target;
+          observed_target = row;
+          if (
+            previous &&
+            row &&
+            ['session_defaults_revision', 'workspace_accounts_revision'].some(
+              (key) => row[key] && row[key] !== previous[key]
+            )
+          ) {
+            rebindTarget();
+            return;
+          }
+        }
         renderShell();
         if (SERVER_TABS.some((tab) => tab.id === active_tab)) {
           preset_manage?.render();
@@ -1154,7 +1235,10 @@ export function createSettingsDialog(mount_element, options) {
    * @param {string} [tab_id]
    * @param {{ scope?: 'monitor'|'repo', root_dir?: string, execution_subtab?: string }} [open_options]
    */
-  function open(tab_id = 'execution', open_options = {}) {
+  function open(
+    tab_id = options.preview ? 'quick' : 'execution',
+    open_options = {}
+  ) {
     if (is_open) {
       return;
     }
@@ -1187,7 +1271,8 @@ export function createSettingsDialog(mount_element, options) {
     }
     active_tab = focus_host
       ? 'session'
-      : SETTINGS_TABS.some((tab) => tab.id === tab_id)
+      : (options.preview && tab_id === 'quick' && target_mode === 'single') ||
+          SETTINGS_TABS.some((tab) => tab.id === tab_id)
         ? tab_id
         : 'execution';
     doRender();

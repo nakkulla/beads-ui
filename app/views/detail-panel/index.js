@@ -137,6 +137,7 @@ const PRIORITY_OPTIONS = [0, 1, 2, 3, 4];
 
 /**
  * @typedef {Object} DetailPanelOptions
+ * @property {(id: string) => string} [detailClientId]
  * @property {{ snapshotFor?: (client_id: string) => any[], subscribe?: (fn: (client_id: string) => void) => () => void }} [issueStores]
  * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(type: string, payload: unknown) => Promise<unknown>} [transport]
@@ -172,6 +173,7 @@ const PRIORITY_OPTIONS = [0, 1, 2, 3, 4];
  */
 export function createDetailPanel(mount_element, options) {
   const issueStores = options.issueStores;
+  const detailClientId = options.detailClientId || ((id) => 'detail:' + id);
   const onClose = options.onClose;
   const transport = options.transport;
 
@@ -205,6 +207,7 @@ export function createDetailPanel(mount_element, options) {
    * @type {Record<string, string>}
    */
   let session_defaults = {};
+  let defaults_request = 0;
   /** @type {{ claude: { accounts: any[], active: any }|null, codex: { accounts: any[], active: any }|null }} */
   let exec_account_catalog = { claude: null, codex: null };
   /**
@@ -1221,13 +1224,20 @@ export function createDetailPanel(mount_element, options) {
     if (!transport) {
       return;
     }
+    const request = ++defaults_request;
     try {
       const res = /** @type {any} */ (
         await Promise.resolve(transport('get-session-defaults', {}))
       );
+      if (request !== defaults_request) {
+        return;
+      }
       session_defaults =
         res && res.values && typeof res.values === 'object' ? res.values : {};
     } catch {
+      if (request !== defaults_request) {
+        return;
+      }
       // Fail-quiet: an unreadable workspace layer shows as `기본`, never as a
       // fabricated value.
       session_defaults = {};
@@ -1439,7 +1449,7 @@ export function createDetailPanel(mount_element, options) {
     // 현재 상세 구독의 변경만 읽는다 (UI-hhn9 §5.1): 선택이 없거나 다른 목록의
     // 알림이면 snapshot을 조회하지 않는다.
     unsubscribe = issueStores.subscribe((client_id) => {
-      if (!current_id || client_id !== `detail:${current_id}`) {
+      if (!current_id || client_id !== detailClientId(current_id)) {
         return;
       }
       refreshFromStore();
@@ -1506,7 +1516,7 @@ export function createDetailPanel(mount_element, options) {
    * @param {KeyboardEvent} ev
    */
   function onKeydown(ev) {
-    if (ev.key === 'Escape' && current_id) {
+    if (ev.key === 'Escape' && !ev.defaultPrevented && current_id) {
       ev.preventDefault();
       onClose();
     }
@@ -1598,7 +1608,7 @@ export function createDetailPanel(mount_element, options) {
       return;
     }
     if (issueStores && typeof issueStores.snapshotFor === 'function') {
-      const snap = issueStores.snapshotFor('detail:' + current_id) || [];
+      const snap = issueStores.snapshotFor(detailClientId(current_id)) || [];
       const found = snap.find((it) => it && it.id === current_id);
       current = found || snap[0] || current;
     }
@@ -3691,7 +3701,7 @@ export function createDetailPanel(mount_element, options) {
           ${bead_detail?.get().attempts.cursor
             ? html`<button
                 type="button"
-                class="op-btn"
+                class="op-btn detail-history-read"
                 ?disabled=${bead_detail.get().loading}
                 @click=${() => bead_detail?.more('attempts')}
               >
@@ -3705,7 +3715,7 @@ export function createDetailPanel(mount_element, options) {
           ${bead_detail?.get().events.cursor
             ? html`<button
                 type="button"
-                class="op-btn"
+                class="op-btn detail-history-read"
                 ?disabled=${bead_detail.get().loading}
                 @click=${() => bead_detail?.more('events')}
               >
@@ -3715,7 +3725,7 @@ export function createDetailPanel(mount_element, options) {
           ${bead_detail?.get().failed
             ? html`<button
                 type="button"
-                class="op-btn"
+                class="op-btn detail-history-read"
                 @click=${() => bead_detail?.retry()}
               >
                 이력 조회 재시도
@@ -3736,6 +3746,7 @@ export function createDetailPanel(mount_element, options) {
      */
     load(id) {
       if (id !== current_id) {
+        session_defaults = {};
         exec_local = {};
         place_menu_open = false;
         selected_preset_id = '';
@@ -3764,6 +3775,8 @@ export function createDetailPanel(mount_element, options) {
     },
     clear() {
       current_id = null;
+      defaults_request++;
+      session_defaults = {};
       current = null;
       exec_local = {};
       place_menu_open = false;

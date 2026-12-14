@@ -113,6 +113,70 @@ body {
   margin-left: auto;
 }
 
+.preview-menu {
+  position: relative;
+}
+
+.preview-menu__body {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + var(--sp-4));
+  z-index: 2;
+  width: max-content;
+  max-width: min(70vw, 16rem);
+  display: grid;
+  gap: var(--sp-8);
+  padding: var(--sp-12);
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-7);
+  background: var(--bg-panel);
+  font-size: var(--fs-small);
+  color: var(--text-muted);
+}
+
+.preview-tools .preview-menu__body {
+  inset-inline: 0 auto;
+  max-width: min(52vw, 13rem);
+}
+
+.preview-menu:has([aria-current='page']) summary {
+  background: var(--layer-global-bg);
+  color: var(--layer-global);
+}
+
+#preview-app .preview-quick {
+  display: grid;
+  gap: var(--sp-8);
+}
+
+#preview-app [data-quick-setting] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-8) var(--sp-12);
+  padding: var(--sp-12);
+  background: var(--bg-app);
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-7);
+}
+
+#preview-app .preview-quick__value {
+  display: grid;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+
+#preview-app .preview-quick__place {
+  color: var(--text-muted);
+  font-size: var(--fs-small);
+}
+
+#preview-app #settings-dialog [data-preview-blocked]:disabled {
+  opacity: 1;
+  color: var(--text-primary);
+  cursor: not-allowed;
+}
+
 .preview-meta {
   width: 100%;
   color: var(--text-muted);
@@ -282,7 +346,7 @@ html[data-layout='detail'] #preview-app .mon2-deck__chips {
 }
 
 @media (max-width: 1100px) {
-  #preview-lanes {
+  #preview-lanes:not([hidden]) {
     display: grid;
   }
 
@@ -308,6 +372,27 @@ html[data-layout='detail'] #preview-app .mon2-deck__chips {
 }
 
 @media (max-width: 640px) {
+  #preview-app .settings-dialog__container {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  #preview-app .settings-dialog__rail {
+    overflow-y: auto;
+    max-height: 38dvh;
+  }
+
+  #preview-app .settings-dialog__close {
+    position: sticky;
+    bottom: 0;
+    background: var(--bg-panel);
+  }
+
+  #preview-app [data-target-repo] {
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .preview-header.app-header {
     flex-direction: row;
     gap: var(--sp-6) var(--sp-8);
