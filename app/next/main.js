@@ -5,6 +5,7 @@ import { createWsClient } from '../ws.js';
 import { bindControls } from './controls.js';
 import './styles.css';
 import { previewSend } from './transport.js';
+import { createWorkMode } from './work-mode.js';
 
 /** @param {string} selector */
 function element(selector) {
@@ -79,6 +80,13 @@ function start() {
    * @param {string} id
    */
   function gotoIssue(id) {
+    if (
+      getState?.().selected_id &&
+      getState().selected_id !== id &&
+      !work.canLeave()
+    ) {
+      return;
+    }
     const owner = getState?.().workspace.current?.path;
     if (!owner || !selectIssue) {
       requestWorkspace(id);
@@ -280,11 +288,41 @@ function start() {
 
   const socket = createWsClient();
   const client = { ...socket, send: previewSend(socket.send) };
+  const work = createWorkMode(
+    client,
+    /** @type {HTMLButtonElement} */ (element('#preview-work')),
+    element('.preview-mode'),
+    notice,
+    bindControls(root, notice, element('#preview-lanes')),
+    () => pending.hidden
+  );
+  back.addEventListener('click', (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    sync();
+    if (!work.canLeave(true)) {
+      event.preventDefault();
+    }
+  });
+  for (const link of Array.from(
+    document.querySelectorAll('[data-preview-view]')
+  )) {
+    link.addEventListener('click', (event) => {
+      if (link.getAttribute('href') !== location.hash && !work.canLeave()) {
+        event.preventDefault();
+      }
+    });
+  }
   bootstrap(root, {
     client,
+    work,
     gotoIssue,
     requestWorkspace,
     closeIssue() {
+      if (!work.canLeave()) {
+        return true;
+      }
       if (history.state?.fromPreview) {
         history.back();
         return true;
@@ -306,7 +344,6 @@ function start() {
       }
     }
   });
-  bindControls(root, notice, element('#preview-lanes'));
   root.hidden = false;
   element('.preview-header').hidden = false;
   element('#preview-fallback').hidden = true;

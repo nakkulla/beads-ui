@@ -343,7 +343,7 @@ export function copyName(presets, name) {
  *   runnerCatalog?: () => Record<string, any>|null,
  *   executionDefaults?: () => Record<string, any>|null
  * }} options
- * @returns {{ render: () => void, destroy: () => void }}
+ * @returns {{ render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createPresetManageSection(host, options) {
   /** @type {string|null} */
@@ -1101,6 +1101,7 @@ export function createPresetManageSection(host, options) {
 
   return {
     render: doRender,
+    hasDraft: () => value_edit !== null || editing_id !== null,
     destroy() {
       destroyed = true;
       unsubscribe?.();

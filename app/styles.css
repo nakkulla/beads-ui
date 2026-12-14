@@ -82,6 +82,7 @@ a {
    so baseline alignment scatters them vertically; center them instead. */
 .header-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-6);
 }
@@ -6794,11 +6795,11 @@ summary.repo-ops-log-viewer__attempt-head {
 }
 
 .worker-card__id {
-  flex: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--text-id-mono);
   font-family: var(--font-mono);
   font-size: var(--fs-chip);
-  white-space: nowrap;
 }
 
 /* ID = click-to-copy (Board convention) */
@@ -8752,7 +8753,6 @@ button.detail-session__leg:focus-visible {
   }
 
   .header-left {
-    flex-wrap: wrap;
     gap: var(--space-4);
   }
 

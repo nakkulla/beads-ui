@@ -65,6 +65,7 @@ function differences(original, settings) {
 /**
  * @param {object} actions
  * @param {HTMLElement} actions.root
+ * @param {()=>boolean} [actions.working]
  * @param {(label:string, action:()=>unknown, disabled?:boolean)=>unknown} actions.button
  * @param {(endpoint:string, payload:object)=>Promise<any>} actions.post
  * @param {()=>boolean} actions.canWrite
@@ -74,6 +75,7 @@ function differences(original, settings) {
  */
 export function createSchedule({
   root,
+  working,
   button,
   post,
   canWrite,
@@ -227,7 +229,7 @@ export function createSchedule({
     const changes = differences(original, settings);
     const interval_text =
       draft?.interval_text ?? String(original.interval_days);
-    const locked = busy || confirming;
+    const locked = busy || confirming || working?.() === false;
 
     /**
      * @param {Partial<Settings>} change
@@ -398,6 +400,10 @@ export function createSchedule({
 
   return {
     section,
+    hasDraft: () =>
+      !!draft &&
+      (!!differences(draft.original, draft.settings) ||
+        draft.interval_text !== String(draft.original.interval_days)),
     pause,
     read,
     cleanupStatus,

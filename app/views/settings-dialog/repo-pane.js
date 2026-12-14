@@ -92,7 +92,7 @@ function revisionOf(queue) {
  *   onOpenRepoOps: () => void,
  *   notify?: (message: string) => void
  * }} options
- * @returns {{ load: () => Promise<void>, render: () => void, destroy: () => void }}
+ * @returns {{ load: () => Promise<void>, render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createRepoPane(host, options) {
   const root_dir = options.root_dir;
@@ -625,6 +625,15 @@ export function createRepoPane(host, options) {
 
   return {
     load: loadSessionDefaults,
+    hasDraft() {
+      const slots = host.querySelector('[data-seam="repo-slots"]');
+      const saved = freshestQueue()?.slots;
+      return (
+        slots instanceof HTMLInputElement &&
+        typeof saved === 'number' &&
+        slots.value !== String(saved)
+      );
+    },
     render: doRender,
     destroy() {
       destroyed = true;

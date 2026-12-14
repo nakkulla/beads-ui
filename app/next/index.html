@@ -51,6 +51,22 @@
       </div>
       <div class="preview-tools">
         <button
+          class="op-btn op-btn--primary"
+          id="preview-work"
+          type="button"
+          disabled
+        >
+          이 화면으로 작업
+        </button>
+        <button
+          class="op-btn"
+          id="new-issue-btn"
+          type="button"
+          aria-haspopup="dialog"
+        >
+          새 이슈
+        </button>
+        <button
           class="op-btn"
           id="display-settings-btn"
           type="button"
@@ -82,10 +98,11 @@
           >기존 화면으로 ↗</a
         >
       </div>
+      <div id="usage-meter" class="usage-meter-mount"></div>
       <div class="preview-meta">
         <span id="preview-notice" role="status"
-          >이슈와 세션을 열어볼 수 있습니다. 변경은 기존 화면에서만
-          가능합니다.</span
+          >이슈와 세션을 열어볼 수 있습니다. 작업 선택은 이 탭에만
+          적용됩니다.</span
         >
         <button
           type="button"

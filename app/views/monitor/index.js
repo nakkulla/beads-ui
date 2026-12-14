@@ -4469,6 +4469,14 @@ export function createMonitorView(mount_element, options) {
     openRepoOps(root_dir) {
       openRepoOpsDrawer(root_dir);
     },
+    /** @param {boolean} enabled */
+    enableDrag(enabled) {
+      if (enabled) {
+        lane_drag.attach(mount_element);
+      } else {
+        lane_drag.detach();
+      }
+    },
     clear() {
       placement_panel.resetRefresh();
       card_history.close();

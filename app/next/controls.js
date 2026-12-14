@@ -6,6 +6,9 @@ import { READ_ONLY } from './transport.js';
 const LOCAL = [
   '[data-preview-layout]',
   '[data-preview-lane]',
+  '#preview-work',
+  '.new-issue__close',
+  '#btn-cancel',
   '#preview-more',
   '#preview-confirm',
   '#preview-cancel',
@@ -103,6 +106,7 @@ const PANES = '.worker-lanes > .worker-pane';
  */
 export function bindControls(root, notice, strip) {
   const html = document.documentElement;
+  let working = false;
   const lanes = ['candidate', 'queue', 'running', 'pr_wait', 'done'];
   const buttons = lanes.map((lane) => {
     const button = document.createElement('button');
@@ -170,19 +174,33 @@ export function bindControls(root, notice, strip) {
 
   /** @param {HTMLElement} control */
   function describe(control) {
-    if (control.matches(LOCAL)) {
+    if (working || control.matches(LOCAL)) {
+      if (control.hasAttribute('data-preview-blocked')) {
+        delete control.dataset.previewBlocked;
+        if (control.hasAttribute('data-preview-inert')) {
+          delete control.dataset.previewInert;
+          control.inert = false;
+        }
+        if (control.hasAttribute('data-preview-aria')) {
+          delete control.dataset.previewAria;
+          control.removeAttribute('aria-disabled');
+        }
+        if (control.title.startsWith(READ_ONLY)) {
+          control.title = control.title.slice(READ_ONLY.length).trimStart();
+        }
+      }
       return;
     }
-    control.setAttribute('aria-disabled', 'true');
     control.dataset.previewBlocked = '';
-    if (
-      control instanceof HTMLSelectElement ||
-      control instanceof HTMLInputElement ||
-      control instanceof HTMLTextAreaElement
-    ) {
-      if (!control.disabled) {
-        control.disabled = true;
-      }
+    // Keep the live disabled state under the view's control. It may have
+    // changed while the comparison lock was in place.
+    if (!(control instanceof HTMLButtonElement) && !control.inert) {
+      control.inert = true;
+      control.dataset.previewInert = '';
+    }
+    if (!control.hasAttribute('aria-disabled')) {
+      control.setAttribute('aria-disabled', 'true');
+      control.dataset.previewAria = '';
     }
     if (!control.title.startsWith(READ_ONLY)) {
       control.title = [READ_ONLY, control.title].filter(Boolean).join('\n');
@@ -239,7 +257,7 @@ export function bindControls(root, notice, strip) {
   /** @param {Event} event */
   function protect(event) {
     const target = event.target;
-    if (!(target instanceof Element)) {
+    if (working || !(target instanceof Element)) {
       return;
     }
     const control = target.closest(CONTROL);
@@ -268,4 +286,9 @@ export function bindControls(root, notice, strip) {
   window.addEventListener('pagehide', () => observer.disconnect(), {
     once: true
   });
+  /** @param {boolean} enabled */
+  return (enabled) => {
+    working = enabled;
+    describeInside(document.body);
+  };
 }

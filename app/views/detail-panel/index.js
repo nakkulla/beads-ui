@@ -169,7 +169,7 @@ const PRIORITY_OPTIONS = [0, 1, 2, 3, 4];
 /**
  * @param {HTMLElement} mount_element
  * @param {DetailPanelOptions} options
- * @returns {{ load: (id: string) => void, clear: () => void, destroy: () => void }}
+ * @returns {{ load: (id: string) => void, clear: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createDetailPanel(mount_element, options) {
   const issueStores = options.issueStores;
@@ -3741,6 +3741,13 @@ export function createDetailPanel(mount_element, options) {
   }
 
   return {
+    hasDraft: () =>
+      !!(
+        comment_draft ||
+        label_draft ||
+        (editing_title && title_draft !== (current?.title || '')) ||
+        (editing_desc && desc_draft !== (current?.description || ''))
+      ),
     /**
      * @param {string} id
      */

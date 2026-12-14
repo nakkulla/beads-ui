@@ -52,7 +52,7 @@ function button(label, action, disabled = false) {
  * Manage the shared report while the maintenance tab is visible.
  *
  * @param {HTMLElement} root
- * @param {{gotoIssue:(id:string)=>void,switchWorkspace:(owner:string)=>Promise<boolean>,getWorkspacePath:()=>string|undefined}} navigation */
+ * @param {{gotoIssue:(id:string)=>void,switchWorkspace:(owner:string)=>Promise<boolean>,getWorkspacePath:()=>string|undefined, working?:()=>boolean}} navigation */
 export function createMaintenanceView(root, navigation) {
   /** @type {any} */
   let snapshot = {};
@@ -83,6 +83,7 @@ export function createMaintenanceView(root, navigation) {
   });
   const schedule = createSchedule({
     root,
+    working: navigation.working,
     button,
     post,
     draw,
@@ -462,6 +463,13 @@ export function createMaintenanceView(root, navigation) {
     }
   }
   return {
+    hasDraft: () =>
+      schedule.hasDraft() || !!confirmation || corrections.hasDraft(),
+    refreshMode() {
+      if (active) {
+        draw();
+      }
+    },
     /** Start observation on route entry. */
     load() {
       if (!active) {

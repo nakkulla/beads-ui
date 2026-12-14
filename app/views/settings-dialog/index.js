@@ -143,6 +143,7 @@ function baseName(root_dir) {
  * @param {HTMLElement} mount_element
  * @param {{
  *   preview?: boolean,
+ *   working?: () => boolean,
  *   transport: (type: import('../../protocol.js').MessageType, payload?: unknown) => Promise<any>,
  *   policyStore: { get: () => DisplayPolicy|null, set: (p: DisplayPolicy|null) => void, subscribe?: (fn: () => void) => () => void },
  *   queueStore?: { get: () => any, set?: (queue: any) => void, subscribe?: (fn: () => void) => () => void },
@@ -366,6 +367,14 @@ export function createSettingsDialog(mount_element, options) {
     ) {
       return connected;
     }
+    if (
+      !targetIsConnected() &&
+      hasRevision(repo_queue) &&
+      (!repo_queue.root_dir || repo_queue.root_dir === root) &&
+      (!hasRevision(row) || repo_queue.revision > row?.revision)
+    ) {
+      return repo_queue;
+    }
     return hasRevision(row) ? row : null;
   }
 
@@ -409,6 +418,7 @@ export function createSettingsDialog(mount_element, options) {
       },
       root_dir: bound_root,
       openQuickDetail: options.preview ? selectTab : undefined,
+      working: options.working,
       queue: options.preview
         ? previewQueue
         : () =>
@@ -515,7 +525,7 @@ export function createSettingsDialog(mount_element, options) {
           transport,
           notify,
           onChange: () => active_login_status?.render(),
-          disabled: () => true
+          disabled: () => !options.working?.()
         });
       }
       active_login_status = createActiveLoginStatus(active_login_status_host, {
@@ -665,9 +675,41 @@ export function createSettingsDialog(mount_element, options) {
     }
   }
 
+  function targetDraft() {
+    return !!(
+      prefix_draft ||
+      execution_pane?.hasDraft() ||
+      bulk_pane?.hasDraft() ||
+      repo_pane?.hasDraft()
+    );
+  }
+
+  function hasDraft() {
+    return (
+      is_open &&
+      !!(
+        targetDraft() ||
+        worker_url_section?.hasDraft() ||
+        timing_section?.hasDraft() ||
+        external_wait_section?.hasDraft() ||
+        auto_pool_section?.hasDraft() ||
+        preset_manage?.hasDraft()
+      )
+    );
+  }
+
+  /** @param {boolean} [closing] */
+  function discardTarget(closing = false) {
+    return (
+      !options.preview ||
+      !(closing ? hasDraft() : targetDraft()) ||
+      window.confirm('저장하지 않은 설정을 버리고 이동할까요?')
+    );
+  }
+
   /** @param {'single'|'multi'} mode */
   function onTargetMode(mode) {
-    if (mode === target_mode) {
+    if (mode === target_mode || !discardTarget()) {
       return;
     }
     target_mode = mode;
@@ -681,6 +723,10 @@ export function createSettingsDialog(mount_element, options) {
   function onTargetRepo(value) {
     const next = value === CONNECTED_VALUE ? null : value;
     if (next === target_root) {
+      return;
+    }
+    if (!discardTarget()) {
+      renderShell();
       return;
     }
     target_root = next;
@@ -986,7 +1032,9 @@ export function createSettingsDialog(mount_element, options) {
             aria-orientation="vertical"
           >
             <div class="settings-dialog__rail-title">
-              ${options.preview ? '설정 · 조회 전용' : '설정'}
+              ${options.preview && !options.working?.()
+                ? '설정 · 조회 전용'
+                : '설정'}
             </div>
             ${SETTINGS_TAB_GROUPS.map(
               (group) =>
@@ -1008,7 +1056,7 @@ export function createSettingsDialog(mount_element, options) {
               type="button"
               class="op-btn settings-dialog__close"
               aria-label="닫기"
-              @click=${close}
+              @click=${requestClose}
             >
               닫기
             </button>
@@ -1117,7 +1165,18 @@ export function createSettingsDialog(mount_element, options) {
     onPolicyPatch(() => ({ chips: { [chip]: desired } }));
   }
 
-  const onDialogClose = () => {
+  function requestClose() {
+    if (discardTarget(true)) {
+      close();
+    }
+  }
+
+  /** @param {Event} event */
+  const onDialogClose = (event) => {
+    if (event.type === 'cancel' && !discardTarget(true)) {
+      event.preventDefault();
+      return;
+    }
     is_open = false;
     // `cancel` fires while the dialog is still open, and a queued `close` may
     // land after a reopen — only a dialog that is really shut drops its panes.
@@ -1133,7 +1192,7 @@ export function createSettingsDialog(mount_element, options) {
   // (its padding is 0, so any in-panel click targets a descendant instead).
   const onBackdropClick = (/** @type {MouseEvent} */ event) => {
     if (event.target === dialog) {
-      close();
+      requestClose();
     }
   };
   dialog.addEventListener('click', onBackdropClick);
@@ -1182,7 +1241,13 @@ export function createSettingsDialog(mount_element, options) {
         if (!is_open) {
           return;
         }
-        if (options.preview && execution_pane && target_mode === 'single') {
+        if (
+          options.preview &&
+          !options.working?.() &&
+          !targetDraft() &&
+          execution_pane &&
+          target_mode === 'single'
+        ) {
           const row = rowOf(targetPath());
           // Versions are opaque. A changed version invalidates even a
           // pending single-repo read. Queue ticks alone require no new read.
@@ -1308,6 +1373,7 @@ export function createSettingsDialog(mount_element, options) {
   return {
     open,
     close,
+    hasDraft,
     refreshTarget: doRender,
     /**
      * The repository a monitor repo strip ⚙ or the picker bound the window

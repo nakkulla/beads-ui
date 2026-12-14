@@ -41,11 +41,20 @@ async function openPreview(hash) {
   /** @type {string[]} */
   const http = [];
   let connected = roots[0];
+  let version_owner = connected;
+  /** @type {number|null} */
+  let queue_revision = 7;
+  let finishResume = () => {};
+  let closed = false;
+  /** @type {unknown[]} */
+  const resumed = [];
+  let disconnect = () => {};
   class Socket extends win.EventTarget {
     OPEN = 1;
     readyState = 1;
     constructor() {
       super();
+      disconnect = () => this.dispatchEvent(new win.Event('close'));
       win.queueMicrotask(() => this.dispatchEvent(new win.Event('open')));
     }
     /** @param {string} raw */
@@ -61,6 +70,12 @@ async function openPreview(hash) {
         );
       /** @type {Record<string,unknown>} */
       let result = {};
+      if (type === 'worker-attempt-resume') {
+        resumed.push(payload);
+        finishResume = () =>
+          reply({ type, id, ok: true, payload: { resumed: true } });
+        return;
+      }
       if (type === 'list-workspaces') {
         result = {
           workspaces: roots.map((path) => ({ path, database: path })),
@@ -74,7 +89,10 @@ async function openPreview(hash) {
         };
       } else if (type === 'get-session-defaults') {
         result = {
-          root_dir,
+          root_dir: payload.with_queue ? version_owner : root_dir,
+          ...(payload.with_queue && queue_revision !== null
+            ? { queue_settings: { revision: queue_revision } }
+            : {}),
           revision: 's1',
           values: row.session_defaults,
           worker_url: {}
@@ -124,7 +142,20 @@ async function openPreview(hash) {
           });
         if (type === 'subscribe-monitor-pipeline') {
           push('monitor-pipeline-snapshot', {
-            workspaces: [],
+            workspaces: [
+              {
+                ...rows[0],
+                attempts: {
+                  paused: {
+                    attempt_id: 'paused',
+                    bead_id: 'UI-1',
+                    status: 'paused',
+                    started_at: Date.now() - 1000,
+                    session_id: 'session'
+                  }
+                }
+              }
+            ],
             workspaces_state: rows
           });
         } else if (type === 'subscribe-worker-queue') {
@@ -164,7 +195,9 @@ async function openPreview(hash) {
         }
       });
     }
-    close() {}
+    close() {
+      closed = true;
+    }
   }
   Object.assign(win, {
     TextEncoder: globalThis.TextEncoder,
@@ -207,8 +240,103 @@ async function openPreview(hash) {
     return node;
   };
   await vi.waitFor(() => expect(requests).toContain('list-workspaces'));
-  return { doc, win, requests, http, find, owner: () => connected };
+  return {
+    doc,
+    win,
+    requests,
+    http,
+    find,
+    owner: () => connected,
+    resumed,
+    finishResume: () => finishResume(),
+    closed: () => closed,
+    /** @param {number|null} revision */
+    version(revision) {
+      queue_revision = revision;
+    },
+    disconnect: () => disconnect(),
+    /** @param {string} path */
+    versionOwner(path) {
+      version_owner = path;
+    }
+  };
 }
+
+test('admits a confirmed schedule change only for the tab and connection with a freshly verified owner', async () => {
+  const tab = await openPreview('maintenance');
+  const other = await openPreview('maintenance');
+  const { win, find, http } = tab;
+  const selector = '[aria-label="정기 작업"]';
+  await vi.waitFor(() => find(selector));
+  const work = /** @type {HTMLButtonElement} */ (find('#preview-work'));
+  const toggle = /** @type {HTMLInputElement} */ (find(selector));
+  const confirm = vi.fn(() => false);
+  win.confirm = confirm;
+
+  tab.versionOwner(roots[1]);
+  work.click();
+  await vi.waitFor(() => expect(work.disabled).toBe(false));
+  expect(toggle.disabled).toBe(true);
+  tab.versionOwner(roots[0]);
+  work.click();
+  await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+  toggle.click();
+  find('#preview-back').click();
+  expect(confirm).toHaveBeenCalledOnce();
+  find('.maintenance-schedule .maintenance-report__actions button').click();
+  const submit = find('.maintenance-schedule__confirm button');
+  submit.click();
+  submit.click();
+  tab.disconnect();
+
+  await vi.waitFor(() =>
+    expect(find(selector).matches(':disabled')).toBe(true)
+  );
+  expect(other.find(selector).matches(':disabled')).toBe(true);
+  expect(http.filter((op) => op.startsWith('POST'))).toEqual([
+    'POST /api/maintenance/schedule-settings'
+  ]);
+});
+
+test('returns after one confirmed resume and revokes work on page exit', async () => {
+  const tab = await openPreview('monitor');
+  const { find, win, doc } = tab;
+  const work = /** @type {HTMLButtonElement} */ (find('#preview-work'));
+  const resume = await vi.waitFor(() => find('.rtile__resume'));
+  const back = find('#preview-back');
+  const attemptReturn = () =>
+    back.dispatchEvent(
+      new win.MouseEvent('click', { bubbles: true, cancelable: true })
+    );
+
+  for (const version of [null, 8]) {
+    tab.version(version);
+    work.click();
+    await vi.waitFor(() => expect(work.disabled).toBe(false));
+    resume.click();
+    expect(doc.querySelector('.resume-instructions-dialog')).toBeNull();
+  }
+  tab.version(7);
+  work.click();
+  await vi.waitFor(() => expect(work.hidden).toBe(true));
+  resume.click();
+  find('.resume-instructions-dialog button').click();
+  await vi.waitFor(() => expect(tab.resumed).toHaveLength(1));
+  expect(attemptReturn()).toBe(false);
+  tab.finishResume();
+  await vi.waitFor(() => expect(attemptReturn()).toBe(true));
+  win.dispatchEvent(new win.Event('pagehide'));
+
+  expect(tab.closed()).toBe(true);
+  expect(tab.resumed).toEqual([
+    {
+      attempt_id: 'paused',
+      root_dir: roots[0],
+      expected_revision: 7
+    }
+  ]);
+  expect(doc.documentElement.hasAttribute('data-working')).toBe(false);
+});
 
 test('shows the selected repository values in quick order without applying a change', async () => {
   const { doc, win, find, requests } = await openPreview('monitor');

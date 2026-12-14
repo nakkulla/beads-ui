@@ -274,6 +274,7 @@ function createAdrStore() {
  * @param {HTMLElement} root_element - The container element to render into.
  * @param {{
  *   client: ReturnType<typeof createWsClient>,
+ *   work: ReturnType<typeof import('./next/work-mode.js').createWorkMode>,
  *   gotoIssue: (id: string) => void,
  *   requestWorkspace: (id: string) => void,
  *   closeIssue: () => boolean,
@@ -322,11 +323,8 @@ export function bootstrap(root_element, preview) {
 
   /** @type {(() => void)|undefined} */
   let onAccountChange;
-  const usage_meter = usage_mount
-    ? createUsageMeter(usage_mount, {
-        onAccountChange: () => onAccountChange?.()
-      })
-    : null;
+  /** @type {ReturnType<typeof createUsageMeter>|null} */
+  let usage_meter = null;
   root_element.addEventListener('claude-relogin-guide', (event) => {
     const account_key = /** @type {CustomEvent<unknown>} */ (event).detail;
     if (typeof account_key === 'string') {
@@ -433,10 +431,20 @@ export function bootstrap(root_element, preview) {
     // 행을 잠그므로 앱 시작 때 구독한다.
     const limit_policy_settings_store = createLimitPolicySettingsStore();
     // 사용량 카드의 ★와 머리 줄(UI-32oq §4.4)은 같은 설정 채널을 읽고 쓴다.
-    usage_meter?.bindLimitPolicy({
-      store: limit_policy_settings_store,
-      transport: (type, payload) => tracked_send(type, payload)
-    });
+    function mountUsageMeter() {
+      if (usage_mount && !usage_meter) {
+        usage_meter = createUsageMeter(usage_mount, {
+          onAccountChange: () => onAccountChange?.()
+        });
+        usage_meter.bindLimitPolicy({
+          store: limit_policy_settings_store,
+          transport: (type, payload) => tracked_send(type, payload)
+        });
+      }
+    }
+    if (!preview) {
+      mountUsageMeter();
+    }
     const codex_credit_store = createCodexCreditStore();
     // 모니터 데크의 일회성 자동화 예약(UI-c4ic3). 서버 전역 한 건이다.
     const automation_schedule_store = createAutomationScheduleStore();
@@ -1439,6 +1447,15 @@ export function bootstrap(root_element, preview) {
       workspace_path,
       accept_response = () => true
     ) {
+      if (
+        preview &&
+        workspace_path !== store.getState().workspace.current?.path
+      ) {
+        if (!preview.work.canLeave()) {
+          return false;
+        }
+        preview.work.reset();
+      }
       log('requesting workspace switch to %s', workspace_path);
       is_switching_workspace = true;
       try {
@@ -1687,6 +1704,7 @@ export function bootstrap(root_element, preview) {
       log('workspace-changed event: %o', payload);
       if (payload && payload.root_dir) {
         if (store.getState().workspace.current?.path !== payload.root_dir) {
+          preview?.work.reset();
           resetWorkspaceDisplay();
         }
         store.setState({
@@ -1924,6 +1942,7 @@ export function bootstrap(root_element, preview) {
     // label has to stay clickable, otherwise hiding one would be irreversible.
     const settings_dialog = createSettingsDialog(root_element, {
       preview: Boolean(preview),
+      working: preview?.work.working,
       policyStore: display_policy_store,
       queueStore: worker_queue_store,
       implPresetStore: exec_preset_store,
@@ -2178,6 +2197,7 @@ export function bootstrap(root_element, preview) {
     });
 
     onAccountChange = () => {
+      preview?.work.reset();
       owner_generation += 1;
       logs.reset();
       settings_dialog.close();
@@ -2249,6 +2269,7 @@ export function bootstrap(root_element, preview) {
 
     // 유지보수 탭(UI-z23a3)은 작업공간을 바꿔도 같은 보고를 표시한다.
     const maintenance_view = createMaintenanceView(maintenance_root, {
+      working: preview?.work.working,
       gotoIssue,
       switchWorkspace: (root_dir) => handleWorkspaceChange(root_dir),
       getWorkspacePath: () => store.getState().workspace.current?.path
@@ -2256,7 +2277,7 @@ export function bootstrap(root_element, preview) {
 
     // ADR 탭 (다섯 번째 탭, UI-8uz7 §7): 저장소별 ADR 표와 신호를 그린다.
     // 문서 링크·bead 클릭은 Monitor 카드와 같은 경로를 그대로 쓴다.
-    createAdrView(adr_root, {
+    const adr_view = createAdrView(adr_root, {
       adrStore: adr_store,
       gotoIssue,
       getWorkspacePath: () => store.getState().workspace.current?.path,
@@ -2460,6 +2481,52 @@ export function bootstrap(root_element, preview) {
       workspace_bootstrap_done = true;
       resolve_workspace_bootstrap();
       preview?.ready(store.getState, router.gotoIssue, handleWorkspaceChange);
+      preview?.work.connect({
+        target() {
+          const { workspace, view } = store.getState();
+          const current = workspace.current;
+          if (!current) {
+            return null;
+          }
+          const queue =
+            view === 'monitor'
+              ? monitor_pipeline_store
+                  .getWorkspacesState()
+                  .find((row) => row.root_dir === current.path)
+              : view === 'worker'
+                ? worker_queue_store.get()
+                : null;
+          return {
+            path: current.path,
+            database: current.database,
+            queue,
+            ready:
+              !restoring &&
+              !is_switching_workspace &&
+              !workspace.hidden.includes(current.path) &&
+              ((view !== 'worker' && view !== 'monitor') || !!queue)
+          };
+        },
+        dirty: () =>
+          detail_panel.hasDraft() ||
+          maintenance_view.hasDraft() ||
+          settings_dialog.hasDraft() ||
+          new_issue_dialog.hasDraft(),
+        update(working) {
+          worker_view.enableDrag(working);
+          monitor_view.enableDrag(working);
+          maintenance_view.refreshMode();
+          if (settings_dialog_open) {
+            settings_dialog.refreshTarget();
+          }
+          if (working) {
+            mountUsageMeter();
+          } else {
+            usage_meter?.destroy();
+            usage_meter = null;
+          }
+        }
+      });
       if (settings_dialog_open) {
         settings_dialog.refreshTarget();
       }
@@ -2471,6 +2538,13 @@ export function bootstrap(root_element, preview) {
         () => {
           router.stop();
           logs.reset();
+          maintenance_view.pause();
+          usage_meter?.destroy();
+          settings_dialog.destroy();
+          detail_panel.destroy();
+          md_viewer.destroy();
+          compare_view.destroy();
+          adr_view.destroy();
           worker_view.destroy();
           monitor_view.clear();
           client.close();
@@ -2493,7 +2567,7 @@ export function bootstrap(root_element, preview) {
         (target &&
           typeof target.isContentEditable === 'boolean' &&
           target.isContentEditable);
-      if (!preview && is_modifier && key === 'n') {
+      if ((!preview || preview.work.working()) && is_modifier && key === 'n') {
         if (!is_editable && store.getState().view !== 'monitor') {
           ev.preventDefault();
           new_issue_dialog.open();

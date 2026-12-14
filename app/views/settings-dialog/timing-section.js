@@ -235,7 +235,7 @@ function parseRow(field, inputs) {
  *   timingSettingsStore?: { get: () => TimingSettingsState|null, set?: (state: TimingSettingsState|null) => void, subscribe?: (fn: () => void) => () => void },
  *   toast?: (message: string, kind?: string) => void
  * }} options
- * @returns {{ render: () => void, destroy: () => void }}
+ * @returns {{ render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createTimingSection(host, options) {
   /** @type {Record<string, string[]>} */
@@ -604,6 +604,7 @@ export function createTimingSection(host, options) {
 
   return {
     render: doRender,
+    hasDraft: () => Object.keys(drafts).length > 0,
     destroy() {
       unsubscribe?.();
       unsubscribe = null;
