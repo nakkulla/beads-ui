@@ -1,8 +1,11 @@
+import { render } from 'lit-html';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { placementPairKey } from '../../../server/placement/wire.js';
 import { createSubscriptionIssueStore } from '../../data/subscription-issue-store.js';
 import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
+import { computePlacement } from '../../utils/placement/compute.js';
 import { createWorkerView } from './index.js';
+import { previewCardTemplate } from './placement.js';
 
 /** A format-valid spec review receipt (`<reviewer>@<40-hex>`). */
 const RECEIPT = 'codex@' + 'a'.repeat(40);
@@ -689,6 +692,40 @@ describe('placement refresh progress', () => {
       vi.unstubAllGlobals();
     }
   });
+});
+
+test('folds only concurrent and uncovered partners together on a preview card', () => {
+  const queue = queueOf();
+  const [placement] = computePlacement({
+    queue,
+    relations: queue.placement_relations,
+    display_order: ['RD-1'],
+    chosen: ['RD-1']
+  }).order;
+  placement.warnings = [
+    { code: 'concurrent', other: 'S2-1', other_lane: 's2' },
+    { code: 'predecessor_parallel', other: 'RD-3' },
+    { code: 'uncovered', other: 'P-1', reason: 'predecessor' }
+  ];
+  const mount = document.createElement('div');
+
+  render(previewCardTemplate(placement, '', { busy: false }), mount);
+
+  const card = previewCard(mount, 'RD-1');
+  expect(
+    card.querySelector(':scope > div.worker-plan__warn')?.textContent
+  ).toContain('RD-3');
+  expect(card.querySelectorAll('details')).toHaveLength(1);
+  const details = card.querySelector('details');
+  expect(details?.open).toBe(false);
+  const summary = details?.querySelector('summary');
+  expect(summary?.textContent).toContain('동시 실행 주의');
+  summary?.click();
+  expect(details?.open).toBe(true);
+  expect(details?.textContent).toContain('S2-1(직렬 2)');
+  expect(details?.textContent).toContain('P-1(병렬)');
+  expect(details?.textContent).toContain('선행이라 옮기지 않음');
+  expect(card.querySelector('.worker-plan__include:checked')).not.toBeNull();
 });
 
 test('keeps replan applicable with warnings on the affected preview cards', () => {

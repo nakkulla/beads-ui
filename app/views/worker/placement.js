@@ -902,6 +902,7 @@ export function createStrategyControls(options) {
       const locked = applying || saving;
       const saved = plan.saved_strategy || 'aggressive';
       const selected = plan.placement_strategy || saved;
+      const risks = plan.merge_risks || [];
       return html`<div class="worker-plan__settings">
         <div class="worker-plan__actions">
           <label class="ui-field"
@@ -941,13 +942,18 @@ export function createStrategyControls(options) {
         ${selected !== saved
           ? html`<div>저장된 전략 · ${STRATEGY_LABELS[saved]}</div>`
           : ''}
-        ${(plan.merge_risks || []).map(
-          ({ a, b, paths, reason }) =>
-            html`<div class="worker-plan__notice worker-plan__risk">
-              병렬 허용 · ${a} · ${b} — ${paths.join(', ') || '경로 미확인'} ·
-              ${RISK_REASONS[reason]}
-            </div>`
-        )}
+        ${risks.length
+          ? html`<details>
+              <summary>병렬 허용 ${risks.length}쌍</summary>
+              ${risks.map(
+                ({ a, b, paths, reason }) =>
+                  html`<div class="worker-plan__risk">
+                    ${a} · ${b} — ${paths.join(', ') || '경로 미확인'} ·
+                    ${RISK_REASONS[reason]}
+                  </div>`
+              )}
+            </details>`
+          : ''}
       </div>`;
     }
   };
@@ -1137,12 +1143,29 @@ export function rerenderPlacementCheck(box, render) {
  * @returns {import('lit-html').TemplateResult[]}
  */
 function warningLines(warnings) {
-  return warnings.map(
-    (warning) =>
-      html`<div class="worker-plan__line worker-plan__warn">
-        ${placementWarningText(warning)}
-      </div>`
-  );
+  /** @type {import('lit-html').TemplateResult[]} */
+  const lines = [];
+  /** @type {string[]} */
+  const concurrent = [];
+  for (const warning of warnings) {
+    const text = placementWarningText(warning);
+    if (warning.code === 'concurrent' || warning.code === 'uncovered') {
+      concurrent.push(text);
+    } else {
+      lines.push(
+        html`<div class="worker-plan__line worker-plan__warn">${text}</div>`
+      );
+    }
+  }
+  if (concurrent.length) {
+    lines.push(
+      html`<details class="worker-plan__line worker-plan__warn">
+        <summary>⚠ 동시 실행 주의</summary>
+        ${concurrent.map((text) => html`<div>${text}</div>`)}
+      </details>`
+    );
+  }
+  return lines;
 }
 
 /**

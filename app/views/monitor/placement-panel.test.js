@@ -415,6 +415,36 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
     }).toEqual({ reference: null, count: 1, other: 'B-1' });
   });
 
+  test('expands allowed pairs only in the repository with overlaps', () => {
+    const [key, pair] = rel('A-1', 'A-P', 'merge_only');
+    const { mount, send } = setup([
+      repo('A', 'repo-a', WS_A, {
+        placement_relations: { [key]: { ...pair, overlap: ['src/a.js'] } }
+      }),
+      repo('B', 'repo-b', WS_B)
+    ]);
+    click(mount, '.mon-plan__open');
+    const settings = card(mount, WS_A).querySelector('.worker-plan__settings');
+    const details = settings?.querySelector('details');
+
+    expect(details?.open).toBe(false);
+    expect(text(details?.querySelector('summary') || null)).toBe(
+      '병렬 허용 1쌍'
+    );
+    details?.querySelector('summary')?.click();
+
+    expect(details?.open).toBe(true);
+    expect(text(details || null)).toContain('A-1 · A-P — src/a.js');
+    expect(text(details || null)).toContain('병합');
+    expect(
+      card(mount, WS_A).querySelector('.worker-plan__include:checked')
+    ).not.toBeNull();
+    expect(
+      card(mount, WS_B).querySelector('.worker-plan__settings details')
+    ).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   test('keeps a warning and the reference-only new lane within one repository', () => {
     const { mount } = setup([
       repo('A', 'repo-a', WS_A, {
