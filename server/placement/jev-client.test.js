@@ -44,7 +44,8 @@ function answer(overrides = {}) {
           independent: 0.08,
           a_first: 0.86,
           b_first: 0.04,
-          conflict: 0.02
+          conflict: 0.02,
+          merge_only: 0
         },
         ...overrides
       },
@@ -106,13 +107,19 @@ describe('jev request', () => {
     expect(init.headers['User-Agent']).toMatch(/^beads-ui-placement\//);
   });
 
-  test('defines the four choices in id order', () => {
+  test('defines the five choices in id order', () => {
     const question = PLACEMENT_QUESTIONS[PLACEMENT_QUESTION];
 
     const choices = Object.keys(question.criteria);
 
     expect(question.type).toBe('choice');
-    expect(choices).toEqual(['independent', 'a_first', 'b_first', 'conflict']);
+    expect(choices).toEqual([
+      'independent',
+      'a_first',
+      'b_first',
+      'conflict',
+      'merge_only'
+    ]);
   });
 
   test('returns both answers of a valid two-answer response', async () => {
@@ -131,7 +138,8 @@ describe('jev request', () => {
         independent: 0.08,
         a_first: 0.86,
         b_first: 0.04,
-        conflict: 0.02
+        conflict: 0.02,
+        merge_only: 0
       },
       prefer_choice: 'a_better_first',
       prefer_confidence: 0.82
@@ -164,6 +172,15 @@ describe('jev request', () => {
 });
 
 describe('jev response checks', () => {
+  test('rejects a response missing the merge-only probability', () => {
+    const raw = answer();
+    delete raw.answers[PLACEMENT_QUESTION].probabilities.merge_only;
+
+    const result = validateJevResponse(raw);
+
+    expect(result).toEqual({ ok: false, reason: 'schema_mismatch' });
+  });
+
   test('rejects another model', () => {
     const raw = { ...answer(), model: 'jev-0.0.1' };
 
@@ -172,7 +189,7 @@ describe('jev response checks', () => {
     expect(result).toEqual({ ok: false, reason: 'schema_mismatch' });
   });
 
-  test('rejects a choice outside the four', () => {
+  test('rejects a choice outside the five', () => {
     const raw = answer({ choice: 'maybe' });
 
     const result = validateJevResponse(raw);
@@ -186,7 +203,8 @@ describe('jev response checks', () => {
         independent: 0.1,
         a_first: 0.86,
         b_first: 0.04,
-        conflict: 0.02
+        conflict: 0.02,
+        merge_only: 0
       }
     });
 
@@ -246,7 +264,8 @@ describe('jev response checks', () => {
         independent: 0.08,
         a_first: 0.8605,
         b_first: 0.04,
-        conflict: 0.02
+        conflict: 0.02,
+        merge_only: 0
       }
     });
 

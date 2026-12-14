@@ -116,14 +116,22 @@ function state(root_dir, name) {
  * @param {any[]} workspaces
  * @param {(type: string, payload: any) => Promise<any>} [transport]
  * @param {import('../worker/placement-refresh.js').PlacementRefreshSubscribe} [subscribePlacementRefresh]
+ * @param {any[]} [empty_states]
  */
-function setup(workspaces, transport, subscribePlacementRefresh) {
+function setup(
+  workspaces,
+  transport,
+  subscribePlacementRefresh,
+  empty_states = []
+) {
   document.body.innerHTML = '<div id="m"></div>';
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const pipelineStore = {
     get: () => workspaces,
-    getWorkspacesState: () =>
-      workspaces.map((entry) => state(entry.root_dir, entry.name)),
+    getWorkspacesState: () => [
+      ...workspaces.map((entry) => state(entry.root_dir, entry.name)),
+      ...empty_states
+    ],
     crossLanes: () => null,
     subscribe: () => () => {}
   };
@@ -216,6 +224,64 @@ function toastText() {
     .map((node) => node.textContent)
     .join('\n');
 }
+
+test('offers strategy selection for an empty repository omitted from the pipeline', () => {
+  const { mount } = setup([], undefined, undefined, [
+    { ...state(WS_A, 'repo-a'), placement_strategy: 'conservative' }
+  ]);
+
+  click(mount, '.mon-plan__strategy-open');
+
+  expect(
+    card(mount, WS_A).querySelector('.worker-plan__strategy')
+  ).toHaveProperty('value', 'conservative');
+});
+
+test('saves only the selected empty repository strategy', async () => {
+  const empty = {
+    placement_strategy: 'aggressive',
+    queue: [],
+    placement_status: {},
+    placement_relations: {}
+  };
+  const { mount, send } = setup(
+    [repo('A', 'repo-a', WS_A, empty), repo('B', 'repo-b', WS_B, empty)],
+    async () => ({
+      applied: true,
+      queue: repoQueue('A', {
+        ...empty,
+        revision: 6,
+        placement_strategy: 'conservative'
+      })
+    })
+  );
+  click(mount, '.mon-plan__strategy-open');
+  const select = /** @type {HTMLSelectElement} */ (
+    card(mount, WS_A).querySelector('.worker-plan__strategy')
+  );
+  select.value = 'conservative';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+
+  click(mount, '.worker-plan__save-strategy[data-root-dir="' + WS_A + '"]');
+  await flush();
+
+  expect(send.mock.calls).toEqual([
+    [
+      'worker-queue-set-placement-strategy',
+      {
+        root_dir: WS_A,
+        expected_revision: 5,
+        placement_strategy: 'conservative'
+      }
+    ]
+  ]);
+  expect(
+    card(mount, WS_A).querySelector('.worker-plan__strategy')
+  ).toHaveProperty('value', 'conservative');
+  expect(
+    card(mount, WS_B).querySelector('.worker-plan__strategy')
+  ).toHaveProperty('value', 'aggressive');
+});
 
 describe('monitor queue header controls (UI-hf8v §3.2)', () => {
   test('counts the repositories with candidate entries on [전체 배치안]', () => {

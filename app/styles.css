@@ -6078,6 +6078,14 @@ summary.repo-ops-log-viewer__attempt-head {
   color: var(--accent-warn);
 }
 
+.worker-plan__settings {
+  display: grid;
+  gap: var(--sp-3);
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .worker-recommend__actions,
 .worker-plan__actions {
   display: flex;

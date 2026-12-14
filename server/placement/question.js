@@ -46,12 +46,18 @@ export const PLACEMENT_QUESTION = 'placement_pair';
 export const PLACEMENT_PREFER_QUESTION = 'placement_prefer';
 
 /**
- * The four choices, with A the smaller id of the pair and B the larger one.
+ * The five choices, with A the smaller id of the pair and B the larger one.
  *
- * @type {readonly ['independent', 'a_first', 'b_first', 'conflict']}
+ * @type {readonly ['independent', 'a_first', 'b_first', 'conflict', 'merge_only']}
  */
 export const PLACEMENT_CHOICES = Object.freeze(
-  /** @type {const} */ (['independent', 'a_first', 'b_first', 'conflict'])
+  /** @type {const} */ ([
+    'independent',
+    'a_first',
+    'b_first',
+    'conflict',
+    'merge_only'
+  ])
 );
 
 /**
@@ -65,23 +71,24 @@ export const PLACEMENT_PREFER_CHOICES = Object.freeze(
 
 /**
  * The two questions as the request carries them (`questions` member shape of
- * the workflow judge: `type`, `instructions`, `criteria`). Same-file pairs are
- * asked too, but only their `placement_prefer` answer is read (UI-unf5 §3.2).
+ * the workflow judge: `type`, `instructions`, `criteria`). Both answers apply to same-file pairs too.
  */
 export const PLACEMENT_QUESTIONS = Object.freeze({
   [PLACEMENT_QUESTION]: Object.freeze({
     type: 'choice',
     instructions:
-      'Issues A and B (A has the smaller id) will be implemented by separate workers and merged separately. The state may begin with a line naming the paths their declared scopes overlap on; that line is material about where the two may touch. A folder on that line only says both work somewhere under it, which by itself does not mean they change the same file. How must their implementation and landing be ordered?',
+      'Issues A and B (A has the smaller id) will be implemented and merged by separate workers. Use the provided descriptions, specifications and any declared overlap paths. You cannot see the actual edits. A matching folder or file name or a reference to the other issue alone does not establish a dependency or semantic conflict. Which relationship is required by their work?',
     criteria: Object.freeze({
       independent:
-        "Implementing and merging both at the same time changes neither one's premises, and the two do not both change the same file, shared state, contract clause or deployment surface.",
+        'Each implementation can proceed without the other and their changes are compatible, even if both touch the same file.',
       a_first:
-        "B builds on A's result, B uses shared groundwork (infrastructure, a helper, a schema, a contract or configuration) that A newly lays down or changes, or B would have to be redone if A landed later.",
+        'B requires a result that A must deliver first, such as a new or changed helper, schema, configuration or contract.',
       b_first:
-        "A builds on B's result, A uses shared groundwork (infrastructure, a helper, a schema, a contract or configuration) that B newly lays down or changes, or A would have to be redone if B landed later.",
+        'A requires a result that B must deliver first, such as a new or changed helper, schema, configuration or contract.',
       conflict:
-        "Neither relies on the other's result, but both change the same file, shared state, contract clause or deployment surface, so doing them at the same time collides."
+        "Neither requires the other's output, but the two would make incompatible changes to the same behavior, state, contract or deployment surface.",
+      merge_only:
+        'The implementations are independent but combining the edits may need manual work, for example separate functions or list entries in the same file.'
     })
   }),
   [PLACEMENT_PREFER_QUESTION]: Object.freeze({

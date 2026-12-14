@@ -38,6 +38,21 @@ describe('pair cache', () => {
     expect(second.get('UI-1', 'UI-2', 'da', 'db')).toMatchObject(ANSWER);
   });
 
+  test('discards the old four-choice answer after a restart', async () => {
+    const file = path.join(dir, 'cache.json');
+    const first = createPairCache({ file });
+    first.set('A', 'B', 'da', 'db', ANSWER);
+    await first.flush();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    saved.entries[0].question_version = '3b6a955ad445';
+    fs.writeFileSync(file, JSON.stringify(saved));
+
+    const second = createPairCache({ file });
+    second.load();
+
+    expect(second.get('A', 'B', 'da', 'db')).toBeNull();
+  });
+
   test('misses when either material digest differs', () => {
     const cache = createPairCache({ file: path.join(dir, 'cache.json') });
     cache.load();

@@ -250,6 +250,102 @@ beforeEach(() => {
   window.localStorage.clear();
 });
 
+test('saves the strategy on an empty queue without placing or growing a lane', async () => {
+  const queue = queueOf({
+    placement_status: {},
+    placement_relations: {},
+    queue: [],
+    serial_lanes: [{ id: 's1', entries: [] }],
+    serial_lane_count: 1,
+    placement_strategy: 'aggressive'
+  });
+  const transport = vi.fn().mockResolvedValue({
+    applied: true,
+    queue: { ...queue, revision: 6, placement_strategy: 'conservative' }
+  });
+  const { mount, queueStore } = mountView(transport, queue, undefined, []);
+  click(mount.querySelector('.worker-plan__strategy-open'));
+  const select = /** @type {HTMLSelectElement} */ (
+    mount.querySelector('.worker-plan__strategy')
+  );
+  select.value = 'conservative';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+
+  click(mount.querySelector('.worker-plan__save-strategy'));
+  await flush();
+
+  expect(transport.mock.calls).toEqual([
+    [
+      'worker-queue-set-placement-strategy',
+      { placement_strategy: 'conservative', expected_revision: 5 }
+    ]
+  ]);
+  expect(queueStore.get()).toMatchObject({
+    placement_strategy: 'conservative',
+    revision: 6,
+    queue: [],
+    serial_lane_count: 1
+  });
+});
+
+test('recalculates in place while retaining the checked selection and discards a cancelled strategy', () => {
+  const transport = vi.fn();
+  const queue = queueOf({
+    placement_strategy: 'aggressive',
+    placement_relations: Object.fromEntries([
+      rel('RD-1', 'S2-1', 'merge_only', 0.9, ['src/a.js'])
+    ])
+  });
+  const { mount } = mountView(transport, queue);
+  click(mount.querySelector('.worker-plan__open'));
+  const box = /** @type {HTMLInputElement} */ (
+    mount.querySelector('.worker-plan__include[data-bead-id="RD-3"]')
+  );
+  box.checked = false;
+  box.dispatchEvent(new Event('change', { bubbles: true }));
+  const risk = mount.querySelector('.worker-plan__risk')?.textContent;
+
+  const select = /** @type {HTMLSelectElement} */ (
+    mount.querySelector('.worker-plan__strategy')
+  );
+  select.value = 'conservative';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+
+  expect(risk).toContain('src/a.js');
+  expect(risk).toContain('S2-1');
+  expect(laneOrder(mount, 's2')).toContain('RD-1');
+  expect(
+    mount.querySelector('.worker-plan__include[data-bead-id="RD-3"]:checked')
+  ).toBeNull();
+  expect(mount.querySelector('.worker-plan__risk')).toBeNull();
+  click(mount.querySelector('.worker-plan__close'));
+  click(mount.querySelector('.worker-plan__open'));
+  expect(mount.querySelector('.worker-plan__strategy')).toHaveProperty(
+    'value',
+    'aggressive'
+  );
+  expect(transport).not.toHaveBeenCalled();
+});
+
+test('stops instead of resending an unchanged seat after a concurrent strategy change', async () => {
+  const queue = queueOf({ placement_strategy: 'aggressive' });
+  const transport = vi.fn().mockResolvedValue({
+    conflict: true,
+    queue: { ...queue, revision: 6, placement_strategy: 'conservative' }
+  });
+  const { mount } = mountView(transport, queue);
+  click(mount.querySelector('.worker-plan__open'));
+
+  click(mount.querySelector('.worker-plan__apply'));
+  await flush();
+
+  expect(transport).toHaveBeenCalledOnce();
+  expect(mount.querySelector('.worker-plan__strategy')).toHaveProperty(
+    'value',
+    'conservative'
+  );
+});
+
 describe('[추천 배치] button', () => {
   test('draws no button when the snapshot carries no placement_status', () => {
     const { mount } = mountView(
@@ -1684,7 +1780,8 @@ describe('position and reason wording (UI-lsr4 §3.4)', () => {
       queueOf({
         placement_relations: {
           [key]: { ...wire, relation: 'conflict', overlap_guard: true }
-        }
+        },
+        placement_strategy: 'conservative'
       })
     );
 

@@ -15,6 +15,8 @@ import {
   PLACEMENT_QUESTION
 } from './question.js';
 import { createPlacementService, isPlaceableCandidate } from './service.js';
+import { createSpecSectionCache } from './spec-sections.js';
+import { projectStatus } from './wire.js';
 
 const WS = '/tmp/example-workspace/placement-service';
 const KEY = 'fixture-key-not-real';
@@ -52,7 +54,8 @@ function validAnswer() {
           independent: 0.9,
           a_first: 0.05,
           b_first: 0.03,
-          conflict: 0.02
+          conflict: 0.02,
+          merge_only: 0
         }
       },
       [PLACEMENT_PREFER_QUESTION]: {
@@ -571,14 +574,68 @@ describe('scope folder judgment (UI-lsr4)', () => {
       basis: 'file',
       overlap: ['docs/new.js']
     });
-    expect(out.placement_status['UI-1']).toEqual({ state: 'fixed_only' });
+    expect(out.placement_status['UI-1']).toMatchObject({
+      state: 'pending',
+      reason: 'judging'
+    });
   });
 });
 
 describe('same-file pair preference (UI-unf5 §3.2, §3.10)', () => {
   const SAME_FILE = { scopes: { 'UI-1': ['app/a.js'], 'UI-2': ['app/a.js'] } };
 
-  test('asks a same-file pair and ships its preference on the next projection', async () => {
+  test('waits for a cold same-file spec until its read actually fails', async () => {
+    const specSections = createSpecSectionCache({ contextFor: () => null });
+    const { service, fetch } = serviceWith({ specSections });
+    const facts = input(
+      ['UI-1'],
+      ['UI-2'],
+      rowMap({
+        'UI-1': { ...row('UI-1'), spec_id: 'one.md' },
+        'UI-2': row('UI-2')
+      }),
+      SAME_FILE
+    );
+
+    const cold = service.project(WS, facts, OBSERVE);
+    await specSections.fill(WS, 'one.md');
+    const failed = service.project(WS, facts, OBSERVE);
+
+    expect(cold.placement_status['UI-1']).toMatchObject({
+      state: 'pending',
+      only_files_pending: true
+    });
+    expect(cold.placement_progress).toEqual({ done: 0, total: 1 });
+    expect(
+      projectStatus(cold.placement_status['UI-1'], 'conservative').state
+    ).toBe('fixed_only');
+    expect(failed.placement_status['UI-1']).toEqual({ state: 'fixed_only' });
+    expect(failed.placement_relations['UI-1|UI-2'].file_fallback).toBe(
+      'material_missing'
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('distinguishes the first snapshot still loading from a missing same-file row', () => {
+    const { service } = serviceWith();
+    const facts = input(
+      ['UI-1'],
+      ['UI-2'],
+      rowMap({ 'UI-1': row('UI-1') }),
+      SAME_FILE
+    );
+
+    const cold = service.project(WS, { ...facts, rows: null }, OBSERVE);
+    const missing = service.project(WS, facts, OBSERVE);
+
+    expect(cold.placement_status['UI-1']).toMatchObject({
+      state: 'pending',
+      only_files_pending: true
+    });
+    expect(missing.placement_status['UI-1'].state).toBe('fixed_only');
+  });
+
+  test('reuses the same-file answer and preference when switching strategies', async () => {
     const { service, fetch } = serviceWith();
     const rows = rowMap({ 'UI-1': row('UI-1'), 'UI-2': row('UI-2') });
     service.project(WS, input(['UI-1'], ['UI-2'], rows, SAME_FILE), OBSERVE);
@@ -591,15 +648,34 @@ describe('same-file pair preference (UI-unf5 §3.2, §3.10)', () => {
       OBSERVE
     );
 
+    const conservative = service.project(
+      WS,
+      {
+        ...input(['UI-1'], ['UI-2'], rows, SAME_FILE),
+        placement_strategy: 'conservative'
+      },
+      OBSERVE
+    );
+    await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+    await service.idle();
+
     expect(fetch).toHaveBeenCalledOnce();
-    expect(wire.placement_relations['UI-1|UI-2']).toMatchObject({
+    expect(conservative.placement_relations['UI-1|UI-2']).toMatchObject({
       relation: 'conflict',
-      source: 'fixed',
-      basis: 'file',
+      jev_choice: 'independent'
+    });
+    expect(wire.placement_relations['UI-1|UI-2']).toMatchObject({
+      relation: 'independent',
+      source: 'jev',
+      shared_files: ['app/a.js'],
       prefer: 'b',
       prefer_confidence: 0.75
     });
-    expect(wire.placement_status['UI-1']).toEqual({ state: 'fixed_only' });
+    expect(wire.placement_status['UI-1']).toEqual({
+      state: 'ready',
+      done: 1,
+      total: 1
+    });
   });
 
   test('keeps a candidate whose same-file pair failed out of unavailable', async () => {

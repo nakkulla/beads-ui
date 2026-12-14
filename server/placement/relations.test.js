@@ -398,32 +398,59 @@ describe('candidate states', () => {
 });
 
 describe('declared-scope overlap (UI-lsr4)', () => {
-  test('fixes a same-file pair as a conflict whatever the order answer says', () => {
-    const judgmentFor = vi.fn(() => answered('independent', 0.99));
+  test.each(
+    /** @type {const} */ ([
+      ['a_first', 0.8, 'a_first', 'a_first'],
+      ['b_first', 0.8, 'b_first', 'b_first'],
+      ['conflict', 0.8, 'conflict', 'conflict'],
+      ['independent', 0.8, 'independent', 'conflict'],
+      ['merge_only', 0.8, 'merge_only', 'conflict'],
+      ['merge_only', 0.79, 'conflict', 'conflict'],
+      ['independent', 0.79, 'conflict', 'conflict']
+    ])
+  )(
+    'projects a shared file with %s at %s for each strategy',
+    (choice, confidence, aggressive, conservative) => {
+      const facts = input({
+        candidates: ['UI-1', 'UI-2'],
+        scopes: {
+          'UI-1': ['app/a.js', 'app/b.js', 'docs/'],
+          'UI-2': ['app/b.js', 'app/a.js']
+        },
+        judgmentFor: () => answered(choice, confidence)
+      });
+
+      const out = placementRelations(facts);
+      const safe = placementRelations({
+        ...facts,
+        placement_strategy: 'conservative'
+      });
+
+      expect(out.relations['UI-1|UI-2']).toMatchObject({
+        relation: aggressive,
+        source: 'jev',
+        shared_files: ['app/a.js', 'app/b.js'],
+        jev_choice: choice
+      });
+      expect(safe.relations['UI-1|UI-2'].relation).toBe(conservative);
+      expect(out.progress).toEqual({ done: 1, total: 1 });
+    }
+  );
+
+  test('keeps a shared file serial when material is absent', () => {
     const facts = input({
-      candidates: ['UI-1', 'UI-2'],
-      scopes: {
-        'UI-1': ['app/a.js', 'app/b.js', 'docs/'],
-        'UI-2': ['app/b.js', 'app/a.js']
-      },
-      judgmentFor
+      candidates: ['A', 'B'],
+      scopes: { A: ['a.js'], B: ['a.js'] },
+      digests: { A: null, B: 'db' }
     });
 
     const out = placementRelations(facts);
 
-    expect(out.relations['UI-1|UI-2']).toEqual({
-      a: 'UI-1',
-      b: 'UI-2',
-      relation: 'conflict',
-      source: 'fixed',
+    expect(out.relations['A|B']).toMatchObject({
       basis: 'file',
-      overlap: ['app/a.js', 'app/b.js'],
-      confidence: null,
-      jev_choice: null,
-      judged_at: null
+      file_fallback: 'material_missing'
     });
-    expect(out.progress).toEqual({ done: 0, total: 0 });
-    expect(out.status['UI-1']).toEqual({ state: 'fixed_only' });
+    expect(out.status.A.state).toBe('fixed_only');
   });
 
   test('keeps a blocks edge ahead of a shared file', () => {
@@ -458,8 +485,9 @@ describe('declared-scope overlap (UI-lsr4)', () => {
     expect(out.progress).toEqual({ done: 0, total: 1 });
   });
 
-  test('turns a low-confidence independent on an overlapping pair into a conflict', () => {
+  test('guards a low-confidence independent on folder overlap only in conservative mode', () => {
     const facts = input({
+      placement_strategy: 'conservative',
       candidates: ['UI-1', 'UI-2'],
       scopes: { 'UI-1': ['tests/'], 'UI-2': ['tests/a.test.js'] },
       judgmentFor: () => answered('independent', 0.85)
@@ -467,6 +495,10 @@ describe('declared-scope overlap (UI-lsr4)', () => {
 
     const out = placementRelations(facts);
 
+    expect(
+      placementRelations({ ...facts, placement_strategy: 'aggressive' })
+        .relations['UI-1|UI-2'].relation
+    ).toBe('independent');
     expect(out.relations['UI-1|UI-2']).toEqual({
       a: 'UI-1',
       b: 'UI-2',
@@ -480,11 +512,12 @@ describe('declared-scope overlap (UI-lsr4)', () => {
     });
   });
 
-  test('adopts a 0.95 independent on an overlapping pair', () => {
+  test('adopts a 0.9 independent on folder overlap in conservative mode', () => {
     const facts = input({
+      placement_strategy: 'conservative',
       candidates: ['UI-1', 'UI-2'],
       scopes: { 'UI-1': ['tests/'], 'UI-2': ['tests/a.test.js'] },
-      judgmentFor: () => answered('independent', 0.95)
+      judgmentFor: () => answered('independent', 0.9)
     });
 
     const out = placementRelations(facts);
@@ -493,8 +526,9 @@ describe('declared-scope overlap (UI-lsr4)', () => {
     expect(out.relations['UI-1|UI-2'].overlap_guard).toBeUndefined();
   });
 
-  test('guards an overlapping pair whose order answer falls below 0.8', () => {
+  test('guards an overlapping pair whose order answer falls below 0.8 in conservative mode', () => {
     const facts = input({
+      placement_strategy: 'conservative',
       candidates: ['UI-1', 'UI-2'],
       scopes: { 'UI-1': ['tests/'], 'UI-2': ['tests/a.test.js'] },
       judgmentFor: () => answered('a_first', 0.6)
@@ -629,7 +663,7 @@ describe('preference (UI-unf5 §3.2–§3.3)', () => {
     expect(out.relations['UI-1|UI-2']).not.toHaveProperty('prefer_confidence');
   });
 
-  test('asks a same-file pair and puts its preference on the fixed relation while keeping fixed_only', () => {
+  test('adopts preference separately on a same-file answer', () => {
     const judgmentFor = vi.fn(() =>
       answered('independent', 0.99, {
         prefer_choice: 'a_better_first',
@@ -648,13 +682,13 @@ describe('preference (UI-unf5 §3.2–§3.3)', () => {
     expect(out.relations['UI-1|UI-2']).toEqual({
       a: 'UI-1',
       b: 'UI-2',
-      relation: 'conflict',
-      source: 'fixed',
-      basis: 'file',
+      relation: 'independent',
+      source: 'jev',
       overlap: ['app/a.js'],
-      confidence: null,
-      jev_choice: null,
-      judged_at: null,
+      shared_files: ['app/a.js'],
+      confidence: 0.99,
+      jev_choice: 'independent',
+      judged_at: 1_700,
       prefer: 'a',
       prefer_confidence: 0.82
     });
@@ -667,11 +701,11 @@ describe('preference (UI-unf5 §3.2–§3.3)', () => {
       'd-UI-1',
       'd-UI-2'
     );
-    expect(out.status['UI-1']).toEqual({ state: 'fixed_only' });
-    expect(out.progress).toEqual({ done: 0, total: 0 });
+    expect(out.status['UI-1']).toEqual({ state: 'ready', done: 1, total: 1 });
+    expect(out.progress).toEqual({ done: 1, total: 1 });
   });
 
-  test('keeps a same-file pair out of the counts of a candidate that also needs jev', () => {
+  test('waits for the final same-file judgment only in aggressive mode', () => {
     const facts = input({
       candidates: ['UI-1'],
       members: ['UI-2', 'UI-3'],
@@ -682,8 +716,16 @@ describe('preference (UI-unf5 §3.2–§3.3)', () => {
 
     const out = placementRelations(facts);
 
-    expect(out.status['UI-1']).toEqual({ state: 'ready', done: 1, total: 1 });
-    expect(out.progress).toEqual({ done: 1, total: 1 });
+    expect(out.status['UI-1']).toMatchObject({
+      state: 'pending',
+      done: 1,
+      total: 2
+    });
+    expect(out.progress).toEqual({ done: 1, total: 2 });
+    expect(
+      placementRelations({ ...facts, placement_strategy: 'conservative' })
+        .status['UI-1'].state
+    ).toBe('ready');
   });
 
   test('keeps a candidate fixed_only when its same-file pair failed', () => {

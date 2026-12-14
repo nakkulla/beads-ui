@@ -15,7 +15,7 @@
  * `app/utils/placement/compute.js`의 순수 함수다.
  *
  * @import { MiniItem, PlaceMenuEntry } from './lanes.js'
- * @import { PlacementStatus } from '../../../server/placement/wire.js'
+ * @import { PlacementStatus,PlacementStrategy } from '../../../server/placement/wire.js'
  * @import { BundleStep, PlacementLane, PlacementPlan, PlacementWarning, PlannedPlacement, RelationLine } from '../../utils/placement/compute.js'
  * @import { PlacementBatchResult } from '../../utils/placement/apply.js'
  */
@@ -24,13 +24,18 @@ import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { live } from 'lit-html/directives/live.js';
 import {
   ADOPT_CONFIDENCE,
-  OVERLAP_INDEPENDENT_CONFIDENCE
+  OVERLAP_INDEPENDENT_CONFIDENCE,
+  isPlacementStrategy,
+  placementStrategy,
+  projectStatus,
+  projectStatuses
 } from '../../../server/placement/wire.js';
 import { resolveSpecEvidence } from '../../../server/spec-id.js';
 import { WORKFLOW_ROUTES } from '../../../server/worker/routes.js';
 import {
   placementSendNotice,
   sendPlacementBatch,
+  sendPlacementStrategy,
   sendReplan
 } from '../../utils/placement/apply.js';
 import {
@@ -469,6 +474,7 @@ export function laneGrowthText(plan) {
 /** @type {Record<string, string>} */
 const JEV_CHOICE_WORDS = {
   independent: '독립',
+  merge_only: '병합 때 조정',
   c_first: '선후',
   x_first: '선후',
   conflict: '부딪힘'
@@ -489,7 +495,15 @@ function sourceText(line) {
       return '고정(blocks)';
     }
     if (line.basis === 'file' && line.overlap && line.overlap.length > 0) {
-      return `고정(같은 파일: ${line.overlap.join(', ')})`;
+      const fallback =
+        line.file_fallback === 'material_missing'
+          ? '자료 없음'
+          : line.file_fallback === 'judging'
+            ? '판정 중'
+            : line.file_fallback
+              ? '판정 실패'
+              : '';
+      return `고정(같은 파일: ${line.overlap.join(', ')})${fallback ? ' · ' + fallback : ''}`;
     }
     return '고정';
   }
@@ -501,11 +515,17 @@ function sourceText(line) {
     typeof line.confidence === 'number' ? line.confidence.toFixed(2) : '—';
   if (line.overlap_guard === true) {
     const threshold =
-      line.jev_choice === 'independent'
+      line.jev_choice === 'independent' && !line.shared_files?.length
         ? OVERLAP_INDEPENDENT_CONFIDENCE
         : ADOPT_CONFIDENCE;
     const word = JEV_CHOICE_WORDS[line.jev_choice || ''] || '모름';
     return `jev ${word} ${confidence} < ${threshold}${overlap}`;
+  }
+  if (
+    line.relation === 'conflict' &&
+    (line.jev_choice === 'merge_only' || line.jev_choice === 'independent')
+  ) {
+    return `보수적 배치 · jev ${JEV_CHOICE_WORDS[line.jev_choice]} ${confidence}${overlap}`;
   }
   return `jev ${confidence}${overlap}`;
 }
@@ -525,6 +545,8 @@ function relationWords(other, kind) {
       return `${other} — 부딪힘`;
     case 'independent':
       return `${other} — 독립`;
+    case 'merge_only':
+      return `${other} — 병합할 때 조정이 필요할 수 있음`;
     default:
       return `${other} — 관계 모름`;
   }
@@ -770,22 +792,25 @@ export function placementOrderOf(candidates) {
  *
  * @param {PlacementOrder} order
  * @param {'automatic'} [policy]
+ * @param {PlacementStrategy} [strategy]
  * @returns {(queue: any, chosen: string[]) => PlacementPlan}
  */
-export function placementRecompute(order, policy) {
-  return (queue, chosen) =>
-    computePlacement({
+export function placementRecompute(order, policy, strategy) {
+  return (queue, chosen) => {
+    const selected = strategy || placementStrategy(queue?.placement_strategy);
+    const statuses = projectStatuses(queue?.placement_status, selected);
+    return computePlacement({
       queue,
+      placement_strategy: selected,
       policy,
       relations: queue?.placement_relations,
       display_order: order.display_order,
       priority: order.priority,
       chosen: queue?.placement_status
-        ? chosen.filter((id) =>
-            isRecommendableState(queue.placement_status[id]?.state)
-          )
+        ? chosen.filter((id) => isRecommendableState(statuses[id]?.state))
         : chosen
     });
+  };
 }
 
 /**
@@ -799,6 +824,134 @@ export function placementRecompute(order, policy) {
  * @property {string[]} ready - The recommendable candidates.
  * @property {Set<string>} checked
  */
+
+const STRATEGY_LABELS = { aggressive: '적극적', conservative: '보수적' };
+const RISK_REASONS = {
+  merge_only: '독립적으로 작업하고 병합할 때 조정할 수 있습니다',
+  independent: '같은 경로를 수정해도 서로 독립적인 작업으로 판단했습니다',
+  unknown: '같은 폴더에서 필수 순서나 충돌이 확인되지 않았습니다'
+};
+
+/**
+ * One draft per repository, valid until the saved value changes or the
+ * preview closes. A save uses the revision displayed alongside its button.
+ *
+ * @param {Object} options
+ * @param {PlacementPreviewOptions['transport']} options.transport
+ * @param {PlacementPreviewOptions['showToast']} options.showToast
+ * @param {() => void} options.requestRender
+ * @param {(root:string,queue:any)=>void} options.adopt
+ */
+export function createStrategyControls(options) {
+  /** @type {Map<string,PlacementStrategy>} */
+  const drafts = new Map();
+  let saving = false;
+  /**
+   * @param {string} root
+   * @param {PlacementPlan} plan
+   */
+  async function save(root, plan) {
+    if (saving || !options.transport) {
+      return;
+    }
+    saving = true;
+    options.requestRender();
+    const ok = await sendPlacementStrategy(
+      options.transport,
+      root,
+      plan,
+      (queue) => options.adopt(root, queue)
+    );
+    saving = false;
+    drafts.delete(root);
+    options.showToast(
+      ok
+        ? '배치 전략을 저장했습니다'
+        : '전략 저장을 확인하지 못했습니다. 최신 배치안을 확인하세요',
+      ok ? 'success' : 'warning'
+    );
+    options.requestRender();
+  }
+  return {
+    get saving() {
+      return saving;
+    },
+    /** @param {string} [root] */
+    reset(root) {
+      if (root === undefined) {
+        drafts.clear();
+      } else {
+        drafts.delete(root);
+      }
+    },
+    /** @param {string} root
+     * @param {any} queue
+     */
+    selected(root, queue) {
+      const saved = placementStrategy(queue?.placement_strategy);
+      if (drafts.get(root) === saved) {
+        drafts.delete(root);
+      }
+      return drafts.get(root) || saved;
+    },
+    /** @param {string} root
+     * @param {PlacementPlan} plan
+     * @param {boolean} applying
+     */
+    template(root, plan, applying) {
+      const locked = applying || saving;
+      const saved = plan.saved_strategy || 'aggressive';
+      const selected = plan.placement_strategy || saved;
+      return html`<div class="worker-plan__settings">
+        <div class="worker-plan__actions">
+          <label class="ui-field"
+            >배치 전략
+            <select
+              class="ui-select worker-plan__strategy"
+              data-root-dir=${root}
+              .value=${live(selected)}
+              ?disabled=${locked}
+              @change=${(/** @type {Event} */ event) => {
+                const value = /** @type {HTMLSelectElement} */ (event.target)
+                  .value;
+                if (!locked && isPlacementStrategy(value)) {
+                  drafts.set(root, value);
+                  options.requestRender();
+                }
+              }}
+            >
+              <option value="aggressive">적극적</option>
+              <option value="conservative">보수적</option>
+            </select>
+          </label>
+          <button
+            class="op-btn worker-plan__save-strategy"
+            type="button"
+            data-root-dir=${root}
+            ?disabled=${locked || selected === saved}
+            @click=${() => {
+              if (!locked && selected !== saved) {
+                void save(root, plan);
+              }
+            }}
+          >
+            전략만 저장
+          </button>
+        </div>
+        ${selected !== saved
+          ? html`<div>저장된 전략 · ${STRATEGY_LABELS[saved]}</div>`
+          : ''}
+        ${(plan.merge_risks || []).map(
+          ({ a, b, paths, reason }) =>
+            html`<div class="worker-plan__notice worker-plan__risk">
+              병렬 허용 · ${a} · ${b} — ${paths.join(', ') || '경로 미확인'} ·
+              ${RISK_REASONS[reason]}
+            </div>`
+        )}
+      </div>`;
+    }
+  };
+}
 
 export const PLACEMENT_LABELS = {
   append: '남은 후보 이어 배치',
@@ -859,15 +1012,27 @@ export function requestPlacementPreview(
  * (`placementOrderOf`); the rows keep the display order alone.
  * @param {ReadonlyMap<string, boolean>} checks - The reader's checkbox changes.
  * @param {'append'|'replan'} [mode]
+ * @param {PlacementStrategy} [strategy]
  * @returns {FullPlacementPlan}
  */
-export function fullPlacementPlan(queue, order, checks, mode = 'append') {
-  const raw_status = objectOf(queue).placement_status;
-  /** @type {Record<string, PlacementStatus>} */
-  const status = raw_status && typeof raw_status === 'object' ? raw_status : {};
+export function fullPlacementPlan(
+  queue,
+  order,
+  checks,
+  mode = 'append',
+  strategy = placementStrategy(queue?.placement_strategy)
+) {
+  const status = projectStatuses(queue?.placement_status, strategy);
+  const waiting_status = projectStatuses(
+    queue?.placement_waiting_status,
+    strategy
+  );
   const waiting = mode === 'replan' ? movablePositions(queue) : {};
   const ready = [
-    ...new Set([...recommendableIds(queue), ...Object.keys(waiting)])
+    ...new Set([
+      ...recommendableIds({ placement_status: status }),
+      ...Object.keys(waiting)
+    ])
   ];
   const checked = new Set(ready.filter((id) => checks.get(id) !== false));
   /** @param {string[]} ids */
@@ -879,6 +1044,7 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
     const plan = computePlacement({
       queue,
       mode,
+      placement_strategy: strategy,
       pins,
       chosen,
       relations: queue?.placement_relations,
@@ -890,8 +1056,7 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
     if (
       mode === 'replan' &&
       Object.keys(waiting).some(
-        (id) =>
-          !isRecommendableState(queue?.placement_waiting_status?.[id]?.state)
+        (id) => !isRecommendableState(waiting_status[id]?.state)
       )
     ) {
       plan.awaiting_judgments = true;
@@ -902,7 +1067,7 @@ export function fullPlacementPlan(queue, order, checks, mode = 'append') {
   return {
     status: {
       ...status,
-      ...(mode === 'replan' ? queue?.placement_waiting_status : {})
+      ...(mode === 'replan' ? waiting_status : {})
     },
     plan,
     base: checked.size === ready.length ? plan : planOn(ready),
@@ -1048,7 +1213,7 @@ function judgedAtTemplate(at) {
  * a place in a new serial lane says so and adds the lane-growth notice.
  *
  * @param {PlannedPlacement} placement
- * @param {{ busy: boolean, notice: string|null, lanes?: Pick<PlacementPlan, 'configured_lane_count'|'lane_count'> }} state
+ * @param {{ busy: boolean, notice: string|null, lanes?: Pick<PlacementPlan, 'configured_lane_count'|'lane_count'>,strategy?:import('lit-html').TemplateResult }} state
  * @returns {import('lit-html').TemplateResult}
  */
 export function recommendBoxTemplate(placement, state) {
@@ -1085,6 +1250,7 @@ export function recommendBoxTemplate(placement, state) {
       : ''}${state.notice
       ? html`<div class="worker-recommend__notice">${state.notice}</div>`
       : ''}
+    ${state.strategy || ''}
     <div class="worker-recommend__actions">
       <button
         type="button"
@@ -1471,6 +1637,10 @@ export function createPlacementPreview(options) {
   const { transport, getQueue, rootDir, candidates, requestRender, adopt } =
     options;
   const refresh = createPlacementRefresh(options);
+  const strategy = createStrategyControls({
+    ...options,
+    adopt: (root, queue) => adopt(queue, root)
+  });
   /** @type {string|null} */
   let open_id = null;
   let full_open = false;
@@ -1488,8 +1658,13 @@ export function createPlacementPreview(options) {
 
   /** @returns {Record<string, PlacementStatus>|null} */
   function statusMap() {
-    const status = getQueue()?.placement_status;
-    return status && typeof status === 'object' ? status : null;
+    const queue = getQueue();
+    const status = queue?.placement_status;
+    return status && typeof status === 'object'
+      ? status
+      : isPlacementStrategy(queue?.placement_strategy)
+        ? {}
+        : null;
   }
 
   /** @returns {PlacementOrder} */
@@ -1511,7 +1686,11 @@ export function createPlacementPreview(options) {
    * @returns {PlacementPlan}
    */
   function planOn(queue, chosen) {
-    return placementRecompute(orderNow(), 'automatic')(queue, chosen);
+    return placementRecompute(
+      orderNow(),
+      'automatic',
+      strategy.selected(rootDir(), queue)
+    )(queue, chosen);
   }
 
   /**
@@ -1522,7 +1701,13 @@ export function createPlacementPreview(options) {
    * @returns {FullPlacementPlan}
    */
   function fullPlanOn(queue) {
-    return fullPlacementPlan(queue, orderNow(), checks, mode);
+    return fullPlacementPlan(
+      queue,
+      orderNow(),
+      checks,
+      mode,
+      strategy.selected(rootDir(), queue)
+    );
   }
 
   /**
@@ -1572,9 +1757,14 @@ export function createPlacementPreview(options) {
   async function applyOne(id) {
     const queue = getQueue();
     // The order the shown place was computed with recomputes every reply.
-    const recompute = placementRecompute(orderNow(), 'automatic');
-    const placement = recompute(queue, [id]).by_id[id];
-    if (!transport || !placement || busy) {
+    const plan = displayed || planOn(queue, [id]);
+    const recompute = placementRecompute(
+      orderNow(),
+      'automatic',
+      plan.placement_strategy
+    );
+    const placement = plan.by_id[id];
+    if (!transport || !placement || busy || strategy.saving) {
       return;
     }
     busy = true;
@@ -1585,12 +1775,19 @@ export function createPlacementPreview(options) {
       transport,
       root_dir,
       shown: [placement],
+      preview_plan: plan,
+      policy: 'automatic',
       queue,
       recompute,
       adopt: (next) => adopt(next, root_dir),
       snapshot: getQueue
     });
     busy = false;
+    if (root_dir !== rootDir()) {
+      requestRender();
+      return;
+    }
+    strategy.reset(root_dir);
     const stopped = result.stopped;
     if (stopped === null) {
       open_id = null;
@@ -1614,7 +1811,12 @@ export function createPlacementPreview(options) {
     const order = orderNow();
     const plan = displayed || fullPlanOn(queue).plan;
     const shown = plan.order;
-    if (!transport || placementApplyCount(plan) === 0 || busy) {
+    if (
+      !transport ||
+      placementApplyCount(plan) === 0 ||
+      busy ||
+      strategy.saving
+    ) {
       return;
     }
     busy = true;
@@ -1631,12 +1833,22 @@ export function createPlacementPreview(options) {
             root_dir,
             shown,
             queue,
-            recompute: placementRecompute(order),
+            preview_plan: plan,
+            recompute: placementRecompute(
+              order,
+              undefined,
+              plan.placement_strategy
+            ),
             validate_preview: true,
             adopt: (next) => adopt(next, root_dir),
             snapshot: getQueue
           });
     busy = false;
+    if (root_dir !== rootDir()) {
+      requestRender();
+      return;
+    }
+    strategy.reset(root_dir);
     if (result.stopped === null) {
       full_open = false;
       checks.clear();
@@ -1655,7 +1867,16 @@ export function createPlacementPreview(options) {
   }
 
   return {
-    resetRefresh: refresh.reset,
+    resetRefresh() {
+      refresh.reset();
+      open_id = null;
+      full_open = false;
+      strategy.reset();
+      displayed = null;
+      checks.clear();
+      plan_notice = null;
+      box_notice = null;
+    },
     /**
      * `[추천 배치]` material of one candidate card, or null when the snapshot
      * carries no placement judgment (older server) or the candidate has no
@@ -1672,6 +1893,9 @@ export function createPlacementPreview(options) {
       const state = recommendButtonState(status);
       const plan = !full_open && open_id === item.id ? openPlan() : null;
       const placement = plan ? plan.by_id[item.id] : null;
+      if (plan) {
+        displayed = plan;
+      }
       return {
         enabled: state.enabled,
         title: state.title,
@@ -1679,16 +1903,24 @@ export function createPlacementPreview(options) {
         box:
           plan && placement
             ? recommendBoxTemplate(placement, {
-                busy,
+                busy: busy || strategy.saving,
+                strategy: strategy.template(rootDir(), plan, busy),
                 notice:
                   box_notice && box_notice.id === item.id
                     ? box_notice.text
                     : null,
                 lanes: plan
               })
-            : plan?.excluded?.length
+            : plan
               ? html`<div class="worker-recommend">
-                  ${plan.excluded.map(
+                  ${strategy.template(rootDir(), plan, busy)}
+                  ${candidatePlacementStatus(
+                    projectStatus(
+                      status,
+                      strategy.selected(rootDir(), getQueue())
+                    )
+                  )}
+                  ${(plan.excluded || []).map(
                     (item) => html`<div>${item.other} · ${item.reason}</div>`
                   )}<button
                     type="button"
@@ -1714,14 +1946,19 @@ export function createPlacementPreview(options) {
         lane,
         plan,
         titleOf,
-        full_open ? { busy } : null,
+        full_open ? { busy: busy || strategy.saving } : null,
         placementItemOf(candidates())
       );
     },
     activePlan,
     /** @param {string} id */
     candidateStatus(id) {
-      return full_open ? candidatePlacementStatus(statusMap()?.[id]) : '';
+      const status = statusMap()?.[id];
+      return full_open && status
+        ? candidatePlacementStatus(
+            projectStatus(status, strategy.selected(rootDir(), getQueue()))
+          )
+        : '';
     },
     /**
      * Waiting column header controls (§4.7): `[전체 배치안]`·`[↻ 다시 판정]` and
@@ -1736,6 +1973,7 @@ export function createPlacementPreview(options) {
         return '';
       }
       const any_ready = recommendableIds(queue).length > 0;
+      const can_replan = hasReplanRows(queue);
       const progress = objectOf(objectOf(queue).placement_progress);
       const judging =
         typeof progress.done === 'number' &&
@@ -1760,10 +1998,19 @@ export function createPlacementPreview(options) {
           type="button"
           class="op-btn worker-plan__replan"
           aria-pressed=${full_open && mode === 'replan'}
-          ?disabled=${!hasReplanRows(queue)}
+          ?disabled=${!can_replan}
         >
           ${PLACEMENT_LABELS.replan}
         </button>
+        ${!can_replan
+          ? html`<button
+              type="button"
+              class="op-btn worker-plan__strategy-open"
+              aria-pressed=${full_open}
+            >
+              배치 전략
+            </button>`
+          : ''}
         ${judging
           ? html`<span
               class="worker-plan__progress"
@@ -1815,12 +2062,15 @@ export function createPlacementPreview(options) {
       const { plan } = material;
       displayed = plan;
       return html`<section class="worker-plan">
+        ${strategy.template(rootDir(), plan, busy)}
         ${placementPlanLines(plan, plan_notice)}
         <div class="worker-plan__actions">
           <button
             type="button"
             class="op-btn op-btn--primary worker-plan__apply"
-            ?disabled=${placementApplyCount(plan) === 0 || busy}
+            ?disabled=${placementApplyCount(plan) === 0 ||
+            busy ||
+            strategy.saving}
             title=${mode === 'replan'
               ? '미리 본 대기열 순서를 한 번에 반영합니다'
               : '체크한 후보를 기존 대기열 뒤에 넣습니다'}
@@ -1854,6 +2104,8 @@ export function createPlacementPreview(options) {
       if (recommend) {
         const id = recommend.dataset.beadId || '';
         if (id && !recommend.disabled) {
+          strategy.reset();
+          displayed = null;
           open_id = open_id === id ? null : id;
           full_open = false;
           box_notice = null;
@@ -1872,22 +2124,35 @@ export function createPlacementPreview(options) {
         return true;
       }
       if (target.closest('.worker-recommend__close')) {
+        strategy.reset();
+        displayed = null;
         open_id = null;
         box_notice = null;
         requestRender();
         return true;
       }
       const open_plan = /** @type {HTMLButtonElement|null} */ (
-        target.closest('.worker-plan__open, .worker-plan__replan')
+        target.closest(
+          '.worker-plan__open, .worker-plan__replan, .worker-plan__strategy-open'
+        )
       );
       if (open_plan) {
         if (!open_plan.disabled) {
           const next = open_plan.classList.contains('worker-plan__replan')
             ? 'replan'
             : 'append';
-          full_open = !full_open || mode !== next;
+          const switching = full_open && mode !== next;
+          full_open = !full_open || switching;
+          if (!switching) {
+            strategy.reset();
+            checks.clear();
+          }
+          displayed = null;
           mode = next;
-          if (full_open) {
+          if (
+            full_open &&
+            !open_plan.classList.contains('worker-plan__strategy-open')
+          ) {
             const root = rootDir();
             requestPlacementPreview(
               transport,
@@ -1899,13 +2164,14 @@ export function createPlacementPreview(options) {
             );
           }
           open_id = null;
-          checks.clear();
           plan_notice = null;
           requestRender();
         }
         return true;
       }
       if (target.closest('.worker-plan__close')) {
+        strategy.reset();
+        displayed = null;
         full_open = false;
         plan_notice = null;
         requestRender();
@@ -1964,6 +2230,8 @@ export function createPlacementPreview(options) {
       if (open_id === null && !full_open) {
         return false;
       }
+      strategy.reset();
+      displayed = null;
       open_id = null;
       full_open = false;
       box_notice = null;

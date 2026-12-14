@@ -33,6 +33,8 @@ function rel(c, x, kind, extra = {}) {
       a,
       b,
       relation: toWire(kind),
+      overlap: extra.overlap,
+      shared_files: extra.shared_files,
       source,
       ...(extra.basis ? { basis: extra.basis } : {}),
       ...(extra.in_lane ? { in_lane: true } : {}),
@@ -89,6 +91,91 @@ function plan(input) {
     candidates: input.candidates || input.chosen || ['C-1']
   });
 }
+
+test('keeps a merge-only neighbor out of a semantic conflict bundle', () => {
+  const chosen = ['A', 'B', 'C'];
+  const pairs = [
+    rel('A', 'B', 'conflict'),
+    rel('B', 'C', 'conflict', {
+      jev_choice: 'merge_only',
+      overlap: ['x.js'],
+      shared_files: ['x.js']
+    })
+  ];
+
+  const aggressive = plan({ chosen, pairs });
+  const conservative = plan({
+    chosen,
+    pairs,
+    placement_strategy: 'conservative'
+  });
+
+  expect(aggressive.layout).toEqual({
+    parallel: ['C'],
+    s1: ['A', 'B'],
+    s2: []
+  });
+  expect(aggressive.merge_risks).toMatchObject([
+    { a: 'B', b: 'C', paths: ['x.js'] }
+  ]);
+  expect(conservative.layout.s1).toEqual(chosen);
+  expect(conservative.merge_risks).toEqual([]);
+});
+
+test('redistributes two unrelated serial bundles and one independent waiting row from a single folder', () => {
+  const ids = ['A', 'B', 'C', 'D', 'E'];
+  const queue = queueOf({
+    serial_lanes: [
+      { id: 's1', entries: entries(ids) },
+      { id: 's2', entries: [] }
+    ]
+  });
+  const pairs = [
+    rel('A', 'B', 'conflict'),
+    rel('C', 'D', 'conflict'),
+    rel('B', 'C', 'conflict', {
+      jev_choice: 'a_first',
+      confidence: 0.79,
+      overlap: ['src']
+    }),
+    rel('D', 'E', 'conflict', {
+      jev_choice: 'independent',
+      confidence: 0.85,
+      overlap: ['src']
+    })
+  ];
+
+  const result = plan({ queue, chosen: [], mode: 'replan', pairs });
+  const safe = plan({
+    queue,
+    chosen: [],
+    mode: 'replan',
+    pairs,
+    placement_strategy: 'conservative'
+  });
+
+  expect(result.layout).toEqual({
+    parallel: ['E'],
+    s1: ['A', 'B'],
+    s2: ['C', 'D']
+  });
+  expect(result.merge_risks).toHaveLength(2);
+  expect(safe.layout.s1).toEqual(ids);
+});
+
+test('applies a required same-file order even against a preference cycle', () => {
+  const pairs = [
+    rel('C', 'A', 'c_first', { overlap: ['f'], shared_files: ['f'] }),
+    preferring(rel('A', 'B', 'conflict'), 'A'),
+    preferring(rel('B', 'C', 'conflict'), 'B')
+  ];
+
+  const result = plan({ chosen: ['A', 'B', 'C'], pairs });
+
+  expect(result.layout.s1?.indexOf('C')).toBeLessThan(
+    result.layout.s1?.indexOf('A') ?? -1
+  );
+});
 
 /**
  * A wire relation with an adopted preference: `first` is the bead better
@@ -171,6 +258,31 @@ describe('computePlacement bundles', () => {
     });
 
     expect(result.order.map((item) => item.id)).toEqual(['C-2', 'C-1']);
+  });
+
+  test('honors direct blocks in an automatic same-file cycle and reports the cycle', () => {
+    const chosen = ['B', 'A', 'C'];
+    const file = { overlap: ['f.js'], shared_files: ['f.js'] };
+    const pairs = [
+      memberBlocks('A', 'B'),
+      rel('B', 'C', 'c_first', file),
+      rel('C', 'A', 'c_first', file)
+    ];
+    const input = {
+      chosen,
+      display_order: chosen,
+      priority: { B: 0, A: 1, C: 2 },
+      pairs
+    };
+
+    const automatic = plan({ ...input, policy: 'automatic' });
+    const preview = plan(input);
+
+    expect(automatic.layout.s1).toEqual(preview.layout.s1);
+    expect(automatic.layout.s1?.indexOf('A')).toBeLessThan(
+      automatic.layout.s1?.indexOf('B') ?? -1
+    );
+    expect(automatic.by_id.B.warnings).toContainEqual({ code: 'order_cycle' });
   });
 
   test('keeps display order and warns on the reversed pair in a recommendation cycle', () => {

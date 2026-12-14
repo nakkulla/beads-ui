@@ -18,6 +18,7 @@
  * proving the restarting deploy reached terminal success. Crashes, manual
  * restarts, and unknown provenance stay OFF.
  *
+ * @import { PlacementStrategy } from '../placement/wire.js'
  * @typedef {Object} QueueEntry
  * @property {string} bead_id - The bead placed in this lane.
  * @property {number} added_at - Epoch ms the bead entered this lane.
@@ -818,6 +819,7 @@
  * @property {SerialLane[]} serial_lanes - Fixed-slot exclusive waiting lanes
  * (`s1`..`s5`). Array order is display order; `entries` order is execution
  * order. Length always equals {@link Queue.serial_lane_count}.
+ * @property {PlacementStrategy} placement_strategy
  * @property {number} serial_lane_count - How many serial lanes are active
  * (1..5). Shrinking returns truncated waiting entries to the parallel lane.
  * @property {string|null} orchestration_model - Workspace default outer launch
@@ -1554,6 +1556,7 @@ import {
   providerLimitPolicyPatchError
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
+import { isPlacementStrategy, placementStrategy } from '../placement/wire.js';
 import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { writeAttemptPrompts } from './attempt-prompts.js';
 import {
@@ -3343,6 +3346,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'pr_wait_holds_slot',
   'serial_lanes',
   'serial_lane_count',
+  'placement_strategy',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
@@ -3439,6 +3443,7 @@ function emptyQueue() {
     queue: [],
     serial_lanes: emptySerialLanes(DEFAULT_SERIAL_LANE_COUNT),
     serial_lane_count: DEFAULT_SERIAL_LANE_COUNT,
+    placement_strategy: 'aggressive',
     pr_wait: [],
     done: [],
     attempts: {},
@@ -7478,6 +7483,7 @@ function normalizeQueue(raw) {
   // (worker-phase2 §9 — never rewrite a queue the user built).
   q.pr_wait = normalizeLane(raw.pr_wait);
   q.done = normalizeLane(raw.done);
+  q.placement_strategy = placementStrategy(raw.placement_strategy);
   // Serial lanes (UI-04vo §1). Single-membership invariant across the waiting
   // area: the parallel lane wins first, then lanes in slot order. Entries of a
   // lane beyond the stored count (crash or hand-edit residue) RETURN to the
@@ -8789,6 +8795,25 @@ function terminalEventFor(attempt) {
 }
 
 /**
+ * Only a validated UI preview opts into changing the strategy in a placement
+ * transaction. Other queue writes preserve the value from the cloned queue.
+ *
+ * @param {Queue} queue
+ * @param {PlacementStrategy|undefined} strategy
+ * @param {boolean} preview
+ */
+function applyPreviewStrategy(queue, strategy, preview) {
+  if (strategy === undefined) {
+    return true;
+  }
+  if (!preview || !isPlacementStrategy(strategy)) {
+    return false;
+  }
+  queue.placement_strategy = strategy;
+  return true;
+}
+
+/**
  * Project only queue-owned placement premises, preserving meaningful row order.
  *
  * @param {Queue} queue
@@ -8802,6 +8827,7 @@ export function placementFingerprint(queue) {
       serial_lane_id: entry.serial_lane_id,
       external: entry.external
     })),
+    placement_strategy: queue.placement_strategy,
     serial_lane_count: queue.serial_lane_count,
     serial_lanes: queue.serial_lanes.map((lane) => ({
       id: lane.id,
@@ -11355,6 +11381,20 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {{expected_revision:number,placement_strategy:PlacementStrategy}} input
+     */
+    setPlacementStrategy(workspace, input) {
+      return applyPlacement(workspace, input.expected_revision, (next) => {
+        if (!isPlacementStrategy(input.placement_strategy)) {
+          return false;
+        }
+        next.placement_strategy = input.placement_strategy;
+        return true;
+      });
+    },
+
+    /**
      * Place a bead into a waiting lane at an index, removing it from every
      * other lane (single-membership invariant). CAS-guarded. `lane` names the
      * parallel lane (`'parallel'`, or absent for stale clients) or an active
@@ -11362,7 +11402,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -11403,6 +11443,15 @@ export function createQueueStore(options = {}) {
         }
         const previous = waitingLaneEntries(next, lane);
         if (previous === null) {
+          return false;
+        }
+        if (
+          !applyPreviewStrategy(
+            next,
+            input.placement_strategy,
+            !!input.append_only
+          )
+        ) {
           return false;
         }
         const expected = input.append_only
@@ -11472,10 +11521,13 @@ export function createQueueStore(options = {}) {
      * Replace the waiting lanes in one exact-revision write.
      *
      * @param {string} workspace
-     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[]}} input
+     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[],placement_strategy?:PlacementStrategy}} input
      */
     replan(workspace, input) {
       return applyMutation(workspace, input.expected_revision, (next) => {
+        if (!applyPreviewStrategy(next, input.placement_strategy, true)) {
+          return false;
+        }
         const { layout, pins, added } = input;
         const ids = Object.values(layout).flat();
         const unique = new Set(ids);
@@ -11814,7 +11866,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, authoring?: AuthoringVerification }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -11853,6 +11905,15 @@ export function createQueueStore(options = {}) {
         }
         const member_ids = [...binds, ...steps.map((step) => step.bead_id)];
         const previous = next.serial_lanes[index].entries;
+        if (
+          !applyPreviewStrategy(
+            next,
+            input.placement_strategy,
+            !!input.append_only
+          )
+        ) {
+          return false;
+        }
         const expected = input.append_only
           ? [...previous.map((row) => row.bead_id), ...member_ids]
           : null;

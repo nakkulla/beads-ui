@@ -15,7 +15,12 @@
  * kind, id and entry right before (`sameBundle`).
  *
  * @import { PlacementPlan, PlannedPlacement } from './compute.js'
+ * @import {PlacementStrategy} from '../../../server/placement/wire.js'
  */
+import {
+  isPlacementStrategy,
+  placementStrategy
+} from '../../../server/placement/wire.js';
 import {
   isLonePlace,
   sameBundle,
@@ -181,6 +186,7 @@ export function placementSendNotice(result) {
  * @param {PlannedPlacement} input.placement - The place shown.
  * @param {number} input.revision
  * @param {number} input.lane_count
+ * @param {boolean} [input.strict_preview]
  * @param {(queue: any) => PlacementPlan} input.recompute
  * @param {(queue: any) => void} input.adopt
  * @returns {Promise<{ status: 'grown', placement: PlannedPlacement, revision: number }|PlacementSendResult>}
@@ -224,6 +230,7 @@ async function growSerialLanes(input) {
       return { status: 'grow_refused' };
     }
     if (
+      input.strict_preview ||
       !next_plan ||
       !next ||
       !sameBundle(placement, next) ||
@@ -260,7 +267,7 @@ async function growSerialLanes(input) {
  * @param {number} [input.lane_count] - The plan's `lane_count`.
  * @param {(queue: any) => PlacementPlan} input.recompute
  * @param {(queue: any) => void} input.adopt
- * @param {{chosen: string[], display_order: string[]}} [input.append_preview]
+ * @param {{chosen: string[], display_order: string[],placement_strategy?:PlacementStrategy,policy?:'automatic'}} [input.append_preview]
  * @returns {Promise<PlacementSendResult>}
  */
 export async function sendPlacement(input) {
@@ -278,6 +285,7 @@ export async function sendPlacement(input) {
       placement,
       revision,
       lane_count: input.lane_count,
+      strict_preview: !!input.append_preview?.placement_strategy,
       recompute,
       adopt
     });
@@ -323,7 +331,13 @@ export async function sendPlacement(input) {
       next_plan && !next_plan.blocked
         ? next_plan.by_id[placement.id] || null
         : null;
-    if (!next || !sameBundle(placement, next)) {
+    // A strategy-aware server has already accepted revisions with identical
+    // premises. Its preview conflict requires a new operator decision.
+    if (
+      input.append_preview?.placement_strategy ||
+      !next ||
+      !sameBundle(placement, next)
+    ) {
       return { status: 'moved', placement: next, queue: next_queue };
     }
     if (retries === MAX_CONFLICT_RETRIES) {
@@ -364,6 +378,8 @@ export async function sendPlacement(input) {
  * @param {() => any} input.snapshot - The latest snapshot, read when a reply
  * carries no queue.
  * @param {boolean} [input.validate_preview]
+ * @param {PlacementPlan} [input.preview_plan]
+ * @param {'automatic'} [input.policy]
  * @returns {Promise<PlacementBatchResult>}
  */
 export async function sendPlacementBatch(input) {
@@ -371,6 +387,13 @@ export async function sendPlacementBatch(input) {
   /** @type {string[]} */
   const placed = [];
   let queue = input.queue;
+  const shown_plan = input.preview_plan;
+  const strategy =
+    shown_plan &&
+    (isPlacementStrategy(queue?.placement_strategy) ||
+      shown_plan.placement_strategy !== shown_plan.saved_strategy)
+      ? shown_plan.placement_strategy
+      : undefined;
   let at = 0;
   while (at < shown.length) {
     const row = shown[at];
@@ -381,7 +404,14 @@ export async function sendPlacementBatch(input) {
     const remaining = shown.slice(at).map((item) => item.id);
     const now_plan = recompute(queue, remaining);
     const now = now_plan.by_id[row.id] || null;
-    if (now_plan.blocked || !now || !sameBundle(row, now)) {
+    if (
+      now_plan.blocked ||
+      !now ||
+      !sameBundle(row, now) ||
+      (strategy &&
+        placementStrategy(queue.placement_strategy) !==
+          (at === 0 ? shown_plan?.saved_strategy : strategy))
+    ) {
       return {
         placed,
         stopped: {
@@ -395,21 +425,32 @@ export async function sendPlacementBatch(input) {
       transport,
       root_dir,
       placement: now,
-      revision: typeof queue?.revision === 'number' ? queue.revision : 0,
+      revision:
+        at === 0 && shown_plan && strategy
+          ? shown_plan.revision
+          : typeof queue?.revision === 'number'
+            ? queue.revision
+            : 0,
       configured_lane_count: now_plan.configured_lane_count,
       lane_count: now_plan.lane_count,
       recompute: (next_queue) => recompute(next_queue, remaining),
-      ...(input.validate_preview
+      ...(input.validate_preview || strategy
         ? {
             append_preview: {
               chosen: remaining,
-              display_order: now_plan.display_order || []
+              display_order: now_plan.display_order || [],
+              ...(strategy
+                ? { placement_strategy: strategy, policy: input.policy }
+                : {})
             }
           }
         : {}),
       adopt
     });
     if (result.status !== 'applied') {
+      if (strategy && result.status === 'error') {
+        await readPlacement(transport, root_dir, adopt);
+      }
       return {
         placed,
         stopped: {
@@ -424,6 +465,60 @@ export async function sendPlacementBatch(input) {
     at = end;
   }
   return { placed, stopped: null };
+}
+
+/**
+ * Refresh after a lost response without issuing a second mutation.
+ *
+ * @param {PlacementTransport} transport
+ * @param {string} root_dir
+ * @param {(queue:any)=>void} adopt
+ */
+async function readPlacement(transport, root_dir, adopt) {
+  try {
+    const reply = await transport('worker-placement-preview', {
+      ...(root_dir ? { root_dir } : {}),
+      read_only: true
+    });
+    if (reply?.queue) {
+      adopt(reply.queue);
+      return reply.queue;
+    }
+  } catch {
+    // The next push or explicit preview can still resolve this unknown result.
+  }
+  return null;
+}
+
+/**
+ * @param {PlacementTransport} transport
+ * @param {string} root_dir
+ * @param {PlacementPlan} plan
+ * @param {(queue:any)=>void} adopt
+ * @returns {Promise<boolean>}
+ */
+export async function sendPlacementStrategy(transport, root_dir, plan, adopt) {
+  try {
+    const reply = await transport('worker-queue-set-placement-strategy', {
+      ...(root_dir ? { root_dir } : {}),
+      expected_revision: plan.revision,
+      placement_strategy: plan.placement_strategy
+    });
+    if (reply?.queue) {
+      adopt(reply.queue);
+    }
+    return (
+      reply?.applied === true &&
+      reply.queue?.placement_strategy === plan.placement_strategy
+    );
+  } catch {
+    const current = await readPlacement(transport, root_dir, adopt);
+    return (
+      !!current &&
+      current.placement_strategy === plan.placement_strategy &&
+      current.revision > plan.revision
+    );
+  }
 }
 
 /**
@@ -442,6 +537,9 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
       const reply = await transport('worker-queue-replan', {
         ...(root_dir ? { root_dir } : {}),
         expected_revision: plan.revision,
+        ...(plan.placement_strategy !== plan.saved_strategy
+          ? { placement_strategy: plan.placement_strategy }
+          : {}),
         chosen: plan.selected,
         unchecked: plan.unchecked || [],
         display_order: plan.display_order,
@@ -456,30 +554,25 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
       }
     } catch (error) {
       result = { status: 'error', message: errorMessage(error) };
-      try {
-        const { queue } = await transport('worker-placement-preview', {
-          ...(root_dir ? { root_dir } : {}),
-          read_only: true
-        });
-        if (queue) {
-          adopt(queue);
-          const current = waitingLayout(queue);
-          if (
-            Object.keys(current).length === Object.keys(plan.layout).length &&
-            Object.entries(plan.layout).every(
-              ([lane, ids]) =>
-                JSON.stringify(
-                  current[
-                    /** @type {import('./compute.js').PlacementLane} */ (lane)
-                  ]
-                ) === JSON.stringify(ids)
-            )
-          ) {
-            return { placed, stopped: null };
-          }
+      const queue = await readPlacement(transport, root_dir, adopt);
+      if (
+        queue &&
+        placementStrategy(queue.placement_strategy) === plan.placement_strategy
+      ) {
+        const current = waitingLayout(queue);
+        if (
+          Object.keys(current).length === Object.keys(plan.layout).length &&
+          Object.entries(plan.layout).every(
+            ([lane, ids]) =>
+              JSON.stringify(
+                current[
+                  /** @type {import('./compute.js').PlacementLane} */ (lane)
+                ]
+              ) === JSON.stringify(ids)
+          )
+        ) {
+          return { placed, stopped: null };
         }
-      } catch {
-        // A later explicit apply uses a fresh snapshot and revision.
       }
     }
   }
