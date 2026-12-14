@@ -200,6 +200,28 @@ describe('pinned dotfiles projection', () => {
     expect(provenance.source_blob_sha).toBe(blob_sha);
   });
 
+  test('projects the four delegation roles and the three ordered implementation tiers', () => {
+    const loaded = loadExecutionDefaults();
+
+    expect(loaded.session?.implementation.delegation).toMatchObject({
+      tiers: ['extract', 'standard', 'deep', 'expert'],
+      implementation_tiers: ['standard', 'deep', 'expert'],
+      auto_runtimes: ['claude', 'codex'],
+      auto_effort_ceiling: 'xhigh',
+      runtimes: {
+        claude: { explicit_only: { fable: 'opus' } },
+        codex: {
+          tiers: {
+            extract: 'luna',
+            standard: 'terra',
+            deep: 'sol',
+            expert: 'astra'
+          }
+        }
+      }
+    });
+  });
+
   test('projects astra as the default reviewer of every review step', () => {
     const loaded = loadExecutionDefaults({
       fs: {

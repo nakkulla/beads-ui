@@ -1,10 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
-  AUTO_POOL_DEFAULTS_UNKNOWN,
-  AUTO_POOL_EMPTY_HINT,
   AUTO_POOL_INTRO,
   AUTO_POOL_NOT_IN_CATALOG,
-  AUTO_POOL_SINGLE_HINT,
   AUTO_POOL_STALE_LINE,
   createAutoPoolSection
 } from './auto-pool-section.js';
@@ -13,20 +10,42 @@ const CHOICES = {
   claude: {
     models: ['opus', 'sonnet', 'haiku'],
     efforts: ['low', 'medium', 'high', 'xhigh'],
-    defaults: null,
+    defaults: {
+      tiers: { standard: 'sonnet', deep: 'opus', expert: 'opus' },
+      effort: { min: 'medium', max: 'xhigh' }
+    },
+    auto_runtime: true,
+    roles: {
+      extract: 'haiku',
+      standard: 'sonnet',
+      deep: 'opus',
+      expert: 'fable'
+    },
     catalog_models: null
   },
   codex: {
     models: ['astra', 'sol', 'terra', 'luna', 'sol-6.1', 'terra-6.1'],
     efforts: ['low', 'medium', 'high', 'xhigh'],
-    defaults: null,
+    defaults: {
+      tiers: { standard: 'terra', deep: 'sol', expert: 'astra' },
+      effort: { min: 'medium', max: 'xhigh' }
+    },
+    auto_runtime: true,
+    roles: { extract: 'luna', standard: 'terra', deep: 'sol', expert: 'astra' },
     catalog_models: ['astra', 'sol', 'terra', 'luna', 'sol-6.1', 'terra-6.1']
   },
   agy: {
-    models: ['neon', 'carbon'],
+    models: ['neon', 'carbon', 'hydrogen'],
+    auto_runtime: false,
+    roles: {
+      extract: 'hydrogen',
+      standard: 'hydrogen',
+      deep: 'neon',
+      expert: 'carbon'
+    },
     efforts: ['low', 'medium', 'high', 'xhigh'],
     defaults: {
-      models: ['carbon', 'neon'],
+      tiers: { standard: 'hydrogen', deep: 'neon', expert: 'carbon' },
       effort: { min: 'medium', max: 'high' }
     },
     catalog_models: null
@@ -34,6 +53,7 @@ const CHOICES = {
 };
 
 const SNAPSHOT = {
+  schema: 2,
   revision: 3,
   runtimes: {
     codex: {
@@ -105,12 +125,21 @@ function pick(host, runtime, field, value) {
  * @param {HTMLElement} host
  * @param {string} runtime
  */
-function toggleFollow(host, runtime) {
-  const input = /** @type {HTMLInputElement} */ (
-    host.querySelector(`input[data-auto-pool-follow="${runtime}"]`)
-  );
-  input.checked = !input.checked;
-  input.dispatchEvent(new Event('change', { bubbles: true }));
+function modeOf(host, runtime) {
+  return fieldValue(host, runtime, 'mode');
+}
+
+/**
+ * @param {HTMLElement} host
+ * @param {string} runtime
+ * @param {string} field
+ */
+function fieldValue(host, runtime, field) {
+  return /** @type {HTMLSelectElement} */ (
+    host.querySelector(
+      `select[data-runtime="${runtime}"][data-auto-pool-field="${field}"]`
+    )
+  ).value;
 }
 
 /**
@@ -120,19 +149,6 @@ function save(host) {
   /** @type {HTMLButtonElement} */ (
     host.querySelector('[data-auto-pool-save]')
   ).click();
-}
-
-/**
- * @param {HTMLElement} host
- * @param {string} runtime
- * @returns {string}
- */
-function hintOf(host, runtime) {
-  return (
-    host
-      .querySelector(`[data-auto-pool-hint="${runtime}"]`)
-      ?.textContent?.trim() ?? ''
-  );
 }
 
 /**
@@ -160,7 +176,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('auto pool section (UI-y7h1 §3.4)', () => {
+describe('auto pool section (UI-1800)', () => {
   test('heads the group with the auto-only sentence', () => {
     const { host } = mountSection(async () => ({}));
 
@@ -182,69 +198,82 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
     expect(host.querySelector('[data-group="auto-pool"]')).toBeNull();
   });
 
-  test('locks a runtime that follows the defaults', () => {
-    const { host } = mountSection(async () => ({}));
-
-    const claude = /** @type {HTMLElement} */ (
-      host.querySelector('[data-auto-pool-runtime="claude"]')
-    );
-
-    expect(
-      /** @type {HTMLInputElement} */ (
-        claude.querySelector('[data-auto-pool-follow]')
-      ).checked
-    ).toBe(true);
-    expect(claude.querySelectorAll('select')).toHaveLength(0);
-  });
-
-  test('names only the dotfiles default while the pin has no defaults key', () => {
-    const { host } = mountSection(async () => ({}));
-
-    expect(hintOf(host, 'claude')).toBe(AUTO_POOL_DEFAULTS_UNKNOWN);
-  });
-
-  test('shows the projection defaults read-only when the pin has them', () => {
-    const snapshot = structuredClone(SNAPSHOT);
-    snapshot.choices.claude.defaults = /** @type {any} */ ({
-      models: ['sonnet', 'opus'],
-      effort: { min: 'medium', max: 'high' }
+  test('shows the common roles and effective defaults before any edit', () => {
+    const { host } = mountSection(async () => ({}), {
+      snapshot: { ...SNAPSHOT, runtimes: {} }
     });
 
-    const { host } = mountSection(async () => ({}), { snapshot });
+    const rows = host.querySelectorAll(
+      '[data-auto-pool-runtime="codex"] [data-auto-pool-tier]'
+    );
 
-    expect(hintOf(host, 'claude')).toBe(
-      '기본값: sonnet → opus · effort medium~high'
+    expect(modeOf(host, 'codex')).toBe('follow');
+    expect(
+      Array.from(rows, (row) => row.getAttribute('data-auto-pool-tier'))
+    ).toEqual(['extract', 'standard', 'deep', 'expert']);
+    for (const [index, model] of ['luna', 'terra', 'sol', 'astra'].entries()) {
+      expect(rows[index].textContent).toContain(model);
+      expect(rows[index].querySelector('select')).toBeNull();
+    }
+    expect(
+      host.querySelector(
+        '[data-auto-pool-runtime="claude"] [data-auto-pool-tier="expert"]'
+      )?.textContent
+    ).toContain('opus');
+  });
+
+  test('shows two stored models as three ordered assignments without opening a draft', () => {
+    const { host } = mountSection(async () => ({}));
+
+    const models = ['standard', 'deep', 'expert'].map((tier) =>
+      fieldValue(host, 'codex', tier)
+    );
+
+    expect(models).toEqual(['terra-6.1', 'sol-6.1', 'sol-6.1']);
+    expect(host.querySelector('[data-auto-pool-save]:disabled')).toBeTruthy();
+    expect(host.querySelector('[data-auto-pool-field="extract"]')).toBeNull();
+  });
+
+  test('keeps the saved values read-only when the pin has no verified roles', () => {
+    const { host } = mountSection(async () => ({}), {
+      snapshot: { ...SNAPSHOT, choices: {} }
+    });
+
+    expect(host.textContent).toContain('sol-6.1');
+    expect(host.querySelectorAll('select:enabled,button:enabled')).toHaveLength(
+      0
     );
   });
 
   test('drops a runtime from the saved document when it follows the defaults', async () => {
     const { host, send } = mountSection(async () => ({}));
 
-    toggleFollow(host, 'codex');
+    pick(host, 'codex', 'mode', 'follow');
     save(host);
     await settle();
 
     expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      schema: 2,
       expected_revision: 3,
       runtimes: {}
     });
   });
 
-  test('saves the whole document with the slots lowest first', async () => {
+  test('writes only the edited runtime as tiers and keeps the other legacy entry', async () => {
     const { host, send } = mountSection(async () => ({}));
 
-    toggleFollow(host, 'claude');
-    pick(host, 'claude', 'low', 'sonnet');
-    pick(host, 'claude', 'high', 'opus');
+    pick(host, 'claude', 'mode', 'tiers');
+    pick(host, 'claude', 'standard', 'haiku');
     save(host);
     await settle();
 
     expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      schema: 2,
       expected_revision: 3,
       runtimes: {
         claude: {
-          models: ['sonnet', 'opus'],
-          effort: { min: 'low', max: 'xhigh' }
+          tiers: { standard: 'haiku', deep: 'opus', expert: 'opus' },
+          effort: { min: 'medium', max: 'xhigh' }
         },
         codex: {
           models: ['terra-6.1', 'sol-6.1'],
@@ -257,21 +286,20 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
   test('saves agy candidates by family with their effort range', async () => {
     const { host, send } = mountSection(async () => ({}));
 
-    toggleFollow(host, 'agy');
-    pick(host, 'agy', 'low', 'carbon');
-    pick(host, 'agy', 'high', 'neon');
-    pick(host, 'agy', 'min', 'medium');
-    pick(host, 'agy', 'max', 'high');
+    pick(host, 'agy', 'mode', 'tiers');
+    pick(host, 'agy', 'deep', 'carbon');
+    pick(host, 'agy', 'min', 'low');
     save(host);
     await settle();
 
     expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      schema: 2,
       expected_revision: 3,
       runtimes: {
         ...SNAPSHOT.runtimes,
         agy: {
-          models: ['carbon', 'neon'],
-          effort: { min: 'medium', max: 'high' }
+          tiers: { standard: 'hydrogen', deep: 'carbon', expert: 'carbon' },
+          effort: { min: 'low', max: 'high' }
         }
       }
     });
@@ -283,41 +311,59 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
       snapshot: { ...SNAPSHOT, runtimes: { ...SNAPSHOT.runtimes, agy } }
     });
 
-    toggleFollow(host, 'codex');
+    pick(host, 'codex', 'mode', 'follow');
     save(host);
     await settle();
 
     expect(send).toHaveBeenCalledWith('auto-pool-set', {
+      schema: 2,
       expected_revision: 3,
       runtimes: { agy }
     });
   });
 
-  test('says auto skips a runtime whose two slots are none', () => {
-    const { host } = mountSection(async () => ({}));
-
-    pick(host, 'codex', 'low', '');
-    pick(host, 'codex', 'high', '');
-
-    expect(hintOf(host, 'codex')).toBe(AUTO_POOL_EMPTY_HINT);
-  });
-
-  test('says one model is used without an experiment when only the low slot is none', () => {
-    const { host } = mountSection(async () => ({}));
-
-    pick(host, 'codex', 'low', '');
-
-    expect(hintOf(host, 'codex')).toBe(AUTO_POOL_SINGLE_HINT);
-  });
-
-  test('saves the high slot alone when the low slot is none', async () => {
+  test('keeps the automatic effort range active when excluding automatic model selection', async () => {
     const { host, send } = mountSection(async () => ({}));
-    pick(host, 'codex', 'low', '');
 
+    pick(host, 'codex', 'mode', 'excluded');
+    pick(host, 'codex', 'min', 'medium');
     save(host);
     await settle();
 
-    expect(send.mock.calls[0][1].runtimes.codex.models).toEqual(['sol-6.1']);
+    expect(send.mock.calls[0][1].runtimes.codex).toEqual({
+      models: [],
+      effort: { min: 'medium', max: 'xhigh' }
+    });
+  });
+
+  test('stores one model independently of the automatic effort limits', async () => {
+    const { host, send } = mountSection(async () => ({}));
+
+    pick(host, 'codex', 'mode', 'single');
+    pick(host, 'codex', 'model', 'astra');
+    pick(host, 'codex', 'max', 'high');
+    save(host);
+    await settle();
+
+    expect(send.mock.calls[0][1].runtimes.codex).toEqual({
+      models: ['astra'],
+      effort: { min: 'high', max: 'high' }
+    });
+  });
+
+  test('keeps a missing pinned version and legacy shape when an edit is undone', async () => {
+    const codex = { ...SNAPSHOT.runtimes.codex, models: ['luna-9.7', 'sol'] };
+    const { host, send } = mountSection(async () => ({}), {
+      snapshot: { ...SNAPSHOT, runtimes: { codex } }
+    });
+
+    pick(host, 'codex', 'standard', 'astra');
+    pick(host, 'codex', 'standard', 'luna-9.7');
+    pick(host, 'agy', 'mode', 'excluded');
+    save(host);
+    await settle();
+
+    expect(send.mock.calls[0][1].runtimes.codex).toEqual(codex);
   });
 
   test('offers effort choices up to xhigh only', () => {
@@ -360,8 +406,7 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
       disabled: ['terra', 'terra-6.1', 'luna']
     });
 
-    expect(optionValues(host, 'codex', 'low')).toEqual([
-      '',
+    expect(optionValues(host, 'codex', 'standard')).toEqual([
       'astra',
       'sol',
       'sol-6.1',
@@ -376,7 +421,7 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
     const { host } = mountSection(async () => ({}), { snapshot });
 
     const option = host.querySelector(
-      'select[data-runtime="codex"][data-auto-pool-field="low"] option[value="luna-9.7"]'
+      'select[data-runtime="codex"][data-auto-pool-field="model"] option[value="luna-9.7"]'
     );
     expect(option?.textContent?.trim()).toBe(
       `luna-9.7 · ${AUTO_POOL_NOT_IN_CATALOG}`
@@ -384,26 +429,26 @@ describe('auto pool section (UI-y7h1 §3.4)', () => {
   });
 });
 
-describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
+describe('auto pool section concurrency (UI-1800)', () => {
   test('redraws at once when a snapshot arrives without a draft', () => {
     const { host, store } = mountSection(async () => ({}));
 
     store.set({ ...structuredClone(SNAPSHOT), revision: 4, runtimes: {} });
 
-    expect(hintOf(host, 'codex')).toBe(AUTO_POOL_DEFAULTS_UNKNOWN);
+    expect(modeOf(host, 'codex')).toBe('follow');
     expect(host.querySelector('[data-auto-pool-stale]')).toBeNull();
   });
 
   test('keeps the draft and says it changed elsewhere when a snapshot arrives while editing', () => {
     const { host, store } = mountSection(async () => ({}));
-    pick(host, 'codex', 'low', 'astra');
+    pick(host, 'codex', 'standard', 'astra');
 
     store.set({ ...structuredClone(SNAPSHOT), revision: 4, runtimes: {} });
 
     expect(
       /** @type {HTMLSelectElement} */ (
         host.querySelector(
-          'select[data-runtime="codex"][data-auto-pool-field="low"]'
+          'select[data-runtime="codex"][data-auto-pool-field="standard"]'
         )
       ).value
     ).toBe('astra');
@@ -423,7 +468,7 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
             snapshot: {
               ...structuredClone(SNAPSHOT),
               revision: 8,
-              runtimes: {}
+              runtimes: { agy: CHOICES.agy.defaults }
             },
             runtime: null
           }
@@ -433,13 +478,13 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
         snapshot: { ...structuredClone(SNAPSHOT), revision: 9 }
       };
     });
-    pick(host, 'codex', 'low', 'astra');
+    pick(host, 'codex', 'standard', 'astra');
 
     save(host);
     await settle();
     const kept = /** @type {HTMLSelectElement} */ (
       host.querySelector(
-        'select[data-runtime="codex"][data-auto-pool-field="low"]'
+        'select[data-runtime="codex"][data-auto-pool-field="standard"]'
       )
     ).value;
     save(host);
@@ -447,7 +492,12 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
 
     expect(kept).toBe('astra');
     expect(calls.map((payload) => payload.expected_revision)).toEqual([3, 8]);
-    expect(calls[1].runtimes.codex.models).toEqual(['astra', 'sol-6.1']);
+    expect(calls[1].runtimes.codex.tiers).toEqual({
+      standard: 'astra',
+      deep: 'sol-6.1',
+      expert: 'sol-6.1'
+    });
+    expect(calls[1].runtimes.agy).toEqual(CHOICES.agy.defaults);
   });
 
   test('explains a conflict without the changed-elsewhere line', async () => {
@@ -460,7 +510,7 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
         }
       });
     });
-    pick(host, 'codex', 'low', 'astra');
+    pick(host, 'codex', 'standard', 'astra');
 
     save(host);
     await settle();
@@ -486,7 +536,7 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
 
     expect(
       host.querySelector('[data-auto-pool-error="codex"]')?.textContent
-    ).toContain('effort 범위가 올바르지 않습니다');
+    ).toContain('invalid_effort_range');
     expect(
       /** @type {HTMLSelectElement} */ (
         host.querySelector(
@@ -503,7 +553,7 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
         details: { snapshot: structuredClone(SNAPSHOT) }
       });
     });
-    pick(host, 'codex', 'low', 'astra');
+    pick(host, 'codex', 'standard', 'astra');
 
     save(host);
     await settle();
@@ -520,7 +570,7 @@ describe('auto pool section concurrency (UI-y7h1 §3.4)', () => {
     const { host } = mountSection(async () => ({
       snapshot: { ...structuredClone(SNAPSHOT), revision: 4 }
     }));
-    pick(host, 'codex', 'low', 'astra');
+    pick(host, 'codex', 'standard', 'astra');
 
     save(host);
     await settle();

@@ -202,8 +202,8 @@ export const CODEX_SEED_NAMES = Object.freeze({
   })
 });
 
-const CODEX_NAME_RE = /^([a-z]+)(?:-([0-9]+(?:\.[0-9]+)*))?$/;
-const CODEX_SLUG_RE = /^gpt-([0-9]+(?:\.[0-9]+)*)-([a-z]+)$/;
+const CODEX_NAME_RE = /^([a-z][a-z0-9]*)(?:-([0-9]+(?:\.[0-9]+)*))?$/;
+const CODEX_SLUG_RE = /^gpt-([0-9]+(?:\.[0-9]+)*)-([a-z][a-z0-9]*)$/;
 
 /**
  * The family a Codex alias or pinned name belongs to, or null when the name is

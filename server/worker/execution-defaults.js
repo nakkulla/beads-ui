@@ -58,6 +58,121 @@ function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+export const AUTO_POOL_RUNTIMES = /** @type {const} */ ([
+  'claude',
+  'codex',
+  'agy'
+]);
+export const IMPLEMENTATION_TIERS = /** @type {const} */ ([
+  'standard',
+  'deep',
+  'expert'
+]);
+
+/**
+ * @typedef {Object} AutoPoolRules
+ * @property {string[]} models
+ * @property {string[]} efforts
+ * @property {Record<string, string>} roles
+ * @property {boolean} auto_runtime
+ * @property {{tiers: Record<string, string>, effort: {min: string, max: string}}} defaults
+ */
+
+/**
+ * @param {unknown} value
+ * @returns {value is string[]}
+ */
+function isNameList(value) {
+  return (
+    Array.isArray(value) &&
+    value.every((name) => typeof name === 'string' && name.length > 0)
+  );
+}
+
+/**
+ * Read only the delegation fields shared with the dotfiles pool reader. A
+ * missing or incompatible table disables this editor independently of other
+ * execution defaults, including the direct-model selectors.
+ *
+ * @param {Record<string, any>|null|undefined} implementation
+ * @returns {Record<string, AutoPoolRules>|null}
+ */
+export function projectAutoPool(implementation) {
+  const policy = implementation?.delegation;
+  const roles = ['extract', ...IMPLEMENTATION_TIERS];
+  if (
+    !implementation ||
+    !isRecord(policy) ||
+    policy.version !== 1 ||
+    !isNameList(policy.tiers) ||
+    policy.tiers.length !== roles.length ||
+    !isNameList(policy.implementation_tiers) ||
+    policy.implementation_tiers.length !== IMPLEMENTATION_TIERS.length ||
+    !roles.every((name, index) => policy.tiers[index] === name) ||
+    !IMPLEMENTATION_TIERS.every(
+      (name, index) => policy.implementation_tiers[index] === name
+    ) ||
+    !isNameList(policy.auto_runtimes) ||
+    !isRecord(policy.runtimes)
+  ) {
+    return null;
+  }
+  /** @type {Record<string, AutoPoolRules>} */
+  const rules = {};
+  for (const runtime of AUTO_POOL_RUNTIMES) {
+    const row = policy.runtimes[runtime];
+    const catalog = implementation.model_catalog?.[runtime];
+    const families = Array.isArray(catalog) ? catalog : catalog?.families;
+    const order = implementation.effort_catalog?.[runtime];
+    if (
+      !isRecord(row) ||
+      !isRecord(row.tiers) ||
+      Object.keys(row.tiers).length !== roles.length ||
+      !isRecord(row.effort) ||
+      !isRecord(row.explicit_only) ||
+      !isNameList(families) ||
+      !isNameList(order) ||
+      !roles.every((tier) => families.includes(row.tiers[tier]))
+    ) {
+      return null;
+    }
+    const models = families.filter(
+      (name) => !Object.hasOwn(row.explicit_only, name)
+    );
+    const efforts = order.slice(
+      0,
+      order.indexOf(policy.auto_effort_ceiling) + 1
+    );
+    const { min, max } = row.effort;
+    if (
+      efforts.indexOf(min) < 0 ||
+      efforts.indexOf(max) < efforts.indexOf(min) ||
+      !Object.entries(row.explicit_only).every(
+        ([name, fallback]) =>
+          families.includes(name) && models.includes(fallback)
+      )
+    ) {
+      return null;
+    }
+    /** @type {Record<string, string>} */
+    const tiers = {};
+    for (const tier of policy.implementation_tiers) {
+      const name = row.tiers[tier];
+      tiers[tier] = Object.hasOwn(row.explicit_only, name)
+        ? row.explicit_only[name]
+        : name;
+    }
+    rules[runtime] = {
+      models,
+      efforts,
+      roles: Object.fromEntries(roles.map((tier) => [tier, row.tiers[tier]])),
+      auto_runtime: policy.auto_runtimes.includes(runtime),
+      defaults: { tiers, effort: { min, max } }
+    };
+  }
+  return rules;
+}
+
 /**
  * The Git blob object name of these exact bytes. Recomputing it is what proves
  * the provenance names THIS artifact and not another revision of it — the byte

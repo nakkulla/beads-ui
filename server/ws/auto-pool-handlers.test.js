@@ -80,7 +80,7 @@ function fakeSocket() {
  * @returns {any}
  */
 function request(id, type, payload) {
-  return { id, type, payload };
+  return { id, type, payload: { schema: 2, ...payload } };
 }
 
 /**
@@ -141,21 +141,30 @@ describe('auto pool channel', () => {
     );
 
     const [snapshot] = snapshots(sock);
-    expect(snapshot).toMatchObject({ id: 'ap', revision: 0, runtimes: {} });
-    expect(snapshot.choices.claude).toEqual({
+    expect(snapshot).toMatchObject({
+      schema: 2,
+      id: 'ap',
+      revision: 0,
+      runtimes: {}
+    });
+    expect(snapshot.choices.claude).toMatchObject({
       models: ['opus', 'sonnet', 'haiku'],
       efforts: ['low', 'medium', 'high', 'xhigh'],
-      defaults: null,
+      defaults: {
+        tiers: { standard: 'sonnet', deep: 'opus', expert: 'opus' },
+        effort: { min: 'medium', max: 'xhigh' }
+      },
+      roles: { extract: 'haiku', expert: 'fable' },
+      auto_runtime: true,
       catalog_models: null
     });
   });
 
   test('offers agy families and efforts from the projection', () => {
     const defaults = {
-      models: ['carbon', 'neon'],
+      tiers: { standard: 'hydrogen', deep: 'neon', expert: 'carbon' },
       effort: { min: 'medium', max: 'high' }
     };
-    resetWith({ ...IMPLEMENTATION, auto_pool_defaults: { agy: defaults } });
     const sock = fakeSocket();
 
     handleSubscribeAutoPool(
@@ -164,7 +173,8 @@ describe('auto pool channel', () => {
     );
 
     const [snapshot] = snapshots(sock);
-    expect(snapshot.choices.agy).toEqual({
+    expect(snapshot.choices.agy).toMatchObject({
+      auto_runtime: false,
       models: ['neon', 'carbon', 'argon', 'hydrogen'],
       efforts: ['low', 'medium', 'high', 'xhigh'],
       defaults,
@@ -181,34 +191,116 @@ describe('auto pool channel', () => {
     );
 
     const [snapshot] = snapshots(sock);
-    expect(snapshot.choices.codex).toEqual({
+    expect(snapshot.choices.codex).toMatchObject({
       models: ['astra', 'sol', 'terra', 'luna', 'sol-6.1', 'terra-6.1'],
       efforts: ['low', 'medium', 'high', 'xhigh'],
-      defaults: null,
+      defaults: {
+        tiers: { standard: 'terra', deep: 'sol', expert: 'astra' },
+        effort: { min: 'medium', max: 'xhigh' }
+      },
+      roles: { extract: 'luna' },
       catalog_models: ['sol', 'luna', 'sol-6.1', 'terra-6.1']
     });
   });
 
-  test('carries the projection defaults when the pin has them', () => {
-    resetWith({
-      ...IMPLEMENTATION,
-      auto_pool_defaults: {
-        codex: { models: ['sol'], effort: { min: 'high', max: 'xhigh' } }
-      }
-    });
-    const sock = fakeSocket();
+  test('uses the same explicit-only and effort rules for choices and saves', () => {
+    const implementation = structuredClone(
+      /** @type {Record<string, any>} */ (IMPLEMENTATION)
+    );
+    implementation.delegation.runtimes.codex.explicit_only = { sol: 'terra' };
+    implementation.delegation.auto_effort_ceiling = 'high';
+    for (const row of Object.values(implementation.delegation.runtimes)) {
+      row.effort.max = 'high';
+    }
+    resetWith(implementation);
+    const sock = /** @type {any} */ (fakeSocket());
 
-    handleSubscribeAutoPool(
-      /** @type {any} */ (sock),
-      request('s1', 'subscribe-auto-pool')
+    handleSubscribeAutoPool(sock, request('s1', 'subscribe-auto-pool'));
+    handleAutoPoolSet(
+      sock,
+      request('w1', 'auto-pool-set', {
+        expected_revision: 0,
+        runtimes: {
+          codex: {
+            tiers: { standard: 'terra', deep: 'sol-6.1', expert: 'astra' },
+            effort: { min: 'low', max: 'high' }
+          }
+        }
+      })
     );
 
     const [snapshot] = snapshots(sock);
-    expect(snapshot.choices.codex.defaults).toEqual({
-      models: ['sol'],
-      effort: { min: 'high', max: 'xhigh' }
+    expect(snapshot.choices.codex).toMatchObject({
+      models: ['astra', 'terra', 'luna', 'terra-6.1'],
+      efforts: ['low', 'medium', 'high'],
+      defaults: { tiers: { deep: 'terra' } }
     });
-    expect(snapshot.choices.claude.defaults).toBeNull();
+    expect(replyTo(sock, 'w1').error.code).toBe('unknown_model');
+  });
+
+  test('keeps saved settings visible without offering choices when the tier pin is missing', () => {
+    const stored = {
+      revision: 3,
+      runtimes: {
+        codex: {
+          models: ['sol'],
+          effort: { min: 'low', max: 'high' }
+        }
+      }
+    };
+    fs.writeFileSync(
+      path.join(tmp_dir, 'auto-pool.json'),
+      JSON.stringify(stored)
+    );
+    resetWith({ ...IMPLEMENTATION, delegation: null });
+    const sock = /** @type {any} */ (fakeSocket());
+
+    handleSubscribeAutoPool(sock, request('s1', 'subscribe-auto-pool'));
+
+    expect(snapshots(sock)[0]).toMatchObject({ ...stored, choices: {} });
+    expect(Object.keys(snapshots(sock)[0].choices)).toHaveLength(0);
+  });
+
+  test('keeps old subscribers out of tier snapshots including later updates', () => {
+    const sock = /** @type {any} */ (fakeSocket());
+
+    handleSubscribeAutoPool(
+      sock,
+      request('s1', 'subscribe-auto-pool', { schema: undefined })
+    );
+    notifyAutoPoolCatalogChanged();
+
+    expect(replyTo(sock, 's1').error.code).toBe('auto_pool_reload_required');
+    expect(snapshots(sock)).toHaveLength(0);
+  });
+
+  test('rejects an old tab replacing a tier document even at the current revision', () => {
+    const stored = {
+      revision: 3,
+      runtimes: {
+        codex: {
+          tiers: { standard: 'terra', deep: 'sol', expert: 'astra' },
+          effort: { min: 'low', max: 'high' }
+        }
+      }
+    };
+    const file = path.join(tmp_dir, 'auto-pool.json');
+    fs.writeFileSync(file, JSON.stringify(stored));
+    const sock = /** @type {any} */ (fakeSocket());
+
+    handleAutoPoolSet(
+      sock,
+      request('w1', 'auto-pool-set', {
+        schema: undefined,
+        expected_revision: 3,
+        runtimes: {}
+      })
+    );
+
+    const { error } = replyTo(sock, 'w1');
+    expect(error.code).toBe('auto_pool_reload_required');
+    expect(error.details?.snapshot).toBeUndefined();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(stored);
   });
 
   test('pushes the new snapshot to every subscriber after a set', () => {
@@ -339,7 +431,11 @@ describe('auto pool channel', () => {
     await handleMessage(
       /** @type {any} */ (sock),
       Buffer.from(
-        JSON.stringify({ id: 's1', type: 'subscribe-auto-pool', payload: {} })
+        JSON.stringify({
+          id: 's1',
+          type: 'subscribe-auto-pool',
+          payload: { schema: 2 }
+        })
       )
     );
 

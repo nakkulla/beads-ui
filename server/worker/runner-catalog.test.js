@@ -234,6 +234,14 @@ describe('worker/runner-catalog codex name grammar', () => {
     expect(judged).toBe(expected);
   });
 
+  test('recognises an alphanumeric family only when registered', () => {
+    const name = codexPinnedNameForId('gpt-6.1-nova2');
+
+    expect(name).toBe('nova2-6.1');
+    expect(isCodexPinnedName(name, ['nova2'])).toBe(true);
+    expect(isCodexPinnedName(name)).toBe(false);
+  });
+
   test('spells the pinned name of a codex slug', () => {
     const name = codexPinnedNameForId('gpt-6.1-sol');
 

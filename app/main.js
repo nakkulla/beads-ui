@@ -3,6 +3,7 @@
  */
 import { html, render } from 'lit-html';
 import {
+  AUTO_POOL_SCHEMA,
   createAutoPoolStore,
   isAutoPoolSnapshot
 } from './data/auto-pool-store.js';
@@ -447,11 +448,12 @@ export function bootstrap(root_element) {
       }
     });
 
-    // auto 후보 채널(UI-y7h1 §3.4)의 push. 서버 전역이라 워크스페이스 전환에도
+    // auto 후보 채널(UI-1800)의 push. 서버 전역이라 워크스페이스 전환에도
     // 비우지 않고, 스냅샷을 통째로 교체한다.
     client.on('auto-pool-snapshot', (payload) => {
       if (isAutoPoolSnapshot(payload)) {
         auto_pool_store.set({
+          schema: payload.schema,
           revision: payload.revision,
           runtimes: payload.runtimes,
           choices: payload.choices
@@ -1164,6 +1166,7 @@ export function bootstrap(root_element) {
       }
       auto_pool_subscribed = true;
       void tracked_send('subscribe-auto-pool', {
+        schema: AUTO_POOL_SCHEMA,
         id: AUTO_POOL_CLIENT_ID
       }).catch((err) => {
         log('subscribe-auto-pool failed: %o', err);

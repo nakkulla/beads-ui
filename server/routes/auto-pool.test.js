@@ -93,7 +93,7 @@ describe('GET /api/auto-pool', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       ok: true,
-      schema: 1,
+      schema: 2,
       revision: 0,
       runtimes: {}
     });
@@ -109,7 +109,7 @@ describe('GET /api/auto-pool', () => {
 
     expect(res.body).toEqual({
       ok: true,
-      schema: 1,
+      schema: 2,
       revision: 1,
       runtimes: { codex: CODEX_POOL }
     });
@@ -127,6 +127,13 @@ describe('GET /api/auto-pool', () => {
   });
 
   test('reads a WebSocket save and keeps it across a restart', async () => {
+    const runtimes = {
+      codex: {
+        tiers: { standard: 'terra', deep: 'sol', expert: 'astra' },
+        effort: CODEX_POOL.effort
+      },
+      claude: { models: ['sonnet', 'opus'], effort: CODEX_POOL.effort }
+    };
     __setAutoPoolStoreForTest(makeStore());
     __resetAutoPoolForTest({
       implementation: () => IMPLEMENTATION,
@@ -143,7 +150,7 @@ describe('GET /api/auto-pool', () => {
       /** @type {any} */ ({
         id: 'w1',
         type: 'auto-pool-set',
-        payload: { expected_revision: 0, runtimes: { codex: CODEX_POOL } }
+        payload: { schema: 2, expected_revision: 0, runtimes }
       })
     );
 
@@ -153,9 +160,9 @@ describe('GET /api/auto-pool', () => {
 
     const expected = {
       ok: true,
-      schema: 1,
+      schema: 2,
       revision: 1,
-      runtimes: { codex: CODEX_POOL }
+      runtimes
     };
     expect(live.body).toEqual(expected);
     expect(restarted.body).toEqual(expected);

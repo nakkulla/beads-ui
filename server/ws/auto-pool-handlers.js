@@ -1,5 +1,5 @@
 /**
- * Server-global auto-pool WebSocket channel (UI-y7h1 §3.4).
+ * Server-global auto-pool WebSocket channel (UI-1800).
  *
  * `subscribe-auto-pool` answers with the current snapshot at once; a
  * successful `auto-pool-set` replies `ok` and then pushes the new snapshot to
@@ -7,27 +7,22 @@
  * snapshot (plus the offending runtime, when one) in `error.details`, so the
  * settings section can adopt it and let the person save again.
  *
- * Besides the stored document the snapshot carries each runtime's choices —
- * the model options, the effort list up to `xhigh`, and the projection's
- * shipped defaults when the pin has them — so the section draws from this
- * channel alone.
- *
  * @import { WebSocket } from 'ws'
  * @import { RequestEnvelope } from '../../app/protocol.js'
  * @import { ResolvedCatalog } from '../worker/runner-catalog.js'
+ * @import { AutoPoolRules } from '../worker/execution-defaults.js'
  * @import { AutoPoolRuntime, AutoPoolSetResult, AutoPoolState } from '../auto-pool-store.js'
  */
 import { makeError, makeOk } from '../../app/protocol.js';
 import {
-  AUTO_POOL_SELECTABLE_RUNTIMES,
-  autoPoolAgyFamilies,
-  autoPoolClaudeModels,
-  autoPoolCodexFamilies,
-  autoPoolDefaults,
-  autoPoolEfforts,
-  autoPoolStore
+  AUTO_POOL_SCHEMA,
+  autoPoolStore,
+  validateAutoPoolRuntimes
 } from '../auto-pool-store.js';
-import { loadExecutionDefaults } from '../worker/execution-defaults.js';
+import {
+  loadExecutionDefaults,
+  projectAutoPool
+} from '../worker/execution-defaults.js';
 import { isCodexPinnedName } from '../worker/runner-catalog.js';
 import { runtimeCatalog } from '../worker/runner/index.js';
 import { log } from './context.js';
@@ -35,15 +30,7 @@ import { log } from './context.js';
 const DEFAULT_CLIENT_ID = 'auto-pool';
 
 /**
- * @typedef {Object} AutoPoolChoice
- * @property {string[]} models - Model options before the client drops hidden
- * models.
- * @property {string[]} efforts - Effort options, lowest first, up to `xhigh`.
- * @property {AutoPoolRuntime|null} defaults - The projection's shipped
- * defaults, or null while the pin has no `auto_pool_defaults`.
- * @property {string[]|null} catalog_models - Codex: every name of the
- * server's Codex catalog (marks a stored name the account list lacks); null
- * for Claude and agy.
+ * @typedef {AutoPoolRules & {catalog_models: string[]|null, invalid_setting?: string}} AutoPoolChoice
  */
 
 /**
@@ -85,23 +72,21 @@ function clientIdOf(req) {
  * @returns {Record<string, AutoPoolChoice>}
  */
 export function autoPoolChoices(implementation, catalog) {
-  const families = autoPoolCodexFamilies(implementation);
+  const rules = projectAutoPool(implementation);
+  if (!rules) {
+    return {};
+  }
   const codex_names = Object.keys(catalog?.runners?.codex?.models ?? {});
-  const pinned = codex_names.filter(
-    (name) => families.length > 0 && isCodexPinnedName(name, families)
+  const families = rules.codex.models;
+  const pinned = codex_names.filter((name) =>
+    isCodexPinnedName(name, families)
   );
-  const models = {
-    claude: autoPoolClaudeModels(implementation),
-    codex: [...new Set([...families, ...pinned])],
-    agy: autoPoolAgyFamilies(implementation)
-  };
   /** @type {Record<string, AutoPoolChoice>} */
   const choices = {};
-  for (const runtime of AUTO_POOL_SELECTABLE_RUNTIMES) {
+  for (const [runtime, rule] of Object.entries(rules)) {
     choices[runtime] = {
-      models: models[runtime],
-      efforts: autoPoolEfforts(implementation, runtime),
-      defaults: autoPoolDefaults(implementation, runtime),
+      ...rule,
+      models: runtime === 'codex' ? [...families, ...pinned] : rule.models,
       catalog_models: runtime === 'codex' ? codex_names : null
     };
   }
@@ -112,7 +97,7 @@ export function autoPoolChoices(implementation, catalog) {
  * The wire payload: the stored document plus each runtime's choices.
  *
  * @param {AutoPoolState} state
- * @returns {{ revision: number, runtimes: Record<string, AutoPoolRuntime>, choices: Record<string, AutoPoolChoice> }}
+ * @returns {{ schema: number, revision: number, runtimes: Record<string, AutoPoolRuntime>, choices: Record<string, AutoPoolChoice> }}
  */
 function wireSnapshot(state) {
   /** @type {ResolvedCatalog|null} */
@@ -122,10 +107,24 @@ function wireSnapshot(state) {
   } catch (err) {
     log('auto-pool catalog read failed: %o', err);
   }
+  const implementation = deps.implementation();
+  const choices = autoPoolChoices(implementation, catalog);
+  for (const [runtime, entry] of Object.entries(state.runtimes)) {
+    if (Object.hasOwn(choices, runtime)) {
+      const checked = validateAutoPoolRuntimes(
+        { [runtime]: entry },
+        implementation
+      );
+      if (!checked.ok) {
+        choices[runtime].invalid_setting = checked.code;
+      }
+    }
+  }
   return {
+    schema: AUTO_POOL_SCHEMA,
     revision: state.revision,
     runtimes: state.runtimes,
-    choices: autoPoolChoices(deps.implementation(), catalog)
+    choices
   };
 }
 
@@ -194,7 +193,30 @@ export function __resetAutoPoolForTest(overrides = {}) {
 }
 
 /**
- * Handle `subscribe-auto-pool`. Payload: `{ id?: client_id }`.
+ * Older tabs assume every entry has a models array, including on errors.
+ * Do not send them tier snapshots or accept their whole-document writes.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+function acceptsSchema(ws, req) {
+  if (/** @type {any} */ (req.payload)?.schema === AUTO_POOL_SCHEMA) {
+    return true;
+  }
+  ws.send(
+    JSON.stringify(
+      makeError(
+        req,
+        'auto_pool_reload_required',
+        '자동 구현 설정이 바뀌었습니다. 페이지를 새로고침한 뒤 다시 시도하세요.'
+      )
+    )
+  );
+  return false;
+}
+
+/**
+ * Handle `subscribe-auto-pool`. Payload: `{ schema, id?: client_id }`.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -205,6 +227,9 @@ export function handleSubscribeAutoPool(ws, req) {
     if (subscriber.ws === ws && subscriber.client_id === client_id) {
       SUBSCRIBERS.delete(subscriber);
     }
+  }
+  if (!acceptsSchema(ws, req)) {
+    return;
   }
   SUBSCRIBERS.add({ ws, client_id });
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
@@ -232,13 +257,16 @@ export function handleUnsubscribeAutoPool(ws, req) {
 }
 
 /**
- * Handle `auto-pool-set`. Payload: `{ expected_revision, runtimes }`
+ * Handle `auto-pool-set`. Payload: `{ schema, expected_revision, runtimes }`
  * replacing the whole document.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
 export function handleAutoPoolSet(ws, req) {
+  if (!acceptsSchema(ws, req)) {
+    return;
+  }
   const payload = /** @type {any} */ (req.payload ?? {});
   /** @type {AutoPoolSetResult} */
   let result;
