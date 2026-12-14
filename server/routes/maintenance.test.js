@@ -39,7 +39,7 @@ function setup(use_registry = false) {
       method: body ? 'POST' : 'GET',
       body,
       query: { refresh: url.includes('?') ? '1' : '' },
-      is: () => headers['Content-Type'] !== 'text/plain',
+      is: () => Boolean(body) && headers['Content-Type'] !== 'text/plain',
       get: (/** @type {keyof typeof http_headers} */ key) => http_headers[key]
     };
     return new Promise(
@@ -119,23 +119,24 @@ test.each(['calibration', 'budget-cleanup'])(
 test('rejects unknown session kinds', async () => {
   expect((await setup().request('/open', { kind: 'other' })).code).toBe(400);
 });
-test.each(['/open', '/decide', '/tidy-learnings', '/cleanup-settings'])(
-  'guards writes on %s',
-  async (url) => {
-    const { request, run } = setup();
+test.each([
+  '/open',
+  '/decide',
+  '/tidy-learnings',
+  '/cleanup-settings',
+  '/schedule-settings'
+])('guards writes on %s', async (url) => {
+  const { request, run } = setup();
 
-    expect(
-      (await request(url, row, { 'Content-Type': 'text/plain' })).code
-    ).toBe(415);
-    expect((await request(url, row, { Origin: 'https://other' })).code).toBe(
-      403
-    );
-    expect(
-      (await request(url, row, { 'Sec-Fetch-Site': 'same-site' })).code
-    ).toBe(403);
-    expect(run).not.toHaveBeenCalled();
-  }
-);
+  expect((await request(url, row, { 'Content-Type': 'text/plain' })).code).toBe(
+    415
+  );
+  expect((await request(url, row, { Origin: 'https://other' })).code).toBe(403);
+  expect(
+    (await request(url, row, { 'Sec-Fetch-Site': 'same-site' })).code
+  ).toBe(403);
+  expect(run).not.toHaveBeenCalled();
+});
 test('overlays the confirmed revision on a delayed report', async () => {
   const { request, run } = setup();
   let finish = /** @type {(data:any)=>void} */ (() => {});
@@ -272,6 +273,187 @@ function delayedAnswer() {
   });
   return { resolve, promise };
 }
+
+const schedule = { scheduled: 'on', auto: 'off', interval_days: 7 };
+const schedule_body = {
+  original: schedule,
+  settings: { ...schedule, scheduled: 'off', auto: 'on' }
+};
+
+test('reads the schedule without a body while the report is pending', async () => {
+  const { request, run } = setup();
+  const pending = delayedAnswer();
+  run
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce(answer(schedule));
+  const reading = request('/report');
+
+  const result = await request('/schedule-settings');
+  pending.resolve(answer(null, 1));
+  await reading;
+
+  expect(result).toEqual({ code: 200, data: schedule });
+  expect(run).toHaveBeenLastCalledWith(['--schedule-settings', '--json']);
+});
+
+test.each([
+  [
+    2,
+    'self-improvement-sync: error: unrecognized arguments: --schedule-settings',
+    501
+  ],
+  [2, 'configuration error', 502],
+  [4, '', 502],
+  [124, '', 502],
+  [0, '', 502]
+])(
+  'distinguishes unsupported schedule reads from failure (%s %s)',
+  async (code, stderr, status) => {
+    const { request, run } = setup();
+    run.mockResolvedValueOnce({
+      ...answer({ invalid: true }, Number(code)),
+      stderr
+    });
+
+    const result = await request('/schedule-settings');
+
+    expect(result.code).toBe(status);
+    expect(Boolean(result.data.unsupported)).toBe(status === 501);
+  }
+);
+
+test('sends exactly the original and requested schedule on stdin without a report', async () => {
+  const { request, run } = setup();
+  run.mockResolvedValueOnce(answer(schedule_body.settings));
+
+  const result = await request('/schedule-settings', schedule_body);
+
+  expect(result).toEqual({
+    code: 200,
+    data: { ok: true, result: schedule_body.settings }
+  });
+  const [[args, input]] = run.mock.calls;
+  expect(args).toEqual(['--set-schedule-settings', '--json']);
+  expect(JSON.parse(input)).toEqual(schedule_body);
+});
+
+test.each([
+  { original: null },
+  { original: { ...schedule, scheduled: false } },
+  { settings: { ...schedule, auto: 'maybe' } },
+  { settings: { ...schedule, interval_days: '7' } },
+  { settings: { ...schedule, interval_days: 0 } },
+  { settings: { ...schedule, interval_days: 91 } },
+  { settings: { ...schedule, interval_days: 2.5 } },
+  { settings: { ...schedule, other: 'untrusted' } },
+  { args: ['--open'] }
+])(
+  'rejects malformed schedule data %j before calling the provider',
+  async (change) => {
+    const { request, run } = setup();
+
+    const result = await request('/schedule-settings', {
+      ...schedule_body,
+      ...change
+    });
+
+    expect(result.code).toBe(400);
+    expect(run).not.toHaveBeenCalled();
+  }
+);
+
+test.each([
+  ['success', answer(schedule_body.settings), 200],
+  ['stale', answer({ stale: true }, 3), 409],
+  ['lost response', { ...answer(null), stdout: '' }, 502],
+  ['timeout', answer(schedule_body.settings, 124), 502],
+  ['mismatched result', answer(schedule), 502],
+  ['malformed conflict', answer({}, 3), 502]
+])(
+  'retires old reports and legacy cleanup eligibility on schedule %s',
+  async (_label, response, status) => {
+    const { request, run } = setup();
+    const old_report = delayedAnswer();
+    run
+      .mockResolvedValueOnce(answer(correction_report))
+      .mockReturnValueOnce(old_report.promise)
+      .mockResolvedValueOnce(response)
+      .mockResolvedValue(answer(null, 1));
+    await request('/report');
+    const reading = request('/report?refresh=1');
+
+    const result = await request('/schedule-settings', schedule_body);
+    old_report.resolve(answer(correction_report));
+    const retired = await reading;
+    const legacy = await request('/cleanup-settings', settings_body);
+
+    expect(result.code).toBe(status);
+    if (status === 409) {
+      expect(result.data.stale).toBe(true);
+    } else if (status === 502) {
+      expect(result.data.unknown).toBe(true);
+    }
+    expect(retired.data.report).toBeUndefined();
+    expect(legacy).toMatchObject({ code: 409, data: { stale: true } });
+    expect(
+      run.mock.calls.filter(([args]) => args[0] !== '--report')
+    ).toHaveLength(1);
+  }
+);
+
+test.each([
+  ['/open', { kind: 'calibration' }],
+  ['/decide', row],
+  ['/tidy-learnings', tidy_original],
+  ['/cleanup-settings', settings_body],
+  ['/schedule-settings', schedule_body]
+])('excludes a schedule write while %s is running', async (url, body) => {
+  const { request, run } = setup();
+  const command = delayedAnswer();
+  run
+    .mockResolvedValueOnce(answer(correction_report))
+    .mockReturnValueOnce(command.promise);
+  await request('/report');
+  const first = request(String(url), body);
+
+  const result = await request('/schedule-settings', schedule_body);
+  command.resolve(answer(null, 1));
+  await first;
+
+  expect(result).toMatchObject({ code: 409, data: { busy: true } });
+  expect(
+    run.mock.calls.filter(([args]) => args[0] !== '--report')
+  ).toHaveLength(1);
+});
+
+test('excludes other mutations and stale schedule reads through a schedule write', async () => {
+  const { request, run } = setup();
+  const previous = delayedAnswer();
+  const command = delayedAnswer();
+  run
+    .mockReturnValueOnce(previous.promise)
+    .mockReturnValueOnce(command.promise);
+  const reading = request('/schedule-settings');
+  const first = request('/schedule-settings', schedule_body);
+
+  const blocked = Promise.all([
+    request('/open', { kind: 'calibration' }),
+    request('/decide', row),
+    request('/tidy-learnings', tidy_original),
+    request('/cleanup-settings', settings_body),
+    request('/schedule-settings')
+  ]);
+  command.resolve(answer(schedule_body.settings));
+  await first;
+  previous.resolve(answer(schedule));
+
+  for (const result of [...(await blocked), await reading]) {
+    expect(result).toMatchObject({ code: 409, data: { busy: true } });
+  }
+  expect(
+    run.mock.calls.filter(([args]) => args[0] !== '--report')
+  ).toHaveLength(2);
+});
 
 test('runs tidy with fixed arguments after checking the source values', async () => {
   const { request, run } = setup();

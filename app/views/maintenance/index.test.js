@@ -1,4 +1,4 @@
-import { afterEach, assert, expect, test, vi } from 'vitest';
+import { afterEach, assert, expect, onTestFinished, test, vi } from 'vitest';
 import { createMaintenanceView } from './index.js';
 
 const row = {
@@ -20,26 +20,48 @@ const navigation = {
   getWorkspacePath: () => undefined
 };
 const cleanup = new Set();
-/** @param {any} [data] */
-async function setup(data = report) {
+const schedule = { scheduled: 'on', auto: 'off', interval_days: 7 };
+/**
+ * @param {any} [data]
+ * @param {typeof schedule | null} [settings]
+ */
+async function setup(data = report, settings = null) {
   const root = document.createElement('div');
+  // Checkbox activation dispatches change only for a connected input.
+  document.body.append(root);
+  onTestFinished(() => root.remove());
   const fetcher = vi
     .fn()
     .mockImplementation(async () =>
-      Response.json({ state: 'ok', report: data })
+      data ? Response.json({ state: 'ok', report: data }) : Response.error()
     );
-  vi.stubGlobal('fetch', fetcher);
+  const readSchedule = vi
+    .fn()
+    .mockImplementation(async () =>
+      settings
+        ? Response.json(settings)
+        : Response.json({ ok: false, unsupported: true }, { status: 501 })
+    );
+  vi.stubGlobal(
+    'fetch',
+    (/** @type {string} */ url, /** @type {RequestInit} */ init) =>
+      url === '/api/maintenance/schedule-settings' && init?.method !== 'POST'
+        ? readSchedule()
+        : fetcher(url, init)
+  );
   const view = createMaintenanceView(root, navigation);
   view.load();
   cleanup.add(view);
-  await vi.waitFor(() => expect(root.textContent).toContain('승인 대기'));
+  await vi.waitFor(() =>
+    expect(root.textContent).not.toContain('첫 보고 조회 중')
+  );
   /** @param {string} label */
   function control(label) {
     return Array.from(root.querySelectorAll('button')).find(
       (b) => b.textContent.trim() === label
     );
   }
-  return { root, fetcher, control, view };
+  return { root, fetcher, readSchedule, control, view };
 }
 afterEach(() => {
   for (const view of cleanup) {
@@ -386,6 +408,242 @@ function delayedResponse() {
   });
   return { resolve, promise };
 }
+
+/**
+ * @param {HTMLElement} root
+ * @param {string} name
+ */
+function getSwitch(root, name) {
+  const input = root.querySelector(`input[role=switch][aria-label="${name}"]`);
+  assert(input instanceof HTMLInputElement);
+  return input;
+}
+
+test.each([
+  ['on', 'on'],
+  ['on', 'off'],
+  ['off', 'on'],
+  ['off', 'off']
+])(
+  'displays the independent saved switches %s/%s and uses them for correction warnings',
+  async (scheduled, auto) => {
+    const { root } = await setup(
+      {
+        ...correction_report,
+        cleanup: {
+          auto: 'off',
+          interval_days: 15,
+          next_due: '2026-12-21T09:00:00Z'
+        }
+      },
+      { ...schedule, scheduled, auto }
+    );
+
+    expect(root.querySelectorAll('[role=switch]')).toHaveLength(2);
+    expect(getSwitch(root, '정기 작업').checked).toBe(scheduled === 'on');
+    expect(getSwitch(root, '자동 정리').checked).toBe(auto === 'on');
+    expect(root.textContent.includes('목표보다')).toBe(auto === 'off');
+    expect(root.textContent).not.toContain('다음 정리 가능 시각');
+    expect(root.querySelector('input[type=number]')?.getAttribute('max')).toBe(
+      '90'
+    );
+  }
+);
+
+test('preserves keyboard focus and saved values when cancelling a switch change', async () => {
+  const { root, control, fetcher } = await setup(correction_report, schedule);
+  const toggle = getSwitch(root, '정기 작업');
+  toggle.focus();
+  expect(toggle.type).toBe('checkbox');
+  expect(toggle.tabIndex).toBe(0);
+
+  toggle.click();
+  expect(document.activeElement).toBe(toggle);
+  expect(root.textContent).toContain('저장된 상태 켜짐');
+  control('설정 저장')?.click();
+  expect(document.activeElement).toBe(control('설정 저장 확정'));
+  expect(root.textContent).toContain('정기 작업 켜짐 → 꺼짐');
+  expect(root.textContent).not.toMatch(/자동 정리 꺼짐 →|주기 7일 →/);
+  control('취소')?.click();
+
+  expect(getSwitch(root, '정기 작업').checked).toBe(true);
+  expect(document.activeElement).toBe(getSwitch(root, '정기 작업'));
+  expect(
+    fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')
+  ).toHaveLength(0);
+});
+
+test.each([
+  ['정기 작업', { ...schedule, scheduled: 'off' }],
+  ['자동 정리', { ...schedule, auto: 'on' }]
+])(
+  'saves only %s despite report failure, then displays the independently read values',
+  async (name, settings) => {
+    const { root, control, fetcher, readSchedule } = await setup(
+      null,
+      schedule
+    );
+    fetcher.mockResolvedValueOnce(
+      Response.json({ ok: true, result: settings })
+    );
+    readSchedule.mockResolvedValueOnce(
+      Response.json({ ...settings, interval_days: 23 })
+    );
+    getSwitch(root, name).click();
+    control('설정 저장')?.click();
+    const confirm = control('설정 저장 확정');
+
+    confirm?.click();
+    confirm?.click();
+    await vi.waitFor(() =>
+      expect(root.querySelector('input[type=number]')).toHaveProperty(
+        'value',
+        '23'
+      )
+    );
+
+    const writes = fetcher.mock.calls.filter(
+      ([, init]) => init?.method === 'POST'
+    );
+    expect(writes.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
+      ['/api/maintenance/schedule-settings', { original: schedule, settings }]
+    ]);
+  }
+);
+
+test('allows a schedule write during report loading and hides the old due time until a matching refresh', async () => {
+  const initial = {
+    ...correction_report,
+    cleanup: { auto: 'on', interval_days: 7, next_due: '2026-12-19T09:00:00Z' }
+  };
+  const original = { ...schedule, auto: 'on' };
+  const { root, control, fetcher, readSchedule } = await setup(
+    initial,
+    original
+  );
+  const slow = delayedResponse();
+  const updated = delayedResponse();
+  const settings = { ...original, interval_days: 14 };
+  fetcher
+    .mockReturnValueOnce(slow.promise)
+    .mockResolvedValueOnce(Response.json({ ok: true, result: settings }))
+    .mockReturnValueOnce(updated.promise);
+  readSchedule
+    .mockResolvedValueOnce(Response.json(original))
+    .mockResolvedValueOnce(Response.json(settings));
+  expect(root.textContent).toContain('다음 정리 가능 시각 2026-12-19');
+  control('새로고침')?.click();
+  await vi.waitFor(() => expect(readSchedule).toHaveBeenCalledTimes(2));
+  enterInterval(root, '14');
+  control('설정 저장')?.click();
+  expect(root.textContent).toContain('주기 7일 → 14일');
+  expect(root.textContent).not.toMatch(/자동 정리 켜짐 →|정기 작업 켜짐 →/);
+
+  control('설정 저장 확정')?.click();
+  await vi.waitFor(() => expect(readSchedule).toHaveBeenCalledTimes(3));
+  slow.resolve(Response.json({ state: 'ok', report: initial }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(root.textContent).not.toContain('다음 정리 가능 시각');
+  updated.resolve(
+    Response.json({
+      state: 'ok',
+      report: {
+        ...initial,
+        cleanup: {
+          auto: 'on',
+          interval_days: 14,
+          next_due: '2026-12-26T09:00:00Z'
+        }
+      }
+    })
+  );
+
+  await vi.waitFor(() =>
+    expect(root.textContent).toContain('다음 정리 가능 시각 2026-12-26')
+  );
+});
+
+test.each(['stale', 'unknown', 'lost'])(
+  'reconciles %s schedule writes without retry or fallback to a stale report',
+  async (reason) => {
+    const { root, control, fetcher, readSchedule } = await setup(
+      correction_report,
+      schedule
+    );
+    if (reason === 'lost') {
+      fetcher.mockRejectedValueOnce(new Error('lost response'));
+    } else {
+      fetcher.mockResolvedValueOnce(
+        Response.json(
+          { ok: false, [reason]: true },
+          { status: reason === 'stale' ? 409 : 502 }
+        )
+      );
+    }
+    readSchedule
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ ...schedule, auto: 'on' }));
+    getSwitch(root, '정기 작업').click();
+    control('설정 저장')?.click();
+    const confirm = control('설정 저장 확정');
+
+    confirm?.click();
+    await vi.waitFor(() => expect(readSchedule).toHaveBeenCalledTimes(2));
+    expect(root.querySelector('[role=switch]')).toBeNull();
+    expect(root.querySelector('input[type=number]')).toBeNull();
+    expect(root.textContent).toContain(
+      reason === 'stale' ? '충돌' : '저장 결과를 확인하지 못했습니다'
+    );
+    confirm?.click();
+    control('설정 다시 읽기')?.click();
+
+    await vi.waitFor(() =>
+      expect(getSwitch(root, '자동 정리').checked).toBe(true)
+    );
+    expect(root.textContent).not.toContain('목표보다');
+    expect(control('설정 저장 확정')).toBeUndefined();
+    expect(
+      fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')
+    ).toHaveLength(1);
+  }
+);
+
+test('ignores delayed schedule reads and discards unconfirmed choices across tab re-entry', async () => {
+  const { root, control, view, readSchedule } = await setup(
+    correction_report,
+    schedule
+  );
+  const previous = delayedResponse();
+  readSchedule
+    .mockReturnValueOnce(previous.promise)
+    .mockResolvedValueOnce(Response.json({ ...schedule, auto: 'on' }));
+  getSwitch(root, '정기 작업').click();
+  control('설정 저장')?.click();
+  document.dispatchEvent(new Event('visibilitychange'));
+
+  view.pause();
+  view.load();
+  await vi.waitFor(() =>
+    expect(getSwitch(root, '자동 정리').checked).toBe(true)
+  );
+  previous.resolve(Response.json(schedule));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(getSwitch(root, '정기 작업').checked).toBe(true);
+  expect(getSwitch(root, '자동 정리').checked).toBe(true);
+  expect(control('설정 저장 확정')).toBeUndefined();
+  expect(control('설정 저장')?.disabled).toBe(true);
+});
+
+test('retains only legacy cleanup controls when the installed provider lacks schedule support', async () => {
+  const { root, control } = await setup(correction_report);
+
+  expect(root.textContent).toContain('정기 작업');
+  expect(control('설정 다시 읽기')).toBeTruthy();
+  expect(root.querySelectorAll('[role=switch]')).toHaveLength(1);
+  expect(getSwitch(root, '자동 정리').checked).toBe(false);
+  expect(control('지금 정리')?.disabled).toBe(false);
+});
 
 test.each(['0', '91', '1.5', '', '7'])(
   'disables saving for an invalid or unchanged interval %s',

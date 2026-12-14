@@ -910,17 +910,16 @@ a {
     transform: rotate(360deg);
   }
 }
-/* 테마 스위치: 글자와 스위치를 한 상자에 담는 `.ui-field`다 (UI-k5s2). 상자
-   테두리는 그리지 않는다 — 헤더 조작 줄의 높이만 맞춘다. 스위치 트랙·손잡이는
-   자기 그림과 색 그대로다. */
-.theme-toggle {
+/* 헤더 테마와 유지보수 설정은 같은 스위치 트랙과 손잡이를 쓴다. */
+.theme-toggle,
+.maintenance-schedule__switch {
   color: var(--muted);
 
   input[type='checkbox'] {
-    --switch-h: 22px;
+    --switch-h: var(--h-chip-coarse);
     appearance: none;
     position: relative;
-    width: 44px;
+    width: calc(2 * var(--switch-h));
     height: var(--switch-h);
     border-radius: var(--switch-h);
     border: 1px solid var(--control-border);
@@ -12795,4 +12794,42 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
 .maintenance-report__archive {
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.maintenance-schedule__switches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: var(--space-6);
+  margin-block: var(--space-4);
+}
+
+.maintenance-schedule__switches .maintenance-report__actions {
+  margin-bottom: var(--gap-control);
+}
+
+.maintenance-schedule__switch {
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.maintenance-schedule__switch input[type='checkbox'] {
+  --switch-h: var(--h-chip);
+}
+
+.maintenance-schedule__switch input:checked {
+  background: var(--accent-success);
+  border-color: var(--accent-success);
+}
+
+.maintenance-schedule__switch input:checked::after {
+  background: var(--bg-app);
+}
+
+.maintenance-schedule__switch:has(input:disabled) {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.maintenance-schedule__confirm {
+  margin-top: var(--space-4);
 }
