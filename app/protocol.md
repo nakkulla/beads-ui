@@ -208,7 +208,9 @@ serial-lane occupant, or a running implementation attempt (UI-f2sy §7).
 `repo_operations` and `cleanup_failed` keep a repository whose only remaining
 content is a failed operation or a stopped cleanup in the list, so the monitor's
 `⚠ N` badge and timeline drawer read them from that entry. A repository without
-an entry still has its `workspaces_state` row.
+an entry still has its `workspaces_state` row. That row includes
+`placement_strategy` beside `revision` so the monitor can edit an idle
+repository's strategy.
 
 Each `workspaces[]` row carries a `bead_overlay: Record<bead_id, entry>` — the
 issue facts the lane rows draw but the queue snapshot lacks. An entry holds
@@ -740,34 +742,47 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   older server omits it too. Both the worker-queue and monitor-pipeline channels
   carry it, because both assemble their snapshot through `decorateQueue`.
 
+- Each repository queue stores `placement_strategy` as `aggressive` (default for
+  older queues) or `conservative`. Its value participates in the placement
+  revision check. A strategy change leaves the current layout and lane count
+  unchanged unless the operator also applies a placement.
 - `placement_relations: Record<pair_key, PlacementRelation>` and
   `placement_status: Record<bead_id, PlacementStatus>` (UI-izba §4.5) are the
   Worker queue placement recommendation material. Types and the key function
   live in `server/placement/wire.js` (import-free, browser-safe). A pair key is
   `<a>|<b>` with `a < b` by UTF-16 code unit (`placementPairKey`), and every
   relation is read in that small-id orientation:
-  `{ a, b, relation: 'independent'|'a_first'|'b_first'|'conflict'|'unknown', source: 'fixed'|'jev', basis?: 'blocks'|'scope', overlap?: string[], in_lane?: true, confidence: number|null, jev_choice: 'independent'|'a_first'|'b_first'|'conflict'|null, judged_at: number|null }`.
-  A `fixed` relation comes from a direct `blocks` edge (`basis: 'blocks'`, the
-  blocker first; a blocks cycle is `conflict`) or a declared-scope overlap
-  (`basis: 'scope'`, `relation: 'conflict'`, the colliding prefixes in
-  `overlap`); jev is never asked about such a pair. A `jev` relation is the
-  cached answer: `relation` is `jev_choice` at `confidence` ≥ 0.8 and `unknown`
-  below it. `in_lane: true` marks the `blocks` edges between members of one
-  serial lane, shipped so the client can apply the store's lane ordering to a
-  preview. The pairs covered are each placeable 후보 against the other placeable
-  후보, the waiting entries (parallel and serial) and the lane-occupying beads
-  (실행중 ∪ `pr_wait`). `placement_status` has one entry per placeable 후보:
-  `{ state, reason?, done?, total? }` with `state` one of `ready` (every pair
-  that needs jev has an answer, any confidence), `pending` (`reason` `judging`
-  or `material_missing`), `unavailable` (`reason` `key_missing`,
-  `http_<status>`, `timeout`, `connection_failed` or `schema_mismatch`),
-  `fixed_only` (every pair fixed) or `no_counterpart`; `done`/`total` count the
-  jev pairs whenever there is at least one. Non-persisted, never carries issue
-  text or the jev key. Both keys are absent when the server runs no placement
-  judgment (older server, or none installed); a placeable 후보 without a
-  `placement_status` entry is 모름 and draws no `[추천 배치]`. Only a workspace
-  with a worker-queue subscriber schedules jev calls; the monitor channel
-  carries the same keys from the same cache.
+  `{ a, b, relation, source, basis?, overlap?, shared_files?, file_fallback?, overlap_guard?, in_lane?, confidence, jev_choice, judged_at, prefer?, prefer_confidence? }`.
+  A direct `blocks` edge fixes the order and a cycle fixes a conflict. Other
+  pairs retain the original jev choice and confidence. A required `a_first`,
+  `b_first` or `conflict` needs 0.8. An accepted `merge_only` means independent
+  work that may require adjustment when merging. Only conservative placement
+  serializes that choice. `overlap` lists common paths and `shared_files`
+  identifies exact file matches. Both strategies serialize uncertain file
+  matches. Aggressive placement permits a shared file for `independent` or
+  `merge_only` at 0.8. Conservative placement serializes shared files and
+  requires `independent` at 0.9 for folder-only overlap. Other unadopted answers
+  are `unknown`. A fixed `file` fallback records `judging`, `material_missing`
+  or the failure reason in `file_fallback`. `only_files_pending` allows the
+  conservative preview to use this fallback while the aggressive preview waits
+  for the first snapshot, any required spec read and the pair answer.
+  `in_lane: true` marks the `blocks` edges between members of one serial lane,
+  shipped so the client can apply the store's lane ordering to a preview. The
+  pairs covered are each placeable 후보 against the other placeable 후보, the
+  waiting entries (parallel and serial) and the lane-occupying beads (실행중 ∪
+  `pr_wait`). `placement_status` has one entry per placeable 후보:
+  `{ state, reason?, done?, total?, only_files_pending? }` with `state` one of
+  `ready` (every pair that needs jev has an answer, any confidence), `pending`
+  (`reason` `judging` or `material_missing`), `unavailable` (`reason`
+  `key_missing`, `http_<status>`, `timeout`, `connection_failed` or
+  `schema_mismatch`), `fixed_only` (every pair fixed) or `no_counterpart`;
+  `done`/`total` count the jev pairs whenever there is at least one.
+  Non-persisted, never carries issue text or the jev key. Both keys are absent
+  when the server runs no placement judgment (older server, or none installed);
+  a placeable 후보 without a `placement_status` entry is 모름 and draws no
+  `[추천 배치]`. Worker queue subscriptions, monitor observation and active
+  recommendation requests can each schedule judgments for a workspace. They
+  share the same cache.
 
 - `session_active[]` (UI-0a2m) is the SAME per-repo bucket the monitor
   aggregation ships (UI-yrzu §4.1, row shape and semantics above): beads an
@@ -1017,14 +1032,31 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   foundation judgment counts once. `done` includes failed judgments and targets
   that became ineligible (`changed`). Progress can arrive before the receipt.
   Each judgment operation leaves the placement queue unchanged.
+- `worker-queue-set-placement-strategy` accepts
+  `{ root_dir?, expected_revision, placement_strategy }` from a preview. It
+  saves the strategy alone after checking the placement revision.
+- UI requests for `worker-queue-place` and `worker-queue-place-bundle` can
+  include
+  `append_preview: { chosen, display_order, placement_strategy?, policy? }`. The
+  server checks the proposed steps again using this strategy before committing
+  it with the placement. A single recommendation uses `policy: 'automatic'`.
+  Omitting the strategy preserves the saved value. A stale proposal returns the
+  latest queue for another preview.
 - `worker-queue-replan` accepts
-  `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout }`.
+  `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout, placement_strategy? }`.
   The store replaces one repository's waiting lanes at the exact preview
   revision. `chosen` and `unchecked` identify new candidates, `pins` maps fixed
   IDs to lane and zero-based index, and `layout` maps each lane to its ordered
   bead IDs. A changed proposal returns
   `{ applied: false, conflict: true, queue }` for another preview. Success
   returns `{ applied: true, conflict: false, queue }`.
+- `POST /api/worker/queue/recommend` reads `{ root_dir, bead_ids }`. Responses
+  containing a `request` also carry read-only `placement_strategy` and
+  `merge_risks: [{a, b, paths}]` at the top level. The list contains each
+  overlap permitted to run concurrently with the returned placement once, with
+  IDs in small-ID order and an empty path list when unknown. No risks yields
+  `[]`. Unresolved warnings remain separate. HTTP placement requests cannot
+  change the strategy.
 - `worker-queue-reorder` payload:
   `{ bead_id, lane?: 'parallel' | 's1'..'s5', to_index, expected_revision }` —
   reorders within one lane; cross-lane moves go through `worker-queue-place`.

@@ -1148,6 +1148,7 @@ export function buildMonitorWorkspacesState(options = {}) {
       // the default, and the 계정 일괄 적용 절 reads its copy source here
       // (UI-8ncz §5).
       provider_limit_policy: queue.provider_limit_policy,
+      placement_strategy: queue.placement_strategy,
       runner_catalog,
       // A legacy queue with no key is in the state the default describes: one
       // serial lane. It is read the same way the Worker snapshot reads it, so a

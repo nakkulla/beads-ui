@@ -3,11 +3,13 @@
  * reader's selection. Append simulates the existing place/bundle writes.
  * Replan solves for a final layout shared by the preview and store validation.
  *
- * @import { PlacementRelation } from '../../../server/placement/wire.js'
+ * @import { PlacementRelation, PlacementStrategy } from '../../../server/placement/wire.js'
  */
 import {
   REFERENCE_CONFIDENCE,
-  placementPairKey
+  placementPairKey,
+  placementStrategy,
+  projectRelation
 } from '../../../server/placement/wire.js';
 import { activeBeadIds } from '../active-attempts.js';
 import { orderLaneByBlocks } from './lane-order.js';
@@ -21,7 +23,7 @@ import { occupancyReader } from './occupancy.js';
  * A relation read from the candidate's side: `c_first` means the candidate
  * must land before the other item, `x_first` the other way round.
  *
- * @typedef {'independent'|'c_first'|'x_first'|'conflict'|'unknown'} CandidateRelationKind
+ * @typedef {'independent'|'c_first'|'x_first'|'conflict'|'merge_only'|'unknown'} CandidateRelationKind
  */
 
 /**
@@ -37,6 +39,8 @@ import { occupancyReader } from './occupancy.js';
  * @property {'fixed'|'jev'} source
  * @property {'blocks'|'file'} [basis]
  * @property {string[]} [overlap]
+ * @property {string[]} [shared_files]
+ * @property {string} [file_fallback]
  * @property {true} [overlap_guard] - A conflict an overlapping pair's
  * short jev answer decided (UI-lsr4 §3.2).
  * @property {number|null} confidence
@@ -145,7 +149,11 @@ import { occupancyReader } from './occupancy.js';
 /** @typedef {{id:string,other:string,reason:string}} PlacementIssue */
 
 /**
+ * @typedef {{a:string,b:string,paths:string[],reason:'merge_only'|'independent'|'unknown'}} MergeRisk
  * @typedef {Object} PlacementPlan
+ * @property {PlacementStrategy} [placement_strategy]
+ * @property {PlacementStrategy} [saved_strategy]
+ * @property {MergeRisk[]} [merge_risks]
  * @property {'append'|'replan'} [mode]
  * @property {Record<string,{lane:PlacementLane,index:number}>} [user_pins]
  * @property {string[]} [unchecked]
@@ -173,6 +181,7 @@ import { occupancyReader } from './occupancy.js';
 
 /**
  * @typedef {Object} PlacementInput
+ * @property {PlacementStrategy} [placement_strategy]
  * @property {any} queue - `worker-queue` snapshot (revision, queue,
  * serial_lanes, serial_lane_count, lane_states, pr_wait, merge_shelved,
  * attempts).
@@ -233,7 +242,12 @@ function orient(kind, c_is_a) {
   if (kind === 'b_first') {
     return c_is_a ? 'x_first' : 'c_first';
   }
-  if (kind === 'independent' || kind === 'conflict' || kind === 'unknown') {
+  if (
+    kind === 'independent' ||
+    kind === 'conflict' ||
+    kind === 'merge_only' ||
+    kind === 'unknown'
+  ) {
     return kind;
   }
   return null;
@@ -296,6 +310,8 @@ function relationBetween(relations, c, x) {
     relation,
     source: raw.source === 'fixed' ? 'fixed' : 'jev',
     ...(raw.basis ? { basis: raw.basis } : {}),
+    ...(raw.shared_files ? { shared_files: raw.shared_files } : {}),
+    ...(raw.file_fallback ? { file_fallback: raw.file_fallback } : {}),
     ...(Array.isArray(raw.overlap) ? { overlap: raw.overlap } : {}),
     ...(raw.overlap_guard === true ? { overlap_guard: true } : {}),
     confidence: typeof raw.confidence === 'number' ? raw.confidence : null,
@@ -410,7 +426,10 @@ function pairCountsOf(lines) {
       counts.conflict += 1;
     } else if (line.relation === 'c_first' || line.relation === 'x_first') {
       counts.order += 1;
-    } else if (line.relation === 'independent') {
+    } else if (
+      line.relation === 'independent' ||
+      line.relation === 'merge_only'
+    ) {
       counts.independent += 1;
     } else {
       counts.unknown += 1;
@@ -564,8 +583,17 @@ function softOrder(units, mustBefore, preferBefore) {
  * @returns {PlacementPlan}
  */
 export function computePlacement(input) {
+  const strategy =
+    input.placement_strategy ||
+    placementStrategy(input.queue?.placement_strategy);
   const selection = {
     ...input,
+    placement_strategy: strategy,
+    relations: Object.fromEntries(
+      Object.entries(input.relations || {})
+        .filter(([, raw]) => !!raw)
+        .map(([key, raw]) => [key, projectRelation(raw, strategy)])
+    ),
     chosen: [...input.chosen],
     candidates: input.candidates && [...input.candidates],
     foundation: input.foundation && [...input.foundation]
@@ -962,20 +990,16 @@ function computePass(input, retained, omitted) {
   /**
    * @param {Array<{id: string, line: RelationLine}>} constraints
    * @param {boolean} serial_needed
-   * @param {PlacementLane|undefined} home
    * @returns {PlacementLane}
    */
-  const previewLaneOf = (constraints, serial_needed, home) => {
-    if (!constraints.length && !serial_needed && (!home || canAppendTo(home))) {
-      return home || 'parallel';
-    }
+  const previewLaneOf = (constraints, serial_needed) => {
     if (
       !serial_needed &&
       constraints.every(
         ({ line }) => line.basis === 'blocks' && line.other_lane === 'parallel'
       )
     ) {
-      return home || 'parallel';
+      return 'parallel';
     }
     const choices = serial.length === 0 ? [] : SERIAL_IDS.filter(canAppendTo);
     const ranked = choices.map((lane) => {
@@ -1029,19 +1053,12 @@ function computePass(input, retained, omitted) {
           (line) => line.side === 'outside' && CONSTRAINTS.has(line.relation)
         )
       );
-    const home = [...original].find(([, entries]) =>
-      members.some((id) => entries.includes(id))
-    )?.[0];
     const lane = predecessor
       ? 'parallel'
       : preview
-        ? previewLaneOf(constraints, serial_needed, home)
+        ? previewLaneOf(constraints, serial_needed)
         : anchor?.line.other_lane ||
-          (serial_needed
-            ? home && home !== 'parallel'
-              ? home
-              : emptiestSerial()
-            : home || 'parallel');
+          (serial_needed ? emptiestSerial() : 'parallel');
     const unsafe = constraints.find(({ line }) => {
       const same = lane === line.other_lane;
       if (
@@ -1140,12 +1157,18 @@ function computePass(input, retained, omitted) {
         continue;
       }
     }
-    const sorted = softOrder(
+    const ordered = softOrder(
       members,
-      (u, v) => (preview ? blocksBefore(u, v) : kindOf(u, v) === 'c_first'),
-      (u, v) =>
-        preview ? recommendsBefore(u, v) : prefersFirst(relations, u, v)
+      (u, v) => kindOf(u, v) === 'c_first' || (preview && blocksBefore(u, v)),
+      (u, v) => prefersFirst(relations, u, v)
     );
+    // A cycle involving inferred order must never override direct blocks.
+    const sorted = ordered.cycle
+      ? softOrder(members, blocksBefore, recommendsBefore)
+      : ordered;
+    // The preview reports the reversed pairs below. Automatic placement
+    // still needs the original cycle warning after breaking an inferred edge.
+    const report_cycle = preview ? sorted.cycle : ordered.cycle;
     const bundle_index = planned_bundles.length;
     const entries = lanes.get(lane) || [];
     /** @type {BundleStep[]} */
@@ -1173,7 +1196,7 @@ function computePass(input, retained, omitted) {
       entries.push(c);
       lanes.set(lane, entries);
       const warnings = /** @type {PlacementWarning[]} */ (
-        sorted.cycle ? [{ code: 'order_cycle' }] : []
+        report_cycle ? [{ code: 'order_cycle' }] : []
       );
       const lines = lines_by_candidate.get(c) || [];
       const constraint_lines = lines.filter(
@@ -1194,7 +1217,8 @@ function computePass(input, retained, omitted) {
         .filter(
           (line) =>
             line.side !== 'outside' &&
-            line.relation === 'independent' &&
+            (line.relation === 'independent' ||
+              line.relation === 'merge_only') &&
             line.source === 'jev'
         )
         .sort((p, q) => Number(q.confidence) - Number(p.confidence))[0];
@@ -1481,6 +1505,32 @@ function computePass(input, retained, omitted) {
     }
   }
 
+  // A risk needs a real counterpart in this layout. Unchecked candidates,
+  // two incumbents and pairs assigned to a common serial lane do not count.
+  const placed_ids = new Set(order.map(({ id }) => id));
+  /** @type {MergeRisk[]} */
+  const merge_risks = [];
+  for (const { a, b, relation, overlap, source } of Object.values(relations)) {
+    if (
+      source !== 'jev' ||
+      (!placed_ids.has(a) && !placed_ids.has(b)) ||
+      (relation !== 'merge_only' &&
+        (!overlap?.length ||
+          (relation !== 'independent' && relation !== 'unknown')))
+    ) {
+      continue;
+    }
+    const first = locate(a);
+    const second = locate(b);
+    if (
+      first &&
+      second &&
+      (first.lane === 'parallel' || first.lane !== second.lane)
+    ) {
+      merge_risks.push({ a, b, paths: overlap || [], reason: relation });
+    }
+  }
+
   const highest_lane = Math.max(
     serial.length,
     ...[...lanes]
@@ -1499,6 +1549,9 @@ function computePass(input, retained, omitted) {
     }
   }
   return {
+    placement_strategy: input.placement_strategy,
+    saved_strategy: placementStrategy(queue.placement_strategy),
+    merge_risks,
     user_pins,
     selected: [...input.chosen].filter((id) => !waiting.includes(id)),
     added: order.map((row) => row.id).filter((id) => !waiting.includes(id)),

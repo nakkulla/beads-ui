@@ -494,7 +494,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, authoring?: PlacementAuthorization, resolve?: ResolveOpening }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -708,6 +708,7 @@ export async function placeBeadInQueue(
       authoring: input.authoring?.proof,
       resolve_opening_id: resolve?.opening_id,
       append_only: !!input.matches_preview,
+      placement_strategy: input.placement_strategy,
       blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
     });
   } finally {

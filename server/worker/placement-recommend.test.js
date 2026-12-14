@@ -217,6 +217,49 @@ function conflict(a, b) {
   };
 }
 
+test('reports only actual parallel overlap of the returned request with existing work', () => {
+  const overlap = /** @type {const} */ ({
+    relation: 'merge_only',
+    source: 'jev',
+    jev_choice: 'merge_only',
+    confidence: 0.8,
+    judged_at: 5
+  });
+  projectStatuses(
+    { A: READY, B: READY },
+    {
+      'A|P': { ...overlap, a: 'A', b: 'P' },
+      'A|B': { ...overlap, a: 'A', b: 'B', overlap: ['later.js'] },
+      'B|P': { ...overlap, a: 'B', b: 'P', overlap: ['other.js'] }
+    }
+  );
+  const store = getWorkerRuntime().queueStore;
+  const queue = {
+    ...store.snapshot(WORKSPACE),
+    serial_lanes: [{ id: 's1', entries: [{ bead_id: 'P', added_at: 1 }] }]
+  };
+  const snapshot = vi
+    .spyOn(store, 'snapshot')
+    .mockReturnValue(/** @type {any} */ (queue));
+
+  const result = recommendPlacement(WORKSPACE, ['A', 'B']);
+  snapshot.mockReturnValue(
+    /** @type {any} */ ({ ...queue, placement_strategy: 'conservative' })
+  );
+  const safe = recommendPlacement(WORKSPACE, ['A']);
+
+  expect(result).toMatchObject({
+    placement_strategy: 'aggressive',
+    merge_risks: [{ a: 'A', b: 'P', paths: [] }],
+    request: { body: { bead_id: 'A', lane: 'parallel' } }
+  });
+  expect(safe).toMatchObject({
+    placement_strategy: 'conservative',
+    merge_risks: [],
+    request: { body: { bead_id: 'A', lane: 's1' } }
+  });
+});
+
 test('checks lane growth only for the first bundle that will be sent', () => {
   projectStatuses(
     { 'UI-a': READY, 'UI-b': READY },

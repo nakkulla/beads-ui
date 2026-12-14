@@ -194,9 +194,18 @@ export function recommendPlacement(workspace, bead_ids) {
           endpoint: '/place-bundle',
           body: bundlePayload(first, revision, workspace)
         };
+    const sent = new Set(first.bundle_steps.map(({ id }) => id));
+    const merge_risks = (plan.merge_risks || [])
+      .filter(
+        ({ a, b }) =>
+          (sent.has(a) && placed.has(b)) || (sent.has(b) && placed.has(a))
+      )
+      .map(({ a, b, paths }) => ({ a, b, paths }));
     return {
       ...reply,
       state,
+      placement_strategy: plan.placement_strategy,
+      merge_risks,
       request,
       ...(warnings.size === 0 ? {} : { warnings: [...warnings.values()] })
     };

@@ -73,6 +73,11 @@ import {
   isPlaceableCandidate,
   placementService
 } from '../placement/service.js';
+import {
+  isPlacementStrategy,
+  placementStrategy,
+  projectStatuses
+} from '../placement/wire.js';
 import { listAccounts as listClaudeAccounts } from '../routes/claude-usage.js';
 import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
 import { SESSION_DEFAULTS_KV_KEY } from '../session-defaults.js';
@@ -2274,6 +2279,7 @@ function placementFor(
       {
         candidates,
         members,
+        placement_strategy: placementStrategy(queue.placement_strategy),
         waiting: Object.keys(movablePositions(queue)),
         blocked_by,
         scopes,
@@ -6539,6 +6545,12 @@ function matchesAppendPreview(workspace, snapshot, payload, shape = null) {
   const preview = payload.append_preview;
   if (
     !Array.isArray(preview?.chosen) ||
+    (preview.placement_strategy !== undefined &&
+      !isPlacementStrategy(preview.placement_strategy)) ||
+    (preview.policy !== undefined &&
+      (preview.policy !== 'automatic' ||
+        preview.chosen.length !== 1 ||
+        shape !== null)) ||
     !preview.chosen.every(
       (/** @type {unknown} */ id) => typeof id === 'string'
     ) ||
@@ -6551,9 +6563,10 @@ function matchesAppendPreview(workspace, snapshot, payload, shape = null) {
     return false;
   }
   const queue = /** @type {any} */ (decorateQueue(workspace, snapshot));
-  const status = queue.placement_status;
+  const strategy = preview.placement_strategy ?? queue.placement_strategy;
+  const status = projectStatuses(queue.placement_status, strategy);
   if (
-    !status ||
+    !queue.placement_status ||
     preview.chosen.some(
       (/** @type {string} */ id) =>
         !['ready', 'fixed_only', 'no_counterpart'].includes(status[id]?.state)
@@ -6564,6 +6577,8 @@ function matchesAppendPreview(workspace, snapshot, payload, shape = null) {
   const plan = computePlacement({
     queue,
     relations: queue.placement_relations,
+    placement_strategy: strategy,
+    policy: preview.policy,
     display_order: preview.display_order,
     chosen: preview.chosen,
     priority: placementPriority(workspace, snapshot)
@@ -6632,6 +6647,7 @@ export async function handleWorkerQueuePlace(ws, req) {
     ...(p.append_preview === undefined
       ? {}
       : {
+          placement_strategy: p.append_preview?.placement_strategy,
           matches_preview: (
             /** @type {import('../worker/queue-store.js').Queue} */ queue
           ) => matchesAppendPreview(key, queue, p)
@@ -6781,6 +6797,7 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
     ...(p.append_preview === undefined
       ? {}
       : {
+          placement_strategy: p.append_preview?.placement_strategy,
           matches_preview: (
             /** @type {import('../worker/queue-store.js').Queue} */ queue
           ) => matchesAppendPreview(key, queue, p, shape)
@@ -6882,6 +6899,37 @@ export async function handleWorkerPlacementPreview(ws, req) {
 /** @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
+export async function handleWorkerQueueSetPlacementStrategy(ws, req) {
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const p = /** @type {any} */ (req.payload || {});
+  if (
+    !isPlacementStrategy(p.placement_strategy) ||
+    !Number.isInteger(p.expected_revision)
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'invalid placement strategy input')
+      )
+    );
+    return;
+  }
+  replyMutation(
+    ws,
+    req,
+    key,
+    queueStore().setPlacementStrategy(key, {
+      placement_strategy: p.placement_strategy,
+      expected_revision: p.expected_revision
+    })
+  );
+}
+
+/** @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
 export async function handleWorkerQueueReplan(ws, req) {
   const key = mutationWorkspaceOf(ws, req);
   if (key === null) {
@@ -6891,6 +6939,8 @@ export async function handleWorkerQueueReplan(ws, req) {
   const strings = (/** @type {unknown} */ value) =>
     Array.isArray(value) && value.every((id) => typeof id === 'string');
   if (
+    (p.placement_strategy !== undefined &&
+      !isPlacementStrategy(p.placement_strategy)) ||
     !strings(p.chosen) ||
     !strings(p.unchecked) ||
     !strings(p.display_order) ||
@@ -6951,25 +7001,28 @@ export async function handleWorkerQueueReplan(ws, req) {
     }
   }
   const queue = /** @type {any} */ (decorateQueue(key, snapshot()));
+  const strategy = p.placement_strategy ?? queue.placement_strategy;
+  const statuses = projectStatuses(queue.placement_status, strategy);
+  const waiting_status = projectStatuses(
+    queue.placement_waiting_status,
+    strategy
+  );
   if (
     queue.revision !== p.expected_revision ||
     !queue.placement_status ||
     p.chosen.some(
       (/** @type {string} */ id) =>
-        !['ready', 'fixed_only', 'no_counterpart'].includes(
-          queue.placement_status[id]?.state
-        )
+        !['ready', 'fixed_only', 'no_counterpart'].includes(statuses[id]?.state)
     )
   ) {
     refuse();
     return;
   }
   const waiting = Object.keys(movablePositions(queue));
-  const ready = Object.keys(queue.placement_status).filter(
+  const ready = Object.keys(statuses).filter(
     (id) =>
-      ['ready', 'fixed_only', 'no_counterpart'].includes(
-        queue.placement_status[id].state
-      ) && !p.unchecked.includes(id)
+      ['ready', 'fixed_only', 'no_counterpart'].includes(statuses[id].state) &&
+      !p.unchecked.includes(id)
   );
   if (canonicalJson(ready.sort()) !== canonicalJson([...p.chosen].sort())) {
     refuse();
@@ -6979,7 +7032,7 @@ export async function handleWorkerQueueReplan(ws, req) {
     waiting.some(
       (id) =>
         !['ready', 'fixed_only', 'no_counterpart'].includes(
-          queue.placement_waiting_status?.[id]?.state
+          waiting_status[id]?.state
         )
     )
   ) {
@@ -6988,6 +7041,7 @@ export async function handleWorkerQueueReplan(ws, req) {
   }
   const plan = computePlacement({
     mode: 'replan',
+    placement_strategy: strategy,
     queue,
     relations: queue.placement_relations,
     chosen: p.chosen,
@@ -7000,17 +7054,30 @@ export async function handleWorkerQueueReplan(ws, req) {
     return;
   }
   if (canonicalJson(before) === canonicalJson(p.layout)) {
-    replyMutation(
-      ws,
-      req,
-      key,
-      { ok: true, conflict: false, queue: snapshot() },
-      false
-    );
+    if (strategy !== queue.placement_strategy) {
+      replyMutation(
+        ws,
+        req,
+        key,
+        queueStore().setPlacementStrategy(key, {
+          placement_strategy: strategy,
+          expected_revision: p.expected_revision
+        })
+      );
+    } else {
+      replyMutation(
+        ws,
+        req,
+        key,
+        { ok: true, conflict: false, queue: snapshot() },
+        false
+      );
+    }
     return;
   }
   const result = queueStore().replan(key, {
     expected_revision: p.expected_revision,
+    placement_strategy: p.placement_strategy,
     layout: p.layout,
     pins: plan.pins || {},
     added: plan.added || [],

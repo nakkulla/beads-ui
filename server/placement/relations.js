@@ -3,17 +3,8 @@
  * §4.5) — a pure projection of facts the decoration already holds plus the
  * cached jev answers. No I/O, no clock: the caller passes everything in.
  *
- * Two fixed conditions decide a pair without jev: a direct `blocks` edge,
- * which orders it, and a FILE item both declared scopes name (UI-lsr4 §3.1),
- * which makes it a conflict. Every other pair takes jev's cached answer. A
- * folder overlap rides along as question material, and on such a pair only a
- * confident `independent` stays parallel (§3.2).
- *
- * A same-file pair is still asked (UI-unf5 §3.2): it shares a serial lane
- * with no order, which is where a preference helps most. Only its preference
- * answer is read — the fixed relation keeps deciding the constraint — and its
- * judgment counts in no candidate state and no progress. A `blocks` pair is
- * never asked.
+ * Direct blocks edges are authoritative. Other pairs keep their raw
+ * evidence so clients can switch strategies without another judgment.
  *
  * @import { PlacementRelation, PlacementStatus, PlacementJevChoice, PlacementPreferChoice } from './wire.js'
  */
@@ -22,11 +13,12 @@ import {
   overlapPrefixes
 } from '../../app/utils/scope-overlap.js';
 import {
-  ADOPT_CONFIDENCE,
-  OVERLAP_INDEPENDENT_CONFIDENCE,
-  PREFER_CONFIDENCE
-} from './question.js';
-import { orientPair, placementPairKey } from './wire.js';
+  PREFER_CONFIDENCE,
+  orientPair,
+  placementPairKey,
+  projectRelation,
+  projectStatus
+} from './wire.js';
 
 /**
  * A cached answer or a remembered failure for one pair, as the caller's lookup
@@ -38,6 +30,7 @@ import { orientPair, placementPairKey } from './wire.js';
 
 /**
  * @typedef {Object} RelationsInput
+ * @property {import('./wire.js').PlacementStrategy} [placement_strategy]
  * @property {string[]} candidates - Placeable candidate ids, display order.
  * @property {string[]} members - Waiting entries and lane-occupying lineages.
  * @property {Record<string, string[]>} blocked_by - Direct blocker ids by bead.
@@ -45,8 +38,9 @@ import { orientPair, placementPairKey } from './wire.js';
  * whose scope is unknown has no entry.
  * @property {{ blocker: string, blockee: string }[]} lane_edges - `blocks`
  * edges between members of one serial lane.
- * @property {Record<string, string|null>} digests - Material digest by bead;
- * null or absent means the material is not there yet.
+ * @property {Record<string, string|null|undefined>} digests - Material digest
+ * by bead. Undefined while loading the first snapshot or spec, null for
+ * confirmed missing material.
  * @property {(a: string, b: string, digest_a: string, digest_b: string) => PairJudgment|null} judgmentFor
  * @property {'unknown'|'present'|'missing'} key_state
  * @property {(item: string) => boolean} [isDirectory] - Whether a declared
@@ -60,9 +54,7 @@ import { orientPair, placementPairKey } from './wire.js';
  * @property {Record<string, PlacementRelation>} relations
  * @property {Record<string, PlacementStatus>} status
  * @property {Array<{ a: string, b: string, overlap?: string[] }>} jev_pairs -
- * Every pair jev is asked about — those that need jev and the same-file pairs
- * asked for their preference — that has both materials, answered or not, in
- * small-id orientation; `overlap` is the declared-scope prefixes the two meet
+ * Every non-blocking pair with both materials, in small-id orientation; `overlap` is the declared-scope prefixes the two meet
  * on, present only when they do.
  * @property {import('./wire.js').PlacementProgress} progress - Distinct pairs
  * that need jev, each counted once however many candidates share it.
@@ -150,54 +142,6 @@ function sharedFiles(a, b, input) {
 }
 
 /**
- * The fixed `file` relation of a pair that declares the same file, or null.
- *
- * @param {string} a
- * @param {string} b
- * @param {RelationsInput} input
- * @returns {PlacementRelation|null}
- */
-function fileRelation(a, b, input) {
-  const files = sharedFiles(a, b, input);
-  if (files.length === 0) {
-    return null;
-  }
-  return {
-    a,
-    b,
-    relation: 'conflict',
-    source: 'fixed',
-    basis: 'file',
-    overlap: files,
-    confidence: null,
-    jev_choice: null,
-    judged_at: null
-  };
-}
-
-/**
- * The relation a jev answer gives a pair. On an overlapping pair only a
- * confident `independent` stays parallel; any other unadopted answer guards
- * the pair as a conflict (UI-lsr4 §3.2).
- *
- * @param {{ choice: PlacementJevChoice, confidence: number }} judgment
- * @param {boolean} overlapping
- * @returns {{ relation: import('./wire.js').PlacementRelationKind, guard: boolean }}
- */
-function jevRelation(judgment, overlapping) {
-  const threshold =
-    overlapping && judgment.choice === 'independent'
-      ? OVERLAP_INDEPENDENT_CONFIDENCE
-      : ADOPT_CONFIDENCE;
-  if (judgment.confidence >= threshold) {
-    return { relation: judgment.choice, guard: false };
-  }
-  return overlapping
-    ? { relation: 'conflict', guard: true }
-    : { relation: 'unknown', guard: false };
-}
-
-/**
  * The relation fields an adopted preference adds (UI-unf5 §3.3): `prefer`
  * names the side better landed first in small-id orientation — the request's
  * A is the pair's `a`, as for `a_first` — and nothing below
@@ -252,6 +196,7 @@ export function placementRelations(input) {
   const jev_pairs = new Map();
   /** @type {Map<string, boolean>} Pair key → settled (answered or failed). */
   const progress = new Map();
+  const strategy = input.placement_strategy || 'aggressive';
   const candidate_set = new Set(input.candidates);
   const counterparts = [
     ...input.candidates,
@@ -264,6 +209,7 @@ export function placementRelations(input) {
     let compared = 0;
     let material_missing = false;
     let judging = false;
+    let files_pending = false;
     /** @type {{ key: string, reason: string }|null} */
     let first_failure = null;
     for (const other of counterparts) {
@@ -282,18 +228,62 @@ export function placementRelations(input) {
       const digest_b = input.digests[b];
       const has_material =
         typeof digest_a === 'string' && typeof digest_b === 'string';
-      const file = fileRelation(a, b, input);
-      if (file) {
-        // Asked for the preference only: the shared file already decides the
-        // constraint, so neither the answer nor a failure touches the state.
-        relations[key] = file;
-        if (has_material) {
-          const overlap = scopeOverlap(a, b, input);
-          jev_pairs.set(key, overlap.length > 0 ? { a, b, overlap } : { a, b });
-          const judgment = input.judgmentFor(a, b, digest_a, digest_b);
-          if (judgment && judgment.kind === 'answer') {
-            Object.assign(file, preferFields(judgment));
-          }
+      const overlap = scopeOverlap(a, b, input);
+      const files = overlap.length ? sharedFiles(a, b, input) : [];
+      if (has_material) {
+        jev_pairs.set(key, overlap.length > 0 ? { a, b, overlap } : { a, b });
+      }
+      const judgment = has_material
+        ? input.judgmentFor(a, b, digest_a, digest_b)
+        : null;
+      if (judgment?.kind === 'answer') {
+        total += 1;
+        done += 1;
+        progress.set(key, true);
+        relations[key] = projectRelation(
+          {
+            a,
+            b,
+            relation: judgment.choice,
+            source: 'jev',
+            ...(overlap.length > 0 ? { overlap } : {}),
+            ...(files.length ? { shared_files: files } : {}),
+            confidence: judgment.confidence,
+            jev_choice: judgment.choice,
+            judged_at: judgment.judged_at,
+            ...preferFields(judgment)
+          },
+          strategy
+        );
+        continue;
+      }
+      const reason =
+        digest_a === null || digest_b === null
+          ? 'material_missing'
+          : judgment?.kind === 'failed'
+            ? judgment.reason
+            : input.key_state === 'missing'
+              ? 'key_missing'
+              : null;
+      if (files.length) {
+        relations[key] = {
+          a,
+          b,
+          relation: 'conflict',
+          source: 'fixed',
+          basis: 'file',
+          overlap: files,
+          file_fallback: reason || 'judging',
+          confidence: null,
+          jev_choice: null,
+          judged_at: null
+        };
+        if (has_material || reason === null) {
+          progress.set(key, reason !== null);
+        }
+        if (!reason) {
+          total += 1;
+          files_pending = true;
         }
         continue;
       }
@@ -303,33 +293,6 @@ export function placementRelations(input) {
         progress.set(key, false);
         continue;
       }
-      const overlap = scopeOverlap(a, b, input);
-      jev_pairs.set(key, overlap.length > 0 ? { a, b, overlap } : { a, b });
-      const judgment = input.judgmentFor(a, b, digest_a, digest_b);
-      if (judgment && judgment.kind === 'answer') {
-        done += 1;
-        progress.set(key, true);
-        const adopted = jevRelation(judgment, overlap.length > 0);
-        relations[key] = {
-          a,
-          b,
-          relation: adopted.relation,
-          source: 'jev',
-          ...(overlap.length > 0 ? { overlap } : {}),
-          ...(adopted.guard ? { overlap_guard: true } : {}),
-          confidence: judgment.confidence,
-          jev_choice: judgment.choice,
-          judged_at: judgment.judged_at,
-          ...preferFields(judgment)
-        };
-        continue;
-      }
-      const reason =
-        judgment && judgment.kind === 'failed'
-          ? judgment.reason
-          : input.key_state === 'missing'
-            ? 'key_missing'
-            : null;
       progress.set(key, reason !== null);
       if (reason === null) {
         judging = true;
@@ -355,6 +318,11 @@ export function placementRelations(input) {
         done,
         total
       };
+    } else if (files_pending) {
+      status[candidate] = projectStatus(
+        { state: 'pending', done, total, only_files_pending: true },
+        strategy
+      );
     } else {
       status[candidate] = { state: 'ready', done, total };
     }

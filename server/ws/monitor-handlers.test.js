@@ -1399,6 +1399,19 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
     expect(out.map((w) => w.root_dir)).toEqual([WS_A, WS_B]);
   });
 
+  test('projects the strategy beside the revision even for an empty workspace', () => {
+    const queues = {
+      [WS_A]: snapshot({ revision: 4, placement_strategy: 'conservative' })
+    };
+
+    const out = buildState({ workspaces: [WS_A], queues });
+
+    expect(out[0]).toMatchObject({
+      revision: 4,
+      placement_strategy: 'conservative'
+    });
+  });
+
   test('carries the CAS revision of each workspace', () => {
     const out = buildState({
       workspaces: [WS_A],

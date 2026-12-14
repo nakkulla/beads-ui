@@ -108,6 +108,7 @@ export function scopeDirectoryTest(root) {
 
 /**
  * @typedef {Object} ProjectInput
+ * @property {import('./wire.js').PlacementStrategy} [placement_strategy]
  * @property {string[]} candidates - Placeable candidate ids, display order.
  * @property {string[]} [waiting] - Movable waiting rows.
  * @property {string[]} members - Waiting entries and lane-occupying lineages.
@@ -656,11 +657,15 @@ export function createPlacementService(options) {
    * @param {Record<string, unknown>|undefined} row
    * @param {string[]|undefined} scope - The declared scope the placement
    * judgment reads for this bead.
-   * @returns {IssueMaterial|null}
+   * @returns {IssueMaterial|null|undefined} Undefined while the first spec
+   * read is in flight, null for known missing material.
    */
   function materialOf(workspace, id, row, scope) {
     const spec_path = row ? resolveSpecId(row).path : '';
     const spec = spec_path ? specSections.peek(workspace, spec_path) : null;
+    if (spec?.state === 'miss' && typeof row?.description === 'string') {
+      return undefined;
+    }
     const spec_ref = spec && spec.state === 'hit' ? spec.value : spec?.state;
     let by_id = memo.get(workspace);
     if (!by_id) {
@@ -697,17 +702,15 @@ export function createPlacementService(options) {
       latest_inputs.set(workspace, input);
       /** @type {Map<string, IssueMaterial>} */
       const materials = new Map();
-      /** @type {Record<string, string|null>} */
+      /** @type {Record<string, string|null|undefined>} */
       const digests = {};
       const ids = new Set([...input.candidates, ...input.members]);
       for (const id of ids) {
-        const material = materialOf(
-          workspace,
-          id,
-          input.rows?.get(id),
-          input.scopes[id]
-        );
-        digests[id] = material ? material.digest : null;
+        const material =
+          input.rows === null
+            ? undefined
+            : materialOf(workspace, id, input.rows.get(id), input.scopes[id]);
+        digests[id] = material === null ? null : material?.digest;
         if (material) {
           materials.set(id, material);
         }
@@ -737,6 +740,7 @@ export function createPlacementService(options) {
         blocked_by[blockee] = [...(blocked_by[blockee] || []), blocker];
       }
       const out = placementRelations({
+        placement_strategy: input.placement_strategy,
         candidates: [...new Set([...input.candidates, ...waiting])],
         members: input.members,
         blocked_by,

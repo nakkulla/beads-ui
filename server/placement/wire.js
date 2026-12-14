@@ -12,16 +12,20 @@
  */
 
 /**
+ * @typedef {'aggressive'|'conservative'} PlacementStrategy
+ */
+
+/**
  * A relation in small-id orientation. `unknown` is a jev answer below the
  * adoption confidence.
  *
- * @typedef {'independent'|'a_first'|'b_first'|'conflict'|'unknown'} PlacementRelationKind
+ * @typedef {'independent'|'a_first'|'b_first'|'conflict'|'merge_only'|'unknown'} PlacementRelationKind
  */
 
 /**
  * jev's first choice, in the same orientation.
  *
- * @typedef {'independent'|'a_first'|'b_first'|'conflict'} PlacementJevChoice
+ * @typedef {'independent'|'a_first'|'b_first'|'conflict'|'merge_only'} PlacementJevChoice
  */
 
 /**
@@ -33,26 +37,16 @@
 /**
  * One pair relation of `placement_relations`.
  *
- * - `source: 'fixed'` — decided by a machine-known condition; `basis` names
- *   it. `blocks`: a direct `blocks` edge, which orders the pair. `file`: both
- *   issues declare the same FILE item (UI-lsr4 §3.1), a `conflict` whose
- *   `overlap` lists those files. `confidence`, `jev_choice` and `judged_at`
- *   are null. `in_lane: true` marks a `blocks` edge between two members of one
- *   serial lane, shipped so the browser can apply the store's ordering rule to
- *   a preview.
- * - `source: 'jev'` — jev's cached answer. `overlap` lists the declared-scope
- *   prefixes the two issues meet on (a folder overlap). Without an overlap,
- *   `relation` is `jev_choice` when `confidence` ≥ 0.8, otherwise `unknown`.
- *   With one, `independent` needs ≥ 0.9 and any other unadopted answer becomes
- *   `conflict` with `overlap_guard: true` (UI-lsr4 §3.2). `judged_at` is the
- *   answer's epoch-ms time.
+ * Fixed relations are direct blocks edges or a serial fallback for shared
+ * files without an answer. A jev relation carries the original choice,
+ * confidence and overlap evidence alongside the projected relation for the
+ * saved strategy. Both previews can re-project the same evidence locally.
  *
  * `prefer` (UI-unf5 §3.3) names the side better landed first — `a` or `b`, the
  * same orientation as `a_first` — when jev's preference answer is
  * `a_better_first`/`b_better_first` at {@link PREFER_CONFIDENCE} or above;
  * `prefer_confidence` is that answer's confidence. Both are absent otherwise.
- * A `jev` relation or a `file` relation may carry them (a same-file pair is
- * asked for its preference only); a `blocks` relation never does. A
+ * A blocks relation never carries a preference. A
  * preference only orders; it never bundles, lanes or moves an insert index.
  *
  * @typedef {Object} PlacementRelation
@@ -63,6 +57,8 @@
  * @property {'blocks'|'file'} [basis] - Fixed relations only.
  * @property {string[]} [overlap] - The shared files of a `file` relation, or
  * the overlap prefixes of a jev relation whose declared scopes overlap.
+ * @property {string[]} [shared_files] - Exact file matches, distinct from folder prefixes.
+ * @property {string} [file_fallback] - judging, material_missing or the failure reason.
  * @property {true} [overlap_guard] - A jev relation on an overlapping pair
  * that became `conflict` because the answer fell short of its threshold.
  * @property {true} [in_lane] - In-lane `blocks` edges only.
@@ -94,12 +90,12 @@
  * `done`/`total` count the pairs that need jev (answered / all) and are present
  * whenever `total` > 0, so the browser can say "3쌍 중 1쌍 완료".
  *
- * A same-file pair is asked for its preference, but it is a fixed pair: its
- * judgment — pending, answered or failed — counts in no state, no `done` and
- * no `total` (UI-unf5 §3.2, §3.10).
+ * When only same-file pairs are pending the conservative preview can use
+ * their fixed serial fallback. The underlying counts remain available.
  *
  * @typedef {Object} PlacementStatus
  * @property {PlacementState} state
+ * @property {true} [only_files_pending]
  * @property {string} [reason]
  * @property {number} [done]
  * @property {number} [total]
@@ -142,7 +138,7 @@
 export const ADOPT_CONFIDENCE = 0.8;
 
 /**
- * On a pair whose declared scopes overlap, `independent` is adopted only at this
+ * On a conservative folder overlap, `independent` is adopted only at this
  * confidence or above (UI-lsr4 §3.2); a shorter answer is a guarded conflict.
  *
  * @type {number}
@@ -167,6 +163,80 @@ export const REFERENCE_CONFIDENCE = 0.5;
  * @type {number}
  */
 export const PREFER_CONFIDENCE = 0.7;
+
+/** @param {unknown} value
+ * @returns {value is PlacementStrategy}
+ */
+export function isPlacementStrategy(value) {
+  return value === 'aggressive' || value === 'conservative';
+}
+
+/** @param {unknown} value
+ * @returns {PlacementStrategy}
+ */
+export function placementStrategy(value) {
+  return isPlacementStrategy(value) ? value : 'aggressive';
+}
+
+/**
+ * Keep the evidence intact when switching the strategy in a preview.
+ *
+ * @param {PlacementRelation} raw
+ * @param {PlacementStrategy} strategy
+ * @returns {PlacementRelation}
+ */
+export function projectRelation(raw, strategy) {
+  if (raw.source !== 'jev' || !raw.jev_choice || raw.confidence === null) {
+    return raw;
+  }
+  const evidence = { ...raw };
+  delete evidence.overlap_guard;
+  const { jev_choice: choice, confidence } = raw;
+  const file = !!raw.shared_files?.length;
+  const guarded = strategy === 'conservative' && !!raw.overlap?.length;
+  const threshold =
+    guarded && !file && choice === 'independent'
+      ? OVERLAP_INDEPENDENT_CONFIDENCE
+      : ADOPT_CONFIDENCE;
+  if (confidence < threshold) {
+    return file || guarded
+      ? { ...evidence, relation: 'conflict', overlap_guard: true }
+      : { ...evidence, relation: 'unknown' };
+  }
+  const serialize =
+    strategy === 'conservative' &&
+    (choice === 'merge_only' || (file && choice === 'independent'));
+  return { ...evidence, relation: serialize ? 'conflict' : choice };
+}
+
+/**
+ * @param {PlacementStatus} status
+ * @param {PlacementStrategy} strategy
+ * @returns {PlacementStatus}
+ */
+export function projectStatus(status, strategy) {
+  if (!status.only_files_pending) {
+    return status;
+  }
+  const { done, total, only_files_pending } = status;
+  return strategy === 'aggressive'
+    ? { state: 'pending', reason: 'judging', done, total, only_files_pending }
+    : { state: done ? 'ready' : 'fixed_only', done, total, only_files_pending };
+}
+
+/**
+ * @param {Record<string, PlacementStatus>|undefined} statuses
+ * @param {PlacementStrategy} strategy
+ * @returns {Record<string, PlacementStatus>}
+ */
+export function projectStatuses(statuses, strategy) {
+  return Object.fromEntries(
+    Object.entries(statuses || {}).map(([id, status]) => [
+      id,
+      projectStatus(status, strategy)
+    ])
+  );
+}
 
 /** @type {string} Separator of a pair key; never part of a bead id. */
 export const PAIR_KEY_SEPARATOR = '|';

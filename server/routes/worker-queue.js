@@ -386,6 +386,8 @@ export function workerQueueGetHandler(req, res) {
 
 /**
  * Read a placement recommendation for POST /api/worker/queue/recommend.
+ * Strategy and merge risks are response-only. Both placement routes below
+ * pass explicit fields so a conversation cannot set a UI preview strategy.
  *
  * @param {Request} req
  * @param {Response} res

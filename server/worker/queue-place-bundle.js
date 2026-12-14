@@ -34,6 +34,7 @@ const log = debug('worker:queue-place-bundle');
  * the bound bead's own row.
  * @property {number} expected_revision
  * @property {(queue: Queue) => boolean} [matches_preview]
+ * @property {Queue['placement_strategy']} [placement_strategy]
  * @property {PlacementAuthorization} [authoring]
  */
 
@@ -218,6 +219,7 @@ export async function placeBundleInQueue(workspace_key, input) {
     steps,
     authoring: input.authoring?.proof,
     append_only: !!input.matches_preview,
+    placement_strategy: input.placement_strategy,
     blocks_edges
   });
   if (!result.ok) {

@@ -1592,6 +1592,8 @@ describe('queue recommendation', () => {
         ok: true,
         revision: 7,
         state: 'ready',
+        placement_strategy: 'aggressive',
+        merge_risks: [],
         request: {
           endpoint: '/place',
           body: placePayload(
@@ -1602,6 +1604,24 @@ describe('queue recommendation', () => {
         }
       }
     });
+  });
+
+  test('reads the saved strategy without accepting a recommendation override', async () => {
+    projectRecommendation({ A: { state: 'no_counterpart' } });
+    seedQueueFile({ revision: 7, placement_strategy: 'conservative' });
+
+    const result = await postRecommend({
+      root_dir: workspace,
+      bead_ids: ['A'],
+      placement_strategy: 'aggressive'
+    });
+
+    expect(result.body).toMatchObject({
+      revision: 7,
+      placement_strategy: 'conservative',
+      merge_risks: []
+    });
+    expect(result.body.request.body).not.toHaveProperty('placement_strategy');
   });
 
   test('omits the write request when placing needs a waiting counterpart moved', async () => {

@@ -19,6 +19,10 @@
  * @import { PlacementPlan, PlannedPlacement } from '../../utils/placement/compute.js'
  */
 import { html } from 'lit-html';
+import {
+  isPlacementStrategy,
+  projectStatus
+} from '../../../server/placement/wire.js';
 import { sendPlacementBatch, sendReplan } from '../../utils/placement/apply.js';
 import {
   formatClockLocal,
@@ -28,6 +32,7 @@ import { createPlacementRefresh } from '../worker/placement-refresh.js';
 import {
   PLACEMENT_LABELS,
   candidatePlacementStatus,
+  createStrategyControls,
   fullPlacementPlan,
   fullPlacementPreview,
   hasReplanRows,
@@ -119,6 +124,7 @@ export function foldedStateCounts(status, rows) {
 export function createMonitorPlacementPanel(options) {
   const { transport, requestRender } = options;
   const refresh = createPlacementRefresh(options);
+  const strategy = createStrategyControls(options);
   let open = false;
   /** @type {'append'|'replan'} */
   let mode = 'append';
@@ -171,7 +177,7 @@ export function createMonitorPlacementPanel(options) {
   }
 
   /**
-   * Visible repositories whose snapshot carries `placement_status`, by name.
+   * Visible repositories with judgments or a stored strategy, by name.
    *
    * @returns {MonitorPlacementRepo[]}
    */
@@ -179,26 +185,14 @@ export function createMonitorPlacementPanel(options) {
     return options
       .repos()
       .filter((repo) => {
-        const status = objectOf(
-          options.queueOf(repo.root_dir)
-        ).placement_status;
-        return !!status && typeof status === 'object';
+        const queue = objectOf(options.queueOf(repo.root_dir));
+        const status = queue.placement_status;
+        return (
+          (!!status && typeof status === 'object') ||
+          isPlacementStrategy(queue.placement_strategy)
+        );
       })
       .sort((a, b) => a.name.localeCompare(b.name));
-  }
-
-  /**
-   * Repositories with at least one candidate entry — the ones the panel shows.
-   *
-   * @returns {MonitorPlacementRepo[]}
-   */
-  function entryRepos() {
-    return materialRepos().filter(
-      (repo) =>
-        (mode === 'replan' && hasReplanRows(options.queueOf(repo.root_dir))) ||
-        Object.keys(objectOf(options.queueOf(repo.root_dir).placement_status))
-          .length > 0
-    );
   }
 
   /**
@@ -208,7 +202,7 @@ export function createMonitorPlacementPanel(options) {
    * @returns {MonitorPlacementRepo[]}
    */
   function panelRepos() {
-    const list = entryRepos();
+    const list = materialRepos();
     const seen = new Set(list.map((repo) => repo.root_dir));
     for (const repo of options.repos()) {
       if (results.has(repo.root_dir) && !seen.has(repo.root_dir)) {
@@ -256,7 +250,8 @@ export function createMonitorPlacementPanel(options) {
       options.queueOf(root_dir),
       orderOf(root_dir),
       checksOf(root_dir),
-      mode
+      mode,
+      strategy.selected(root_dir, options.queueOf(root_dir))
     );
   }
 
@@ -288,6 +283,7 @@ export function createMonitorPlacementPanel(options) {
 
   function reset() {
     displayed.clear();
+    strategy.reset();
     generation += 1;
     checks.clear();
     targets.clear();
@@ -302,7 +298,7 @@ export function createMonitorPlacementPanel(options) {
    * @param {MonitorPlacementRepo[]} repos
    */
   async function apply(repos) {
-    if (!transport || applying !== null) {
+    if (!transport || applying !== null || strategy.saving) {
       return;
     }
     /** @type {Array<{ repo: MonitorPlacementRepo, order: import('../worker/placement.js').PlacementOrder, shown: PlannedPlacement[],plan:PlacementPlan }>} */
@@ -344,7 +340,12 @@ export function createMonitorPlacementPanel(options) {
                 root_dir,
                 shown,
                 queue: options.queueOf(root_dir),
-                recompute: placementRecompute(order),
+                preview_plan: plan,
+                recompute: placementRecompute(
+                  order,
+                  undefined,
+                  plan.placement_strategy
+                ),
                 validate_preview: true,
                 adopt: (queue) => adoptQueue(root_dir, queue),
                 snapshot: () => options.queueOf(root_dir)
@@ -371,6 +372,7 @@ export function createMonitorPlacementPanel(options) {
         };
       }
       if (generation === started) {
+        strategy.reset(root_dir);
         results.set(root_dir, result);
         if (result.stopped === null) {
           checks.delete(root_dir);
@@ -393,7 +395,9 @@ export function createMonitorPlacementPanel(options) {
 
   function rejudgeAll() {
     const targets = materialRepos().filter(
-      (repo) => !open || isTarget(repo.root_dir)
+      (repo) =>
+        options.queueOf(repo.root_dir).placement_status &&
+        (!open || isTarget(repo.root_dir))
     );
     refresh.start(targets);
   }
@@ -424,6 +428,15 @@ export function createMonitorPlacementPanel(options) {
             ? `✓ ${result.placed}건 재배치`
             : `✓ ${result.placed}건 넣음`}
       </span>
+      ${isPlacementStrategy(options.queueOf(repo.root_dir).placement_strategy)
+        ? html`<span
+            >저장된 전략 ·
+            ${options.queueOf(repo.root_dir).placement_strategy ===
+            'conservative'
+              ? '보수적'
+              : '적극적'}</span
+          >`
+        : ''}
       ${result.stopped
         ? html`<button
             type="button"
@@ -441,8 +454,7 @@ export function createMonitorPlacementPanel(options) {
   /**
    * One repository's line under its repo group head (UI-golv): the `적용 대상`
    * check, the counts, the judging progress and time, and `[이 레포만 적용]` —
-   * or the result line once applied. Nothing for a repository without a
-   * recommendable candidate; its folded line stands at the group bottom.
+   * or the result line once applied. Idle repositories keep the strategy control.
    *
    * @param {MonitorPlacementRepo} repo
    * @returns {import('lit-html').TemplateResult|''}
@@ -453,11 +465,14 @@ export function createMonitorPlacementPanel(options) {
       return resultHeadTemplate(repo, result);
     }
     const material = planOf(repo.root_dir);
-    if (material.ready.length === 0) {
-      return '';
-    }
     const queue = options.queueOf(repo.root_dir);
-    const busy = applying !== null;
+    const busy = applying !== null || strategy.saving;
+    const controls = strategy.template(repo.root_dir, material.plan, busy);
+    if (material.ready.length === 0) {
+      return html`<div class="mon-plan__head" data-root-dir=${repo.root_dir}>
+        ${controls}
+      </div>`;
+    }
     const progress = judgingProgress(queue);
     const latest = latestJudgedAt(queue);
     displayed.set(repo.root_dir, material.plan);
@@ -508,6 +523,7 @@ export function createMonitorPlacementPanel(options) {
       >
         이 레포만 적용 (${count})
       </button>
+      ${controls}
     </div>`;
   }
 
@@ -527,6 +543,9 @@ export function createMonitorPlacementPanel(options) {
     const material = planOf(repo.root_dir);
     const lines = placementPlanLines(material.plan, null);
     if (material.ready.length === 0) {
+      if (!Object.keys(material.status).length) {
+        return '';
+      }
       return html`<details
         class="mon-plan__repo mon-plan__repo--folded"
         data-root-dir=${repo.root_dir}
@@ -602,6 +621,9 @@ export function createMonitorPlacementPanel(options) {
           Object.keys(objectOf(options.queueOf(repo.root_dir).placement_status))
             .length > 0
       ).length;
+      const can_replan = material.some((repo) =>
+        hasReplanRows(options.queueOf(repo.root_dir))
+      );
       const judging = material.filter(
         (repo) => judgingProgress(options.queueOf(repo.root_dir)) !== null
       ).length;
@@ -623,12 +645,19 @@ export function createMonitorPlacementPanel(options) {
           type="button"
           class="op-btn mon-plan__replan"
           aria-pressed=${open && mode === 'replan'}
-          ?disabled=${!material.some((repo) =>
-            hasReplanRows(options.queueOf(repo.root_dir))
-          )}
+          ?disabled=${!can_replan}
         >
           ${PLACEMENT_LABELS.replan}
         </button>
+        ${shown === 0 && !can_replan
+          ? html`<button
+              type="button"
+              class="op-btn mon-plan__strategy-open"
+              aria-pressed=${open}
+            >
+              배치 전략
+            </button>`
+          : ''}
         ${judging > 0
           ? html`<span class="mon-plan__judging"
               >판정 중 · ${judging}개 레포</span
@@ -647,8 +676,7 @@ export function createMonitorPlacementPanel(options) {
     },
     /**
      * The repositories that get a repo group while the panel is open (UI-5cmo
-     * §3.1): every repository with candidate entries or a result line, by
-     * name. Empty while closed.
+     * §3.1), including idle repositories for strategy-only changes.
      *
      * @returns {string[]}
      */
@@ -679,9 +707,11 @@ export function createMonitorPlacementPanel(options) {
      * @param {string} id
      */
     candidateStatus(root_dir, id) {
-      return open && !results.has(root_dir)
+      const queue = options.queueOf(root_dir);
+      const status = queue?.placement_status?.[id];
+      return open && !results.has(root_dir) && status
         ? candidatePlacementStatus(
-            options.queueOf(root_dir)?.placement_status?.[id]
+            projectStatus(status, strategy.selected(root_dir, queue))
           )
         : '';
     },
@@ -717,7 +747,7 @@ export function createMonitorPlacementPanel(options) {
       if (!open || results.has(root_dir)) {
         return null;
       }
-      return { busy: applying !== null, root_dir };
+      return { busy: applying !== null || strategy.saving, root_dir };
     },
     /**
      * Whether a repository's `적용 대상` box is off while the panel is open —
@@ -781,7 +811,7 @@ export function createMonitorPlacementPanel(options) {
         <button
           type="button"
           class="op-btn op-btn--primary mon-plan__apply-all"
-          ?disabled=${total === 0 || applying !== null}
+          ?disabled=${total === 0 || applying !== null || strategy.saving}
           title="적용 대상으로 고른 레포 중 체크한 자리가 있는 레포를 이름순으로 하나씩 적용합니다"
         >
           선택한 레포 적용
@@ -807,17 +837,33 @@ export function createMonitorPlacementPanel(options) {
         return false;
       }
       const toggle = /** @type {HTMLButtonElement|null} */ (
-        target.closest('.mon-plan__open, .mon-plan__replan')
+        target.closest(
+          '.mon-plan__open, .mon-plan__replan, .mon-plan__strategy-open'
+        )
       );
       if (toggle) {
         if (!toggle.disabled) {
           const next = toggle.classList.contains('mon-plan__replan')
             ? 'replan'
             : 'append';
-          open = !open || mode !== next;
+          const switching = open && mode !== next;
+          open = !open || switching;
           mode = next;
-          if (open) {
-            for (const repo of entryRepos()) {
+          if (switching) {
+            displayed.clear();
+            results.clear();
+          } else {
+            reset();
+          }
+          if (open && !toggle.classList.contains('mon-plan__strategy-open')) {
+            for (const repo of materialRepos()) {
+              const queue = options.queueOf(repo.root_dir);
+              if (
+                !Object.keys(queue.placement_status || {}).length &&
+                !(mode === 'replan' && hasReplanRows(queue))
+              ) {
+                continue;
+              }
               const root = repo.root_dir;
               requestPlacementPreview(
                 transport,
@@ -829,7 +875,6 @@ export function createMonitorPlacementPanel(options) {
               );
             }
           }
-          reset();
           requestRender();
         }
         return true;

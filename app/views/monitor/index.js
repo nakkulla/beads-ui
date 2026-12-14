@@ -944,20 +944,20 @@ export function createMonitorView(mount_element, options) {
   const placement_panel = createMonitorPlacementPanel({
     transport,
     subscribePlacementRefresh: options.subscribePlacementRefresh,
-    repos: () => {
-      const workspaces =
-        pipelineStore && pipelineStore.get ? pipelineStore.get() : null;
-      return (Array.isArray(workspaces) ? workspaces : [])
-        .filter((entry) => entry && typeof entry.root_dir === 'string')
-        .map((entry) => ({
-          root_dir: entry.root_dir,
-          name:
-            typeof entry.name === 'string' && entry.name
-              ? entry.name
-              : entry.root_dir
-        }));
+    // Idle repositories only have a workspaces_state row. The lane model
+    // already includes them in groups_by_root.
+    repos: () => [...lanes.groups_by_root.values()],
+    queueOf: (root_dir) => {
+      const queue = queueOf(root_dir);
+      const state = pipelineStore
+        ?.getWorkspacesState?.()
+        .find((row) => row.root_dir === root_dir);
+      return state &&
+        (queue.revision === undefined || state.revision > queue.revision) &&
+        state.placement_strategy !== undefined
+        ? state
+        : queue;
     },
-    queueOf: (root_dir) => queueOf(root_dir),
     candidatesOf: (root_dir) =>
       lanes.runnable.filter((item) => item.root_dir === root_dir),
     adopt: (root_dir, queue) => {

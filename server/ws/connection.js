@@ -173,6 +173,7 @@ import {
   handleWorkerQueueReorder,
   handleWorkerQueueReplan,
   handleWorkerQueueSetOrchestrationDefaults,
+  handleWorkerQueueSetPlacementStrategy,
   handleWorkerQueueSetSerialLaneCount,
   handleWorkerQueueSetSlots,
   handleWorkerQueueStartNow,
@@ -722,6 +723,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-placement-preview':
       await handleWorkerPlacementPreview(ws, req);
+      return;
+    case 'worker-queue-set-placement-strategy':
+      await handleWorkerQueueSetPlacementStrategy(ws, req);
       return;
     case 'worker-queue-replan':
       await handleWorkerQueueReplan(ws, req);
