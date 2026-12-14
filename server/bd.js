@@ -22,6 +22,7 @@ import {
 } from './bd-json.js';
 import { resolveDbPath } from './db.js';
 import { debug } from './logging.js';
+import { startPhase } from './ws/request-timing.js';
 
 /**
  * @import { BdJsonError, BdProtocol } from './bd-json.js'
@@ -150,6 +151,7 @@ function runBdUnlocked(args, options = {}) {
   const final_args = buildBdArgs(args, options);
 
   return new Promise((resolve) => {
+    const finishCommand = startPhase('command');
     const child = spawn(bin, final_args, spawn_opts);
 
     /** @type {string[]} */
@@ -210,6 +212,7 @@ function runBdUnlocked(args, options = {}) {
         clearImmediate(timeout_check);
       }
       const exit_code = Number(code || 0);
+      finishCommand(timed_out ? 'timeout' : exit_code === 0 ? 'ok' : 'error');
       resolve({
         code: timed_out && exit_code === 0 ? 124 : exit_code,
         stdout: out_chunks.join(''),
@@ -290,8 +293,12 @@ async function withBdRunLane(lane_key, operation) {
   const tail = previous.then(() => current);
   bd_run_lanes.set(lane_key, tail);
 
+  const finishLane = startPhase('lane');
   await previous;
+  finishLane();
+  const finishSlot = startPhase('slot');
   await acquireBdSlot();
+  finishSlot();
   try {
     return await operation();
   } finally {
@@ -478,7 +485,19 @@ export function stderrTail(text) {
 export async function runBdJson(args, options = {}) {
   const command_family = options.command_family || bdCommandFamily(args);
   const result = await runBd(args, options);
+  const finish = startPhase('decode');
+  const decoded = decodeBdJson(result, args, command_family);
+  finish(decoded.ok ? 'ok' : 'error');
+  return decoded;
+}
 
+/**
+ * @param {Awaited<ReturnType<typeof runBd>>} result
+ * @param {string[]} args
+ * @param {string} command_family
+ * @returns {BdJsonResult}
+ */
+function decodeBdJson(result, args, command_family) {
   if (result.timed_out === true) {
     log('bd timed out (args=%o)', args);
     return bdJsonFailure(
@@ -654,7 +673,20 @@ function bdCommandFamily(args) {
  */
 export async function kvGetJson(key, options = {}) {
   const result = await runBd(['kv', 'get', key, '--json'], options);
-  const workspace_key = observationWorkspaceKey('kv', options.cwd);
+  const finish = startPhase('decode');
+  const decoded = decodeKvRead(result, key, options.cwd);
+  finish(decoded.ok ? 'ok' : 'error');
+  return decoded;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof runBd>>} result
+ * @param {string} key
+ * @param {string} [cwd]
+ * @returns {KvGetResult}
+ */
+function decodeKvRead(result, key, cwd) {
+  const workspace_key = observationWorkspaceKey('kv', cwd);
 
   /**
    * Record the protocol observation and return the failure.

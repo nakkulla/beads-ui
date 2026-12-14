@@ -51,7 +51,16 @@ import {
   invalidateSessionDefaults,
   invalidateWorkspaceAccounts
 } from './monitor-handlers.js';
+import { startPhase, submitResponse } from './request-timing.js';
 import { targetWorkspaceOf } from './workspace-target.js';
+
+/**
+ * @param {WebSocket} ws
+ * @param {import('../../app/protocol.js').ReplyEnvelope} reply
+ */
+function sendReply(ws, reply) {
+  submitResponse(reply.ok, () => ws.send(JSON.stringify(reply)));
+}
 
 /**
  * The quick_fix lane as a dispatch reads it: its own keys over the general
@@ -198,7 +207,9 @@ function workerUnavailable(code) {
  * @param {string} root
  */
 async function resolveSnapshot(root) {
+  const finish = startPhase('address');
   const result = await resolveWorkerUrl({ root });
+  finish(result.status === 'ok' ? 'ok' : 'error');
   return result.status === 'ok'
     ? result
     : workerUnavailable('helper_unavailable');
@@ -212,30 +223,28 @@ export async function handleGetSessionDefaults(ws, req) {
   log('get-session-defaults');
   const target = kvTargetOf(ws, req.payload);
   if (!target.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bad_request',
-          'payload.root_dir must be an absolute path in the available workspace list'
-        )
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bad_request',
+        'payload.root_dir must be an absolute path in the available workspace list'
       )
     );
     return;
   }
   const read = await readSessionDefaults(ws, target);
   if (!read.ok) {
-    ws.send(JSON.stringify(makeError(req, 'kv_read_failed', read.error)));
+    sendReply(ws, makeError(req, 'kv_read_failed', read.error));
     return;
   }
-  ws.send(
-    JSON.stringify(
-      makeOk(req, {
-        values: read.values,
-        warnings: read.warnings,
-        worker_url: await resolveSnapshot(target.root)
-      })
-    )
+  sendReply(
+    ws,
+    makeOk(req, {
+      values: read.values,
+      warnings: read.warnings,
+      worker_url: await resolveSnapshot(target.root)
+    })
   );
 }
 
@@ -247,13 +256,12 @@ export async function handleSetSessionDefaults(ws, req) {
   log('set-session-defaults');
   const target = kvTargetOf(ws, req.payload);
   if (!target.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bad_request',
-          'payload.root_dir must be an absolute path in the available workspace list'
-        )
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bad_request',
+        'payload.root_dir must be an absolute path in the available workspace list'
       )
     );
     return;
@@ -261,7 +269,7 @@ export async function handleSetSessionDefaults(ws, req) {
   const { values } = /** @type {any} */ (req.payload || {});
   const validated = validateSessionDefaultsPatch(values);
   if (!validated.ok) {
-    ws.send(JSON.stringify(makeError(req, 'bad_request', validated.reason)));
+    sendReply(ws, makeError(req, 'bad_request', validated.reason));
     return;
   }
 
@@ -269,7 +277,7 @@ export async function handleSetSessionDefaults(ws, req) {
   // what narrows the clobber window to per-key last-write-wins (spec §C.2).
   const before = await readSessionDefaults(ws, target);
   if (!before.ok) {
-    ws.send(JSON.stringify(makeError(req, 'kv_read_failed', before.error)));
+    sendReply(ws, makeError(req, 'kv_read_failed', before.error));
     return;
   }
   // The stored runtime decides whether a split agy id fills in a runtime the
@@ -278,9 +286,7 @@ export async function handleSetSessionDefaults(ws, req) {
     current: before.raw
   });
   if (!against_stored.ok) {
-    ws.send(
-      JSON.stringify(makeError(req, 'bad_request', against_stored.reason))
-    );
+    sendReply(ws, makeError(req, 'bad_request', against_stored.reason));
     return;
   }
   const next = mergeSessionDefaults(before.raw, against_stored.patch);
@@ -295,7 +301,7 @@ export async function handleSetSessionDefaults(ws, req) {
     const reason = !general_speed.ok
       ? /** @type {{ reason: string }} */ (general_speed).reason
       : `quick_fix_${/** @type {{ reason: string }} */ (quick_fix_speed).reason}`;
-    ws.send(JSON.stringify(makeError(req, 'bad_request', reason)));
+    sendReply(ws, makeError(req, 'bad_request', reason));
     return;
   }
   try {
@@ -326,13 +332,12 @@ export async function handleSetSessionDefaults(ws, req) {
         break;
       }
       if (!cleared.conflict || attempt === 1) {
-        ws.send(
-          JSON.stringify(
-            makeError(
-              req,
-              'queue_write_failed',
-              'Failed to clear preset identity'
-            )
+        sendReply(
+          ws,
+          makeError(
+            req,
+            'queue_write_failed',
+            'Failed to clear preset identity'
           )
         );
         return;
@@ -344,34 +349,31 @@ export async function handleSetSessionDefaults(ws, req) {
       target.root,
       err
     );
-    ws.send(
-      JSON.stringify(
-        makeError(req, 'queue_write_failed', 'Failed to clear preset identity')
-      )
+    sendReply(
+      ws,
+      makeError(req, 'queue_write_failed', 'Failed to clear preset identity')
     );
     return;
   }
 
   const written = await writeKv(ws, target, SESSION_DEFAULTS_KV_KEY, next);
   if (!written.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(req, 'kv_write_failed', written.error || 'bd kv set failed')
-      )
+    sendReply(
+      ws,
+      makeError(req, 'kv_write_failed', written.error || 'bd kv set failed')
     );
     return;
   }
 
   const after = await readSessionDefaults(ws, target);
   if (!after.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bd_readback_failed',
-          after.error,
-          readbackFailureDetail('kv_readback_failed')
-        )
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bd_readback_failed',
+        after.error,
+        readbackFailureDetail('kv_readback_failed')
       )
     );
     return;
@@ -381,14 +383,13 @@ export async function handleSetSessionDefaults(ws, req) {
       ? after.values[key]
       : null;
     if (observed !== value) {
-      ws.send(
-        JSON.stringify(
-          makeError(
-            req,
-            'bd_readback_failed',
-            `session default did not persist: ${key}`,
-            readbackFailureDetail('kv_readback_mismatch')
-          )
+      sendReply(
+        ws,
+        makeError(
+          req,
+          'bd_readback_failed',
+          `session default did not persist: ${key}`,
+          readbackFailureDetail('kv_readback_mismatch')
         )
       );
       return;
@@ -398,14 +399,13 @@ export async function handleSetSessionDefaults(ws, req) {
   // is the writer that knows which repo moved (UI-eey2 §9.4).
   invalidateSessionDefaults(target.root);
   kickScheduler(target.root);
-  ws.send(
-    JSON.stringify(
-      makeOk(req, {
-        values: after.values,
-        warnings: after.warnings,
-        worker_url: await resolveSnapshot(target.root)
-      })
-    )
+  sendReply(
+    ws,
+    makeOk(req, {
+      values: after.values,
+      warnings: after.warnings,
+      worker_url: await resolveSnapshot(target.root)
+    })
   );
 }
 
@@ -427,13 +427,12 @@ export async function handleSetWorkerUrlCommon(ws, req) {
     typeof expected_revision !== 'string' ||
     expected_revision.length === 0
   ) {
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bad_request',
-          'A canonical origin or null and a non-empty revision are required'
-        )
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bad_request',
+        'A canonical origin or null and a non-empty revision are required'
       )
     );
     return;
@@ -441,21 +440,19 @@ export async function handleSetWorkerUrlCommon(ws, req) {
   const saved = await commonSet({ value, expected_revision });
   if (saved.status !== 'ok') {
     const code = saved.error.code;
-    ws.send(
-      JSON.stringify(
-        makeError(req, code, `Common Worker address save failed: ${code}`)
-      )
+    sendReply(
+      ws,
+      makeError(req, code, `Common Worker address save failed: ${code}`)
     );
     return;
   }
-  ws.send(
-    JSON.stringify(
-      makeOk(req, {
-        common_saved: true,
-        common: saved.common,
-        worker_url: await resolveSnapshot(target.root)
-      })
-    )
+  sendReply(
+    ws,
+    makeOk(req, {
+      common_saved: true,
+      common: saved.common,
+      worker_url: await resolveSnapshot(target.root)
+    })
   );
 }
 
@@ -466,13 +463,12 @@ export async function handleSetWorkerUrlCommon(ws, req) {
  * @param {RequestEnvelope} req
  */
 function sendBadRoot(ws, req) {
-  ws.send(
-    JSON.stringify(
-      makeError(
-        req,
-        'bad_request',
-        'payload.root_dir must be an absolute path in the available workspace list'
-      )
+  sendReply(
+    ws,
+    makeError(
+      req,
+      'bad_request',
+      'payload.root_dir must be an absolute path in the available workspace list'
     )
   );
 }
@@ -516,17 +512,16 @@ export async function handleGetWorkspaceAccounts(ws, req) {
   }
   const read = await readWorkspaceAccounts(ws, target);
   if (!read.ok) {
-    ws.send(JSON.stringify(makeError(req, 'kv_read_failed', read.error)));
+    sendReply(ws, makeError(req, 'kv_read_failed', read.error));
     return;
   }
-  ws.send(
-    JSON.stringify(
-      makeOk(req, {
-        state: read.state,
-        values: read.values,
-        warnings: read.warnings
-      })
-    )
+  sendReply(
+    ws,
+    makeOk(req, {
+      state: read.state,
+      values: read.values,
+      warnings: read.warnings
+    })
   );
 }
 
@@ -544,7 +539,7 @@ export async function handleSetWorkspaceAccounts(ws, req) {
   const { values } = /** @type {any} */ (req.payload || {});
   const invalid = validateWorkspaceAccountsPatch(values);
   if (invalid !== null) {
-    ws.send(JSON.stringify(makeError(req, 'bad_request', invalid)));
+    sendReply(ws, makeError(req, 'bad_request', invalid));
     return;
   }
   /** @type {Record<string, string|null>} */
@@ -559,31 +554,29 @@ export async function handleSetWorkspaceAccounts(ws, req) {
   // what narrows the clobber window to per-key last-write-wins.
   const before = await readWorkspaceAccounts(ws, target);
   if (!before.ok) {
-    ws.send(JSON.stringify(makeError(req, 'kv_read_failed', before.error)));
+    sendReply(ws, makeError(req, 'kv_read_failed', before.error));
     return;
   }
   const next = mergeWorkspaceAccounts(before.raw, patch);
 
   const written = await writeKv(ws, target, WORKSPACE_ACCOUNTS_KV_KEY, next);
   if (!written.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(req, 'kv_write_failed', written.error || 'bd kv set failed')
-      )
+    sendReply(
+      ws,
+      makeError(req, 'kv_write_failed', written.error || 'bd kv set failed')
     );
     return;
   }
 
   const after = await readWorkspaceAccounts(ws, target);
   if (!after.ok) {
-    ws.send(
-      JSON.stringify(
-        makeError(
-          req,
-          'bd_readback_failed',
-          after.error,
-          readbackFailureDetail('kv_readback_failed')
-        )
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bd_readback_failed',
+        after.error,
+        readbackFailureDetail('kv_readback_failed')
       )
     );
     return;
@@ -593,14 +586,13 @@ export async function handleSetWorkspaceAccounts(ws, req) {
       ? after.values[key]
       : null;
     if (observed !== value) {
-      ws.send(
-        JSON.stringify(
-          makeError(
-            req,
-            'bd_readback_failed',
-            `workspace account default did not persist: ${key}`,
-            readbackFailureDetail('kv_readback_mismatch')
-          )
+      sendReply(
+        ws,
+        makeError(
+          req,
+          'bd_readback_failed',
+          `workspace account default did not persist: ${key}`,
+          readbackFailureDetail('kv_readback_mismatch')
         )
       );
       return;
@@ -611,13 +603,12 @@ export async function handleSetWorkspaceAccounts(ws, req) {
   // one the TTL still holds. `workflow_session_defaults` is untouched here.
   invalidateWorkspaceAccounts(target.root);
   kickScheduler(target.root);
-  ws.send(
-    JSON.stringify(
-      makeOk(req, {
-        state: after.state,
-        values: after.values,
-        warnings: after.warnings
-      })
-    )
+  sendReply(
+    ws,
+    makeOk(req, {
+      state: after.state,
+      values: after.values,
+      warnings: after.warnings
+    })
   );
 }

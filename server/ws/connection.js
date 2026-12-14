@@ -107,6 +107,7 @@ import {
 } from './mutation-handlers.js';
 import { scheduleListRefresh, setRefreshDebounceMs } from './refresh.js';
 import { handleRelayDefaults } from './relay-defaults-handlers.js';
+import { receivedAt, traceRequest } from './request-timing.js';
 import { handleSearchIssues } from './search-handlers.js';
 import {
   handleGetSessionDefaults,
@@ -462,6 +463,7 @@ export function attachWsServer(http_server, options = {}) {
  * @param {RawData} data
  */
 export async function handleMessage(ws, data) {
+  const received = receivedAt();
   /** @type {unknown} */
   let json;
   try {
@@ -511,19 +513,27 @@ export async function handleMessage(ws, data) {
       await handleUpdateImplTarget(ws, req);
       return;
     case 'get-session-defaults':
-      await handleGetSessionDefaults(ws, req);
+      await traceRequest(req.type, received, () =>
+        handleGetSessionDefaults(ws, req)
+      );
       return;
     case 'set-session-defaults':
-      await handleSetSessionDefaults(ws, req);
+      await traceRequest(req.type, received, () =>
+        handleSetSessionDefaults(ws, req)
+      );
       return;
     case 'set-worker-url-common':
       await handleSetWorkerUrlCommon(ws, req);
       return;
     case 'get-workspace-accounts':
-      await handleGetWorkspaceAccounts(ws, req);
+      await traceRequest(req.type, received, () =>
+        handleGetWorkspaceAccounts(ws, req)
+      );
       return;
     case 'set-workspace-accounts':
-      await handleSetWorkspaceAccounts(ws, req);
+      await traceRequest(req.type, received, () =>
+        handleSetWorkspaceAccounts(ws, req)
+      );
       return;
     case 'update-workflow-meta':
       await handleUpdateWorkflowMeta(ws, req);
