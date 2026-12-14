@@ -24,6 +24,7 @@ import {
   isImplementationAttempt
 } from '../../app/utils/active-attempts.js';
 import { entryFor } from '../bd.js';
+import { planGroupIndexFor } from '../list-adapters.js';
 import { createPoller } from '../poller.js';
 import {
   SESSION_DEFAULTS_KV_KEY,
@@ -49,6 +50,7 @@ import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
 } from '../workspace-accounts.js';
+import { peekWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 import { kvListJsonAtRoot, log } from './context.js';
 import {
   doneAtByBead,
@@ -462,6 +464,7 @@ function hasPipeline(snapshot) {
     'queue',
     'pr_wait',
     'done',
+    'session_done',
     'runnable',
     'deferred',
     'session_active',
@@ -810,6 +813,41 @@ export function buildMonitorPipeline(options = {}) {
     const done = Array.isArray(decorated.done) ? decorated.done : [];
     /** @type {Record<string, any>} */
     const projected = { ...decorated, done };
+    try {
+      const snapshot = peekWorkspaceSnapshot(root_dir);
+      if (snapshot) {
+        const worker_ids = laneBeadIds(projected, ['done']);
+        const groups = planGroupIndexFor(snapshot);
+        const closed = snapshot.all.filter(
+          (row) =>
+            row.status === 'closed' &&
+            row.issue_type !== 'gate' &&
+            row.closed_at !== null &&
+            !worker_ids.has(row.id)
+        );
+        if (closed.length) {
+          projected.session_done = closed.map((row) => {
+            const route = /** @type {{ route?: unknown } | undefined} */ (
+              row.metadata
+            )?.route;
+            return {
+              id: row.id,
+              title: row.title,
+              done_at: row.closed_at,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+              labels: row.labels,
+              priority: row.priority,
+              issue_type: row.issue_type,
+              plan_group: groups.get(row.id),
+              ...(typeof route === 'string' ? { route } : {})
+            };
+          });
+        }
+      }
+    } catch (err) {
+      log('monitor: closed lookup failed for %s: %o', root_dir, err);
+    }
     /** @type {Array<Record<string, unknown>>} */
     let runnable = [];
     try {

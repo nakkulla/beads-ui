@@ -4955,7 +4955,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
 
     // 세션이 끝낸 일 (UI-4tud §4.1·§4.3). 재료를 만드는 것은 호출자이고
     // (`get-comments` 조회·캐시), 여기서는 완료 레인에 그대로 합쳐 아래에서
-    // `done_at` 내림차순으로 다시 정렬한다. 기간 필터는 호출자가 이미 걸었다.
+    // `done_at` 내림차순으로 다시 정렬한다. 모니터는 전체 기간을 받으므로 여기서 기간을 거른다.
     for (const row of Array.isArray(workspace.session_done)
       ? workspace.session_done
       : []) {
@@ -4963,9 +4963,16 @@ export function buildLanes(workspaces, workspaces_state, options) {
       if (typeof bead_id !== 'string' || claimed.has(bead_id)) {
         continue;
       }
+      if (done_since !== undefined && row.done_at < done_since) {
+        continue;
+      }
       claimed.add(bead_id);
       done.push({
         ...base(bead_id),
+        done_layout: 'three_line',
+        ...(isWorkflowRoute(row.route)
+          ? { workflow: { route: row.route, chips: { route: row.route } } }
+          : {}),
         ...row,
         id: bead_id,
         root_dir,

@@ -1053,7 +1053,8 @@ const SHARED_BEADS = [
   'W-5',
   'W-6',
   'W-7',
-  'W-8'
+  'W-8',
+  'X-1'
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
@@ -2485,13 +2486,13 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
-  test('stands an issue closed outside the Worker only in the Worker done lane', async () => {
+  test('shows an issue closed outside the Worker in both done lanes', async () => {
     const { worker, monitor } = await drawBothTabs();
 
     expect(
       worker.querySelector('#worker-pane-done [data-bead-id="X-1"]')
     ).not.toBeNull();
-    expect(monitor.querySelector('[data-bead-id="X-1"]')).toBeNull();
+    expect(monitor.querySelectorAll('[data-bead-id="X-1"]')).toHaveLength(1);
   });
 
   test('places a deferred issue on both shelves', async () => {

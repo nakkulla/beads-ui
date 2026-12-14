@@ -6143,6 +6143,21 @@ describe('lane model running tile worker fields (UI-4tud §4.3)', () => {
 });
 
 describe('lane model session done rows (UI-4tud §4.3)', () => {
+  test('includes closed rows from the selected boundary onward once per bead', () => {
+    const source = workspace({
+      done: [{ bead_id: 'A-1', added_at: 120 }],
+      session_done: [
+        { id: 'A-1', done_at: 110 },
+        { id: 'A-2', done_at: 100 },
+        { id: 'A-3', done_at: 99 }
+      ]
+    });
+
+    const lanes = buildLanes([source], [state()], { done_since: 100 });
+
+    expect(lanes.done.map((row) => row.id)).toEqual(['A-1', 'A-2']);
+  });
+
   test('merges session rows into the completed lane by done_at desc', () => {
     const lanes = buildLanes(
       [
