@@ -1114,6 +1114,9 @@ export function createPrPoller(deps) {
    * @param {string} head_sha
    */
   function verifySuppressed(queue, bead_id, head_sha) {
+    if (Object.hasOwn(queue.merge_shelved ?? {}, bead_id)) {
+      return true;
+    }
     // The merge queue must first confirm the successor and retire the
     // resolver retry in the same durable write.
     if (

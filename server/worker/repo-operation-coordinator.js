@@ -560,16 +560,20 @@ export function createRepoOperationCoordinator(deps) {
 
   /**
    * A shared verify can acquire another PR binding after launch, when
-   * subjects no longer grow. Only defer a retry if every PR is shelved.
+   * subjects no longer grow. Only defer unstarted work if every PR is shelved.
    *
    * @param {import('./queue-store.js').Queue} queue
    * @param {import('./queue-store.js').RepoOperation} operation
    */
-  function shelvedVerifyRetry(queue, operation) {
+  function shelvedVerify(queue, operation) {
     if (
-      operation.repo_id !== deps.repo ||
       operation.kind !== 'verify' ||
-      operation.state !== 'retry_pending' ||
+      operation.source === 'manual' ||
+      (operation.state !== 'retry_pending' &&
+        !(
+          operation.state === 'queued' &&
+          operation.verify_wait_timeout_ms !== undefined
+        )) ||
       operation.target === 'base_only' ||
       operation.verify_stage === 'post_merge' ||
       operation.target_sha !== operation.verify_head_sha
@@ -593,7 +597,7 @@ export function createRepoOperationCoordinator(deps) {
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
     const repo = new_verify_repo ?? candidate?.repo_id ?? deps.repo;
-    if (candidate && shelvedVerifyRetry(queue, candidate)) {
+    if (candidate && shelvedVerify(queue, candidate)) {
       return true;
     }
     for (const [operation_id, operation] of Object.entries(operations)) {
@@ -621,6 +625,9 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         return true;
       }
+      if (shelvedVerify(queue, operation)) {
+        continue;
+      }
       if (
         operation.state === 'queued' &&
         operation.verify_wait_timeout_ms !== undefined
@@ -637,10 +644,7 @@ export function createRepoOperationCoordinator(deps) {
         }
         continue;
       }
-      if (
-        operation.state !== 'retry_pending' ||
-        shelvedVerifyRetry(queue, operation)
-      ) {
+      if (operation.state !== 'retry_pending') {
         continue;
       }
       // A waiting verify reserves priority over new work, but yields to
@@ -2431,7 +2435,11 @@ export function createRepoOperationCoordinator(deps) {
         declaration.timeout_mode === 'progress' && pre_merge
           ? 'progress'
           : 'total',
-      ...(waiting ? { verify_wait_timeout_ms: declaration.timeout_ms } : {}),
+      // Keep the initial launch claimable if the PR is shelved while the
+      // script is being prepared, even when the repository was idle.
+      ...(waiting || pr_verification
+        ? { verify_wait_timeout_ms: declaration.timeout_ms }
+        : {}),
       target_tree: materialized.tree_sha,
       verify_head_sha: candidate.head_sha,
       deploy_worktree: materialized.path,
@@ -2485,15 +2493,26 @@ export function createRepoOperationCoordinator(deps) {
         timeout_ms: declaration.timeout_ms
       };
     }
-    return launchInitialVerify(operation_id, operation, declaration.timeout_ms);
+    return launchInitialVerify(
+      operation_id,
+      operation,
+      declaration.timeout_ms,
+      false
+    );
   }
 
   /**
    * @param {string} operation_id
    * @param {import('./queue-store.js').RepoOperation} operation
    * @param {number} timeout_ms
+   * @param {boolean} [recheck_checkout]
    */
-  async function launchInitialVerify(operation_id, operation, timeout_ms) {
+  async function launchInitialVerify(
+    operation_id,
+    operation,
+    timeout_ms,
+    recheck_checkout = true
+  ) {
     const { workspace } = deps;
     const {
       repo_id: repo,
@@ -2506,7 +2525,7 @@ export function createRepoOperationCoordinator(deps) {
       !cwd ||
       !target_sha ||
       !target_tree ||
-      (waiting &&
+      (recheck_checkout &&
         !(
           await verify_checkout.verify({
             repo,
@@ -4470,7 +4489,7 @@ export function createRepoOperationCoordinator(deps) {
         operation.repo_id !== pending?.repo_id ||
         operation.target_sha !== pending?.target_sha ||
         operation.target_base !== pending?.target_base ||
-        shelvedVerifyRetry(queue, operation)
+        shelvedVerify(queue, operation)
       ) {
         return null;
       }

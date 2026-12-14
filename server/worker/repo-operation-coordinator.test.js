@@ -8462,6 +8462,67 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     }
   );
 
+  test('defers a first verify shelved during preparation without blocking deployment', async () => {
+    const { coordinator, store, start, materialize } = retryHarness();
+    materialize.mockImplementationOnce(async () => {
+      store.setMergeShelved(root, {
+        expected_revision: store.snapshot(root).revision,
+        bead_id: 'UI-1',
+        overlay: true,
+        on: true
+      });
+      return { ok: true, path: path.join(root, 'script') };
+    });
+
+    const run = await coordinator.ensureVerify(
+      verifyCandidate({ pr_url: 'https://github.com/o/r/pull/7' })
+    );
+    await coordinator.reconcile(root);
+    await coordinator.ensureDeploy(DEPLOY_SUBJECT);
+
+    expect(
+      store.snapshot(root).repo_operations[String(run.operation_id)].state
+    ).toBe('queued');
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: 'deploy' })
+    );
+  });
+
+  test('launches a queued verify shared with an unshelved PR', async () => {
+    const { coordinator, store, start, marker } = retryHarness();
+    await coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const run = await coordinator.ensureVerify(
+      verifyCandidate({ pr_url: 'https://github.com/o/r/pull/7' })
+    );
+    store.setMergeShelved(root, {
+      expected_revision: store.snapshot(root).revision,
+      bead_id: 'UI-1',
+      overlay: true,
+      on: true
+    });
+    marker.current = { exit_code: 0, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    await coordinator.reconcile(root);
+    const held = store.snapshot(root).repo_operations[String(run.operation_id)];
+
+    const shared = await coordinator.ensureVerify(
+      verifyCandidate({
+        bead_id: 'UI-2',
+        pr_number: 8,
+        pr_url: 'https://github.com/o/r/pull/8'
+      })
+    );
+    await coordinator.reconcile(root);
+
+    expect(held.state).toBe('queued');
+    expect(shared.operation_id).toBe(run.operation_id);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(
+      store.snapshot(root).repo_operations[String(run.operation_id)].state
+    ).toBe('running');
+  });
+
   test('stops observing a shelved retry without spending it', async () => {
     const harness = retryHarness({
       progress: true,

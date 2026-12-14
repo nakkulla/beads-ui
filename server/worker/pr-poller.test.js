@@ -1634,6 +1634,41 @@ describe('worker/pr-poller — external PR rows (UI-7agi §1)', () => {
     expect(operations.ensureVerify).not.toHaveBeenCalled();
   });
 
+  test('observes new commits while shelved and verifies only after unshelving', async () => {
+    const operations = repoOperations();
+    const queue = {
+      ...queueOf(),
+      merge_shelved: { 'UI-1': { at: 1 } }
+    };
+    let base_oid = BASE_SHA;
+    let head_sha = SHA;
+    const { poller, observations } = makePoller({
+      queue,
+      detail: () => ({ state: 'ok', data: detailOf({ head_sha }) }),
+      resolveBase: async () => ({ ok: true, base: 'main', base_oid }),
+      repoOperations: operations
+    });
+
+    await poller.tick();
+    base_oid = 'd'.repeat(40);
+    await poller.tick();
+    head_sha = NEW_SHA;
+    await poller.tick();
+
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      pr: { head_sha },
+      verification_base_sha: base_oid
+    });
+    expect(operations.ensureVerify).not.toHaveBeenCalled();
+
+    Object.assign(queue, { merge_shelved: {} });
+    await poller.tick();
+
+    expect(operations.ensureVerify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ head_sha, base_sha: base_oid })
+    );
+  });
+
   test('starts verify for a head pushed while a red-base wait stands', async () => {
     const operations = repoOperations();
     const { poller } = makePoller({
