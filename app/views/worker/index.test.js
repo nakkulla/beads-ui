@@ -9463,11 +9463,15 @@ describe('poller activity badge — view (UI-raqh §3)', () => {
     expect(row.textContent).toContain('PR 상태 확인 대기');
   });
 
-  test('shows current PR observation ahead of a prior eligibility result', () => {
+  test('keeps eligibility visible while checking the same PR again', () => {
     const row = renderRow(ELIGIBLE, 'checking');
 
-    expect(row.querySelector('.worker-mini__badge--activity')).not.toBeNull();
-    expect(row.textContent).toContain('PR 상태 확인 중');
+    expect(row.querySelector('.worker-mini__badge')?.textContent?.trim()).toBe(
+      '머지할 수 있음'
+    );
+    expect(row.querySelector('.worker-mini__reason')?.textContent).toBe(
+      'PR 상태 확인 중'
+    );
   });
 
   test('draws the activity badge without the alert colour', () => {
@@ -9574,6 +9578,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     createWorkerView(mount, {
       issueStores: seedCandidates(),
       queueStore,
+      getWorkspacePath: () => '/repo',
       transport: transport || vi.fn()
     });
     return mount;
@@ -9604,7 +9609,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     expect(row.getAttribute('style')).toContain('--progress: 83%');
   });
 
-  test('shows exact deploy progress beside the merged badge', () => {
+  test('shows the live deploy status once and keeps its step number and log', () => {
     const merge_sha = 'a'.repeat(40);
     const mount = mountRow(null, undefined, {
       gate: {
@@ -9625,6 +9630,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
           operation_id: 'deploy-1',
           kind: 'deploy',
           state: 'running',
+          log_path: '/log/deploy-1',
           requested_at: 1,
           subjects: [{ bead_id: 'RD-1', merged_sha: merge_sha }],
           superseded_by: null
@@ -9636,7 +9642,16 @@ describe('merge progress — view (UI-raqh §4)', () => {
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
     expect(row.textContent?.replace(/\s+/g, '')).toContain('머지됨');
-    expect(row.textContent?.replace(/\s+/g, '')).toContain('배포중4/6');
+    expect(row.querySelector('.worker-mini__badge')?.textContent?.trim()).toBe(
+      '배포 중'
+    );
+    expect(row.textContent?.match(/배포 중/g)).toHaveLength(1);
+    expect(row.querySelector('.merge-live .merge-step__n')?.textContent).toBe(
+      '4/6'
+    );
+    expect(
+      row.querySelector('.merge-live__open')?.getAttribute('data-log-id')
+    ).toBe('deploy-1');
     expect(row.querySelector('.worker-mini__merge')).toBeNull();
   });
 
@@ -9697,7 +9712,10 @@ describe('merge progress — view (UI-raqh §4)', () => {
     const row = /** @type {HTMLElement} */ (
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
-    expect(row.textContent?.replace(/\s+/g, '')).toContain('배포재시도대기4/6');
+    expect(row.querySelector('.worker-mini__badge')?.textContent?.trim()).toBe(
+      '배포 재시도 대기'
+    );
+    expect(row.querySelector('.merge-step__n')?.textContent).toBe('4/6');
     expect(row.querySelector('[aria-label="정리 단계"]')).toBeNull();
   });
 
@@ -12026,7 +12044,9 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     const row = rowOf(mount, 'RD-1');
-    expect(row.textContent).toContain('머지 요청 중');
+    expect(row.querySelector('.merge-step')?.textContent).toContain(
+      '머지 요청 중'
+    );
     const cancel = /** @type {HTMLButtonElement} */ (
       row.querySelector('.worker-mini__merge-cancel')
     );
@@ -12036,7 +12056,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     const badge = /** @type {HTMLElement} */ (
       row.querySelector('.worker-mini__badge')
     );
-    expect(badge.textContent).toContain('머지 요청 중');
+    expect(badge.textContent?.trim()).toBe('머지 진행 중');
   });
 
   test('says why a merge-후 검증 red ended on a person (UI-8w4t §3)', () => {
@@ -12667,26 +12687,33 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     expect(cancel.disabled).toBe(false);
   });
 
-  test('keeps the position when activity is unknown and locks cancellation', () => {
-    const { mount } = mountLane(
-      laneOf(['RD-1'], {
-        merge_queue: [{ bead_id: 'RD-1', resolution_rounds: 0 }],
-        merge_queue_state: { active: 'RD-1', failures: {} }
-      })
-    );
+  test.each([null, 'mergeability'])(
+    'keeps the position and cancellation lock during %s',
+    (stage) => {
+      const { mount } = mountLane(
+        laneOf(['RD-1'], {
+          merge_queue: [{ bead_id: 'RD-1', resolution_rounds: 0 }],
+          pr_activity: { 'RD-1': { stage } },
+          merge_queue_state: { active: 'RD-1', failures: {} }
+        })
+      );
 
-    const row = rowOf(mount, 'RD-1');
-    expect(
-      Array.from(row.querySelectorAll('.worker-mini__badge')).map(
-        (b) => b.textContent
-      )
-    ).toContain('머지 대기 #1');
-    const cancel = /** @type {HTMLButtonElement} */ (
-      row.querySelector('.worker-mini__merge-cancel')
-    );
-    expect(cancel.disabled).toBe(true);
-    expect(cancel.getAttribute('title')).toContain('취소할 수 없습니다');
-  });
+      const row = rowOf(mount, 'RD-1');
+      expect(
+        Array.from(row.querySelectorAll('.worker-mini__badge')).map(
+          (b) => b.textContent
+        )
+      ).toContain('머지 대기 #1');
+      expect(row.querySelector('.worker-mini__reason')?.textContent).toBe(
+        stage ? '충돌 여부 확인 중' : undefined
+      );
+      const cancel = /** @type {HTMLButtonElement} */ (
+        row.querySelector('.worker-mini__merge-cancel')
+      );
+      expect(cancel.disabled).toBe(true);
+      expect(cancel.getAttribute('title')).toContain('취소할 수 없습니다');
+    }
+  );
 
   test('a skipped item carries its reason and restores 머지', () => {
     const { mount } = mountLane(

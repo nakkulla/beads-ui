@@ -38,7 +38,7 @@ const TRANSIENT_STEPS = {
 /**
  * @param {unknown} merge_sha
  */
-function isMergeSha(merge_sha) {
+export function isMergeSha(merge_sha) {
   return typeof merge_sha === 'string' && /^[0-9a-f]{40}$/.test(merge_sha);
 }
 
@@ -539,6 +539,25 @@ export function prWaitProgress(input) {
       : cursor.label.replace(/ 중$/, ' 대기');
   const projected = mergeCardStepView(cursor.step, label);
   return projected ? { ...projected, active: false, failed: false } : null;
+}
+
+/**
+ * Keep the script's counter and log when the badge already names its state.
+ * The original step still owns action locks and retry decisions.
+ *
+ * @param {PrWaitProgress|null} progress
+ * @param {string|undefined} badge
+ */
+export function prWaitProgressDetail(progress, badge) {
+  if (progress && progress.label === badge) {
+    if (progress.step === 'deploy') {
+      return { ...progress, label: '배포 단계' };
+    }
+    if (progress.step === 'verify') {
+      return { ...progress, label: '머지 후 검증 단계' };
+    }
+  }
+  return progress;
 }
 
 /**

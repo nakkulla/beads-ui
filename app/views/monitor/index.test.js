@@ -7155,22 +7155,35 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
     );
   }
 
-  test('draws 머지 대기 #N on a repository with only PR 대기', () => {
-    const { mount, view } = setup({
-      workspaces: [
-        workspace({
-          pr_wait: [{ bead_id: 'A-1' }],
-          pr_observations: { 'A-1': GREEN },
-          merge_queue: [{ bead_id: 'A-1', authority: { source: 'manual' } }]
-        })
-      ],
-      workspaces_state: [state()]
-    });
+  test.each([null, 'mergeability'])(
+    'keeps the position and cancellation lock during %s',
+    (stage) => {
+      const { mount, view } = setup({
+        workspaces: [
+          workspace({
+            pr_wait: [{ bead_id: 'A-1' }],
+            pr_observations: { 'A-1': GREEN },
+            pr_activity: { 'A-1': { stage } },
+            merge_queue_state: { active: 'A-1', failures: {} },
+            merge_queue: [{ bead_id: 'A-1', authority: { source: 'manual' } }]
+          })
+        ],
+        workspaces_state: [state()]
+      });
 
-    view.load();
+      view.load();
 
-    expect(prBadge(mount)).toBe('머지 대기 #1');
-  });
+      expect(prBadge(mount)).toBe('머지 대기 #1');
+      expect(
+        el(mount, '#monitor-pr_wait .worker-mini__reason')?.textContent
+      ).toBe(stage ? '충돌 여부 확인 중' : undefined);
+      expect(
+        el(mount, '#monitor-pr_wait .worker-mini__merge-cancel')?.hasAttribute(
+          'disabled'
+        )
+      ).toBe(true);
+    }
+  );
 
   test('adds no serial lane or slot cell for a repository with only PR 대기', () => {
     const { mount, view } = setup({

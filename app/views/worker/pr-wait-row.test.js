@@ -311,7 +311,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   test.each([
     ['review', '리뷰 필요', '리뷰 후 머지'],
     ['previous_failure', 'main 변경으로 재검증 중', undefined],
-    ['merge_request', '머지 요청 중', undefined]
+    ['merge_request', '머지 진행 중', undefined]
   ])(
     'keeps current PR verification visible alongside %s',
     (kind, label, button) => {
@@ -927,6 +927,52 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
     expect(row.badges).toEqual(['머지 대기 #1']);
   });
 
+  test('keeps the queue position through repeated checks and shows a confirmed conflict immediately', () => {
+    const conflict = {
+      ...GREEN_GATE,
+      gate: {
+        enabled: false,
+        tier: 'mergeability',
+        base_badge: '충돌',
+        reason: 'merge_conflicting'
+      }
+    };
+    const stages = [
+      'mergeability',
+      null,
+      'mergeability',
+      'review_receipt',
+      'execution_receipt',
+      'candidate_recheck'
+    ];
+
+    const checks = stages.map((stage) => {
+      const [row] = rowsOf({
+        ...queued,
+        pr_activity: { 'A-1': { stage } }
+      });
+      return [badgeText(row), row.reason, row.cancel_enabled];
+    });
+    const [blocked] = rowsOf({
+      ...queued,
+      pr_observations: { 'A-1': conflict },
+      pr_activity: { 'A-1': { stage: 'mergeability' } }
+    });
+
+    expect(checks).toEqual([
+      ['머지 대기 #1', '충돌 여부 확인 중', true],
+      ['머지 대기 #1', '', true],
+      ['머지 대기 #1', '충돌 여부 확인 중', true],
+      ['머지 대기 #1', '리뷰 기록 확인 중', true],
+      ['머지 대기 #1', '실행 기록 확인 중', true],
+      ['머지 대기 #1', '머지 직전 변경 확인 중', true]
+    ]);
+    expect([badgeText(blocked), blocked.alert]).toEqual([
+      '충돌 해결 필요',
+      true
+    ]);
+  });
+
   test('offers [취소] instead of [머지] on a queued row', () => {
     const [row] = rowsOf(queued);
 
@@ -962,9 +1008,9 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
   });
 
   test.each([
-    [null, '머지 대기열 등록 중'],
+    [null, '머지 큐에 넣는 중 — 서버 응답을 기다립니다'],
     ['candidate_recheck', '머지 직전 변경 확인 중']
-  ])('locks a pending retry alongside the server stage %s', (stage, label) => {
+  ])('locks a pending retry alongside the server stage %s', (stage, detail) => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -1016,9 +1062,10 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
 
     expect([
       badgeText(row),
+      row.reason,
       row.merge_enabled,
       row.verify_step?.operation?.id
-    ]).toEqual([label, false, 'failed']);
+    ]).toEqual(['머지 대기열 등록 중', detail, false, 'failed']);
   });
 
   test('explains why cancellation is locked during completion without a status label', () => {
@@ -1067,8 +1114,9 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
   );
 
   test.each([
-    ['merge_request', '머지 요청 중', GREEN_GATE],
-    ['branch_cleanup', '브랜치 정리 중', MERGED_GATE]
+    ['merge_request', '머지 진행 중', GREEN_GATE],
+    ['merge_confirmation', '머지 진행 중', GREEN_GATE],
+    ['branch_cleanup', '머지됨', MERGED_GATE]
   ])(
     'prioritizes the confirmed %s over a previously recorded receipt warning',
     (step, label, observation) => {
@@ -1092,6 +1140,170 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
       expect(badgeText(row)).toBe(label);
     }
   );
+
+  test('keeps the merge in progress when GitHub confirmation moves to a poll', () => {
+    const [row] = rowsOf({
+      ...queued,
+      pr_activity: { 'A-1': { stage: 'merge_confirmation' } }
+    });
+
+    expect([badgeText(row), row.reason]).toEqual([
+      '머지 진행 중',
+      'GitHub 머지 확인 대기'
+    ]);
+  });
+
+  test('keeps a confirmed merge through cleanup gaps and drops it for another PR', () => {
+    const merge_sha = 'a'.repeat(40);
+    const entry = { bead_id: 'A-1', added_at: 1, merge_sha };
+    const completion_status = {
+      'A-1': {
+        phase: 'cleaning',
+        subject_bead_id: 'A-1',
+        head_sha: 'b'.repeat(40),
+        merged_sha: merge_sha
+      }
+    };
+    const snapshots = [
+      { pr_observations: { 'A-1': MERGED_GATE } },
+      {
+        pr_observations: { 'A-1': MERGED_GATE },
+        pr_activity: { 'A-1': { queueing: 'merge' } }
+      },
+      {
+        pr_observations: { 'A-1': MERGED_GATE },
+        pr_activity: {
+          'A-1': { merge_progress: { step: 'merge_confirmation' } }
+        }
+      },
+      {
+        pr_wait: [{ ...entry, cleanup_cursor: 'base_containment' }],
+        pr_activity: { 'A-1': { merge_progress: { step: 'base_containment' } } }
+      },
+      {
+        pr_wait: [{ ...entry, cleanup_cursor: 'repo_operations' }],
+        pr_observations: {},
+        pr_activity: { 'A-1': { activity: 'checking' } }
+      },
+      {
+        completion_status,
+        pr_activity: { 'A-1': { stage: 'mergeability' } }
+      },
+      {
+        completion_status,
+        pr_observations: {
+          'A-1': {
+            ...GREEN_GATE,
+            pr: {
+              number: 8,
+              url: 'https://github.com/o/r/pull/8',
+              head_sha: 'c'.repeat(40),
+              state: 'OPEN'
+            }
+          }
+        }
+      }
+    ];
+
+    const states = snapshots.map((snapshot) => {
+      const [row] = rowsOf({ ...queued, ...snapshot });
+      return [badgeText(row), row.merge_step?.label || row.reason];
+    });
+
+    expect(states).toEqual([
+      ['머지됨', ''],
+      ['머지됨', ''],
+      ['머지됨', ''],
+      ['머지됨', '대상 브랜치 반영 확인 중'],
+      ['머지됨', 'PR 상태 확인 중'],
+      ['머지됨', '충돌 여부 확인 중'],
+      ['머지 대기 #1', '']
+    ]);
+  });
+
+  test('surfaces a failed GitHub check while the queue rechecks the same PR', () => {
+    const observation = {
+      error: 'gh_failed',
+      failure_class: 'auth',
+      gate: { tier: 'undecidable', reason: 'gh_failed' }
+    };
+
+    const [row] = rowsOf({
+      ...queued,
+      pr_observations: { 'A-1': observation },
+      pr_activity: { 'A-1': { stage: 'mergeability' } }
+    });
+
+    expect([badgeText(row), row.reason, row.alert]).toEqual([
+      'GitHub 확인 실패',
+      '인증 · gh_failed',
+      true
+    ]);
+  });
+
+  test('shows a failure or request for help even when confirmation is still visible', () => {
+    const pending = {
+      ...queued,
+      pr_activity: { 'A-1': { merge_progress: { step: 'merge_confirmation' } } }
+    };
+
+    const [failed] = rowsOf({
+      ...pending,
+      merge_queue_state: {
+        active: null,
+        failures: { 'A-1': 'verify_candidate_moved' }
+      }
+    });
+    const [held] = rowsOf({
+      ...pending,
+      completion_status: { 'A-1': { phase: 'needs_human' } }
+    });
+
+    expect([
+      badgeText(failed),
+      failed.alert,
+      badgeText(held),
+      held.alert
+    ]).toEqual(['변경이 계속돼 머지 보류', true, '조치 필요', true]);
+  });
+
+  test('replaces live deployment with its failure while the poller rechecks the PR', () => {
+    const merge_sha = 'a'.repeat(40);
+    const snapshot = {
+      ...queued,
+      pr_wait: [
+        { bead_id: 'A-1', merge_sha, cleanup_cursor: 'repo_operations' }
+      ],
+      pr_observations: { 'A-1': MERGED_GATE },
+      pr_activity: { 'A-1': { stage: 'mergeability' } }
+    };
+
+    const states = ['running', 'failed'].map((state) => {
+      const [row] = rowsOf({
+        ...snapshot,
+        repo_operations: [
+          {
+            operation_id: 'deploy',
+            kind: 'deploy',
+            state,
+            subjects: [{ bead_id: 'A-1', merged_sha: merge_sha }]
+          }
+        ]
+      });
+      const host = document.createElement('div');
+      render(miniRow(row), host);
+      return [
+        badgeText(row),
+        host.querySelector('.merge-step')?.textContent?.trim(),
+        row.alert
+      ];
+    });
+
+    expect(states).toEqual([
+      ['배포 중', '배포 단계 4/6', false],
+      ['배포 실패', '배포 단계 4/6', true]
+    ]);
+  });
 
   test('asks the in-flight sets with the row repository and bead', () => {
     /** @type {string[]} */
