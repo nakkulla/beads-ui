@@ -1193,6 +1193,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   that failed before the click arrived (`authority.clicked_at`, else
   `granted_at`) once as a `retry_of` successor; any other read adopts the chain
   tip. A pinned foreign PR row is excluded.
+- A held deployment can retain its running state after the child exits. The
+  direct landing card reads `quickfix_deploy.execution_hold` and `hold_reason`
+  before displaying a timer. Only a matching live early inquiry sets
+  `diagnosing: true`. An inquiry does not authorize a retry or release. A failed
+  comparison with a verified live instance may spend the existing retry on
+  readback only. The adapter refuses a changed checkpoint.
 - `worker-repo-operation-confirm-deployment` requires
   `{ repo_id, operation_id, attempt_id, target_sha, confirmed: true }` for a
   deployment the operator has checked. The server verifies that the held attempt

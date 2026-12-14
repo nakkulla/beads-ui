@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { prWaitProgress } from '../../app/views/worker/pr-wait-progress.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { formatBoundaryLine } from '../worker/repo-operation-log.js';
 import {
@@ -54,6 +55,49 @@ function outputTailOf(content) {
 }
 
 describe('operation card output tail (UI-i8cy §5.2)', () => {
+  test('shows a live diagnosis on the held PR deployment projected by the server', () => {
+    const merge_sha = 'a'.repeat(40);
+    const bead_id = 'UI-1';
+    const queue = decorateQueue(tmp, {
+      revision: 1,
+      queue: [],
+      pr_wait: [],
+      done: [],
+      attempts: {},
+      interactive_sessions: {
+        'repo-op:op:resolve': {
+          bead_id: 'repo-op:op',
+          kind: 'resolve',
+          state: 'live',
+          settled_at: null,
+          conversation: { early_diagnosis: true }
+        }
+      },
+      repo_operations: {
+        op: {
+          schema: 1,
+          kind: 'deploy',
+          state: 'running',
+          repo_id: tmp,
+          target_sha: merge_sha,
+          subjects: [{ bead_id, merged_sha: merge_sha }],
+          execution_hold: 'deployment_unconfirmed',
+          hold_reason: 'timeout:aligned'
+        }
+      }
+    });
+
+    const progress = prWaitProgress({
+      bead_id,
+      merge_sha,
+      cleanup_cursor: 'repo_operations',
+      repo_operations: queue.repo_operations
+    });
+
+    expect(progress?.label).toBe('배포 시간 초과 · 자동 진단 중');
+    expect(progress?.operation).toBeUndefined();
+  });
+
   test('projects the exact deployment attempt for a human check', () => {
     const operation = {
       kind: 'deploy',

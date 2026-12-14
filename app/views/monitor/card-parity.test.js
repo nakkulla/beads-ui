@@ -2654,8 +2654,9 @@ test.each([
   ['running', '배포 중', NOW - HOUR, null],
   ['running', '배포 중', null, null],
   ['running', '배포 재시도 대기', null, 'retry_pending'],
-  ['running', '결과 확인 중', null, 'failed'],
-  ['running', '결과 확인 중', null, 'succeeded'],
+  ['running', '배포 실패', null, 'failed'],
+  ['running', '배포 성공 · 정리 대기', null, 'succeeded'],
+  ['running', '배포 시간 초과 · 서비스 확인 필요', null, 'held'],
   ['succeeded', '착지 정리 중', null, null]
 ])(
   'renders a direct landing deploy in both tabs (%s, %s, %s, record %s)',
@@ -2680,7 +2681,14 @@ test.each([
                 target_base: 'main',
                 target_sha: head_sha,
                 subjects: [{ bead_id, merged_sha: head_sha }],
-                state: operation_state,
+                state: operation_state === 'held' ? 'running' : operation_state,
+                ...(operation_state === 'held'
+                  ? {
+                      execution_hold: 'deployment_unconfirmed',
+                      hold_reason: 'timeout:aligned',
+                      exit_code: 124
+                    }
+                  : {}),
                 attempt_id: 'deploy-attempt'
               }
             }
@@ -2728,8 +2736,11 @@ test.each([
       const card = cardsByBead(view).get(bead_id);
       expect(card?.textContent).toContain(label);
       expect(card?.textContent).not.toMatch(
-        /실패|정리 재시도|선행 대기|🚀|상세 로그/
+        /정리 재시도|선행 대기|🚀|상세 로그/
       );
+      if (operation_state !== 'failed') {
+        expect(card?.textContent).not.toContain('실패');
+      }
       expect(
         card?.querySelector('.rtile__resolve, .rtile__handoff, .rtile__resume')
       ).toBeNull();

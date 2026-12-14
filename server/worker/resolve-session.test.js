@@ -2517,6 +2517,45 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
     return { auto, resolve, resolveRepoOperation };
   }
 
+  test('opens a held deploy inquiry without granting a retry or reusing a stale hold', async () => {
+    const operation = {
+      ...MANUAL_OPERATION,
+      source: 'automatic',
+      state: 'running',
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'timeout:aligned',
+      target_sha: 'a'.repeat(40),
+      log_path: '/deploy.log',
+      failure: null
+    };
+    const { auto, resolveRepoOperation } = makeAuto({
+      queue: { repo_operations: { 'op-1': operation } }
+    });
+    const input = {
+      workspace: '/repo',
+      operation_id: 'op-1',
+      early_diagnosis: true
+    };
+
+    await auto.launchForRepoOperation(input);
+    operation.state = 'succeeded';
+    await auto.launchForRepoOperation(input);
+
+    expect(resolveRepoOperation).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        placement: 'inquiry',
+        failure: expect.objectContaining({
+          early_diagnosis: true,
+          stage: 'deploy',
+          reason: 'timeout:aligned',
+          operation_id: 'op-1',
+          log_path: '/deploy.log',
+          target_sha: operation.target_sha
+        })
+      })
+    );
+  });
+
   test('launches a Bead row through the click launcher in the inquiry placement', async () => {
     const { auto, resolve } = makeAuto();
 

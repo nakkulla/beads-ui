@@ -469,6 +469,9 @@ describe('저장소 작업 타임라인 (UI-q0uy §4.2)', () => {
       attempt_id: 'try-1',
       timeout_mode: 'progress',
       execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'timeout:aligned',
+      exit_code: 124,
+      timeout_ms: 600000,
       failure: null,
       finished_at: null
     });
@@ -484,6 +487,7 @@ describe('저장소 작업 타임라인 (UI-q0uy §4.2)', () => {
     );
 
     expect(buttons).toHaveLength(1);
+    expect(drawer.textContent).toContain('배포 시간 초과 · 서비스 확인 필요');
     expect(drawer.querySelector('.worker-repo-op__dismiss')).toBeNull();
     const button = /** @type {HTMLElement} */ (buttons[0]);
     button.click();

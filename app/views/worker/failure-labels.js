@@ -24,6 +24,7 @@ import {
   lastFailureSentence,
   mappedFailureCategory
 } from '../../utils/failure-sentences.js';
+import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { formatElapsed } from './lanes.js';
 
 export const EARLY_PROVIDER_WAIT = 'early_provider_wait';
@@ -329,9 +330,7 @@ export function terminationText(operation, timeout_ms) {
       : '정리 미확인 · 프로세스 종료 확인 대기';
   }
   if (operation.execution_hold === 'deployment_unconfirmed') {
-    return operation.exit_code === 124
-      ? `배포 결과 미확인 · ${timeout}`
-      : '배포 결과 미확인 · 종료 기록과 대상 커밋 확인 필요';
+    return deployHoldLabel(operation) || '';
   }
   const failure = operation.failure;
   if (!failure || typeof failure !== 'object') {

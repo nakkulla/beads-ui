@@ -98,6 +98,12 @@ notify_deploy_warnings() {
 # until its timeout. Closing stdin makes that a loud failure instead.
 exec </dev/null
 
+# Apple Python may measure from process startup. All deadline readers use Node.
+refresh_deadline() {
+    progress_deadline="$(node -p 'Number(process.hrtime.bigint() / 1000000n)' 3>&-)"
+    progress_deadline=$((progress_deadline + progress_idle))
+}
+
 progress_idle=''
 progress_deadline=''
 progress_seq=1
@@ -112,14 +118,15 @@ if [ -n "${REPO_OPS_DEPLOY_PROGRESS_FD+x}${REPO_OPS_DEPLOY_IDLE_MS+x}" ]; then
     unset REPO_OPS_DEPLOY_PROGRESS_FD REPO_OPS_DEPLOY_IDLE_MS REPO_OPS_DEPLOY_LOCKED
 elif [ "${REPO_OPS_DEPLOY_LOCKED:-}" = 1 ]; then
     progress_idle="${1:-}"
-    progress_deadline="${2:-}"
+    if [ -n "$progress_idle" ]; then
+        refresh_deadline
+    fi
 fi
 
 progress() {
     [ -n "$progress_idle" ] || return 0
     progress_seq=$((progress_seq + 1))
-    progress_deadline="$(python3 -I -c 'import time; print(time.monotonic_ns() // 1000000)' 3>&-)"
-    progress_deadline=$((progress_deadline + progress_idle))
+    refresh_deadline
     printf '%s\n' "$progress_seq" >&3 || fail "cannot report deploy progress"
 }
 
@@ -152,7 +159,6 @@ if [ "${REPO_OPS_DEPLOY_LOCKED:-}" != "1" ]; then
 import fcntl
 import os
 import sys
-import time
 import uuid
 
 script = sys.argv[1]
@@ -170,14 +176,12 @@ idle = sys.argv[3]
 if not idle:
     os.open(os.devnull, os.O_RDONLY)
 fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-deadline = ""
 if idle:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.write(3, b"lock-wait\n")
         fcntl.flock(fd, fcntl.LOCK_EX)
-    deadline = str(time.monotonic_ns() // 1000000 + int(idle))
     os.write(3, b"1\n")
 else:
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -197,7 +201,7 @@ env = dict(os.environ)
 env["REPO_OPS_DEPLOY_LOCKED"] = "1"
 env["REPO_OPS_DEPLOY_OWNER"] = owner
 env["REPO_OPS_DEPLOY_RESTART_RUN_ID"] = restart_run_id
-os.execve(script, [script, idle, deadline], env)
+os.execve(script, [script, idle], env)
 ' "$0" "$lock_file" "$progress_idle"
 fi
 
@@ -571,6 +575,7 @@ except (OSError, ValueError, AttributeError):
 ' "$marker_file" "$REPO_OPS_TARGET_SHA" "$REPO_OPS_TARGET_BASE")" || return 1
     [ -n "$prior_health" ] || return 1
     prior_instance="${prior_health#* }"
+    [ "${BDUI_DEPLOY_READBACK_INSTANCE-$prior_instance}" = "$prior_instance" ] || return 1
     resume_probe="$(health_probe)" || return 1
     case "$resume_probe" in
         idle_timeout*) probe_failed 124 "runtime health readback failed" ;;
@@ -585,6 +590,8 @@ except (OSError, ValueError, AttributeError):
 
 if [ "$shared_service" -eq 1 ] && resume_review_readback 3>&-; then
     printf '%s\n' 'repo-ops deploy: resuming historical reviewer evidence readback'
+elif [ -n "${BDUI_DEPLOY_READBACK_INSTANCE+x}" ]; then
+    fail "readback checkpoint changed"
 else
     resume_probe=''
     prepare_and_restart

@@ -1130,7 +1130,7 @@
  * @property {string|null} log_digest
  * @property {number|null} exit_code
  * @property {string|null} signal
- * @property {{ code: string, fingerprint: string, detail: string, interrupted: boolean, summary?: string, evidence_confirmed?: boolean, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number }|null} failure
+ * @property {{ code: string, fingerprint: string, detail: string, interrupted: boolean, summary?: string, evidence_confirmed?: boolean, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?:string }|null} failure
  * `summary` is the one line the failing script printed (2026-08-28
  * worker-record-timeline spec §6 row 2), extracted once by the coordinator;
  * absent when the run left no readable output.
@@ -6208,6 +6208,10 @@ function normalizeRepoOperationFailure(value) {
       ? { summary: value.summary }
       : {}),
     ...(value.evidence_confirmed === true ? { evidence_confirmed: true } : {}),
+    ...(typeof value.readback_instance === 'string' &&
+    /^[A-Za-z0-9._-]{1,128}$/.test(value.readback_instance)
+      ? { readback_instance: value.readback_instance }
+      : {}),
     ...(value.fetch_failure === 'timeout' || value.fetch_failure === 'nonzero'
       ? { fetch_failure: value.fetch_failure }
       : {}),

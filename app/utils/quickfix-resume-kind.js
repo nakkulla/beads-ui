@@ -34,8 +34,38 @@ export function isQuickfixDeployWait(attempt) {
   );
 }
 
+/** @param {any} session */
+export function isLiveDeploymentDiagnosis(session) {
+  return (
+    session.state === 'live' &&
+    session.settled_at === null &&
+    session.conversation?.early_diagnosis === true
+  );
+}
+
 /**
- * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean, quickfix_landing?: { deploy_wait?: { state: string, started_at: number|null } }|null, quickfix_deploy?: {state: string, started_at: number|null, retry_wait: boolean} }|null|undefined} attempt
+ * @param {{execution_hold?:string,hold_reason?:string,diagnosing?:boolean,resolve?:{interactive_sessions:any[]}}} deployment
+ */
+export function deployHoldLabel(deployment) {
+  if (deployment.execution_hold === 'cleanup_unconfirmed') {
+    return '배포 중단 · 프로세스 종료 확인 대기';
+  }
+  if (deployment.execution_hold !== 'deployment_unconfirmed') {
+    return null;
+  }
+  const reason = deployment.hold_reason?.startsWith('timeout:')
+    ? '배포 시간 초과'
+    : deployment.hold_reason?.startsWith('interrupted:')
+      ? '배포 중단'
+      : '배포 결과 미확인';
+  const diagnosing =
+    deployment.diagnosing ||
+    deployment.resolve?.interactive_sessions?.some(isLiveDeploymentDiagnosis);
+  return reason + (diagnosing ? ' · 자동 진단 중' : ' · 서비스 확인 필요');
+}
+
+/**
+ * @param {{ status?: string|null, cause?: string|null, quickfix_lane?: boolean, quickfix_landing?: { deploy_wait?: { state: string, started_at: number|null } }|null, quickfix_deploy?: {state: string, started_at: number|null, retry_wait: boolean, execution_hold?:string,hold_reason?:string,diagnosing?:boolean} }|null|undefined} attempt
  * @param {{ card?: boolean }} [options] - History reads the stored wait only.
  */
 export function quickfixDeployProgress(attempt, { card = false } = {}) {
@@ -45,6 +75,10 @@ export function quickfixDeployProgress(attempt, { card = false } = {}) {
   const wait = attempt?.quickfix_landing?.deploy_wait;
   const deployment = card ? attempt?.quickfix_deploy : null;
   const current = deployment ?? wait;
+  const held = deployment && deployHoldLabel(deployment);
+  if (held) {
+    return { label: held, started_at: null };
+  }
   if (current?.state === 'running') {
     return {
       label: '배포 중',
@@ -57,12 +91,20 @@ export function quickfixDeployProgress(attempt, { card = false } = {}) {
     return { label: '배포 재시도 대기', started_at: null };
   }
   if (deployment && current?.state !== 'queued') {
-    return { label: '결과 확인 중', started_at: null };
+    return { label: deployResultLabel(deployment.state), started_at: null };
   }
   return {
     label: wait?.state === 'succeeded' ? '착지 정리 중' : '배포 대기',
     started_at: null
   };
+}
+
+/** @param {string} state */
+export function deployResultLabel(state) {
+  if (state === 'failed') {
+    return '배포 실패 · 로그 확인 필요';
+  }
+  return state === 'succeeded' ? '배포 성공 · 정리 대기' : '배포 결과 확인 중';
 }
 
 /**

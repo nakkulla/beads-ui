@@ -262,6 +262,12 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
     first_failed_at:
       retried && Number.isFinite(first_failure) ? Number(first_failure) : null,
     state: current.state,
+    ...(current.execution_hold
+      ? {
+          execution_hold: current.execution_hold,
+          hold_reason: current.hold_reason
+        }
+      : {}),
     retried,
     retry_wait:
       current.state === 'queued' && (retried || id !== wait.operation_id),
@@ -271,7 +277,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, autoAdvanceRestore?: { beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, autoAdvanceRestore?: { runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -1306,7 +1312,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, started_at?: number, finished_at?: number }} failure
+   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, started_at?: number, finished_at?: number }} failure
    * `finished_at` is the runner marker's script exit time; the record keeps it
    * instead of the settlement time, so a settlement read late still schedules
    * a `condition_wait` recheck and deadline from the exit (dotfiles-rnyd9
@@ -1326,6 +1332,9 @@ export function createRepoOperationCoordinator(deps) {
     const log_digest = evidence.digest;
     const failure_record = {
       code: failure.code,
+      ...(failure.readback_instance
+        ? { readback_instance: failure.readback_instance }
+        : {}),
       fingerprint: failureFingerprint({
         code: failure.code,
         exit_code: failure.exit_code ?? null,
@@ -1995,6 +2004,56 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Only this server can attest to its own running instance. The adapter
+   * checks the same checkpoint under its lock before resuming the audit.
+   *
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {{started_at:number,finished_at:number}} marker
+   */
+  async function pendingReadback(operation, marker) {
+    const runtime = deps.autoAdvanceRestore?.runtime_identity;
+    const worktree = operation.deploy_worktree;
+    if (
+      !worktree ||
+      !runtime ||
+      runtime.source_repo !== worktree ||
+      !operation.target_sha ||
+      operation.target_sha !== runtime.source_sha ||
+      typeof runtime.instance_id !== 'string' ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(runtime.instance_id) ||
+      operation.script_path !== 'repo-ops/script/deploy'
+    ) {
+      return null;
+    }
+    try {
+      const checkpoint = JSON.parse(
+        fs.readFileSync(
+          path.join(path.dirname(worktree), '.repo-ops-deploy.restart.json'),
+          'utf8'
+        )
+      );
+      if (
+        checkpoint.schema === 1 &&
+        checkpoint.target_sha === runtime.source_sha &&
+        checkpoint.target_base === operation.target_base &&
+        checkpoint.result === 'failed' &&
+        checkpoint.review_evidence_instance === runtime.instance_id &&
+        Number.isFinite(checkpoint.started_at) &&
+        Number.isFinite(checkpoint.finished_at) &&
+        checkpoint.started_at >= marker.started_at &&
+        checkpoint.finished_at >= checkpoint.started_at &&
+        checkpoint.finished_at <= marker.finished_at &&
+        (await progressTargetAligned(operation.target_sha)).ok
+      ) {
+        return runtime.instance_id;
+      }
+    } catch {
+      // Missing or stale evidence leaves the deployment blocked.
+    }
+    return null;
+  }
+
+  /**
    * Terminal settlement from a runner marker, including the master §6.3 step 7
    * post-run readback: a deploy succeeds only when the owned worktree is still
    * at the bound target and clean.
@@ -2002,11 +2061,31 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ exit_code: number|null, signal: string|null, started_at?: number, finished_at?: number, timed_out?: boolean }} marker
+   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean }} marker
    */
   async function settleFromMarker(workspace, operation, operation_id, marker) {
     const progress_deploy =
       operation.kind === 'deploy' && operation.timeout_mode === 'progress';
+    if (
+      progress_deploy &&
+      marker.exit_code === 124 &&
+      !marker.signal &&
+      marker.raw_exit_code === 124
+    ) {
+      const instance =
+        operation.retry?.first_failure?.readback_instance ??
+        (await pendingReadback(operation, marker));
+      if (instance) {
+        await settleFailure(workspace, operation, operation_id, {
+          code: 'timeout',
+          exit_code: 124,
+          readback_instance: instance,
+          started_at: marker.started_at,
+          finished_at: marker.finished_at
+        });
+        return;
+      }
+    }
     if (
       progress_deploy &&
       (marker.timed_out ||
@@ -2623,6 +2702,24 @@ export function createRepoOperationCoordinator(deps) {
    * @param {{ script_path: string, cwd: string, target_sha: string, timeout_ms: number, target_tree?: string, deploy_worktree?: string, retry?: boolean }} input
    */
   async function spawnRecorded(workspace, operation_id, operation, input) {
+    const readback_retry =
+      input.retry &&
+      operation.kind === 'deploy' &&
+      operation.timeout_mode === 'progress' &&
+      operation.retry?.first_failure?.code === 'timeout';
+    const instance =
+      readback_retry && operation.retry.first_failure.readback_instance;
+    if (
+      readback_retry &&
+      (!instance ||
+        instance !== deps.autoAdvanceRestore?.runtime_identity?.instance_id)
+    ) {
+      await settleConsumedRetry(workspace, {
+        operation_id,
+        blocked_reason: 'readback_instance_changed'
+      });
+      return { ok: false, code: 'readback_instance_changed', operation_id };
+    }
     if (input.retry === true) {
       const consumed_key = scriptRetryConsumptionKey(operation);
       if (!consumed_key) {
@@ -2649,6 +2746,7 @@ export function createRepoOperationCoordinator(deps) {
         operation_id,
         attempt_id: operation.attempt_id,
         script_path: input.script_path,
+        ...(instance ? { readback_instance: instance } : {}),
         cwd: input.cwd,
         target_sha: input.target_sha,
         target_base: operation.target_base,
@@ -5106,6 +5204,23 @@ export function createRepoOperationCoordinator(deps) {
     } finally {
       release();
     }
+    // A hold can predate this Worker. Claim before opening the inquiry so
+    // restarting during launch cannot open a second session for this run.
+    for (const [id, operation] of Object.entries(
+      deps.store.snapshot(workspace).repo_operations
+    )) {
+      if (
+        operation.execution_hold === 'deployment_unconfirmed' &&
+        operation.kind === 'deploy' &&
+        operation.repo_id === deps.repo &&
+        !operation.superseded_by &&
+        operation.early_diagnosis_at === undefined
+      ) {
+        diagnoseHeldDeploy(workspace, id, operation).catch((err) => {
+          log('deployment diagnosis failed for %s: %o', id, err);
+        });
+      }
+    }
     if (auto_advance_restore_ready) {
       try {
         await deps.autoAdvanceRestore?.restoreAll();
@@ -5446,6 +5561,62 @@ export function createRepoOperationCoordinator(deps) {
       marker.signal === operation.signal &&
       (!marker.cleanup_unconfirmed || scriptGone(launch))
     );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  async function diagnoseHeldDeploy(workspace, operation_id, operation) {
+    const launcher = failure_conversation;
+    if (
+      !launcher?.autoLaunchEnabled?.() ||
+      !(deps.failureSelfRepairEnabled || failureSelfRepairEnabled)() ||
+      !operation.target_sha ||
+      !deploymentEnded(
+        operation,
+        runner.readLaunchMarker(
+          workspace,
+          operation_id,
+          operation.attempt_id,
+          true
+        ),
+        runner.readMarker(workspace, operation_id, operation.attempt_id, true)
+      ) ||
+      !deps.store.claimEarlyDiagnosis(workspace, operation_id).ok
+    ) {
+      return;
+    }
+    let conversation;
+    try {
+      conversation = await launcher.launchForRepoOperation({
+        workspace,
+        repo: deps.repo,
+        operation_id,
+        early_diagnosis: true
+      });
+    } catch (err) {
+      log(
+        'deployment diagnosis launch unconfirmed for %s: %o',
+        operation_id,
+        err
+      );
+    }
+    if (
+      !conversation ||
+      conversation.session === 'not_launched' ||
+      conversation.startup?.state === 'unconfirmed'
+    ) {
+      await notify?.needsHuman({
+        bead_id: operation.subjects[0]?.bead_id || 'manual',
+        failure_class: '배포 결과 미확인',
+        reason: operation.hold_reason,
+        next_action: '저장소 작업 타임라인에서 배포 기록과 서비스 상태 확인',
+        conversation,
+        repo: deps.repo
+      });
+    }
   }
 
   /**

@@ -52,7 +52,10 @@ import {
   movablePositions,
   waitingLayout
 } from '../../app/utils/placement/compute.js';
-import { isQuickfixDeployWait } from '../../app/utils/quickfix-resume-kind.js';
+import {
+  isLiveDeploymentDiagnosis,
+  isQuickfixDeployWait
+} from '../../app/utils/quickfix-resume-kind.js';
 import { sessionPreferredReason } from '../../app/utils/session-preferred.js';
 import {
   sumAttemptUsage,
@@ -4654,7 +4657,19 @@ export function decorateQueue(
         repo_id
       );
       if (display) {
-        public_queue.attempts[id] = { ...attempt, quickfix_deploy: display };
+        const key = repoOperationRowKey(display.id);
+        const diagnosing =
+          display.execution_hold &&
+          Object.values(public_queue.interactive_sessions).some(
+            (session) =>
+              session.bead_id === key && isLiveDeploymentDiagnosis(session)
+          );
+        public_queue.attempts[id] = {
+          ...attempt,
+          quickfix_deploy: diagnosing
+            ? { ...display, diagnosing: true }
+            : display
+        };
       }
     }
   }

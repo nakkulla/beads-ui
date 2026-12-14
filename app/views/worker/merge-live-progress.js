@@ -2,6 +2,7 @@ import { html, nothing } from 'lit-html';
 import { AsyncDirective, directive } from 'lit-html/async-directive.js';
 import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
 import { reportedFailureSummary } from '../../utils/failure-sentences.js';
+import { deployResultLabel } from '../../utils/quickfix-resume-kind.js';
 import { createMergeLogPoller } from './merge-log-poller.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
 
@@ -138,7 +139,7 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
   const running = operation.state === 'running' && summary?.status !== 'ended';
   const direct = !('label' in progress);
   if (direct && !running) {
-    return html`<span>결과 확인 중</span>`;
+    return html`<span>${deployResultLabel(operation.state)}</span>`;
   }
   const can_open = workspace && operation.id && operation.path;
   const step = running ? summary?.step : null;
@@ -284,7 +285,9 @@ class MergeLiveProgress extends AsyncDirective {
    */
   render(progress, workspace) {
     if (this.invocation && ended.has(this.invocation)) {
-      return html`<span>결과 확인 중</span>`;
+      return html`<span
+        >${deployResultLabel(progress.operation?.state ?? 'running')}</span
+      >`;
     }
     return mergeLiveProgressContent(
       progress,

@@ -248,7 +248,7 @@ describe('live summary updates', () => {
     render(nothing, mount);
     render(mergeLiveProgressTemplate(progress, '/repo'), mount);
     await vi.advanceTimersByTimeAsync(6000);
-    expect(mount.textContent.trim()).toBe('결과 확인 중');
+    expect(mount.textContent.trim()).toBe('배포 결과 확인 중');
     expect(mount.querySelector('[role=progressbar]')).toBeNull();
     expect(get).toHaveBeenCalledTimes(5);
     const next = {
@@ -277,7 +277,7 @@ describe('live summary updates', () => {
     );
     render(mergeLiveProgressTemplate(next, '/repo'), mount);
     await vi.advanceTimersByTimeAsync(3000);
-    expect(mount.textContent.trim()).toBe('결과 확인 중');
+    expect(mount.textContent.trim()).toBe('배포 결과 확인 중');
     expect(get).toHaveBeenCalledTimes(6);
   });
 

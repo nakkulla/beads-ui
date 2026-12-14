@@ -4135,6 +4135,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         run_state: live.run_state,
         ...(deploy_wait ? { deploy_wait } : {}),
         ...(deployment &&
+        !deployment.execution_hold &&
         !['queued', 'retry_pending'].includes(deployment.state)
           ? { deployment }
           : {}),

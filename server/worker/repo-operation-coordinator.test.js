@@ -7668,7 +7668,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
    * to, the way the shared worktree does: after the first run aligned the
    * target, HEAD already holds it.
    *
-   * @param {{ progress?: boolean, lockBusy?: (options:any) => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
+   * @param {{ instance?: string, progress?: boolean, lockBusy?: (options:any) => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
    */
   function retryHarness(options = {}) {
     const deploy = { head: /** @type {string|null} */ (null) };
@@ -7790,6 +7790,19 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       ...(options.now ? { now: options.now } : {}),
       ...(options.conditionWaitPolicy
         ? { conditionWaitPolicy: options.conditionWaitPolicy }
+        : {}),
+      ...(options.instance
+        ? {
+            autoAdvanceRestore: /** @type {any} */ ({
+              runtime_identity: {
+                source_repo: path.join(root, '.worktrees', '.repo-ops-deploy'),
+                source_sha: TARGET,
+                instance_id: options.instance
+              },
+              beforeReconcile: () => {},
+              afterReconcileLocked: async () => false
+            })
+          }
         : {}),
       ...(options.notify ? { notify: options.notify } : {}),
       ...(options.comment ? { comment: options.comment } : {}),
@@ -8940,6 +8953,124 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       }
     });
     expect(harness.start).toHaveBeenCalledOnce();
+  });
+
+  test.each([0, 124])(
+    'limits a confirmed comparison timeout to one readback retry across restart (exit %i)',
+    async (exit_code) => {
+      const options = { progress: true, instance: 'live-worker', now: () => 1 };
+      const first = retryHarness(options);
+      const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      const id = String(run.operation_id);
+      fs.mkdirSync(path.join(root, '.worktrees'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, '.worktrees', '.repo-ops-deploy.restart.json'),
+        JSON.stringify({
+          schema: 1,
+          target_sha: TARGET,
+          target_base: 'main',
+          started_at: 1,
+          finished_at: 1,
+          result: 'failed',
+          review_evidence_instance: options.instance
+        })
+      );
+      first.marker.current = {
+        exit_code: 124,
+        raw_exit_code: 124,
+        signal: null
+      };
+      await first.coordinator.reconcile(root);
+
+      const next = retryHarness(options);
+      next.deploy.head = TARGET;
+      await next.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      await next.coordinator.reconcile(root);
+      next.marker.current = {
+        exit_code,
+        raw_exit_code: exit_code,
+        signal: null
+      };
+      await next.coordinator.reconcile(root);
+      await next.coordinator.reconcile(root);
+
+      expect(next.start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ readback_instance: options.instance })
+      );
+      expect(next.coordinator.observe(id)).toMatchObject({
+        state: exit_code === 0 ? 'succeeded' : 'failed',
+        retry: { outcome: exit_code === 0 ? 'absorbed' : 'consumed' }
+      });
+    }
+  );
+
+  test('requests a service check once when the diagnosis launcher throws', async () => {
+    const needsHuman = vi.fn();
+    const launchForRepoOperation = vi.fn(async () => {
+      throw new Error('inquiry unavailable');
+    });
+    const harness = retryHarness({
+      progress: true,
+      notify: { needsHuman },
+      failureConversation: {
+        autoLaunchEnabled: () => true,
+        launchForRepoOperation
+      }
+    });
+    await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    harness.marker.current = { exit_code: 124, signal: null };
+
+    await harness.coordinator.reconcile(root);
+    await harness.coordinator.reconcile(root);
+
+    expect(needsHuman).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        bead_id: 'UI-1',
+        failure_class: '배포 결과 미확인'
+      })
+    );
+    expect(launchForRepoOperation).toHaveBeenCalledOnce();
+    expect(harness.start).toHaveBeenCalledOnce();
+  });
+
+  test('diagnoses a restored deployment hold once without repeating the deployment', async () => {
+    const launchForRepoOperation = vi.fn(async () => ({ session: 'launched' }));
+    let enabled = false;
+    const options = {
+      progress: true,
+      failureConversation: {
+        autoLaunchEnabled: () => enabled,
+        launchForRepoOperation
+      }
+    };
+    const first = retryHarness(options);
+    const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    first.marker.current = { exit_code: 124, raw_exit_code: 124, signal: null };
+    await first.coordinator.reconcile(root);
+    expect(launchForRepoOperation).not.toHaveBeenCalled();
+
+    enabled = true;
+    for (let i = 0; i < 2; i++) {
+      const restored = retryHarness(options);
+      restored.marker.current = first.marker.current;
+      await restored.coordinator.reconcile(root);
+      await restored.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      expect(restored.start).not.toHaveBeenCalled();
+    }
+
+    expect(launchForRepoOperation).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operation_id: id, early_diagnosis: true })
+    );
+    expect(first.start).toHaveBeenCalledOnce();
+    expect(
+      createQueueStore({
+        filePathFor: () => path.join(root, 'queue.json')
+      }).snapshot(root).repo_operations[id]
+    ).toMatchObject({
+      execution_hold: 'deployment_unconfirmed',
+      retry: null
+    });
   });
 
   test('blocks a repeated or later deploy after an ambiguous exit even on a clean target', async () => {

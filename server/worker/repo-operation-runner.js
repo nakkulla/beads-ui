@@ -28,7 +28,7 @@ export function createRepoOperationRunner(deps = {}) {
   const markerPath = deps.markerPath || repoOperationMarkerPath;
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
    */
   async function start(input) {
     const log_path = path.join(
@@ -59,7 +59,10 @@ export function createRepoOperationRunner(deps = {}) {
     const protocol_env = {
       REPO_OPS_TARGET_SHA: input.target_sha,
       REPO_OPS_TARGET_BASE: input.target_base,
-      REPO_OPS_REPO_ROOT: input.cwd
+      REPO_OPS_REPO_ROOT: input.cwd,
+      ...(input.readback_instance
+        ? { BDUI_DEPLOY_READBACK_INSTANCE: input.readback_instance }
+        : {})
     };
     const progress_kind =
       input.timeout_mode === 'progress' &&

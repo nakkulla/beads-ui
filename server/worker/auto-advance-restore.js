@@ -279,5 +279,13 @@ export function createAutoAdvanceRestoreController(deps) {
     }
   }
 
-  return { afterReconcileLocked, beforeReconcile, register, restoreAll };
+  return {
+    afterReconcileLocked,
+    beforeReconcile,
+    register,
+    restoreAll,
+    ...(deps.runtime_identity
+      ? { runtime_identity: deps.runtime_identity }
+      : {})
+  };
 }

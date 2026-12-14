@@ -2411,9 +2411,9 @@ export function createFailureConversationLauncher(deps) {
     },
 
     /**
-     * One repo-operation row's terminal failure (a manual deploy failure).
+     * A manual failure or a read-only investigation of an unresolved deployment.
      *
-     * @param {{ workspace: string, repo?: string|null, operation_id: string }} input
+     * @param {{ workspace: string, repo?: string|null, operation_id: string, early_diagnosis?: boolean }} input
      * @returns {Promise<AutoLaunchOutcome>}
      */
     async launchForRepoOperation(input) {
@@ -2433,7 +2433,34 @@ export function createFailureConversationLauncher(deps) {
       if (gate) {
         return gate;
       }
-      const failure = repoOperationFailureContext(queue, input.operation_id);
+      /** @type {ResolveFailureContext|null} */
+      let failure;
+      if (input.early_diagnosis) {
+        const held = queue.repo_operations?.[input.operation_id];
+        if (
+          held?.kind !== 'deploy' ||
+          held.execution_hold !== 'deployment_unconfirmed' ||
+          !['running', 'queued', 'retry_pending'].includes(held.state) ||
+          held.superseded_by ||
+          !held.target_sha
+        ) {
+          return notLaunched('no_terminal_failure');
+        }
+        failure = {
+          early_diagnosis: true,
+          failure_class: '배포 결과 미확인',
+          reason: held.hold_reason,
+          stage: 'deploy',
+          detail:
+            '종료 기록과 실제 서비스 반영 상태를 읽기 전용으로 대조한다. 미확정이면 재실행·보류 해제·수정 없이 확인할 사항을 알린다. 반영 상태를 확인하고 코드 결함을 입증하면 기존 자가 수리 절차를 따른다.',
+          log_path: held.log_path,
+          operation_id: input.operation_id,
+          target_sha: held.target_sha,
+          deploy_worktree: held.deploy_worktree
+        };
+      } else {
+        failure = repoOperationFailureContext(queue, input.operation_id);
+      }
       if (!failure) {
         return notLaunched('no_terminal_failure');
       }

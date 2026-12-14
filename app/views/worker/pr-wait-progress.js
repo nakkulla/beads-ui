@@ -1,3 +1,4 @@
+import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { providerClock } from './gate-labels.js';
 import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
@@ -146,6 +147,12 @@ function operationProgress(operation, force_failure = false) {
   const step = operation.kind;
   const name = step === 'verify' ? '머지 후 검증' : '배포';
   const state = force_failure ? 'failed' : operation.state;
+  const held =
+    step === 'deploy' && !force_failure && deployHoldLabel(operation);
+  if (held) {
+    const view = mergeCardStepView(step, held);
+    return view ? { ...view, active: true, failed: false } : null;
+  }
   const suffix = OPERATION_STATE_LABELS[state];
   if (!suffix) {
     return null;

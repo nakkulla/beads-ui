@@ -169,6 +169,7 @@ esac
     path.join(root, 'node'),
     `#!/bin/sh
 case "$1" in
+  -p) exec "${process.execPath}" "$@" ;;
   */compare-review-evidence.js)
     printf 'review evidence %s\\n' "$2" >> "$CALL_LOG"
     if [ "$2" = readback ] && [ -f "$BDUI_TEST_TOOL_ROOT/fail-evidence-readback" ]; then exit 1; fi
@@ -594,13 +595,34 @@ describe('historical reviewer deployment', () => {
 
     const stalled = run(env, options);
     fs.unlinkSync(path.join(env.root, 'stalled-audit'));
-    const resumed = run(env, options);
+    const resumed = run(env, {
+      ...options,
+      progress: {
+        ...options.progress,
+        BDUI_DEPLOY_READBACK_INSTANCE: STUB_INSTANCE_ID
+      }
+    });
 
     expect(stalled.status).toBe(124);
     expect(resumed.status).toBe(0);
     expect(
       calls(env).filter((line) => line === 'bdui-shared restart')
     ).toHaveLength(1);
+  });
+
+  test('refuses to restart when a readback retry lost its checkpoint', () => {
+    const { env, repo } = sharedReviewFixture();
+    fs.mkdirSync(researchDir(env.home), { recursive: true });
+
+    const result = run(env, {
+      root: repo,
+      cwd: repo,
+      progress: { BDUI_DEPLOY_READBACK_INSTANCE: STUB_INSTANCE_ID }
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('readback checkpoint changed');
+    expect(calls(env)).not.toContain('bdui-shared restart');
   });
 
   test('continues the deploy sequence after the audit reports completed work', () => {
@@ -835,6 +857,41 @@ exit 0`;
     expect(result.output[3]).toBe('1\n2\n3\n4\n5\n');
     expect(calls(env).filter((line) => line === 'node health')).toHaveLength(3);
     expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      'runtime health readback failed: unreachable'
+    );
+  });
+
+  test('handles different clock origins when checking the restarted service', () => {
+    const env = fixture();
+    fs.writeFileSync(
+      path.join(env.root, 'python3'),
+      `#!/bin/sh
+if [ "${'$'}{2-}" = "-c" ]; then
+  script=$3
+  shift 3
+  exec "$BDUI_TEST_PYTHON" -I -c "import time; time.monotonic_ns = lambda: -1000000000000; $script" "$@"
+fi
+exec "$BDUI_TEST_PYTHON" "$@"
+`
+    );
+    fs.writeFileSync(
+      path.join(env.root, 'node'),
+      `#!/bin/sh
+if [ "$1" = "--input-type=module" ] && [ "$2" = "-e" ]; then
+  export REPO_OPS_HEALTH_URL=http://127.0.0.1:1/healthz
+fi
+exec "${process.execPath}" "$@"
+`
+    );
+
+    const result = run(env, {
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '600000'
+      }
+    });
+
     expect(result.stderr).toContain(
       'runtime health readback failed: unreachable'
     );
