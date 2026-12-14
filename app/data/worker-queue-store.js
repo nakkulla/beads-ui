@@ -43,9 +43,6 @@ import {
   splitWorkerQueue
 } from './keyed-patch.js';
 
-/**
- * @returns {{ get: () => WorkerQueueSnapshot|null, setSnapshot: (body: import('./keyed-patch.js').WorkerQueueBody & { seq?: number }) => void, set: (q: WorkerQueueSnapshot|null, root_dir?: string) => void, applyPatch: (patch: import('./keyed-patch.js').KeyedPatch & { seq: number }) => boolean, clear: () => void, subscribe: (fn: () => void) => () => void }}
- */
 export function createWorkerQueueStore() {
   /** @type {import('./keyed-patch.js').KeyedMap} */
   let keyed = new Map();
@@ -53,12 +50,15 @@ export function createWorkerQueueStore() {
   let last_seq = null;
   /** @type {WorkerQueueSnapshot|null} */
   let queue = null;
+  let confirmed_at = 0;
+  /** @type {{ queue: WorkerQueueSnapshot, at: number }|null} */
+  let retained = null;
   let canonical = canonicalJson(queue);
   /** @type {Set<() => void>} */
   const listeners = new Set();
   // Omitted titles are filled from the last ones this repo carried (UI-uhfj,
   // `bead-title-memory.js`); the memory deliberately survives `clear()`.
-  const known_titles = createBeadTitleMemory();
+  let known_titles = createBeadTitleMemory();
 
   function emit() {
     for (const fn of Array.from(listeners)) {
@@ -79,6 +79,7 @@ export function createWorkerQueueStore() {
     const assembled = filled ? { ...raw, bead_titles: filled } : raw;
     const next_canonical = canonicalJson(assembled);
     keyed = next;
+    confirmed_at = Date.now();
     if (canonical !== next_canonical) {
       queue = assembled;
       canonical = next_canonical;
@@ -86,7 +87,10 @@ export function createWorkerQueueStore() {
     }
   }
 
-  function clear() {
+  function suspend() {
+    if (queue && last_seq !== null) {
+      retained = { queue, at: confirmed_at };
+    }
     keyed = new Map();
     last_seq = null;
     if (queue !== null) {
@@ -97,12 +101,15 @@ export function createWorkerQueueStore() {
   }
 
   return {
+    suspend,
+    retained: () => retained,
     get() {
       return queue;
     },
     /** @param {import('./keyed-patch.js').WorkerQueueBody & { seq?: number }} body */
     setSnapshot(body) {
       const next = splitWorkerQueue(body);
+      retained = null;
       last_seq = body.seq ?? 1;
       adopt(next);
     },
@@ -111,7 +118,7 @@ export function createWorkerQueueStore() {
      * @param {string} [root_dir] - Explicit request target; omitted for session requests.
      */
     set(q, root_dir) {
-      if (root_dir && root_dir !== keyed.get('root_dir')) {
+      if (retained || (root_dir && root_dir !== keyed.get('root_dir'))) {
         return;
       }
       if (q === null || q.revision < keyed.get('queue/revision')) {
@@ -133,7 +140,7 @@ export function createWorkerQueueStore() {
     /** @param {import('./keyed-patch.js').KeyedPatch & { seq: number }} patch */
     applyPatch(patch) {
       if (last_seq === null || patch.seq !== last_seq + 1) {
-        clear();
+        suspend();
         return false;
       }
       const next = applyKeyedPatch(keyed, patch);
@@ -141,7 +148,21 @@ export function createWorkerQueueStore() {
       adopt(next);
       return true;
     },
-    clear,
+    /** @param {boolean} [forget_titles] */
+    clear(forget_titles = false) {
+      if (forget_titles) {
+        known_titles = createBeadTitleMemory();
+      }
+      const had_display = retained !== null || queue !== null;
+      keyed = new Map();
+      last_seq = null;
+      retained = null;
+      queue = null;
+      canonical = canonicalJson(queue);
+      if (had_display) {
+        emit();
+      }
+    },
     /** @param {() => void} fn */
     subscribe(fn) {
       listeners.add(fn);

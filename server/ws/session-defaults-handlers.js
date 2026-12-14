@@ -52,6 +52,11 @@ import {
   invalidateWorkspaceAccounts
 } from './monitor-handlers.js';
 import { startPhase, submitResponse } from './request-timing.js';
+import {
+  pendingSettingsWrite,
+  settingsRevision,
+  writeSettings
+} from './settings-revision.js';
 import { targetWorkspaceOf } from './workspace-target.js';
 
 /**
@@ -207,6 +212,32 @@ function workerUnavailable(code) {
 }
 
 /**
+ * The readback for a missing queue-setting response contains only editable
+ * settings. A partial queue must never replace a subscription snapshot.
+ *
+ * @param {string} root
+ */
+function queueSettings(root) {
+  const queue = getWorkerRuntime().queueStore.snapshot(root);
+  const fields = /** @type {const} */ ([
+    'revision',
+    'slots',
+    'serial_lane_count',
+    'provider_limit_policy',
+    'repo_ops_opt_out',
+    'orchestration_model',
+    'orchestration_effort',
+    'orchestration_speed',
+    'quick_fix_orchestration_model',
+    'quick_fix_orchestration_effort',
+    'quick_fix_orchestration_speed',
+    'applied_exec_preset',
+    'applied_quick_fix_preset'
+  ]);
+  return Object.fromEntries(fields.map((key) => [key, queue[key]]));
+}
+
+/**
  * @param {string} root
  */
 async function resolveSnapshot(root) {
@@ -236,6 +267,11 @@ export async function handleGetSessionDefaults(ws, req) {
     );
     return;
   }
+  const versioned = /** @type {any} */ (req.payload)?.with_revision === true;
+  const pending = pendingSettingsWrite(target.root, SESSION_DEFAULTS_KV_KEY);
+  if (versioned && pending) {
+    await pending.catch(() => {});
+  }
   const read = await readSessionDefaults(ws, target, true);
   if (!read.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', read.error));
@@ -244,6 +280,19 @@ export async function handleGetSessionDefaults(ws, req) {
   sendReply(
     ws,
     makeOk(req, {
+      ...(versioned
+        ? {
+            root_dir: target.root,
+            revision: settingsRevision(
+              target.root,
+              SESSION_DEFAULTS_KV_KEY,
+              read
+            )
+          }
+        : {}),
+      ...(versioned && /** @type {any} */ (req.payload).with_queue === true
+        ? { queue_settings: queueSettings(target.root) }
+        : {}),
       values: read.values,
       warnings: read.warnings,
       worker_url: await resolveSnapshot(target.root)
@@ -269,18 +318,43 @@ export async function handleSetSessionDefaults(ws, req) {
     );
     return;
   }
-  const { values } = /** @type {any} */ (req.payload || {});
+  await writeSettings(target.root, SESSION_DEFAULTS_KV_KEY, () =>
+    saveSessionDefaults(ws, req, target)
+  );
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ * @param {{ root: string, explicit: boolean }} target
+ */
+async function saveSessionDefaults(ws, req, target) {
+  const { values, expected_revision: expected } = /** @type {any} */ (
+    req.payload || {}
+  );
   const validated = validateSessionDefaultsPatch(values);
   if (!validated.ok) {
     sendReply(ws, makeError(req, 'bad_request', validated.reason));
     return;
   }
 
-  // Re-read immediately before the write: `bd kv` carries no CAS, so this is
-  // what narrows the clobber window to per-key last-write-wins (spec §C.2).
   const before = await readSessionDefaults(ws, target);
   if (!before.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', before.error));
+    return;
+  }
+  if (
+    expected !== undefined &&
+    expected !== settingsRevision(target.root, SESSION_DEFAULTS_KV_KEY, before)
+  ) {
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'revision_conflict',
+        '다른 창에서 실행 기본값이 변경되었습니다'
+      )
+    );
     return;
   }
   // The stored runtime decides whether a split agy id fills in a runtime the
@@ -405,6 +479,16 @@ export async function handleSetSessionDefaults(ws, req) {
   sendReply(
     ws,
     makeOk(req, {
+      ...(expected !== undefined
+        ? {
+            root_dir: target.root,
+            revision: settingsRevision(
+              target.root,
+              SESSION_DEFAULTS_KV_KEY,
+              after
+            )
+          }
+        : {}),
       values: after.values,
       warnings: after.warnings,
       worker_url: await resolveSnapshot(target.root)
@@ -514,6 +598,11 @@ export async function handleGetWorkspaceAccounts(ws, req) {
     sendBadRoot(ws, req);
     return;
   }
+  const versioned = /** @type {any} */ (req.payload)?.with_revision === true;
+  const pending = pendingSettingsWrite(target.root, WORKSPACE_ACCOUNTS_KV_KEY);
+  if (versioned && pending) {
+    await pending.catch(() => {});
+  }
   const read = await readWorkspaceAccounts(ws, target, true);
   if (!read.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', read.error));
@@ -522,6 +611,16 @@ export async function handleGetWorkspaceAccounts(ws, req) {
   sendReply(
     ws,
     makeOk(req, {
+      ...(versioned
+        ? {
+            root_dir: target.root,
+            revision: settingsRevision(
+              target.root,
+              WORKSPACE_ACCOUNTS_KV_KEY,
+              read
+            )
+          }
+        : {}),
       state: read.state,
       values: read.values,
       warnings: read.warnings
@@ -540,7 +639,20 @@ export async function handleSetWorkspaceAccounts(ws, req) {
     sendBadRoot(ws, req);
     return;
   }
-  const { values } = /** @type {any} */ (req.payload || {});
+  await writeSettings(target.root, WORKSPACE_ACCOUNTS_KV_KEY, () =>
+    saveWorkspaceAccounts(ws, req, target)
+  );
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ * @param {{ root: string, explicit: boolean }} target
+ */
+async function saveWorkspaceAccounts(ws, req, target) {
+  const { values, expected_revision: expected } = /** @type {any} */ (
+    req.payload || {}
+  );
   const invalid = validateWorkspaceAccountsPatch(values);
   if (invalid !== null) {
     sendReply(ws, makeError(req, 'bad_request', invalid));
@@ -554,11 +666,24 @@ export async function handleSetWorkspaceAccounts(ws, req) {
     patch[key] = value === null || value === '' ? null : value;
   }
 
-  // Re-read immediately before the write: `bd kv` carries no CAS, so this is
-  // what narrows the clobber window to per-key last-write-wins.
   const before = await readWorkspaceAccounts(ws, target);
   if (!before.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', before.error));
+    return;
+  }
+  if (
+    expected !== undefined &&
+    expected !==
+      settingsRevision(target.root, WORKSPACE_ACCOUNTS_KV_KEY, before)
+  ) {
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'revision_conflict',
+        '다른 창에서 실행 계정이 변경되었습니다'
+      )
+    );
     return;
   }
   const next = mergeWorkspaceAccounts(before.raw, patch);
@@ -610,6 +735,16 @@ export async function handleSetWorkspaceAccounts(ws, req) {
   sendReply(
     ws,
     makeOk(req, {
+      ...(expected !== undefined
+        ? {
+            root_dir: target.root,
+            revision: settingsRevision(
+              target.root,
+              WORKSPACE_ACCOUNTS_KV_KEY,
+              after
+            )
+          }
+        : {}),
       state: after.state,
       values: after.values,
       warnings: after.warnings

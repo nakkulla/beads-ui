@@ -25,6 +25,7 @@ import {
   closedRangeSince,
   normalizeDoneRange
 } from '../../data/closed-range.js';
+import { prCounts } from '../../data/pr-counts.js';
 import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
@@ -99,7 +100,6 @@ import {
   setChipPresetContext,
   shelfSectionTemplate,
   shelveReplyToast,
-  shelvedSectionTemplate,
   waitLaneTemplate
 } from '../worker/lanes.js';
 import { setMergeLiveViewActive } from '../worker/merge-live-progress.js';
@@ -113,6 +113,7 @@ import {
   placePlanFromPopup,
   planPlaceLanesOf
 } from '../worker/plan-place.js';
+import { createPrShelf } from '../worker/pr-locations.js';
 import {
   mergeQueueRefusalText,
   pendingKey,
@@ -570,6 +571,7 @@ export function createMonitorView(mount_element, options) {
   let sections_state = loadSections();
   /** `보관 N` 묶음의 열림 상태 (UI-sd12 §3.4). */
   let shelved_open = loadShelvedOpen();
+  const prShelf = createPrShelf();
   let deferred_open = false;
   /**
    * 레인 접힘 (UI-5ksp §4.4). 레포 섹션(후보·대기 묶음)은 계속
@@ -2369,9 +2371,17 @@ export function createMonitorView(mount_element, options) {
     // 보관 행은 레인 본문과 개수에서 빠져 `보관 N` 묶음에만 선다 (UI-sd12 §3.4).
     // PR 대기 행은 공유 투영이 이미 칩·팝업까지 실었다 (UI-f2sy §4).
     const pr_wait_open = pr_rows.filter((row) => !row.shelved);
-    const pr_wait_shelved = shelvedSectionTemplate(
+    const workspaces = adoptedWorkspaces() || [];
+    const visible = new Set(workspaces.map((row) => row.root_dir));
+    const idle = (pipelineStore?.getWorkspacesState?.() || []).filter(
+      (row) => !visible.has(row.root_dir)
+    );
+    const pr_wait_shelved = prShelf(
       pr_rows.filter((row) => row.shelved).map((row) => miniRow(row)),
-      shelved_open
+      shelved_open,
+      [...workspaces, ...idle],
+      lanes,
+      closedRangeSince(done_range, now)
     );
     const deferred_shelf = shelfSectionTemplate(
       lanes.deferred.map(withOverlaps),
@@ -2445,6 +2455,10 @@ export function createMonitorView(mount_element, options) {
         live: meta.lane === 'running' && items.length > 0,
         collapsible: true,
         collapsed: collapse.isCollapsed(meta.pane),
+        preview:
+          meta.lane === 'pr_wait' && pr_rows.length > pr_wait_open.length
+            ? `보관 ${pr_rows.length - pr_wait_open.length}`
+            : '',
         controls: meta.lane === 'runnable' ? candidateFilterStrip() : undefined,
         header_row:
           meta.lane === 'runnable' && sort_chain_open
@@ -2988,10 +3002,16 @@ export function createMonitorView(mount_element, options) {
         expandWaitSubject(lanes, collapse, root_dir, bead_id);
         doRender();
       },
-      workspacesState: () =>
-        pipelineStore && pipelineStore.getWorkspacesState
-          ? pipelineStore.getWorkspacesState()
-          : [],
+      workspacesState: () => {
+        // A mutation can update the visible rows before the next deck push.
+        const queues = new Map(
+          (adoptedWorkspaces() || []).map((q) => [q.root_dir, q])
+        );
+        return (pipelineStore?.getWorkspacesState?.() || []).map((row) => {
+          const queue = queues.get(row.root_dir);
+          return queue ? { ...row, pr_counts: prCounts(queue) } : row;
+        });
+      },
       doneItems: () => lanes.done,
       searchElement: issue_search.element,
       rangeLabel: doneRangeLabel,
@@ -3105,10 +3125,26 @@ export function createMonitorView(mount_element, options) {
 
   /**
    * @param {string} bead_id
+   * @param {string} [root]
    * @returns {{ item: LaneItem|null, root_dir: string, revision: number }}
    */
-  function casOf(bead_id) {
-    const item = item_by_bead.get(bead_id) || null;
+  function casOf(bead_id, root) {
+    const first = item_by_bead.get(bead_id);
+    const item =
+      root && first?.root_dir !== root
+        ? [
+            ...lanes.running,
+            ...lanes.pr_wait,
+            ...lanes.queue,
+            ...lanes.runnable,
+            ...lanes.done
+          ].find(
+            (entry) =>
+              entry.root_dir === root &&
+              entry.id === bead_id &&
+              !entry.non_occupying
+          ) || null
+        : first || null;
     return {
       item,
       root_dir: item ? item.root_dir : '',
@@ -3298,7 +3334,7 @@ export function createMonitorView(mount_element, options) {
     resume_kind,
     base_payload = {}
   ) {
-    const item = item_by_bead.get(bead_id) || null;
+    const { item } = casOf(bead_id, root_dir);
     return runResumeFlow({
       context: {
         bead_id,
@@ -3310,7 +3346,8 @@ export function createMonitorView(mount_element, options) {
           'worker-attempt-resume',
           { attempt_id, ...base_payload, ...payload },
           root_dir,
-          exec_adopted.get(root_dir)?.revision ?? casOf(bead_id).revision,
+          exec_adopted.get(root_dir)?.revision ??
+            casOf(bead_id, root_dir).revision,
           false
         )
       // `adopt`는 넘기지 않는다 — `sendCas`가 응답의 큐를 `exec_adopted`에
@@ -3347,7 +3384,13 @@ export function createMonitorView(mount_element, options) {
    * @param {string} bead_id
    */
   function runRowAction(button, bead_id) {
-    const { item, root_dir, revision } = casOf(bead_id);
+    const root =
+      button.closest('.rtile, .worker-mini')?.getAttribute('data-root-dir') ||
+      '';
+    const { item, root_dir, revision } = casOf(bead_id, root);
+    if (root && !item) {
+      return;
+    }
     const attempt_id = item?.attempt_id || '';
     const cls = button.classList;
     if (
@@ -3611,7 +3654,7 @@ export function createMonitorView(mount_element, options) {
           bead_id,
           button.dataset.handoffAttemptId || attempt_id || '',
           root_dir,
-          exec_adopted.get(root_dir)?.revision ?? casOf(bead_id).revision
+          exec_adopted.get(root_dir)?.revision ?? revision
         );
         return;
       }
@@ -3631,7 +3674,7 @@ export function createMonitorView(mount_element, options) {
       void resolveInSession(
         bead_id,
         root_dir,
-        exec_adopted.get(root_dir)?.revision ?? casOf(bead_id).revision
+        exec_adopted.get(root_dir)?.revision ?? revision
       );
       return;
     }
@@ -3643,7 +3686,7 @@ export function createMonitorView(mount_element, options) {
         bead_id,
         button.dataset.attemptId || '',
         root_dir,
-        exec_adopted.get(root_dir)?.revision ?? casOf(bead_id).revision,
+        exec_adopted.get(root_dir)?.revision ?? revision,
         button.dataset.handoffOp
       );
       return;

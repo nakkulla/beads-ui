@@ -5266,7 +5266,7 @@ function normalizeSessionRefRequest(raw, attempt_id, has_launch_id) {
  * filesystem access at all, so the reply cannot report a file's existence.
  *
  * @param {WebSocket} ws
- * @param {{ key: string, client_id: string, attempt_id: string, session_ref: { bead_id: string, provider: 'claude'|'codex'|'hermes'|'agy', session_id: string } }} input
+ * @param {{ key: string, client_id: string, attempt_id: string, resume_session_id?: string, session_ref: { bead_id: string, provider: 'claude'|'codex'|'hermes'|'agy', session_id: string } }} input
  */
 async function followSessionRefLog(ws, input) {
   const { attempt_id, client_id, key, session_ref } = input;
@@ -5301,7 +5301,8 @@ async function followSessionRefLog(ws, input) {
     SESSION_LOG_SUBS.delete(sub);
     emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
   };
-  let entry = parseSessionRef(metadata?.session_ref).find(
+  const entries = parseSessionRef(metadata?.session_ref);
+  let entry = entries.find(
     (item) =>
       item.provider === session_ref.provider &&
       item.session_id === session_ref.session_id
@@ -5313,6 +5314,16 @@ async function followSessionRefLog(ws, input) {
       item.provider === session_ref.provider &&
       item.session_id === session_ref.session_id
   );
+  if (
+    input.resume_session_id !== undefined &&
+    (input.resume_session_id !== session_ref.session_id ||
+      (record
+        ? record.state !== 'live' || record.settled_at != null
+        : !entry || entry !== entries.at(-1)))
+  ) {
+    giveUp();
+    return;
+  }
   if (entry === undefined) {
     if (record) {
       entry = {
@@ -5633,6 +5644,7 @@ export async function handleSubscribeSessionLog(ws, req) {
       key,
       client_id,
       attempt_id,
+      resume_session_id: p.resume_session_id,
       session_ref
     });
     return;
@@ -5655,7 +5667,13 @@ export async function handleSubscribeSessionLog(ws, req) {
       delegationSessionsForAttempt(key, attempt).find(
         (session) => session.launch_id === launch_id
       ) || null;
-    if (!authorized) {
+    if (
+      !authorized ||
+      (p.resume_session_id !== undefined &&
+        (attempt?.status !== 'running' ||
+          authorized.status !== 'running' ||
+          authorized.session_id !== p.resume_session_id))
+    ) {
       emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, launch_id);
       return;
     }
@@ -5728,7 +5746,27 @@ export async function handleSubscribeSessionLog(ws, req) {
     located !== null &&
     located.status === 'expired' &&
     attempt?.status !== 'running';
-  const lines = runtime.sessionLog.read(key, attempt_id, read_options);
+  let boundary = 0;
+  if (
+    p.resume_session_id !== undefined &&
+    (attempt?.status !== 'running' ||
+      attempt.session_id !== p.resume_session_id)
+  ) {
+    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
+    return;
+  }
+  const lines = runtime.sessionLog.read(
+    key,
+    attempt_id,
+    p.resume_session_id === undefined
+      ? read_options
+      : {
+          ...read_options,
+          onBoundary: (offset) => {
+            boundary = offset;
+          }
+        }
+  );
   emitSessionLogSnapshot(
     ws,
     client_id,
@@ -5743,6 +5781,7 @@ export async function handleSubscribeSessionLog(ws, req) {
     if (
       a.workspace === key &&
       a.attempt_id === attempt_id &&
+      (a.offset === undefined || a.offset >= boundary) &&
       typeof a.launch_id !== 'string'
     ) {
       emitSessionLogAppend(ws, client_id, attempt_id, a.event);

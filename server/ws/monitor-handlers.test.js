@@ -1732,6 +1732,40 @@ describe('workspaces_state control fields (UI-eey2 §9.4)', () => {
 });
 
 describe('workspaces_state counts (UI-eey2 §9.4)', () => {
+  test('partitions the visible PR rows even during conflict resolution', () => {
+    const queue = snapshot({
+      pr_wait: [{ bead_id: 'A-1' }, { bead_id: 'A-2', external: true }],
+      attempts: {
+        a: {
+          attempt_id: 'a',
+          bead_id: 'A-1',
+          status: 'running',
+          conflict_resolution: true
+        }
+      },
+      merge_shelved: {
+        'A-1': { at: NOW },
+        'A-2': { at: NOW },
+        stale: { at: NOW }
+      }
+    });
+    const counts = () =>
+      buildState({ workspaces: [WS_A], queues: { [WS_A]: queue } })[0]
+        .pr_counts;
+
+    const initial = counts();
+    delete queue.merge_shelved['A-1'];
+    const released = counts();
+    queue.pr_wait = [];
+    queue.done = [{ bead_id: 'A-1', added_at: NOW }];
+
+    expect([initial, released, counts()]).toEqual([
+      { total: 2, waiting: 0, shelved: 2 },
+      { total: 2, waiting: 1, shelved: 1 },
+      { total: 0, waiting: 0, shelved: 0 }
+    ]);
+  });
+
   test('counts each bead in exactly one lane by the client priority', () => {
     const out = buildState({
       workspaces: [WS_A],

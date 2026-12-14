@@ -12,6 +12,7 @@ import {
   isAutomationScheduleSnapshot
 } from './data/automation-schedule-store.js';
 import { createBeadDetailStore } from './data/bead-detail-store.js';
+import { bindRecoveryStatus, isReadRequest } from './data/channel-recovery.js';
 import { closedRangeSince, normalizeDoneRange } from './data/closed-range.js';
 import {
   createCodexCreditStore,
@@ -29,9 +30,9 @@ import {
   isLimitPolicySnapshot,
   limitPolicyStateOf
 } from './data/limit-policy-settings-store.js';
+import { createLiveSessionLogs } from './data/live-session-logs.js';
 import { createModelVisibilityStore } from './data/model-visibility-store.js';
 import { createMonitorPipelineStore } from './data/monitor-pipeline-store.js';
-import { createSessionLogStore } from './data/session-log-store.js';
 import { createSubscriptionIssueStores } from './data/subscription-issue-stores.js';
 import { createSubscriptionStore } from './data/subscriptions-store.js';
 import {
@@ -60,6 +61,7 @@ import {
 import { createTopNav } from './views/nav.js';
 import { createNewIssueDialog } from './views/new-issue-dialog.js';
 import { createSettingsDialog } from './views/settings-dialog/index.js';
+import { createSettingsTransport } from './views/settings-dialog/save-confirmation.js';
 import { createUsageMeter } from './views/usage-meter.js';
 import { createWorkerView } from './views/worker.js';
 import { bindTakeoverRatioSource } from './views/worker/external-wait-takeover-dialog.js';
@@ -311,7 +313,13 @@ export function bootstrap(root_element) {
   /** @type {HTMLElement|null} */
   const detail_mount = document.getElementById('detail-panel');
 
-  const usage_meter = usage_mount ? createUsageMeter(usage_mount) : null;
+  /** @type {(() => void)|undefined} */
+  let onAccountChange;
+  const usage_meter = usage_mount
+    ? createUsageMeter(usage_mount, {
+        onAccountChange: () => onAccountChange?.()
+      })
+    : null;
   root_element.addEventListener('claude-relogin-guide', (event) => {
     const account_key = /** @type {CustomEvent<unknown>} */ (event).detail;
     if (typeof account_key === 'string') {
@@ -374,9 +382,29 @@ export function bootstrap(root_element) {
 
     const client = createWsClient();
 
-    const tracked_send = activity.wrapSend((type, payload) =>
-      client.send(type, payload)
-    );
+    let restoring = false;
+    let owner_generation = 0;
+    const tracked_send = activity.wrapSend((type, payload) => {
+      if (isReadRequest(type)) {
+        return client.send(type, payload);
+      }
+      if (
+        restoring ||
+        (worker_queue_store.retained() &&
+          (worker_queue_unsub || store.getState().view === 'worker')) ||
+        (monitor_pipeline_store.retained() &&
+          (monitor_pipeline_unsub || store.getState().view === 'monitor'))
+      ) {
+        return Promise.reject(new Error('상태 갱신 중에는 변경할 수 없습니다'));
+      }
+      const owner = owner_generation;
+      return client.send(type, payload).then((result) => {
+        if (owner !== owner_generation) {
+          throw new Error('저장소 또는 계정 변경 전의 응답입니다');
+        }
+        return result;
+      });
+    });
     const subscriptions = createSubscriptionStore(tracked_send);
     const sub_issue_stores = createSubscriptionIssueStores();
     const bead_detail_store = createBeadDetailStore((type, payload) =>
@@ -385,6 +413,12 @@ export function bootstrap(root_element) {
     client.on('bead-detail-changed', bead_detail_store.invalidate);
     const worker_queue_store = createWorkerQueueStore();
     const monitor_pipeline_store = createMonitorPipelineStore();
+    bindRecoveryStatus(
+      worker_root,
+      '.worker-top, .worker-lanes-host',
+      worker_queue_store
+    );
+    bindRecoveryStatus(monitor_root, '.mon', monitor_pipeline_store);
     const display_policy_store = createDisplayPolicyStore();
     const exec_preset_store = createExecPresetStore();
     const model_visibility_store = createModelVisibilityStore();
@@ -410,7 +444,17 @@ export function bootstrap(root_element) {
     bindTakeoverRatioSource(() =>
       takeoverRatioOf(external_wait_settings_store)
     );
-    const session_log_store = createSessionLogStore();
+    const logs = createLiveSessionLogs({
+      connectedRoot: () => store.getState().workspace.current?.path,
+      queueFor: (root, monitor) =>
+        monitor
+          ? monitor_pipeline_store.get()?.find((row) => row.root_dir === root)
+          : root === store.getState().workspace.current?.path
+            ? worker_queue_store.get()
+            : null,
+      send: tracked_send
+    });
+    const session_log_store = logs.store;
     const adr_store = createAdrStore();
 
     client.on('impl-presets-snapshot', (payload) => {
@@ -545,6 +589,7 @@ export function bootstrap(root_element) {
         // store's empty default in place.
         monitor_pipeline_store.set(p.workspaces, p.workspaces_state, p.seq);
         monitor_pipeline_recovering = false;
+        logs.refresh(true);
       } catch {
         // ignore
       }
@@ -555,7 +600,9 @@ export function bootstrap(root_element) {
       if (!p || monitor_pipeline_recovering) {
         return;
       }
-      if (!monitor_pipeline_store.applyPatch(p)) {
+      if (monitor_pipeline_store.applyPatch(p)) {
+        logs.refresh(true);
+      } else {
         log('monitor-pipeline patch sequence mismatch; resubscribing');
         clearMonitorPipelineChannel();
         monitor_pipeline_recovering = true;
@@ -578,30 +625,8 @@ export function bootstrap(root_element) {
 
     // Route session-log (transcript) pushes: a snapshot on subscribe, then live
     // appends for a running attempt (spec §5.6).
-    client.on('session-log-snapshot', (payload) => {
-      const p = /** @type {any} */ (payload);
-      if (p && typeof p.id === 'string') {
-        try {
-          session_log_store.set(
-            p.id,
-            Array.isArray(p.lines) ? p.lines : [],
-            typeof p.last_event_at === 'number' ? p.last_event_at : null
-          );
-        } catch {
-          // ignore
-        }
-      }
-    });
-    client.on('session-log-append', (payload) => {
-      const p = /** @type {any} */ (payload);
-      if (p && typeof p.id === 'string') {
-        try {
-          session_log_store.append(p.id, p.event);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    client.on('session-log-snapshot', logs.snapshot);
+    client.on('session-log-append', logs.append);
 
     // Route per-subscription push envelopes to the owning store.
     client.on('snapshot', (payload) => {
@@ -1322,24 +1347,38 @@ export function bootstrap(root_element) {
       const selected = store.getState().workspace.current?.path;
       if (selected) {
         try {
-          await client.send('set-workspace', { path: selected });
+          const response = await client.send('set-workspace', {
+            path: selected
+          });
+          if (
+            response?.workspace?.root_dir &&
+            response.workspace.root_dir !== selected
+          ) {
+            logs.reset();
+            worker_queue_store.clear();
+            throw new Error('선택한 저장소를 복원하지 못했습니다');
+          }
         } catch (err) {
           log('workspace restore after reconnect failed: %o', err);
           return;
         }
       }
+      restoring = false;
       subscribeDisplayPolicy();
-      const state = store.getState();
-      ensureWorkerSubscriptions(state.view === 'worker');
-      ensureMonitorPipelineChannel(pipelineChannelWanted(state));
-      ensureAdrChannel(state.view === 'adr');
-      ensureWorkerQueueChannel(
-        state.view === 'worker' || Boolean(state.selected_id)
-      );
+      syncSubscriptionsToView();
       bead_detail_store.reconnect();
     }
 
     // --- Workspace management ---
+    function resetWorkspaceDisplay() {
+      owner_generation += 1;
+      logs.reset();
+      settings_dialog.close();
+      worker_queue_store.clear();
+      worker_view.closeCardHistory();
+      monitor_view.closeCardHistory();
+    }
+
     /**
      * Clear all subscriptions and stores, then re-establish for the active view.
      */
@@ -1396,8 +1435,8 @@ export function bootstrap(root_element) {
           typeof result.workspace.db_path === 'string'
         ) {
           if (store.getState().workspace.current?.path !== workspace_path) {
-            worker_view.closeCardHistory();
-            monitor_view.closeCardHistory();
+            resetWorkspaceDisplay();
+            restoring = false;
           }
           store.setState({
             workspace: {
@@ -1626,8 +1665,7 @@ export function bootstrap(root_element) {
       log('workspace-changed event: %o', payload);
       if (payload && payload.root_dir) {
         if (store.getState().workspace.current?.path !== payload.root_dir) {
-          worker_view.closeCardHistory();
-          monitor_view.closeCardHistory();
+          resetWorkspaceDisplay();
         }
         store.setState({
           workspace: {
@@ -1655,6 +1693,10 @@ export function bootstrap(root_element) {
         compare_connected = s === 'open';
         setCompareConnection?.(compare_connected);
         if (s === 'reconnecting' || s === 'closed') {
+          restoring = true;
+          logs.pause();
+          worker_queue_store.suspend();
+          monitor_pipeline_store.suspend();
           had_disconnect = true;
           showToast('Connection lost. Reconnecting…', 'error', 4000);
         } else if (s === 'open' && had_disconnect) {
@@ -1728,6 +1770,7 @@ export function bootstrap(root_element) {
       try {
         worker_queue_store.setSnapshot(p);
         worker_queue_recovering = false;
+        logs.refresh(false);
       } catch {
         // ignore
       }
@@ -1747,7 +1790,9 @@ export function bootstrap(root_element) {
         log('dropping worker-queue patch for %s', String(p.root_dir));
         return;
       }
-      if (!worker_queue_store.applyPatch(p)) {
+      if (worker_queue_store.applyPatch(p)) {
+        logs.refresh(false);
+      } else {
         log('worker-queue patch sequence mismatch; resubscribing');
         clearWorkerQueueChannel();
         worker_queue_recovering = true;
@@ -1860,7 +1905,44 @@ export function bootstrap(root_element) {
       externalWaitSettingsStore: external_wait_settings_store,
       limitPolicySettingsStore: limit_policy_settings_store,
       codexCreditStore: codex_credit_store,
-      transport: (type, payload) => tracked_send(type, payload),
+      transport: createSettingsTransport({
+        send: tracked_send,
+        connectedRoot: () => store.getState().workspace.current?.path,
+        queueFor: (root) =>
+          root === store.getState().workspace.current?.path
+            ? worker_queue_store.get()
+            : monitor_pipeline_store
+                .getWorkspacesState()
+                .find((row) => row.root_dir === root),
+        refresh: (type) => {
+          if (
+            type === 'conversation-settings-set' ||
+            type === 'relay-defaults-set'
+          ) {
+            return tracked_send(
+              type === 'conversation-settings-set'
+                ? 'conversation-settings-get'
+                : 'relay-defaults-get',
+              {}
+            );
+          }
+          if (type === 'display-policy-set') {
+            return tracked_send('subscribe-display-policy', {
+              id: DISPLAY_POLICY_CLIENT_ID
+            });
+          }
+          if (type.startsWith('impl-preset-')) {
+            return tracked_send('subscribe-impl-presets', {
+              id: EXEC_PRESETS_CLIENT_ID
+            });
+          }
+          const channel = type.replace(/-set$/, '');
+          return tracked_send(
+            /** @type {MessageType} */ (`subscribe-${channel}`),
+            { id: channel }
+          );
+        }
+      }),
       // 모니터 탭에서 연 헤더 ⚙의 일괄 모드는 보이는 저장소 행을 대상으로 쓴다
       // (UI-nu43 §4.1). 레포 카드 ⚙도 같은 창을 `scope: 'repo'`로 열므로 일괄
       // 적용 뒤 열린 패널을 다시 읽던 경로는 없다 (UI-e1ta §7).
@@ -1973,7 +2055,13 @@ export function bootstrap(root_element) {
       transport,
       subscribePlacementRefresh,
       issueStores: sub_issue_stores,
-      queueStore: worker_queue_store,
+      queueStore: {
+        ...worker_queue_store,
+        get: () =>
+          worker_queue_store.get() ??
+          worker_queue_store.retained()?.queue ??
+          null
+      },
       sessionLogStore: session_log_store,
       // 판정 칩의 프리셋 바인딩은 서버 전역이라 Monitor·이슈 상세와 같은
       // 저장소 하나를 읽는다 (UI-wg68 §3.1).
@@ -2008,7 +2096,16 @@ export function bootstrap(root_element) {
       repoSettingsRoot: () => settings_dialog.repoRoot(),
       transport,
       subscribePlacementRefresh,
-      pipelineStore: monitor_pipeline_store,
+      pipelineStore: {
+        ...monitor_pipeline_store,
+        get: () =>
+          monitor_pipeline_store.get() ??
+          monitor_pipeline_store.retained()?.workspaces ??
+          null,
+        getWorkspacesState: () =>
+          monitor_pipeline_store.retained()?.state ??
+          monitor_pipeline_store.getWorkspacesState()
+      },
       execPresetStore: exec_preset_store,
       modelVisibilityStore: model_visibility_store,
       timingSettingsStore: timing_settings_store,
@@ -2024,6 +2121,17 @@ export function bootstrap(root_element) {
       switchWorkspace: (root_dir) => handleWorkspaceChange(root_dir),
       openDoc
     });
+
+    onAccountChange = () => {
+      owner_generation += 1;
+      logs.reset();
+      settings_dialog.close();
+      clearWorkerQueueChannel();
+      clearMonitorPipelineChannel();
+      worker_queue_store.clear(true);
+      monitor_pipeline_store.clear(true);
+      syncSubscriptionsToView();
+    };
 
     // 비교 탭 (네 번째 탭, preset-compare §3.1): 프리셋 저장소가 서버 전역이라
     // Monitor와 같은 global 마운트 쪽이고, 요청·응답 한 쌍만 쓰므로 구독이 없다.

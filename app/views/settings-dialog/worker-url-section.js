@@ -18,6 +18,7 @@
 import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import { errorText } from '../../utils/error-text.js';
+import { lostReply } from './save-confirmation.js';
 import {
   adoptWorkerCommon,
   isHttpOriginValue,
@@ -86,6 +87,7 @@ export function createWorkerUrlSection(host, options) {
       worker_url?.status === 'ok' &&
       ['configured', 'unset'].includes(worker_url.common?.state) &&
       typeof worker_url.common?.revision === 'string' &&
+      worker_url.common.revision.length > 0 &&
       !saving
     );
   }
@@ -165,6 +167,21 @@ export function createWorkerUrlSection(host, options) {
         return;
       }
       const conflict = /** @type {any} */ (err)?.code === 'revision_conflict';
+      if (lostReply(err)) {
+        await read(false);
+        const common = worker_url?.common;
+        if (
+          common &&
+          common.value === value &&
+          ['configured', 'unset'].includes(common.state)
+        ) {
+          draft = adoptWorkerCommon(draft, common, true);
+          invalid = false;
+        } else {
+          notify('공통 주소 저장 결과 미확인 · 최신값을 확인하세요');
+        }
+        return;
+      }
       notify(
         conflict
           ? '다른 창에서 변경됨 — 취소/최신값 채택 후 다시 시도'

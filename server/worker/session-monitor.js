@@ -67,7 +67,7 @@ const SHELL_COMPLETION_HINT = 'command_execution';
 /**
  * @typedef {Object} SessionMonitorDeps
  * @property {any} store - Queue store (queue-store.js).
- * @property {{ pathFor: (workspace: string, attempt_id: string) => string, publish: (workspace: string, attempt_id: string, event: unknown, launch_id?: string) => void }} sessionLog
+ * @property {{ pathFor: (workspace: string, attempt_id: string) => string, publish: (workspace: string, attempt_id: string, event: unknown, launch_id?: string, offset?: number) => void }} sessionLog
  * @property {ReturnType<typeof import('./usage-store.js').createUsageStore>} [usage]
  * @property {ReturnType<typeof import('./session-observation.js').createWorkerSessionObservationStore>} [workerSessionObservations]
  * @property {ReturnType<typeof import('./delegation-store.js').createDelegationStore>} [delegation] -
@@ -925,13 +925,15 @@ export function createSessionMonitors(deps) {
     const { workspace, attempt_id } = entry;
 
     try {
-      deps.sessionLog.publish(workspace, attempt_id, obj);
+      const offset =
+        typeof end_offset === 'number' ? end_offset - 1 : undefined;
+      deps.sessionLog.publish(workspace, attempt_id, obj, undefined, offset);
       // The same line, a second time, under the launch it belongs to
       // (UI-2mpn §6.3): a Claude subagent has no stream file of its own, so
       // this republish is the only live feed a subagent drawer can follow.
       const launch_id = delegatedLaunchIdOf(obj);
       if (launch_id) {
-        deps.sessionLog.publish(workspace, attempt_id, obj, launch_id);
+        deps.sessionLog.publish(workspace, attempt_id, obj, launch_id, offset);
       }
     } catch (err) {
       log('drawer re-broadcast failed for %s: %o', attempt_id, err);

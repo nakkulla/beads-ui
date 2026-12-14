@@ -52,6 +52,7 @@ import {
 } from './context.js';
 import { invalidateSessionDefaults } from './monitor-handlers.js';
 import { triggerMutationRefreshOnce } from './refresh.js';
+import { settingsRevision, writeSettings } from './settings-revision.js';
 import {
   decorateQueue,
   fanout as fanoutWorkerQueue
@@ -675,6 +676,19 @@ export async function handleApplyImplPresetGlobal(ws, req) {
     );
     return;
   }
+  await writeSettings(workspace_key, SESSION_DEFAULTS_KV_KEY, () =>
+    applyWorkspacePreset(ws, req, workspace_key)
+  );
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ * @param {string} workspace_key
+ */
+async function applyWorkspacePreset(ws, req, workspace_key) {
+  const payload = /** @type {any} */ (req.payload);
+  const { preset_id, expected_revision, expected_queue_revision } = payload;
   const resolved = resolvePresetForApply(ws, req, preset_id, expected_revision);
   if (!resolved.ok) {
     return;
@@ -707,6 +721,27 @@ export async function handleApplyImplPresetGlobal(ws, req) {
     ws.send(
       JSON.stringify(
         makeError(req, 'kv_read_failed', read.error || 'bd kv get failed')
+      )
+    );
+    return;
+  }
+  const expected_session = payload.expected_session_revision;
+  if (
+    expected_session !== undefined &&
+    expected_session !==
+      settingsRevision(
+        workspace_key,
+        SESSION_DEFAULTS_KV_KEY,
+        normalizeSessionDefaults(read.value)
+      )
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'revision_conflict',
+          '다른 창에서 실행 기본값이 변경되었습니다'
+        )
       )
     );
     return;
@@ -814,6 +849,17 @@ export async function handleApplyImplPresetGlobal(ws, req) {
 
   // The kv half landed; the monitor's per-repo cache for THIS root is now stale.
   invalidateSessionDefaults(workspace_key);
+  const confirmed_revision =
+    expected_session !== undefined
+      ? {
+          root_dir: workspace_key,
+          session_revision: settingsRevision(
+            workspace_key,
+            SESSION_DEFAULTS_KV_KEY,
+            confirmed
+          )
+        }
+      : {};
 
   /** @type {Record<string, string|null>} */
   const orchestration_values = {};
@@ -839,6 +885,7 @@ export async function handleApplyImplPresetGlobal(ws, req) {
   } catch {
     const queue = queueStore().snapshot(workspace_key);
     const response = {
+      ...confirmed_revision,
       applied: true,
       conflict: false,
       revision: resolved.revision,
@@ -852,6 +899,7 @@ export async function handleApplyImplPresetGlobal(ws, req) {
     return;
   }
   const response = {
+    ...confirmed_revision,
     applied: true,
     conflict: false,
     revision: resolved.revision,

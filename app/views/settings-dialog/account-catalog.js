@@ -67,15 +67,20 @@ export async function fetchAccountProvider(endpoint) {
 /**
  * Read every provider's account list in parallel.
  *
+ * @param {(partial: AccountCatalog) => void} [onProvider]
  * @returns {Promise<AccountCatalog>}
  */
-export async function loadAccountCatalog() {
-  const [claude, codex, agy] = await Promise.all([
-    fetchAccountProvider('/api/claude-usage'),
-    fetchAccountProvider('/api/codex-usage'),
-    fetchAccountProvider('/api/agy-usage')
-  ]);
-  return { claude, codex, agy };
+export async function loadAccountCatalog(onProvider) {
+  /** @type {AccountCatalog} */
+  const catalog = { claude: null, codex: null, agy: null };
+  const providers = /** @type {const} */ (['claude', 'codex', 'agy']);
+  await Promise.all(
+    providers.map(async (provider) => {
+      catalog[provider] = await fetchAccountProvider(`/api/${provider}-usage`);
+      onProvider?.({ ...catalog });
+    })
+  );
+  return catalog;
 }
 
 /**

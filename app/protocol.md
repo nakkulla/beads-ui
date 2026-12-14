@@ -209,9 +209,13 @@ server-global monitor channel. The first push is `monitor-pipeline-snapshot`:
 as `monitor-pipeline-patch`:
 `{ type, id, seq, set: Record<string, unknown>, unset: string[] }`. The sequence
 is continuous (the first patch has `seq: 2`); unchanged content sends no frame.
-A sequence gap or regression clears the client store and resubscribes once for a
-fresh snapshot. Key splitting and assembly are defined in
-[`app/data/keyed-patch.js`](./data/keyed-patch.js).
+A gap, duplicate or regression invalidates the patch baseline and triggers one
+new subscription. Both Monitor and Worker retain the last confirmed display and
+its local receipt time while waiting. The retained data cannot authorize a write
+or accept another patch. A new full snapshot restores controls. Switching the
+connected workspace drops its Worker display. A confirmed change of active
+account drops both displays and open transcripts. Key splitting and assembly are
+defined in [`app/data/keyed-patch.js`](./data/keyed-patch.js).
 
 Both `subscribe-monitor-pipeline` and `subscribe-worker-queue` accept
 `format: "summary"`. With this option, the snapshot and keyed patches carry
@@ -334,13 +338,19 @@ already-projected `external_job` reason is `overdue` or `action_required`).
   that value belongs to. The field is added beside the first rather than
   replacing it, so a client that knows only the general record keeps working; an
   older server omits it, which a client reads as an absent record.
-- `counts: { running, pr_wait, queue, runnable, session_active }` counts each
-  bead in EXACTLY ONE lane, on the client's exclusive lane priority (`running` >
-  `session_active` > `pr_wait` > `queue` ∪ serial lanes > `runnable`).
-  Completion is not counted here: the 완료 period is a client selection, so the
-  client counts it from `workspaces[].done[]`. `session_active` (UI-yrzu §4.2)
-  is the count of `workspaces[].session_active[]`; `running` stays the worker
-  attempt count it always was.
+- `pr_counts: { total, waiting, shelved }` partitions the decorated `pr_wait`
+  rows by membership in `merge_shelved`. These are the PR figures for the deck
+  and lanes. A conflict-resolution session can also have a running tile. An
+  external row that disappears is only known to have completed once a matching
+  completion record arrives.
+- The legacy `counts: { running, pr_wait, queue, runnable, session_active }`
+  counts each bead in EXACTLY ONE lane, on the client's exclusive lane priority
+  (`running` > `session_active` > `pr_wait` > `queue` ∪ serial lanes >
+  `runnable`). Completion is not counted here: the 완료 period is a client
+  selection, so the client counts it from `workspaces[].done[]`.
+  `session_active` (UI-yrzu §4.2) is the count of
+  `workspaces[].session_active[]`; `running` stays the worker attempt count it
+  always was.
 
 Consumers fail-quiet on every one of these keys being absent (older server) and
 render the corresponding control or chip row not at all rather than inventing a
@@ -503,11 +513,10 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `worker-queue-patch`:
   `{ type, id, seq, root_dir, set: Record<string, unknown>, unset: string[] }`.
   `seq` is continuous, starting at 2 for the first patch; unchanged content
-  sends no frame. A sequence gap or regression clears the client store and
-  resubscribes once for a fresh snapshot. Key rules are defined in
-  [`app/data/keyed-patch.js`](./data/keyed-patch.js). Mutation reply queues
-  overlay keys without resetting the subscription sequence; replies with an
-  older queue `revision` are discarded.
+  sends no frame. A sequence error follows the Monitor recovery rule above. Key
+  rules are defined in [`app/data/keyed-patch.js`](./data/keyed-patch.js).
+  Mutation reply queues overlay keys without resetting the subscription
+  sequence; replies with an older queue `revision` are discarded.
 - `worker-queue-snapshot` (push) payload:
   `{ type: 'worker-queue-snapshot', id, seq, root_dir, queue }` — `root_dir` is
   the workspace this snapshot describes (envelope addressing, not part of
@@ -1699,8 +1708,8 @@ JSON이며 GET은 쿼리로 받는다. 모든 응답에 `Cache-Control: no-store
 Streams a per-attempt raw runner event stream to the transcript viewer.
 
 - `subscribe-session-log` payload:
-  `{ id: client_id, attempt_id, launch_id?, session_ref?, root_dir? }` —
-  `launch_id`가 없으면 기존 main attempt log를 구독한다. `launch_id`가 있으면
+  `{ id: client_id, attempt_id, launch_id?, session_ref?, root_dir?, resume_session_id? }`
+  — `launch_id`가 없으면 기존 main attempt log를 구독한다. `launch_id`가 있으면
   대상 workspace의 exact attempt와 그 attempt의 normalized delegation summary를
   먼저 확인한 뒤 해당 stream만 구독한다. `root_dir`은 선택이며 (UI-eey2 §9.5)
   있으면 registry allow list로 검증한 그 workspace를, 없으면 현행대로 connection
@@ -1708,6 +1717,13 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
   레지스트리는 client id로 키를 잡으므로 충돌이 없다. replies `ok`, then pushes
   a `session-log-snapshot`; a live attempt then pushes `session-log-append` per
   new event. A Done/Failed attempt is snapshot-only.
+- After reconnect the client checks the open drawer against a fresh queue for
+  its original workspace, attempt, optional launch and live session. It then
+  sends a new subscription id and `resume_session_id`. The server rechecks that
+  identity before following the log. A new snapshot replaces the reading buffer
+  and only subsequent appends for that subscription are accepted. File readers
+  use the snapshot byte boundary to exclude delayed events already in the file.
+  Repeated lines with identical text remain separate events.
 - `unsubscribe-session-log` payload: `{ id: client_id }`.
 - `session-log-snapshot` (push) payload:
   `{ id, attempt_id, launch_id?, lines:[…], last_event_at, expired?, notice? }`
@@ -1862,6 +1878,23 @@ apply writes the stored pair (agy-runtime §3.3). Only the four families
 `provider_model_mismatch`, and a missing runtime becomes `agy`. Readers merge
 the pair back into the id for display. The review model keys also take `neon`.
 
+- Settings clients can request `with_revision: true` with an explicit `root_dir`
+  on `get-session-defaults` and `get-workspace-accounts`. The reply additionally
+  includes the resolved `root_dir` and an opaque string `revision` for that
+  repository and settings layer. Corresponding confirmed monitor rows use
+  `session_defaults_revision` and `workspace_accounts_revision`.
+  `set-session-defaults` and `set-workspace-accounts` accept this value as
+  `expected_revision` and return the new revision. A mismatch returns
+  `revision_conflict` before the write. `apply-impl-preset-global` uses
+  `expected_session_revision` and returns `session_revision` alongside the
+  independent preset and queue revisions. Existing clients may omit these
+  fields. The server serializes read, compare, merge and readback per repository
+  and layer for writes through this server.
+- On timeout or connection loss the client reads the target again. An optional
+  `with_queue: true` on a versioned `get-session-defaults` returns
+  `queue_settings` for checking a lost queue reply. This projection cannot
+  replace the queue snapshot. Recovery never resends the mutation or restarts a
+  run. Confirmed execution defaults apply to subsequent launches.
 - `get-session-defaults` payload: `{ root_dir? }` — replies
   `{ values: Record<string,string|boolean>, warnings: string[], worker_url }`.
   Read is fail-quiet: an absent key or an out-of-vocabulary value yields an

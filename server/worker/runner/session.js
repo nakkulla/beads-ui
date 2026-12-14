@@ -903,7 +903,7 @@ export function runSession(spec, bead, workspace, settings, deps) {
       return;
     }
     raw_events.push(obj);
-    events.emit('raw', obj);
+    events.emit('raw', obj, end_offset);
 
     // Session id: emit the adapter's first non-null extraction once so the
     // scheduler can persist it onto the attempt record (spec §2).

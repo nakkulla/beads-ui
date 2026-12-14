@@ -72,6 +72,9 @@ function isRecord(value) {
  * @returns {number}
  */
 function countOf(row, key) {
+  if (row.pr_counts && (key === 'pr_wait' || key === 'pr_shelved')) {
+    return key === 'pr_wait' ? row.pr_counts.waiting : row.pr_counts.shelved;
+  }
   const counts = isRecord(row?.counts) ? row.counts : null;
   const value = counts ? counts[key] : null;
   const count = typeof value === 'number' && Number.isFinite(value) ? value : 0;
@@ -764,7 +767,10 @@ export function createRepoDeck(mount_element, options) {
       ['session_active', '세션']
     ])) {
       const value = countOf(row, key);
-      if (value > 0) {
+      if (key === 'pr_wait' && countOf(row, 'pr_shelved') > 0) {
+        const shelved = countOf(row, 'pr_shelved');
+        parts.push(`PR ${value + shelved} · 대기 ${value} · 보관 ${shelved}`);
+      } else if (value > 0) {
         parts.push(`${label} ${value}`);
       }
     }
@@ -973,6 +979,7 @@ export function createRepoDeck(mount_element, options) {
         ${summaryChipsTemplate({
           running: sum('running'),
           pr_wait: sum('pr_wait'),
+          pr_shelved: sum('pr_shelved'),
           done: Array.isArray(done_items) ? done_items.length : 0,
           range_label,
           range_short,

@@ -216,6 +216,111 @@ describe('worker-queue snapshot workspace guard', () => {
 });
 
 describe('worker-queue resubscribe after reconnect', () => {
+  test.each([
+    ['running', 'replaced'],
+    ['done', 'one']
+  ])(
+    'isolates the previous transcript when the session returns as %s / %s',
+    async (status, session_id) => {
+      CLIENT = makeClient({ current: '/repo-a' });
+      bootstrap(setupShell());
+      await settle();
+      const queue = queueSnapshotFor('/repo-a');
+      const attempt = {
+        attempt_id: 'a1',
+        bead_id: 'W1',
+        runner: 'claude',
+        status: 'running',
+        session_id: 'one'
+      };
+      queue.queue.attempts = { a1: attempt };
+      CLIENT.trigger('worker-queue-snapshot', queue);
+      await settle();
+      /** @type {HTMLElement} */ (
+        document.querySelector('.rtile[data-attempt-id="a1"] .rtile__session')
+      ).click();
+      CLIENT.sent.length = 0;
+
+      CLIENT.emitConn('closed');
+      CLIENT.emitConn('open');
+      await settle();
+      queue.queue.attempts = { a1: { ...attempt, status, session_id } };
+      CLIENT.trigger('worker-queue-snapshot', queue);
+      await settle();
+
+      expect(CLIENT.sent).not.toContain('subscribe-session-log');
+      if (status === 'running') {
+        expect(document.querySelector('.sv')).toBeNull();
+      }
+    }
+  );
+
+  test('resumes the open transcript at its reading position after the same run returns', async () => {
+    CLIENT = makeClient({ current: '/repo-a' });
+    bootstrap(setupShell());
+    await settle();
+    const queue = queueSnapshotFor('/repo-a');
+    queue.queue.attempts = {
+      a1: {
+        attempt_id: 'a1',
+        bead_id: 'W1',
+        runner: 'claude',
+        status: 'running',
+        session_id: 'one'
+      }
+    };
+    CLIENT.trigger('worker-queue-snapshot', queue);
+    await settle();
+    const session = /** @type {HTMLElement} */ (
+      document.querySelector('.rtile[data-attempt-id="a1"] .rtile__session')
+    );
+    session.click();
+    const subscriptions = () =>
+      CLIENT.send.mock.calls.filter(
+        (/** @type {any[]} */ call) => call[0] === 'subscribe-session-log'
+      );
+    const previous = subscriptions()[0][1];
+    const event = {
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: 'again' }] }
+    };
+    CLIENT.trigger('session-log-snapshot', { ...previous, lines: [event] });
+    const body = /** @type {HTMLElement} */ (
+      document.querySelector('.sv__body')
+    );
+    Object.defineProperty(body, 'scrollHeight', { value: 500 });
+    body.scrollTop = 42;
+    body.dispatchEvent(new Event('scroll'));
+
+    CLIENT.emitConn('closed');
+    CLIENT.emitConn('open');
+    await settle();
+    CLIENT.trigger('worker-queue-snapshot', { ...queue, root_dir: '/repo-b' });
+    expect(subscriptions()).toHaveLength(1);
+    CLIENT.trigger('worker-queue-snapshot', queue);
+    await settle();
+
+    expect(subscriptions()).toHaveLength(2);
+    const next = subscriptions()[1][1];
+    expect(next.id).not.toBe(previous.id);
+    CLIENT.trigger('session-log-append', { ...next, event });
+    expect(body.textContent?.match(/again/g)).toHaveLength(1);
+    CLIENT.trigger('session-log-snapshot', { ...next, lines: [event, event] });
+    CLIENT.trigger('session-log-append', { ...previous, event });
+    CLIENT.trigger('session-log-append', { ...next, event });
+    expect(body.textContent?.match(/again/g)).toHaveLength(3);
+    expect(body.scrollTop).toBe(42);
+    expect(
+      document.querySelector('.sv__follow')?.getAttribute('aria-pressed')
+    ).toBe('false');
+    /** @type {HTMLElement} */ (document.querySelector('.sv__close')).click();
+    CLIENT.emitConn('closed');
+    CLIENT.emitConn('open');
+    await settle();
+    CLIENT.trigger('worker-queue-snapshot', queue);
+    expect(subscriptions()).toHaveLength(2);
+  });
+
   test('restarts patch sequencing from the reconnected snapshot', async () => {
     CLIENT = makeClient({ current: '/repo-a' });
     bootstrap(setupShell());
@@ -338,7 +443,15 @@ describe('worker-queue keyed patches', () => {
         type.endsWith('worker-queue')
       )
     ).toEqual(['unsubscribe-worker-queue', 'subscribe-worker-queue']);
-    expect(waitingRowCount()).toBe(0);
+    expect(waitingRowCount()).toBe(1);
+    expect(
+      document.querySelector('#worker-root [role="status"] time')
+    ).not.toBeNull();
+    expect(
+      document.querySelector('#worker-pane-queue')?.closest('[inert]')
+    ).not.toBeNull();
+    /** @type {HTMLElement} */ (document.querySelector('.worker-play')).click();
+    expect(CLIENT.sent).not.toContain('worker-automation-toggle');
   });
 
   test('shows a fatal error and releases a rejected recovery subscription', async () => {
@@ -391,7 +504,7 @@ describe('worker-queue keyed patches', () => {
         unset: []
       });
       await settle();
-      const cleared_count = waitingRowCount();
+      const retained_count = waitingRowCount();
       CLIENT.trigger('worker-queue-snapshot', {
         ...queueSnapshotFor('/repo-a'),
         seq: 1
@@ -404,7 +517,10 @@ describe('worker-queue keyed patches', () => {
       });
       await settle();
 
-      expect(cleared_count).toBe(0);
+      expect(retained_count).toBe(1);
+      expect(
+        document.querySelector('#worker-pane-queue')?.closest('[inert]')
+      ).toBeNull();
       expect(
         CLIENT.sent.filter((/** @type {string} */ type) =>
           type.endsWith('worker-queue')

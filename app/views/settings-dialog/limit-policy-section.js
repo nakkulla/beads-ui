@@ -419,15 +419,20 @@ export function createLimitPolicySection(host, options) {
     );
   }
 
-  void (options.loadCatalog ?? loadAccountCatalog)()
+  /** @param {Catalog} loaded */
+  function publishCatalog(loaded) {
+    if (destroyed) {
+      return;
+    }
+    catalog = policyAccountCatalog(loaded);
+    doRender();
+  }
+  const loading = options.loadCatalog
+    ? options.loadCatalog()
+    : loadAccountCatalog(publishCatalog);
+  void loading
     .catch(() => ({ claude: null, codex: null, agy: null }))
-    .then((loaded) => {
-      if (destroyed) {
-        return;
-      }
-      catalog = policyAccountCatalog(loaded);
-      doRender();
-    });
+    .then(publishCatalog);
 
   return {
     render: doRender,

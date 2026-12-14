@@ -969,9 +969,11 @@ function orderAccounts(provider_key, accounts, entry) {
  * snapshot neither is drawn (fail-quiet).
  *
  * @param {HTMLElement} mount_element
- * @param {{ limitPolicy?: LimitPolicyBinding }} [options]
+ * @param {{ limitPolicy?: LimitPolicyBinding, onAccountChange?: () => void }} [options]
  */
 export function createUsageMeter(mount_element, options = {}) {
+  /** @type {Map<string, string>} */
+  const active_accounts = new Map();
   let destroyed = false;
   /** @type {LimitPolicyBinding|null} */
   let limit_policy = null;
@@ -3560,6 +3562,15 @@ export function createUsageMeter(mount_element, options = {}) {
     provider_settled.add(key);
     provider_status.delete(key);
     if (read.kind === 'ok') {
+      const active = read.snapshot.accounts.filter((account) => account.active);
+      if (active.length === 1 && read.snapshot.active_state !== 'unknown') {
+        const identity = JSON.stringify([active[0].key, active[0].email]);
+        const previous = active_accounts.get(key);
+        active_accounts.set(key, identity);
+        if (previous && previous !== identity) {
+          options.onAccountChange?.();
+        }
+      }
       provider_snapshots.set(key, read.snapshot);
     } else if (read.kind === 'empty') {
       provider_snapshots.delete(key);

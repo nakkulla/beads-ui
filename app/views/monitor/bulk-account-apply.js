@@ -49,6 +49,7 @@ export { formatBulkResult, messageOf };
  * @property {string} root_dir
  * @property {string} name
  * @property {number} revision - 첫 정책 요청의 `expected_revision`.
+ * @property {string} [workspace_accounts_revision]
  * @property {Partial<Record<AccountValueKey, string|null>>} values - `set-workspace-accounts` body.
  * @property {{ claude?: Partial<LimitPatch>, codex?: Partial<LimitPatch>, agy?: Partial<LimitPatch> }} patches
  */
@@ -240,6 +241,9 @@ export function planBulkAccountApply({
     root_dir: String(row.root_dir),
     name: typeof row.name === 'string' ? row.name : String(row.root_dir),
     revision: typeof row.revision === 'number' ? row.revision : 0,
+    ...(row.workspace_accounts_revision
+      ? { workspace_accounts_revision: row.workspace_accounts_revision }
+      : {}),
     values: { ...values },
     patches: copyPatches(patches)
   }));
@@ -407,6 +411,9 @@ async function applyAccounts(target, send) {
   try {
     const res = await send(ACCOUNTS_OP, {
       root_dir: target.root_dir,
+      ...(target.workspace_accounts_revision
+        ? { expected_revision: target.workspace_accounts_revision }
+        : {}),
       values: { ...target.values }
     });
     if (isError(res) || !isRecord(res)) {
