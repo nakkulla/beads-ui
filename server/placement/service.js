@@ -45,17 +45,21 @@ const PROGRESS_ANNOUNCE_MS = 2_000;
 const ROUTES = new Set(WORKFLOW_ROUTES);
 
 /**
- * Whether a 후보 row can be placed into a lane — the same facts and the same
- * reading as the browser's `placementFromFacts` (`app/views/worker/
- * placement.js`): a known route, not awaiting the user, and a description
- * (quick_fix) or a published spec (otherwise). `worker_ineligible` does not
- * exclude (UI-lbm5 §4.2: such a Bead runs in the session lane). A legacy row
- * without the fact bundle keeps that function's permissive fallback.
+ * Whether a candidate belongs in placement recommendations. Hygiene checks
+ * remain directly placeable. Other rows follow the browser's
+ * `placementFromFacts`, including the permissive fallback for legacy rows
+ * and session-lane eligibility for `worker_ineligible` (UI-lbm5 §4.2).
  *
  * @param {Record<string, unknown>} row
  * @returns {boolean}
  */
 export function isPlaceableCandidate(row) {
+  if (
+    typeof row.hygiene_kind === 'string' &&
+    row.hygiene_kind.trim().length > 0
+  ) {
+    return false;
+  }
   const has_facts =
     Object.hasOwn(row, 'route') &&
     Object.hasOwn(row, 'spec_state') &&

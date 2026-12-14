@@ -278,6 +278,22 @@ describe('decorateQueue placement fields (UI-izba §4.5)', () => {
     });
   });
 
+  test('recommends only the ordinary candidate alongside unplaced hygiene checks', () => {
+    installService();
+    seedSnapshot(['UI-1', 'UI-2', 'UI-3']);
+    mockCandidates([
+      candidateRow('UI-1', { hygiene_kind: 'self_improvement_triage' }),
+      candidateRow('UI-2', { hygiene_kind: 'spec_archive' }),
+      candidateRow('UI-3', { hygiene_kind: '  ' })
+    ]);
+
+    const out = /** @type {any} */ (decorateQueue(WS, queueWith([])));
+
+    expect(out.placement_status).toEqual({
+      'UI-3': { state: 'no_counterpart' }
+    });
+  });
+
   test('reads pending with material_missing when the snapshot lacks the row', () => {
     installService();
     seedSnapshot(['UI-1']);
