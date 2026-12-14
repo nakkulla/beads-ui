@@ -227,6 +227,24 @@ describe('runBd', () => {
 });
 
 describe('runBdJson', () => {
+  test('rejects a signalled probe even when the child already printed valid JSON', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough()
+    });
+    mockedSpawn.mockReturnValueOnce(child);
+    setImmediate(() => {
+      child.stdout.end('{"version":"1.2.0","schema_version":2}');
+      child.emit('close', null, 'SIGTERM');
+    });
+
+    const result = await runBdJson(['version', '--json'], { timeout_ms: 2000 });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'bd_exit_error' }
+    });
+  });
+
   test('parses valid JSON output', async () => {
     const json = JSON.stringify([{ id: 'UI-1' }]);
     mockedSpawn.mockReturnValueOnce(makeFakeProc(json, '', 0));

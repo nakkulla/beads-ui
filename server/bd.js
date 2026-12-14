@@ -38,6 +38,8 @@ const log = debug('bd');
 const DEFAULT_BD_CONCURRENCY = 4;
 /** @type {Map<string, Promise<void>>} */
 const bd_run_lanes = new Map();
+/** @type {Map<string, ReturnType<typeof runBd>>} */
+const panel_reads = new Map();
 /** @type {Array<() => void>} */
 const bd_semaphore_waiters = [];
 let bd_semaphore_active = 0;
@@ -114,6 +116,9 @@ export function getBdBin() {
  * @returns {Promise<{ code: number, stdout: string, stderr: string, timed_out?: boolean }>}
  */
 export function runBd(args, options = {}) {
+  // Fence at enqueue time. An unrecognized command or a workspace alias can
+  // also change the value before the next panel read runs.
+  panel_reads.clear();
   const lane_key = path.resolve(options.cwd || process.cwd());
   return withBdRunLane(lane_key, async () => runBdUnlocked(args, options));
 }
@@ -193,10 +198,8 @@ function runBdUnlocked(args, options = {}) {
     }
 
     /**
-     * A killed child closes with a null exit code, which `Number(code || 0)`
-     * would read as a clean 0. Every caller checks `code`, so the timeout is
-     * normalized to a non-zero exit HERE rather than at one boundary: a probe
-     * or a `kv` read must not see a timed-out run as an empty success.
+     * A signalled child closes with a null code, even if stdout already
+     * contains valid JSON. Treat that as failure and keep 124 for timeouts.
      *
      * @param {number | string | null} code
      */
@@ -211,7 +214,7 @@ function runBdUnlocked(args, options = {}) {
       if (timeout_check) {
         clearImmediate(timeout_check);
       }
-      const exit_code = Number(code || 0);
+      const exit_code = Number(code ?? (timed_out ? 124 : 1));
       finishCommand(timed_out ? 'timeout' : exit_code === 0 ? 'ok' : 'error');
       resolve({
         code: timed_out && exit_code === 0 ? 124 : exit_code,
@@ -665,14 +668,50 @@ function bdCommandFamily(args) {
  */
 
 /**
+ * Share only the raw output of authorized panel reads. Each caller decodes
+ * its own value and observes protocol failures.
+ *
+ * @param {string[]} args
+ * @param {string} cwd
+ */
+async function runPanelRead(args, cwd) {
+  const workspace_key = observationWorkspaceKey('kv', cwd);
+  if (!workspace_key) {
+    return runBd(args, { cwd });
+  }
+  const key = JSON.stringify([cwd, workspace_key, args]);
+  const pending = panel_reads.get(key);
+  if (pending) {
+    return pending;
+  }
+  const run = withBdRunLane(path.resolve(cwd), () =>
+    runBdUnlocked(args, { cwd })
+  );
+  panel_reads.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (panel_reads.get(key) === run) {
+      panel_reads.delete(key);
+    }
+  }
+}
+
+/**
  * Read one `bd kv` entry whose value is a JSON object.
  *
  * @param {string} key
- * @param {{ cwd?: string, env?: Record<string, string | undefined>, timeout_ms?: number }} [options]
+ * @param {{ cwd?: string, env?: Record<string, string | undefined>, timeout_ms?: number, panel?: boolean }} [options]
  * @returns {Promise<KvGetResult>}
  */
 export async function kvGetJson(key, options = {}) {
-  const result = await runBd(['kv', 'get', key, '--json'], options);
+  const args = ['kv', 'get', key, '--json'];
+  const result =
+    options.panel === true &&
+    options.cwd &&
+    Object.keys(options).every((name) => name === 'cwd' || name === 'panel')
+      ? await runPanelRead(args, options.cwd)
+      : await runBd(args, options);
   const finish = startPhase('decode');
   const decoded = decodeKvRead(result, key, options.cwd);
   finish(decoded.ok ? 'ok' : 'error');
