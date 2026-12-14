@@ -31,9 +31,16 @@ import {
 } from '../workspace-snapshot-runtime.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import {
+  directHistoryWarning,
+  restoreDirectHistory,
+  saveDirectHistory
+} from './compare-direct-history.js';
+import {
   createCompareSources,
   prepareDirectIntervals
 } from './compare-direct-sessions.js';
+import { evidenceKey } from './compare-evidence-store.js';
+import { predecessors } from './compare-implementation.js';
 import {
   historicalReviewKey,
   historicalReviewStatus,
@@ -91,6 +98,8 @@ export const VERIFY_UNKNOWN = '미상';
  * @property {number|null} until - Exclusive upper bound on a task's last `finished_at`, or null.
  * @property {string[]} orchestrators - Orchestrator names to keep; empty means every one.
  * @property {string[]} reviewers - Reviewer names to keep; empty means every one.
+ * @property {string[]} orchestrator_versions
+ * @property {string[]} implementation_versions
  * @property {ReturnType<typeof normalizeProblemCriteria>} problem_criteria
  */
 
@@ -614,6 +623,8 @@ export function normalizeCompareFilters(raw) {
     until: num(input.until),
     orchestrators: [...new Set(stringList(input.orchestrators))],
     reviewers: [...new Set(stringList(input.reviewers))],
+    orchestrator_versions: stringList(input.orchestrator_versions),
+    implementation_versions: stringList(input.implementation_versions),
     problem_criteria: normalizeProblemCriteria(input.problem_criteria)
   };
 }
@@ -1531,6 +1542,8 @@ function delegatedCodexChild(attempt) {
       return (
         child.status === 'done' &&
         agent_path !== null &&
+        (!child.parent_thread_id ||
+          child.parent_thread_id === attempt.session_id) &&
         !/review|(?:^|[-_:/])(?:advisor|spec|plan)(?:[-_:/]|$)/i.test(
           agent_path
         ) &&
@@ -1637,6 +1650,14 @@ function observedFamilies(versions, catalog) {
 function parentVersions(attempt, catalog) {
   return observedVersions(
     [
+      ...(attempt.role_evidence?.responses ?? [])
+        .filter((/** @type {any} */ fact) => fact.role === 'orchestrator')
+        .map((/** @type {any} */ fact) => ({
+          provider: attempt.runner,
+          turn_id: fact.turn,
+          source: fact.source,
+          model: fact.model
+        })),
       ...segmentModels(
         attempt.usage_segments || [],
         attempt.runner,
@@ -1706,6 +1727,17 @@ function codexChildPart(child, attempt, catalog) {
  * @param {ResolvedCatalog|null} catalog
  */
 export function executedOf(attempt, catalog = null) {
+  const retained = attempt.role_evidence?.implementation;
+  const implementation =
+    retained?.executors?.length && attempt.implementation
+      ? {
+          ...attempt.implementation,
+          executors: [
+            ...retained.executors,
+            ...(attempt.implementation.executors ?? [])
+          ]
+        }
+      : (attempt.implementation ?? retained);
   /** @type {any[]} */
   const leaves = [];
   /** @type {any[]} */
@@ -1751,31 +1783,75 @@ export function executedOf(attempt, catalog = null) {
       reviewers.push({ model, effort, ...(versions ? { versions } : {}) });
     }
   }
-  if (leaves.length === 0) {
-    const child = delegatedCodexChild(attempt);
-    if (child !== null) {
-      leaves.push(codexChildPart(child, attempt, catalog));
+  const has_leg = leaves.length > 0;
+  const receipt_child = delegatedCodexChild(attempt);
+  if (receipt_child && !has_leg) {
+    leaves.push(codexChildPart(receipt_child, attempt, catalog));
+  }
+  const units = attempt.receipt_check?.checks?.units;
+  let incomplete_units = false;
+  if (
+    attempt.receipt_check?.ok === true &&
+    Array.isArray(units) &&
+    units.length > 0
+  ) {
+    const seen = new Set();
+    for (const entry of units) {
+      if (attempt.receipt_check.checks.exec_receipt || !str(entry?.unit)) {
+        incomplete_units = true;
+        continue;
+      }
+      const child = delegatedCodexChild({
+        ...attempt,
+        codex_children: (attempt.codex_children ?? []).filter(
+          (/** @type {any} */ item) =>
+            item.thread_id && item.agent_path?.split('/').at(-1) === entry.unit
+        ),
+        receipt_check: { ok: true, checks: { exec_receipt: entry } }
+      });
+      if (!child || seen.has(child.thread_id)) {
+        incomplete_units = true;
+        continue;
+      }
+      seen.add(child.thread_id);
+      leaves.push({
+        ...codexChildPart(child, attempt, catalog),
+        proof: 'receipt'
+      });
     }
   }
   const versions = parentVersions(attempt, catalog);
   const families = observedFamilies(versions, catalog);
-  const recorded_leaves = leaves.length > 0;
   /** @type {Array<{ runtime: string, model: string|null, effort: string|null, versions: Array<string|null>, proof?: string }>} */
   const direct = [];
-  if (Array.isArray(attempt.implementation?.executors)) {
-    for (const executor of attempt.implementation.executors) {
+  if (Array.isArray(implementation?.executors)) {
+    for (const executor of implementation.executors) {
       const part = {
-        runtime: 'codex',
+        runtime: attempt.runner,
         model: executionModel(executor.model, catalog),
         effort: executor.effort,
         versions: [versionModel(executor.model, catalog)],
         proof: executor.proof
       };
       if (executor.delegated) {
-        if (!recorded_leaves) {
-          leaves.push({ ...part, runtime: 'codex', cost_usd: null });
+        if (
+          !leaves.some(
+            (leaf) =>
+              leaf.model === part.model &&
+              leaf.effort === part.effort &&
+              leaf.versions?.includes(part.versions[0])
+          )
+        ) {
+          leaves.push({ ...part, cost_usd: null });
         }
-      } else {
+      } else if (
+        !direct.some(
+          (leaf) =>
+            leaf.model === part.model &&
+            leaf.effort === part.effort &&
+            leaf.versions[0] === part.versions[0]
+        )
+      ) {
         direct.push(part);
       }
     }
@@ -1785,20 +1861,24 @@ export function executedOf(attempt, catalog = null) {
     direct.push({
       runtime: str(attempt.runner) ?? '',
       model: families[0] ?? null,
-      effort: versions.length > 0 ? str(attempt.effort) : null,
+      effort: versions.some(Boolean) ? observedEffort(attempt) : null,
       versions: versions.length > 0 ? versions : [null]
     });
   }
   const implementation_status =
     leaves.length > 0 || direct.length > 0
       ? 'confirmed'
-      : attempt.implementation?.non_implementation
+      : implementation?.non_implementation
         ? 'non_implementation'
         : 'unconfirmed';
   const source = [
-    ...new Set(
-      [...leaves, ...direct].flatMap((part) => (part.proof ? [part.proof] : []))
-    )
+    ...new Set([
+      ...(has_leg ? ['observation'] : []),
+      ...(main_receipt || receipt_child ? ['receipt'] : []),
+      ...[...leaves, ...direct, ...(implementation?.executors ?? [])].flatMap(
+        (part) => (part.proof ? [part.proof] : [])
+      )
+    ])
   ];
   /** @type {Map<string, { model: string|null, effort: string|null }>} */
   const parts = new Map();
@@ -1821,26 +1901,23 @@ export function executedOf(attempt, catalog = null) {
     leaves,
     reviewers,
     implementation_status,
+    ...(incomplete_units ? { incomplete_units } : {}),
     ...(direct.length > 0 ? { direct } : {}),
-    ...(source.length > 0
-      ? { implementation_source: source }
-      : recorded_leaves || main_receipt
-        ? {
-            implementation_source: [
-              main_receipt || delegatedCodexChild(attempt)
-                ? 'receipt'
-                : 'observation'
-            ]
-          }
-        : {}),
-    observed: attempt.direct_sha
-      ? families.length > 0 || leaves.length > 0
-      : [
-          'usage_segments',
-          'usage_legs',
-          'codex_children',
-          'model_observations'
-        ].some((key) => Array.isArray(attempt[key]) && attempt[key].length > 0)
+    ...(source.length ? { implementation_source: source } : {}),
+    observed:
+      implementation?.executors?.length > 0 ||
+      attempt.role_evidence?.responses?.length > 0
+        ? true
+        : attempt.direct_sha
+          ? families.length > 0 || leaves.length > 0
+          : [
+              'usage_segments',
+              'usage_legs',
+              'codex_children',
+              'model_observations'
+            ].some(
+              (key) => Array.isArray(attempt[key]) && attempt[key].length > 0
+            )
   };
 }
 
@@ -2062,7 +2139,8 @@ function markBest(groups) {
       metric: 'cost',
       value: (group) => group.cost_usd.mean,
       higher: false,
-      qualifies: () => true
+      qualifies: (group) =>
+        group.cost_usd.partial_count === 0 && group.cost_usd.sample === group.n
     },
     {
       metric: 'first_review',
@@ -2269,9 +2347,10 @@ function taskModelsOf(sessions) {
  * @param {ResolvedCatalog|null} catalog
  * @param {import('./compare-review-evidence.js').HistoricalReviewRow|undefined} evidence
  * @param {Map<string, string>|undefined} audit
+ * @param {Record<string,any>[]} attempts
  * @returns {Record<string, any>}
  */
-function foldTask(sessions, issue, catalog, evidence, audit) {
+function foldTask(sessions, issue, catalog, evidence, audit, attempts) {
   const ordered = [...sessions].sort(
     (left, right) =>
       (left.started_at ?? left.finished_at ?? 0) -
@@ -2311,6 +2390,47 @@ function foldTask(sessions, issue, catalog, evidence, audit) {
     audit.set(key, evidence_status);
   }
   const duration_ms = taskDuration(ordered);
+  const roles = [...ordered];
+  const linked = new Set();
+  let broken = false;
+  for (const row of ordered) {
+    const chain = predecessors(row.attempt, attempts);
+    if (!chain) {
+      broken = true;
+      continue;
+    }
+    for (const attempt of chain) {
+      if (attempt.status === 'paused' && !linked.has(attempt.attempt_id)) {
+        const executed = executedOf(attempt, catalog);
+        if (executed.leaves.length || executed.direct?.length) {
+          roles.push({ attempt, executed });
+          linked.add(attempt.attempt_id);
+        }
+      }
+    }
+    const proof = chain.length
+      ? committedChild(row.attempt, chain, issue, catalog)
+      : null;
+    const child = proof?.child;
+    if (
+      child &&
+      !row.executed.leaves.some(
+        (/** @type {any} */ item) =>
+          item.model === child.model && item.effort === child.effort
+      )
+    ) {
+      const executed = {
+        ...executedOf(proof.origin, catalog),
+        leaves: [child],
+        direct: [],
+        implementation_source: ['command', 'commit', 'receipt'],
+        implementation_status: 'confirmed'
+      };
+      roles.push({ attempt: proof.origin, executed });
+      linked.add(proof.origin.attempt_id);
+    }
+  }
+  const attribution = attributionOf(roles, linked.size > 0, broken);
   return {
     key,
     bead_id: first_row.bead_id,
@@ -2328,8 +2448,9 @@ function foldTask(sessions, issue, catalog, evidence, audit) {
     review: stats,
     duration_ms,
     usage: taskUsageSummary(ordered, catalog),
-    ...taskModelsOf(ordered),
-    version_pair: taskVersionPair(ordered),
+    ...taskModelsOf(roles),
+    attribution,
+    version_pair: taskVersionPair(roles),
     ...(evidence && evidence_status === 'applied'
       ? {
           reviewer: historicalReviewerName(evidence),
@@ -2343,6 +2464,389 @@ function foldTask(sessions, issue, catalog, evidence, audit) {
   };
 }
 
+/**
+ * A command executed in a child and a later parent commit are complementary
+ * evidence. Neither the receipt nor a model match by itself proves authorship.
+ *
+ * @param {Record<string,any>} final
+ * @param {Record<string,any>[]} chain
+ * @param {CompareIssueInput|null} issue
+ * @param {ResolvedCatalog|null} catalog
+ */
+function committedChild(final, chain, issue, catalog) {
+  const checked = final.receipt_check;
+  if (
+    (checked && checked.ok !== true) ||
+    Array.isArray(checked?.checks?.units)
+  ) {
+    return null;
+  }
+  const members = [final, ...chain];
+  const proof = members.map((item) =>
+    item.implementation?.commands?.length ||
+    item.implementation?.commits?.length
+      ? item.implementation
+      : (item.role_evidence?.implementation ?? item.implementation)
+  );
+  const commands = proof.flatMap((item) => item?.commands ?? []);
+  if (!commands.length) {
+    return null;
+  }
+  const commits = proof.flatMap((item) => item?.commits ?? []);
+  const candidate =
+    checked?.checks?.exec_receipt ??
+    (chain.length ? null : issue?.exec_receipt);
+  const receipt =
+    typeof candidate === 'string' ? parseExecReceipt(candidate) : candidate;
+  if (
+    receipt
+      ? receipt.kind !== 'delegated' ||
+        !observedModelId(receipt.actor) ||
+        !str(receipt.effort) ||
+        !/^[a-f0-9]{40}$/u.test(receipt.sha)
+      : candidate || chain.length || checked
+  ) {
+    return null;
+  }
+  if (checked && final.head_oid && final.head_oid !== receipt?.sha) {
+    return null;
+  }
+  const children = members.flatMap((attempt) =>
+    (attempt.codex_children ?? []).filter(
+      (/** @type {any} */ child) =>
+        child.status === 'done' &&
+        child.thread_id &&
+        child.parent_thread_id === attempt.session_id &&
+        child.agent_path &&
+        !/review|advisor|consult|(?:^|[-_:/])(?:spec|plan)(?:[-_:/]|$)/iu.test(
+          child.agent_path
+        ) &&
+        observedModelId(child.model) &&
+        str(child.effort) &&
+        (!receipt ||
+          (child.model === receipt.actor.replace(/^codex:/u, '') &&
+            child.effort === receipt.effort))
+    )
+  );
+  const unique = new Map(children.map((child) => [child.thread_id, child]));
+  if (unique.size !== 1) {
+    return null;
+  }
+  const child = children[0];
+  const changes = proof.flatMap((item) => item?.changes ?? []);
+  const matched = commits.filter(
+    (item) => !receipt || item.commit === evidenceKey(receipt.sha)
+  );
+  if (matched.length !== 1) {
+    return null;
+  }
+  const commit = matched[0];
+  const verified = commands.find(
+    (command) =>
+      command.execution === evidenceKey(child.thread_id) &&
+      command.model === child.model &&
+      command.effort === child.effort &&
+      command.targets.some(
+        (/** @type {string} */ target) =>
+          commit.paths.includes(target) &&
+          changes.some(
+            (item) =>
+              item.at > command.at &&
+              item.at < commit.at &&
+              item.paths.includes(target)
+          ) &&
+          !commands.some(
+            (other) =>
+              other.execution !== command.execution &&
+              other.targets.includes(target)
+          )
+      )
+  );
+  if (!verified) {
+    return null;
+  }
+  const origin =
+    members[proof.findIndex((item) => item?.commands?.includes(verified))];
+  if (
+    child.parent_thread_id !== origin.session_id ||
+    !origin.codex_children?.some(
+      (/** @type {any} */ item) =>
+        item.thread_id === child.thread_id && item.status === 'done'
+    ) ||
+    verified.at < origin.started_at ||
+    verified.at >= origin.finished_at ||
+    commit.at >= final.finished_at
+  ) {
+    return null;
+  }
+  return {
+    origin,
+    child: {
+      ...codexChildPart(child, origin, catalog),
+      versions: [child.model],
+      proof: 'command'
+    }
+  };
+}
+
+/**
+ * @param {Record<string,any>[]} sessions
+ */
+function roleDetailsOf(sessions) {
+  /** @type {Map<string,Record<string,any>>} */
+  const details = new Map();
+  /**
+   * @param {string} role
+   * @param {Record<string,any>} item
+   * @param {string} source
+   */
+  function add(role, item, source) {
+    const fact = {
+      role,
+      model: item.model ?? null,
+      versions: (item.versions ?? []).filter(Boolean),
+      effort: item.effort ?? null,
+      source
+    };
+    details.set(JSON.stringify(fact), fact);
+  }
+  for (const { attempt, executed } of sessions) {
+    if (executed.orchestrator.versions?.some(Boolean)) {
+      const parent_facts = [
+        ...(attempt.model_observations ?? []).filter(
+          (/** @type {any} */ item) =>
+            item.provider === attempt.runner && !item.execution_id
+        ),
+        ...(attempt.role_evidence?.responses ?? []).filter(
+          (/** @type {any} */ item) => item.role === 'orchestrator'
+        )
+      ];
+      add(
+        'orchestrator',
+        { ...executed.orchestrator, effort: observedEffort(attempt) },
+        parent_facts.some((item) => item.source === 'response')
+          ? 'response'
+          : parent_facts.some((item) => item.source === 'turn_context')
+            ? 'turn_context'
+            : 'usage'
+      );
+    }
+    for (const part of executed.leaves) {
+      add(
+        'implementation',
+        part,
+        part.proof ??
+          (executed.implementation_source?.includes('observation')
+            ? 'observation'
+            : 'receipt')
+      );
+    }
+    for (const part of executed.direct ?? []) {
+      add('direct', part, part.proof ?? 'receipt');
+    }
+    for (const part of executed.reviewers) {
+      add('reviewer', part, 'observation');
+    }
+  }
+  return [...details.values()];
+}
+
+/** @param {Record<string,any>} attempt */
+function observedEffort(attempt) {
+  const values =
+    attempt.implementation?.efforts ??
+    attempt.role_evidence?.implementation?.efforts ??
+    [];
+  if (values.length > 1) {
+    return '여러 강도';
+  }
+  return (
+    str(values[0]) ??
+    str(attempt.observed_effort) ??
+    (attempt.direct_sha ? str(attempt.effort) : null)
+  );
+}
+
+/**
+ * @param {Record<string,any>[]} sessions
+ * @param {boolean} [linked]
+ * @param {boolean} [broken]
+ */
+function attributionOf(sessions, linked = false, broken = false) {
+  const roles = roleDetailsOf(sessions);
+  const versions = sessions.map(versionInputs);
+  const orchestrator_versions = [
+    ...new Set(versions.flatMap((row) => row.orchestrator).filter(Boolean))
+  ];
+  const implementation_versions = [
+    ...new Set(versions.flatMap((row) => row.implementation).filter(Boolean))
+  ];
+  const actors = sessions.flatMap(({ executed }) => [
+    ...executed.leaves,
+    ...(executed.direct ?? [])
+  ]);
+  const direct = versions.some((row) => row.direct);
+  const delegated = versions.some((row) => row.delegated);
+  const families = [
+    ...new Set(
+      actors.flatMap((item) => item.families ?? [item.model]).filter(Boolean)
+    )
+  ];
+  const parents = [
+    ...new Set(
+      sessions
+        .flatMap(({ executed }) =>
+          executed.orchestrator.versions?.some(Boolean)
+            ? (executed.orchestrator.families ?? [executed.orchestrator.model])
+            : []
+        )
+        .filter(Boolean)
+    )
+  ];
+  const sources = [
+    ...new Set(
+      sessions.flatMap(({ executed }) => executed.implementation_source ?? [])
+    )
+  ];
+  const reasons = sessions.map(
+    ({ attempt }) =>
+      attempt.implementation?.reason ??
+      attempt.role_evidence?.implementation?.reason
+  );
+  const incomplete =
+    sessions.some(({ executed }) => executed.incomplete_units) ||
+    actors.some((item) => !item.model);
+  const observed = sessions.some(({ executed }) => executed.observed);
+  const mixed =
+    (direct && delegated) ||
+    families.length > 1 ||
+    (parents.length > 1 && families.length > 0);
+  const status = mixed
+    ? 'mixed'
+    : families.length && !incomplete
+      ? 'confirmed'
+      : sessions.every(
+            ({ attempt }) =>
+              attempt.process_started === false ||
+              attempt.cause === 'stale_work_unresolved'
+          )
+        ? 'before_implementation'
+        : !observed
+          ? 'no_execution'
+          : versions.every((item) => item.status === 'non_implementation')
+            ? 'verification_only'
+            : 'unconfirmed';
+  const reason =
+    status === 'unconfirmed'
+      ? incomplete || reasons.includes('conflict')
+        ? 'conflict'
+        : broken || reasons.includes('link_missing')
+          ? 'link_missing'
+          : reasons.includes('read_failure')
+            ? 'read_failure'
+            : reasons.includes('source_missing')
+              ? 'source_missing'
+              : 'insufficient_change'
+      : status === 'mixed'
+        ? 'multiple_models'
+        : status === 'confirmed' && !parents.length
+          ? 'orchestrator_unknown'
+          : null;
+  const comparable =
+    status === 'confirmed' &&
+    parents.length === 1 &&
+    actors.every((item) => item.model) &&
+    sessions.every(
+      ({ executed }) =>
+        !(executed.leaves.length || executed.direct?.length) ||
+        executed.orchestrator.versions?.some(Boolean)
+    ) &&
+    (!direct || families[0] === parents[0]);
+  const efforts = new Set();
+  for (const { attempt, executed } of sessions) {
+    const parent_effort = observedEffort(attempt) ?? UNRECORDED;
+    for (const part of executed.leaves) {
+      efforts.add(parent_effort + ' → ' + (part.effort ?? UNRECORDED));
+    }
+    for (const part of executed.direct ?? []) {
+      efforts.add(
+        '직접 구현 · ' +
+          (part.proof ? (part.effort ?? UNRECORDED) : parent_effort)
+      );
+    }
+  }
+  return {
+    status,
+    reason,
+    scope: linked ? 'task' : 'session',
+    roles,
+    reviewers: roles.filter((item) => item.role === 'reviewer'),
+    sources,
+    direct,
+    comparable,
+    orchestrator: parents.length === 1 ? parents[0] : null,
+    implementation: families.length === 1 ? families[0] : null,
+    implementers: families,
+    orchestrator_versions,
+    implementation_versions,
+    effort_pair:
+      efforts.size > 1 ? '여러 강도' : ([...efforts][0] ?? UNRECORDED)
+  };
+}
+
+/**
+ * @param {Record<string,any>[]} tasks
+ * @param {ReturnType<typeof normalizeProblemCriteria>} criteria
+ */
+function rankedPairs(tasks, criteria) {
+  /** @type {Map<string,Record<string,any>[]>} */
+  const by_pair = new Map();
+  for (const task of tasks) {
+    const { comparable, orchestrator, implementation, direct } =
+      task.attribution;
+    if (!comparable) {
+      continue;
+    }
+    const key = JSON.stringify([orchestrator, implementation, direct]);
+    const members = by_pair.get(key) ?? [];
+    members.push(task);
+    by_pair.set(key, members);
+  }
+  const pairs = [...by_pair]
+    .map(([key, members]) => {
+      const { orchestrator, implementation, direct } = members[0].attribution;
+      const name =
+        orchestrator + (direct ? ' 직접 구현' : ' → ' + implementation);
+      const group = comparisonUnit(members, criteria, name, key);
+      const effort_groups = childUnits(
+        members,
+        criteria,
+        group,
+        (task) => task.attribution.effort_pair,
+        true,
+        'effort/'
+      );
+      const version_groups = childUnits(
+        members,
+        criteria,
+        group,
+        (task) => task.version_pair,
+        true,
+        'version/'
+      );
+      return {
+        ...group,
+        orchestrator,
+        implementation,
+        direct,
+        effort_groups,
+        version_groups
+      };
+    })
+    .sort((a, b) => b.n - a.n || compareGroups(a, b));
+  markBest(pairs);
+  return pairs;
+}
 /** @param {Array<Record<string, any>>} ordered */
 function taskDuration(ordered) {
   const known = ordered.filter((row) => row.duration_ms !== null);
@@ -2424,6 +2928,14 @@ const SESSION_BASELINES = {
  */
 function taskPassesPicks(task, filters) {
   return (
+    (!filters.orchestrator_versions.length ||
+      filters.orchestrator_versions.some((version) =>
+        task.attribution.orchestrator_versions.includes(version)
+      )) &&
+    (!filters.implementation_versions.length ||
+      filters.implementation_versions.some((version) =>
+        task.attribution.implementation_versions.includes(version)
+      )) &&
     (filters.orchestrators.length === 0 ||
       filters.orchestrators.includes(task.orchestrator)) &&
     (filters.reviewers.length === 0 ||
@@ -2437,7 +2949,7 @@ function taskPassesPicks(task, filters) {
  * orchestrator and reviewer picks narrow the tasks before grouping (§4.4).
  *
  * @param {{ workspaces: CompareWorkspaceInput[], presets?: Array<{ id?: string, name?: string, settings?: Record<string, any> }>, catalog?: ResolvedCatalog|null, filters?: unknown, warnings?: string[], review_audit?: Map<string, string> }} input
- * @returns {{ tasks: Array<Record<string, any>>, groups: Array<Record<string, any>>, summary: Record<string, any>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, warnings: string[], criteria: Record<string, any> }}
+ * @returns {{ tasks: Array<Record<string, any>>, pairs:Array<Record<string,any>>, groups: Array<Record<string, any>>, summary: Record<string, any>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, warnings: string[], criteria: Record<string, any> }}
  */
 export function buildCompareModel(input) {
   const filters = normalizeCompareFilters(input?.filters);
@@ -2467,6 +2979,49 @@ export function buildCompareModel(input) {
         ? recordedPresetOf(row.attempt, presets)
         : null;
       row.executed = executedOf(row.attempt, catalog);
+      const has_commands =
+        row.attempt.implementation?.commands?.length ||
+        row.attempt.role_evidence?.implementation?.commands?.length;
+      const continued =
+        has_commands &&
+        workspace.attempts.some(
+          (item) =>
+            item.resumed_from === row.attempt_id ||
+            (item.retry?.origin_attempt_id === row.attempt_id &&
+              item.attempt_id !== row.attempt_id) ||
+            (item.forked_from_session_id &&
+              item.forked_from_session_id === row.attempt.session_id)
+        );
+      const local =
+        !has_commands || continued
+          ? null
+          : committedChild(
+              row.attempt,
+              [],
+              issues[row.bead_id] ?? null,
+              catalog
+            );
+      if (local) {
+        if (
+          !row.executed.leaves.some(
+            (/** @type {any} */ item) =>
+              item.model === local.child.model &&
+              item.effort === local.child.effort
+          )
+        ) {
+          row.executed.leaves.push(local.child);
+        }
+        row.executed.implementation_status = 'confirmed';
+        row.executed.observed = true;
+        row.executed.implementation_source = [
+          ...new Set([
+            ...(row.executed.implementation_source ?? []),
+            'command',
+            'commit'
+          ])
+        ];
+      }
+      row.attribution = attributionOf([row]);
       row.version_composition = versionComposition(row);
       const leaf_name = leafLabel(row.executed);
       const parent_labels = row.executed.orchestrator.parts?.map(
@@ -2497,7 +3052,8 @@ export function buildCompareModel(input) {
             issue,
             catalog,
             workspace.review_evidence?.get(bead_id),
-            input.review_audit
+            input.review_audit,
+            workspace.attempts
           )
         );
       }
@@ -2515,6 +3071,12 @@ export function buildCompareModel(input) {
     task.problems = taskProblems(task, criteria, baselines);
   }
   const filter_options = {
+    orchestrator_versions: countNames(
+      in_route.flatMap((task) => task.attribution.orchestrator_versions)
+    ),
+    implementation_versions: countNames(
+      in_route.flatMap((task) => task.attribution.implementation_versions)
+    ),
     orchestrators: countNames(in_route.map((task) => task.orchestrator)),
     reviewers: countNames(in_route.map((task) => task.reviewer))
   };
@@ -2594,6 +3156,8 @@ export function buildCompareModel(input) {
   );
   return {
     tasks: wireTasks(tasks),
+    pairs:
+      filters.group_by === 'impl_model' ? rankedPairs(tasks, criteria) : [],
     groups,
     summary: { ...aggregateTasks(tasks, criteria), work_type_counts },
     filter_options,
@@ -2989,6 +3553,9 @@ function withoutGroupReviewerLabels(group) {
   if (copy.version_groups) {
     copy.version_groups = copy.version_groups.map(withoutGroupReviewerLabels);
   }
+  if (copy.effort_groups) {
+    copy.effort_groups = copy.effort_groups.map(withoutGroupReviewerLabels);
+  }
   return copy;
 }
 
@@ -3000,6 +3567,7 @@ function withoutHistoricalReviewerLabels(model) {
     filter_options,
     summary: withoutGroupReviewerLabels(model.summary),
     groups: model.groups.map(withoutGroupReviewerLabels),
+    pairs: model.pairs.map(withoutGroupReviewerLabels),
     tasks: model.tasks.map((task) => {
       const copy = { ...task };
       delete copy.reviewer;
@@ -3093,6 +3661,14 @@ function selectedSessions(workspace, filters) {
     );
     if (taskInScope(workspace.root_dir, scope, filters)) {
       out.push(...attempts);
+      out.push(
+        ...workspace.attempts.filter(
+          (item) =>
+            item.bead_id === bead_id &&
+            item.status === 'paused' &&
+            (item.kind ?? 'implementation') === 'implementation'
+        )
+      );
     }
   }
   return out;
@@ -3299,6 +3875,16 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
   );
   const observations =
     seams.observations || getWorkerRuntime().workerSessionObservations;
+  if (!seams.workspaces) {
+    await Promise.all(
+      selected_workspaces.map(async ({ root_dir }) => {
+        const workspace = workspaces.find((item) => item.root_dir === root_dir);
+        if (workspace) {
+          await restoreDirectHistory(workspace, direct);
+        }
+      })
+    );
+  }
   /** @type {Map<Record<string, any>, Record<string, any>>} */
   const prepared_attempts = new Map();
   /** @type {Map<Record<string, any>, string>} */
@@ -3313,10 +3899,20 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
             JSON.stringify([workspace.root_dir, attempt.bead_id])
           );
           try {
-            prepared_attempts.set(attempt, {
+            const interval = {
               ...attempt,
               ...(await observe())
-            });
+            };
+            prepared_attempts.set(attempt, interval);
+            if (
+              !seams.workspaces &&
+              !incomplete_roots.has(workspace.root_dir) &&
+              (!attempt.role_evidence ||
+                interval.implementation?.executors?.length >
+                  attempt.role_evidence.implementation.executors.length)
+            ) {
+              await saveDirectHistory(workspace.root_dir, interval);
+            }
           } catch {
             // Preserve the verified interval when its optional observation fails.
           }
@@ -3353,23 +3949,40 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
           };
           // Runtime observations and execution receipts belong to the original attempt.
           if (
-            !verifiedMain(attempt) &&
-            !delegatedCodexChild(candidate) &&
-            !(attempt.usage_legs || []).some(
-              (/** @type {any} */ leg) =>
-                leg.role === 'implementation' ||
-                /^impl-/.test(leg.agent_type ?? '')
-            )
+            attempt.session_id &&
+            !attempt.role_evidence?.implementation?.executors?.length
           ) {
             try {
               candidate.implementation =
-                await observations.prepareImplementation?.(
+                (await observations.prepareImplementation?.(
                   attempt,
                   workspace,
                   sources
-                );
+                )) ?? { executors: [], reason: 'link_missing' };
+              if (
+                !seams.workspaces &&
+                attempt.role_evidence?.version === 1 &&
+                candidate.implementation.executors?.length
+              ) {
+                try {
+                  const store =
+                    seams.queueStore ?? getWorkerRuntime().queueStore;
+                  store.retainRoleEvidence?.(
+                    workspace.root_dir,
+                    attempt,
+                    candidate.implementation
+                  );
+                } catch {
+                  if (!warnings.includes('role_recording_failed')) {
+                    warnings.push('role_recording_failed');
+                  }
+                }
+              }
             } catch {
-              // Missing source evidence cannot change the independent observations.
+              candidate.implementation = {
+                executors: [],
+                reason: 'read_failure'
+              };
             }
           }
           const models =
@@ -3394,6 +4007,12 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
     )
   );
   discardSharedDirectResponses(prepared_attempts, direct_tasks, workspaces);
+  for (const { root_dir } of selected_workspaces) {
+    const warning = directHistoryWarning(root_dir);
+    if (warning && !warnings.includes(warning)) {
+      warnings.push(warning);
+    }
+  }
   /** @type {Map<string, ReturnType<typeof readHistoricalReviewEvidence>>} */
   const evidence = new Map();
   const evidencePath = seams.evidencePath ?? historicalReviewEvidencePath;

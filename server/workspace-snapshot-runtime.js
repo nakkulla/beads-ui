@@ -74,7 +74,21 @@ function coordinatorFor(root_dir) {
   let coordinator = COORDINATORS.get(key);
   if (!coordinator) {
     coordinator = coordinatorFactory({
-      cwd: root_dir || undefined
+      cwd: root_dir || undefined,
+      ...(root_dir && coordinatorFactory === createWorkspaceSnapshotCoordinator
+        ? {
+            async onSnapshot(start, current, previous) {
+              const { recordDirectChanges } =
+                await import('./worker/compare-direct-history.js');
+              await recordDirectChanges(
+                root_dir,
+                start,
+                current.id_index,
+                previous?.id_index ?? null
+              );
+            }
+          }
+        : {})
     });
     COORDINATORS.set(key, coordinator);
   }

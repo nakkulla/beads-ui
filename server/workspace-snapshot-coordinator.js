@@ -67,7 +67,7 @@ const log = debug('workspace-snapshot');
  * Build a per-workspace raw snapshot coordinator. This module owns generation
  * atomicity only; projection and WebSocket publication remain consumers.
  *
- * @param {{ cwd?: string, runBdJsonProjected?: typeof defaultRunBdJsonProjected, now?: () => number, retry_base_ms?: number, retry_max_ms?: number, dependency_mode?: 'embedded-dependencies'|'legacy-dependency-fallback', resolveDependencyMode?: () => Promise<'embedded-dependencies'|'legacy-dependency-fallback'>, setTimeout?: typeof globalThis.setTimeout, clearTimeout?: typeof globalThis.clearTimeout, telemetry?: (event: WorkspaceSnapshotTelemetry) => void }} [options]
+ * @param {{ cwd?: string, onSnapshot?: (start:number,current:WorkspaceSnapshot,previous:WorkspaceSnapshot|null)=>Promise<void>, runBdJsonProjected?: typeof defaultRunBdJsonProjected, now?: () => number, retry_base_ms?: number, retry_max_ms?: number, dependency_mode?: 'embedded-dependencies'|'legacy-dependency-fallback', resolveDependencyMode?: () => Promise<'embedded-dependencies'|'legacy-dependency-fallback'>, setTimeout?: typeof globalThis.setTimeout, clearTimeout?: typeof globalThis.clearTimeout, telemetry?: (event: WorkspaceSnapshotTelemetry) => void }} [options]
  */
 export function createWorkspaceSnapshotCoordinator(options = {}) {
   const cwd = options.cwd;
@@ -446,7 +446,15 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
         edges_in: blocks_index.edges_in
       };
       state.generation = snapshot.generation;
+      const previous = state.snapshot;
       state.snapshot = snapshot;
+      if (options.onSnapshot) {
+        void Promise.resolve()
+          .then(() =>
+            options.onSnapshot?.(generation_started_at, snapshot, previous)
+          )
+          .catch(() => log('direct history observation failed'));
+      }
       state.last_success_at = now();
       state.retry_attempt = 0;
       state.next_retry_at = 0;

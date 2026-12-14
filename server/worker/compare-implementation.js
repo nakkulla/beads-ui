@@ -6,13 +6,116 @@ import { observedModelId } from './runner/model-observation.js';
 
 /**
  * @typedef {Record<string, any>} Row
- * @typedef {{ model: string, effort: string|null, delegated: boolean, proof: 'patch'|'command' }} Implementer
- * @typedef {{ started: number, finished: number, turn: string, proof: Implementer['proof'], targets: string[] }} Write
+ * @typedef {{ model: string, effort: string|null, delegated: boolean, proof: 'patch'|'command'|'edit'|'write', turn?:string, at?:number, execution?:string }} Implementer
+ * @typedef {{ started: number, finished: number, turn: string, proof: Implementer['proof'], targets: string[], delegated?:boolean, matched?:boolean }} Write
  * @typedef {{ at: number, paths: string[] }} GitStatus
  * @typedef {{ at: number, turn: string, action: 'started'|'interacted', thread_id: string }} Link
- * @typedef {{ writes: Write[], status: GitStatus[], links: Link[], turns: Array<{ id: string, at: number, model: string|null, effort: string|null }>, activity: Array<{ at: number, turn: string, kind: 'read'|'unknown' }>, parent: string|null }} ImplementationFacts
+ * @typedef {{ writes: Write[], status: GitStatus[], links: Link[], turns: Array<{ id: string, at: number, model: string|null, effort: string|null }>, activity: Array<{ at: number, turn: string, kind: 'read'|'verify'|'unknown'|'missing' }>, parent: string|null, changes:GitStatus[], commits:Array<GitStatus & {sha:string}>, commands:Write[] }} ImplementationFacts
  */
 
+/**
+ * A retry names the first attempt. Only the unique previous rung in the same
+ * execution lineage can provide evidence. A fork also names its parent session.
+ *
+ * @param {Row} current
+ * @param {Row[]} attempts
+ */
+export function predecessors(current, attempts) {
+  const seen = new Set([current.attempt_id]);
+  /** @type {Row[]} */
+  const chain = [];
+  while (true) {
+    const origin = current.retry?.origin_attempt_id;
+    const retry = origin && origin !== current.attempt_id;
+    const fork = current.forked_from_session_id;
+    if (!current.resumed_from && !retry && !fork) {
+      return chain;
+    }
+    const candidates = attempts.filter((item) => {
+      if (
+        item.bead_id !== current.bead_id ||
+        item.attempt_id === current.attempt_id ||
+        item.direct_sha
+      ) {
+        return false;
+      }
+      if (current.resumed_from) {
+        return item.attempt_id === current.resumed_from;
+      }
+      if (fork && item.session_id !== fork) {
+        return false;
+      }
+      if (retry) {
+        return (
+          (item.attempt_id === origin ||
+            item.retry?.origin_attempt_id === origin) &&
+          Number.isFinite(item.finished_at) &&
+          item.finished_at <= current.started_at
+        );
+      }
+      return item.session_id === fork;
+    });
+    if (retry && !current.resumed_from && candidates.length > 1) {
+      candidates.sort((a, b) => b.finished_at - a.finished_at);
+      if (
+        candidates.some(
+          (item, i) => i > 0 && item.finished_at > candidates[i - 1].started_at
+        )
+      ) {
+        return null;
+      }
+      candidates.length = 1;
+    }
+    const previous = candidates[0];
+    if (
+      candidates.length !== 1 ||
+      seen.has(previous.attempt_id) ||
+      (previous.kind ?? 'implementation') !== 'implementation' ||
+      !previous.session_id ||
+      !current.session_id ||
+      previous.runner !== current.runner ||
+      ['codex_account', 'claude_account', 'agy_slot_key'].some(
+        (key) => (current[key] ?? null) !== (previous[key] ?? null)
+      ) ||
+      (fork && fork !== previous.session_id) ||
+      (retry &&
+        previous.attempt_id !== origin &&
+        previous.retry?.origin_attempt_id !== origin) ||
+      (previous.session_id !== current.session_id &&
+        !fork &&
+        (!/^[a-f0-9]{40}$/u.test(previous.head_oid) ||
+          previous.head_oid !== current.base_oid)) ||
+      !Number.isFinite(previous.finished_at) ||
+      !Number.isFinite(previous.started_at) ||
+      previous.started_at >= previous.finished_at ||
+      !Number.isFinite(current.started_at) ||
+      previous.finished_at > current.started_at
+    ) {
+      return null;
+    }
+    const sibling = attempts.some(
+      (item) =>
+        item.attempt_id !== current.attempt_id &&
+        item.attempt_id !== previous.attempt_id &&
+        item.bead_id === current.bead_id &&
+        (item.kind ?? 'implementation') === 'implementation' &&
+        !item.direct_sha &&
+        (item.resumed_from === previous.attempt_id ||
+          item.forked_from_session_id === previous.session_id ||
+          ([current.session_id, previous.session_id].includes(
+            item.session_id
+          ) &&
+            item.started_at < current.finished_at &&
+            item.finished_at > previous.started_at))
+    );
+    if (sibling) {
+      return null;
+    }
+    chain.push(previous);
+    seen.add(previous.attempt_id);
+    current = previous;
+  }
+}
 /** @param {unknown} value */
 function parse(value) {
   if (typeof value !== 'string') {
@@ -109,6 +212,18 @@ function gitStatusPaths(command, output, cwd) {
  * @param {string} cwd
  */
 function sourcePath(target, cwd) {
+  const parent = path.dirname(cwd);
+  const container = path.basename(parent);
+  if (container === '.worktrees.nosync' && path.isAbsolute(target)) {
+    const logical = path.join(
+      path.dirname(parent),
+      '.worktrees',
+      path.basename(cwd)
+    );
+    if (target.startsWith(logical + path.sep)) {
+      target = path.join(cwd, path.relative(logical, target));
+    }
+  }
   const relative = path.relative(cwd, path.resolve(cwd, target));
   return relative &&
     !path.isAbsolute(relative) &&
@@ -141,10 +256,13 @@ function patchTargets(patch) {
 
 /** @param {string} command */
 function commandTargets(command) {
+  command = command
+    .replace(/^(?:export [A-Z_]+=[^\n;&|]+(?:;|\n)\s*)+/u, '')
+    .replace(/^\.venv\/bin\/python\b/u, 'python');
   // A quoted Python heredoc is data to the shell. Only literal Path bindings
   // and unconditional writes in its body establish a destination.
   const python =
-    /^python3? - <<['"]([A-Za-z_][\w]*)['"]\r?\n([\s\S]*?)^\1(?:\r?\n|$)/mu.exec(
+    /^python3? (?:-B )?- <<['"]([A-Za-z_][\w]*)['"]\r?\n([\s\S]*?)^\1(?:\r?\n|$)/mu.exec(
       command
     );
   if (python && python.index === 0) {
@@ -189,9 +307,12 @@ function commandTargets(command) {
       }
       const assignment = /^([A-Za-z_]\w*)\s*=\s*(.*)$/u.exec(line);
       if (assignment) {
-        const literal = /^Path\((['"])([^'"\n]+)\1\)\s*$/u.exec(assignment[2]);
+        const literal =
+          /^(?:Path\((['"])([^'"\n]+)\1\)|(['"])([^'"\n]+)\3)\s*$/u.exec(
+            assignment[2]
+          );
         if (literal) {
-          bindings.set(assignment[1], literal[2]);
+          bindings.set(assignment[1], literal[2] ?? literal[4]);
         } else {
           bindings.delete(assignment[1]);
         }
@@ -203,6 +324,14 @@ function commandTargets(command) {
       const target = write && (write[3] ?? bindings.get(write[1]));
       if (target) {
         targets.add(target);
+      }
+      const opened =
+        /^(?:with\s+)?open\(\s*(?:(\w+)|(['"])([^'"\n]+)\2)\s*,\s*(['"])[wax]b?\4\s*(?:,\s*encoding=['"][\w-]+['"])?\s*\)(?:\.write\(|\s+as\s+\w+\s*:)/u.exec(
+          line
+        );
+      const file = opened && (opened[3] ?? bindings.get(opened[1]));
+      if (file) {
+        targets.add(file);
       }
     }
     return [...targets];
@@ -219,6 +348,106 @@ function commandTargets(command) {
       command
     );
   return edit ? [edit[2]] : [];
+}
+
+/**
+ * @param {string} command
+ * @param {unknown} output
+ */
+function verifiedCleanup(command, output) {
+  return (
+    /^(?:npm (?:run (?:tsc|lint|build)|test)|npx vitest|git diff (?:--cached )?--check)\b[^\n;&|<>]*$/u.test(
+      command
+    ) ||
+    (/^git commit\b[^\n;&|<>]*$/u.test(command) &&
+      typeof output === 'string' &&
+      /^\[[^\]\n]+ [a-f0-9]{7,40}\] /mu.test(output))
+  );
+}
+
+/**
+ * A provider's own before/after diff belongs to a single Bash result.
+ * Do not attribute changes from concurrent tools or unrelated files.
+ *
+ * @param {Row} result
+ * @param {string} cwd
+ * @param {string[]} targets
+ */
+function matchedBashChange(result, cwd, targets) {
+  const diff = result.bashEditDiff;
+  if (
+    !diff ||
+    diff.shared ||
+    result.shared ||
+    !Array.isArray(diff.files) ||
+    !Array.isArray(diff.changedFiles)
+  ) {
+    return false;
+  }
+  return diff.files.some((/** @type {Row} */ file) => {
+    if (
+      file?.shared ||
+      typeof file?.filePath !== 'string' ||
+      !path.isAbsolute(file.filePath) ||
+      !diff.changedFiles.includes(file.filePath)
+    ) {
+      return false;
+    }
+    const target = sourcePath(file.filePath, cwd);
+    return (
+      target &&
+      targets.includes(commandId(target)) &&
+      Array.isArray(file.hunks) &&
+      file.hunks.some((/** @type {Row} */ hunk) => {
+        if (
+          !hunk ||
+          ![hunk.oldStart, hunk.oldLines, hunk.newStart, hunk.newLines].every(
+            (n) => Number.isInteger(n) && n >= 0
+          ) ||
+          !Array.isArray(hunk.lines)
+        ) {
+          return false;
+        }
+        const removed = hunk.lines
+          .filter(
+            (/** @type {unknown} */ line) =>
+              typeof line === 'string' && line.startsWith('-')
+          )
+          .map((/** @type {string} */ line) => line.slice(1));
+        const added = hunk.lines
+          .filter(
+            (/** @type {unknown} */ line) =>
+              typeof line === 'string' && line.startsWith('+')
+          )
+          .map((/** @type {string} */ line) => line.slice(1));
+        return (
+          removed.length <= hunk.oldLines &&
+          added.length <= hunk.newLines &&
+          JSON.stringify(removed) !== JSON.stringify(added)
+        );
+      })
+    );
+  });
+}
+
+/**
+ * For a provider-confirmed patch, a leading in-place editor may also be
+ * followed by verification commands. Only its literal operands qualify.
+ *
+ * @param {string} command
+ */
+function bashTargets(command) {
+  const editor =
+    /^(?:sed\s+-i(?:\s+''|\.bak)?|perl\s+-[ip]+e?)\s+(?:-e\s+)?'[^'\n]+'\s+(?:--\s+)?([^\n;&|<>]+)/u.exec(
+      command
+    );
+  if (editor) {
+    return editor[1]
+      .trim()
+      .split(/\s+/u)
+      .flatMap((arg) => /^(['"]?)([\w./-]+)\1$/u.exec(arg)?.[2] ?? []);
+  }
+  return commandTargets(command);
 }
 
 /** @param {unknown} output */
@@ -277,6 +506,318 @@ function invocation(payload) {
   return typeof value === 'string' ? { command: value, patch: null } : null;
 }
 
+/**
+ * Join structured provider results to their actual model response. Only
+ * destination digests and roles survive transcript reduction.
+ *
+ * @param {string} cwd
+ * @param {string} provider
+ */
+export function createEditFacts(cwd, provider) {
+  const { facts } = createImplementationFacts(cwd);
+  /** @type {Map<string,Row>} */
+  const pending = new Map();
+  const used = new Set();
+  const agents = new Set();
+  return {
+    facts,
+    /**
+     * @param {Row} row
+     * @param {number|null} at
+     */
+    apply(row, at) {
+      if (at === null) {
+        return;
+      }
+      const claude = provider === 'claude';
+      const response = claude
+        ? row.type === 'assistant'
+        : row.type === 'PLANNER_RESPONSE' &&
+          row.source === 'MODEL' &&
+          row.status === 'DONE' &&
+          Number.isInteger(row.step_index);
+      const contents = claude
+        ? row.message?.content
+        : response
+          ? row.tool_calls
+          : [row];
+      if (!Array.isArray(contents)) {
+        return;
+      }
+      const owner = row.parent_tool_use_id;
+      if (owner && !agents.has(owner)) {
+        return;
+      }
+      for (const item of contents) {
+        if (!item) {
+          continue;
+        }
+        if (response && (!claude || item.type === 'tool_use')) {
+          const id = item.id;
+          const turn = claude ? row.message?.id : 'step:' + row.step_index;
+          if (
+            typeof id !== 'string' ||
+            !id ||
+            typeof turn !== 'string' ||
+            !turn
+          ) {
+            if (
+              !claude &&
+              typeof turn === 'string' &&
+              ['edit_file', 'write_file', 'run_command'].includes(item.name)
+            ) {
+              facts.activity.push({ at, turn, kind: 'missing' });
+            }
+            continue;
+          }
+          if (used.has(id)) {
+            pending.delete(id);
+            continue;
+          }
+          used.add(id);
+          const args = item.input ?? item.args ?? {};
+          const name = item.name;
+          if (
+            ['Agent', 'Task'].includes(name) &&
+            !/review|advisor|consult|plan|spec/iu.test(args.subagent_type ?? '')
+          ) {
+            agents.add(id);
+          }
+          const model = observedModelId(claude ? row.message.model : row.model);
+          const effort = row.perTurnEffort ?? row.effort ?? row.message?.effort;
+          facts.turns.push({
+            id: turn,
+            at,
+            model,
+            effort: typeof effort === 'string' ? effort : null
+          });
+          const activity =
+            /** @type {ImplementationFacts['activity'][number]} */ ({
+              at,
+              turn,
+              kind: 'unknown'
+            });
+          if (
+            [
+              'Bash',
+              'run_command',
+              'Edit',
+              'Write',
+              'edit_file',
+              'write_file',
+              'replace_file_content',
+              'multi_replace_file_content',
+              'write_to_file'
+            ].includes(name)
+          ) {
+            facts.activity.push(activity);
+          }
+          pending.set(id, { name, turn, at, args, owner, activity });
+          continue;
+        }
+        if (
+          claude
+            ? row.type !== 'user' || item.type !== 'tool_result'
+            : row.status !== 'DONE' || row.type === 'PLANNER_RESPONSE'
+        ) {
+          continue;
+        }
+        const id = claude ? item.tool_use_id : row.tool_call_id;
+        const call = pending.get(id);
+        pending.delete(id);
+        if (!call || call.owner !== owner || call.at > at) {
+          continue;
+        }
+        const { turn, name, args } = call;
+        const result =
+          (claude ? (row.toolUseResult ?? row.tool_use_result) : row.content) ??
+          {};
+        if (
+          item.is_error === true ||
+          result.interrupted ||
+          result.error ||
+          result.userModified === true
+        ) {
+          facts.activity.push({ turn, at, kind: 'unknown' });
+          continue;
+        }
+        if (agents.has(id)) {
+          if (
+            result.status === 'completed' &&
+            typeof result.agentId === 'string' &&
+            /^[a-z0-9_-]+$/iu.test(result.agentId) &&
+            !/review|advisor|consult|plan|spec/iu.test(result.agentType ?? '')
+          ) {
+            facts.links.push({
+              at: call.at,
+              turn,
+              action: 'started',
+              thread_id: result.agentId
+            });
+          }
+          continue;
+        }
+        const command = args.command ?? args.CommandLine;
+        if (
+          ['Bash', 'run_command'].includes(name) &&
+          typeof command === 'string'
+        ) {
+          const exit = result.exitCode ?? result.exit_code;
+          const ok =
+            exit === 0 ||
+            (claude &&
+              exit == null &&
+              item.is_error === false &&
+              result.interrupted === false &&
+              typeof result.stdout === 'string' &&
+              typeof result.stderr === 'string');
+          const status =
+            ok && typeof result.stdout === 'string'
+              ? gitStatusPaths(command, result.stdout, cwd)
+              : null;
+          if (
+            ok &&
+            typeof result.stdout === 'string' &&
+            /(?:^|[\n;&]\s*)git diff(?: |$)/u.test(command)
+          ) {
+            const paths = [
+              ...result.stdout.matchAll(
+                /^diff --git a\/(.+) b\/\1\r?\n(?:(?!diff --git)[^\n]*\n){0,8}@@ /gmu
+              )
+            ].flatMap((match) => {
+              const file = sourcePath(match[1], cwd);
+              return file ? [commandId(file)] : [];
+            });
+            if (paths.length) {
+              facts.changes.push({ at, paths });
+            }
+          }
+          if (status) {
+            facts.status.push({ at, paths: status });
+          }
+          const targets = (
+            claude && result.bashEditDiff
+              ? bashTargets(command)
+              : commandTargets(command)
+          ).flatMap((value) => {
+            const relative = sourcePath(value, cwd);
+            return relative ? [commandId(relative)] : [];
+          });
+          if (ok && targets.length > 0 && (args.Cwd ?? cwd) === cwd) {
+            const matched = claude && matchedBashChange(result, cwd, targets);
+            if (claude && result.bashEditDiff && !matched) {
+              continue;
+            }
+            facts.writes.push({
+              started: call.at,
+              finished: at,
+              turn,
+              proof: 'command',
+              matched,
+              targets,
+              delegated: Boolean(owner)
+            });
+          }
+          call.activity.kind = 'read';
+          facts.activity.push({
+            turn,
+            at,
+            kind:
+              ok && verifiedCleanup(command, result.stdout)
+                ? 'verify'
+                : ok &&
+                    (status ||
+                      /^(?:git (?:status|diff|show|commit|add)|npm run (?:tsc|lint|build)|npx vitest)\b[^\n;&|<>]*$/u.test(
+                        command
+                      ))
+                  ? 'read'
+                  : 'unknown'
+          });
+          continue;
+        }
+        const edit = [
+          'Edit',
+          'edit_file',
+          'replace_file_content',
+          'multi_replace_file_content'
+        ].includes(name);
+        const write = ['Write', 'write_to_file', 'write_file'].includes(name);
+        if (!edit && !write) {
+          continue;
+        }
+        facts.activity.push({ turn, at, kind: 'unknown' });
+        const file = args.file_path ?? args.TargetFile ?? args.Path;
+        const target = typeof file === 'string' && sourcePath(file, cwd);
+        if (!target) {
+          continue;
+        }
+        const destination =
+          result.filePath ?? result.target_file ?? result.TargetFile;
+        const patch =
+          Array.isArray(result.structuredPatch) &&
+          result.structuredPatch.some((/** @type {Row} */ part) =>
+            part?.lines?.some((/** @type {string} */ line) =>
+              /^[-+]/u.test(line)
+            )
+          );
+        const old = args.old_string ?? args.TargetContent ?? args.Target;
+        const next =
+          args.new_string ?? args.ReplacementContent ?? args.Replacement;
+        const content = args.content ?? args.CodeContent ?? args.Content;
+        const changed = edit
+          ? (typeof old === 'string' &&
+              typeof next === 'string' &&
+              old !== next &&
+              (!claude ||
+                (result.oldString === old && result.newString === next))) ||
+            (name === 'multi_replace_file_content' &&
+              Array.isArray(args.ReplacementChunks) &&
+              args.ReplacementChunks.some(
+                (/** @type {Row} */ part) =>
+                  typeof part.TargetContent === 'string' &&
+                  typeof part.ReplacementContent === 'string' &&
+                  part.TargetContent !== part.ReplacementContent
+              ))
+          : typeof content === 'string' &&
+            content !== result.originalFile &&
+            (!claude || result.content === content);
+        const structured =
+          destination === file &&
+          changed &&
+          (claude
+            ? patch || (write && result.type === 'create')
+            : result.changed === true ||
+              (typeof result.diff === 'string' &&
+                /^[-+][^-+]/mu.test(result.diff)));
+        const message = typeof item.content === 'string' ? item.content : '';
+        const confirmed =
+          claude &&
+          row.isSidechain === true &&
+          !row.toolUseResult &&
+          ((edit &&
+            typeof old === 'string' &&
+            typeof next === 'string' &&
+            old !== next &&
+            message.startsWith(
+              'The file ' + file + ' has been updated successfully.'
+            )) ||
+            (write &&
+              typeof content === 'string' &&
+              message.trim() === 'File created successfully at: ' + file));
+        if (structured || confirmed) {
+          facts.writes.push({
+            started: call.at,
+            finished: at,
+            turn,
+            proof: edit ? 'edit' : 'write',
+            targets: [commandId(target)],
+            delegated: Boolean(owner)
+          });
+        }
+      }
+    }
+  };
+}
 /** @param {string} cwd */
 export function createImplementationFacts(cwd) {
   /** @type {ImplementationFacts} */
@@ -286,7 +827,10 @@ export function createImplementationFacts(cwd) {
     links: [],
     turns: [],
     activity: [],
-    parent: null
+    parent: null,
+    changes: [],
+    commits: [],
+    commands: []
   };
   /** @type {Map<string, { turn: string, at: number, targets: string[], command: string|null, nested: boolean }>} */
   const calls = new Map();
@@ -294,6 +838,8 @@ export function createImplementationFacts(cwd) {
   const completed = [];
   /** @type {Array<{ at: number, turn: string, command: string|null }>} */
   const conflicts = [];
+  /** @type {Map<string,Row>} */
+  const outer = new Map();
   let has_identity = false;
   return {
     /**
@@ -413,6 +959,39 @@ export function createImplementationFacts(cwd) {
             facts.activity.push({ at, turn, kind: 'unknown' });
             return;
           }
+          if (directory === cwd && typeof item.aggregated_output === 'string') {
+            const output = /** @type {string} */ (item.aggregated_output);
+            if (/\bgit (?:status|diff)\b/u.test(command)) {
+              const changed = [
+                ...output.matchAll(
+                  /^(?:[ MAD][ MAD] (.+)|diff --git a\/(.+) b\/\2)$/gmu
+                )
+              ].flatMap((match) => {
+                const target = sourcePath(match[1] ?? match[2], cwd);
+                return target ? [commandId(target)] : [];
+              });
+              if (changed.length) {
+                facts.changes.push({ at, paths: changed });
+              }
+            }
+            const add = /(?:^|[\n;&]\s*)git add -- ([^\n;&|]+)/u.exec(command);
+            const commit = /^\[[^\]\n ]+ ([a-f0-9]{7,40})\] /mu.exec(output);
+            if (add && commit && /(?:^|[\n;&]\s*)git commit\b/u.test(command)) {
+              const sha = output
+                .match(/\b[a-f0-9]{40}\b/gu)
+                ?.find((value) => value.startsWith(commit[1]));
+              const paths = add[1].split(/\s+/u).flatMap((name) => {
+                const target = sourcePath(
+                  name.replace(/^['"]|['"]$/gu, ''),
+                  cwd
+                );
+                return target ? [commandId(target)] : [];
+              });
+              if (sha && paths.length) {
+                facts.commits.push({ at, sha, paths });
+              }
+            }
+          }
           const status =
             directory === cwd && typeof item.aggregated_output === 'string'
               ? gitStatusPaths(command, item.aggregated_output, cwd)
@@ -426,6 +1005,25 @@ export function createImplementationFacts(cwd) {
             (target) => sourcePath(path.resolve(directory, target), cwd) ?? []
           );
           if (targets.length > 0) {
+            const holders = [...outer.values()].filter(
+              (call) =>
+                call.turn === turn &&
+                call.at <= at &&
+                ((call.process !== null &&
+                  call.process === String(item.process_id)) ||
+                  (call.process === null &&
+                    call.input.includes('write_text(') &&
+                    targets.some((target) => call.input.includes(target))))
+            );
+            if (holders.length === 1) {
+              holders[0].writes.push({
+                started: holders[0].at,
+                finished: at,
+                turn,
+                proof: 'command',
+                targets: targets.map(commandId)
+              });
+            }
             facts.activity.push({ at, turn, kind: 'unknown' });
             completed.push({
               at,
@@ -446,7 +1044,11 @@ export function createImplementationFacts(cwd) {
             facts.activity.push({
               at,
               turn,
-              kind: read_only ? 'read' : 'unknown'
+              kind: verifiedCleanup(command, item.aggregated_output)
+                ? 'verify'
+                : read_only
+                  ? 'read'
+                  : 'unknown'
             });
           }
         }
@@ -467,6 +1069,38 @@ export function createImplementationFacts(cwd) {
       if (row.type !== 'response_item' || typeof payload.call_id !== 'string') {
         return;
       }
+      if (
+        payload.type === 'custom_tool_call' &&
+        payload.name === 'exec' &&
+        typeof payload.input === 'string'
+      ) {
+        const process =
+          /await\s+tools\.write_stdin\(\{\s*session_id\s*:\s*["']?(\d+)/u.exec(
+            payload.input
+          )?.[1] ?? null;
+        outer.set(payload.call_id, {
+          process,
+          turn,
+          input: payload.input,
+          at,
+          writes: []
+        });
+      }
+      if (payload.type === 'custom_tool_call_output') {
+        const call = outer.get(payload.call_id);
+        outer.delete(payload.call_id);
+        if (call?.turn === turn && call.writes.length === 1) {
+          const blocks = outputBlocks(payload.output);
+          const last = blocks.at(-1) ?? '';
+          const result = /** @type {Row|null} */ (parse(last));
+          if (
+            blocks[0]?.startsWith('Script completed\n') &&
+            (last === '' || result?.exit_code === 0)
+          ) {
+            facts.commands.push(call.writes[0]);
+          }
+        }
+      }
       const call = invocation(payload);
       if (call) {
         const targets =
@@ -482,10 +1116,27 @@ export function createImplementationFacts(cwd) {
             nested: payload.name === 'exec'
           });
         }
-        if (targets.length > 0 || call.patch !== null) {
+        if (
+          targets.length > 0 ||
+          call.patch !== null ||
+          (call.command &&
+            /(?:write_text|write_bytes|apply_patch|\bsed\s+-i|\bopen\(.+['"]w)/u.test(
+              call.command
+            ))
+        ) {
           facts.activity.push({ at, turn, kind: 'unknown' });
         }
         return;
+      }
+      if (
+        payload.type === 'custom_tool_call' &&
+        payload.name === 'exec' &&
+        typeof payload.input === 'string' &&
+        /(?:tools\.apply_patch|\.write_(?:text|bytes)\(|\bsed\s+-i)/u.test(
+          payload.input
+        )
+      ) {
+        facts.activity.push({ at, turn, kind: 'unknown' });
       }
       if (
         !['function_call_output', 'custom_tool_call_output'].includes(
@@ -593,7 +1244,7 @@ export function implementationIn(facts, start, end, delegated, owned = null) {
     ) {
       continue;
     }
-    if (write.proof === 'command') {
+    if (write.proof === 'command' && !write.matched) {
       /** @type {GitStatus|null} */
       let before = null;
       for (const status of facts.status) {
@@ -605,7 +1256,7 @@ export function implementationIn(facts, start, end, delegated, owned = null) {
           before = status;
         }
       }
-      const after = facts.status.find(
+      const after = [...facts.status, ...facts.changes].find(
         ({ at }) => at > write.finished && at < end
       );
       if (
@@ -646,7 +1297,9 @@ export function implementationIn(facts, start, end, delegated, owned = null) {
     found.push({
       model: turn.model,
       effort: turn.effort,
-      delegated,
+      delegated: delegated || write.delegated === true,
+      turn: write.turn,
+      at: write.finished,
       proof: write.proof
     });
   }

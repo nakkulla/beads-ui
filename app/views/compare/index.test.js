@@ -3,6 +3,89 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { DEFAULT_PROBLEM_CRITERIA } from '../../utils/compare-problem-criteria.js';
 import { createCompareView } from './index.js';
 
+test('selects a matrix cell and reuses its result for the ranking', async () => {
+  const pairs = ['sol', 'astra'].map((implementation, index) =>
+    comparisonGroup({
+      key: implementation,
+      name: 'opus → ' + implementation,
+      orchestrator: 'opus',
+      implementation,
+      direct: false,
+      n: 5 - index,
+      effort_groups: [],
+      version_groups: []
+    })
+  );
+  const { root, view, transport } = mountComparison({ pairs });
+
+  await view.refresh();
+  const cells = root.querySelectorAll('button.cmp-matrix-cell');
+  expect(cells).toHaveLength(2);
+  /** @type {HTMLButtonElement} */ (cells[1]).click();
+
+  expect(root.querySelector('.cmp-pair-detail h3')?.textContent).toContain(
+    'astra'
+  );
+  expect(
+    root.querySelectorAll('.cmp-matrix-cell[aria-pressed=true]')
+  ).toHaveLength(1);
+  root
+    .querySelector('button[data-view=ranking]')
+    ?.dispatchEvent(new MouseEvent('click'));
+  expect(root.querySelector('.cmp-ranking')).not.toBeNull();
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
+test('renders role evidence after filtering and drops a late combined response', async () => {
+  const attribution = {
+    status: 'unconfirmed',
+    sources: [],
+    reviewers: [
+      {
+        model: 'sonnet',
+        versions: ['claude-sonnet-5'],
+        effort: 'medium',
+        source: 'observation'
+      }
+    ]
+  };
+  const task = comparisonTask({ attribution });
+  const { root, view, transport, snapshot } = mountComparison({
+    pairs: [],
+    tasks: [task],
+    filter_options: {
+      orchestrator_versions: [{ name: 'claude-opus-5', count: 1 }]
+    }
+  });
+  let release = () => {};
+  await view.refresh();
+  /** @param {string} selector */
+  const click = (selector) =>
+    /** @type {HTMLElement} */ (root.querySelector(selector)).click();
+  click('.cmp-disclosure button');
+  transport.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = () =>
+          resolve({ payload: { ...snapshot, tasks: [task, task] } });
+      })
+  );
+
+  click('.cmp-disclosure button:nth-child(2)');
+  click('[data-pick=orchestrator_versions] input');
+  await settle();
+  release();
+  await settle();
+
+  expect(transport).toHaveBeenLastCalledWith(
+    'get-compare',
+    expect.objectContaining({ orchestrator_versions: ['claude-opus-5'] })
+  );
+  expect(root.querySelectorAll('.cmp-task-evidence')).toHaveLength(1);
+  expect(root.querySelector('.cmp-task-evidence')?.textContent).toContain(
+    'claude-sonnet-5'
+  );
+});
 /** Let every pending microtask and timer-0 callback run. */
 function settle() {
   return new Promise((resolve) => setTimeout(resolve, 0));

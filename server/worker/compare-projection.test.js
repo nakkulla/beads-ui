@@ -38,6 +38,833 @@ import * as worker_runtime from './runtime.js';
 import { createWorkerSessionObservationStore } from './session-observation.js';
 
 const SHA = 'a'.repeat(40);
+
+describe('role evidence repair sources', () => {
+  test.each(['verified', 'shared', 'failed', 'quoted', 'different'])(
+    'binds a structured Bash change only to the successful writing call (%s)',
+    async (kind) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-bash-'));
+      try {
+        const file = path.join(dir, 'source.jsonl');
+        const filePath = path.join(dir, 'src', 'owned.js');
+        const command =
+          "python3 - <<'PY'\nfrom pathlib import Path\np = Path('src/owned.js')\np.write_text('ok')\nPY";
+        const rows = [
+          {
+            type: 'assistant',
+            message: {
+              id: 'm',
+              model: 'claude-opus-5',
+              content: [
+                {
+                  type: 'tool_use',
+                  name: 'Bash',
+                  id: 'command',
+                  input: {
+                    command:
+                      kind === 'quoted'
+                        ? 'echo ' + JSON.stringify(command)
+                        : command
+                  }
+                }
+              ]
+            }
+          },
+          {
+            type: 'user',
+            message: {
+              content: [
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'command',
+                  is_error: kind === 'failed'
+                }
+              ]
+            },
+            toolUseResult: {
+              stdout: '',
+              stderr: '',
+              interrupted: false,
+              bashEditDiff: {
+                files: [
+                  {
+                    filePath,
+                    hunks: [
+                      {
+                        oldStart: 1,
+                        oldLines: 1,
+                        newStart: 1,
+                        newLines: 1,
+                        lines: ['-old', '+ok']
+                      }
+                    ]
+                  }
+                ],
+                changedFiles: kind === 'different' ? [] : [filePath],
+                shared: kind === 'shared',
+                moreFiles: 0
+              }
+            }
+          }
+        ];
+        fs.writeFileSync(
+          file,
+          rows
+            .map((row, i) =>
+              JSON.stringify({
+                ...row,
+                timestamp: new Date(1500 + i).toISOString(),
+                sessionId: 'owned',
+                cwd: dir
+              })
+            )
+            .join('\n')
+        );
+        const attempt = makeAttempt({
+          session_id: 'owned',
+          receipt_check: null,
+          model_observations: [
+            {
+              provider: 'claude',
+              source: 'response',
+              turn_id: 'm',
+              model: 'claude-opus-5'
+            }
+          ]
+        });
+
+        const model = await prepareCompareSnapshot(
+          {},
+          {
+            workspaces: [makeWorkspace({ root_dir: dir, attempts: [attempt] })],
+            direct: { locate: async () => file },
+            observations: createWorkerSessionObservationStore(),
+            catalog: null,
+            presets: []
+          }
+        );
+
+        expect(model.tasks[0].attribution.sources).toEqual(
+          kind === 'verified' ? ['command'] : []
+        );
+      } finally {
+        removeTempDir(dir);
+      }
+    }
+  );
+
+  test.each(['local', 'split', 'unrelated', 'ambiguous'])(
+    'binds a completed Codex command and its commit within the right scope (%s)',
+    async (kind) => {
+      const { evidenceKey } = await import('./compare-evidence-store.js');
+      const child = {
+        thread_id: 'child',
+        parent_thread_id: kind === 'unrelated' ? 'another' : 'parent',
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        status: 'done',
+        agent_path: '/root/worker'
+      };
+      const target = evidenceKey('file');
+      const origin = makeAttempt({
+        runner: 'codex',
+        session_id: 'parent',
+        status: 'waiting',
+        attempt_id: 'prior',
+        finished_at: 4000,
+        receipt_check: null,
+        codex_children:
+          kind === 'ambiguous'
+            ? [child, { ...child, thread_id: 'sibling' }]
+            : [child],
+        implementation: {
+          commands: [
+            {
+              execution: evidenceKey('child'),
+              at: 2000,
+              model: child.model,
+              effort: child.effort,
+              targets: [target]
+            }
+          ],
+          changes: [{ at: 2500, paths: [target] }],
+          commits: [{ at: 3000, commit: evidenceKey(SHA), paths: [target] }]
+        }
+      });
+      const final = makeAttempt({
+        runner: 'codex',
+        session_id: 'parent',
+        started_at: 5000,
+        resumed_from: 'prior',
+        head_oid: SHA,
+        receipt_check: {
+          ok: true,
+          checks: {
+            exec_receipt: {
+              kind: 'delegated',
+              actor: child.model,
+              effort: 'high',
+              sha: SHA
+            }
+          }
+        }
+      });
+      const issues = {
+        'UI-1': makeIssue({
+          exec_receipt: 'delegated:' + child.model + ':high@' + SHA
+        })
+      };
+
+      const model = buildCompareModel({
+        workspaces: [
+          makeWorkspace({
+            attempts: kind === 'local' ? [origin] : [origin, final],
+            issues
+          })
+        ]
+      });
+
+      expect(model.tasks[0].attribution.status).toBe(
+        ['split', 'local'].includes(kind) ? 'confirmed' : 'unconfirmed'
+      );
+      expect(model.tasks[0].attribution.scope).toBe(
+        kind === 'split' ? 'task' : 'session'
+      );
+      expect(model.tasks[0].sessions[0].attribution.status).toBe(
+        kind === 'local' ? 'confirmed' : 'unconfirmed'
+      );
+    }
+  );
+});
+test('role evidence repair keeps tied valid pairs out of best marks while counting mixed incomplete roles once', () => {
+  const attempts = [
+    'claude-sonnet-5',
+    'claude-haiku-5',
+    'claude-fable-5'
+  ].flatMap((model, index) =>
+    Array.from({ length: 5 }, (_, n) =>
+      makeAttempt({
+        attempt_id: 'a' + index + n,
+        bead_id: 'UI-' + index + n,
+        finished_at: index === 2 ? 3000 : 7000,
+        model_observations: [
+          {
+            provider: 'claude',
+            source: 'response',
+            turn_id: 'm',
+            model: 'claude-opus-5'
+          }
+        ],
+        usage_legs: [{ provider: 'claude', role: 'implementation', model }],
+        ...(index === 2
+          ? {
+              receipt_check: {
+                ok: true,
+                checks: {
+                  units: [
+                    {
+                      unit: 'missing',
+                      kind: 'delegated',
+                      actor: model,
+                      sha: SHA,
+                      effort: 'high'
+                    }
+                  ]
+                }
+              }
+            }
+          : {})
+      })
+    )
+  );
+
+  const model = buildCompareModel({
+    workspaces: [makeWorkspace({ attempts })]
+  });
+
+  expect(model.summary).toMatchObject({ n: 15, session_count: 15 });
+  expect(model.pairs).toHaveLength(2);
+  expect(model.pairs.flatMap((item) => item.best)).not.toContain('duration');
+  expect(
+    model.tasks.find((task) => task.bead_id === 'UI-20')?.attribution
+  ).toMatchObject({
+    comparable: false,
+    reason: 'conflict',
+    implementers: ['fable'],
+    sources: ['observation']
+  });
+});
+describe('role evidence repair', () => {
+  test('keeps independent receipt, observed edit and review details without promoting requested effort', () => {
+    const attempt = makeAttempt({
+      receipt_check: { ok: true, checks: { exec_receipt: 'main:bead@' + SHA } },
+      effort: 'xhigh',
+      usage_legs: [
+        {
+          provider: 'claude',
+          role: 'review-consult',
+          receipt_id: 'impl-review:1',
+          model: 'claude-sonnet-5',
+          effort: 'medium'
+        }
+      ],
+      model_observations: [
+        {
+          provider: 'claude',
+          model: 'claude-opus-5',
+          turn_id: 'one',
+          source: 'response'
+        }
+      ],
+      implementation: {
+        executors: [
+          {
+            model: 'claude-opus-5',
+            proof: 'edit',
+            delegated: false,
+            effort: null
+          }
+        ]
+      }
+    });
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [attempt] })]
+    });
+
+    expect(model.tasks[0].attribution).toMatchObject({
+      sources: expect.arrayContaining(['receipt', 'edit']),
+      reviewers: [
+        {
+          versions: ['claude-sonnet-5'],
+          effort: 'medium',
+          source: 'observation'
+        }
+      ]
+    });
+    expect(model.pairs[0].effort_groups[0].name).not.toContain('xhigh');
+  });
+
+  test.each(['fork', 'overlap', 'account', 'duplicate'])(
+    'respects a paused boundary with %s',
+    (kind) => {
+      const prior = makeAttempt({
+        attempt_id: 'prior',
+        runner: 'agy',
+        agy_slot_key: 'owner',
+        status: 'paused',
+        session_id: 'first',
+        finished_at: 3000,
+        usage_legs: [
+          {
+            provider: 'agy',
+            role: 'implementation',
+            model: 'gemini-3',
+            effort: 'medium'
+          }
+        ]
+      });
+      const last = makeAttempt({
+        runner: 'agy',
+        agy_slot_key: kind === 'account' ? 'wrong' : 'owner',
+        session_id: kind === 'fork' ? 'second' : 'first',
+        started_at: 4000,
+        ...(kind === 'fork'
+          ? {
+              forked_from_session_id: 'first',
+              retry: { origin_attempt_id: 'prior', attempts: 1 }
+            }
+          : { resumed_from: 'prior' }),
+        model_observations: [
+          {
+            provider: 'agy',
+            turn_id: 't',
+            model: 'gemini-3',
+            source: 'response'
+          }
+        ]
+      });
+      const attempts = [prior, last];
+      if (kind === 'overlap' || kind === 'duplicate') {
+        attempts.push({
+          ...last,
+          attempt_id: 'other',
+          status: 'paused',
+          started_at: kind === 'overlap' ? 2500 : 3500,
+          finished_at: 4500
+        });
+      }
+
+      const model = buildCompareModel({
+        workspaces: [makeWorkspace({ attempts })]
+      });
+
+      expect(model.tasks[0]).toMatchObject({
+        session_count: 1,
+        duration_ms: 57000,
+        attribution: { status: kind === 'fork' ? 'confirmed' : 'unconfirmed' }
+      });
+    }
+  );
+
+  test.each(['status', 'unmatched', 'no_exit', 'agy'])(
+    'does not infer verification or editing from %s',
+    async (kind) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-readonly-'));
+      try {
+        const file = path.join(dir, 'source.jsonl');
+        const provider = kind === 'agy' ? 'agy' : 'claude';
+        const rows =
+          kind === 'agy'
+            ? [
+                {
+                  type: 'PLANNER_RESPONSE',
+                  step_index: 1,
+                  status: 'DONE',
+                  source: 'MODEL',
+                  model: 'gemini-3',
+                  tool_calls: [
+                    {
+                      name: 'edit_file',
+                      args: { Path: 'f', Target: 'a', Replacement: 'b' }
+                    }
+                  ]
+                },
+                {
+                  type: 'GENERIC',
+                  status: 'DONE',
+                  content: { filePath: 'f', changed: true }
+                }
+              ]
+            : [
+                {
+                  type: 'assistant',
+                  message: {
+                    id: 'm',
+                    model: 'claude-opus-5',
+                    content: [
+                      {
+                        type: 'tool_use',
+                        name: 'Bash',
+                        id: 'cmd',
+                        input: {
+                          command:
+                            kind === 'status'
+                              ? 'git status --short'
+                              : 'npm run lint'
+                        }
+                      },
+                      ...(kind === 'unmatched'
+                        ? [
+                            {
+                              type: 'tool_use',
+                              name: 'Edit',
+                              id: 'pending',
+                              input: { file_path: 'f' }
+                            }
+                          ]
+                        : [])
+                    ]
+                  }
+                },
+                {
+                  type: 'user',
+                  message: {
+                    content: [{ type: 'tool_result', tool_use_id: 'cmd' }]
+                  },
+                  toolUseResult: {
+                    interrupted: false,
+                    stdout: '',
+                    ...(kind !== 'no_exit' ? { exitCode: 0 } : {})
+                  }
+                }
+              ];
+        fs.writeFileSync(
+          file,
+          rows
+            .map((row, i) =>
+              JSON.stringify({
+                ...row,
+                timestamp: new Date(1500 + i).toISOString(),
+                sessionId: 'owned',
+                conversation_id: 'owned',
+                cwd: dir
+              })
+            )
+            .join('\n')
+        );
+        const attempt = makeAttempt({
+          runner: provider,
+          session_id: 'owned',
+          receipt_check: null,
+          model_observations: [
+            {
+              provider,
+              source: 'response',
+              turn_id: 'm',
+              model: provider === 'agy' ? 'gemini-3' : 'claude-opus-5'
+            }
+          ]
+        });
+
+        const model = await prepareCompareSnapshot(
+          {},
+          {
+            workspaces: [makeWorkspace({ root_dir: dir, attempts: [attempt] })],
+            direct: { locate: async () => file },
+            observations: createWorkerSessionObservationStore(),
+            catalog: null,
+            presets: []
+          }
+        );
+
+        expect(model.tasks[0].attribution).toMatchObject({
+          status: 'unconfirmed',
+          reason: kind === 'agy' ? 'link_missing' : 'insufficient_change'
+        });
+      } finally {
+        removeTempDir(dir);
+      }
+    }
+  );
+
+  test('upgrades the same direct interval once after late evidence and refuses a different receipt actor', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-upgrade-'));
+    try {
+      const { directEvidenceStore } =
+        await import('./compare-evidence-store.js');
+      const store = directEvidenceStore(dir);
+      const attempt = makeAttempt({
+        session_id: 'same',
+        direct_sha: SHA,
+        attempt_id: 'direct-test',
+        receipt_check: {
+          checks: { exec_receipt: { kind: 'main', actor: 'bead', sha: SHA } }
+        }
+      });
+      await store.activate(1000);
+      await store.save(attempt);
+      const edit = {
+        model: 'claude-opus-5',
+        proof: 'edit',
+        effort: null,
+        delegated: false
+      };
+
+      await store.save({ ...attempt, implementation: { executors: [edit] } });
+      await store.save({
+        ...attempt,
+        receipt_check: {
+          checks: {
+            exec_receipt: { kind: 'delegated', actor: 'other', sha: SHA }
+          }
+        },
+        implementation: {
+          executors: [edit, { ...edit, model: 'claude-sonnet-5' }]
+        }
+      });
+      const records = await store.read('UI-1');
+
+      expect(records).toMatchObject([
+        { implementation: { executors: [edit] }, direct: true }
+      ]);
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test('retries a failed boundary on changed state with the first generation time', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-activate-'));
+    vi.stubEnv('XDG_STATE_HOME', dir);
+    try {
+      const { recordDirectChanges, directHistoryWarning } =
+        await import('./compare-direct-history.js');
+      const { workspaceStateDir } = await import('./state-paths.js');
+      const floor = path.join(
+        workspaceStateDir(dir),
+        'compare-direct-start.json'
+      );
+      fs.mkdirSync(path.dirname(floor), { recursive: true });
+      fs.writeFileSync(floor, 'bad');
+      await recordDirectChanges(dir, 2000, new Map(), null);
+      expect(directHistoryWarning(dir)).toBeTruthy();
+      fs.unlinkSync(floor);
+
+      await recordDirectChanges(
+        dir,
+        3000,
+        new Map([['UI-1', { status: 'closed' }]]),
+        new Map()
+      );
+
+      expect(directHistoryWarning(dir)).toBeUndefined();
+      expect(JSON.parse(fs.readFileSync(floor, 'utf8')).start).toBe(2000);
+    } finally {
+      vi.unstubAllEnvs();
+      removeTempDir(dir);
+    }
+  });
+});
+describe('comparison role evidence', () => {
+  test('keeps a restart-stable, inclusive recording boundary for direct evidence', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-floor-'));
+    try {
+      const { directEvidenceStore } =
+        await import('./compare-evidence-store.js');
+      const store = directEvidenceStore(dir);
+      const attempt = makeAttempt({
+        attempt_id: 'direct-a',
+        session_id: 'secret',
+        direct_sha: SHA,
+        started_at: 1,
+        finished_at: 2000,
+        implementation: {
+          executors: [
+            {
+              model: 'claude-opus-5',
+              delegated: false,
+              proof: 'edit',
+              effort: null
+            }
+          ]
+        }
+      });
+      await store.activate(2000);
+
+      const restarted = directEvidenceStore(dir);
+      await restarted.activate(9000);
+      await restarted.save({
+        ...attempt,
+        attempt_id: 'direct-b',
+        finished_at: 1999
+      });
+      await restarted.save(attempt);
+      await restarted.save({ ...attempt, implementation: null });
+      const records = await restarted.read(attempt.bead_id);
+
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        finished_at: 2000,
+        implementation: { executors: [{ proof: 'edit' }] }
+      });
+      expect(JSON.stringify(records)).not.toContain('secret');
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+  test.each([false, true])(
+    'binds a Claude edit to its own tool result (blocked=%s)',
+    async (blocked) => {
+      const root_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-edit-'));
+      try {
+        const file = path.join(root_dir, 'source.jsonl');
+        const session_id = 'private-source-id';
+        const target = path.join(root_dir, 'src', 'change.js');
+        const rows = [
+          {
+            type: 'assistant',
+            message: {
+              id: 'msg-private',
+              model: 'claude-opus-5',
+              content: [
+                {
+                  type: 'tool_use',
+                  name: 'Edit',
+                  id: 'edit-1',
+                  input: {
+                    file_path: target,
+                    old_string: 'private-code',
+                    new_string: 'new'
+                  }
+                }
+              ]
+            }
+          },
+          {
+            type: 'user',
+            message: {
+              content: [
+                {
+                  type: 'tool_result',
+                  tool_use_id: 'edit-1',
+                  is_error: blocked
+                }
+              ]
+            },
+            toolUseResult: {
+              filePath: target,
+              oldString: 'private-code',
+              newString: 'new',
+              structuredPatch: [{ lines: ['-private-code', '+new'] }]
+            }
+          }
+        ];
+        fs.writeFileSync(
+          file,
+          rows
+            .map((row, index) =>
+              JSON.stringify({
+                ...row,
+                cwd: root_dir,
+                sessionId: session_id,
+                timestamp: new Date(2000 + index).toISOString()
+              })
+            )
+            .join('\n')
+        );
+        const attempt = makeAttempt({
+          session_id,
+          receipt_check: null,
+          observation_checked: true,
+          model_observations: [
+            {
+              provider: 'claude',
+              model: 'claude-opus-5',
+              turn_id: 'msg-private',
+              source: 'response'
+            }
+          ]
+        });
+
+        const snapshot = await prepareCompareSnapshot(
+          {},
+          {
+            workspaces: [makeWorkspace({ root_dir, attempts: [attempt] })],
+            direct: { locate: async () => file },
+            observations: createWorkerSessionObservationStore(),
+            presets: [],
+            catalog: null
+          }
+        );
+
+        expect(snapshot.tasks[0]).toMatchObject({
+          attribution: {
+            status: blocked ? 'unconfirmed' : 'confirmed',
+            sources: blocked ? [] : ['edit']
+          }
+        });
+        expect(JSON.stringify(snapshot)).not.toMatch(
+          /private-source-id|msg-private|private-code|source\.jsonl/
+        );
+      } finally {
+        removeTempDir(root_dir);
+      }
+    }
+  );
+
+  test('keeps paused role evidence on the task without charging another session', () => {
+    const prior = makeAttempt({
+      attempt_id: 'prior',
+      status: 'paused',
+      session_id: 'same',
+      finished_at: 3000,
+      usage_legs: [
+        {
+          provider: 'claude',
+          role: 'implementation',
+          model: 'claude-sonnet-5',
+          effort: 'medium'
+        }
+      ]
+    });
+    const last = makeAttempt({
+      session_id: 'same',
+      started_at: 4000,
+      resumed_from: 'prior',
+      model_observations: [
+        {
+          provider: 'claude',
+          turn_id: 't',
+          model: 'claude-opus-5',
+          source: 'response'
+        }
+      ]
+    });
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [prior, last] })]
+    });
+
+    expect(model.tasks[0]).toMatchObject({
+      session_count: 1,
+      duration_ms: 57000,
+      impl_model: 'sonnet',
+      attribution: { scope: 'task' },
+      sessions: [{ executed: { implementation_status: 'unconfirmed' } }]
+    });
+  });
+
+  test('separates direct and delegated work from single-model pairs', () => {
+    const attempt = makeAttempt({
+      implementation: {
+        executors: [
+          {
+            model: 'claude-opus-5',
+            effort: 'high',
+            delegated: false,
+            proof: 'edit'
+          }
+        ]
+      },
+      usage_legs: [
+        { provider: 'claude', role: 'implementation', model: 'claude-sonnet-5' }
+      ]
+    });
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [attempt] })]
+    });
+
+    expect(model).toMatchObject({
+      pairs: [],
+      summary: { n: 1 },
+      tasks: [{ attribution: { status: 'mixed' } }]
+    });
+  });
+
+  test('filters observed versions before aggregating effort pairs', () => {
+    const attempts = ['claude-sonnet-5', 'claude-sonnet-6'].map(
+      (model, index) =>
+        makeAttempt({
+          attempt_id: String(index),
+          bead_id: 'UI-' + index,
+          model_observations: [
+            {
+              provider: 'claude',
+              turn_id: 't',
+              model: 'claude-opus-5',
+              source: 'response'
+            }
+          ],
+          usage_legs: [
+            {
+              provider: 'claude',
+              role: 'implementation',
+              model,
+              effort: 'medium'
+            }
+          ]
+        })
+    );
+
+    const model = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts })],
+      filters: { implementation_versions: ['claude-sonnet-6'] }
+    });
+
+    expect(model).toMatchObject({
+      pairs: [
+        {
+          orchestrator: 'opus',
+          implementation: 'sonnet',
+          n: 1,
+          effort_groups: [{ n: 1 }]
+        }
+      ],
+      tasks: [{ bead_id: 'UI-1' }]
+    });
+  });
+});
 const VERIFIED_MAIN = {
   ok: true,
   checks: { exec_receipt: `main:bead@${SHA}` }

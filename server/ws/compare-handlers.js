@@ -69,6 +69,8 @@ export async function handleGetCompare(ws, req, seams = {}) {
       normalized.root_dirs.length === 0 &&
       normalized.reviewers.length === 0 &&
       normalized.orchestrators.length === 0 &&
+      !normalized.orchestrator_versions.length &&
+      !normalized.implementation_versions.length &&
       normalized.group_by === 'impl_model' &&
       isDefaultProblemCriteria(normalized.problem_criteria);
     const filters = {
@@ -76,6 +78,12 @@ export async function handleGetCompare(ws, req, seams = {}) {
       group_by: normalized.group_by,
       orchestrators: normalized.orchestrators,
       reviewers: normalized.reviewers,
+      ...(normalized.orchestrator_versions.length
+        ? { orchestrator_versions: normalized.orchestrator_versions }
+        : {}),
+      ...(normalized.implementation_versions.length
+        ? { implementation_versions: normalized.implementation_versions }
+        : {}),
       routes: payload.routes,
       problem_criteria: payload.problem_criteria,
       since: bounds.since,

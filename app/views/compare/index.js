@@ -41,6 +41,7 @@ import {
   outcomeDotKind,
   sampleNote
 } from './format.js';
+import { createMatrix, evidenceText } from './matrix.js';
 
 /**
  * 기본 기간. `CLOSED_RANGE_OPTIONS`의 기본값 `today`는 비교 표본이 거의 없어
@@ -293,24 +294,32 @@ export function createCompareView(root, options = {}) {
   const transport = options.transport;
   const gotoIssue = options.gotoIssue;
 
-  /** @type {{ range: string, start_date: string, end_date: string, root_dir: string, route: string, orchestrators: string[], reviewers: string[] }} */
+  /** @type {{ range: string, start_date: string, end_date: string, root_dir: string, route: string, orchestrators: string[], reviewers: string[], orchestrator_versions:string[], implementation_versions:string[] }} */
   const filters = {
     range: loadCompareRange(),
     start_date: '',
     end_date: '',
     root_dir: '',
     route: '',
+    orchestrator_versions: [],
+    implementation_versions: [],
     orchestrators: [],
     reviewers: []
   };
-  /** @type {{ tasks: any[], groups: any[], summary: any, warnings: string[], workspaces: Array<{ root_dir: string, name: string }>, filter_options: { orchestrators: Array<{ name: string, count: number }>, reviewers: Array<{ name: string, count: number }> }, criteria: any }} */
+  /** @type {{ tasks: any[], groups: any[], pairs:any[]|null, summary: any, warnings: string[], workspaces: Array<{ root_dir: string, name: string }>, filter_options: Record<string,Array<{ name: string, count: number }>>, criteria: any }} */
   const empty_model = {
+    pairs: null,
     tasks: [],
     groups: [],
     summary: null,
     warnings: [],
     workspaces: [],
-    filter_options: { orchestrators: [], reviewers: [] },
+    filter_options: {
+      orchestrators: [],
+      reviewers: [],
+      orchestrator_versions: [],
+      implementation_versions: []
+    },
     criteria: {
       effective: DEFAULT_PROBLEM_CRITERIA,
       is_default: true,
@@ -340,6 +349,11 @@ export function createCompareView(root, options = {}) {
   let criteria_touched = false;
   let criteria_open = false;
   let group_by = 'impl_model';
+  const matrix = createMatrix(doRender, metricValue, taskRowTemplate);
+  /** @type {{tasks:any[],loading:boolean,failed:boolean}|null} */
+  let combined = null;
+  /** @type {Record<string,any>} */
+  let main_request = {};
   let work_type = loadWorkType();
   let sort = 'tasks';
   let descending = true;
@@ -472,6 +486,7 @@ export function createCompareView(root, options = {}) {
       return;
     }
     const seq = (request_seq += 1);
+    combined = null;
     const request = {
       range: filters.range,
       root_dirs: filters.root_dir ? [filters.root_dir] : [],
@@ -480,6 +495,12 @@ export function createCompareView(root, options = {}) {
           ? ['quick_fix']
           : ['spec_backed', 'full_plan'],
       group_by,
+      ...(filters.orchestrator_versions.length
+        ? { orchestrator_versions: [...filters.orchestrator_versions] }
+        : {}),
+      ...(filters.implementation_versions.length
+        ? { implementation_versions: [...filters.implementation_versions] }
+        : {}),
       ...(filters.orchestrators.length > 0
         ? { orchestrators: [...filters.orchestrators] }
         : {}),
@@ -490,6 +511,7 @@ export function createCompareView(root, options = {}) {
       ...(filters.range === 'custom' ? customRangeBounds() : {})
     };
     const key = conditionKey(request);
+    main_request = request;
     const keep_table = key === displayed_key && success_at !== null;
     restoreSnapshot(key);
     loading = true;
@@ -529,11 +551,16 @@ export function createCompareView(root, options = {}) {
       }
       known_workspaces = workspaces;
       model = {
+        pairs: Array.isArray(payload.pairs) ? payload.pairs : null,
         summary: payload?.summary ?? null,
         warnings: Array.isArray(payload?.warnings) ? payload.warnings : [],
         tasks: Array.isArray(payload?.tasks) ? payload.tasks : [],
         groups: Array.isArray(payload?.groups) ? payload.groups : [],
         filter_options: {
+          orchestrator_versions:
+            payload.filter_options?.orchestrator_versions ?? [],
+          implementation_versions:
+            payload.filter_options?.implementation_versions ?? [],
           orchestrators: Array.isArray(payload?.filter_options?.orchestrators)
             ? payload.filter_options.orchestrators
             : [],
@@ -657,7 +684,7 @@ export function createCompareView(root, options = {}) {
    * Toggle one name of a multi-select filter and re-read; an empty list means
    * every name (§3.3).
    *
-   * @param {'orchestrators'|'reviewers'} key
+   * @param {'orchestrators'|'reviewers'|'orchestrator_versions'|'implementation_versions'} key
    * @param {string} name
    * @param {boolean} checked
    */
@@ -672,7 +699,7 @@ export function createCompareView(root, options = {}) {
    * supplies the names and counts; a picked name that left the options stays
    * listed (count 0) so it can still be cleared.
    *
-   * @param {'orchestrators'|'reviewers'} key
+   * @param {'orchestrators'|'reviewers'|'orchestrator_versions'|'implementation_versions'} key
    * @param {string} label
    */
   function pickTemplate(key, label) {
@@ -932,6 +959,41 @@ export function createCompareView(root, options = {}) {
   }
 
   function groupByTemplate() {
+    if (model.pairs) {
+      const current = group_by === 'preset' ? 'preset' : matrix.view();
+      return html`<div
+        class="cmp-group-by cmp-views"
+        role="group"
+        aria-label="비교 보기"
+      >
+        ${[
+          ['matrix', '조합 분석'],
+          ['ranking', '전체 순위'],
+          ['preset', '프리셋']
+        ].map(
+          ([view, label]) =>
+            html`<button
+              class="op-btn"
+              data-view=${view}
+              aria-pressed=${current === view}
+              @click=${() => {
+                const next = view === 'preset' ? 'preset' : 'impl_model';
+                const changed = group_by !== next;
+                group_by = next;
+                if (next === 'impl_model') {
+                  matrix.switchView(view);
+                }
+                if (changed) {
+                  combined = null;
+                  void fetchSnapshot();
+                }
+              }}
+            >
+              ${label}
+            </button>`
+        )}
+      </div>`;
+    }
     return html`
       <div class="cmp-group-by" role="group" aria-label="묶기 축">
         ${[
@@ -1015,21 +1077,29 @@ export function createCompareView(root, options = {}) {
           )}
           ${pickTemplate('orchestrators', '오케스트레이터')}
           ${pickTemplate('reviewers', '리뷰어')}
-          ${selectTemplate(
-            '정렬',
-            sort,
-            sortColumns()
-              .filter((column) => column.key !== 'name')
-              .map((column) => ({
-                value: column.key,
-                label: column.sort_label
-              })),
-            (next) => {
-              sort = next;
-              descending = DESCENDING_FIRST.includes(next);
-              doRender();
-            }
-          )}
+          ${model.pairs
+            ? html`${pickTemplate(
+                'orchestrator_versions',
+                '조율 버전'
+              )}${pickTemplate('implementation_versions', '구현 버전')}`
+            : nothing}
+          ${model.pairs && group_by === 'impl_model'
+            ? nothing
+            : selectTemplate(
+                '정렬',
+                sort,
+                sortColumns()
+                  .filter((column) => column.key !== 'name')
+                  .map((column) => ({
+                    value: column.key,
+                    label: column.sort_label
+                  })),
+                (next) => {
+                  sort = next;
+                  descending = DESCENDING_FIRST.includes(next);
+                  doRender();
+                }
+              )}
         </div>
         ${criteriaTemplate()}
         <button
@@ -1303,7 +1373,11 @@ export function createCompareView(root, options = {}) {
         ''}</span
       >
       ${compositionLineTemplate(row)}
-      <span class="cmp-session__outcome">${formatOutcomeText(row)}</span>
+      <span class="cmp-session__outcome"
+        >${formatOutcomeText(row)}${row.attribution
+          ? html` · ${row.status} · ${evidenceText(row.attribution)}`
+          : nothing}</span
+      >
       ${chips.length > 0
         ? html`<span class="cmp-session__chips"
             >${chips.map(
@@ -1597,11 +1671,59 @@ export function createCompareView(root, options = {}) {
     });
   }
 
+  async function toggleUnconfirmedScope() {
+    if (combined && !combined.failed) {
+      combined = null;
+      doRender();
+      return;
+    }
+    if (!transport || loading || !active || !connection_known) {
+      return;
+    }
+    const seq = request_seq;
+    const pending = {
+      tasks: /** @type {any[]} */ ([]),
+      loading: true,
+      failed: false
+    };
+    combined = pending;
+    doRender();
+    try {
+      const reply = await transport('get-compare', {
+        ...main_request,
+        routes: ['quick_fix', 'spec_backed', 'full_plan']
+      });
+      if (seq !== request_seq || pending !== combined) {
+        return;
+      }
+      const payload = reply?.payload ?? reply;
+      if (reply?.ok === false || !Array.isArray(payload?.tasks)) {
+        throw new Error('invalid_response');
+      }
+      pending.tasks = payload.tasks;
+    } catch {
+      pending.failed = true;
+    } finally {
+      if (seq === request_seq && pending === combined) {
+        pending.loading = false;
+        doRender();
+      }
+    }
+  }
+
   function bodyTemplate() {
     if (success_at === null) {
       return loading
         ? html`<div class="cmp-empty" role="status">읽는 중…</div>`
         : nothing;
+    }
+    if (group_by === 'impl_model' && model.pairs && model.tasks.length) {
+      return matrix.template(
+        model.pairs,
+        model.tasks,
+        combined,
+        toggleUnconfirmedScope
+      );
     }
     if (model.groups.length === 0) {
       return html`<div class="cmp-empty">
@@ -1695,6 +1817,7 @@ export function createCompareView(root, options = {}) {
                 class=${`op-btn${work_type === choice.key ? ' is-active' : ''}`}
                 aria-pressed=${work_type === choice.key}
                 @click=${() => {
+                  combined = null;
                   work_type = choice.key;
                   try {
                     localStorage.setItem(WORK_TYPE_STORAGE_KEY, work_type);
@@ -1722,19 +1845,25 @@ export function createCompareView(root, options = {}) {
               ${formatDuration(summary.duration_ms?.mean)}(중앙값
               ${formatDuration(summary.duration_ms?.median)}), 평균 비용
               ${formatCostMedian(summary.cost_usd?.mean)}(중앙값
-              ${formatCostMedian(summary.cost_usd?.median)}). 막대의 세로 눈금은
-              이 평균입니다.
+              ${formatCostMedian(summary.cost_usd?.median)}).
+              ${model.pairs && group_by === 'impl_model'
+                ? nothing
+                : '막대의 세로 눈금은 이 평균입니다.'}
             </p>`
           : null}
         ${groupByTemplate()}
-        <p class="cmp-view-description">
-          ${group_by === 'preset'
-            ? '작업에 기록된 프리셋으로 묶고, 구현 모델이 둘 이상이면 펼쳐서 모델별로 봅니다.'
-            : model.groups.some((group) => Array.isArray(group.version_groups))
-              ? '오케스트레이터와 구현 모델 계열로 작업을 묶습니다. 그룹을 펼치면 버전 조합별 결과를, 조합을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'
-              : '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'}
-        </p>
-        ${summary
+        ${model.pairs && group_by === 'impl_model'
+          ? nothing
+          : html`<p class="cmp-view-description">
+              ${group_by === 'preset'
+                ? '작업에 기록된 프리셋으로 묶고, 구현 모델이 둘 이상이면 펼쳐서 모델별로 봅니다.'
+                : model.groups.some((group) =>
+                      Array.isArray(group.version_groups)
+                    )
+                  ? '오케스트레이터와 구현 모델 계열로 작업을 묶습니다. 그룹을 펼치면 버전 조합별 결과를, 조합을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'
+                  : '오케스트레이터와 구현 모델로 작업을 묶습니다. 그룹을 펼치면 오케스트레이터 강도별 결과를 볼 수 있습니다.'}
+            </p>`}
+        ${summary && (!model.pairs || group_by === 'preset')
           ? html`<section class="cmp-findings" aria-label="눈여겨볼 차이">
               <h3>눈여겨볼 차이</h3>
               <ul>
@@ -1755,6 +1884,16 @@ export function createCompareView(root, options = {}) {
               일부 저장소의 최신 작업을 읽지 못해 비교 집계가 불완전합니다.
             </div>`
           : null}
+        ${model.warnings.includes('role_recording_failed')
+          ? html`<div class="cmp-warning">
+              일부 실행 근거를 저장하지 못했습니다.
+            </div>`
+          : nothing}
+        ${model.warnings.some((warning) => warning.startsWith('direct_'))
+          ? html`<div class="cmp-warning">
+              직접 세션의 일부 기록을 보존하거나 읽지 못했습니다.
+            </div>`
+          : nothing}
         ${success_at !== null
           ? html`<p class="cmp-baseline" role="status">
               마지막 성공

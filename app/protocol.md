@@ -2221,9 +2221,27 @@ Spec:
 
 - `get-compare` → `compare-snapshot` is a request/response pair, with no push.
   Payload:
-  `{ range?, since?, until?, root_dirs?, routes?, group_by?, orchestrators?, reviewers?, problem_criteria? }`.
+  `{ range?, since?, until?, root_dirs?, routes?, group_by?, orchestrators?, reviewers?, orchestrator_versions?, implementation_versions?, problem_criteria? }`.
   Response:
-  `{ summary, groups, tasks, filter_options, workspaces, warnings, criteria }`.
+  `{ summary, groups, pairs, tasks, filter_options, workspaces, warnings, criteria }`.
+- Both matrix and ranking use the same `impl_model` response. `pairs[]` only
+  contains confirmed single pairs. Each carries `orchestrator`,
+  `implementation`, `direct`, `effort_groups`, `version_groups` and the same
+  task aggregates and keys as a group. Preset responses have an empty `pairs`
+  list. Clients fall back to the group view when this field is absent. Partial
+  or missing costs do not win.
+- The optional version lists use full observed IDs from the matching
+  `filter_options` lists, with the same semantics as reviewer picks. Each task
+  and session has an `attribution` object with `status` (`confirmed`, `mixed`,
+  `unconfirmed`, `no_execution`, `before_implementation` or
+  `verification_only`), `reason`, `sources`, `scope` (`session` or `task`),
+  `direct`, `comparable`, `orchestrator`, `implementation`, `implementers`,
+  `orchestrator_versions`, `implementation_versions`, `reviewers`, `roles` and
+  `effort_pair`. Role details give observed `model`, `versions`, `effort` and
+  `source` when available. Task-only evidence does not add sessions or change
+  accounting. Missing roles can report `source_missing`, `read_failure`,
+  `link_missing`, `insufficient_change` or `conflict`. Optional direct history
+  failures appear as warnings prefixed with `direct_`.
 - The deploy check may request `historical_review_audit: true` with the fixed
   range and routes from the historical review evidence spec, all workspaces,
   default grouping and criteria, and no reviewer or orchestrator picks.
