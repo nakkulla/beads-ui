@@ -22,9 +22,7 @@ function layout() {
 }
 
 function view() {
-  return location.hash && parseView(location.hash) === 'worker'
-    ? 'worker'
-    : 'monitor';
+  return location.hash ? parseView(location.hash) : 'monitor';
 }
 
 /** Keep only issue links that the existing router can represent. */
@@ -61,6 +59,9 @@ function start() {
   let getState;
   /** @type {((id: string) => void)|undefined} */
   let selectIssue;
+  /** @type {((root: string) => Promise<boolean>)|undefined} */
+  let changeWorkspace;
+  let navigation = 0;
   /** @type {string|null} */
   let unconfirmed = null;
 
@@ -84,8 +85,12 @@ function start() {
       return;
     }
     const hash = issueHashFor(view(), id);
-    if (location.hash !== hash) {
-      history.pushState({ workspace: owner, issue: id }, '', hash);
+    if (location.hash !== hash || history.state?.workspace !== owner) {
+      history.pushState(
+        { workspace: owner, issue: id, fromPreview: true },
+        '',
+        hash
+      );
     }
     sync();
     selectIssue(id);
@@ -128,9 +133,15 @@ function start() {
       id = null;
     }
     const hash = id ? issueHashFor(current, id) : '#/' + current;
-    if (location.hash !== hash || (id && owner)) {
+    if (location.hash !== hash || owner) {
       history.replaceState(
-        id && owner ? { workspace: owner, issue: id } : null,
+        owner
+          ? {
+              workspace: owner,
+              issue: id,
+              fromPreview: !!id && target?.fromPreview === true
+            }
+          : null,
         '',
         hash
       );
@@ -157,7 +168,11 @@ function start() {
         link.removeAttribute('aria-current');
       }
     }
-    more.hidden = layout() === 'detail';
+    const board = current === 'monitor' || current === 'worker';
+    more.hidden = !board || layout() === 'detail';
+    element('#preview-lanes').hidden = !board;
+    element('#preview-filters').hidden = !board;
+    element('.preview-layout').hidden = !board;
     // A different document may have a different saved workspace.
     const unique =
       owner &&
@@ -167,7 +182,69 @@ function start() {
   }
   sync();
   window.addEventListener('hashchange', sync);
-  window.addEventListener('popstate', sync);
+  window.addEventListener('popstate', () => {
+    const token = ++navigation;
+    const state = history.state;
+    const workspace = getState?.().workspace;
+    const id = issue();
+    const owner = state?.workspace;
+    if (
+      !changeWorkspace ||
+      !owner ||
+      state.issue !== id ||
+      workspace?.current?.path === owner ||
+      !workspace?.available.some((item) => item.path === owner) ||
+      workspace.hidden.includes(owner)
+    ) {
+      sync();
+      return;
+    }
+    // The shared hash router runs synchronously. Hide the issue until this
+    // history entry's workspace is confirmed, including identical issue IDs.
+    const destination = location.href;
+    history.replaceState(null, '', '#/' + view());
+    const waiting = location.href;
+    sync();
+    void changeWorkspace(owner)
+      .catch(() => false)
+      .then((ok) => {
+        if (navigation !== token || location.href !== waiting) {
+          return;
+        }
+        if (!ok || getState?.().workspace.current?.path !== owner) {
+          if (id) {
+            requestWorkspace(id);
+          }
+          return;
+        }
+        history.replaceState(state, '', destination);
+        sync();
+        if (id) {
+          selectIssue?.(id);
+        }
+      });
+  });
+  const menus = document.querySelectorAll('details.preview-menu');
+  document.addEventListener('click', (event) => {
+    for (const menu of Array.from(menus)) {
+      if (
+        event.target instanceof Element &&
+        (!menu.contains(event.target) || event.target.closest('a,button'))
+      ) {
+        menu.removeAttribute('open');
+      }
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      for (const menu of Array.from(menus)) {
+        if (menu.hasAttribute('open')) {
+          menu.removeAttribute('open');
+          menu.querySelector('summary')?.focus();
+        }
+      }
+    }
+  });
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) {
       location.reload();
@@ -206,9 +283,19 @@ function start() {
   bootstrap(root, {
     client,
     gotoIssue,
-    ready(readState, select) {
+    requestWorkspace,
+    closeIssue() {
+      if (history.state?.fromPreview) {
+        history.back();
+        return true;
+      }
+      return false;
+    },
+    ready(readState, select, change) {
       getState = readState;
       selectIssue = select;
+      changeWorkspace = change;
+      sync();
       if (!requested || unconfirmed || view() !== requested_view || issue()) {
         return;
       }

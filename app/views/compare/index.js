@@ -283,6 +283,7 @@ function compositionLineTemplate(row) {
  * @typedef {Object} CompareViewOptions
  * @property {(type: string, payload?: unknown) => Promise<any>} [transport]
  * @property {(id: string) => void} [gotoIssue]
+ * @property {(id: string, owner?: string) => void} [openSession]
  */
 
 /**
@@ -1269,15 +1270,18 @@ export function createCompareView(root, options = {}) {
       ${open
         ? html`<div class="cmp-sessions">
             ${(task.sessions || []).map((/** @type {any} */ row) =>
-              attemptRowTemplate(row)
+              attemptRowTemplate(row, task.root_dir)
             )}
           </div>`
         : null}
     </div>`;
   }
 
-  /** @param {any} row */
-  function attemptRowTemplate(row) {
+  /**
+   * @param {any} row
+   * @param {string} owner
+   */
+  function attemptRowTemplate(row, owner) {
     const problems = row.problems;
     const evidence = problems?.evidence;
     const review = evidence?.review;
@@ -1361,7 +1365,11 @@ export function createCompareView(root, options = {}) {
           ev.button === 0
         ) {
           ev.preventDefault();
-          gotoIssue(row.bead_id);
+          if (options.openSession) {
+            options.openSession(row.bead_id, row.root_dir || owner);
+          } else {
+            gotoIssue(row.bead_id);
+          }
         }
       }}
     >

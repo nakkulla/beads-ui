@@ -9,6 +9,31 @@ const LOCAL = [
   '#preview-more',
   '#preview-confirm',
   '#preview-cancel',
+  '#preview-filters',
+  '#display-settings-btn',
+  '.mon2-deck__gear',
+  '.settings-dialog__close',
+  '.settings-dialog__tab',
+  '#settings-dialog [data-target-mode]',
+  '#settings-dialog [data-target-repo]',
+  '#settings-dialog [data-bulk-repo]',
+  '#settings-dialog [data-bulk-all]',
+  '#settings-dialog [data-execution-subtab]',
+  '#settings-dialog [data-open-active-account]',
+  '#settings-dialog [data-quick-detail]',
+  '#settings-dialog [data-seam="repo-ops-open"]',
+  '#settings-dialog [data-seam="system-prompt-toggle"]',
+  '#compare-root button',
+  '#compare-root input',
+  '#compare-root select',
+  '.adr-filter',
+  '.adr-search',
+  '.adr-sort',
+  '.adr-bead',
+  '.adr-doc--link',
+  '.maintenance-report__header button',
+  '.maintenance-report__status button',
+  '.maintenance-schedule__status + button',
   '#theme-switch',
   '#help-btn',
   '.workspace-picker__select',
@@ -48,6 +73,8 @@ const LOCAL = [
   '.detail-art__op',
   '.detail-dep__link',
   '.detail-report__head',
+  '.detail-timeline__more',
+  '.detail-history-read',
   '.detail-session',
   '.detail-session__leg',
   '.detail-session__usage-toggle',
@@ -121,6 +148,15 @@ export function bindControls(root, notice, strip) {
   }
   const saved = localStorage.getItem('lane');
   html.dataset.lane = saved && lanes.includes(saved) ? saved : 'running';
+  document.getElementById('preview-filters')?.addEventListener('click', () => {
+    select('candidate');
+    const first = pane('candidate')?.querySelector(
+      '.worker-filter input, .worker-filter__chip, .mon-filter__group'
+    );
+    if (first instanceof HTMLElement) {
+      first.focus();
+    }
+  });
   root.addEventListener('worker-card-reveal', (event) => {
     const target = event.target;
     const lane =
@@ -144,7 +180,9 @@ export function bindControls(root, notice, strip) {
       control instanceof HTMLInputElement ||
       control instanceof HTMLTextAreaElement
     ) {
-      control.disabled = true;
+      if (!control.disabled) {
+        control.disabled = true;
+      }
     }
     if (!control.title.startsWith(READ_ONLY)) {
       control.title = [READ_ONLY, control.title].filter(Boolean).join('\n');
@@ -195,7 +233,7 @@ export function bindControls(root, notice, strip) {
     childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['hidden', 'title', 'class']
+    attributeFilter: ['hidden', 'title', 'class', 'disabled']
   });
 
   /** @param {Event} event */
@@ -219,6 +257,7 @@ export function bindControls(root, notice, strip) {
   for (const type of [
     'click',
     'change',
+    'input',
     'beforeinput',
     'submit',
     'dragstart',

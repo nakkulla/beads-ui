@@ -27,7 +27,7 @@ import {
 } from '../../data/limit-policy-settings-store.js';
 import { accountDisplayName } from '../../utils/account-display-name.js';
 import { activeLoginReturnStatus } from '../../utils/active-login-return.js';
-import { loadAccountCatalog } from './account-catalog.js';
+import { accountRowLabel, loadAccountCatalog } from './account-catalog.js';
 
 /** @type {ReadonlyArray<[LoginRunner, string]>} */
 export const LOGIN_RUNNERS = [
@@ -174,6 +174,7 @@ export function departureSignature(state) {
  * @param {HTMLElement} host
  * @param {{
  *   limitPolicySettingsStore?: { get: () => LimitPolicySettingsState|null, subscribe?: (fn: () => void) => () => void },
+ *   credits?: (rows: any[]) => TemplateResult|string,
  *   loadCatalog?: () => Promise<LoginCatalog>
  * }} options
  * @returns {{ render: () => void, destroy: () => void }}
@@ -254,6 +255,27 @@ export function createActiveLoginStatus(host, options) {
         <p class="settings-dialog__hint-block" data-active-login-note>
           ${WORKER_LOGIN_NOTE}
         </p>
+        ${options.credits
+          ? html` <section class="settings-dialog__group">
+              <div class="settings-dialog__group-title">
+                기기 계정 · 사용량과 비용
+              </div>
+              ${[
+                ...LOGIN_RUNNERS,
+                /** @type {const} */ (['agy', AGY_LABEL])
+              ].map(([runner, label]) =>
+                catalog[runner]?.accounts.map(
+                  (row) =>
+                    html`<p>${label} · ${accountRowLabel(runner, row)}</p>`
+                )
+              )}
+              <p>
+                크레딧 사용을 허용하면 모든 저장소의 실행에 추가 비용이 발생할
+                수 있습니다.
+              </p>
+              ${options.credits(catalog.codex?.accounts || [])}
+            </section>`
+          : ''}
       </div>`,
       host
     );
