@@ -55,6 +55,11 @@ import {
   workerResolveOpeningHandler
 } from './routes/worker-queue.js';
 import { workerIncidentsHandler } from './worker/incidents.js';
+import {
+  receivedAt,
+  submitResponse,
+  traceRequest
+} from './ws/request-timing.js';
 
 /**
  * Bootstrap config handed to the client in the served HTML. Label visibility is
@@ -158,17 +163,21 @@ export function createApp(config) {
    * @param {Request} _req
    * @param {Response} res
    */
-  app.get('/healthz', async (_req, res) => {
-    const result = await checkHealth({
-      root_dir: config.root_dir,
-      bd_probe: config.health_probes?.bd_probe,
-      db_probe: config.health_probes?.db_probe,
-      bd_capability_probe: config.health_probes?.bd_capability_probe,
-      runtime_identity: config.runtime_identity
-    });
-    res.type('application/json');
-    res.status(result.ok ? 200 : 503).send(result);
-  });
+  app.get('/healthz', (_req, res) =>
+    traceRequest('healthz', receivedAt(), async () => {
+      const result = await checkHealth({
+        root_dir: config.root_dir,
+        bd_probe: config.health_probes?.bd_probe,
+        db_probe: config.health_probes?.db_probe,
+        bd_capability_probe: config.health_probes?.bd_capability_probe,
+        runtime_identity: config.runtime_identity
+      });
+      submitResponse(result.ok, () => {
+        res.type('application/json');
+        res.status(result.ok ? 200 : 503).send(result);
+      });
+    })
+  );
 
   app.post(
     '/api/worker/queue/recommend',

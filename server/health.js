@@ -7,6 +7,7 @@ import { resolveWorkspaceDatabase } from './db.js';
 import { MANUAL_MERGE_CONTINUATION } from './worker/queue-store.js';
 import { recordMigrationPending } from './worker/record-retention.js';
 import { getWorkerRuntime } from './worker/runtime.js';
+import { startPhase } from './ws/request-timing.js';
 
 /**
  * @typedef {() => boolean | Promise<boolean>} HealthProbe
@@ -172,9 +173,11 @@ export async function checkHealth(options = {}) {
     runProbe(records_probe)
   ]);
 
+  const finishWorker = startPhase('worker');
   const worker = options.worker_status
     ? options.worker_status()
     : defaultWorkerStatus(root_dir);
+  finishWorker();
   const bd = bd_alive && capability.ok;
   const checks = { bd, db, records, worker };
   let runtime = null;
