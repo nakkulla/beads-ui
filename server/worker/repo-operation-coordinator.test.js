@@ -8550,6 +8550,105 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(harness.start).toHaveBeenCalledTimes(1);
   });
 
+  test('starts the pinned queued deploy before the next reconcile', async () => {
+    const { coordinator, start } = retryHarness();
+    const run = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      target_sha: ADVANCED_HEAD,
+      enqueue_only: true
+    });
+    expect(start).not.toHaveBeenCalled();
+
+    await coordinator.wakeDeploy(String(run.operation_id));
+
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation_id: run.operation_id,
+        target_sha: ADVANCED_HEAD
+      })
+    );
+  });
+
+  test('leaves a woken deploy queued behind an active verification', async () => {
+    const { coordinator, store, start } = retryHarness();
+    await coordinator.ensureVerify(verifyCandidate());
+    const run = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      enqueue_only: true
+    });
+
+    await coordinator.wakeDeploy(String(run.operation_id));
+
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: 'verify' })
+    );
+    expect(
+      store.snapshot(root).repo_operations[String(run.operation_id)].state
+    ).toBe('queued');
+  });
+
+  test('serializes a deploy wake with a concurrent periodic pass', async () => {
+    const lockBusy = vi.fn(() => false);
+    const { coordinator, start } = retryHarness({ lockBusy });
+    const run = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      enqueue_only: true
+    });
+
+    await Promise.all([
+      coordinator.reconcile(root),
+      coordinator.wakeDeploy(String(run.operation_id))
+    ]);
+
+    expect(lockBusy).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  test('recovers a failed deploy wake on the next periodic pass', async () => {
+    const lockBusy = vi
+      .fn(() => false)
+      .mockImplementationOnce(() => {
+        throw new Error('lock unavailable');
+      });
+    const { coordinator, start, store } = retryHarness({ lockBusy });
+    const run = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      enqueue_only: true
+    });
+    const id = String(run.operation_id);
+
+    await expect(coordinator.wakeDeploy(id)).rejects.toThrow(
+      'lock unavailable'
+    );
+    expect(store.snapshot(root).repo_operations[id].state).toBe('queued');
+    await coordinator.reconcile(root);
+
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operation_id: id })
+    );
+  });
+
+  test('keeps a deploy wake behind an earlier queued deploy', async () => {
+    const { coordinator, start } = retryHarness();
+    const first = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      enqueue_only: true
+    });
+    const next = await coordinator.ensureDeploy({
+      ...DEPLOY_SUBJECT,
+      target_sha: ADVANCED_HEAD,
+      enqueue_only: true
+    });
+
+    await coordinator.wakeDeploy(String(next.operation_id));
+    expect(start).not.toHaveBeenCalled();
+    await coordinator.reconcile(root);
+
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operation_id: first.operation_id })
+    );
+  });
+
   test('keeps lock contention queued and observes a long deploy after restart', async () => {
     const first = retryHarness({ progress: true, lockBusy: () => true });
     const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);

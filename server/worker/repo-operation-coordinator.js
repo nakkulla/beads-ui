@@ -4082,6 +4082,46 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Only the saved quick_fix admission may run early. Leave retries and
+   * recovery of partial launches to the periodic pass.
+   *
+   * @param {string} operation_id
+   */
+  async function wakeDeploy(operation_id) {
+    const { workspace } = deps;
+    const release = await deps.locks.repoOperationLock(deps.repo);
+    try {
+      const queue = deps.store.snapshot(workspace);
+      // Preserve the traversal order of reconcileLocked without advancing
+      // any other deployment on behalf of this landing.
+      const first = Object.entries(queue.repo_operations).find(
+        ([, row]) =>
+          row.repo_id === deps.repo &&
+          row.kind === 'deploy' &&
+          row.state === 'queued'
+      );
+      if (!first || first[0] !== operation_id) {
+        return;
+      }
+      const operation = first[1];
+      if (
+        operation.source === 'manual' ||
+        !operation.target_sha ||
+        operation.execution_hold ||
+        operation.retry?.consumed_key ||
+        operation.deploy_launch_requested_at !== undefined ||
+        operationBlocked(queue, operation_id) ||
+        runner.readLaunchMarker(workspace, operation_id, operation.attempt_id)
+      ) {
+        return;
+      }
+      await launchQueued(workspace, operation_id, operation);
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * Relaunch one queued record from its own pinned identity (restart path).
    * Caller holds the repo-operation lock.
    *
@@ -5552,6 +5592,7 @@ export function createRepoOperationCoordinator(deps) {
 
   return {
     ensureDeploy,
+    wakeDeploy,
     runManualDeploy,
     ensureVerify,
     canCancel,

@@ -272,6 +272,7 @@ function cleanupBackupReceipt(value) {
  *     pathFor: (repo: string, bead_id: string) => string,
  *     withTopologyLock: <T>(repo: string, fn: () => Promise<T>) => Promise<T>
  *   },
+ *   wakeDeploy?: (operation_id: string) => Promise<void>,
  *   repoOperations: {
  *     hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>,
  *     ensureDeploy: (subject: any) => Promise<any>,
@@ -604,6 +605,16 @@ export function createQuickfixLanding(deps) {
     }
     recordLandingStep(attempt_id, cursor, null);
     notifyChanged(workspace);
+  }
+
+  /** @param {string} operation_id */
+  async function wakeDeploy(operation_id) {
+    try {
+      await deps.wakeDeploy?.(operation_id);
+    } catch (err) {
+      // The periodic pass still owns recovery of the saved operation.
+      log('quick_fix deploy wake failed for %s: %o', operation_id, err);
+    }
   }
 
   /** @param {unknown} result */
@@ -2054,6 +2065,9 @@ export function createQuickfixLanding(deps) {
             );
           }
           saveDeployWait(input, observed.wait, landing_extra, attempt);
+          if (observed.wait.state === 'queued') {
+            void wakeDeploy(observed.wait.operation_id);
+          }
           if (observed.wait.state !== 'succeeded') {
             return { ok: true, pending: true };
           }

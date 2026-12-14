@@ -55,6 +55,7 @@ afterEach(() => {
  *   containmentCode?: number,
  *   config?: any,
  *   deploy?: any,
+ *   wakeDeploy?: (operation_id: string) => Promise<void>,
  *   evidence?: any,
  *   lookupDeploy?: string,
  *   attemptStatus?: string,
@@ -385,6 +386,7 @@ function makeLanding(options = {}) {
     gitRun,
     worktree,
     repoOperations: options.repoOperations === false ? null : repoOperations,
+    wakeDeploy: options.wakeDeploy,
     readPushLog,
     checkProtectedPaths: options.checkProtectedPaths,
     timeline: options.timeline,
@@ -1422,8 +1424,12 @@ test('skips deployment when repository config is absent', async () => {
   expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
 });
 
-test('persists a queued deploy as a nonfailure and returns without polling', async () => {
+test('wakes the queued deploy after saving the wait and returns without polling', async () => {
+  const wakeDeploy = vi.fn(async (/** @type {string} */ operation_id) => {
+    calls.push(`wake:${operation_id}`);
+  });
   const { landing, store, calls, repoOperations } = makeLanding({
+    wakeDeploy,
     config: { ok: true, present: true },
     deploy: { ok: true, operation_id: 'deploy-1' },
     evidence: { state: 'queued', operation_id: 'deploy-1' }
@@ -1451,9 +1457,31 @@ test('persists a queued deploy as a nonfailure and returns without polling', asy
       })
     })
   });
+  expect(calls.indexOf('wake:deploy-1')).toBeGreaterThan(
+    calls.lastIndexOf('store:update:repo_operations:null')
+  );
   expect(repoOperations.waitForDeployTerminal).not.toHaveBeenCalled();
   expect(calls).not.toContain('worktree:removeCompleted');
   expect(calls).not.toContain('bd:setStatus:closed');
+});
+
+test('keeps the saved wait when waking the executor fails', async () => {
+  const { landing, store } = makeLanding({
+    config: { ok: true, present: true },
+    deploy: { ok: true, operation_id: 'deploy-1' },
+    evidence: { state: 'queued' },
+    wakeDeploy: () => {
+      throw new Error('executor unavailable');
+    }
+  });
+
+  const result = await settle(landing);
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(store.updateAttempt.mock.lastCall?.[1].patch).toMatchObject({
+    cause: 'landing_deploy_wait',
+    quickfix_landing: { deploy_wait: { operation_id: 'deploy-1' } }
+  });
 });
 
 const SAVED_DEPLOY = Object.freeze({

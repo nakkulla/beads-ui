@@ -1329,6 +1329,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         gitRun,
         worktree,
         repoOperations: repoOperationCoordinator,
+        wakeDeploy: repoOperationCoordinator.wakeDeploy,
         // Direct landing shares the scheduler and merge notifier instance.
         notifier: notify,
         // The same local base sync the PR cleanup runs after a merge.
