@@ -1883,6 +1883,15 @@ export function createBulkPane(host, options) {
   });
 
   return {
+    hasDraft: () =>
+      !!(
+        running ||
+        Object.values(preset_name_draft).some(Boolean) ||
+        (edited.size && !results.account) ||
+        (!results.worker && worker_form.hasDraft()) ||
+        (!results.quick_fix && quick_fix_form.hasDraft()) ||
+        (!results.session_review && session_review_form.hasDraft())
+      ),
     /**
      * Draw one tab. Switching to another tab stops a run in flight; called
      * with nothing it redraws the tab on screen.

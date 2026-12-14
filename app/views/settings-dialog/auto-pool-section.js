@@ -173,7 +173,7 @@ function unavailableTemplate(state) {
  *   modelVisibilityStore?: { get: () => any, subscribe?: (fn: () => void) => () => void },
  *   notify?: (message: string) => void
  * }} options
- * @returns {{ render: () => void, destroy: () => void }}
+ * @returns {{ render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createAutoPoolSection(host, options) {
   /** @type {AutoPoolDraft|null} */
@@ -564,6 +564,7 @@ export function createAutoPoolSection(host, options) {
 
   return {
     render: doRender,
+    hasDraft: () => draft !== null,
     destroy() {
       for (const unsubscribe of unsubscribers.splice(0)) {
         unsubscribe();

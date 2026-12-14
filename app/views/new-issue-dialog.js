@@ -6,7 +6,7 @@ import { priority_levels } from '../utils/priority.js';
  *
  * @param {HTMLElement} mount_element - Container to attach dialog (e.g., main#app)
  * @param {(type: import('../protocol.js').MessageType, payload?: unknown) => Promise<unknown>} sendFn - Transport function
- * @returns {{ open: () => void, close: () => void }}
+ * @returns {{ open: () => void, close: () => void, hasDraft: () => boolean }}
  */
 export function createNewIssueDialog(mount_element, sendFn) {
   const dialog = /** @type {HTMLDialogElement} */ (
@@ -245,6 +245,9 @@ export function createNewIssueDialog(mount_element, sendFn) {
   });
 
   return {
+    hasDraft: () =>
+      dialog.open &&
+      !!(input_title.value || input_description.value || input_labels.value),
     open() {
       form.reset();
       clearError();

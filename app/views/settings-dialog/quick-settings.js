@@ -14,10 +14,18 @@ const UNKNOWN = '미확인';
  *   accounts: Record<string, string>|null,
  *   catalog: import('./account-catalog.js').AccountCatalog,
  *   presets: any[]|undefined,
+ *   setAutomation?: (key:'auto_advance'|'auto_merge', on:boolean)=>void,
  *   open: (tab: string) => void
  * }} state
  */
-export function quickSettings({ queue, accounts, catalog, presets, open }) {
+export function quickSettings({
+  queue,
+  accounts,
+  catalog,
+  presets,
+  open,
+  setAutomation
+}) {
   /** @param {'general'|'quick_fix'} profile */
   function presetName(profile) {
     const record = queue?.[appliedPresetFieldFor(profile)];
@@ -50,6 +58,38 @@ export function quickSettings({ queue, accounts, catalog, presets, open }) {
     return typeof value === 'boolean' ? (value ? '켜짐' : '꺼짐') : UNKNOWN;
   }
   /**
+   * @param {'auto_advance'|'auto_merge'} key
+   * @param {string} label
+   * @param {string} place
+   */
+  function automation(key, label, place) {
+    const on = queue?.[key];
+    if (!setAutomation || typeof on !== 'boolean') {
+      return row(label, switchLabel(on), place);
+    }
+    const help =
+      key === 'auto_merge'
+        ? on
+          ? '끄면 머지 대기 항목을 비웁니다. 진행 중인 머지는 계속됩니다.'
+          : '켜면 조건을 충족한 PR을 계속 머지합니다.'
+        : '켜면 슬롯이 비는 대로 다음 작업을 시작합니다.';
+    return row(
+      label,
+      html`<span>${switchLabel(on)}</span>
+        <button
+          type="button"
+          class="op-btn"
+          data-quick-toggle=${key}
+          aria-label=${label}
+          aria-pressed=${String(on)}
+          @click=${() => setAutomation(key, !on)}
+        >
+          ${on ? '끄기' : '켜기'}
+        </button>`,
+      help
+    );
+  }
+  /**
    * @param {string} label
    * @param {unknown} value
    * @param {string} place
@@ -72,16 +112,8 @@ export function quickSettings({ queue, accounts, catalog, presets, open }) {
     </div>`;
   }
   return html`<div class="preview-quick">
-    ${row(
-      '자동 진행',
-      switchLabel(queue?.auto_advance),
-      'Worker 상단 · 자동화'
-    )}
-    ${row(
-      '자동 머지',
-      switchLabel(queue?.auto_merge),
-      'Worker 상단 · 자동 머지'
-    )}
+    ${automation('auto_advance', '자동 진행', 'Worker 상단 · 자동화')}
+    ${automation('auto_merge', '자동 머지', 'Worker 상단 · 자동 머지')}
     ${row(
       '실행 프리셋',
       html`<span>워커 · ${presetName('general')}</span> ${queue &&

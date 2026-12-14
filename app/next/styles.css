@@ -80,6 +80,16 @@ body {
   color: var(--layer-pin);
 }
 
+html[data-working] .preview-mode {
+  background: var(--accent-success);
+  color: var(--bg-app);
+}
+
+html:not([data-working]) #new-issue-btn,
+#usage-meter:empty {
+  display: none;
+}
+
 .preview-mode,
 #preview-app .worker-mini__badge {
   font-family: var(--font-sans);
@@ -410,9 +420,22 @@ html[data-layout='detail'] #preview-app .mon2-deck__chips {
     max-width: 100%;
   }
 
-  .preview-header .workspace-picker__manage,
-  .preview-header .workspace-picker__git-pull-button {
+  .preview-header .workspace-picker {
+    flex-wrap: wrap;
+  }
+
+  html:not([data-working]) .preview-header .workspace-picker__manage,
+  html:not([data-working]) .preview-header .workspace-picker__git-pull-button {
     display: none;
+  }
+
+  .preview-header .workspace-picker__manage-popover {
+    position: fixed;
+    inset: auto var(--sp-8) var(--sp-8);
+    max-height: 70dvh;
+    overflow-y: auto;
+    min-width: 0;
+    max-width: none;
   }
 
   .preview-layout {

@@ -1308,6 +1308,7 @@ export function createBulkWorkerForm({
     observe,
     observationOf,
     holdStateOf,
+    hasDraft: () => edited.size > 0 || cleared_speeds.size > 0,
 
     /**
      * How many of this profile's applied rows are still standing on a hold,

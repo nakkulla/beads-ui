@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Width-overflow probe against a running beads-ui server (UI-kqta §3.5).
- * Read-only: it loads each tab, measures, and closes — it never clicks.
+ * URL mode only reads. --isolated exercises both built entries offline.
  *
  * Usage:
  *   node scripts/ui-overflow-probe.mjs <url> [hash …]
@@ -195,10 +195,11 @@ async function probeOne(browser, url, hash, vp) {
 }
 
 async function main() {
+  const isolated = process.argv[2] === '--isolated';
   const args = parseProbeArgs(process.argv.slice(2));
-  if (!args) {
+  if (!args || (isolated && process.argv.length !== 3)) {
     process.stderr.write(
-      'usage: node scripts/ui-overflow-probe.mjs <url> [hash …]  (e.g. http://127.0.0.1:3917 "#/worker"; no hash = every tab)\n'
+      'usage: node scripts/ui-overflow-probe.mjs --isolated | <url> [hash …]\n'
     );
     return 2;
   }
@@ -225,6 +226,11 @@ async function main() {
   /** @type {Array<'pass'|'overflow'|'unavailable'>} */
   const outcomes = [];
   try {
+    if (isolated) {
+      const { probeSwitch } = await import('./lib/ui-switch-probe.mjs');
+      await probeSwitch(browser, measure);
+      return 0;
+    }
     for (const hash of args.hashes) {
       for (const vp of VIEWPORTS) {
         outcomes.push(await probeOne(browser, args.url, hash, vp));

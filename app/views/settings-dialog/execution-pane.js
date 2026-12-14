@@ -196,6 +196,7 @@ function isRecord(value) {
  * @property {() => void} [onOpenActiveAccount] - Switch the dialog to the
  * `활성 계정` tab; without it the status line has no link.
  * @property {(tab: string) => void} [openQuickDetail]
+ * @property {()=>boolean} [working]
  */
 
 /**
@@ -2551,6 +2552,35 @@ export function createExecutionPane(mount_element, binding) {
   }
 
   /**
+   * Use the same repository binding, revision and conflict budget as other
+   * queue settings. The two switches never imply each other or bulk mode.
+   *
+   * @param {'auto_advance'|'auto_merge'} key
+   * @param {boolean} on
+   */
+  async function setAutomation(key, on) {
+    if (!binding.working?.() || destroyed || queueOf()?.[key] !== !on) {
+      return;
+    }
+    try {
+      const result = await sendQueueCas(
+        key === 'auto_merge'
+          ? 'worker-merge-auto-toggle'
+          : 'worker-automation-toggle',
+        { on }
+      );
+      if (!destroyed && result?.applied !== true) {
+        notify('자동화 설정을 변경하지 못했습니다. 최신 상태를 확인하세요.');
+      }
+    } catch (err) {
+      if (!destroyed) {
+        notify(errorText(err));
+      }
+    }
+    doRender();
+  }
+
+  /**
    * @returns {TemplateResult}
    */
   function paneTemplate() {
@@ -2563,6 +2593,7 @@ export function createExecutionPane(mount_element, binding) {
             : null,
         catalog: account_catalog,
         presets: presetState()?.presets,
+        setAutomation: binding.working?.() ? setAutomation : undefined,
         open: binding.openQuickDetail
       });
     }
@@ -2594,6 +2625,12 @@ export function createExecutionPane(mount_element, binding) {
   }
 
   return {
+    hasDraft: () =>
+      Object.keys(buildSessionDefaultsPatch(session_baseline, session_draft))
+        .length > 0 ||
+      Object.keys(accountPatch()).length > 0 ||
+      Object.keys(worker_draft).length > 0 ||
+      Object.values(preset_name_draft).some(Boolean),
     /** Reset the per-open drafts and read the bound repo's kv layers. */
     load() {
       ++generation;

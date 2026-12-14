@@ -224,6 +224,7 @@ export function createCorrections({
   return {
     discard,
     section,
+    hasDraft: () => !!confirmation,
     get busy() {
       return busy;
     }

@@ -66,7 +66,7 @@ export function commonStateText(worker_url) {
  *   transport: (type: any, payload?: unknown) => Promise<any>,
  *   notify?: (message: string) => void
  * }} options
- * @returns {{ load: () => Promise<void>, render: () => void, destroy: () => void }}
+ * @returns {{ load: () => Promise<void>, render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createWorkerUrlSection(host, options) {
   const notify = options.notify || (() => {});
@@ -319,6 +319,7 @@ export function createWorkerUrlSection(host, options) {
   return {
     load,
     render: doRender,
+    hasDraft: () => draft.dirty,
     destroy() {
       destroyed = true;
       window.removeEventListener('focus', refresh);

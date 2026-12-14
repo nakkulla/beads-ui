@@ -214,6 +214,30 @@ test('refuses to start the session outside the isolated runner', () => {
   expect(result.output).not.toMatch(/SECRET_/);
 });
 
+test('links both change examples to a full checklist and a verified feature', () => {
+  const docs = path.join(import.meta.dirname, '../docs');
+  const guide = readFileSync(path.join(docs, 'design-system.md'), 'utf8');
+  const ledger = readFileSync(path.join(docs, 'ui-baseline.md'), 'utf8');
+
+  const examples = guide
+    .split('\n')
+    .filter((line) => /^\|\s*(CHIP|SETTING)\s*\|/.test(line))
+    .map((line) =>
+      line
+        .split('|')
+        .slice(1, -1)
+        .map((cell) => cell.trim())
+    );
+
+  expect(examples.map(([kind]) => kind)).toEqual(['CHIP', 'SETTING']);
+  for (const row of examples) {
+    expect(row).toHaveLength(9);
+    expect(row).not.toContain('');
+    expect(row[7]).toMatch(/^[A-F]\d\d$/);
+    expect(ledger).toContain('| ' + row[7] + ' |');
+  }
+});
+
 test('maps each feature to an existing named preservation test', () => {
   const root = path.join(import.meta.dirname, '..');
   const ledger = readFileSync(path.join(root, 'docs/ui-baseline.md'), 'utf8');

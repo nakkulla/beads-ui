@@ -545,7 +545,7 @@ const WORKER_CLIENT_IDS = [
  *
  * @param {HTMLElement} mount_element - Element to render into.
  * @param {{ preview?: boolean, subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
- * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, destroy: () => void }}
+ * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, enableDrag: (enabled:boolean) => void, destroy: () => void }}
  */
 export function createWorkerView(mount_element, options = {}) {
   /** @type {Set<string>} */
@@ -4712,6 +4712,14 @@ export function createWorkerView(mount_element, options = {}) {
       stopTick();
     },
     refreshSessionDefaults,
+    /** @param {boolean} enabled */
+    enableDrag(enabled) {
+      if (enabled) {
+        lane_drag.attach(mount_element);
+      } else {
+        lane_drag.detach();
+      }
+    },
     destroy() {
       placement_preview.resetRefresh();
       card_history.close();

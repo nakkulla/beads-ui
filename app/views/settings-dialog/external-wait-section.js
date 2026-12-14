@@ -68,7 +68,7 @@ function parseValue(field, text) {
  *   externalWaitSettingsStore?: { get: () => ExternalWaitSettingsState|null, set?: (state: ExternalWaitSettingsState|null) => void, subscribe?: (fn: () => void) => () => void },
  *   toast?: (message: string, kind?: string) => void
  * }} options
- * @returns {{ render: () => void, destroy: () => void }}
+ * @returns {{ render: () => void, destroy: () => void, hasDraft: () => boolean }}
  */
 export function createExternalWaitSection(host, options) {
   /** @type {Record<string, string>} */
@@ -353,6 +353,7 @@ export function createExternalWaitSection(host, options) {
 
   return {
     render: doRender,
+    hasDraft: () => Object.keys(drafts).length > 0,
     destroy() {
       unsubscribe?.();
       unsubscribe = null;
