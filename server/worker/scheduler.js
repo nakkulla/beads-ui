@@ -219,6 +219,7 @@ import {
 import {
   bindForeignTarget,
   judgeForeignPinShape,
+  parsePrUrlStrict,
   readForeignTarget
 } from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
@@ -226,6 +227,7 @@ import {
   claudeStartupDiagnostic,
   hubAttemptDirectory,
   hubOwner,
+  hubRecordAbsent,
   hubWindowPending,
   matchesHubBootstrap,
   readHubRecord,
@@ -17656,7 +17658,7 @@ export function createScheduler(deps) {
         return;
       }
       const raw = persistedSessionRaw(workspace, attempt_id, attempt);
-      const hub_evidence = automatic
+      let hub_evidence = automatic
         ? owner?.bead_id === bead_id &&
           owner.pane_id === attempt.interactive?.pane_id &&
           Number.isFinite(owner.bootstrap_started_at) &&
@@ -17671,6 +17673,47 @@ export function createScheduler(deps) {
           ['turn_failed', 'is_error', 'subtype', 'exit_nonzero'].includes(
             exit.verdict?.reason
           ));
+      if (
+        automatic &&
+        attempt.runner === 'codex' &&
+        !requested &&
+        !attempt.quickfix_lane &&
+        !attempt.control &&
+        !attempt.withdrawn &&
+        !native_failure &&
+        !provider_error &&
+        exit.code === 0 &&
+        !exit.error &&
+        !exit.signal &&
+        matchesHubBootstrap(exit, owner)
+      ) {
+        const recovered = await observeAutomaticResult(
+          workspace,
+          attempt,
+          row,
+          exit
+        );
+        const queue = deps.store.snapshot(workspace);
+        attempt = queue.attempts[attempt_id];
+        if (
+          attempt?.status !== 'running' ||
+          attempt.control ||
+          attempt.withdrawn ||
+          attempt.hub_close_intent ||
+          settling.has(attempt_id) ||
+          discardActive(queue, attempt) ||
+          latestImplementationAttempt(queue, bead_id) !== attempt ||
+          deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+          !matchesHubBootstrap(
+            readHubRecord(dir, 'owner.json', attempt_id),
+            owner
+          ) ||
+          !hubRecordAbsent(dir, 'stop.json')
+        ) {
+          return;
+        }
+        hub_evidence = recovered ?? null;
+      }
       const failure = {
         success: false,
         reason: native_failure
@@ -18103,13 +18146,22 @@ export function createScheduler(deps) {
     ) {
       return false;
     }
+    return !hasRunningHubChild(workspace, attempt);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  function hasRunningHubChild(workspace, attempt) {
+    const id = attempt.attempt_id;
     const delegated =
       delegation_tail_states.get(id)?.sessions.values() ??
       attempt.delegation_sessions;
     const children =
       deps.workerSessionObservations?.get(workspace, id)?.codex_children ??
       attempt.codex_children;
-    return ![...delegated, ...children].some(
+    return [...delegated, ...children].some(
       (child) => child.status === 'running'
     );
   }
@@ -18413,47 +18465,7 @@ export function createScheduler(deps) {
       return null;
     }
     try {
-      const stored = readHubRecord(dir, 'turn.json', id);
-      const legacy = stored
-        ? null
-        : readAttemptPrompts(workspace, attempt.bead_id, id);
-      const launch =
-        stored ??
-        (legacy?.task_prompt && attempt.started_at != null
-          ? {
-              offset: 0,
-              launched_at: attempt.started_at,
-              task_prompt: `${legacy.system_prompt ?? ''}\n\n${legacy.task_prompt}`
-            }
-          : null);
-      if (
-        !launch?.task_prompt ||
-        !Number.isSafeInteger(launch.offset) ||
-        launch.offset < 0 ||
-        !Number.isFinite(launch.launched_at) ||
-        (launch.session_id && launch.session_id !== attempt.session_id)
-      ) {
-        agy_hub_idle.delete(id);
-        return null;
-      }
-      const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
-      const location = resolver(
-        {
-          provider: attempt.runner,
-          session_id: attempt.session_id,
-          host: os.hostname(),
-          index: 0
-        },
-        {
-          home_dir: deps.homeDir,
-          hostname: os.hostname(),
-          sessions_root: sessionLaneSessionsRoot(attempt) || undefined
-        }
-      );
-      const turn =
-        location.locality === 'local' && location.file
-          ? readAutomaticHubTurn(attempt.runner, location.file, launch)
-          : null;
+      const turn = automaticTranscript(workspace, attempt);
       const marked = ['done', 'stopped', 'answer'].includes(
         row.agent_attention
       );
@@ -18503,6 +18515,63 @@ export function createScheduler(deps) {
       log('automatic hub transcript observation failed for %s: %o', id, err);
       return null;
     }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {boolean} [require_launch]
+   */
+  function automaticTranscript(workspace, attempt, require_launch = false) {
+    if (
+      !attempt.session_id ||
+      (attempt.runner !== 'codex' && attempt.runner !== 'agy')
+    ) {
+      return null;
+    }
+    const id = attempt.attempt_id;
+    const dir = hubAttemptDirectory(workspace, id);
+    const stored = readHubRecord(dir, 'turn.json', id);
+    const legacy =
+      stored || require_launch
+        ? null
+        : readAttemptPrompts(workspace, attempt.bead_id, id);
+    const launch =
+      stored ??
+      (legacy?.task_prompt && attempt.started_at != null
+        ? {
+            offset: 0,
+            launched_at: attempt.started_at,
+            task_prompt: `${legacy.system_prompt ?? ''}\n\n${legacy.task_prompt}`
+          }
+        : null);
+    if (
+      !launch?.task_prompt ||
+      !Number.isSafeInteger(launch.offset) ||
+      launch.offset < 0 ||
+      !Number.isFinite(launch.launched_at) ||
+      (launch.session_id && launch.session_id !== attempt.session_id)
+    ) {
+      agy_hub_idle.delete(id);
+      return null;
+    }
+    const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
+    const location = resolver(
+      {
+        provider: attempt.runner,
+        session_id: attempt.session_id,
+        host: os.hostname(),
+        index: 0
+      },
+      {
+        home_dir: deps.homeDir,
+        hostname: os.hostname(),
+        sessions_root: sessionLaneSessionsRoot(attempt) || undefined
+      }
+    );
+    return location.locality === 'local' && location.file
+      ? readAutomaticHubTurn(attempt.runner, location.file, launch)
+      : null;
   }
 
   /**
@@ -18857,8 +18926,81 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {any} exit
    */
-  async function observeAutomaticResult(workspace, attempt, row) {
+  function completedCodexPr(workspace, attempt, row, exit) {
+    const { attempt_id, session_id } = attempt;
+    if (
+      attempt.runner !== 'codex' ||
+      attempt.quickfix_lane ||
+      !session_id ||
+      attempt.leaf_limit_question ||
+      hasRunningHubChild(workspace, attempt) ||
+      (!exit && row?.agent_running !== '1') ||
+      (row &&
+        (row.attempt_id !== attempt_id ||
+          row.session_id !== session_id ||
+          row.pane !== attempt.interactive?.pane_id ||
+          row.running_known === false ||
+          !['', 'done', 'answer'].includes(row.agent_attention)))
+    ) {
+      return null;
+    }
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const activity = readHubRecord(dir, 'activity.json', attempt_id);
+    const owner = readHubRecord(dir, 'owner.json', attempt_id);
+    const conversation = readHubRecord(dir, 'conversation.json', attempt_id);
+    if (
+      owner?.bead_id !== attempt.bead_id ||
+      owner.pane_id !== attempt.interactive?.pane_id ||
+      activity?.session_id !== session_id ||
+      activity.state !== 'idle' ||
+      !Number.isFinite(activity.at) ||
+      (conversation
+        ? conversation.session_id !== session_id ||
+          (conversation.bootstrap_pid != null &&
+            !matchesHubBootstrap(conversation, owner))
+        : !hubRecordAbsent(dir, 'conversation.json')) ||
+      !hubRecordAbsent(dir, 'stop.json') ||
+      !hubRecordAbsent(dir, 'gone.json') ||
+      (exit
+        ? !matchesHubBootstrap(exit, owner) ||
+          JSON.stringify(readHubRecord(dir, 'exit.json', attempt_id)) !==
+            JSON.stringify(exit)
+        : !hubRecordAbsent(dir, 'exit.json'))
+    ) {
+      return null;
+    }
+    try {
+      const turn = automaticTranscript(workspace, attempt, true);
+      const pr = /^성공 · PR #([1-9][0-9]*)$/.exec(turn?.line ?? '');
+      return pr &&
+        turn &&
+        'completed_at' in turn &&
+        turn.completed_at === activity.at
+        ? {
+            number: Number(pr[1]),
+            key: JSON.stringify([
+              turn.key,
+              activity.at,
+              turn.line,
+              conversation
+            ])
+          }
+        : null;
+    } catch (err) {
+      log('Codex completion lookup failed for %s: %o', attempt_id, err);
+      return null;
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {any} [exit]
+   */
+  async function observeAutomaticResult(workspace, attempt, row, exit = null) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const current = () => {
@@ -18870,22 +19012,25 @@ export function createScheduler(deps) {
         !a.withdrawn &&
         !a.hub_close_intent &&
         !a.control &&
+        !deps.store.humanWaitBlocked?.(workspace, bead_id) &&
         latestImplementationAttempt(q, bead_id) === a &&
         (!session || session.attempt_id === attempt_id) &&
         !claimed.has(bead_id) &&
         !launching_children.has(attempt_id) &&
         !discardActive(q, a) &&
         !settling.has(attempt_id) &&
-        !['stop.json', 'exit.json', 'gone.json'].some((f) =>
-          readHubRecord(dir, f, attempt_id)
-        )
+        !(
+          exit
+            ? ['stop.json', 'gone.json']
+            : ['stop.json', 'exit.json', 'gone.json']
+        ).some((f) => readHubRecord(dir, f, attempt_id))
         ? a
         : null;
     };
     /** @param {Attempt} a */
     async function observeEvidence(a) {
       try {
-        return await readHubEvidence(workspace, a, false, true);
+        return await readHubEvidence(workspace, a, !!completed, true);
       } catch (err) {
         log('hub result lookup failed for %s: %o', attempt_id, err);
         return undefined;
@@ -18981,12 +19126,22 @@ export function createScheduler(deps) {
     if (!a) {
       return;
     }
-    if (await observeLeafLimitQuestion(workspace, a, row)) {
+    if (!exit && (await observeLeafLimitQuestion(workspace, a, row))) {
+      return;
+    }
+    const completed =
+      exit || row?.agent_running === '1'
+        ? completedCodexPr(workspace, a, row, exit)
+        : null;
+    if (exit && !completed) {
       return;
     }
     const grace = claudeContinuationIdle(workspace, a, row);
-    const candidate = automaticStopDecision(workspace, a, row);
+    const candidate = completed
+      ? null
+      : automaticStopDecision(workspace, a, row);
     if (
+      !completed &&
       !candidate &&
       !grace?.refusal &&
       idleActivityAt(workspace, a, row) == null
@@ -19006,6 +19161,15 @@ export function createScheduler(deps) {
     if (!live) {
       return;
     }
+    if (
+      completed &&
+      (evidence?.kind !== 'pr' ||
+        evidence.resumed_publication ||
+        parsePrUrlStrict(evidence.identity.split('@')[0])?.number !==
+          completed.number)
+    ) {
+      return;
+    }
     if (evidence !== undefined) {
       if (!evidence && grace?.refusal) {
         const refused = await reserveClaudeHubContinuation(
@@ -19023,7 +19187,7 @@ export function createScheduler(deps) {
         const verified = await observeEvidence(live);
         if (verified === undefined) {
           const latest = current();
-          if (latest) {
+          if (latest && !completed) {
             await markUnconfirmed(latest);
           }
           return;
@@ -19063,6 +19227,21 @@ export function createScheduler(deps) {
           return;
         }
         const checked_row = sessionLaneWindowRow(listing.rows, latest);
+        if (completed) {
+          if (
+            (!checked_row &&
+              listing.rows.some(
+                (p) => p.pane === owner.pane_id || p.attempt_id === attempt_id
+              )) ||
+            completedCodexPr(workspace, latest, checked_row, exit)?.key !==
+              completed.key
+          ) {
+            return;
+          }
+          if (exit) {
+            return verified;
+          }
+        }
         if (
           verified?.resumed_publication &&
           (!resume_idle_key ||
@@ -19075,11 +19254,12 @@ export function createScheduler(deps) {
         const checked =
           candidate && automaticStopDecision(workspace, latest, checked_row);
         if (
-          candidate
+          !completed &&
+          (candidate
             ? checked?.key !== candidate.key ||
               JSON.stringify(checked.decision) !==
                 JSON.stringify(candidate.decision)
-            : idleActivityAt(workspace, latest, checked_row) == null
+            : idleActivityAt(workspace, latest, checked_row) == null)
         ) {
           return;
         }

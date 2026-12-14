@@ -15,6 +15,10 @@ function codexTurn(records, task_prompt) {
   let anchored = false;
   let human = false;
   let complete = false;
+  let completed_at = null;
+  let interrupted = false;
+  /** @type {Set<string>} */
+  const pending = new Set();
   let turn_id = null;
   let answer = null;
   let refusal = null;
@@ -41,6 +45,30 @@ function codexTurn(records, task_prompt) {
           : record.type === 'event_msg'
             ? payload
             : record;
+    // Only the original uninterrupted launch may override a running pane.
+    if (anchored) {
+      if (
+        ['task_started', 'turn_aborted', 'error', 'turn.failed'].includes(
+          event?.type
+        )
+      ) {
+        interrupted = true;
+      }
+      if (record.type === 'response_item') {
+        if (['function_call', 'custom_tool_call'].includes(payload?.type)) {
+          if (!payload.call_id) {
+            interrupted = true;
+          }
+          pending.add(payload.call_id);
+        } else if (
+          ['function_call_output', 'custom_tool_call_output'].includes(
+            payload?.type
+          )
+        ) {
+          pending.delete(payload.call_id);
+        }
+      }
+    }
     switch (event?.type) {
       case 'task_started':
         turn_id = event.turn_id;
@@ -76,6 +104,7 @@ function codexTurn(records, task_prompt) {
       }
       case 'task_complete':
         complete = !!turn_id && event.turn_id === turn_id;
+        completed_at = Date.parse(record.timestamp);
         answer = event.last_agent_message ?? answer;
         refusal = null;
         break;
@@ -129,6 +158,10 @@ function codexTurn(records, task_prompt) {
   return anchored
     ? {
         line: complete && !human ? terminalResultLineOf(answer) : null,
+        completed_at:
+          complete && !human && !interrupted && !pending.size
+            ? completed_at
+            : null,
         limit,
         refusal:
           !human && refusal

@@ -52654,8 +52654,11 @@ describe('session lane (UI-lbm5)', () => {
       };
     }
 
-    /** @param {'codex'|'agy'} runner */
-    async function resultWindow(runner) {
+    /**
+     * @param {'codex'|'agy'} runner
+     * @param {Record<string, any>} [extra]
+     */
+    async function resultWindow(runner, extra = {}) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -52666,6 +52669,7 @@ describe('session lane (UI-lbm5)', () => {
       const file = path.join(tmp_state, 'result-transcript.jsonl');
       const env = await automaticWindow({
         extra: {
+          ...extra,
           readLastAssistantMessage,
           resolveSessionFile: () => ({
             locality: 'local',
@@ -52761,8 +52765,147 @@ describe('session lane (UI-lbm5)', () => {
           content: task_prompt
         });
       }
-      return { ...env, append, event, answer, exit };
+      return { ...env, append, event, answer, exit, file };
     }
+
+    async function completedPrWindow() {
+      const pr_url = 'https://github.com/o/r/pull/1';
+      const verify = {
+        observePushedPr: vi.fn(async () => pr_url + '@' + 'a'.repeat(40)),
+        verifyPrSubmitted: vi.fn(async () => ({
+          ok: true,
+          reason: 'ok',
+          pr_url
+        }))
+      };
+      const env = await resultWindow('codex', { verify });
+      vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+        id: 'S1',
+        status: 'resolved',
+        metadata: { pr_url }
+      });
+      fs.writeFileSync(
+        pushLogPath(WS, env.attempt_id),
+        JSON.stringify({
+          remote_ref: 'refs/heads/S1',
+          local_oid: 'a'.repeat(40)
+        }) + '\n'
+      );
+      env.pane.agent_running = '1';
+      env.answer('성공 · PR #1');
+      writeHubRecord(env.dir, 'activity.json', {
+        attempt_id: env.attempt_id,
+        session_id: env.pane.session_id,
+        state: 'idle',
+        at: 1203
+      });
+      return { ...env, verify };
+    }
+
+    test.each(['running marker', 'early exit'])(
+      'settles a completed Codex PR once after restart with %s',
+      async (scenario) => {
+        const env = await completedPrWindow();
+        const { dir, attempt_id, verify } = env;
+        const owner = readHubRecord(dir, 'owner.json', attempt_id);
+
+        if (scenario === 'running marker') {
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(dir, 'stop.json', attempt_id)?.evidence.kind
+          ).toBe('pr');
+          expect(verify.verifyPrSubmitted).not.toHaveBeenCalled();
+        }
+        env.exit();
+        writeHubRecord(dir, 'exit.json', { ...owner, code: 0, at: 2000 });
+        const restarted = laneEnv({
+          extra: {
+            store: createQueueStore(),
+            verify,
+            resolveSessionFile: () => ({ locality: 'local', file: env.file })
+          }
+        });
+        vi.spyOn(restarted.bd, 'readIssue').mockImplementation(
+          env.bd.readIssue
+        );
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+        expect(restarted.laneAttempt('S1')).toMatchObject({
+          status: 'done',
+          retry: null
+        });
+        expect(verify.verifyPrSubmitted).toHaveBeenCalledTimes(1);
+        expect(
+          restarted.pushes.filter(([key]) => key === 'attemptFailed')
+        ).toEqual([]);
+      }
+    );
+
+    test.each([
+      'tool',
+      'error',
+      'new turn',
+      'input during lookup',
+      'replaced owner',
+      'control during lookup',
+      'changed PR',
+      'question',
+      'no push'
+    ])('keeps a completed Codex PR open for %s', async (scenario) => {
+      const env = await completedPrWindow();
+      const { dir, attempt_id, verify } = env;
+      if (scenario === 'input during lookup') {
+        verify.observePushedPr.mockImplementationOnce(async () => {
+          env.event('user_message', { message: 'continue' });
+          return 'https://github.com/o/r/pull/1@' + 'a'.repeat(40);
+        });
+      } else if (scenario === 'replaced owner') {
+        writeHubRecord(dir, 'conversation.json', {
+          ...readHubRecord(dir, 'owner.json', attempt_id),
+          bootstrap_pid: 123,
+          session_id: env.pane.session_id
+        });
+      } else if (scenario === 'control during lookup') {
+        verify.observePushedPr.mockImplementationOnce(async () => {
+          env.store.updateAttempt(WS, {
+            attempt_id,
+            patch: { hub_close_intent: 'stop' }
+          });
+          return 'https://github.com/o/r/pull/1@' + 'a'.repeat(40);
+        });
+      } else if (scenario === 'changed PR') {
+        verify.observePushedPr.mockResolvedValueOnce(
+          'https://github.com/o/r/pull/1@' + 'b'.repeat(40)
+        );
+      } else if (scenario === 'question') {
+        env.pane.agent_attention = 'question';
+      } else if (scenario === 'no push') {
+        fs.unlinkSync(pushLogPath(WS, attempt_id));
+      } else {
+        if (scenario === 'tool') {
+          env.append({
+            type: 'response_item',
+            payload: { type: 'function_call', call_id: 'pending' }
+          });
+        } else {
+          env.event(scenario === 'error' ? 'error' : 'task_started', {
+            turn_id: 'turn1'
+          });
+        }
+        env.event('task_complete', { last_agent_message: '성공 · PR #1' });
+        writeHubRecord(dir, 'activity.json', {
+          attempt_id,
+          session_id: env.pane.session_id,
+          state: 'idle',
+          at: 1205
+        });
+      }
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+    });
 
     /**
      * @param {'claude'|'codex'} runner
