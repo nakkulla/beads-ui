@@ -7311,6 +7311,35 @@ export function providerAutoResumeCapped(attempts, attempt) {
 }
 
 /**
+ * A delivered PR ends implementation backoff, even when a later attempt
+ * carries the original timer. Conflict and review work can outlive delivery.
+ *
+ * @param {Queue} queue
+ * @param {Attempt[]} attempts
+ */
+function retireDeliveredRetries(queue, attempts) {
+  for (const attempt of attempts) {
+    if (
+      attempt.status !== 'retry_wait' ||
+      !isImplementationSource(attempt) ||
+      attempt.conflict_resolution
+    ) {
+      continue;
+    }
+    const origin = attempt.retry?.origin_attempt_id ?? attempt.attempt_id;
+    queue.lineages = queue.lineages.filter(
+      (lineage) =>
+        lineage.bead_id !== attempt.bead_id ||
+        lineage.origin_attempt_id !== origin
+    );
+    attempt.status = 'superseded';
+    if (attempt.retry) {
+      attempt.retry.next_at = null;
+    }
+  }
+}
+
+/**
  * @param {unknown} raw
  * @returns {Queue}
  */
@@ -7856,6 +7885,17 @@ function normalizeQueue(raw) {
       .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))[0];
     return latest?.retry?.migrated !== 'unclassified_wait';
   });
+  const delivered = new Set(
+    q.pr_wait
+      .filter((entry) => entry.pr_url && entry.head_ref)
+      .map((entry) => entry.bead_id)
+  );
+  retireDeliveredRetries(
+    q,
+    Object.values(q.attempts).filter((attempt) =>
+      delivered.has(attempt.bead_id)
+    )
+  );
   // auto_advance intentionally left false — see load() restart-safety note.
   return q;
 }
@@ -16013,6 +16053,7 @@ export function createQueueStore(options = {}) {
         if (serial_lane) {
           entry.serial_lane_id = serial_lane.id;
         }
+        retireDeliveredRetries(next, attempts);
         next.pr_wait.push(entry);
         return true;
       });

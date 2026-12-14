@@ -13,6 +13,7 @@ import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { ensureDelegationMonitorDir } from './delegation-monitor.js';
 import { createProviderHoldStore } from './provider-holds.js';
+import { dueRetries } from './queue-hold.js';
 import {
   COMPLETION_VERIFY_SUPPRESSED_PHASES,
   GUARD_WARNINGS_CAP,
@@ -13832,6 +13833,98 @@ describe('worker/queue-store — external OPEN PR 레인 reconcile (UI-75xw)', (
     }
   );
 
+  test.each(['s1', 'parallel', 'restart'])(
+    'retires only the delivered implementation retry from %s',
+    (lane) => {
+      const store = createQueueStore();
+      placeExternal(store, lane === 'restart' ? 's1' : lane);
+      if (lane === 'restart') {
+        reconcile(store);
+      }
+      const cause = 'session_failed:session_exited';
+      const retry = {
+        origin_attempt_id: 'first',
+        cause,
+        attempts: 2,
+        max: 3,
+        next_at: 120001
+      };
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'second',
+          bead_id: 'UI-ext',
+          status: 'retry_wait',
+          cause,
+          retry
+        }
+      });
+      for (const bead_id of ['UI-ext', 'other']) {
+        store.applyRetryEvent(WS, {
+          event: {
+            kind: 'retry_scheduled',
+            bead_id,
+            attempt_id: 'first',
+            cause
+          },
+          now: 1
+        });
+      }
+
+      const queue =
+        lane === 'restart'
+          ? createQueueStore().load(WS)
+          : reconcile(store).queue;
+
+      expect(queue.pr_wait[0].bead_id).toBe('UI-ext');
+      expect(dueRetries(queue, 999999).map((item) => item.bead_id)).toEqual([
+        'other'
+      ]);
+      expect(queue.attempts.second).toMatchObject({
+        status: 'superseded',
+        retry: { ...retry, next_at: null }
+      });
+    }
+  );
+
+  test('repairs a saved PR overlap without cancelling follow-up retries', () => {
+    const store = createQueueStore();
+    placeExternal(store);
+    reconcile(store);
+    const cause = 'session_failed:session_exited';
+    for (const attempt_id of ['delivery', 'conflict', 'review']) {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id: 'UI-ext',
+          status: 'retry_wait',
+          cause,
+          conflict_resolution: attempt_id === 'conflict',
+          kind: attempt_id === 'review' ? 'review_session' : 'implementation'
+        }
+      });
+    }
+    store.applyRetryEvent(WS, {
+      event: {
+        kind: 'retry_scheduled',
+        bead_id: 'UI-ext',
+        attempt_id: 'conflict',
+        cause
+      },
+      now: 1
+    });
+
+    const restored = createQueueStore().load(WS);
+
+    expect(restored.attempts.delivery.status).toBe('superseded');
+    expect(restored.attempts.conflict.status).toBe('retry_wait');
+    expect(restored.attempts.review.status).toBe('retry_wait');
+    expect(dueRetries(restored, 999999)).toMatchObject([
+      { origin_attempt_id: 'conflict' }
+    ]);
+  });
+
   test.each([...TERMINAL_ATTEMPT_STATUSES])(
     'reconciles a waiting member after a %s attempt',
     (status) => {
@@ -13846,7 +13939,9 @@ describe('worker/queue-store — external OPEN PR 레인 reconcile (UI-75xw)', (
         bead_id: 'UI-ext',
         serial_lane_id: 's1'
       });
-      expect(result.queue.attempts[`attempt-${status}`].status).toBe(status);
+      expect(result.queue.attempts[`attempt-${status}`].status).toBe(
+        status === 'retry_wait' ? 'superseded' : status
+      );
     }
   );
 
