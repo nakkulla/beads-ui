@@ -18,6 +18,7 @@
  * @import { KvGetResult } from '../bd.js'
  */
 import path from 'node:path';
+import { prCounts } from '../../app/data/pr-counts.js';
 import { makeOk } from '../../app/protocol.js';
 import {
   activeBeadIds,
@@ -61,6 +62,7 @@ import {
   sessionOwnershipOf
 } from './lane-membership.js';
 import { pushQueueFrames } from './push-patch.js';
+import { settingsRevision } from './settings-revision.js';
 import {
   decorateQueue,
   fanout,
@@ -1195,11 +1197,27 @@ export function buildMonitorWorkspacesState(options = {}) {
       // row would otherwise turn a cold cache into a deletion request
       // (UI-e1ta §8).
       session_defaults_state: session_defaults.state,
+      ...(session_defaults.state === 'ready'
+        ? {
+            session_defaults_revision: settingsRevision(
+              root_dir,
+              SESSION_DEFAULTS_KV_KEY,
+              session_defaults
+            )
+          }
+        : {}),
       // Same prewarm boundary, but a repo that has not been read yet omits the
       // key entirely — `absent` is a read RESULT, not the cold state.
       ...(workspace_accounts === null
         ? {}
-        : { workspace_accounts: workspace_accounts }),
+        : {
+            workspace_accounts,
+            workspace_accounts_revision: settingsRevision(
+              root_dir,
+              WORKSPACE_ACCOUNTS_KV_KEY,
+              workspace_accounts
+            )
+          }),
       // The queue's own record of the last fully applied profile, one field
       // per profile, carried verbatim like `provider_limit_policy`. The second
       // field is ADDED rather than replacing the first, so a client that only
@@ -1221,6 +1239,7 @@ export function buildMonitorWorkspacesState(options = {}) {
               ['action_required', 'overdue'].includes(reason.verdict)
           )
       ).length,
+      pr_counts: prCounts(queue),
       counts: laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor)
     });
   }

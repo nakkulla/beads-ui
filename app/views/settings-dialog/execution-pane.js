@@ -58,6 +58,11 @@ import {
 } from './execution-subtabs.js';
 import { createLimitPolicyEditor } from './limit-policy-editor.js';
 import {
+  confirmedRevision,
+  hasRevision,
+  saveValues
+} from './save-confirmation.js';
+import {
   AUTO_LITERAL,
   IMPL_DISPATCHES,
   IMPL_RUNTIMES,
@@ -215,6 +220,15 @@ export function createExecutionPane(mount_element, binding) {
   /** @type {string[]} */
   let session_warnings = [];
   let session_loading = false;
+  let session_read = false;
+  /** @type {import('./save-confirmation.js').SettingsRevision|null} */
+  let session_revision = null;
+  /** @type {import('./save-confirmation.js').SettingsRevision|null} */
+  let account_revision = null;
+  const save_state = { execution: '', account: '' };
+  let session_conflicts = 0;
+  let account_conflicts = 0;
+  let applying = false;
   let generation = 0;
   let session_query = 0;
 
@@ -476,7 +490,7 @@ export function createExecutionPane(mount_element, binding) {
    */
   async function sendQueueCas(type, payload) {
     const queue = queueOf();
-    if (!queue || destroyed) {
+    if (!hasRevision(queue) || destroyed) {
       return null;
     }
     let res = await send(type, {
@@ -485,7 +499,7 @@ export function createExecutionPane(mount_element, binding) {
       expected_revision: queue.revision
     });
     adoptQueue(res);
-    if (root_dir !== null && res && res.conflict) {
+    if (root_dir !== null && res && res.conflict && hasRevision(res.queue)) {
       const fresh =
         res.queue && typeof res.queue.revision === 'number'
           ? res.queue.revision
@@ -522,10 +536,19 @@ export function createExecutionPane(mount_element, binding) {
         return;
       }
       if (
+        !isRecord(res.values) ||
+        (res.root_dir !== undefined && !confirmedRevision(res, root_dir))
+      ) {
+        session_read = false;
+        return;
+      }
+      if (
         initial ||
         Object.keys(buildSessionDefaultsPatch(session_baseline, session_draft))
           .length === 0
       ) {
+        session_revision = confirmedRevision(res, root_dir);
+        session_read = true;
         session_baseline = adoptSessionDefaultValues(res.values);
         session_draft = { ...session_baseline };
       }
@@ -538,6 +561,7 @@ export function createExecutionPane(mount_element, binding) {
         return;
       }
       session_warnings = ['kv_read_failed'];
+      session_read = false;
       notify(`세션 기본값을 읽지 못했습니다: ${errorText(err)}`);
     } finally {
       if (
@@ -589,8 +613,12 @@ export function createExecutionPane(mount_element, binding) {
   function queueSessionSave() {
     const request_generation = generation;
     const request_root = root_dir;
+    const conflicts = session_conflicts;
     session_save_chain = session_save_chain.then(() => {
-      if (isCurrent(request_generation, request_root)) {
+      if (
+        isCurrent(request_generation, request_root) &&
+        conflicts === session_conflicts
+      ) {
         return saveSessionDefaults();
       }
     });
@@ -601,20 +629,31 @@ export function createExecutionPane(mount_element, binding) {
     const request_generation = generation;
     const request_root = root_dir;
     const patch = buildSessionDefaultsPatch(session_baseline, session_draft);
-    if (Object.keys(patch).length === 0) {
+    if (!session_read || Object.keys(patch).length === 0) {
       return;
     }
     const sent = { ...session_draft };
     try {
-      const res = await send('set-session-defaults', {
+      const payload = {
         values: patch,
-        ...rootPayload()
-      });
+        ...rootPayload(),
+        ...(session_revision
+          ? {
+              root_dir: session_revision.root_dir,
+              expected_revision: session_revision.revision
+            }
+          : {})
+      };
+      const res = session_revision
+        ? await saveValues(transport, 'set-session-defaults', payload)
+        : await send('set-session-defaults', payload);
       if (!res || !isCurrent(request_generation, request_root)) {
         return;
       }
       ++session_query;
       session_loading = false;
+      session_revision = confirmedRevision(res, root_dir);
+      save_state.execution = res.verified ? 'verified' : 'saved';
       session_baseline = adoptSessionDefaultValues(res?.values);
       session_draft = reconcileSessionDraft(sent, session_baseline);
       session_warnings = Array.isArray(res?.warnings) ? res.warnings : [];
@@ -622,8 +661,20 @@ export function createExecutionPane(mount_element, binding) {
       if (!isCurrent(request_generation, request_root)) {
         return;
       }
-      // Keep `session_draft` exactly as the user left it so a retry does not
-      // ask them to re-enter anything.
+      const failure = /** @type {any} */ (err);
+      save_state.execution = failure?.code || 'failed';
+      if (failure?.code === 'revision_conflict' && failure.current) {
+        session_conflicts += 1;
+        const previous = session_baseline;
+        session_revision = confirmedRevision(failure.current, root_dir);
+        session_baseline = adoptSessionDefaultValues(failure.current.values);
+        session_draft = reconcileSessionDraft(previous, session_baseline);
+      } else if (
+        failure?.code === 'unconfirmed' ||
+        failure?.code === 'revision_conflict'
+      ) {
+        session_read = false;
+      }
       notify(`세션 기본값 저장 실패: ${errorText(err)}`);
     }
     doRender();
@@ -645,6 +696,7 @@ export function createExecutionPane(mount_element, binding) {
     if (!isRecord(res)) {
       return;
     }
+    account_revision = confirmedRevision(res, root_dir);
     const state = res.state;
     account_layer = {
       state:
@@ -662,16 +714,24 @@ export function createExecutionPane(mount_element, binding) {
 
   /** Read the repo's exec account defaults. */
   async function loadWorkspaceAccounts() {
+    const account_generation = generation;
     account_read = false;
     try {
       const res = await send('get-workspace-accounts', {
         ...rootPayload()
       });
-      adoptAccountResponse(res, true);
-      if (isRecord(res)) {
+      if (
+        isRecord(res) &&
+        isRecord(res.values) &&
+        (res.root_dir === undefined || confirmedRevision(res, root_dir))
+      ) {
+        adoptAccountResponse(res, true);
         account_read = true;
       }
     } catch (err) {
+      if (destroyed || generation !== account_generation) {
+        return;
+      }
       account_layer = {
         state: 'unusable',
         values: {},
@@ -684,18 +744,19 @@ export function createExecutionPane(mount_element, binding) {
     doRender();
   }
 
-  /** Read both account lists once, in parallel. */
+  /** Read each provider independently and publish partial catalogs. */
   async function loadAccountCatalog() {
     const generation = ++account_catalog_generation;
     account_catalog_loaded = true;
     account_catalog_loading = true;
-    const catalog = await readAccountCatalog();
-    if (destroyed || generation !== account_catalog_generation) {
-      return;
-    }
-    account_catalog = policyAccountCatalog(catalog);
-    account_catalog_loading = false;
-    doRender();
+    await readAccountCatalog((catalog) => {
+      if (destroyed || generation !== account_catalog_generation) {
+        return;
+      }
+      account_catalog = policyAccountCatalog(catalog);
+      account_catalog_loading = false;
+      doRender();
+    });
   }
 
   /**
@@ -728,18 +789,52 @@ export function createExecutionPane(mount_element, binding) {
    */
   async function saveWorkspaceAccounts() {
     const patch = accountPatch();
-    if (Object.keys(patch).length === 0) {
+    if (destroyed || !account_read || Object.keys(patch).length === 0) {
       return;
     }
+    const request_generation = generation;
     try {
-      adoptAccountResponse(
-        await send('set-workspace-accounts', {
-          values: patch,
-          ...rootPayload()
-        }),
-        false
-      );
+      const payload = {
+        values: patch,
+        ...rootPayload(),
+        ...(account_revision
+          ? {
+              root_dir: account_revision.root_dir,
+              expected_revision: account_revision.revision
+            }
+          : {})
+      };
+      const res = account_revision
+        ? await saveValues(transport, 'set-workspace-accounts', payload)
+        : await send('set-workspace-accounts', payload);
+      if (!res || !isCurrent(request_generation, root_dir)) {
+        return;
+      }
+      adoptAccountResponse(res, false);
+      save_state.account = res.verified ? 'verified' : 'saved';
     } catch (err) {
+      if (!isCurrent(request_generation, root_dir)) {
+        return;
+      }
+      const failure = /** @type {any} */ (err);
+      save_state.account = failure?.code || 'failed';
+      if (failure?.code === 'revision_conflict' && failure.current) {
+        account_conflicts += 1;
+        const edits = accountPatch();
+        adoptAccountResponse(failure.current, true);
+        for (const [key, value] of Object.entries(edits)) {
+          if (value === null) {
+            delete account_draft[key];
+          } else {
+            account_draft[key] = value;
+          }
+        }
+      } else if (
+        failure?.code === 'unconfirmed' ||
+        failure?.code === 'revision_conflict'
+      ) {
+        account_read = false;
+      }
       notify(`실행 계정 기본값 저장 실패: ${errorText(err)}`);
     }
     doRender();
@@ -756,7 +851,16 @@ export function createExecutionPane(mount_element, binding) {
       account_draft[key] = value;
     }
     doRender();
-    account_save_chain = account_save_chain.then(() => saveWorkspaceAccounts());
+    const conflicts = account_conflicts;
+    const request_generation = generation;
+    account_save_chain = account_save_chain.then(() => {
+      if (
+        isCurrent(request_generation, root_dir) &&
+        conflicts === account_conflicts
+      ) {
+        return saveWorkspaceAccounts();
+      }
+    });
   }
 
   /**
@@ -1269,6 +1373,11 @@ export function createExecutionPane(mount_element, binding) {
    * @param {any} res
    */
   function adoptPresetApply(res) {
+    session_revision = confirmedRevision(
+      { ...res, revision: res.session_revision },
+      root_dir
+    );
+    save_state.execution = res.queue_applied === false ? 'partial' : 'saved';
     session_baseline = adoptSessionDefaultValues(res.values);
     session_draft = { ...session_baseline };
     session_warnings = Array.isArray(res.warnings) ? res.warnings : [];
@@ -1290,7 +1399,14 @@ export function createExecutionPane(mount_element, binding) {
     const state = presetState();
     const queue = queueOf();
     const selected = selectedPresetOf(profile);
-    if (!state || !queue || !selected) {
+    if (
+      !state ||
+      !hasRevision(state) ||
+      !hasRevision(queue) ||
+      !selected ||
+      applying ||
+      !session_read
+    ) {
       return;
     }
     // Only a quick_fix apply needs the lane: a general preset replaces general
@@ -1303,8 +1419,15 @@ export function createExecutionPane(mount_element, binding) {
       preset_id: selected.id,
       expected_revision: state.revision,
       expected_queue_revision: queue_revision,
-      ...rootPayload()
+      ...rootPayload(),
+      ...(session_revision
+        ? {
+            root_dir: session_revision.root_dir,
+            expected_session_revision: session_revision.revision
+          }
+        : {})
     });
+    applying = true;
     try {
       let res = await send(
         'apply-impl-preset-global',
@@ -1313,10 +1436,14 @@ export function createExecutionPane(mount_element, binding) {
       if (res && res.applied) {
         adoptPresetApply(res);
       }
-      // A bound pane races a repo whose queue this client does not subscribe
-      // to, so the queue half gets the same one-shot CAS retry as every other
-      // op here (§12).
-      if (root_dir !== null && res && res.queue_applied === false) {
+      // Only legacy panes retry the queue race. A confirmed kv write and a
+      // refused queue update must stay visible as a partial save.
+      if (
+        root_dir !== null &&
+        res &&
+        res.queue_applied === false &&
+        !session_revision
+      ) {
         const fresh =
           res.queue && typeof res.queue.revision === 'number'
             ? res.queue.revision
@@ -1331,10 +1458,18 @@ export function createExecutionPane(mount_element, binding) {
           notify('오케스트레이션 값은 적용되지 않았습니다 — 다시 시도하세요');
         }
       } else if (res && res.conflict) {
+        save_state.execution = 'revision_conflict';
         notify('실행 프리셋 적용 실패: 프리셋이 방금 변경되었습니다');
+      } else if (res?.queue_conflict) {
+        adoptQueue(res);
+        save_state.execution = 'revision_conflict';
+        notify('실행 프리셋 적용 실패: 저장소 설정이 변경되었습니다');
       }
     } catch (err) {
+      save_state.execution = /** @type {any} */ (err)?.code || 'failed';
       notify(`실행 프리셋 적용 실패: ${errorText(err)}`);
+    } finally {
+      applying = false;
     }
     doRender();
   }
@@ -1579,6 +1714,7 @@ export function createExecutionPane(mount_element, binding) {
           class="ui-select ui-select--bare"
           aria-label=${`${provider_key === 'agy' ? 'agy' : provider_key === 'claude' ? 'Claude' : 'Codex'} ${label}`}
           data-account-key=${key}
+          ?disabled=${!account_read}
           @change=${(/** @type {Event} */ ev) =>
             onAccountChange(
               key,
@@ -1867,7 +2003,8 @@ export function createExecutionPane(mount_element, binding) {
           class="op-btn op-btn--primary settings-dialog__btn settings-dialog__btn--primary"
           data-preset-apply-global
           title=${apply_title}
-          ?disabled=${lane_locked ||
+          ?disabled=${applying ||
+          lane_locked ||
           selected_preset === null ||
           (!value_change && record_matches)}
           @click=${() => onApplyPresetGlobally(profile)}
@@ -2415,7 +2552,24 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {TemplateResult}
    */
   function paneTemplate() {
-    return active_section === 'account' ? accountSection() : executionSection();
+    const account = active_section === 'account';
+    const state = account ? save_state.account : save_state.execution;
+    const status =
+      state === 'revision_conflict'
+        ? '다른 창에서 변경됨 · 최신값을 확인하세요'
+        : state === 'unconfirmed'
+          ? '저장 결과 미확인 · 다시 열어 확인하세요'
+          : state === 'partial'
+            ? '실행 설정만 저장됨 · 오케스트레이션 미적용'
+            : state === 'verified'
+              ? '저장값 재확인 · 다음 실행부터 적용'
+              : state === 'saved'
+                ? '저장됨 · 다음 실행부터 적용'
+                : '';
+    return html`${status
+      ? html`<div role="status" data-save-state=${state}>${status}</div>`
+      : ''}
+    ${account ? accountSection() : executionSection()}`;
   }
 
   function doRender() {
@@ -2429,6 +2583,15 @@ export function createExecutionPane(mount_element, binding) {
     /** Reset the per-open drafts and read the bound repo's kv layers. */
     load() {
       ++generation;
+      session_read = false;
+      session_revision = null;
+      account_revision = null;
+      account_read = false;
+      account_baseline = {};
+      account_draft = {};
+      account_layer = { state: 'absent', values: {}, warnings: [] };
+      save_state.account = '';
+      save_state.execution = '';
       session_baseline = {};
       session_draft = {};
       session_warnings = [];

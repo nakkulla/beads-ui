@@ -466,7 +466,7 @@ function verdictClass(verdict) {
  * @param {HTMLElement} mount_element
  * @param {{
  *   transport?: (type: string, payload?: unknown) => Promise<any>,
- *   sessionLogStore?: { get: (id: string) => { lines: unknown[], last_event_at?: number|null } | null, subscribe: (fn: () => void) => () => void },
+ *   sessionLogStore?: { get: (id: string) => { lines: unknown[], last_event_at?: number|null } | null, subscribe: (fn: () => void) => () => void, watch?: import('../../data/live-session-logs.js').Watch },
  *   onClose?: () => void
  * }} [options]
  * @returns {{ open: (input: DrawerOpenInput) => void, updateMeta: (meta: DrawerMeta) => void, close: () => void, isOpen: () => boolean, destroy: () => void }}
@@ -487,6 +487,8 @@ export function createTranscriptDrawer(mount_element, options = {}) {
   let session_ref = null;
   /** @type {string | null} */
   let subscription_id = null;
+  /** @type {import('../../data/live-session-logs.js').Stream|undefined} */
+  let stream;
   /**
    * Which workspace the open attempt belongs to (UI-eey2 §9.5). The monitor
    * opens sessions of repos this connection is NOT pointed at, so both reads
@@ -552,6 +554,7 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     if (!transport) {
       return;
     }
+    const opening = subscription_id;
     prompt_loading = true;
     prompt_error = false;
     doRender();
@@ -562,7 +565,7 @@ export function createTranscriptDrawer(mount_element, options = {}) {
           ...(root_dir ? { root_dir } : {})
         })
       );
-      if (attempt_id !== id) {
+      if (attempt_id !== id || opening !== subscription_id) {
         return;
       }
       if (!res || typeof res !== 'object' || Array.isArray(res)) {
@@ -572,11 +575,11 @@ export function createTranscriptDrawer(mount_element, options = {}) {
         prompt_loaded_for = id;
       }
     } catch {
-      if (attempt_id === id) {
+      if (attempt_id === id && opening === subscription_id) {
         prompt_error = true;
       }
     } finally {
-      if (attempt_id === id) {
+      if (attempt_id === id && opening === subscription_id) {
         prompt_loading = false;
         doRender();
       }
@@ -1394,10 +1397,18 @@ export function createTranscriptDrawer(mount_element, options = {}) {
   }
 
   function doRender() {
+    const offset = follow
+      ? undefined
+      : mount_element.querySelector('.sv__body')?.scrollTop;
     render(template(), mount_element);
     syncHeartbeat();
     if (follow) {
       scrollToTail();
+    } else if (offset !== undefined) {
+      const body = mount_element.querySelector('.sv__body');
+      if (body && body.scrollTop !== offset) {
+        body.scrollTop = offset;
+      }
     }
   }
 
@@ -1543,7 +1554,8 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     if (next_launch_id && next_session_ref) {
       return;
     }
-    const previous_subscription_id = subscription_id;
+    const previous_subscription_id = stream ? null : subscription_id;
+    stream?.stop();
     attempt_id = next_id;
     launch_id = next_launch_id;
     session_ref = next_session_ref;
@@ -1576,7 +1588,14 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     if (!storeOff && sessionLogStore) {
       storeOff = sessionLogStore.subscribe(doRender);
     }
-    if (transport) {
+    stream = sessionLogStore?.watch?.(
+      input,
+      () => isLive() && !finishedState(currentLines(), meta.status),
+      close
+    );
+    if (stream) {
+      subscription_id = stream.id;
+    } else if (transport) {
       void Promise.resolve(
         transport('subscribe-session-log', {
           id: subscription_id,
@@ -1605,7 +1624,10 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     bundle_open.clear();
     resetPrompt();
     stopHeartbeat();
-    if (transport && id) {
+    if (stream) {
+      stream.stop();
+      stream = undefined;
+    } else if (transport && id) {
       void Promise.resolve(transport('unsubscribe-session-log', { id })).catch(
         () => {}
       );
@@ -1624,6 +1646,8 @@ export function createTranscriptDrawer(mount_element, options = {}) {
       return attempt_id !== null;
     },
     destroy() {
+      stream?.stop();
+      stream = undefined;
       stopHeartbeat();
       unbindOutsideClose();
       if (storeOff) {

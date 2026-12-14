@@ -41,6 +41,7 @@ import {
   normalizeDoneRange
 } from '../../data/closed-range.js';
 import { createListSelectors } from '../../data/list-selectors.js';
+import { prCounts } from '../../data/pr-counts.js';
 import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
@@ -111,7 +112,6 @@ import {
   setChipPresetContext,
   shelfSectionTemplate,
   shelveReplyToast,
-  shelvedSectionTemplate,
   summaryChipsTemplate,
   tokenChipTemplate,
   waitBody
@@ -128,6 +128,7 @@ import {
   placePlanFromPopup,
   planPlaceLanesOf
 } from './plan-place.js';
+import { createPrShelf } from './pr-locations.js';
 import {
   mergeQueueRefusalText,
   prWaitRowsOf as projectPrWaitRows
@@ -632,6 +633,7 @@ export function createWorkerView(mount_element, options = {}) {
    * @type {boolean}
    */
   let shelved_open = loadOpenFlag(SHELVED_OPEN_KEY);
+  const prShelf = createPrShelf();
   /**
    * The three Board-inherited filter axes, normalized at every read so a stored
    * value that drifted cannot empty a lane (UI-p7s2 §6).
@@ -2432,11 +2434,12 @@ export function createWorkerView(mount_element, options = {}) {
       : '';
     // 세 카운트는 데스크톱 KPI 줄과 모바일 리본이 함께 쓴다 — 같은 수를 두 번
     // 정의하지 않기 위해 템플릿 하나로 둔다.
+    const prs = prCounts(q);
     const counts = summaryChipsTemplate({
       running: group.live_count,
       // 보관 행은 PR 대기 개수에 들지 않는다 (UI-sd12 §3.4).
-      pr_wait: prWaitRows(m).filter((/** @type {any} */ r) => !r.shelved)
-        .length,
+      pr_wait: prs.waiting,
+      pr_shelved: prs.shelved,
       done: m.done.length,
       range_label: doneRangeLabel(),
       range_short: doneRangeShort(),
@@ -2916,11 +2919,14 @@ export function createWorkerView(mount_element, options = {}) {
     // 보관 행은 레인 본문과 개수에서 빠져 `보관 N` 묶음에만 선다 (UI-sd12 §3.4).
     const pr_wait_all = prWaitRows(m);
     const pr_wait = pr_wait_all.filter((/** @type {any} */ r) => !r.shelved);
-    const pr_wait_shelved = shelvedSectionTemplate(
+    const pr_wait_shelved = prShelf(
       pr_wait_all
         .filter((/** @type {any} */ r) => r.shelved)
         .map((/** @type {any} */ r) => miniRow(r)),
-      shelved_open
+      shelved_open,
+      queueStore?.get() ? last_workspaces : null,
+      m,
+      closedRangeSince(done_range)
     );
     const running = runningTiles(m);
     const candidate_pane = paneTemplate({
@@ -3048,6 +3054,10 @@ export function createWorkerView(mount_element, options = {}) {
           title: 'PR 대기',
           items: pr_wait,
           empty: 'PR 대기 없음',
+          preview:
+            pr_wait_all.length > pr_wait.length
+              ? `보관 ${pr_wait_all.length - pr_wait.length}`
+              : '',
           shelf: pr_wait_shelved,
           collapsible: true,
           collapsed: collapse.isCollapsed('pr_wait')

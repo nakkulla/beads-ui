@@ -198,7 +198,8 @@ export function createActiveLoginStatus(host, options) {
   function reloadCatalog() {
     const generation = ++catalog_generation;
     catalog_loading = true;
-    void (options.loadCatalog ?? loadAccountCatalog)().then((loaded) => {
+    /** @param {LoginCatalog} loaded */
+    const publish = (loaded) => {
       if (destroyed || generation !== catalog_generation) {
         return;
       }
@@ -206,7 +207,11 @@ export function createActiveLoginStatus(host, options) {
       catalog_read = true;
       catalog_loading = false;
       doRender();
-    });
+    };
+    const loading = options.loadCatalog
+      ? options.loadCatalog()
+      : loadAccountCatalog(publish);
+    void loading.then(publish);
   }
 
   function onStoreChange() {

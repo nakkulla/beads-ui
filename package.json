@@ -101,6 +101,7 @@
     "app/views/settings-dialog/session-model.js",
     "app/data/closed-range.js",
     "app/data/keyed-patch.js",
+    "app/data/pr-counts.js",
     "bin",
     "server",
     "CHANGES.md",

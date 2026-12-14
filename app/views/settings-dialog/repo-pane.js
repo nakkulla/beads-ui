@@ -27,6 +27,11 @@ import { live } from 'lit-html/directives/live.js';
 import { errorText } from '../../utils/error-text.js';
 import { showToast } from '../../utils/toast.js';
 import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
+import {
+  confirmedRevision,
+  hasRevision,
+  saveValues
+} from './save-confirmation.js';
 import { SIDE_AGENTS } from './session-model.js';
 
 /** Lower bound of the concurrency cap, mirroring the server's `MIN_SLOTS`. */
@@ -102,6 +107,8 @@ export function createRepoPane(host, options) {
    * @type {Record<string, unknown>|null}
    */
   let session_values = null;
+  /** @type {import('./save-confirmation.js').SettingsRevision|null} */
+  let revision = null;
   /** @type {string[]} */
   let session_warnings = [];
   let session_failed = false;
@@ -114,6 +121,7 @@ export function createRepoPane(host, options) {
     if (!isRecord(res)) {
       return;
     }
+    revision = confirmedRevision(res, root_dir);
     session_values = isRecord(res.values) ? { ...res.values } : {};
     session_warnings = Array.isArray(res.warnings) ? res.warnings : [];
     session_failed = false;
@@ -149,10 +157,14 @@ export function createRepoPane(host, options) {
         return;
       }
       try {
-        const res = await options.transport('set-session-defaults', {
+        const payload = {
           values: { [key]: value },
+          ...(revision ? { expected_revision: revision.revision } : {}),
           root_dir
-        });
+        };
+        const res = revision
+          ? await saveValues(options.transport, 'set-session-defaults', payload)
+          : await options.transport('set-session-defaults', payload);
         if (destroyed) {
           return;
         }
@@ -160,6 +172,9 @@ export function createRepoPane(host, options) {
       } catch (err) {
         if (destroyed) {
           return;
+        }
+        if (/** @type {any} */ (err)?.current) {
+          adoptSessionReply(/** @type {any} */ (err).current);
         }
         notify(`저장소 설정 저장 실패: ${errorText(err)}`);
       }
@@ -230,6 +245,9 @@ export function createRepoPane(host, options) {
    * @returns {Promise<any>}
    */
   async function sendCas(type, payload) {
+    if (destroyed || !hasRevision(freshestQueue())) {
+      return null;
+    }
     const attempt = () =>
       options.transport(type, {
         ...payload,

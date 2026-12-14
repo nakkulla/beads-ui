@@ -75,6 +75,7 @@ import {
   USAGE_PERIODS,
   normalizeLimitPolicy
 } from './limit-policy-editor.js';
+import { saveValues } from './save-confirmation.js';
 import { normalizeAppliesTo } from './session-model.js';
 
 /** Select value for `기본값 사용` (sent as `null`). */
@@ -715,7 +716,11 @@ export function createBulkPane(host, options) {
     const input = {
       targets: /** @type {any} */ (targets),
       send: (/** @type {string} */ type, /** @type {any} */ payload) =>
-        options.transport(type, payload),
+        (type === 'set-session-defaults' ||
+          type === 'set-workspace-accounts') &&
+        payload.expected_revision
+          ? saveValues(options.transport, type, payload)
+          : options.transport(type, payload),
       adopt: (/** @type {string} */ root_dir, /** @type {any} */ queue) => {
         adopted.set(root_dir, queue);
       },
@@ -755,7 +760,7 @@ export function createBulkPane(host, options) {
             detail: ''
           };
           try {
-            const response = await options.transport(
+            const response = await input.send(
               'set-session-defaults',
               target.kv_payload
             );
@@ -956,6 +961,13 @@ export function createBulkPane(host, options) {
     }
     const retryable = retryRootsOf(list).length > 0;
     return html`<div class="settings-dialog__bulk-results" data-bulk-results>
+      ${list.some(
+        (result) => result.state === 'applied' || result.state === 'partial'
+      )
+        ? html`<span role="status"
+            >저장한 실행 기본값은 다음 실행부터 적용됩니다</span
+          >`
+        : ''}
       ${list.map((result) => {
         const line = formatBulkResult(result);
         return html`<span
@@ -1862,7 +1874,7 @@ export function createBulkPane(host, options) {
     ? options.subscribeRows(() => doRender())
     : null;
 
-  void loadAccountCatalog().then((loaded) => {
+  void loadAccountCatalog((loaded) => {
     if (destroyed) {
       return;
     }

@@ -30,9 +30,6 @@ import {
   splitMonitorPipeline
 } from './keyed-patch.js';
 
-/**
- * @returns {{ get: () => Array<Record<string, any>>|null, getWorkspacesState: () => Array<Record<string, any>>, set: (list: Array<Record<string, any>>|null, state?: Array<Record<string, any>>|null, seq?: number) => void, applyPatch: (patch: import('./keyed-patch.js').KeyedPatch & { seq: number }) => boolean, clear: () => void, subscribe: (fn: () => void) => () => void }}
- */
 export function createMonitorPipelineStore() {
   /** @type {import('./keyed-patch.js').KeyedMap} */
   let keyed = new Map();
@@ -42,11 +39,14 @@ export function createMonitorPipelineStore() {
   let workspaces = null;
   /** @type {Array<Record<string, any>>} */
   let workspaces_state = [];
+  let confirmed_at = 0;
+  /** @type {{ workspaces: Array<Record<string, any>>, state: Array<Record<string, any>>, at: number }|null} */
+  let retained = null;
   let list_canonical = canonicalJson(workspaces);
   let state_canonical = canonicalJson(workspaces_state);
   /** @type {Set<() => void>} */
   const listeners = new Set();
-  const known_titles = createBeadTitleMemory();
+  let known_titles = createBeadTitleMemory();
 
   /**
    * @param {Array<Record<string, any>>} list
@@ -77,6 +77,9 @@ export function createMonitorPipelineStore() {
    * @param {Array<Record<string, any>>} state
    */
   function adopt(list, state) {
+    if (list) {
+      confirmed_at = Date.now();
+    }
     const next_list_canonical = canonicalJson(list);
     const next_state_canonical = canonicalJson(state);
     const list_changed = list_canonical !== next_list_canonical;
@@ -94,13 +97,18 @@ export function createMonitorPipelineStore() {
     }
   }
 
-  function clear() {
+  function suspend() {
+    if (workspaces) {
+      retained = { workspaces, state: workspaces_state, at: confirmed_at };
+    }
     keyed = new Map();
     last_seq = null;
     adopt(null, []);
   }
 
   return {
+    suspend,
+    retained: () => retained,
     get() {
       return workspaces;
     },
@@ -119,6 +127,7 @@ export function createMonitorPipelineStore() {
       });
       last_seq = seq;
       const body = assembleMonitorPipeline(keyed);
+      retained = null;
       adopt(
         Array.isArray(list) ? withKnownTitles(body.workspaces) : null,
         body.workspaces_state
@@ -127,7 +136,7 @@ export function createMonitorPipelineStore() {
     /** @param {import('./keyed-patch.js').KeyedPatch & { seq: number }} patch */
     applyPatch(patch) {
       if (last_seq === null || patch.seq !== last_seq + 1) {
-        clear();
+        suspend();
         return false;
       }
       keyed = applyKeyedPatch(keyed, patch);
@@ -136,7 +145,20 @@ export function createMonitorPipelineStore() {
       adopt(withKnownTitles(body.workspaces), body.workspaces_state);
       return true;
     },
-    clear,
+    /** @param {boolean} [forget_titles] */
+    clear(forget_titles = false) {
+      if (forget_titles) {
+        known_titles = createBeadTitleMemory();
+      }
+      if (retained) {
+        retained = null;
+        emit();
+      } else {
+        keyed = new Map();
+        last_seq = null;
+        adopt(null, []);
+      }
+    },
     /** @param {() => void} fn */
     subscribe(fn) {
       listeners.add(fn);

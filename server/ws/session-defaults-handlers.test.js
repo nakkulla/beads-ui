@@ -132,6 +132,49 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+test('rejects a concurrent writer that opened the same workspace account revision', async () => {
+  const { ws, sent } = fakeWs();
+  let value = { schema: 1, codex_account: 'original' };
+  kvGetJsonAtRoot.mockImplementation(async () => ({
+    ok: true,
+    value,
+    found: true
+  }));
+  kvSetJsonAtRoot.mockImplementation(async (_root, _key, next) => {
+    value = next;
+    return { ok: true };
+  });
+  const read = () =>
+    handleGetWorkspaceAccounts(ws, {
+      id: 'read',
+      type: 'get-workspace-accounts',
+      payload: { root_dir: WS_OTHER, with_revision: true }
+    });
+  await read();
+  const { revision } = sent[0].payload;
+  /** @param {string} account */
+  const save = (account) =>
+    handleSetWorkspaceAccounts(ws, {
+      id: account,
+      type: 'set-workspace-accounts',
+      payload: {
+        root_dir: WS_OTHER,
+        expected_revision: revision,
+        values: { codex_account: account }
+      }
+    });
+
+  await Promise.all([save('first'), save('second')]);
+  await read();
+
+  expect(sent[0].payload.root_dir).toBe(WS_OTHER);
+  expect(sent[1].ok).toBe(true);
+  expect(sent[2].error.code).toBe('revision_conflict');
+  expect(sent[3].payload.revision).not.toBe(revision);
+  expect(sent[3].payload.values.codex_account).toBe('first');
+  expect(kvSetJsonAtRoot).toHaveBeenCalledTimes(1);
+});
+
 describe('session defaults preset identity', () => {
   function changedDefaultsFixture() {
     const store = getWorkerRuntime().queueStore;

@@ -1020,6 +1020,14 @@ describe('monitor keyed patch lifecycle', () => {
       sentTypes(client).filter((type) => type.endsWith('monitor-pipeline'))
     ).toEqual(['unsubscribe-monitor-pipeline', 'subscribe-monitor-pipeline']);
     expect(store.get()).toBeNull();
+    expect(
+      document.querySelector('#monitor-root [role="status"] time')
+    ).not.toBeNull();
+    expect(
+      document
+        .querySelector('#monitor-queue .worker-mini[data-bead-id="UI-wait"]')
+        ?.closest('[inert]')
+    ).toBeTruthy();
   });
 
   test('shows a fatal error and releases a rejected recovery subscription', async () => {
@@ -1080,6 +1088,9 @@ describe('monitor keyed patch lifecycle', () => {
         sentTypes(client).filter((type) => type.endsWith('monitor-pipeline'))
       ).toEqual(['unsubscribe-monitor-pipeline', 'subscribe-monitor-pipeline']);
       expect(store.get()[0].queue).toEqual([]);
+      expect(
+        document.querySelector('#monitor-queue')?.closest('[inert]')
+      ).toBeNull();
     }
   );
 

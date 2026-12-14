@@ -4259,6 +4259,7 @@ function summaryChipPrefix(id) {
  * @param {Object} options
  * @param {number} options.running
  * @param {number} options.pr_wait
+ * @param {number} [options.pr_shelved]
  * @param {number} options.done
  * @param {string} options.range_label - The long form (`최근 7일`).
  * @param {string} options.range_short - The chip form (`7일`).
@@ -4270,14 +4271,18 @@ function summaryChipPrefix(id) {
  * @returns {import('lit-html').TemplateResult}
  */
 export function summaryChipsTemplate(options) {
+  const shelved = options.pr_shelved || 0;
   const short = options.range_short || options.range_label;
   const done_prefix = summaryChipPrefix('done');
   return html`<span class="ui-chip worker-kpi__chip worker-kpi__chip--running"
       >${summaryChipPrefix('running')} <b>${options.running}</b></span
     ><span
       class="ui-chip worker-kpi__chip worker-kpi__chip--pr"
-      title="PR 머지를 기다리는 이슈"
-      >${summaryChipPrefix('pr_wait')} <b>${options.pr_wait}</b></span
+      title=${`PR 전체 ${options.pr_wait + shelved} · 대기 ${options.pr_wait} · 보관 ${shelved}`}
+      >${summaryChipPrefix('pr_wait')}
+      <b>${options.pr_wait + shelved}</b>${shelved
+        ? ` · 대기 ${options.pr_wait} · 보관 ${shelved}`
+        : ''}</span
     ><span
       class="ui-chip worker-kpi__chip worker-kpi__chip--done"
       title=${`${options.range_label} ${done_prefix}`}
@@ -6168,21 +6173,23 @@ export function paneTemplate(pane) {
             ${pane.shelf ? pane.shelf : ''}
             ${pane.body
               ? pane.body
-              : pane.items.length === 0
-                ? html`<div class="worker-pane__empty">
-                    ${pane.empty || ''}
-                  </div>`
-                : pane.items.map((it) =>
-                    pane.lane === 'candidate'
-                      ? candidateCard(it, pane.place_menu, {
-                          onOpenDoc: pane.onOpenDoc,
-                          placement_status: pane.placement_status?.(it),
-                          ...(pane.recommend
-                            ? { recommend: pane.recommend(it) }
-                            : {})
-                        })
-                      : miniRow(it)
-                  )}
+              : pane.lane === 'pr_wait' && pane.shelf && pane.items.length === 0
+                ? ''
+                : pane.items.length === 0
+                  ? html`<div class="worker-pane__empty">
+                      ${pane.empty || ''}
+                    </div>`
+                  : pane.items.map((it) =>
+                      pane.lane === 'candidate'
+                        ? candidateCard(it, pane.place_menu, {
+                            onOpenDoc: pane.onOpenDoc,
+                            placement_status: pane.placement_status?.(it),
+                            ...(pane.recommend
+                              ? { recommend: pane.recommend(it) }
+                              : {})
+                          })
+                        : miniRow(it)
+                    )}
           </div>`}
   </section>`;
 }

@@ -84,4 +84,42 @@ describe('agy account catalog (UI-qlxsw)', () => {
 
     expect(catalog.agy).toEqual({ accounts: rows, active: rows[0] });
   });
+
+  test('publishes a ready provider while a different usage request is pending', async () => {
+    const active = {
+      key: 'claude',
+      email: 'claude@example.test',
+      active: true
+    };
+    const ready = vi.fn();
+    /** @type {() => void} */
+    let release = () => {};
+    const pending = new Promise((resolve) => {
+      release = () => resolve(null);
+    });
+    vi.stubGlobal('fetch', async (/** @type {string} */ url) => {
+      if (url === '/api/codex-usage') {
+        await pending;
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          accounts: url === '/api/claude-usage' ? [active] : []
+        })
+      };
+    });
+
+    const loaded = loadAccountCatalog(ready);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const early = [...ready.mock.calls];
+    release();
+    await loaded;
+
+    expect(early).toContainEqual([
+      expect.objectContaining({
+        claude: { accounts: [active], active },
+        codex: null
+      })
+    ]);
+  });
 });

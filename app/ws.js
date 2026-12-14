@@ -10,6 +10,7 @@
  *   const data = await ws.send('update-status', { id, status: 'open' });
  *   const off = ws.on('snapshot', (payload) => { <push event> });
  */
+import { isReadRequest } from './data/channel-recovery.js';
 import { MESSAGE_TYPES, makeRequest, nextId } from './protocol.js';
 import { debug } from './utils/logging.js';
 
@@ -118,6 +119,8 @@ export function createWsClient(options = {}) {
       ws?.send(JSON.stringify(req));
     } catch (err) {
       log('ws send failed', err);
+      pending.get(req.id)?.reject(err);
+      pending.delete(req.id);
     }
   }
 
@@ -129,7 +132,7 @@ export function createWsClient(options = {}) {
     // flush queue
     while (queue.length) {
       const req = queue.shift();
-      if (req) {
+      if (req && pending.has(req.id)) {
         sendRaw(req);
       }
     }
@@ -179,12 +182,13 @@ export function createWsClient(options = {}) {
   function onClose() {
     state = 'closed';
     log('ws closed');
-    notifyConnection(state);
+    queue.length = 0;
     // fail all pending
     for (const [id, p] of pending.entries()) {
       p.reject(new Error('ws disconnected'));
       pending.delete(id);
     }
+    notifyConnection(state);
     attempts += 1;
     scheduleReconnect();
   }
@@ -195,16 +199,30 @@ export function createWsClient(options = {}) {
     }
     const url = resolveUrl();
     try {
-      ws = new WebSocket(url);
+      const socket = new WebSocket(url);
+      ws = socket;
       log('ws connecting %s', url);
       state = 'connecting';
       notifyConnection(state);
-      ws.addEventListener('open', onOpen);
-      ws.addEventListener('message', onMessage);
+      socket.addEventListener('open', () => {
+        if (ws === socket) {
+          onOpen();
+        }
+      });
+      socket.addEventListener('message', (event) => {
+        if (ws === socket) {
+          onMessage(event);
+        }
+      });
       ws.addEventListener('error', () => {
         // let close handler handle reconnect
       });
-      ws.addEventListener('close', onClose);
+      socket.addEventListener('close', () => {
+        if (ws === socket) {
+          ws = null;
+          onClose();
+        }
+      });
     } catch (err) {
       log('ws connect failed %o', err);
       scheduleReconnect();
@@ -225,11 +243,40 @@ export function createWsClient(options = {}) {
       if (!MESSAGE_TYPES.includes(type)) {
         return Promise.reject(new Error(`unknown message type: ${type}`));
       }
+      if ((!ws || ws.readyState !== ws.OPEN) && !isReadRequest(type)) {
+        return Promise.reject(new Error('연결을 확인한 뒤 변경할 수 있습니다'));
+      }
       const id = nextId();
       const req = makeRequest(type, payload, id);
       log('send %s id=%s', type, id);
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject, type });
+        const settings =
+          /^(set-(session-defaults|workspace-accounts|worker-url-common)|worker-queue-set-|worker-provider-limit-policy-set|worker-repo-ops-opt-out-toggle|impl-preset-|apply-impl-preset-global)|-set$/.test(
+            type
+          ) || /** @type {any} */ (payload)?.with_revision === true;
+        if (settings) {
+          const timeout = setTimeout(() => {
+            pending.delete(id);
+            reject(
+              Object.assign(new Error('설정 응답 시간 초과'), {
+                code: 'timeout'
+              })
+            );
+          }, 60000);
+          pending.set(id, {
+            type,
+            resolve(value) {
+              clearTimeout(timeout);
+              resolve(value);
+            },
+            reject(error) {
+              clearTimeout(timeout);
+              reject(error);
+            }
+          });
+        } else {
+          pending.set(id, { resolve, reject, type });
+        }
         if (ws && ws.readyState === ws.OPEN) {
           sendRaw(req);
         } else {

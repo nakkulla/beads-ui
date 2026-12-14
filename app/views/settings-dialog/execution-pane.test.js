@@ -2387,6 +2387,64 @@ function pick(root, key, value) {
 }
 
 describe('createExecutionPane session-defaults lifecycle', () => {
+  test('checks the stored value after a lost reply without repeating the write', async () => {
+    const values = { impl_runtime: 'codex' };
+    let revision = 'initial';
+    const { pane, root, calls } = mount({
+      root_dir: REPO_B,
+      transport: async (
+        /** @type {string} */ type,
+        /** @type {any} */ payload
+      ) => {
+        if (type === 'set-session-defaults') {
+          Object.assign(values, payload.values);
+          revision = 'saved';
+          throw new Error('ws disconnected');
+        }
+        return {
+          root_dir: REPO_B,
+          revision,
+          values: { ...values },
+          warnings: [],
+          worker_url: { status: 'unavailable' }
+        };
+      }
+    });
+    await pane.load();
+
+    pick(root, 'impl_speed', 'fast');
+    await finishRefresh();
+
+    expect(payloadsOf(calls, 'get-session-defaults')).toHaveLength(2);
+    expect(payloadsOf(calls, 'set-session-defaults')).toEqual([
+      {
+        root_dir: REPO_B,
+        expected_revision: 'initial',
+        values: { impl_speed: 'fast' }
+      }
+    ]);
+    expect(root.querySelector('[data-save-state="verified"]')).not.toBeNull();
+    expect(pane.sessionDraft().impl_speed).toBe('fast');
+  });
+
+  test('blocks a write after an unconfirmed target read', async () => {
+    const { pane, root, calls } = mount({
+      root_dir: REPO_B,
+      queue: queueRow({ revision: undefined }),
+      transport: async () => ({
+        root_dir: '/other',
+        values: { impl_runtime: 'codex' },
+        warnings: []
+      })
+    });
+    await pane.load();
+
+    pick(root, 'impl_review_effort', 'high');
+    await finishRefresh();
+
+    expect(payloadsOf(calls, 'set-session-defaults')).toHaveLength(0);
+  });
+
   test('adopts a newer readback on focus while no edit is pending', async () => {
     /** @type {Record<string, string>} */
     let values = { impl_speed: 'default' };

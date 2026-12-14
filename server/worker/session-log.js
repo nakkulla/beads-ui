@@ -449,7 +449,7 @@ function activityOf(line, at, delegated, delegated_runtime) {
  *   resolveLog: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => SessionLogLocation,
  *   publish: (workspace: string, attempt_id: string, event: unknown, launch_id?: string, offset?: number) => void,
  *   attach: (workspace: string, attempt_id: string, events: import('node:events').EventEmitter) => void,
- *   read: (workspace: string, attempt_id: string, options?: { end_offset?: number } & SessionLogReadOptions) => unknown[],
+ *   read: (workspace: string, attempt_id: string, options?: { end_offset?: number, onBoundary?: (offset: number) => void } & SessionLogReadOptions) => unknown[],
  *   readDelegation: (workspace: string, attempt_id: string, launch_id: string, known_session?: unknown, options?: SessionLogReadOptions) => { lines: unknown[], last_event_at: number|null, offset: number },
  *   lastEventAtOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
  *   lineBoundaryOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
@@ -846,8 +846,7 @@ export function createSessionLog(options = {}) {
    * One subagent's transcript, filtered out of the parent's session log
    * (UI-2mpn §6.3): the lines tagged with its launch id plus the `tool_result`
    * that ends it. `offset` is the parent log's own line boundary — the
-   * republished live appends carry none, so they always pass the subscriber's
-   * boundary filter and nothing is dropped.
+   * republished live appends use the same parent file coordinates.
    *
    * @param {string} workspace
    * @param {string} attempt_id
@@ -972,8 +971,8 @@ export function createSessionLog(options = {}) {
      * @param {string} attempt_id
      * @param {unknown} event
      * @param {string} [launch_id]
-     * @param {number} [offset] - Byte offset of this line in its delegation
-     * stream, so a subscriber can drop what its snapshot already contained.
+     * @param {number} [offset] - A byte inside this line in its source file,
+     * so a subscriber can drop what its snapshot already contained.
      */
     publish(workspace, attempt_id, event, launch_id, offset) {
       const delegation_id =
@@ -1015,15 +1014,19 @@ export function createSessionLog(options = {}) {
      * @param {import('node:events').EventEmitter} events
      */
     attach(workspace, attempt_id, events) {
-      events.on('raw', (obj) => {
+      events.on('raw', (obj, end_offset) => {
         try {
-          this.publish(workspace, attempt_id, obj);
+          // The reader gives an exclusive end. The final byte of this line
+          // is below the snapshot boundary exactly when it was in the prefix.
+          const offset =
+            typeof end_offset === 'number' ? end_offset - 1 : undefined;
+          this.publish(workspace, attempt_id, obj, undefined, offset);
           // A subagent line belongs to two streams at once (UI-2mpn §6.3): the
           // parent transcript, which folds it under the `Agent` call, and the
           // subagent drawer, which has no file of its own to tail.
           const launch_id = delegatedLaunchIdOf(obj);
           if (launch_id) {
-            this.publish(workspace, attempt_id, obj, launch_id);
+            this.publish(workspace, attempt_id, obj, launch_id, offset);
           }
         } catch {
           // A broken subscriber must never crash the session.
@@ -1128,7 +1131,7 @@ export function createSessionLog(options = {}) {
      *
      * @param {string} workspace
      * @param {string} attempt_id
-     * @param {{ end_offset?: number } & SessionLogReadOptions} [options] - Stop
+     * @param {{ end_offset?: number, onBoundary?: (offset: number) => void } & SessionLogReadOptions} [options] - Stop
      * at this byte offset (the handoff boundary above); the rest belongs to
      * another reader. `bead_id`/`log_path` steer the §4 resolution ladder.
      * @returns {unknown[]}
@@ -1138,10 +1141,11 @@ export function createSessionLog(options = {}) {
       if (bytes === null) {
         return [];
       }
-      const raw =
-        typeof options.end_offset === 'number'
-          ? bytes.subarray(0, options.end_offset).toString('utf8')
-          : bytes.toString('utf8');
+      const end = options.onBoundary
+        ? bytes.lastIndexOf(0x0a) + 1
+        : options.end_offset;
+      options.onBoundary?.(end ?? 0);
+      const raw = bytes.subarray(0, end).toString('utf8');
       /** @type {unknown[]} */
       const out = [];
       for (const line of raw.split(/\r?\n/)) {

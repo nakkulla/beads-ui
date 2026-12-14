@@ -12007,7 +12007,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       queueStore,
       transport
     });
-    return { mount, transport };
+    return { mount, transport, queueStore };
   }
 
   /**
@@ -12993,6 +12993,72 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
     expect(discard.disabled).toBe(true);
     expect(discard.getAttribute('title')).toContain('[취소]');
+  });
+
+  test('keeps a shelf-only lane reachable with its complete PR counts', () => {
+    const { mount } = mountLane(
+      laneOf(['RD-1', 'RD-2'], {
+        merge_shelved: { 'RD-1': { at: 1 }, 'RD-2': { at: 1 } }
+      })
+    );
+
+    const summary = mount.querySelector('.worker-kpi__chip--pr');
+    const shelf = mount.querySelector(
+      '#worker-pane-pr-wait .worker-shelved__summary'
+    );
+
+    expect(summary?.textContent).toMatch(/PR\s*2.*대기\s*0.*보관\s*2/);
+    expect(shelf?.textContent).toContain('2');
+    expect(
+      mount.querySelector('#worker-pane-pr-wait .worker-pane__empty')
+    ).toBeNull();
+  });
+
+  test('waits for completion evidence when an external PR disappears', () => {
+    const { mount, queueStore } = mountLane(
+      laneOf(['RD-1'], {
+        pr_wait: [{ bead_id: 'RD-1', added_at: 1, external: true }]
+      })
+    );
+    const location = () =>
+      mount
+        .querySelector('#worker-pane-pr-wait [data-pr-location]')
+        ?.getAttribute('data-pr-location');
+
+    queueStore.set(laneOf([]));
+    const missing = location();
+    queueStore.set(
+      laneOf([], { done: [{ bead_id: 'RD-1', added_at: startOfToday() - 1 }] })
+    );
+    const outside = location();
+    queueStore.set(
+      laneOf([], { done: [{ bead_id: 'RD-1', added_at: Date.now() }] })
+    );
+
+    expect([missing, outside, location()]).toEqual([
+      'external_pending',
+      'out_of_range',
+      'done'
+    ]);
+  });
+
+  test('distinguishes a closed unmerged PR from a completed issue', () => {
+    const { mount } = mountLane(
+      laneOf(['RD-1'], {
+        pr_observations: {
+          'RD-1': { pr: { state: 'CLOSED' }, gate: { tier: 'closed_unmerged' } }
+        }
+      })
+    );
+
+    const lane = mount.querySelector('#worker-pane-pr-wait');
+
+    expect(
+      lane?.querySelector('[data-pr-location="closed_unmerged"]')
+    ).not.toBeNull();
+    expect(
+      mount.querySelector('#worker-pane-done [data-bead-id="RD-1"]')
+    ).toBeNull();
   });
 
   test('offers [보관] right after [머지] on an unshelved local row', () => {

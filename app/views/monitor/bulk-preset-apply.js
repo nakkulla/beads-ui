@@ -197,6 +197,9 @@ export function planBulkApply({
         mode: 'preset',
         payload: {
           preset_id,
+          ...(row.session_defaults_revision
+            ? { expected_session_revision: row.session_defaults_revision }
+            : {}),
           expected_revision: preset_state ? preset_state.revision : 0,
           expected_queue_revision: revision,
           root_dir
@@ -207,7 +210,13 @@ export function planBulkApply({
         root_dir,
         name,
         mode: 'form',
-        kv_payload: { values: { ...form.kv_values }, root_dir },
+        kv_payload: {
+          values: { ...form.kv_values },
+          root_dir,
+          ...(row.session_defaults_revision
+            ? { expected_revision: row.session_defaults_revision }
+            : {})
+        },
         queue_payload: {
           values: { ...form.queue_values },
           root_dir,
@@ -547,7 +556,12 @@ async function runPresetTarget(target, send, adopt, isCancelled) {
     // 그 저장소가 쓰였는지를 호출자가 알게 한다.
     if (isCancelled?.() === true) {
       cancelled = true;
-    } else if (!isError(res) && isRecord(res) && res.queue_applied === false) {
+    } else if (
+      !isError(res) &&
+      isRecord(res) &&
+      res.queue_applied === false &&
+      !payload.expected_session_revision
+    ) {
       res = await send(PRESET_APPLY_OP, {
         ...payload,
         expected_queue_revision: freshRevision(
