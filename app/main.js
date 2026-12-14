@@ -272,7 +272,7 @@ function createAdrStore() {
  * shared detail overlay.
  *
  * @param {HTMLElement} root_element - The container element to render into.
- * @param {{ client: ReturnType<typeof createWsClient>, ready: (getState: () => import('./state.js').AppState) => void }} [preview]
+ * @param {{ client: ReturnType<typeof createWsClient>, gotoIssue: (id: string) => void, ready: (getState: () => import('./state.js').AppState, selectIssue: (id: string) => void) => void }} [preview]
  */
 export function bootstrap(root_element, preview) {
   const log = debug('main');
@@ -1798,6 +1798,7 @@ export function bootstrap(root_element, preview) {
     });
 
     const router = createHashRouter(store);
+    const gotoIssue = preview?.gotoIssue ?? router.gotoIssue;
     if (!window.location.hash && last_view === 'maintenance') {
       window.history.replaceState(null, '', '#/maintenance');
     }
@@ -2085,7 +2086,7 @@ export function bootstrap(root_element, preview) {
       modelVisibilityStore: model_visibility_store,
       timingSettingsStore: timing_settings_store,
       gotoIssue: (id) =>
-        preview ? router.gotoIssue(id) : store.setState({ selected_id: id }),
+        preview ? gotoIssue(id) : store.setState({ selected_id: id }),
       getWorkspacePath: () => store.getState().workspace.current?.path,
       // blocked 칩이 타 레포 blocker를 열 때 쓰는 전환 경로 (UI-u6zf §5.3) —
       // 모니터에 넘기는 것과 같은 함수다.
@@ -2135,7 +2136,7 @@ export function bootstrap(root_element, preview) {
       sessionLogStore: session_log_store,
       // 레포 배지·섹션 `Worker ↗` 클릭이 그 레포의 Worker 탭으로 넘어간다 (§11).
       router,
-      gotoIssue: (id) => router.gotoIssue(id),
+      gotoIssue,
       getWorkspacePath: () => store.getState().workspace.current?.path,
       switchWorkspace: (root_dir) => handleWorkspaceChange(root_dir),
       openDoc
@@ -2245,7 +2246,7 @@ export function bootstrap(root_element, preview) {
           if (!preview && store.getState().view === 'worker') {
             store.setState({ selected_id: id });
           } else {
-            router.gotoIssue(id);
+            gotoIssue(id);
           }
         };
         const current = store.getState().workspace.current?.path;
@@ -2395,7 +2396,7 @@ export function bootstrap(root_element, preview) {
     void loadWorkspaces().finally(() => {
       workspace_bootstrap_done = true;
       resolve_workspace_bootstrap();
-      preview?.ready(store.getState);
+      preview?.ready(store.getState, router.gotoIssue);
       if (settings_dialog_open) {
         settings_dialog.refreshTarget();
       }

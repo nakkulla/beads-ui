@@ -197,8 +197,9 @@ const row = {
  * @param {string} html
  * @param {string} script
  * @param {string} [layout]
+ * @param {string[]} [roots]
  */
-async function openTab(html, script, layout) {
+async function openTab(html, script, layout, roots = [row.root_dir]) {
   const win = /** @type {Window & typeof globalThis} */ (
     new JSDOM(html, {
       runScripts: 'outside-only',
@@ -239,7 +240,7 @@ async function openTab(html, script, layout) {
       const payload =
         type === 'list-workspaces'
           ? {
-              workspaces: [{ path: row.root_dir, database: 'sample' }],
+              workspaces: roots.map((path) => ({ path, database: 'sample' })),
               current: { root_dir: row.root_dir, db_path: 'sample' }
             }
           : {};
@@ -351,6 +352,54 @@ async function openTab(html, script, layout) {
   }
   return { win, doc, requests, click, settle, http, cards };
 }
+
+test('requires a workspace before reading a pasted issue hash but remembers the owner of a card', async () => {
+  const { buildPreview } = await import('./app-preview.js');
+  const { html, script } = await buildPreview(path.resolve('app'), false);
+  const { win, doc, click, requests, settle } = await openTab(
+    html,
+    script.toString(),
+    'compact',
+    [row.root_dir, '/work/b']
+  );
+  const pending = /** @type {HTMLElement} */ (
+    doc.getElementById('preview-pending')
+  );
+  /** @param {string} id */
+  const detailReads = (id) =>
+    requests
+      .filter(
+        ({ payload }) =>
+          payload?.bead_id === id ||
+          payload?.id === id ||
+          payload?.params?.id === id
+      )
+      .map(({ type }) => type);
+
+  win.location.hash = '#/worker?issue=UI-13';
+  await settle();
+
+  expect(detailReads('UI-13')).toEqual([]);
+  expect(pending.hidden).toBe(false);
+  expect(win.location.hash).toBe('#/worker');
+  click('#preview-confirm');
+  await settle();
+  expect(detailReads('UI-13')).toContain('get-comments');
+  expect(pending.hidden).toBe(true);
+
+  win.history.back();
+  await settle();
+  click('#worker-pane-queue .worker-mini__title');
+  await settle();
+  expect(detailReads('A-2')).toContain('get-comments');
+  expect(pending.hidden).toBe(true);
+  win.location.hash = '#/monitor';
+  await settle();
+  win.history.back();
+  await settle();
+  expect(win.location.hash).toBe('#/worker?issue=A-2');
+  expect(pending.hidden).toBe(true);
+});
 
 test('replays one pipeline per tab and keeps the live session through layout and lane changes', async () => {
   const { buildPreview } = await import('./app-preview.js');

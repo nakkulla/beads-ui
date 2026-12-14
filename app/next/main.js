@@ -37,6 +37,17 @@ function issue() {
   }
 }
 
+/** @param {import('../state.js').WorkspaceState|undefined} workspace */
+function onlyVisibleWorkspace(workspace) {
+  if (!workspace?.current) {
+    return false;
+  }
+  const visible = workspace.available.filter(
+    (item) => !workspace.hidden.includes(item.path)
+  );
+  return visible.length === 1 && visible[0].path === workspace.current.path;
+}
+
 function start() {
   const root = element('#preview-app');
   const html = document.documentElement;
@@ -48,6 +59,8 @@ function start() {
   const requested_view = view();
   /** @type {(() => import('../state.js').AppState)|undefined} */
   let getState;
+  /** @type {((id: string) => void)|undefined} */
+  let selectIssue;
   /** @type {string|null} */
   let unconfirmed = null;
 
@@ -56,6 +69,26 @@ function start() {
     pending.hidden = false;
     unconfirmed = id;
     element('#preview-confirm').textContent = id + ' 열기';
+  }
+
+  /**
+   * Cards and confirmed selections already have a workspace. Bind it to
+   * this exact history entry before the router opens the detail.
+   *
+   * @param {string} id
+   */
+  function gotoIssue(id) {
+    const owner = getState?.().workspace.current?.path;
+    if (!owner || !selectIssue) {
+      requestWorkspace(id);
+      return;
+    }
+    const hash = issueHashFor(view(), id);
+    if (location.hash !== hash) {
+      history.pushState({ workspace: owner, issue: id }, '', hash);
+    }
+    sync();
+    selectIssue(id);
   }
   element('#preview-confirm').addEventListener('click', () => {
     const picker = document.querySelector('.workspace-picker__select');
@@ -66,7 +99,7 @@ function start() {
       picker.value &&
       picker.value === getState?.().workspace.current?.path
     ) {
-      location.hash = issueHashFor(view(), unconfirmed);
+      gotoIssue(unconfirmed);
     }
   });
   element('#preview-cancel').addEventListener('click', () => {
@@ -85,14 +118,22 @@ function start() {
     let id = issue();
     const workspace = getState?.().workspace;
     const owner = workspace?.current?.path;
-    if (id && history.state?.workspace && history.state.workspace !== owner) {
-      // History may point to the same issue ID in a previously selected repo.
+    const target = history.state;
+    const identified = target?.workspace
+      ? target.workspace === owner && target.issue === id
+      : onlyVisibleWorkspace(workspace);
+    if (id && !identified) {
+      // A pasted hash has no owner. An old entry can name a different repo.
       requestWorkspace(id);
       id = null;
     }
     const hash = id ? issueHashFor(current, id) : '#/' + current;
     if (location.hash !== hash || (id && owner)) {
-      history.replaceState(id && owner ? { workspace: owner } : null, '', hash);
+      history.replaceState(
+        id && owner ? { workspace: owner, issue: id } : null,
+        '',
+        hash
+      );
     }
     if (id) {
       pending.hidden = true;
@@ -164,20 +205,15 @@ function start() {
   const client = { ...socket, send: previewSend(socket.send) };
   bootstrap(root, {
     client,
-    ready(readState) {
+    gotoIssue,
+    ready(readState, select) {
       getState = readState;
-      if (!requested || view() !== requested_view || issue()) {
+      selectIssue = select;
+      if (!requested || unconfirmed || view() !== requested_view || issue()) {
         return;
       }
-      const state = readState();
-      const visible = state.workspace.available.filter(
-        (item) => !state.workspace.hidden.includes(item.path)
-      );
-      if (
-        visible.length === 1 &&
-        visible[0].path === state.workspace.current?.path
-      ) {
-        location.hash = issueHashFor(view(), requested);
+      if (onlyVisibleWorkspace(readState().workspace)) {
+        gotoIssue(requested);
       } else {
         requestWorkspace(requested);
       }
