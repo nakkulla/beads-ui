@@ -7,6 +7,11 @@
 - 선행: `UI-83tq`(blocks — 같은 파일 무리와 판정 술어 재사용)
 - 관련: `UI-pmfr`(재시작 채택 정리, 머지됨 a77a299)
 
+> **2026-12-14 · UI-dwtn에서 대체됨.** 아래는 도입 당시의 설계다.
+> 현재 복원 조건은 [연속 재시작 뒤 자동 진행 복원](2026-12-09-auto-advance-restart-intent-design.md#동작)을 따른다.
+> 공유 서버는 저장소별 복구를 마친 뒤 기존 ON을 복원한다. 자체 배포의 성공 기록과
+> 재시작 마커는 배포 판정에서만 사용한다.
+
 ## 1. 문제와 관측
 
 `load()`의 restart-safety(`queue-store.js ensureLoaded`, worker-phase2 spec

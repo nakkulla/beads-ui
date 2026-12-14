@@ -50,7 +50,6 @@ import {
   resolveCswapPath
 } from '../routes/claude-usage.js';
 import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
-import { createRuntimeIdentity } from '../runtime-identity.js';
 import { resolveSpecId } from '../spec-id.js';
 import { watchDb } from '../watcher.js';
 import { parsePrNumber } from '../workflow-enrich.js';
@@ -956,7 +955,7 @@ export function defaultProbePid(pid) {
  *   repoOperationArchive?: ReturnType<typeof createRepoOperationArchive>,
  *   providerHealth?: ReturnType<typeof createProviderHealth>,
  *   repoOperationMigration?: { run: () => Promise<any> },
- *   autoAdvanceRestore?: ReturnType<typeof createAutoAdvanceRestoreController>,
+ *   runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null,
  *   getSubscriberCount?: () => number,
  *   runJson?: typeof runBdJsonProjected,
  *   kvGet?: (workspace: string, key: string) => ReturnType<typeof kvGetJson>,
@@ -1207,35 +1206,6 @@ export function createWorkerAttachment(workspace_root, options = {}) {
           ...input
         })
     });
-  // The pre-restart auto-advance restore controller asks whether a boot-time
-  // deploy candidate reached terminal success even after a successor adopted
-  // its target (UI-s582 §1 retired the repair chain that used to answer this).
-  // A succeeded deploy for the SAME pinned target sha is that proof, read from
-  // the durable records only — nothing here reports on itself.
-  const deployTargetJudge = {
-    /**
-     * @param {{ workspace: string, operation_id: string }} input
-     */
-    async judge(input) {
-      const queue = runtime.queueStore.snapshot(input.workspace);
-      const operation = queue.repo_operations[input.operation_id];
-      if (!operation || typeof operation.target_sha !== 'string') {
-        return { verdict: 'unresolved', evidence: null };
-      }
-      for (const [candidate_id, candidate] of Object.entries(
-        queue.repo_operations
-      )) {
-        if (
-          candidate.kind === 'deploy' &&
-          candidate.state === 'succeeded' &&
-          candidate.target_sha === operation.target_sha
-        ) {
-          return { verdict: 'chain_closed', evidence: candidate_id };
-        }
-      }
-      return { verdict: 'unresolved', evidence: null };
-    }
-  };
   // The outward attempt-lifecycle push (UI-2yoq). Config is read per call, so a
   // machine that never opted into `[worker.notify]` pushes nothing and a toggle
   // takes effect without a restart.
@@ -1313,7 +1283,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       : {}),
     // The automatic failure conversation of a manual deploy (UI-jbl1 §3.1).
     failureConversation: runtime.failureConversation,
-    autoAdvanceRestore: options.autoAdvanceRestore
+    runtime_identity: options.runtime_identity
   });
   const quickfixLanding =
     options.quickfixLanding ||
@@ -1804,6 +1774,17 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       notifyChanged: (/** @type {string} */ ws_key) => emitQueueChanged(ws_key)
     });
 
+  const auto_advance_restore = createAutoAdvanceRestoreController({
+    runtime_identity: options.runtime_identity,
+    workspace: keyFor(workspace_root),
+    repo,
+    store: runtime.queueStore,
+    locks: runtime.locks,
+    notifyChanged: emitQueueChanged,
+    tick: (workspace) => scheduler.tick(workspace),
+    log
+  });
+
   // The periodic reconcile pass. `createPoller` is reused for the unref'd
   // interval and its double-start guard, but its gate is a SUBSCRIBER gate and
   // reconcile must run without one: the state needing recovery most is a
@@ -1820,6 +1801,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       Promise.resolve(repoOperationCoordinator.reconcile(ws_key))
         .then(() => {
           scheduler.observeQuickfixDeployWaits(ws_key);
+          return auto_advance_restore.restore();
         })
         .catch((err) => {
           log('repo-operation reconcile pass failed for %s: %o', ws_key, err);
@@ -2858,7 +2840,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // still exists (UI-w0hi §3); the manager itself stays attachment-owned.
     worktree,
     admission,
-    deployTargetJudge,
+    auto_advance_restore,
     repoOperationCoordinator,
     repoOperationMigration,
     recordRetention,
@@ -3054,9 +3036,6 @@ export function bindExternalWaitHooks({
  * @type {Map<string, Promise<void>>}
  */
 const ATTACHMENT_STARTUPS = new Map();
-
-/** @type {ReturnType<typeof createAutoAdvanceRestoreController>|null} */
-let auto_advance_restore_controller = null;
 
 /**
  * @param {string} workspace_root
@@ -3552,9 +3531,11 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
     log('provider health startup failed for %s: %o', key, err);
     return;
   }
+  let repo_reconciled = false;
   try {
     await att.repoOperationCoordinator.reconcile(key);
     att.scheduler.observeQuickfixDeployWaits(key);
+    repo_reconciled = true;
   } catch (err) {
     log('repo-operation startup reconcile failed for %s: %o', key, err);
   }
@@ -3584,6 +3565,9 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
   } catch (err) {
     log('repo-operation cleanup resume failed for %s: %o', key, err);
     return;
+  }
+  if (repo_reconciled) {
+    void att.auto_advance_restore.restore();
   }
   if (start_pr_poller) {
     try {
@@ -3665,27 +3649,6 @@ export function initWorkerRuntime(input) {
   /** @type {ReturnType<typeof createWorkerAttachment>[]} */
   const built = [];
   const countFor = input.getSubscriberCount;
-  if (!auto_advance_restore_controller) {
-    let runtime_identity = null;
-    if (Object.hasOwn(input, 'runtime_identity')) {
-      runtime_identity = input.runtime_identity;
-    } else {
-      try {
-        const config = getConfig();
-        const created = createRuntimeIdentity({
-          host: config.host,
-          port: config.port
-        });
-        runtime_identity = created.ok ? created.identity : null;
-      } catch {
-        runtime_identity = null;
-      }
-    }
-    auto_advance_restore_controller = createAutoAdvanceRestoreController({
-      runtime_identity
-    });
-  }
-  const restore_controller = auto_advance_restore_controller;
   /** @type {Map<string, { att: ReturnType<typeof createWorkerAttachment>, created: boolean }>} */
   const starts = new Map();
   for (const ws of input.workspaces || []) {
@@ -3697,23 +3660,13 @@ export function initWorkerRuntime(input) {
     let created = false;
     if (!att) {
       att = createWorkerAttachment(key, {
-        autoAdvanceRestore: restore_controller,
+        runtime_identity: input.runtime_identity,
         getSubscriberCount:
           typeof countFor === 'function' ? () => countFor(key) : undefined
       });
       ATTACHMENTS.set(key, att);
       created = true;
     }
-    restore_controller.register({
-      workspace: key,
-      repo: att.repo,
-      store: att.runtime.queueStore,
-      locks: att.runtime.locks,
-      gitRun: att.gitRun,
-      repairSession: att.deployTargetJudge,
-      notifyChanged: (workspace) => emitQueueChanged(workspace),
-      tick: (workspace) => att.scheduler.tick(workspace)
-    });
     if (!ATTACHMENT_STARTUPS.has(key) && !starts.has(key)) {
       starts.set(key, { att, created });
     }
@@ -4910,6 +4863,5 @@ export function __resetWorkerAttachmentsForTest() {
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();
   __resetRecordMigrationPendingForTest();
-  auto_advance_restore_controller = null;
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
 }

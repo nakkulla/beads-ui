@@ -277,7 +277,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, autoAdvanceRestore?: { runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -2011,7 +2011,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {{started_at:number,finished_at:number}} marker
    */
   async function pendingReadback(operation, marker) {
-    const runtime = deps.autoAdvanceRestore?.runtime_identity;
+    const runtime = deps.runtime_identity;
     const worktree = operation.deploy_worktree;
     if (
       !worktree ||
@@ -2711,8 +2711,7 @@ export function createRepoOperationCoordinator(deps) {
       readback_retry && operation.retry.first_failure.readback_instance;
     if (
       readback_retry &&
-      (!instance ||
-        instance !== deps.autoAdvanceRestore?.runtime_identity?.instance_id)
+      (!instance || instance !== deps.runtime_identity?.instance_id)
     ) {
       await settleConsumedRetry(workspace, {
         operation_id,
@@ -5186,21 +5185,8 @@ export function createRepoOperationCoordinator(deps) {
    */
   async function reconcile(workspace) {
     const release = await deps.locks.repoOperationLock(deps.repo);
-    let auto_advance_restore_ready = false;
     try {
-      try {
-        deps.autoAdvanceRestore?.beforeReconcile(workspace);
-      } catch {
-        // Candidate capture is fail-closed and must not block ordinary reconcile.
-      }
       await reconcileLocked(workspace);
-      try {
-        auto_advance_restore_ready =
-          (await deps.autoAdvanceRestore?.afterReconcileLocked(workspace)) ===
-          true;
-      } catch {
-        // A later pass retries restoration judgment from durable operation state.
-      }
     } finally {
       release();
     }
@@ -5219,13 +5205,6 @@ export function createRepoOperationCoordinator(deps) {
         diagnoseHeldDeploy(workspace, id, operation).catch((err) => {
           log('deployment diagnosis failed for %s: %o', id, err);
         });
-      }
-    }
-    if (auto_advance_restore_ready) {
-      try {
-        await deps.autoAdvanceRestore?.restoreAll();
-      } catch {
-        // Per-workspace snapshots remain authoritative for a later pass.
       }
     }
   }

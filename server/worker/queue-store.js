@@ -14,9 +14,7 @@
  *
  * Restart safety: `load()` forces `auto_advance = false` regardless of the
  * persisted value. A saved ON becomes a restart candidate that survives later
- * queue writes. The self-deploy restore controller may turn it back on after
- * proving the restarting deploy reached terminal success. Crashes, manual
- * restarts, and unknown provenance stay OFF.
+ * queue writes. The shared server restores it after workspace recovery.
  *
  * @import { PlacementStrategy } from '../placement/wire.js'
  * @typedef {Object} QueueEntry
@@ -7364,7 +7362,7 @@ function normalizeQueue(raw) {
   if (!isRecord(raw)) {
     return q;
   }
-  if (raw.auto_advance_restart_pending === true) {
+  if (raw.auto_advance === false && raw.auto_advance_restart_pending === true) {
     q.auto_advance_restart_pending = true;
   }
   q.applied_exec_preset = normalizeAppliedExecPreset(raw.applied_exec_preset);
@@ -9120,7 +9118,7 @@ export function createQueueStore(options = {}) {
     }
     repair_lane_retirements.set(key, retirements);
     retired_kind_attempts.set(key, retired_kinds);
-    // Restart safety defaults OFF; only the verified self-deploy path may restore it.
+    // Stay OFF until this workspace finishes recovery.
     q.auto_advance = false;
     cache.set(key, deepFreeze(q));
     rememberPlacementFingerprint(workspace, q);
@@ -11369,7 +11367,7 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Restore the pre-restart ON intent after deployment evidence is verified.
+     * Restore the pre-restart ON intent after workspace recovery.
      *
      * @param {string} workspace
      * @returns {QueueOpResult}

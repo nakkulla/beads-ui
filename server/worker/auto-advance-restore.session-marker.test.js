@@ -1,23 +1,15 @@
-/**
- * Restoration driven by the deploy script's restart marker, which is the only
- * evidence a session-owned quick_fix deploy leaves behind.
- */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { createQueueAutoAdvanceApplier } from '../automation-schedule.js';
 import { createAutoAdvanceRestoreController } from './auto-advance-restore.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 
 const SOURCE_SHA = 'a'.repeat(40);
-const OTHER_SHA = '1'.repeat(40);
-const ROOT_SHA = 'b'.repeat(40);
 const INSTANCE_ID = '11111111-2222-4333-8444-555555555555';
-const OTHER_INSTANCE_ID = '99999999-8888-4777-8666-555555555555';
-const PROCESS_STARTED_AT = 1700000000000;
-
 /** @type {string} */
 let tmp_root;
 
@@ -43,228 +35,152 @@ function placeMarker(body) {
 }
 
 /**
- * @param {Record<string, unknown>} [overrides] - Undefined values drop the key.
- */
-function markerBody(overrides = {}) {
-  return JSON.stringify({
-    schema: 1,
-    target_sha: SOURCE_SHA,
-    target_base: 'main',
-    started_at: PROCESS_STARTED_AT,
-    result: 'ok',
-    instance_id: INSTANCE_ID,
-    finished_at: PROCESS_STARTED_AT + 2000,
-    ...overrides
-  });
-}
-
-/**
- * @param {{ persisted_auto_advance?: boolean, instance_id?: string, intermediate_save?: boolean }} [options]
+ * @param {{saved?: boolean, intermediate_save?: boolean, corrupt?: string}} [options]
  */
 function createHarness(options = {}) {
   const workspace = path.join(tmp_root, 'workspace');
-  const source_repo = path.join(tmp_root, 'release');
-  /** @type {() => number} */
-  const now = () => 100;
-  const file_path = path.join(workspace, 'queue.json');
-  const previous_store = createQueueStore({
-    now,
-    filePathFor: () => file_path
-  });
-  if (options.persisted_auto_advance === false) {
-    previous_store.toggleAutoMerge(workspace, {
-      expected_revision: previous_store.snapshot(workspace).revision,
-      on: true
-    });
-  } else {
-    previous_store.toggleAutoAdvance(workspace, {
-      expected_revision: previous_store.snapshot(workspace).revision,
-      on: true
-    });
+  const filePathFor = () => path.join(tmp_root, 'queue.json');
+  if (options.saved !== undefined) {
+    createQueueStore({ filePathFor }).setAutoAdvance(workspace, options.saved);
   }
   if (options.intermediate_save) {
-    const intermediate = createQueueStore({
-      now,
-      filePathFor: () => file_path
-    });
+    const intermediate = createQueueStore({ filePathFor });
     intermediate.toggleAutoMerge(workspace, {
       expected_revision: intermediate.snapshot(workspace).revision,
       on: true
     });
   }
-  const store = createQueueStore({ now, filePathFor: () => file_path });
-  const notifyChanged = vi.fn(() => {});
+  if (options.corrupt !== undefined) {
+    fs.writeFileSync(filePathFor(), options.corrupt);
+  }
+  const store = createQueueStore({ filePathFor });
   const tick = vi.fn(async () => {});
-  const gitRun = vi.fn(async (args) => {
-    if (args[0] === 'rev-parse') {
-      return {
-        code: 0,
-        stdout: `${path.join(tmp_root, '.git')}\n`,
-        stderr: ''
-      };
-    }
-    return { code: 0, stdout: `${ROOT_SHA}\n`, stderr: '' };
-  });
+  const notifyChanged = vi.fn();
+  const runtime_identity = {
+    protocol_version: 1,
+    pid: process.pid,
+    process_started_at: 200,
+    started_at: new Date(200).toISOString(),
+    instance_id: INSTANCE_ID,
+    source_repo: path.join(tmp_root, '.worktrees', '.repo-ops-deploy'),
+    source_sha: SOURCE_SHA,
+    host: '127.0.0.1',
+    port: 3000,
+    health_path: '/healthz'
+  };
+  const locks = createLockManager();
   const controller = createAutoAdvanceRestoreController({
-    runtime_identity: {
-      source_repo,
-      source_sha: SOURCE_SHA,
-      process_started_at: PROCESS_STARTED_AT,
-      instance_id: options.instance_id ?? INSTANCE_ID
-    }
-  });
-  controller.register({
+    runtime_identity,
+    env: {
+      BDUI_REPO_DIR: runtime_identity.source_repo,
+      BDUI_HOST: runtime_identity.host
+    },
     workspace,
     repo: workspace,
     store,
-    locks: createLockManager(),
-    gitRun,
-    repairSession: {
-      judge: async () => ({ verdict: 'unresolved', evidence: null })
-    },
+    locks,
     notifyChanged,
     tick
   });
-  return { controller, notifyChanged, store, tick, workspace };
+  return { workspace, store, controller, tick, locks, notifyChanged };
 }
 
-/**
- * @param {ReturnType<typeof createHarness>} harness
- */
-async function runPass(harness) {
-  harness.controller.beforeReconcile(harness.workspace);
-  const restore_ready = await harness.controller.afterReconcileLocked(
-    harness.workspace
+describe('shared-restart across successive boots', () => {
+  test.each(['failed', 'old instance', 'unfinished', 'broken'])(
+    'restores before a late marker replaces %s',
+    async (result) => {
+      const { workspace, store, controller, tick, notifyChanged } =
+        createHarness({ saved: true, intermediate_save: true });
+      const marker = {
+        schema: 1,
+        target_sha: SOURCE_SHA,
+        instance_id: INSTANCE_ID,
+        result: 'ok'
+      };
+      placeMarker(
+        result === 'broken'
+          ? '{'
+          : JSON.stringify({
+              ...marker,
+              result:
+                result === 'old instance'
+                  ? 'ok'
+                  : result === 'failed'
+                    ? 'failed'
+                    : undefined,
+              instance_id:
+                result === 'old instance'
+                  ? '99999999-8888-4777-8666-555555555555'
+                  : undefined
+            })
+      );
+
+      await controller.restore();
+      const restored = store.snapshot(workspace);
+      placeMarker(JSON.stringify(marker));
+      await controller.restore();
+
+      expect(restored.auto_advance).toBe(true);
+      expect(restored.auto_merge).toBe(true);
+      expect(notifyChanged).toHaveBeenCalledTimes(1);
+      expect(tick).toHaveBeenCalledTimes(1);
+    }
   );
-  if (restore_ready) {
-    await harness.controller.restoreAll();
-  }
-}
 
-describe('worker/auto-advance-restore session marker success', () => {
-  test('restores after a marker certifies this runtime instance', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody());
+  test.each([
+    ['missing', {}],
+    ['paused', { saved: false }],
+    ['broken', { corrupt: '{' }],
+    ['unset', { corrupt: '{}' }],
+    ['non-boolean', { corrupt: '{"auto_advance":"true"}' }],
+    [
+      'inconsistent intent',
+      {
+        corrupt:
+          '{"auto_advance":"invalid","auto_advance_restart_pending":true}'
+      }
+    ]
+  ])(
+    'leaves a %s queue off even with a success marker',
+    async (_label, options) => {
+      const { workspace, store, controller, tick } = createHarness(options);
+      placeMarker(
+        JSON.stringify({
+          schema: 1,
+          target_sha: SOURCE_SHA,
+          instance_id: INSTANCE_ID,
+          result: 'ok'
+        })
+      );
 
-    await runPass(harness);
+      await controller.restore();
 
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
-  });
+      expect(store.snapshot(workspace).auto_advance).toBe(false);
+      expect(tick).not.toHaveBeenCalled();
+    }
+  );
 
-  test('restores a second boot only after its own marker arrives', async () => {
-    const harness = createHarness({ intermediate_save: true });
-    placeMarker(markerBody({ instance_id: OTHER_INSTANCE_ID }));
+  test('honors scheduled OFF while restoration waits for the lock', async () => {
+    const { workspace, store, controller, tick, locks, notifyChanged } =
+      createHarness({ saved: true, intermediate_save: true });
+    const apply = createQueueAutoAdvanceApplier({
+      queueStore: () => store,
+      emitChanged: notifyChanged,
+      tick
+    });
+    const release = await locks.repoOperationLock(workspace);
 
-    await runPass(harness);
-    const waiting = harness.store.snapshot(harness.workspace);
-    placeMarker(markerBody());
-    await runPass(harness);
-    await runPass(harness);
+    const restoring = controller.restore();
+    const result = apply(workspace, false);
+    release();
+    await restoring;
 
-    expect(waiting.auto_advance).toBe(false);
-    expect(waiting.auto_advance_pause_reason).toBe('restart');
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
-  });
-
-  test('restores when the marker started in the same second the process did', async () => {
-    const harness = createHarness();
-    placeMarker(
-      markerBody({
-        started_at: PROCESS_STARTED_AT,
-        finished_at: PROCESS_STARTED_AT
-      })
+    expect(result).toBe('changed');
+    expect(store.snapshot(workspace).auto_advance).toBe(false);
+    expect(store.snapshot(workspace)).not.toHaveProperty(
+      'auto_advance_restart_pending'
     );
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('holds judgment while the end marker is missing and restores once it lands', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody({ result: undefined, instance_id: undefined }));
-
-    await runPass(harness);
-    const while_polling = harness.store.snapshot(
-      harness.workspace
-    ).auto_advance;
-    placeMarker(markerBody());
-    await runPass(harness);
-
-    expect(while_polling).toBe(false);
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-});
-
-describe('worker/auto-advance-restore session marker rejection', () => {
-  test('does not restore a marker whose deploy failed', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody({ result: 'failed', instance_id: undefined }));
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-    expect(harness.notifyChanged).not.toHaveBeenCalled();
-  });
-
-  test('does not restore a marker naming another runtime instance', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody({ instance_id: OTHER_INSTANCE_ID }));
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore a marker that names no runtime instance', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody({ instance_id: undefined }));
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore a marker for another target SHA', async () => {
-    const harness = createHarness();
-    placeMarker(markerBody({ target_sha: OTHER_SHA }));
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore an unreadable marker and does not throw', async () => {
-    const harness = createHarness();
-    placeMarker('{"schema": 1, "result": "ok"');
-
-    await expect(runPass(harness)).resolves.toBeUndefined();
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore when no marker exists', async () => {
-    const harness = createHarness();
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-});
-
-describe('worker/auto-advance-restore session marker preconditions', () => {
-  test('does not restore automation the user had already paused', async () => {
-    const harness = createHarness({ persisted_auto_advance: false });
-    placeMarker(markerBody());
-
-    await runPass(harness);
-
-    const queue = harness.store.snapshot(harness.workspace);
-    expect(queue.auto_advance).toBe(false);
-    expect(queue.auto_merge).toBe(true);
+    expect(notifyChanged).toHaveBeenCalledTimes(1);
+    expect(tick).not.toHaveBeenCalled();
   });
 });

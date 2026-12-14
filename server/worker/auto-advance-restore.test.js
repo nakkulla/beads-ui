@@ -11,7 +11,6 @@ import { createQueueStore } from './queue-store.js';
 
 const SOURCE_SHA = 'a'.repeat(40);
 const ROOT_SHA = 'b'.repeat(40);
-const OTHER_ROOT_SHA = 'c'.repeat(40);
 const SCRIPT_SHA = 'd'.repeat(40);
 const MERGE_SHA = 'e'.repeat(40);
 
@@ -40,9 +39,8 @@ function createStore(workspace, clock) {
 /**
  * @param {QueueStore} store
  * @param {string} workspace
- * @param {{ target_sha?: string }} [options]
  */
-function seedRunningDeploy(store, workspace, options = {}) {
+function seedRunningDeploy(store, workspace) {
   store.ensureRepoOperation(workspace, {
     operation_id: 'self-deploy',
     repo_id: workspace,
@@ -59,7 +57,7 @@ function seedRunningDeploy(store, workspace, options = {}) {
     attempt_id: operation.attempt_id,
     process_identity: { pid: 1, pgid: 1, started_at: 100 },
     log_path: path.join(workspace, 'deploy.log'),
-    target_sha: options.target_sha ?? SOURCE_SHA
+    target_sha: SOURCE_SHA
   });
 }
 
@@ -98,114 +96,126 @@ function failDeploy(store, workspace) {
 }
 
 /**
- * @param {{ persisted_auto_advance?: boolean, target_sha?: string, workspace_root_sha?: string, source_root_sha?: string, operation_started_at?: number, process_started_at?: number, locks?: ReturnType<typeof createLockManager>, notifyChanged?: (workspace: string) => void, tick?: (workspace: string) => Promise<void>, judge?: () => Promise<{ verdict: string, evidence: string|null }> }} [options]
+ * @param {{ workspace?: string, locks?: ReturnType<typeof createLockManager>, identity?: Record<string,unknown>, env?: NodeJS.ProcessEnv }} [options]
  */
 function createHarness(options = {}) {
-  const workspace = path.join(tmp_root, 'workspace');
-  const source_repo = path.join(tmp_root, 'release');
-  const clock = { at: options.operation_started_at ?? 100 };
-  const previous_store = createStore(workspace, clock);
-  if (options.persisted_auto_advance !== false) {
-    previous_store.toggleAutoAdvance(workspace, {
-      expected_revision: previous_store.snapshot(workspace).revision,
-      on: true
-    });
-  } else {
-    previous_store.toggleAutoMerge(workspace, {
-      expected_revision: previous_store.snapshot(workspace).revision,
-      on: true
-    });
-  }
-  seedRunningDeploy(previous_store, workspace, {
-    target_sha: options.target_sha
-  });
+  const workspace = options.workspace ?? path.join(tmp_root, 'workspace');
+  const clock = { at: 100 };
+  createStore(workspace, clock).setAutoAdvance(workspace, true);
   const store = createStore(workspace, clock);
-  const notifyChanged = vi.fn(options.notifyChanged || (() => {}));
-  const tick = vi.fn(options.tick || (async () => {}));
-  const judge = vi.fn(
-    options.judge || (async () => ({ verdict: 'unresolved', evidence: null }))
-  );
-  const gitRun = vi.fn(async (_args, run_options) => ({
-    code: 0,
-    stdout: `${
-      run_options.cwd === source_repo
-        ? (options.source_root_sha ?? ROOT_SHA)
-        : (options.workspace_root_sha ?? ROOT_SHA)
-    }\n`,
-    stderr: ''
-  }));
+  const runtime_identity = {
+    protocol_version: 1,
+    pid: process.pid,
+    process_started_at: 200,
+    started_at: new Date(200).toISOString(),
+    instance_id: '11111111-2222-4333-8444-555555555555',
+    source_repo: path.join(tmp_root, '.worktrees', '.repo-ops-deploy'),
+    source_sha: SOURCE_SHA,
+    host: '127.0.0.1',
+    port: 3000,
+    health_path: '/healthz'
+  };
+  const notifyChanged = vi.fn();
+  const tick = vi.fn(async () => {});
+  const locks = options.locks ?? createLockManager();
   const controller = createAutoAdvanceRestoreController({
-    runtime_identity: {
-      source_repo,
-      source_sha: SOURCE_SHA,
-      process_started_at: options.process_started_at ?? 200
-    }
-  });
-  controller.register({
+    runtime_identity: { ...runtime_identity, ...options.identity },
+    env: options.env ?? {
+      BDUI_REPO_DIR: runtime_identity.source_repo,
+      BDUI_HOST: runtime_identity.host
+    },
     workspace,
     repo: workspace,
     store,
-    locks: options.locks ?? createLockManager(),
-    gitRun,
-    repairSession: { judge },
+    locks,
     notifyChanged,
     tick
   });
-  return {
-    controller,
-    judge,
-    notifyChanged,
-    source_repo,
-    store,
-    tick,
-    workspace
-  };
+  return { workspace, store, controller, notifyChanged, tick, locks };
 }
 
-/**
- * @param {ReturnType<typeof createHarness>} harness
- * @param {() => void} [mutate]
- */
-async function runPass(harness, mutate) {
-  harness.controller.beforeReconcile(harness.workspace);
-  mutate?.();
-  const restore_ready = await harness.controller.afterReconcileLocked(
-    harness.workspace
-  );
-  if (restore_ready) {
-    await harness.controller.restoreAll();
-  }
-}
+describe('shared-restart', () => {
+  test('restores saved ON once without a deploy', async () => {
+    const { controller, store, workspace, notifyChanged, tick } =
+      createHarness();
 
-describe('worker/auto-advance-restore success', () => {
-  test('restores a captured lane after its self deploy succeeds', async () => {
-    const harness = createHarness();
+    await Promise.all([controller.restore(), controller.restore()]);
+    await controller.restore();
 
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
+    expect(store.snapshot(workspace).auto_advance).toBe(true);
+    expect(store.snapshot(workspace)).not.toHaveProperty(
+      'auto_advance_restart_pending'
     );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
+    expect(notifyChanged).toHaveBeenCalledTimes(1);
+    expect(tick).toHaveBeenCalledTimes(1);
   });
 
-  test('keeps direct success independent from repair-chain judgment', async () => {
-    const harness = createHarness({
-      judge: async () => {
-        throw new Error('direct success must not judge a missing chain');
+  test.each(['failed', 'succeeded'])(
+    'restores independently of a %s deploy and preserves its state',
+    async (state) => {
+      const { controller, store, workspace, tick } = createHarness();
+      seedRunningDeploy(store, workspace);
+      if (state === 'failed') {
+        failDeploy(store, workspace);
+      } else {
+        succeedDeploy(store, workspace);
       }
+
+      await controller.restore();
+      await controller.restore();
+
+      const queue = store.snapshot(workspace);
+      expect(queue.auto_advance).toBe(true);
+      expect(queue.repo_operations['self-deploy'].state).toBe(state);
+      expect(tick).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test.each([
+    ['missing service configuration', {}, {}],
+    ['development port', { port: 3001 }, undefined],
+    ['different host', { host: 'localhost' }, undefined],
+    ['another process', { pid: process.pid + 1 }, undefined],
+    ['invalid identity', { instance_id: '' }, undefined],
+    [
+      'different checkout',
+      { source_repo: path.resolve('development') },
+      undefined
+    ],
+    [
+      'configured development checkout',
+      { source_repo: path.resolve('development') },
+      { BDUI_REPO_DIR: path.resolve('development'), BDUI_HOST: '127.0.0.1' }
+    ]
+  ])('keeps saved ON paused for %s', async (_label, identity, env) => {
+    const { controller, store, workspace, tick } = createHarness({
+      identity,
+      env
     });
 
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
+    await controller.restore();
 
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-    expect(harness.judge).not.toHaveBeenCalled();
+    expect(store.snapshot(workspace).auto_advance).toBe(false);
+    expect(tick).not.toHaveBeenCalled();
   });
 
-  test('hands restored work off after releasing its serialization lock', async () => {
+  test('lets a manual pause win while waiting for the repository lock', async () => {
+    const { controller, store, workspace, locks, tick } = createHarness();
+    const release = await locks.repoOperationLock(workspace);
+
+    const restoring = controller.restore();
+    store.toggleAutoAdvance(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      on: false
+    });
+    release();
+    await restoring;
+
+    expect(store.snapshot(workspace).auto_advance).toBe(false);
+    expect(tick).not.toHaveBeenCalled();
+  });
+
+  test('hands off after release and keeps a later pause', async () => {
     let locked = false;
     const locks = {
       ...createLockManager(),
@@ -216,390 +226,80 @@ describe('worker/auto-advance-restore success', () => {
         };
       }
     };
-    const harness = createHarness({
-      locks,
-      notifyChanged: () => {
-        expect(locked).toBe(false);
-      },
-      tick: async () => {
-        expect(locked).toBe(false);
-      }
+    const { controller, store, workspace, notifyChanged, tick } = createHarness(
+      { locks }
+    );
+    const handoffs = /** @type {boolean[]} */ ([]);
+    notifyChanged.mockImplementation(() => handoffs.push(locked));
+    tick.mockImplementation(async () => {
+      handoffs.push(locked);
     });
 
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('worker/auto-advance-restore persisted snapshot guard', () => {
-  test('restores the positive control with persisted auto advance on', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('does not restore persisted pause while auto merge stays on', async () => {
-    const harness = createHarness({ persisted_auto_advance: false });
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    const queue = harness.store.snapshot(harness.workspace);
-    expect(queue.auto_advance).toBe(false);
-    expect(queue.auto_merge).toBe(true);
-  });
-});
-
-describe('worker/auto-advance-restore user intervention guard', () => {
-  test('restores the positive control without a post-boot toggle', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('does not restore after a post-boot play-pause toggle', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () => {
-      harness.store.toggleAutoAdvance(harness.workspace, {
-        expected_revision: harness.store.snapshot(harness.workspace).revision,
-        on: true
-      });
-      harness.store.toggleAutoAdvance(harness.workspace, {
-        expected_revision: harness.store.snapshot(harness.workspace).revision,
-        on: false
-      });
-      succeedDeploy(harness.store, harness.workspace);
+    await controller.restore();
+    store.toggleAutoAdvance(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      on: false
     });
+    await controller.restore();
 
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-    expect(harness.notifyChanged).not.toHaveBeenCalled();
+    expect(handoffs).toEqual([false, false]);
+    expect(store.snapshot(workspace).auto_advance).toBe(false);
   });
-});
 
-describe('worker/auto-advance-restore unresolved failures', () => {
-  test('restores on a later pass after moot reconciliation dismisses the blocker', async () => {
-    const harness = createHarness();
-    harness.store.appendAttempt(harness.workspace, {
-      expected_revision: harness.store.snapshot(harness.workspace).revision,
+  test('leaves only the workspace with an unhandled halt paused', async () => {
+    const { controller, store, workspace, tick } = createHarness();
+    const other = createHarness({ workspace: path.join(tmp_root, 'other') });
+    store.appendAttempt(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
       attempt: {
         attempt_id: 'blocking-failure',
         bead_id: 'UI-blocked',
         status: 'failed',
         finished_at: 120,
-        // The LEGACY halt is the only thing that blocks a restore now
-        // (2026-08-28 worker-failure-tiers spec §4).
         halted_auto_advance: true
       }
     });
 
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-    const blocked = harness.store.snapshot(harness.workspace).auto_advance;
-    harness.store.settleMootRepairFailures(harness.workspace, {
-      attempt_ids: ['blocking-failure']
-    });
-    await runPass(harness);
-
-    expect(blocked).toBe(false);
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('restores despite an undismissed individual failure', async () => {
-    const harness = createHarness();
-    harness.store.appendAttempt(harness.workspace, {
-      expected_revision: harness.store.snapshot(harness.workspace).revision,
-      attempt: {
-        attempt_id: 'individual-failure',
-        bead_id: 'UI-individual',
-        status: 'failed',
-        cause: 'session_ended_unresolved',
-        finished_at: 120,
-        halted_auto_advance: false
-      }
-    });
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-});
-
-describe('worker/auto-advance-restore boot candidate guard', () => {
-  test('restores the positive control captured while non-terminal', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('does not adopt a success that was terminal before boot', async () => {
-    const workspace = path.join(tmp_root, 'workspace');
-    const source_repo = path.join(tmp_root, 'release');
-    const clock = { at: 100 };
-    const previous_store = createStore(workspace, clock);
-    previous_store.toggleAutoAdvance(workspace, {
-      expected_revision: 0,
-      on: true
-    });
-    seedRunningDeploy(previous_store, workspace);
-    succeedDeploy(previous_store, workspace);
-    const store = createStore(workspace, clock);
-    const controller = createAutoAdvanceRestoreController({
-      runtime_identity: {
-        source_repo,
-        source_sha: SOURCE_SHA,
-        process_started_at: 200
-      }
-    });
-    controller.register({
-      workspace,
-      repo: workspace,
-      store,
-      locks: createLockManager(),
-      gitRun: async () => ({ code: 0, stdout: `${ROOT_SHA}\n`, stderr: '' }),
-      repairSession: {
-        judge: async () => ({ verdict: 'chain_closed', evidence: null })
-      },
-      notifyChanged: vi.fn(),
-      tick: vi.fn(async () => {})
-    });
-
-    controller.beforeReconcile(workspace);
-    const restore_ready = await controller.afterReconcileLocked(workspace);
-    if (restore_ready) {
-      await controller.restoreAll();
-    }
+    await controller.restore();
+    await other.controller.restore();
 
     expect(store.snapshot(workspace).auto_advance).toBe(false);
+    expect(tick).not.toHaveBeenCalled();
+    expect(other.store.snapshot(other.workspace).auto_advance).toBe(true);
+  });
+
+  test('retries a failed restore write without repeating handoff', async () => {
+    const { controller, store, workspace, tick } = createHarness();
+    const tmp = path.join(workspace, 'queue.json.tmp');
+    fs.mkdirSync(tmp);
+
+    await controller.restore();
+    const paused = store.snapshot(workspace);
+    fs.rmdirSync(tmp);
+    await controller.restore();
+    await controller.restore();
+
+    expect(paused.auto_advance).toBe(false);
+    expect(store.snapshot(workspace).auto_advance).toBe(true);
+    expect(tick).toHaveBeenCalledTimes(1);
   });
 });
 
-describe('worker/auto-advance-restore identity guards', () => {
-  test('restores the positive control with matching SHA and root commit', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('does not restore a target SHA mismatch', async () => {
-    const harness = createHarness({ target_sha: '1'.repeat(40) });
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore a root commit mismatch', async () => {
-    const harness = createHarness({ source_root_sha: OTHER_ROOT_SHA });
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-
-  test('does not restore an operation that started after this process', async () => {
-    const harness = createHarness({
-      operation_started_at: 300,
-      process_started_at: 200
-    });
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-  });
-});
-
-describe('worker/auto-advance-restore terminal chain', () => {
-  test('waits through failure and restores after judge reports late chain success', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () => failDeploy(harness.store, harness.workspace));
-    const failed = harness.store.snapshot(harness.workspace).auto_advance;
-    harness.judge.mockResolvedValue({
-      verdict: 'chain_closed',
-      evidence: 'successor'
-    });
-    await runPass(harness);
-
-    expect(failed).toBe(false);
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-});
-
-describe('worker/auto-advance-restore judgment error guard', () => {
-  test('restores the positive control when chain judgment succeeds', async () => {
-    const harness = createHarness({
-      judge: async () => ({ verdict: 'chain_closed', evidence: 'successor' })
-    });
-
-    await runPass(harness, () => failDeploy(harness.store, harness.workspace));
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-
-  test('stays off on judgment error and retries the next pass', async () => {
-    const harness = createHarness({
-      judge: async () => {
-        throw new Error('judge unavailable');
-      }
-    });
-
-    await runPass(harness, () => failDeploy(harness.store, harness.workspace));
-    const after_error = harness.store.snapshot(harness.workspace).auto_advance;
-    harness.judge.mockResolvedValue({
-      verdict: 'chain_closed',
-      evidence: 'successor'
-    });
-    await runPass(harness);
-
-    expect(after_error).toBe(false);
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
-  });
-});
-
-describe('worker/auto-advance-restore idempotence', () => {
-  test('keeps a manual pause after valid evidence has already restored the queue', async () => {
-    const harness = createHarness();
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-    harness.store.toggleAutoAdvance(harness.workspace, {
-      expected_revision: harness.store.snapshot(harness.workspace).revision,
-      on: false
-    });
-
-    await runPass(harness);
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(false);
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
-  });
-
-  test('consumes one restore without repeating handoff', async () => {
-    const harness = createHarness();
-
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-    await runPass(harness);
-
-    expect(harness.notifyChanged).toHaveBeenCalledTimes(1);
-    expect(harness.tick).toHaveBeenCalledTimes(1);
-    expect(harness.store.snapshot(harness.workspace)).not.toHaveProperty(
-      'auto_advance_restart_pending'
-    );
-  });
-});
-
-describe('worker/auto-advance-restore candidate ordering', () => {
-  test('keeps candidate eligibility when the first pass settles it immediately', async () => {
-    const harness = createHarness();
-
-    harness.controller.beforeReconcile(harness.workspace);
-    succeedDeploy(harness.store, harness.workspace);
-    const restore_ready = await harness.controller.afterReconcileLocked(
-      harness.workspace
-    );
-    if (restore_ready) {
-      await harness.controller.restoreAll();
+test('restores despite an undismissed individual failure', async () => {
+  const harness = createHarness();
+  harness.store.appendAttempt(harness.workspace, {
+    expected_revision: harness.store.snapshot(harness.workspace).revision,
+    attempt: {
+      attempt_id: 'individual-failure',
+      bead_id: 'UI-individual',
+      status: 'failed',
+      cause: 'session_ended_unresolved',
+      finished_at: 120,
+      halted_auto_advance: false
     }
-
-    expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
   });
-});
 
-describe('worker/auto-advance-restore fan-out', () => {
-  test('dispatches captured workspaces and leaves a paused workspace unchanged', async () => {
-    const harness = createHarness();
-    const captured_workspace = path.join(tmp_root, 'captured');
-    const paused_workspace = path.join(tmp_root, 'paused');
-    const clock = { at: 100 };
-    const captured_previous = createStore(captured_workspace, clock);
-    captured_previous.toggleAutoAdvance(captured_workspace, {
-      expected_revision: 0,
-      on: true
-    });
-    captured_previous.place(captured_workspace, {
-      expected_revision:
-        captured_previous.snapshot(captured_workspace).revision,
-      bead_id: 'UI-next'
-    });
-    const captured_store = createStore(captured_workspace, clock);
-    const paused_previous = createStore(paused_workspace, clock);
-    paused_previous.toggleAutoMerge(paused_workspace, {
-      expected_revision: 0,
-      on: true
-    });
-    const paused_store = createStore(paused_workspace, clock);
-    /** @type {string[]} */
-    const dispatched = [];
-    const captured_tick = vi.fn(async () => {
-      const queue = captured_store.snapshot(captured_workspace);
-      if (queue.auto_advance && queue.queue.length > 0) {
-        dispatched.push(queue.queue[0].bead_id);
-      }
-    });
-    const paused_tick = vi.fn(async () => {});
-    const common = {
-      locks: createLockManager(),
-      gitRun: async () => ({ code: 0, stdout: `${ROOT_SHA}\n`, stderr: '' }),
-      repairSession: {
-        judge: async () => ({ verdict: 'unresolved', evidence: null })
-      },
-      notifyChanged: vi.fn()
-    };
-    harness.controller.register({
-      ...common,
-      workspace: captured_workspace,
-      repo: captured_workspace,
-      store: captured_store,
-      tick: captured_tick
-    });
-    harness.controller.register({
-      ...common,
-      workspace: paused_workspace,
-      repo: paused_workspace,
-      store: paused_store,
-      tick: paused_tick
-    });
+  await harness.controller.restore();
 
-    await runPass(harness, () =>
-      succeedDeploy(harness.store, harness.workspace)
-    );
-
-    expect(dispatched).toEqual(['UI-next']);
-    expect(captured_tick).toHaveBeenCalledTimes(1);
-    expect(paused_store.snapshot(paused_workspace).auto_advance).toBe(false);
-    expect(paused_tick).not.toHaveBeenCalled();
-  });
+  expect(harness.store.snapshot(harness.workspace).auto_advance).toBe(true);
 });

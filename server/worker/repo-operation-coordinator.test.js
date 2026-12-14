@@ -112,7 +112,7 @@ function gitWithAncestry(pairs, options = {}) {
 }
 
 /**
- * @param {{ gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, autoAdvanceRestore?: { beforeReconcile: (workspace: string) => void, afterReconcileLocked: (workspace: string) => Promise<boolean>, restoreAll: () => Promise<void> }, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
+ * @param {{ gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
  */
 function coordinatorFor(overrides = {}) {
   const store = createQueueStore({
@@ -162,7 +162,6 @@ function coordinatorFor(overrides = {}) {
     deployLock: overrides.deployLock,
     resolveBase: overrides.resolveBase,
     verifyCheckout: /** @type {never} */ (overrides.verifyCheckout),
-    autoAdvanceRestore: overrides.autoAdvanceRestore,
     policySupported: overrides.policySupported,
     repairHandoff: overrides.repairHandoff,
     notify: overrides.notify,
@@ -1357,43 +1356,6 @@ describe('repo operation after-ladder recovery', () => {
     expect(
       store.snapshot(root).repo_operations['op-1'].recovery?.handoff
     ).toBeNull();
-  });
-});
-
-describe('repo operation auto-advance restore handoff', () => {
-  test('reports around the locked pass and restores after releasing the lock', async () => {
-    /** @type {string[]} */
-    const order = [];
-    let locked = false;
-    const locks = {
-      ...createLockManager(),
-      async repoOperationLock() {
-        locked = true;
-        return () => {
-          locked = false;
-        };
-      }
-    };
-    const autoAdvanceRestore = {
-      beforeReconcile: vi.fn(() => {
-        expect(locked).toBe(true);
-        order.push('before');
-      }),
-      afterReconcileLocked: vi.fn(async () => {
-        expect(locked).toBe(true);
-        order.push('after');
-        return true;
-      }),
-      restoreAll: vi.fn(async () => {
-        expect(locked).toBe(false);
-        order.push('restore');
-      })
-    };
-    const { coordinator } = coordinatorFor({ locks, autoAdvanceRestore });
-
-    await coordinator.reconcile(root);
-
-    expect(order).toEqual(['before', 'after', 'restore']);
   });
 });
 
@@ -7793,15 +7755,11 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         : {}),
       ...(options.instance
         ? {
-            autoAdvanceRestore: /** @type {any} */ ({
-              runtime_identity: {
-                source_repo: path.join(root, '.worktrees', '.repo-ops-deploy'),
-                source_sha: TARGET,
-                instance_id: options.instance
-              },
-              beforeReconcile: () => {},
-              afterReconcileLocked: async () => false
-            })
+            runtime_identity: {
+              source_repo: path.join(root, '.worktrees', '.repo-ops-deploy'),
+              source_sha: TARGET,
+              instance_id: options.instance
+            }
           }
         : {}),
       ...(options.notify ? { notify: options.notify } : {}),
