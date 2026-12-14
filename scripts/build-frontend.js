@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { writePreview } from '../server/app-preview.js';
 import { debug } from '../server/logging.js';
 
 /**
@@ -124,11 +125,13 @@ async function run() {
     const esbuild = await import('esbuild');
     await esbuild.build(options);
     normalizeSourceMapFile(`${outfile}.map`);
+    await writePreview(app_dir, app_dir);
     const gz_files = writeGzipAssets(app_dir);
     log('wrote %d gzip assets', gz_files.length);
     log('built %s', path.relative(repo_root, outfile));
   } catch (err) {
     log('bundle error %o', err);
+    console.error(err);
     process.exitCode = 1;
   }
 }

@@ -54,6 +54,7 @@ function readCss(rel) {
 }
 
 const STYLES = readCss('app/styles.css');
+const PREVIEW = readCss('app/next/styles.css');
 const BASE = readCss('app/styles/base.css');
 const COMPONENTS = readCss('app/styles/components.css');
 
@@ -193,6 +194,7 @@ describe('raw-value scanner', () => {
 describe('design-system CSS rules (§3.4 check 1)', () => {
   test.each([
     ['app/styles.css', STYLES],
+    ['app/next/styles.css', PREVIEW],
     ['app/styles/base.css', BASE],
     ['app/styles/components.css', COMPONENTS]
   ])('keeps %s free of raw colours and raw sizes', (_name, css) => {
@@ -257,7 +259,7 @@ const RATCHET_BASELINE = 0;
 
 describe('design-system ratchet (§3.4 check 2)', () => {
   test('keeps raw colours and raw sizes outside tokens.css at or under the baseline', () => {
-    const count = [STYLES, BASE, COMPONENTS]
+    const count = [STYLES, BASE, COMPONENTS, PREVIEW]
       .map((css) => findings(css).length)
       .reduce((a, b) => a + b, 0);
 

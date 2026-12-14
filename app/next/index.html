@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ko" data-preview-version="1">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Beads · 보드 미리보기</title>
+    <link rel="stylesheet" href="/next/main.bundle.css" />
+  </head>
+  <body>
+    <p id="preview-fallback" role="status">
+      미리보기를 준비하고 있습니다. 화면이 열리지 않으면
+      <a href="/">기존 화면으로</a> 돌아가세요.
+    </p>
+    <header class="app-header preview-header" hidden>
+      <div class="preview-brand">
+        <span class="preview-mark" aria-hidden="true"
+          ><i></i><i></i><i></i
+        ></span>
+        <h1>Beads</h1>
+        <span class="preview-mode ui-chip">조회 전용</span>
+      </div>
+      <nav class="preview-group" aria-label="저장소 범위">
+        <a class="op-btn" data-preview-view="monitor" href="#/monitor">전체</a>
+        <a class="op-btn" data-preview-view="worker" href="#/worker">Worker</a>
+      </nav>
+      <div id="workspace-picker"></div>
+      <div
+        class="preview-group preview-layout"
+        role="group"
+        aria-label="보드 배치"
+      >
+        <button class="op-btn" type="button" data-preview-layout="compact">
+          요약형
+        </button>
+        <button class="op-btn" type="button" data-preview-layout="detail">
+          상세형
+        </button>
+      </div>
+      <div class="preview-tools">
+        <label class="ui-field"
+          ><input id="theme-switch" type="checkbox" />어둡게</label
+        >
+        <button
+          type="button"
+          class="op-btn"
+          id="help-btn"
+          aria-haspopup="dialog"
+        >
+          도움말
+        </button>
+        <a class="op-btn op-btn--primary" id="preview-back" href="/"
+          >기존 화면으로 ↗</a
+        >
+      </div>
+      <div class="preview-meta">
+        <span id="preview-notice" role="status"
+          >이슈와 세션을 열어볼 수 있습니다. 변경은 기존 화면에서만
+          가능합니다.</span
+        >
+        <button
+          type="button"
+          class="op-btn"
+          id="preview-more"
+          aria-expanded="false"
+        >
+          관계·실행 정보 펼치기
+        </button>
+      </div>
+      <div class="preview-meta" id="preview-pending" hidden>
+        저장소를 선택한 뒤 이슈를 열어주세요.
+        <button class="op-btn" type="button" id="preview-confirm">
+          선택한 저장소에서 열기
+        </button>
+        <button class="op-btn" type="button" id="preview-cancel">닫기</button>
+      </div>
+      <nav id="preview-lanes" aria-label="단계별 이슈"></nav>
+    </header>
+    <main id="preview-app" class="app-shell" hidden></main>
+    <script type="module" src="/next/main.bundle.js"></script>
+  </body>
+</html>

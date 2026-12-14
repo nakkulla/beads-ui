@@ -4088,6 +4088,7 @@ function scrollToWaitCard(event, root_dir, bead_id, reason, reveal) {
       parent.open = true;
     }
   }
+  card.dispatchEvent(new Event('worker-card-reveal', { bubbles: true }));
   card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   card.classList.add('wait-reason--highlight');
   card.setAttribute('tabindex', '-1');

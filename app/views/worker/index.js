@@ -544,7 +544,7 @@ const WORKER_CLIENT_IDS = [
  * Create the Worker console view.
  *
  * @param {HTMLElement} mount_element - Element to render into.
- * @param {{ subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
+ * @param {{ preview?: boolean, subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
  * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, destroy: () => void }}
  */
 export function createWorkerView(mount_element, options = {}) {
@@ -4569,7 +4569,9 @@ export function createWorkerView(mount_element, options = {}) {
     }
   }
 
-  lane_drag.attach(mount_element);
+  if (!options.preview) {
+    lane_drag.attach(mount_element);
+  }
   mount_element.addEventListener('click', /** @type {any} */ (onClick));
   mount_element.addEventListener('change', /** @type {any} */ (onChange));
 
@@ -4633,7 +4635,9 @@ export function createWorkerView(mount_element, options = {}) {
     chip_popover.detach();
   });
 
-  watchViewport();
+  if (!options.preview) {
+    watchViewport();
+  }
 
   if (selectors) {
     unsubscribers.push(
