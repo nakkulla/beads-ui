@@ -248,10 +248,11 @@ export function readbackFailureDetail(reason) {
  *
  * @param {string|null|undefined} root_dir
  * @param {string} key
+ * @param {boolean} [panel]
  * @returns {ReturnType<typeof kvGetJson>}
  */
-export function kvGetJsonAtRoot(root_dir, key) {
-  return root_dir ? kvGetJson(key, { cwd: root_dir }) : kvGetJson(key);
+export function kvGetJsonAtRoot(root_dir, key, panel = false) {
+  return root_dir ? kvGetJson(key, { cwd: root_dir, panel }) : kvGetJson(key);
 }
 
 /**
@@ -291,10 +292,11 @@ export async function kvSetJsonAtRoot(root_dir, key, value) {
  *
  * @param {WebSocket} ws
  * @param {string} key
+ * @param {boolean} [panel]
  * @returns {ReturnType<typeof kvGetJson>}
  */
-export function kvGetJsonInWorkspace(ws, key) {
-  return kvGetJsonAtRoot(getConnWorkspace(ws)?.root_dir, key);
+export function kvGetJsonInWorkspace(ws, key, panel = false) {
+  return kvGetJsonAtRoot(getConnWorkspace(ws)?.root_dir, key, panel);
 }
 
 /**

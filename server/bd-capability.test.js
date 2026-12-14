@@ -638,6 +638,65 @@ describe('requireBdJsonCapability', () => {
 });
 
 describe('bdHealthSnapshot', () => {
+  test('keeps concurrent health polls within five seconds when both successful probes come due together', async () => {
+    const runner = healthyRunner();
+    let clock = 0;
+    const poll = () =>
+      bdHealthSnapshot({
+        primary_workspace: workspace,
+        now: () => clock,
+        /**
+         * @param {string[]} args
+         * @param {any} options
+         */
+        run_json: (args, options) => {
+          expect(options.timeout_ms).toBe(2000);
+          clock += 1300;
+          return runner.run_json(args, options);
+        }
+      });
+    const pair = async () => {
+      const started = clock;
+      const results = await Promise.all([poll(), poll()]);
+      expect(results.map((result) => result.ok)).toEqual([true, true]);
+      return clock - started;
+    };
+
+    const cold = await pair();
+    clock = cold + 45_000;
+    const last_valid_poll = await pair();
+    clock = cold + 60_000;
+    const expiry = await pair();
+
+    expect(cold).toBe(5200);
+    expect(Math.max(last_valid_poll, expiry)).toBeLessThan(5000);
+    expect(last_valid_poll + expiry).toBe(5200);
+  });
+
+  test.each(['version', 'list'])(
+    'reports a failed %s probe across a refresh that crosses expiry',
+    async (failure) => {
+      let clock = 0;
+      const now = () => clock;
+      const initial = { primary_workspace: workspace, now, ...healthyRunner() };
+      await bdHealthSnapshot(initial);
+      clock = 59_000;
+      const refresh = makeRunner((args, options) => {
+        clock += 1300;
+        return args[0] === failure
+          ? bdJsonFailure('bd_exit_error', 'failed')
+          : initial.run_json(args, options);
+      });
+
+      const snapshot = await bdHealthSnapshot({ ...initial, ...refresh });
+
+      expect(snapshot).toMatchObject({
+        ok: false,
+        diagnostics: { error: 'bd_exit_error', workspace_probe: { ok: false } }
+      });
+    }
+  );
+
   test('reports green diagnostics for a healthy primary workspace', async () => {
     const runner = healthyRunner();
 

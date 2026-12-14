@@ -133,11 +133,12 @@ function kvTargetOf(ws, payload) {
  * @param {WebSocket} ws
  * @param {{ root: string, explicit: boolean }} target
  * @param {string} key
+ * @param {boolean} panel
  */
-function readKv(ws, target, key) {
+function readKv(ws, target, key, panel) {
   return target.explicit
-    ? kvGetJsonAtRoot(target.root, key)
-    : kvGetJsonInWorkspace(ws, key);
+    ? kvGetJsonAtRoot(target.root, key, panel)
+    : kvGetJsonInWorkspace(ws, key, panel);
 }
 
 /**
@@ -168,14 +169,16 @@ function kickScheduler(root) {
 }
 
 /**
- * Read the kv layer and normalize it for one reply.
+ * Read the kv layer and normalize it for one reply. Writes always require
+ * independent reads before and after the change.
  *
  * @param {WebSocket} ws
  * @param {{ root: string, explicit: boolean }} target
+ * @param {boolean} [panel]
  * @returns {Promise<{ ok: true, found: boolean|undefined, warning: string|undefined, values: Record<string, string|boolean>, warnings: string[], raw: Record<string, unknown>|undefined }|{ ok: false, error: string }>}
  */
-async function readSessionDefaults(ws, target) {
-  const read = await readKv(ws, target, SESSION_DEFAULTS_KV_KEY);
+async function readSessionDefaults(ws, target, panel = false) {
+  const read = await readKv(ws, target, SESSION_DEFAULTS_KV_KEY, panel);
   if (!read.ok) {
     return { ok: false, error: read.error || 'bd kv get failed' };
   }
@@ -233,7 +236,7 @@ export async function handleGetSessionDefaults(ws, req) {
     );
     return;
   }
-  const read = await readSessionDefaults(ws, target);
+  const read = await readSessionDefaults(ws, target, true);
   if (!read.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', read.error));
     return;
@@ -482,10 +485,11 @@ function sendBadRoot(ws, req) {
  *
  * @param {WebSocket} ws
  * @param {{ root: string, explicit: boolean }} target
+ * @param {boolean} [panel]
  * @returns {Promise<{ ok: true, state: 'absent'|'usable'|'unusable', values: Record<string, string>, warnings: string[], raw: Record<string, unknown>|undefined }|{ ok: false, error: string }>}
  */
-async function readWorkspaceAccounts(ws, target) {
-  const read = await readKv(ws, target, WORKSPACE_ACCOUNTS_KV_KEY);
+async function readWorkspaceAccounts(ws, target, panel = false) {
+  const read = await readKv(ws, target, WORKSPACE_ACCOUNTS_KV_KEY, panel);
   if (!read.ok) {
     return { ok: false, error: read.error || 'bd kv get failed' };
   }
@@ -510,7 +514,7 @@ export async function handleGetWorkspaceAccounts(ws, req) {
     sendBadRoot(ws, req);
     return;
   }
-  const read = await readWorkspaceAccounts(ws, target);
+  const read = await readWorkspaceAccounts(ws, target, true);
   if (!read.ok) {
     sendReply(ws, makeError(req, 'kv_read_failed', read.error));
     return;
