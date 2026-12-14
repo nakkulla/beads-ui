@@ -2740,7 +2740,85 @@ test.each([
   }
 );
 
-test('opens only the current quick_fix deployment from either tab', async () => {
+test.each([false, true])(
+  'binds only an unambiguous quick_fix verification in both tabs (ambiguous=%s)',
+  async (ambiguous) => {
+    const bead_id = 'QV-1';
+    const head_sha = 'f'.repeat(40);
+    const raw = rawQueue();
+    const check = {
+      schema: 1,
+      kind: 'verify',
+      state: 'running',
+      repo_id: WS,
+      target_base: 'main',
+      target_sha: head_sha,
+      verify_stage: 'post_merge',
+      subjects: [{ bead_id, merged_sha: head_sha }],
+      started_at: NOW - 5000
+    };
+    extra_rows = [row(bead_id, { status: 'resolved' })];
+
+    const { worker, monitor } = await drawBothTabs(
+      undefined,
+      {
+        queue: [...raw.queue, { bead_id, added_at: NOW - HOUR }],
+        attempts: {
+          ...raw.attempts,
+          verify: makeAttempt({
+            attempt_id: 'verify',
+            bead_id,
+            status: 'running',
+            started_at: NOW - HOUR,
+            quickfix_lane: true,
+            quickfix_landing: {
+              cursor: 'repo_operations',
+              head_sha,
+              reason: null
+            }
+          })
+        },
+        repo_operations: {
+          check,
+          other: {
+            ...check,
+            subjects: [
+              { bead_id, merged_sha: ambiguous ? head_sha : 'a'.repeat(40) }
+            ]
+          }
+        }
+      },
+      undefined,
+      [bead_id]
+    );
+
+    for (const view of [worker, monitor]) {
+      const card = cardsByBead(view).get(bead_id);
+      if (ambiguous) {
+        expect(card?.querySelector('.merge-live')).toBeNull();
+        continue;
+      }
+      expect(card?.querySelector('.merge-live')?.textContent).toContain('검증');
+      expect(card?.querySelector('.merge-live__indeterminate')).toBeTruthy();
+      expect(card?.querySelector('.rtile__elapsed')).toBeNull();
+    }
+  }
+);
+
+test.each([false, true])(
+  'opens only the current quick_fix deployment from either tab (mobile=%s)',
+  checkCurrentDeployment
+);
+
+/** @param {boolean} mobile */
+async function checkCurrentDeployment(mobile) {
+  vi.spyOn(Date, 'now').mockReturnValue(NOW);
+  vi.stubGlobal('matchMedia', () => ({
+    matches: mobile,
+    addEventListener() {},
+    removeEventListener() {}
+  }));
+  teardown.push(() => vi.unstubAllGlobals());
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
   vi.mocked(workerRepoId).mockReturnValue(WS);
   teardown.push(() => vi.mocked(workerRepoId).mockReset());
@@ -2811,6 +2889,7 @@ test('opens only the current quick_fix deployment from either tab', async () => 
               status: 'running',
               attempt: { id: 'current', started_at: NOW - 12000, offset: 0 },
               line: 'building bundle',
+              typical_ms: mobile ? null : 24000,
               step: { name: '번들 생성', index: 2, total: 5 }
             }
           : {
@@ -2834,6 +2913,8 @@ test('opens only the current quick_fix deployment from either tab', async () => 
       expect(card?.textContent).toContain('building bundle')
     );
     expect(card?.textContent).toMatch(/번들 생성\s*2\/5.*12초째/s);
+    const bar = card?.querySelector('[role=progressbar]');
+    expect(bar?.getAttribute('aria-valuenow')).toBe(mobile ? null : '50');
     expect(card?.querySelector('.rtile__elapsed')).toBeNull();
     const button = card?.querySelector('button.merge-live__open');
     expect(button?.getAttribute('data-log-path')).toBe(log_path);
@@ -2883,7 +2964,7 @@ test('opens only the current quick_fix deployment from either tab', async () => 
     expect(projected.attempts[attempt_id].quickfix_deploy).toBeUndefined();
   }
   expect(queue.attempts[attempt_id]).not.toHaveProperty('quickfix_deploy');
-});
+}
 
 describe('deploy condition wait card parity between the Worker and Monitor tabs (dotfiles-rnyd9)', () => {
   /**

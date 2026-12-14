@@ -61,6 +61,7 @@ const ACTIVE_FIELDS = [
   'retry',
   'halted_auto_advance',
   'quickfix_landing',
+  'quickfix_deploy',
   'worktree',
   'worktree_path',
   'resume_refused',

@@ -211,7 +211,7 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
               </button>`
             : nothing}
         </div>`
-      : nothing}${running && !direct
+      : nothing}${running
       ? elapsed !== null && typeof typical === 'number' && typical > 0
         ? estimate(elapsed, typical)
         : html`<div class="merge-live__estimate">

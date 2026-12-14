@@ -4083,9 +4083,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : null;
       const deploy_wait = quickfixDeployProgress(attempt, { card: true });
       const deployment = deploy_wait && attempt?.quickfix_deploy;
-      const landing =
+      const landing_input =
         quickfix_landing && !deploy_wait
-          ? prWaitProgress({
+          ? {
               bead_id,
               merge_sha: quickfix_landing.head_sha,
               cleanup_cursor: quickfix_landing.cursor,
@@ -4097,8 +4097,28 @@ export function buildLanes(workspaces, workspaces_state, options) {
                 ? { step: quickfix_landing.cursor, reason: landing_reason }
                 : null,
               repo_operations
-            })
+            }
           : null;
+      let landing = landing_input && prWaitProgress(landing_input);
+      if (landing_input && landing?.operation?.state === 'running') {
+        // PR ordering cannot identify a unique direct run. Reuse the exact
+        // subject and cursor checks for each possible live operation.
+        const matches = repo_operations.filter(
+          (operation) =>
+            operation?.state === 'running' &&
+            prWaitProgress({ ...landing_input, repo_operations: [operation] })
+              ?.operation?.state === 'running'
+        );
+        if (
+          matches.length !== 1 ||
+          matches[0].source === 'manual' ||
+          (matches[0].kind === 'verify' &&
+            matches[0].verify_stage === 'pre_merge') ||
+          !landing.operation.id
+        ) {
+          landing = prWaitProgress({ ...landing_input, repo_operations: [] });
+        }
+      }
       const blocker_fields = deploy_wait
         ? {}
         : blockedByFields(bead_id, live.wait);

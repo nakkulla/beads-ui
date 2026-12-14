@@ -2270,7 +2270,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
             ? timeSpan(tile.deploy_wait.started_at, 'clock', now, {
                 cls: 'rtile__elapsed'
               })
-            : clock_live || elapsed
+            : !deployment && !landing?.operation && (clock_live || elapsed)
               ? elapsed_el
               : ''}
         ${session || held

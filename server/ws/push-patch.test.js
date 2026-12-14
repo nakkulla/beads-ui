@@ -259,6 +259,43 @@ function bodyOf(channel, queue) {
 }
 
 test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
+  'tracks the current quick_fix deployment across %s summary frames',
+  (channel) => {
+    const { sub, frames } = fixture();
+    sub.summary = true;
+    const attempt = {
+      attempt_id: 'a',
+      bead_id: 'b',
+      kind: 'implementation',
+      status: 'waiting',
+      cause: 'landing_deploy_wait',
+      quickfix_lane: true
+    };
+    const first = { id: 'd', state: 'running', invocation: 'one' };
+    const next = { ...first, invocation: 'two' };
+
+    for (const quickfix_deploy of [first, next, undefined]) {
+      pushQueueFrames(
+        [sub],
+        channel,
+        bodyOf(channel, {
+          root_dir: '/repo',
+          attempts: { a: { ...attempt, quickfix_deploy } }
+        })
+      );
+    }
+
+    const snapshot = frames[0].payload;
+    const queue = snapshot.queue ?? snapshot.workspaces[0];
+    expect(queue.attempts.a.quickfix_deploy).toEqual(first);
+    const key =
+      channel === 'worker-queue' ? 'attempts/a' : 'ws//repo/attempts/a';
+    expect(frames[1].payload.set[key].quickfix_deploy).toEqual(next);
+    expect(frames[2].payload.set[key]).not.toHaveProperty('quickfix_deploy');
+  }
+);
+
+test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
   'keeps historical body size out of %s summary snapshots and patches',
   (channel) => {
     const legacy = fixture();
