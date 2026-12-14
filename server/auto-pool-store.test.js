@@ -13,6 +13,9 @@ import { loadExecutionDefaults } from './worker/execution-defaults.js';
 /** The pinned projection's `implementation` block (the validation source). */
 const IMPLEMENTATION = loadExecutionDefaults().session?.implementation ?? null;
 
+const TIERS = { standard: 'terra', deep: 'sol', expert: 'astra-6.3' };
+const EFFORT = { min: 'medium', max: 'xhigh' };
+
 /** @type {string} */
 let tmp_dir;
 /** @type {string} */
@@ -93,6 +96,65 @@ describe('auto pool store reads', () => {
 });
 
 describe('auto pool store writes', () => {
+  test('keeps tiers beside legacy lists through a restart without rewriting on read', () => {
+    const previous = {
+      revision: 5,
+      runtimes: {
+        claude: entry([]),
+        codex: entry(['sol-9.7']),
+        agy: entry(['hydrogen', 'neon'])
+      }
+    };
+    const original = JSON.stringify(previous);
+    fs.writeFileSync(file, original);
+    const store = makeStore();
+
+    const saved = store.snapshot();
+    const bytes = fs.readFileSync(file, 'utf8');
+    const runtimes = {
+      ...saved.runtimes,
+      codex: { tiers: TIERS, effort: EFFORT }
+    };
+    store.set({ expected_revision: 5, runtimes });
+
+    expect(saved).toEqual(previous);
+    expect(bytes).toBe(original);
+    expect(makeStore().snapshot()).toEqual({ revision: 6, runtimes });
+  });
+
+  test('allows a family to fill more than one tier', () => {
+    const store = makeStore();
+    const tiers = { ...TIERS, expert: 'sol' };
+
+    const result = store.set({
+      expected_revision: 0,
+      runtimes: { codex: { tiers, effort: EFFORT } }
+    });
+
+    expect(result.ok).toBe(true);
+  });
+
+  test('keeps the committed document when publishing a new file fails', () => {
+    const store = makeStore();
+    const runtimes = { codex: { tiers: TIERS, effort: EFFORT } };
+    store.set({ expected_revision: 0, runtimes });
+    const failing = createAutoPoolStore({
+      filePath: () => file,
+      fs: {
+        ...fs,
+        renameSync() {
+          throw new Error('rename failed');
+        }
+      }
+    });
+
+    const save = () => failing.set({ expected_revision: 1, runtimes: {} });
+
+    expect(save).toThrow('rename failed');
+    expect(failing.snapshot()).toEqual({ revision: 1, runtimes });
+    expect(makeStore().snapshot()).toEqual(failing.snapshot());
+  });
+
   test('stores a Codex pool and bumps the revision', () => {
     const store = makeStore();
 
@@ -175,6 +237,36 @@ describe('auto pool store writes', () => {
 
 describe('auto pool store rejections', () => {
   test.each([
+    [
+      'a missing tier',
+      0,
+      { codex: { tiers: { deep: 'sol' }, effort: EFFORT } },
+      'invalid_auto_pool'
+    ],
+    [
+      'the research tier',
+      0,
+      { codex: { tiers: { ...TIERS, extract: 'luna' }, effort: EFFORT } },
+      'invalid_auto_pool'
+    ],
+    [
+      'both shapes',
+      0,
+      { codex: { ...entry(['sol']), tiers: TIERS } },
+      'invalid_auto_pool'
+    ],
+    [
+      'a foreign family',
+      0,
+      { codex: { tiers: { ...TIERS, deep: 'opus' }, effort: EFFORT } },
+      'unknown_model'
+    ],
+    [
+      'a reversed tier range',
+      0,
+      { codex: { tiers: TIERS, effort: { min: 'high', max: 'low' } } },
+      'invalid_effort_range'
+    ],
     ['a stale revision', 3, { codex: entry(['sol']) }, 'conflict'],
     ['an unknown runtime', 0, { gemini: entry(['pro']) }, 'invalid_auto_pool'],
     [
@@ -271,6 +363,17 @@ describe('auto pool store rejections', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
+  test('protects a saved document from removal without tier metadata', () => {
+    const previous = { revision: 3, runtimes: { codex: entry(['sol']) } };
+    fs.writeFileSync(file, JSON.stringify(previous));
+    const store = makeStore({ ...IMPLEMENTATION, delegation: null });
+
+    const result = store.set({ expected_revision: 3, runtimes: {} });
+
+    expect(result).toMatchObject({ ok: false, code: 'auto_pool_unavailable' });
+    expect(makeStore().snapshot()).toEqual(previous);
+  });
+
   test('rejects every model name when the projection is unavailable', () => {
     const store = makeStore(null);
 
@@ -279,31 +382,11 @@ describe('auto pool store rejections', () => {
       runtimes: { claude: entry(['opus']) }
     });
 
-    expect(result).toMatchObject({ ok: false, code: 'unknown_model' });
+    expect(result).toMatchObject({ ok: false, code: 'auto_pool_unavailable' });
   });
 });
 
 describe('auto pool store agy runtime (UI-h0hwo Phase 2)', () => {
-  /**
-   * The pinned projection plus an agy catalog, as the dotfiles pin will carry.
-   *
-   * @returns {Record<string, any>}
-   */
-  function withAgy() {
-    const base = /** @type {Record<string, any>} */ (IMPLEMENTATION);
-    return {
-      ...base,
-      model_catalog: {
-        ...base.model_catalog,
-        agy: { families: ['carbon', 'neon'] }
-      },
-      effort_catalog: {
-        ...base.effort_catalog,
-        agy: ['low', 'medium', 'high', 'xhigh']
-      }
-    };
-  }
-
   test('names agy as a document runtime', () => {
     expect([...AUTO_POOL_RUNTIMES]).toEqual(['claude', 'codex', 'agy']);
   });
@@ -317,7 +400,7 @@ describe('auto pool store agy runtime (UI-h0hwo Phase 2)', () => {
   });
 
   test('accepts an agy entry of projection families', () => {
-    const store = makeStore(withAgy());
+    const store = makeStore();
 
     const result = store.set({
       expected_revision: 0,
@@ -331,7 +414,7 @@ describe('auto pool store agy runtime (UI-h0hwo Phase 2)', () => {
   });
 
   test('refuses an agy id where a family belongs', () => {
-    const store = makeStore(withAgy());
+    const store = makeStore();
 
     const result = store.set({
       expected_revision: 0,
@@ -356,10 +439,6 @@ describe('auto pool store agy runtime (UI-h0hwo Phase 2)', () => {
       runtimes: { agy: entry(['neon']) }
     });
 
-    expect(result).toMatchObject({
-      ok: false,
-      code: 'unknown_model',
-      runtime: 'agy'
-    });
+    expect(result).toMatchObject({ ok: false, code: 'auto_pool_unavailable' });
   });
 });

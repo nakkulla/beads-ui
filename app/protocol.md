@@ -2059,51 +2059,67 @@ period-specific fields.
 
 ## Auto pool channel
 
-Server-global candidates for an implementation unit whose model and effort are
-`auto` (UI-y7h1 §3): per runtime (`claude`, `codex`, `agy`) 0 to 2 models,
-lowest slot first, and an effort range. Directly set models and efforts and
-execution presets are unaffected. State lives in
-`$XDG_STATE_HOME/bdui/auto-pool.json` as `{ revision, runtimes }`; a runtime
-absent from `runtimes` follows the dotfiles shipped defaults. A missing or
-corrupt file reads as revision 0 with an empty `runtimes`, and stored names are
-never filtered or rewritten on read.
+These settings apply across repositories (UI-1800). Model selection and
+reasoning effort each use the setting only when that axis is `auto`. An explicit
+model can still use automatic effort. Presets and general research keep their
+own rules.
 
-- `subscribe-auto-pool` `{ id? }` → `ok { id }`, then an immediate
-  `auto-pool-snapshot`. `unsubscribe-auto-pool` `{ id? }` →
-  `ok { id, unsubscribed }`. Closing the connection drops its subscription. A
-  new Codex CLI list pushes a fresh snapshot to every subscriber.
-- `auto-pool-snapshot` payload: `{ type, id, revision, runtimes, choices }`
-  where `runtimes` is the stored document
-  (`{ <runtime>: { models, effort: { min, max } } }`) and `choices` is
-  `{ claude|codex|agy: { models, efforts, defaults, catalog_models } }`: the
-  model options (Claude: the pinned projection's `model_catalog.claude` without
-  `fable`; Codex: the projection's families, then the catalog's pinned names;
-  agy: the projection's `model_catalog.agy.families`), the projection's
-  `effort_catalog.<runtime>` up to `xhigh`, the projection's
-  `implementation.auto_pool_defaults.<runtime>` or `null` while the pin has no
-  such key, and (Codex only, else `null`) every name of the server's Codex
-  catalog. The client drops hidden models from the options itself.
-- `auto-pool-set` `{ expected_revision, runtimes }` replaces the whole document.
-  Success → `ok { snapshot }`, then the new snapshot is pushed to every
-  subscriber. Rejections write nothing and carry the current snapshot in
-  `error.details.snapshot` and the offending runtime (or `null`) in
-  `error.details.runtime`. Names and efforts are checked against the pinned
-  projection, not the runtime catalog:
-  - `conflict` — `expected_revision` is not the current revision.
-  - `invalid_auto_pool` — wrong shape, an unsupported runtime, more than 2
-    models, or a repeated model.
-  - `unknown_model` — a Claude name outside `model_catalog.claude` or `fable`; a
-    Codex name that is neither a family of `model_catalog.codex.families` nor a
-    `<family>-<version>` pinned name of one (whether the account's Codex list
-    has it is not checked), or an agy model outside
-    `model_catalog.agy.families`.
-  - `invalid_effort_range` — `min` or `max` outside `effort_catalog.<runtime>`,
-    `min` above `max`, or `max` above `xhigh`.
-  - `internal_error` — the file could not be written.
+The server stores `{ revision, runtimes }` in
+`$XDG_STATE_HOME/bdui/auto-pool.json`. A missing or corrupt document reads as
+revision 0 with empty `runtimes`. Reads preserve stored names and formats.
+`GET /api/auto-pool` returns
+`{ "ok": true, "schema": 2, "revision": N, "runtimes": { … } }` without filling
+defaults. It remains read-only, bound to the tailnet, with no token, no CORS and
+`Cache-Control: no-store`.
 
-`GET /api/auto-pool` (read-only; tailnet binding, no token, no CORS) answers the
-stored document as kept, without filling defaults:
-`{ "ok": true, "schema": 1, "revision": N, "runtimes": { … } }`.
+Each runtime (`claude`, `codex`, `agy`) may be omitted to follow its shipped
+defaults. A supplied runtime has `effort: { min, max }` and exactly one of
+
+- `tiers: { standard, deep, expert }` with an allowed model at every tier.
+  Several tiers may use the same model. The `extract` tier is research-only.
+- `models: []` to exclude automatic implementation selection, `models: [a]` for
+  a single model, or the legacy `models: [a, b]` with distinct names. The latter
+  assigns `a` to standard and `b` to deep and expert.
+
+`subscribe-auto-pool` takes `{ schema: 2, id? }` and replies `ok { id }`
+followed by an immediate `auto-pool-snapshot`. Each subscription receives
+updates on save and when the Codex catalog changes. `unsubscribe-auto-pool`
+takes `{ id? }` and returns `ok { id, unsubscribed }`. Closing the connection
+also removes the subscription.
+
+A snapshot carries `{ type, id, schema: 2, revision, runtimes, choices }`. Each
+entry in `choices` carries the pinned delegation table's four `roles`, whether
+the tool itself can be picked automatically (`auto_runtime`), the effective
+implementation `defaults` after explicit-only substitutions, eligible `models`,
+and ordered `efforts` up to `auto_effort_ceiling`. Codex also includes catalog
+pins in `models` and all catalog names in `catalog_models` (otherwise `null`).
+The client hides disabled options while retaining stored selections. A stored
+entry rejected by current rules carries its reason in the matching choice's
+`invalid_setting`. When the projection cannot be verified or lacks the required
+tier data, `choices` is empty and editing is disabled.
+
+`auto-pool-set` takes `{ schema: 2, expected_revision, runtimes }`. The server
+atomically replaces the document on a matching revision, replies
+`ok { snapshot }`, then publishes the new snapshot. The client carries over
+unchanged entries in their original format. After a conflict it keeps the edited
+rows for review and waits for an explicit save against the returned revision.
+
+Both subscribe and set reject missing or incompatible schema markers with
+`auto_pool_reload_required`, a refresh prompt and no snapshot. Other write
+errors include `error.details.snapshot` and, for validation failures, the
+affected `error.details.runtime` when known. Failed writes leave the previous
+document intact.
+
+- `conflict` indicates a stale revision.
+- `auto_pool_unavailable` indicates missing or incompatible delegation data.
+- `invalid_auto_pool` indicates an unsupported runtime or invalid shape,
+  including mixed formats, misplaced tiers or invalid legacy list lengths.
+- `unknown_model` indicates an unregistered or explicit-only family. Codex
+  accepts registered aliases and numeric `<family>-<version>` pins even when
+  missing from the current account. Execution resolves the pin.
+- `invalid_effort_range` indicates an unlisted bound, a reversed range or a
+  bound above the automatic ceiling.
+- `internal_error` indicates a persistence failure.
 
 ## Timing settings channel
 

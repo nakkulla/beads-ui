@@ -1,11 +1,11 @@
 /**
  * GET /api/auto-pool — the dotfiles-facing read of the server-global auto pool
- * (UI-y7h1 §3.3).
+ * (UI-1800).
  *
  * Answers the stored document exactly as kept: no shipped defaults are filled
  * in, and a runtime absent from `runtimes` means "follow the dotfiles
  * defaults" — dotfiles fills it. The response shape and the projection's
- * `implementation.auto_pool_defaults` key are the only things the two
+ * `implementation.delegation` table are the only things the two
  * repositories share; the state file and the WebSocket channel are internal.
  *
  * Same rules as the other lookup APIs: tailnet binding, no token, no CORS, and
@@ -13,10 +13,10 @@
  *
  * @import { Request, RequestHandler, Response } from 'express'
  */
-import { autoPoolStore } from '../auto-pool-store.js';
+import { AUTO_POOL_SCHEMA, autoPoolStore } from '../auto-pool-store.js';
 
 /** Version of the response shape dotfiles reads. */
-export const AUTO_POOL_API_SCHEMA = 1;
+export const AUTO_POOL_API_SCHEMA = AUTO_POOL_SCHEMA;
 
 /**
  * Create the handler with an injectable store.

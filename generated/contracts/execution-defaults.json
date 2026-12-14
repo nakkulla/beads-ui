@@ -31,21 +31,21 @@
         "astra": "codex-runner-bridge",
         "opus": "claude-agent-readonly",
         "fable": "claude-agent-readonly",
-        "neon": "agy-runner"
+        "neon": "agy-runner-bridge"
       },
       "codex": {
         "codex": "codex-native-spawn",
         "astra": "codex-native-spawn",
         "opus": "claude-runner",
         "fable": "claude-runner",
-        "neon": "agy-runner"
+        "neon": "agy-runner-bridge"
       },
       "agy": {
         "codex": "codex-runner-bridge",
         "astra": "codex-runner-bridge",
         "opus": "claude-runner",
         "fable": "claude-runner",
-        "neon": "agy-runner"
+        "neon": "agy-runner-bridge"
       }
     }
   },
@@ -195,7 +195,7 @@
     "speed_by_transport": {
       "codex-native-spawn": {
         "default": "omitted",
-        "fast": "priority"
+        "fast": "omitted"
       },
       "implement-codex": {
         "default": "default",
@@ -225,12 +225,122 @@
       },
       "agy": {
         "models": [
-          "carbon",
+          "hydrogen",
           "neon"
         ],
         "effort": {
           "min": "medium",
           "max": "high"
+        }
+      }
+    },
+    "delegation": {
+      "version": 1,
+      "tiers": [
+        "extract",
+        "standard",
+        "deep",
+        "expert"
+      ],
+      "implementation_tiers": [
+        "standard",
+        "deep",
+        "expert"
+      ],
+      "auto_runtimes": [
+        "claude",
+        "codex"
+      ],
+      "auto_effort_ceiling": "xhigh",
+      "diagnostic_minimum": "high",
+      "risk_tier": "expert",
+      "transport_efforts": {
+        "claude-native-agent": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "implement-claude": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "codex-native-spawn": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "implement-codex": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "implement-agy": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "runtimes": {
+        "claude": {
+          "tiers": {
+            "extract": "haiku",
+            "standard": "sonnet",
+            "deep": "opus",
+            "expert": "fable"
+          },
+          "explicit_only": {
+            "fable": "opus"
+          },
+          "effort": {
+            "min": "medium",
+            "max": "xhigh"
+          },
+          "collection": {
+            "transport": "claude-native-agent",
+            "effort": "per-call"
+          }
+        },
+        "codex": {
+          "tiers": {
+            "extract": "luna",
+            "standard": "terra",
+            "deep": "sol",
+            "expert": "astra"
+          },
+          "explicit_only": {},
+          "effort": {
+            "min": "medium",
+            "max": "xhigh"
+          },
+          "collection": {
+            "transport": "codex-native-spawn",
+            "effort": "per-call"
+          }
+        },
+        "agy": {
+          "tiers": {
+            "extract": "hydrogen",
+            "standard": "hydrogen",
+            "deep": "neon",
+            "expert": "carbon"
+          },
+          "explicit_only": {},
+          "effort": {
+            "min": "medium",
+            "max": "high"
+          },
+          "collection": {
+            "transport": "agy-native-readonly",
+            "effort": "inherit"
+          }
         }
       }
     }

@@ -1,29 +1,16 @@
 /**
- * Server-global auto-pool persistence (UI-y7h1 §3.1-§3.2).
- *
- * Per runtime (`claude`, `codex`, `agy`) the file holds the candidate models — lowest
- * slot first, 0 to 2 — and the effort range the dotfiles `bind` judgment uses
- * for an implementation unit whose model and effort are `auto`. A runtime
- * absent from `runtimes` follows the dotfiles shipped defaults.
- *
- * Reads are fail-quiet: a missing or corrupt file reads as revision 0 with an
- * empty `runtimes`, and stored names are never filtered or rewritten. Writes
- * replace the whole document, are CAS-guarded on `expected_revision`, and write
- * nothing when rejected.
- *
- * The allowed names and efforts come from the pinned execution-defaults
- * projection (ADR UI-jlov), NOT the runtime catalog: dotfiles judges with the
- * same lists, so a value the runtime catalog accepts (`opus-4.8`, `minimal`)
- * would be stored here and then discarded there.
+ * Server-global auto-pool persistence (UI-1800). Reads preserve the stored
+ * representation, including legacy ordered lists and unavailable pins. Only
+ * explicit writes check the current delegation policy and replace the file.
  *
  * @typedef {{ min: string, max: string }} AutoPoolEffort
- * @typedef {{ models: string[], effort: AutoPoolEffort }} AutoPoolRuntime
+ * @typedef {({models: string[]} | {tiers: Record<string, string>}) & {effort: AutoPoolEffort}} AutoPoolRuntime
  * @typedef {Object} AutoPoolState
  * @property {number} revision
  * @property {Record<string, AutoPoolRuntime>} runtimes
  */
 /**
- * @typedef {'conflict'|'invalid_auto_pool'|'unknown_model'|'invalid_effort_range'} AutoPoolErrorCode
+ * @typedef {'conflict'|'invalid_auto_pool'|'unknown_model'|'invalid_effort_range'|'auto_pool_unavailable'} AutoPoolErrorCode
  */
 /**
  * @typedef {{ ok: true, snapshot: AutoPoolState }
@@ -31,28 +18,20 @@
  */
 import nodeFs from 'node:fs';
 import path from 'node:path';
-import { loadExecutionDefaults } from './worker/execution-defaults.js';
+import {
+  AUTO_POOL_RUNTIMES,
+  IMPLEMENTATION_TIERS,
+  loadExecutionDefaults,
+  projectAutoPool
+} from './worker/execution-defaults.js';
 import { codexNameFamily } from './worker/runner-catalog.js';
 import { autoPoolFilePath } from './worker/state-paths.js';
 
-/** The runtimes a document may name, in display order. */
-export const AUTO_POOL_RUNTIMES = /** @type {const} */ ([
-  'claude',
-  'codex',
-  'agy'
-]);
-
-/** The runtimes the settings channel offers choices for. */
-export const AUTO_POOL_SELECTABLE_RUNTIMES = AUTO_POOL_RUNTIMES;
-
-/** Most candidate models one runtime may hold. */
-export const AUTO_POOL_MAX_MODELS = 2;
-
-/** The highest effort an auto-pool range may reach. */
-const EFFORT_CAP = 'xhigh';
-
-/** Claude models the projection lists that an auto pool may not name. */
-const EXCLUDED_CLAUDE_MODELS = ['fable'];
+export {
+  AUTO_POOL_RUNTIMES,
+  AUTO_POOL_RUNTIMES as AUTO_POOL_SELECTABLE_RUNTIMES
+};
+export const AUTO_POOL_SCHEMA = 2;
 
 /**
  * @param {unknown} value
@@ -80,88 +59,8 @@ function emptyState() {
 }
 
 /**
- * The Claude names an auto pool may hold: the projection's
- * `model_catalog.claude` without `fable`.
- *
- * @param {Record<string, any>|null|undefined} implementation
- * @returns {string[]}
- */
-export function autoPoolClaudeModels(implementation) {
-  const raw = implementation?.model_catalog?.claude;
-  /** @type {string[]} */
-  const names = isStringList(raw)
-    ? raw.slice()
-    : isRecord(raw)
-      ? Object.keys(raw)
-      : [];
-  return names.filter((name) => !EXCLUDED_CLAUDE_MODELS.includes(name));
-}
-
-/**
- * The Codex families the projection's `model_catalog.codex.families` names.
- *
- * @param {Record<string, any>|null|undefined} implementation
- * @returns {string[]}
- */
-export function autoPoolCodexFamilies(implementation) {
-  const raw = implementation?.model_catalog?.codex?.families;
-  return isStringList(raw) ? raw.slice() : [];
-}
-
-/**
- * The agy families the projection's `model_catalog.agy.families` names; empty
- * (every agy name refused) while the pin carries no agy catalog.
- *
- * @param {Record<string, any>|null|undefined} implementation
- * @returns {string[]}
- */
-export function autoPoolAgyFamilies(implementation) {
-  const raw = implementation?.model_catalog?.agy?.families;
-  return isStringList(raw) ? raw.slice() : [];
-}
-
-/**
- * The effort choices of one runtime: the projection's
- * `effort_catalog.<runtime>` up to and including `xhigh`.
- *
- * @param {Record<string, any>|null|undefined} implementation
- * @param {string} runtime
- * @returns {string[]}
- */
-export function autoPoolEfforts(implementation, runtime) {
-  const raw = implementation?.effort_catalog?.[runtime];
-  if (!isStringList(raw)) {
-    return [];
-  }
-  const cap = raw.indexOf(EFFORT_CAP);
-  return cap === -1 ? raw.slice() : raw.slice(0, cap + 1);
-}
-
-/**
- * Whether one model name is allowed for `runtime`. A Codex name is a family
- * alias or a `<family>-<version>` pinned name of a projection family; whether
- * the account's Codex list has it is not checked (resolution decides at run).
- * An agy name is a projection family (`carbon`, `neon`); the bind judgement
- * joins it with an effort into a `gemini-4-<family>-<effort>` id at run.
- *
- * @param {string} runtime
- * @param {string} name
- * @param {Record<string, any>|null|undefined} implementation
- * @returns {boolean}
- */
-function isAllowedModel(runtime, name, implementation) {
-  if (runtime === 'claude') {
-    return autoPoolClaudeModels(implementation).includes(name);
-  }
-  if (runtime === 'agy') {
-    return autoPoolAgyFamilies(implementation).includes(name);
-  }
-  const families = autoPoolCodexFamilies(implementation);
-  return families.length > 0 && codexNameFamily(name, families) !== null;
-}
-
-/**
- * Parse one stored runtime entry for a READ: the shape only, names untouched.
+ * Check both wire formats without resolving model names or touching the
+ * account catalog. A single entry always uses exactly one representation.
  *
  * @param {unknown} raw
  * @returns {AutoPoolRuntime|null}
@@ -169,31 +68,30 @@ function isAllowedModel(runtime, name, implementation) {
 function parseStoredEntry(raw) {
   if (
     !isRecord(raw) ||
-    !isStringList(raw.models) ||
+    Object.keys(raw).length !== 2 ||
     !isRecord(raw.effort) ||
+    Object.keys(raw.effort).length !== 2 ||
     typeof raw.effort.min !== 'string' ||
     typeof raw.effort.max !== 'string'
   ) {
     return null;
   }
+  const effort = { min: raw.effort.min, max: raw.effort.max };
+  if (isStringList(raw.models)) {
+    return { models: raw.models.slice(), effort };
+  }
+  const tiers = raw.tiers;
+  if (
+    !isRecord(tiers) ||
+    Object.keys(tiers).length !== IMPLEMENTATION_TIERS.length ||
+    !IMPLEMENTATION_TIERS.every((tier) => typeof tiers[tier] === 'string')
+  ) {
+    return null;
+  }
   return {
-    models: raw.models.slice(),
-    effort: { min: raw.effort.min, max: raw.effort.max }
+    tiers: /** @type {Record<string, string>} */ ({ ...tiers }),
+    effort
   };
-}
-
-/**
- * The projection's shipped defaults for one runtime
- * (`implementation.auto_pool_defaults.<runtime>`, the API `runtimes` shape),
- * or null while the pinned projection carries no such key.
- *
- * @param {Record<string, any>|null|undefined} implementation
- * @param {string} runtime
- * @returns {AutoPoolRuntime|null}
- */
-export function autoPoolDefaults(implementation, runtime) {
-  const table = implementation?.auto_pool_defaults;
-  return isRecord(table) ? parseStoredEntry(table[runtime]) : null;
 }
 
 /**
@@ -225,48 +123,6 @@ function parseState(raw) {
 }
 
 /**
- * Parse one runtime entry of a WRITE, or null when its shape is wrong: exactly
- * `models` (0 to 2 distinct non-empty names) and `effort` (`min`, `max`).
- *
- * @param {unknown} raw
- * @returns {AutoPoolRuntime|null}
- */
-function parseWriteEntry(raw) {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  const keys = Object.keys(raw);
-  if (
-    keys.length !== 2 ||
-    !keys.includes('models') ||
-    !keys.includes('effort')
-  ) {
-    return null;
-  }
-  const { models, effort } = raw;
-  if (
-    !isStringList(models) ||
-    models.length > AUTO_POOL_MAX_MODELS ||
-    models.some((name) => name.length === 0) ||
-    new Set(models).size !== models.length
-  ) {
-    return null;
-  }
-  if (
-    !isRecord(effort) ||
-    Object.keys(effort).length !== 2 ||
-    typeof effort.min !== 'string' ||
-    typeof effort.max !== 'string'
-  ) {
-    return null;
-  }
-  return {
-    models: models.slice(),
-    effort: { min: effort.min, max: effort.max }
-  };
-}
-
-/**
  * Validate a whole `runtimes` document against the projection, in the order of
  * the rejection table: shape, then model names, then effort ranges.
  *
@@ -276,6 +132,10 @@ function parseWriteEntry(raw) {
  *   | { ok: false, code: Exclude<AutoPoolErrorCode, 'conflict'>, runtime: string|null }}
  */
 export function validateAutoPoolRuntimes(raw, implementation) {
+  const rules = projectAutoPool(implementation);
+  if (!rules) {
+    return { ok: false, code: 'auto_pool_unavailable', runtime: null };
+  }
   if (!isRecord(raw)) {
     return { ok: false, code: 'invalid_auto_pool', runtime: null };
   }
@@ -291,23 +151,33 @@ export function validateAutoPoolRuntimes(raw, implementation) {
     ) {
       return { ok: false, code: 'invalid_auto_pool', runtime: null };
     }
-    const parsed = parseWriteEntry(entry);
-    if (!parsed) {
+    const parsed = parseStoredEntry(entry);
+    if (
+      !parsed ||
+      ('models' in parsed &&
+        (parsed.models.length > 2 ||
+          new Set(parsed.models).size !== parsed.models.length ||
+          parsed.models.includes('')))
+    ) {
       return { ok: false, code: 'invalid_auto_pool', runtime };
     }
     runtimes[runtime] = parsed;
   }
   for (const [runtime, entry] of Object.entries(runtimes)) {
+    const names = 'models' in entry ? entry.models : Object.values(entry.tiers);
+    const allowed = rules[runtime].models;
     if (
-      entry.models.some(
-        (name) => !isAllowedModel(runtime, name, implementation)
+      names.some((name) =>
+        runtime === 'codex'
+          ? codexNameFamily(name, allowed) === null
+          : !allowed.includes(name)
       )
     ) {
       return { ok: false, code: 'unknown_model', runtime };
     }
   }
   for (const [runtime, entry] of Object.entries(runtimes)) {
-    const efforts = autoPoolEfforts(implementation, runtime);
+    const efforts = rules[runtime].efforts;
     const min = efforts.indexOf(entry.effort.min);
     const max = efforts.indexOf(entry.effort.max);
     if (min === -1 || max === -1 || min > max) {

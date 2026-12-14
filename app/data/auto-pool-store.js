@@ -1,20 +1,17 @@
 /**
- * Client-side holder for the latest server-global auto-pool snapshot (UI-y7h1
- * §3.4). Total-state, last-snapshot-wins; `null` means no snapshot received
+ * Client-side holder for the latest server-global auto-pool snapshot (UI-1800). Total-state, last-snapshot-wins; `null` means no snapshot received
  * yet, and the settings section then draws nothing (fail-quiet).
  *
- * @typedef {{ min: string, max: string }} AutoPoolEffort
- * @typedef {{ models: string[], effort: AutoPoolEffort }} AutoPoolRuntime
- * @typedef {Object} AutoPoolChoice
- * @property {string[]} models
- * @property {string[]} efforts
- * @property {AutoPoolRuntime|null} defaults
- * @property {string[]|null} catalog_models
+ * @typedef {import('../../server/auto-pool-store.js').AutoPoolRuntime} AutoPoolRuntime
+ * @typedef {import('../../server/ws/auto-pool-handlers.js').AutoPoolChoice} AutoPoolChoice
  * @typedef {Object} AutoPoolState
+ * @property {number} schema
  * @property {number} revision
  * @property {Record<string, AutoPoolRuntime>} runtimes
  * @property {Record<string, AutoPoolChoice>} choices
  */
+
+export const AUTO_POOL_SCHEMA = 2;
 
 /**
  * Whether a payload carries the snapshot fields the section reads.
@@ -27,6 +24,7 @@ export function isAutoPoolSnapshot(payload) {
   return (
     !!value &&
     typeof value === 'object' &&
+    value.schema === AUTO_POOL_SCHEMA &&
     typeof value.revision === 'number' &&
     !!value.runtimes &&
     typeof value.runtimes === 'object' &&
