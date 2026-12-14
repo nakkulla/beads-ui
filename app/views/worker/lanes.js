@@ -5817,10 +5817,8 @@ export function shelfSectionTemplate(rows, kind, label, open, openDoc) {
  * `options.revive`는 「보류 N」 선반만 넘긴다 (UI-0d9i §3.5): 같은 변형을 쓰는
  * 「자동 점검」 선반 카드에는 foot의 `↺ 되살리기`가 서지 않는다.
  *
- * `options.recommend`는 Worker 탭만 넘긴다 (UI-izba §4.7, 사용자 결정 6): 슬롯 6
- * `[↴ 대기로]` 바로 앞의 `[추천 배치]`와 foot 아래 근거 상자다. 렌더러는 두 탭이
- * 공유하므로 이 명시 옵션이 Worker 전용 게이트다 — 모니터와 이슈 상세는 넘기지
- * 않아 버튼이 서지 않는다. 값이 없으면(구서버·상태 없는 후보) 그리지 않는다.
+ * Worker와 모니터는 판정이 있는 후보에만 `options.recommend`를 넘긴다.
+ * 슬롯 6의 `[↴ 대기로]` 바로 앞에 `[추천 배치]`를 두고 foot 아래에 근거를 보인다.
  *
  * @param {MiniItem} item
  * @param {PlaceMenu|null} [place_menu]

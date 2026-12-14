@@ -1,5 +1,6 @@
 /**
- * 모니터 탭 전체 배치안 (UI-hf8v §3.2–§3.5, 레포 묶음 배치 UI-5cmo §3.3·§3.5).
+ * 모니터의 카드별 추천과 전체 배치안. 개별 추천은 root_dir과 이슈 ID로 대상을
+ * 고정하고, 다른 이슈를 움직여야 하는 자리는 설명만 보인다(UI-c45p).
  *
  * 대기 레인 머리의 `[전체 배치안 · N개 레포]`가 열면, 대기 열의 레포 묶음마다 그 레포
  * 계획의 미리보기 카드가 포함 체크와 함께 레인 안 자리에 끼인다(공유
@@ -8,9 +9,9 @@
  * 아래에는 요약 줄이 붙는다. 카드와 줄의 재료와 그리기는 Worker 탭과 같은 공유
  * 함수(`fullPlacementPlan`·`interleavePreview`·`placementPlanLines`)가 소유하고, 이
  * 모듈은 묶음 머리 줄, 레포·Bead 키 체크와 적용 대상 기억, 레포 단위 적용 순서와 결과
- * 줄, 요약 줄만 갖는다.
+ * 줄, 요약 줄을 갖는다.
  *
- * 적용 단위는 레포다. 레인·충돌 판정·큐 revision이 레포마다 따로라 레포를 섞은
+ * 전체 배치안의 적용 단위는 레포다. 레인·충돌 판정·큐 revision이 레포마다 따로라 레포를 섞은
  * 단일 배치는 만들지 않는다. 누른 순간의 대상 레포·체크·`shown`을 고정하고, 레포마다
  * 그 차례의 최신 큐에서 `sendPlacementBatch`를 부른다 — 그 사이 자리가 바뀐 레포는
  * `moved`로 멈춘다.
@@ -23,7 +24,11 @@ import {
   isPlacementStrategy,
   projectStatus
 } from '../../../server/placement/wire.js';
-import { sendPlacementBatch, sendReplan } from '../../utils/placement/apply.js';
+import {
+  isSinglePlacement,
+  sendPlacementBatch,
+  sendReplan
+} from '../../utils/placement/apply.js';
 import {
   formatClockLocal,
   formatTimestampLocal
@@ -36,6 +41,7 @@ import {
   fullPlacementPlan,
   fullPlacementPreview,
   hasReplanRows,
+  isRecommendableState,
   latestJudgedAt,
   placementApplyCount,
   placementItemOf,
@@ -45,6 +51,7 @@ import {
   placementStateWord,
   placementStopReason,
   placementTitleOf,
+  recommendSlot,
   requestPlacementPreview,
   rerenderPlacementCheck
 } from '../worker/placement.js';
@@ -126,6 +133,8 @@ export function createMonitorPlacementPanel(options) {
   const refresh = createPlacementRefresh(options);
   const strategy = createStrategyControls(options);
   let open = false;
+  /** @type {{root_dir: string, id: string, plan: PlacementPlan|null, notice: string|null}|null} */
+  let single = null;
   /** @type {'append'|'replan'} */
   let mode = 'append';
   /** @type {Map<string,PlacementPlan>} */
@@ -225,6 +234,22 @@ export function createMonitorPlacementPanel(options) {
 
   /**
    * @param {string} root_dir
+   * @param {string} id
+   */
+  function singlePlan(root_dir, id) {
+    const queue = options.queueOf(root_dir);
+    const status = queue?.placement_status?.[id];
+    if (
+      !isRecommendableState(status?.state) ||
+      !options.candidatesOf(root_dir).some((item) => item.id === id)
+    ) {
+      return null;
+    }
+    return placementRecompute(orderOf(root_dir), 'automatic')(queue, [id]);
+  }
+
+  /**
+   * @param {string} root_dir
    * @returns {(id: string) => string}
    */
   function titleOf(root_dir) {
@@ -282,6 +307,7 @@ export function createMonitorPlacementPanel(options) {
   }
 
   function reset() {
+    single = null;
     displayed.clear();
     strategy.reset();
     generation += 1;
@@ -391,6 +417,69 @@ export function createMonitorPlacementPanel(options) {
       stopped_total > 0 ? 'warning' : 'success'
     );
     requestRender();
+  }
+
+  /**
+   * @param {PlacementPlan} plan
+   * @param {string} id
+   */
+  function canApplySingle(plan, id) {
+    return !plan.blocked && isSinglePlacement(plan.order, id);
+  }
+
+  async function applySingle() {
+    if (!transport || !single || applying || strategy.saving) {
+      return;
+    }
+    const selected = single;
+    const { root_dir, id, plan } = selected;
+    if (!plan || !canApplySingle(plan, id)) {
+      return;
+    }
+    const recompute = placementRecompute(
+      orderOf(root_dir),
+      'automatic',
+      plan.placement_strategy
+    );
+    applying = { at: 1, total: 1 };
+    selected.notice = null;
+    try {
+      const outcome = sendPlacementBatch({
+        transport,
+        root_dir,
+        single_id: id,
+        shown: plan.order,
+        preview_plan: plan,
+        policy: 'automatic',
+        queue: options.queueOf(root_dir),
+        recompute: (queue, chosen) => {
+          // A newer pipeline push can overtake a conflict or lane-growth reply.
+          const current =
+            single === selected &&
+            isRecommendableState(queue?.placement_status?.[id]?.state) &&
+            !(queue.revision < options.queueOf(root_dir).revision);
+          return recompute(queue, current ? chosen : []);
+        },
+        adopt: (queue) => {
+          if (single === selected) {
+            options.adopt(root_dir, queue);
+          }
+        },
+        snapshot: () => options.queueOf(root_dir)
+      });
+      requestRender();
+      const { stopped } = await outcome;
+      if (single === selected) {
+        if (stopped) {
+          selected.notice = placementStopReason(stopped);
+        } else {
+          single = null;
+        }
+      }
+    } finally {
+      applying = null;
+      requestRender();
+    }
   }
 
   function rejudgeAll() {
@@ -599,6 +688,17 @@ export function createMonitorPlacementPanel(options) {
 
   return {
     resetRefresh: refresh.reset,
+    // Freeze one calculation for both the card and its lane in this render.
+    preparePreview() {
+      if (single) {
+        const plan = singlePlan(single.root_dir, single.id);
+        if (plan) {
+          single.plan = plan;
+        } else {
+          single = null;
+        }
+      }
+    },
     /** @returns {boolean} */
     isOpen() {
       return open;
@@ -681,6 +781,9 @@ export function createMonitorPlacementPanel(options) {
      * @returns {string[]}
      */
     repoRoots() {
+      if (single) {
+        return [single.root_dir];
+      }
       return open ? panelRepos().map((repo) => repo.root_dir) : [];
     },
     /**
@@ -693,6 +796,9 @@ export function createMonitorPlacementPanel(options) {
      * @returns {import('../worker/placement.js').PreviewPlan|null}
      */
     previewPlan(root_dir) {
+      if (single?.root_dir === root_dir && single.plan) {
+        return canApplySingle(single.plan, single.id) ? single.plan : null;
+      }
       if (!open || results.has(root_dir)) {
         return null;
       }
@@ -701,6 +807,24 @@ export function createMonitorPlacementPanel(options) {
         return null;
       }
       return fullPlacementPreview(planOf(root_dir));
+    },
+    /**
+     * @param {string} root_dir
+     * @param {string} id
+     */
+    cardSlot(root_dir, id) {
+      const status = options.queueOf(root_dir)?.placement_status?.[id];
+      if (!single?.plan || single.root_dir !== root_dir || single.id !== id) {
+        return recommendSlot(status);
+      }
+      const { plan, notice } = single;
+      return recommendSlot(status, {
+        id,
+        plan,
+        busy: !!applying || strategy.saving,
+        notice,
+        restricted: !canApplySingle(plan, id)
+      });
     },
     /**
      * @param {string} root_dir
@@ -836,6 +960,44 @@ export function createMonitorPlacementPanel(options) {
       if (!target || typeof target.closest !== 'function') {
         return false;
       }
+      const recommend = /** @type {HTMLButtonElement|null} */ (
+        target.closest('.worker-card__recommend')
+      );
+      if (recommend) {
+        const root_dir = recommend
+          .closest('.mon2-item')
+          ?.getAttribute('data-root-dir');
+        const id = recommend.dataset.beadId;
+        if (root_dir && id && !recommend.disabled) {
+          const closing = single?.root_dir === root_dir && single.id === id;
+          open = false;
+          reset();
+          if (!closing) {
+            single = { root_dir, id, plan: null, notice: null };
+          }
+          requestRender();
+        }
+        return true;
+      }
+      if (target.closest('.worker-recommend')) {
+        const apply = /** @type {HTMLButtonElement|null} */ (
+          target.closest('.worker-recommend__apply')
+        );
+        if (
+          apply &&
+          !apply.disabled &&
+          single &&
+          apply.dataset.beadId === single.id &&
+          apply.closest('.mon2-item')?.getAttribute('data-root-dir') ===
+            single.root_dir
+        ) {
+          void applySingle();
+        } else if (target.closest('.worker-recommend__close')) {
+          single = null;
+          requestRender();
+        }
+        return true;
+      }
       const toggle = /** @type {HTMLButtonElement|null} */ (
         target.closest(
           '.mon-plan__open, .mon-plan__replan, .mon-plan__strategy-open'
@@ -856,6 +1018,7 @@ export function createMonitorPlacementPanel(options) {
             reset();
           }
           if (open && !toggle.classList.contains('mon-plan__strategy-open')) {
+            const started = generation;
             for (const repo of materialRepos()) {
               const queue = options.queueOf(repo.root_dir);
               if (
@@ -870,8 +1033,16 @@ export function createMonitorPlacementPanel(options) {
                 root,
                 mode,
                 options.queueOf(root),
-                (q) => adoptQueue(root, q),
-                (m) => options.showToast(m, 'error')
+                (q) => {
+                  if (started === generation) {
+                    adoptQueue(root, q);
+                  }
+                },
+                (m) => {
+                  if (started === generation) {
+                    options.showToast(m, 'error');
+                  }
+                }
               );
             }
           }
@@ -974,7 +1145,7 @@ export function createMonitorPlacementPanel(options) {
      * @returns {boolean}
      */
     handleEscape() {
-      if (!open) {
+      if (!open && !single) {
         return false;
       }
       open = false;

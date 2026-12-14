@@ -1876,6 +1876,7 @@ export function createMonitorView(mount_element, options) {
         },
         placeMenuFor(item),
         {
+          recommend: placement_panel.cardSlot(item.root_dir, item.id),
           placement_status: placement_panel.candidateStatus(
             item.root_dir,
             item.id
@@ -2392,6 +2393,7 @@ export function createMonitorView(mount_element, options) {
       openDoc
     );
     const running = runningItems();
+    placement_panel.preparePreview();
     const wait_groups = waitGroups();
     /** @type {Record<string, LaneItem[]>} */
     const by_lane = {

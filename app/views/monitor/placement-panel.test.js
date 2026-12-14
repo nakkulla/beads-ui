@@ -225,6 +225,138 @@ function toastText() {
     .join('\n');
 }
 
+/** @param {string} root */
+function recommend(root) {
+  return `.mon2-item[data-root-dir="${root}"] .worker-card__recommend`;
+}
+
+test('switches read-only previews by repository even for identical IDs', () => {
+  const { mount, send } = setup([
+    repo('A', 'repo-a', WS_A),
+    repo('A', 'repo-b', WS_B)
+  ]);
+
+  click(mount, recommend(WS_A));
+  click(mount, recommend(WS_B));
+
+  expect(card(mount, WS_A).querySelector('.worker-card--preview')).toBeNull();
+  expect(
+    card(mount, WS_B).querySelector('[data-preview-id="A-1"]')
+  ).not.toBeNull();
+  expect(text(mount.querySelector('.worker-recommend'))).toContain(
+    '병렬 · 대기 #2'
+  );
+  expect(mount.querySelector('.worker-plan__include')).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+});
+
+test('applies only the clicked repository once and leaves the next preview intact', async () => {
+  const { mount, send } = setup(
+    [
+      repo('A', 'repo-a', WS_A),
+      repo('A', 'repo-b', WS_B, { placement_strategy: 'conservative' })
+    ],
+    async () => ({
+      applied: true,
+      queue: repoQueue('A', { revision: 6, placement_status: {} })
+    })
+  );
+  click(mount, recommend(WS_B));
+
+  click(mount, '.worker-recommend__apply');
+  click(mount, '.worker-recommend__apply');
+  click(mount, recommend(WS_A));
+  await flush();
+
+  expect(send.mock.calls).toEqual([
+    [
+      'worker-queue-place',
+      {
+        root_dir: WS_B,
+        bead_id: 'A-1',
+        expected_revision: 5,
+        lane: 'parallel',
+        index: 1,
+        append_preview: {
+          chosen: ['A-1'],
+          display_order: ['A-1'],
+          placement_strategy: 'conservative',
+          policy: 'automatic'
+        }
+      }
+    ]
+  ]);
+  expect(
+    card(mount, WS_A).querySelector('[data-preview-id="A-1"]')
+  ).not.toBeNull();
+});
+
+test('stops a conflict retry when a newer push already requires a partner move', async () => {
+  const workspaces = [repo('A', 'repo-a', WS_A)];
+  const { mount, send } = setup(workspaces, async () => {
+    workspaces[0] = repo('A', 'repo-a', WS_A, {
+      revision: 7,
+      placement_relations: Object.fromEntries([rel('A-1', 'A-P', 'conflict')])
+    });
+    return { conflict: true, queue: repoQueue('A', { revision: 6 }) };
+  });
+  click(mount, recommend(WS_A));
+
+  click(mount, '.worker-recommend__apply');
+  await flush();
+
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(text(mount.querySelector('.worker-recommend'))).toContain('A-P');
+  expect(mount.querySelector('.worker-recommend__apply')).toBeNull();
+  expect(mount.querySelector('.worker-card--preview')).toBeNull();
+});
+
+test('keeps just one preview open when switching plans and closing the card', () => {
+  const { mount, send } = setup([repo('A', 'repo-a', WS_A, { queue: [] })]);
+  click(mount, recommend(WS_A));
+
+  click(mount, '.mon-plan__open');
+
+  expect(mount.querySelector('.worker-recommend')).toBeNull();
+  expect(mount.querySelector('.worker-plan__include')).not.toBeNull();
+  click(mount, recommend(WS_A));
+  expect(mount.querySelector('.mon-plan__summary')).toBeNull();
+  expect(
+    card(mount, WS_A).querySelector('.worker-card--preview')
+  ).not.toBeNull();
+  click(mount, '.worker-recommend__close');
+  expect(mount.querySelector('.worker-card--preview')).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+});
+
+test('ignores a late preview reply after switching from the full plan to a card', async () => {
+  const { mount } = setup(
+    [repo('A', 'repo-a', WS_A, { placement_foundation: [] })],
+    async () => ({ queue: repoQueue('A', { placement_status: {} }) })
+  );
+  click(mount, '.mon-plan__open');
+
+  click(mount, recommend(WS_A));
+  await flush();
+
+  expect(mount.querySelector('.worker-recommend__apply')).not.toBeNull();
+});
+
+test('drops a withdrawn recommendation before the first write', async () => {
+  const workspace = repo('A', 'repo-a', WS_A);
+  const { mount, send } = setup([workspace]);
+  click(mount, recommend(WS_A));
+  delete workspace.placement_status;
+  workspace.revision++;
+
+  click(mount, '.worker-recommend__apply');
+  await flush();
+
+  expect(send).not.toHaveBeenCalled();
+  expect(mount.querySelector('.worker-recommend')).toBeNull();
+  expect(mount.querySelector('.worker-card--preview')).toBeNull();
+});
+
 test('offers strategy selection for an empty repository omitted from the pipeline', () => {
   const { mount } = setup([], undefined, undefined, [
     { ...state(WS_A, 'repo-a'), placement_strategy: 'conservative' }

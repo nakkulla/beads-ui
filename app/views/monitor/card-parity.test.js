@@ -977,11 +977,6 @@ afterEach(() => {
  * has none (`2026-09-02-worker-operation-surface-unify-design.md`: "Worker 탭에
  * `↑↓` nudge를 추가하지 않는다").
  *
- * `[추천 배치]` (`worker-card__recommend`) is left out as §9 lists it (`카드별
- * 추천 배치`): the one-repository preview over the lanes stays on that
- * repository's Worker tab (UI-izba); the Monitor plans through its `전체
- * 배치안` repository cards instead (UI-hf8v).
- *
  * Nothing else is normalized: both tabs run on the same frozen clock, so the
  * relative-time text compares as drawn.
  *
@@ -1006,8 +1001,7 @@ function partsOf(card) {
     }
     if (
       el.classList.contains('worker-mini__rowops-up') ||
-      el.classList.contains('worker-mini__rowops-down') ||
-      el.classList.contains('worker-card__recommend')
+      el.classList.contains('worker-mini__rowops-down')
     ) {
       continue;
     }
@@ -3535,15 +3529,17 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     };
   }
 
-  test('draws [추천 배치] on the Worker candidate card only, an intended difference (§9)', async () => {
+  test('puts the recommendation immediately before manual placement in both tabs', async () => {
     const { worker, monitor } = await drawBothTabs(undefined, placementPatch());
 
-    expect(
-      worker.querySelector(
+    for (const tab of [worker, monitor]) {
+      const button = tab.querySelector(
         '.worker-card[data-bead-id="C-1"] .worker-card__recommend'
-      )
-    ).not.toBeNull();
-    expect(monitor.querySelector('.worker-card__recommend')).toBeNull();
+      );
+      expect(
+        button?.nextElementSibling?.classList.contains('worker-card__place')
+      ).toBe(true);
+    }
   });
 
   test('keeps every other chip, badge and button the same with placement material', async () => {
@@ -3695,7 +3691,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     ).toEqual(worker_lanes);
   });
 
-  test('gives the monitor a repository head line but no card [추천 배치], an intended difference (§9)', async () => {
+  test('keeps card recommendations available alongside repository controls', async () => {
     const { monitor } = await drawBothTabs(undefined, placementPatch());
 
     press(monitor, '.mon-plan__open');
@@ -3703,7 +3699,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     expect(
       monitor.querySelector(`.mon-plan__head[data-root-dir="${WS}"]`)
     ).not.toBeNull();
-    expect(monitor.querySelector('.worker-card__recommend')).toBeNull();
+    expect(monitor.querySelector('.worker-card__recommend')).not.toBeNull();
   });
 });
 

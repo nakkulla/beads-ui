@@ -961,6 +961,32 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       computePlacement({ queue, relations, display_order, chosen });
   }
 
+  test('rejects a partner move before any write for an individual target', async () => {
+    const row = placed('C-1');
+    row.bundle_steps.unshift({
+      ...row.bundle_steps[0],
+      kind: 'move',
+      id: 'P-1',
+      from_lane: 'parallel'
+    });
+    const queue = { revision: 1, places: { 'C-1': row } };
+    const transport = vi.fn().mockResolvedValue({ applied: true });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      single_id: 'C-1',
+      shown: [row],
+      queue,
+      recompute: planFromQueue,
+      adopt: () => {},
+      snapshot: () => queue
+    });
+
+    expect(transport).not.toHaveBeenCalled();
+    expect(result.stopped?.id).toBe('C-1');
+  });
+
   test('refuses a preview whose candidate cannot be admitted on the reply', async () => {
     const relations = Object.fromEntries([
       conflict('C-1', 'P-1'),

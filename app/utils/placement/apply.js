@@ -358,6 +358,19 @@ export async function sendPlacement(input) {
  */
 
 /**
+ * @param {PlannedPlacement[]} rows
+ * @param {string} id
+ */
+export function isSinglePlacement(rows, id) {
+  return (
+    rows.length === 1 &&
+    rows[0].id === id &&
+    isLonePlace(rows[0]) &&
+    rows[0].bundle_steps[0].id === id
+  );
+}
+
+/**
  * Send the checked bundles one at a time in apply order (§4.7, UI-blx2 §3.7);
  * `[적용]` is the same call with one candidate. Before each send the remaining
  * candidates are recomputed on the latest snapshot — the previous reply's —
@@ -378,6 +391,7 @@ export async function sendPlacement(input) {
  * @param {() => any} input.snapshot - The latest snapshot, read when a reply
  * carries no queue.
  * @param {boolean} [input.validate_preview]
+ * @param {string} [input.single_id] - Restrict the whole send to this one candidate.
  * @param {PlacementPlan} [input.preview_plan]
  * @param {'automatic'} [input.policy]
  * @returns {Promise<PlacementBatchResult>}
@@ -387,6 +401,20 @@ export async function sendPlacementBatch(input) {
   /** @type {string[]} */
   const placed = [];
   let queue = input.queue;
+  // sameBundle preserves this exact step across recomputation, growth and retries.
+  if (
+    input.single_id !== undefined &&
+    !isSinglePlacement(shown, input.single_id)
+  ) {
+    return {
+      placed,
+      stopped: {
+        id: input.single_id,
+        cause: 'moved',
+        result: { status: 'moved', placement: null, queue }
+      }
+    };
+  }
   const shown_plan = input.preview_plan;
   const strategy =
     shown_plan &&

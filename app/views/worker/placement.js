@@ -1628,8 +1628,7 @@ export function planTargetsLane(plan, lane) {
 }
 
 /**
- * The slot material a Worker candidate card draws `[추천 배치]` from. Only the
- * Worker tab hands it to `candidateCard` (사용자 결정 6).
+ * The slot material both tabs hand to `candidateCard`.
  *
  * @typedef {Object} RecommendSlot
  * @property {boolean} enabled
@@ -1637,6 +1636,42 @@ export function planTargetsLane(plan, lane) {
  * @property {boolean} open
  * @property {import('lit-html').TemplateResult|string} box
  */
+
+/**
+ * @param {PlacementStatus|undefined} status
+ * @param {{id: string, plan: PlacementPlan, busy: boolean, notice: string|null, strategy?: import('lit-html').TemplateResult, restricted?: boolean}} [preview]
+ * @returns {RecommendSlot|null}
+ */
+export function recommendSlot(status, preview) {
+  if (!status || typeof status !== 'object') {
+    return null;
+  }
+  const state = recommendButtonState(status);
+  if (!preview) {
+    return { ...state, open: false, box: '' };
+  }
+  const { id, plan, busy, notice, strategy, restricted } = preview;
+  const placement = plan.by_id[id];
+  const box =
+    placement && !restricted
+      ? recommendBoxTemplate(placement, { busy, notice, lanes: plan, strategy })
+      : html`<div class="worker-recommend">
+          ${strategy || ''}
+          ${candidatePlacementStatus(
+            projectStatus(status, placementStrategy(plan.placement_strategy))
+          )}
+          ${(plan.excluded || []).map(
+            (item) => html`<div>${item.other} · ${item.reason}</div>`
+          )}
+          ${restricted && placement && !plan.excluded?.length
+            ? '다른 이슈를 옮기거나 레인에 묶어야 해서 개별 적용할 수 없습니다.'
+            : ''}
+          <button type="button" class="op-btn worker-recommend__close">
+            닫기
+          </button>
+        </div>`;
+  return { ...state, open: true, box };
+}
 
 /**
  * @typedef {Object} PlacementPreviewOptions
@@ -1914,50 +1949,18 @@ export function createPlacementPreview(options) {
      */
     cardSlot(item) {
       const status = statusMap()?.[item.id];
-      if (!status || typeof status !== 'object') {
-        return null;
-      }
-      const state = recommendButtonState(status);
       const plan = !full_open && open_id === item.id ? openPlan() : null;
-      const placement = plan ? plan.by_id[item.id] : null;
-      if (plan) {
-        displayed = plan;
+      if (!plan) {
+        return recommendSlot(status);
       }
-      return {
-        enabled: state.enabled,
-        title: state.title,
-        open: !!plan,
-        box:
-          plan && placement
-            ? recommendBoxTemplate(placement, {
-                busy: busy || strategy.saving,
-                strategy: strategy.template(rootDir(), plan, busy),
-                notice:
-                  box_notice && box_notice.id === item.id
-                    ? box_notice.text
-                    : null,
-                lanes: plan
-              })
-            : plan
-              ? html`<div class="worker-recommend">
-                  ${strategy.template(rootDir(), plan, busy)}
-                  ${candidatePlacementStatus(
-                    projectStatus(
-                      status,
-                      strategy.selected(rootDir(), getQueue())
-                    )
-                  )}
-                  ${(plan.excluded || []).map(
-                    (item) => html`<div>${item.other} · ${item.reason}</div>`
-                  )}<button
-                    type="button"
-                    class="op-btn worker-recommend__close"
-                  >
-                    닫기
-                  </button>
-                </div>`
-              : ''
-      };
+      displayed = plan;
+      return recommendSlot(status, {
+        id: item.id,
+        plan,
+        busy: busy || strategy.saving,
+        strategy: strategy.template(rootDir(), plan, busy),
+        notice: box_notice?.id === item.id ? box_notice.text : null
+      });
     },
     /**
      * The drawn rows of one waiting lane with this render's dotted cards.
