@@ -4,6 +4,7 @@ import {
   formatTimestampTitle
 } from '../../utils/relative-time.js';
 import { createCorrections, turnCheck } from './corrections.js';
+import { createSchedule } from './schedule.js';
 
 /** @type {Record<string,string>} */
 const FAILURE_LABELS = {
@@ -76,21 +77,46 @@ export function createMaintenanceView(root, navigation) {
     list,
     periodBound,
     post,
-    canWrite: () => active && report_ready && !loading,
+    canWrite: () => active && report_ready && !loading && !schedule.busy,
     draw,
     refresh: refreshCorrections
   });
+  const schedule = createSchedule({
+    root,
+    button,
+    post,
+    draw,
+    cleanup: () => (report_ready ? snapshot.report.cleanup : null),
+    canWrite: () =>
+      active &&
+      !corrections.busy &&
+      !pending.size &&
+      ![...sessions.values()].some((s) => s.busy),
+    refresh: () => refreshCorrections(true)
+  });
 
-  /** Retire any browser read still in flight after the write. */
-  function refreshCorrections() {
+  /**
+   * Retire any browser read still in flight after the write.
+   *
+   * @param {boolean} settings
+   */
+  function refreshCorrections(settings = false) {
     generation++;
     loading = false;
     report_ready = false;
     if (active && document.visibilityState !== 'hidden') {
       void read(true);
+      if (settings) {
+        void schedule.read();
+      }
     } else {
       draw();
     }
+  }
+  /** @param {boolean} force */
+  function refreshAll(force = false) {
+    void read(force);
+    void schedule.read();
   }
   /**
    * Link a reported issue through its owning workspace.
@@ -181,14 +207,15 @@ export function createMaintenanceView(root, navigation) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    return response.json();
+    const data = await response.json();
+    return !response.ok && data?.ok ? { ok: false } : data;
   }
   /**
    * Open one session per kind and retain its result for display.
    *
    * @param {string} kind */
   async function open(kind) {
-    if (sessions.get(kind)?.busy) {
+    if (schedule.busy || sessions.get(kind)?.busy) {
       return;
     }
     sessions.set(kind, { busy: true });
@@ -208,7 +235,7 @@ export function createMaintenanceView(root, navigation) {
    */
   async function decide(row, decision) {
     const { item, revision } = row;
-    if (pending.has(item) || decisions.has(item)) {
+    if (schedule.busy || pending.has(item) || decisions.has(item)) {
       return;
     }
     confirmation = null;
@@ -278,7 +305,7 @@ export function createMaintenanceView(root, navigation) {
                     : kind === '예산 정리'
                       ? '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
                       : '고침 생성·배치'}
-                  ${button('확정', () => decide(row, selected))}
+                  ${button('확정', () => decide(row, selected), schedule.busy)}
                   ${button('취소', () => {
                     confirmation = null;
                     draw();
@@ -305,7 +332,7 @@ export function createMaintenanceView(root, navigation) {
       ${button(
         result?.error ? label + ' 다시 시도' : label,
         () => open(kind),
-        result?.busy
+        schedule.busy || result?.busy
       )}
       ${result?.error}
       ${result?.bead_id
@@ -354,7 +381,7 @@ export function createMaintenanceView(root, navigation) {
                 >${formatTimestampLocal(snapshot.fetched_at) || '—'}</time
               ></span
             >
-            ${button('새로고침', () => read(true), loading)}
+            ${button('새로고침', () => refreshAll(true), loading)}
           </div>
         </header>
         <div class="maintenance-report__status" role="status">
@@ -363,6 +390,7 @@ export function createMaintenanceView(root, navigation) {
             ? html`${error} ${button('재시도', () => read(true), loading)}`
             : nothing}
         </div>
+        ${schedule.section()}
         ${r
           ? html`<section class="maintenance-report__section">
                 <h3>승인 대기</h3>
@@ -393,7 +421,11 @@ export function createMaintenanceView(root, navigation) {
                 )}
                 <p>단발 신호 ${r.single_occurrence_signals ?? '—'}</p>
               </section>
-              ${corrections.section(r, snapshot.fetched_at)}
+              ${corrections.section(
+                r,
+                snapshot.fetched_at,
+                schedule.cleanupStatus()
+              )}
               <section class="maintenance-report__section">
                 <h3>턴 끝 확인</h3>
                 ${list(
@@ -425,8 +457,8 @@ export function createMaintenanceView(root, navigation) {
   function visibility() {
     window.clearInterval(timer);
     if (active && document.visibilityState !== 'hidden') {
-      void read();
-      timer = window.setInterval(() => void read(), 300_000);
+      refreshAll();
+      timer = window.setInterval(() => refreshAll(), 300_000);
     }
   }
   return {
@@ -444,6 +476,7 @@ export function createMaintenanceView(root, navigation) {
         active = false;
         confirmation = null;
         corrections.discard();
+        schedule.pause();
         generation++;
         loading = false;
         report_ready = false;

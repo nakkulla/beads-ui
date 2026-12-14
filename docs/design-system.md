@@ -161,6 +161,10 @@ beads-ui의 지금 색·글꼴은 그대로 두고, 조작(버튼·입력·선�
   줄 높이를 맞춘다(`label.ui-field.worker-filter__tgl`, 헤더 테마 스위치
   `label.ui-field.theme-toggle`). 상자 테두리를 그리지 않던 토글은 역할 규칙이
   `border-color: transparent`를 적는다.
+- 유지보수의 예약 설정은 `.ui-field.maintenance-schedule__switch` 안에
+  `input[type=checkbox][role=switch]`와 선택한 상태를 함께 표시한다. 스위치의
+  이름은 고정하고 저장된 상태와 적용 범위를 설명으로 연결한다. 두 설정은 헤더
+  테마 스위치의 손잡이와 트랙을 공유하며 좁은 화면에서는 한 열로 쌓인다.
 - `is-active`는 토글 버튼의 켜짐 상태다(`▶ 자동화`, `⏸ 자동 머지`). 채운 변형만
   고리가 생기고, 테두리 변형은 자기 색이 상태를 말한다.
 - 화면의 역할 규칙은 **색과 배치만** 적는다. 높이·여백·글자 크기·모서리를 다시

@@ -12,6 +12,7 @@ import {
 const REPORT_FRESH_MS = 300_000;
 const COMMAND_TIMEOUT_MS = 300_000;
 const TIDY_COUNTS = ['before', 'after', 'merged', 'moved', 'rule_candidates'];
+const SAVE_SCHEDULE = '--set-schedule-settings';
 
 /** @param {any} value */
 function validTidySource(value) {
@@ -31,6 +32,15 @@ function validSettings(value) {
     Number.isInteger(value.interval_days) &&
     value.interval_days >= 1 &&
     value.interval_days <= 90
+  );
+}
+
+/** @param {any} value */
+function validSchedule(value) {
+  return (
+    validSettings(value) &&
+    (value.scheduled === 'on' || value.scheduled === 'off') &&
+    Object.keys(value).length === 3
   );
 }
 
@@ -87,14 +97,17 @@ function maintenanceOwners(ids) {
 /**
  * Invoke the installed provider with the launchd path fallback.
  *
- * @param {string[]} args */
-function runCommand(args) {
+ * @param {string[]} args
+ * @param {string} [input]
+ */
+function runCommand(args, input) {
   const command_path = [
     process.env.PATH ?? '/usr/bin:/bin',
     path.join(os.homedir(), '.local', 'bin')
   ].join(path.delimiter);
   return runShell('self-improvement-sync', args, {
     timeout_ms: COMMAND_TIMEOUT_MS,
+    input,
     env: { ...process.env, PATH: command_path }
   });
 }
@@ -115,7 +128,7 @@ export function createMaintenanceRoutes(
   /** @type {Promise<any>|null} */
   let flight = null;
   let invalidated = false;
-  let mutating = false;
+  let mutating = '';
   let epoch = 0;
   /** @type {Map<string,{status:string,bead_id?:string,revision:string,at:string,bead_roots:Record<string,string>}>} */
   const decisions = new Map();
@@ -252,6 +265,38 @@ export function createMaintenanceRoutes(
       decisions: overlay
     });
   });
+  router.get('/schedule-settings', async (_req, res) => {
+    if (mutating === SAVE_SCHEDULE || mutating === '--set-cleanup') {
+      res.status(409).json({ ok: false, busy: true });
+      return;
+    }
+    const started = epoch;
+    try {
+      const { code, stdout, stderr } = await run([
+        '--schedule-settings',
+        '--json'
+      ]);
+      if (started !== epoch) {
+        res.status(409).json({ ok: false, busy: true });
+        return;
+      }
+      if (
+        code === 2 &&
+        /unrecognized arguments:\s*--schedule-settings\b/.test(stderr)
+      ) {
+        res.status(501).json({ ok: false, unsupported: true });
+        return;
+      }
+      const settings = code === 0 ? JSON.parse(stdout) : null;
+      if (validSchedule(settings)) {
+        res.json(settings);
+        return;
+      }
+    } catch {
+      // A failed read is not evidence that the legacy writer is appropriate.
+    }
+    res.status(502).json({ ok: false, unknown: true });
+  });
   router.use((req, res, next) => {
     if (!req.is('application/json')) {
       res.sendStatus(415);
@@ -271,6 +316,12 @@ export function createMaintenanceRoutes(
       res.sendStatus(403);
       return;
     }
+    if (mutating === SAVE_SCHEDULE) {
+      res
+        .status(409)
+        .json({ ok: false, busy: true, error: '설정을 저장하고 있습니다.' });
+      return;
+    }
     next();
   });
   /**
@@ -278,22 +329,30 @@ export function createMaintenanceRoutes(
    *
    * @param {import('express').Response} res
    * @param {string[]} args
-   * @param {()=>boolean} matches
+   * @param {(()=>boolean)|null} matches
    * @param {(result:any)=>boolean} validResult
+   * @param {string} [input]
    */
-  async function mutate(res, args, matches, validResult) {
-    if (mutating) {
+  async function mutate(res, args, matches, validResult, input) {
+    const schedule = args[0] === SAVE_SCHEDULE;
+    if (mutating || (schedule && (opening.size || deciding.size))) {
       res.status(409).json({ ok: false, busy: true });
       return;
     }
-    if (Date.now() >= expires || !matches()) {
+    if (matches && (Date.now() >= expires || !matches())) {
       res.status(409).json({ ok: false, stale: true });
       return;
     }
-    mutating = true;
+    mutating = args[0];
     epoch++;
     try {
-      const { code, stdout } = await run(args);
+      const { code, stdout } = await (input === undefined
+        ? run(args)
+        : run(args, input));
+      if (schedule && code === 3 && JSON.parse(stdout)?.stale === true) {
+        res.status(409).json({ ok: false, stale: true });
+        return;
+      }
       const result = code === 0 ? JSON.parse(stdout) : null;
       if (!validResult(result)) {
         res.status(502).json({ ok: false, unknown: true });
@@ -304,12 +363,40 @@ export function createMaintenanceRoutes(
       res.status(502).json({ ok: false, unknown: true });
     } finally {
       epoch++;
-      mutating = false;
+      mutating = '';
       flight = null;
       invalidated = false;
-      invalidate();
+      if (schedule) {
+        // Even an unreadable response may have committed. Retire the old
+        // cleanup snapshot before serving any legacy client or report.
+        cached = {};
+        expires = 0;
+      } else {
+        invalidate();
+      }
     }
   }
+  router.post('/schedule-settings', async (req, res) => {
+    const { original, settings } = req.body ?? {};
+    if (
+      !validSchedule(original) ||
+      !validSchedule(settings) ||
+      Object.keys(req.body).length !== 2
+    ) {
+      res.sendStatus(400);
+      return;
+    }
+    await mutate(
+      res,
+      [SAVE_SCHEDULE, '--json'],
+      null,
+      (result) =>
+        validSchedule(result) &&
+        result.scheduled === settings.scheduled &&
+        sameSettings(result, settings),
+      JSON.stringify({ original, settings })
+    );
+  });
   router.post('/tidy-learnings', async (req, res) => {
     const original = req.body;
     if (!validTidySource(original)) {

@@ -1,5 +1,5 @@
 import { html, nothing } from 'lit-html';
-import { live } from 'lit-html/directives/live.js';
+import { switchLabel } from './schedule.js';
 
 const OUTCOMES = {
   global: '공통 학습',
@@ -18,30 +18,6 @@ const ARCHIVE_GUIDANCE =
 /** @param {unknown} value */
 function isCount(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-/** @param {unknown} value */
-function autoLabel(value) {
-  if (value === 'on') {
-    return '켜짐';
-  }
-  if (value === 'off') {
-    return '꺼짐';
-  }
-  return '';
-}
-
-/** @param {number} value */
-function validInterval(value) {
-  return Number.isInteger(value) && value >= 1 && value <= 90;
-}
-
-/** @param {any} value */
-function settingsOf(value) {
-  if (!autoLabel(value?.auto) || !validInterval(value.interval_days)) {
-    return null;
-  }
-  return { auto: value.auto, interval_days: value.interval_days };
 }
 
 /**
@@ -107,9 +83,7 @@ export function createCorrections({
   draw,
   refresh
 }) {
-  /** @type {{auto:string,interval_text:string,original:{auto:string,interval_days:number}}|null} */
-  let draft = null;
-  /** @type {{endpoint:string,payload:object,description:unknown}|null} */
+  /** @type {{payload:object,description:unknown}|null} */
   let confirmation = null;
   /** @type {unknown} */
   let outcome = nothing;
@@ -117,7 +91,6 @@ export function createCorrections({
 
   /** Discard choices that have not been confirmed. */
   function discard() {
-    draft = null;
     confirmation = null;
   }
 
@@ -126,18 +99,15 @@ export function createCorrections({
     if (!confirmation || busy || !canWrite()) {
       return;
     }
-    const { endpoint, payload } = confirmation;
+    const { payload } = confirmation;
     discard();
     busy = true;
     outcome = '처리 중';
     draw();
     try {
-      const data = await post(endpoint, payload);
+      const data = await post('tidy-learnings', payload);
       if (data.ok === true && data.result) {
-        outcome =
-          endpoint === 'tidy-learnings'
-            ? tidyOutcome(data.result)
-            : `설정 저장됨 · ${autoLabel(data.result.auto)} · ${data.result.interval_days}일`;
+        outcome = tidyOutcome(data.result);
       } else if (data.stale) {
         outcome = '보고를 갱신합니다. 현재 값을 다시 확인하세요.';
       } else if (data.busy) {
@@ -158,9 +128,10 @@ export function createCorrections({
   /**
    * @param {any} report
    * @param {unknown} fetched_at
+   * @param {{auto:string,interval_days:number,next_due?:unknown}|null} cleanup
    */
-  function section(report, fetched_at) {
-    const { learnings, candidates, cleanup, memos } = report;
+  function section(report, fetched_at, cleanup) {
+    const { learnings, candidates, memos } = report;
     const lines = learnings?.lines;
     const target = learnings?.target;
     const last_tidy = learnings?.last_tidy;
@@ -169,33 +140,7 @@ export function createCorrections({
     const has_last_tidy =
       last_tidy === null ||
       (typeof last_tidy === 'string' && Number.isFinite(Date.parse(last_tidy)));
-    const saved = settingsOf(cleanup);
-    const edit =
-      draft &&
-      saved &&
-      draft.original.auto === saved.auto &&
-      draft.original.interval_days === saved.interval_days
-        ? draft
-        : null;
-    const values = edit ?? saved;
-    const interval_text =
-      edit?.interval_text ?? String(saved?.interval_days ?? '');
-    const interval_days = Number(interval_text);
     const locked = busy || !canWrite();
-
-    /** @param {Partial<{auto:string,interval_text:string}>} change */
-    function changeDraft(change) {
-      if (saved && !locked && !confirmation) {
-        draft = {
-          auto: saved.auto,
-          interval_text,
-          ...edit,
-          ...change,
-          original: saved
-        };
-        draw();
-      }
-    }
 
     /** @param {unknown} value */
     function reportedTime(value) {
@@ -232,7 +177,6 @@ export function createCorrections({
           '지금 정리',
           () => {
             confirmation = {
-              endpoint: 'tidy-learnings',
               payload: { lines, last_tidy },
               description: html`공통 학습 <code>learnings.md</code> · 최근 조회
                 ${periodBound(fetched_at)} · 현재 ${lines}줄. 기록을 합치거나
@@ -243,82 +187,20 @@ export function createCorrections({
           locked || Boolean(confirmation) || !has_lines || !has_last_tidy
         )}
       </div>
-      ${confirmation?.endpoint === 'tidy-learnings'
+      ${confirmation
         ? confirm('정리 실행', locked || !has_lines || !has_last_tidy)
         : nothing}
-      <h4>자동 정리</h4>
-      <div class="maintenance-report__meta">
-        ${autoLabel(cleanup?.auto)
-          ? html`<span>저장된 상태 ${autoLabel(cleanup.auto)}</span>`
-          : nothing}
-        ${validInterval(cleanup?.interval_days)
-          ? html`<span>저장된 주기 ${cleanup.interval_days}일</span>`
-          : nothing}
-        ${cleanup?.next_due !== undefined
-          ? html`<span
-              >다음 정리 가능 시각 ${reportedTime(cleanup.next_due)}</span
-            >`
-          : nothing}
-      </div>
-      ${values
-        ? html`<div class="maintenance-report__actions">
-            <label class="ui-field">
-              자동 정리 켜기
-              <input
-                type="checkbox"
-                .checked=${live(values.auto === 'on')}
-                ?disabled=${locked || Boolean(confirmation)}
-                @change=${(/** @type {Event} */ event) =>
-                  changeDraft({
-                    auto: /** @type {HTMLInputElement} */ (event.currentTarget)
-                      .checked
-                      ? 'on'
-                      : 'off'
-                  })}
-              />
-            </label>
-            <label class="ui-field">
-              정리 주기 (일)
-              <input
-                class="ui-input"
-                type="number"
-                min="1"
-                max="90"
-                step="1"
-                .value=${live(interval_text)}
-                ?disabled=${locked || Boolean(confirmation)}
-                @input=${(/** @type {Event} */ event) =>
-                  changeDraft({
-                    interval_text: /** @type {HTMLInputElement} */ (
-                      event.currentTarget
-                    ).value
-                  })}
-              />
-            </label>
-            ${button(
-              '설정 저장',
-              () => {
-                if (edit) {
-                  const { auto, original } = edit;
-                  confirmation = {
-                    endpoint: 'cleanup-settings',
-                    payload: { auto, interval_days, original },
-                    description: `자동 정리 ${autoLabel(original.auto)} → ${autoLabel(auto)} · 주기 ${original.interval_days}일 → ${interval_days}일`
-                  };
-                  draw();
-                }
-              },
-              locked ||
-                Boolean(confirmation) ||
-                !edit ||
-                !validInterval(interval_days) ||
-                (edit.auto === edit.original.auto &&
-                  interval_days === edit.original.interval_days)
-            )}
-          </div>`
-        : button('설정 저장', () => {}, true)}
-      ${confirmation?.endpoint === 'cleanup-settings'
-        ? confirm('설정 저장 확정', locked || !saved)
+      ${cleanup
+        ? html`<h4>자동 정리</h4>
+            <div class="maintenance-report__meta">
+              <span>저장된 상태 ${switchLabel(cleanup.auto)}</span>
+              <span>저장된 주기 ${cleanup.interval_days}일</span>
+              ${cleanup.next_due !== undefined
+                ? html`<span
+                    >다음 정리 가능 시각 ${reportedTime(cleanup.next_due)}</span
+                  >`
+                : nothing}
+            </div>`
         : nothing}
       <div role="status">${outcome}</div>
     </section>`;
@@ -339,5 +221,11 @@ export function createCorrections({
     </div>`;
   }
 
-  return { discard, section };
+  return {
+    discard,
+    section,
+    get busy() {
+      return busy;
+    }
+  };
 }
