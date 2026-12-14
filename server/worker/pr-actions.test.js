@@ -8890,15 +8890,19 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
   /**
    * A row whose cleanup stopped at a deploy that failed after its alignment
    * left the deploy worktree HEAD at the target.
+   *
+   * @param {boolean} [standalone] - Without a prior covering deployment.
    */
-  async function deployFailedRow() {
+  async function deployFailedRow(standalone = false) {
     const world = processWorld();
     const store = seedStore({
       cleanup_failed: {
         [BEAD]: { step: 'repo_operations', reason: 'script_failed' }
       }
     });
-    seedPreviousDeploy(store, REPO);
+    if (!standalone) {
+      seedPreviousDeploy(store, REPO);
+    }
     const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
     world.start.mockReturnValueOnce(
       /** @type {any} */ ({ ok: false, code: 'repo_operation_spawn_failed' })
@@ -9047,6 +9051,148 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     });
     expect(manual.ok).toBe(true);
     expect(world.start).toHaveBeenCalledTimes(1);
+  });
+
+  async function waitingDeployment() {
+    const world = processWorld();
+    const store = seedStore();
+    const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    world.marker.current = { exit_code: 75, signal: null };
+    await rig.env.actions.merge(BEAD);
+    const queue = store.snapshot(WS);
+    const operation_id = queue.cleanup_failed[BEAD].deploy_operation_id;
+    if (!operation_id) {
+      throw new Error('missing failed deploy');
+    }
+    const click = {
+      expected_revision: queue.revision,
+      deploy_retry: {
+        step: 'repo_operations',
+        operation_id,
+        merge_sha: MERGED,
+        target_base: 'main',
+        target_sha: BASE_SHA
+      }
+    };
+    return { store, world, rig, click };
+  }
+
+  test.each([
+    { step: 'branch_cleanup' },
+    { operation_id: 'other' },
+    { target_sha: PREVIOUS },
+    { merge_sha: PREVIOUS },
+    { target_base: 'other' }
+  ])(
+    'refuses a mismatched deployment click %j before launching',
+    async (patch) => {
+      const { world, rig, click } = await waitingDeployment();
+      Object.assign(click.deploy_retry, patch);
+
+      const result = await rig.env.actions.retryCleanup(BEAD, click);
+
+      expect(result).toMatchObject({ ok: false, reason: 'deploy_retry_stale' });
+      expect(world.start).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('starts one successor for a double click and rejects replay after a restart', async () => {
+    const { world, rig, click } = await waitingDeployment();
+
+    const [first, duplicate] = await Promise.all([
+      rig.env.actions.retryCleanup(BEAD, click),
+      rig.env.actions.retryCleanup(BEAD, click)
+    ]);
+    const restored = createQueueStore();
+    const restarted = cleanupRig({
+      store: restored,
+      config: DEPLOY_ONLY,
+      world
+    });
+    const stale = await restarted.env.actions.retryCleanup(BEAD, {
+      ...click,
+      expected_revision: restored.snapshot(WS).revision
+    });
+
+    expect(first.reason).toBe('condition_wait');
+    expect(duplicate.reason).toBe('action_in_flight');
+    expect(stale.reason).toBe('deploy_retry_stale');
+    expect(world.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('resumes only cleanup when a newer deployment already succeeded', async () => {
+    const { store, world, rig, click } = await waitingDeployment();
+    world.marker.current = { exit_code: 0, signal: null };
+    await rig.coordinator.ensureDeploy({
+      target_base: 'main',
+      target_sha: BASE_SHA,
+      subjects: [{ bead_id: BEAD, merged_sha: MERGED }],
+      retry_authorized: true
+    });
+    await rig.coordinator.reconcile(WS);
+
+    const result = await rig.env.actions.retryCleanup(BEAD, {
+      expected_revision: store.snapshot(WS).revision
+    });
+
+    expect(result.ok).toBe(true);
+    expect(store.snapshot(WS).done).toContainEqual(
+      expect.objectContaining({ bead_id: BEAD })
+    );
+    expect(world.start).toHaveBeenCalledTimes(2);
+    expect(
+      store.snapshot(WS).repo_operations[click.deploy_retry.operation_id].state
+    ).toBe('failed');
+  });
+
+  test('rejects an unpinned cleanup click on a deployment failure', async () => {
+    const { world, rig, click } = await waitingDeployment();
+
+    const result = await rig.env.actions.retryCleanup(BEAD, {
+      expected_revision: click.expected_revision
+    });
+
+    expect(result.reason).toBe('deploy_retry_stale');
+    expect(world.start).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps the failed deployment when the workspace opts out', async () => {
+    const { store, world, rig, click } = await waitingDeployment();
+    store.setRepoOpsOptOut(WS, {
+      kind: 'deploy',
+      opted_out: true,
+      expected_revision: click.expected_revision
+    });
+    click.expected_revision = store.snapshot(WS).revision;
+
+    const result = await rig.env.actions.retryCleanup(BEAD, click);
+
+    expect(result).toMatchObject({ ok: false, reason: 'deploy_opted_out' });
+    expect(store.snapshot(WS).cleanup_failed[BEAD]).toBeDefined();
+    expect(world.start).toHaveBeenCalledTimes(1);
+  });
+
+  test('pins a deploy that failed before spawn and closes only after its successor succeeds', async () => {
+    const { world, store, rig } = await deployFailedRow(true);
+    const queue = store.snapshot(WS);
+    world.marker.current = { exit_code: 0, signal: null };
+
+    const result = await rig.env.actions.retryCleanup(BEAD, {
+      expected_revision: queue.revision,
+      deploy_retry: {
+        step: 'repo_operations',
+        operation_id: queue.cleanup_failed[BEAD].deploy_operation_id || '',
+        target_base: 'main',
+        target_sha: BASE_SHA,
+        merge_sha: MERGED
+      }
+    });
+
+    expect(result).toMatchObject({ ok: true, step: null });
+    expect(world.start).toHaveBeenCalledTimes(2);
+    expect(store.snapshot(WS).done).toContainEqual(
+      expect.objectContaining({ bead_id: BEAD })
+    );
   });
 
   test('reruns the failed deploy once on a human retry and closes the bead', async () => {

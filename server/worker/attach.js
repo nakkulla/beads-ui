@@ -4763,14 +4763,17 @@ export async function discardWorkerPr(workspace_root, bead_id) {
  *
  * @param {string} workspace_root
  * @param {string} bead_id
+ * @param {import('./pr-actions.js').CleanupRetryOptions} [options]
  * @returns {Promise<{ ok: boolean, pending?: boolean, step?: string|null, reason?: string|null }>}
  */
-export async function retryWorkerCleanup(workspace_root, bead_id) {
+export async function retryWorkerCleanup(workspace_root, bead_id, options) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att || typeof att.prActions?.retryCleanup !== 'function') {
     return { ok: false, reason: 'no_attachment' };
   }
-  return att.prActions.retryCleanup(bead_id);
+  return options
+    ? att.prActions.retryCleanup(bead_id, options)
+    : att.prActions.retryCleanup(bead_id);
 }
 
 /**

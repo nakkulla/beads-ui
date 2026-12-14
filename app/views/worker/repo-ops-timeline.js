@@ -797,13 +797,18 @@ function cleanupEventTemplate(event, repo = '') {
                   type="button"
                   class="op-btn worker-ev__btn worker-ev__btn--warn worker-cleanup__resume"
                   data-bead-id=${cleanup.bead_id}
-                  title=${deployed
-                    ? '배포 성공 — 남은 정리를 이어갑니다'
-                    : step_label
-                      ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
-                      : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
+                  .deploymentRetry=${cleanup.deployment_retry}
+                  ?disabled=${!!cleanup.deployment_retry?.disabled_reason}
+                  title=${cleanup.deployment_retry
+                    ? cleanup.deployment_retry.disabled_reason ||
+                      '같은 커밋의 배포 조건을 다시 확인합니다'
+                    : deployed
+                      ? '배포 성공 — 남은 정리를 이어갑니다'
+                      : step_label
+                        ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
+                        : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
                 >
-                  정리 재시도
+                  ${cleanup.deployment_retry ? '배포 재시도' : '정리 재시도'}
                 </button>`
               : ''}
           </div>`

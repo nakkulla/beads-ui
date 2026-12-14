@@ -765,6 +765,9 @@ export function prStatusBadge(input) {
   }
   // A click can still be pending when the server has already placed or
   // merged the PR. Checks describe that window without replacing the status.
+  if (input.queueing === 'cleanup' && input.deployment_retry) {
+    return badge('배포 재시도 요청 중', { live: true });
+  }
   if (
     input.queueing &&
     (input.queueing === 'cleanup' || (!merged && !input.queued)) &&
@@ -1224,7 +1227,7 @@ const PR_STAGE_LABELS = {
  * @param {boolean} [auto_merge_on] - The workspace's global auto-merge toggle
  * (UI-58w8 §1). Read only to tell whether an AUTOMATIC enrolment still has a
  * driver behind it; it never gates a manual authority's continuation.
- * @param {{ merge_sha?: unknown, cleanup_cursor?: unknown, repo_operations?: unknown }} [progress_input]
+ * @param {{ merge_sha?: unknown, cleanup_cursor?: unknown, repo_operations?: unknown, deployment_retry?: ReturnType<typeof import('./cleanup-retry.js').cleanupRetryView> }} [progress_input]
  * @param {import('./lanes.js').DependencyChips|null} [dependency_chips] - 의존·
  * 겹침 칩 (UI-anna §5.3). PR 대기 행도 `⛓ blocked` · `⧉ 겹침` · `scope 없음`을
  * 받는다 — 레인이 바뀌어도 "이 이슈가 지금 무엇과 부딪히나"는 같은 질문이다.
@@ -1384,6 +1387,7 @@ function prWaitRow(
     repo_operations: progress_input.repo_operations
   };
   const merge_step = prWaitProgress(progress);
+  const deployment_retry = progress_input.deployment_retry;
   const queue_item_locked =
     queue_active &&
     (!review_session.active ||
@@ -1467,8 +1471,7 @@ function prWaitRow(
       'branch_cleanup',
       'parent_close'
     ].includes(cleanup_failed.step) &&
-    !!gate &&
-    gate.tier === 'merged';
+    (gate?.tier === 'merged' || !!deployment_retry);
   // Which script stopped the cleanup, for the label: the projected failed
   // operation names it; without one the generic resume label stands.
   const stalled_script =
@@ -1486,7 +1489,9 @@ function prWaitRow(
   // so its resume click has the same window.
   const queueing =
     active &&
-    (merge_step?.active !== true || stalled_script !== null) &&
+    (merge_step?.active !== true ||
+      stalled_script !== null ||
+      !!deployment_retry) &&
     (active.queueing ?? null)
       ? active.queueing
       : null;
@@ -1604,6 +1609,7 @@ function prWaitRow(
       isMergeSha(completion.merged_sha));
   const status_badge = prStatusBadge({
     merged,
+    deployment_retry,
     auto_pending,
     continuation_required,
     queueing,
@@ -1658,7 +1664,10 @@ function prWaitRow(
   const row = {
     id: bead_id,
     title: external ? html`${title}<span class="muted"> · 세션</span>` : title,
-    reason: cleanup_stopped ? '' : status_badge?.detail || '',
+    deployment_retry,
+    reason:
+      deployment_retry?.disabled_reason ||
+      (cleanup_stopped ? '' : status_badge?.detail || ''),
     cleanup_stopped,
     draggable: false,
     done: true,
@@ -1716,7 +1725,8 @@ function prWaitRow(
       ? false
       : gate?.tier === 'merged' && !cleanup_retry && !external_cleanup
         ? false
-        : !queued ||
+        : !!deployment_retry ||
+          !queued ||
           continuation_required ||
           needs_reclick ||
           review_after_merge,
@@ -1791,7 +1801,9 @@ function prWaitRow(
       // flight.
       (!merge_step ||
         stalled_script !== null ||
+        (merge_step.condition_wait === true && !!deployment_retry) ||
         merge_step.cleanup_pending === true) &&
+      !deployment_retry?.disabled_reason &&
       // The click is still in flight. It used to be the fake merge step that
       // held the button; the lock has to survive that step going away.
       !queueing &&
@@ -1833,13 +1845,12 @@ function prWaitRow(
     // 해소만 하고 멈추는 것처럼 읽히던 라벨을 실제 동작에 맞춘다 (UI-yk55 §1):
     // 이 클릭이 띄우는 세션은 완료 후 자동으로 재머지된다 — 툴팁이 이미 그렇게
     // 말하고 있었고, 라벨만 어긋나 있었다.
-    // 정리 실패 행의 주 버튼은 그 행의 `[정리 재시도]`다 (UI-18a5 §3.2 자리,
-    // UI-btsr §3.5 이름): 무엇부터 다시 도는지(배포·검증·실패 단계)는 툴팁이
-    // 말한다.
     merge_label: continuation_required
       ? '이어하기 선택'
       : cleanup_retry || external_cleanup
-        ? '정리 재시도'
+        ? deployment_retry
+          ? '배포 재시도'
+          : '정리 재시도'
         : conflicting && !merge_step && !cleanup_retry
           ? '충돌 해소 후 머지'
           : gate?.reason === 'base_behind'
@@ -1859,8 +1870,11 @@ function prWaitRow(
         ? '실행 provider가 변경되었습니다 — 이어갈 방식을 선택하세요'
         : queueing
           ? '요청을 보내는 중 — 서버 응답을 기다립니다'
-          : stalled_script
-            ? `머지 완료 — ${stalled_script === 'deploy' ? '배포' : '검증'} 스크립트가 실패해 정리가 멈췄습니다. 클릭하면 Worker가 ${stalled_script === 'deploy' ? '배포를' : '검증을'} 새로 한 번 돌린 뒤 저장소 작업부터 정리를 잇습니다`
+          : stalled_script || deployment_retry
+            ? deployment_retry
+              ? deployment_retry.disabled_reason ||
+                '같은 커밋의 배포 조건을 다시 확인하고 성공하면 정리를 이어갑니다.'
+              : `머지 완료 — ${stalled_script === 'deploy' ? '배포' : '검증'} 스크립트가 실패해 정리가 멈췄습니다. 클릭하면 Worker가 ${stalled_script === 'deploy' ? '배포를' : '검증을'} 새로 한 번 돌린 뒤 저장소 작업부터 정리를 잇습니다`
             : merge_step?.cleanup_pending
               ? '배포 성공 — 남은 정리를 이어갑니다'
               : merge_step
@@ -2190,6 +2204,9 @@ export function prWaitRowsOf(input) {
         {
           merge_sha: e.merge_sha,
           cleanup_cursor: e.cleanup_cursor,
+          deployment_retry: group?.cleanup_failures.find(
+            (failure) => failure.bead_id === e.bead_id
+          )?.deployment_retry,
           repo_operations: group ? group.repo_operations : []
         },
         item ? input.dependencyChipsOf(item) : null,

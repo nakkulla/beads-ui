@@ -1577,6 +1577,20 @@ Every queue mutation replies `{ applied, conflict, queue }`; a stale
 없는 항목의 제거는 큐 버전을 바꾸지 않는다. 적용된 배치·제거는 웹소켓 구독자에게
 갱신된 스냅샷을 알리고 다음 대기 항목의 실행 판단을 요청한다.
 
+#### 머지 후 배포와 정리 재시도
+
+`worker-cleanup-retry`는 카드의 `bead_id`와 `expected_revision`을 받는다.
+모니터는 해당 저장소의 `root_dir`도 보낸다. 배포 조건 대기와 실패에는
+`deploy_retry: { step: 'repo_operations', operation_id, merge_sha, target_base, target_sha }`를
+함께 보낸다. 서버는 저장소 잠금 안에서 해당 실패와 버전을 다시 확인한다. 배포
+제외, 대상 변경, 이미 이어진 실행은 거절하며 새 버전으로 자동 재전송하지 않는다.
+검증과 나머지 정리 재시도에는 이 필드를 보내지 않는다.
+
+응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
+`outcome`이 `refused`(거절), `pending`(진행 중), `condition_wait`(조건 재대기),
+`failed`(실행 실패), `succeeded`(정리 완료), `unknown`(결과 미확인) 중 하나다.
+`reason`과 `cleanup_step`은 멈춘 이유와 단계를 나타낸다.
+
 #### 대기 중인 검증·배포 취소
 
 `repo_operations`는 이 저장소에서 첫 실행을 기다리는 `queued`와 첫 실패 뒤

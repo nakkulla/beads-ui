@@ -45,6 +45,8 @@
  * @import { GithubFailureClass, PrDetail } from './gh.js'
  * @import { GithubWaitPoint } from '../../app/utils/github-wait.js'
  * @import { BaseSyncOutcome } from './base-sync.js'
+ * @typedef {{ step: string, operation_id: string, merge_sha: string, target_sha: string, target_base: string }} DeployRetry
+ * @typedef {{ expected_target_sha?: string, automatic_retry?: boolean, expected_revision?: number, deploy_retry?: DeployRetry }} CleanupRetryOptions
  */
 import path from 'node:path';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
@@ -3492,7 +3494,7 @@ export function createPrActions(deps) {
         // that tip's `retry_of` successor in the same chain even after the
         // base moved on (dotfiles-rnyd9 `condition_wait_deploy_recheck`); a
         // newer base SHA would start a separate record and a fresh deadline.
-        // A person's retry deploys the current base as before.
+        // A card retry of a recorded deployment has its own pinned entry.
         const wait_target = retry_authorized
           ? null
           : conditionWaitTargetOf(bead_id, target_base);
@@ -3537,43 +3539,20 @@ export function createPrActions(deps) {
             undefined,
             undefined,
             undefined,
-            repoOpsFailureEvidence(deployed)
+            {
+              ...repoOpsFailureEvidence(deployed),
+              deploy_operation_id: deployed.operation_id
+            }
           );
         }
         if (!deployed.inert && typeof deployed.operation_id === 'string') {
-          const evidence = await repo_operations.waitForDeployTerminal(
-            deployed.operation_id,
-            {
-              target_base,
-              merged_sha: merge_sha,
-              timeout_ms: deployed.timeout_ms
-            }
+          return finishDeployment(
+            bead_id,
+            deployed,
+            target_base,
+            merge_sha,
+            base_sync
           );
-          if (evidence.state === 'failed') {
-            return failCleanup(
-              bead_id,
-              'repo_operations',
-              evidence.code || 'repo_operation_failed',
-              base_sync,
-              undefined,
-              undefined,
-              undefined,
-              evidence.log_path,
-              {
-                ...repoOpsFailureEvidence(evidence),
-                deploy_operation_id: deployed.operation_id
-              }
-            );
-          }
-          if (evidence.state !== 'succeeded') {
-            return {
-              ok: true,
-              pending: true,
-              step: 'repo_operations',
-              reason: null,
-              base_sync
-            };
-          }
         }
         return {
           ...(await closeCoveredRow(bead_id, false, false, foreign)),
@@ -3587,6 +3566,62 @@ export function createPrActions(deps) {
         base_sync
       };
     }
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {{operation_id: string, timeout_ms: number}} deployed
+   * @param {string} target_base
+   * @param {string} merge_sha
+   * @param {BaseSyncOutcome|null} base_sync
+   */
+  async function finishDeployment(
+    bead_id,
+    deployed,
+    target_base,
+    merge_sha,
+    base_sync
+  ) {
+    if (!repo_operations) {
+      throw new Error('repo_operations_unavailable');
+    }
+    const evidence = await repo_operations.waitForDeployTerminal(
+      deployed.operation_id,
+      {
+        target_base,
+        merged_sha: merge_sha,
+        timeout_ms: deployed.timeout_ms
+      }
+    );
+    if (evidence.state === 'failed') {
+      return failCleanup(
+        bead_id,
+        'repo_operations',
+        evidence.code || 'repo_operation_failed',
+        base_sync,
+        undefined,
+        undefined,
+        undefined,
+        evidence.log_path,
+        {
+          ...repoOpsFailureEvidence(evidence),
+          deploy_operation_id: deployed.operation_id
+        }
+      );
+    }
+    if (evidence.state !== 'succeeded') {
+      return {
+        ok: true,
+        pending: true,
+        step: 'repo_operations',
+        reason: null,
+        base_sync
+      };
+    }
+    return {
+      ...(await closeCoveredRow(bead_id, false, false, { state: 'none' })),
+      base_sync
+    };
   }
 
   /**
@@ -5618,11 +5653,129 @@ export function createPrActions(deps) {
   }
 
   /**
+   * A deployment click grants no verify or job retry. Only a recorded deploy
+   * at this cursor proves that the earlier cleanup gates have already passed.
+   *
+   * @param {string} bead_id
+   * @param {DeployRetry|undefined} pin
+   * @param {number|undefined} revision
+   */
+  async function retryStoppedDeploy(bead_id, pin, revision) {
+    /** @param {string} reason */
+    const refuseRetry = (reason) => ({ ok: false, step: null, reason });
+    /** @type {Queue} */
+    const queue = deps.store.snapshot(workspace);
+    const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+    const stop = queue.cleanup_failed[bead_id];
+    const origin = stop.deploy_operation_id;
+    if (
+      !repo_operations ||
+      !origin ||
+      stop.step !== 'repo_operations' ||
+      queue.revision !== revision ||
+      row?.cleanup_cursor !== stop.step ||
+      !row.merge_sha ||
+      Object.values(queue.interactive_sessions || {}).some(
+        (session) =>
+          session.bead_id === bead_id &&
+          session.settled_at === null &&
+          (session.conversation?.handoff ||
+            session.conversation?.result?.kind === 'takeover')
+      )
+    ) {
+      return refuseRetry('deploy_retry_stale');
+    }
+    if (pin && queue.repo_ops_opt_out?.deploy) {
+      return refuseRetry('deploy_opted_out');
+    }
+    const expected = await expectedBaseFor(queue, bead_id);
+    if (
+      !expected.ok ||
+      (await foreignTargetFor(bead_id, row.pr_url || null)).state !== 'none'
+    ) {
+      return refuseRetry('deploy_retry_stale');
+    }
+    // The public row follows successors even if a restart left the durable
+    // stop on their predecessor. Check the same chain and its original subject.
+    const evidence = await repo_operations.deploymentEvidence(origin, {
+      bead_id,
+      target_base: expected.base,
+      merged_sha: row.merge_sha
+    });
+    /** @param {Queue} current */
+    const retryStillCurrent = (current) =>
+      current.revision === revision &&
+      current.cleanup_failed[bead_id]?.deploy_operation_id === origin &&
+      current.cleanup_failed[bead_id].step === stop.step &&
+      !discardActive(current, bead_id);
+    if (!pin) {
+      return evidence.state === 'succeeded' &&
+        retryStillCurrent(deps.store.snapshot(workspace))
+        ? closeCoveredRow(bead_id, true, false, { state: 'none' })
+        : refuseRetry('deploy_retry_stale');
+    }
+    if (
+      pin.step !== stop.step ||
+      pin.target_base !== expected.base ||
+      pin.merge_sha !== row.merge_sha ||
+      evidence.state !== 'failed' ||
+      evidence.operation_id !== pin.operation_id ||
+      queue.repo_operations[pin.operation_id]?.target_sha !== pin.target_sha ||
+      (row.cleanup_target_sha && row.cleanup_target_sha !== pin.target_sha)
+    ) {
+      return refuseRetry('deploy_retry_stale');
+    }
+    const synced = await syncBase(expected.base);
+    if (!synced.ok || synced.sha !== pin.target_sha) {
+      return refuseRetry(synced.ok ? 'target_moved' : synced.reason);
+    }
+    let started = false;
+    const deployed = await repo_operations.ensureDeploy({
+      target_base: pin.target_base,
+      target_sha: pin.target_sha,
+      subjects: [{ bead_id, merged_sha: pin.merge_sha }],
+      retry_authorized: true,
+      expected_operation_id: pin.operation_id,
+      retryStillCurrent,
+      on_retry_recorded: () => {
+        started = true;
+        resumeRetriedRow(bead_id);
+      }
+    });
+    if (!started) {
+      return refuseRetry(deployed.code || 'deploy_retry_stale');
+    }
+    if (!deployed.ok) {
+      return failCleanup(
+        bead_id,
+        'repo_operations',
+        deployed.code || 'deploy_failed',
+        synced.outcome,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          ...repoOpsFailureEvidence(deployed),
+          deploy_operation_id: deployed.operation_id
+        }
+      );
+    }
+    return finishDeployment(
+      bead_id,
+      deployed,
+      pin.target_base,
+      pin.merge_sha,
+      synced.outcome
+    );
+  }
+
+  /**
    * Run the manual [정리] replay while the caller owns the bead action lock.
    *
    * @param {string} bead_id
    * @param {{ base_ref?: string|null, head_ref?: string|null, merge_sha?: string|null, pr_url?: string|null }} [refs]
-   * @param {{ expected_target_sha?: string, automatic_retry?: boolean }} [options] - A `자동 진행`
+   * @param {CleanupRetryOptions} [options] - A `자동 진행`
    * rerun's pinned target (UI-19sj §3.2): the failed deploy's commit for a
    * `repo_operations` stop, the merged commit for a branch cleanup or
    * parent close stop. It reruns no `base_containment` or `post_merge_jobs`
@@ -5641,6 +5794,21 @@ export function createPrActions(deps) {
     const cleanup_failure = q.cleanup_failed?.[bead_id];
     if (!cleanup_failure) {
       return { ok: false, step: null, reason: 'cleanup_failed_missing' };
+    }
+    if (
+      options.deploy_retry ||
+      (options.expected_revision !== undefined &&
+        cleanup_failure.step === 'repo_operations' &&
+        (cleanup_failure.reason === 'condition_wait' ||
+          (cleanup_failure.deploy_operation_id &&
+            q.repo_operations[cleanup_failure.deploy_operation_id]?.state !==
+              'cancelled')))
+    ) {
+      return retryStoppedDeploy(
+        bead_id,
+        options.deploy_retry,
+        options.expected_revision
+      );
     }
     const pinned = typeof options.expected_target_sha === 'string';
     const closure = CLOSURE_STEPS.includes(cleanup_failure.step);
@@ -5697,7 +5865,7 @@ export function createPrActions(deps) {
    * This entry deliberately has no retry policy of its own.
    *
    * @param {string} bead_id
-   * @param {{ expected_target_sha?: string, automatic_retry?: boolean }} [options] - A `자동 진행`
+   * @param {CleanupRetryOptions} [options] - A `자동 진행`
    * rerun's pinned target (UI-19sj §3.2).
    * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync?: BaseSyncOutcome|null }>}
    */

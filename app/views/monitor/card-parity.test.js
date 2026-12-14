@@ -1198,6 +1198,150 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     ).toEqual(['main 변경으로 재검증 중', 'main 변경으로 재검증 중']);
   });
 
+  /**
+   * @param {string} code
+   * @param {boolean} opted_out
+   */
+  function drawStoppedDeploy(code, opted_out) {
+    const merge_sha = 'c'.repeat(40);
+    const width = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(375);
+    teardown.push(() => width.mockRestore());
+    vi.mocked(workerRepoId).mockReturnValue(WS);
+    teardown.push(() => vi.mocked(workerRepoId).mockReset());
+    return drawBothTabs(undefined, {
+      pr_wait: [
+        {
+          bead_id: 'W-2',
+          added_at: NOW - HOUR,
+          merge_sha,
+          cleanup_cursor: 'repo_operations'
+        }
+      ],
+      repo_ops_opt_out: { deploy: opted_out },
+      cleanup_failed: {
+        'W-2': {
+          step: 'repo_operations',
+          reason: code,
+          deploy_operation_id: 'deploy-1',
+          at: NOW
+        }
+      },
+      repo_operations: {
+        'deploy-1': {
+          schema: 1,
+          kind: 'deploy',
+          state: 'failed',
+          repo_id: WS,
+          target_base: 'main',
+          target_sha: 'd'.repeat(40),
+          attempt_id: 'run-1',
+          subjects: [{ bead_id: 'W-2', merged_sha: merge_sha }],
+          finished_at: NOW,
+          failure: { code }
+        }
+      }
+    });
+  }
+
+  test.each(['condition_wait', 'script_failed'])(
+    'retries only the displayed %s deployment from both mobile cards',
+    async (code) => {
+      const { worker, monitor } = await drawStoppedDeploy(code, false);
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get('W-2');
+        const button = /** @type {HTMLButtonElement} */ (
+          card?.querySelector('.worker-mini__merge')
+        );
+        expect(
+          card?.querySelector('.worker-mini__resolve')?.textContent
+        ).toContain('세션에서 이어가기');
+        expect(button.textContent?.trim()).toBe('배포 재시도');
+        if (code === 'condition_wait') {
+          expect(card?.textContent).toContain('배포 조건 대기');
+        }
+        button.click();
+        button.click();
+        expect(button.disabled).toBe(true);
+        expect(card?.textContent).toContain('배포 재시도 요청 중');
+      }
+
+      for (const send of [workerTransport, monitorTransport]) {
+        expect(send).toHaveBeenCalledWith('worker-cleanup-retry', {
+          bead_id: 'W-2',
+          expected_revision: 7,
+          ...(send === monitorTransport ? { root_dir: WS } : {}),
+          deploy_retry: {
+            step: 'repo_operations',
+            operation_id: 'deploy-1',
+            target_base: 'main',
+            merge_sha: 'c'.repeat(40),
+            target_sha: 'd'.repeat(40)
+          }
+        });
+      }
+    }
+  );
+
+  test.each([
+    [
+      { outcome: 'refused', reason: 'target_moved' },
+      '대상 브랜치의 커밋이 바뀌었습니다'
+    ],
+    [{ outcome: 'condition_wait', reason: 'condition_wait' }, '아직 대기 중'],
+    [
+      { outcome: 'pending', retried: true, pending: true },
+      '배포 재시도 진행 중'
+    ],
+    [{ outcome: 'succeeded', retried: true }, '배포와 정리를 마쳤습니다'],
+    [
+      {
+        outcome: 'failed',
+        cleanup_step: 'branch_cleanup',
+        reason: 'branch_cleanup_failed'
+      },
+      '배포 성공 · 정리 실패'
+    ]
+  ])(
+    'reports the deployment response %j on both cards',
+    async (response, text) => {
+      const { worker, monitor } = await drawStoppedDeploy(
+        'condition_wait',
+        false
+      );
+      workerTransport.mockResolvedValueOnce(/** @type {any} */ (response));
+      monitorTransport.mockResolvedValueOnce(/** @type {any} */ (response));
+
+      for (const view of [worker, monitor]) {
+        cardsByBead(view)
+          .get('W-2')
+          ?.querySelector('button.worker-mini__merge')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      }
+      await vi.waitFor(() => {
+        const messages = Array.from(
+          document.querySelectorAll('.toast'),
+          (toast) => toast.textContent
+        );
+        expect(
+          messages.filter((message) => message?.includes(text))
+        ).toHaveLength(2);
+      });
+    }
+  );
+
+  test('explains a disabled retry on both opted-out mobile cards', async () => {
+    const { worker, monitor } = await drawStoppedDeploy('condition_wait', true);
+
+    for (const mount of [worker, monitor]) {
+      const card = cardsByBead(mount).get('W-2');
+      expect(
+        card?.querySelector('.worker-mini__merge:disabled')?.textContent
+      ).toContain('배포 재시도');
+      expect(card?.textContent).toContain('배포 제외');
+    }
+  });
+
   test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
     const merge_sha = 'a'.repeat(40);
     const { worker, monitor } = await drawBothTabs(undefined, {

@@ -53,6 +53,10 @@ import {
   labelOptionsOf
 } from '../worker/candidate-tools.js';
 import { createCardHistory } from '../worker/card-history.js';
+import {
+  deploymentRetryOf,
+  showCleanupResult
+} from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import {
   resolveLaunchText,
@@ -1339,8 +1343,13 @@ export function createMonitorView(mount_element, options) {
    * @param {string} bead_id
    * @param {string} root_dir
    * @param {number} revision
+   * @param {HTMLElement} button
    */
-  async function retryCleanup(bead_id, root_dir, revision) {
+  async function retryCleanup(bead_id, root_dir, revision, button) {
+    const retry = deploymentRetryOf(button);
+    if (retry?.disabled_reason) {
+      return;
+    }
     const key = pendingKey(root_dir, bead_id);
     if (cleanup_pending.has(key)) {
       return;
@@ -1350,14 +1359,14 @@ export function createMonitorView(mount_element, options) {
     try {
       const res = await sendCas(
         'worker-cleanup-retry',
-        { bead_id },
+        { bead_id, ...(retry ? { deploy_retry: retry.deploy_retry } : {}) },
         root_dir,
-        revision,
+        retry?.expected_revision ?? revision,
         false
       );
-      if (res && !res.retried && !res.conflict && res.reason) {
-        showToast(`정리 재시도 거부: ${res.reason}`, 'error', 2400);
-      }
+      showCleanupResult(res, !!retry);
+    } catch {
+      showCleanupResult(null, !!retry);
     } finally {
       cleanup_pending.delete(key);
       doRender();
@@ -1463,7 +1472,12 @@ export function createMonitorView(mount_element, options) {
       target.closest('.worker-cleanup__resume')
     );
     if (resume?.dataset.beadId) {
-      void retryCleanup(resume.dataset.beadId, root_dir, revisionOf(root_dir));
+      void retryCleanup(
+        resume.dataset.beadId,
+        root_dir,
+        revisionOf(root_dir),
+        resume
+      );
       return;
     }
     const resolve = /** @type {HTMLElement|null} */ (
@@ -3735,8 +3749,11 @@ export function createMonitorView(mount_element, options) {
     if (cls.contains('worker-mini__merge')) {
       // Worker 탭과 같은 분기 (UI-f2sy §4): 정리가 멈춘 행의 같은 버튼은
       // 그 행의 [정리 재시도]다 — 머지 큐에 넣는 클릭이 아니다.
-      if (queueOf(root_dir).cleanup_failed?.[bead_id]) {
-        void retryCleanup(bead_id, root_dir, revision);
+      if (
+        deploymentRetryOf(button) ||
+        queueOf(root_dir).cleanup_failed?.[bead_id]
+      ) {
+        void retryCleanup(bead_id, root_dir, revision, button);
       } else {
         void queueMerge(bead_id, root_dir, revision);
       }

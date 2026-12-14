@@ -9978,7 +9978,7 @@ export async function handleWorkerReviseApprove(ws, req) {
 }
 
 /**
- * Handle `worker-cleanup-retry`. Payload: `{ bead_id, expected_revision }`.
+ * Handle `worker-cleanup-retry`. Payload: `{ bead_id, expected_revision, deploy_retry? }`.
  * The queue revision is checked before attachment lookup so a stale click has
  * no action-side effects. The attachment remains a thin route to the canonical
  * `prActions.retryCleanup()` owner.
@@ -10020,18 +10020,62 @@ export async function handleWorkerCleanupRetry(ws, req) {
   /** @type {{ ok: boolean, pending?: boolean, step?: string|null, reason?: string|null }} */
   let result = { ok: false, reason: 'no_attachment' };
   try {
-    result = await retryWorkerCleanup(key, p.bead_id);
+    const stop = current.cleanup_failed?.[p.bead_id];
+    if (p.deploy_retry !== undefined) {
+      const pin = p.deploy_retry;
+      if (
+        pin?.step !== 'repo_operations' ||
+        ![pin.operation_id, pin.target_base].every(
+          (value) => typeof value === 'string' && value.length > 0
+        ) ||
+        ![pin.merge_sha, pin.target_sha].every(
+          (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
+        )
+      ) {
+        result = { ok: false, reason: 'deploy_retry_stale' };
+      } else {
+        result = await retryWorkerCleanup(key, p.bead_id, {
+          expected_revision: current.revision,
+          deploy_retry: pin
+        });
+      }
+    } else if (
+      stop?.step === 'repo_operations' &&
+      (stop.deploy_operation_id || stop.reason === 'condition_wait')
+    ) {
+      result = await retryWorkerCleanup(key, p.bead_id, {
+        expected_revision: current.revision
+      });
+    } else {
+      result = await retryWorkerCleanup(key, p.bead_id);
+    }
   } catch (err) {
     log('worker cleanup retry failed for %s/%s: %o', key, p.bead_id, err);
     result = { ok: false, reason: 'error' };
   }
-  recordUserAction(key, p.bead_id, 'cleanup_retry', '[정리 재시도] 클릭');
+  recordUserAction(
+    key,
+    p.bead_id,
+    'cleanup_retry',
+    p.deploy_retry ? '[배포 재시도] 클릭' : '[정리 재시도] 클릭'
+  );
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
         retried: result.ok === true,
+        outcome: result.ok
+          ? result.pending
+            ? 'pending'
+            : 'succeeded'
+          : result.reason === 'condition_wait'
+            ? 'condition_wait'
+            : result.reason === 'error'
+              ? 'unknown'
+              : result.step
+                ? 'failed'
+                : 'refused',
         conflict: false,
         pending: result.pending === true,
         cleanup_step: result.step || null,

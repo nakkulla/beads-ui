@@ -88,6 +88,7 @@ import {
   applyCandidateSort,
   normalizeCandidateSort
 } from './candidate-sort.js';
+import { cleanupRetryView } from './cleanup-retry.js';
 import { EARLY_PROVIDER_WAIT, recoveryWaitSentence } from './failure-labels.js';
 import {
   autoSwitchText,
@@ -3653,6 +3654,15 @@ export function buildLanes(workspaces, workspaces_state, options) {
       root_dir,
       Object.entries(cleanup_failed).map(([bead_id, rec]) => ({
         bead_id,
+        ...(rec?.step === 'repo_operations'
+          ? {
+              deployment_retry: cleanupRetryView(
+                workspace,
+                bead_id,
+                expected_revision
+              )
+            }
+          : {}),
         ...(interactive_by_bead.has(`${root_dir}\u0000${bead_id}`)
           ? {
               interactive_sessions: interactive_by_bead.get(

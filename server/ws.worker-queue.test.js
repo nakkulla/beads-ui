@@ -2009,6 +2009,37 @@ describe('ws worker cleanup retry', () => {
     });
   });
 
+  test('binds a deploy click to the displayed failure and reports a renewed wait', async () => {
+    const retryCleanup = vi.fn(async () => ({
+      ok: false,
+      step: 'repo_operations',
+      reason: 'condition_wait'
+    }));
+    registerCleanupRetry(retryCleanup);
+    const sock = fakeSocket();
+    const deploy_retry = {
+      operation_id: 'deploy-1',
+      step: 'repo_operations',
+      target_base: 'main',
+      target_sha: 'a'.repeat(40),
+      merge_sha: 'b'.repeat(40)
+    };
+
+    await send(sock, 'c1', 'worker-cleanup-retry', {
+      bead_id: 'UI-1',
+      expected_revision: 0,
+      deploy_retry
+    });
+
+    expect(retryCleanup).toHaveBeenCalledWith('UI-1', {
+      expected_revision: 0,
+      deploy_retry
+    });
+    expect(replyFor(sock, 'c1').payload).toMatchObject({
+      outcome: 'condition_wait'
+    });
+  });
+
   test('calls the attachment once and replies and fans out the latest queue', async () => {
     const store = getWorkerRuntime().queueStore;
     const retryCleanup = vi.fn(async () => {

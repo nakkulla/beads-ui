@@ -69,6 +69,7 @@ import {
   labelOptionsOf
 } from './candidate-tools.js';
 import { createCardHistory } from './card-history.js';
+import { deploymentRetryOf, showCleanupResult } from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
 import {
   resolveLaunchText,
@@ -1308,8 +1309,13 @@ export function createWorkerView(mount_element, options = {}) {
    * click against the fresh snapshot is the authorization boundary.
    *
    * @param {string} bead_id
+   * @param {HTMLElement} button
    */
-  async function retryCleanup(bead_id) {
+  async function retryCleanup(bead_id, button) {
+    const retry = deploymentRetryOf(button);
+    if (retry?.disabled_reason) {
+      return;
+    }
     if (!transport || !bead_id || cleanup_pending.has(bead_id)) {
       return;
     }
@@ -1319,13 +1325,14 @@ export function createWorkerView(mount_element, options = {}) {
       const res = /** @type {any} */ (
         await transport('worker-cleanup-retry', {
           bead_id,
-          expected_revision: currentRevision()
+          expected_revision: retry?.expected_revision ?? currentRevision(),
+          ...(retry ? { deploy_retry: retry.deploy_retry } : {})
         })
       );
       adopt(res);
-      if (res && !res.retried && !res.conflict && res.reason) {
-        showToast(`정리 재시도 거부: ${res.reason}`, 'error', 2400);
-      }
+      showCleanupResult(res, !!retry);
+    } catch {
+      showCleanupResult(null, !!retry);
     } finally {
       cleanup_pending.delete(bead_id);
       doRender();
@@ -3982,7 +3989,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (cleanupResume) {
       const bead_id = cleanupResume.dataset.beadId;
       if (bead_id) {
-        void retryCleanup(bead_id);
+        void retryCleanup(bead_id, cleanupResume);
       }
       return;
     }
@@ -4185,8 +4192,11 @@ export function createWorkerView(mount_element, options = {}) {
     );
     if (mergeBtn) {
       const bead_id = mergeBtn.dataset.beadId || '';
-      if (currentQueue().cleanup_failed?.[bead_id]) {
-        void retryCleanup(bead_id);
+      if (
+        deploymentRetryOf(mergeBtn) ||
+        currentQueue().cleanup_failed?.[bead_id]
+      ) {
+        void retryCleanup(bead_id, mergeBtn);
       } else {
         void queueMerge(bead_id);
       }

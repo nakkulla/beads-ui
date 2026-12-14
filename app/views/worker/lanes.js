@@ -2540,6 +2540,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {ReturnType<typeof discardProjection>} [discard] - Shared durable
  * discard eligibility, phase, error, archive, and PR-receipt projection.
  * @property {boolean} [merge_enabled] - Whether the gate lets [머지] be clicked.
+ * @property {ReturnType<typeof import('./cleanup-retry.js').cleanupRetryView>} [deployment_retry]
  * @property {boolean} [discard_enabled] - Whether [폐기] may be clicked; false
  * while a merge is in flight (UI-raqh §4) or a conflict-resolution session owns
  * the bead (UI-dxgz §1).
@@ -4733,6 +4734,7 @@ export function miniRow(item, options = {}) {
           type="button"
           class="op-btn worker-mini__merge"
           data-bead-id=${item.id}
+          .deploymentRetry=${item.deployment_retry}
           ?disabled=${item.merge_enabled === false}
           title=${item.merge_title || ''}
         >
@@ -5015,7 +5017,7 @@ export function miniRow(item, options = {}) {
             item.interactive_sessions
           )}${item.cleanup_retry_hint
             ? html`<div class="worker-mini__reason-line">
-                대화 창을 닫으면 [정리 재시도]가 다시 나옵니다.
+                ${`대화 창을 닫으면 [${item.merge_label || '정리 재시도'}]가 다시 나옵니다.`}
               </div>`
             : ''}${specAuthoringProgressTemplate(
             item
