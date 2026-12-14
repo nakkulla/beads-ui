@@ -3,6 +3,11 @@ import { RESUME_REFUSALS } from './failure-sentences.js';
 import { requestResumeInstructions } from './resume-instructions-dialog.js';
 import { showToast } from './toast.js';
 
+/** @param {string|undefined} kind */
+export function resumeButtonKind(kind) {
+  return kind === 'settlement' || kind === 'restart' ? kind : 'session';
+}
+
 /**
  * Run the whole manual resume flow once (UI-6g3t §5.1): ask for instructions,
  * send, adopt, retry ONE conflict, cross a provider boundary if the server
@@ -21,7 +26,7 @@ import { showToast } from './toast.js';
  * is what makes the next send's revision current.
  *
  * @param {{
- *   context: { bead_id?: string, kind?: 'session'|'settlement', tuple?: string },
+ *   context: { bead_id?: string, kind?: 'session'|'settlement'|'restart', tuple?: string },
  *   transport: (payload: Record<string, unknown>) => Promise<any>,
  *   adopt?: (res: any) => void
  * }} options
@@ -29,12 +34,20 @@ import { showToast } from './toast.js';
  */
 export async function runResumeFlow(options) {
   const { context, transport, adopt } = options;
-  const instructions = await requestResumeInstructions(context);
+  const instructions =
+    context.kind === 'restart'
+      ? ''
+      : await requestResumeInstructions({ ...context, kind: context.kind });
   if (instructions === null) {
     return null;
   }
   /** @type {Record<string, unknown>} */
-  const base = instructions === '' ? {} : { instructions };
+  const base =
+    context.kind === 'restart'
+      ? { restart: true }
+      : instructions === ''
+        ? {}
+        : { instructions };
   let res = await transport({ ...base });
   adopt?.(res);
   if (res && res.conflict) {
@@ -49,7 +62,11 @@ export async function runResumeFlow(options) {
   );
   if (res && res.resumed === false && !res.conflict && res.reason) {
     const refusal_label =
-      context?.kind === 'settlement' ? '정리 재시도' : '이어하기';
+      context.kind === 'settlement'
+        ? '정리 재시도'
+        : context.kind === 'restart'
+          ? '처음부터 시작'
+          : '이어하기';
     const sentence = RESUME_REFUSALS[res.reason];
     showToast(
       sentence

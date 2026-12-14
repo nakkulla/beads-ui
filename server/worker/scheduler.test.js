@@ -1,4 +1,4 @@
-import { ChildProcess, spawnSync } from 'node:child_process';
+import { ChildProcess, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -143,6 +143,7 @@ import {
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as work_recovery_policy from './work-recovery-policy.js';
+import { createWorktreeManager } from './worktree.js';
 
 /**
  * Read the launch record while checking the queue carries no prompt text.
@@ -48225,6 +48226,67 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
   });
 
   describe('refusal ladder (§4.4)', () => {
+    /** @param {ReturnType<typeof returnEnv>} env */
+    function seedMismatch(env) {
+      seedPrior(
+        env,
+        waitingPrior({
+          status: 'failed',
+          cause: 'stale_work_unresolved',
+          cause_detail: {
+            summary: 'runner_mismatch',
+            residue: uniqueResidue()
+          },
+          session_id: null,
+          retry: {
+            cause: 'stale_work_unresolved',
+            attempts: 2,
+            max: 3,
+            origin_attempt_id: 'first'
+          }
+        })
+      );
+      env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+    }
+
+    test('keeps the runner mismatch retry budget across duplicate clicks and scheduler restart', async () => {
+      const env = returnEnv({}, { model: 'sol' });
+      seedMismatch(env);
+      const click = { job_retry_authorized: true };
+
+      const replies = await Promise.all([
+        env.scheduler.resume(WS, 'prior', click),
+        env.scheduler.resume(WS, 'prior', click)
+      ]);
+      const restarted = returnEnv({ store: env.store }, { model: 'sol' });
+      const duplicate = await restarted.scheduler.resume(WS, 'prior', click);
+
+      expect(replies.filter((reply) => reply.ok)).toHaveLength(1);
+      expect(duplicate.ok).toBe(false);
+      expect([
+        ...env.runner.spawnOrder,
+        ...restarted.runner.spawnOrder
+      ]).toEqual(['S1']);
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'prior',
+        retry: { attempts: 2, max: 3, origin_attempt_id: 'first' }
+      });
+    });
+
+    test('rejects a runner mismatch click after another attempt replaced the failure', async () => {
+      const env = returnEnv();
+      seedMismatch(env);
+      seedPrior(env, waitingPrior({ attempt_id: 'newer', status: 'failed' }));
+
+      const result = await env.scheduler.resume(WS, 'prior', {
+        job_retry_authorized: true
+      });
+
+      expect(result.ok).toBe(false);
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
     test('falls to continue in the same pass when resume refuses on runner_mismatch', async () => {
       const env = returnEnv({}, { model: 'sol' });
       seedPrior(env, waitingPrior());
@@ -48291,27 +48353,87 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       });
     });
 
-    test('keeps failing the residue when a failed candidate refuses on runner_mismatch', async () => {
-      const env = returnEnv({}, { model: 'sol' });
+    test('continues a failed candidate on runner_mismatch', async () => {
+      const repo = fs.realpathSync(tmp_state);
+      const worktree = createWorktreeManager({ locks: createLockManager() });
+      const cwd = worktree.pathFor(repo, 'S1');
+      /** @param {string[]} args */
+      const git = (...args) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_SYSTEM: '/dev/null',
+            GIT_CONFIG_COUNT: '0',
+            GIT_CONFIG_PARAMETERS: ''
+          }
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'adr.md'), 'original');
+      git('add', 'adr.md');
+      git(
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=test@example.invalid',
+        'commit',
+        '-qm',
+        'base'
+      );
+      const base_oid = git('rev-parse', 'HEAD');
+      git('worktree', 'add', '-q', '-b', 'S1', cwd);
+      fs.writeFileSync(path.join(cwd, 'adr.md'), 'edited');
+      fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked');
+      const env = returnEnv(
+        {
+          resolveBase: async () => ({ ok: true, base: 'main', base_oid }),
+          worktree: { removeIfDiscardable: worktree.removeIfDiscardable }
+        },
+        { model: 'sol', repo }
+      );
       seedPrior(
         env,
         waitingPrior({
+          repo,
+          head_oid: base_oid,
+          base_oid,
+          retry: {
+            cause: 'session_failed:reported_failure',
+            attempts: 2,
+            max: 3,
+            origin_attempt_id: 'first'
+          },
           status: 'failed',
           cause: 'session_failed:reported_failure',
           cause_detail: { summary: '실패' },
           dismissed_at: 900
         })
       );
-      env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
 
       await env.scheduler.tick(WS);
 
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(env.runner.cwdFor('S1')).toBe(cwd);
+      expect(fs.readFileSync(path.join(cwd, 'adr.md'), 'utf8')).toBe('edited');
+      expect(fs.readFileSync(path.join(cwd, 'new.md'), 'utf8')).toBe(
+        'untracked'
+      );
+      expect(env.runner.settingsFor('S1').model).toBe('sol');
+      expect(env.runner.settingsFor('S1').resume_session_id).toBeUndefined();
       expect(latestAttempt(env)).toMatchObject({
-        status: 'failed',
-        cause: 'stale_work_unresolved',
-        cause_detail: { summary: 'runner_mismatch' }
+        status: 'running',
+        retry: { attempts: 2, max: 3, origin_attempt_id: 'first' },
+        resumed_from: null
       });
-      expect(env.runner.spawnOrder).toEqual([]);
+      expect(env.worktree.add).not.toHaveBeenCalled();
+      expect(env.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'stale_work_auto',
+          summary: '잔재 자동 처분 · continue · resume_refused:runner_mismatch'
+        })
+      );
     });
   });
 

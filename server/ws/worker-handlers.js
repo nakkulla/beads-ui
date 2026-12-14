@@ -44,6 +44,7 @@ import {
   sessionGuardedBeadIds,
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
+import { isRunnerMismatchFailure } from '../../app/utils/failure-sentences.js';
 import { githubReasonText } from '../../app/utils/github-wait.js';
 import { bundlePayload } from '../../app/utils/placement/apply.js';
 import {
@@ -8181,7 +8182,7 @@ export async function handleWorkerAttemptStop(ws, req) {
 
 /**
  * Handle `worker-attempt-resume`. Payload:
- * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`.
+ * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override?, restart? }`.
  * Manually resumes (↻ / paused tile ▶) a paused, failed, or orphaned attempt in
  * its existing worktree (spec §1) under the SAME CAS revision contract as the
  * queue mutations: a stale `expected_revision` replies `conflict:true` with the
@@ -8356,19 +8357,22 @@ export async function handleWorkerAttemptResume(ws, req) {
   try {
     const attempt = current.attempts?.[p.attempt_id];
     result =
-      attempt?.status === 'waiting' &&
-      attempt.cause_detail?.recovery &&
-      attempt.cause_detail.recovery.reason !== 'provider'
-        ? { ok: false, reason: 'recovery_requires_inquiry' }
-        : await resumeWorkerAttempt(key, p.attempt_id, {
-            continuation: p.continuation,
-            decision_token: p.decision_token,
-            instructions,
-            exec_override,
-            ...(p.hub_account_handoff === true
-              ? { hub_account_handoff: true }
-              : {})
-          });
+      p.restart === true &&
+      (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
+        ? { ok: false, reason: 'continuation_source_stale' }
+        : attempt?.status === 'waiting' &&
+            attempt.cause_detail?.recovery &&
+            attempt.cause_detail.recovery.reason !== 'provider'
+          ? { ok: false, reason: 'recovery_requires_inquiry' }
+          : await resumeWorkerAttempt(key, p.attempt_id, {
+              continuation: p.continuation,
+              decision_token: p.decision_token,
+              instructions,
+              exec_override,
+              ...(p.hub_account_handoff === true
+                ? { hub_account_handoff: true }
+                : {})
+            });
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };

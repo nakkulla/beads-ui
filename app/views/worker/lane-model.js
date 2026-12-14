@@ -49,6 +49,7 @@ import {
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
 import {
   RESUME_REFUSALS,
+  isRunnerMismatchFailure,
   priorWindowDelayLines
 } from '../../utils/failure-sentences.js';
 import {
@@ -934,7 +935,9 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
     // `resumed_from_ids` 검사는 세션 유무와 무관한 중복 방지라 두 경우 모두
     // 유지한다.
     const resume_kind = resumeKindOf(a.quickfix_landing);
-    const session_required = resume_kind === 'session';
+    const session_required =
+      resume_kind === 'session' &&
+      !(run_state === 'failed' && isRunnerMismatchFailure(a));
     const resume_eligible =
       run_state !== 'running' &&
       (has_session || !session_required) &&

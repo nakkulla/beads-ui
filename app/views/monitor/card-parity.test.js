@@ -3226,6 +3226,57 @@ describe('deploy condition wait card parity between the Worker and Monitor tabs 
 });
 
 describe('failed tile card parity between the Worker and Monitor tabs (UI-lx9o §6)', () => {
+  test('restarts only a runner mismatch without a session from both tabs', async () => {
+    extra_rows = [row('FT-1'), row('FT-2')];
+    const attempts = Object.fromEntries(
+      ['runner_mismatch', 'remote_branch_owner'].map((summary, index) => {
+        const attempt_id = `failed-${index}`;
+        return [
+          attempt_id,
+          makeAttempt({
+            attempt_id,
+            bead_id: `FT-${index + 1}`,
+            status: 'failed',
+            finished_at: NOW - HOUR,
+            cause: 'stale_work_unresolved',
+            cause_detail: { summary }
+          })
+        ];
+      })
+    );
+
+    const { worker, monitor } = await drawBothTabs(undefined, { attempts });
+    for (const mount of [worker, monitor]) {
+      const cards = cardsByBead(mount);
+      const card = cards.get('FT-1');
+      const restart = /** @type {HTMLButtonElement} */ (
+        card?.querySelector('.rtile__resume')
+      );
+      expect(card?.querySelector('.rtile__cause')?.textContent).toContain(
+        '실행기'
+      );
+      expect(restart.getAttribute('aria-label')).toBe('처음부터 시작');
+      expect(restart.title).toContain('파일');
+      expect(restart.disabled).toBe(false);
+      expect(
+        cards.get('FT-2')?.querySelector('.rtile__resume:disabled')
+      ).toBeTruthy();
+      restart.click();
+    }
+
+    for (const send of [workerTransport, monitorTransport]) {
+      expect(send).toHaveBeenCalledWith(
+        'worker-attempt-resume',
+        expect.objectContaining({
+          attempt_id: 'failed-0',
+          restart: true,
+          expected_revision: expect.any(Number),
+          ...(send === monitorTransport ? { root_dir: WS } : {})
+        })
+      );
+    }
+  });
+
   /**
    * FT-1's quick_fix landing failed at its deploy step: the attempt stays
    * `failed`, and the card says it with one badge and one cause sentence.

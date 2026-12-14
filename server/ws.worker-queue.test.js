@@ -805,6 +805,38 @@ describe('ws worker-queue channel', () => {
     expect(resume).not.toHaveBeenCalled();
   });
 
+  test('rejects a restart click when the sessionless failure no longer reports runner mismatch', async () => {
+    const resume = vi.fn(async () => ({ ok: true }));
+    __registerWorkerAttachmentForTest(process.cwd(), {
+      // @ts-expect-error minimal fake attachment
+      scheduler: { tick: vi.fn(), stop: vi.fn(), resume }
+    });
+    const sock = fakeSocket();
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(process.cwd(), {
+      expected_revision: store.snapshot(process.cwd()).revision,
+      attempt: {
+        attempt_id: 'att-1',
+        bead_id: 'UI-1',
+        status: 'failed',
+        cause: 'stale_work_unresolved',
+        cause_detail: { summary: 'remote_branch_owner' }
+      }
+    });
+
+    await send(sock, 'r1', 'worker-attempt-resume', {
+      attempt_id: 'att-1',
+      expected_revision: store.snapshot(process.cwd()).revision,
+      restart: true
+    });
+
+    expect(replyFor(sock, 'r1').payload).toMatchObject({
+      resumed: false,
+      reason: 'continuation_source_stale'
+    });
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   test('worker-attempt-resume preserves a structured runner mismatch', async () => {
     const continuation_mismatch = {
       prior_available: true,

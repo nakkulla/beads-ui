@@ -46,7 +46,7 @@ import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { resolveContinuationMismatch } from '../../utils/continuation-dialog.js';
 import { disabledModelsOf } from '../../utils/model-visibility.js';
-import { runResumeFlow } from '../../utils/resume-flow.js';
+import { resumeButtonKind, runResumeFlow } from '../../utils/resume-flow.js';
 import { sessionRefDrawerInput } from '../../utils/session-ref.js';
 import { showToast } from '../../utils/toast.js';
 import { watchMobile } from '../../utils/viewport.js';
@@ -1169,7 +1169,7 @@ export function createWorkerView(mount_element, options = {}) {
    * 제목·확인 문구와 거부 토스트 문구가 그 버튼 라벨을 따르게 한다.
    *
    * @param {string} attempt_id
-   * @param {'settlement'|'session'} [resume_kind]
+   * @param {'settlement'|'session'|'restart'} [resume_kind]
    * @param {Record<string, unknown>} [base_payload]
    */
   async function resumeAttempt(
@@ -4438,9 +4438,7 @@ export function createWorkerView(mount_element, options = {}) {
       if (att) {
         void resumeAttempt(
           att,
-          resume_button?.dataset?.resumeKind === 'settlement'
-            ? 'settlement'
-            : 'session'
+          resumeButtonKind(resume_button?.dataset?.resumeKind)
         );
       }
       return;

@@ -65,6 +65,7 @@ import {
   sessionGuardedAttempt,
   sessionOwnershipMaterial
 } from '../../app/utils/active-attempts.js';
+import { isRunnerMismatchFailure } from '../../app/utils/failure-sentences.js';
 import { laneMismatchOf, laneOfRoute } from '../../app/utils/quickfix-lane.js';
 import {
   isQuickfixDeployWait,
@@ -24198,7 +24199,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {LaneLaunchLease|null} reservation
-   * @param {{ stale_work?: StaleResidue, stale_rechecked?: boolean, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
+   * @param {{ stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
    * `retry` continues an env backoff ladder (2026-08-28 worker-failure-tiers
    * spec §3.3): the new attempt carries the lineage's origin and rung count.
    */
@@ -24222,7 +24223,10 @@ export function createScheduler(deps) {
     const stale_context = options.stale_work || null;
     // The env ladder this dispatch continues (spec §3.3), stamped onto the new
     // attempt so the tile can say "자동 재시도 2/3" without walking history.
-    const retry_context = options.retry || null;
+    const source = options.runner_change;
+    const restart_from =
+      source && isRunnerMismatchFailure(source) ? source.attempt_id : null;
+    const retry_context = options.retry ?? source?.retry ?? null;
     const retry_options = {
       retry: options.retry,
       retry_source: options.retry_source
@@ -24262,8 +24266,7 @@ export function createScheduler(deps) {
       // consumed.
       const dispatch_snapshot = deps.store.snapshot(workspace);
       const defer_prior_window =
-        retry_context === null &&
-        waitingEntryOf(dispatch_snapshot, bead_id) !== null;
+        !options.retry && waitingEntryOf(dispatch_snapshot, bead_id) !== null;
       if (defer_prior_window && hubOwner(dispatch_snapshot, bead_id)) {
         reservation?.release();
         refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
@@ -24617,7 +24620,11 @@ export function createScheduler(deps) {
         );
       }
       if (stale_context) {
-        const expected_identity = stale_context.identity;
+        // The base may have advanced since the card was recorded. All local
+        // identity fields, including dirty and untracked bytes, must match.
+        const expected_identity = restart_from
+          ? { ...stale_context.identity, base_oid: cut_base }
+          : stale_context.identity;
         if (typeof deps.worktree.removeIfDiscardable !== 'function') {
           await recheckStale(null, 'observer_unavailable');
           return;
@@ -24881,6 +24888,20 @@ export function createScheduler(deps) {
         return;
       }
       const final_queue = deps.store.snapshot(workspace);
+      const latest = restart_from
+        ? latestImplementationAttempt(final_queue, bead_id)
+        : null;
+      if (
+        (source && source.repo !== final_snap.repo) ||
+        (restart_from &&
+          (latest?.attempt_id !== restart_from ||
+            latest.status !== 'failed' ||
+            latest.dismissed_at != null ||
+            !isRunnerMismatchFailure(latest)))
+      ) {
+        await abortPreparedLaunch('continuation_source_stale');
+        return;
+      }
       if (!final_snap.ready || final_snap.blocked) {
         await abortPreparedLaunch(null);
         if (!dequeueIfClosed(workspace, bead_id, final_snap)) {
@@ -24927,6 +24948,7 @@ export function createScheduler(deps) {
           repo: snap.repo,
           target_base: snap.target_base,
           base_oid: wt.base_oid,
+          ...(restart_from ? { resumed_from: restart_from } : {}),
           ...(stale_context
             ? { head_oid: stale_context.identity.head_sha }
             : {}),
@@ -24953,6 +24975,7 @@ export function createScheduler(deps) {
           ...(retry_context
             ? {
                 retry: {
+                  ...(source?.retry && !options.retry ? source.retry : {}),
                   cause: retry_context.cause,
                   attempts: retry_context.attempts,
                   max: retry_context.max ?? RETRY_MAX,
@@ -25116,7 +25139,7 @@ export function createScheduler(deps) {
         title: snap.title ?? null,
         hygiene: final_snap.hygiene === true,
         launch_kind: stale_context ? 'stale_work_continue' : 'dispatch',
-        launch_origin: retry_context ? 'auto_retry' : undefined,
+        launch_origin: options.retry ? 'auto_retry' : undefined,
         // The adapter reads only `id`/`prompt`; the plan-receipt fields the
         // retired runner guard needed are no longer carried (worker-phase1 §4).
         // A fresh receipt carries no `prompt`, so the adapter builds the default
@@ -25790,6 +25813,8 @@ export function createScheduler(deps) {
         refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
         return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
       }
+      /** @type {Attempt|undefined} */
+      let runner_change;
       if (owner_reason) {
         failure = owner_reason;
       } else if (residue.can_resume && resume_attempt) {
@@ -25808,17 +25833,22 @@ export function createScheduler(deps) {
           return { ok: false, reason };
         }
         if (
+          resume_attempt.status === 'failed' &&
+          reason === 'runner_mismatch'
+        ) {
+          runner_change = resume_attempt;
+        } else if (
           !isPrerequisiteWaitAttempt(resume_attempt) ||
           !PREREQUISITE_RESUME_REFUSALS.has(reason)
         ) {
           return fail(residue, reason);
         }
-        // §4.4: an eligibility refusal of a prerequisite-wait candidate is not
-        // a failure — the same pass continues down the ladder without the
-        // candidate, and the refusal reason becomes the disposition cause.
+        // Keep even a clean tree promoted by the matching failed attempt.
+        // Only the conversation is incompatible with the current runner.
         resume_attempt = null;
         residue = {
-          ...describeStaleResidue(observation, bead_id, null),
+          ...residue,
+          can_resume: false,
           cause: `resume_refused:${reason}`
         };
         failure = residue.cause;
@@ -25838,7 +25868,8 @@ export function createScheduler(deps) {
         await dispatch(workspace, bead_id, null, {
           ...retry_options,
           stale_work: residue,
-          stale_rechecked: pass > 0
+          runner_change,
+          stale_rechecked: pass > 0 || !!runner_change
         });
         return { ok: true };
       } else if (!owner_reason && residue.can_backup_fresh) {
@@ -29102,11 +29133,13 @@ export function createScheduler(deps) {
       // newer session took over (UI-68r5 §3.4·§3.5).
       const clicked = deps.store.snapshot(workspace).attempts?.[attempt_id];
       if (clicked?.bead_id) {
-        const cleared = deps.store.clearAttemptFailureResume(workspace, {
-          bead_id: clicked.bead_id
-        });
-        if (cleared.ok) {
-          notifyChanged(workspace);
+        if (!isRunnerMismatchFailure(clicked)) {
+          const cleared = deps.store.clearAttemptFailureResume(workspace, {
+            bead_id: clicked.bead_id
+          });
+          if (cleared.ok) {
+            notifyChanged(workspace);
+          }
         }
         await failure_resume_jobs.get(clicked.bead_id);
       }
@@ -29364,6 +29397,15 @@ export function createScheduler(deps) {
       // dispatch could never run that bead: its `external_wait` key refuses
       // admission.
       const replay = staleResidueReplayOf(prior);
+      const restart = !replay && isRunnerMismatchFailure(prior);
+      if (
+        restart &&
+        (prior.status !== 'failed' ||
+          prior.dismissed_at != null ||
+          latestImplementationAttempt(q, bead_id)?.attempt_id !== attempt_id)
+      ) {
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
       claimed.add(bead_id);
       try {
         /** @type {string|null} */
@@ -29384,13 +29426,45 @@ export function createScheduler(deps) {
             : replayed.reason === 'provider_held'
               ? 'provider_gate'
               : (replayed.reason ?? null);
+        } else if (restart) {
+          const residue = /** @type {StaleResidue|undefined} */ (
+            prior.cause_detail?.residue
+          );
+          if (
+            !residue ||
+            residue.state !== 'unique' ||
+            residue.identity?.branch !== bead_id ||
+            !residue.identity.worktree_realpath ||
+            !repo
+          ) {
+            return { ok: false, reason: 'worktree_identity_changed' };
+          }
+          const reason = await staleWorkOwnerReason(
+            workspace,
+            bead_id,
+            repo,
+            residue.identity
+          );
+          if (reason) {
+            return { ok: false, reason };
+          }
+          await dispatch(workspace, bead_id, null, {
+            stale_work: residue,
+            stale_rechecked: true,
+            runner_change: prior,
+            ...(continuation.retry ? { retry: continuation.retry } : {})
+          });
         } else {
           await dispatch(workspace, bead_id);
         }
         const current = deps.store.snapshot(workspace);
         const child = Object.values(current.attempts).find(
           (attempt) =>
-            attempt.bead_id === bead_id && !q.attempts[attempt.attempt_id]
+            attempt.bead_id === bead_id &&
+            !q.attempts[attempt.attempt_id] &&
+            (!restart ||
+              attempt.resumed_from === attempt_id ||
+              attempt.cause === 'stale_work_unresolved')
         );
         if (child) {
           deps.store.updateAttempt(workspace, {

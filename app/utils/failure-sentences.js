@@ -14,6 +14,17 @@
  * guessed at — every caller falls back to the raw code.
  */
 
+/** @param {{cause?: string|null, cause_detail?: {summary?: string|null}|null}} attempt */
+export function isRunnerMismatchFailure(attempt) {
+  return (
+    attempt.cause === 'stale_work_unresolved' &&
+    attempt.cause_detail?.summary === 'runner_mismatch'
+  );
+}
+
+export const RUNNER_MISMATCH_SENTENCE =
+  '실행기가 바뀌어 이전 대화를 이어갈 수 없습니다. 작업 파일은 그대로 유지됩니다.';
+
 const CHECK_WINDOW = '이전 창을 직접 확인하고 닫아 주세요.';
 const FINISH_WINDOW_WORK = '작업 중이면 마친 뒤 이전 창을 닫아 주세요.';
 const PRIOR_WINDOW_HOLDS = new Map([

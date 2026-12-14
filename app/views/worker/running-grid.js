@@ -17,9 +17,11 @@ import { copyToClipboard } from '../../utils/clipboard.js';
 import {
   LANDING_STEP_LABELS,
   OPERATION_KIND_WORDS,
+  RUNNER_MISMATCH_SENTENCE,
   UNKNOWN_FAILURE_TEXT,
   failureCodeWords,
   failureSegments,
+  isRunnerMismatchFailure,
   mappedFailureCategory,
   reportedFailureSummary,
   scriptExitSentence
@@ -523,12 +525,21 @@ function historyTimeText(at) {
  * button, its `title` and its `aria-label` all read this one map, so the four
  * cannot drift into naming the same click two ways.
  *
- * @type {Readonly<Record<'settlement'|'session', string>>}
+ * @type {Readonly<Record<'settlement'|'session'|'restart', string>>}
  */
 const RESUME_LABELS = Object.freeze({
+  restart: '처음부터 시작',
   settlement: '정리 재시도',
   session: '이어하기'
 });
+
+/** @param {FailureTile|null|undefined} failure */
+function failureResumeKind(failure) {
+  const kind = resumeKindOf(failure?.quickfix_landing);
+  return kind === 'session' && failure && isRunnerMismatchFailure(failure)
+    ? 'restart'
+    : kind;
+}
 
 /**
  * The `다음` sentence of a failure popover (UI-kyky §4.2), or `''` when the
@@ -550,6 +561,11 @@ const RESUME_LABELS = Object.freeze({
 function failureNextText(failure, below = true) {
   if (failure.resume_refused_sentence) {
     return failure.resume_refused_sentence;
+  }
+  if (failureResumeKind(failure) === 'restart') {
+    return failure.resume_eligible === false
+      ? failure.resume_reason || ''
+      : '[처음부터 시작]을 누르면 현재 설정으로 새 대화를 시작합니다.';
   }
   const guidance = failureNextAction(failure.cause);
   if (!guidance) {
@@ -590,9 +606,10 @@ function failurePopoverTemplate(failure, now) {
   if (!failure || failure.open !== true) {
     return '';
   }
-  const base_cause_text =
-    failureSentence(failure.cause) ||
-    failureText(failure.cause, failure.cause_detail);
+  const base_cause_text = isRunnerMismatchFailure(failure)
+    ? RUNNER_MISMATCH_SENTENCE
+    : failureSentence(failure.cause) ||
+      failureText(failure.cause, failure.cause_detail);
   // §5.3: 이 자식은 기록된 세션만 잇겠다는 선택으로 시작했으므로, 재개 실패에
   // '새 세션으로 대체'라는 기존 문장이 붙으면 안 된다 — 실제로 대체하지 않았다.
   // 사전 문구는 그 경우가 실제로 일어나는 기존 경로에 그대로 남는다.
@@ -648,8 +665,7 @@ function failurePopoverTemplate(failure, now) {
   const history = historyBlockTemplate(failure);
   // 원인 아래의 `다음` 행 (UI-kyky §4.2): 원인과 지금 가능한 조작을 함께 읽는다.
   const next_text = failureNextText(failure);
-  const popover_resume_label =
-    RESUME_LABELS[resumeKindOf(failure.quickfix_landing)];
+  const popover_resume_label = RESUME_LABELS[failureResumeKind(failure)];
   return html`<div
     class="rtile__failure-pop"
     role="dialog"
@@ -839,7 +855,9 @@ function failureCauseText(failure, status) {
     status === 'orphaned' ? mappedFailureCategory(failure.cause) : null;
   const cause_line = failure.hub_stop_missing
     ? '결과 줄이 없어 허브가 창을 닫았습니다.'
-    : failureCauseLine(failure.cause, failure.cause_detail);
+    : isRunnerMismatchFailure(failure)
+      ? RUNNER_MISMATCH_SENTENCE
+      : failureCauseLine(failure.cause, failure.cause_detail);
   const sentence =
     operation && typeof operation.exit_code === 'number'
       ? scriptExitSentence(operation.kind, operation.exit_code)
@@ -1062,7 +1080,7 @@ function failureDetailTemplate(failure, material, now) {
   }
   const incidents = Array.isArray(failure.incidents) ? failure.incidents : [];
   const next = failureNextLines(failure, material, now);
-  const resume_label = RESUME_LABELS[resumeKindOf(failure.quickfix_landing)];
+  const resume_label = RESUME_LABELS[failureResumeKind(failure)];
   const codes = failureRawCodes(failure);
   const recovery = failure.recovery_line || null;
   const landing =
@@ -2068,12 +2086,14 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 실패 타일의 재개 버튼이 무엇을 하는지는 착지 실패 사유가 정한다 (UI-8h1x
   // §3.3a). 보이는 문구만 바꾸면 보조기술과 툴팁이 계속 "같은 세션"이라고 잘못
   // 안내하므로 셋을 함께 분기한다.
-  const resume_kind = resumeKindOf(failure?.quickfix_landing);
+  const resume_kind = failureResumeKind(failure);
   const resume_label = RESUME_LABELS[resume_kind];
   const resume_title =
     resume_kind === 'settlement'
       ? '착지 후 정리 절차를 다시 실행 (세션을 열지 않습니다)'
-      : '같은 세션으로 이어서 진행';
+      : resume_kind === 'restart'
+        ? '작업 파일을 유지하고 현재 설정으로 새 대화 시작'
+        : '같은 세션으로 이어서 진행';
   // 세션·워커 이어가기 짝 (UI-18a5 §3.2). 실패한 폐기는 실행 중·held·파킹
   // 타일 어디서나 날 수 있으므로 상태 분기 밖에서 한 번만 만든다. 유무와 어느
   // 버튼이 이 타일의 `[워커로 이어가기]`인지(`pair_anchor`)는

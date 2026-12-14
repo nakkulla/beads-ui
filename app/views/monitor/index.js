@@ -31,7 +31,7 @@ import { copyToClipboard } from '../../utils/clipboard.js';
 import { resolveContinuationMismatch } from '../../utils/continuation-dialog.js';
 import { debug } from '../../utils/logging.js';
 import { disabledModelsOf } from '../../utils/model-visibility.js';
-import { runResumeFlow } from '../../utils/resume-flow.js';
+import { resumeButtonKind, runResumeFlow } from '../../utils/resume-flow.js';
 import { sessionRefDrawerInput } from '../../utils/session-ref.js';
 import { showToast } from '../../utils/toast.js';
 import { watchMobile } from '../../utils/viewport.js';
@@ -3287,7 +3287,7 @@ export function createMonitorView(mount_element, options) {
    * @param {string} bead_id
    * @param {string} attempt_id
    * @param {string} root_dir
-   * @param {'session'|'settlement'} resume_kind
+   * @param {'session'|'settlement'|'restart'} resume_kind
    * @param {Record<string, unknown>} [base_payload]
    * @returns {Promise<any|null>}
    */
@@ -3619,7 +3619,7 @@ export function createMonitorView(mount_element, options) {
         bead_id,
         attempt_id,
         root_dir,
-        button.dataset.resumeKind === 'settlement' ? 'settlement' : 'session'
+        resumeButtonKind(button.dataset.resumeKind)
       );
       return;
     }
