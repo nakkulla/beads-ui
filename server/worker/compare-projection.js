@@ -39,7 +39,7 @@ import {
   createCompareSources,
   prepareDirectIntervals
 } from './compare-direct-sessions.js';
-import { evidenceKey } from './compare-evidence-store.js';
+import { evidenceKey, knownEfforts } from './compare-evidence-store.js';
 import { predecessors } from './compare-implementation.js';
 import {
   historicalReviewKey,
@@ -1727,17 +1727,7 @@ function codexChildPart(child, attempt, catalog) {
  * @param {ResolvedCatalog|null} catalog
  */
 export function executedOf(attempt, catalog = null) {
-  const retained = attempt.role_evidence?.implementation;
-  const implementation =
-    retained?.executors?.length && attempt.implementation
-      ? {
-          ...attempt.implementation,
-          executors: [
-            ...retained.executors,
-            ...(attempt.implementation.executors ?? [])
-          ]
-        }
-      : (attempt.implementation ?? retained);
+  const implementation = implementationOf(attempt);
   /** @type {any[]} */
   const leaves = [];
   /** @type {any[]} */
@@ -1829,7 +1819,7 @@ export function executedOf(attempt, catalog = null) {
       const part = {
         runtime: attempt.runner,
         model: executionModel(executor.model, catalog),
-        effort: executor.effort,
+        effort: str(executor.effort),
         versions: [versionModel(executor.model, catalog)],
         proof: executor.proof
       };
@@ -2292,22 +2282,14 @@ function taskModelsOf(sessions) {
   const leaves = sessions.flatMap((session) => session.executed.leaves);
   const direct = sessions.flatMap((session) => session.executed.direct ?? []);
   const impl_model = leafLabel({ leaves, direct });
-  const orch_efforts = [
-    ...new Set(
-      sessions
-        .map((session) => session.executed.orchestrator.effort)
-        .filter((effort) => effort !== null)
-    )
-  ];
+  const orch_efforts = knownEfforts(
+    sessions.map((session) => session.executed.orchestrator.effort)
+  );
   const mixed_effort =
     orch_efforts.length > 1 || orch_efforts.includes('여러 강도');
-  const leaf_efforts = [
-    ...new Set(
-      [...leaves, ...direct]
-        .map((/** @type {any} */ leaf) => leaf.effort)
-        .filter((/** @type {any} */ effort) => effort !== null)
-    )
-  ];
+  const leaf_efforts = knownEfforts(
+    [...leaves, ...direct].map((/** @type {any} */ leaf) => leaf.effort)
+  );
   const effort_combo =
     mixed_effort || leaf_efforts.length > 1
       ? '여러 강도'
@@ -2651,12 +2633,49 @@ function roleDetailsOf(sessions) {
   return [...details.values()];
 }
 
+/**
+ * Missing or unreadable transcripts say nothing about the work already
+ * observed at settlement. A later positive observation still contributes.
+ *
+ * @param {Record<string,any>} attempt
+ */
+function implementationOf(attempt) {
+  const retained = attempt.role_evidence?.implementation;
+  const current = attempt.implementation;
+  if (!current || !retained || current === retained) {
+    return current ?? retained;
+  }
+  if (retained.executors?.length) {
+    return {
+      ...current,
+      executors: [...retained.executors, ...(current.executors ?? [])]
+    };
+  }
+  const weak =
+    !current.executors?.length &&
+    !current.non_implementation &&
+    (!str(current.reason) ||
+      current.reason === 'source_missing' ||
+      current.reason === 'read_failure');
+  const settled =
+    retained.non_implementation ||
+    (str(retained.reason) &&
+      retained.reason !== 'source_missing' &&
+      retained.reason !== 'read_failure');
+  return weak && settled
+    ? {
+        ...current,
+        reason: retained.reason,
+        non_implementation: retained.non_implementation
+      }
+    : current;
+}
 /** @param {Record<string,any>} attempt */
 function observedEffort(attempt) {
-  const values =
-    attempt.implementation?.efforts ??
-    attempt.role_evidence?.implementation?.efforts ??
-    [];
+  const values = knownEfforts([
+    ...(attempt.role_evidence?.implementation?.efforts ?? []),
+    ...(attempt.implementation?.efforts ?? [])
+  ]);
   if (values.length > 1) {
     return '여러 강도';
   }
@@ -2709,9 +2728,7 @@ function attributionOf(sessions, linked = false, broken = false) {
     )
   ];
   const reasons = sessions.map(
-    ({ attempt }) =>
-      attempt.implementation?.reason ??
-      attempt.role_evidence?.implementation?.reason
+    ({ attempt }) => implementationOf(attempt)?.reason
   );
   const incomplete =
     sessions.some(({ executed }) => executed.incomplete_units) ||
@@ -2762,18 +2779,39 @@ function attributionOf(sessions, linked = false, broken = false) {
         executed.orchestrator.versions?.some(Boolean)
     ) &&
     (!direct || families[0] === parents[0]);
-  const efforts = new Set();
+  /** @type {Array<{direct:boolean,parent:string|null,actor:string|null}>} */
+  const pairs = [];
   for (const { attempt, executed } of sessions) {
-    const parent_effort = observedEffort(attempt) ?? UNRECORDED;
+    const parent = observedEffort(attempt);
     for (const part of executed.leaves) {
-      efforts.add(parent_effort + ' → ' + (part.effort ?? UNRECORDED));
+      pairs.push({ direct: false, parent, actor: str(part.effort) });
     }
     for (const part of executed.direct ?? []) {
-      efforts.add(
-        '직접 구현 · ' +
-          (part.proof ? (part.effort ?? UNRECORDED) : parent_effort)
-      );
+      pairs.push({
+        direct: true,
+        parent: null,
+        actor: part.proof ? str(part.effort) : parent
+      });
     }
+  }
+  // A partial observation cannot create a second pair or complete an unrelated run.
+  const efforts = new Set();
+  for (const pair of pairs) {
+    if (
+      pairs.some(
+        (other) =>
+          other.direct === pair.direct &&
+          (!pair.parent || pair.parent === other.parent) &&
+          (!pair.actor || pair.actor === other.actor) &&
+          (pair.parent !== other.parent || pair.actor !== other.actor)
+      )
+    ) {
+      continue;
+    }
+    const prefix = pair.direct
+      ? '직접 구현 · '
+      : (pair.parent ?? UNRECORDED) + ' → ';
+    efforts.add(prefix + (pair.actor ?? UNRECORDED));
   }
   return {
     status,
@@ -3958,7 +3996,11 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
                   attempt,
                   workspace,
                   sources
-                )) ?? { executors: [], reason: 'link_missing' };
+                )) ??
+                  attempt.role_evidence?.implementation ?? {
+                    executors: [],
+                    reason: 'link_missing'
+                  };
               if (
                 !seams.workspaces &&
                 attempt.role_evidence?.version === 1 &&
@@ -3984,6 +4026,7 @@ export async function prepareCompareSnapshot(filters, seams = {}) {
                 reason: 'read_failure'
               };
             }
+            candidate.implementation = implementationOf(candidate);
           }
           const models =
             (await observations.prepareModels?.(

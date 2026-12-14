@@ -39,6 +39,217 @@ import { createWorkerSessionObservationStore } from './session-observation.js';
 
 const SHA = 'a'.repeat(40);
 
+test.each([true, false])(
+  'retained role facts ignore an unrecorded strength beside an observed actor (direct=%s)',
+  (direct) => {
+    const model = 'claude-opus-5';
+    const actors = [null, 'high', 'high', ' '].map((effort) => ({
+      model,
+      effort,
+      proof: 'edit',
+      delegated: !direct
+    }));
+    const attempt = makeAttempt({
+      receipt_check: null,
+      model_observations: [
+        { provider: 'claude', turn_id: 'one', model, source: 'response' }
+      ],
+      implementation: { executors: actors, efforts: ['high'] }
+    });
+
+    const result = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts: [attempt] })]
+    });
+
+    expect(result.tasks[0].attribution.effort_pair).toBe(
+      direct ? '직접 구현 · high' : 'high → high'
+    );
+  }
+);
+describe('retained role facts', () => {
+  const response = {
+    provider: 'claude',
+    turn_id: 'one',
+    model: 'claude-opus-5',
+    source: 'response'
+  };
+  test.each([
+    ['source_missing', 'insufficient_change', true],
+    ['read_failure', 'conflict', false],
+    ['source_missing', 'link_missing', false],
+    ['read_failure', 'insufficient_change', false]
+  ])(
+    'keeps the settled classification after %s for %s',
+    async (failure, reason, verified) => {
+      const attempt = makeAttempt({
+        session_id: 'missing-source',
+        receipt_check: null,
+        observation_checked: true,
+        model_observations: [response],
+        role_evidence: {
+          version: 1,
+          implementation: {
+            executors: [],
+            reason,
+            non_implementation: verified
+          }
+        }
+      });
+      const workspaces = [makeWorkspace({ attempts: [attempt] })];
+
+      const snapshot = await prepareCompareSnapshot(
+        {},
+        {
+          workspaces,
+          observations: createWorkerSessionObservationStore(),
+          direct: {
+            locate: async () => {
+              if (failure === 'read_failure') {
+                throw new Error('read failure');
+              }
+              return null;
+            }
+          },
+          presets: [],
+          catalog: null
+        }
+      );
+
+      const attribution = {
+        status: verified ? 'verification_only' : 'unconfirmed',
+        reason: verified ? null : reason
+      };
+      expect(snapshot.tasks[0]).toMatchObject({
+        attribution,
+        sessions: [{ attribution }]
+      });
+    }
+  );
+
+  test('keeps verification across an empty reread while accepting a later edit', () => {
+    const attempt = makeAttempt({
+      receipt_check: null,
+      model_observations: [response],
+      role_evidence: {
+        version: 1,
+        implementation: { executors: [], non_implementation: true }
+      }
+    });
+    const attempts = [
+      { ...attempt, implementation: { executors: [] } },
+      {
+        ...attempt,
+        bead_id: 'UI-2',
+        attempt_id: 'other',
+        implementation: {
+          executors: [
+            { model: response.model, proof: 'edit', delegated: false }
+          ]
+        }
+      }
+    ];
+
+    const tasks = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts })]
+    }).tasks;
+
+    expect(tasks.map((task) => task.attribution.status)).toEqual([
+      'verification_only',
+      'confirmed'
+    ]);
+  });
+
+  test('counts only unique known strengths in live and retained evidence', () => {
+    const attempts = [
+      [null, 'high', 'high', ' '],
+      [null, '', null],
+      ['high', 'medium']
+    ].map((efforts, index) =>
+      makeAttempt({
+        bead_id: 'UI-' + index,
+        attempt_id: 'attempt-' + index,
+        model_observations: [response],
+        role_evidence: { implementation: { efforts } },
+        implementation: { efforts: index === 1 ? ['medium'] : [] },
+        usage_legs: [
+          {
+            role: 'implementation',
+            model: 'claude-sonnet-5',
+            provider: 'claude',
+            effort: 'low'
+          }
+        ]
+      })
+    );
+
+    const snapshot = buildCompareModel({
+      workspaces: [makeWorkspace({ attempts })]
+    });
+
+    expect(snapshot.tasks.map((task) => task.attribution.effort_pair)).toEqual([
+      'high → low',
+      'medium → low',
+      '여러 강도 → low'
+    ]);
+  });
+
+  test('stores one recorded strength after a previously unrecorded interval is supplemented', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-strength-'));
+    try {
+      const { directEvidenceStore } =
+        await import('./compare-evidence-store.js');
+      const store = directEvidenceStore(dir);
+      await store.activate(1000);
+      const attempt = makeAttempt({
+        session_id: 'same',
+        direct_sha: SHA,
+        attempt_id: 'direct-test'
+      });
+      await store.save({ ...attempt, implementation: { efforts: [null, ''] } });
+
+      await store.save({
+        ...attempt,
+        implementation: { efforts: [null, 'high', 'high', ' '] }
+      });
+      const records = await store.read(attempt.bead_id);
+
+      expect(records[0].implementation.efforts).toEqual(['high']);
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test('extracts one known effort from turns with blank or missing strength', async () => {
+    const root_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-turns-'));
+    try {
+      const file = path.join(root_dir, 'turns.jsonl');
+      const attempt = makeAttempt({ session_id: 'local', receipt_check: null });
+      const rows = [undefined, 'high', 'high', ' '].map((effort, i) =>
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'local',
+          cwd: root_dir,
+          timestamp: new Date(2000 + i).toISOString(),
+          effort,
+          message: {
+            id: 'turn-' + i,
+            model: response.model,
+            content: [{ type: 'tool_use', name: 'Read', id: 'call-' + i }]
+          }
+        })
+      );
+      fs.writeFileSync(file, rows.join('\n'));
+
+      const result = await createCompareSources({
+        locate: async () => file
+      }).implementation(attempt, { root_dir, attempts: [attempt] }, root_dir);
+
+      expect(result).toMatchObject({ efforts: ['high'] });
+    } finally {
+      removeTempDir(root_dir);
+    }
+  });
+});
 describe('role evidence repair sources', () => {
   test.each(['verified', 'shared', 'failed', 'quoted', 'different'])(
     'binds a structured Bash change only to the successful writing call (%s)',

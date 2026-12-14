@@ -129,12 +129,12 @@ async function persistInterval(file, record) {
         implementation: {
           ...prior.implementation,
           executors,
-          efforts: [
-            ...new Set([
-              ...prior.implementation.efforts,
-              ...record.implementation.efforts
-            ])
-          ],
+          efforts: knownEfforts([
+            ...(prior.implementation.efforts ?? []),
+            ...record.implementation.efforts
+          ])
+            .map(strength)
+            .filter(Boolean),
           reason: executors.length ? null : prior.implementation.reason,
           non_implementation:
             !executors.length &&
@@ -161,6 +161,17 @@ function strength(value) {
   return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,24}$/u.test(value)
     ? value
     : null;
+}
+
+/** @param {unknown[]} values */
+export function knownEfforts(values) {
+  return [
+    ...new Set(
+      values
+        .map((value) => (typeof value === 'string' ? value.trim() : ''))
+        .filter(Boolean)
+    )
+  ];
 }
 
 /** @param {Row} attempt */
@@ -226,7 +237,9 @@ export function roleEvidence(attempt) {
       changes: implementation?.commands?.length ? implementation.changes : [],
       commits: implementation?.commits ?? [],
       reason: implementation?.reason ?? null,
-      efforts: implementation?.efforts?.map(strength) ?? []
+      efforts: knownEfforts(implementation?.efforts ?? [])
+        .map(strength)
+        .filter(Boolean)
     },
     responses: [
       ...(implementation?.responses ?? []),

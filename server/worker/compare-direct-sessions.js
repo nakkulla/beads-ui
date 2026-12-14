@@ -25,7 +25,7 @@ import {
   rolloutThreadIdentity
 } from './codex-children/rollout.js';
 import { codexRolloutDateDirs } from './codex-effort-observer.js';
-import { evidenceKey } from './compare-evidence-store.js';
+import { evidenceKey, knownEfforts } from './compare-evidence-store.js';
 import {
   createEditFacts,
   createImplementationFacts,
@@ -1835,13 +1835,11 @@ async function attributeImplementation(
       root.implementation?.changes.filter(
         (item) => item.at >= start && item.at < end
       ) ?? [],
-    efforts: [
-      ...new Set(
-        root.implementation?.turns
-          .filter((item) => item.at >= start && item.at < end)
-          .map((item) => item.effort) ?? []
-      )
-    ],
+    efforts: knownEfforts(
+      root.implementation?.turns
+        .filter((item) => item.at >= start && item.at < end)
+        .map((item) => item.effort) ?? []
+    ),
     responses:
       root.implementation?.turns
         .filter(
@@ -2259,7 +2257,7 @@ async function observeInterval(
   for (const [id, response] of responses) {
     const context = contexts.get(response.turn_id);
     const model = response.model ?? observedModelId(context?.model);
-    const effort = response.effort ?? string(context?.effort);
+    const effort = knownEfforts([response.effort, context?.effort])[0];
     if (effort) {
       efforts.add(effort);
     }
@@ -2299,8 +2297,9 @@ async function observeInterval(
           turn_id: turn,
           model: observedModelId(context.model)
         });
-        if (context.effort) {
-          efforts.add(context.effort);
+        const effort = knownEfforts([context.effort])[0];
+        if (effort) {
+          efforts.add(effort);
         }
       }
     }
@@ -2329,7 +2328,8 @@ async function observeInterval(
     const context = contexts.get(response.turn_id);
     const model = observedModelId(context?.model) ?? response.model;
     if (model) {
-      const effort = response.effort ?? string(context?.effort);
+      const effort =
+        knownEfforts([response.effort, context?.effort])[0] ?? null;
       direct_models.set(JSON.stringify([model, effort]), { model, effort });
     }
   }
