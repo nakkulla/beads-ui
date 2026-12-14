@@ -13,7 +13,8 @@ import {
   planBinding,
   reference,
   requireShared,
-  sha256
+  sha256,
+  validReservation
 } from './shared-design.js';
 import { blob, contained, repositories } from './shared-repository.js';
 
@@ -247,7 +248,7 @@ export async function readSharedGroup(issue, options = {}) {
       'shared_spec_unregistered'
     );
     requireShared(
-      member.id.startsWith(task.prefix + '-') &&
+      ISSUE_ID.exec(member.id)?.[1] === task.prefix &&
         (member.id === ref.origin) === (name === design.original) &&
         member.repo === task.repo &&
         typeof member.renew === 'boolean' &&
@@ -260,22 +261,66 @@ export async function readSharedGroup(issue, options = {}) {
         )
     );
     if (name !== design.original) {
-      const reservation = ledger.reservations?.[name];
       const stable =
         task.prefix +
         '-' +
         digest([ref.owner, ref.origin, task.repo, name]).slice(0, 12);
       requireShared(
-        reservation?.bound === true &&
-          reservation.id === member.id &&
-          reservation.stable === stable &&
-          (reservation.mode === 'adopt' ||
-            (reservation.mode === 'create' && stable === member.id)),
+        validReservation(ledger, name, member.id, stable),
         'shared_spec_unregistered'
       );
     }
     return member;
   }
+
+  /** @param {string} name
+   * @param {string} root
+   * @param {any} row */
+  function validateRow(name, root, row) {
+    const meta = row.metadata;
+    const reservation = ledger.reservations?.[name];
+    requireShared(
+      row.id === ledger.members[name].id &&
+        isDeepStrictEqual(reference(row), { ...ref, task: name }) &&
+        row.spec_id === spec_id &&
+        (!meta.spec_id || meta.spec_id === spec_id)
+    );
+    if (reservation?.mode === 'native') {
+      requireShared(
+        name !== design.original &&
+          isDeepStrictEqual(reservation.identity, {
+            owner: ref.owner,
+            origin: ref.origin,
+            repo: design.tasks.get(name).repo,
+            name,
+            owner_root: owner,
+            target_root: root,
+            source_root: source.root,
+            source_repo: pin.repo,
+            source_base: pin.base,
+            spec_id
+          }),
+        'shared_spec_unregistered'
+      );
+    }
+    requireShared(meta.shared_spec.marker === reservation?.marker);
+    const authority = [
+      'shared_source',
+      'shared_registration',
+      'spec_review',
+      'plan_review',
+      'plan_approval'
+    ];
+    if (name === design.original) {
+      requireShared(
+        authority.every((key) => isDeepStrictEqual(meta[key], md[key])),
+        'shared_spec_changed'
+      );
+    } else {
+      requireShared(!authority.some((key) => Object.hasOwn(meta, key)));
+    }
+  }
+
   /** @param {string} root
    * @param {any} subject
    * @param {boolean} [implementation] */
@@ -312,12 +357,7 @@ export async function readSharedGroup(issue, options = {}) {
       /** @param {any} issue_row */
       function validate(issue_row) {
         const meta = issue_row.metadata;
-        requireShared(
-          issue_row.id === member.id &&
-            isDeepStrictEqual(reference(issue_row), { ...ref, task: name }) &&
-            issue_row.spec_id === spec_id &&
-            (!meta.spec_id || meta.spec_id === spec_id)
-        );
+        validateRow(name, target.root, issue_row);
         requireShared(
           (meta.plan_path ?? null) ===
             (closed && name !== design.original
@@ -327,28 +367,6 @@ export async function readSharedGroup(issue, options = {}) {
               ((closed ? reviewed : task).planned_execution ?? null),
           'shared_spec_plan'
         );
-        if (name !== design.original) {
-          requireShared(
-            ![
-              'shared_source',
-              'shared_registration',
-              'plan_approval',
-              'spec_review',
-              'plan_review'
-            ].some((key) => Object.hasOwn(meta, key))
-          );
-        } else {
-          requireShared(
-            [
-              'shared_source',
-              'shared_registration',
-              'spec_review',
-              'plan_review',
-              'plan_approval'
-            ].every((key) => isDeepStrictEqual(meta[key], md[key])),
-            'shared_spec_changed'
-          );
-        }
         requireShared(
           (meta.foreign_base ?? null) === (task.foreign?.base ?? null) &&
             (meta.foreign_repo ?? null) === (task.foreign?.repo ?? null) &&
@@ -357,6 +375,9 @@ export async function readSharedGroup(issue, options = {}) {
         );
       }
       validate(row);
+      if (name === ref.task && issue !== subject) {
+        validateRow(name, target.root, issue);
+      }
       if (chosen.task === name) {
         requireShared((await locations.canonical(root)) === target.root);
         validate(subject);
@@ -429,6 +450,7 @@ export async function readSharedGroup(issue, options = {}) {
     published,
     pending,
     registration,
+    validateRow,
     check,
     locations,
     read,

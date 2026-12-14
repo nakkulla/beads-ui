@@ -1,11 +1,339 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { publish, sharedFixture } from '../../test/shared-group.js';
+import * as snapshots from '../workspace-snapshot-runtime.js';
 import { validateAdmission } from './admission.js';
-import { refreshColdPeers } from './shared-snapshot.js';
-import { resolveSharedSpec } from './shared-spec.js';
+import * as visibility from './foreign-blocker-status.js';
+import { reviewReceiptState } from './merge-gate.js';
+import { createQueueStore } from './queue-store.js';
+import { sharedPlacement } from './shared-placement.js';
+import { refreshColdPeers, sharedSnapshot } from './shared-snapshot.js';
+import { readSharedGroup, resolveSharedSpec } from './shared-spec.js';
 import { specAuthoringState } from './spec-authoring.js';
+
+function nativeFixture() {
+  const f = sharedFixture(true);
+  const owner = f.rows[f.ids[0]];
+  const client = f.rows[f.ids[1]];
+  const ledger = owner.metadata.shared_registration;
+  const item = ledger.reservations.client;
+  const member = f.members.client;
+  const marker = 'a'.repeat(32);
+  delete f.rows[client.id];
+  client.id = 'B-82t';
+  f.rows[client.id] = client;
+  f.ids[1] = client.id;
+  member.id = client.id;
+  client.metadata.shared_spec.marker = marker;
+  Object.assign(item, {
+    mode: 'native',
+    id: client.id,
+    marker,
+    prepared: null,
+    identity: {
+      owner: 'owner',
+      origin: owner.id,
+      name: 'client',
+      repo: member.repo,
+      owner_root: f.owner,
+      target_root: f.client,
+      source_root: f.source,
+      source_repo: member.source_repo,
+      source_base: 'main',
+      spec_id: client.spec_id
+    },
+    sent: [
+      { token: 'b'.repeat(32), pid: 12, host: 'test', started: 'Mon Dec 14' }
+    ]
+  });
+  ledger.attempts['issue:' + item.stable] = 1;
+  return { f, owner, client, item, ledger };
+}
+
+test.each([true, false])(
+  'shares registration in both entry orders (native first %s)',
+  async (native_first) => {
+    const { f, owner, client } = nativeFixture();
+    const first = native_first ? client : owner;
+    const group = await readSharedGroup(first, f.options);
+
+    const provider = await group.check(f.owner, owner, true);
+    const consumer = await group.check(f.client, client, true);
+
+    expect(provider.ready).toBe(true);
+    expect(consumer).toMatchObject({
+      id: client.id,
+      ready: false,
+      group: provider.group
+    });
+  }
+);
+
+test('previews both targets from a native member without placing them', async () => {
+  const { f, client } = nativeFixture();
+
+  const preview = await sharedPlacement(
+    f.client,
+    {
+      bead_id: client.id,
+      shared_action: 'preview',
+      shared_spec_version: 1,
+      shared_spec_revision: f.revision
+    },
+    {
+      ...f.options,
+      store: createQueueStore(),
+      allowed: async () => true,
+      latest: async () =>
+        /** @type {any} */ ({ id_index: new Map(Object.entries(f.rows)) }),
+      admit: async (root, id) => ({
+        ok: true,
+        issue: f.rows[id],
+        shared: await resolveSharedSpec(root, f.rows[id], true, f.options)
+      })
+    }
+  );
+
+  expect(preview.excluded).toEqual([]);
+  expect(preview.workspaces).toMatchObject([
+    { targets: [{ id: f.ids[0] }] },
+    { targets: [{ id: client.id, needs: [f.ids[0]] }] }
+  ]);
+});
+
+/** @param {ReturnType<typeof nativeFixture>} fixture */
+async function projectCards({ f, owner }) {
+  const peers = new Map(
+    [f.owner, f.client].map((root, i) => {
+      const row = f.rows[f.ids[i]];
+      return [
+        root,
+        /** @type {any} */ ({
+          all: [row],
+          id_index: new Map([[row.id, row]]),
+          blocks_out: new Map([[row.id, i ? [owner.id] : []]])
+        })
+      ];
+    })
+  );
+  vi.spyOn(visibility, 'visibleWorkspaceRoots').mockReturnValue([
+    f.owner,
+    f.client,
+    f.source
+  ]);
+  vi.spyOn(snapshots, 'peekWorkspaceSnapshot').mockImplementation((root) =>
+    peers.get(root || '')
+  );
+  try {
+    for (const [root, snapshot] of peers) {
+      await sharedSnapshot(root, snapshot);
+    }
+  } finally {
+    vi.restoreAllMocks();
+  }
+}
+
+test('projects the native member and its dependency on both workspace cards', async () => {
+  const fixture = nativeFixture();
+  const { owner, client } = fixture;
+
+  await projectCards(fixture);
+
+  for (const row of [owner, client]) {
+    expect(row.shared_error).toBeUndefined();
+    expect(row.shared_group.members).toMatchObject([
+      { id: owner.id, reason: '' },
+      { id: client.id, reason: '', blocked_by: [owner.id] }
+    ]);
+  }
+});
+
+test('keeps a mismatched native marker off both cards', async () => {
+  const fixture = nativeFixture();
+  fixture.client.metadata.shared_spec.marker = 'c'.repeat(32);
+
+  await projectCards(fixture);
+
+  expect(fixture.owner.shared_group.members[1].reason).toBe(
+    'shared_spec_invalid'
+  );
+  expect(
+    fixture.client.shared_error || fixture.client.shared_group.reason
+  ).toBe('shared_spec_invalid');
+});
+
+test.each(['readback', 'input', 'entry'])(
+  'rechecks the native marker on the %s',
+  async (side) => {
+    const { f, client } = nativeFixture();
+    const subject = globalThis.structuredClone(client);
+    const entry = globalThis.structuredClone(client);
+    if (side === 'readback') {
+      delete client.metadata.shared_spec.marker;
+    } else if (side === 'entry') {
+      entry.metadata.shared_spec.marker = 'e'.repeat(32);
+    } else {
+      subject.metadata.shared_spec.marker = 'd'.repeat(32);
+    }
+    const group = await readSharedGroup(entry, f.options);
+
+    const result = group.check(f.client, subject, true);
+
+    await expect(result).rejects.toThrow('shared_spec_invalid');
+  }
+);
+
+test('rechecks native dispatch evidence before merging an unchanged head', async () => {
+  const { f, client, owner, item } = nativeFixture();
+  owner.status = 'closed';
+  const head = 'd'.repeat(40);
+  client.metadata.impl_review = 'codex@' + head;
+  const review = () =>
+    reviewReceiptState(client, head, undefined, f.client, (root, row) =>
+      resolveSharedSpec(root, row, false, f.options)
+    );
+
+  const before = await review();
+  item.sent[0].token = 'invalid';
+  const after = await review();
+
+  expect([before, after]).toEqual(['current', 'shared_spec_unavailable']);
+});
+
+test('rejects a native marker copied onto the original', async () => {
+  const { f, owner, item } = nativeFixture();
+  owner.metadata.shared_spec.marker = item.marker;
+
+  const result = resolveSharedSpec(f.owner, owner, true, f.options);
+
+  await expect(result).rejects.toThrow('shared_spec_invalid');
+});
+
+test.each(['adopt', 'create'])(
+  'rejects a native marker on a %s reservation',
+  async (mode) => {
+    const f = sharedFixture();
+    const client = f.rows[f.ids[1]];
+    f.rows[f.ids[0]].metadata.shared_registration.reservations.client.mode =
+      mode;
+    client.metadata.shared_spec.marker = 'a'.repeat(32);
+
+    const result = resolveSharedSpec(f.client, client, true, f.options);
+
+    await expect(result).rejects.toThrow('shared_spec_invalid');
+  }
+);
+
+/** @type {Array<[string, (fixture: ReturnType<typeof nativeFixture>) => void]>} */
+const broken_reservations = [
+  [
+    'unconfirmed binding',
+    ({ item }) => {
+      item.bound = false;
+    }
+  ],
+  [
+    'wrong issue',
+    ({ item }) => {
+      item.id = 'B-other';
+    }
+  ],
+  [
+    'wrong stable key',
+    ({ item }) => {
+      item.stable = item.id;
+    }
+  ],
+  [
+    'unexpected field',
+    ({ item }) => {
+      item.extra = true;
+    }
+  ],
+  [
+    'wrong owner',
+    ({ item }) => {
+      item.identity.owner_root = item.identity.target_root;
+    }
+  ],
+  [
+    'wrong target',
+    ({ item }) => {
+      item.identity.target_root = item.identity.owner_root;
+    }
+  ],
+  [
+    'wrong source',
+    ({ item }) => {
+      item.identity.source_base = 'next';
+    }
+  ],
+  [
+    'pending dispatch',
+    ({ item }) => {
+      item.prepared = item.sent[0];
+    }
+  ],
+  [
+    'no dispatch',
+    ({ item, ledger }) => {
+      item.sent = [];
+      ledger.attempts = {};
+    }
+  ],
+  [
+    'missing attempt count',
+    ({ ledger }) => {
+      ledger.attempts = {};
+    }
+  ],
+  [
+    'invalid process',
+    ({ item }) => {
+      item.sent[0].pid = 2 ** 31;
+    }
+  ],
+  [
+    'duplicate token',
+    ({ item, ledger }) => {
+      item.sent.push(item.sent[0]);
+      ledger.attempts['issue:' + item.stable] = 2;
+    }
+  ],
+  [
+    'exhausted budget',
+    ({ item, ledger }) => {
+      item.sent = ['b', 'c', 'd'].map((token) => ({
+        ...item.sent[0],
+        token: token.repeat(32)
+      }));
+      ledger.attempts['issue:' + item.stable] = 3;
+    }
+  ],
+  ...['id', 'marker', 'stable'].map(
+    (key) =>
+      /** @type {[string, (fixture: ReturnType<typeof nativeFixture>) => void]} */ ([
+        'duplicate ' + key,
+        ({ ledger, item }) => {
+          ledger.reservations.old = { [key]: item[key] };
+        }
+      ])
+  )
+];
+
+test.each(broken_reservations)(
+  'refuses native evidence with %s',
+  async (_label, breakEvidence) => {
+    const fixture = nativeFixture();
+    const { f, client } = fixture;
+    breakEvidence(fixture);
+
+    const result = resolveSharedSpec(f.client, client, true, f.options);
+
+    await expect(result).rejects.toThrow('shared_spec_unregistered');
+  }
+);
 
 test('reprojects a cold owner once when the requesting snapshot is still current', async () => {
   const snapshot = /** @type {any} */ ({ generation: 1 });

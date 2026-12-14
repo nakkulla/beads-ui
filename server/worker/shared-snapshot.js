@@ -122,17 +122,13 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
       const group = await pending;
       const { design, ledger, source, pin, revision, spec_id, plan_path } =
         group;
-      const member = group.registration(ref.task);
+      group.registration(ref.task);
       const task = design.tasks.get(ref.task);
-      if (
-        !task ||
-        member.id !== row.id ||
-        row.spec_id !== spec_id ||
-        (await locations.local(task.workspace)) !==
-          (await locations.canonical(workspace))
-      ) {
+      const workspace_root = await locations.local(task.workspace);
+      if (workspace_root !== (await locations.canonical(workspace))) {
         throw new Error('shared_spec_invalid');
       }
+      group.validateRow(ref.task, workspace_root, row);
       const source_workspace = await locations.registeredPath(source.root);
       const allowed =
         source_workspace &&
@@ -164,14 +160,10 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
             const registered_root = await locations.registeredPath(root);
             const view = await peer(root);
             const issue = /** @type {any} */ (view?.id_index.get(record.id));
-            if (
-              !issue ||
-              !registered_root ||
-              !isDeepStrictEqual(reference(issue), { ...ref, task: name }) ||
-              issue.spec_id !== spec_id
-            ) {
+            if (!issue || !registered_root) {
               throw new Error('shared_spec_unavailable');
             }
+            group.validateRow(name, root, issue);
             const meta = issue.metadata;
             const blockers = view?.blocks_out.get(issue.id) || [];
             const reason =

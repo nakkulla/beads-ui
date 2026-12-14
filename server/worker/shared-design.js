@@ -40,6 +40,7 @@ export function matchesSharedRequest(request, results) {
 export const SHA = /^[a-f0-9]{40}$/;
 export const ISSUE_ID = /^([A-Za-z][A-Za-z0-9_-]*)-[a-z0-9]+$/;
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const TOKEN = /^[0-9a-f]{32}$/u;
 const TASK_FIELDS = new Set([
   'name',
   'workspace',
@@ -117,7 +118,14 @@ export function documentPath(filename) {
 
 /** @param {any} issue */
 export function reference(issue) {
-  const ref = issue.metadata?.shared_spec;
+  const raw = issue.metadata?.shared_spec;
+  requireShared(raw && typeof raw === 'object' && !Array.isArray(raw));
+  const { marker, ...ref } = raw;
+  if (Object.hasOwn(raw, 'marker')) {
+    requireShared(
+      issue.id !== ref.origin && nonempty(marker) && TOKEN.test(marker)
+    );
+  }
   requireShared(
     issue.metadata?.route === 'spec_backed' &&
       !issue.parent &&
@@ -131,6 +139,67 @@ export function reference(issue) {
       NAME.test(ref.task)
   );
   return ref;
+}
+
+/** @param {any} ledger
+ * @param {string} name
+ * @param {string} id
+ * @param {string} stable */
+export function validReservation(ledger, name, id, stable) {
+  const item = ledger.reservations?.[name];
+  if (item?.bound !== true || item.id !== id || item.stable !== stable) {
+    return false;
+  }
+  const fields = ['id', 'stable', 'mode', 'bound'];
+  if (item.mode !== 'native') {
+    return (
+      exact(item, fields) &&
+      (item.mode === 'adopt' || (item.mode === 'create' && id === stable))
+    );
+  }
+  const { marker, sent } = item;
+  if (
+    !exact(item, [...fields, 'marker', 'identity', 'prepared', 'sent']) ||
+    !nonempty(marker) ||
+    !TOKEN.test(marker) ||
+    item.prepared !== null ||
+    !Array.isArray(sent) ||
+    sent.length < 1 ||
+    sent.length > 2 ||
+    ledger.attempts?.['issue:' + stable] !== sent.length
+  ) {
+    return false;
+  }
+  for (const [key, other] of Object.entries(ledger.reservations)) {
+    if (
+      key !== name &&
+      (!other ||
+        other.stable === stable ||
+        other.id === id ||
+        other.marker === marker)
+    ) {
+      return false;
+    }
+  }
+  /** @type {Set<string>} */
+  const tokens = new Set();
+  for (const entry of sent) {
+    if (
+      !exact(entry, ['token', 'host', 'pid', 'started']) ||
+      !Number.isInteger(entry.pid) ||
+      entry.pid <= 0 ||
+      entry.pid >= 2 ** 31 ||
+      !nonempty(entry.host) ||
+      !nonempty(entry.started) ||
+      !nonempty(entry.token) ||
+      !TOKEN.test(entry.token) ||
+      tokens.has(entry.token)
+    ) {
+      return false;
+    }
+    tokens.add(entry.token);
+  }
+  return true;
 }
 
 /** @param {string} content */
