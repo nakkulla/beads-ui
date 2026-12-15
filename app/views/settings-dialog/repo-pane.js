@@ -26,6 +26,7 @@ import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import { errorText } from '../../utils/error-text.js';
 import { showToast } from '../../utils/toast.js';
+import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
 import {
   confirmedRevision,
@@ -318,7 +319,21 @@ export function createRepoPane(host, options) {
     doRender();
   }
 
+  const log_viewer = createRepoOpsLogViewer({ parent: host });
+
+  /** @param {MouseEvent} event */
+  function openLog(event) {
+    const control =
+      event.target instanceof Element
+        ? event.target.closest('[data-seam="log-view-open"]')
+        : null;
+    if (control instanceof HTMLElement) {
+      log_viewer.openFrom(control);
+    }
+  }
+
   const repo_ops_settings = createRepoOpsSettings({
+    getWorkspacePath: () => root_dir,
     queueStore: {
       get: () => entryQueue() || {},
       set: (queue) => {
@@ -598,6 +613,7 @@ export function createRepoPane(host, options) {
         ? html`<section
             class="settings-dialog__group"
             data-seam="repo-ops-group"
+            @click=${openLog}
           >
             <div class="settings-dialog__group-title">저장소 작업</div>
             ${repo_ops_settings.template()}
@@ -637,6 +653,7 @@ export function createRepoPane(host, options) {
     render: doRender,
     destroy() {
       destroyed = true;
+      log_viewer.destroy();
       render(html``, host);
     }
   };

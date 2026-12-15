@@ -60,6 +60,7 @@ const BOTTOM_SLACK_PX = 4;
 
 /**
  * @typedef {Object} RepoOpsLogViewerOptions
+ * @property {HTMLElement} [parent] - Keep the viewer inside a native modal when present.
  * @property {typeof fetch} [fetchImpl]
  * @property {() => number} [now]
  * @property {(fn: () => void, ms: number) => unknown} [setTimer]
@@ -226,7 +227,12 @@ export function createRepoOpsLogViewer(options = {}) {
       clearTimeout(/** @type {any} */ (handle)));
   const mount_element = document.createElement('div');
   mount_element.className = 'repo-ops-log-viewer-root';
-  document.body.appendChild(mount_element);
+  if (options.parent) {
+    // A reused pane clears everything after its existing Lit render marker.
+    options.parent.prepend(mount_element);
+  } else {
+    document.body.appendChild(mount_element);
+  }
 
   /** @type {RepoOpsLogOpenInput|null} */
   let current_input = null;

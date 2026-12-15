@@ -11,6 +11,7 @@
  */
 import { html } from 'lit-html';
 import { showToast } from '../../utils/toast.js';
+import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import {
   conversationPayload,
   repoOperationResolveFields,
@@ -54,7 +55,7 @@ const RUN_STATES = {
 /**
  * Build the Worker screen's repo-operation settings section.
  *
- * @param {{ queueStore: QueueStore, transport?: (type: any, payload?: unknown) => Promise<any>, onChanged?: () => void, onOpenScript?: (input: { lane: 'verify'|'deploy', base_sha: string, path: string, base_ref: string }, trigger_element: HTMLElement) => void }} options
+ * @param {{ queueStore: QueueStore, getWorkspacePath?: () => string, transport?: (type: any, payload?: unknown) => Promise<any>, onChanged?: () => void, onOpenScript?: (input: { lane: 'verify'|'deploy', base_sha: string, path: string, base_ref: string }, trigger_element: HTMLElement) => void }} options
  */
 export function createRepoOpsSettings(options) {
   const queueStore = options.queueStore;
@@ -440,6 +441,40 @@ export function createRepoOpsSettings(options) {
       : '';
   }
 
+  /**
+   * A deployment receipt may still be waiting for its execution ID.
+   *
+   * @param {any} row
+   * @param {any} op
+   */
+  function manualProgress(row, op) {
+    const state = op?.execution_hold ? 'unknown' : row.state;
+    if (!op && state !== 'queued') {
+      return '';
+    }
+    return mergeLiveProgressTemplate(
+      {
+        manual_repo: row.repo_id,
+        last_line:
+          state === 'failed'
+            ? op?.output_tail?.trim().split('\n').at(-1)
+            : null,
+        elapsed_ms: ['failed', 'succeeded'].includes(state)
+          ? op?.elapsed_ms
+          : null,
+        operation: {
+          id: op?.operation_id ?? null,
+          state,
+          requested_at: row.requested_at ?? null,
+          started_at: op?.started_at ?? null,
+          path: op?.log_path ?? null,
+          retried: op?.retry?.status === 'consumed'
+        }
+      },
+      options.getWorkspacePath?.()
+    );
+  }
+
   function verifyStatus() {
     const repo_id = currentRepoId();
     const rows = repo_id
@@ -459,7 +494,7 @@ export function createRepoOpsSettings(options) {
         ${op.execution_hold
           ? '결과 미확인'
           : RUN_STATES[op.state] || '결과 미확인'}
-        ${resolveButton(op)}
+        ${resolveButton(op)} ${manualProgress(op, op)}
       </div>`;
     }
     return rows.length
@@ -483,7 +518,9 @@ export function createRepoOpsSettings(options) {
     const pending = unconfirmed(repo_id, 'deploy');
     const rows = receipts(repo_id).sort((a, b) => b.order - a.order);
     const executions = new Map(
-      manualOperations(repo_id).map((op) => [op.operation_id, op])
+      manualOperations(repo_id)
+        .filter((op) => op.kind === 'deploy')
+        .map((op) => [op.operation_id, op])
     );
     const ack = accepted?.repo_id === repo_id ? accepted.operation_id : null;
     const busy = sending.deploy?.repo_id === repo_id;
@@ -492,6 +529,7 @@ export function createRepoOpsSettings(options) {
     }
     /** @param {any} row */
     function receipt(row) {
+      const execution = executions.get(row.execution_id);
       const reason = row.reason ? RUN_REFUSALS[row.reason] || row.reason : '';
       return html`<div
         class=${row.state === 'failed' || !RUN_STATES[row.state]
@@ -507,7 +545,7 @@ export function createRepoOpsSettings(options) {
             ? '대상 확정 전'
             : '대상 미확정'}
         · ${RUN_STATES[row.state] || '결과 미확인'} ${reason}
-        ${resolveButton(executions.get(row.execution_id))}
+        ${resolveButton(execution)} ${manualProgress(row, execution)}
       </div>`;
     }
     return html`<div class="ui-notice" role="status" data-deploy-status>

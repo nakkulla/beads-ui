@@ -16,7 +16,8 @@ const poller = createMergeLogPoller();
 const ESTIMATE_LABEL = '최근 성공 실행의 중앙값으로 어림한 진행';
 const EMPTY_STATE = { summary: null, delayed: false };
 /** @typedef {{ id: string, state: string, invocation: string, attempt_id: string, first_failed_at: number|null, started_at: number|null, retried: boolean, path: string|null, requested_at?: number|null }} DirectDeployment */
-/** @typedef {{ label: string, index: number, total: number, percent: number, failed?: boolean, detail?: string, operation?: MergeOperation } | { operation: DirectDeployment, detail?: never }} LiveProgress */
+/** @typedef {{ manual_repo: string, operation: MergeOperation, detail?: never, last_line?: string|null, elapsed_ms?: number|null }} ManualProgress */
+/** @typedef {{ label: string, index: number, total: number, percent: number, failed?: boolean, detail?: string, operation?: MergeOperation } | { operation: DirectDeployment, detail?: never } | ManualProgress} LiveProgress */
 // A tab can remount between a terminal summary and the next queue snapshot.
 /** @type {Set<string>} */
 const ended = new Set();
@@ -79,11 +80,11 @@ function shortElapsed(elapsed_ms) {
 }
 
 /** @param {number} elapsed_ms */
-function runningElapsed(elapsed_ms) {
+function elapsedTime(elapsed_ms) {
   const seconds = Math.floor(Math.max(0, elapsed_ms) / 1000);
   return seconds < 60
-    ? `${seconds}초째`
-    : `${Math.floor(seconds / 60)}분 ${seconds % 60}초째`;
+    ? `${seconds}초`
+    : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
 }
 
 /**
@@ -107,20 +108,29 @@ function estimate(elapsed, typical) {
   const reached = elapsed >= typical;
   const percent = reached ? 100 : Math.floor((elapsed / typical) * 100);
   const label = `평소 ${shortElapsed(typical)}${reached ? ' · 평소보다 오래 걸림' : ` 중 ${shortElapsed(elapsed)} · 약 ${percent}%`}`;
+  return progressBar(percent, ESTIMATE_LABEL, label);
+}
+
+/**
+ * @param {number} percent
+ * @param {string} description
+ * @param {string} [label]
+ */
+function progressBar(percent, description, label) {
   return html`<div class="merge-live__estimate">
     <span
       class="worker-plan__progress-track"
       role="progressbar"
       aria-valuenow=${percent}
-      title=${ESTIMATE_LABEL}
-      aria-label=${ESTIMATE_LABEL}
+      title=${description}
+      aria-label=${description}
     >
       <span
         class="worker-plan__progress-fill"
         style=${`--progress: ${percent}%`}
       ></span>
     </span>
-    <span>${label}</span>
+    ${label ? html`<span>${label}</span>` : nothing}
   </div>`;
 }
 
@@ -129,23 +139,37 @@ function estimate(elapsed, typical) {
  * @param {string} workspace
  * @param {MergeLogState} state
  * @param {number} now
+ * @param {boolean} [ended_early] - The summary ended before the queue updated.
  */
-export function mergeLiveProgressContent(progress, workspace, state, now) {
+export function mergeLiveProgressContent(
+  progress,
+  workspace,
+  state,
+  now,
+  ended_early = false
+) {
   const operation = progress.operation;
   if (!operation) {
     return 'label' in progress ? mergeCardStepTemplate(progress) : nothing;
   }
   const { summary, delayed } = state;
-  const running = operation.state === 'running' && summary?.status !== 'ended';
-  const direct = !('label' in progress);
+  const running =
+    operation.state === 'running' &&
+    !ended_early &&
+    summary?.status !== 'ended';
+  const manual = 'manual_repo' in progress;
+  const direct = !manual && !('label' in progress);
   if (direct && !running) {
     return html`<span>${deployResultLabel(operation.state)}</span>`;
   }
   const can_open = workspace && operation.id && operation.path;
   const step = running ? summary?.step : null;
   const name = cardText(step?.name);
-  const line = cardText(summary?.line);
-  const unavailable = direct && (delayed || !can_open);
+  const line = cardText(
+    running ? summary?.line : manual ? progress.last_line : null
+  );
+  const unavailable =
+    (direct && delayed) || ((manual || direct) && !can_open && !line);
   // Direct deployments already exclude stale starts in the server projection.
   // A merge operation can still carry the first launch time across a retry.
   const since = running
@@ -161,27 +185,43 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
       ? shortElapsed(now - output_at)
       : '';
   const typical = running ? summary?.typical_ms : null;
+  const separator = html`<span aria-hidden="true">·</span>`;
+  const show_log =
+    running ||
+    line ||
+    (can_open &&
+      (manual ? operation.state !== 'queued' : operation.state === 'failed'));
+  /** @type {typeof nothing | import('lit-html').TemplateResult} */
+  let stage = nothing;
+  if ('label' in progress) {
+    stage = mergeCardStepTemplate(progress);
+  } else if (direct) {
+    stage = html`<span>🚀 배포 중</span>`;
+  } else if (operation.state === 'running' && !running) {
+    stage = html`<span>결과 확인 중</span>`;
+  } else if (manual && typeof progress.elapsed_ms === 'number') {
+    stage = html`<span>소요 ${elapsedTime(progress.elapsed_ms)}</span>`;
+  }
 
   return html`<div class="merge-live__stage">
-      ${!direct
-        ? mergeCardStepTemplate(progress)
-        : html`<span>🚀 배포 중</span>`}${step && name
-        ? html` <span aria-hidden="true">·</span>
+      ${stage}${step && name
+        ? html` ${manual ? nothing : separator}
             <span class="merge-live__stage-name" title=${name}>${name}</span>
             <span class="merge-step__n">${step.index}/${step.total}</span>`
         : nothing}${elapsed !== null
-        ? html` <span aria-hidden="true">·</span
-            ><span>${runningElapsed(elapsed)}</span>`
+        ? html` ${manual && !name ? nothing : separator}<span
+              >${elapsedTime(elapsed)}째</span
+            >`
         : nothing}
     </div>
     ${progress.detail
       ? html`<span class="merge-live__detail">${progress.detail}</span>`
       : nothing}
-    ${running || (operation.state === 'failed' && can_open)
+    ${show_log
       ? html`<div class="merge-live__output">
           ${unavailable
             ? logBadge('로그 확인 불가', '로그 확인 불가')
-            : running && line
+            : line
               ? html`<span class="merge-live__line">${line}</span>`
               : delayed || !running
                 ? nothing
@@ -213,19 +253,24 @@ export function mergeLiveProgressContent(progress, workspace, state, now) {
             : nothing}
         </div>`
       : nothing}${running
-      ? elapsed !== null && typeof typical === 'number' && typical > 0
-        ? estimate(elapsed, typical)
-        : html`<div class="merge-live__estimate">
-            <span
-              class="worker-plan__progress-track"
-              role="progressbar"
-              aria-label="실행 중"
-            >
+      ? manual && step && step.index > 0 && step.index <= step.total
+        ? progressBar(
+            Math.round((100 * step.index) / step.total),
+            `현재 단계 ${step.index}/${step.total}`
+          )
+        : elapsed !== null && typeof typical === 'number' && typical > 0
+          ? estimate(elapsed, typical)
+          : html`<div class="merge-live__estimate">
               <span
-                class="worker-plan__progress-fill merge-live__indeterminate"
-              ></span>
-            </span>
-          </div>`
+                class="worker-plan__progress-track"
+                role="progressbar"
+                aria-label="실행 중"
+              >
+                <span
+                  class="worker-plan__progress-fill merge-live__indeterminate"
+                ></span>
+              </span>
+            </div>`
       : nothing}`;
 }
 
@@ -245,20 +290,20 @@ class MergeLiveProgress extends AsyncDirective {
     this.progress = progress;
     this.workspace = workspace;
     const operation = progress.operation;
-    this.invocation =
+    const invocation =
       operation && 'invocation' in operation
         ? JSON.stringify([workspace, operation.id, operation.invocation])
         : '';
     if (
-      this.invocation &&
+      invocation &&
       !('label' in progress) &&
       operation?.state !== 'running'
     ) {
-      rememberEnd(this.invocation);
+      rememberEnd(invocation);
     }
     const key = JSON.stringify([
       workspace,
-      this.invocation,
+      invocation,
       operation?.id,
       operation?.state,
       operation?.started_at,
@@ -266,8 +311,15 @@ class MergeLiveProgress extends AsyncDirective {
       operation && 'first_failed_at' in operation
         ? operation.first_failed_at
         : null,
-      operation?.path
+      operation?.path,
+      ...('manual_repo' in progress
+        ? [progress.manual_repo, operation?.requested_at]
+        : [])
     ]);
+    this.invocation =
+      'manual_repo' in progress && operation?.state === 'running'
+        ? key
+        : invocation;
     if (key !== this.key) {
       this.disconnected();
       this.key = key;
@@ -284,7 +336,8 @@ class MergeLiveProgress extends AsyncDirective {
    * @param {string} workspace
    */
   render(progress, workspace) {
-    if (this.invocation && ended.has(this.invocation)) {
+    const ended_early = ended.has(this.invocation);
+    if (ended_early && !('manual_repo' in progress)) {
       return html`<span
         >${deployResultLabel(progress.operation?.state ?? 'running')}</span
       >`;
@@ -293,7 +346,8 @@ class MergeLiveProgress extends AsyncDirective {
       progress,
       workspace,
       this.subscription?.getState() ?? EMPTY_STATE,
-      Date.now()
+      Date.now(),
+      ended_early
     );
   }
 
@@ -392,7 +446,10 @@ const liveProgress = directive(MergeLiveProgress);
  * @param {string} [workspace]
  */
 export function mergeLiveProgressTemplate(progress, workspace = '') {
-  return html`<div class="merge-live">
+  return html`<div
+    class="merge-live"
+    aria-live=${'manual_repo' in progress ? 'off' : nothing}
+  >
     ${liveProgress(progress, workspace)}
   </div>`;
 }

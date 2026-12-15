@@ -784,6 +784,130 @@ function repoOps(over = {}) {
 }
 
 describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
+  test('keeps the final manual failure line beside its log without live polling', () => {
+    const get = vi.fn();
+    vi.stubGlobal('fetch', get);
+    const { mount, view } = mountWorker(
+      {
+        workspace_info: { repo_ops: repoOps() },
+        repo_operations: [
+          operationCard({
+            kind: 'verify',
+            source: 'manual',
+            elapsed_ms: 62000,
+            output_tail: 'earlier\nfailed at /private/path\n'
+          })
+        ]
+      },
+      vi.fn(),
+      { getWorkspacePath: () => '/repo' }
+    );
+    try {
+      const row = openSettings(mount).querySelector(
+        '[data-operation-id="op-1"]'
+      );
+
+      expect(row?.querySelector('.merge-live__line')?.textContent).toBe(
+        'failed at …'
+      );
+      expect(row?.textContent).toContain('1분 2초');
+      expect(row?.querySelector('[data-log-id="op-1"]')).not.toBeNull();
+      expect(row?.querySelector('[role=progressbar]')).toBeNull();
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      view.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('binds manual verification and deployment logs to their own executions', async () => {
+    const get = vi.fn(async (/** @type {string} */ url) => {
+      const id = new URL(url, 'http://localhost').searchParams.get('id');
+      return Response.json({
+        ok: true,
+        status: 'running',
+        line: 'output ' + id
+      });
+    });
+    vi.stubGlobal('fetch', get);
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const manual = {
+      source: 'manual',
+      state: 'running',
+      retry: null,
+      started_at: Date.now()
+    };
+    const { mount, view } = mountWorker(
+      {
+        workspace_info: { repo_ops: repoOps() },
+        repo_operations: [
+          operationCard({ ...manual, kind: 'verify', operation_id: 'check' }),
+          operationCard({ ...manual, operation_id: 'release' }),
+          operationCard({
+            ...manual,
+            repo_id: '/foreign',
+            operation_id: 'release',
+            log_path: '/foreign/log'
+          }),
+          operationCard({
+            ...manual,
+            kind: 'verify',
+            source: 'automatic',
+            operation_id: 'auto'
+          })
+        ],
+        manual_deploy_requests: [
+          {
+            repo_id: '/repo',
+            operation_id: 'request',
+            execution_id: 'release',
+            state: 'running'
+          },
+          {
+            repo_id: '/repo',
+            operation_id: 'waiting',
+            state: 'queued',
+            requested_at: Date.now()
+          }
+        ]
+      },
+      vi.fn(),
+      { getWorkspacePath: () => '/worktree' }
+    );
+    try {
+      openSettings(mount).setAttribute('open', '');
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+
+      for (const [row, id] of [
+        ['check', 'check'],
+        ['request', 'release']
+      ]) {
+        const receipt = mount.querySelector(`[data-operation-id="${row}"]`);
+        expect(receipt?.textContent).toContain('output ' + id);
+        expect(
+          receipt?.querySelector('[data-log-id]')?.getAttribute('data-log-path')
+        ).toBe('/logs/op-1.log');
+        expect(get.mock.calls.map(([url]) => url)).toContain(
+          '/api/repo-ops-log?workspace=%2Fworktree&source=operation&id=' +
+            id +
+            '&view=summary'
+        );
+      }
+      expect(
+        mount.querySelector('[data-operation-id="waiting"] [role=progressbar]')
+      ).toBeNull();
+      mount
+        .querySelector('button[data-log-id="release"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(get.mock.calls.at(-1)?.[0]).toBe(
+        '/api/repo-ops-log?workspace=%2Fworktree&source=operation&id=release'
+      );
+    } finally {
+      view.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   test('opens declared verify and deploy scripts at the pinned base SHA', () => {
     const fetchImpl = vi.fn(() => new Promise(() => {}));
     vi.stubGlobal('fetch', fetchImpl);

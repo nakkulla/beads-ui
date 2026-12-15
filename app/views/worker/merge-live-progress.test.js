@@ -72,6 +72,30 @@ function draw(summary, operation = {}, delayed = false) {
 }
 
 describe('merge progress card', () => {
+  test('uses the current step ahead of the time estimate for manual runs', () => {
+    const progress = { manual_repo: '/repo', operation: PROGRESS.operation };
+
+    render(
+      mergeLiveProgressContent(
+        progress,
+        '/repo',
+        { summary: SUMMARY, delayed: false },
+        NOW
+      ),
+      mount
+    );
+
+    expect(mount.querySelector('.merge-live__stage')?.textContent).toContain(
+      '번들 생성'
+    );
+    expect(
+      mount.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')
+    ).toBe('40');
+    expect(mount.textContent).toContain('2/5');
+    expect(mount.textContent).toContain('3분 0초째');
+    expect(mount.textContent).not.toContain('평소');
+  });
+
   test('shows an indeterminate bar while an execution has no estimate', () => {
     draw({ typical_ms: null });
 
@@ -279,6 +303,56 @@ describe('live summary updates', () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(mount.textContent.trim()).toBe('배포 결과 확인 중');
     expect(get).toHaveBeenCalledTimes(6);
+  });
+
+  test('stops manual summaries at end and resets the clock and output on retry', async () => {
+    const progress = {
+      manual_repo: '/repo',
+      operation: { ...PROGRESS.operation, id: 'check' }
+    };
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(summaryResponse({ step: null }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(
+        summaryResponse({
+          status: 'ended',
+          attempt: null,
+          step: null,
+          line: null
+        })
+      )
+      .mockResolvedValueOnce(
+        summaryResponse({ attempt: null, step: null, line: null })
+      );
+    vi.stubGlobal('fetch', get);
+
+    render(mergeLiveProgressTemplate(progress, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(mount.textContent).toContain('약 76%');
+    expect(mount.textContent).toContain('조회 지연');
+    expect(mount.textContent).toContain(SUMMARY.line);
+    await vi.advanceTimersByTimeAsync(3000);
+    render(nothing, mount);
+    render(mergeLiveProgressTemplate(progress, '/repo'), mount);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(mount.textContent).toContain('결과 확인 중');
+    expect(mount.querySelector('[data-log-id="check"]')).not.toBeNull();
+    expect(mount.querySelector('[role=progressbar]')).toBeNull();
+    render(
+      mergeLiveProgressTemplate(
+        { ...progress, operation: { ...progress.operation, retried: true } },
+        '/repo'
+      ),
+      mount
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(mount.textContent).toContain('출력 대기');
+    expect(mount.textContent).not.toContain('째');
+    expect(mount.querySelector('.merge-live__indeterminate')).not.toBeNull();
   });
 
   test('accepts only the current direct deployment boundary while polling', async () => {

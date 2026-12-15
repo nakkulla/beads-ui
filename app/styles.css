@@ -11011,6 +11011,37 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
   padding: var(--sp-4) var(--sp-10) var(--sp-8);
 }
 
+.worker-repo-ops-settings [data-operation-id] {
+  padding: var(--sp-8) var(--sp-10);
+  border-top: 1px solid var(--border-kv-row);
+}
+
+.worker-repo-ops-settings .merge-live {
+  margin-top: var(--sp-4);
+}
+
+.worker-repo-ops-settings .merge-live__output {
+  flex-wrap: wrap;
+}
+
+.worker-repo-ops-settings .merge-live__line {
+  flex: 1 1 auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.worker-repo-ops-settings .merge-live__estimate {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.worker-repo-ops-settings .worker-plan__progress-track {
+  flex-basis: 50%;
+}
+
 /* 좁은 화면: 유효 설정 카드의 키 열을 좁혀 값·배지·편집이 한 줄에 들어가게. */
 @media (max-width: 640px) {
   .detail-effective__row {

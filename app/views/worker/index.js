@@ -966,6 +966,7 @@ export function createWorkerView(mount_element, options = {}) {
   // preferences, so they did not move into the unified settings dialog.
   const repo_ops_settings = createRepoOpsSettings({
     queueStore,
+    getWorkspacePath: rootDir,
     transport,
     onChanged: () => doRender(),
     onOpenScript: (input, trigger_element) => {
@@ -4781,6 +4782,7 @@ export function createWorkerView(mount_element, options = {}) {
       } catch {
         /* ignore */
       }
+      render(html``, top_el);
       render(html``, lanes_el);
       render(html``, mount_element);
     }
