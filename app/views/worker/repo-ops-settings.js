@@ -10,8 +10,13 @@
  * @typedef {{ get: () => any, set: (q: any) => void, subscribe?: (fn: () => void) => () => void }} QueueStore
  */
 import { html } from 'lit-html';
+import { live } from 'lit-html/directives/live.js';
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { showToast } from '../../utils/toast.js';
+import {
+  hasRevision,
+  lostReply
+} from '../settings-dialog/save-confirmation.js';
 import { providerClock } from './gate-labels.js';
 import {
   mergeLiveProgressTemplate,
@@ -80,6 +85,123 @@ const RUN_STATES = {
 };
 
 /**
+ * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void}} options
+ */
+export function createAutoResolveControl(options) {
+  /** @type {Set<string>} */
+  const pending = new Set();
+  // A settings readback is partial. Never replace a subscription with it.
+  /** @type {Map<string,{revision:number,repo_ops_auto_resolve:boolean}>} */
+  const readbacks = new Map();
+
+  /**
+   * @param {string} root_dir
+   * @param {number} expected_revision
+   * @param {boolean} enabled
+   */
+  async function save(root_dir, expected_revision, enabled) {
+    if (!options.transport || pending.has(root_dir)) {
+      return;
+    }
+    pending.add(root_dir);
+    options.render();
+    try {
+      const response = await options
+        .transport('worker-queue-set-repo-ops-auto-resolve', {
+          root_dir,
+          expected_revision,
+          enabled
+        })
+        .catch((error) => {
+          if (!lostReply(error)) {
+            throw error;
+          }
+          return null;
+        });
+      if (response?.queue) {
+        options.adopt(root_dir, response.queue);
+        if (!response.applied) {
+          showToast('설정을 저장하지 못해 최신값을 불러왔습니다.', 'error');
+        }
+        return;
+      }
+      let settings = response?.queue_settings;
+      if (!settings) {
+        const result = await options.transport('get-session-defaults', {
+          root_dir,
+          with_queue: true,
+          with_revision: true
+        });
+        if (result?.root_dir === root_dir) {
+          settings = result.queue_settings;
+        }
+      }
+      if (
+        !hasRevision(settings) ||
+        settings.revision < expected_revision ||
+        typeof settings.repo_ops_auto_resolve !== 'boolean'
+      ) {
+        showToast('저장 결과 미확인 · 최신값을 확인하세요.', 'error');
+        return;
+      }
+      readbacks.set(root_dir, {
+        revision: settings.revision,
+        repo_ops_auto_resolve: settings.repo_ops_auto_resolve
+      });
+      if (settings.repo_ops_auto_resolve !== enabled) {
+        showToast('설정 변경이 확인되지 않아 최신값을 표시합니다.', 'error');
+      }
+    } catch {
+      showToast('자동 해소 세션 설정을 확인하지 못했습니다.', 'error');
+    } finally {
+      pending.delete(root_dir);
+      options.render();
+    }
+  }
+
+  /**
+   * @param {string} root_dir
+   * @param {any} queue
+   */
+  return function autoResolveTemplate(root_dir, queue) {
+    const readback = readbacks.get(root_dir);
+    const current =
+      readback && readback.revision > queue.revision ? readback : queue;
+    const disabled =
+      !root_dir ||
+      !options.transport ||
+      !hasRevision(queue) ||
+      pending.has(root_dir);
+    return html`<p class="ui-notice">
+      <label class="worker-repo-drawer__hint">
+        <input
+          type="checkbox"
+          data-seam="repo-ops-auto-resolve"
+          .checked=${live(current.repo_ops_auto_resolve === true)}
+          ?disabled=${disabled}
+          @change=${(/** @type {Event} */ event) => {
+            if (!disabled) {
+              void save(
+                root_dir,
+                current.revision,
+                /** @type {HTMLInputElement} */ (event.target).checked
+              );
+            }
+          }}
+        />
+        자동 해소 세션
+      </label>
+      이 저장소의 수동·Worker 검증이나 배포가 실패하면 대화를 엽니다.
+      ${queue.conversation_auto_launch === false
+        ? html`<span class="ui-notice--warn"
+            >전체 ‘대화 자동 기동’이 꺼져 있어 버튼으로만 열 수 있습니다.</span
+          >`
+        : '꺼 두면 버튼으로 열 수 있습니다.'}
+    </p>`;
+  };
+}
+
+/**
  * Build the Worker screen's repo-operation settings section.
  *
  * @param {{ queueStore: QueueStore, getWorkspacePath?: () => string, transport?: (type: any, payload?: unknown) => Promise<any>, onChanged?: () => void, onOpenScript?: (input: { lane: 'verify'|'deploy', base_sha: string, path: string, base_ref: string }, trigger_element: HTMLElement) => void }} options
@@ -89,6 +211,22 @@ export function createRepoOpsSettings(options) {
   const transport = options.transport;
   const doRender = options.onChanged || (() => {});
   const onOpenScript = options.onOpenScript;
+  const autoResolve = createAutoResolveControl({
+    transport,
+    render: doRender,
+    adopt: (root, queue) => {
+      if (
+        root === options.getWorkspacePath?.() &&
+        queue.revision >= currentRevision()
+      ) {
+        queueStore.set(queue);
+      }
+    }
+  });
+
+  function autoResolveTemplate() {
+    return autoResolve(options.getWorkspacePath?.() || '', currentQueue());
+  }
 
   /** @returns {any} */
   function currentQueue() {
@@ -816,6 +954,7 @@ export function createRepoOpsSettings(options) {
         >
         ${repo_ops.deploy ? laneRunToggle('deploy', opt_out.deploy) : ''}
       </div>
+      ${repo_ops.verify || repo_ops.deploy ? autoResolveTemplate() : ''}
     </section>`;
   }
 
@@ -1073,6 +1212,7 @@ export function createRepoOpsSettings(options) {
   }
 
   return {
+    autoResolveTemplate,
     /** @returns {import('lit-html').TemplateResult} */
     template() {
       if (

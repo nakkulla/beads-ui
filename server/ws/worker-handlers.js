@@ -68,6 +68,7 @@ import {
   EXEC_LANE_WORKER,
   execLaneOf
 } from '../../app/utils/worker-eligibility.js';
+import { getConversationSettings } from '../conversation-settings.js';
 import { providerLimitPolicyPatchError } from '../limit-policy-settings.js';
 import {
   createDecorationContext,
@@ -4195,6 +4196,11 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
             code: failure.code,
             fingerprint: failure.fingerprint,
             detail: sanitizeOutput(failure.detail),
+            ...(terminal_failure &&
+            raw.kind === 'deploy' &&
+            failure.code === 'condition_wait'
+              ? { summary: sanitizeOutput(failure.summary).trim() }
+              : {}),
             interrupted: failure.interrupted === true,
             ...(failure.evidence_confirmed === true
               ? { evidence_confirmed: true }
@@ -4981,6 +4987,8 @@ export function decorateQueue(
   // The workspace's per-kind opt-out from the DECLARED operations (UI-lsti §3).
   // A legacy queue with no key travels as both kinds running, which is the
   // state every such workspace is actually in.
+  public_queue.repo_ops_auto_resolve = overlaid.repo_ops_auto_resolve === true;
+  public_queue.conversation_auto_launch = getConversationSettings().auto_launch;
   public_queue.repo_ops_opt_out = {
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
     deploy: /** @type {any} */ (overlaid).repo_ops_opt_out?.deploy === true
@@ -5358,6 +5366,17 @@ const SNAPSHOT_REFRESH_LISTENERS = new Set();
 export function onWorkerSnapshotRefresh(listener) {
   SNAPSHOT_REFRESH_LISTENERS.add(listener);
   return () => SNAPSHOT_REFRESH_LISTENERS.delete(listener);
+}
+
+/** Refresh global launch state without advancing any workspace revision. */
+export function refreshConversationSwitch() {
+  for (const workspace of workerQueueSubscribedWorkspaces()) {
+    try {
+      fanout(workspace, queueStore().snapshot(workspace));
+    } catch (err) {
+      log('conversation switch refresh failed for %s: %o', workspace, err);
+    }
+  }
 }
 
 /**
@@ -7702,6 +7721,32 @@ export function handleWorkerProviderLimitPolicySet(ws, req) {
         err
       );
     });
+  }
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export function handleWorkerRepoOpsAutoResolve(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.enabled !== 'boolean') {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'enabled must be boolean'))
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key !== null) {
+    replyMutation(
+      ws,
+      req,
+      key,
+      queueStore().setRepoOpsAutoResolve(key, {
+        enabled: p.enabled,
+        expected_revision: revisionOf(p)
+      })
+    );
   }
 }
 

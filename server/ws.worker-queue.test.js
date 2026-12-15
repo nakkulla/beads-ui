@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { MESSAGE_TYPES } from '../app/protocol.js';
 import { removeTempDir } from '../test/remove-temp-dir.js';
+import { __resetConversationSettingsForTest } from './conversation-settings.js';
 import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
@@ -4495,6 +4496,47 @@ describe('ws worker-queue 직렬 레인 (UI-04vo Phase 3)', () => {
 });
 
 describe('worker repo-ops opt-out toggle (UI-lsti §3)', () => {
+  test('refreshes the global switch on open repository controls', async () => {
+    __resetConversationSettingsForTest();
+    const sock = fakeSocket();
+    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
+    const enabled = !queueSnapshots(sock).at(-1).conversation_auto_launch;
+
+    try {
+      await send(sock, 'm1', 'conversation-settings-set', {
+        expected_revision: 0,
+        values: { auto_launch: enabled }
+      });
+
+      expect(replyFor(sock, 'm1').payload.ok).toBe(true);
+      expect(queueSnapshots(sock).at(-1).conversation_auto_launch).toBe(
+        enabled
+      );
+    } finally {
+      __resetConversationSettingsForTest();
+    }
+  });
+
+  test('broadcasts automatic resolution and rejects a stale overwrite', async () => {
+    const sock = fakeSocket();
+    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
+    const type = 'worker-queue-set-repo-ops-auto-resolve';
+
+    await send(sock, 'm1', type, { enabled: true, expected_revision: 0 });
+    await send(sock, 'm2', type, { enabled: false, expected_revision: 0 });
+
+    expect(replyFor(sock, 'm1').payload).toMatchObject({ applied: true });
+    expect(replyFor(sock, 'm2').payload).toMatchObject({
+      conflict: true,
+      queue: { revision: 1, repo_ops_auto_resolve: true }
+    });
+    expect(queueSnapshots(sock).at(-1)).toMatchObject({
+      repo_ops_auto_resolve: true,
+      conversation_auto_launch: expect.any(Boolean),
+      repo_ops_opt_out: { verify: false, deploy: false }
+    });
+  });
+
   test('persists an opt-out and pushes it in the fanout snapshot', async () => {
     const sock = fakeSocket();
     await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });

@@ -4416,6 +4416,26 @@ describe('session-inquiry row parity between the Worker and Monitor tabs (UI-gsk
     vi.mocked(workerAttached).mockImplementation(() => false);
   });
 
+  test('targets the same repository from both automatic resolution controls', async () => {
+    const { worker, monitor } = await openBothDrawers();
+
+    for (const mount of [worker, monitor]) {
+      const input = /** @type {HTMLInputElement} */ (
+        mount.querySelector(
+          '.worker-repo-drawer [data-seam="repo-ops-auto-resolve"]'
+        )
+      );
+      input.click();
+    }
+
+    for (const send of [workerTransport, monitorTransport]) {
+      expect(send).toHaveBeenCalledWith(
+        'worker-queue-set-repo-ops-auto-resolve',
+        { root_dir: WS, expected_revision: expect.any(Number), enabled: true }
+      );
+    }
+  });
+
   test('draws the same drawer row on both tabs', async () => {
     const { worker, monitor } = await openBothDrawers();
 

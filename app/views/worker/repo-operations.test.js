@@ -1400,6 +1400,56 @@ describe('workspace verify/deploy opt-out (UI-lsti §4)', () => {
     );
   }
 
+  test('reads back a lost save once and keeps the manual button on reopening', async () => {
+    const transport = vi.fn(async (/** @type {string} */ type) => {
+      if (type === 'worker-queue-set-repo-ops-auto-resolve') {
+        return [];
+      }
+      return {
+        root_dir: '/repo',
+        queue_settings: { revision: 4, repo_ops_auto_resolve: true }
+      };
+    });
+    const { mount } = mountWorker(
+      {
+        conversation_auto_launch: false,
+        repo_operations: [
+          operationCard({
+            source: 'manual',
+            resolve: { terminal_failure: true, interactive_sessions: [] }
+          })
+        ]
+      },
+      transport,
+      { getWorkspacePath: () => '/repo' }
+    );
+    const drawer = openTimeline(mount);
+    const selector = '[data-seam="repo-ops-auto-resolve"]';
+
+    /** @type {HTMLInputElement} */ (drawer.querySelector(selector)).click();
+    await vi.waitFor(() =>
+      expect(transport).toHaveBeenCalledWith(
+        'get-session-defaults',
+        expect.objectContaining({ root_dir: '/repo', with_queue: true })
+      )
+    );
+    /** @type {HTMLElement} */ (
+      drawer.querySelector('[data-seam="repo-ops-close"]')
+    ).click();
+    const reopened = openTimeline(mount);
+
+    expect(
+      transport.mock.calls.filter(
+        ([op]) => op === 'worker-queue-set-repo-ops-auto-resolve'
+      )
+    ).toHaveLength(1);
+    expect(
+      /** @type {HTMLInputElement} */ (reopened.querySelector(selector)).checked
+    ).toBe(true);
+    expect(reopened.textContent).toContain('버튼으로만');
+    expect(reopened.textContent).toContain('세션에서 이어가기');
+  });
+
   test('runs both declared lanes by default', () => {
     const { mount } = mountDeclared();
 

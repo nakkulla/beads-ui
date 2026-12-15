@@ -86,7 +86,8 @@ import {
   detachMonitorPipeline,
   ensureRunnableScanWired,
   handleSubscribeMonitorPipeline,
-  handleUnsubscribeMonitorPipeline
+  handleUnsubscribeMonitorPipeline,
+  notifyMonitorCatalogChanged
 } from './monitor-handlers.js';
 import {
   handleAddComment,
@@ -182,12 +183,14 @@ import {
   handleWorkerRepoOperationConfirmDeployment,
   handleWorkerRepoOperationDismiss,
   handleWorkerRepoOperationRun,
+  handleWorkerRepoOpsAutoResolve,
   handleWorkerRepoOpsOptOutToggle,
   handleWorkerResolveInSession,
   handleWorkerReviseApprove,
   handleWorkerReviseFix,
   handleWorkerSessionFinish,
-  handleWorkerSpecAuthoringSession
+  handleWorkerSpecAuthoringSession,
+  refreshConversationSwitch
 } from './worker-handlers.js';
 import {
   handleGetWorkspace,
@@ -690,6 +693,10 @@ export async function handleMessage(ws, data) {
       return;
     case 'conversation-settings-set':
       handleConversationSettingsSet(ws, req);
+      if (/** @type {any} */ (req.payload)?.values?.auto_launch !== undefined) {
+        refreshConversationSwitch();
+        notifyMonitorCatalogChanged();
+      }
       return;
     case 'relay-defaults-get':
     case 'relay-defaults-set':
@@ -754,6 +761,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-provider-limit-policy-set':
       handleWorkerProviderLimitPolicySet(ws, req);
+      return;
+    case 'worker-queue-set-repo-ops-auto-resolve':
+      handleWorkerRepoOpsAutoResolve(ws, req);
       return;
     case 'worker-repo-ops-opt-out-toggle':
       handleWorkerRepoOpsOptOutToggle(ws, req);

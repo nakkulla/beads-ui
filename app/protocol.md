@@ -1297,6 +1297,17 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
     confirmation may rerun an identical target. Outstanding automatic deliveries
     require a verified successful run covering their target and every subject on
     the same repository and base.
+- `worker-queue-set-repo-ops-auto-resolve` accepts
+  `{ root_dir, expected_revision, enabled: boolean }`. Only the selected queue's
+  `repo_ops_auto_resolve` changes (default false). Automatic verify/deploy
+  failure conversations also require the effective global
+  `conversation_auto_launch` flag. Manual conversation actions remain available.
+  The reply includes `{ applied, conflict, queue }`. On conflict use the
+  returned queue. On a lost reply read `get-session-defaults` with
+  `with_revision` and `with_queue` instead of resending the write.
+- Failed deploy cards with `failure.code === 'condition_wait'` carry a redacted
+  `failure.summary`. Only `condition_wait: true` with a finite `next_retry_at`
+  indicates a scheduled automatic check.
 - `worker-queue-set-slots` payload: `{ slots, expected_revision }` — the
   concurrency cap (lower bound 1).
 

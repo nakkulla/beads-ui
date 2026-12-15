@@ -1404,7 +1404,8 @@ export function createRepoOperationCoordinator(deps) {
           row.settled_at === null &&
           ['live', 'exiting'].includes(row.state)
       ) ||
-      !deps.store.claimEarlyDiagnosis(workspace, schedule.head_id).ok
+      !deps.store.claimEarlyDiagnosis(workspace, schedule.head_id).ok ||
+      queue.repo_ops_auto_resolve !== true
     ) {
       return;
     }
@@ -6563,12 +6564,16 @@ export function createRepoOperationCoordinator(deps) {
     }
     let conversation;
     try {
-      conversation = await launcher.launchForRepoOperation({
-        workspace,
-        repo: deps.repo,
-        operation_id,
-        early_diagnosis: true
-      });
+      // Consume the one-time check even when opted out. A later settings
+      // change must not reopen a past hold on the next reconciliation.
+      conversation = deps.store.snapshot(workspace).repo_ops_auto_resolve
+        ? await launcher.launchForRepoOperation({
+            workspace,
+            repo: deps.repo,
+            operation_id,
+            early_diagnosis: true
+          })
+        : { session: 'not_launched', reason: 'disabled' };
     } catch (err) {
       log(
         'deployment diagnosis launch unconfirmed for %s: %o',

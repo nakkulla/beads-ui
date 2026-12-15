@@ -524,6 +524,81 @@ describe('operation card 종료 원인 · 재시도 결과 (UI-s582 §2)', () =>
     );
   }
 
+  test.each([
+    [{ source: 'manual' }, '배포 실행'],
+    [
+      {
+        condition_wait: true,
+        next_retry_at: new Date(2026, 11, 15, 14, 35).getTime()
+      },
+      '14:35'
+    ],
+    [{}, '세부'],
+    [{ dismissed: { at: 42 } }, '세부'],
+    [{ superseded_by: 'later' }, '세부']
+  ])(
+    'explains a deployment condition using only the recorded schedule %j',
+    (fields, action) => {
+      const manual = 'source' in fields && fields.source === 'manual';
+      const scheduled = 'condition_wait' in fields && fields.condition_wait;
+      const card = projected({
+        source: 'automatic',
+        ...fields,
+        exit_code: 75,
+        failure: {
+          code: 'condition_wait',
+          detail: '',
+          summary: manual
+            ? 'repo-ops deploy: waiting for busy Hermes gateway (PID 123)'
+            : scheduled
+              ? '점검 중'
+              : ''
+        },
+        failure_kind: 'condition_wait',
+        retry: { blocked_reason: 'deploy_exit_75' }
+      });
+      const mount = document.createElement('div');
+
+      render(
+        repoOpsTimelineTemplate({
+          events: timelineView([card], []).visible,
+          repo: '/repo'
+        }),
+        mount
+      );
+
+      expect(mount.querySelector('.worker-ev__cause')?.textContent).toContain(
+        manual ? 'Hermes가 작업 중' : scheduled ? '점검 중' : '세부'
+      );
+      expect(mount.querySelector('.worker-ev__st')?.textContent).toContain(
+        '조건 대기'
+      );
+      expect(mount.querySelector('.worker-ev__body')?.textContent).toContain(
+        action
+      );
+      expect(mount.textContent).toContain('exit 75');
+      expect(mount.textContent).not.toContain('정해진 간격');
+      if (!scheduled) {
+        expect(mount.textContent).not.toContain('자동 재확인');
+      }
+    }
+  );
+
+  test('does not promise a recheck for a legacy cleanup without its deployment', () => {
+    const events = timelineEvents(
+      [],
+      [cleanup({ step: 'repo_operations', reason: 'condition_wait' })]
+    );
+    const mount = document.createElement('div');
+
+    render(repoOpsTimelineTemplate({ events, repo: '/repo' }), mount);
+
+    expect(mount.querySelector('.worker-ev__cause')?.textContent).toContain(
+      '세부'
+    );
+    expect(mount.textContent).not.toContain('정해진 간격');
+  });
+
   test('renders the exit code and the retry outcome as two lines', () => {
     expect(whyLines(projected())).toEqual([
       'exit 1 · 42.0초',

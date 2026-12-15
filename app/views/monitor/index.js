@@ -133,6 +133,7 @@ import {
   showProviderResumeDialog
 } from '../worker/provider-resume-dialog.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
+import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
 import {
   confirmDeploymentHold,
   createRepoOpsDrawer,
@@ -782,6 +783,11 @@ export function createMonitorView(mount_element, options) {
   // `[로그 보기]`가 아래 위임 클릭으로 연다. 요청은 버튼이 실은 저장소를 쓰므로
   // 모니터처럼 여러 저장소가 섞인 화면에서도 그 행의 저장소를 읽는다.
   const repo_ops_log_viewer = createRepoOpsLogViewer();
+  const autoResolve = createAutoResolveControl({
+    transport,
+    adopt: adoptResponse,
+    render: () => doRender()
+  });
   // Session-ephemeral like the Worker tab's (§4.1): a drawer that reopened itself
   // on every reload would be the forced expansion the redesign removed.
   const repo_ops_drawer = createRepoOpsDrawer(repo_ops_drawer_el, {
@@ -829,6 +835,7 @@ export function createMonitorView(mount_element, options) {
       session_inquiries: material ? material.session_inquiries : [],
       repo: root_dir,
       repo_ops,
+      auto_resolve: autoResolve(root_dir, queue),
       verify_opted_out: queue.repo_ops_opt_out?.verify === true
     };
   }

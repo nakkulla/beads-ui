@@ -7622,6 +7622,10 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         needsHuman
       });
       store_ref = env.real;
+      env.real.setRepoOpsAutoResolve(WS, {
+        expected_revision: env.real.snapshot(WS).revision,
+        enabled: true
+      });
       /** @type {boolean[]} */
       const held_at_consume = [];
       const consume = env.real.consumeRepoOperationFailureNotice.bind(env.real);
@@ -59335,6 +59339,12 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
       })
     });
     store_ref = env.store;
+    if (!input.store) {
+      env.store.setRepoOpsAutoResolve(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        enabled: true
+      });
+    }
     env.worktree.exists.mockReturnValue(false);
     return { ...env, notify, timeline, settle, resolve };
   }

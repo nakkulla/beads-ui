@@ -224,6 +224,7 @@ function queueSettings(root) {
     'slots',
     'serial_lane_count',
     'provider_limit_policy',
+    'repo_ops_auto_resolve',
     'repo_ops_opt_out',
     'orchestration_model',
     'orchestration_effort',

@@ -948,6 +948,7 @@
  * @property {Record<string, DiscardOperation>} discard_operations - Durable
  * discard sagas keyed by operation id. A missing legacy field normalizes to an
  * empty map; every non-done operation fences its bead from other drivers.
+ * @property {boolean} repo_ops_auto_resolve - Opt in to automatic verify/deploy failure conversations.
  * @property {{ verify: boolean, deploy: boolean }} repo_ops_opt_out - Per-kind
  * workspace opt-out from the repository's DECLARED verify/deploy operations
  * (UI-lsti §1). `true` makes this workspace treat that kind as undeclared when
@@ -3411,6 +3412,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   // repair lane (UI-s582 §1). Listed so a stored value is DROPPED on load
   // instead of round-tripping as opaque data.
   'auto_repair',
+  'repo_ops_auto_resolve',
   'repo_ops_opt_out',
   'repo_operations',
   'post_merge_jobs',
@@ -3486,6 +3488,7 @@ function emptyQueue() {
     resolve_placements: {},
     authoring_placements: {},
     session_inquiries: {},
+    repo_ops_auto_resolve: false,
     repo_ops_opt_out: { verify: false, deploy: false },
     repo_operations: {},
     post_merge_jobs: {},
@@ -8104,6 +8107,7 @@ function normalizeQueue(raw) {
   q.auto_proceed_used = normalizeAutoProceedUsed(raw.auto_proceed_used);
   // 부재·비객체·비불리언은 모두 '실행'으로 읽는다: opt-out은 사용자가 명시적으로
   // 켠 설정이며, 읽을 수 없는 값이 게이트를 건너뛰게 만들어서는 안 된다.
+  q.repo_ops_auto_resolve = raw.repo_ops_auto_resolve === true;
   q.repo_ops_opt_out = {
     verify: isRecord(raw.repo_ops_opt_out)
       ? raw.repo_ops_opt_out.verify === true
@@ -12477,6 +12481,20 @@ export function createQueueStore(options = {}) {
         if (!on) {
           delete next.auto_advance_restart_pending;
         }
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{expected_revision: number, enabled: boolean}} input
+     */
+    setRepoOpsAutoResolve(workspace, input) {
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        if (typeof input.enabled !== 'boolean') {
+          return false;
+        }
+        next.repo_ops_auto_resolve = input.enabled;
         return true;
       });
     },

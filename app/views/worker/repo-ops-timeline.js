@@ -20,6 +20,7 @@ import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
 import {
   failureText,
+  isConditionWait,
   operationFailureText,
   retryOutcomeText,
   terminationText
@@ -317,6 +318,45 @@ function inquiryRefTail(ref) {
   return bare.length > 24 ? `…${bare.slice(bare.length - 24)}` : bare;
 }
 
+/** @param {any} operation */
+function waitsForDeploy(operation) {
+  return (
+    operation?.kind === 'deploy' &&
+    operation.state === 'failed' &&
+    operation.failure?.code === 'condition_wait'
+  );
+}
+
+/**
+ * @param {any} operation
+ * @param {string} [summary]
+ */
+function deployWaitExplanation(operation, summary) {
+  const reason =
+    [operation?.failure?.summary, operation?.failure?.detail, summary]
+      .map(cardText)
+      .find((text) => text && !['구조화된 출력', '…'].includes(text)) || '';
+  const busy = /waiting for busy Hermes gateway/i.test(reason);
+  const cause = busy
+    ? 'Hermes가 작업 중이라 배포를 멈췄습니다.'
+    : reason ||
+      '배포 조건이 충족되지 않았습니다. 세부에서 실행 기록을 확인하세요.';
+  let action = '';
+  if (operation && !operation.superseded_by && !operation.dismissed) {
+    if (operation.source === 'manual') {
+      action =
+        (busy ? '작업이 끝나면' : '조건이 충족되면') +
+        ' [배포 실행]을 다시 누르세요.';
+    } else if (
+      operation.condition_wait === true &&
+      Number.isFinite(operation.next_retry_at)
+    ) {
+      action = `자동 재확인 예정 · ${formatTimestampLocal(operation.next_retry_at)}`;
+    }
+  }
+  return explainTemplate(cause, action, true);
+}
+
 /**
  * The dot's tone for one event.
  *
@@ -330,7 +370,7 @@ function toneOf(event) {
   if (event.type === 'session_inquiry') {
     return isOpenInquiryRow(event.inquiry) ? 'warn' : 'ok';
   }
-  if (event.operation.execution_hold) {
+  if (event.operation.execution_hold || waitsForDeploy(event.operation)) {
     return 'warn';
   }
   const state = event.operation.state;
@@ -350,6 +390,9 @@ function toneOf(event) {
  * @returns {string}
  */
 function stateWordOf(event) {
+  if (waitsForDeploy(event.operation)) {
+    return '조건 대기';
+  }
   if (event.type === 'cleanup') {
     return '멈춤';
   }
@@ -455,7 +498,9 @@ function explainTemplate(text, suffix = '', warn = false) {
  */
 function operationWhyTemplate(operation, timeout_ms) {
   const termination = cardText(terminationText(operation, timeout_ms));
-  const retry = cardText(retryOutcomeText(operation));
+  const retry = waitsForDeploy(operation)
+    ? ''
+    : cardText(retryOutcomeText(operation));
   if (!termination && !retry) {
     return '';
   }
@@ -663,11 +708,13 @@ function operationEventTemplate(event, repo_ops, repo = '') {
             )}
           </ul>`
         : ''}
-      ${failed
-        ? explainTemplate(
-            cardText(operationFailureText(operation.failure_kind, code))
-          )
-        : ''}
+      ${waitsForDeploy(operation)
+        ? deployWaitExplanation(operation)
+        : failed
+          ? explainTemplate(
+              cardText(operationFailureText(operation.failure_kind, code))
+            )
+          : ''}
       ${operation.deployment && !operation.execution_hold
         ? ''
         : operationWhyTemplate(
@@ -743,6 +790,9 @@ function cleanupEventTemplate(event, repo = '') {
   const deployed =
     cleanup.step === 'repo_operations' &&
     cleanup.deployment?.state === 'succeeded';
+  const condition_wait =
+    waitsForDeploy(cleanup.deployment) ||
+    (!cleanup.deployment && isConditionWait(cleanup.reason));
   const step_label = cleanupStepLabel(cleanup.step);
   const pair = cleanup.pair || {};
   return html`<li
@@ -763,21 +813,27 @@ function cleanupEventTemplate(event, repo = '') {
         <span class="worker-ev__what">${cleanup.bead_id} 머지 후 정리</span>
         ${interactiveSessionDiscordTemplate(cleanup.interactive_sessions)}
         <span class="worker-ev__st worker-ev__st--warn"
-          >${deployed ? DEPLOYED_CLEANUP_WAIT : '멈춤'}</span
+          >${deployed
+            ? DEPLOYED_CLEANUP_WAIT
+            : condition_wait
+              ? '조건 대기'
+              : '멈춤'}</span
         >
       </div>
       ${deployed ? '' : cleanupStepperTemplate(cleanup.step)}
       ${deployed
         ? ''
-        : explainTemplate(
-            cleanup.deployment
-              ? deploymentFailure(cleanup.deployment, cleanup.summary)
-              : cardText(failureText(cleanup.reason)),
-            typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
-              ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
-              : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
-            true
-          )}
+        : condition_wait
+          ? deployWaitExplanation(cleanup.deployment, cleanup.summary)
+          : explainTemplate(
+              cleanup.deployment
+                ? deploymentFailure(cleanup.deployment, cleanup.summary)
+                : cardText(failureText(cleanup.reason)),
+              typeof cleanup.retry_count === 'number' && cleanup.retry_count > 0
+                ? `${cleanup.retry_count}회 자동 재시도 후에도 실패했습니다 — 정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.`
+                : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
+              true
+            )}
       ${pair.resolve_action === true || pair.merge_action !== false
         ? html`<div class="worker-ev__acts">
             ${pair.resolve_action === true
@@ -966,7 +1022,7 @@ function sessionInquiryEventTemplate(event) {
 /**
  * The drawer body.
  *
- * @param {{ events: any[], repo: string, hidden?: number, expanded?: boolean, repo_ops?: any, verify_opted_out?: boolean }} model
+ * @param {{ auto_resolve?: TemplateResult|null, events: any[], repo: string, hidden?: number, expanded?: boolean, repo_ops?: any, verify_opted_out?: boolean }} model
  * @returns {TemplateResult}
  */
 export function repoOpsTimelineTemplate(model) {
@@ -994,6 +1050,7 @@ export function repoOpsTimelineTemplate(model) {
         ✕
       </button>
     </div>
+    ${model.auto_resolve}
     ${model.events.length === 0
       ? html`<div class="worker-repo-drawer__empty">기록 없음</div>`
       : html`<ul class="worker-rail">
@@ -1027,6 +1084,7 @@ export function repoOpsTimelineTemplate(model) {
  * @property {string} [repo]
  * @property {any} [repo_ops]
  * @property {boolean} [verify_opted_out]
+ * @property {TemplateResult|null} [auto_resolve]
  */
 
 /**
@@ -1057,6 +1115,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
         expanded: model.expanded,
         repo: model.repo,
         repo_ops: model.repo_ops,
+        auto_resolve: model.auto_resolve,
         verify_opted_out: model.verify_opted_out
       }),
       mount_element
@@ -1086,6 +1145,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
       repo: input.repo || '',
       repo_ops: input.repo_ops || null,
       verify_opted_out: input.verify_opted_out === true,
+      auto_resolve: input.auto_resolve || null,
       expanded: false
     };
     doRender();
@@ -1151,6 +1211,7 @@ export function createRepoOpsDrawer(mount_element, options = {}) {
         repo: input.repo || '',
         repo_ops: input.repo_ops || null,
         verify_opted_out: input.verify_opted_out === true,
+        auto_resolve: input.auto_resolve || null,
         expanded: model.expanded
       };
       doRender();

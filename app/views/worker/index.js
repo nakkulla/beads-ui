@@ -3538,6 +3538,7 @@ export function createWorkerView(mount_element, options = {}) {
       session_inquiries: group.session_inquiries,
       repo: (getWorkspacePath && getWorkspacePath()) || '',
       repo_ops,
+      auto_resolve: repo_ops_settings.autoResolveTemplate(),
       verify_opted_out: queue.repo_ops_opt_out?.verify === true
     };
   }

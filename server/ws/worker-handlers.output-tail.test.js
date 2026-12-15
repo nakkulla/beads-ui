@@ -55,6 +55,50 @@ function outputTailOf(content) {
 }
 
 describe('operation card output tail (UI-i8cy §5.2)', () => {
+  test('projects a redacted reason only for a deployment condition wait', () => {
+    const failure = {
+      code: 'condition_wait',
+      detail: '',
+      summary: 'busy token=example'
+    };
+    const op = {
+      schema: 1,
+      kind: 'deploy',
+      state: 'failed',
+      source: 'manual',
+      failure
+    };
+
+    const result = decorateQueue(tmp, {
+      revision: 1,
+      queue: [],
+      pr_wait: [],
+      done: [],
+      attempts: {},
+      repo_operations: {
+        wait: op,
+        other: { ...op, failure: { ...failure, code: 'script_failed' } },
+        verify: { ...op, kind: 'verify' }
+      }
+    });
+
+    expect(result.repo_operations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          operation_id: 'wait',
+          failure: expect.objectContaining({ summary: 'busy [redacted]' })
+        })
+      ])
+    );
+    for (const card of /** @type {any[]} */ (result.repo_operations)) {
+      if (card.operation_id !== 'wait') {
+        expect(card.failure).not.toHaveProperty('summary');
+      }
+      expect(card).not.toHaveProperty('next_retry_at');
+    }
+    expect(JSON.stringify(result.repo_operations)).not.toContain('example');
+  });
+
   test('separates an idle inquiry from the held PR deployment status', () => {
     const merge_sha = 'a'.repeat(40);
     const bead_id = 'UI-1';

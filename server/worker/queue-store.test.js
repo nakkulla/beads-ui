@@ -14095,6 +14095,21 @@ describe('worker/queue-store — external OPEN PR 레인 reconcile (UI-75xw)', (
 });
 
 describe('worker/queue-store repo_ops_opt_out (UI-lsti §1)', () => {
+  test('persists automatic resolution only for the opted-in workspace', () => {
+    const store = createQueueStore();
+    const initial = store.snapshot(WS);
+
+    store.setRepoOpsAutoResolve(WS, {
+      expected_revision: initial.revision,
+      enabled: true
+    });
+    const restored = createQueueStore();
+
+    expect(initial.repo_ops_auto_resolve).toBe(false);
+    expect(restored.snapshot(WS).repo_ops_auto_resolve).toBe(true);
+    expect(restored.snapshot(WS + '-other').repo_ops_auto_resolve).toBe(false);
+  });
+
   test('defaults both kinds to running the declared operation', () => {
     const store = createQueueStore();
 

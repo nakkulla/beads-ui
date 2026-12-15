@@ -1225,6 +1225,33 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     ).toEqual([4, 9]);
   });
 
+  test('refreshes the selected repository on automatic resolution conflict', async () => {
+    const type = 'worker-queue-set-repo-ops-auto-resolve';
+    const transport = vi.fn(async (/** @type {string} */ op) =>
+      op === type
+        ? {
+            conflict: true,
+            queue: { ...ENTRY, revision: 5, repo_ops_auto_resolve: false }
+          }
+        : { values: {}, warnings: [] }
+    );
+    const { root } = await openRepoTab({
+      transport,
+      monitorPipeline: [{ ...ENTRY, conversation_auto_launch: false }]
+    });
+    const check = /** @type {HTMLInputElement} */ (
+      root.querySelector('[data-seam="repo-ops-auto-resolve"]')
+    );
+
+    check.click();
+    await settle();
+
+    expect(callsOf(transport, type)).toEqual([
+      [type, { root_dir: REPO_B, enabled: true, expected_revision: 4 }]
+    ]);
+    expect(check.checked).toBe(false);
+  });
+
   test('sends the opt-out toggle with its repository', async () => {
     const { root, transport } = await openRepoTab();
     const check = /** @type {HTMLInputElement} */ (

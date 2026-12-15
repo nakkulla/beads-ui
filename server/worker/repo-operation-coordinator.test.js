@@ -9828,6 +9828,29 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     }
   );
 
+  test('keeps an old deployment hold closed when the repository opts in later', async () => {
+    const launchForRepoOperation = vi.fn(async () => ({ session: 'launched' }));
+    const harness = retryHarness({
+      progress: true,
+      failureConversation: {
+        autoLaunchEnabled: () => true,
+        launchForRepoOperation
+      }
+    });
+    await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    harness.marker.current = { exit_code: 124, signal: null };
+    await harness.coordinator.reconcile(root);
+
+    harness.store.setRepoOpsAutoResolve(root, {
+      enabled: true,
+      expected_revision: harness.store.snapshot(root).revision
+    });
+    await harness.coordinator.reconcile(root);
+
+    expect(launchForRepoOperation).not.toHaveBeenCalled();
+    expect(harness.start).toHaveBeenCalledOnce();
+  });
+
   test('requests a service check once when the diagnosis launcher throws', async () => {
     const needsHuman = vi.fn();
     const launchForRepoOperation = vi.fn(async () => {
@@ -9840,6 +9863,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         autoLaunchEnabled: () => true,
         launchForRepoOperation
       }
+    });
+    harness.store.setRepoOpsAutoResolve(root, {
+      enabled: true,
+      expected_revision: harness.store.snapshot(root).revision
     });
     await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
     harness.marker.current = { exit_code: 124, signal: null };
@@ -9868,6 +9895,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       }
     };
     const first = retryHarness(options);
+    first.store.setRepoOpsAutoResolve(root, {
+      enabled: true,
+      expected_revision: first.store.snapshot(root).revision
+    });
     const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
     const id = String(run.operation_id);
     first.marker.current = { exit_code: 124, raw_exit_code: 124, signal: null };
@@ -10419,6 +10450,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         launchForBead: vi.fn(async () => ({ session: 'launched' }))
       };
       const harness = waitHarness({ failureConversation: launcher });
+      harness.store.setRepoOpsAutoResolve(root, {
+        enabled: true,
+        expected_revision: harness.store.snapshot(root).revision
+      });
       const head = await settleRun(harness, 75);
       expect(launcher.launchForBead).not.toHaveBeenCalled();
       harness.clock.now += POLICY.interval_ms;
@@ -10453,6 +10488,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         launchForBead: vi.fn(() => launch)
       };
       const harness = waitHarness({ failureConversation: launcher });
+      harness.store.setRepoOpsAutoResolve(root, {
+        enabled: true,
+        expected_revision: harness.store.snapshot(root).revision
+      });
       const head = await settleRun(harness, 75);
       harness.clock.now += POLICY.interval_ms;
 
@@ -10490,6 +10529,10 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         launchForBead: vi.fn(async () => ({ session: 'launched' }))
       };
       const harness = waitHarness({ failureConversation: launcher });
+      harness.store.setRepoOpsAutoResolve(root, {
+        enabled: true,
+        expected_revision: harness.store.snapshot(root).revision
+      });
       const head = await settleRun(harness, 75);
       harness.clock.now += POLICY.interval_ms;
 

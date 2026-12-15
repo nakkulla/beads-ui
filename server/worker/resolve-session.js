@@ -2403,6 +2403,16 @@ export function createFailureConversationLauncher(deps) {
       if (!failure) {
         return notLaunched('no_terminal_failure');
       }
+      // A foreign handoff can share the repo_operations cleanup cursor.
+      if (
+        queue.repo_ops_auto_resolve !== true &&
+        failure.failure_class !== FOREIGN_HANDOFF_NOTIFY_LABEL &&
+        ['verify', 'deploy', 'deployment_request', 'repo_operations'].includes(
+          failure.stage || ''
+        )
+      ) {
+        return notLaunched('disabled');
+      }
       const identity = selfRepairFailureIdentity(
         queue,
         input.bead_id,
@@ -2481,6 +2491,9 @@ export function createFailureConversationLauncher(deps) {
       const gate = rowGate(queue, row_key);
       if (gate) {
         return gate;
+      }
+      if (queue.repo_ops_auto_resolve !== true) {
+        return notLaunched('disabled');
       }
       const failure = input.early_diagnosis
         ? deploymentDiagnosisContext(queue, input.operation_id)

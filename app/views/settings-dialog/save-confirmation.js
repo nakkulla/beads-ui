@@ -235,6 +235,9 @@ export function createSettingsTransport(options) {
           true
         ).catch(() => null);
         const settings = current?.queue_settings;
+        if (type === 'worker-queue-set-repo-ops-auto-resolve' && settings) {
+          return { queue_settings: settings };
+        }
         if (!preset && matchesQueue(type, request, settings)) {
           return { applied: true, verified: true };
         }

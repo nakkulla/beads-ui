@@ -2519,6 +2519,7 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       resolveSession: /** @type {any} */ ({ resolve, resolveRepoOperation }),
       snapshot: () =>
         over.queue ?? {
+          repo_ops_auto_resolve: true,
           completion_intents: {
             [BEAD]: {
               phase: 'needs_human',
@@ -2539,6 +2540,87 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
     return { auto, resolve, resolveRepoOperation };
   }
 
+  test.each([
+    [
+      'manual verify',
+      {
+        repo_operations: {
+          'op-1': {
+            ...MANUAL_OPERATION,
+            kind: 'verify',
+            target: 'base_only',
+            manual_run_id: null
+          }
+        }
+      },
+      false
+    ],
+    ['manual deploy', { repo_operations: { 'op-1': MANUAL_OPERATION } }, false],
+    ['direct push', landingDeployQueue(), false],
+    [
+      'PR verify',
+      {
+        completion_intents: {
+          [BEAD]: {
+            phase: 'holding',
+            hold: { cause: 'verify_failure', reason: 'script_failed' }
+          }
+        }
+      },
+      false
+    ],
+    [
+      'PR deploy',
+      {
+        completion_intents: {
+          [BEAD]: {
+            phase: 'needs_human',
+            terminal_reason: { stage: 'deployment_request' }
+          }
+        }
+      },
+      false
+    ],
+    [
+      'condition deadline',
+      {
+        cleanup_failed: {
+          [BEAD]: { step: 'repo_operations', reason: 'condition_wait' }
+        }
+      },
+      false
+    ],
+    [
+      'post-merge job',
+      {
+        completion_intents: {
+          [BEAD]: {
+            phase: 'needs_human',
+            terminal_reason: { stage: 'post_merge_jobs' }
+          }
+        }
+      },
+      true
+    ]
+  ])(
+    'limits automatic resolution to opted-in repositories for %s',
+    async (name, queue, unrelated) => {
+      const { auto } = makeAuto({ queue });
+
+      const outcome = name.startsWith('manual')
+        ? await auto.launchForRepoOperation({
+            workspace: REPO,
+            operation_id: 'op-1'
+          })
+        : await auto.launchForBead({ workspace: REPO, bead_id: BEAD });
+
+      expect(outcome.session).toBe(unrelated ? 'launched' : 'not_launched');
+      if (!unrelated) {
+        expect(outcome.reason).toBe('disabled');
+      }
+    }
+  );
+
   test('opens a held deploy inquiry without granting a retry or reusing a stale hold', async () => {
     const operation = {
       ...MANUAL_OPERATION,
@@ -2551,7 +2633,10 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       failure: null
     };
     const { auto, resolveRepoOperation } = makeAuto({
-      queue: { repo_operations: { 'op-1': operation } }
+      queue: {
+        repo_ops_auto_resolve: true,
+        repo_operations: { 'op-1': operation }
+      }
     });
     const input = {
       workspace: '/repo',
@@ -2762,6 +2847,7 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
     /** A needs_human terminal plus a newer cleanup stop at another step. */
     function terminalThenCleanupQueue() {
       return {
+        repo_ops_auto_resolve: true,
         completion_intents: {
           [BEAD]: {
             phase: 'needs_human',
@@ -2850,6 +2936,7 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
      */
     function heldQueue(over = {}) {
       return {
+        repo_ops_auto_resolve: true,
         auto_merge: over.auto_merge ?? true,
         completion_intents: {
           [BEAD]: {
