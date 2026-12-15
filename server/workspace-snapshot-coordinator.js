@@ -2,6 +2,7 @@ import { isBdProtocolFailure } from './bd-json.js';
 import { runBdJsonProjected as defaultRunBdJsonProjected } from './bd.js';
 import { normalizeIssueList } from './list-adapters.js';
 import { debug } from './logging.js';
+import { sharedCommands } from './worker/command-cpu.js';
 
 const ALL_ARGS = [
   'list',
@@ -215,13 +216,15 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
       trailing,
       retry_attempt
     });
-    const work = runGeneration(
-      cause,
-      request_epoch,
-      mutation_epoch,
-      generation,
-      trailing,
-      retry_attempt
+    const work = sharedCommands(() =>
+      runGeneration(
+        cause,
+        request_epoch,
+        mutation_epoch,
+        generation,
+        trailing,
+        retry_attempt
+      )
     );
     const completion = work.then((result) => {
       if (state.in_flight !== completion) {

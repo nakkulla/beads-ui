@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { promisify } from 'node:util';
+import { commandCpu } from './command-cpu.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import {
@@ -651,6 +652,7 @@ export function createResourceSampler(options) {
             )
         );
       if (!active) {
+        commandCpu.drain();
         delay.disable();
         previous = times = null;
         by_root.clear();
@@ -717,6 +719,25 @@ export function createResourceSampler(options) {
       const issues = emptyUsage();
       /** @type {Map<string,ResourceUsage>} */
       const totals = new Map();
+      // Server reaped time is excluded in cpuSeconds. Only direct command
+      // completions contribute here, never an estimate from PID membership.
+      const commands = commandCpu.drain();
+      if (elapsed > 0 && elapsed < 15000) {
+        for (const [owner, seconds] of commands) {
+          const usage = { cpu: (seconds * 1000) / elapsed, rss: null };
+          if (owner === SHARED) {
+            add(shared, usage);
+            continue;
+          }
+          const key = owner_keys.get(owner);
+          if (key) {
+            const total = totals.get(key) || emptyUsage();
+            add(total, usage);
+            totals.set(key, total);
+            add(issues, usage);
+          }
+        }
+      }
       const baselines = exitedBaselines(previous, table, zombies, records);
       for (const { sample, owner } of records.values()) {
         if (!owner || !table.has(sample.pid)) {
@@ -767,7 +788,7 @@ export function createResourceSampler(options) {
         history.push({ at_ms, cpu: usage.cpu });
         rows[bead_id] = {
           ...usage,
-          valid: usage.rss !== null,
+          valid: usage.rss !== null || usage.cpu !== null,
           history: history.slice(-13),
           ...(verification ? { verification } : {})
         };

@@ -8,9 +8,24 @@ import * as visibility from './foreign-blocker-status.js';
 import { reviewReceiptState } from './merge-gate.js';
 import { createQueueStore } from './queue-store.js';
 import { sharedPlacement } from './shared-placement.js';
+import { documentReader } from './shared-repository.js';
 import { refreshColdPeers, sharedSnapshot } from './shared-snapshot.js';
 import { readSharedGroup, resolveSharedSpec } from './shared-spec.js';
 import { specAuthoringState } from './spec-authoring.js';
+
+test('shares concurrent document reads only within a pinned revision', async () => {
+  const f = sharedFixture();
+  const tip = publish(f.source, 'new', f.sha);
+  const read = documentReader({ root: f.source, tip });
+
+  const first = read(tip, 'docs/spec.md');
+  const second = read(tip, 'docs/spec.md');
+  const old = await read(f.sha, 'docs/spec.md');
+
+  expect(second).toBe(first);
+  expect(await first).toBe('new');
+  expect(old).toBe(f.spec);
+});
 
 function nativeFixture() {
   const f = sharedFixture(true);

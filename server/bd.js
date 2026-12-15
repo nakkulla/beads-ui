@@ -22,6 +22,7 @@ import {
 } from './bd-json.js';
 import { resolveDbPath } from './db.js';
 import { debug } from './logging.js';
+import { spawnCommand } from './worker/command-cpu.js';
 import { startPhase } from './ws/request-timing.js';
 
 /**
@@ -36,6 +37,12 @@ import { startPhase } from './ws/request-timing.js';
 
 const log = debug('bd');
 const DEFAULT_BD_CONCURRENCY = 4;
+let mutation_epoch = 0;
+
+// Unknown verbs and workspace aliases may also change the runnable set.
+export function bdMutationEpoch() {
+  return mutation_epoch;
+}
 /** @type {Map<string, Promise<void>>} */
 const bd_run_lanes = new Map();
 /** @type {Map<string, ReturnType<typeof runBd>>} */
@@ -69,7 +76,7 @@ function bdConcurrencyLimit() {
  */
 export async function getGitUserName(options = {}) {
   return new Promise((resolve) => {
-    const child = spawn('git', ['config', 'user.name'], {
+    const child = spawnCommand('git', ['config', 'user.name'], {
       cwd: options.cwd || process.cwd(),
       shell: false,
       windowsHide: true
@@ -120,7 +127,19 @@ export function runBd(args, options = {}) {
   // also change the value before the next panel read runs.
   panel_reads.clear();
   const lane_key = path.resolve(options.cwd || process.cwd());
-  return withBdRunLane(lane_key, async () => runBdUnlocked(args, options));
+  const mutable = !['show', 'ready', 'list'].includes(args[0]);
+  if (mutable) {
+    mutation_epoch++;
+  }
+  return withBdRunLane(lane_key, async () => {
+    try {
+      return await runBdUnlocked(args, options);
+    } finally {
+      if (mutable) {
+        mutation_epoch++;
+      }
+    }
+  });
 }
 
 /**
@@ -157,7 +176,14 @@ function runBdUnlocked(args, options = {}) {
 
   return new Promise((resolve) => {
     const finishCommand = startPhase('command');
-    const child = spawn(bin, final_args, spawn_opts);
+    const child = spawnCommand(
+      bin,
+      final_args,
+      spawn_opts,
+      ['show', 'update', 'close', 'reopen'].includes(args[0])
+        ? (args[1] ?? null)
+        : null
+    );
 
     /** @type {string[]} */
     const out_chunks = [];
@@ -191,7 +217,11 @@ function runBdUnlocked(args, options = {}) {
             return;
           }
           timed_out = true;
-          child.kill('SIGKILL');
+          if (child.stdio?.[3]) {
+            terminateProcessGroup(child);
+          } else {
+            child.kill('SIGKILL');
+          }
         });
       }, options.timeout_ms);
       timer.unref?.();
@@ -368,7 +398,10 @@ export function runShell(bin, args, options = {}) {
   };
 
   return new Promise((resolve) => {
-    const child = spawn(bin, args, spawn_opts);
+    const child =
+      path.basename(bin) === 'git'
+        ? spawnCommand(bin, args, spawn_opts)
+        : spawn(bin, args, spawn_opts);
 
     /** @type {string[]} */
     const out_chunks = [];

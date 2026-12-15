@@ -3446,6 +3446,98 @@ describe('worker/attach waiting activity routing (UI-978d §4)', () => {
 });
 
 describe('worker/attach createLiveBd bd show parsing', () => {
+  test('reads overlay keys together and observes the next revision independently', async () => {
+    const runJson = vi.fn(async () => ({
+      code: 0,
+      stdoutJson: { id: 'UI-1', metadata: { mode: 'one', count: 2 } }
+    }));
+    const bd = createLiveBd({
+      cwd: '/ws',
+      repo: '/repo',
+      resolveBase: okBase('main'),
+      runJson: asProjected(runJson)
+    });
+
+    const first = await bd.readMetadataKeys('UI-1', [
+      'mode',
+      'count',
+      'missing'
+    ]);
+    runJson.mockResolvedValue({
+      code: 0,
+      stdoutJson: { id: 'UI-1', metadata: { mode: 'two', count: 3 } }
+    });
+    const next = await bd.readMetadataKeys('UI-1', ['mode']);
+
+    expect(first).toEqual({ mode: 'one', count: '2', missing: null });
+    expect(next).toEqual({ mode: 'two' });
+    expect(runJson).toHaveBeenCalledTimes(2);
+  });
+
+  test('shares ready within a scan and refreshes after a mutation and outside the scan', async () => {
+    let lists = 0;
+    const bd = createLiveBd({
+      cwd: '/ws',
+      repo: '/repo',
+      resolveBase: okBase('main'),
+
+      runJson: asProjected(async (args) => ({
+        code: 0,
+        stdoutJson:
+          args[0] === 'show'
+            ? { id: args[1], status: 'open' }
+            : [{ id: 'UI-' + ++lists }]
+      }))
+    });
+    const scan = bd.beginScan();
+
+    const one = await scan('UI-1');
+    const two = await scan('UI-2');
+    const { runBd } = await import('../bd.js');
+    await runBd(['update', 'UI-2', '--status', 'open'], {
+      cwd: path.join(tmp_state, 'missing')
+    }).catch(() => null);
+    const changed = await scan('UI-2');
+    const fresh = await bd.snapshotBead('UI-3');
+
+    expect([one.ready, two.ready, changed.ready, fresh.ready]).toEqual([
+      true,
+      false,
+      true,
+      true
+    ]);
+    expect(lists).toBe(3);
+  });
+
+  test('shares a concurrent scan failure and retries the next observation', async () => {
+    let shows = 0;
+    const bd = createLiveBd({
+      cwd: WS,
+      repo: WS,
+      resolveBase: okBase('main'),
+      runJson: asProjected(async (args) => {
+        if (args[0] === 'show' && ++shows === 1) {
+          throw new Error('offline');
+        }
+        return {
+          code: 0,
+          stdoutJson:
+            args[0] === 'show'
+              ? { id: 'UI-1', status: 'open' }
+              : [{ id: 'UI-1' }]
+        };
+      })
+    });
+    const scan = bd.beginScan();
+
+    const results = await Promise.allSettled([scan('UI-1'), scan('UI-1')]);
+    const next = await scan('UI-1');
+
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+    expect(next.ready).toBe(true);
+    expect(shows).toBe(2);
+  });
+
   test('readyBeadIds reads one ready payload into an id set', async () => {
     const runJson = vi.fn(async () => ({
       code: 0,

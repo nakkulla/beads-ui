@@ -67,6 +67,30 @@ export async function blob(repo, revision, filename) {
   return readGit(repo.root, ['cat-file', 'blob', revision + ':' + filename]);
 }
 
+/** One immutable source per group resolution. Never cache a failed proof.
+ *
+ * @param {{root:string,tip:string}} source */
+export function documentReader(source) {
+  const repo = { ...source };
+  /** @type {Map<string,Promise<string>>} */
+  const documents = new Map();
+  /** @param {string} revision
+   * @param {string} filename */
+  return (revision, filename) => {
+    const key = JSON.stringify([revision, filename]);
+    const pending = documents.get(key);
+    if (pending) {
+      return pending;
+    }
+    const result = blob(repo, revision, filename).catch((error) => {
+      documents.delete(key);
+      throw error;
+    });
+    documents.set(key, result);
+    return result;
+  };
+}
+
 async function searchRoots() {
   const home = os.homedir();
   const config =

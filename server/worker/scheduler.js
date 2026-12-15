@@ -173,6 +173,7 @@ import {
   selectCodexSwitchCandidate,
   windowsHaveRoom
 } from './codex-switch-candidate.js';
+import { forAttempt, sharedCommands } from './command-cpu.js';
 import {
   classifyHoldLink,
   holdEntryAt,
@@ -1138,9 +1139,11 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * a property of the machine, not of the queue.
  * @property {{
  *   snapshotBead: (bead_id: string) => Promise<BeadSnapshot>,
+ *   beginScan?:()=> (bead_id:string)=>Promise<BeadSnapshot>,
  *   setMetadata: (bead_id: string, key: string, value: string) => Promise<void>,
  *   unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
+ *   readMetadataKeys?: (bead_id:string, keys:readonly string[])=>Promise<Record<string,string|null>>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
@@ -6917,6 +6920,14 @@ export function createScheduler(deps) {
    * @returns {Promise<{ ok: true, values: Record<string, string|null> }|{ ok: false }>}
    */
   async function captureExecRestoreValues(bead_id, keys) {
+    if (deps.bd.readMetadataKeys && keys.length) {
+      try {
+        const values = await deps.bd.readMetadataKeys(bead_id, keys);
+        return { ok: true, values };
+      } catch {
+        return { ok: false };
+      }
+    }
     /** @type {Record<string, string|null>} */
     const values = {};
     for (const key of keys) {
@@ -6947,6 +6958,17 @@ export function createScheduler(deps) {
    * @returns {Promise<Record<string, string|null>|null>}
    */
   async function captureReceiptBaseline(bead_id) {
+    if (deps.bd.readMetadataKeys) {
+      try {
+        const values = await deps.bd.readMetadataKeys(
+          bead_id,
+          RECEIPT_BASELINE_KEYS
+        );
+        return values;
+      } catch {
+        return null;
+      }
+    }
     /** @type {Record<string, string|null>} */
     const values = {};
     for (const key of RECEIPT_BASELINE_KEYS) {
@@ -6970,6 +6992,19 @@ export function createScheduler(deps) {
    * @returns {Promise<Record<string, unknown>|null>}
    */
   async function readReceiptMetadata(bead_id) {
+    if (deps.bd.readMetadataKeys) {
+      try {
+        const values = await deps.bd.readMetadataKeys(
+          bead_id,
+          RECEIPT_METADATA_KEYS
+        );
+        return Object.fromEntries(
+          Object.entries(values).filter(([, value]) => value !== null)
+        );
+      } catch {
+        return null;
+      }
+    }
     /** @type {Record<string, unknown>} */
     const metadata = {};
     for (const key of RECEIPT_METADATA_KEYS) {
@@ -7060,7 +7095,9 @@ export function createScheduler(deps) {
       deps.store.snapshot(workspace).attempts?.[attempt_id] ?? null;
     /** @type {import('./receipt-check.js').ReceiptCheckResult} */
     let result;
-    const metadata = await readReceiptMetadata(bead_id);
+    const metadata = await forAttempt(workspace, bead_id, attempt_id, () =>
+      readReceiptMetadata(bead_id)
+    );
     if (!metadata) {
       result = receiptProbeError('metadata_unreadable');
     } else {
@@ -21302,11 +21339,13 @@ export function createScheduler(deps) {
         ) {
           await resumeManualHubHandoff(workspace, attempt);
         } else {
-          await observeHubAttempt(
-            workspace,
-            attempt,
-            session_lane_panes.ok ? session_lane_panes.rows : null,
-            records[attempt.bead_id + ':' + SESSION_LANE_KIND]
+          await forAttempt(workspace, attempt.bead_id, attempt.attempt_id, () =>
+            observeHubAttempt(
+              workspace,
+              attempt,
+              session_lane_panes.ok ? session_lane_panes.rows : null,
+              records[attempt.bead_id + ':' + SESSION_LANE_KIND]
+            )
           );
         }
       }
@@ -25089,7 +25128,9 @@ export function createScheduler(deps) {
       // attempt whose worktree this is.
       const claim = stale_context
         ? { claimed: false, status: snap.status ?? null }
-        : await claimBeadForDispatch(workspace, bead_id, attempt_id);
+        : await forAttempt(workspace, bead_id, attempt_id, () =>
+            claimBeadForDispatch(workspace, bead_id, attempt_id)
+          );
 
       // Record + readback workflow_mode=fast_track (double-delivered with prompt).
       // The set AND its confirming readback are contained: a bd failure or a
@@ -25097,7 +25138,9 @@ export function createScheduler(deps) {
       // a failed attempt, reverts the mode, releases the claim) — it never rejects
       // out of tick's Promise.all, and never halts the queue or pauses siblings
       // (spec §5.2).
-      const stamped = await stampWorkerWorkflowMode(bead_id);
+      const stamped = await forAttempt(workspace, bead_id, attempt_id, () =>
+        stampWorkerWorkflowMode(bead_id)
+      );
       if (!stamped.ok) {
         if (stamped.thrown === null) {
           log(
@@ -26904,7 +26947,12 @@ export function createScheduler(deps) {
           return { ok: false, reason };
         }
       }
-      return await spawnPreparedSession({ ...input, agy_pin: agy.pin });
+      return await forAttempt(
+        input.workspace,
+        input.bead_id,
+        input.attempt_id,
+        () => spawnPreparedSession({ ...input, agy_pin: agy.pin })
+      );
     } finally {
       if (input.agy_pin === undefined) {
         agy.pin?.release?.();
@@ -27738,13 +27786,15 @@ export function createScheduler(deps) {
       try {
         const attempt = deps.store.snapshot(workspace).attempts?.[attempt_id];
         backfillObservedEffort(attempt?.session_id ?? null);
-        await onSessionDone(
-          workspace,
-          attempt_id,
-          bead_id,
-          doneSnap,
-          prior_wf,
-          verdict
+        await forAttempt(workspace, bead_id, attempt_id, () =>
+          onSessionDone(
+            workspace,
+            attempt_id,
+            bead_id,
+            doneSnap,
+            prior_wf,
+            verdict
+          )
         );
         await reportCompletionSettlement(workspace, attempt_id, verdict);
       } catch (err) {
@@ -35435,7 +35485,7 @@ export function createScheduler(deps) {
             full_pass_requested = false;
           }
           rescan = false;
-          await runPass(workspace, targets);
+          await sharedCommands(() => runPass(workspace, targets));
           if (rescan && targets === null) {
             full_pass_requested = true;
           }
@@ -36770,6 +36820,9 @@ export function createScheduler(deps) {
       });
     }
     const stopped_serial_lanes = new Set();
+    const scan =
+      deps.bd?.beginScan?.() ||
+      ((/** @type {string} */ id) => deps.bd.snapshotBead(id));
     for (const entry of candidates) {
       if (targets !== null && !targets.has(entry.bead_id)) {
         continue;
@@ -36779,7 +36832,7 @@ export function createScheduler(deps) {
         if (owner && automaticImplementationHub(owner)) {
           let snap;
           try {
-            snap = await deps.bd.snapshotBead(entry.bead_id);
+            snap = await scan(entry.bead_id);
           } catch {
             recordSkipReason(workspace, entry.bead_id, 'bd_snapshot_failed');
             continue;
@@ -36870,7 +36923,7 @@ export function createScheduler(deps) {
       }
       let snap;
       try {
-        snap = await deps.bd.snapshotBead(entry.bead_id);
+        snap = await scan(entry.bead_id);
       } catch {
         recordSkipReason(workspace, entry.bead_id, 'bd_snapshot_failed');
         stopSerialLane();

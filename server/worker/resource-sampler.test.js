@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { runShell } from '../bd.js';
+import { commandCpu, forAttempt, startCommandMeter } from './command-cpu.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { createResourceSampler } from './resource-sampler.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
@@ -105,6 +107,61 @@ Pages occupied by compressor: 4.`
     readVmStat
   };
 }
+
+test.runIf(process.platform === 'darwin')(
+  'measures a short Git command without mixing timing with output',
+  async () => {
+    const { root, tick } = fixture();
+    fs.mkdirSync(root);
+    const stop = await startCommandMeter();
+    try {
+      await tick([ps(301, 1, 0)]);
+      const result = await forAttempt(root, 'UI-a', 'first', () =>
+        runShell('git', ['hash-object', '--stdin'], {
+          cwd: root,
+          input: 'hello'
+        })
+      );
+      const next = await tick([ps(301, 1, 0)]);
+
+      expect(result).toEqual({
+        code: 0,
+        stdout: 'b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0\n',
+        stderr: ''
+      });
+      expect(next?.rows['UI-a'].cpu).toBeGreaterThan(0);
+    } finally {
+      stop();
+    }
+  }
+);
+
+test('charges completed commands once and discards a replaced attempt', async () => {
+  const { root, attempts, tick, counters } = fixture();
+  attempts.second = {
+    attempt_id: 'second',
+    bead_id: 'UI-b',
+    status: 'running'
+  };
+  counters[process.pid] = { start: 1, cpu: 1, children: 0 };
+  const rows = [ps(process.pid, 1, 1)];
+  await tick(rows);
+
+  commandCpu.record(root, 'UI-a', 'first', 0.5);
+  commandCpu.record(root, 'UI-b', 'second', 1);
+  commandCpu.record(root, 'UI-a', 'obsolete', 4);
+  commandCpu.record(root + '-other', 'UI-a', 'first', 3);
+  commandCpu.record(null, null, null, 0.25);
+  counters[process.pid] = { start: 1, cpu: 1, children: 2 };
+  const next = await tick(rows);
+  const later = await tick(rows);
+
+  expect(next?.rows['UI-a'].cpu).toBe(0.1);
+  expect(next?.rows['UI-b'].cpu).toBe(0.2);
+  expect(next?.issues.cpu).toBeCloseTo(0.3);
+  expect(next?.shared.cpu).toBe(0.05);
+  expect(later?.issues.cpu).toBeNull();
+});
 
 test('adds CPU from a verification that starts and finishes between samples', async () => {
   const { tick, counters } = fixture();

@@ -75,6 +75,7 @@ import {
 } from './worker/balance-runtime.js';
 import { codexModelList } from './worker/codex-model-list.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
+import { startCommandMeter } from './worker/command-cpu.js';
 import { visibleWorkspaceRoots } from './worker/foreign-blocker-status.js';
 import { recoverHumanWaits } from './worker/human-wait-live.js';
 import { activeAccountOf } from './worker/instructions-restart.js';
@@ -638,6 +639,11 @@ server.listen(config.port, config.host, async () => {
     });
     bindResourceSampler(sampler);
     server.once('close', sampler.start());
+    void startCommandMeter()
+      .then((stop) => {
+        server.once('close', stop);
+      })
+      .catch((error) => log('command CPU unavailable: %o', error));
   } catch (err) {
     log('resource sampling unavailable: %o', err);
   }

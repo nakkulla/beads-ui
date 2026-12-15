@@ -16,7 +16,11 @@ import {
   sha256,
   validReservation
 } from './shared-design.js';
-import { blob, contained, repositories } from './shared-repository.js';
+import {
+  contained,
+  documentReader,
+  repositories
+} from './shared-repository.js';
 
 /** @param {string} root
  * @param {string} id */
@@ -108,8 +112,9 @@ export async function readSharedGroup(issue, options = {}) {
     'shared_spec_review'
   );
   const source = await locations.repository(pin);
+  const readDocument = documentReader(source);
   const spec_id = original.spec_id;
-  const content = await blob(source, pin.sha, spec_id);
+  const content = await readDocument(pin.sha, spec_id);
   const design = parseDesign(content);
   requireShared(
     isDeepStrictEqual(reference(original), { ...ref, task: design.original }) &&
@@ -148,7 +153,7 @@ export async function readSharedGroup(issue, options = {}) {
       nonempty(pin.plan_sha) && SHA.test(pin.plan_sha),
       'shared_spec_plan'
     );
-    plan = await blob(source, pin.plan_sha, plan_path);
+    plan = await readDocument(pin.plan_sha, plan_path);
     const decision = authoringDecision(md);
     const automatic =
       decision?.artifact === pin.plan_sha &&
@@ -180,16 +185,16 @@ export async function readSharedGroup(issue, options = {}) {
   }
   const revision = plan_path ? pin.plan_sha : pin.sha;
   const latest =
-    source.tip === pin.sha ? content : await blob(source, source.tip, spec_id);
+    source.tip === pin.sha ? content : await readDocument(source.tip, spec_id);
   const latest_plan = plan_path
-    ? await blob(source, source.tip, plan_path)
+    ? await readDocument(source.tip, plan_path)
     : null;
   if (latest_plan !== null) {
     const linked = planBinding(latest_plan).sha;
     requireShared(
       latest === content
         ? linked === pin.sha
-        : (await blob(source, linked, spec_id)) === latest,
+        : (await readDocument(linked, spec_id)) === latest,
       'shared_spec_plan'
     );
   }
@@ -214,10 +219,10 @@ export async function readSharedGroup(issue, options = {}) {
     );
     let previous = history.get(member.revision);
     if (!previous) {
-      const spec = await blob(source, member.spec_sha, spec_id);
+      const spec = await readDocument(member.spec_sha, spec_id);
       const old = parseDesign(spec);
       const procedure = old.plan
-        ? await blob(source, member.revision, old.plan.path)
+        ? await readDocument(member.revision, old.plan.path)
         : null;
       requireShared(
         procedure !== null

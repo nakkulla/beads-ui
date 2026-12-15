@@ -35,7 +35,12 @@ import {
   execLaneOf,
   workerLabels
 } from '../../app/utils/worker-eligibility.js';
-import { kvGetJson, runBdJsonProjected, runShell } from '../bd.js';
+import {
+  bdMutationEpoch,
+  kvGetJson,
+  runBdJsonProjected,
+  runShell
+} from '../bd.js';
 import { codexCreditStore } from '../codex-credit-store.js';
 import { getConfig } from '../config.js';
 import { debug } from '../logging.js';
@@ -68,6 +73,7 @@ import { createAutoMerge } from './auto-merge.js';
 import { createBaseSync } from './base-sync.js';
 import { createBdMetadata } from './bd-metadata.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { sharedCommands } from './command-cpu.js';
 import {
   createCleanupInterruptionAnnouncer,
   createCompletionActionDriver,
@@ -609,13 +615,65 @@ export function createLiveBd(config) {
 
   return {
     ...meta,
+    /**
+     * @param {string} bead_id
+     * @param {readonly string[]} keys
+     */
+    async readMetadataKeys(bead_id, keys) {
+      const { metadata } = await meta.readIssue(bead_id);
+      return Object.fromEntries(
+        keys.map((key) => {
+          const value =
+            metadata && typeof metadata === 'object' ? metadata[key] : null;
+          return [key, value == null ? null : String(value)];
+        })
+      );
+    },
     readyBeadIds: readReadyBeadIds,
+    // Only the advisory queue pass shares a list. Dispatch reads independently.
+    beginScan() {
+      let epoch = -1;
+      /** @type {Promise<Set<string>>|undefined} */
+      let pending;
+      function ready() {
+        if (!pending || epoch !== bdMutationEpoch()) {
+          epoch = bdMutationEpoch();
+          const request = readReadyBeadIds();
+          pending = request;
+          void request.catch(() => {
+            if (pending === request) {
+              pending = undefined;
+            }
+          });
+        }
+        return pending;
+      }
+      /** @type {Map<string,Promise<BeadSnapshot>>} */
+      const snapshots = new Map();
+      return (/** @type {string} */ id) => {
+        const key = JSON.stringify([id, bdMutationEpoch()]);
+        const existing = snapshots.get(key);
+        if (existing) {
+          return existing;
+        }
+        const result = this.snapshotBead(id, false, ready).finally(() =>
+          snapshots.delete(key)
+        );
+        snapshots.set(key, result);
+        return result;
+      };
+    },
     /**
      * @param {string} bead_id
      * @param {boolean} [include_issue]
+     * @param {typeof readReadyBeadIds} [readReady]
      * @returns {Promise<BeadSnapshot>}
      */
-    async snapshotBead(bead_id, include_issue = false) {
+    async snapshotBead(
+      bead_id,
+      include_issue = false,
+      readReady = readReadyBeadIds
+    ) {
       const shown = await runJson('show', ['show', bead_id, '--json'], {
         cwd,
         expected_id: bead_id
@@ -635,7 +693,7 @@ export function createLiveBd(config) {
       const status = typeof issue.status === 'string' ? issue.status : '';
       const closed = status === 'closed' || status === 'resolved';
 
-      const ready_ids = await readReadyBeadIds();
+      const ready_ids = await readReady();
 
       const ready = !closed && ready_ids.has(bead_id);
       const blocked = !closed && !ready_ids.has(bead_id);
@@ -1013,7 +1071,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       ) {
         return base_cache.result;
       }
-      const resolution = resolveTargetBase({ repo, gitRun });
+      const resolution = sharedCommands(() =>
+        resolveTargetBase({ repo, gitRun })
+      );
       base_inflight = resolution;
       try {
         const result = await resolution;
@@ -1121,10 +1181,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       let shared;
       if (sharedMarked(snap.placement_issue?.metadata)) {
         try {
-          const checked = await resolveSharedSpec(
-            workspace_root,
-            snap.placement_issue,
-            resume_options.check_queued_authoring !== false
+          const checked = await sharedCommands(() =>
+            resolveSharedSpec(
+              workspace_root,
+              snap.placement_issue,
+              resume_options.check_queued_authoring !== false
+            )
           );
           const {
             group,
