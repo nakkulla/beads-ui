@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   failureSummaryWords,
   recoveryWords,
@@ -35,7 +36,10 @@ import {
   repairHandoffDescription
 } from './operation-recovery.js';
 import { describePrVerification } from './pr-verification-display.js';
-import { nextExplicitManualRun } from './queue-store.js';
+import {
+  nextExplicitManualRun,
+  normalizeDeployRestart
+} from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { lastAttemptOutput } from './repo-operation-log.js';
 import {
@@ -2005,6 +2009,27 @@ export function createRepoOperationCoordinator(deps) {
     const recorded = operation.process_identity;
     const identity = recorded ?? launch;
     const consumed = operation.retry?.consumed_key;
+    const automatic_deploy =
+      operation.kind === 'deploy' &&
+      operation.source === 'automatic' &&
+      !operation.manual_request;
+    let marker = runner.readMarker(
+      workspace,
+      operation_id,
+      operation.attempt_id
+    );
+    // A readback hold already has a confirmed exit. Missing or conflicting
+    // files cannot replace it with another failure or spend a retry.
+    if (
+      automatic_deploy &&
+      operation.hold_reason === 'deployment_readback_failed' &&
+      (!marker ||
+        marker.timed_out ||
+        marker.cleanup_unconfirmed ||
+        !deploymentEnded(operation, launch, marker))
+    ) {
+      return;
+    }
     if (
       launch &&
       (launch.target_sha !== operation.target_sha ||
@@ -2021,11 +2046,6 @@ export function createRepoOperationCoordinator(deps) {
       );
       return;
     }
-    let marker = runner.readMarker(
-      workspace,
-      operation_id,
-      operation.attempt_id
-    );
     if (!marker) {
       const probe = identity ? runner.processController.probe(identity) : null;
       if (probe?.state === 'owned') {
@@ -2099,7 +2119,19 @@ export function createRepoOperationCoordinator(deps) {
       );
       return;
     }
-    if (marker) {
+    if (
+      marker?.exit_code === 0 &&
+      !marker.signal &&
+      !marker.timed_out &&
+      automatic_deploy
+    ) {
+      if (
+        await settleAutomaticDeploy(operation_id, operation, launch, marker)
+      ) {
+        await sweepDescendantCoverage(workspace, operation_id);
+        transition.reclaim(workspace, operation_id);
+      }
+    } else if (marker) {
       await settleFromMarker(workspace, operation, operation_id, marker);
     } else if (operation.kind === 'deploy') {
       await holdDeployment(operation_id, operation, 'marker_missing');
@@ -2119,6 +2151,155 @@ export function createRepoOperationCoordinator(deps) {
           repo: operation.repo_id,
           path: operation.deploy_worktree
         });
+      }
+    }
+  }
+
+  /**
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {number} finished_at
+   */
+  function laterRestart(operation, finished_at) {
+    const runtime = deps.runtime_identity;
+    const worktree = operation.deploy_worktree;
+    if (
+      !worktree ||
+      worktree !== path.resolve(deps.repo, '.worktrees', '.repo-ops-deploy') ||
+      runtime?.source_repo !== worktree ||
+      operation.script_path !== 'repo-ops/script/deploy'
+    ) {
+      return null;
+    }
+    try {
+      const restart = normalizeDeployRestart(
+        JSON.parse(
+          fs.readFileSync(
+            path.join(path.dirname(worktree), '.repo-ops-deploy.restart.json'),
+            'utf8'
+          )
+        )
+      );
+      if (
+        restart &&
+        restart.target_base === operation.target_base &&
+        restart.target_sha !== operation.target_sha &&
+        restart.target_sha === runtime.source_sha &&
+        restart.instance_id === runtime.instance_id &&
+        restart.started_at > finished_at &&
+        restart.finished_at <= now()
+      ) {
+        return restart;
+      }
+    } catch {
+      // An in-flight or unreadable restart leaves the original exit pending.
+    }
+    return null;
+  }
+
+  /**
+   * The script releases its lock before the Worker observes the exit. Check
+   * the deployment under that same lock, including the final queue write.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof runner.readLaunchMarker>} launch
+   * @param {NonNullable<ReturnType<typeof runner.readMarker>>} marker
+   */
+  async function settleAutomaticDeploy(
+    operation_id,
+    operation,
+    launch,
+    marker
+  ) {
+    const { workspace } = deps;
+    const { attempt_id, target_sha } = operation;
+    if (
+      operation.repo_id !== deps.repo ||
+      operation.state !== 'running' ||
+      operation.superseded_by ||
+      (operation.execution_hold === 'deployment_unconfirmed' &&
+        (operation.hold_reason !== 'deployment_readback_failed' ||
+          operation.exit_code !== 0 ||
+          operation.signal !== null))
+    ) {
+      return false;
+    }
+    if (
+      operation.deploy_evidence_invalid ||
+      !target_sha ||
+      !launch ||
+      launch.pid !== operation.process_identity?.pid ||
+      launch.pgid !== operation.process_identity.pgid ||
+      !launch.log_path ||
+      launch.log_path !== operation.log_path ||
+      marker.cleanup_unconfirmed ||
+      marker.signal !== null ||
+      (marker.raw_exit_code != null && marker.raw_exit_code !== 0) ||
+      !Number.isSafeInteger(marker.started_at) ||
+      marker.started_at <= 0 ||
+      !Number.isSafeInteger(marker.finished_at)
+    ) {
+      holdExecution(
+        operation_id,
+        operation,
+        'deployment_unconfirmed',
+        'deployment_readback_failed',
+        marker
+      );
+      return false;
+    }
+    const lock = await deployLock({
+      repo: deps.repo,
+      nonblocking: true,
+      timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+    });
+    try {
+      const exact = lock.ok && (await progressTargetAligned(target_sha)).ok;
+      if (!exact && operation.execution_hold === 'cleanup_unconfirmed') {
+        return false;
+      }
+      const restart =
+        lock.ok && !exact ? laterRestart(operation, marker.finished_at) : null;
+      const covered =
+        restart &&
+        (await containsDelivery(operation, restart.target_sha)) &&
+        (await progressTargetAligned(restart.target_sha)).ok &&
+        isDeepStrictEqual(restart, laterRestart(operation, marker.finished_at));
+      if (
+        !isDeepStrictEqual(operation, observe(operation_id)) ||
+        !isDeepStrictEqual(
+          launch,
+          runner.readLaunchMarker(workspace, operation_id, attempt_id)
+        ) ||
+        !isDeepStrictEqual(
+          marker,
+          runner.readMarker(workspace, operation_id, attempt_id)
+        )
+      ) {
+        return false;
+      }
+      if (!exact && !covered) {
+        holdExecution(
+          operation_id,
+          operation,
+          'deployment_unconfirmed',
+          'deployment_readback_failed',
+          marker
+        );
+        return false;
+      }
+      return deps.store.settleRepoOperation(workspace, {
+        operation_id,
+        attempt_id,
+        exit_code: 0,
+        signal: null,
+        finished_at: marker.finished_at,
+        log_digest: fileSha256(launch.log_path, marker.started_at),
+        ...(restart ? { restart_evidence: restart } : {})
+      }).ok;
+    } finally {
+      if (lock.ok) {
+        await lock.release();
       }
     }
   }
@@ -5752,6 +5933,17 @@ export function createRepoOperationCoordinator(deps) {
     ) {
       return false;
     }
+    return containsDelivery(operation, success.target_sha);
+  }
+
+  /**
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {string} target_sha
+   */
+  async function containsDelivery(operation, target_sha) {
+    if (!operation.target_sha || !operation.subjects.length) {
+      return false;
+    }
     const refs = new Set([
       operation.target_sha,
       ...operation.subjects.map((entry) => entry.merged_sha)
@@ -5759,8 +5951,7 @@ export function createRepoOperationCoordinator(deps) {
     for (const ref of refs) {
       if (
         !/^[a-f0-9]{40}$/.test(ref) ||
-        (ref !== success.target_sha &&
-          !(await isCoveredByDescendant(ref, success.target_sha)))
+        (ref !== target_sha && !(await isCoveredByDescendant(ref, target_sha)))
       ) {
         return false;
       }

@@ -1098,6 +1098,7 @@
  * @property {number} [deploy_order] - Queue revision at prerecord, before which legacy records sort.
  * @property {string} [manual_request] - Receipt of a direct settings confirmation.
  * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
+ * @property {NonNullable<ReturnType<typeof normalizeDeployRestart>>} [restart_evidence] - Later live service proof, separate from the original runner exit.
  * @property {FixWait} [fix_wait]
  * @property {number} [early_diagnosis_at]
  * @property {Record<string, number>} [coverage_resumed] - Per subject Bead,
@@ -6550,6 +6551,37 @@ function coverageResumed(value) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+/** @param {unknown} value */
+export function normalizeDeployRestart(value) {
+  if (
+    !isRecord(value) ||
+    value.schema !== 1 ||
+    value.result !== 'ok' ||
+    !isSha(value.target_sha) ||
+    typeof value.target_base !== 'string' ||
+    !value.target_base ||
+    typeof value.instance_id !== 'string' ||
+    !/^[A-Za-z0-9._-]{1,128}$/.test(value.instance_id) ||
+    typeof value.started_at !== 'number' ||
+    !Number.isSafeInteger(value.started_at) ||
+    value.started_at <= 0 ||
+    typeof value.finished_at !== 'number' ||
+    !Number.isSafeInteger(value.finished_at) ||
+    value.finished_at < value.started_at
+  ) {
+    return null;
+  }
+  return {
+    schema: 1,
+    result: 'ok',
+    target_base: value.target_base,
+    target_sha: value.target_sha,
+    instance_id: value.instance_id,
+    started_at: value.started_at,
+    finished_at: value.finished_at
+  };
+}
+
 /**
  * @param {unknown} value
  * @returns {RepoOperation|null}
@@ -6598,6 +6630,10 @@ function normalizeRepoOperation(value) {
   const identity_raw = isRecord(value.process_identity)
     ? value.process_identity
     : null;
+  const restart =
+    value.kind === 'deploy' && value.state === 'succeeded'
+      ? normalizeDeployRestart(value.restart_evidence)
+      : null;
   const failure = normalizeRepoOperationFailure(value.failure);
   const retry = normalizeRepoOperationRetry(value.retry, value.state, failure);
   const recovery = normalizeRepoOperationRecovery(value.recovery);
@@ -6676,6 +6712,13 @@ function normalizeRepoOperation(value) {
     repo_id: value.repo_id,
     kind: value.kind,
     subjects,
+    ...(value.kind === 'deploy' &&
+    state === 'running' &&
+    (value.deploy_evidence_invalid === true ||
+      (Array.isArray(value.subjects) &&
+        value.subjects.length !== subjects.length))
+      ? { deploy_evidence_invalid: /** @type {const} */ (true) }
+      : {}),
     ...(Number.isSafeInteger(value.deploy_order)
       ? { deploy_order: Number(value.deploy_order) }
       : {}),
@@ -6685,6 +6728,7 @@ function normalizeRepoOperation(value) {
     ...(typeof value.covered_by === 'string'
       ? { covered_by: value.covered_by }
       : {}),
+    ...(restart ? { restart_evidence: restart } : {}),
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     ...(value.kind === 'verify' &&
     (value.verify_stage === 'pre_merge' || value.verify_stage === 'post_merge')
@@ -12987,7 +13031,7 @@ export function createQueueStore(options = {}) {
      * a previously terminal record.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean }} input
+     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean, restart_evidence?: RepoOperation['restart_evidence'] }} input
      * @returns {QueueOpResult}
      */
     settleRepoOperation(workspace, input) {
@@ -13030,6 +13074,9 @@ export function createQueueStore(options = {}) {
         if (operation.exit_code === 0 && !operation.signal && !input.failure) {
           operation.state = 'succeeded';
           operation.failure = null;
+          if (input.restart_evidence) {
+            operation.restart_evidence = { ...input.restart_evidence };
+          }
           if (
             operation.retry?.consumed_key &&
             operation.retry.first_failure &&

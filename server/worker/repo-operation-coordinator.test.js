@@ -8184,7 +8184,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
    * to, the way the shared worktree does: after the first run aligned the
    * target, HEAD already holds it.
    *
-   * @param {{ instance?: string, progress?: boolean, lockBusy?: (options:any) => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
+   * @param {{ instance?: string, runtime_sha?: string, aligned?: (sha:string)=>boolean, missing_ref?:string, progress?: boolean, lockBusy?: (options:any) => boolean, probe?: (identity: any) => any, repo?: string, sleep?: (ms: number) => Promise<void>, now?: () => number, conditionWaitPolicy?: () => any, timeline?: { append: (input: any) => unknown }, notify?: any, failureConversation?: any, comment?: (bead_id: string, text: string) => Promise<void> }} [options]
    */
   function retryHarness(options = {}) {
     const deploy = { head: /** @type {string|null} */ (null) };
@@ -8214,6 +8214,13 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       locks: createLockManager(),
       gitRun: async (args) => {
         const result = await retryGit(args);
+        if (
+          args[0] === 'merge-base' &&
+          args[3] === FINAL &&
+          args[2] === options.missing_ref
+        ) {
+          result.code = 1;
+        }
         if (options.progress && args[0] === 'show') {
           result.stdout = [CONFIG, VERIFY_CONFIG]
             .map((text) => text + '\ntimeout_mode = "progress"')
@@ -8275,7 +8282,9 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
           };
         },
         verifyCovered: async () => ({ ok: true }),
-        verifyAligned: async () => ({ ok: true })
+        verifyAligned: async (/** @type {{target_sha:string}} */ input) => ({
+          ok: options.aligned?.(input.target_sha) ?? true
+        })
       }),
       deployLock: /** @type {never} */ (
         async (/** @type {any} */ input) =>
@@ -8311,7 +8320,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         ? {
             runtime_identity: {
               source_repo: path.join(root, '.worktrees', '.repo-ops-deploy'),
-              source_sha: TARGET,
+              source_sha: options.runtime_sha ?? TARGET,
               instance_id: options.instance
             }
           }
@@ -9273,6 +9282,219 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       confirmed: true
     };
   }
+
+  const restart = {
+    schema: 1,
+    result: 'ok',
+    target_sha: FINAL,
+    target_base: 'main',
+    instance_id: 'shared-server',
+    started_at: 20,
+    finished_at: 30
+  };
+
+  /** @param {object} checkpoint */
+  function writeRestart(checkpoint) {
+    const directory = path.join(root, '.worktrees');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(
+      path.join(directory, '.repo-ops-deploy.restart.json'),
+      JSON.stringify(checkpoint)
+    );
+  }
+
+  test.each([false, true])(
+    'uses a later live restart to confirm the original exit without relaunch (restored=%s)',
+    async (restored) => {
+      let clock = 10;
+      const options = {
+        progress: true,
+        now: () => clock,
+        instance: restart.instance_id,
+        runtime_sha: FINAL,
+        aligned: (/** @type {string} */ sha) => sha === FINAL
+      };
+      const first = retryHarness(options);
+      const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      const id = String(run.operation_id);
+      const original = first.coordinator.observe(id);
+      first.marker.current = { exit_code: 0, signal: null };
+      clock = 40;
+      if (restored) {
+        await first.coordinator.reconcile(root);
+        expect(first.coordinator.observe(id)?.hold_reason).toBe(
+          'deployment_readback_failed'
+        );
+      }
+      const worker = restored ? retryHarness(options) : first;
+      worker.marker.current = first.marker.current;
+      writeRestart(restart);
+
+      await worker.coordinator.reconcile(root);
+      await worker.coordinator.reconcile(root);
+      const next = retryHarness(options);
+      const evidence = await next.coordinator.deploymentEvidence(id, {
+        target_base: 'main',
+        ...DEPLOY_SUBJECT.subjects[0]
+      });
+
+      expect(evidence).toEqual({ state: 'succeeded', operation_id: id });
+      expect(next.coordinator.observe(id)).toMatchObject({
+        attempt_id: original?.attempt_id,
+        target_sha: TARGET,
+        subjects: DEPLOY_SUBJECT.subjects,
+        finished_at: 10,
+        exit_code: 0,
+        retry: null,
+        restart_evidence: restart
+      });
+      expect(first.start).toHaveBeenCalledOnce();
+      if (restored) {
+        expect(worker.start).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  test('keeps automatic readback pending across missing or conflicting exits until the exact target is clean', async () => {
+    let clean = false;
+    let busy = false;
+    const worker = retryHarness({
+      progress: true,
+      probe: () => ({ state: 'gone' }),
+      aligned: (sha) => clean && sha === TARGET,
+      lockBusy: () => busy
+    });
+    const run = await worker.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const success = { exit_code: 0, signal: null };
+    worker.marker.current = success;
+    await worker.coordinator.reconcile(root);
+    const held = worker.coordinator.observe(id);
+
+    clean = true;
+    for (const exit of [null, { exit_code: 1, signal: null }, success]) {
+      busy = exit === success;
+      worker.marker.current = exit;
+      await worker.coordinator.reconcile(root);
+      expect(worker.coordinator.observe(id)).toEqual(held);
+    }
+    busy = false;
+    await worker.coordinator.reconcile(root);
+
+    expect(held?.hold_reason).toBe('deployment_readback_failed');
+    expect(worker.coordinator.observe(id)).toMatchObject({
+      state: 'succeeded',
+      attempt_id: held?.attempt_id,
+      target_sha: TARGET
+    });
+    expect(worker.coordinator.observe(id)?.restart_evidence).toBeUndefined();
+    expect(worker.start).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    { name: 'failed', patch: { result: 'failed' } },
+    {
+      name: 'in progress',
+      patch: { result: undefined, finished_at: undefined }
+    },
+    { name: 'wrong instance', patch: { instance_id: 'retired' } },
+    { name: 'wrong branch', patch: { target_base: 'release' } },
+    { name: 'wrong commit', patch: { target_sha: ADVANCED_HEAD } },
+    { name: 'stale', patch: { started_at: 9 } },
+    { name: 'reversed times', patch: { finished_at: 19 } },
+    { name: 'future', patch: { finished_at: 41 } },
+    { name: 'missing target', missing_ref: TARGET },
+    { name: 'missing subject', missing_ref: HEAD },
+    { name: 'dirty worktree' },
+    { name: 'checkpoint replaced' },
+    { name: 'hold changed' }
+  ])(
+    'rejects incomplete readback proof ($name)',
+    async ({ name, patch, missing_ref }) => {
+      let clock = 10;
+      const worker = retryHarness({
+        progress: true,
+        now: () => clock,
+        instance: restart.instance_id,
+        runtime_sha: FINAL,
+        missing_ref,
+        aligned: (sha) => {
+          if (sha !== FINAL) {
+            return false;
+          }
+          if (name === 'checkpoint replaced') {
+            writeRestart({ ...restart, result: 'failed' });
+          }
+          if (name === 'hold changed') {
+            worker.store.holdRepoOperation(root, {
+              operation_id: id,
+              attempt_id,
+              hold: 'cleanup_unconfirmed',
+              reason: 'supervisor_lost'
+            });
+          }
+          return name !== 'dirty worktree';
+        }
+      });
+      const run = await worker.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      const id = String(run.operation_id);
+      const { attempt_id } = worker.store.snapshot(root).repo_operations[id];
+      worker.marker.current = { exit_code: 0, signal: null };
+      clock = 40;
+      writeRestart({ ...restart, ...patch });
+
+      await worker.coordinator.reconcile(root);
+      await worker.coordinator.reconcile(root);
+
+      expect(worker.coordinator.observe(id)).toMatchObject({
+        state: 'running',
+        attempt_id,
+        hold_reason:
+          name === 'hold changed'
+            ? 'supervisor_lost'
+            : 'deployment_readback_failed',
+        retry: null
+      });
+      expect(worker.start).toHaveBeenCalledOnce();
+    }
+  );
+
+  test('rejects readback proof after restore dropped a malformed subject', async () => {
+    const first = retryHarness({ progress: true, now: () => 10 });
+    const run = await first.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+    const id = String(run.operation_id);
+    const file = path.join(root, 'queue.json');
+    const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+    queue.repo_operations[id].subjects.push({
+      bead_id: 'UI-2',
+      merged_sha: null
+    });
+    fs.writeFileSync(file, JSON.stringify(queue));
+    writeRestart(restart);
+    const worker = retryHarness({
+      progress: true,
+      now: () => 40,
+      instance: restart.instance_id,
+      runtime_sha: FINAL,
+      aligned: (sha) => sha === FINAL
+    });
+    worker.marker.current = { exit_code: 0, signal: null };
+
+    await worker.coordinator.reconcile(root);
+
+    expect(worker.coordinator.observe(id)).toMatchObject({
+      state: 'running',
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'deployment_readback_failed',
+      exit_code: 0
+    });
+    const checked = await worker.coordinator.confirmDeployment(
+      deploymentCheck(worker, id)
+    );
+    expect(checked.ok).toBe(true);
+    expect(worker.coordinator.observe(id)?.state).toBe('failed');
+    expect(worker.start).not.toHaveBeenCalled();
+  });
 
   test('confirms a checked deployment as failed without spending or resetting its consumed retry', async () => {
     const first = retryHarness({ progress: true, now: () => 12345 });
