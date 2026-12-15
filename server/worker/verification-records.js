@@ -1,17 +1,164 @@
 /**
- * Read-only host lease display. Only the local Worker can establish ownership.
+ * Only the local Worker can establish ownership. Host diagnostics grant none.
  *
- * @import { VerificationResource, MachineResources } from '../../types/worker-resources.js'
+ * @import { VerificationResource, MachineResources, ResourceWait, HistorySummary } from '../../types/worker-resources.js'
+ * @typedef {{instance_id:string,seq:number,at_ms:number,cpu_idle_pct:number|null,loop_delay_ms:number|null,memory_pressure:MachineResources['memory_pressure']}} PressurePoint
  * @typedef {VerificationResource & {workspace:string,run_id:string,bead_id:string|null,attempt_id:string|null,target_sha?:string,pgid?:number,at_ms:number}} Run
  * @typedef {Pick<MachineResources,'target'|'mode'|'recommended'|'reason'>} Policy
  */
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 const WORKSPACES = ['beads-ui', 'dotfiles', 'hermes-ops'];
 const UID = process.getuid?.();
+const execute = promisify(execFile);
+const HOST = path.join(os.homedir(), 'bin', 'verification-resources');
+export const WAIT_LIMIT_MS = 120000;
+const SAMPLE_PERIOD = 5000;
+const SAMPLES_PER_FILE = 180;
+const MAX_SAMPLES = 120960;
+
+/** @param {string} repo */
+export function supportsPressure(repo) {
+  return (
+    process.platform === 'darwin' && WORKSPACES.includes(path.basename(repo))
+  );
+}
+
+/**
+ * @param {string} [home]
+ * @param {number} [timeout]
+ */
+export async function readPressure(home = os.homedir(), timeout = 1000) {
+  const { stdout } = await execute(HOST, ['pressure', '--json'], {
+    env: { HOME: home, PATH: process.env.PATH },
+    timeout,
+    killSignal: 'SIGKILL',
+    maxBuffer: 4096
+  });
+  const { state, reason, at_ms } = JSON.parse(stdout);
+  const now = Date.now();
+  if (state === 'inactive' && reason === 'policy' && at_ms === null) {
+    return { state, reason, at_ms };
+  }
+  if (
+    Number.isSafeInteger(at_ms) &&
+    at_ms <= now &&
+    now - at_ms < 15000 &&
+    ((state === 'overloaded' &&
+      ['cpu_delay', 'critical_memory'].includes(reason)) ||
+      (state === 'intermediate' && reason === 'sampling') ||
+      (state === 'recovered' && reason === 'recovery'))
+  ) {
+    return { state, reason, at_ms };
+  }
+  return { state: 'unknown', reason: 'pressure_unavailable', at_ms: null };
+}
+
+/** @param {any} value
+ * @returns {ResourceWait|undefined}
+ */
+export function pressureWait(value) {
+  if (
+    !value ||
+    !Number.isSafeInteger(value.wait_started_ms) ||
+    value.wait_started_ms < 0 ||
+    !Number.isSafeInteger(value.wait_deadline_ms) ||
+    value.wait_deadline_ms !== value.wait_started_ms + WAIT_LIMIT_MS ||
+    !Number.isSafeInteger(value.next_check_ms) ||
+    value.next_check_ms <= value.wait_started_ms ||
+    value.next_check_ms > value.wait_deadline_ms ||
+    !['cpu_delay', 'critical_memory', 'sampling'].includes(value.wait_reason)
+  ) {
+    return undefined;
+  }
+  const { wait_started_ms, wait_deadline_ms, next_check_ms, wait_reason } =
+    value;
+  return { wait_started_ms, wait_deadline_ms, next_check_ms, wait_reason };
+}
+
+/** @param {unknown} n */
+function count(n) {
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) {
+    throw new Error('invalid history count');
+  }
+  return n;
+}
+
+/** @param {any} values
+ * @param {string[]} keys
+ */
+function counts(values, keys) {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
+    throw new Error('invalid history counters');
+  }
+  return Object.fromEntries(
+    keys
+      .filter((key) => Object.hasOwn(values, key))
+      .map((key) => [key, count(values[key])])
+  );
+}
+
+/**
+ * Keep deduplication, UTC boundaries and candidate identity in the host.
+ *
+ * @param {string} home
+ * @returns {Promise<HistorySummary>}
+ */
+export async function readHistorySummary(home) {
+  const { stdout } = await execute(HOST, ['history', '--json'], {
+    env: { HOME: home, PATH: process.env.PATH },
+    timeout: 10000,
+    killSignal: 'SIGKILL',
+    maxBuffer: 65536
+  });
+  const data = JSON.parse(stdout);
+  if (
+    data?.version !== 1 ||
+    !Array.isArray(data.days) ||
+    data.days.length > 8
+  ) {
+    throw new Error('invalid history');
+  }
+  const days = data.days.map((/** @type {any} */ row) => {
+    if (typeof row.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.day)) {
+      throw new Error('invalid history date');
+    }
+    return {
+      day: row.day,
+      wait_count: count(row.wait_count),
+      pressure_wait_ms: count(row.pressure_wait_ms),
+      capacity_wait_ms: count(row.capacity_wait_ms),
+      repeat_ms: count(row.repeat_ms),
+      failure_then_success: count(row.failure_then_success),
+      unknown_pressure: count(row.unknown_pressure),
+      outcomes: counts(row.outcomes, [
+        'success',
+        'failed',
+        'unknown',
+        'expired',
+        'cancelled',
+        'skipped',
+        'condition_wait'
+      ]),
+      misses: counts(row.misses, [
+        'changed',
+        'missing',
+        'failed',
+        'pending',
+        'unavailable',
+        'policy',
+        'explicit'
+      ])
+    };
+  });
+  return { warnings: count(data.warnings), days };
+}
 
 /**
  * @param {string} directory
@@ -237,12 +384,13 @@ export async function readVerificationRecords(home, now) {
 /**
  * @param {string} base
  * @param {object} sample
+ * @param {string} [name]
  */
-export async function writePressure(base, sample) {
+export async function writePressure(base, sample, name = 'pressure.json') {
   if (!(await safeDirectory(base))) {
-    return;
+    throw new Error('unsafe pressure directory');
   }
-  const target = path.join(base, 'pressure.json');
+  const target = path.join(base, name);
   const previous = await lstat(target).catch((error) => {
     if (error.code !== 'ENOENT') {
       throw error;
@@ -250,7 +398,7 @@ export async function writePressure(base, sample) {
     return null;
   });
   if (previous && !privateFile(previous)) {
-    return;
+    throw new Error('unsafe pressure file');
   }
   const temp = path.join(base, '.pressure-' + randomUUID());
   const handle = await open(temp, 'wx', 0o600);
@@ -263,5 +411,70 @@ export async function writePressure(base, sample) {
     await rename(temp, target);
   } finally {
     await unlink(temp).catch(() => {});
+  }
+}
+
+/**
+ * A 15-minute file stays within the v1 read limit. Keep at most one sample
+ * per five-second interval even across restarts. This archive is never used
+ * to reconstruct the live decision window.
+ *
+ * @param {string} base
+ * @param {PressurePoint} point
+ */
+export async function archivePressure(base, point) {
+  const directory = path.join(base, 'machine-samples');
+  await mkdir(directory, { mode: 0o700 }).catch((err) => {
+    if (err.code !== 'EEXIST') {
+      throw err;
+    }
+  });
+  if (!(await safeDirectory(directory))) {
+    throw new Error('unsafe archive directory');
+  }
+  const tick = Math.floor(point.at_ms / SAMPLE_PERIOD);
+  const cutoff = tick - MAX_SAMPLES + 1;
+  const first = Math.floor(cutoff / SAMPLES_PER_FILE);
+  const current = Math.floor(tick / SAMPLES_PER_FILE);
+  const files = await readdir(directory);
+  for (const file of files) {
+    if (/^\d+\.json$/.test(file) && Number(file.slice(0, -5)) < first) {
+      const expired = path.join(directory, file);
+      if (privateFile(await lstat(expired))) {
+        await unlink(expired);
+      }
+    }
+  }
+  for (const index of [current, first]) {
+    const name = index + '.json';
+    const row = files.includes(name)
+      ? await record(path.join(directory, name), point.at_ms)
+      : null;
+    const samples = Array.isArray(row?.samples) ? row.samples : [];
+    const kept = samples.filter((/** @type {PressurePoint} */ sample) => {
+      const slot = Math.floor(sample.at_ms / SAMPLE_PERIOD);
+      return (
+        slot >= cutoff &&
+        slot < tick &&
+        Math.floor(slot / SAMPLES_PER_FILE) === index
+      );
+    });
+    if (index === current) {
+      kept.push(point);
+    } else if (kept.length === samples.length) {
+      continue;
+    } else if (!kept.length) {
+      await unlink(path.join(directory, name));
+      continue;
+    }
+    await writePressure(
+      directory,
+      {
+        version: 1,
+        at_ms: point.at_ms,
+        samples: kept.slice(-SAMPLES_PER_FILE)
+      },
+      name
+    );
   }
 }

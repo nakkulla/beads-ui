@@ -504,6 +504,7 @@ const DONE_KIND_LABELS = {
  *   attempt_id?: string|null,
  *   run_state?: 'running'|'paused'|'failed'|'parked'|'retry_wait'|'waiting'|'provider_hold',
  *   deploy_wait?: NonNullable<ReturnType<typeof quickfixDeployProgress>>,
+ *   deploy_pressure?: import('../../../types/worker-resources.js').ResourceWait,
  *   deployment?: import('./merge-live-progress.js').DirectDeployment,
  *   status_label?: string,
  *   can_pause?: boolean,
@@ -3620,9 +3621,19 @@ export function buildLanes(workspaces, workspaces_state, options) {
     const repo_operations = Array.isArray(workspace.repo_operations)
       ? workspace.repo_operations
       : [];
+    const pending_manual = Array.isArray(workspace.manual_deploy_requests)
+      ? workspace.manual_deploy_requests
+          .filter(
+            (row) =>
+              !row.execution_id &&
+              row.state === 'queued' &&
+              row.wait?.reason === 'resource_wait'
+          )
+          .map((row) => ({ ...row, kind: 'deploy', source: 'manual' }))
+      : [];
     repo_operations_by_root.set(
       root_dir,
-      repo_operations.map((operation) => {
+      [...repo_operations, ...pending_manual].map((operation) => {
         const operation_subjects = operation?.subjects;
         if (
           !Array.isArray(operation_subjects) ||
@@ -5620,7 +5631,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       /** @type {Record<string,import('../../../server/worker/deploy-exclusion.js').DeployCard>|undefined} */ (
         workspace?.deploy_cards
       );
-    if (cards || item.deploy_wait) {
+    if (
+      cards ||
+      item.deploy_wait ||
+      (item.lane === 'pr_wait' && workspace?.repo_operations?.length)
+    ) {
       const attempt = workspace?.attempts?.[item.attempt_id ?? ''];
       const id =
         attempt?.quickfix_deploy?.id ??
@@ -5644,6 +5659,21 @@ export function buildLanes(workspaces, workspaces_state, options) {
         });
       const current =
         progress?.held_deploy?.operation_id ?? progress?.operation?.id;
+      const waiting =
+        (id || current) &&
+        Array.isArray(workspace?.repo_operations) &&
+        workspace.repo_operations.find(
+          (/** @type {any} */ op) =>
+            op.operation_id === (id || current) &&
+            op.kind === 'deploy' &&
+            ['queued', 'retry_pending'].includes(op.state) &&
+            !op.execution_hold &&
+            !op.superseded_by &&
+            op.wait?.reason === 'resource_wait'
+        );
+      if (waiting) {
+        item.deploy_pressure = waiting.wait;
+      }
       const card = id
         ? cards?.[id]
         : item.lane === 'pr_wait'
@@ -6196,7 +6226,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       .filter((entry) => entry?.resources)
       .map((entry) => [entry.root_dir, entry.resources])
   );
-  if (devices.size) {
+  if (
+    devices.size ||
+    model.running.some((item) => item.deploy_pressure) ||
+    model.pr_wait.some((item) => item.deploy_pressure)
+  ) {
     for (const bucket of laneItemBuckets(model).buckets) {
       for (const item of bucket) {
         applyResource(item, devices.get(item.root_dir));

@@ -76,17 +76,19 @@ File-backed pages: 500.
 Pages wired down: 20.
 Pages occupied by compressor: 4.`
   );
-  const sampler = createResourceSampler({
-    home,
-    now: () => now,
-    sources: () => new Map([[root, { attempts, repo_operations }]]),
-    readProcesses,
-    readCounters,
-    readVmStat,
-    cores: 8,
-    bytes: 2 ** 35,
-    memoryPressure: async () => null
-  });
+  const create = () =>
+    createResourceSampler({
+      home,
+      now: () => now,
+      sources: () => new Map([[root, { attempts, repo_operations }]]),
+      readProcesses,
+      readCounters,
+      readVmStat,
+      cores: 8,
+      bytes: 2 ** 35,
+      memoryPressure: async () => null
+    });
+  let sampler = create();
   /** @param {string[]} next */
   async function tick(next) {
     rows = next;
@@ -100,6 +102,12 @@ Pages occupied by compressor: 4.`
     attempts,
     repo_operations,
     sampler,
+    restart() {
+      sampler = create();
+    },
+    advance(/** @type {number} */ ms) {
+      now += ms;
+    },
     tick,
     readProcesses,
     counters,
@@ -107,6 +115,51 @@ Pages occupied by compressor: 4.`
     readVmStat
   };
 }
+
+test('keeps a six-sample window only for the current server during a deploy wait', async () => {
+  const { attempts, repo_operations, dir, tick, restart, advance } = fixture();
+  attempts.first.status = 'done';
+  repo_operations.deploy = {
+    state: 'queued',
+    kind: 'deploy',
+    subjects: [{ bead_id: 'UI-a' }],
+    resource_wait: {
+      wait_started_ms: START,
+      wait_deadline_ms: START + 120000,
+      next_check_ms: START + 5000,
+      wait_reason: 'critical_memory'
+    }
+  };
+  const sample = [ps(101, 1, 1)];
+  const read = () =>
+    JSON.parse(fs.readFileSync(path.join(dir, 'pressure.json'), 'utf8'));
+
+  for (let i = 0; i < 7; i++) {
+    await tick(sample);
+  }
+  const before = read();
+  restart();
+  await tick(sample);
+  const after = read();
+  attempts.first.status = 'running';
+  advance(7 * 86400000);
+  await tick(sample);
+  const archive = path.join(dir, 'machine-samples');
+  const files = fs.readdirSync(archive);
+
+  expect(before.history.map((/** @type {any} */ row) => row.seq)).toEqual([
+    2, 3, 4, 5, 6, 7
+  ]);
+  expect(before).toMatchObject(before.history.at(-1));
+  expect(after.instance_id).not.toBe(before.instance_id);
+  expect(after.history).toHaveLength(1);
+  expect(after.cpu_idle_pct).toBeNull();
+  expect(files).toHaveLength(1);
+  const file = path.join(archive, files[0]);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).samples).toHaveLength(1);
+  expect(fs.readFileSync(file, 'utf8')).not.toMatch(/private|pid|UI-a/);
+});
 
 test.runIf(process.platform === 'darwin')(
   'measures a short Git command without mixing timing with output',
@@ -372,7 +425,7 @@ test('keeps queue reads independent of overlapping or failed samples and skips i
 });
 
 test('binds a private waiting record to a live matching launch and writes numeric pressure only', async () => {
-  const { dir, root, repo_operations, tick } = fixture();
+  const { dir, root, repo_operations, tick, sampler } = fixture();
   repo_operations.verify = {
     kind: 'verify',
     state: 'running',
@@ -420,6 +473,21 @@ test('binds a private waiting record to a live matching launch and writes numeri
   const pressure = JSON.parse(
     fs.readFileSync(path.join(dir, 'pressure.json'), 'utf8')
   );
+  const fields = {
+    wait_kind: 'resource_wait',
+    wait_started_ms: run.since_ms,
+    wait_deadline_ms: run.since_ms + 120000,
+    wait_reason: 'cpu_delay',
+    next_check_ms: START + 15000
+  };
+  fs.writeFileSync(
+    filename,
+    JSON.stringify({ ...run, at_ms: START + 10000, ...fields })
+  );
+  const waiting = await tick(sample);
+  repo_operations.verify.attempt_id = 'different';
+  const replaced = sampler.get(root);
+  repo_operations.verify.attempt_id = 'op-1';
   fs.writeFileSync(
     filename,
     JSON.stringify({ ...run, target_sha: 'b'.repeat(40) })
@@ -436,6 +504,8 @@ test('binds a private waiting record to a live matching launch and writes numeri
     granted: 0
   });
   expect(JSON.stringify(observed)).not.toContain('secret');
+  expect(waiting?.rows['UI-q'].verification).toMatchObject(fields);
+  expect(replaced?.rows['UI-q']).toBeUndefined();
   expect(pressure).toMatchObject({
     version: 1,
     cores: 8,

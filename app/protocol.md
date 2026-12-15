@@ -806,7 +806,17 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   logical cores, RSS is in bytes, and null means unmeasured. History holds at
   most 13 points from the current minute. Resource updates change only their own
   keyed fields and never advance the queue revision. Process identities, command
-  lines, paths and environment variables stay local.
+  lines, paths and environment variables stay local. A verified waiting run can
+  include `wait_kind: "resource_wait"`, `wait_started_ms`, `wait_deadline_ms`,
+  `next_check_ms` and `wait_reason` (CPU and server delay, critical memory, or
+  continued sampling). Its v1 `reason: "capacity"` remains unchanged. A ready
+  automatic deployment or pending manual receipt carries the same timing fields
+  in `wait` with `reason: "resource_wait"`. A queue turn, verification slot and
+  exit 75 remain distinct. None of these displays authorizes a launch or retry.
+  Optional `history_summary` is the host-wide rolling seven-day aggregation by
+  UTC finish date. It includes warning counts, results, missing pressure, waits,
+  reuse misses and the sum of repeated execution durations. When `idle` is true
+  only this history is available.
 
 - Each repository queue stores `placement_strategy` as `aggressive` (default for
   older queues) or `conservative`. Its value participates in the placement

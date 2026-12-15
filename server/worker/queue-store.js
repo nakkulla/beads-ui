@@ -1094,13 +1094,17 @@
  * @property {{ key: string, operation_id: string }|null} repair
  */
 /**
- * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, failure?:string}} ManualDeployRequest
+ * @import {ResourceWait} from '../../types/worker-resources.js'
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
  */
 /**
  * @typedef {Object} RepoOperation
  * @property {Record<string,import('./pr-failure-skip.js').FailureSkip & {at:number, merge_rejected?:true}>} [pr_skips]
  * @property {number} [deploy_order] - Queue revision at prerecord, before which legacy records sort.
  * @property {string} [manual_request] - Receipt of a direct settings confirmation.
+ * @property {ResourceWait} [resource_wait]
+ * @property {number} [pressure_wait_ms]
+ * @property {string} [pressure_reason]
  * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
  * @property {NonNullable<ReturnType<typeof normalizeDeployRestart>>} [restart_evidence] - Later live service proof, separate from the original runner exit.
  * @property {FixWait} [fix_wait]
@@ -1670,6 +1674,7 @@ import {
   normalizeUsageLegs,
   readAttemptUsageReceipts
 } from './usage-receipts.js';
+import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
 
 /**
  * @typedef {{ pr_url: string, head_sha: string }} ReverifyPair
@@ -6603,6 +6608,28 @@ export function normalizeDeployRestart(value) {
   };
 }
 
+/** @param {Record<string,unknown>} value */
+function deployPressureFields(value) {
+  const elapsed = value.pressure_wait_ms;
+  if (
+    typeof elapsed === 'number' &&
+    Number.isSafeInteger(elapsed) &&
+    elapsed >= 0 &&
+    elapsed <= WAIT_LIMIT_MS
+  ) {
+    const reason = value.pressure_reason;
+    return {
+      pressure_wait_ms: elapsed,
+      ...(typeof reason === 'string' &&
+      ['limit', 'recovery', 'pressure_unavailable', 'policy'].includes(reason)
+        ? { pressure_reason: reason }
+        : {})
+    };
+  }
+  const wait = pressureWait(value.resource_wait);
+  return wait ? { resource_wait: wait } : {};
+}
+
 /**
  * @param {unknown} value
  * @returns {RepoOperation|null}
@@ -6755,6 +6782,7 @@ function normalizeRepoOperation(value) {
         value.subjects.length !== subjects.length))
       ? { deploy_evidence_invalid: /** @type {const} */ (true) }
       : {}),
+    ...(value.kind === 'deploy' ? deployPressureFields(value) : {}),
     ...(Number.isSafeInteger(value.deploy_order)
       ? { deploy_order: Number(value.deploy_order) }
       : {}),
@@ -8206,6 +8234,7 @@ function normalizeQueue(raw) {
           order: Number(row.order),
           requested_at: row.requested_at,
           execution_id: row.execution_id,
+          ...deployPressureFields(row),
           ...(row.failure ? { failure: row.failure } : {})
         });
       }
@@ -9218,7 +9247,7 @@ export function placementFingerprint(queue) {
  * The runtime builds one and hands it here, so every workspace this store
  * serves reads the same holds; a store built without one owns its own.
  *
- * @param {{ now?: () => number, randomUUID?: () => string, filePathFor?: (workspace: string) => string, fs?: typeof import('node:fs'), delegationStore?: ReturnType<typeof import('./delegation-store.js').createDelegationStore>, timeline?: ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>, providerHolds?: ReturnType<typeof createProviderHoldStore>, humanWaitBlocked?: (workspace: string, bead_id: string) => boolean }} [options]
+ * @param {{ now?: () => number, recordDeployment?:typeof import("./deployment-history.js").recordDeployment, randomUUID?: () => string, filePathFor?: (workspace: string) => string, fs?: typeof import('node:fs'), delegationStore?: ReturnType<typeof import('./delegation-store.js').createDelegationStore>, timeline?: ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>, providerHolds?: ReturnType<typeof createProviderHoldStore>, humanWaitBlocked?: (workspace: string, bead_id: string) => boolean }} [options]
  */
 export function createQueueStore(options = {}) {
   const now = options.now || (() => Date.now());
@@ -10319,6 +10348,11 @@ export function createQueueStore(options = {}) {
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    if (options.recordDeployment) {
+      void options
+        .recordDeployment(workspace, cur, next)
+        .catch(() => log('deployment history unavailable'));
+    }
     for (const attempt of recording) {
       void recordRoleEvidence(workspace, attempt).catch(() =>
         log('attempt role evidence unavailable')
@@ -10651,10 +10685,12 @@ export function createQueueStore(options = {}) {
     // workspace here would turn sampling into a queue mutation or a bd query.
     resourceSources() {
       return new Map(
-        [...cache].map(([root, { attempts, repo_operations }]) => [
-          root,
-          { attempts, repo_operations }
-        ])
+        [...cache].map(
+          ([root, { attempts, repo_operations, manual_deploy_requests }]) => [
+            root,
+            { attempts, repo_operations, manual_deploy_requests }
+          ]
+        )
       );
     },
     canReserveResolvePlacement,
@@ -12580,6 +12616,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const existing = next.repo_operations[input.operation_id];
+        let manual_wait;
         if (input.manual_request) {
           const request = next.manual_deploy_requests.find(
             (row) => row.operation_id === input.manual_request
@@ -12597,6 +12634,7 @@ export function createQueueStore(options = {}) {
             return false;
           }
           request.execution_id = input.operation_id;
+          manual_wait = deployPressureFields(request);
           next.manual_deploy_seq = input.manual_run_id;
         }
         const display = input.pr_verification;
@@ -12696,6 +12734,7 @@ export function createQueueStore(options = {}) {
           ...(input.manual_request
             ? { manual_request: input.manual_request }
             : {}),
+          ...manual_wait,
           ...(display
             ? { pr_verifications: { [display.bead_id]: display.binding } }
             : {}),
@@ -12897,6 +12936,71 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Only the queue head may start a wait. A saved release also prevents
+     * contention or restart from opening another budget on the same request.
+     *
+     * @param {string} workspace
+     * @param {string} id
+     * @param {ResourceWait|null} wait
+     * @param {number} [at]
+     * @param {string} [reason]
+     */
+    setDeployPressureWait(
+      workspace,
+      id,
+      wait,
+      at = now(),
+      reason = 'pressure_unavailable'
+    ) {
+      return applyUnconditional(workspace, (next) => {
+        const op = next.repo_operations[id];
+        if (
+          op &&
+          (op.kind !== 'deploy' ||
+            !['queued', 'retry_pending'].includes(op.state) ||
+            op.execution_hold ||
+            op.superseded_by ||
+            op.deploy_launch_requested_at !== undefined ||
+            op.retry?.consumed_key)
+        ) {
+          return false;
+        }
+        const row =
+          op ||
+          next.manual_deploy_requests.find(
+            (request) =>
+              request.operation_id === id &&
+              !request.execution_id &&
+              !request.failure
+          );
+        if (!row || row.pressure_wait_ms !== undefined) {
+          return false;
+        }
+        if (wait) {
+          const checked = pressureWait(wait);
+          if (
+            !checked ||
+            (row.resource_wait &&
+              checked.wait_started_ms !== row.resource_wait.wait_started_ms)
+          ) {
+            return false;
+          }
+          row.resource_wait = checked;
+        } else if (row.resource_wait) {
+          row.pressure_wait_ms = Math.min(
+            WAIT_LIMIT_MS,
+            Math.max(0, at - row.resource_wait.wait_started_ms)
+          );
+          row.pressure_reason = reason;
+          delete row.resource_wait;
+        } else {
+          return false;
+        }
+        return true;
+      });
+    },
+
+    /**
      * Claim the initial launch before spawn. A crash after this write must use the
      * launch handshake or the existing missing-launch recovery.
      *
@@ -12919,6 +13023,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         if (operation.kind === 'deploy') {
+          delete operation.resource_wait;
           operation.deploy_launch_requested_at = now();
         } else {
           delete operation.verify_wait_timeout_ms;
@@ -12987,6 +13092,10 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'retry_pending';
+        if (operation.pressure_wait_ms !== undefined) {
+          operation.pressure_wait_ms = 0;
+          delete operation.pressure_reason;
+        }
         delete operation.execution_hold;
         delete operation.hold_reason;
         operation.exit_code = Number.isInteger(input.exit_code)
@@ -13039,6 +13148,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         retry.consumed_key = [...input.consumed_key];
+        delete operation.resource_wait;
         retry.outcome = 'consumed';
         operation.state = 'queued';
         operation.process_identity = null;

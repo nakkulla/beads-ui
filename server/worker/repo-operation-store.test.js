@@ -50,6 +50,36 @@ describe('RepoOperation store', () => {
     expect(result.queue.repo_operations['deploy-a'].state).toBe('queued');
   });
 
+  it('retains the first pressure deadline through a duplicate and a reload', () => {
+    const workspace = mkdtempSync(
+      path.join(os.tmpdir(), 'repo-operation-store-')
+    );
+    const load = () =>
+      createQueueStore({ filePathFor: (dir) => path.join(dir, 'queue.json') });
+    const store = load();
+    const operation_id = 'deploy-a';
+    const first = prerecord(store, workspace, operation_id).queue
+      .repo_operations[operation_id];
+    const resource_wait = {
+      wait_started_ms: 10000,
+      wait_deadline_ms: 130000,
+      next_check_ms: 15000,
+      wait_reason: /** @type {const} */ ('cpu_delay')
+    };
+
+    store.setDeployPressureWait(workspace, operation_id, resource_wait);
+    prerecord(store, workspace, operation_id);
+    const current = load().snapshot(workspace).repo_operations[operation_id];
+
+    expect(current).toMatchObject({
+      state: 'queued',
+      attempt_id: first.attempt_id,
+      retry: null,
+      resource_wait
+    });
+    expect(current.deploy_launch_requested_at).toBeUndefined();
+  });
+
   it('preserves the original progress budget across claim, duplicate and reload', () => {
     const workspace = mkdtempSync(
       path.join(os.tmpdir(), 'repo-operation-store-')

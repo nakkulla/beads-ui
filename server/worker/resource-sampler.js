@@ -1,19 +1,19 @@
 /**
- * Ephemeral measurements only. No queue writes, bd reads, or process control.
+ * Measurements and private host diagnostics only. No queue writes or bd reads.
  *
  * @import { WorkerResources, MachineResources, IssueResource, ResourceUsage, VerificationResource } from '../../types/worker-resources.js'
- * @import { Run } from './verification-records.js'
+ * @import { Run, PressurePoint } from './verification-records.js'
  * @typedef {{start:number,cpu:number,children:number}} Counters
  * @typedef {{pid:number,ppid:number,pgid:number,started_at:number,cpu:number,rss:number,dolt:boolean,counters?:Counters|null}} Sample
  * @typedef {{pid:number,pgid:number,started_at:number}} Identity
- * @typedef {{attempts:Record<string,any>,repo_operations:Record<string,any>}} Source
+ * @typedef {{attempts:Record<string,any>,repo_operations:Record<string,any>,manual_deploy_requests?:{resource_wait?:import('../../types/worker-resources.js').ResourceWait, execution_id:string|null, failure?:string}[]}} Source
  * @typedef {{root:string,bead_id:string,ids:string[],verification?:VerificationResource}} Subject
  * @typedef {{sample:Sample,owner:string|null}} OwnedSample
  * @typedef {{at_ms:number,records:Map<number,OwnedSample>}} Frame
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -22,6 +22,9 @@ import { commandCpu } from './command-cpu.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import {
+  archivePressure,
+  pressureWait,
+  readHistorySummary,
   readVerificationRecords,
   writePressure
 } from './verification-records.js';
@@ -335,6 +338,13 @@ async function ownership(sources, table, runs) {
                 granted,
                 requested
               } = run;
+              const pressure =
+                state === 'waiting' &&
+                reason === 'capacity' &&
+                granted === 0 &&
+                run.wait_kind === 'resource_wait' &&
+                run.wait_started_ms === since_ms &&
+                pressureWait(run);
               subject.verification = {
                 state,
                 reason,
@@ -342,7 +352,8 @@ async function ownership(sources, table, runs) {
                 next_check_ms,
                 kind,
                 granted,
-                requested
+                requested,
+                ...(pressure ? { wait_kind: 'resource_wait', ...pressure } : {})
               };
             }
           }
@@ -561,6 +572,13 @@ export function createResourceSampler(options) {
   const home = options.home || os.homedir();
   const instance_id = randomUUID();
   const delay = monitorEventLoopDelay({ resolution: 10 });
+  /** @type {PressurePoint[]} */
+  const window = [];
+  /** @type {MachineResources['history_summary']} */
+  let history_summary;
+  let history_at = -Infinity;
+  let history_revision = -1;
+  let reading = false;
   let seq = 0;
   let busy = false;
   let last = -Infinity;
@@ -575,17 +593,80 @@ export function createResourceSampler(options) {
   /** @type {ReturnType<typeof cpuTimes>|null} */
   let times = null;
 
+  // Keep the potentially large execution scan off the five-second sampling path.
+  /** @param {string} base */
+  async function refreshHistory(base) {
+    if (reading || now() - history_at < 30000) {
+      return;
+    }
+    reading = true;
+    try {
+      const dir = await lstat(path.join(base, 'executions')).catch((error) => {
+        if (error.code !== 'ENOENT') {
+          throw error;
+        }
+        return null;
+      });
+      if (!dir) {
+        if (history_summary) {
+          history_summary = undefined;
+          history_revision = -1;
+          options.publish?.();
+        }
+        return;
+      }
+      if (dir.mtimeMs === history_revision && now() - history_at < 300000) {
+        return;
+      }
+      history_at = now();
+      const summary = await readHistorySummary(home);
+      history_revision = dir.mtimeMs;
+      history_summary = summary;
+      options.publish?.();
+    } catch {
+      history_at = now();
+      history_summary = { warnings: 1, days: [] };
+      options.publish?.();
+    } finally {
+      reading = false;
+    }
+  }
+
   /**
    * @param {string} root
    * @returns {WorkerResources|undefined}
    */
   function get(root) {
     if (!machine) {
-      return undefined;
+      if (
+        !history_summary ||
+        (!history_summary.days.length && !history_summary.warnings)
+      ) {
+        return undefined;
+      }
+      return {
+        idle: true,
+        history_summary,
+        at_ms: history_at,
+        cores: 0,
+        bytes: 0,
+        idle_pct: null,
+        memory_used: null,
+        memory_pressure: null,
+        issues: emptyUsage(),
+        shared: emptyUsage(),
+        granted: null,
+        target: null,
+        recommended: null,
+        reason: null,
+        mode: 'observe',
+        rows: {}
+      };
     }
+    const summary = history_summary ? { ...machine, history_summary } : machine;
     const rows = by_root.get(root);
     if (!rows) {
-      return { ...machine, rows: {} };
+      return { ...summary, rows: {} };
     }
     // An attempt can be replaced between samples, including while ps runs.
     // A subscription must never replay its history on a successor's card.
@@ -594,7 +675,7 @@ export function createResourceSampler(options) {
     try {
       source = options.sources().get(root);
     } catch {
-      return { ...machine, rows: {} };
+      return { ...summary, rows: {} };
     }
     const cutoff = now() - 60000;
     /** @type {Record<string,IssueResource>} */
@@ -627,7 +708,7 @@ export function createResourceSampler(options) {
         }
       }
     }
-    return { ...machine, rows: visible };
+    return { ...summary, rows: visible };
   }
 
   async function tick() {
@@ -639,6 +720,9 @@ export function createResourceSampler(options) {
     last = start;
     try {
       const { base, policy, runs } = await readVerificationRecords(home, start);
+      if (base) {
+        void refreshHistory(base);
+      }
       const sources = options.sources();
       const active =
         runs.length > 0 ||
@@ -648,12 +732,26 @@ export function createResourceSampler(options) {
               (a) => a.status === 'running'
             ) ||
             Object.values(source.repo_operations).some(
-              (op) => op.state === 'running'
+              (op) =>
+                op.state === 'running' ||
+                (op.kind === 'deploy' &&
+                  !op.superseded_by &&
+                  ['queued', 'retry_pending'].includes(op.state) &&
+                  op.resource_wait?.wait_deadline_ms > start)
+            ) ||
+            source.manual_deploy_requests?.some(
+              (row) =>
+                !row.execution_id &&
+                !row.failure &&
+                row.resource_wait &&
+                row.resource_wait.wait_deadline_ms > start
             )
         );
       if (!active) {
         commandCpu.drain();
         delay.disable();
+        delay.reset();
+        window.length = 0;
         previous = times = null;
         by_root.clear();
         generations.clear();
@@ -815,20 +913,32 @@ export function createResourceSampler(options) {
         ...policy
       };
       if (base && options.write_pressure !== false) {
-        await writePressure(base, {
-          version: 1,
+        const point = {
           instance_id,
           seq: ++seq,
           at_ms,
-          cores,
           cpu_idle_pct: idle_pct,
           loop_delay_ms,
           memory_pressure
-        }).catch(() => {});
+        };
+        window.push(point);
+        if (window.length > 6) {
+          window.shift();
+        }
+        const writes = await Promise.allSettled([
+          writePressure(base, { version: 1, cores, ...point, history: window }),
+          archivePressure(base, point)
+        ]);
+        if (writes.some((result) => result.status === 'rejected')) {
+          console.warn(
+            'verification-resources: pressure diagnostics unavailable'
+          );
+        }
       }
       options.publish?.();
     } catch {
       // Keep the last timestamp for stale indication, never interpolate a gap.
+      window.length = 0;
       previous = times = null;
       delay.reset();
     } finally {

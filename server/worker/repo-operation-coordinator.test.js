@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
@@ -28,6 +29,7 @@ import {
 import { conditionWaitSchedule, scriptIdentity } from './resolution-ladder.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
+import { readPressure } from './verification-records.js';
 import * as recoveryPolicy from './work-recovery-policy.js';
 
 const TARGET = 'b'.repeat(40);
@@ -113,7 +115,7 @@ function gitWithAncestry(pairs, options = {}) {
 }
 
 /**
- * @param {{ gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
+ * @param {{ readPressure?:()=>Promise<any>, gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
  */
 function coordinatorFor(overrides = {}) {
   const store = createQueueStore({
@@ -161,6 +163,7 @@ function coordinatorFor(overrides = {}) {
       }
     ),
     deployLock: overrides.deployLock,
+    readPressure: overrides.readPressure,
     resolveBase: overrides.resolveBase,
     verifyCheckout: /** @type {never} */ (overrides.verifyCheckout),
     policySupported: overrides.policySupported,
@@ -5351,6 +5354,315 @@ describe('manual deploy run', () => {
     });
     return result.queue.repo_operations[operation_id].attempt_id;
   }
+
+  test('defers a ready deployment without taking the lock and resumes once after restart', async () => {
+    let now = 10000;
+    const deployLock = vi.fn(async () => ({
+      ok: true,
+      release: async () => {}
+    }));
+    const pressure = { state: 'overloaded', reason: 'cpu_delay' };
+    const read = vi.fn(async () => ({ ...pressure, at_ms: now }));
+    const { coordinator, store, restart, starts } = manualQueue({
+      deployLock,
+      readPressure: read,
+      now: () => now
+    });
+
+    const request = await coordinator.ensureDeploy(FIRST_DEPLOY);
+    const id = String(request.operation_id);
+    const queued = store.snapshot(root);
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    expect(starts).toHaveLength(0);
+    expect(deployLock).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(coordinator.operationWaits(queued).get(id)).toMatchObject({
+      position: 1,
+      reason: 'resource_wait',
+      wait_started_ms: 10000,
+      wait_deadline_ms: 130000,
+      next_check_ms: 15000,
+      wait_reason: 'cpu_delay'
+    });
+    const restored = restart();
+    now += 5000;
+    pressure.state = 'intermediate';
+    pressure.reason = 'sampling';
+    await restored.coordinator.reconcile(root);
+    expect(starts).toHaveLength(0);
+    now += 5000;
+    pressure.state = 'recovered';
+    pressure.reason = 'recovery';
+    await Promise.all([
+      restored.coordinator.reconcile(root),
+      restored.coordinator.wakeDeploy(id)
+    ]);
+
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({
+      operation_id: id,
+      deploy_request_id: id,
+      attempt_id: queued.repo_operations[id].attempt_id
+    });
+    expect(deployLock).toHaveBeenCalledTimes(1);
+    expect(restored.store.snapshot(root).repo_operations[id]).toMatchObject({
+      state: 'running',
+      retry: null
+    });
+  });
+
+  test('keeps an explicit request unbound until its original pressure deadline', async () => {
+    let now = 10000;
+    const readPressure = async () => ({
+      state: 'overloaded',
+      reason: 'critical_memory',
+      at_ms: now
+    });
+    const { coordinator, store, restart, state, starts } = manualQueue({
+      readPressure,
+      now: () => now
+    });
+    const request = { request_id: 'manual-receipt' };
+
+    await coordinator.requestManualDeploy(request);
+    await coordinator.reconcile(root);
+    expect(store.snapshot(root).manual_deploy_requests[0]).toMatchObject({
+      execution_id: null,
+      resource_wait: { wait_deadline_ms: 130000 }
+    });
+    const restored = restart();
+    state.tip = ADVANCED_HEAD;
+    now = 129000;
+    await restored.coordinator.requestManualDeploy(request);
+    await restored.coordinator.reconcile(root);
+    expect(starts).toHaveLength(0);
+    now = 130000;
+    await restored.coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({
+      target_sha: ADVANCED_HEAD,
+      deploy_request_id: 'manual-receipt'
+    });
+  });
+
+  test.each(['cancel', 'opt-out'])(
+    'stops a deferred deployment after %s',
+    async (action) => {
+      let now = 10000;
+      const readPressure = async () => ({
+        state: 'overloaded',
+        reason: 'cpu_delay',
+        at_ms: now
+      });
+      const { coordinator, store, starts } = manualQueue({
+        readPressure,
+        now: () => now
+      });
+      const request = await coordinator.ensureDeploy(FIRST_DEPLOY);
+      const revision = store.snapshot(root).revision;
+
+      if (action === 'cancel') {
+        await coordinator.cancel(String(request.operation_id), revision);
+      } else {
+        store.setRepoOpsOptOut(root, {
+          kind: 'deploy',
+          expected_revision: revision,
+          opted_out: true
+        });
+      }
+      now += 120000;
+      await coordinator.reconcile(root);
+
+      expect(starts).toEqual([]);
+    }
+  );
+
+  test('releases a pressure wait when the diagnostic command fails', async () => {
+    let now = 10000;
+    const readPressure = vi
+      .fn()
+      .mockResolvedValueOnce({
+        state: 'overloaded',
+        reason: 'cpu_delay',
+        at_ms: now
+      })
+      .mockRejectedValue(new Error('timeout'));
+    const { coordinator, starts } = manualQueue({
+      readPressure,
+      now: () => now
+    });
+
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    expect(starts).toHaveLength(0);
+    now += 5000;
+    await coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(1);
+  });
+
+  const host = path.join(os.homedir(), 'bin', 'verification-resources');
+  test.runIf(process.platform === 'darwin' && fs.existsSync(host))(
+    'shares the installed pressure decision with an isolated verification and releases both once',
+    async () => {
+      const dir = path.join(
+        root,
+        '.local',
+        'state',
+        'verification-resources',
+        'v1'
+      );
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const limits = { 'beads-ui': 6, dotfiles: 4, 'hermes-ops': 2 };
+      const at_ms = Date.now();
+      const policy = {
+        version: 1,
+        at_ms,
+        mode: 'auto',
+        limits,
+        recommended: limits,
+        target: 10,
+        compared_ms: at_ms,
+        reason: 'criteria',
+        comparison_id: 'a'.repeat(64),
+        revision: { 'beads-ui': TARGET, dotfiles: TARGET, 'hermes-ops': TARGET }
+      };
+      fs.writeFileSync(path.join(dir, 'policy.json'), JSON.stringify(policy), {
+        mode: 0o600
+      });
+      /** @param {string} memory_pressure */
+      function sample(memory_pressure) {
+        const at = Date.now();
+        const history = Array.from({ length: 6 }, (_, seq) => ({
+          seq,
+          at_ms: at - (5 - seq) * 5000,
+          instance_id: 'server-1',
+          cpu_idle_pct: 55,
+          loop_delay_ms: 20,
+          memory_pressure
+        }));
+        fs.writeFileSync(
+          path.join(dir, 'pressure.json'),
+          JSON.stringify({
+            version: 1,
+            cores: 8,
+            ...history.at(-1),
+            ...(memory_pressure === 'legacy'
+              ? { memory_pressure: 'normal' }
+              : { history })
+          }),
+          { mode: 0o600 }
+        );
+      }
+      const command = promisify(execFile);
+      const checked = path.join(root, 'checked');
+      const run = 'test-verification';
+      const record = path.join(
+        dir,
+        'runs',
+        crypto
+          .createHash('sha256')
+          .update('beads-ui\n' + run)
+          .digest('hex') + '.json'
+      );
+      let now = Date.now();
+      const { coordinator, starts } = manualQueue({
+        readPressure: () => readPressure(root),
+        now: () => now
+      });
+      sample('critical');
+      const child = command(
+        host,
+        [
+          'run',
+          '--workspace',
+          'beads-ui',
+          '--kind',
+          'test',
+          '--run-id',
+          run,
+          '--requested',
+          '1',
+          '--',
+          '/bin/sh',
+          '-c',
+          'echo yes >> "$HOME/checked"'
+        ],
+        { env: { HOME: root, PATH: process.env.PATH }, timeout: 15000 }
+      );
+      try {
+        await vi.waitFor(
+          () =>
+            expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({
+              wait_kind: 'resource_wait',
+              granted: 0
+            }),
+          { timeout: 4000 }
+        );
+        await coordinator.ensureDeploy(FIRST_DEPLOY);
+        expect(starts).toHaveLength(0);
+        expect(fs.existsSync(checked)).toBe(false);
+        now += 5000;
+        sample('normal');
+        await coordinator.reconcile(root);
+      } finally {
+        sample('normal');
+        await child;
+      }
+      sample('critical');
+      const digest = crypto
+        .createHash('sha256')
+        .update(['beads-ui', 'request', TARGET].join('\n'))
+        .digest('hex');
+      await command(
+        host,
+        [
+          'run',
+          '--workspace',
+          'beads-ui',
+          '--kind',
+          'build',
+          '--run-id',
+          'nested',
+          '--requested',
+          '1',
+          '--wait-seconds',
+          '3',
+          '--',
+          '/bin/echo',
+          'nested'
+        ],
+        {
+          env: {
+            HOME: root,
+            PATH: process.env.PATH,
+            REPO_OPS_DEPLOY_REQUEST_ID: 'request',
+            REPO_OPS_TARGET_SHA: TARGET,
+            REPO_OPS_PRESSURE_CHECKED: digest
+          },
+          timeout: 5000
+        }
+      );
+      const records = fs
+        .readdirSync(path.join(dir, 'executions'))
+        .map((name) =>
+          JSON.parse(
+            fs.readFileSync(path.join(dir, 'executions', name), 'utf8')
+          )
+        );
+      sample('legacy');
+
+      expect(starts).toHaveLength(1);
+      expect(fs.readFileSync(checked, 'utf8')).toBe('yes\n');
+      expect(records.find((row) => row.stage === 'build')).toMatchObject({
+        pressure_wait_ms: 0,
+        reason: 'deploy_checked',
+        outcome: 'success'
+      });
+      expect(await readPressure(root)).toMatchObject({ state: 'unknown' });
+    },
+    20000
+  );
 
   test('T2 coalesces concurrent keys and keeps legacy clicks independent', async () => {
     const { coordinator, store } = manualQueue();

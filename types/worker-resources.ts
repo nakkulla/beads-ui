@@ -3,12 +3,40 @@ export interface ResourceUsage {
   rss: number | null;
 }
 
+export interface ResourceWait {
+  wait_started_ms: number;
+  wait_deadline_ms: number;
+  next_check_ms: number;
+  wait_reason: 'cpu_delay' | 'critical_memory' | 'sampling';
+}
+
+export interface HistoryDay {
+  day: string;
+  wait_count: number;
+  pressure_wait_ms: number;
+  capacity_wait_ms: number;
+  repeat_ms: number;
+  failure_then_success: number;
+  unknown_pressure: number;
+  outcomes: Record<string, number>;
+  misses: Record<string, number>;
+}
+
+export interface HistorySummary {
+  warnings: number;
+  days: HistoryDay[];
+}
+
 export interface VerificationResource {
   state: 'waiting' | 'running';
   kind: 'install' | 'test' | 'build' | 'typecheck';
   reason: 'capacity' | 'repo_limit' | 'reserved' | 'unknown' | null;
   since_ms: number;
   next_check_ms: number | null;
+  wait_kind?: 'resource_wait';
+  wait_started_ms?: number;
+  wait_deadline_ms?: number;
+  wait_reason?: ResourceWait['wait_reason'];
   requested: number;
   granted: number | null;
 }
@@ -20,6 +48,8 @@ export interface IssueResource extends ResourceUsage {
 }
 
 export interface MachineResources {
+  history_summary?: HistorySummary;
+  idle?: boolean;
   memory_used: number | null;
   memory_pressure: 'normal' | 'warning' | 'critical' | null;
   at_ms: number;
@@ -40,6 +70,8 @@ export interface WorkerResources extends MachineResources {
 }
 
 export interface CardResource extends IssueResource {
+  history_summary?: HistorySummary;
+  deploy_pressure?: ResourceWait;
   at_ms: number;
   cores: number;
   bytes: number;

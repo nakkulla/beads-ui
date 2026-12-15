@@ -40,6 +40,36 @@ function cleanup(patch = {}) {
 }
 
 describe('timelineEvents', () => {
+  test('describes a deferred start separately from a deploy condition or failure', () => {
+    const mount = document.createElement('div');
+    const now = Date.now();
+    const row = operation({
+      state: 'queued',
+      finished_at: null,
+      wait: {
+        position: 1,
+        reason: 'resource_wait',
+        wait_reason: 'cpu_delay',
+        wait_started_ms: now - 12000,
+        wait_deadline_ms: now + 108000,
+        next_check_ms: now + 5000
+      }
+    });
+
+    render(
+      repoOpsTimelineTemplate({
+        events: timelineView([row], []).visible,
+        repo: '/repo'
+      }),
+      mount
+    );
+
+    expect(mount.textContent).toContain('부하 대기 12초');
+    expect(mount.textContent).toContain('CPU 여유 부족');
+    expect(mount.textContent).toContain('재확인');
+    expect(mount.textContent).not.toMatch(/조건 대기|배포 실패/);
+  });
+
   test('merges operations and cleanups into one newest-first list', () => {
     const events = timelineEvents([operation()], [cleanup()]);
 

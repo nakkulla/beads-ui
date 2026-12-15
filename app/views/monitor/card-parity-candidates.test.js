@@ -103,6 +103,75 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   });
 
+  test('distinguishes pressure from slot waits and explains daily execution costs in both tabs', async () => {
+    const resources = {
+      at_ms: NOW,
+      cores: 8,
+      bytes: 2 ** 35,
+      issues: { cpu: null, rss: null },
+      shared: { cpu: null, rss: null },
+      mode: 'auto',
+      history_summary: {
+        warnings: 1,
+        days: [
+          {
+            day: '2026-12-15',
+            wait_count: 2,
+            pressure_wait_ms: 17000,
+            capacity_wait_ms: 3000,
+            repeat_ms: 21000,
+            failure_then_success: 1,
+            unknown_pressure: 3,
+            misses: { changed: 4 },
+            outcomes: { failed: 1, cancelled: 2 }
+          }
+        ]
+      },
+      rows: {
+        'W-1': {
+          cpu: null,
+          rss: null,
+          history: [],
+          verification: {
+            kind: 'test',
+            state: 'waiting',
+            requested: 6,
+            granted: 0,
+            reason: 'capacity',
+            since_ms: NOW - 22000,
+            wait_started_ms: NOW - 22000,
+            wait_deadline_ms: NOW + 98000,
+            next_check_ms: NOW + 3000,
+            wait_kind: 'resource_wait',
+            wait_reason: 'cpu_delay'
+          }
+        }
+      }
+    };
+
+    const { worker, monitor } = await drawBothTabs(undefined, { resources });
+
+    for (const mount of [worker, monitor]) {
+      const card = cardsByBead(mount).get('W-1');
+      expect(card?.textContent).toContain('부하 대기 22초');
+      expect(card?.textContent).toContain('3초 뒤 재확인');
+      expect(card?.textContent).toContain('CPU 여유 부족');
+      expect(card?.textContent).not.toContain('자리 부족');
+      const detail = card?.querySelector('.resource-content');
+      card
+        ?.querySelector('button.resource-detail')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      const history = detail?.querySelector('details');
+      history?.querySelector('summary')?.click();
+      expect(history?.open).toBe(true);
+      expect(detail?.textContent).toContain('최근 7일');
+      expect(detail?.textContent).toContain('반복 실행 21초');
+      expect(detail?.textContent).toContain('입력 변경 4건');
+      expect(detail?.textContent).toContain('취소 2건');
+      expect(detail?.textContent).toMatch(/실패 후 성공\s+1건/);
+    }
+  });
+
   test('renders the same agy usage badge in both running cards', async () => {
     const raw_queue = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {
