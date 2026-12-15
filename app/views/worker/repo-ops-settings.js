@@ -10,8 +10,13 @@
  * @typedef {{ get: () => any, set: (q: any) => void, subscribe?: (fn: () => void) => () => void }} QueueStore
  */
 import { html } from 'lit-html';
+import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { showToast } from '../../utils/toast.js';
-import { mergeLiveProgressTemplate } from './merge-live-progress.js';
+import { providerClock } from './gate-labels.js';
+import {
+  mergeLiveProgressTemplate,
+  setMergeLiveViewActive
+} from './merge-live-progress.js';
 import {
   conversationPayload,
   repoOperationResolveFields,
@@ -36,9 +41,31 @@ const RUN_REFUSALS = {
   invalid_deploy_request: '배포 요청 번호나 순서가 잘못됨',
   deployment_exit_missing: '이전 배포의 종료 기록 없음',
   deploy_launch_missing: '실행 시작 여부 미확인',
-  supervisor_lost: '배포 프로세스 종료 미확인',
+  supervisor_lost: '프로세스 종료 미확인',
   target_unresolved: '대상 tip을 확정하지 못함',
   remote_history_not_monotonic: '배포 워크트리와 원격 이력이 갈라짐'
+};
+
+/** @type {Record<string,string>} */
+const WAIT_REASONS = {
+  ready: '실행 차례',
+  previous_verify: '앞선 검증 대기',
+  previous_deploy: '앞선 배포 대기',
+  verify_running: '앞선 검증 실행 중',
+  deploy_running: '앞선 배포 실행 중',
+  job_running: '머지 후 작업 실행 중',
+  verify_retry: '검증 재시도 우선',
+  deploy_retry: '배포 재시도 우선',
+  job_retry: '머지 후 작업 재시도 우선',
+  launch_pending: '실행 시작 여부 확인 중',
+  execution_unconfirmed: '접수한 요청의 실행 기록 미확인',
+  shelved: '연결된 PR 모두 보관 중',
+  cleanup_unconfirmed: '앞선 작업 종료 미확인',
+  deployment_unconfirmed: '앞선 배포 결과 미확인',
+  launch_identity_missing: '실행 기록 없음',
+  launch_identity_mismatch: '실행 기록 불일치',
+  marker_identity_mismatch: '종료 기록 불일치',
+  group_exit_unconfirmed: '프로세스 종료 미확인'
 };
 
 /** @typedef {{repo_id:string,request_id:string,placement?:'front'|'normal'}} ManualClick */
@@ -351,14 +378,6 @@ export function createRepoOpsSettings(options) {
   /** @type {Set<string>} */
   const resolving = new Set();
 
-  /** @param {string} repo_id */
-  function manualOperations(repo_id) {
-    const operations = currentQueue().repo_operations;
-    return /** @type {any[]} */ (
-      Array.isArray(operations) ? operations : []
-    ).filter((op) => op.repo_id === repo_id && op.source === 'manual');
-  }
-
   /** @param {any} operation */
   async function resolveFailure(operation) {
     const { operation_id, repo_id } = operation;
@@ -447,8 +466,8 @@ export function createRepoOpsSettings(options) {
    * @param {any} row
    * @param {any} op
    */
-  function manualProgress(row, op) {
-    const state = op?.execution_hold ? 'unknown' : row.state;
+  function operationProgress(row, op) {
+    const state = row.state;
     if (!op && state !== 'queued') {
       return '';
     }
@@ -465,7 +484,12 @@ export function createRepoOpsSettings(options) {
         operation: {
           id: op?.operation_id ?? null,
           state,
-          requested_at: row.requested_at ?? null,
+          requested_at:
+            state === 'retry_pending'
+              ? (op?.retry?.first_failed_at ?? row.requested_at)
+              : state === 'condition_wait'
+                ? (op?.finished_at ?? row.requested_at)
+                : row.requested_at,
           started_at: op?.started_at ?? null,
           path: op?.log_path ?? null,
           retried: op?.retry?.status === 'consumed'
@@ -475,80 +499,193 @@ export function createRepoOpsSettings(options) {
     );
   }
 
-  function verifyStatus() {
-    const repo_id = currentRepoId();
-    const rows = repo_id
-      ? manualOperations(repo_id).filter((op) => op.kind === 'verify')
-      : [];
-    /** @param {any} op */
-    function receipt(op) {
-      return html`<div
-        class=${op.execution_hold ||
-        op.state === 'failed' ||
-        !RUN_STATES[op.state]
-          ? 'ui-notice--warn'
-          : ''}
-        data-operation-id=${op.operation_id}
-      >
-        수동 검증 · ${op.target_sha?.slice(0, 8)} ·
-        ${op.execution_hold
-          ? '결과 미확인'
-          : RUN_STATES[op.state] || '결과 미확인'}
-        ${resolveButton(op)} ${manualProgress(op, op)}
-      </div>`;
+  /** @param {any} op */
+  function operationSubjects(op) {
+    /** @type {Map<string,string>} */
+    const subjects = new Map();
+    for (const { bead_id } of op.subjects || []) {
+      subjects.set(bead_id, bead_id);
     }
-    return rows.length
-      ? html`<div class="ui-notice" role="status" data-verify-status>
-          ${rows.slice(0, 3).map(receipt)}
-          ${rows.length > 3
-            ? html`<details>
-                <summary>이전 검증 ${rows.length - 3}건</summary>
-                ${rows.slice(3).map(receipt)}
-              </details>`
-            : ''}
-        </div>`
-      : '';
+    for (const { bead_id, pr_number } of op.prs || []) {
+      subjects.set(bead_id, `${bead_id} · PR #${pr_number}`);
+    }
+    return [...subjects.values()].join(', ');
   }
 
-  function deployStatus() {
+  /**
+   * A receipt owns the row, but only its execution can own a log or a session.
+   *
+   * @param {string} repo_id
+   * @param {'verify'|'deploy'} kind
+   */
+  function laneRows(repo_id, kind) {
+    const cards = currentQueue().repo_operations;
+    const operations = /** @type {any[]} */ (
+      Array.isArray(cards) ? cards : []
+    ).filter((op) => op.repo_id === repo_id && op.kind === kind);
+    const requests = kind === 'deploy' ? receipts(repo_id) : [];
+    const linked = new Map(
+      requests
+        .filter((row) => row.execution_id)
+        .map((row) => [row.execution_id, row])
+    );
+    const rows = operations.map((op) => {
+      const request =
+        op.source === 'manual' ? linked.get(op.operation_id) : null;
+      if (request) {
+        linked.delete(op.operation_id);
+      }
+      return { op, request };
+    });
+    for (const request of requests) {
+      if (!request.execution_id || linked.has(request.execution_id)) {
+        rows.push({ op: null, request });
+      }
+    }
+    return rows
+      .filter(
+        ({ op, request }) => !op?.superseded_by && !request?.superseded_by
+      )
+      .map(({ op, request }) => {
+        const state = op?.execution_hold
+          ? 'unknown'
+          : op?.condition_wait
+            ? 'condition_wait'
+            : (op?.state ?? request?.state ?? 'unknown');
+        const wait = op?.wait ?? request?.wait;
+        const position = wait?.position ?? null;
+        const reason = wait?.reason || op?.hold_reason || request?.reason;
+        const terminal = ['failed', 'succeeded', 'cancelled'].includes(state);
+        const running = state === 'running';
+        return {
+          op,
+          request,
+          state,
+          position,
+          reason,
+          terminal,
+          running,
+          held: !terminal && !running && position === null,
+          requested_at: request?.requested_at ?? op?.requested_at ?? null,
+          operation_id: request?.operation_id ?? op.operation_id,
+          repo_id
+        };
+      });
+  }
+
+  /** @param {ReturnType<typeof laneRows>[number]} row */
+  function operationRow(row) {
+    const { op, request, state, position, reason, held } = row;
+    const manual = !!request || op?.source === 'manual';
+    const target = op?.target_sha ?? request?.target_sha;
+    const subject = manual
+      ? request?.order
+        ? '#' + request.order
+        : '#' + row.operation_id.slice(0, 8)
+      : operationSubjects(op);
+    const status =
+      state === 'condition_wait'
+        ? '조건 대기 ' + providerClock(op.next_retry_at)
+        : RUN_STATES[state] || '결과 미확인';
+    const detail =
+      op?.execution_hold === 'deployment_unconfirmed'
+        ? deployHoldLabel(op)
+        : reason
+          ? WAIT_REASONS[reason] || RUN_REFUSALS[reason] || reason
+          : '';
+    return html`<div
+      data-operation-id=${row.operation_id}
+      class=${held || state === 'failed' ? 'ui-notice--warn' : ''}
+    >
+      <div class="worker-repo-ops__vd-line">
+        <strong
+          >${held
+            ? '보류 · 순번 미정 · '
+            : position
+              ? position + '번 · '
+              : ''}${status}</strong
+        >
+        <span
+          >${op?.auto_proceed ? '자동 진행' : manual ? '수동' : '자동'}
+          ${subject}</span
+        >
+        ${request?.placement
+          ? html`<span
+              >${request.placement === 'front'
+                ? '맨 앞 삽입'
+                : '일반 대기'}</span
+            >`
+          : ''}
+        <code
+          >${target
+            ? target.slice(0, 8)
+            : state === 'queued'
+              ? '대상 확정 전'
+              : '대상 미확정'}</code
+        >
+        ${manual ? resolveButton(op) : ''}
+      </div>
+      ${detail
+        ? html`<div class="worker-repo-ops__reason">${detail}</div>`
+        : ''}
+      ${operationProgress(row, op)}
+    </div>`;
+  }
+
+  /** @param {'verify'|'deploy'} kind */
+  function laneStatus(kind) {
     const repo_id = currentRepoId();
     if (!repo_id) {
       return '';
     }
+    const rows = laneRows(repo_id, kind);
+    const running = rows.filter((row) => row.running);
+    const waiting = rows
+      .filter((row) => !row.running && !row.held && !row.terminal)
+      .sort((a, b) => a.position - b.position);
+    const held = rows.filter((row) => row.held);
+    const history = rows
+      .filter((row) => row.terminal)
+      .sort(
+        (a, b) =>
+          (b.op?.finished_at ?? b.requested_at) -
+          (a.op?.finished_at ?? a.requested_at)
+      );
+    const label = kind === 'verify' ? '검증' : '배포';
+    const counts = `실행 중 ${running.length}건 · 대기 ${waiting.length}건 · 보류 ${held.length}건`;
+    return html`<section
+      class="worker-repo-ops__queue"
+      role="status"
+      ?data-verify-status=${kind === 'verify'}
+      ?data-deploy-status=${kind === 'deploy'}
+    >
+      <div class="worker-repo-ops__vd-line">
+        <strong>${label}</strong> ${counts}
+      </div>
+      ${kind === 'deploy' ? deployNotice(repo_id) : ''}
+      ${rows.length === history.length
+        ? html`<div class="worker-repo-ops__reason">
+            진행 중이거나 대기 중인 작업이 없습니다.
+          </div>`
+        : ''}
+      ${running.map(operationRow)} ${waiting.map(operationRow)}
+      ${held.map(operationRow)}
+      ${history.length
+        ? html`<details>
+            <summary>완료 이력 ${history.length}건</summary>
+            ${history.map(operationRow)}
+          </details>`
+        : ''}
+    </section>`;
+  }
+
+  /** @param {string} repo_id */
+  function deployNotice(repo_id) {
     const pending = unconfirmed(repo_id, 'deploy');
-    const rows = receipts(repo_id).sort((a, b) => b.order - a.order);
-    const executions = new Map(
-      manualOperations(repo_id)
-        .filter((op) => op.kind === 'deploy')
-        .map((op) => [op.operation_id, op])
-    );
+    const rows = receipts(repo_id);
     const ack = accepted?.repo_id === repo_id ? accepted.operation_id : null;
     const busy = sending.deploy?.repo_id === repo_id;
-    if (!busy && !pending && !rows.length && !ack) {
-      return '';
-    }
-    /** @param {any} row */
-    function receipt(row) {
-      const execution = executions.get(row.execution_id);
-      const reason = row.reason ? RUN_REFUSALS[row.reason] || row.reason : '';
-      return html`<div
-        class=${row.state === 'failed' || !RUN_STATES[row.state]
-          ? 'ui-notice--warn'
-          : ''}
-        data-operation-id=${row.operation_id}
-      >
-        수동 배포 #${row.order} ·
-        ${row.placement === 'front' ? '맨 앞 삽입' : '일반 대기'} ·
-        ${row.target_sha
-          ? row.target_sha.slice(0, 8)
-          : row.state === 'queued'
-            ? '대상 확정 전'
-            : '대상 미확정'}
-        · ${RUN_STATES[row.state] || '결과 미확인'} ${reason}
-        ${resolveButton(execution)} ${manualProgress(row, execution)}
-      </div>`;
-    }
-    return html`<div class="ui-notice" role="status" data-deploy-status>
+    return html`
       ${busy
         ? '배포 접수 중'
         : pending
@@ -565,14 +702,7 @@ export function createRepoOpsSettings(options) {
       ${ack && !rows.some((row) => row.operation_id === ack)
         ? '배포 요청을 접수했습니다'
         : ''}
-      ${rows.slice(0, 3).map(receipt)}
-      ${rows.length > 3
-        ? html`<details>
-            <summary>이전 요청 ${rows.length - 3}건</summary>
-            ${rows.slice(3).map(receipt)}
-          </details>`
-        : ''}
-    </div>`;
+    `;
   }
 
   /**
@@ -953,7 +1083,14 @@ export function createRepoOpsSettings(options) {
         confirmation = null;
       }
       // Operational reference, not a daily control — collapsed until needed.
-      return html`<details class="worker-repo-ops-settings">
+      return html`<details
+        class="worker-repo-ops-settings"
+        data-merge-live-paused
+        @toggle=${(/** @type {Event} */ event) => {
+          const panel = /** @type {HTMLDetailsElement} */ (event.currentTarget);
+          setMergeLiveViewActive(panel, panel.open);
+        }}
+      >
         <summary class="worker-repo-ops-settings__summary">
           저장소 작업 · 검증/배포 선언
         </summary>
@@ -966,7 +1103,7 @@ export function createRepoOpsSettings(options) {
               선택합니다.
             </p>`
           : ''}
-        ${verifyStatus()} ${deployStatus()} ${policySection()}
+        ${laneStatus('verify')} ${laneStatus('deploy')} ${policySection()}
       </details>`;
     }
   };

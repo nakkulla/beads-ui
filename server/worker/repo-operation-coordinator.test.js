@@ -5495,6 +5495,96 @@ describe('manual deploy run', () => {
     }
   );
 
+  test('distinguishes uncertain deployment results from blocked automatic turns and manual admissions', async () => {
+    const { coordinator, store } = manualQueue();
+    queueAutomatic(store, 'unconfirmed');
+    queueAutomatic(store, 'automatic');
+    queueAutomatic(store, 'other', { repo_id: '/other' });
+    queueAutomatic(store, 'old');
+    await coordinator.requestManualDeploy({ request_id: 'new' });
+    const queue = structuredClone(store.snapshot(root));
+    queue.repo_operations.unconfirmed.execution_hold = 'deployment_unconfirmed';
+    queue.repo_operations.unconfirmed.hold_reason = 'deployment_exit_missing';
+    queue.repo_operations.old.superseded_by = 'automatic';
+
+    const waits = coordinator.operationWaits(queue);
+
+    expect(Object.fromEntries(waits)).toEqual({
+      unconfirmed: { position: null, reason: 'deployment_exit_missing' },
+      automatic: { position: null, reason: 'deployment_unconfirmed' },
+      [queue.manual_deploy_requests[0].operation_id]: {
+        position: 1,
+        reason: 'ready'
+      }
+    });
+  });
+
+  test('ranks verify retries before waiting runs and leaves shelved PRs unnumbered', async () => {
+    const { coordinator, store } = manualQueue();
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    for (const id of ['manual', 'auto', 'retry', 'held']) {
+      queueAutomatic(store, id, {
+        kind: 'verify',
+        verify_head_sha: TARGET,
+        verify_wait_timeout_ms: 5000,
+        source: id === 'manual' ? 'manual' : 'automatic'
+      });
+    }
+    const queue = structuredClone(store.snapshot(root));
+    const ops = queue.repo_operations;
+    ops.auto.requested_at = ops.manual.requested_at;
+    ops.retry.state = 'retry_pending';
+    ops.held.pr_verifications = {
+      'UI-held': {
+        pr_number: 7,
+        pr_url: 'https://github.com/o/r/pull/7',
+        head_sha: TARGET,
+        at: 1,
+        base_changed: false,
+        reason: 'initial'
+      }
+    };
+    queue.merge_shelved['UI-held'] = { at: 1 };
+
+    const waits = coordinator.operationWaits(queue);
+
+    expect(Object.fromEntries(waits)).toEqual({
+      retry: { position: 1, reason: 'deploy_running' },
+      auto: { position: 2, reason: 'previous_verify' },
+      manual: { position: 3, reason: 'previous_verify' },
+      held: { position: null, reason: 'shelved' }
+    });
+  });
+
+  test('reports the same deploy turns for front requests, retries and ordinary admissions', async () => {
+    const { coordinator, store } = manualQueue();
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    queueAutomatic(store, 'ordinary');
+    queueAutomatic(store, 'retry');
+    await coordinator.requestManualDeploy({ request_id: 'normal' });
+    await coordinator.requestManualDeploy({
+      request_id: 'first',
+      placement: 'front'
+    });
+    await coordinator.requestManualDeploy({
+      request_id: 'last',
+      placement: 'front'
+    });
+    const queue = structuredClone(store.snapshot(root));
+    queue.repo_operations.retry.state = 'retry_pending';
+    const [last, first, normal] = queue.manual_deploy_requests;
+
+    const waits = coordinator.operationWaits(queue);
+
+    expect([...waits.entries()]).toEqual([
+      [last.operation_id, { position: 1, reason: 'deploy_running' }],
+      [first.operation_id, { position: 2, reason: 'previous_deploy' }],
+      ['retry', { position: 3, reason: 'previous_deploy' }],
+      ['ordinary', { position: 4, reason: 'previous_deploy' }],
+      [normal.operation_id, { position: 5, reason: 'previous_deploy' }]
+    ]);
+  });
+
   test('T3 puts the latest insertion first and keeps later automatic admissions behind normal requests', async () => {
     const { store, coordinator, finish, starts } = manualQueue();
     await coordinator.requestManualDeploy({ request_id: 'ordinary' });

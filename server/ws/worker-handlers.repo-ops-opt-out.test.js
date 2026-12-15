@@ -4,7 +4,11 @@ import {
   recordRepoOpsDisplay,
   repoOpsVerifyReceiptState
 } from '../worker/repo-ops-display.js';
-import { decorateQueue, effectiveVerifyPolicy } from './worker-handlers.js';
+import {
+  decorateQueue,
+  effectiveVerifyPolicy,
+  repoOperationSnapshot
+} from './worker-handlers.js';
 
 const WS = '/tmp/example-workspace/project-a';
 const BASE_SHA = 'a'.repeat(40);
@@ -109,6 +113,87 @@ describe('effectiveVerifyPolicy (UI-lsti §3)', () => {
       receipt: null
     });
   });
+});
+
+test('keeps current waits across history trimming and exposes only their PR and queue display fields', () => {
+  const verify = {
+    schema: 1,
+    repo_id: WS,
+    kind: 'verify',
+    state: 'queued',
+    source: 'automatic',
+    pr_verifications: { 'UI-shared': { pr_number: 17, pr_url: 'private' } },
+    deploy_worktree: 'private'
+  };
+  const queue = bareQueue({
+    repo_operations: {
+      verify,
+      foreign: { ...verify, repo_id: '/other' },
+      old: { ...verify, superseded_by: 'verify' },
+      done: { ...verify, state: 'succeeded' }
+    },
+    manual_deploy_requests: [
+      { repo_id: WS, operation_id: 'request', execution_id: null }
+    ]
+  });
+  const waits = new Map([
+    ['verify', { position: null, reason: 'shelved' }],
+    ['request', { position: 1, reason: 'ready' }]
+  ]);
+
+  const snapshot = repoOperationSnapshot(queue, WS, {}, {}, waits);
+
+  expect(snapshot.repo_operations).toMatchObject([
+    {
+      operation_id: 'verify',
+      wait: { position: null, reason: 'shelved' },
+      prs: [{ bead_id: 'UI-shared', pr_number: 17 }]
+    }
+  ]);
+  expect(JSON.stringify(snapshot)).not.toContain('private');
+  expect(snapshot.manual_deploy_requests).toMatchObject([
+    {
+      operation_id: 'request',
+      wait: { position: 1, reason: 'ready' }
+    }
+  ]);
+});
+
+test('keeps superseded receipts for acknowledgement without linking a mismatched deployment', () => {
+  const run = {
+    schema: 1,
+    repo_id: WS,
+    kind: 'deploy',
+    source: 'manual',
+    state: 'failed',
+    manual_request: 'old',
+    superseded_by: 'new'
+  };
+  const queue = bareQueue({
+    repo_operations: { run },
+    manual_deploy_requests: ['old', 'mismatch'].map((operation_id) => ({
+      repo_id: WS,
+      operation_id,
+      execution_id: 'run'
+    }))
+  });
+
+  const result = repoOperationSnapshot(queue, WS, {}, {});
+
+  expect(result.manual_deploy_requests).toMatchObject([
+    {
+      operation_id: 'old',
+      execution_id: 'run',
+      superseded_by: 'new',
+      state: 'failed'
+    },
+    {
+      operation_id: 'mismatch',
+      execution_id: null,
+      state: 'unknown',
+      reason: 'execution_unconfirmed'
+    }
+  ]);
 });
 
 describe('decorateQueue repo_ops_opt_out projection (UI-lsti §3)', () => {

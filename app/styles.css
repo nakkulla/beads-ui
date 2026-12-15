@@ -2593,6 +2593,7 @@ input.inline-edit:focus {
 
 .worker-repo-ops__vd-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-6);
   margin: 0 0 var(--sp-8);
@@ -3522,7 +3523,7 @@ summary.repo-ops-log-viewer__attempt-head {
 
 .worker-repo-ops__lane {
   display: grid;
-  grid-template-columns: 108px 1fr;
+  grid-template-columns: 108px minmax(0, 1fr);
   gap: var(--sp-4) var(--sp-14);
   padding: var(--sp-8) 0;
   border-bottom: 1px solid var(--border-kv-row);
@@ -10984,6 +10985,8 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
 /* Worker 화면 인라인 운영 설정 (검증·배포 선언) — 접힘 기본. 머리
    `<summary>`는 접기 머리줄이지 버튼이 아니라 부품을 받지 않는다 (UI-k5s2). */
 .worker-repo-ops-settings {
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin-top: var(--sp-10);
   border: 1px solid var(--border-panel);
   border-radius: var(--r-8);
@@ -11009,6 +11012,33 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
 
 .worker-repo-ops-settings > section {
   padding: var(--sp-4) var(--sp-10) var(--sp-8);
+}
+
+.worker-repo-ops-settings > .worker-repo-ops__queue {
+  border-top: 1px solid var(--border-panel);
+  padding-block: var(--sp-10);
+  font-size: var(--fs-body-sm);
+  color: var(--text-secondary);
+}
+
+.worker-repo-ops__queue > .worker-repo-ops__vd-line {
+  margin-bottom: var(--sp-6);
+  justify-content: space-between;
+}
+
+.worker-repo-ops__queue summary {
+  cursor: pointer;
+  padding-block: var(--sp-6);
+}
+
+.worker-repo-ops__reason {
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  margin-top: var(--sp-4);
+}
+
+.worker-repo-ops__queue .ui-notice--warn strong {
+  color: var(--accent-warn);
 }
 
 .worker-repo-ops-settings [data-operation-id] {
@@ -11044,6 +11074,15 @@ a.detail-summary__gate:focus-visible .detail-summary__gate-label {
 
 /* 좁은 화면: 유효 설정 카드의 키 열을 좁혀 값·배지·편집이 한 줄에 들어가게. */
 @media (max-width: 640px) {
+  .worker-repo-ops__lane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .worker-repo-ops__lane-run,
+  .worker-repo-ops__lane-d {
+    grid-column: 1;
+  }
+
   .detail-effective__row {
     grid-template-columns: 14px 84px minmax(0, 1fr) auto auto;
     gap: 0 var(--sp-6);

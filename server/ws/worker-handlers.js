@@ -3907,6 +3907,106 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
 }
 
 /**
+ * Retention limits history. Active work must still be visible when newer
+ * completions have pushed it out of the recent cards.
+ *
+ * @param {any} overlaid
+ * @param {string|null} repo_id
+ * @param {Record<string,any>} retained
+ * @param {Record<string,any>} sessions
+ * @param {Map<string,{position:number|null, reason:string}>} [waits]
+ */
+export function repoOperationSnapshot(
+  overlaid,
+  repo_id,
+  retained,
+  sessions,
+  waits = new Map()
+) {
+  const selected = { ...retained };
+  const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
+    overlaid
+  );
+  for (const [id, op] of Object.entries(journal.repo_operations || {})) {
+    if (
+      repo_id &&
+      op?.repo_id === repo_id &&
+      ['verify', 'deploy'].includes(op.kind) &&
+      !op.superseded_by &&
+      (op.execution_hold ||
+        ['queued', 'retry_pending', 'running'].includes(op.state))
+    ) {
+      selected[id] = op;
+    }
+  }
+  const result = deploymentProjection(overlaid, repo_id, selected, sessions);
+  for (const card of result.repo_operations) {
+    if (!repo_id || card.repo_id !== repo_id) {
+      continue;
+    }
+    const op = journal.repo_operations[card.operation_id];
+    const wait = waits.get(card.operation_id);
+    if (wait) {
+      card.wait = wait;
+    }
+    if (op.pr_verifications) {
+      card.prs = Object.entries(op.pr_verifications).map(
+        ([bead_id, binding]) => ({ bead_id, pr_number: binding.pr_number })
+      );
+    }
+  }
+  // Receipts survive card retention and bind an unconfirmed click to its run.
+  const blocked_by = Object.values(journal.repo_operations || {}).find(
+    (row) =>
+      row.repo_id === repo_id && row.execution_hold === 'cleanup_unconfirmed'
+  );
+  const manual_deploy_requests = (journal.manual_deploy_requests || [])
+    .filter((row) => row.repo_id === repo_id)
+    .map((row) => {
+      const run = row.execution_id
+        ? journal.repo_operations[row.execution_id]
+        : null;
+      const linked =
+        run &&
+        run.kind === 'deploy' &&
+        run.source === 'manual' &&
+        run.manual_request === row.operation_id &&
+        run.repo_id === row.repo_id
+          ? run
+          : null;
+      return {
+        operation_id: row.operation_id,
+        request_id: row.request_id,
+        repo_id: row.repo_id,
+        placement: row.placement,
+        order: row.order,
+        requested_at: row.requested_at,
+        execution_id: linked ? row.execution_id : null,
+        ...(linked?.superseded_by
+          ? { superseded_by: linked.superseded_by }
+          : {}),
+        ...(!row.execution_id && waits.has(row.operation_id)
+          ? { wait: waits.get(row.operation_id) }
+          : {}),
+        state: row.failure
+          ? 'failed'
+          : linked?.execution_hold
+            ? 'unknown'
+            : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
+        target_sha: linked?.target_sha ?? null,
+        reason:
+          row.failure ??
+          (row.execution_id && !linked ? 'execution_unconfirmed' : null) ??
+          linked?.hold_reason ??
+          linked?.failure?.code ??
+          (!row.execution_id ? blocked_by?.hold_reason : null) ??
+          null
+      };
+    });
+  return { ...result, manual_deploy_requests };
+}
+
+/**
  * Project the durable RepoOperation records as UI cards (master spec §10).
  *
  * Each card carries kind, target SHA/tree, script path and blob, elapsed time,
@@ -4021,6 +4121,9 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
               : 'pre_merge')),
       retry: {
         status: normalizeScriptRetry(raw).status,
+        ...(Number.isFinite(raw.retry?.first_failed_at)
+          ? { first_failed_at: raw.retry.first_failed_at }
+          : {}),
         first_fingerprint: raw.retry?.first_fingerprint || null,
         // The failure the FIRST attempt died of, so a consumed retry whose
         // second failure differs can name what changed (UI-s582 §2). Sanitized
@@ -4681,10 +4784,14 @@ export function decorateQueue(
   // 실제 구현 주체는 내부 필드 제거 전에 파생한다 (UI-ys18 §5.1): trimming이
   // `receipt_check`를 지운 뒤에는 어떤 종료 attempt도 `missing`으로만 읽힌다.
   public_queue.attempts = attemptsWithImplActor(overlaid.attempts);
-  if (repo_id) {
-    const cards = workerRepoOperationCoordinator(workspace_key)?.deployCards(
-      /** @type {import('../worker/queue-store.js').Queue} */ (raw_queue)
-    );
+  const coordinator = repo_id
+    ? workerRepoOperationCoordinator(workspace_key)
+    : null;
+  const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
+    raw_queue
+  );
+  if (coordinator) {
+    const cards = coordinator.deployCards(journal);
     if (cards && Object.keys(cards).length) {
       public_queue.deploy_cards = cards;
     }
@@ -4777,58 +4884,20 @@ export function decorateQueue(
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
     deploy: /** @type {any} */ (overlaid).repo_ops_opt_out?.deploy === true
   };
-  // Only the OPERATIONS are trimmed (UI-qbbg §4.3).
   Object.assign(
     public_queue,
-    deploymentProjection(
+    repoOperationSnapshot(
       overlaid,
       repo_id,
       public_queue.repo_operations,
-      public_queue.interactive_sessions
+      public_queue.interactive_sessions,
+      coordinator?.operationWaits?.({
+        ...journal,
+        manual_deploy_requests: journal.manual_deploy_requests ?? [],
+        merge_shelved: journal.merge_shelved ?? {}
+      })
     )
   );
-  // Receipts survive card retention and bind an unconfirmed click to its run.
-  const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
-    overlaid
-  );
-  const blocked_by = Object.values(journal.repo_operations || {}).find(
-    (row) =>
-      row.repo_id === repo_id && row.execution_hold === 'cleanup_unconfirmed'
-  );
-  public_queue.manual_deploy_requests = (journal.manual_deploy_requests || [])
-    .filter((row) => row.repo_id === repo_id)
-    .map((row) => {
-      const run = row.execution_id
-        ? journal.repo_operations[row.execution_id]
-        : null;
-      const linked =
-        run &&
-        run.manual_request === row.operation_id &&
-        run.repo_id === row.repo_id
-          ? run
-          : null;
-      return {
-        operation_id: row.operation_id,
-        request_id: row.request_id,
-        repo_id: row.repo_id,
-        placement: row.placement,
-        order: row.order,
-        requested_at: row.requested_at,
-        execution_id: row.execution_id,
-        state: row.failure
-          ? 'failed'
-          : linked?.execution_hold
-            ? 'unknown'
-            : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
-        target_sha: linked?.target_sha ?? null,
-        reason:
-          row.failure ??
-          linked?.hold_reason ??
-          linked?.failure?.code ??
-          (!row.execution_id ? blocked_by?.hold_reason : null) ??
-          null
-      };
-    });
   public_queue.repo_operation_policy = projectRepoOperationPolicy();
   public_queue.landing_deploy_failures = landingDeployFailuresOf(overlaid);
   // Session-owned human-needed rows (UI-gske §3.1): an unattached workspace

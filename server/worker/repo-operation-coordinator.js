@@ -614,12 +614,13 @@ export function createRepoOperationCoordinator(deps) {
    *
    * @param {import('./queue-store.js').Queue} queue
    */
-  function nextDeploy(queue) {
+  function deployTurns(queue) {
     const requests = pendingRequests(queue);
     const operations = Object.entries(queue.repo_operations).filter(
       ([, row]) => row.kind === 'deploy' && row.repo_id === deps.repo
     );
-    const held = operations.some(([, row]) => row.execution_hold);
+    const held = operations.find(([, row]) => row.execution_hold)?.[1]
+      .execution_hold;
     /** @type {{id:string,priority:number,order:number}[]} */
     const ready = [];
     for (const request of requests) {
@@ -657,10 +658,101 @@ export function createRepoOperationCoordinator(deps) {
         order: front ? -order : order
       });
     }
+    return {
+      ready: ready.sort((a, b) => a.priority - b.priority || a.order - b.order),
+      held
+    };
+  }
+
+  /** @param {import('./queue-store.js').Queue} queue */
+  function nextDeploy(queue) {
+    return deployTurns(queue).ready[0]?.id ?? null;
+  }
+
+  /**
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string} left
+   * @param {string} right
+   */
+  function verifyArrival(queue, left, right) {
+    const a = queue.repo_operations[left];
+    const b = queue.repo_operations[right];
     return (
-      ready.sort((a, b) => a.priority - b.priority || a.order - b.order)[0]
-        ?.id ?? null
+      a.requested_at - b.requested_at ||
+      (left === right ? 0 : left < right ? -1 : 1)
     );
+  }
+
+  /** @param {import('./queue-store.js').Queue} queue */
+  function operationWaits(queue) {
+    /** @type {Map<string, {position: number|null, reason: string}>} */
+    const waits = new Map();
+    /** @type {string[]} */
+    const verifies = [];
+    const { ready, held } = deployTurns(queue);
+    const deploys = ready.map(({ id }) => id);
+    const ranked = new Set(deploys);
+    for (const [id, row] of Object.entries(queue.repo_operations)) {
+      if (
+        row.repo_id !== deps.repo ||
+        row.kind === 'job' ||
+        row.superseded_by
+      ) {
+        continue;
+      }
+      if (row.execution_hold) {
+        waits.set(id, {
+          position: null,
+          reason: row.hold_reason || row.execution_hold
+        });
+        continue;
+      }
+      if (!['queued', 'retry_pending'].includes(row.state)) {
+        continue;
+      }
+      if (row.kind === 'deploy') {
+        if (!ranked.has(id)) {
+          waits.set(id, {
+            position: null,
+            reason: held && !row.manual_request ? held : 'launch_pending'
+          });
+        }
+        continue;
+      }
+      if (shelvedVerify(queue, row)) {
+        waits.set(id, { position: null, reason: 'shelved' });
+      } else if (
+        row.state === 'queued' &&
+        (row.verify_wait_timeout_ms === undefined ||
+          row.retry?.consumed_key ||
+          runner.readLaunchMarker(deps.workspace, id, row.attempt_id))
+      ) {
+        waits.set(id, { position: null, reason: 'launch_pending' });
+      } else {
+        verifies.push(id);
+      }
+    }
+    /** @param {string[]} ids
+     * @param {string} previous */
+    function rank(ids, previous) {
+      for (const [index, id] of ids.entries()) {
+        waits.set(id, {
+          position: index + 1,
+          reason: index
+            ? previous
+            : (operationBlockReason(queue, id) ?? 'ready')
+        });
+      }
+    }
+    verifies.sort(
+      (a, b) =>
+        Number(queue.repo_operations[b].state === 'retry_pending') -
+          Number(queue.repo_operations[a].state === 'retry_pending') ||
+        verifyArrival(queue, a, b)
+    );
+    rank(verifies, 'previous_verify');
+    rank(deploys, 'previous_deploy');
+    return waits;
   }
 
   /**
@@ -694,6 +786,17 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} [new_verify_repo] - Target before the initial prerecord.
    */
   function operationBlocked(queue, except_operation_id, new_verify_repo) {
+    return (
+      operationBlockReason(queue, except_operation_id, new_verify_repo) !== null
+    );
+  }
+
+  /**
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string|null} except_operation_id
+   * @param {string} [new_verify_repo]
+   */
+  function operationBlockReason(queue, except_operation_id, new_verify_repo) {
     const operations = queue.repo_operations;
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
@@ -707,10 +810,10 @@ export function createRepoOperationCoordinator(deps) {
         ));
     const deploy = explicit || candidate?.kind === 'deploy';
     if (deploy && nextDeploy(queue) !== except_operation_id) {
-      return true;
+      return 'previous_deploy';
     }
     if (candidate && shelvedVerify(queue, candidate)) {
-      return true;
+      return 'shelved';
     }
     for (const [operation_id, operation] of Object.entries(operations)) {
       if (operation_id === except_operation_id || operation.repo_id !== repo) {
@@ -725,7 +828,7 @@ export function createRepoOperationCoordinator(deps) {
         continue;
       }
       if (operation.execution_hold) {
-        return true;
+        return operation.execution_hold;
       }
       if (
         operation.state === 'running' ||
@@ -738,7 +841,9 @@ export function createRepoOperationCoordinator(deps) {
             operation.attempt_id
           ))
       ) {
-        return true;
+        return operation.state === 'running'
+          ? operation.kind + '_running'
+          : 'launch_pending';
       }
       if (shelvedVerify(queue, operation)) {
         continue;
@@ -751,11 +856,9 @@ export function createRepoOperationCoordinator(deps) {
           new_verify_repo ||
           (candidate?.verify_wait_timeout_ms !== undefined &&
             except_operation_id !== null &&
-            (operation.requested_at < candidate.requested_at ||
-              (operation.requested_at === candidate.requested_at &&
-                operation_id < except_operation_id)))
+            verifyArrival(queue, operation_id, except_operation_id) < 0)
         ) {
-          return true;
+          return 'previous_verify';
         }
         continue;
       }
@@ -772,15 +875,13 @@ export function createRepoOperationCoordinator(deps) {
         candidate?.state === 'retry_pending' &&
         except_operation_id !== null &&
         (candidate.kind !== 'verify' ||
-          candidate.requested_at < operation.requested_at ||
-          (candidate.requested_at === operation.requested_at &&
-            except_operation_id < operation_id))
+          verifyArrival(queue, except_operation_id, operation_id) < 0)
       ) {
         continue;
       }
-      return true;
+      return operation.kind + '_retry';
     }
-    return false;
+    return null;
   }
 
   /**
@@ -6640,6 +6741,7 @@ export function createRepoOperationCoordinator(deps) {
         sha === tip || (await ancestryStatus(sha, tip)) === 'ancestor'
     }),
     ensureDeploy,
+    operationWaits,
     wakeDeploy,
     requestManualDeploy,
     requestManualVerify,

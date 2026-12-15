@@ -139,6 +139,18 @@ function progressBar(percent, description, label) {
 }
 
 /** @param {LiveProgress} progress */
+function waitingForTurn(progress) {
+  const state = progress.operation?.state;
+  return (
+    state === 'queued' ||
+    ('manual_repo' in progress &&
+      ['retry_pending', 'condition_wait', 'unknown'].includes(
+        progress.operation.state
+      ))
+  );
+}
+
+/** @param {LiveProgress} progress */
 function exitNotice(progress) {
   return html`${!('deploy_badge' in progress) || !progress.deploy_badge
       ? html`<span>${DEPLOY_EXIT_LABEL}</span>`
@@ -201,7 +213,7 @@ export function mergeLiveProgressContent(
   const since = running
     ? (summary?.attempt?.started_at ??
       (!direct && operation.retried ? null : operation.started_at))
-    : operation.state === 'queued'
+    : waitingForTurn(progress)
       ? (operation.requested_at ?? null)
       : null;
   const elapsed = since === null ? null : Math.max(0, now - since);
@@ -407,7 +419,8 @@ class MergeLiveProgress extends AsyncDirective {
       !element ||
       ended.has(this.invocation) ||
       !operation ||
-      !['running', 'queued'].includes(operation.state)
+      !progress ||
+      (operation.state !== 'running' && !waitingForTurn(progress))
     ) {
       return;
     }
@@ -417,7 +430,7 @@ class MergeLiveProgress extends AsyncDirective {
         : null;
     if (
       !id &&
-      (operation.state === 'queued'
+      (waitingForTurn(progress)
         ? operation.requested_at === null
         : operation.started_at === null)
     ) {

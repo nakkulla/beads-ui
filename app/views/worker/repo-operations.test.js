@@ -784,6 +784,162 @@ function repoOps(over = {}) {
 }
 
 describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
+  test('lists current deployments by server position with one row per linked request and separate holds', () => {
+    const { mount, view } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      repo_operations: [
+        operationCard({
+          operation_id: 'queued',
+          state: 'queued',
+          wait: { position: 3, reason: 'previous_deploy' }
+        }),
+        operationCard({
+          operation_id: 'retry',
+          state: 'retry_pending',
+          wait: { position: 2, reason: 'previous_deploy' }
+        }),
+        operationCard({
+          operation_id: 'release',
+          source: 'manual',
+          state: 'running'
+        }),
+        operationCard({
+          operation_id: 'held',
+          state: 'running',
+          execution_hold: 'cleanup_unconfirmed',
+          hold_reason: 'supervisor_lost'
+        }),
+        operationCard({
+          operation_id: 'old',
+          state: 'queued',
+          superseded_by: 'release'
+        }),
+        operationCard({
+          operation_id: 'other',
+          repo_id: '/other',
+          state: 'running'
+        })
+      ],
+      manual_deploy_requests: [
+        {
+          repo_id: '/repo',
+          operation_id: 'click',
+          order: 1,
+          execution_id: 'release',
+          state: 'running'
+        },
+        {
+          repo_id: '/repo',
+          operation_id: 'next',
+          order: 2,
+          placement: 'front',
+          state: 'queued',
+          wait: { position: 1, reason: 'deploy_running' }
+        }
+      ]
+    });
+
+    const lane = openSettings(mount).querySelector('[data-deploy-status]');
+
+    expect(
+      Array.from(lane?.querySelectorAll('[data-operation-id]') || [], (node) =>
+        node.getAttribute('data-operation-id')
+      )
+    ).toEqual(['click', 'next', 'retry', 'queued', 'held']);
+    expect(lane?.textContent).toContain('실행 중 1건 · 대기 3건 · 보류 1건');
+    expect(
+      lane?.querySelector('[data-operation-id="next"]')?.textContent
+    ).toContain('앞선 배포 실행 중');
+    expect(
+      lane?.querySelector('[data-operation-id="retry"]')?.textContent
+    ).toContain('재시도 대기');
+    expect(
+      lane?.querySelector('[data-operation-id="held"]')?.textContent
+    ).toContain('프로세스 종료 미확인');
+    expect(lane?.querySelectorAll('[role=progressbar]')).toHaveLength(1);
+    view.destroy();
+  });
+
+  test('separates finished checks from a shared PR verification and its waiting time', () => {
+    const { mount, view } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      repo_operations: [
+        operationCard({ kind: 'verify', source: 'manual', state: 'succeeded' }),
+        operationCard({
+          kind: 'verify',
+          operation_id: 'shared',
+          state: 'queued',
+          requested_at: Date.now() - 62000,
+          wait: { position: 1, reason: 'deploy_running' },
+          prs: [
+            { bead_id: 'UI-b', pr_number: 8 },
+            { bead_id: 'UI-a', pr_number: 7 }
+          ]
+        })
+      ]
+    });
+
+    const lane = openSettings(mount).querySelector('[data-verify-status]');
+    const current = lane?.querySelector('[data-operation-id="shared"]');
+    const history = lane?.querySelector('details');
+
+    expect(current?.textContent).toContain('UI-a · PR #7');
+    expect(current?.textContent).toContain('UI-b · PR #8');
+    expect(current?.textContent).toContain('cccccccc');
+    expect(current?.textContent).toContain('1분 2초째');
+    expect(current?.closest('details')).toBe(openSettings(mount));
+    expect(history?.open).toBe(false);
+    expect(history?.querySelectorAll('[data-operation-id]')).toHaveLength(1);
+    expect(history?.textContent).toContain('성공');
+    view.destroy();
+  });
+
+  test('reports idle lanes without using another repository’s history', () => {
+    const { mount, view } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      repo_operations: [operationCard({ repo_id: '/other' })]
+    });
+
+    const settings = openSettings(mount);
+
+    for (const lane of ['verify', 'deploy']) {
+      const status = settings.querySelector(`[data-${lane}-status]`);
+      expect(status?.textContent).toContain(
+        '진행 중이거나 대기 중인 작업이 없습니다'
+      );
+      expect(status?.querySelector('details')).toBeNull();
+    }
+    view.destroy();
+  });
+
+  test('keeps retry time visible without polling the previous execution', () => {
+    const get = vi.fn();
+    vi.stubGlobal('fetch', get);
+    const { mount, view } = mountWorker(
+      {
+        workspace_info: { repo_ops: repoOps() },
+        repo_operations: [
+          operationCard({
+            state: 'retry_pending',
+            wait: { position: 1, reason: 'verify_running' },
+            retry: { status: 'unconsumed', first_failed_at: Date.now() - 62000 }
+          })
+        ]
+      },
+      vi.fn(),
+      { getWorkspacePath: () => '/repo' }
+    );
+
+    const row = openSettings(mount).querySelector(
+      '[data-deploy-status] [data-operation-id]'
+    );
+
+    expect(row?.textContent).toContain('1분 2초째');
+    expect(row?.querySelector('[role=progressbar]')).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   test('keeps the final manual failure line beside its log without live polling', () => {
     const get = vi.fn();
     vi.stubGlobal('fetch', get);
@@ -876,13 +1032,15 @@ describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
     );
     try {
       openSettings(mount).setAttribute('open', '');
-      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
 
       for (const [row, id] of [
+        ['auto', 'auto'],
         ['check', 'check'],
         ['request', 'release']
       ]) {
         const receipt = mount.querySelector(`[data-operation-id="${row}"]`);
+        expect(receipt?.querySelector('[role=progressbar]')).not.toBeNull();
         expect(receipt?.textContent).toContain('output ' + id);
         expect(
           receipt?.querySelector('[data-log-id]')?.getAttribute('data-log-path')
