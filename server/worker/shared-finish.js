@@ -2,9 +2,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { runBd } from '../bd.js';
 import { acquireDeployLock } from './deploy-lock.js';
+import { APPROVAL_INPUTS } from './shared-comparison.js';
 import { SHA, nonempty, requireShared } from './shared-design.js';
 import { contained } from './shared-repository.js';
 import {
+  cancelled,
+  completedResult,
   readSharedGroup,
   readSharedIssue,
   validRenewal
@@ -189,13 +192,6 @@ async function write(root, id, key, value) {
   );
 }
 
-/** @param {any} row */
-function cancelled(row) {
-  return /cancel|취소|duplicate|refuted|no-delta/iu.test(
-    row.close_reason || ''
-  );
-}
-
 /** Only reached after containment, required verification, deployment and closure.
  * The same flock and approval-SHA key serialize direct-session and Worker acceptance.
  *
@@ -223,7 +219,7 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
         isDeepStrictEqual(group.ref, before.ref),
       'shared_spec_changed'
     );
-    const { owner, ref, ledger, design, approved, revision } = group;
+    const { owner, ref, ledger, design, revision } = group;
     /** @param {string} target
      * @param {string} id
      * @param {string} key
@@ -249,10 +245,7 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
     }
     const current = await group.check(root, await read(root, issue.id));
     const member = group.registration(ref.task);
-    requireShared(
-      member.impact === approved.get(ref.task),
-      'shared_spec_result'
-    );
+    requireShared(current.ready, 'shared_spec_result');
     const evidence =
       typeof source === 'function'
         ? await source(
@@ -324,24 +317,16 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
         return false;
       }
       const member = ledger.members[name];
-      if (approved.get(name) !== member.impact) {
+      if (group.changed(name) && !(await group.covered(name))) {
         return false;
       }
       const target = await group.locations.rig(task.workspace, task.prefix);
       const row = await read(target, member.id);
       const proof = row.metadata.shared_result;
       if (
-        row.status !== 'closed' ||
-        cancelled(row) ||
-        proof?.revision !== member.revision ||
+        !completedResult(row, member, task) ||
         (Object.hasOwn(proof, 'review') &&
-          !validRenewal(row.metadata, member.revision)) ||
-        !SHA.test(proof.landing) ||
-        !nonempty(proof.verify) ||
-        !nonempty(proof.deploy) ||
-        proof.verified !== true ||
-        proof.deployed !== true ||
-        (task.common && proof.common !== true)
+          !validRenewal(row.metadata, member.revision))
       ) {
         return false;
       }
@@ -360,16 +345,15 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
     }
     const fresh = await read(owner, ref.origin);
     requireShared(
-      [
-        'shared_registration',
-        'shared_source',
-        'spec_review',
-        'plan_path',
-        'plan_approval',
-        'plan_review'
-      ].every((key) =>
-        isDeepStrictEqual(fresh.metadata[key], group.original.metadata[key])
-      ),
+      fresh.spec_id === group.spec_id &&
+        [
+          'shared_registration',
+          'shared_source',
+          'plan_path',
+          ...APPROVAL_INPUTS
+        ].every((key) =>
+          isDeepStrictEqual(fresh.metadata[key], group.original.metadata[key])
+        ),
       'shared_spec_changed'
     );
     acceptance[revision] = records;

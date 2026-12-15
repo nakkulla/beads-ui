@@ -88,7 +88,7 @@ export function requireShared(condition, reason = 'shared_spec_invalid') {
 
 /** @param {any} value
  * @param {string[]} keys */
-function exact(value, keys) {
+export function exact(value, keys) {
   return (
     value &&
     typeof value === 'object' &&
@@ -269,6 +269,44 @@ export function planBinding(content) {
   return { sha: record.spec, procedure: text };
 }
 
+/** Match the registrar's ADR ordinals and the text it binds to each task.
+ *
+ * @param {string} content */
+function candidateItems(content) {
+  /** @type {string[]} */
+  const items = [];
+  let sections = 0;
+  let active = false;
+  let fenced = false;
+  let bullet = false;
+  for (const line of content.split(/\r\n?|\n/u)) {
+    if (line.trimStart().startsWith('```')) {
+      fenced = !fenced;
+    }
+    const heading = !fenced && /^(#{1,2})\s+(.*)$/u.exec(line);
+    if (heading) {
+      active =
+        heading[1] === '##' && heading[2].trimEnd().endsWith('결정 (ADR 후보)');
+      if (active) {
+        sections++;
+      }
+      bullet = false;
+    } else if (active) {
+      const start = /^-\s+(.*)$/u.exec(line);
+      if (start) {
+        items.push(start[1]);
+        bullet = true;
+      } else if (bullet && (!line || /^\s/u.test(line))) {
+        items[items.length - 1] += '\n' + line.trim();
+      } else {
+        bullet = false;
+      }
+    }
+  }
+  requireShared(sections === 1);
+  return items.filter((item) => !item.trimStart().startsWith('전제:'));
+}
+
 /** @param {string} content */
 export function parseDesign(content) {
   const { record, text } = block(content, 'spec');
@@ -337,17 +375,7 @@ export function parseDesign(content) {
     tasks.set(task.name, task);
   }
   requireShared(tasks.has(original));
-  const sections = content
-    .split(/^##\s+/mu)
-    .slice(1)
-    .filter((section) =>
-      section.split('\n')[0].trimEnd().endsWith('결정 (ADR 후보)')
-    );
-  requireShared(sections.length === 1);
-  const candidates = sections[0]
-    .split(/^- /mu)
-    .slice(1)
-    .filter((item) => !item.trimStart().startsWith('전제:'));
+  const candidates = candidateItems(content);
   let owners = 0;
   for (const [index, item] of candidates.entries()) {
     if (item.trimStart().startsWith('은퇴:') || /→ ADR(?! 아님)/u.test(item)) {
@@ -356,7 +384,7 @@ export function parseDesign(content) {
     }
   }
   requireShared(owners === assigned.size);
-  return { original, plan, tasks, text };
+  return { original, plan, tasks, text, candidates };
 }
 
 /** @param {ReturnType<typeof parseDesign>} design

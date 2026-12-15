@@ -1,5 +1,9 @@
 import { expect, test } from 'vitest';
 import { buildPlanGroupIndex } from '../../app/utils/plan-group.js';
+import {
+  completeProvider,
+  publishComparison
+} from '../../test/shared-comparison.js';
 import { sharedFixture } from '../../test/shared-group.js';
 import { createQueueStore } from './queue-store.js';
 import { matchesSharedRequest } from './shared-design.js';
@@ -316,6 +320,138 @@ test('reconciles lost placement responses after restart and preserves withdrawal
     store.snapshot(f.client).serial_lanes[0].entries.map((row) => row.bead_id)
   ).toEqual([f.ids[1]]);
   expect(calls).toEqual([f.owner, f.client, f.client]);
+}, 30000);
+
+test('resumes placement on the original request only after the new publication is covered', async () => {
+  const f = sharedFixture();
+  const change = publishComparison(f);
+  change.record('client');
+  const request = {
+    bead_id: f.ids[1],
+    shared_spec_version: 1,
+    shared_spec_revision: f.revision
+  };
+  const store = createQueueStore();
+  /** @type {NonNullable<Parameters<typeof sharedPlacement>[2]>} */
+  const options = {
+    ...f.options,
+    store,
+    allowed: async () => true,
+    latest: async () =>
+      /** @type {any} */ ({ id_index: new Map(Object.entries(f.rows)) }),
+    admit: async (root, id) => ({
+      ok: true,
+      issue: f.rows[id],
+      shared: {
+        group: 'g',
+        index: 2,
+        revision: f.revision,
+        work: root,
+        scope: ['src/'],
+        base_sha: f.sha,
+        ready: false
+      }
+    }),
+    place: async (root, input) => {
+      const result = store.placeBundle(root, {
+        ...input,
+        authoring: input.authoring?.proof
+      });
+      return {
+        applied: result.ok,
+        conflict: result.conflict,
+        queue: result.queue
+      };
+    }
+  };
+  const preview = await sharedPlacement(
+    f.client,
+    { ...request, shared_action: 'preview' },
+    options
+  );
+  expect(preview.workspaces).toMatchObject([{ root_dir: f.client }]);
+  expect(preview.excluded).toMatchObject([
+    { id: f.ids[0], reason: 'shared_spec_changed' }
+  ]);
+  const submission = {
+    ...request,
+    request_id: preview.request_id,
+    choices: [
+      {
+        root_dir: f.client,
+        queue_revision: preview.workspaces[0].queue_revision,
+        targets: [f.ids[1]],
+        lane: 's1'
+      }
+    ]
+  };
+  const second = publishComparison(f, { parent: change.tip, title: 'Next' });
+
+  const held = await sharedPlacement(
+    f.client,
+    { ...submission, shared_action: 'apply' },
+    options
+  );
+  second.record('client');
+  const resumed = await sharedPlacement(
+    f.client,
+    { ...submission, shared_action: 'resume' },
+    options
+  );
+
+  expect(held.workspaces[0]).toMatchObject({
+    reason: 'shared_spec_changed',
+    attempts: 0
+  });
+  expect(resumed.workspaces[0]).toMatchObject({ state: 'placed', attempts: 1 });
+  expect(store.snapshot(f.client).serial_lanes[0].entries).toMatchObject([
+    { bead_id: f.ids[1] }
+  ]);
+}, 20000);
+
+test('keeps old results and accepts the new approval once each task has its own comparison', async () => {
+  const f = sharedFixture();
+  const owner = completeProvider(f);
+  const client = f.rows[f.ids[1]];
+  client.status = 'closed';
+  const change = publishComparison(f, { approve: true });
+  change.record('client');
+  const writes = /** @type {string[]} */ ([]);
+  const finish = () =>
+    finishSharedSpec(
+      f.client,
+      client,
+      {
+        landing: f.members.client.base_sha,
+        verify: 'tests',
+        deploy: 'installed'
+      },
+      {
+        ...f.options,
+        write: async (_root, id, key, value) => {
+          writes.push(key);
+          f.rows[id].metadata[key] = structuredClone(value);
+        }
+      }
+    );
+
+  expect(await finish()).toBe(false);
+  expect(client.metadata.shared_result.revision).toBe(f.revision);
+  expect(writes).toEqual(['shared_result']);
+  change.record('provider');
+  owner.metadata.shared_result.revision = change.tip;
+  await expect(finish()).rejects.toThrow('shared_spec_changed');
+  owner.metadata.shared_result.revision = f.revision;
+  expect(await finish()).toBe(true);
+  expect(await finish()).toBe(true);
+
+  expect(writes).toEqual(['shared_result', 'shared_registration']);
+  expect(
+    owner.metadata.shared_registration.acceptance[change.tip]
+  ).toMatchObject({
+    provider: { result: { revision: f.revision } },
+    client: { result: { revision: f.revision } }
+  });
 }, 30000);
 
 test('records acceptance exactly once on an already closed owner across competing closures', async () => {

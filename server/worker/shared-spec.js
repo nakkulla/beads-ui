@@ -1,6 +1,7 @@
 /** A fresh read per transition. Never persist resolved paths or authority on a queue row. */
 import { isDeepStrictEqual } from 'node:util';
 import { runBdJsonProjected } from '../bd.js';
+import { APPROVAL_INPUTS, comparisonReader } from './shared-comparison.js';
 import {
   ISSUE_ID,
   SHA,
@@ -83,6 +84,35 @@ export function validRenewal(md, revision) {
     nonempty(result.verify) &&
     result.review === md.impl_review &&
     /^[A-Za-z0-9_.:+-]+@[a-f0-9]{40}$/u.test(md.impl_review)
+  );
+}
+
+/** @param {any} row */
+export function cancelled(row) {
+  return /cancel|취소|duplicate|refuted|no-delta/iu.test(
+    row.close_reason || ''
+  );
+}
+
+/** Check the registered result before proving its landing in the work repository.
+ *
+ * @param {any} row
+ * @param {any} member
+ * @param {any} task */
+export function completedResult(row, member, task) {
+  const proof = row.metadata.shared_result;
+  return (
+    row.status === 'closed' &&
+    !cancelled(row) &&
+    proof?.revision === member.revision &&
+    (!member.renew || validRenewal(row.metadata, member.revision)) &&
+    nonempty(proof.landing) &&
+    SHA.test(proof.landing) &&
+    nonempty(proof.verify) &&
+    nonempty(proof.deploy) &&
+    proof.verified === true &&
+    proof.deployed === true &&
+    (!task.common || proof.common === true)
   );
 }
 
@@ -200,12 +230,17 @@ export async function readSharedGroup(issue, options = {}) {
   }
   const approved = impacts(design, plan);
   const pending = latest !== content || latest_plan !== plan;
-  const published = pending
-    ? impacts(parseDesign(latest), latest_plan)
-    : approved;
-  const history = new Map([
-    [revision, { spec_sha: pin.sha, content, plan, design, impacts: approved }]
-  ]);
+  const latest_design = pending ? parseDesign(latest) : design;
+  const published = pending ? impacts(latest_design, latest_plan) : approved;
+  const current = {
+    revision,
+    spec_sha: pin.sha,
+    content,
+    plan,
+    design,
+    impacts: approved
+  };
+  const history = new Map([[revision, current]]);
 
   /** @param {any} member */
   async function documents(member) {
@@ -230,6 +265,7 @@ export async function readSharedGroup(issue, options = {}) {
           : member.revision === member.spec_sha
       );
       previous = {
+        revision: member.revision,
         spec_sha: member.spec_sha,
         content: spec,
         plan: procedure,
@@ -278,6 +314,25 @@ export async function readSharedGroup(issue, options = {}) {
     return member;
   }
 
+  const { changed, covered } = comparisonReader({
+    ref,
+    md,
+    spec_id,
+    source,
+    approved: current,
+    published: {
+      revision: source.tip,
+      spec_sha: source.tip,
+      content: latest,
+      plan: latest_plan,
+      design: latest_design,
+      impacts: published
+    },
+    registration,
+    documents,
+    readDocument
+  });
+
   /** @param {string} name
    * @param {string} root
    * @param {any} row */
@@ -309,20 +364,23 @@ export async function readSharedGroup(issue, options = {}) {
       );
     }
     requireShared(meta.shared_spec.marker === reservation?.marker);
-    const authority = [
-      'shared_source',
-      'shared_registration',
-      'spec_review',
-      'plan_review',
-      'plan_approval'
-    ];
     if (name === design.original) {
       requireShared(
-        authority.every((key) => isDeepStrictEqual(meta[key], md[key])),
+        ['shared_source', 'shared_registration', ...APPROVAL_INPUTS].every(
+          (key) => isDeepStrictEqual(meta[key], md[key])
+        ),
         'shared_spec_changed'
       );
     } else {
-      requireShared(!authority.some((key) => Object.hasOwn(meta, key)));
+      requireShared(
+        ![
+          'shared_source',
+          'shared_registration',
+          'spec_review',
+          'plan_review',
+          'plan_approval'
+        ].some((key) => Object.hasOwn(meta, key))
+      );
     }
   }
 
@@ -331,6 +389,7 @@ export async function readSharedGroup(issue, options = {}) {
    * @param {boolean} [implementation] */
   async function check(root, subject, implementation = false) {
     const chosen = reference(subject);
+    const needs_comparison = changed(chosen.task);
     /** @type {Map<string, any>} */
     const checked = new Map();
     /** @param {string} name
@@ -352,13 +411,6 @@ export async function readSharedGroup(issue, options = {}) {
       const prior = await documents(member);
       const reviewed = prior.design.tasks.get(name);
       requireShared(reviewed && prior.impacts.get(name) === member.impact);
-      if (!closed) {
-        requireShared(
-          member.impact === approved.get(name) &&
-            member.impact === published.get(name),
-          'shared_spec_changed'
-        );
-      }
       /** @param {any} issue_row */
       function validate(issue_row) {
         const meta = issue_row.metadata;
@@ -394,6 +446,21 @@ export async function readSharedGroup(issue, options = {}) {
         );
       }
       await contained(target.work.root, member.base_sha, target.work.tip);
+      if (needs_comparison) {
+        if (name === chosen.task) {
+          requireShared(await covered(name), 'shared_spec_changed');
+        } else if (closed) {
+          requireShared(
+            completedResult(row, member, task),
+            'shared_spec_changed'
+          );
+          await contained(
+            target.work.root,
+            row.metadata.shared_result.landing,
+            target.work.tip
+          );
+        }
+      }
       let ready = true;
       if (task.needs.length) {
         const edges = await (options.edges || readEdges)(target.root, row);
@@ -405,16 +472,10 @@ export async function readSharedGroup(issue, options = {}) {
           );
           if (
             provider.status !== 'closed' ||
-            /cancel|취소|duplicate|refuted|no-delta/iu.test(
-              provider.row.close_reason || ''
-            )
+            !provider.ready ||
+            cancelled(provider.row)
           ) {
             ready = false;
-          } else if (!closed) {
-            requireShared(
-              ledger.members[dep].impact === approved.get(dep),
-              'shared_spec_changed'
-            );
           }
         }
       }
@@ -454,6 +515,8 @@ export async function readSharedGroup(issue, options = {}) {
     approved,
     published,
     pending,
+    changed,
+    covered,
     registration,
     validateRow,
     check,

@@ -1,4 +1,5 @@
 import { expect, test, vi } from 'vitest';
+import { publishComparison } from '../../test/shared-comparison.js';
 import { publish, sharedFixture } from '../../test/shared-group.js';
 import { completionReviewWaitReason } from './completion-wait-reason.js';
 import { evaluateMergeGate, reviewReceiptState } from './merge-gate.js';
@@ -159,9 +160,11 @@ test('keeps a manual authority on a source hold and lets the next PR proceed wit
 });
 
 test.each(['manual', 'automatic'])(
-  'stops a %s merge when the source changes during candidate verification',
+  'rechecks a %s merge after a second publication invalidates the comparison during verification',
   async (source) => {
     const f = sharedFixture();
+    const change = publishComparison(f);
+    change.record('provider');
     const workspace = f.owner;
     const bead_id = f.ids[0];
     const head_sha = 'a'.repeat(40);
@@ -220,8 +223,10 @@ test.each(['manual', 'automatic'])(
       state: 'error',
       reason: 'unexpected'
     }));
+    /** @type {ReturnType<typeof publishComparison>|undefined} */
+    let second;
     const waitForTerminal = vi.fn(async () => {
-      publish(f.source, f.spec.replace('Header', 'Changed'), f.sha);
+      second ||= publishComparison(f, { parent: change.tip, title: 'Next' });
       return {
         state: 'succeeded',
         ok: true,
@@ -262,6 +267,13 @@ test.each(['manual', 'automatic'])(
     });
     expect(waitForTerminal).toHaveBeenCalledOnce();
     expect(mergeSquash).not.toHaveBeenCalled();
+    second?.record('provider');
+    await actions.merge(bead_id);
+    expect(mergeSquash).toHaveBeenCalledExactlyOnceWith(
+      workspace,
+      pr.number,
+      head_sha
+    );
   },
   15000
 );

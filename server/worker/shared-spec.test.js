@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test, vi } from 'vitest';
+import {
+  completeProvider,
+  publishComparison
+} from '../../test/shared-comparison.js';
 import { publish, sharedFixture } from '../../test/shared-group.js';
 import * as snapshots from '../workspace-snapshot-runtime.js';
 import { validateAdmission } from './admission.js';
@@ -164,6 +168,81 @@ test('projects the native member and its dependency on both workspace cards', as
     ]);
   }
 });
+
+test('shows only the compared task as current across both cards after a plan rebind', async () => {
+  const fixture = nativeFixture();
+  const { f, owner, client } = fixture;
+  const change = publishComparison(f);
+  change.record('client');
+
+  await projectCards(fixture);
+
+  for (const row of [owner, client]) {
+    expect(row.shared_group.members).toMatchObject([
+      { id: owner.id, reason: 'shared_spec_changed' },
+      { id: client.id, reason: '', revision: f.revision }
+    ]);
+  }
+});
+
+test('checks every edit, provider and approval even when a later commit keeps the same documents', async () => {
+  const f = sharedFixture();
+  const owner = completeProvider(f);
+  const change = publishComparison(f);
+  const record = change.record('client');
+  publish(f.source, change.spec, change.tip);
+  const resume = () =>
+    resolveSharedSpec(f.client, f.rows[f.ids[1]], true, f.options);
+
+  expect(await resume()).toMatchObject({
+    ready: true,
+    revision: f.revision,
+    spec: f.spec
+  });
+  for (const changes of [
+    record.changes.slice(1),
+    [record.changes[0], record.changes[0]],
+    [{ ...record.changes[0], sha256: '0'.repeat(64) }, record.changes[1]]
+  ]) {
+    change.ledger.comparisons = [{ ...record, changes }];
+    await expect(resume()).rejects.toThrow('shared_spec_changed');
+  }
+  for (const patch of [
+    { verdict: 'affected' },
+    { tasks: ['missing'] },
+    { tasks: ['client', 'client'] },
+    { common: '  ' },
+    { providers: {} }
+  ]) {
+    const copy = structuredClone(record);
+    Object.assign(copy.changes[1].judgment, patch);
+    change.ledger.comparisons = [copy];
+    await expect(resume()).rejects.toThrow('shared_spec_changed');
+  }
+  change.ledger.comparisons = [record];
+  owner.metadata.workflow_mode = 'fast_track';
+  await expect(resume()).rejects.toThrow('shared_spec_changed');
+}, 30000);
+
+test('requires a completed registered provider even with a valid consumer comparison', async () => {
+  const f = sharedFixture();
+  const owner = completeProvider(f);
+  publishComparison(f).record('client');
+  const resume = () =>
+    resolveSharedSpec(f.client, f.rows[f.ids[1]], true, f.options);
+
+  expect((await resume()).ready).toBe(true);
+  owner.status = 'resolved';
+  expect((await resume()).ready).toBe(false);
+  owner.status = 'closed';
+  owner.close_reason = 'cancelled';
+  await expect(resume()).rejects.toThrow('shared_spec_changed');
+  delete owner.close_reason;
+  owner.metadata.shared_result.deployed = false;
+  await expect(resume()).rejects.toThrow('shared_spec_changed');
+  delete owner.metadata.shared_result;
+  await expect(resume()).rejects.toThrow('shared_spec_changed');
+}, 15000);
 
 test('keeps a mismatched native marker off both cards', async () => {
   const fixture = nativeFixture();
