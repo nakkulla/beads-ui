@@ -5011,8 +5011,7 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${exclusionProgress(item.deploy_card)}
-          ${item.cleanup_stopped
+          ${exclusionProgress(item.deploy_card)}${item.cleanup_stopped
             ? html`<div class="worker-mini__reason-line">
                 <div>${item.cleanup_stopped.label}</div>
                 ${cleanupStepperTemplate(item.cleanup_stopped.step)}

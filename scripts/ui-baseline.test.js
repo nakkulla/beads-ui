@@ -245,7 +245,7 @@ test('maps each feature to an existing named preservation test', () => {
     .split('\n')
     .filter((line) => /^\|\s*[A-Z]\d\d\s*\|/.test(line));
 
-  const groups = { A: 15, B: 18, C: 13, D: 14, E: 16, F: 12 };
+  const groups = { A: 15, B: 18, C: 13, D: 15, E: 16, F: 12 };
   expect(rows.map((row) => row.split('|')[1].trim())).toEqual(
     Object.entries(groups).flatMap(([group, count]) =>
       Array.from(

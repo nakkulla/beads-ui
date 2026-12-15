@@ -2366,11 +2366,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${exclusionProgress(tile.deploy_card)}
-    ${tile.deploy_unknown
+    ${exclusionProgress(tile.deploy_card)}${tile.deploy_unknown
       ? '배포 대상을 확인할 수 없습니다. 목록을 다시 확인하세요.'
-      : ''}
-    ${deployment
+      : ''}${deployment
       ? mergeLiveProgressTemplate({ operation: deployment }, tile.root_dir)
       : ''}${humanWaitProgress(tile.human_wait)}${failure &&
     (failure_tile || failure_resume_wait)
