@@ -28,7 +28,7 @@ scope:
       "name": "worker", "workspace": "beads-ui", "prefix": "UI",
       "repo": "git@github.com:nakkulla/beads-ui.git", "base": "main",
       "split": "대기열과 재개를 소유한 서버는 발행기 배포 후 고정 사본과 함께 배포한다.",
-      "scope": ["server/worker/", "server/ws/", "generated/contracts/", "scripts/", "docs/adr/"],
+      "scope": ["server/worker/", "server/ws/", "generated/contracts/", "scripts/package-runtime-assets", "docs/adr/"],
       "needs": ["publisher"], "adr": [1],
       "done": "불필요한 중간 실행 없이 선행 대기로 전환하고 실제 충족 뒤 기존 결정과 사용 한도를 보존해 한 번 이어간다.",
       "verify": "W1~W5 및 beads-ui 전체 검증",
@@ -80,8 +80,12 @@ scope:
 결정: 기존 `handoff` 결과의 선택 항목으로 선행 요청을 전달한다. 새 결과 종류나 표시 문구 해석을 추가하지 않는다.
 
 1. dotfiles가 `docs/contracts/common-settings.json`과 공통 예시에 규격을 둔다.
-   기존 v1 기록을 쓰며 서버·발행기·가드가 이 확장을 지원하는 구현 인계 대화에만 열 때 활성화한다.
-   지원 여부는 열린 대화에 고정한다. 대화 안내문, 발행기, 판독·승인 검사, 렌더 결과,
+   기존 v1 기록을 쓰며 가드의 `--result-record-versions`와 발행기의 `--capabilities` 응답에
+   선택 필드 `prerequisite_handoff: true`를 둔다. 발행기는 자신과 설치된 가드가 모두 지원할 때만 이를 낸다.
+   서버는 구현 인계 대화를 열 때 v1과 이 필드를 모두 확인한 경우에만 지원 여부를 켜고
+   `result_record_version`과 함께 저장해 해당 대화에 고정한다. 이때만 발행기에 개설 환경
+   `WORKFLOW_PREREQUISITE_HANDOFF=1`을 전달한다. 지원 신호가 없거나 잘못되면 기존 형식을 유지한다.
+   대화 안내문, 발행기, 판독·승인 검사, 렌더 결과,
    beads-ui의 고정 사본·출처와 안내문 대조 검사를 함께 맞춘다.
 2. 둘째 줄의 `handoff`에만 선택 객체 `prerequisite`를 둔다. `items`는 중복 없는
    `{id, condition}`의 비어 있지 않은 목록이다. `source`는 `user` 또는 `session`,
@@ -141,7 +145,9 @@ scope:
 
 ## 5. 검증 (Test scope)
 
-실제 이슈나 배포 설정을 바꾸지 않는 격리 시험을 쓴다.
+실제 이슈나 배포 설정을 바꾸지 않는 격리 시험을 쓴다. D1·D2는 dotfiles의
+`tests/test_workflow_result.py`, W1~W5는 beads-ui의 `server/worker/scheduler.test.js`에서
+확인한다. C1은 beads-ui 구현 담당이 병합 전 같은 시험 환경에서 수행하고 결과를 PR 검증 근거로 남긴다.
 
 - D1 `test_prerequisite_handoff_record` — 두 판단 주체, 복수 선행과 별도 결정 출처를 발행·대조한다.
   현재 발행기는 선행 필드를 전달하지 못한다. 잘못된 결속·빈 조건·상충 기록 거절과 기존 세 결과,
@@ -174,7 +180,8 @@ scope:
 ## 착지 뒤 확인
 
 1. dotfiles 배포 담당은 설치된 발행기와 가드의 지원 응답, 생성 파일과 원본 일치, 기존 서버와의 호환을 확인한다.
-2. beads-ui 배포 담당은 고정 사본의 출처, 배포 판본, 공유 서버 프로세스 경로·포트·HTTP 응답을 확인하고 C1을 대조한다.
+2. beads-ui 배포 담당은 기존 배포 절차로 배포 판본, 공유 서버 프로세스 경로·포트·HTTP 응답을 확인한다.
+   고정 사본의 출처는 C1과 함께 병합 전에 확인한다.
 3. 중단되면 마지막으로 확인한 배포 기록과 실제 설치 판본을 먼저 비교하고 미확인 단계부터 잇는다.
    미지원 판본에 새 인계를 보내지 않는다. 미정산 인계와 사용 기록은 복구 중에도 보존한다.
 
