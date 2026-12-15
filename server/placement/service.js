@@ -22,6 +22,7 @@ import path from 'node:path';
 import { debug } from '../logging.js';
 import { resolveSpecId } from '../spec-id.js';
 import { WORKFLOW_ROUTES } from '../worker/routes.js';
+import { sharedPlacementSpec } from '../worker/shared-snapshot.js';
 import { stateRootDir } from '../worker/state-paths.js';
 import { createCallLog } from './call-log.js';
 import { createJevClient } from './jev-client.js';
@@ -661,12 +662,14 @@ export function createPlacementService(options) {
    * @param {Record<string, unknown>|undefined} row
    * @param {string[]|undefined} scope - The declared scope the placement
    * judgment reads for this bead.
+   * @param {import('./material.js').SpecPart} shared
    * @returns {IssueMaterial|null|undefined} Undefined while the first spec
    * read is in flight, null for known missing material.
    */
-  function materialOf(workspace, id, row, scope) {
+  function materialOf(workspace, id, row, scope, shared) {
     const spec_path = row ? resolveSpecId(row).path : '';
-    const spec = spec_path ? specSections.peek(workspace, spec_path) : null;
+    const spec =
+      shared ?? (spec_path ? specSections.peek(workspace, spec_path) : null);
     if (spec?.state === 'miss' && typeof row?.description === 'string') {
       return undefined;
     }
@@ -708,12 +711,18 @@ export function createPlacementService(options) {
       const materials = new Map();
       /** @type {Record<string, string|null|undefined>} */
       const digests = {};
+      const scopes = { ...input.scopes };
       const ids = new Set([...input.candidates, ...input.members]);
       for (const id of ids) {
+        const row = input.rows?.get(id);
+        const shared = row ? sharedPlacementSpec(workspace, row) : null;
+        if (shared?.state === 'hit') {
+          scopes[id] = shared.value.scope;
+        }
         const material =
           input.rows === null
             ? undefined
-            : materialOf(workspace, id, input.rows.get(id), input.scopes[id]);
+            : materialOf(workspace, id, row, scopes[id], shared);
         digests[id] = material === null ? null : material?.digest;
         if (material) {
           materials.set(id, material);
@@ -748,7 +757,7 @@ export function createPlacementService(options) {
         candidates: [...new Set([...input.candidates, ...waiting])],
         members: input.members,
         blocked_by,
-        scopes: input.scopes,
+        scopes,
         lane_edges: input.lane_edges,
         digests,
         key_state: client.keys.state(),

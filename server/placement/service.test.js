@@ -3,6 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { publish, sharedFixture } from '../../test/shared-group.js';
+import * as visibility from '../worker/foreign-blocker-status.js';
+import { sharedSnapshot } from '../worker/shared-snapshot.js';
+import * as snapshots from '../workspace-snapshot-runtime.js';
 import { createJevClient, createJevKeySource } from './jev-client.js';
 import { createPairCache } from './pair-cache.js';
 import {
@@ -878,6 +882,149 @@ test('asks about waiting pairs only on demand and reuses both kinds of answers',
   await service.preview(WS, 'replan', true);
   await service.idle();
   expect(fetch).toHaveBeenCalledTimes(6);
+});
+
+function placementFetch() {
+  return vi.fn(async (_url, init) =>
+    JSON.parse(init.body).questions.foundation
+      ? foundationReply(0.95)
+      : { ok: true, status: 200, json: async () => validAnswer() }
+  );
+}
+
+async function sharedInput() {
+  const f = sharedFixture();
+  const [owner, id] = f.ids;
+  const client = f.rows[id];
+  client.description = 'client task';
+  const rows = rowMap({ [id]: client, 'B-2': row('B-2') });
+  const snapshot = /** @type {any} */ ({
+    all: [...rows.values()],
+    id_index: rows,
+    blocks_out: new Map([[id, [owner]]])
+  });
+  const peer = /** @type {any} */ ({
+    id_index: rowMap({ [owner]: f.rows[owner] }),
+    blocks_out: new Map()
+  });
+  async function refresh() {
+    const roots = vi
+      .spyOn(visibility, 'visibleWorkspaceRoots')
+      .mockReturnValue([f.owner, f.client, f.source]);
+    const peek = vi
+      .spyOn(snapshots, 'peekWorkspaceSnapshot')
+      .mockReturnValue(peer);
+    try {
+      await sharedSnapshot(f.client, snapshot);
+    } finally {
+      roots.mockRestore();
+      peek.mockRestore();
+    }
+  }
+  await refresh();
+  expect(client.shared_group?.reason).toBe('');
+  return { f, id, client, refresh, material: input([], [id, 'B-2'], rows) };
+}
+
+test('judges a shared spec waiting pair and foundation without a participant blob', async () => {
+  const { f, id, client, material } = await sharedInput();
+  const specSections = createSpecSectionCache({
+    contextFor: () => ({
+      repo: f.client,
+      resolveBase: async () =>
+        /** @type {any} */ ({ ok: true, base_oid: f.members.client.base_sha }),
+      gitRun: async () => ({ code: 1, stdout: '', stderr: 'missing blob' })
+    })
+  });
+  await specSections.fill(f.client, client.spec_id);
+  const fetch = placementFetch();
+  const { service } = serviceWith({ specSections, fetch });
+  const project = () => service.project(f.client, material, OBSERVE);
+
+  project();
+  await service.preview(f.client, 'replan');
+  await service.idle();
+
+  expect(project()).toMatchObject({
+    placement_waiting_status: { [id]: { state: 'ready', done: 1, total: 1 } },
+    placement_foundation: [id, 'B-2']
+  });
+  const requests = fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+  const shared = requests.filter(({ state }) =>
+    state.includes('결정 (ADR 후보)')
+  );
+  expect(shared).toHaveLength(2);
+  expect(
+    JSON.parse(shared.find(({ questions }) => questions.foundation).state)
+  ).toMatchObject({
+    id,
+    declared_scope: ['src/'],
+    spec: { path: 'docs/spec.md', scope: ['src/'] }
+  });
+  expect(JSON.stringify([client, project()])).not.toContain('결정 (ADR 후보)');
+});
+
+test('blocks a shared spec on failed revalidation despite a local namesake and recovers', async () => {
+  const { f, id, refresh, material } = await sharedInput();
+  const owner = f.rows[f.ids[0]];
+  const review = owner.metadata.spec_review;
+  const { service, fetch } = serviceWith({
+    specSections: {
+      peek: () => ({
+        state: 'hit',
+        value: { scope: [], sections: { Goal: 'unrelated' } }
+      }),
+      fill: async () => {},
+      onFilled: () => () => {}
+    }
+  });
+  const project = () =>
+    service.project(
+      f.client,
+      { ...material, candidates: [id], members: ['B-2'] },
+      OBSERVE
+    );
+  project();
+
+  delete owner.metadata.spec_review;
+  await refresh();
+  const blocked = project();
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  owner.metadata.spec_review = review;
+  await refresh();
+  project();
+  await vi.advanceTimersByTimeAsync(BATCH_DELAY_MS);
+  await service.idle();
+
+  expect(blocked.placement_status[id].reason).toBe('material_missing');
+  expect(project().placement_status[id].state).toBe('ready');
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(fetch.mock.calls[0][1].body).state).toContain(
+    '결정 (ADR 후보)'
+  );
+});
+
+test('invalidates shared spec pair and foundation answers for a new approval with identical text', async () => {
+  const { f, id, refresh, material } = await sharedInput();
+  const owner = f.rows[f.ids[0]];
+  const fetch = placementFetch();
+  const { service } = serviceWith({ fetch });
+  const project = () => service.project(f.client, material, OBSERVE);
+  project();
+  await service.preview(f.client, 'replan');
+  await service.idle();
+
+  const sha = publish(f.source, f.spec, f.sha);
+  owner.metadata.shared_source.sha = sha;
+  owner.metadata.spec_review = 'codex@' + sha;
+  for (const member of Object.values(f.members)) {
+    Object.assign(member, { spec_sha: sha, revision: sha });
+  }
+  await refresh();
+  const updated = project();
+
+  expect(updated.placement_waiting_status?.[id].reason).toBe('judging');
+  expect(updated.placement_foundation).toEqual(['B-2']);
 });
 
 test('requests waiting pairs and foundations when cold replan material arrives', async () => {

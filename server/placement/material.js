@@ -18,7 +18,7 @@ import { ISSUE_MATERIAL_CAP, STATE_CAP } from './question.js';
  * @typedef {Object} IssueMaterial
  * @property {string} text - The capped material text jev reads.
  * @property {string} digest - sha256 of `text` and, when known, the whole
- * declared scope, first 16 hex digits.
+ * declared scope and shared approval identity, first 16 hex digits.
  */
 
 /**
@@ -78,6 +78,9 @@ export function issueMaterial(row, spec_path, spec, scope) {
   }
   const text = JSON.stringify(material).slice(0, ISSUE_MATERIAL_CAP);
   const hash = crypto.createHash('sha256').update(text);
+  if (spec?.state === 'hit' && spec.value.shared_key) {
+    hash.update(`\nshared:${spec.value.shared_key}`);
+  }
   if (Array.isArray(scope)) {
     hash.update(`\n${JSON.stringify(scope)}`);
   }

@@ -37,6 +37,7 @@ const KEPT_HEADING_RE = /^(목표|결정|경계|goal|decision|boundar)/i;
  * @typedef {Object} SpecMaterial
  * @property {string[]} scope
  * @property {Record<string, string>} sections
+ * @property {string} [shared_key] - Server-only identity of the approved source and registered task.
  */
 
 /**

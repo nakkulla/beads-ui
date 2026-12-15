@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveRealpathWithinDocs } from '../path-safety.js';
+import { specSections } from '../placement/spec-sections.js';
 import {
   peekWorkspaceSnapshot,
   requestWorkspaceSnapshot
@@ -9,6 +10,7 @@ import {
 import { visibleWorkspaceRoots } from './foreign-blocker-status.js';
 import {
   SHARED_SPEC_VERSION,
+  digest,
   reference,
   sharedMarked
 } from './shared-design.js';
@@ -16,6 +18,25 @@ import { repositories } from './shared-repository.js';
 import { readSharedGroup, sharedFailure } from './shared-spec.js';
 
 /** @typedef {import('../workspace-snapshot-coordinator.js').WorkspaceSnapshot} Snapshot */
+
+// Keep approved sections off serializable rows and their public shared_group.
+/** @type {WeakMap<object, {workspace: string, value: import('../placement/spec-sections.js').SpecMaterial}>} */
+const placement_specs = new WeakMap();
+
+/**
+ * @param {string} workspace
+ * @param {Record<string, unknown>} row
+ * @returns {import('../placement/spec-sections.js').SpecPeek|null} Null for ordinary rows.
+ */
+export function sharedPlacementSpec(workspace, row) {
+  if (!sharedMarked(row.metadata)) {
+    return null;
+  }
+  const entry = placement_specs.get(row);
+  return entry?.workspace === workspace
+    ? { state: 'hit', value: entry.value }
+    : { state: 'failed' };
+}
 
 /**
  * Cold peers may refer to each other. Read only committed generations and
@@ -75,6 +96,11 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
   if (!rows.length) {
     return;
   }
+  for (const row of rows) {
+    placement_specs.delete(row);
+    delete row.shared_error;
+    delete row.shared_group;
+  }
   /** @type {Map<string,Promise<Awaited<ReturnType<typeof readSharedGroup>>>>} */
   const groups = new Map();
   /** @type {Map<string,Snapshot|null>} */
@@ -122,7 +148,7 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
       const group = await pending;
       const { design, ledger, source, pin, revision, spec_id, plan_path } =
         group;
-      group.registration(ref.task);
+      const registration = group.registration(ref.task);
       const task = design.tasks.get(ref.task);
       const workspace_root = await locations.local(task.workspace);
       if (workspace_root !== (await locations.canonical(workspace))) {
@@ -205,6 +231,28 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
       const index = tasks.findIndex((entry) => entry.name === ref.task);
       const own = members[index];
       const reason = own.reason || '';
+      if (!reason) {
+        placement_specs.set(row, {
+          workspace,
+          value: {
+            scope: task.scope,
+            sections: specSections(design.text),
+            shared_key: digest([
+              workspace_root,
+              row.id,
+              ref,
+              source.root,
+              pin.repo,
+              pin.base,
+              spec_id,
+              pin.sha,
+              revision,
+              registration.spec_sha,
+              registration.revision
+            ])
+          }
+        });
+      }
       row.shared_group = {
         shared_spec_version: SHARED_SPEC_VERSION,
         revision,
