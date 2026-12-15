@@ -119,6 +119,7 @@ import {
   workerMergeEffectInFlight,
   workerMergeQueueState,
   workerRepoId,
+  workerRepoOperationCoordinator,
   workerSessionOwnerRefusal,
   workerSlots,
   workerWaitState,
@@ -4665,6 +4666,14 @@ export function decorateQueue(
   // 실제 구현 주체는 내부 필드 제거 전에 파생한다 (UI-ys18 §5.1): trimming이
   // `receipt_check`를 지운 뒤에는 어떤 종료 attempt도 `missing`으로만 읽힌다.
   public_queue.attempts = attemptsWithImplActor(overlaid.attempts);
+  if (repo_id) {
+    const cards = workerRepoOperationCoordinator(workspace_key)?.deployCards(
+      /** @type {import('../worker/queue-store.js').Queue} */ (raw_queue)
+    );
+    if (cards && Object.keys(cards).length) {
+      public_queue.deploy_cards = cards;
+    }
+  }
   for (const [id, attempt] of Object.entries(public_queue.attempts)) {
     if (isQuickfixDeployWait(attempt) && attempt.attempt_id === id) {
       const display = quickfixDeployDisplay(

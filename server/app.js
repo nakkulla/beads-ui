@@ -53,6 +53,7 @@ import {
   workerQueueRecommendHandler,
   workerQueueRemoveHandler,
   workerRepoOperationCancelHandler,
+  workerRepoOperationSkipHandler,
   workerResolveOpeningHandler
 } from './routes/worker-queue.js';
 import { workerIncidentsHandler } from './worker/incidents.js';
@@ -253,6 +254,10 @@ export function createApp(config) {
   app.post(
     '/api/worker/repo-operations/cancel',
     workerRepoOperationCancelHandler
+  );
+  app.post(
+    '/api/worker/repo-operations/skip-deploy',
+    workerRepoOperationSkipHandler
   );
   registerHumanWaitRoutes(app);
   app.post('/api/worker/external-wait', externalWaitRegisterHandler);

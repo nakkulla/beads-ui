@@ -25,6 +25,7 @@ import {
   resolveVerification
 } from '../worker/authoring-evidence.js';
 import { verifyAuthoringPlacement } from '../worker/authoring-placement.js';
+import { validDeployRequest } from '../worker/deploy-exclusion.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
 import { recommendPlacement } from '../worker/placement-recommend.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
@@ -383,6 +384,8 @@ export function workerQueueGetHandler(req, res) {
     return;
   }
   const queue = getWorkerRuntime().queueStore.snapshot(workspace_key);
+  const cards =
+    workerRepoOperationCoordinator(workspace_key)?.deployCards(queue);
   res.set('Cache-Control', 'no-store');
   res.status(200).json({
     ok: true,
@@ -393,6 +396,7 @@ export function workerQueueGetHandler(req, res) {
     running: projectRunning(queue),
     pr_wait: projectPrWait(queue),
     attempts: projectAttempts(queue),
+    ...(cards && Object.keys(cards).length ? { deploy_cards: cards } : {}),
     repo_operations: projectRepoOperations(workspace_key, queue)
   });
 }
@@ -668,11 +672,39 @@ export function workerQueueRemoveHandler(req, res) {
  * @param {Response} res
  */
 export async function workerRepoOperationCancelHandler(req, res) {
+  return excludeOperation(req, res, 'cancel');
+}
+
+/** @param {Request} req
+ * @param {Response} res */
+export async function workerRepoOperationSkipHandler(req, res) {
+  return excludeOperation(req, res, 'skip-deploy');
+}
+
+/** @param {Request} req
+ * @param {Response} res
+ * @param {import('../worker/deploy-exclusion.js').DeployAction} action */
+async function excludeOperation(req, res, action) {
   res.set('Cache-Control', 'no-store');
   const { root_dir, operation_id, expected_revision } = req.body || {};
   const workspace = workspaceKeyOf(root_dir);
+  const card =
+    action === 'skip-deploy' ||
+    Object.keys(req.body || {}).some(
+      (key) => !['root_dir', 'operation_id', 'expected_revision'].includes(key)
+    );
+  const referrer = req.get('referer');
+  if (
+    req.get('sec-fetch-site') === 'cross-site' ||
+    (referrer && /^\/next(?:\/|$)/.test(URL.parse(referrer)?.pathname ?? '')) ||
+    req.body?.read_only === true
+  ) {
+    res.status(403).json({ ok: false, error: 'read_only' });
+    return;
+  }
   if (
     workspace === null ||
+    (card && !validDeployRequest(req.body, action)) ||
     typeof operation_id !== 'string' ||
     !/^\S+$/.test(operation_id) ||
     !Number.isSafeInteger(expected_revision) ||
@@ -691,9 +723,23 @@ export async function workerRepoOperationCancelHandler(req, res) {
     });
     return;
   }
-  const result = await coordinator.cancel(operation_id, expected_revision);
-  sendQueueResult(res, result);
-  if (result.ok) {
+  let applied = false;
+  if (card) {
+    const result = await coordinator.excludeDeploy(
+      action,
+      req.body,
+      () =>
+        workspaceKeyOf(root_dir) === workspace &&
+        workerRepoOperationCoordinator(workspace) === coordinator
+    );
+    applied = result.applied && !('replayed' in result);
+    res.json({ ok: true, ...result });
+  } else {
+    const result = await coordinator.cancel(operation_id, expected_revision);
+    sendQueueResult(res, result);
+    applied = result.ok;
+  }
+  if (applied) {
     emitQueueChanged(workspace);
     void reconcileWorkerRepoOperations(workspace).catch((error) => {
       log('reconcile after cancellation failed for %s: %o', workspace, error);

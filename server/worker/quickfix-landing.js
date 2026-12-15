@@ -41,6 +41,7 @@ import {
 } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
 import { ADMISSION_RECEIPT_RE } from './admission.js';
+import { hasSkippedDeployment } from './deploy-exclusion.js';
 import {
   fetchForeignBase as fetchSharedForeignBase,
   readForeignPins,
@@ -212,7 +213,7 @@ function isHygieneBead(issue) {
  * run. `failed_step` is set only by a failing write too: the step the landing
  * actually stopped at, which the head-bound `cursor` may not name.
  *
- * @typedef {{ resolved_by?: string, cleanup_backup?: CleanupBackupReceipt, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt }, deploy_operation_id?: string, deploy_wait?: import('./queue-store.js').QuickfixDeployWait, incident?: string, failed_step?: string }|null|undefined} LandingExtra
+ * @typedef {{ resolved_by?: string, cleanup_backup?: CleanupBackupReceipt, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt }, deploy_operation_id?: string, deploy_skip_request_id?:string, deploy_wait?: import('./queue-store.js').QuickfixDeployWait, incident?: string, failed_step?: string }|null|undefined} LandingExtra
  */
 
 /**
@@ -1553,8 +1554,36 @@ export function createQuickfixLanding(deps) {
         bound
       );
     }
+    const skipped = !!(
+      attempt &&
+      saved_wait &&
+      hasSkippedDeployment(
+        attempt,
+        snapshot.repo_operations?.[saved_wait.operation_id],
+        workspace,
+        repo
+      )
+    );
     if (admitted_id && durable_head_sha !== null) {
-      if (saved_wait?.state === 'succeeded') {
+      if (
+        skipped &&
+        saved_wait &&
+        durable_landing &&
+        attempt_id === saved_wait.attempt_id &&
+        bead_id === saved_wait.bead_id &&
+        target_base === saved_wait.target_base
+      ) {
+        landing_extra.deploy_wait = saved_wait;
+        landing_extra.deploy_skip_request_id =
+          durable_landing.deploy_skip_request_id;
+        bound = {
+          cursor: durable_cursor ?? 'post_merge_jobs',
+          head_sha: durable_head_sha
+        };
+      } else if (
+        saved_wait?.state === 'succeeded' &&
+        !durable_landing?.deploy_skip_request_id
+      ) {
         if (
           saved_wait.repo !== repo ||
           saved_wait.attempt_id !== attempt_id ||
@@ -1607,7 +1636,9 @@ export function createQuickfixLanding(deps) {
         };
       }
     }
-    const resumed_deploy = landing_extra.deploy_wait?.state === 'succeeded';
+    const resumed_deploy =
+      !!landing_extra.deploy_skip_request_id ||
+      landing_extra.deploy_wait?.state === 'succeeded';
     const cleanup_done = resumed_deploy && durable_cursor === 'parent_close';
     const jobs_done =
       cleanup_done || (resumed_deploy && durable_cursor === 'branch_cleanup');
@@ -1631,6 +1662,23 @@ export function createQuickfixLanding(deps) {
       );
     }
     const status = typeof issue.status === 'string' ? issue.status : null;
+    if (
+      skipped &&
+      ((status !== 'resolved' &&
+        !(status === 'closed' && durable_cursor === 'parent_close')) ||
+        issue.metadata?.shared_spec ||
+        issue.metadata?.shared_result ||
+        issue.metadata?.foreign_repo)
+    ) {
+      return fail(
+        attempt_id,
+        'repo_operation_subject_not_contained',
+        null,
+        durable_head_sha,
+        landing_extra,
+        bound
+      );
+    }
     const self_improvement_auto = isSelfImprovementAuto(issue);
     if (input.confirmed_push && status === 'closed') {
       return fail(
@@ -2086,7 +2134,16 @@ export function createQuickfixLanding(deps) {
       return { ok: true, pending: true };
     }
     if (!foreign && !jobs_done) {
-      markStep(attempt_id, 'post_merge_jobs', head_sha, landing_extra, bound);
+      if (!skipped || durable_cursor !== 'post_merge_jobs' || resumes_failure) {
+        markStep(attempt_id, 'post_merge_jobs', head_sha, landing_extra, bound);
+      }
+      // The next deployment can already own the execution slot. No job was
+      // admitted on a busy refusal. Leave the same wait for the next pass.
+      const observe_job = skipped && attempt?.status === 'waiting';
+      const pending_job = {
+        ok: /** @type {const} */ (true),
+        pending: /** @type {const} */ (true)
+      };
       // The job step's merge SHA is the receipt-bound landed head — the same
       // SHA the deploy above was asked for. It is never written to the row.
       let jobs;
@@ -2103,27 +2160,34 @@ export function createQuickfixLanding(deps) {
           // its own repo operation record, whose id is this failure's incident
           // so the job's failure line and the landing's are one 경위 line.
           onFailure: (reason, evidence) =>
-            fail(
-              attempt_id,
-              reason,
-              'post_merge_jobs',
-              head_sha,
-              typeof evidence.operation_id === 'string' &&
-                evidence.operation_id.length > 0
-                ? { ...(landing_extra || {}), incident: evidence.operation_id }
-                : landing_extra,
-              bound
-            ),
+            observe_job && reason === 'repo_operation_busy'
+              ? pending_job
+              : fail(
+                  attempt_id,
+                  reason,
+                  'post_merge_jobs',
+                  head_sha,
+                  typeof evidence.operation_id === 'string' &&
+                    evidence.operation_id.length > 0
+                    ? {
+                        ...(landing_extra || {}),
+                        incident: evidence.operation_id
+                      }
+                    : landing_extra,
+                  bound
+                ),
           // The job ledger owns its existing pending and retry rules.
           onPending: () =>
-            fail(
-              attempt_id,
-              'repo_operation_pending',
-              'post_merge_jobs',
-              head_sha,
-              landing_extra,
-              bound
-            )
+            observe_job
+              ? pending_job
+              : fail(
+                  attempt_id,
+                  'repo_operation_pending',
+                  'post_merge_jobs',
+                  head_sha,
+                  landing_extra,
+                  bound
+                )
         });
       } catch (err) {
         if (!landing_extra?.deploy_wait) {

@@ -2245,6 +2245,9 @@ export function prWaitRowsOf(input) {
       };
       return {
         ...row,
+        ...(item?.deploy_card
+          ? { deploy_card: item.deploy_card, root_dir }
+          : {}),
         ...(row.merge_step?.operation || row.verify_step?.operation
           ? { root_dir }
           : {}),

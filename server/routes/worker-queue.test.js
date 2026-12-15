@@ -22,6 +22,7 @@ import {
 import { placePayload } from '../../app/utils/placement/apply.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { __setPlacementServiceForTest } from '../placement/service.js';
+import { deploymentFixture } from '../worker/deploy-exclusion-fixture.js';
 import { createRepoOperationCoordinator } from '../worker/repo-operation-coordinator.js';
 import { createKeyedFrameNormalizer } from '../ws/keyed-frames-fixture.js';
 
@@ -978,6 +979,51 @@ test('keeps the existing GET keys alongside pending repository operations', asyn
     running: [],
     pr_wait: []
   });
+});
+
+test('projects and excludes a single deployment with the same pinned request after a lost reply', async () => {
+  const env = await deploymentFixture(workspace, getWorkerRuntime().queueStore);
+  __registerWorkerAttachmentForTest(
+    workspace,
+    /** @type {never} */ ({
+      repo: workspace,
+      repoOperationCoordinator: env.coordinator,
+      scheduler: { observeQuickfixDeployWaits: () => {} }
+    })
+  );
+  const query = 'root_dir=' + encodeURIComponent(workspace);
+  const { body } = await getQueue(query);
+  const request = env.requestFor('a');
+  const post = async (/** @type {any} */ payload, referer = '/') =>
+    fetch(base_url + '/api/worker/repo-operations/skip-deploy', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        referer: base_url + referer
+      },
+      body: JSON.stringify(payload)
+    });
+
+  expect(body.deploy_cards[env.ids.a]).toMatchObject({
+    action: 'skip-deploy',
+    target: { quickfix_attempt_id: 'Demo-a-1' }
+  });
+  expect((await post({ ...request, confirmed: false })).status).toBe(400);
+  expect((await post(request, '/next/')).status).toBe(403);
+  expect(
+    (await cancelOperation({ ...env.requestFor('b'), bead_id: 'other' })).body
+      .applied
+  ).toBe(false);
+  expect(env.snapshot().revision).toBe(request.expected_revision);
+  expect(await (await post(request)).json()).toMatchObject({ applied: true });
+  await vi.waitFor(() => expect(env.starts).toEqual(['b'.repeat(40)]));
+  expect(await (await post(request)).json()).toMatchObject({
+    applied: true,
+    replayed: true
+  });
+  expect(
+    (await getQueue(query)).body.deploy_cards[env.ids.a].receipt
+  ).toMatchObject({ request_id: request.request_id });
 });
 
 function attachOperations() {

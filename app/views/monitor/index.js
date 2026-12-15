@@ -58,6 +58,7 @@ import {
   showCleanupResult
 } from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
+import { confirmExclusion } from '../worker/deploy-exclusion.js';
 import {
   resolveLaunchText,
   runExternalWaitAction,
@@ -3410,6 +3411,16 @@ export function createMonitorView(mount_element, options) {
     }
     const attempt_id = item?.attempt_id || '';
     const cls = button.classList;
+    if (button.dataset.deployAction) {
+      if (root_dir && !options.preview) {
+        confirmExclusion(
+          button,
+          () => queueOf(root_dir),
+          () => getWorkspacePath?.()
+        );
+      }
+      return;
+    }
     if (
       root_dir &&
       (cls.contains('worker-repo-op__confirm-deployment') ||

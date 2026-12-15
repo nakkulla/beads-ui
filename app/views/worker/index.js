@@ -71,6 +71,7 @@ import {
 import { createCardHistory } from './card-history.js';
 import { deploymentRetryOf, showCleanupResult } from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
+import { confirmExclusion } from './deploy-exclusion.js';
 import {
   resolveLaunchText,
   runExternalWaitAction,
@@ -3933,6 +3934,19 @@ export function createWorkerView(mount_element, options = {}) {
     }
     if (target?.closest?.('.worker-repo-strip')) {
       openRepoOpsDrawer();
+      return;
+    }
+    const exclusion = /** @type {HTMLElement|null} */ (
+      target?.closest?.('[data-deploy-action]')
+    );
+    if (exclusion) {
+      if (
+        !options.preview &&
+        exclusion.closest('[data-root-dir]')?.getAttribute('data-root-dir') ===
+          rootDir()
+      ) {
+        confirmExclusion(exclusion, currentQueue, rootDir);
+      }
       return;
     }
     const deploy_check = /** @type {HTMLElement|null} */ (

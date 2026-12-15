@@ -31,6 +31,9 @@ vi.mock('../../../server/worker/attach.js', async (importOriginal) => {
     ...actual,
     readBeadTimeline: vi.fn(actual.readBeadTimeline),
     workerRepoId: vi.fn(actual.workerRepoId),
+    workerRepoOperationCoordinator: vi.fn(
+      actual.workerRepoOperationCoordinator
+    ),
     workerWaitState: vi.fn(actual.workerWaitState),
     workerAttached: vi.fn(actual.workerAttached)
   };
@@ -60,8 +63,13 @@ const { fetchListForSubscription } =
 const { makeAttempt } = await import('../../../server/worker/queue-store.js');
 const { hubAttemptDirectory, writeHubRecord } =
   await import('../../../server/worker/hub-attempt.js');
-const { workerAttached, workerWaitState, readBeadTimeline, workerRepoId } =
-  await import('../../../server/worker/attach.js');
+const {
+  workerAttached,
+  workerWaitState,
+  readBeadTimeline,
+  workerRepoId,
+  workerRepoOperationCoordinator
+} = await import('../../../server/worker/attach.js');
 const { judgeWaitReasons } =
   await import('../../../server/worker/wait-judgment.js');
 const { getWorkerRuntime, __resetWorkerRuntimeForTest: resetWorkerRuntime } =
@@ -781,6 +789,7 @@ async function mountWorker(mount, queue_snapshot, execPresetStore) {
   });
   teardown.push(() => view.destroy());
   view.load();
+  return queueStore;
 }
 
 /**
@@ -819,6 +828,7 @@ function mountMonitor(mount, raw_queue, execPresetStore) {
   });
   teardown.push(() => view.clear());
   view.load();
+  return pipelineStore;
 }
 
 /**
@@ -832,7 +842,6 @@ function mountMonitor(mount, raw_queue, execPresetStore) {
  * @param {string[]} [judged_beads] - Beads whose own wait reasons the server
  * judgment carries to both tabs.
  * @param {string} [base_sha] - Current verified target for W-1.
- * @returns {Promise<{ worker: HTMLElement, monitor: HTMLElement }>}
  */
 async function drawBothTabs(
   takeover_blocker,
@@ -850,9 +859,9 @@ async function drawBothTabs(
   const worker = document.createElement('div');
   const monitor = document.createElement('div');
   document.body.append(worker, monitor);
-  await mountWorker(worker, queue_snapshot, execPresetStore);
-  mountMonitor(monitor, raw_queue, execPresetStore);
-  return { worker, monitor };
+  const queueStore = await mountWorker(worker, queue_snapshot, execPresetStore);
+  const pipelineStore = mountMonitor(monitor, raw_queue, execPresetStore);
+  return { worker, monitor, queueStore, pipelineStore };
 }
 
 /**
@@ -2881,6 +2890,224 @@ async function drawDirectDeploy(
   );
   return { worker, monitor, bead_id };
 }
+
+/** @param {boolean} [restore] */
+async function drawDeploymentQueue(restore = false) {
+  const { deploymentFixture } =
+    await import('../../../server/worker/deploy-exclusion-fixture.js');
+  const env = await deploymentFixture(WS);
+  if (restore) {
+    await env.coordinator.excludeDeploy('cancel', env.requestFor('b'));
+    await env.coordinator.excludeDeploy('skip-deploy', env.requestFor('a'));
+  }
+  const current = restore ? env.open() : env;
+  vi.mocked(workerRepoId).mockReturnValue(WS);
+  vi.mocked(workerRepoOperationCoordinator).mockReturnValue(
+    current.coordinator
+  );
+  teardown.push(() => {
+    vi.mocked(workerRepoId).mockReset();
+    vi.mocked(workerRepoOperationCoordinator).mockReset();
+    vi.unstubAllGlobals();
+  });
+  const queue = current.snapshot();
+  const key = 'repo-op:' + env.ids.a;
+  extra_rows = ['Demo-a', 'Demo-b', 'Demo-c'].map((id) =>
+    row(id, { status: 'resolved' })
+  );
+  const views = await drawBothTabs(
+    undefined,
+    {
+      attempts: queue.attempts,
+      queue: queue.queue,
+      revision: queue.revision,
+      repo_operations: queue.repo_operations,
+      interactive_sessions: {
+        [key + ':resolve']: {
+          bead_id: key,
+          kind: 'resolve',
+          state: 'live',
+          settled_at: null,
+          launched_at: NOW - HOUR,
+          tmux_session: 'inquiry',
+          tmux_window: 'deploy',
+          conversation: { early_diagnosis: true }
+        }
+      }
+    },
+    undefined,
+    ['Demo-a', 'Demo-b']
+  );
+  return { ...views, queue, env };
+}
+
+test.each([true, false])(
+  'restores confirmed deployment exclusions without a live result in either tab (mobile=%s)',
+  async (mobile) => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: mobile,
+      addEventListener() {},
+      removeEventListener() {}
+    }));
+
+    const { worker, monitor } = await drawDeploymentQueue(true);
+
+    for (const mount of [worker, monitor]) {
+      const cards = cardsByBead(mount);
+      for (const [id, label] of [
+        ['Demo-a', '배포 생략 접수 · 정리 진행 중'],
+        ['Demo-b', '배포 대기를 취소했습니다']
+      ]) {
+        const card = cards.get(id);
+        expect(card?.textContent).toContain(label);
+        expect(card?.textContent).not.toContain('배포 결과 확인 중');
+        expect(
+          card?.querySelector('.merge-live, [data-deploy-action]')
+        ).toBeNull();
+      }
+      expect(
+        cards.get('Demo-c')?.querySelector('[data-deploy-action]')
+      ).toBeTruthy();
+    }
+  }
+);
+
+test('discards a deployment confirmation after a newer queue revision arrives', async () => {
+  const { worker, queueStore, queue } = await drawDeploymentQueue();
+  const request = vi.fn();
+  vi.stubGlobal('fetch', request);
+  const button = /** @type {HTMLButtonElement} */ (
+    cardsByBead(worker).get('Demo-b')?.querySelector('[data-deploy-action]')
+  );
+  button.click();
+  const confirm = /** @type {HTMLButtonElement} */ (
+    document.querySelector('.deploy-exclusion .op-btn--warn')
+  );
+
+  queueStore.set(
+    overTheWire({ ...queueStore.get(), revision: queue.revision + 1 })
+  );
+  confirm.click();
+
+  expect(request).not.toHaveBeenCalled();
+  expect(document.querySelector('.deploy-exclusion')).toBeNull();
+});
+
+test('uses the selected repository for a duplicate deployment card and only reads after a lost response', async () => {
+  const { monitor, pipelineStore, env } = await drawDeploymentQueue();
+  const other = path.join(tmp_root, 'repo-b');
+  const original = pipelineStore.get()?.[0];
+  const twin = overTheWire(original);
+  twin.root_dir = other;
+  twin.name = 'repo-b';
+  for (const card of Object.values(
+    /** @type {Record<string,any>} */ (twin.deploy_cards)
+  )) {
+    card.target.root_dir = other;
+  }
+  const state = pipelineStore.getWorkspacesState()[0];
+  pipelineStore.set(
+    [original ?? {}, twin],
+    [state, { ...state, root_dir: other }]
+  );
+  const requests = vi.fn(
+    async (/** @type {string} */ url, /** @type {RequestInit} */ init) => {
+      if (init.method === 'POST') {
+        throw new Error('connection closed');
+      }
+      return Response.json({
+        ok: true,
+        deploy_cards: { [env.ids.a]: { reason: url, receipt: null } }
+      });
+    }
+  );
+  vi.stubGlobal('fetch', requests);
+  const cards = Array.from(
+    monitor.querySelectorAll('.rtile[data-bead-id="Demo-a"]')
+  );
+  expect(cards).toHaveLength(2);
+  const selected = cards.find(
+    (el) => el.getAttribute('data-root-dir') === other
+  );
+  const button = /** @type {HTMLButtonElement} */ (
+    selected?.querySelector('[data-deploy-action]')
+  );
+  button.click();
+
+  const confirm = /** @type {HTMLButtonElement} */ (
+    document.querySelector('.deploy-exclusion .op-btn--warn')
+  );
+  expect(document.querySelector('.deploy-exclusion')?.textContent).toContain(
+    other
+  );
+  confirm.click();
+  confirm.click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain('적용 여부 미확인')
+  );
+
+  expect(requests).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(String(requests.mock.calls[0][1].body))).toMatchObject({
+    root_dir: other,
+    bead_id: 'Demo-a',
+    operation_id: env.ids.a
+  });
+  expect(requests.mock.calls[1][0]).toBe(
+    '/api/worker/queue?root_dir=' + encodeURIComponent(other)
+  );
+  expect(requests.mock.calls[1][1].method).toBeUndefined();
+});
+
+test('confirms a single deployment from either tab', async () => {
+  const { worker, monitor, queue } = await drawDeploymentQueue();
+  const post = vi.fn(
+    async (/** @type {string} */ url, /** @type {RequestInit} */ init) => ({
+      ok: url.startsWith('/api/worker/') && init.method === 'POST',
+      json: async () => ({ applied: true })
+    })
+  );
+  vi.stubGlobal('fetch', post);
+
+  for (const mount of [worker, monitor]) {
+    const cards = cardsByBead(mount);
+    expect(cards.get('Demo-a')?.textContent).toContain('진단 세션 열기');
+    for (const [id, action] of [
+      ['Demo-a', 'skip-deploy'],
+      ['Demo-b', 'cancel']
+    ]) {
+      post.mockClear();
+      const button = /** @type {HTMLButtonElement} */ (
+        cards.get(id)?.querySelector('[data-deploy-action]')
+      );
+      expect(button?.dataset.deployAction).toBe(action);
+      button.click();
+      const dialog = /** @type {HTMLDialogElement} */ (
+        document.querySelector('.deploy-exclusion')
+      );
+      expect(dialog.textContent).toContain(id);
+      expect(dialog.textContent).toContain(WS);
+      dialog.querySelector('button')?.click();
+      expect(post).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(button);
+      button.click();
+      const confirm = /** @type {HTMLButtonElement} */ (
+        document.querySelector('.deploy-exclusion .op-btn--warn')
+      );
+      confirm.click();
+      confirm.click();
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      const [url, init] = post.mock.calls[0];
+      expect(url).toBe('/api/worker/repo-operations/' + action);
+      expect(JSON.parse(String(init.body))).toMatchObject({
+        bead_id: id,
+        root_dir: WS,
+        confirmed: true,
+        expected_revision: queue.revision
+      });
+      await Promise.resolve();
+    }
+  }
+});
 
 test('releases only the confirmed deployment from the matching workspace in both tabs', async () => {
   const { worker, monitor, bead_id } = await drawDirectDeploy(
