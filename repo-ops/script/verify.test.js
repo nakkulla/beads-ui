@@ -256,6 +256,79 @@ if [ "$2" = build ]; then exit 2; fi`
     );
   });
 
+  test('applies the same effective Vitest grant in a direct run and through the pinned adapter', () => {
+    const env = fixture({
+      npm_body:
+        'if [ "$1" = test ]; then shift; exec node scripts/run-verification.js test vitest run "$@"; fi'
+    });
+    const runner = path.join(env.home, 'bin', 'verification-resources');
+    fs.writeFileSync(
+      runner,
+      `#!/bin/sh
+printf 'lease %s\\n' "$*" >> "$CALL_LOG"
+while [ "$1" != -- ]; do shift; done
+shift
+export VERIFICATION_MODE=auto VERIFICATION_GRANTED=2
+exec "$@"
+`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(env.bin, 'vitest'),
+      '#!/bin/sh\nprintf "vitest %s\\n" "$*" >> "$CALL_LOG"\n',
+      { mode: 0o755 }
+    );
+    fs.mkdirSync(path.join(env.repo, 'scripts'));
+    fs.copyFileSync(
+      path.join(REPO_ROOT, 'scripts', 'run-verification.js'),
+      path.join(env.repo, 'scripts', 'run-verification.js')
+    );
+    fs.writeFileSync(path.join(env.repo, 'package.json'), '{"type":"module"}');
+
+    const direct = spawnSync(
+      process.execPath,
+      [
+        'scripts/run-verification.js',
+        'test',
+        'vitest',
+        'run',
+        '--maxWorkers=4'
+      ],
+      {
+        cwd: env.repo,
+        env: {
+          ...process.env,
+          PATH: `${env.bin}:${process.env.PATH}`,
+          HOME: env.home,
+          CALL_LOG: env.log
+        },
+        encoding: 'utf8'
+      }
+    );
+    const worker = run(env, {
+      progress: {
+        VERIFICATION_RUN_ID: 'op-1',
+        VERIFICATION_REQUEST_ID: 'request-1',
+        VERIFICATION_ATTEMPT_ID: 'op-1',
+        VERIFICATION_BEAD_ID: 'UI-a'
+      }
+    });
+
+    expect(direct.status, direct.stderr).toBe(0);
+    expect(worker.status, worker.stderr).toBe(0);
+    expect(calls(env).filter((line) => line.startsWith('vitest '))).toEqual([
+      'vitest run --maxWorkers=2',
+      'vitest run --maxWorkers=2'
+    ]);
+    expect(calls(env).filter((line) => line.startsWith('lease '))).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('--run-id op-1/test'),
+        expect.stringContaining('--request-id request-1/test'),
+        expect.stringContaining('--requested 4')
+      ])
+    );
+  });
+
   test('runs install, type check, build and tests in order', () => {
     const env = fixture();
 

@@ -10634,6 +10634,16 @@ export function createQueueStore(options = {}) {
   }
 
   return {
+    // Read already loaded, immutable records only. Loading or decorating a
+    // workspace here would turn sampling into a queue mutation or a bd query.
+    resourceSources() {
+      return new Map(
+        [...cache].map(([root, { attempts, repo_operations }]) => [
+          root,
+          { attempts, repo_operations }
+        ])
+      );
+    },
     canReserveResolvePlacement,
     placementRevisionMatches,
     humanWaitBlocked,

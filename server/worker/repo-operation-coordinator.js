@@ -3231,6 +3231,11 @@ export function createRepoOperationCoordinator(deps) {
         workspace,
         operation_id,
         attempt_id: operation.attempt_id,
+        ...(operation.subjects?.length === 1 &&
+        operation.subjects[0].bead_id !== 'manual'
+          ? { bead_id: operation.subjects[0].bead_id }
+          : {}),
+        retry: input.retry === true,
         script_path: input.script_path,
         ...(instance ? { readback_instance: instance } : {}),
         cwd: input.cwd,

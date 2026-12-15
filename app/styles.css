@@ -2012,6 +2012,92 @@ input.inline-edit:focus {
   font-family: var(--font-sans);
 }
 
+.resource-summary,
+.resource-filters,
+.resource-bottom {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-6);
+}
+.resource-summary {
+  flex: none;
+  padding: var(--sp-6) var(--sp-10);
+  margin-bottom: var(--sp-6);
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-control);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: var(--fs-small);
+  column-gap: var(--sp-12);
+}
+.resource-summary strong,
+.resource-metric b {
+  color: var(--text-title);
+}
+.resource-filters {
+  margin-inline-start: auto;
+}
+.resource-filters .op-btn[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.resource-usage,
+.resource-progress {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: var(--sp-4);
+  font-size: var(--fs-chip);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.resource-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+  gap: var(--sp-8);
+}
+.resource-metric {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--sp-4);
+  white-space: nowrap;
+}
+.resource-track,
+.resource-track i {
+  display: block;
+  height: var(--sp-5);
+  border-radius: var(--r-pill);
+  background: var(--border-chip);
+}
+.resource-track i {
+  background: var(--accent);
+}
+.resource-metric + .resource-metric i {
+  background: var(--stage-impl-on);
+}
+.resource-bottom {
+  justify-content: space-between;
+  margin-top: var(--sp-4);
+}
+.resource-stamp.is-stale {
+  color: var(--accent-warn);
+}
+.resource-content {
+  padding: var(--sp-8);
+  border-radius: var(--r-control);
+  background: var(--bg-panel);
+  line-height: 1.6;
+}
+.resource-content svg {
+  display: block;
+  width: 100%;
+  height: calc(var(--sp-12) * 6);
+  color: var(--accent);
+  border-bottom: 1px solid var(--border-chip);
+}
+
 .worker-ctrl {
   display: flex;
   align-items: center;

@@ -87,6 +87,7 @@ import {
 import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
+import { resourceProgress, resourceUsage } from './resource-usage.js';
 import {
   SESSION_OPEN_BLOCKED,
   liveConversationResolution,
@@ -100,6 +101,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} RunningTile
+ * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
  * @property {import('./tile-resolve.js').SessionFinishAction} [finish_action] - The `[마무리]` decision (`sessionFinishFields`).
@@ -2385,6 +2387,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
+    ${resourceProgress(tile.resource)}
     ${exclusionProgress(
       tile.deploy_card,
       tile.deploy_wait?.detail,
@@ -2401,9 +2404,10 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       : ''}${specAuthoringProgressTemplate(tile, now)}${external_wait
       ? // 세션 소유 외부 대기 타일 (UI-l48z §4.1): 활동 줄 없이 4a·4b·5 재료와
         // 슬롯 6 조작만 싣는다.
-        html`${monitor_relations}${tile_meta}${external_foot ||
-        discard_actions ||
-        resolve_button
+        html`${monitor_relations}${tile_meta}${resourceUsage(
+          tile.resource,
+          tile.bead_id
+        )}${external_foot || discard_actions || resolve_button
           ? html`<div class="rtile__foot">
               ${resolve_button}${external_pair}${discard_actions}
             </div>`
@@ -2431,7 +2435,12 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               : retry_now_button
                 ? html`${retry_now_button}${discard_actions}`
                 : discard_actions,
-            html`${waiting ? monitor_relations : ''}${held_route_row}`,
+            html`${waiting
+              ? monitor_relations
+              : ''}${held_route_row}${resourceUsage(
+              tile.resource,
+              tile.bead_id
+            )}`,
             resolve_button,
             parked && !!tile.discard?.error
           )
@@ -2448,6 +2457,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                   </div>`
                 : ''}
               ${monitor_relations} ${tile_meta}
+              ${resourceUsage(tile.resource, tile.bead_id)}
               ${discardReceiptTemplate(tile)}${pair_foot} ${times_el}
               <!-- 살아있음만 말하는 비의미적 액센트 (UI-58y2 데스크톱 §실행 타일).
          quick_fix landing의 실제 진행은 위의 별도 진행 줄이 소유한다.

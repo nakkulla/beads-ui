@@ -783,6 +783,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   older server omits it too. Both the worker-queue and monitor-pipeline channels
   carry it, because both assemble their snapshot through `decorateQueue`.
 
+- Optional `resources` is the read-only `WorkerResources` projection from
+  `types/worker-resources.ts` on both subscriptions. Each workspace sees its own
+  rows keyed by Bead ID and a common machine summary. CPU is an estimate in
+  logical cores, RSS is in bytes, and null means unmeasured. History holds at
+  most 13 points from the current minute. Resource updates change only their own
+  keyed fields and never advance the queue revision. Process identities, command
+  lines, paths and environment variables stay local.
+
 - Each repository queue stores `placement_strategy` as `aggressive` (default for
   older queues) or `conservative`. Its value participates in the placement
   revision check. A strategy change leaves the current layout and lane count

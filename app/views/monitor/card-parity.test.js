@@ -1692,6 +1692,70 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   });
 
+  test('renders the same gauges, verified wait and read-only filters in both tabs', async () => {
+    const resources = {
+      at_ms: NOW,
+      cores: 16,
+      bytes: 64 * 2 ** 30,
+      mode: 'observe',
+      target: 10,
+      granted: 2,
+      issues: { cpu: 4.6, rss: 6.3 * 2 ** 30 },
+      shared: { cpu: null, rss: null },
+      rows: {
+        'R-1': {
+          cpu: 4.6,
+          rss: 6.3 * 2 ** 30,
+          history: [{ at_ms: NOW, cpu: 4.6 }]
+        },
+        'W-1': {
+          cpu: null,
+          rss: null,
+          history: [],
+          verification: {
+            kind: 'test',
+            state: 'waiting',
+            requested: 6,
+            granted: 0,
+            reason: 'capacity',
+            since_ms: NOW - 42000,
+            next_check_ms: NOW + 8000
+          }
+        }
+      }
+    };
+
+    const { worker, monitor } = await drawBothTabs(undefined, { resources });
+
+    for (const mount of [worker, monitor]) {
+      const running = cardsByBead(mount).get('R-1');
+      const waiting = cardsByBead(mount).get('W-1');
+      expect(running?.textContent).toContain('29%');
+      expect(running?.textContent).toContain('6.3GB');
+      expect(running?.querySelectorAll('[role="meter"]')).toHaveLength(2);
+      expect(waiting?.textContent).toContain('검증 자리 대기 42초');
+      expect(waiting?.querySelector('[role="meter"]')).toBeNull();
+      const button = running?.querySelector('button.resource-detail');
+      if (!(button instanceof HTMLButtonElement)) {
+        throw new Error('missing detail');
+      }
+      button.click();
+      expect(running?.querySelector('svg[role="img"]')).toBeTruthy();
+      button.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+      );
+      expect(document.activeElement).toBe(button);
+      const filter = mount.querySelector('[data-resource-filter="waiting"]');
+      if (!(filter instanceof HTMLButtonElement)) {
+        throw new Error('missing filter');
+      }
+      filter.click();
+      expect(filter.getAttribute('aria-pressed')).toBe('true');
+      expect(cardsByBead(mount).get('R-1')?.hidden).toBe(true);
+      expect(cardsByBead(mount).get('W-1')?.hidden).toBe(false);
+    }
+  });
+
   test('renders the same agy usage badge in both running cards', async () => {
     const raw_queue = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {

@@ -253,6 +253,29 @@ describe('worker/pr-poller — gating (worker-phase2 §4)', () => {
     expect(prDetail).not.toHaveBeenCalled();
   });
 
+  test('recovers one fresh head after a 20 second GitHub stall without a subscriber', async () => {
+    vi.useFakeTimers();
+    const { poller, prDetail, observations } = makePoller({
+      subscribers: 0,
+      queue: { ...queueOf(), auto_merge: true },
+      detail: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20000));
+        return { state: 'ok', data: detailOf({ head_sha: NEW_SHA }) };
+      }
+    });
+
+    const first = poller.tick();
+    await vi.advanceTimersByTimeAsync(10000);
+    const overlap = poller.tick();
+    await vi.advanceTimersByTimeAsync(10000);
+    await Promise.all([first, overlap]);
+
+    expect(prDetail).toHaveBeenCalledTimes(1);
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      pr: { head_sha: NEW_SHA }
+    });
+  });
+
   test('observes with no subscriber at all while auto_merge is ON', async () => {
     const { poller, prDetail } = makePoller({
       subscribers: 0,

@@ -207,7 +207,16 @@ consistency_check adr-cite "stale ADR guidance citation check" '지침의 설계
 progress
 
 printf '%s\n' 'repo-ops verify: step 2/5: 의존성 설치'
-npm ci 3>&- || fail "npm ci failed"
+# The candidate is an uncommitted squash. Its own helper cannot decide
+# whether to install dependencies for this previous-base verifier.
+if [ -x "${HOME:-}/bin/verification-resources" ] &&
+    install_runner="$(git show HEAD:scripts/run-verification.js 2>/dev/null)" &&
+    [ -n "$install_runner" ]; then
+    node --input-type=module --eval "$install_runner" -- run-verification.js install npm ci 3>&- || fail "npm ci failed"
+else
+    printf '%s\n' 'verification-resources: unavailable, keeping npm ci' >&2
+    npm ci 3>&- || fail "npm ci failed"
+fi
 progress
 printf '%s\n' 'repo-ops verify: step 3/5: 타입 검사'
 npm run tsc 3>&- || fail "npm run tsc failed"

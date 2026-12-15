@@ -777,6 +777,29 @@ describe('worker/auto-merge — 워커 소유 Bead 비후보 (UI-b8n8 §접근 A
 });
 
 describe('worker/auto-merge — 구독 (UI-yk55 §4.1/§4.3)', () => {
+  test('enrolls one observed head across server restarts before and after registration', () => {
+    const store = park(createQueueStore(), ['UI-1']);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const cold = enroller(store, { heads: { 'UI-1': null } });
+    cold.auto.start();
+    cold.emit();
+    cold.auto.stop();
+
+    for (let restart = 0; restart < 2; restart++) {
+      const live = enroller(createQueueStore());
+      live.auto.start();
+      live.emit();
+      live.emit();
+      live.auto.stop();
+    }
+
+    expect(createQueueStore().snapshot(WS).merge_queue).toMatchObject([
+      { bead_id: 'UI-1', authority: { requested_head_sha: HEAD } }
+    ]);
+  });
   test('does nothing at all while the toggle is off', () => {
     const store = park(createQueueStore(), ['UI-1']);
     const { auto, emit, kick } = enroller(store);

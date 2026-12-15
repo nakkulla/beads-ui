@@ -139,6 +139,10 @@ import {
   deploymentIdentity
 } from '../worker/repo-ops-timeline.js';
 import {
+  createResourceView,
+  refreshResourceTime
+} from '../worker/resource-usage.js';
+import {
   drawsRunningTile,
   runningTile,
   runningTileInput,
@@ -436,7 +440,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
  * @property {boolean} [preview]
  * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(id: string) => void} gotoIssue
- * @property {{ get: () => Array<Record<string, any>>|null, getWorkspacesState?: () => Array<Record<string, any>>, subscribe?: (fn: () => void) => () => void }} [pipelineStore]
+ * @property {{ get: () => Array<Record<string, any>>|null, retained?:()=>unknown, getWorkspacesState?: () => Array<Record<string, any>>, subscribe?: (fn: () => void) => () => void }} [pipelineStore]
  * @property {any} [execPresetStore]
  * @property {{ get: () => any, subscribe?: (fn: () => void) => () => void }} [modelVisibilityStore] - Server-global
  * model visibility the provider-resume selector filters its models by.
@@ -657,6 +661,7 @@ export function createMonitorView(mount_element, options) {
   // 바깥(마운트 직속)에 둔다.
   const console_el = document.createElement('div');
   console_el.className = 'mon';
+  const resources = createResourceView(console_el);
   mount_element.appendChild(console_el);
   // 전사 드로어는 Worker 탭과 같은 오버레이 모달 계약을 쓴다: 같은 rtile이 여는
   // 같은 뷰어이므로 폭·backdrop·높이 상한이 탭마다 달라질 이유가 없다. 인라인
@@ -2559,6 +2564,9 @@ export function createMonitorView(mount_element, options) {
    */
   function layout(panels, jumps) {
     return html`<div class="mon2-deck"></div>
+      ${resources.header(
+        pipelineStore?.get()?.find((entry) => entry.resources)?.resources
+      )}
       ${jumps}
       <div class="worker-lanes-host">${panels}</div>
       ${providerResumeDialogTemplate(
@@ -2954,6 +2962,8 @@ export function createMonitorView(mount_element, options) {
       }
     }
     render(monitorTemplate(now), console_el);
+    resources.apply();
+    refreshResourceTime(console_el, now, !!pipelineStore?.retained?.());
     syncExternalChecks();
     showProviderResumeDialog(console_el);
     ensureDeck()?.render();
@@ -4529,6 +4539,7 @@ export function createMonitorView(mount_element, options) {
         tick_timer = setInterval(() => {
           const now = nowFn();
           refreshTimeText(console_el, now);
+          refreshResourceTime(console_el, now, !!pipelineStore?.retained?.());
           refreshHumanWaitChecks(console_el, now);
         }, TICK_MS);
       }

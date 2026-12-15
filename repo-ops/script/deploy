@@ -295,7 +295,12 @@ except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException)
 fi
 prepare_and_restart() {
 deploy_step 1 '의존성 설치'
-npm ci 3>&- || fail "npm ci failed"
+if [ -x "${HOME:-}/bin/verification-resources" ] && [ -f scripts/run-verification.js ]; then
+    node scripts/run-verification.js install npm ci 3>&- || fail "npm ci failed"
+else
+    printf '%s\n' 'verification-resources: unavailable, keeping npm ci' >&2
+    npm ci 3>&- || fail "npm ci failed"
+fi
 progress
 
 if [ "$shared_service" -eq 1 ]; then

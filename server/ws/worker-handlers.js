@@ -305,7 +305,7 @@ import {
   sessionExcludedBeadIds,
   sessionOwnershipOf
 } from './lane-membership.js';
-import { pushQueueFrames } from './push-patch.js';
+import { pushQueueFrames, pushResources } from './push-patch.js';
 import { triggerMutationRefreshOnce } from './refresh.js';
 import { trimQueueProjection } from './snapshot-retention.js';
 import {
@@ -376,6 +376,12 @@ function recordUserAction(workspace, bead_id, action, summary) {
  * @type {Map<string, Set<KeyedSubscriber>>}
  */
 const SUBSCRIBERS = new Map();
+
+export function pushWorkerResources() {
+  for (const subscribers of SUBSCRIBERS.values()) {
+    pushResources(subscribers, 'worker-queue');
+  }
+}
 
 /** @type {(workspace: string) => boolean} */
 let monitorRetainsHistoricalUsage = () => false;
