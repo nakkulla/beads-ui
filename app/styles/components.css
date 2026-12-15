@@ -14,6 +14,7 @@
  *              `.ui-select--bare` is the select that draws no arrow (its role
  *              rule's `background` shorthand drops it): symmetric padding
  *   .ui-chip   chip/pill box (height · padding · radius · type size)
+ *   .ui-notice supporting text, with warning colour for alerts and --warn
  *
  * Selector strategy (docs/design-system.md "선택자 구체도"):
  * - `.op-btn` keeps the cascade it had as a styles.css rule: its selectors are
@@ -214,6 +215,20 @@ select.ui-select--bare {
   border-radius: var(--r-chip);
   font-size: var(--fs-chip);
   line-height: calc(var(--h-chip) - 2 * var(--sp-1));
+}
+
+/* ---------- notice ---------- */
+.ui-notice {
+  color: var(--text-muted);
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ui-notice[role='alert'],
+.ui-notice--warn {
+  color: var(--accent-warn);
 }
 
 /* ---------- coarse pointer · narrow width ---------- */

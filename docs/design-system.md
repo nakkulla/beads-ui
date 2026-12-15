@@ -130,6 +130,7 @@ beads-ui의 지금 색·글꼴은 그대로 두고, 조작(버튼·입력·선�
 | `.ui-select`        | `<select>`                   | 선택 높이 24/32, 여백 `0 24px 0 6px` — 오른쪽 24px는 전역 `select`가 그리는 12px 화살표 자리다                                             |
 | `.ui-select--bare`  | `<select>`                   | 화살표 없는 선택: 여백 `0 6px`, `background-image: none`. 색은 정하지 않는다                                                               |
 | `.ui-chip`          | 칩 요소(`<span>`·`<button>`) | 높이 18/22, 여백 0 7px, 글자 11px, 모서리 9px. 색은 정하지 않는다                                                                          |
+| `.ui-notice`        | 상태 안내·경고               | 보조 글자(`--fs-small`, 줄 높이 1.4), 긴 식별자 줄바꿈. 기본은 `--text-muted`, `role="alert"`와 `.ui-notice--warn`은 `--accent-warn`       |
 
 배치 판정과 머지 카드의 진행 막대는 `styles.css`의
 `.worker-plan__progress-track`·`.worker-plan__progress-fill`을 함께 쓴다. 높이는

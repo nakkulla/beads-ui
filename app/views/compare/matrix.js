@@ -493,11 +493,11 @@ export function createMatrix(render, metricValue, taskRow) {
                       : '두 작업 종류 함께 보기'}
                 </button>
                 ${combined?.failed
-                  ? html`<p role="alert">
+                  ? html`<p class="ui-notice" role="alert">
                       두 작업 종류를 함께 읽지 못했습니다.
                     </p>`
                   : combined?.loading
-                    ? html`<p role="status">읽는 중…</p>`
+                    ? html`<p class="ui-notice" role="status">읽는 중…</p>`
                     : html`<p>
                           미확인 중
                           ${unknown.filter(

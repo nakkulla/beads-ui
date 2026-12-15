@@ -2573,7 +2573,14 @@ export function createUsageMeter(mount_element, options = {}) {
         }
         const status = provider_status.get(provider.key);
         return status
-          ? html`<span role="status"> ${provider.label} · ${status} </span>`
+          ? html`<span
+              class=${provider_settled.has(provider.key)
+                ? 'ui-notice ui-notice--warn'
+                : 'ui-notice'}
+              role="status"
+            >
+              ${provider.label} · ${status}
+            </span>`
           : '';
       })}
     </span>`;

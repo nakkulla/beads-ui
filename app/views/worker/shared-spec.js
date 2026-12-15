@@ -201,7 +201,7 @@ async function openSharedPlacement(group, id, context) {
     render(
       html`<h2>공유 스펙 일괄 배치</h2>
         <p>${group.origin} · ${group.revision}</p>
-        ${error ? html`<p role="alert">${error}</p>` : ''}
+        ${error ? html`<p class="ui-notice" role="alert">${error}</p>` : ''}
         ${record?.workspaces.map(
           (/** @type {any} */ batch, /** @type {number} */ index) =>
             html`<section>
@@ -274,7 +274,9 @@ async function openSharedPlacement(group, id, context) {
   }
   function busy() {
     render(
-      html`<p role="status">저장소별 대상을 확인하고 있습니다.</p>
+      html`<p class="ui-notice" role="status">
+          저장소별 대상을 확인하고 있습니다.
+        </p>
         ${close}`,
       dialog
     );

@@ -202,7 +202,14 @@ export function createCorrections({
                 : nothing}
             </div>`
         : nothing}
-      <div role="status">${outcome}</div>
+      <div
+        class=${!busy && typeof outcome === 'string'
+          ? 'ui-notice ui-notice--warn'
+          : 'ui-notice'}
+        role="status"
+      >
+        ${outcome}
+      </div>
     </section>`;
   }
 

@@ -346,7 +346,9 @@ export function createSchedule({
         )}
         ${validInterval(settings.interval_days)
           ? nothing
-          : html`<span role="alert">1~90일 사이 정수를 입력하세요.</span>`}
+          : html`<span class="ui-notice" role="alert"
+              >1~90일 사이 정수를 입력하세요.</span
+            >`}
       </div>
       ${confirming
         ? html`<div

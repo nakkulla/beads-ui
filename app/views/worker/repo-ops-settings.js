@@ -322,7 +322,12 @@ export function createRepoOpsSettings(options) {
       const reason = row.reason
         ? DEPLOY_RUN_REFUSALS[row.reason] || row.reason
         : '';
-      return html`<div data-operation-id=${row.operation_id}>
+      return html`<div
+        class=${row.state === 'failed' || !DEPLOY_STATES[row.state]
+          ? 'ui-notice--warn'
+          : ''}
+        data-operation-id=${row.operation_id}
+      >
         수동 배포 #${row.order} ·
         ${row.placement === 'front' ? '맨 앞 삽입' : '일반 대기'} ·
         ${row.target_sha
@@ -333,11 +338,11 @@ export function createRepoOpsSettings(options) {
         · ${DEPLOY_STATES[row.state] || '결과 미확인'} ${reason}
       </div>`;
     }
-    return html`<div role="status" data-deploy-status>
+    return html`<div class="ui-notice" role="status" data-deploy-status>
       ${busy
         ? '배포 접수 중'
         : pending
-          ? html`배포 접수 미확인
+          ? html`<span class="ui-notice--warn">배포 접수 미확인</span>
               <button
                 class="op-btn"
                 type="button"

@@ -964,7 +964,7 @@ export function createBulkPane(host, options) {
       ${list.some(
         (result) => result.state === 'applied' || result.state === 'partial'
       )
-        ? html`<span role="status"
+        ? html`<span class="ui-notice" role="status"
             >저장한 실행 기본값은 다음 실행부터 적용됩니다</span
           >`
         : ''}

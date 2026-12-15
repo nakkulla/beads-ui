@@ -49,7 +49,13 @@ export function createPrShelf() {
        */
       function note(id, kind, label) {
         notices.push(
-          html`<div role="status" data-pr-location=${kind}>
+          html`<div
+            class=${kind === 'closed_unmerged' || kind === 'cleanup_failed'
+              ? 'ui-notice ui-notice--warn'
+              : 'ui-notice'}
+            role="status"
+            data-pr-location=${kind}
+          >
             ${queue.name || root} ${id} · ${label}
           </div>`
         );

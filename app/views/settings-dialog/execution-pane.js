@@ -2612,7 +2612,15 @@ export function createExecutionPane(mount_element, binding) {
                 ? '저장됨 · 다음 실행부터 적용'
                 : '';
     return html`${status
-      ? html`<div role="status" data-save-state=${state}>${status}</div>`
+      ? html`<div
+          class=${state === 'saved' || state === 'verified'
+            ? 'ui-notice'
+            : 'ui-notice ui-notice--warn'}
+          role="status"
+          data-save-state=${state}
+        >
+          ${status}
+        </div>`
       : ''}
     ${account ? accountSection() : executionSection()}`;
   }

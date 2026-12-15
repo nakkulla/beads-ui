@@ -1033,7 +1033,9 @@ export function summaryHeaderTemplate(data, handlers = {}) {
       )}
     </div>
     ${data?.shared_error
-      ? html`<div role="status">${reasonText(data.shared_error)}</div>`
+      ? html`<div class="ui-notice ui-notice--warn" role="status">
+          ${reasonText(data.shared_error)}
+        </div>`
       : ''}
     ${chip_popover ? chipPopoverTemplate(chip_popover) : ''}
     <div

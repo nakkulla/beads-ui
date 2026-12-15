@@ -214,7 +214,10 @@ describe('design-system CSS rules (§3.4 check 1)', () => {
     expect(selectors?.length).toBeGreaterThan(0);
     expect(
       (selectors || []).filter(
-        (sel) => !/\.(op-btn|ui-field|ui-input|ui-select|ui-chip)\b/.test(sel)
+        (sel) =>
+          !/\.(op-btn|ui-field|ui-input|ui-select|ui-chip|ui-notice)\b/.test(
+            sel
+          )
       )
     ).toEqual([]);
   });
@@ -548,9 +551,10 @@ function richQueue() {
  * Render the whole Worker tab body into a fresh mount.
  *
  * @param {boolean} mobile
+ * @param {ReturnType<typeof richQueue>} [queue]
  * @returns {HTMLElement}
  */
-function renderWorkerTab(mobile) {
+function renderWorkerTab(mobile, queue = richQueue()) {
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     writable: true,
@@ -574,7 +578,7 @@ function renderWorkerTab(mobile) {
   document.body.innerHTML = '<div id="m"></div>';
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const queueStore = createWorkerQueueStore();
-  queueStore.set(richQueue());
+  queueStore.set(queue);
   createWorkerView(mount, {
     issueStores: issueStores(),
     queueStore,
@@ -843,6 +847,21 @@ describe('Worker tab controls use parts (§3.4 check 3)', () => {
       writable: true,
       value: undefined
     });
+  });
+
+  test('allows long identifiers to wrap in PR location notices', () => {
+    const queue = richQueue();
+    queue.pr_observations['PR-1'].gate.tier = 'closed_unmerged';
+    const mount = renderWorkerTab(false, queue);
+    const style = document.createElement('style');
+    style.textContent = COMPONENTS;
+    mount.append(style);
+
+    const notice = mount.querySelector('[role="status"][data-pr-location]');
+    const wrap = notice && getComputedStyle(notice).overflowWrap;
+    style.remove();
+
+    expect(wrap).toBe('anywhere');
   });
 
   test('draws every desktop Worker tab control with a part', () => {
