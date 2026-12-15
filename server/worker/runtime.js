@@ -23,6 +23,7 @@ import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { createActivityStore } from './activity-store.js';
 import { createBdMetadata } from './bd-metadata.js';
 import { createDelegationStore } from './delegation-store.js';
+import { recordDeployment } from './deployment-history.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
 import { createExternalPrStore } from './external-pr.js';
@@ -168,6 +169,7 @@ export function createWorkerRuntime() {
   const providerHolds = createProviderHoldStore();
   const humanWaitStore = createHumanWaitStore();
   const queueStore = createQueueStore({
+    recordDeployment,
     delegationStore,
     providerHolds,
     humanWaitBlocked: humanWaitStore.blocks

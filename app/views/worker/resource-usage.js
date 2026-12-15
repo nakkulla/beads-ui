@@ -1,5 +1,5 @@
 /**
- * @import { CardResource, WorkerResources } from '../../../types/worker-resources.js'
+ * @import { CardResource, WorkerResources, ResourceWait, HistorySummary } from '../../../types/worker-resources.js'
  * @import { LaneItem } from './lane-model.js'
  */
 import { html, svg } from 'lit-html';
@@ -30,21 +30,142 @@ const KINDS = {
   typecheck: '타입 검사'
 };
 
+const OUTCOMES = new Map([
+  ['success', '성공'],
+  ['failed', '실패'],
+  ['unknown', '결과 미확인'],
+  ['expired', '시작 전 만료'],
+  ['cancelled', '취소'],
+  ['skipped', '생략'],
+  ['condition_wait', '조건 대기']
+]);
+const MISSES = new Map([
+  ['changed', '입력 변경'],
+  ['missing', '기록 없음'],
+  ['failed', '이전 실패'],
+  ['pending', '완료 전'],
+  ['unavailable', '조회 불가'],
+  ['policy', '정책'],
+  ['explicit', '직접 실행 요청']
+]);
+
+/** @param {number} ms */
+function duration(ms) {
+  return ms > 0 && ms < 1000
+    ? ms + 'ms'
+    : Number((ms / 1000).toFixed(1)) + '초';
+}
+
+/** @param {Record<string,number>} counts
+ * @param {Map<string,string>} labels
+ */
+function tally(counts, labels) {
+  return [...labels]
+    .filter(([key]) => counts[key] > 0)
+    .map(([key, label]) => label + ' ' + counts[key] + '건')
+    .join(' · ');
+}
+
+/** @param {HistorySummary|undefined} summary */
+function executionHistory(summary) {
+  if (!summary) {
+    return '';
+  }
+  return html`<details
+    class="resource-progress"
+    @click=${(/** @type {Event} */ event) => event.stopPropagation()}
+  >
+    <summary>기기 전체 · 최근 7일 사용량 상세</summary>
+    <div>
+      종료일 기준(UTC) · 반복 실행은 같은 대상과 입력으로 다시 실행한 시간의
+      합계입니다. 동시 실행 시간이 겹칠 수 있습니다.
+    </div>
+    ${summary.warnings
+      ? html`<div>기록 조회 경고 ${summary.warnings}건</div>`
+      : ''}
+    ${summary.days.length
+      ? [...summary.days].reverse().map(
+          (day) => html`
+            <div>
+              <strong>${day.day}</strong> · 부하 대기 ${day.wait_count}건
+              ${duration(day.pressure_wait_ms)} · 자리 대기
+              ${duration(day.capacity_wait_ms)}
+            </div>
+            <div>
+              반복 실행 ${duration(day.repeat_ms)} · 실패 후 성공
+              ${day.failure_then_success}건 · 부하 미확인
+              ${day.unknown_pressure}건
+            </div>
+            <div>${tally(day.outcomes, OUTCOMES)}</div>
+            ${Object.keys(day.misses).length
+              ? html`<div>재사용 불가 · ${tally(day.misses, MISSES)}</div>`
+              : ''}
+          `
+        )
+      : '확인된 실행 기록이 없습니다.'}
+  </details>`;
+}
+
+/** @param {string} reason
+ * @param {number} since
+ * @param {number} next
+ * @param {number} now
+ */
+function waitText(reason, since, next, now) {
+  const elapsed = Math.max(0, Math.floor((now - since) / 1000));
+  const remaining = Math.ceil((next - now) / 1000);
+  return (
+    (reason ? '부하 대기 ' : '검증 자리 대기 ') +
+    elapsed +
+    '초' +
+    (reason ? ' · ' + (REASONS.get(reason) || '부하 미확인') : '') +
+    (remaining > 0
+      ? ' · ' + remaining + '초 뒤 재확인'
+      : reason
+        ? ' · 재확인 예정'
+        : '')
+  );
+}
+
+/** @param {ResourceWait} wait
+ * @param {number} [now]
+ */
+export function pressureText(wait, now = Date.now()) {
+  return waitText(
+    wait.wait_reason,
+    wait.wait_started_ms,
+    wait.next_check_ms,
+    now
+  );
+}
+
 /**
  * @param {LaneItem} item
  * @param {WorkerResources|undefined} device
  */
 export function applyResource(item, device) {
-  if (!device || item.lane === 'done' || item.ghost) {
+  const deploy_pressure = item.deploy_pressure;
+  if (
+    ((!device || device.idle) && !deploy_pressure) ||
+    item.lane === 'done' ||
+    item.ghost
+  ) {
     return;
   }
-  const observed = Object.hasOwn(device.rows, item.id)
-    ? device.rows[item.id]
-    : undefined;
+  const observed =
+    device && Object.hasOwn(device.rows, item.id)
+      ? device.rows[item.id]
+      : undefined;
   const verification = observed?.verification;
   const reason = representativeWaitReason(item.wait_reasons || []);
-  const wait =
-    verification?.state === 'waiting'
+  const pressure =
+    deploy_pressure?.wait_reason ??
+    (verification?.wait_kind === 'resource_wait'
+      ? verification.wait_reason
+      : undefined);
+  const wait = pressure
+    ? '부하 대기 · ' + (REASONS.get(pressure) || '부하 미확인')
+    : verification?.state === 'waiting'
       ? REASONS.get(verification.reason || '') || '검증 자리 대기'
       : !observed
         ? waitKindRow(reason)?.label ||
@@ -53,11 +174,12 @@ export function applyResource(item, device) {
   if (!observed && !wait) {
     return;
   }
-  const { cores, bytes, at_ms } = device;
   item.resource = {
-    cores,
-    bytes,
-    at_ms,
+    cores: device?.cores ?? 0,
+    bytes: device?.bytes ?? 0,
+    at_ms: device && !device.idle ? device.at_ms : Date.now(),
+    history_summary: device?.history_summary,
+    deploy_pressure,
     ...(observed || { valid: false, cpu: null, rss: null, history: [] }),
     wait
   };
@@ -124,18 +246,29 @@ export function refreshResourceTime(mount, now, offline = false) {
     const next = Number(clock.getAttribute('data-resource-next'));
     const at = Number(clock.getAttribute('data-sample-at'));
     const time = offline || now - at >= 15000 ? at : now;
-    const elapsed = Math.max(0, Math.floor((time - since) / 1000));
-    const remaining = Math.ceil((next - time) / 1000);
-    clock.textContent =
-      '검증 자리 대기 ' +
-      elapsed +
-      '초' +
-      (remaining > 0 ? ' · ' + remaining + '초 뒤 재확인' : '');
+    clock.textContent = waitText(
+      clock.getAttribute('data-pressure-reason') || '',
+      since,
+      next,
+      time
+    );
   }
 }
 
 /** @param {CardResource|undefined} resource */
 export function resourceProgress(resource) {
+  const deploy = resource?.deploy_pressure;
+  if (deploy) {
+    return html`<div class="resource-progress">
+      배포 ·
+      <span
+        data-resource-since=${deploy.wait_started_ms}
+        data-pressure-reason=${deploy.wait_reason}
+        data-sample-at=${resource.at_ms}
+        data-resource-next=${deploy.next_check_ms}
+      ></span>
+    </div>`;
+  }
   const run = resource?.verification;
   if (!run || !resource) {
     return '';
@@ -144,7 +277,8 @@ export function resourceProgress(resource) {
     ${KINDS[run.kind]} ·
     ${run.state === 'waiting'
       ? html`<span
-          data-resource-since=${run.since_ms}
+          data-resource-since=${run.wait_started_ms ?? run.since_ms}
+          data-pressure-reason=${ifDefined(run.wait_reason)}
           data-sample-at=${resource.at_ms}
           data-resource-next=${run.next_check_ms || 0}
         ></span>`
@@ -294,6 +428,7 @@ export function resourceUsage(resource, id) {
       </div>
       <div class="resource-content" hidden>
         ${waiting ? html`<strong>${wait}</strong>` : chart(resource)}
+        ${wait ? resourceProgress(resource) : ''}
         ${verification
           ? html`<div>
               ${KINDS[verification.kind]} · ${verification.requested}개 요청 ·
@@ -302,6 +437,7 @@ export function resourceUsage(resource, id) {
                 : verification.granted + '개 배정'}
             </div>`
           : ''}
+        ${executionHistory(resource.history_summary)}
         <button
           class="op-btn op-btn--ghost"
           type="button"
@@ -402,6 +538,9 @@ export function createResourceView(mount) {
     if (!device) {
       return '';
     }
+    if (device.idle) {
+      return executionHistory(device.history_summary);
+    }
     const mode = { observe: '관측', fixed: '고정', auto: '자동' }[device.mode];
     return html`<section class="resource-summary" aria-label="기기 사용량">
       ${machineGauges(device)}
@@ -414,6 +553,7 @@ export function createResourceView(mount) {
         ? html`<span>beads-ui 다음 배정 예상 ${device.recommended}개</span>`
         : ''}
       ${REASONS.get(device.reason || '') || ''} ${timestamp(device.at_ms)}
+      ${executionHistory(device.history_summary)}
       <div class="resource-filters" role="group" aria-label="작업 필터">
         ${[
           ['all', '전체'],

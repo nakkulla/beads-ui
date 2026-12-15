@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -131,6 +132,46 @@ async function launchScript(code, id = 'live', kind) {
 }
 
 describe('RepoOperation runner', () => {
+  test('binds a child pressure decision to the original deployment request and target', async () => {
+    const script = path.join(root, 'script.js');
+    fs.writeFileSync(
+      script,
+      `#!${process.execPath}
+console.log(process.env.REPO_OPS_DEPLOY_REQUEST_ID, process.env.REPO_OPS_PRESSURE_CHECKED);
+`,
+      { mode: 0o755 }
+    );
+    const runner = createRepoOperationRunner();
+    const target_sha = 'a'.repeat(40);
+
+    const started = await runner.start({
+      workspace: root,
+      operation_id: 'replacement-id',
+      attempt_id: 'attempt',
+      deploy_request_id: 'original',
+      kind: 'deploy',
+      repo: path.join(root, 'beads-ui'),
+      script_path: script,
+      cwd: root,
+      target_sha,
+      target_base: 'main',
+      timeout_ms: SCRIPT_BUDGET_MS
+    });
+    await eventually(() =>
+      expect(
+        runner.readMarker(root, 'replacement-id', 'attempt')?.exit_code
+      ).toBe(0)
+    );
+
+    const digest = createHash('sha256')
+      .update('beads-ui\noriginal\n' + target_sha)
+      .digest('hex');
+    expect(
+      stripBoundaryLines(fs.readFileSync(String(started.log_path)))
+        .toString('utf8')
+        .trim()
+    ).toBe('original ' + digest);
+  });
   test('extends only verification on split and batched progress beyond two budgets', async () => {
     const run = await launchScript(
       `const { writeSync } = require('node:fs');

@@ -860,6 +860,39 @@ describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
     view.destroy();
   });
 
+  test('shows the pressure reason on a manual receipt before target selection', () => {
+    const now = Date.now();
+    const { mount, view } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      manual_deploy_requests: [
+        {
+          repo_id: '/repo',
+          operation_id: 'before-launch',
+          order: 1,
+          state: 'queued',
+          wait: {
+            position: 1,
+            reason: 'resource_wait',
+            wait_reason: 'critical_memory',
+            wait_started_ms: now - 10000,
+            wait_deadline_ms: now + 110000,
+            next_check_ms: now + 5000
+          }
+        }
+      ]
+    });
+
+    const row = openSettings(mount).querySelector(
+      '[data-operation-id="before-launch"]'
+    );
+
+    expect(row?.textContent).toContain('부하 대기 10초');
+    expect(row?.textContent).toContain('메모리 압박');
+    expect(row?.textContent).toContain('재확인');
+    expect(row?.textContent).not.toContain('resource_wait');
+    view.destroy();
+  });
+
   test('separates finished checks from a shared PR verification and its waiting time', () => {
     const { mount, view } = mountWorker({
       workspace_info: { repo_ops: repoOps() },

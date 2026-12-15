@@ -2,6 +2,7 @@
  * Detached one-shot executor for a pinned RepoOperation script.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +29,7 @@ export function createRepoOperationRunner(deps = {}) {
   const markerPath = deps.markerPath || repoOperationMarkerPath;
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
    */
   async function start(input) {
     const log_path = path.join(
@@ -69,6 +70,20 @@ export function createRepoOperationRunner(deps = {}) {
         : { VERIFICATION_DEADLINE_MS: String(Date.now() + input.timeout_ms) })
     };
     const protocol_env = {
+      ...(input.kind === 'deploy' && input.deploy_request_id && input.repo
+        ? {
+            REPO_OPS_DEPLOY_REQUEST_ID: input.deploy_request_id,
+            REPO_OPS_PRESSURE_CHECKED: createHash('sha256')
+              .update(
+                [
+                  path.basename(input.repo),
+                  input.deploy_request_id,
+                  input.target_sha
+                ].join('\n')
+              )
+              .digest('hex')
+          }
+        : {}),
       ...(input.kind === 'verify' || input.kind === 'deploy'
         ? verification_env
         : {}),
