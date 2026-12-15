@@ -377,6 +377,162 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+test('shows only observed agy subagents and folds them when the invocation ends', () => {
+  const log = getWorkerRuntime().sessionLog;
+  const attempt_id = 'agy-step';
+  const queue = {
+    attempts: {
+      [attempt_id]: {
+        attempt_id,
+        bead_id: 'UI-1',
+        runner: 'agy',
+        session_id: 'sid',
+        status: 'running'
+      }
+    }
+  };
+  const step = {
+    conversation_id: 'sid',
+    step_index: 4,
+    tool_name: 'invoke_subagent',
+    subagent_info: { subagents: [{ role: 'review', initial_prompt: 'secret' }] }
+  };
+  const read = () =>
+    /** @type {any} */ (decorateQueue(WS, queue)).attempts[attempt_id];
+
+  log.publish(WS, attempt_id, {
+    event: 'step_update',
+    step_update: { ...step, state: 'ACTIVE' }
+  });
+  const started = read();
+  log.publish(WS, attempt_id, {
+    event: 'step_update',
+    step_update: { ...step, state: 'DONE' }
+  });
+  const done = read();
+
+  expect(started.legs).toMatchObject([{ state: 'live', runtime: 'agy' }]);
+  expect(JSON.stringify(started)).not.toContain('secret');
+  expect(done.legs).toMatchObject([{ state: 'done' }]);
+});
+
+test('keeps the live usage tally with a delegation snapshot', () => {
+  const { usageStore, workerSessionObservations } = getWorkerRuntime();
+  const id = 'active-usage';
+  const queue = {
+    attempts: {
+      [id]: {
+        attempt_id: id,
+        bead_id: 'UI-1',
+        runner: 'claude',
+        status: 'running'
+      }
+    }
+  };
+  try {
+    usageStore.record(WS, id, { message_id: 'm', input_tokens: 47 });
+    workerSessionObservations.set(WS, id, { live_sessions: [] });
+
+    const attempt = /** @type {any} */ (decorateQueue(WS, queue)).attempts[id];
+
+    expect(attempt.usage).toMatchObject({ input_tokens: 47 });
+  } finally {
+    usageStore.clearAttempt(WS, id);
+    workerSessionObservations.delete(WS, id);
+  }
+});
+
+test('binds lane progress to the same live attempt, account and session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lane-activity-'));
+  const file = path.join(dir, 'session.jsonl');
+  const observations = getWorkerRuntime().workerSessionObservations;
+  const attempt = {
+    attempt_id: 'a',
+    bead_id: 'UI-1',
+    exec: 'session',
+    runner: 'claude',
+    session_id: 'sid',
+    started_at: 1000,
+    status: 'running'
+  };
+  const record = {
+    ...attempt,
+    provider: 'claude',
+    kind: 'session_lane',
+    launched_at: 1000,
+    state: 'live',
+    turn_state: 'running'
+  };
+  const queue = {
+    attempts: { a: attempt },
+    interactive_sessions: { 'UI-1:session_lane': record }
+  };
+  try {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sid',
+        timestamp: new Date(2000).toISOString(),
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'Agent',
+              id: 'task',
+              input: { subagent_type: 'Explore' }
+            }
+          ]
+        }
+      }) +
+        '\n' +
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sid',
+          timestamp: new Date(3000).toISOString(),
+          parent_tool_use_id: 'task',
+          message: {
+            content: [
+              { type: 'tool_use', name: 'Read', input: { file_path: 'a.js' } }
+            ]
+          }
+        }) +
+        '\n'
+    );
+
+    observations.reconcileLanes(WS, queue, () => file);
+    const current = /** @type {any} */ (decorateQueue(WS, queue)).attempts.a;
+    const foreign = /** @type {any} */ (
+      decorateQueue(WS, {
+        ...queue,
+        attempts: { a: { ...attempt, session_id: 'other' } }
+      })
+    ).attempts.a;
+
+    const other_account = /** @type {any} */ (
+      decorateQueue(WS, {
+        ...queue,
+        attempts: { a: { ...attempt, claude_account: 'other' } }
+      })
+    ).attempts.a;
+
+    expect(other_account.last_activity).toBeUndefined();
+    expect(current.last_activity).toMatchObject({
+      tool: '작업 위임',
+      at: 2000
+    });
+    expect(current.legs[0].last_activity).toMatchObject({
+      tool: '파일 읽기',
+      at: 3000
+    });
+    expect(foreign.last_activity).toBeUndefined();
+    expect(foreign.legs).toBeUndefined();
+  } finally {
+    observations.reconcileLanes(WS, {}, () => null);
+    removeTempDir(dir);
+  }
+});
+
 describe('queue defaults preset identity', () => {
   test('strips prompts from transferred attempts added to the queue push', () => {
     const archived = {

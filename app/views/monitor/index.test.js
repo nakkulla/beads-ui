@@ -3420,7 +3420,17 @@ describe('views/monitor running tile detail (UI-eey2 §7)', () => {
                 text: '⚡ npm test — 통과 41'
               },
               legs: [
-                { label: '구현 unit 3 · codex', state: 'live' },
+                {
+                  label: '구현 unit 3 · codex',
+                  state: 'live',
+                  last_activity: {
+                    kind: 'tool',
+                    tool: '파일 읽기',
+                    state: 'completed',
+                    path: 'app/a.js',
+                    at: NOW - 1000
+                  }
+                },
                 { label: 'review-consult · codex', state: 'done' }
               ]
             }
@@ -3439,6 +3449,9 @@ describe('views/monitor running tile detail (UI-eey2 §7)', () => {
     );
     expect(tile.querySelector('.rtile__leg--live')?.textContent).toContain(
       '위임 중 · 구현 unit 3'
+    );
+    expect(tile.querySelector('.rtile__leg--live')?.textContent).toContain(
+      '파일 읽기 · app/a.js · 완료'
     );
     expect(tile.querySelector('.rtile__leg--done')?.textContent).toContain(
       '위임 완료 1'

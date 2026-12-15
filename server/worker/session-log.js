@@ -17,10 +17,10 @@ import { EventEmitter } from 'node:events';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import zlib from 'node:zlib';
-import { createTranscriptReducer } from '../../app/utils/transcript-lines.js';
 import { findClaudeSessionFile } from './claude-effort-observer.js';
 import { readAttemptDelegationStreams } from './delegation-monitor.js';
 import { emitQueueChanged } from './queue-events.js';
+import { createLiveActivity } from './session-ref-transcript.js';
 import {
   attemptRecordPath,
   beadArchivePath,
@@ -307,22 +307,7 @@ export function delegatedLaunchIdOf(event) {
  */
 export const LAST_ACTIVITY_TEXT_LIMIT = 160;
 
-/**
- * The last display line an attempt produced, projected for the wire.
- *
- * @typedef {Object} LastActivity
- * @property {number} at - Epoch ms the producing event was observed.
- * @property {'assistant'|'thinking'|'tool'|'gate'|'phase'|'result'|'error'|'blocker'} kind
- * @property {string} text
- * @property {string} [tool]
- * @property {string} [command]
- * @property {string} [path]
- * @property {string} [result]
- * @property {boolean} [delegated]
- * @property {'claude'} [delegated_runtime] - Set when the delegated line came
- * from a Claude subagent rather than a Codex delegation.
- * @property {boolean} [is_error]
- */
+/** @typedef {import('../../app/views/worker/activity-label.js').Activity} LastActivity */
 
 /**
  * The bd subcommands that MUTATE a bead's durable state, and therefore the
@@ -395,40 +380,6 @@ function isObject(value) {
 }
 
 /**
- * Project one parsed display line onto the bounded activity shape.
- *
- * @param {any} line
- * @param {number} at
- * @param {boolean} delegated
- * @param {'claude'|null} delegated_runtime
- * @returns {LastActivity}
- */
-function activityOf(line, at, delegated, delegated_runtime) {
-  const tool = typeof line.tool === 'string' ? line.tool : '';
-  const command = typeof line.command === 'string' ? line.command : '';
-  const file_path = typeof line.path === 'string' ? line.path : '';
-  const result = typeof line.result === 'string' ? line.result : '';
-  const body =
-    line.kind === 'tool'
-      ? command || file_path || tool
-      : typeof line.text === 'string'
-        ? line.text
-        : '';
-  return {
-    at,
-    kind: line.kind,
-    text: String(body).slice(0, LAST_ACTIVITY_TEXT_LIMIT),
-    ...(tool.length > 0 ? { tool } : {}),
-    ...(command.length > 0 ? { command } : {}),
-    ...(file_path.length > 0 ? { path: file_path } : {}),
-    ...(result.length > 0 ? { result } : {}),
-    ...(delegated ? { delegated: true } : {}),
-    ...(delegated && delegated_runtime ? { delegated_runtime } : {}),
-    ...(typeof line.is_error === 'boolean' ? { is_error: line.is_error } : {})
-  };
-}
-
-/**
  * Create a session-log reader with an in-process append pub/sub.
  *
  * One shared instance lives on the Worker runtime, so the line readers'
@@ -454,7 +405,9 @@ function activityOf(line, at, delegated, delegated_runtime) {
  *   lastEventAtOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
  *   lineBoundaryOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
  *   lastEventAt: (workspace: string, attempt_id: string, launch_id?: string) => number|null,
- *   lastActivity: (workspace: string, attempt_id: string) => LastActivity|null,
+ *   lastActivity: (workspace: string, attempt_id: string, launch_id?:string,session_id?:string|null) => LastActivity|null,
+ *   agyLegs: (workspace:string,attempt_id:string,session_id:string)=>ReturnType<ReturnType<typeof createLiveActivity>['legs']>,
+ *   observeActivity: (workspace:string,attempt_id:string,launch_id:string|undefined,event:unknown)=>void,
  *   subscribe: (fn: (a: SessionLogAppend) => void, launch_id?: string) => (() => void)
  * }}
  */
@@ -488,31 +441,10 @@ export function createSessionLog(options = {}) {
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const fanout_timers = new Map();
 
-  /**
-   * One incremental transcript parser per STREAM — the attempt's own log and
-   * each delegation launch parse independently, because the `tool_use` →
-   * `tool_result` pairing is per stream and crossing them would let one
-   * session's result land on another's tool line.
-   *
-   * `filled` collects, for the event being pushed, the launch stream's tool
-   * lines a `tool_result` back-filled (UI-k57cf §5.1); it stays empty on the
-   * attempt's own stream.
-   *
-   * @type {Map<string, { reducer: { push: (event: unknown) => any[] }, filled: any[] }>}
-   */
-  const reducers = new Map();
-  /**
-   * The last non-`thinking` display line per ATTEMPT (delegations included, so
-   * the running card shows what the session is doing right now rather than what
-   * its orchestrator last said). Live-only, exactly like `last_event_at`.
-   *
-   * The stored value is the LINE OBJECT, not a snapshot of it: a claude tool
-   * line learns its result summary when the later `tool_result` back-fills it in
-   * place, and projecting at read time is what lets that update show.
-   *
-   * @type {Map<string, { at: number, line: any, delegated: boolean, delegated_runtime: 'claude'|null }>}
-   */
-  const last_activity = new Map();
+  /** @type {Map<string,ReturnType<typeof createLiveActivity>>} */
+  const streams = new Map();
+  /** @type {Map<string,LastActivity>} */
+  const messages = new Map();
   /**
    * Pending claude `Bash` commands by `tool_use` id, per stream. A bd write is
    * announced on the RESULT, so the command text has to survive from the
@@ -627,65 +559,39 @@ export function createSessionLog(options = {}) {
    */
   function observeActivity(workspace, attempt_id, launch_id, event) {
     const stream_key = keyOf(workspace, attempt_id, launch_id);
-    const launched = typeof launch_id === 'string' && launch_id.length > 0;
-    let stream = reducers.get(stream_key);
-    if (!stream) {
-      // A subagent line is published twice (UI-2mpn §6.3): once on the
-      // attempt's own stream, whose reducer skips it so it never pairs with the
-      // parent's tools, and once under its launch id, whose reducer keeps it so
-      // the running card can show it as delegated work (UI-k57cf §5.1).
-      /** @type {any[]} */
-      const filled = [];
-      const reducer = createTranscriptReducer({
-        skip_delegated: !launched,
-        ...(launched
-          ? {
-              onToolResult: (/** @type {any[]} */ lines) => {
-                filled.push(...lines);
-              }
-            }
-          : {})
-      });
-      stream = { reducer, filled };
-      reducers.set(stream_key, stream);
-    }
-    stream.filled.length = 0;
-    const produced = stream.reducer.push(event);
-    observeBeadWrites(workspace, stream_key, event);
-    // A Codex delegation event carries no `parent_tool_use_id`, so only a
-    // Claude subagent line is marked with its runtime.
-    /** @type {'claude'|null} */
-    const delegated_runtime =
-      launched && delegatedLaunchIdOf(event) ? 'claude' : null;
-    /** @param {any} line */
-    const record = (line) => {
-      last_activity.set(keyOf(workspace, attempt_id), {
-        at: now(),
-        line,
-        delegated: launched,
-        delegated_runtime
-      });
-    };
-    // A subagent result produces no line of its own; re-recording the tool
-    // line it completed is what lets "the command just finished" reset the age.
-    if (stream.filled.length > 0) {
-      record(stream.filled[stream.filled.length - 1]);
-    }
-    if (!Array.isArray(produced)) {
+    if (!isObject(event)) {
       return;
     }
-    for (let i = produced.length - 1; i >= 0; i -= 1) {
-      const line = produced[i];
-      // A Claude subagent's `user` line is the parent's instruction to it, not
-      // something the subagent did; Codex delegation lines keep their old rule.
-      if (
-        line &&
-        line.kind !== 'thinking' &&
-        !(delegated_runtime === 'claude' && line.kind === 'user')
-      ) {
-        record(line);
-        return;
-      }
+    const parent = delegatedLaunchIdOf(event);
+    if (
+      (parent && parent !== launch_id) ||
+      (event.attempt_id && event.attempt_id !== attempt_id) ||
+      (event.launch_id && event.launch_id !== launch_id)
+    ) {
+      return;
+    }
+    observeBeadWrites(workspace, stream_key, event);
+    const raw = /** @type {any} */ (event);
+    let stream = streams.get(stream_key);
+    if (!stream) {
+      stream = createLiveActivity();
+      streams.set(stream_key, stream);
+    }
+    const at = now();
+    stream.apply(raw, at);
+    const content = raw.message?.content;
+    const text =
+      raw.type === 'assistant' && Array.isArray(content)
+        ? content.find((/** @type {any} */ c) => c?.type === 'text')?.text
+        : raw.type === 'item.completed' && raw.item?.type === 'agent_message'
+          ? raw.item.text
+          : null;
+    if (typeof text === 'string' && text.trim()) {
+      messages.set(stream_key, {
+        kind: 'assistant',
+        at,
+        text: text.slice(0, LAST_ACTIVITY_TEXT_LIMIT)
+      });
     }
   }
 
@@ -984,8 +890,12 @@ export function createSessionLog(options = {}) {
       // itself moved, and a child's `Read` is not the parent doing anything.
       // The republish of the very same event under its `launch_id` carries
       // `delegation_id`, so the subagent row still gets its own recency; the
-      // activity line shows that republish as delegated work (UI-k57cf §5.1).
-      if (delegation_id || !delegatedLaunchIdOf(event)) {
+      // activity line belongs to the launch alone.
+      if (
+        delegation_id ||
+        (!delegatedLaunchIdOf(event) &&
+          !(isObject(event) && event.kind === 'codex_child'))
+      ) {
         last_event_at.set(keyOf(workspace, attempt_id, delegation_id), now());
       }
       try {
@@ -1100,30 +1010,26 @@ export function createSessionLog(options = {}) {
     },
 
     /**
-     * The last non-`thinking` display line this attempt produced in THIS
-     * process, or null when none has been observed (UI-eey2 §9.3). Live-only
-     * and fail-quiet, on the same contract as {@link lastEventAt}: a restart
-     * loses it and the running card simply omits the activity row.
-     *
      * @param {string} workspace
      * @param {string} attempt_id
-     * @returns {LastActivity|null}
+     * @param {string} [launch_id]
+     * @param {string|null} [session_id]
      */
-    lastActivity(workspace, attempt_id) {
-      const hit = last_activity.get(keyOf(workspace, attempt_id));
-      if (!hit) {
+    lastActivity(workspace, attempt_id, launch_id, session_id) {
+      const key = keyOf(workspace, attempt_id, launch_id);
+      if (!streams.get(key)?.matches(session_id)) {
         return null;
       }
-      try {
-        return activityOf(
-          hit.line,
-          hit.at,
-          hit.delegated,
-          hit.delegated_runtime
-        );
-      } catch {
-        return null;
-      }
+      return streams.get(key)?.snapshot() ?? messages.get(key) ?? null;
+    },
+    observeActivity,
+    /** @param {string} workspace
+     * @param {string} attempt_id
+     * @param {string} session_id
+     */
+    agyLegs(workspace, attempt_id, session_id) {
+      const stream = streams.get(keyOf(workspace, attempt_id));
+      return stream?.matches(session_id) ? stream.legs() : [];
     },
 
     /**

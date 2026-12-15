@@ -2242,7 +2242,10 @@ function conversationProgressTemplate(view, now, spec_label) {
       ? view.turn_state_since
       : null;
   const tail = timeSpan(since, 'dur', now, { pre: `${status} ` }) || status;
-  const message = startup ? '' : view.last_message?.text || '';
+  const message =
+    startup || (!spec_label && view.turn_state === 'running')
+      ? ''
+      : view.last_message?.text || '';
   if (!tail && !message && !spec_label) {
     return '';
   }

@@ -2846,9 +2846,10 @@ function legLabelOf(role, runtime, ordinal, agent_type = null) {
  *
  * @param {any} attempt
  * @param {import('../worker/queue-store.js').DelegationSession[]} delegation_sessions
+ * @param {(launch_id:string)=>import('../../app/views/worker/activity-label.js').Activity|null} activityFor
  * @returns {Array<{ role: string|null, runtime: string|null, model: string|null, agent_type?: string, usage?: Record<string, number>, state: 'live'|'done'|'failed'|'interrupted', ordinal: number, label: string }>}
  */
-function attemptLegs(attempt, delegation_sessions) {
+function attemptLegs(attempt, delegation_sessions, activityFor) {
   /** @type {Array<{ role: string|null, runtime: string|null, model: string|null, agent_type: string|null, effort?: string|null, forwarded?: import('../worker/queue-store.js').ForwardedLaunch, usage?: Record<string, number>, state: 'live'|'done'|'failed'|'interrupted' }>} */
   const rows = [];
   /** @type {Set<string>} */
@@ -2890,7 +2891,13 @@ function attemptLegs(attempt, delegation_sessions) {
     ) {
       continue;
     }
+    const activity =
+      session.status === 'running' ? activityFor(session.launch_id) : null;
     rows.push({
+      ...(activity ? { last_activity: activity } : {}),
+      ...(session.status === 'running' && session.last_event_at != null
+        ? { last_event_at: session.last_event_at }
+        : {}),
       role: typeof session.role === 'string' ? session.role : null,
       runtime: typeof session.provider === 'string' ? session.provider : null,
       model:
@@ -3023,7 +3030,8 @@ export function attemptsWithUsage(queue, workspace_key) {
           ? { codex_children: prepared.codex_children }
           : {})
       };
-    } else if (live) {
+    }
+    if (live && !prepared?.usage) {
       projected = {
         ...projected,
         usage: attemptCostUsage(attempts, attempt, live).usage
@@ -3060,16 +3068,15 @@ export function attemptsWithUsage(queue, workspace_key) {
       // a settled attempt carries the normalized rows on its own record — and
       // fail-quiet: an attempt with no readable rollout carries no key, and the
       // detail panel then shows no child row rather than an observed zero.
-      const prepared_children = prepared;
-      if (Array.isArray(prepared_children?.codex_children)) {
-        projected = {
-          ...projected,
-          codex_children: prepared_children.codex_children
-        };
-      }
+      const lane_record = /** @type {any} */ (queue.interactive_sessions)?.[
+        attempt.bead_id + ':session_lane'
+      ];
+      const lane = observations?.lane?.(workspace_key, attempt, lane_record);
+      const lane_children = lane?.provider === 'claude' ? lane.delegations : [];
       const delegation_sessions = delegationSessionsForAttempt(
         workspace_key,
-        attempt
+        attempt,
+        prepared?.live_sessions
       );
       if (delegation_sessions.length > 0) {
         projected = { ...projected, delegation_sessions };
@@ -3077,10 +3084,25 @@ export function attemptsWithUsage(queue, workspace_key) {
       // The running card's progress detail (UI-eey2 §9.3). Both are live-only
       // and fail-quiet: an attempt with no observed line and no delegation
       // simply carries neither key, and the card renders without those rows.
+      const logged = session_log?.lastActivity?.(
+        workspace_key,
+        attempt_id,
+        undefined,
+        attempt.session_id
+      );
       const activity =
-        session_log && typeof session_log.lastActivity === 'function'
-          ? session_log.lastActivity(workspace_key, attempt_id)
-          : null;
+        attempt.exec === 'session'
+          ? lane_record?.turn_state === 'running' &&
+            !lane_record.startup_wait &&
+            (lane?.last_activity?.at ?? 0) >=
+              (lane_record.last_message?.at ?? 0)
+            ? lane?.last_activity
+            : null
+          : prepared?.last_activity &&
+              (logged?.kind !== 'tool' ||
+                prepared.last_activity.at >= (logged.at ?? 0))
+            ? prepared.last_activity
+            : logged;
       if (attempt.leaf_limit_question) {
         projected = {
           ...projected,
@@ -3109,14 +3131,74 @@ export function attemptsWithUsage(queue, workspace_key) {
           }
         };
       } else if (activity) {
-        projected = { ...projected, last_activity: activity };
+        projected = {
+          ...projected,
+          last_activity:
+            activity.kind === 'assistant'
+              ? { kind: 'assistant', text: '답변 작성', at: activity.at }
+              : activity
+        };
       }
       const legs = attemptLegs(
         /** @type {any} */ (projected),
-        delegation_sessions
+        [
+          ...delegation_sessions,
+          ...lane_children.filter(
+            (/** @type {any} */ child) =>
+              !delegation_sessions.some(
+                (session) => session.launch_id === child.launch_id
+              )
+          )
+        ],
+        (launch_id) => {
+          const session = delegation_sessions.find(
+            (row) => row.launch_id === launch_id
+          );
+          const activity =
+            lane_children.find(
+              (/** @type {any} */ child) => child.launch_id === launch_id
+            )?.last_activity ??
+            session_log?.lastActivity?.(
+              workspace_key,
+              attempt_id,
+              launch_id,
+              session?.provider === 'codex'
+                ? session.session_id
+                : attempt.session_id
+            );
+          return activity?.kind === 'tool' ? activity : null;
+        }
       );
-      if (legs.length > 0) {
-        projected = { ...projected, legs };
+      const agy_legs =
+        attempt.runner === 'agy' && attempt.session_id
+          ? (session_log?.agyLegs?.(
+              workspace_key,
+              attempt_id,
+              attempt.session_id
+            ) ?? [])
+          : [];
+      // Session-lane observations are display facts. Adding them to the
+      // attempt's cost-bearing codex_children would change usage totals.
+      const native =
+        lane?.provider === 'codex' && !projected.codex_children?.length
+          ? lane.delegations.map((/** @type {any} */ child) => ({
+              label: [
+                child.agent_path?.split('/').pop() || '위임',
+                'codex',
+                child.model
+              ]
+                .filter(Boolean)
+                .join(' · '),
+              runtime: 'codex',
+              model: child.model,
+              usage: child.usage,
+              state: child.status === 'running' ? 'live' : child.status,
+              last_activity: child.last_activity,
+              last_event_at: child.last_event_at
+            }))
+          : [];
+      if (legs.length > 0 || agy_legs.length > 0 || native.length > 0) {
+        projected = { ...projected, legs: [...legs, ...agy_legs, ...native] };
       }
     }
     if (typeof last_event_at === 'number') {
@@ -3176,9 +3258,14 @@ export function attemptsWithUsage(queue, workspace_key) {
  *
  * @param {string} workspace
  * @param {any} attempt
+ * @param {unknown} [snapshot]
  * @returns {import('../worker/queue-store.js').DelegationSession[]}
  */
-function delegationSessionsForAttempt(workspace, attempt) {
+function delegationSessionsForAttempt(
+  workspace,
+  attempt,
+  snapshot = undefined
+) {
   const durable = normalizeDelegationSessions(attempt?.delegation_sessions);
   if (!attempt || attempt.status !== 'running') {
     return durable;
@@ -3192,6 +3279,9 @@ function delegationSessionsForAttempt(workspace, attempt) {
   const live = delegation_store
     ? delegation_store.get(workspace, attempt_id).sessions
     : [];
+  if (Array.isArray(snapshot)) {
+    return normalizeDelegationSessions([...live, ...snapshot, ...durable]);
+  }
   try {
     const scanned = readAttemptDelegationStreams(workspace, attempt_id, {
       known_sessions: durable

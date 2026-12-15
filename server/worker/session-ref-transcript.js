@@ -12,6 +12,8 @@
  * arrives as a live append, and only shared pairing state can still name the
  * command that produced it.
  */
+import { isDelegationMonitorSchema } from '../../app/utils/transcript-lines.js';
+import { toolIntent } from '../../app/views/worker/activity-label.js';
 import { debug } from '../logging.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
 
@@ -472,4 +474,345 @@ export function createSessionRefTranscript(provider, options = {}) {
   }
 
   return { project };
+}
+
+/**
+ * A display-only fold for a single verified stream. Keep only safe tool facts
+ * across the call/result boundary. The drawer and execution guards still see
+ * the original events.
+ *
+ * @param {string} [session_id]
+ * @param {number} [since]
+ */
+export function createLiveActivity(session_id, since = 0) {
+  /** @type {Map<string,ReturnType<typeof toolIntent>>} */
+  const pending = new Map();
+  /** @type {import('../../app/views/worker/activity-label.js').Activity|null} */
+  let latest = null;
+  let verified = false;
+  let foreign = false;
+  let command_step = -1;
+  /** @type {Map<number,Array<{label:string,runtime:string,state:string,last_event_at:number}>>} */
+  const invocations = new Map();
+  /** @type {string|null} */
+  let observed_session = null;
+  /** @param {any} raw
+   * @param {number} [observed_at]
+   */
+  function apply(raw, observed_at) {
+    if (!raw || typeof raw !== 'object') {
+      return;
+    }
+    if (raw.type === 'session_meta') {
+      verified = !!session_id && raw.payload?.id === session_id;
+      foreign = !verified;
+      pending.clear();
+      latest = null;
+      return;
+    }
+    if (
+      foreign ||
+      (verified && !['event_msg', 'response_item'].includes(raw.type))
+    ) {
+      return;
+    }
+    const id =
+      raw.sessionId ??
+      raw.session_id ??
+      raw.conversation_id ??
+      raw.step_update?.conversation_id ??
+      raw.thread_id;
+    if (typeof id === 'string' && id) {
+      if (
+        (session_id && session_id !== id) ||
+        (observed_session && observed_session !== id)
+      ) {
+        return;
+      }
+      observed_session = id;
+    }
+    if (
+      session_id &&
+      raw.payload?.thread_id &&
+      raw.payload.thread_id !== session_id
+    ) {
+      return;
+    }
+    const result =
+      raw.type === 'GENERIC' &&
+      raw.source === 'MODEL' &&
+      raw.status === 'DONE' &&
+      raw.step_index === command_step &&
+      typeof raw.content === 'string'
+        ? /^Created At: [^\n]+\nCompleted At: (\S+)\n(?:Created At: [^\n]+\nCompleted At: \S+\n)?Command exited with code (-?\d+)\./.exec(
+            raw.content
+          )
+        : null;
+    const time =
+      result?.[1] ?? raw.timestamp ?? raw.recorded_at ?? raw.created_at;
+    const at = typeof time === 'string' ? Date.parse(time) : observed_at;
+    if (
+      typeof at !== 'number' ||
+      !Number.isFinite(at) ||
+      at < since ||
+      at < (latest?.at ?? 0)
+    ) {
+      return;
+    }
+    /** @param {any} key
+     * @param {any} name
+     * @param {any} input
+     * @param {string} state
+     * @param {any} [code]
+     */
+    function tool(key, name, input, state, code) {
+      const call =
+        typeof key === 'number'
+          ? String(key)
+          : typeof key === 'string'
+            ? key
+            : '';
+      const prior = pending.get(call);
+      const intent =
+        (prior && !input?.parsed ? prior : null) ??
+        (typeof name === 'string' && name
+          ? toolIntent(
+              name,
+              input?.command ?? input?.cmd ?? input?.CommandLine,
+              input?.file_path ??
+                input?.path ??
+                input?.AbsolutePath ??
+                input?.TargetFile ??
+                input?.DirectoryPath ??
+                input?.SearchPath
+            )
+          : null);
+      if (!intent) {
+        return;
+      }
+      if (call && state === 'started') {
+        pending.set(call, intent);
+      } else {
+        pending.delete(call);
+      }
+      latest = {
+        kind: 'tool',
+        at,
+        ...intent,
+        state,
+        ...(Number.isInteger(code) ? { exit_code: code } : {}),
+        ...(state === 'failed' ? { is_error: true } : {})
+      };
+    }
+    if (result) {
+      tool(
+        command_step,
+        null,
+        null,
+        Number(result[2]) === 0 ? 'completed' : 'failed',
+        Number(result[2])
+      );
+      command_step = -1;
+      return;
+    }
+    if (raw.type === 'response_item' && verified) {
+      const p = raw.payload;
+      if (!p?.call_id) {
+        return;
+      }
+      if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        const command =
+          p.name === 'exec' ? p.input : functionCallCommand(p.arguments);
+        const file =
+          p.name === 'apply_patch' && typeof p.input === 'string'
+            ? /^\*\*\* (?:Update|Add|Delete) File: (.+)$/m.exec(p.input)?.[1]
+            : null;
+        tool(p.call_id, p.name, { command, path: file }, 'started');
+      } else if (
+        p.type === 'function_call_output' ||
+        p.type === 'custom_tool_call_output'
+      ) {
+        const exit =
+          typeof p.output === 'string'
+            ? /(?:^|\n)Process exited with code (-?\d+)\b/.exec(p.output)
+            : null;
+        tool(
+          p.call_id,
+          null,
+          null,
+          exit && Number(exit[1]) !== 0 ? 'failed' : 'completed',
+          exit ? Number(exit[1]) : undefined
+        );
+      }
+      return;
+    }
+    if (raw.type === 'event_msg' && verified) {
+      const p = raw.payload;
+      if (p?.type === 'task_started') {
+        latest = null;
+        pending.clear();
+      }
+      if (p?.type === 'exec_command_end' || p?.type === 'patch_apply_end') {
+        tool(
+          p.call_id,
+          p.type === 'patch_apply_end' ? 'file_change' : null,
+          null,
+          p.success === false ? 'failed' : 'completed',
+          p.exit_code
+        );
+      }
+      return;
+    }
+    if (raw.event === 'step_update') {
+      const s = raw.step_update;
+      if (s && ['ACTIVE', 'DONE', 'FAILED'].includes(s.state)) {
+        if (
+          Number.isInteger(s.step_index) &&
+          (s.tool_name === 'invoke_subagent' || invocations.has(s.step_index))
+        ) {
+          const agents = s.subagent_info?.subagents;
+          const rows =
+            Array.isArray(agents) && agents.length
+              ? agents.map(
+                  (/** @type {any} */ agent, /** @type {number} */ index) => ({
+                    label:
+                      'agy · ' +
+                      (['review', 'explore', 'research', 'worker'].includes(
+                        agent?.role
+                      )
+                        ? agent.role + ' '
+                        : '') +
+                      (index + 1)
+                  })
+                )
+              : (invocations.get(s.step_index) ?? []);
+          invocations.set(
+            s.step_index,
+            rows.map((/** @type {any} */ row) => ({
+              ...row,
+              runtime: 'agy',
+              state:
+                s.state === 'ACTIVE'
+                  ? 'live'
+                  : s.state === 'DONE'
+                    ? 'done'
+                    : 'failed',
+              last_event_at: at
+            }))
+          );
+        }
+        tool(
+          s.step_index,
+          s.tool_name,
+          s.tool_info?.parameters,
+          s.state === 'ACTIVE'
+            ? 'started'
+            : s.state === 'DONE'
+              ? 'completed'
+              : 'failed'
+        );
+      }
+      return;
+    }
+    if (
+      raw.type === 'PLANNER_RESPONSE' &&
+      raw.source === 'MODEL' &&
+      Array.isArray(raw.tool_calls)
+    ) {
+      pending.delete(String(command_step));
+      command_step =
+        raw.tool_calls.length === 1 &&
+        raw.tool_calls[0]?.name === 'run_command' &&
+        Number.isSafeInteger(raw.step_index)
+          ? raw.step_index + 1
+          : -1;
+      for (const call of raw.tool_calls) {
+        tool(
+          command_step >= 0 ? command_step : null,
+          call?.name,
+          call?.args,
+          'started'
+        );
+      }
+      return;
+    }
+    const monitor = isDelegationMonitorSchema(raw.schema);
+    const event = monitor ? raw.event : raw;
+    if (event?.type === 'item.started' || event?.type === 'item.completed') {
+      const item = event.item;
+      if (!item) {
+        return;
+      }
+      const type = monitor ? item.activity : item.type;
+      if (monitor && (item.kind !== 'activity' || !item.id)) {
+        return;
+      }
+      if (
+        [
+          'command_execution',
+          'file_change',
+          'mcp_call',
+          'mcp_tool_call',
+          'web_search',
+          'plan',
+          'collab_tool_call',
+          'request_user_input'
+        ].includes(type)
+      ) {
+        const parsed = item.parsed_cmd?.[0];
+        const name =
+          parsed?.type === 'read'
+            ? 'Read'
+            : parsed?.type === 'search'
+              ? 'Grep'
+              : parsed?.type === 'list_files'
+                ? 'Glob'
+                : type === 'collab_tool_call'
+                  ? item.tool
+                  : type;
+        tool(
+          item.id,
+          name,
+          {
+            parsed,
+            command: item.command,
+            path: parsed?.path ?? item.changes?.[0]?.path
+          },
+          event.type === 'item.started'
+            ? 'started'
+            : item.status === 'failed' || item.is_error === true
+              ? 'failed'
+              : 'completed',
+          item.exit_code
+        );
+      }
+      return;
+    }
+    if (raw.isMeta === true || !Array.isArray(raw.message?.content)) {
+      return;
+    }
+    for (const block of raw.message.content) {
+      if (raw.type === 'assistant' && block?.type === 'tool_use') {
+        tool(block.id, block.name, block.input, 'started');
+      } else if (raw.type === 'user' && block?.type === 'tool_result') {
+        tool(
+          block.tool_use_id,
+          null,
+          null,
+          block.is_error ? 'failed' : 'completed'
+        );
+      }
+    }
+  }
+  /** @param {string|null} [expected] */
+  function matches(expected) {
+    return !expected || !observed_session || expected === observed_session;
+  }
+  return {
+    apply,
+    snapshot: () => latest,
+    verified: () => verified,
+    matches,
+    legs: () => [...invocations.values()].flat()
+  };
 }

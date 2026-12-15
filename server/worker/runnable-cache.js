@@ -977,7 +977,7 @@ export function createRunnableCache(options = {}) {
         })
       );
     }
-    /** @type {Array<{ bead_id: string, provider: 'claude'|'codex', session_id: string, file: string }>} */
+    /** @type {Array<{ bead_id: string, provider: 'claude'|'codex'|'agy', session_id: string, file: string }>} */
     const observation_targets = [];
     for (const entry of projected) {
       if (
@@ -987,11 +987,7 @@ export function createRunnableCache(options = {}) {
       }
       const refs = parseSessionRef(metadataOf(entry.row).session_ref);
       const current = refs[refs.length - 1];
-      if (
-        !current ||
-        current.provider === 'hermes' ||
-        current.provider === 'agy'
-      ) {
+      if (!current || current.provider === 'hermes') {
         continue;
       }
       const location = resolveSessionFile(current);

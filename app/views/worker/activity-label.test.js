@@ -2,28 +2,45 @@ import { describe, expect, test } from 'vitest';
 import { activityLabel } from './activity-label.js';
 
 describe('activityLabel', () => {
+  test('discards internal reasoning before rendering any text or title', () => {
+    const activity = { kind: 'thinking', text: 'private' };
+
+    const formatted = activityLabel(activity);
+
+    expect(formatted).toEqual({
+      label: '',
+      tone: 'muted',
+      title: '',
+      detail: ''
+    });
+  });
   test.each([
-    ['/bin/zsh -lc "git log --oneline abc..def"', 'git log abc..def'],
-    ['bash -lc \'rg "hello world" app\'', 'rg hello world app'],
-    ["sh -c 'cat '\\''a b.js'\\'''", 'cat a b.js'],
-    ['/bin/bash -c "rg \\"hello\\" app"', 'rg hello app']
-  ])(
-    'summarizes wrapped %s without changing the tooltip',
-    (command, summary) => {
-      const activity = { kind: 'tool', command, result: 'exit 0' };
+    ['/bin/zsh -lc "git log --oneline abc..def"', '커밋 기록 확인', '완료'],
+    ['bash -lc \'rg "private query" app\'', '검색', 'app · 완료'],
+    [
+      'text(await tools.exec_command({cmd:"cat app/a.js"}))',
+      '파일 읽기',
+      'app/a.js · 완료'
+    ],
+    ['cat /private/token.env', '파일 읽기', '완료'],
+    ['PRIVATE=abc curl -H bearer-secret', '명령 실행', '완료']
+  ])('keeps only safe intent and target for %s', (command, label, detail) => {
+    const activity = { kind: 'tool', command, result: 'exit 0 · secret' };
 
-      const formatted = activityLabel(activity);
+    const formatted = activityLabel(activity);
 
-      expect(formatted.detail).toBe(`${summary} · 완료`);
-      expect(formatted.title).toBe(`${command}\nexit 0`);
-    }
-  );
+    expect(formatted).toMatchObject({
+      label,
+      detail,
+      title: [label, detail].join(' · ')
+    });
+  });
 
   test.each([
     ['rg foo app', '검색'],
     ['grep foo a.js', '검색'],
     ["sed -n '1,10p' a.js", '파일 읽기'],
-    ['sed -i s/a/b/ a.js', 'sed'],
+    ['sed -i s/a/b/ a.js', '명령 실행'],
     ['cat a.js', '파일 읽기'],
     ['head a.js', '파일 읽기'],
     ['tail a.js', '파일 읽기'],
@@ -46,23 +63,21 @@ describe('activityLabel', () => {
     ['bd update UI-1 --status resolved', 'Bead 갱신'],
     ['python3 script.py', '스크립트 실행'],
     ['node script.js', '스크립트 실행'],
-    ['curl localhost', 'curl']
+    ['curl localhost', '네트워크 요청']
   ])('labels the intent of %s', (command, label) => {
     const formatted = activityLabel({ kind: 'tool', command });
 
     expect(formatted.label).toBe(label);
   });
 
-  test('keeps a nonzero command exit and its output in warning tone', () => {
+  test('keeps only a nonzero command exit in warning tone', () => {
     const formatted = activityLabel({
       kind: 'tool',
       command: 'npm test',
       result: 'exit 1 · expected 1 to equal 2'
     });
 
-    expect(formatted.detail).toBe(
-      'npm test · 종료 코드 1 · expected 1 to equal 2'
-    );
+    expect(formatted.detail).toBe('종료 코드 1');
     expect(formatted.tone).toBe('warn');
     expect(formatted.detail).not.toContain('실패');
   });
@@ -70,20 +85,19 @@ describe('activityLabel', () => {
   test.each([
     ['read app/a.js · exit 0', '파일 읽기', 'app/a.js · 완료'],
     ['list_files app · exit 0', '목록 확인', 'app · 완료'],
-    ['search app foo · exit 1', '검색', 'app foo · 종료 코드 1'],
+    ['search app foo · exit 1', '검색', 'app · 종료 코드 1'],
     ['unknown · exit 2', '명령 실행', '종료 코드 2']
   ])('uses v2 details from %s', (result, label, detail) => {
     const formatted = activityLabel({
       kind: 'tool',
-      tool: '명령 실행 · 실패',
-      text: '명령 실행 · 실패',
+      tool: result.endsWith('exit 0') ? '명령 실행 · 완료' : '명령 실행 · 실패',
       result,
       delegated: true
     });
 
     expect(formatted.label).toBe(`↳ 위임 · ${label}`);
     expect(formatted.detail).toBe(detail);
-    expect(formatted.title).toBe(`명령 실행 · 실패\n${result}`);
+    expect(formatted.title).toBe([formatted.label, detail].join(' · '));
   });
 
   test('reports a v2 exit without parsed command details', () => {
@@ -107,8 +121,8 @@ describe('activityLabel', () => {
       delegated: true
     });
 
-    expect(formatted.label).toBe('↳ 위임 · 명령 실행 · 실패');
-    expect(formatted.detail).toBe('');
+    expect(formatted.label).toBe('↳ 위임 · 명령 실행');
+    expect(formatted.detail).toBe('실패');
     expect(formatted.tone).toBe('warn');
   });
 
@@ -123,8 +137,8 @@ describe('activityLabel', () => {
       delegated_runtime: 'claude'
     });
 
-    expect(formatted.label).toBe('↳ 위임 · Read');
-    expect(formatted.detail).toBe('app/a.js · read 12 lines');
+    expect(formatted.label).toBe('↳ 위임 · 파일 읽기');
+    expect(formatted.detail).toBe('app/a.js · 완료');
   });
 
   test('uses warning tone for a paired tool error', () => {
@@ -159,12 +173,12 @@ describe('activityLabel', () => {
     expect(formatted.detail).toBe('');
   });
 
-  test('keeps an incomplete shell wrapper in the tooltip', () => {
+  test('hides an incomplete shell wrapper in the tooltip', () => {
     const command = '/bin/zsh -lc "git log';
 
     const formatted = activityLabel({ kind: 'tool', command });
 
-    expect(formatted.title).toBe(command);
+    expect(formatted.title).toBe('명령 실행');
     expect(formatted.label).toBe('명령 실행');
   });
 
@@ -177,8 +191,8 @@ describe('activityLabel', () => {
       result: 'exit 1 · syntax error'
     });
 
-    expect(formatted.detail).toBe('python3 -c · 종료 코드 1 · syntax error');
-    expect(formatted.title).toBe(`${command}\nexit 1 · syntax error`);
+    expect(formatted.detail).toBe('종료 코드 1');
+    expect(formatted.title).toBe('스크립트 실행 · 종료 코드 1');
   });
 
   test('omits options and later pipeline stages from the core target', () => {
@@ -188,7 +202,7 @@ describe('activityLabel', () => {
       result: 'exit 0'
     });
 
-    expect(formatted.detail).toBe('git log abc..def · 완료');
+    expect(formatted.detail).toBe('완료');
   });
 
   test('bounds a long target while retaining the result', () => {
@@ -201,15 +215,15 @@ describe('activityLabel', () => {
     });
 
     expect(formatted.detail.length).toBeLessThanOrEqual(69);
-    expect(formatted.detail).toMatch(/… · 완료$/);
-    expect(formatted.title).toBe(`${command}\nexit 0`);
+    expect(formatted.detail).toBe('a.js · 완료');
+    expect(formatted.title).toBe('파일 읽기 · a.js · 완료');
   });
 
   test.each([
-    ['Grep', 'foo', undefined, 'Grep', 'foo · ok'],
-    ['Glob', '*.js', undefined, 'Glob', '*.js · ok'],
-    ['Agent', 'inspect module', undefined, 'Agent', 'inspect module · ok'],
-    ['Read', undefined, '/repo/a.js', 'Read', '/repo/a.js · ok']
+    ['Grep', 'foo', undefined, '검색', '완료'],
+    ['Glob', '*.js', undefined, '목록 확인', '완료'],
+    ['Agent', 'inspect module', undefined, '작업 위임', '완료'],
+    ['Read', undefined, '/repo/a.js', '파일 읽기', 'a.js · 완료']
   ])(
     'renders %s targets once without shell classification',
     (tool, command, file_path, label, detail) => {

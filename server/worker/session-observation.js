@@ -25,6 +25,7 @@ import { normalizeCodexChildUsage } from './codex-children/rollout.js';
 import { codexRolloutFilePath } from './codex-effort-observer.js';
 import { createDelegationStore } from './delegation-store.js';
 import { createHistoricalObservationStore } from './historical/store.js';
+import { emitQueueChanged } from './queue-events.js';
 import { agyUsage, liftUsage as liftAgyUsage } from './runner/agy.js';
 import {
   liftUsage as liftClaudeUsage,
@@ -37,6 +38,7 @@ import {
 } from './runner/model-observation.js';
 import { createTailReader } from './runner/tail-reader.js';
 import { resolveSessionLogRead } from './session-log.js';
+import { createLiveActivity } from './session-ref-transcript.js';
 import {
   readSessionSnapshot,
   resolveSessionFile,
@@ -664,7 +666,85 @@ export function createWorkerSessionObservationStore(options = {}) {
     values.delete(key);
   }
 
+  const lanes = createSessionObservationStore({
+    createReader: make_reader,
+    readSnapshot: read_snapshot,
+    onChange: (workspace) => emitQueueChanged(workspace)
+  });
+  /** @param {any} attempt
+   * @param {any} record
+   */
+  function laneKey(attempt, record) {
+    if (
+      attempt?.exec !== 'session' ||
+      attempt.status !== 'running' ||
+      record?.kind !== 'session_lane' ||
+      record.state !== 'live' ||
+      record.settled_at != null ||
+      !attempt.session_id ||
+      !attempt.attempt_id ||
+      record.attempt_id !== attempt.attempt_id ||
+      record.provider !== attempt.runner ||
+      record.session_id !== attempt.session_id ||
+      record.bead_id !== attempt.bead_id ||
+      !['claude', 'codex', 'agy'].includes(attempt.runner) ||
+      !Number.isFinite(record.launched_at) ||
+      !Number.isFinite(attempt.started_at)
+    ) {
+      return null;
+    }
+    return JSON.stringify([
+      attempt.attempt_id,
+      attempt.bead_id,
+      attempt.runner,
+      attempt.session_id,
+      attempt.codex_account,
+      attempt.claude_account,
+      record.launched_at,
+      attempt.started_at
+    ]);
+  }
   const api = {
+    /** @param {string} workspace
+     * @param {any} queue
+     * @param {(attempt:any)=>string|null} locate
+     */
+    reconcileLanes(workspace, queue, locate) {
+      const targets = Object.values(queue.interactive_sessions || {}).flatMap(
+        (/** @type {any} */ record) => {
+          const attempt = queue.attempts?.[record?.attempt_id];
+          const key = laneKey(attempt, record);
+          if (!key) {
+            return [];
+          }
+          try {
+            const file = locate(attempt);
+            return file
+              ? [
+                  {
+                    bead_id: key,
+                    provider: attempt.runner,
+                    session_id: attempt.session_id,
+                    file,
+                    started_at: Math.max(record.launched_at, attempt.started_at)
+                  }
+                ]
+              : [];
+          } catch {
+            return [];
+          }
+        }
+      );
+      lanes.reconcile(workspace, targets);
+    },
+    /** @param {string} workspace
+     * @param {any} attempt
+     * @param {any} record
+     */
+    lane(workspace, attempt, record) {
+      const key = laneKey(attempt, record);
+      return key ? lanes.get(workspace, key) : null;
+    },
     /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. @param {Record<string, any>} value - Observation. */
     set(workspace, attempt_id, value) {
       const key = keyOf(workspace, attempt_id);
@@ -707,6 +787,15 @@ export function createWorkerSessionObservationStore(options = {}) {
         return bounded;
       }
       let held = observers.get(key);
+      const binding = JSON.stringify([
+        attempt.session_id,
+        attempt.codex_account,
+        attempt.started_at
+      ]);
+      if (held && held.binding !== binding) {
+        releaseLive(workspace, attempt.attempt_id);
+        held = null;
+      }
       if (!held) {
         const sessions_root = options.sessionsRootFor
           ? options.sessionsRootFor(attempt)
@@ -764,6 +853,7 @@ export function createWorkerSessionObservationStore(options = {}) {
           }
         };
         held = {
+          binding,
           file,
           current,
           baseline,
@@ -940,6 +1030,7 @@ export function createWorkerSessionObservationStore(options = {}) {
       const model_observations = normalizeModelObservations(held.models);
       const value = {
         ...(values.get(key) || {}),
+        last_activity: held.children.rootActivity(),
         ...(model_observations.length > 0 ? { model_observations } : {}),
         usage: has_observed_usage || !attempt.usage ? usage : attempt.usage,
         usage_segments:
@@ -1010,6 +1101,19 @@ export function createWorkerSessionObservationStore(options = {}) {
     /** @param {string} workspace - Workspace. @param {string} attempt_id - Attempt. @param {any} [attempt] */
     get(workspace, attempt_id, attempt) {
       const key = keyOf(workspace, attempt_id);
+      const held = observers.get(key);
+      if (
+        held &&
+        attempt?.status === 'running' &&
+        held.binding !==
+          JSON.stringify([
+            attempt.session_id,
+            attempt.codex_account,
+            attempt.started_at
+          ])
+      ) {
+        return null;
+      }
       if (attempt?.status === 'running' || (!attempt && observers.has(key))) {
         return values.get(key) ?? null;
       }
@@ -1025,6 +1129,7 @@ export function createWorkerSessionObservationStore(options = {}) {
       historical.invalidate(workspace, attempt_id);
     },
     clear() {
+      lanes.clear();
       for (const held of observers.values()) {
         held.reader.stop?.();
         held.children.stop();
@@ -1989,9 +2094,29 @@ export function createSessionObservationStore(options = {}) {
 
   /** @param {any} entry - Shared reader entry. */
   function publish(entry, notify = true) {
-    const projection = entry.accumulator.snapshot();
+    const projection = entry.accumulator?.snapshot() ?? {
+      provider: entry.provider,
+      session_id: entry.session_id,
+      delegations: []
+    };
+    const activity =
+      entry.child_observer?.rootActivity() ??
+      entry.activities.get('')?.snapshot();
+    if (activity) {
+      projection.last_activity = activity;
+    }
     if (entry.provider === 'codex') {
       projection.delegations = entry.delegations;
+    } else {
+      projection.delegations = projection.delegations.map(
+        (/** @type {any} */ child) => {
+          const last_activity =
+            child.status === 'running'
+              ? entry.activities.get(child.launch_id)?.snapshot()
+              : null;
+          return last_activity ? { ...child, last_activity } : child;
+        }
+      );
     }
     const projection_json = JSON.stringify(projection);
     if (projection_json === entry.projection_json) {
@@ -2039,7 +2164,49 @@ export function createSessionObservationStore(options = {}) {
     try {
       const record = objectOf(JSON.parse(line));
       if (record) {
-        entry.accumulator.apply(record);
+        if (entry.started_at != null && record.type !== 'session_meta') {
+          const at = Date.parse(record.timestamp ?? record.created_at);
+          if (!Number.isFinite(at) || at < entry.started_at) {
+            return;
+          }
+        }
+        if (entry.provider !== 'codex') {
+          if (
+            entry.provider === 'claude' &&
+            (record.isMeta === true ||
+              record.event ||
+              record.type === 'PLANNER_RESPONSE')
+          ) {
+            return;
+          }
+          if (
+            entry.provider === 'agy' &&
+            !['GENERIC', 'PLANNER_RESPONSE'].includes(record.type) &&
+            record.event !== 'step_update'
+          ) {
+            return;
+          }
+          const id =
+            record.sessionId ?? record.conversation_id ?? record.session_id;
+          if (id && id !== entry.session_id) {
+            return;
+          }
+          const launch =
+            typeof record.parent_tool_use_id === 'string'
+              ? record.parent_tool_use_id
+              : '';
+          if (record.isSidechain === true && !launch) {
+            return;
+          }
+          if (!entry.activities.has(launch)) {
+            entry.activities.set(
+              launch,
+              createLiveActivity(entry.session_id, entry.started_at)
+            );
+          }
+          entry.activities.get(launch).apply(record);
+        }
+        entry.accumulator?.apply(record);
         entry.child_observer?.applyRoot(record);
       }
     } catch {
@@ -2054,8 +2221,11 @@ export function createSessionObservationStore(options = {}) {
     }
     entry.child_observer.scan();
     entry.delegations = entry.child_observer.snapshot();
+    const prior = entry.observation;
     publish(entry, false);
-    schedulePublish(entry);
+    if (entry.observation !== prior) {
+      schedulePublish(entry);
+    }
   }
 
   /** @param {any} entry - Shared reader entry. */
@@ -2075,7 +2245,7 @@ export function createSessionObservationStore(options = {}) {
   return {
     /**
      * @param {string} workspace - Workspace root.
-     * @param {Array<{ bead_id: string, provider: 'claude'|'codex', session_id: string, file: string }>} targets - Current local references.
+     * @param {Array<{ bead_id: string, provider: 'claude'|'codex'|'agy', session_id: string, file: string, started_at?:number }>} targets - Current local references.
      */
     reconcile(workspace, targets) {
       const root = path.resolve(workspace);
@@ -2089,6 +2259,7 @@ export function createSessionObservationStore(options = {}) {
             consumer.workspace === root &&
             (!target ||
               target.file !== entry.file ||
+              target.started_at !== entry.started_at ||
               target.provider !== entry.provider ||
               target.session_id !== entry.session_id)
           ) {
@@ -2098,39 +2269,47 @@ export function createSessionObservationStore(options = {}) {
         }
         if (entry.consumers.size === 0) {
           stopEntry(entry);
-          entries.delete(entry.file);
+          entries.delete(entry.stream_key);
         }
       }
       for (const target of targets) {
         const key = consumerKey(root, target.bead_id);
         values.delete(key);
-        let entry = entries.get(target.file);
-        if (
-          entry &&
-          (entry.provider !== target.provider ||
-            entry.session_id !== target.session_id)
-        ) {
-          stopEntry(entry);
-          entries.delete(target.file);
-          entry = undefined;
-        }
+        const stream_key = JSON.stringify([
+          target.file,
+          target.provider,
+          target.session_id,
+          target.started_at
+        ]);
+        let entry = entries.get(stream_key);
         if (!entry) {
-          const snapshot = read_snapshot(target.file);
+          let snapshot;
+          try {
+            snapshot = read_snapshot(target.file);
+          } catch {
+            continue;
+          }
           if (!snapshot) {
             continue;
           }
           const response_ledger = createCodexResponseLedger();
           /** @type {any} */
           const held = {
+            stream_key,
             file: target.file,
             provider: target.provider,
             session_id: target.session_id,
-            accumulator: createObservationAccumulator(
-              target.provider,
-              { session_id: target.session_id },
-              options.onApply,
-              response_ledger
-            ),
+            started_at: target.started_at,
+            activities: new Map(),
+            accumulator:
+              target.provider === 'agy'
+                ? null
+                : createObservationAccumulator(
+                    target.provider,
+                    { session_id: target.session_id },
+                    options.onApply,
+                    response_ledger
+                  ),
             response_ledger,
             delegations: [],
             projection_json: null,
@@ -2145,6 +2324,7 @@ export function createSessionObservationStore(options = {}) {
             held.child_observer = createIncrementalCodexChildObserver({
               root_thread_id: held.session_id,
               root_file: held.file,
+              started_at: held.started_at,
               createReader: make_reader,
               readSnapshot: read_snapshot,
               fs: file_system,
@@ -2170,7 +2350,8 @@ export function createSessionObservationStore(options = {}) {
               schedulePublish(held);
             },
             onReset: () => {
-              held.accumulator.reset();
+              held.activities.clear();
+              held.accumulator?.reset();
               held.child_observer?.resetRoot();
               held.delegations = held.child_observer?.snapshot() || [];
               held.projection_json = null;
@@ -2184,7 +2365,7 @@ export function createSessionObservationStore(options = {}) {
             held.rescan_timer = setInterval(() => scanDelegations(held), 3000);
             held.rescan_timer.unref?.();
           }
-          entries.set(target.file, held);
+          entries.set(stream_key, held);
           entry = held;
         }
         if (!entry) {

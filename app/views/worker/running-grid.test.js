@@ -1151,7 +1151,7 @@ describe('running tile with the monitor overlay (UI-eey2 §7)', () => {
     expect(tile).not.toContain('class="stp"');
   });
 
-  test('renders command intent and result with the raw command in a tooltip', () => {
+  test('renders the same safe command intent in the row and tooltip', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const command = '/bin/zsh -lc "git log --oneline abc..def"';
 
@@ -1165,8 +1165,8 @@ describe('running tile with the monitor overlay (UI-eey2 §7)', () => {
     );
 
     const line = mount.querySelector('.rtile__activity-text');
-    expect(line?.textContent).toBe('커밋 기록 확인 · git log abc..def · 완료');
-    expect(line?.getAttribute('title')).toBe(`${command}\nexit 0`);
+    expect(line?.textContent).toBe('커밋 기록 확인 · 완료');
+    expect(line?.getAttribute('title')).toBe(line?.textContent);
   });
 
   test('renders delegated search exits in warning tone', () => {
@@ -1187,9 +1187,34 @@ describe('running tile with the monitor overlay (UI-eey2 §7)', () => {
     );
 
     const line = mount.querySelector('.rtile__activity-text');
-    expect(line?.textContent).toBe('↳ 위임 · 검색 · app foo · 종료 코드 1');
+    expect(line?.textContent).toBe('↳ 위임 · 검색 · app · 종료 코드 1');
     expect(line?.classList.contains('rtile__activity-text--warn')).toBe(true);
     expect(line?.classList.contains('rtile__activity-text--error')).toBe(false);
+  });
+
+  test('exposes two live child activities with updating clocks and folds the rest', () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const legs = [1, 2, 3].map((n) => ({
+      label: 'child' + n,
+      state: /** @type {const} */ ('live'),
+      last_activity: {
+        tool: '파일 읽기',
+        path: 'app/a.js',
+        kind: 'tool',
+        state: 'started',
+        at: n * 1000
+      }
+    }));
+
+    render(runningTile(tileInput(), 5000, null, { monitor: { legs } }), mount);
+
+    const rows = mount.querySelectorAll('.rtile__legs > .rtile__leg--live');
+    expect(rows.length).toBe(2);
+    expect(rows[0]?.textContent).toContain('파일 읽기 · app/a.js · 시작');
+    expect(rows[0]?.querySelector('[data-ts]')).not.toBeNull();
+    expect(
+      mount.querySelector('details:not([open]) .rtile__leg--live')?.textContent
+    ).toContain('child3');
   });
 
   test('spells out live delegations and folds finished ones into one chip', () => {
@@ -5461,6 +5486,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
   test('draws the running turn as 대화 중 with its elapsed', () => {
     const tile = renderLaneTile({ turn_state: 'running' });
 
+    expect(tile.textContent).not.toContain('어느 쪽으로 갈까요?');
     expect(
       tile.querySelector('.rtile__activity--session-lane')?.textContent
     ).toContain('대화 중');

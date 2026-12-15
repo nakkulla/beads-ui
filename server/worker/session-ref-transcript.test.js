@@ -4,7 +4,73 @@ import { parseTranscript } from '../../app/utils/transcript-lines.js';
 import { createDelegationStore } from './delegation-store.js';
 import { liftDelegation } from './runner/claude.js';
 import { classifyProviderRecoveryOutage } from './runner/provider-outage.js';
-import { createSessionRefTranscript } from './session-ref-transcript.js';
+import {
+  createLiveActivity,
+  createSessionRefTranscript
+} from './session-ref-transcript.js';
+
+test('pairs a dated agy command result with its single preceding planner call', () => {
+  const stream = createLiveActivity('a');
+  const created_at = '2026-12-15T00:00:00Z';
+  const completed = '2026-12-15T00:00:04Z';
+
+  stream.apply({
+    type: 'PLANNER_RESPONSE',
+    source: 'MODEL',
+    step_index: 1,
+    created_at,
+    status: 'DONE',
+    tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }]
+  });
+  stream.apply({
+    type: 'GENERIC',
+    source: 'MODEL',
+    step_index: 2,
+    created_at,
+    status: 'DONE',
+    content:
+      (
+        'Created At: ' +
+        created_at +
+        '\nCompleted At: ' +
+        completed +
+        '\n'
+      ).repeat(2) + 'Command exited with code 0.\nsecret'
+  });
+
+  expect(stream.snapshot()).toEqual({
+    kind: 'tool',
+    tool: '테스트',
+    state: 'completed',
+    at: Date.parse(completed),
+    exit_code: 0
+  });
+});
+
+test('rejects a foreign Codex rollout even if the filename matched', () => {
+  const stream = createLiveActivity('a');
+
+  stream.apply({ type: 'session_meta', payload: { id: 'b' } });
+  stream.apply({
+    type: 'response_item',
+    timestamp: '2026-12-15T00:00:00Z',
+    payload: {
+      type: 'function_call',
+      name: 'exec_command',
+      call_id: 'a',
+      arguments: '{"cmd":"npm test"}'
+    }
+  });
+  stream.apply(
+    {
+      type: 'item.started',
+      item: { type: 'command_execution', command: 'npm test' }
+    },
+    10
+  );
+
+  expect(stream.snapshot()).toBeNull();
+});
 
 test('passes the requested Codex command to the Worker guard before its output arrives', () => {
   const adapter = createSessionRefTranscript('codex', { command_starts: true });

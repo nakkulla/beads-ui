@@ -238,7 +238,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {import('./activity-label.js').Activity|null} [last_activity] -
  * 이 attempt의 마지막 비-thinking 전사 한 줄 (UI-4tud §4.3). 타일이 직접 싣는다 —
  * 조립이 타일 밖 `Map`으로 같은 재료를 두 번 나르지 않는다.
- * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', runtime?: string|null, agent_type?: string|null, show_forwarder?: boolean, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
+ * @property {Array<{ label: string, state: 'live'|'done'|'failed'|'interrupted', last_activity?:import('./activity-label.js').Activity|null,last_event_at?:number|null, runtime?: string|null, agent_type?: string|null, show_forwarder?: boolean, model?: string|null, usage?: Record<string, number>|null, price_usd?: number|null, price_basis?: string, native?: boolean, usage_included?: boolean }>} [legs] -
  * 위임 leg. 끝난 것은 접혀 한 칩이 된다.
  * @property {{ chip_key: string, content: import('../chip-popover.js').ChipPopoverContent }|null} [chip_popover] -
  * 이 타일에서 열려 있는 판정 칩 사유 팝업 (UI-8x90 §4.5). 슬롯 5 줄이 싣는다.
@@ -1300,7 +1300,7 @@ function monitorTileHead(monitor) {
 const FORWARDER_AGENT_TYPES = new Set(['codex-runner']);
 
 /**
- * Monitor-only 진행 줄 of a running tile (UI-eey2 §7): 최근 활동 · 위임 칩.
+ * Shared 진행 줄 of a running tile (UI-eey2 §7): 최근 활동 · 위임 칩.
  * 실행중 타일은 stepper를 그리지 않는다 — 활동 줄과 위임 칩이 이미 진행을
  * 말하고, stepper는 높이만 차지했다. 끝난 위임은 `위임 완료 n` 한 칩으로 접고
  * 목록은 툴팁으로 물러난다 ("기본은 접고 중요한 것만", 스펙 §2). 재료가 없는
@@ -1310,11 +1310,7 @@ const FORWARDER_AGENT_TYPES = new Set(['codex-runner']);
  * 같은 슬롯 3이고 이 줄 뒤에 오므로, 의존 칩을 여기 붙이면 슬롯 4가
  * 슬롯 3보다 앞선다.
  *
- * 세션 타일은 전사도 위임 로그도 없다 (UI-yrzu §6): 활동 줄이 답할 수 있는
- * 유일한 사실이 bead의 마지막 갱신 시각이고, 위임 칩은 그릴 근거가 없다.
- * `session`이 그 두 규칙을 함께 켠다.
- *
- * 세션 타일이 `session_ref`로 자기 transcript 파일을 알면 (UI-4xzk §6.4) 그
+ * 작업을 모를 때 세션 타일이 `session_ref`로 자기 transcript 파일을 알면 그
  * 파일의 마지막 이벤트 시각이 활동 줄을 대신한다 — bead 갱신 시각보다 "언제
  * 마지막으로 움직였나"에 가까운 사실이다. 그것이 없을 때만 `갱신 n 전`이다.
  *
@@ -1391,20 +1387,43 @@ function monitorTileBody(monitor, now, paused, session = null) {
         </div>`
       : ''}${legs.length > 0
     ? html`<div class="rtile__legs">
-        ${live_legs.map(
-          (leg) =>
-            html`<span
-              class="rtile__leg rtile__leg--live"
-              title="이 세션이 띄운 서브에이전트/Codex 세션이 실행 중입니다"
-              >위임 중 · ${leg.label}${legUsageText(leg)}</span
-            >`
-        )}${delegationGroup('완료', 'done', done_legs)}${delegationGroup(
+        ${live_legs.slice(0, 2).map((leg) => liveLeg(leg, now))}
+        ${live_legs.length > 2
+          ? html`<details class="rtile__delegation-group rtile__more-legs">
+              <summary class="rtile__leg">
+                위임 중 ${live_legs.length - 2}개 더 보기
+              </summary>
+              ${live_legs.slice(2).map((leg) => liveLeg(leg, now))}
+            </details>`
+          : ''}
+        ${delegationGroup('완료', 'done', done_legs)}${delegationGroup(
           '실패',
           'failed',
           failed_legs
         )}${delegationGroup('중단', 'interrupted', interrupted_legs)}
       </div>`
     : ''}`;
+}
+
+/** @param {NonNullable<RunningTile['legs']>[number]} leg
+ * @param {number} now
+ */
+function liveLeg(leg, now) {
+  const activity = activityLabel(leg.last_activity);
+  const at = leg.last_activity?.at ?? leg.last_event_at;
+  return html`<div class="rtile__leg rtile__leg--live">
+    <span>위임 중 · ${leg.label}${legUsageText(leg)}</span> ${activity.title ||
+    at
+      ? html`<div class="rtile__activity">
+          <span
+            class="rtile__activity-text rtile__activity-text--${activity.tone}"
+            title=${activity.title}
+            >${activity.title || '최근 활동'}</span
+          >
+          ${timeSpan(at, 'rel', now, { cls: 'rtile__activity-age' })}
+        </div>`
+      : ''}
+  </div>`;
 }
 
 /** @param {any} leg - One visible delegation. */

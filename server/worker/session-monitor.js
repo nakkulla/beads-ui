@@ -264,9 +264,11 @@ export function createSessionMonitors(deps) {
       workspace,
       attempt_id
     );
-    const identity = `${childIdentity(rows)}:${JSON.stringify(
-      prepared_usage?.usage_segments || []
-    )}`;
+    const identity = `${childIdentity(rows)}:${JSON.stringify([
+      prepared_usage?.usage_segments || [],
+      prepared_usage?.last_activity,
+      rows.map((/** @type {any} */ child) => child.last_activity)
+    ])}`;
     deps.workerSessionObservations?.set(workspace, attempt_id, {
       codex_children: rows
     });

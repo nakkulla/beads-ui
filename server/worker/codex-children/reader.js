@@ -22,6 +22,7 @@ import {
   codexRolloutFilePath
 } from '../codex-effort-observer.js';
 import { createTailReader } from '../runner/tail-reader.js';
+import { createLiveActivity } from '../session-ref-transcript.js';
 import { uuidV7StartedAt } from '../session-ref.js';
 import { readSessionSnapshot } from '../session-ref.js';
 import { codexSessionsRoot } from '../state-paths.js';
@@ -85,6 +86,12 @@ export function createIncrementalCodexChildObserver(input) {
   let window_start = input.started_at ?? uuidV7StartedAt(input.root_thread_id);
   /** @type {Map<string, { identity: NonNullable<ReturnType<typeof rolloutHeadIdentity>>, file: string }>} */
   const candidates = new Map();
+  let root_activity = createLiveActivity(
+    input.root_thread_id,
+    input.started_at ?? 0
+  );
+  /** @type {Map<string, ReturnType<typeof createLiveActivity>>} */
+  const activities = new Map();
   /** @type {Map<string, ReturnType<typeof createTailReader>>} */
   const readers = new Map();
   /** @type {Map<string, string>} */
@@ -160,6 +167,7 @@ export function createIncrementalCodexChildObserver(input) {
       thread_by_file.delete(candidate.file);
     }
     candidates.delete(thread_id);
+    activities.delete(thread_id);
     accumulator.resetThread(thread_id);
   }
 
@@ -174,7 +182,9 @@ export function createIncrementalCodexChildObserver(input) {
   /** @param {string} thread_id - Linked thread. @param {string} line - Complete JSONL line. */
   function applyLine(thread_id, line) {
     try {
-      accumulator.apply({ thread_id, record: JSON.parse(line) });
+      const record = JSON.parse(line);
+      accumulator.apply({ thread_id, record });
+      activities.get(thread_id)?.apply(record);
     } catch {
       // A damaged complete line contributes no child fact.
     }
@@ -246,10 +256,27 @@ export function createIncrementalCodexChildObserver(input) {
       if (readers.has(thread_id) || !reachesRoot(thread_id)) {
         continue;
       }
-      const snapshot = read_snapshot(candidate.file);
+      let snapshot;
+      try {
+        snapshot = read_snapshot(candidate.file);
+      } catch {
+        continue;
+      }
       if (!snapshot) {
         continue;
       }
+      const checked = rolloutHeadIdentity(snapshot.text);
+      if (
+        !checked?.subagent ||
+        checked.thread_id !== thread_id ||
+        checked.parent_thread_id !== candidate.identity.parent_thread_id
+      ) {
+        continue;
+      }
+      activities.set(
+        thread_id,
+        createLiveActivity(thread_id, input.started_at ?? 0)
+      );
       for (const line of snapshot.text.split(/\r?\n/)) {
         if (line) {
           applyLine(thread_id, line);
@@ -272,6 +299,10 @@ export function createIncrementalCodexChildObserver(input) {
             remove(thread_id);
             pruneDisconnected();
           } else {
+            activities.set(
+              thread_id,
+              createLiveActivity(thread_id, input.started_at ?? 0)
+            );
             accumulator.resetThread(thread_id);
             register(replacement);
           }
@@ -292,14 +323,28 @@ export function createIncrementalCodexChildObserver(input) {
         }
       }
       accumulator.apply({ thread_id: input.root_thread_id, record });
+      root_activity.apply(record);
     },
     resetRoot() {
+      root_activity = createLiveActivity(
+        input.root_thread_id,
+        input.started_at ?? 0
+      );
       accumulator.resetThread(input.root_thread_id);
     },
     scan,
     /** @param {boolean} [parent_terminated] */
     snapshot(parent_terminated = false) {
-      return accumulator.snapshot(parent_terminated);
+      return accumulator.snapshot(parent_terminated).map((row) => {
+        const last_activity =
+          row.status === 'running' && root_activity.verified()
+            ? activities.get(row.thread_id)?.snapshot()
+            : null;
+        return last_activity ? { ...row, last_activity } : row;
+      });
+    },
+    rootActivity() {
+      return root_activity.snapshot();
     },
     drain() {
       for (const reader of readers.values()) {

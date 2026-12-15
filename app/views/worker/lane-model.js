@@ -1183,6 +1183,8 @@ function observedLegs(source, catalog) {
               : 'failed',
       model: child.model ?? null,
       usage: child_legs.length > 0 ? child_usage : (child.usage ?? null),
+      last_activity: child.last_activity,
+      last_event_at: child.last_event_at,
       native: true,
       usage_included: child_legs.some((leg) => leg.included === true),
       ...(priced.length > 0
@@ -4414,6 +4416,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
                             ? 'interrupted'
                             : 'failed',
                     runtime: entry.session_observation.provider,
+                    last_activity: delegation.last_activity,
+                    last_event_at: delegation.last_event_at,
                     model: delegation.model ?? null,
                     usage: delegation.usage ?? null,
                     native: entry.session_observation.provider === 'codex'
@@ -4423,7 +4427,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
           },
           runner_catalog
         ),
-        last_activity: null,
+        last_activity: entry.session_observation?.last_activity ?? null,
         // 세션 정체·transcript 좌표 (UI-4xzk §6.4). 서버가 같은 스캔에서
         // 투영하며, 키가 없거나 전 항목이 malformed면 빈 배열이다.
         session_refs: Array.isArray(entry.session_refs)

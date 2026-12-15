@@ -1233,7 +1233,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(entry: any, options?: any) => { locality: string, file: string|null, last_event_at: number|null }} [resolveSessionFile]
  * @property {typeof defaultReadLastAssistantMessage} [readLastAssistantMessage]
  * The interactive session transcript tail reader (UI-ri8n §3.1).
- * @property {{ attach: (workspace: string, attempt_id: string, events: import('node:events').EventEmitter) => void, publish?: (workspace: string, attempt_id: string, event: unknown, launch_id?: string, offset?: number) => void, read?: (workspace: string, attempt_id: string, options?: any) => unknown[], pathFor?: (workspace: string, attempt_id: string, bead_id?: string|null) => string, stderrPathFor?: (workspace: string, attempt_id: string, bead_id?: string|null) => string }} sessionLog
+ * @property {{ attach: (workspace: string, attempt_id: string, events: import('node:events').EventEmitter) => void, observeActivity?: (workspace:string,attempt_id:string,launch_id:string,event:unknown)=>void, publish?: (workspace: string, attempt_id: string, event: unknown, launch_id?: string, offset?: number) => void, read?: (workspace: string, attempt_id: string, options?: any) => unknown[], pathFor?: (workspace: string, attempt_id: string, bead_id?: string|null) => string, stderrPathFor?: (workspace: string, attempt_id: string, bead_id?: string|null) => string }} sessionLog
  * The session-log broker. `pathFor`/`stderrPathFor` are what the spawn hands the
  * runner as its stdout/stderr files (UI-o2yt §3.1); a fake without them simply
  * leaves the engine on its stdout-pipe fallback, which is what fixture-driven
@@ -5085,7 +5085,16 @@ export function createScheduler(deps) {
           }
         );
         for (const stream of scanned.streams) {
-          if (publish_events && typeof deps.sessionLog.publish === 'function') {
+          if (!publish_events) {
+            for (const entry of stream.events) {
+              deps.sessionLog.observeActivity?.(
+                workspace,
+                attempt_id,
+                stream.launch_id,
+                entry.event
+              );
+            }
+          } else if (typeof deps.sessionLog.publish === 'function') {
             for (const entry of stream.events) {
               deps.sessionLog.publish(
                 workspace,
@@ -5119,6 +5128,9 @@ export function createScheduler(deps) {
             state.sessions.set(session.launch_id, session);
           }
         }
+        deps.workerSessionObservations?.set(workspace, attempt_id, {
+          live_sessions: [...state.sessions.values()]
+        });
         if (changed) {
           notifyChanged(workspace);
         }
@@ -21163,6 +21175,30 @@ export function createScheduler(deps) {
       );
     const session_lane_targets = sessionLaneObservationTargets(workspace);
     const hub_queue = deps.store.snapshot(workspace);
+    try {
+      deps.workerSessionObservations?.reconcileLanes(
+        workspace,
+        hub_queue,
+        (attempt) => {
+          const resolve = deps.resolveSessionFile || defaultResolveSessionFile;
+          const location = resolve(
+            {
+              provider: attempt.runner,
+              session_id: attempt.session_id,
+              host: os.hostname(),
+              index: 0
+            },
+            {
+              home_dir: deps.homeDir,
+              sessions_root: sessionLaneSessionsRoot(attempt) ?? undefined
+            }
+          );
+          return location.locality === 'local' ? location.file : null;
+        }
+      );
+    } catch {
+      log('session activity unavailable');
+    }
     const hub_targets = Object.values(hub_queue.attempts).filter(
       (attempt) =>
         hubWindowPending(attempt) ||

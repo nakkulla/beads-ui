@@ -200,6 +200,14 @@ describe('worker/session-log last_event_at (UI-53es §1)', () => {
     expect(log.lastEventAt(WS, 'att-1')).toBe(5_000);
   });
 
+  test('keeps a native child update off the parent clock', () => {
+    const log = createSessionLog({ now: () => 1000, emitChanged: () => {} });
+
+    log.publish(WS, 'parent', { kind: 'codex_child', source: 'codex_rollout' });
+
+    expect(log.lastEventAt(WS, 'parent')).toBeNull();
+  });
+
   test('lastEventAt is null for an attempt that published nothing', () => {
     const log = createSessionLog({ now: () => 1_000 });
 
@@ -292,6 +300,88 @@ describe('worker/session-log last_event_at (UI-53es §1)', () => {
 });
 
 describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
+  test.each([
+    [
+      {
+        type: 'item.started',
+        item: {
+          id: 'a',
+          type: 'command_execution',
+          command: 'text(await tools.exec_command({cmd:"cat app/a.js"}))'
+        }
+      },
+      {
+        type: 'item.completed',
+        item: {
+          id: 'a',
+          type: 'command_execution',
+          exit_code: 0,
+          aggregated_output: 'secret'
+        }
+      }
+    ],
+    [
+      {
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          state: 'ACTIVE',
+          tool_name: 'view_file',
+          tool_info: { parameters: { AbsolutePath: '/repo/app/a.js' } }
+        }
+      },
+      {
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          state: 'DONE',
+          tool_info: { output: 'secret' }
+        }
+      }
+    ],
+    [
+      {
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'Read',
+              id: 'a',
+              input: { file_path: 'app/a.js' }
+            }
+          ]
+        }
+      },
+      {
+        type: 'user',
+        message: {
+          content: [
+            { type: 'tool_result', tool_use_id: 'a', content: 'secret' }
+          ]
+        }
+      }
+    ]
+  ])('pairs only safe tool facts for %j', (start, end) => {
+    let now = 1;
+    const log = createSessionLog({ now: () => now, emitChanged: () => {} });
+
+    log.publish(WS, 'a', start);
+    const first = log.lastActivity(WS, 'a');
+    now = 2;
+    log.publish(WS, 'a', end);
+    const last = log.lastActivity(WS, 'a');
+
+    expect(first).toMatchObject({ tool: '파일 읽기', state: 'started', at: 1 });
+    expect(last).toMatchObject({
+      tool: '파일 읽기',
+      state: 'completed',
+      at: 2
+    });
+    expect(JSON.stringify([first, last])).not.toMatch(
+      /secret|tools\.|command|repo/
+    );
+  });
   test('projects a claude assistant line as the last activity', () => {
     const log = createSessionLog({ now: () => 1_000, emitChanged: () => {} });
 
@@ -324,7 +414,7 @@ describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
     expect(log.lastActivity(WS, 'a1')).toBe(null);
   });
 
-  test('carries the paired tool_result summary onto the tool activity', () => {
+  test('carries only the paired tool_result state onto the tool activity', () => {
     const log = createSessionLog({ now: () => 5, emitChanged: () => {} });
 
     log.publish(WS, 'a1', {
@@ -352,10 +442,8 @@ describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
     expect(log.lastActivity(WS, 'a1')).toEqual({
       at: 5,
       kind: 'tool',
-      text: 'npm test',
-      tool: 'Bash',
-      command: 'npm test',
-      result: '통과 41'
+      tool: '테스트',
+      state: 'completed'
     });
   });
 
@@ -413,9 +501,9 @@ describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
     });
     expect(log.lastActivity(WS, 'a1')).toMatchObject({
       kind: 'tool',
-      tool: 'shell',
-      command: 'npm run lint',
-      result: 'exit 0'
+      tool: '린트',
+      state: 'completed',
+      exit_code: 0
     });
   });
 
@@ -440,10 +528,11 @@ describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
       'launch-1'
     );
 
-    expect(log.lastActivity(WS, 'a1')).toMatchObject({
+    expect(log.lastActivity(WS, 'a1')).toBeNull();
+    expect(log.lastActivity(WS, 'a1', 'launch-1')).toMatchObject({
       kind: 'tool',
-      tool: '명령 실행 · 완료',
-      delegated: true
+      tool: '명령 실행',
+      state: 'completed'
     });
   });
 
@@ -470,9 +559,11 @@ describe('worker/session-log lastActivity (UI-eey2 §9.3)', () => {
       'launch-1'
     );
 
-    expect(log.lastActivity(WS, 'a1')).toMatchObject({
-      delegated: true,
-      result: 'search app foo · exit 1'
+    expect(log.lastActivity(WS, 'a1', 'launch-1')).toMatchObject({
+      tool: '검색',
+      path: 'app',
+      exit_code: 1,
+      state: 'failed'
     });
   });
 
@@ -923,14 +1014,12 @@ describe('worker/session-log subagent last_activity (UI-k57cf §5.1)', () => {
 
     emit(bashUse('toolu_sub1', 'git commit -m fix', LAUNCH), 5_000);
 
-    expect(log.lastActivity(WS, 'att-k')).toEqual({
-      at: 5_000,
+    expect(log.lastActivity(WS, 'att-k')?.at).toBe(1_000);
+    expect(log.lastActivity(WS, 'att-k', LAUNCH)).toEqual({
+      at: 5000,
       kind: 'tool',
-      text: 'git commit -m fix',
-      tool: 'Bash',
-      command: 'git commit -m fix',
-      delegated: true,
-      delegated_runtime: 'claude'
+      tool: '커밋',
+      state: 'started'
     });
   });
 
@@ -940,12 +1029,11 @@ describe('worker/session-log subagent last_activity (UI-k57cf §5.1)', () => {
 
     emit(toolResult('toolu_sub1', 'all passed', LAUNCH), 9_000);
 
-    expect(log.lastActivity(WS, 'att-k')).toMatchObject({
-      at: 9_000,
-      command: 'npm test',
-      result: 'all passed',
-      delegated: true,
-      delegated_runtime: 'claude'
+    expect(log.lastActivity(WS, 'att-k', LAUNCH)).toEqual({
+      at: 9000,
+      kind: 'tool',
+      tool: '테스트',
+      state: 'completed'
     });
   });
 
@@ -988,13 +1076,13 @@ describe('worker/session-log subagent last_activity (UI-k57cf §5.1)', () => {
     });
   });
 
-  test('leaves last_activity time alone when a parent tool result arrives', () => {
+  test('updates last_activity time when a parent tool result arrives', () => {
     const { log, emit } = attachedLog();
     emit(bashUse('toolu_parent1', 'npm test', null), 1_000);
 
     emit(toolResult('toolu_parent1', 'all passed', null), 9_000);
 
-    expect(log.lastActivity(WS, 'att-k')?.at).toBe(1_000);
+    expect(log.lastActivity(WS, 'att-k')?.at).toBe(9_000);
   });
 
   test('omits delegated_runtime on a codex delegation line', () => {
@@ -1016,8 +1104,8 @@ describe('worker/session-log subagent last_activity (UI-k57cf §5.1)', () => {
       'launch-codex'
     );
 
-    const activity = log.lastActivity(WS, 'att-codex');
-    expect(activity).toMatchObject({ delegated: true, at: 3_000 });
+    const activity = log.lastActivity(WS, 'att-codex', 'launch-codex');
+    expect(activity).toMatchObject({ tool: '목록 확인', at: 3000 });
     expect(activity).not.toHaveProperty('delegated_runtime');
   });
 });

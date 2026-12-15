@@ -4702,10 +4702,11 @@ describe('ws worker-queue bead_workflow + running overlay (UI-eey2 §9.2/§9.3)'
 
     expect(snapshot.attempts['att-run'].last_activity).toMatchObject({
       kind: 'assistant',
-      text: '검증을 돌립니다.'
+      text: '답변 작성'
     });
     expect(snapshot.attempts['att-run'].legs).toEqual([
       {
+        last_event_at: 11,
         role: 'implementation',
         runtime: 'codex',
         model: 'gpt-5.6-sol',
@@ -4819,6 +4820,7 @@ describe('ws worker-queue bead_workflow + running overlay (UI-eey2 §9.2/§9.3)'
 
     expect(snapshot.attempts['att-sub'].legs).toEqual([
       {
+        last_event_at: 2000,
         role: 'subagent',
         runtime: 'claude',
         model: 'claude-sonnet-4-5-20250929',

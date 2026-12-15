@@ -10,6 +10,8 @@
  * @property {boolean} [delegated]
  * @property {'claude'} [delegated_runtime]
  * @property {boolean} [is_error]
+ * @property {string} [state]
+ * @property {number} [exit_code]
  */
 
 /** @type {Record<string, string>} */
@@ -26,7 +28,8 @@ const COMMAND_LABELS = {
   tsc: '타입 검사',
   lint: '린트',
   python3: '스크립트 실행',
-  node: '스크립트 실행'
+  node: '스크립트 실행',
+  curl: '네트워크 요청'
 };
 
 /** @type {Record<string, string>} */
@@ -119,158 +122,219 @@ function unwrapShell(command) {
   return command;
 }
 
-/**
- * @param {string} command
- * @returns {string}
- */
-function commandLabel(command) {
-  const words = shellWords(command);
-  const executable = (words[0] || '').split('/').pop() || '';
-  if (executable === 'git') {
-    return GIT_LABELS[words[1]] || 'git';
+/** @type {Record<string,string>} */
+const TOOLS = {
+  Read: '파일 읽기',
+  view_file: '파일 읽기',
+  read_file: '파일 읽기',
+  Grep: '검색',
+  grep_search: '검색',
+  Glob: '목록 확인',
+  list_dir: '목록 확인',
+  find_by_name: '목록 확인',
+  Edit: '파일 변경',
+  Write: '파일 변경',
+  MultiEdit: '파일 변경',
+  apply_patch: '파일 변경',
+  file_change: '파일 변경',
+  write_to_file: '파일 변경',
+  write_file: '파일 변경',
+  edit_file: '파일 변경',
+  replace_file_content: '파일 변경',
+  multi_replace_file_content: '파일 변경',
+  WebSearch: '웹 검색',
+  web_search: '웹 검색',
+  search_web: '웹 검색',
+  WebFetch: '웹 조회',
+  Agent: '작업 위임',
+  Task: '작업 위임',
+  spawn_agent: '작업 위임',
+  invoke_subagent: '작업 위임',
+  wait_agent: '위임 결과 확인',
+  wait: '위임 결과 확인',
+  send_message: '메시지 전달',
+  mcp_tool_call: 'MCP 호출',
+  mcp_call: 'MCP 호출',
+  plan: '계획',
+  update_plan: '계획',
+  write_stdin: '실행 결과 확인',
+  request_user_input: '질문',
+  AskUserQuestion: '질문',
+  ask_question: '질문'
+};
+const LABELS = new Set([
+  ...Object.values(TOOLS),
+  ...Object.values(COMMAND_LABELS),
+  ...Object.values(GIT_LABELS),
+  ...Object.values(PARSED_LABELS),
+  'Bead 조회',
+  'Bead 갱신',
+  'git',
+  'npm',
+  'npx',
+  '도구 사용'
+]);
+
+/** @param {unknown} value */
+function safeTarget(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length > 512 ||
+    /secret|credential|token|password|private[_-]?key|^-/i.test(value)
+  ) {
+    return '';
   }
-  if (executable === 'sed' && words[1] === '-n') {
-    return '파일 읽기';
+  const relative = value.replace(/^\.\//, '');
+  const name = relative.startsWith('/')
+    ? relative.split('/').pop() || ''
+    : relative;
+  if (
+    !/^(?:[\w-][\w.-]{0,39}\/)*[\w-][\w.-]{0,48}\.(?:[cm]?[jt]sx?|py|rs|go|css|html|md|toml|json|ya?ml|sh|sql|vue|java|rb|tsx|c|cpp|h)$/i.test(
+      name
+    ) &&
+    !/^(?:app|src|server|docs|test|tests|scripts|lib)$/.test(name)
+  ) {
+    return '';
+  }
+  return name.length > 64 ? name.split('/').pop() || '' : name;
+}
+
+/** Decode only a literal command. Never evaluate JS or interpolate a template.
+ *
+ * @param {string} raw
+ */
+function shellIntent(raw) {
+  const wrapped =
+    /(?:^|\b)tools\.exec_command\(\{\s*["']?cmd["']?\s*:\s*("(?:[^"\\]|\\.)*"|'[^'\\]*'|\x60[^\x60\\$]*\x60)\s*[,}]/u.exec(
+      raw
+    );
+  if (wrapped) {
+    try {
+      raw =
+        wrapped[1][0] === '"'
+          ? JSON.parse(wrapped[1])
+          : wrapped[1].slice(1, -1);
+    } catch {
+      return { tool: '명령 실행' };
+    }
+  } else if (/\btools\.apply_patch\(/.test(raw)) {
+    return { tool: '파일 변경' };
+  }
+  const words = shellWords(unwrapShell(raw.trim()));
+  const executable = (words[0] || '').split('/').pop() || '';
+  const arg = words[1];
+  if (executable === 'git') {
+    return { tool: Object.hasOwn(GIT_LABELS, arg) ? GIT_LABELS[arg] : 'git' };
   }
   if (executable === 'npm' || executable === 'npx') {
-    const task = words[1] === 'run' ? words[2] : words[1];
-    if (task === 'test' || task === 'vitest') {
-      return '테스트';
-    }
-    return COMMAND_LABELS[task] || executable;
+    const task = arg === 'run' ? words[2] : arg;
+    return {
+      tool:
+        task === 'test'
+          ? '테스트'
+          : Object.hasOwn(COMMAND_LABELS, task)
+            ? COMMAND_LABELS[task]
+            : executable
+    };
   }
   if (executable === 'bd') {
     const writes =
-      ['create', 'update', 'close'].includes(words[1]) ||
-      (words[1] === 'dep' &&
+      ['create', 'update', 'close'].includes(arg) ||
+      (arg === 'dep' &&
         ['add', 'remove', 'rm', 'delete', 'del'].includes(words[2]));
-    return writes ? 'Bead 갱신' : 'Bead 조회';
+    return { tool: writes ? 'Bead 갱신' : 'Bead 조회' };
   }
-  return COMMAND_LABELS[executable] || executable || '명령 실행';
+  if (executable === 'sed' && arg === '-n') {
+    return { tool: '파일 읽기', path: safeTarget(words[3]) };
+  }
+  const tool = Object.hasOwn(COMMAND_LABELS, executable)
+    ? COMMAND_LABELS[executable]
+    : '명령 실행';
+  let target = '';
+  if (['목록 확인', '파일 읽기', '스크립트 실행'].includes(tool)) {
+    target = safeTarget(arg);
+  } else if (tool === '검색' && arg && !arg.startsWith('-')) {
+    target = safeTarget(words[2]);
+  }
+  return { tool, path: target };
 }
 
-/**
- * Keep a bounded command target; flags, inline programs and later pipeline stages
- * belong to the raw tooltip rather than the activity row.
+/** Project tool data before it crosses the queue boundary.
  *
- * @param {string} command
- * @returns {string}
+ * @param {string} name
+ * @param {unknown} [command]
+ * @param {unknown} [file]
  */
-function commandDetail(command) {
-  const words = shellWords(command);
-  const executable = (words[0] || '').split('/').pop() || '';
-  const prefix_length = ['git', 'bd', 'npm', 'npx'].includes(executable)
-    ? executable === 'npm' && words[1] === 'run'
-      ? 3
-      : 2
-    : 1;
-  const prefix = [executable, ...words.slice(1, prefix_length)];
-  /** @type {string[]} */
-  const targets = [];
-  for (let i = prefix_length; i < words.length; i += 1) {
-    const word = words[i];
-    if (/^[;&|<>]/.test(word)) {
-      break;
-    }
-    if (['python3', 'node'].includes(executable) && /^-[ce]$/.test(word)) {
-      targets.push(word);
-      break;
-    }
-    if (
-      ['-m', '--message'].includes(word) ||
-      (['head', 'tail'].includes(executable) && word === '-n') ||
-      (executable === 'sed' && word === '-n')
-    ) {
-      i += 1;
-      continue;
-    }
-    if (!word.startsWith('-')) {
-      targets.push(word);
-      if (targets.length === 2) {
-        break;
-      }
-    }
-  }
-  const summary = [...prefix, ...targets].join(' ').replace(/\s+/g, ' ').trim();
-  return summary.length > 64 ? `${summary.slice(0, 63)}…` : summary;
+export function toolIntent(name, command, file) {
+  const shell = [
+    '',
+    'shell',
+    'Bash',
+    'run_command',
+    'exec_command',
+    'command_execution',
+    'exec'
+  ].includes(name);
+  const intent = shell
+    ? shellIntent(typeof command === 'string' ? command : '')
+    : {
+        tool: Object.hasOwn(TOOLS, name)
+          ? TOOLS[name]
+          : LABELS.has(name)
+            ? name
+            : '도구 사용'
+      };
+  const target = safeTarget(file) || intent.path;
+  return { tool: intent.tool, ...(target ? { path: target } : {}) };
 }
 
-/**
- * Format the shared Worker/Monitor activity row; keep raw command/result in title.
- *
- * @param {Activity|null|undefined} activity
+/** @param {Activity|null|undefined} activity
  * @returns {{ label: string, detail: string, tone: 'muted'|'warn'|'error', title: string }}
  */
 export function activityLabel(activity) {
   const text =
-    activity && typeof activity.text === 'string' ? activity.text : '';
-  const command =
-    activity && typeof activity.command === 'string' ? activity.command : '';
-  const result =
-    activity && typeof activity.result === 'string' ? activity.result : '';
-  const tool =
-    activity && typeof activity.tool === 'string' ? activity.tool : '';
-  const file_path =
-    activity && typeof activity.path === 'string' ? activity.path : '';
-  let label = text || tool;
+    activity?.kind === 'thinking' || activity?.kind === 'reasoning'
+      ? ''
+      : activity?.text || '';
+  let label = text;
   let detail = '';
-  const exit = result.match(/(?:^| · )exit (-?\d+)(?= · |$)/);
-  const nonzero = exit !== null && Number(exit[1]) !== 0;
-  /** @type {'muted'|'warn'|'error'} */
-  const tone =
-    activity && activity.kind === 'error'
-      ? 'error'
-      : nonzero ||
-          (activity && activity.is_error === true) ||
-          tool.endsWith(' · 실패')
-        ? 'warn'
-        : 'muted';
-  if (activity && activity.kind === 'tool') {
-    // Only a Codex delegation result carries the parsed-command prefix and the
-    // `<tool> · 완료|실패` label; a Claude subagent's tool reads like the parent's.
-    const codex_delegated =
-      activity.delegated === true && activity.delegated_runtime !== 'claude';
-    const display_command = unwrapShell(command.trim());
-    const parsed = codex_delegated
-      ? result.match(/^(read|list_files|search|unknown)(?: | · |$)/)
+  let warning = activity?.is_error === true;
+  if (activity?.kind === 'tool' && (activity.tool || activity.command)) {
+    const result = activity.result || '';
+    const parsed = activity.delegated
+      ? /^(read|list_files|search|unknown)(?: ([^ ]+))?/.exec(result)
       : null;
-    const is_shell = !tool || tool === 'Bash' || tool === 'shell';
-    if (display_command && is_shell) {
-      label = commandLabel(display_command);
-      detail = commandDetail(display_command);
-    } else if (parsed) {
-      label = PARSED_LABELS[parsed[1]];
-    } else if (codex_delegated && exit) {
-      label = tool.replace(/ · (완료|실패)$/, '') || label;
-    } else if (tool) {
-      label = tool;
-      detail = command || file_path;
-    }
-    let summary = result;
-    if (parsed) {
-      summary = summary.replace(
-        /^(read|list_files|search|unknown)(?: · | )?/,
-        ''
-      );
-    }
-    summary = summary.replace(
-      /(^| · )exit (-?\d+)(?= · |$)/,
-      (_, prefix, code) =>
-        `${prefix}${Number(code) === 0 ? '완료' : `종료 코드 ${code}`}`
+    const name = (activity.tool || '').replace(/ · (완료|실패)$/, '');
+    const intent = toolIntent(
+      parsed ? PARSED_LABELS[parsed[1]] : name,
+      activity.command,
+      activity.path || parsed?.[2]
     );
-    detail = [detail || file_path, summary.replace(/^ · /, '')]
-      .filter(Boolean)
-      .join(' · ');
-  }
-  if (label && activity && activity.delegated) {
-    label = `↳ 위임 · ${label}`;
+    const exit = /(?:^| · )exit (-?\d+)(?= · |$)/.exec(result);
+    const code = activity.exit_code ?? (exit ? Number(exit[1]) : null);
+    warning ||=
+      (code !== null && code !== 0) ||
+      activity.state === 'failed' ||
+      activity.tool?.endsWith(' · 실패') === true;
+    const state =
+      code !== null && code !== 0
+        ? '종료 코드 ' + code
+        : warning
+          ? '실패'
+          : activity.state === 'started'
+            ? '시작'
+            : activity.state === 'completed' ||
+                result ||
+                activity.tool?.endsWith(' · 완료')
+              ? '완료'
+              : '';
+    label = (activity.delegated ? '↳ 위임 · ' : '') + intent.tool;
+    detail = [intent.path, state].filter(Boolean).join(' · ');
   }
   return {
     label,
     detail,
-    tone,
-    title: [command || file_path || text || tool, result]
-      .filter(Boolean)
-      .join('\n')
+    tone: activity?.kind === 'error' ? 'error' : warning ? 'warn' : 'muted',
+    title: [label, detail].filter(Boolean).join(' · ')
   };
 }

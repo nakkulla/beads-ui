@@ -8100,6 +8100,9 @@ summary.repo-ops-log-viewer__attempt-head {
 }
 
 .rtile__leg {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 0 var(--sp-4);
   border: 1px solid var(--border-chip);
   border-radius: var(--r-5);
@@ -8108,8 +8111,14 @@ summary.repo-ops-log-viewer__attempt-head {
 }
 
 .rtile__leg--live {
+  flex-basis: 100%;
   border-color: var(--border-tile-run);
   color: var(--accent-success);
+}
+
+.rtile__more-legs {
+  min-width: 0;
+  flex-basis: 100%;
 }
 
 .rtile__delegation-group {

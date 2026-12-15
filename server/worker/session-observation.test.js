@@ -1516,6 +1516,98 @@ describe('worker/session-observation', () => {
     removeTempDir(dir);
   });
 
+  test.each(
+    /** @type {const} */ ([
+      [
+        'claude',
+        {
+          type: 'assistant',
+          sessionId: 'root',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'Grep',
+                input: { pattern: 'secret', path: 'app' }
+              }
+            ]
+          }
+        }
+      ],
+      [
+        'agy',
+        {
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          tool_calls: [
+            {
+              name: 'grep_search',
+              args: { SearchPath: 'app', Query: 'secret' }
+            }
+          ]
+        }
+      ],
+      [
+        'codex',
+        {
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            call_id: 't',
+            name: 'exec',
+            input: 'text(await tools.exec_command({cmd:"rg secret app"}))'
+          }
+        }
+      ]
+    ])
+  )(
+    'projects only verified %s activity on the current session',
+    (provider, row) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'activity-'));
+      const file = path.join(dir, 'session.jsonl');
+      const store = createSessionObservationStore();
+      try {
+        const timestamp = '2026-12-01T00:00:00Z';
+        const records = [
+          ...(provider === 'codex'
+            ? [{ type: 'session_meta', payload: { id: 'root' } }]
+            : []),
+          {
+            ...row,
+            ...(provider === 'agy' ? { created_at: timestamp } : { timestamp })
+          },
+          {
+            ...row,
+            timestamp: '2026-12-02T00:00:00Z',
+            session_id: 'wrong',
+            sessionId: 'wrong'
+          }
+        ];
+        fs.writeFileSync(
+          file,
+          records.map((record) => JSON.stringify(record)).join('\n') + '\n'
+        );
+
+        store.reconcile(dir, [
+          { bead_id: 'A', provider, session_id: 'root', file }
+        ]);
+        const activity = store.get(dir, 'A')?.last_activity;
+
+        expect(activity).toEqual({
+          kind: 'tool',
+          state: 'started',
+          at: Date.parse(timestamp),
+          tool: '검색',
+          path: 'app'
+        });
+      } finally {
+        store.clear();
+        removeTempDir(dir);
+      }
+    }
+  );
+
   test('reads one snapshot for simultaneous consumers and no snapshot on append', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-shared-'));
     const file = path.join(dir, 'session.jsonl');
@@ -1823,6 +1915,26 @@ describe('worker/session-observation', () => {
       [root, child, grandchild].sort()
     );
     expect(readers.size).toBe(3);
+    readers.get(child).input.onLine(
+      JSON.stringify({
+        timestamp: '2026-09-11T00:00:01.500Z',
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'exec_command',
+          call_id: 'c',
+          arguments: '{"cmd":"cat app/a.js"}'
+        }
+      })
+    );
+
+    const observed = store.get('/workspace', 'B');
+    expect(observed?.last_activity).toBeUndefined();
+    expect(
+      observed?.delegations.find(
+        (/** @type {any} */ row) => row.thread_id === 'child'
+      ).last_activity
+    ).toMatchObject({ tool: '파일 읽기', state: 'started', path: 'app/a.js' });
     readers.get(child).input.onLine(
       JSON.stringify({
         timestamp: '2026-09-11T00:00:02.000Z',

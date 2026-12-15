@@ -9,9 +9,8 @@
  * drawer owns the lit-html rendering.
  *
  * It lives under `app/utils/` rather than beside the drawer because the SERVER
- * reads it too (UI-eey2 §9.3): `server/worker/session-log.js` keeps one
- * {@link createTranscriptReducer} per attempt so a running attempt's overlay can
- * carry the last display line as `last_activity`. `transcript-render.js` re-exports
+ * reads it too. The card activity fold reuses the delegation schema check
+ * but never sends raw drawer lines to the queue. `transcript-render.js` re-exports
  * this module so the drawer's existing import path is unchanged.
  *
  * All wire shapes are handled by auto-detecting the line kind per event:
