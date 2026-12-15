@@ -22462,6 +22462,26 @@ export function createScheduler(deps) {
       ) {
         return;
       }
+      // An idle pane can still be between Codex tools. Only consume the
+      // displayed line once this conflict resolution's turn has ended.
+      if (
+        automatic &&
+        attempt.conflict_resolution &&
+        attempt.runner === 'codex'
+      ) {
+        try {
+          const turn = automaticTranscript(workspace, attempt);
+          if (
+            !turn?.line ||
+            turn.line !== (message.first_line ?? message.text)
+          ) {
+            return;
+          }
+        } catch (err) {
+          log('conflict turn read failed for %s: %o', attempt_id, err);
+          return;
+        }
+      }
       const processed = {
         conversation: {
           ...conversation,

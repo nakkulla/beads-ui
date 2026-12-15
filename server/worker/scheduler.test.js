@@ -52915,6 +52915,55 @@ describe('session lane (UI-lbm5)', () => {
       return { ...env, append, event, answer, exit, file };
     }
 
+    test('keeps an automatic conflict resolution alive after Codex commentary', async () => {
+      const env = await resultWindow('codex');
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { conflict_resolution: true }
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const text = '검증 실패 원인을 확인하고 있습니다.';
+      env.event('agent_message', { message: text, phase: 'commentary' });
+      env.append({
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'commentary',
+          content: [{ type: 'output_text', text }]
+        }
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').interactive.last_message_excerpt).toBe(text);
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
+
+    test.each([
+      ['성공 · PR #1', 'success'],
+      ['실패 · 검증 실패', 'failure']
+    ])('records a completed Codex conflict result: %s', async (line, kind) => {
+      const env = await resultWindow('codex');
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { conflict_resolution: true }
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.event('agent_message', { message: line, phase: 'final_answer' });
+      env.answer(line);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        readHubRecord(env.dir, 'result.json', env.attempt_id)?.verdict
+          .terminal_result
+      ).toMatchObject({ kind });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toMatchObject(
+        { attempt_id: env.attempt_id }
+      );
+    });
+
     async function completedPrWindow() {
       const pr_url = 'https://github.com/o/r/pull/1';
       const verify = {
