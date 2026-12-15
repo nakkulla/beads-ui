@@ -340,7 +340,7 @@
  * @property {ExecPresetRecord|null} [exec_preset] - Observed dispatch preset, independent of workflow receipts.
  * @property {Record<string, string|null>|null} exec_profile - Recorded selector inputs at dispatch.
  * @property {boolean} observation_checked - A terminal transcript fold already ran successfully.
- * @property {{ cursor: 'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null, head_sha: string|null, reason: string|null, resolved_by?: string, cleanup_backup?: { path: string, manifest_sha256: string, file_count: number }, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: { path: string, manifest_sha256: string, file_count: number } }, deploy_operation_id?: string, deploy_wait?: QuickfixDeployWait, deploy_submitting?: true, incident?: string, failed_step?: string }|null} quickfix_landing -
+ * @property {{ cursor: 'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null, head_sha: string|null, reason: string|null, resolved_by?: string, cleanup_backup?: { path: string, manifest_sha256: string, file_count: number }, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: { path: string, manifest_sha256: string, file_count: number } }, deploy_operation_id?: string, deploy_wait?: QuickfixDeployWait, deploy_skip_request_id?: string, deploy_submitting?: true, incident?: string, failed_step?: string }|null} quickfix_landing -
  * Durable landing progress. `cursor` reuses the cleanup step vocabulary (null
  * before the first cleanup step) plus `no_change_close` for either kind of
  * contract no-change close (`refuted:`·`no-delta:`) settled without a delta
@@ -1128,7 +1128,10 @@
  * @property {string} script_mode
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
- * @property {'user_request'} [cancellation_reason]
+ * @property {'user_request'|'deploy_skipped'} [cancellation_reason]
+ * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
+ * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
+ * @property {number} [deploy_cleanup_finished_at] - Survives transfer of the completed attempt to its history.
  * @property {number} [deploy_launch_requested_at] - First spawn claimed, runner identity not yet recorded.
  * @property {string} attempt_id
  * @property {number} requested_at
@@ -6745,8 +6748,27 @@ function normalizeRepoOperation(value) {
     script_mode: value.script_mode,
     script_blob_sha: value.script_blob_sha.toLowerCase(),
     state: /** @type {RepoOperation['state']} */ (state),
-    ...(state === 'cancelled' && value.cancellation_reason === 'user_request'
-      ? { cancellation_reason: /** @type {const} */ ('user_request') }
+    ...(state === 'cancelled' &&
+    (value.cancellation_reason === 'user_request' ||
+      value.cancellation_reason === 'deploy_skipped')
+      ? {
+          cancellation_reason:
+            /** @type {RepoOperation['cancellation_reason']} */ (
+              value.cancellation_reason
+            )
+        }
+      : {}),
+    ...(state === 'cancelled' && isRecord(value.deploy_exclusion)
+      ? {
+          deploy_exclusion:
+            /** @type {import('./deploy-exclusion.js').DeployReceipt} */ (
+              value.deploy_exclusion
+            )
+        }
+      : {}),
+    ...(state === 'cancelled' &&
+    typeof value.deploy_cleanup_finished_at === 'number'
+      ? { deploy_cleanup_finished_at: value.deploy_cleanup_finished_at }
       : {}),
     ...(state === 'queued' &&
     typeof value.deploy_launch_requested_at === 'number'
@@ -8015,6 +8037,49 @@ function normalizeQueue(raw) {
     )) {
       const normalized = normalizeRepoOperation(operation);
       if (normalized) {
+        // A missing process field must not become proof that a script never ran.
+        // Keep the refusal across unrelated saves, including a diagnosis update.
+        if (
+          normalized.kind === 'deploy' &&
+          (normalized.execution_hold ||
+            normalized.deploy_exclusion ||
+            normalized.state === 'queued' ||
+            normalized.state === 'retry_pending') &&
+          (!isDeepStrictEqual(normalized, operation) ||
+            normalized.subjects.some((subject) => {
+              const entries = Object.entries(
+                isRecord(raw.attempts) ? raw.attempts : {}
+              );
+              return entries.some(([key, value]) => {
+                if (
+                  !isRecord(value) ||
+                  value.bead_id !== subject.bead_id ||
+                  !isRecord(value.quickfix_landing) ||
+                  !value.quickfix_landing.deploy_wait
+                ) {
+                  return false;
+                }
+                const attempt = q.attempts[key];
+                return (
+                  !attempt ||
+                  value.attempt_id !== key ||
+                  value.dismissed_at !== attempt.dismissed_at ||
+                  value.quickfix_lane !== attempt.quickfix_lane ||
+                  value.repo !== attempt.repo ||
+                  value.target_base !== attempt.target_base ||
+                  value.status !== attempt.status ||
+                  value.cause !== attempt.cause ||
+                  value.shared_placement_id !== attempt.shared_placement_id ||
+                  !isDeepStrictEqual(
+                    value.quickfix_landing,
+                    attempt.quickfix_landing
+                  )
+                );
+              });
+            }))
+        ) {
+          normalized.deploy_evidence_invalid = true;
+        }
         q.repo_operations[operation_id] = normalized;
       }
     }
@@ -12665,7 +12730,7 @@ export function createQueueStore(options = {}) {
      * handshake. Check it on the exact queue revision being committed.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, expected_revision: number, canCancel: (operation: RepoOperation) => boolean }} input
+     * @param {{ operation_id: string, repo_id: string, expected_revision: number, canCancel: (operation: RepoOperation, next:Queue) => boolean, exclusion?:import('./deploy-exclusion.js').DeployRequest & {action:import('./deploy-exclusion.js').DeployAction} }} input
      */
     cancelRepoOperation(workspace, input) {
       return applyMutation(workspace, input.expected_revision, (next) => {
@@ -12676,13 +12741,39 @@ export function createQueueStore(options = {}) {
           (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
           (operation.state !== 'queued' &&
             operation.state !== 'retry_pending') ||
-          !input.canCancel(operation)
+          !input.canCancel(operation, next)
         ) {
           return false;
         }
         operation.state = 'cancelled';
         operation.cancellation_reason = 'user_request';
         operation.finished_at = now();
+        const exclusion = input.exclusion;
+        if (exclusion) {
+          operation.deploy_exclusion = {
+            ...exclusion,
+            repo_id: operation.repo_id,
+            at: operation.finished_at,
+            source: 'explicit_confirmation',
+            revision: next.revision + 1
+          };
+          if (exclusion.action === 'skip-deploy') {
+            const landing =
+              next.attempts[exclusion.quickfix_attempt_id ?? '']
+                ?.quickfix_landing;
+            if (
+              !landing?.deploy_wait ||
+              landing.deploy_wait.operation_id !== input.operation_id
+            ) {
+              return false;
+            }
+            operation.deploy_exclusion.hold_reason = operation.hold_reason;
+            operation.cancellation_reason = 'deploy_skipped';
+            landing.deploy_skip_request_id = exclusion.request_id;
+            delete operation.execution_hold;
+            delete operation.hold_reason;
+          }
+        }
         delete operation.verify_wait_timeout_ms;
         return true;
       });
@@ -13440,7 +13531,13 @@ export function createQueueStore(options = {}) {
     supersedeRepoOperation(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const operation = next.repo_operations[input.operation_id];
-        if (!operation || operation.superseded_by) return false;
+        if (
+          !operation ||
+          operation.superseded_by ||
+          operation.cancellation_reason === 'deploy_skipped'
+        ) {
+          return false;
+        }
         operation.superseded_by = input.successor_id;
         return true;
       });
@@ -16573,6 +16670,22 @@ export function createQueueStore(options = {}) {
               bead_id: cur.bead_id
             })
           );
+          const landing = next.attempts[attempt_id].quickfix_landing;
+          if (
+            landing?.deploy_skip_request_id &&
+            landing.deploy_wait &&
+            next.attempts[attempt_id].status === 'done'
+          ) {
+            const operation =
+              next.repo_operations[landing.deploy_wait.operation_id];
+            if (
+              operation?.deploy_exclusion?.request_id ===
+                landing.deploy_skip_request_id &&
+              operation.deploy_exclusion.quickfix_attempt_id === attempt_id
+            ) {
+              operation.deploy_cleanup_finished_at = now();
+            }
+          }
         }
         removeFromLanes(next, bead_id);
         removeVerifyRepairs(next, bead_id);

@@ -44,6 +44,7 @@ import {
 import { chipPopoverTemplate } from '../chip-popover.js';
 import { stepperTemplate } from '../stepper.js';
 import { timeSpan } from '../time-text.js';
+import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
 import {
   autoResumeRefusalBadge,
   autoResumeText,
@@ -2507,6 +2508,9 @@ export function interactiveSessionClosingTemplate(views) {
  * only, worker-phase2 §6).
  * @property {boolean} [discard_action] - Render the [폐기] action.
  * @property {import('./tile-resolve.js').DeployActions} [deploy_actions]
+ * @property {import('../../../server/worker/deploy-exclusion.js').DeployCard} [deploy_card]
+ * @property {boolean} [deploy_unknown]
+ * @property {string} [merge_sha]
  * @property {boolean} [resolve_action] - Render the [세션에서 이어가기] action
  * (UI-jw27 §4, UI-18a5 §3.2). 슬롯 6 액션 foot에서 그 행의 [워커로 이어가기]
  * 바로 앞에 서고, 재료(확인 필요·실패·외부 작업 완료 행)가 없으면 필드도
@@ -4809,7 +4813,8 @@ export function miniRow(item, options = {}) {
     : '';
   const session_before = (/** @type {string} */ slot) =>
     anchor === slot ? resolve_only : '';
-  const resolve_el = html`${anchor === null || anchor === 'handoff'
+  const resolve_el = html`${exclusionButton(item.deploy_card)}${anchor ===
+    null || anchor === 'handoff'
     ? resolve_only
     : ''}${handoff_el}`;
   const discard = item.discard;
@@ -4929,6 +4934,7 @@ export function miniRow(item, options = {}) {
     item.shelve_action ||
     item.defer_action ||
     item.deploy_actions ||
+    item.deploy_card?.action ||
     item.resolve_action ||
     item.handoff_action ||
     item.discard_action ||
@@ -5005,7 +5011,7 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${item.cleanup_stopped
+          ${exclusionProgress(item.deploy_card)}${item.cleanup_stopped
             ? html`<div class="worker-mini__reason-line">
                 <div>${item.cleanup_stopped.label}</div>
                 ${cleanupStepperTemplate(item.cleanup_stopped.step)}

@@ -73,6 +73,7 @@ import {
   createCompletionActionDriver,
   createCompletionIntentCoordinator
 } from './completion-intent.js';
+import { exclusionHistory } from './deploy-exclusion.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
@@ -1330,6 +1331,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     },
     manualDeployAllowed: () =>
       ATTACHMENTS.get(keyFor(workspace_root))?.repo === repo,
+    readDeployIssue: (bead_id) => bd.readIssue(bead_id),
     repairHandoff: createOperationRepairHandoff(bd),
     gitRun,
     notify,
@@ -4074,11 +4076,22 @@ export function readBeadTimeline(workspace_root, bead_id, options = {}) {
   if (!att || typeof bead_id !== 'string' || bead_id.length === 0) {
     return [];
   }
+  /** @type {import('./bead-timeline.js').TimelineEvent[]} */
+  let events = [];
   try {
-    return att.timeline.readTimeline(bead_id, options);
+    events = att.timeline.readTimeline(bead_id, options);
   } catch {
-    return [];
+    // Exclusion events can still be reconstructed from the atomic queue write.
   }
+  if (att.repoOperationCoordinator && att.runtime?.queueStore) {
+    const queue = att.runtime.queueStore.snapshot(keyFor(workspace_root));
+    const excluded = exclusionHistory(queue, bead_id);
+    if (excluded.length) {
+      const all = [...events, ...excluded].sort((a, b) => a.at - b.at);
+      return options.limit ? all.slice(-options.limit) : all;
+    }
+  }
+  return events;
 }
 
 /**

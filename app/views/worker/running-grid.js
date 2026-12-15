@@ -42,6 +42,7 @@ import { chipPopoverTemplate } from '../chip-popover.js';
 import { execReceiptActor, formatExecReceipt } from '../exec-format.js';
 import { timeSpan } from '../time-text.js';
 import { activityLabel } from './activity-label.js';
+import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
 import {
   failureCategory,
   failureCauseLine,
@@ -149,6 +150,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {{ label: string, started_at: number|null }} [deploy_wait] - Landing badge and verified execution clock.
  * @property {import('./merge-live-progress.js').DirectDeployment} [deployment]
  * @property {import('./tile-resolve.js').DeployActions} [deploy_actions]
+ * @property {import('../../../server/worker/deploy-exclusion.js').DeployCard} [deploy_card]
+ * @property {boolean} [deploy_unknown]
  * @property {boolean} [landing_deploy_failure]
  * @property {boolean} [provider_hold] - 공급자 회복을 기다리는 paused leaf.
  * 사용자 일시정지와 달리 슬롯 1 판정 뱃지와 슬롯 6 복구 액션을 얻는다.
@@ -2101,7 +2104,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   const resolve_label = tile.landing_deploy_failure
     ? '세션에서 해결'
     : '세션에서 이어가기';
-  const resolve_only = tile.deploy_actions
+  const existing_actions = tile.deploy_actions
     ? deployActionsTemplate(tile.deploy_actions)
     : tile.resolve_action
       ? html`<button
@@ -2118,6 +2121,10 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // [워커로 이어가기] (UI-nuwy §3.6) of a 확인 필요 tile: the conversation
   // handoff, right after [세션에서 이어가기]; `tileResolveFields` alone decides
   // whether it stands.
+  const exclude = exclusionButton(tile.deploy_card);
+  const resolve_only = exclude
+    ? html`${existing_actions}${exclude}`
+    : existing_actions;
   const handoff_button = tile.handoff_action
     ? html`<button
         type="button"
@@ -2359,7 +2366,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${deployment
+    ${exclusionProgress(tile.deploy_card)}${tile.deploy_unknown
+      ? '배포 대상을 확인할 수 없습니다. 목록을 다시 확인하세요.'
+      : ''}${deployment
       ? mergeLiveProgressTemplate({ operation: deployment }, tile.root_dir)
       : ''}${humanWaitProgress(tile.human_wait)}${failure &&
     (failure_tile || failure_resume_wait)

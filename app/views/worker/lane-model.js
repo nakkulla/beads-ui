@@ -4458,6 +4458,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
       pr_wait.push({
         ...base(bead_id),
         lane: 'pr_wait',
+        ...(entry.merge_sha ? { merge_sha: entry.merge_sha } : {}),
         ...prWaitLaneOriginFields(entry, last_impl_by_bead),
         ...(last_impl_by_bead.get(bead_id)?.exec === 'session'
           ? { exec: 'session' }
@@ -5573,6 +5574,51 @@ export function buildLanes(workspaces, workspaces_state, options) {
     item.interactive_sessions =
       interactive_by_bead.get(`${item.root_dir}\u0000${item.id}`) || [];
     const workspace = list.find((entry) => entry.root_dir === item.root_dir);
+    const cards =
+      /** @type {Record<string,import('../../../server/worker/deploy-exclusion.js').DeployCard>|undefined} */ (
+        workspace?.deploy_cards
+      );
+    if (cards || item.deploy_wait) {
+      const attempt = workspace?.attempts?.[item.attempt_id ?? ''];
+      const id =
+        attempt?.quickfix_deploy?.id ??
+        attempt?.quickfix_landing?.deploy_wait?.operation_id ??
+        attempt?.quickfix_landing?.deploy_operation_id;
+      const card = id
+        ? cards?.[id]
+        : item.lane === 'pr_wait'
+          ? Object.values(cards ?? {}).find(
+              (entry) =>
+                !entry.target.quickfix_attempt_id &&
+                entry.target.bead_id === item.id &&
+                entry.target.merged_sha === item.merge_sha
+            )
+          : undefined;
+      if (
+        card &&
+        card.target.root_dir === item.root_dir &&
+        (!card.action ||
+          (card.target.bead_id === item.id &&
+            (!card.target.quickfix_attempt_id ||
+              card.target.quickfix_attempt_id === item.attempt_id)))
+      ) {
+        item.deploy_card = card;
+        if (card.receipt && item.deploy_wait) {
+          delete item.deployment;
+          item.deploy_wait = {
+            label:
+              card.receipt.action === 'cancel' ? '배포 대기 취소' : '배포 생략',
+            started_at: null
+          };
+        }
+      } else if (
+        item.deploy_wait &&
+        !attempt?.quickfix_deploy &&
+        attempt?.quickfix_landing?.deploy_wait?.state !== 'succeeded'
+      ) {
+        item.deploy_unknown = true;
+      }
+    }
     const targets =
       /** @type {any} */ (workspace)?.spec_authoring?.[item.id] || [];
     Object.assign(item, specAuthoringFields(targets, item));

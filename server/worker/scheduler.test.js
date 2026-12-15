@@ -58074,7 +58074,7 @@ describe('scheduler quick_fix deployment continuation', () => {
   const JOB_SCRIPT = 'repo-ops/post-merge.d/reindex';
   const CONFIG_PATH = 'repo-ops/config.toml';
 
-  function deploymentWorkspace() {
+  function deploymentWorkspace(held = false) {
     const repo = path.join(tmp_state, 'repo');
     const deploy_path = path.join(repo, '.worktrees', '.repo-ops-deploy');
     const queue_path = path.join(tmp_state, 'queue.json');
@@ -58150,7 +58150,10 @@ describe('scheduler quick_fix deployment continuation', () => {
         }
       }
       if (verb === 'show' && arg === `${HEAD}:${CONFIG_PATH}`) {
-        return success(`[deploy]\nscript = "${DEPLOY_SCRIPT}"`);
+        return success(
+          `[deploy]\nscript = "${DEPLOY_SCRIPT}"` +
+            (held ? '\ntimeout_mode = "progress"' : '')
+        );
       }
       if (verb === 'cat-file' && arg === 'blob') {
         return success('#!/bin/sh\nexit 0\n');
@@ -58159,7 +58162,11 @@ describe('scheduler quick_fix deployment continuation', () => {
     };
     const deployWorktree = {
       bindTarget: async () => ({ ok: true, target_sha: HEAD }),
-      readState: async () => ({ ok: true, head: null, clean: true }),
+      readState: async () => ({
+        ok: true,
+        head: held ? HEAD : null,
+        clean: true
+      }),
       ensureAligned: async () => ({
         ok: true,
         path: deploy_path,
@@ -58208,6 +58215,20 @@ describe('scheduler quick_fix deployment continuation', () => {
         store,
         locks: createLockManager(),
         gitRun,
+        readDeployIssue: async () => ({
+          id: 'S1',
+          status,
+          metadata: { route: 'quick_fix', impl_review: 'reviewer@' + HEAD }
+        }),
+        resolveBase: async () => ({
+          ok: true,
+          remote: 'origin',
+          local_only: false,
+          base: 'main',
+          declared: true,
+          base_oid: HEAD,
+          remote_ref: 'refs/remotes/origin/main'
+        }),
         runner: /** @type {never} */ (runner),
         deployWorktree: /** @type {never} */ (deployWorktree),
         deployLock: async () => ({
@@ -58270,6 +58291,117 @@ describe('scheduler quick_fix deployment continuation', () => {
       bd
     };
   }
+
+  async function skippedQuickfix() {
+    const env = deploymentWorkspace(true);
+    await env.settle();
+    const { repoOperations, store } = env.worker;
+    await repoOperations.reconcile(WS);
+    const queue = store.snapshot(WS);
+    const id = String(
+      queue.attempts[ATTEMPT].quickfix_landing?.deploy_wait?.operation_id
+    );
+
+    const card = repoOperations.deployCards(queue)[id];
+    expect(card.action).toBe('skip-deploy');
+    const outcome = await repoOperations.excludeDeploy('skip-deploy', {
+      ...card.target,
+      confirmed: true,
+      request_id: 'skip-a'
+    });
+    expect(outcome.applied).toBe(true);
+    return { env, id };
+  }
+
+  test('keeps the skipped deployment pending while the next operation owns the execution slot', async () => {
+    const { env, id } = await skippedQuickfix();
+    const { store, repoOperations } = env.worker;
+    const first = store.snapshot(WS).repo_operations[id];
+    const next = store.ensureRepoOperation(WS, {
+      operation_id: 'next',
+      repo_id: first.repo_id,
+      kind: 'deploy',
+      target_base: 'main',
+      target_sha: HEAD,
+      effective_base_sha: HEAD,
+      subjects: [{ bead_id: 'S2', merged_sha: HEAD }],
+      script_mode: '100755',
+      script_blob_sha: first.script_blob_sha
+    });
+    const next_attempt = next.queue.repo_operations.next.attempt_id;
+    store.startRepoOperation(WS, {
+      operation_id: 'next',
+      attempt_id: next_attempt,
+      process_identity: { pid: 1, pgid: 1, started_at: 1000 },
+      log_path: path.join(tmp_state, 'next.log')
+    });
+
+    const pending = await env.settle();
+
+    expect(pending).toMatchObject({ ok: true, pending: true });
+    expect(repoOperations.deployCards(store.snapshot(WS))[id].cleanup).toBe(
+      'pending'
+    );
+    expect(env.runner.start).not.toHaveBeenCalled();
+    expect(env.worktree.removeCompleted).not.toHaveBeenCalled();
+    expect(env.bd.setStatus).not.toHaveBeenCalled();
+  });
+
+  test('resumes skipped deployment cleanup after a failure without running the same job twice', async () => {
+    const { env, id } = await skippedQuickfix();
+    env.worktree.removeCompleted.mockRejectedValueOnce(
+      new Error('cleanup refused')
+    );
+    const stopped = await env.settle();
+    expect(stopped.ok).toBe(false);
+    const { store, repoOperations, quickfixLanding } = env.openWorker();
+    expect(repoOperations.deployCards(store.snapshot(WS))[id].cleanup).toBe(
+      'blocked'
+    );
+    store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: { status: 'failed' }
+    });
+
+    const finished = await quickfixLanding.settle({
+      attempt_id: ATTEMPT,
+      bead_id: 'S1',
+      target_base: 'main',
+      job_retry: true
+    });
+
+    expect(finished.ok).toBe(true);
+    expect(
+      env.runner.start.mock.calls.map(([call]) => call.script_path)
+    ).toEqual([expect.stringContaining(JOB_SCRIPT)]);
+    expect(env.bd.setStatus).toHaveBeenCalledExactlyOnceWith('S1', 'closed');
+    expect(repoOperations.deployCards(store.snapshot(WS))[id].cleanup).toBe(
+      'completed'
+    );
+  });
+
+  test('continues only the skipped direct landing after restart through one job, cleanup and close', async () => {
+    const { env, id } = await skippedQuickfix();
+    const resumed = env.openWorker();
+    resumed.scheduler.observeQuickfixDeployWaits(WS);
+    resumed.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() =>
+      expect(resumed.store.snapshot(WS).attempts[ATTEMPT].status).toBe('done')
+    );
+    const restored = env.openWorker();
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+
+    expect(
+      restored.repoOperations.deployCards(restored.store.snapshot(WS))[id]
+        .cleanup
+    ).toBe('completed');
+    expect(
+      env.runner.start.mock.calls.map(([call]) => call.script_path)
+    ).toEqual([expect.stringContaining(JOB_SCRIPT)]);
+    expect(env.worktree.removeCompleted).toHaveBeenCalledTimes(1);
+    expect(env.bd.setStatus).toHaveBeenCalledExactlyOnceWith('S1', 'closed');
+  });
 
   async function cancelledQuickfix() {
     const env = deploymentWorkspace();

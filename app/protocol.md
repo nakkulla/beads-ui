@@ -1644,6 +1644,43 @@ Content-Type: application/json
 - 미등록 경로, 공백이 든 ID, 0 이상의 안전한 정수가 아닌 버전 등은 HTTP 400
   `{"ok":false,"error":"bad_request"}`를 돌려준다.
 
+### 카드의 단일 배포 취소와 생략
+
+`GET /api/worker/queue?root_dir=<등록된 절대 경로>`와 Worker·모니터 갱신 자료에
+표시할 배포가 있으면 작업 번호별 `deploy_cards`를 싣는다. 기존 `repo_operations`
+목록과 세 필드 취소 요청은 그대로 쓴다. `action`이 `null`이면 `reason`을 읽고
+전송하지 않는다. 일반 취소는 실행 전의 한 건에만, 생략은 실행 예약 전 보류된
+단일 직접 반영 건에만 표시한다. 진행 중 진단 세션은 닫지 않는다.
+
+1. 최신 목록에서 저장소, 이슈, 작업, 시도, 기준 브랜치, 커밋과 영향을 대조한다.
+   `target`의 값은 그 판본 그대로 사용한다. 다른 저장소로 전환하거나 대상이
+   바뀌면 확인을 버린다.
+2. 사용자가 확인하면 `action`에 따라 `POST /api/worker/repo-operations/cancel`
+   또는 `POST /api/worker/repo-operations/skip-deploy`로 한 번만 전송한다.
+   `target`에 `confirmed:true`와 이 행동에만 쓰는 고정 `request_id`를 더한다.
+   생략은 `quickfix_attempt_id`가 필수다. 아래는 격리 예시다.
+
+```http
+POST /api/worker/repo-operations/skip-deploy
+Content-Type: application/json
+
+{"root_dir":"/repos/demo","operation_id":"8b2c4e0d9a1f5b7c3d6e2a90","expected_revision":42,"attempt_id":"8b2c4e0d9a1f5b7c3d6e2a90:1797288000651","quickfix_attempt_id":"demo-a-1797286089803-2","bead_id":"demo-a","target_base":"main","target_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","merged_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmed":true,"request_id":"demo-skip-a"}
+```
+
+3. HTTP 200의 `applied:true`와 `revision`은 취소가 저장됐음을 나타낸다. 다시
+   조회해 같은 작업의 `receipt`에서 요청 키, 입력 판본, 처리 판본, 두 시도와
+   대상을 대조한다. 동일 입력·키를 다시 받으면 `replayed:true`로 저장한 결과만
+   반환한다. `cleanup`은 생략 후 정리 진행(`pending`), 완료(`completed`),
+   중단(`blocked`)을 구분한다. 이슈의 Worker 이력에서도 결과를 확인할 수 있다.
+   다음 배포는 기존 순서대로 진행할 수 있다. 일반 취소는 이슈를 닫지 않는다.
+   생략 기록은 설치·종료·배포 성공 증명에 사용할 수 없다.
+
+잘못된 입력·미등록 경로는 HTTP 400, 조회 전용 화면 요청은 HTTP 403으로 거절한다.
+판본·대상 변경, 실행 근거 불명, 잠금 충돌, 정리 권한 불명, 키 충돌 등은 HTTP 200
+`{"ok":true,"applied":false,"reason":"deployment_changed","refresh":true}`처럼
+사유를 돌려준다. 응답이 유실되면 같은 키의 기록부터 다시 조회한다. 확인되지
+않으면 미확인으로 남기고 자동 재전송이나 수동 정리를 하지 않는다.
+
 ### HTTP 외부 작업 대기 API
 
 모든 요청은 등록된 워크스페이스의 절대 경로 `root_dir`를 받는다. POST 본문은
