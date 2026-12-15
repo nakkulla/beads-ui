@@ -64,11 +64,23 @@ function fixture() {
   /** @type {string[]} */
   let rows = [];
   const readProcesses = vi.fn(async () => rows.join('\n'));
+  /** @type {Record<number, {start:number, cpu:number, children:number}>} */
+  const counters = {};
+  const readCounters = vi.fn(async () => counters);
+  const readVmStat = vi.fn(
+    async () => `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Anonymous pages: 100.
+File-backed pages: 500.
+Pages wired down: 20.
+Pages occupied by compressor: 4.`
+  );
   const sampler = createResourceSampler({
     home,
     now: () => now,
     sources: () => new Map([[root, { attempts, repo_operations }]]),
     readProcesses,
+    readCounters,
+    readVmStat,
     cores: 8,
     bytes: 2 ** 35,
     memoryPressure: async () => null
@@ -80,8 +92,128 @@ function fixture() {
     await sampler.tick();
     return sampler.get(root);
   }
-  return { root, dir, attempts, repo_operations, sampler, tick, readProcesses };
+  return {
+    root,
+    dir,
+    attempts,
+    repo_operations,
+    sampler,
+    tick,
+    readProcesses,
+    counters,
+    readCounters,
+    readVmStat
+  };
 }
+
+test('adds CPU from a verification that starts and finishes between samples', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 20 };
+  await tick([ps(101, 1, 1)]);
+
+  counters[101] = { start: 10, cpu: 2, children: 29 };
+  const next = await tick([ps(101, 1, 2)]);
+
+  expect(next?.rows['UI-a'].cpu).toBe(2);
+});
+
+test('subtracts the whole previously observed subtree when nested children exit', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 2 };
+  counters[102] = { start: 11, cpu: 4, children: 3 };
+  counters[103] = { start: 12, cpu: 2, children: 0 };
+  await tick([ps(101, 1, 1), ps(102, 101, 4), ps(103, 102, 2)]);
+
+  counters[101] = { start: 10, cpu: 2, children: 15 };
+  const next = await tick([ps(101, 1, 2)]);
+
+  expect(next?.issues.cpu).toBe(1);
+});
+
+test('rejects a reused process number even inside the same ps start second', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 0 };
+  await tick([ps(101, 1, 1)]);
+
+  counters[101] = { start: 20, cpu: 2, children: 3 };
+  const next = await tick([ps(101, 1, 2)]);
+
+  expect(next?.rows['UI-a'].cpu).toBeNull();
+});
+
+test('keeps reaped shared work out of the issue that launched it', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 0 };
+  counters[102] = { start: 11, cpu: 2, children: 0 };
+  await tick([ps(101, 1, 1), ps(102, 101, 2, 'dolt')]);
+
+  counters[101] = { start: 10, cpu: 2, children: 7 };
+  const next = await tick([ps(101, 1, 2)]);
+
+  expect(next?.issues.cpu).toBe(0.2);
+});
+
+test('keeps resident memory but reports unknown CPU across a failed counter read with no live delta', async () => {
+  const { tick, counters, readCounters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 0 };
+  const sample = [ps(101, 1, 1)];
+  await tick(sample);
+  readCounters.mockRejectedValueOnce(new Error('unavailable'));
+
+  const failed = await tick(sample);
+  counters[101] = { start: 10, cpu: 1, children: 8 };
+  const recovered = await tick(sample);
+
+  expect(failed?.rows['UI-a']).toMatchObject({ cpu: null, rss: 102400 });
+  expect(recovered?.issues.cpu).toBeNull();
+});
+
+test('measures anonymous, wired and compressed physical pages independently of process RSS', async () => {
+  const { tick, readVmStat } = fixture();
+  const sample = [ps(101, 1, 1)];
+
+  const measured = await tick(sample);
+  readVmStat.mockResolvedValueOnce('Anonymous pages: 100.');
+  const incomplete = await tick(sample);
+
+  expect(measured?.memory_used).toBe(124 * 16384);
+  expect(incomplete).toMatchObject({
+    memory_used: null,
+    issues: { rss: 102400 }
+  });
+});
+
+test('avoids charging a dying child twice when it disappears between ps and the counter read', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 0 };
+  counters[102] = { start: 11, cpu: 4, children: 0 };
+  await tick([ps(101, 1, 1), ps(102, 101, 4)]);
+
+  counters[101] = { start: 10, cpu: 2, children: 6 };
+  delete counters[102];
+  const next = await tick([ps(101, 1, 2), ps(102, 101, 6)]);
+
+  expect(next?.issues.cpu).toBeCloseTo(0.6);
+});
+
+test('defers the live baseline of a zombie until its parent actually reaps it', async () => {
+  const { tick, counters } = fixture();
+  counters[101] = { start: 10, cpu: 1, children: 0 };
+  counters[102] = { start: 11, cpu: 8, children: 3 };
+  await tick([ps(101, 1, 1), ps(102, 101, 8)]);
+
+  counters[101] = { start: 10, cpu: 2, children: 4 };
+  delete counters[102];
+  const waiting = await tick([
+    ps(101, 1, 2),
+    ps(102, 101, 0).replace(' Ss ', ' Z ')
+  ]);
+  counters[101] = { start: 10, cpu: 3, children: 18 };
+  const reaped = await tick([ps(101, 1, 3)]);
+
+  expect(waiting?.issues).toEqual({ cpu: 1, rss: 102400 });
+  expect(reaped?.issues.cpu).toBeCloseTo(0.8);
+});
 
 test('counts each descendant under its nearest verified owner across groups, keeping Dolt separate', async () => {
   const { root, attempts, tick } = fixture();

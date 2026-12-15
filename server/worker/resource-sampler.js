@@ -3,11 +3,13 @@
  *
  * @import { WorkerResources, MachineResources, IssueResource, ResourceUsage, VerificationResource } from '../../types/worker-resources.js'
  * @import { Run } from './verification-records.js'
- * @typedef {{pid:number,ppid:number,pgid:number,started_at:number,cpu:number,rss:number,dolt:boolean}} Sample
+ * @typedef {{start:number,cpu:number,children:number}} Counters
+ * @typedef {{pid:number,ppid:number,pgid:number,started_at:number,cpu:number,rss:number,dolt:boolean,counters?:Counters|null}} Sample
  * @typedef {{pid:number,pgid:number,started_at:number}} Identity
  * @typedef {{attempts:Record<string,any>,repo_operations:Record<string,any>}} Source
  * @typedef {{root:string,bead_id:string,ids:string[],verification?:VerificationResource}} Subject
- * @typedef {{at_ms:number,records:Map<number,{sample:Sample,owner:string}>}} Frame
+ * @typedef {{sample:Sample,owner:string|null}} OwnedSample
+ * @typedef {{at_ms:number,records:Map<number,OwnedSample>}} Frame
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -27,6 +29,49 @@ const exec = promisify(execFile);
 const INTERVAL = 5000;
 const SHARED = 'shared';
 
+/**
+ * @param {Map<number,Sample>} table
+ * @returns {Promise<Record<number,Counters>>}
+ */
+async function readCounters(table) {
+  // Read parents first so a child cannot be both live and already reaped
+  // in the same batch, even when PID allocation has wrapped.
+  /** @type {Set<number>} */
+  const seen = new Set();
+  /** @type {string[]} */
+  const pids = [];
+  for (const sample of table.values()) {
+    /** @type {string[]} */
+    const chain = [];
+    /** @type {Sample|undefined} */
+    let cursor = sample;
+    while (cursor && !seen.has(cursor.pid)) {
+      seen.add(cursor.pid);
+      chain.push(String(cursor.pid));
+      cursor = table.get(cursor.ppid);
+    }
+    pids.push(...chain.reverse());
+  }
+  const { stdout } = await exec(
+    'python3',
+    ['-I', path.join(import.meta.dirname, 'macos-resources.py'), ...pids],
+    { timeout: 1500, maxBuffer: 8 * 1024 * 1024 }
+  );
+  const result = JSON.parse(stdout);
+  for (const [pid, sample] of table) {
+    const entry = result[pid];
+    if (
+      !entry ||
+      entry.started_at !== sample.started_at ||
+      entry.ppid !== sample.ppid ||
+      entry.pgid !== sample.pgid
+    ) {
+      delete result[pid];
+    }
+  }
+  return result;
+}
+
 async function readProcesses() {
   const { stdout } = await exec(
     '/bin/ps',
@@ -38,6 +83,27 @@ async function readProcesses() {
     }
   );
   return stdout;
+}
+
+async function readVmStat() {
+  if (process.platform !== 'darwin') {
+    return '';
+  }
+  const { stdout } = await exec('/usr/bin/vm_stat', [], {
+    timeout: 1000,
+    env: { ...process.env, LC_ALL: 'C' }
+  });
+  return stdout;
+}
+
+/** @param {string} output */
+function memoryUsed(output) {
+  const size = Number(/page size of (\d+) bytes/.exec(output)?.[1]);
+  const pages =
+    Number(/^Anonymous pages:\s+(\d+)\.$/m.exec(output)?.[1]) +
+    Number(/^Pages wired down:\s+(\d+)\.$/m.exec(output)?.[1]) +
+    Number(/^Pages occupied by compressor:\s+(\d+)\.$/m.exec(output)?.[1]);
+  return size > 0 && Number.isSafeInteger(size * pages) ? size * pages : null;
 }
 
 async function memoryPressure() {
@@ -58,12 +124,14 @@ async function memoryPressure() {
 function processes(output) {
   /** @type {Map<number,Sample>} */
   const result = new Map();
+  /** @type {Map<number,Sample>} */
+  const zombies = new Map();
   for (const line of output.split('\n')) {
     const m =
       /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s+(\d+)\s+(.*)$/.exec(
         line
       );
-    if (!m || m[4].startsWith('Z')) {
+    if (!m) {
       continue;
     }
     const started_at = Date.parse(m[5]);
@@ -74,7 +142,8 @@ function processes(output) {
       Number(m[9]);
     const pid = Number(m[1]);
     if (Number.isFinite(started_at) && Number.isFinite(cpu)) {
-      result.set(pid, {
+      const rows = m[4].startsWith('Z') ? zombies : result;
+      rows.set(pid, {
         pid,
         ppid: Number(m[2]),
         pgid: Number(m[3]),
@@ -88,7 +157,7 @@ function processes(output) {
   if (!result.size) {
     throw new Error('process sample unavailable');
   }
-  return result;
+  return { table: result, zombies };
 }
 
 /** @param {string} file */
@@ -380,7 +449,111 @@ function cpuTimes() {
 }
 
 /**
- * @param {{sources:()=>Map<string,Source>,home?:string,now?:()=>number,cores?:number,bytes?:number,readProcesses?:()=>Promise<string>,memoryPressure?:()=>Promise<MachineResources['memory_pressure']>,publish?:()=>void,write_pressure?:boolean}} options
+ * @param {Sample} old
+ * @param {Sample} current
+ */
+function sameProcess(old, current) {
+  return (
+    old.started_at === current.started_at &&
+    old.pgid === current.pgid &&
+    (!old.counters ||
+      !current.counters ||
+      old.counters.start === current.counters.start)
+  );
+}
+
+/**
+ * A parent's reaped time includes the entire lifetime of each exited child,
+ * including its own reaped children. Debit every vanished node once, at the
+ * first surviving parent, stopping at children still sampled independently.
+ *
+ * @param {Frame|null} previous
+ * @param {Map<number,Sample>} table
+ * @param {Map<number,Sample>} zombies
+ * @param {Frame['records']} next
+ */
+function exitedBaselines(previous, table, zombies, next) {
+  /** @type {Map<number,number|null>} */
+  const totals = new Map();
+  if (!previous) {
+    return totals;
+  }
+  const { records } = previous;
+  for (const { sample, owner } of records.values()) {
+    const live = table.get(sample.pid);
+    // A child seen by ps can already be in its parent's reaped counter.
+    // Keep its live ps delta, but discard that parent's ambiguous increment.
+    if (live && live.counters !== null && sameProcess(sample, live)) {
+      continue;
+    }
+    let cursor = sample;
+    for (let depth = 0; depth < records.size; depth++) {
+      // ps reports zero time for zombies. Carry the last live subtree
+      // until wait() transfers its lifetime to the surviving parent.
+      const zombie = zombies.get(cursor.pid);
+      if (
+        zombie &&
+        sameProcess(cursor, zombie) &&
+        zombie.ppid === cursor.ppid
+      ) {
+        if (!live) {
+          next.set(sample.pid, { sample, owner });
+        }
+        break;
+      }
+      const parent = records.get(cursor.ppid);
+      if (!parent || parent.sample.pid === cursor.pid) {
+        break;
+      }
+      const { pid } = parent.sample;
+      const survivor = table.get(pid);
+      if (survivor && sameProcess(parent.sample, survivor)) {
+        const prior = sample.counters;
+        const total = totals.get(pid);
+        if (
+          !prior ||
+          !owner ||
+          owner !== parent.owner ||
+          total === null ||
+          live
+        ) {
+          totals.set(pid, null);
+        } else {
+          totals.set(pid, (total ?? 0) + prior.cpu + prior.children);
+        }
+        break;
+      }
+      cursor = parent.sample;
+    }
+  }
+  return totals;
+}
+
+/**
+ * @param {Sample} old
+ * @param {Sample} sample
+ * @param {number|null} baseline
+ */
+function cpuSeconds(old, sample, baseline = 0) {
+  const prior = old.counters;
+  const current = sample.counters;
+  if (!current || !prior) {
+    const live = sample.cpu - old.cpu;
+    return live === 0 && (current === null || prior === null) ? null : live;
+  }
+  const own = current.cpu - prior.cpu;
+  const reaped = current.children - prior.children;
+  if (own < 0) {
+    return null;
+  }
+  if (baseline === null || reaped < baseline || sample.pid === process.pid) {
+    return own || null;
+  }
+  return own + (reaped - baseline);
+}
+
+/**
+ * @param {{sources:()=>Map<string,Source>,home?:string,now?:()=>number,cores?:number,bytes?:number,readProcesses?:()=>Promise<string>,readCounters?:typeof readCounters,readVmStat?:typeof readVmStat,memoryPressure?:()=>Promise<MachineResources['memory_pressure']>,publish?:()=>void,write_pressure?:boolean}} options
  */
 export function createResourceSampler(options) {
   const now = options.now || Date.now;
@@ -489,12 +662,40 @@ export function createResourceSampler(options) {
         return;
       }
       delay.enable();
-      const [output, memory_pressure] = await Promise.all([
+      const [output, memory_pressure, memory_used] = await Promise.all([
         (options.readProcesses || readProcesses)(),
-        (options.memoryPressure || memoryPressure)().catch(() => null)
+        (options.memoryPressure || memoryPressure)().catch(() => null),
+        (options.readVmStat || readVmStat)()
+          .then(memoryUsed)
+          .catch(() => null)
       ]);
+      const { table, zombies } = processes(output);
+      const { roots, subjects, owner_keys } = await ownership(
+        sources,
+        table,
+        runs
+      );
+      /** @type {Map<number,OwnedSample>} */
+      const records = new Map();
+      /** @type {Map<number,Sample>} */
+      const owned = new Map();
+      for (const sample of table.values()) {
+        const owner = ancestor(sample, table, roots) ?? null;
+        records.set(sample.pid, { sample, owner });
+        if (owner) {
+          owned.set(sample.pid, sample);
+        }
+      }
+      const collect =
+        options.readCounters ||
+        (process.platform === 'darwin' ? readCounters : null);
+      if (collect && owned.size) {
+        const counters = await collect(owned).catch(() => null);
+        for (const sample of owned.values()) {
+          sample.counters = counters?.[sample.pid] ?? null;
+        }
+      }
       const at_ms = now();
-      const table = processes(output);
       const current = cpuTimes();
       const cores = options.cores || current.cores;
       const idle_pct =
@@ -511,21 +712,14 @@ export function createResourceSampler(options) {
       times = current;
       const loop_delay_ms = delay.count ? delay.percentile(95) / 1e6 : null;
       delay.reset();
-      const { roots, subjects, owner_keys } = await ownership(
-        sources,
-        table,
-        runs
-      );
-      /** @type {Frame} */
-      const frame = { at_ms, records: new Map() };
       const elapsed = previous ? at_ms - previous.at_ms : 0;
       const shared = emptyUsage();
       const issues = emptyUsage();
       /** @type {Map<string,ResourceUsage>} */
       const totals = new Map();
-      for (const sample of table.values()) {
-        const owner = ancestor(sample, table, roots);
-        if (!owner) {
+      const baselines = exitedBaselines(previous, table, zombies, records);
+      for (const { sample, owner } of records.values()) {
+        if (!owner || !table.has(sample.pid)) {
           continue;
         }
         const key = owner_keys.get(owner) || SHARED;
@@ -533,18 +727,16 @@ export function createResourceSampler(options) {
         const stable =
           before &&
           before.owner === owner &&
-          before.sample.started_at === sample.started_at &&
-          before.sample.pgid === sample.pgid &&
+          sameProcess(before.sample, sample) &&
           elapsed > 0 &&
           elapsed < 15000 &&
           sample.cpu >= before.sample.cpu;
-        frame.records.set(sample.pid, { sample, owner });
+        const seconds = stable
+          ? cpuSeconds(before.sample, sample, baselines.get(sample.pid))
+          : null;
         const usage = {
           rss: sample.rss,
-          cpu:
-            stable && before
-              ? ((sample.cpu - before.sample.cpu) * 1000) / elapsed
-              : null
+          cpu: seconds !== null ? (seconds * 1000) / elapsed : null
         };
         if (key === SHARED) {
           add(shared, usage);
@@ -581,7 +773,7 @@ export function createResourceSampler(options) {
         };
         next.set(root, rows);
       }
-      previous = frame;
+      previous = { at_ms, records };
       by_root = next;
       generations = ids;
       const running = runs.filter((run) => run.state === 'running');
@@ -593,6 +785,7 @@ export function createResourceSampler(options) {
         at_ms,
         cores,
         bytes: options.bytes || os.totalmem(),
+        memory_used,
         memory_pressure,
         idle_pct,
         issues,

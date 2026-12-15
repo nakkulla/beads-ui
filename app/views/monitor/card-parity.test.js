@@ -1697,11 +1697,14 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       at_ms: NOW,
       cores: 16,
       bytes: 64 * 2 ** 30,
+      idle_pct: 25,
+      memory_used: 32 * 2 ** 30,
+      memory_pressure: 'normal',
       mode: 'observe',
       target: 10,
       granted: 2,
       issues: { cpu: 4.6, rss: 6.3 * 2 ** 30 },
-      shared: { cpu: null, rss: null },
+      shared: { cpu: 1.4, rss: null },
       rows: {
         'R-1': {
           cpu: 4.6,
@@ -1728,6 +1731,24 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     const { worker, monitor } = await drawBothTabs(undefined, { resources });
 
     for (const mount of [worker, monitor]) {
+      const summary = mount.querySelector('.resource-summary');
+      expect(
+        summary
+          ?.querySelector('[aria-label="전체 CPU"]')
+          ?.getAttribute('aria-valuenow')
+      ).toBe('75');
+      expect(
+        summary
+          ?.querySelector('[aria-label="전체 메모리"]')
+          ?.getAttribute('aria-valuenow')
+      ).toBe('50');
+      expect(summary?.textContent).toContain('메모리 압박 정상');
+      expect(
+        Array.from(
+          summary?.querySelectorAll('.resource-cpu-track i') || [],
+          (part) => parseFloat(/** @type {HTMLElement} */ (part).style.width)
+        )
+      ).toEqual([expect.closeTo(28.75), 8.75, 37.5, 25]);
       const running = cardsByBead(mount).get('R-1');
       const waiting = cardsByBead(mount).get('W-1');
       expect(running?.textContent).toContain('29%');

@@ -1,0 +1,54 @@
+import { render } from 'lit-html';
+import { expect, test } from 'vitest';
+import { createResourceView } from './resource-usage.js';
+
+/** @returns {import('../../../types/worker-resources.js').WorkerResources} */
+function device() {
+  return {
+    at_ms: 5000,
+    cores: 8,
+    bytes: 2 ** 35,
+    memory_used: null,
+    memory_pressure: null,
+    idle_pct: null,
+    issues: { cpu: null, rss: null },
+    shared: { cpu: null, rss: null },
+    mode: 'observe',
+    target: null,
+    granted: null,
+    recommended: null,
+    reason: null,
+    rows: {}
+  };
+}
+
+test('leaves missing machine samples empty without zero-valued bars', () => {
+  const mount = document.createElement('div');
+
+  render(createResourceView(mount).header(device()), mount);
+
+  expect(
+    mount.querySelectorAll('[role="meter"], .resource-track i')
+  ).toHaveLength(0);
+  expect(mount.textContent).toContain('메모리 압박 미확인');
+  expect(mount.textContent).not.toMatch(/0%|NaN/);
+});
+
+test('shows only the measured busy bar when attributed estimates exceed it', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  value.idle_pct = 75;
+  value.issues.cpu = 3;
+  value.shared.cpu = 1;
+
+  render(createResourceView(mount).header(value), mount);
+
+  expect(
+    mount
+      .querySelector('[aria-label="전체 CPU"]')
+      ?.getAttribute('aria-valuenow')
+  ).toBe('25');
+  expect(mount.querySelector('.resource-cpu-track')).toBeNull();
+  expect(mount.textContent).toContain('기타/미분류 미확인');
+  expect(mount.textContent).toContain('추정 합계가 전체 사용량을 초과');
+});

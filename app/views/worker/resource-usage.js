@@ -157,14 +157,15 @@ export function resourceProgress(resource) {
  * @param {number|null} value
  * @param {number} total
  * @param {string} text
+ * @param {number[]} [parts]
  */
-function gauge(label, value, total, text) {
-  const ratio = value === null ? null : (value * 100) / total;
+function gauge(label, value, total, text, parts) {
+  const ratio = value === null || !(total > 0) ? null : (value * 100) / total;
   const width = ratio === null ? 0 : Math.max(0, Math.min(100, ratio));
   return html`<div class="resource-metric">
     <span>${label}</span
     ><span
-      class="resource-track"
+      class=${parts ? 'resource-track resource-cpu-track' : 'resource-track'}
       role=${ifDefined(ratio === null ? undefined : 'meter')}
       aria-label=${label}
       aria-valuemin="0"
@@ -172,7 +173,11 @@ function gauge(label, value, total, text) {
       aria-valuenow=${ifDefined(ratio === null ? undefined : width)}
       aria-valuetext=${text}
     >
-      <i style=${'width:' + width + '%'}></i> </span
+      ${ratio === null
+        ? ''
+        : (parts || [width]).map(
+            (part) => html`<i style=${'width:' + part + '%'}></i>`
+          )} </span
     ><b>${text}</b>
   </div>`;
 }
@@ -210,10 +215,12 @@ function chart(value) {
         ? '미확인'
         : cpu.toFixed(1) + ' / ' + cores + '코어 (' + percent(cpu, cores) + ')'}
     </div>
-    <div>메모리 ${memory(rss)} / ${memory(bytes)}</div>
+    <div>상주 메모리 ${memory(rss)} / ${memory(bytes)}</div>
     <div>
-      확인된 작업과 하위 프로세스의 추정치입니다. 짧은 작업은 빠질 수 있고 상주
-      메모리는 공유 영역을 중복 집계할 수 있습니다.
+      이슈에 연결된 검증·스크립트·하위 에이전트를 합산한 추정치입니다. Mac에서는
+      부모가 회수한 짧은 작업의 CPU도 포함합니다. 소유자나 종료 기록을 확인할 수
+      없는 작업은 빠질 수 있습니다. 상주 메모리는 공유 영역을 중복 집계할 수
+      있습니다.
     </div>`;
 }
 
@@ -307,6 +314,61 @@ export function resourceUsage(resource, id) {
   );
 }
 
+/** @param {WorkerResources} device */
+function machineGauges(device) {
+  const { issues, shared, cores, bytes, memory_pressure } = device;
+  const idle = device.idle_pct ?? null;
+  const busy = idle === null ? null : 100 - idle;
+  const used = device.memory_used ?? null;
+  const issue_pct =
+    issues.cpu === null || !cores ? null : (issues.cpu * 100) / cores;
+  const shared_pct =
+    shared.cpu === null || !cores ? null : (shared.cpu * 100) / cores;
+  /** @type {number[]|undefined} */
+  let parts;
+  let note = '구분에 필요한 CPU 수치를 확인할 수 없습니다.';
+  if (idle !== null && issue_pct !== null && shared_pct !== null) {
+    const other = 100 - idle - (issue_pct + shared_pct);
+    if (other >= 0) {
+      parts = [issue_pct, shared_pct, other, idle];
+      note = '기타/미분류는 전체에서 이슈와 공용을 뺀 사용량입니다.';
+    } else {
+      note = '추정 합계가 전체 사용량을 초과해 막대에 전체만 표시합니다.';
+    }
+  }
+  const pressure = memory_pressure
+    ? { normal: '정상', warning: '주의', critical: '높음' }[memory_pressure]
+    : '미확인';
+  return html`<div class="resource-machine">
+    <div>
+      ${gauge('전체 CPU', busy, 100, percent(busy, 100), parts)}
+      <div
+        class=${parts
+          ? 'resource-breakdown resource-legend'
+          : 'resource-breakdown'}
+      >
+        <span
+          >이슈 합계 ${percent(issue_pct, 100)} · ${memory(issues.rss)}</span
+        >
+        <span>공용 ${percent(shared_pct, 100)} · ${memory(shared.rss)}</span>
+        <span>기타/미분류 ${percent(parts?.[2] ?? null, 100)}</span>
+        <span>여유 ${percent(idle, 100)}</span>
+      </div>
+      <div class="resource-note">
+        ${note} 이슈·공용 용량은 상주 메모리 합계입니다.
+      </div>
+    </div>
+    <div class="resource-memory">
+      ${gauge('전체 메모리', used, bytes, percent(used, bytes))}
+      <div class="resource-breakdown">
+        <span>${memory(used)} / ${memory(bytes)}</span>
+        <span>메모리 압박 ${pressure}</span>
+      </div>
+      <div class="resource-note">익명·고정·압축 메모리 합계 기준</div>
+    </div>
+  </div>`;
+}
+
 /** @param {HTMLElement} mount */
 export function createResourceView(mount) {
   let filter = 'all';
@@ -342,23 +404,7 @@ export function createResourceView(mount) {
     }
     const mode = { observe: '관측', fixed: '고정', auto: '자동' }[device.mode];
     return html`<section class="resource-summary" aria-label="기기 사용량">
-      <strong
-        >이슈 합계 ${percent(device.issues.cpu, device.cores)} ·
-        ${memory(device.issues.rss)}</strong
-      >
-      <span>CPU 여유 ${percent(device.idle_pct ?? null, 100)}</span>
-      ${device.memory_pressure
-        ? html`<span
-            >메모리 압박
-            ${{ normal: '정상', warning: '주의', critical: '높음' }[
-              device.memory_pressure
-            ]}</span
-          >`
-        : ''}
-      <span
-        >공용 ${percent(device.shared.cpu, device.cores)} ·
-        ${memory(device.shared.rss)}</span
-      >
+      ${machineGauges(device)}
       <span
         >검증 ${device.granted ?? '미확인'} /
         ${device.mode === 'observe' ? '모의 ' : ''}목표

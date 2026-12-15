@@ -20,6 +20,7 @@ export interface IssueResource extends ResourceUsage {
 }
 
 export interface MachineResources {
+  memory_used: number | null;
   memory_pressure: 'normal' | 'warning' | 'critical' | null;
   at_ms: number;
   cores: number;
