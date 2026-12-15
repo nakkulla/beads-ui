@@ -1357,18 +1357,53 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
     expect(transport).not.toHaveBeenCalled();
   });
 
-  test('disables the button while a deploy is in flight', () => {
-    const { mount } = mountDeployLane({
+  /** @param {HTMLElement} mount
+   * @param {string} action */
+  function deployAction(mount, action) {
+    return /** @type {HTMLButtonElement} */ (
+      mount.querySelector(`[data-seam="repo-ops-deploy-${action}"]`)
+    );
+  }
+
+  test('T1 resets the placement after cancelling during a running deploy', () => {
+    const { mount, transport } = mountDeployLane({
       repo_operations: [
         operationCard({ state: 'running', failure: null, finished_at: null })
       ]
     });
 
-    const button = runButton(mount);
-    expect([button?.disabled, button?.getAttribute('title')]).toEqual([
-      true,
-      '배포 진행 중'
-    ]);
+    runButton(mount)?.click();
+    const select = deployAction(mount, 'placement');
+    expect(select.value).toBe('front');
+    select.value = 'normal';
+    select.dispatchEvent(new Event('change'));
+    deployAction(mount, 'cancel').click();
+    runButton(mount)?.click();
+
+    expect(deployAction(mount, 'placement').value).toBe('front');
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  test('T1 reuses an unconfirmed request and suppresses a second submit', async () => {
+    const transport = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('disconnected'))
+      .mockResolvedValue({ ok: true, operation_id: 'receipt' });
+    const { mount } = mountDeployLane({}, transport);
+
+    runButton(mount)?.click();
+    const confirm = deployAction(mount, 'confirm');
+    confirm.click();
+    confirm.click();
+    await Promise.resolve();
+    expect(transport).toHaveBeenCalledOnce();
+    deployAction(mount, 'retry').click();
+    await Promise.resolve();
+
+    expect(transport.mock.calls[1]).toEqual(transport.mock.calls[0]);
+    expect(
+      mount.querySelector('[role="status"][data-deploy-status]')?.textContent
+    ).toContain('접수');
   });
 
   test('sends the click as its own message with no target input', () => {
@@ -1383,9 +1418,17 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
       new MouseEvent('click', { bubbles: true })
     );
 
-    expect(transport).toHaveBeenCalledWith('worker-repo-operation-deploy-run', {
-      repo_id: '/repo'
-    });
+    expect(transport).not.toHaveBeenCalled();
+    deployAction(mount, 'confirm').click();
+
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'worker-repo-operation-deploy-run',
+      {
+        repo_id: '/repo',
+        placement: 'front',
+        request_id: expect.any(String)
+      }
+    );
   });
 
   test('says each refusal reason in the operator vocabulary', async () => {
@@ -1407,9 +1450,8 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
       }));
       const { mount } = mountDeployLane({}, transport);
 
-      /** @type {HTMLButtonElement} */ (runButton(mount)).dispatchEvent(
-        new MouseEvent('click', { bubbles: true })
-      );
+      runButton(mount)?.click();
+      deployAction(mount, 'confirm').click();
       await Promise.resolve();
       await Promise.resolve();
 

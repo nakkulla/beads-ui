@@ -12,7 +12,11 @@ import {
 } from '../bd-json.js';
 import { notifyAccountSwitched } from '../routes/account-switch.js';
 import * as claudeUsage from '../routes/claude-usage.js';
-import { attemptsWithUsage } from '../ws/worker-handlers.js';
+import { setConnWorkspace } from '../ws/context.js';
+import {
+  attemptsWithUsage,
+  handleWorkerRepoOperationDeployRun
+} from '../ws/worker-handlers.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
   RECORD_RETENTION_INTERVAL_SECONDS,
@@ -2280,23 +2284,36 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
   });
 
-  test('startWorkerRepoOperationDeployRun delegates to the coordinator', async () => {
-    const runManualDeploy = vi.fn(async () => ({
+  test('T2 forwards the explicit deploy placement and key over the worker socket', async () => {
+    const requestManualDeploy = vi.fn(async () => ({
       ok: true,
-      operation_id: 'op-manual-1'
+      operation_id: 'receipt'
     }));
     __registerWorkerAttachmentForTest(
       WS,
       /** @type {any} */ ({
-        repo: '/repo',
-        repoOperationCoordinator: { runManualDeploy }
+        repo: WS,
+        scheduler: { observeQuickfixDeployWaits: vi.fn() },
+        repoOperationCoordinator: { requestManualDeploy, reconcile: vi.fn() }
       })
     );
+    const ws = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(ws, { root_dir: WS, db_path: path.join(WS, 'db') });
+    const payload = { repo_id: WS, request_id: 'click-1', placement: 'front' };
 
-    expect(
-      await startWorkerRepoOperationDeployRun(WS, { repo_id: '/repo' })
-    ).toEqual({ ok: true, operation_id: 'op-manual-1' });
-    expect(runManualDeploy).toHaveBeenCalledOnce();
+    await handleWorkerRepoOperationDeployRun(ws, {
+      id: 'run',
+      type: 'worker-repo-operation-deploy-run',
+      payload
+    });
+
+    expect(requestManualDeploy).toHaveBeenCalledWith(
+      expect.objectContaining({ request_id: 'click-1', placement: 'front' })
+    );
+    expect(JSON.parse(ws.send.mock.calls[0][0]).payload).toMatchObject({
+      ok: true,
+      operation_id: 'receipt'
+    });
   });
 
   test('startWorkerRepoOperationDeployRun refuses a repo the workspace does not own', async () => {

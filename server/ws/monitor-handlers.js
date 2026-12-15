@@ -471,6 +471,7 @@ function hasPipeline(snapshot) {
     'deferred',
     'session_active',
     'external_waits',
+    'manual_deploy_requests',
     'repo_operations'
   ];
   for (const lane of lanes) {

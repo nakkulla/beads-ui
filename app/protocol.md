@@ -1252,34 +1252,33 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `deployment_unconfirmed` can move to `failed`. The operation retains its
   evidence and retry history. No deployment is launched by the confirmation. A
   refusal returns `{ ok: false, reason, queue }`.
-- `worker-repo-operation-deploy-run` payload: `{ repo_id }` — the 배포 실행
-  click (UI-s582 §3): run the DECLARED deploy script once, now. There is no
-  target SHA input and no `expected_revision`: the server pins remote, base and
-  the fetched tip through the workspace's one base resolver (never assuming
-  `origin`), and reads the `[deploy]` declaration and its script blob from THAT
-  tip, as every deploy does. It is the recovery entry for a failed deploy.
-  `repo_id` is REQUIRED and names the repository the client drew the button for;
-  it is read from `workspace_info.repo_ops.repo_id`, and an absent, empty or
-  non-matching value is refused rather than redirected. A snapshot that carries
-  no `repo_id` leaves the button disabled instead of sending an uncheckable
-  request. Reply: `{ ok: true, operation_id, queue }` or
-  `{ ok: false, reason, queue }` with `reason` ∈ `deploy_not_declared` (no
-  `[deploy]` at the tip) · `deploy_opted_out` (this workspace's deploy opt-out
-  is on) · `deploy_in_flight` (a deploy for this repo is `queued`/`running`/
-  `retry_pending`) · `target_unresolved` (the base resolver, the declaration
-  read, or the ancestry probe could not decide — fail-closed) ·
-  `remote_history_not_monotonic` (the deploy worktree HEAD and the tip have
-  diverged). All three MONOTONIC relations between that HEAD and the tip are
-  allowed — equal, HEAD ahead, HEAD behind — because a manual run means
-  redeploy: an equal or already-contained tip aligns and RUNS instead of
-  settling as covered. `ok: true` means a record exists and the lane owns it;
-  what the script then does lives on the operation card. Every click that gets
-  past the guards creates a NEW operation — the identity hashes a server-issued
-  monotonic `manual_run_id` — and links the previous record for the same target
-  through `superseded_by`. The tip is pinned onto the record at PRERECORD time:
-  a manual operation that waits behind another operation still launches at the
-  tip its click was authorized against, and a record that lost that SHA settles
-  `failed` with `manual_target_missing` rather than binding a newer one.
+- `worker-repo-operation-deploy-run` accepts
+  `{ repo_id, placement?, request_id?, root_dir? }`. The caller must have write
+  access and name the registered repository from
+  `workspace_info.repo_ops.repo_id`. Settings send `front` by default or
+  `normal` in ordinary insertion order. Each confirmation has a fresh
+  `request_id` (1–128 ASCII letters, digits, underscores or hyphens). Reuse it
+  with the same placement after a lost reply. A duplicate returns the original
+  receipt even after completion. A changed placement returns
+  `deploy_request_conflict`. Omitting placement means `normal`. An explicit
+  placement requires `request_id`. Legacy calls with just `repo_id` get a new
+  key per call. There is no client target or revision guard.
+  - `{ ok: true, operation_id, queue }` acknowledges durable admission. The
+    stable receipt is in `queue.manual_deploy_requests[]` with the request key,
+    repository, placement, insertion order, time and state. While waiting,
+    `execution_id` and `target_sha` are null. Once bound, the same receipt names
+    the run in `repo_operations`, its target, state and any failure or hold
+    reason. Reconnects and snapshots use the same IDs.
+  - `{ ok: false, reason, queue }` rejects invalid input, an unavailable target,
+    a missing or disabled declaration, conflicting reuse or a failed write
+    (`deploy_request_save_failed`). Without a reply admission is unknown.
+  - Front insertions run newest first after the active operation ends. Unstarted
+    automatic work, retries and ordinary clicks wait behind them. Both choices
+    use a fresh registered base resolution under the deployment lock. Divergent
+    history, a failed read or lost authority stops that request. A new
+    confirmation may rerun an identical target. Outstanding automatic deliveries
+    require a verified successful run covering their target and every subject on
+    the same repository and base.
 - `worker-queue-set-slots` payload: `{ slots, expected_revision }` — the
   concurrency cap (lower bound 1).
 
