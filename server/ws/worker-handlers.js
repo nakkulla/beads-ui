@@ -180,6 +180,11 @@ import {
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
 import { recommendDemand } from '../worker/placement-recommend.js';
+import {
+  cleanupSkip,
+  isFailureSkip,
+  mergeSkip
+} from '../worker/pr-failure-skip.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
   outageBackoffMs,
@@ -5120,8 +5125,57 @@ export function decorateQueue(
     { ...queue, attempts: overlaid.attempts },
     verify_policy
   );
+  const ledger = /** @type {import('../worker/queue-store.js').Queue} */ (
+    /** @type {unknown} */ (overlaid)
+  );
+  const pr_wait = queue.pr_wait.map((/** @type {any} */ entry) => {
+    const id = entry.bead_id;
+    const observed = /** @type {any} */ (pr_observations[id]);
+    if (
+      !repo_id ||
+      !ledger.repo_operations ||
+      observed?.foreign ||
+      entry.foreign ||
+      ledger.merge_queue?.some((item) => item.bead_id === id)
+    ) {
+      return entry;
+    }
+    const pin = entry.merge_sha
+      ? cleanupSkip(ledger, id, repo_id)
+      : mergeSkip(
+          ledger,
+          id,
+          repo_id,
+          observed?.pr,
+          verify_policy.base_sha || observed?.verification_base_sha
+        );
+    if (
+      !pin ||
+      (observed?.pr &&
+        (observed.pr.url !== pin.pr_url ||
+          observed.pr.head_sha !== pin.head_sha ||
+          observed.pr.base_ref !== pin.target_base ||
+          (pin.merge_sha && observed.pr.state !== 'MERGED'))) ||
+      (pin.stage === 'pre_merge' &&
+        observed?.verify?.operation_id &&
+        observed.verify.operation_id !== pin.operation_id)
+    ) {
+      return entry;
+    }
+    const operation = ledger.repo_operations[pin.operation_id];
+    return {
+      ...entry,
+      failure_skip: {
+        pin,
+        log_path: operation.log_path,
+        code: operation.failure?.code,
+        cause: operation.failure?.summary || operation.failure?.detail
+      }
+    };
+  });
   return {
     ...queue,
+    pr_wait,
     spec_authoring,
     // The manual-continuation capability (UI-58w8 §8): a read-only projection
     // of the queue schema's own constant, independent of the `auto_merge`
@@ -8724,6 +8778,18 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
   }
   const has_continuation = p.continuation !== undefined;
   if (
+    p.skip_failure !== undefined &&
+    (!isFailureSkip(p.skip_failure) ||
+      p.skip_failure.bead_id !== p.bead_id ||
+      p.skip_failure.stage !== 'pre_merge' ||
+      has_continuation)
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'invalid skip_failure'))
+    );
+    return;
+  }
+  if (
     (has_continuation &&
       p.continuation !== 'prior_session' &&
       p.continuation !== 'fresh_current') ||
@@ -8772,6 +8838,7 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
   // is the overlay-aware one.
   const result = await enqueueWorkerManualMerge(key, {
     bead_id: p.bead_id,
+    ...(p.skip_failure ? { skip_failure: p.skip_failure } : {}),
     expected_revision: revisionOf(p)
   });
   // The write also APPLIES when it only dropped an auto-merge exclusion for an
@@ -8786,7 +8853,9 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
     key,
     p.bead_id,
     'merge_queue_add',
-    mergeClickSummary(/** @type {any} */ (result))
+    p.skip_failure
+      ? '[검증 없이 머지] 클릭'
+      : mergeClickSummary(/** @type {any} */ (result))
   );
   // A GitHub refusal also carries its class and wait point (UI-aui8 §3.10),
   // so either tab can phrase the notice without asking again.
@@ -10247,7 +10316,19 @@ export async function handleWorkerCleanupRetry(ws, req) {
   let result = { ok: false, reason: 'no_attachment' };
   try {
     const stop = current.cleanup_failed?.[p.bead_id];
-    if (p.deploy_retry !== undefined) {
+    if (p.skip_failure !== undefined) {
+      const pin = p.skip_failure;
+      result =
+        !isFailureSkip(pin) ||
+        pin.stage === 'pre_merge' ||
+        pin.bead_id !== p.bead_id ||
+        p.deploy_retry !== undefined
+          ? { ok: false, reason: 'skip_failure_stale' }
+          : await retryWorkerCleanup(key, p.bead_id, {
+              expected_revision: current.revision,
+              skip_failure: pin
+            });
+    } else if (p.deploy_retry !== undefined) {
       const pin = p.deploy_retry;
       if (
         pin?.step !== 'repo_operations' ||
@@ -10283,7 +10364,13 @@ export async function handleWorkerCleanupRetry(ws, req) {
     key,
     p.bead_id,
     'cleanup_retry',
-    p.deploy_retry ? '[배포 재시도] 클릭' : '[정리 재시도] 클릭'
+    p.skip_failure
+      ? p.skip_failure.stage === 'deploy'
+        ? '[배포 없이 정리] 클릭'
+        : '[검증 없이 정리] 클릭'
+      : p.deploy_retry
+        ? '[배포 재시도] 클릭'
+        : '[정리 재시도] 클릭'
   );
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(

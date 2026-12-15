@@ -69,7 +69,11 @@ import {
   labelOptionsOf
 } from './candidate-tools.js';
 import { createCardHistory } from './card-history.js';
-import { deploymentRetryOf, showCleanupResult } from './cleanup-retry.js';
+import {
+  deploymentRetryOf,
+  showCleanupResult,
+  skipFailedOperation
+} from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
 import { confirmExclusion } from './deploy-exclusion.js';
 import {
@@ -4202,6 +4206,24 @@ export function createWorkerView(mount_element, options = {}) {
     }
     // PR-wait actions act on the bead and must never also open the detail panel
     // (the `.worker-mini` default below would otherwise swallow them).
+    const skip_button = /** @type {HTMLElement|null} */ (
+      target?.closest?.('.worker-mini__skip')
+    );
+    if (skip_button && transport) {
+      const id = skip_button.dataset.beadId || '';
+      void skipFailedOperation(skip_button, id, currentRevision(), {
+        key: id,
+        merge_pending,
+        cleanup_pending,
+        render: doRender,
+        send: async (type, payload) => {
+          const result = await transport(type, payload);
+          adopt(result);
+          return result;
+        }
+      });
+      return;
+    }
     const mergeBtn = /** @type {HTMLElement|null} */ (
       target?.closest?.('.worker-mini__merge')
     );

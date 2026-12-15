@@ -55,7 +55,8 @@ import {
 import { createCardHistory } from '../worker/card-history.js';
 import {
   deploymentRetryOf,
-  showCleanupResult
+  showCleanupResult,
+  skipFailedOperation
 } from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import { confirmExclusion } from '../worker/deploy-exclusion.js';
@@ -3798,6 +3799,17 @@ export function createMonitorView(mount_element, options) {
         root_dir,
         revision
       );
+      return;
+    }
+    if (cls.contains('worker-mini__skip')) {
+      void skipFailedOperation(button, bead_id, revision, {
+        key: pendingKey(root_dir, bead_id),
+        merge_pending,
+        cleanup_pending,
+        render: doRender,
+        send: (type, payload) =>
+          sendCas(type, payload, root_dir, revision, false)
+      });
       return;
     }
     if (cls.contains('worker-mini__merge')) {

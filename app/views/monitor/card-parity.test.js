@@ -1411,6 +1411,138 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   });
 
+  test.each(
+    ['pre_merge', 'post_merge', 'deploy'].flatMap((stage) =>
+      [true, false].map((off) => ({ stage, off }))
+    )
+  )(
+    'scopes a $stage skip to the displayed PR in both tabs (opt out $off)',
+    async ({ stage, off }) => {
+      const pre = stage === 'pre_merge';
+      const deploy = stage === 'deploy';
+      const id = pre ? 'W-1' : 'W-2';
+      const number = pre ? 11 : 12;
+      const head_sha = String(number).repeat(20);
+      const base_sha = 'd'.repeat(40);
+      const merge_sha = 'c'.repeat(40);
+      const pr_url = 'https://github.com/example/repo/pull/' + number;
+      const log_path = tmp_root + '/failed.log';
+      const confirm = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+      vi.mocked(workerRepoId).mockReturnValue(WS);
+      teardown.push(() => {
+        confirm.mockRestore();
+        vi.mocked(workerRepoId).mockReset();
+      });
+      const { worker, monitor } = await drawBothTabs(
+        undefined,
+        {
+          attempts: {},
+          pr_wait: [
+            {
+              bead_id: id,
+              added_at: NOW,
+              pr_url,
+              ...(pre
+                ? {}
+                : {
+                    merge_sha,
+                    cleanup_cursor: 'repo_operations',
+                    cleanup_target_sha: base_sha,
+                    cleanup_head_sha: head_sha
+                  })
+            }
+          ],
+          repo_ops_opt_out: { [deploy ? 'deploy' : 'verify']: off },
+          cleanup_failed: pre
+            ? {}
+            : {
+                [id]: {
+                  step: 'repo_operations',
+                  reason: 'script_failed',
+                  log_path,
+                  ...(deploy ? { deploy_operation_id: 'failed' } : {}),
+                  at: NOW
+                }
+              },
+          repo_operations: {
+            failed: {
+              schema: 1,
+              kind: deploy ? 'deploy' : 'verify',
+              state: 'failed',
+              repo_id: WS,
+              target_base: 'main',
+              target_sha: pre ? head_sha : deploy ? base_sha : merge_sha,
+              effective_base_sha: base_sha,
+              verify_stage: stage,
+              verify_head_shas: [head_sha],
+              pr_verifications: pre
+                ? { [id]: { pr_number: number, pr_url, head_sha, at: NOW } }
+                : {},
+              subjects: [
+                { bead_id: id, merged_sha: pre ? head_sha : merge_sha }
+              ],
+              log_path,
+              finished_at: NOW,
+              failure: { code: 'script_failed', detail: 'script error' }
+            }
+          }
+        },
+        undefined,
+        [],
+        base_sha
+      );
+
+      for (const [view, send] of [
+        [worker, workerTransport],
+        [monitor, monitorTransport]
+      ]) {
+        const card = cardsByBead(/** @type {HTMLElement} */ (view)).get(id);
+        const skip = /** @type {HTMLButtonElement} */ (
+          card?.querySelector('.worker-mini__skip')
+        );
+        expect(skip?.textContent?.trim()).toBe(
+          pre ? '검증 없이 머지' : deploy ? '배포 없이 정리' : '검증 없이 정리'
+        );
+        expect(card?.classList.contains('worker-mini--done')).toBe(false);
+        expect(!!card?.querySelector('.worker-mini__merge:enabled')).toBe(!off);
+        confirm.mockClear();
+        if (!off) {
+          confirm.mockReturnValue(false);
+          skip.click();
+          expect(confirm).toHaveBeenCalledWith(
+            expect.stringContaining('#' + number)
+          );
+          expect(send).not.toHaveBeenCalledWith(
+            expect.stringMatching(/^worker-(cleanup|merge)/),
+            expect.anything()
+          );
+          confirm.mockReturnValue(true);
+        }
+        skip.click();
+        expect(confirm).toHaveBeenCalledTimes(off ? 0 : 2);
+        expect(send).toHaveBeenCalledWith(
+          pre ? 'worker-merge-queue-add' : 'worker-cleanup-retry',
+          {
+            bead_id: id,
+            expected_revision: 7,
+            ...(view === monitor ? { root_dir: WS } : {}),
+            skip_failure: {
+              stage,
+              operation_id: 'failed',
+              bead_id: id,
+              head_sha,
+              pr_url,
+              target_base: 'main',
+              base_sha,
+              target_sha: pre ? head_sha : base_sha,
+              merge_sha: pre ? null : merge_sha
+            }
+          }
+        );
+      }
+    }
+  );
+
   test('shows the same stopped cleanup and its recorded cause in both tabs', async () => {
     const merge_sha = 'a'.repeat(40);
     const { worker, monitor } = await drawBothTabs(undefined, {
@@ -1447,18 +1579,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         '배포 실패 · 서비스 재시작 시간 초과'
       );
       expect(card?.textContent).not.toContain('4/6');
-      expect(
-        Array.from(card?.querySelectorAll('.worker-step') || []).map((step) => [
-          step.querySelector('.worker-step__lb')?.textContent,
-          step.querySelector('.visually-hidden')?.textContent
-        ])
-      ).toEqual([
-        ['대상 브랜치 반영 확인', '완료'],
-        ['저장소 작업', '멈춤'],
-        ['머지 후 작업', '남음'],
-        ['브랜치 정리', '남음'],
-        ['이슈 닫기', '남음']
-      ]);
+      expect(card?.querySelector('.worker-step')).toBeNull();
     }
   });
 

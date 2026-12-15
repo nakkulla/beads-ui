@@ -1393,8 +1393,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `inquiry_in_flight`. Only the conversation handoff's own settlement resume
   passes through.
 - `worker-merge-queue-add` payload:
-  `{ bead_id, expected_revision, continuation?, decision_token? }` — the
-  `[머지]` click (UI-5v7d §3). It QUEUES rather than merges: the durable
+  `{ bead_id, expected_revision, continuation?, decision_token?, skip_failure? }`
+  — the `[머지]` click (UI-5v7d §3). It QUEUES rather than merges: the durable
   `merge_queue` is FIFO and one server-side driver merges its head, so two
   clicks never merge at once. Everything the direct click used to derive stays
   in the driver's `merge()` call — click-time `gh` re-read, gate re-evaluation
@@ -1585,6 +1585,27 @@ Every queue mutation replies `{ applied, conflict, queue }`; a stale
 
 없는 항목의 제거는 큐 버전을 바꾸지 않는다. 적용된 배치·제거는 웹소켓 구독자에게
 갱신된 스냅샷을 알리고 다음 대기 항목의 실행 판단을 요청한다.
+
+#### PR 하나의 실패 생략
+
+Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작을 표시한다.
+`pin`은 서버가 확인한
+`{ stage, bead_id, pr_url, operation_id, target_base, base_sha, head_sha, merge_sha, target_sha }`다.
+`log_path`와 `cause`는 표시 전용이다. 해당 설정이 켜져 있으면 PR과 생략할 단계를
+한 번 확인한다. 꺼져 있으면 재시도를 숨기고 바로 요청한다. 양쪽 모두 표시 당시의
+`expected_revision`과 원본 `pin`을 `skip_failure`로 보낸다. 충돌 시 새 버전으로
+자동 재전송하지 않는다.
+
+- `pre_merge`는 `worker-merge-queue-add`에만 보낸다. `merge_sha`는 null이고
+  대상은 PR head다. 이어하기 선택과 결합할 수 없다. 대기열에서 현재 검토와 실행
+  근거, 브랜치와 커밋을 다시 확인한다.
+- `post_merge`와 `deploy`는 `worker-cleanup-retry`에만 보낸다. `deploy_retry`와
+  결합할 수 없다. 대상은 정리할 때 확인한 기준 브랜치 커밋이다. 검증을 생략해도
+  배포는 저장소 설정을 따른다. `retried`는 요청한 진행의 처리 결과이며 생략한
+  작업의 성공을 뜻하지 않는다.
+
+실패한 실행의 `pr_skips[bead_id]`에 대상과 기록 시각을 남긴다. 다른 PR이나
+작업에 성공 근거로 쓰지 않는다. 대상이 바뀌었거나 이미 처리한 요청은 거절한다.
 
 #### 머지 후 배포와 정리 재시도
 

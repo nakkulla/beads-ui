@@ -2009,6 +2009,24 @@ describe('ws worker cleanup retry', () => {
     });
   });
 
+  test('rejects a malformed failure skip without converting it into a cleanup retry', async () => {
+    const retryCleanup = vi.fn();
+    registerCleanupRetry(retryCleanup);
+    const sock = fakeSocket();
+
+    await send(sock, 'skip', 'worker-cleanup-retry', {
+      bead_id: 'UI-1',
+      expected_revision: 0,
+      skip_failure: { stage: 'deploy' }
+    });
+
+    expect(retryCleanup).not.toHaveBeenCalled();
+    expect(replyFor(sock, 'skip').payload).toMatchObject({
+      retried: false,
+      reason: 'skip_failure_stale'
+    });
+  });
+
   test('binds a deploy click to the displayed failure and reports a renewed wait', async () => {
     const retryCleanup = vi.fn(async () => ({
       ok: false,

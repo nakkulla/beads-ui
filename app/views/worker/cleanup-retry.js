@@ -56,8 +56,74 @@ export function deploymentRetryOf(button) {
   ).deploymentRetry;
 }
 
+/**
+ * @typedef {{pin:import('../../../server/worker/pr-failure-skip.js').FailureSkip, label:string, confirm:boolean, revision:number, pending:boolean}} FailureSkipAction
+ */
+
+/**
+ * @param {HTMLElement} button
+ * @param {string} bead_id
+ * @param {number} revision
+ * @param {{key:string, merge_pending:Set<string>,cleanup_pending:Set<string>, render:()=>void,send:(type:'worker-merge-queue-add'|'worker-cleanup-retry',payload:Record<string,any>)=>Promise<any>}} options
+ */
+export async function skipFailedOperation(button, bead_id, revision, options) {
+  const { key, merge_pending, cleanup_pending, render, send } = options;
+  if (merge_pending.has(key) || cleanup_pending.has(key)) {
+    return;
+  }
+  const action = /** @type {HTMLElement & {failureSkip?:FailureSkipAction}} */ (
+    button
+  ).failureSkip;
+  if (
+    !action ||
+    action.pending ||
+    action.pin.bead_id !== bead_id ||
+    action.revision !== revision
+  ) {
+    return null;
+  }
+  const pin = action.pin;
+  const pr = pin.pr_url.split('/').at(-1);
+  const step = pin.stage === 'deploy' ? '배포' : '검증';
+  if (
+    action.confirm &&
+    !globalThis.confirm(
+      `PR #${pr} · ${bead_id}\n이 PR의 실패한 ${step}만 건너뛰고 ${pin.stage === 'pre_merge' ? '머지' : '정리'}할까요?\n저장소 설정은 그대로 유지됩니다.`
+    )
+  ) {
+    return null;
+  }
+  const pre = pin.stage === 'pre_merge';
+  const pending = pre ? merge_pending : cleanup_pending;
+  pending.add(key);
+  render();
+  try {
+    const response = await send(
+      pre ? 'worker-merge-queue-add' : 'worker-cleanup-retry',
+      { bead_id, skip_failure: pin, expected_revision: revision }
+    );
+    if (!pre) {
+      showCleanupResult(response, false, action.label);
+    } else if (!response?.applied) {
+      showToast(
+        response
+          ? '검증 없이 머지할 수 없습니다. 카드의 현재 상태를 확인하세요.'
+          : '머지 요청 결과를 확인할 수 없습니다.',
+        'warning'
+      );
+    }
+  } catch {
+    showToast(`${action.label} 결과를 확인할 수 없습니다.`, 'warning');
+  } finally {
+    pending.delete(key);
+    render();
+  }
+}
+
 /** @type {Record<string,string>} */
 const REFUSALS = {
+  skip_failure_stale:
+    '실패한 작업이나 대상이 바뀌었습니다. 카드를 다시 확인하세요.',
   deploy_opted_out: '저장소 설정에서 배포를 제외했습니다.',
   deploy_retry_stale:
     '배포 작업이나 단계가 바뀌었습니다. 카드를 다시 확인하세요.',
@@ -69,9 +135,10 @@ const REFUSALS = {
 /**
  * @param {any} response
  * @param {boolean} deploy
+ * @param {string} [skip_label]
  */
-export function showCleanupResult(response, deploy) {
-  const label = deploy ? '배포 재시도' : '정리 재시도';
+export function showCleanupResult(response, deploy, skip_label) {
+  const label = skip_label || (deploy ? '배포 재시도' : '정리 재시도');
   const after_deploy =
     deploy &&
     ['post_merge_jobs', 'branch_cleanup', 'parent_close'].includes(

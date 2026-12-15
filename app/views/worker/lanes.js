@@ -65,10 +65,7 @@ import {
   deploymentBadge,
   mergeLiveProgressTemplate
 } from './merge-live-progress.js';
-import {
-  cleanupStepperTemplate,
-  mergeCardStepTemplate
-} from './merge-steps.js';
+import { mergeCardStepTemplate } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
 import { reasonText, repositoryLabel, sharedPopover } from './shared-spec.js';
@@ -2556,6 +2553,7 @@ export function interactiveSessionClosingTemplate(views) {
  * the bead (UI-dxgz §1).
  * @property {string} [discard_title] - Tooltip for a refused [폐기]; absent
  * keeps the merge-in-flight wording (UI-dxgz §1).
+ * @property {import('./cleanup-retry.js').FailureSkipAction} [failure_skip]
  * @property {string} [merge_label] - Text of the [머지] button; absent renders
  * 머지. A conflicting gate dispatches a resolution session instead of merging,
  * so its button says so (UI-dxgz §2).
@@ -4764,6 +4762,17 @@ export function miniRow(item, options = {}) {
           ${item.merge_label || '머지'}
         </button>`
     : '';
+  const skip_el = item.failure_skip
+    ? html`<button
+        type="button"
+        class="op-btn op-btn--warn worker-mini__skip"
+        data-bead-id=${item.id}
+        .failureSkip=${item.failure_skip}
+        ?disabled=${item.failure_skip.pending}
+      >
+        ${item.failure_skip.label}
+      </button>`
+    : '';
   // [취소] takes [머지]'s place while the row waits its turn (UI-5v7d §4). It
   // is drawn quiet like [폐기]: giving up a place in line is cheap and
   // reversible (re-click 머지), so it must not compete with the action button.
@@ -4948,6 +4957,7 @@ export function miniRow(item, options = {}) {
     spec_authoring_launches ||
     external_foot_el ||
     merge_step_el ||
+    item.failure_skip ||
     item.merge_action ||
     item.cancel_action ||
     item.shelve_action ||
@@ -4967,13 +4977,16 @@ export function miniRow(item, options = {}) {
     item.workflow,
     !merging &&
       !item.cleanup_stopped &&
+      !item.failure_skip &&
       item.external !== true &&
       item.ghost !== true
   );
   return html`<div
     class="worker-mini${card ? ' worker-mini--card' : ''}${draggable
       ? ''
-      : ' worker-mini--static'}${item.done && !item.cleanup_stopped
+      : ' worker-mini--static'}${item.done &&
+    !item.cleanup_stopped &&
+    !item.failure_skip
       ? ' worker-mini--done'
       : ''}${item.ghost ? ' worker-mini--ghost' : ''}${merge_rail
       ? ' worker-mini--merging'
@@ -5037,7 +5050,6 @@ export function miniRow(item, options = {}) {
           )}${item.cleanup_stopped
             ? html`<div class="worker-mini__reason-line">
                 <div>${item.cleanup_stopped.label}</div>
-                ${cleanupStepperTemplate(item.cleanup_stopped.step)}
                 ${item.cleanup_stopped.summary
                   ? html`<div>${item.cleanup_stopped.summary}</div>`
                   : ''}
@@ -5058,7 +5070,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
+                  )}${merge_el}${skip_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`

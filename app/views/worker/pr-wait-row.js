@@ -2232,6 +2232,25 @@ export function prWaitRowsOf(input) {
       // 세션·워커 이어가기 짝은 `tileResolveFields` 하나가 정한다 (UI-18a5
       // §3.2): 이 행의 실패 재료와 Bead의 대화형 세션·거절 기록을 그 함수에
       // 넘기고, 그 답만 싣는다.
+      const failure = e.failure_skip;
+      const skip =
+        failure &&
+        !pr_row.shelved &&
+        !pr_row.foreign_pinned &&
+        !conflict_sessions.has(e.bead_id) &&
+        !merge_entries.has(e.bead_id) &&
+        merge_state.active !== e.bead_id &&
+        !pr_row.discard?.operation &&
+        !server_activity?.merge_progress &&
+        !pr_row.verify_step?.active &&
+        !pr_row.merge_step?.active &&
+        !reviewSessionRowState(attempts, e.bead_id).active
+          ? failure.pin
+          : null;
+      const deploy = skip?.stage === 'deploy';
+      const pre = skip?.stage === 'pre_merge';
+      const opted_out =
+        q.repo_ops_opt_out?.[deploy ? 'deploy' : 'verify'] === true;
       const row = {
         ...pr_row,
         ...tileResolveFields(
@@ -2245,6 +2264,55 @@ export function prWaitRowsOf(input) {
       };
       return {
         ...row,
+        ...(skip && !row.pair_held
+          ? {
+              failure_skip: {
+                pin: skip,
+                revision: q.revision,
+                pending: !!queueing,
+                confirm: !opted_out,
+                label: pre
+                  ? '검증 없이 머지'
+                  : deploy
+                    ? '배포 없이 정리'
+                    : '검증 없이 정리'
+              },
+              merge_action: !opted_out,
+              merge_label: pre
+                ? '검증 후 머지'
+                : deploy
+                  ? '배포 재시도'
+                  : '검증 재시도',
+              merge_enabled:
+                !queueing &&
+                !opted_out &&
+                (!deploy || !row.deployment_retry?.disabled_reason),
+              merge_title: pre
+                ? '검증을 다시 실행하고 통과하면 머지합니다.'
+                : deploy
+                  ? '배포를 다시 실행합니다.'
+                  : '검증을 다시 실행합니다.',
+              badges: [
+                pre
+                  ? '머지 전 · 검증 실패'
+                  : deploy
+                    ? '머지 완료 · 배포 실패'
+                    : '머지 완료 · 검증 실패'
+              ],
+              reason:
+                cardText(
+                  reportedFailureSummary(failure.cause, failure.code) ||
+                    failureSentence(failure.code)
+                ) ||
+                row.cleanup_stopped?.summary ||
+                '상세 로그 확인',
+              cleanup_stopped: null,
+              verify_step: null,
+              merge_step: null,
+              pr_url: skip.pr_url,
+              pr_number: Number(skip.pr_url.split('/').at(-1))
+            }
+          : {}),
         ...(item?.deploy_card
           ? { deploy_card: item.deploy_card, root_dir }
           : {}),
@@ -2263,6 +2331,16 @@ export function prWaitRowsOf(input) {
                 workspace: root_dir,
                 source: /** @type {const} */ ('completion'),
                 id: e.bead_id
+              }
+            }
+          : {}),
+        ...(skip && !row.pair_held && failure.log_path
+          ? {
+              log_path: failure.log_path,
+              log_view: {
+                workspace: root_dir,
+                source: /** @type {const} */ ('operation'),
+                id: skip.operation_id
               }
             }
           : {}),

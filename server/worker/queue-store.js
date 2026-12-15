@@ -878,7 +878,7 @@
  * `stale:true` marks the ONE non-blocking record (UI-dlim §3.4): the bead was
  * ADMITTED with a stale spec_review receipt, so the badge must not read as a
  * refusal. Every record without the flag is a refusal, exactly as before.
- * @property {Record<string, { step: string, reason: string, bd_restore: string|null, at: number, detail: string|null, summary?: string, output_tail?: string, log_path?: string, failure_code?: string, retryable?: boolean, retry_count?: number, next_retry_at?: number, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, deploy_operation_id?: string, diagnosis?: { verdict: string, attempt_id: string, consumed: boolean, evidence: string, fix_bead_id?: string, malformed?: boolean }, interruption_notified_at?: number }>} cleanup_failed -
+ * @property {Record<string, { step: string, reason: string, bd_restore: string|null, at: number, detail: string|null, summary?: string, output_tail?: string, log_path?: string, failure_code?: string, retryable?: boolean, retry_count?: number, next_retry_at?: number, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, verify_operation_id?:string, deploy_operation_id?: string, diagnosis?: { verdict: string, attempt_id: string, consumed: boolean, evidence: string, fix_bead_id?: string, malformed?: boolean }, interruption_notified_at?: number }>} cleanup_failed -
  * Beads whose post-merge cleanup stopped part-way (worker-phase2 §6). DURABLE
  * on purpose: the PR is already merged and irreversible, the bead is left
  * `resolved`, and transient observations retain their retry budget across a
@@ -1095,6 +1095,7 @@
  */
 /**
  * @typedef {Object} RepoOperation
+ * @property {Record<string,import('./pr-failure-skip.js').FailureSkip & {at:number, merge_rejected?:true}>} [pr_skips]
  * @property {number} [deploy_order] - Queue revision at prerecord, before which legacy records sort.
  * @property {string} [manual_request] - Receipt of a direct settings confirmation.
  * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
@@ -1251,6 +1252,7 @@
  */
 /**
  * @typedef {Object} MergeAuthority
+ * @property {import('./pr-failure-skip.js').FailureSkip} [skip_failure]
  * @property {string} id
  * @property {'manual'|'automatic'|'auto_reverify'} source
  * @property {ReverifyBasis} [reverify]
@@ -1630,6 +1632,7 @@ import {
 } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
+import { cleanupSkip, isFailureSkip } from './pr-failure-skip.js';
 import {
   createProviderHoldStore,
   effectiveProviderHolds,
@@ -3890,6 +3893,16 @@ function normalizeMergeAuthority(value) {
     requested_head_sha: value.requested_head_sha.toLowerCase(),
     target_base: value.target_base
   };
+  if (value.skip_failure !== undefined) {
+    if (
+      authority.source !== 'manual' ||
+      !isFailureSkip(value.skip_failure) ||
+      value.skip_failure.stage !== 'pre_merge'
+    ) {
+      return null;
+    }
+    authority.skip_failure = value.skip_failure;
+  }
   if (authority.source === AUTO_REVERIFY) {
     const basis = normalizeReverifyBasis(value.reverify);
     if (!basis || basis.head_sha !== authority.requested_head_sha) {
@@ -4131,7 +4144,8 @@ function normalizeMergeQueue(arr) {
     const authority = normalizeMergeAuthority(raw.authority);
     if (
       isRecord(raw.authority) &&
-      raw.authority.source === AUTO_REVERIFY &&
+      (raw.authority.source === AUTO_REVERIFY ||
+        raw.authority.skip_failure !== undefined) &&
       !authority
     ) {
       continue;
@@ -6678,6 +6692,21 @@ function normalizeRepoOperation(value) {
           detail: '',
           interrupted: false
         };
+  /** @type {NonNullable<RepoOperation['pr_skips']>} */
+  const pr_skips = {};
+  for (const [id, pin] of Object.entries(
+    isRecord(value.pr_skips) ? value.pr_skips : {}
+  )) {
+    const at = isRecord(pin) ? pin.at : null;
+    if (
+      typeof at === 'number' &&
+      Number.isFinite(at) &&
+      isFailureSkip(pin) &&
+      pin.bead_id === id
+    ) {
+      pr_skips[id] = { ...pin, at };
+    }
+  }
   const coverage_resumed = coverageResumed(value.coverage_resumed);
   const pr_verifications = Object.fromEntries(
     Object.entries(
@@ -6849,6 +6878,7 @@ function normalizeRepoOperation(value) {
     ...(typeof value.early_diagnosis_at === 'number'
       ? { early_diagnosis_at: value.early_diagnosis_at }
       : {}),
+    ...(Object.keys(pr_skips).length ? { pr_skips } : {}),
     ...(coverage_resumed ? { coverage_resumed } : {}),
     ...(recovery ? { recovery } : {}),
     superseded_by:
@@ -7881,6 +7911,13 @@ function normalizeQueue(raw) {
           Number(value.elapsed_ms) >= 0
         ) {
           q.cleanup_failed[bead_id].elapsed_ms = Number(value.elapsed_ms);
+        }
+        if (
+          typeof value.verify_operation_id === 'string' &&
+          value.verify_operation_id
+        ) {
+          q.cleanup_failed[bead_id].verify_operation_id =
+            value.verify_operation_id;
         }
         if (
           typeof value.deploy_operation_id === 'string' &&
@@ -16956,7 +16993,7 @@ export function createQueueStore(options = {}) {
      * output (UI-0x54); omit it when the run left no complete log file.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, step: string, reason: string, bd_restore?: string|null, detail?: string|null, summary?: string|null, output_tail?: string|null, log_path?: string|null, failure_code?: string, retryable?: boolean, retry_count?: number, next_retry_at?: number, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, deploy_operation_id?: string }} input
+     * @param {{ bead_id: string, step: string, reason: string, bd_restore?: string|null, detail?: string|null, summary?: string|null, output_tail?: string|null, log_path?: string|null, failure_code?: string, retryable?: boolean, retry_count?: number, next_retry_at?: number, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, verify_operation_id?:string, deploy_operation_id?: string }} input
      * @returns {QueueOpResult}
      */
     recordCleanupFailure(workspace, input) {
@@ -17043,6 +17080,13 @@ export function createQueueStore(options = {}) {
         if (Number.isFinite(elapsed_ms) && Number(elapsed_ms) >= 0) {
           next.cleanup_failed[bead_id].elapsed_ms = Number(elapsed_ms);
         }
+        if (
+          typeof input.verify_operation_id === 'string' &&
+          input.verify_operation_id
+        ) {
+          next.cleanup_failed[bead_id].verify_operation_id =
+            input.verify_operation_id;
+        }
         // The failed deploy run this stop waited on (UI-8ufc): a coverage
         // resume adopts only that run's covering success.
         if (
@@ -17055,6 +17099,87 @@ export function createQueueStore(options = {}) {
         if (diagnosis) {
           next.cleanup_failed[bead_id].diagnosis = diagnosis;
         }
+        return true;
+      });
+    },
+
+    /**
+     * A refused GitHub mutation did not consume this PR's merge permission.
+     * A lost response never reaches this transition.
+     *
+     * @param {string} workspace
+     * @param {import('./pr-failure-skip.js').FailureSkip} pin
+     */
+    rejectSkippedMerge(workspace, pin) {
+      return applyUnconditional(workspace, (next) => {
+        const receipt =
+          next.repo_operations[pin.operation_id]?.pr_skips?.[pin.bead_id];
+        if (
+          !receipt ||
+          receipt.stage !== 'pre_merge' ||
+          !isDeepStrictEqual(receipt, { ...pin, at: receipt.at })
+        ) {
+          return false;
+        }
+        receipt.merge_rejected = true;
+        return true;
+      });
+    },
+
+    /**
+     * Spend the click and advance the restart cursor in the same queue write.
+     *
+     * @param {string} workspace
+     * @param {number} revision
+     * @param {string} repo
+     * @param {import('./pr-failure-skip.js').FailureSkip} pin
+     */
+    skipPrFailure(workspace, revision, repo, pin) {
+      return applyMutation(workspace, revision, (next) => {
+        const id = pin.bead_id;
+        const op = next.repo_operations[pin.operation_id];
+        if (!op) {
+          return false;
+        }
+        const prior = op.pr_skips?.[id];
+        if (
+          prior &&
+          !(
+            pin.stage === 'pre_merge' &&
+            prior.merge_rejected === true &&
+            isDeepStrictEqual(prior, {
+              ...pin,
+              at: prior.at,
+              merge_rejected: true
+            })
+          )
+        ) {
+          return false;
+        }
+        if (pin.stage === 'pre_merge') {
+          const authority = next.merge_queue.find(
+            (entry) => entry.bead_id === id
+          )?.authority;
+          if (
+            authority?.source !== 'manual' ||
+            !isDeepStrictEqual(authority.skip_failure, pin)
+          ) {
+            return false;
+          }
+        } else {
+          if (!isDeepStrictEqual(cleanupSkip(next, id, repo), pin)) {
+            return false;
+          }
+          const row = next.pr_wait.find((entry) => entry.bead_id === id);
+          if (!row) {
+            return false;
+          }
+          delete next.cleanup_failed[id];
+          if (pin.stage === 'deploy') {
+            row.cleanup_cursor = 'post_merge_jobs';
+          }
+        }
+        op.pr_skips = { ...op.pr_skips, [id]: { ...pin, at: now() } };
         return true;
       });
     },
@@ -17735,7 +17860,7 @@ export function createQueueStore(options = {}) {
      * lock is a convenience above this; the server no-op is the canonical rule.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane', clicked_at?: number }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
+     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane', clicked_at?: number, skip_failure?:import('./pr-failure-skip.js').FailureSkip }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
      * @returns {QueueOpResult & { review_session_registered?: boolean }}
      */
     enqueueMergeManual(workspace, input) {
@@ -17932,6 +18057,37 @@ export function createQueueStore(options = {}) {
           if (!head_sha || !target_base) {
             continue;
           }
+          const skip_failure = entry.skip_failure;
+          const completion = next.completion_intents[bead_id];
+          if (
+            skip_failure &&
+            completion &&
+            (completion.active_op ||
+              completion.subject.bead_id !== bead_id ||
+              completion.subject.pr_url !== skip_failure.pr_url ||
+              completion.subject.merged_sha ||
+              completion.subject.head_sha !== skip_failure.head_sha ||
+              completion.subject.base_sha !== skip_failure.base_sha ||
+              (completion.hold?.operation_id &&
+                completion.hold.operation_id !== skip_failure.operation_id))
+          ) {
+            reason = 'skip_failure_stale';
+            continue;
+          }
+          if (
+            skip_failure &&
+            (skip_failure.stage !== 'pre_merge' ||
+              skip_failure.bead_id !== bead_id ||
+              skip_failure.head_sha !== head_sha ||
+              skip_failure.target_base !== target_base ||
+              open_entries.length !== 1 ||
+              entry.via ||
+              review_session ||
+              next.merge_queue.some((item) => item.bead_id === bead_id))
+          ) {
+            reason = 'skip_failure_stale';
+            continue;
+          }
           const via = entry.via === 'lane' ? entry.via : null;
           const clicked_at =
             typeof entry.clicked_at === 'number' &&
@@ -17951,6 +18107,9 @@ export function createQueueStore(options = {}) {
             continue;
           }
           const intent = next.completion_intents[bead_id];
+          if (skip_failure && intent?.phase === 'paused') {
+            intent.phase = 'gating';
+          }
           if (
             intent?.phase === 'needs_human' &&
             intent.terminal_reason !== null
@@ -18045,6 +18204,7 @@ export function createQueueStore(options = {}) {
             authority: {
               id: authority_id,
               source: 'manual',
+              ...(skip_failure ? { skip_failure } : {}),
               granted_at: now(),
               requested_head_sha: head_sha,
               target_base,

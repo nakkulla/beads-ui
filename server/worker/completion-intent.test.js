@@ -2769,6 +2769,44 @@ describe('worker/completion-intent lifecycle', () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
+  test('keeps a manual verification skip moving while unrelated intents pause', async () => {
+    const onAction = vi.fn();
+    const coordinator = createCompletionIntentCoordinator({
+      workspace: '/repo',
+      store: {
+        snapshot: () => ({
+          auto_merge: false,
+          merge_queue: [
+            {
+              bead_id: 'UI-root',
+              authority: {
+                source: 'manual',
+                skip_failure: { stage: 'pre_merge', bead_id: 'UI-root' }
+              }
+            }
+          ],
+          completion_intents: {
+            'UI-root': intent({ phase: 'holding' }),
+            'UI-other': intent()
+          }
+        })
+      },
+      observe: async () => ({ state: /** @type {const} */ ('green') }),
+      onAction
+    });
+
+    coordinator.start();
+    await coordinator.idle();
+    coordinator.stop();
+
+    expect(
+      onAction.mock.calls.map(([root, action]) => [root, action.kind])
+    ).toEqual([
+      ['UI-root', 'merge_subject'],
+      ['UI-other', 'pause']
+    ]);
+  });
+
   test('pauses an idle intent after auto-merge clears its queue position', async () => {
     const onAction = vi.fn();
     const coordinator = createCompletionIntentCoordinator({

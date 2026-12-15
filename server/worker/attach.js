@@ -4484,7 +4484,7 @@ function unreadableIdentityRefusal(probe) {
  * failure after the identity was read queues like any blocked probe.
  *
  * @param {string} workspace_root
- * @param {{ bead_id: string, expected_revision: number }} input
+ * @param {{ bead_id: string, expected_revision: number, skip_failure?: import('./pr-failure-skip.js').FailureSkip }} input
  * @returns {Promise<import('./queue-store.js').QueueOpResult & { reason?: string, failure_class?: string, wait_point?: string }>}
  */
 export async function enqueueWorkerManualMerge(workspace_root, input) {
@@ -4517,7 +4517,9 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   /** @type {any} */
   let probe = null;
   try {
-    probe = await att.prActions.probeMergeability(input.bead_id);
+    probe = input.skip_failure
+      ? await att.prActions.probeMergeability(input.bead_id, input.skip_failure)
+      : await att.prActions.probeMergeability(input.bead_id);
   } catch (err) {
     log('manual merge probe failed for %s: %o', input.bead_id, err);
   }
@@ -4545,6 +4547,32 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   // decides it, not the badge the person clicked: the same authority is granted
   // either way, and the only difference is that a held row also gets a review
   // session registered in the same write and dispatched after it.
+  if (input.skip_failure) {
+    if (
+      !probe.ok ||
+      probe.kind !== 'clean' ||
+      probe.pr_url !== input.skip_failure.pr_url
+    ) {
+      return {
+        ok: false,
+        conflict: false,
+        reason: probe.reason || 'skip_failure_stale',
+        queue: store.snapshot(key)
+      };
+    }
+    return store.enqueueMergeManual(key, {
+      expected_revision: input.expected_revision,
+      entries: [
+        {
+          bead_id: input.bead_id,
+          head_sha,
+          target_base,
+          external: probe.external === true,
+          skip_failure: input.skip_failure
+        }
+      ]
+    });
+  }
   if (att.reviewSession && isReviewAfterMergeReason(probe.reason)) {
     return att.reviewSession.start({
       bead_id: input.bead_id,

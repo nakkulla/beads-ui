@@ -9748,9 +9748,8 @@ describe('merge progress — view (UI-raqh §4)', () => {
       mount.querySelector('.worker-mini[data-bead-id="RD-1"]')
     );
     expect(row.querySelector('.merge-step')).toBeNull();
-    expect(row.querySelector('[aria-current="step"]')?.textContent).toContain(
-      '저장소 작업'
-    );
+    expect(row.querySelector('[aria-current="step"]')).toBeNull();
+    expect(row.textContent).toContain('저장소 작업');
   });
 
   test('omits the cause when only other merges or Beads have failed operations', () => {

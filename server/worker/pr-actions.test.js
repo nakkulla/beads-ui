@@ -31,6 +31,7 @@ import {
 import { createLockManager } from './locks.js';
 import { createMergeQueue } from './merge-queue.js';
 import { CLEANUP_STEPS, createPrActions } from './pr-actions.js';
+import { cleanupSkip } from './pr-failure-skip.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
@@ -9051,6 +9052,367 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     });
     expect(manual.ok).toBe(true);
     expect(world.start).toHaveBeenCalledTimes(1);
+  });
+
+  test('skips only the stopped deployment once and retains its failed run across restart', async () => {
+    const world = processWorld();
+    const store = seedStore();
+    const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    world.marker.current = { exit_code: 1, signal: null };
+    await rig.env.actions.merge(BEAD);
+    const queue = store.snapshot(WS);
+    const operation_id = queue.cleanup_failed[BEAD].deploy_operation_id;
+    if (!operation_id) {
+      throw new Error('missing failed deploy');
+    }
+    const runs = world.start.mock.calls.length;
+    const click = {
+      expected_revision: queue.revision,
+      skip_failure: {
+        stage: /** @type {const} */ ('deploy'),
+        bead_id: BEAD,
+        pr_url: prOf().url,
+        operation_id,
+        target_base: 'main',
+        target_sha: BASE_SHA,
+        merge_sha: MERGED,
+        base_sha: queue.repo_operations[operation_id].effective_base_sha,
+        head_sha: PR_HEAD
+      }
+    };
+
+    const [first, duplicate] = await Promise.all([
+      rig.env.actions.retryCleanup(BEAD, click),
+      rig.env.actions.retryCleanup(BEAD, click)
+    ]);
+    const restored = createQueueStore().snapshot(WS);
+
+    expect(first).toMatchObject({ ok: true });
+    expect(duplicate.ok).toBe(false);
+    expect(restored.repo_operations[operation_id]).toMatchObject({
+      state: 'failed',
+      pr_skips: { [BEAD]: { stage: 'deploy', merge_sha: MERGED } }
+    });
+    expect(world.start).toHaveBeenCalledTimes(runs);
+  });
+
+  test('stops on a separate deploy failure after skipping a failed cleanup verification', async () => {
+    const world = processWorld();
+    const store = seedStore();
+    const config = VERIFY_ONLY + '\n' + DEPLOY_ONLY;
+    const rig = cleanupRig({ store, config, world, repo: tmp_state });
+    world.marker.current = { exit_code: 1, signal: null };
+    await rig.env.actions.merge(BEAD);
+    const queue = store.snapshot(WS);
+    const pin = cleanupSkip(queue, BEAD, tmp_state);
+    if (!pin) {
+      throw new Error('missing failed verification');
+    }
+    expect(queue.cleanup_failed[BEAD]).toMatchObject({
+      verify_operation_id: pin.operation_id
+    });
+
+    const result = await rig.env.actions.retryCleanup(BEAD, {
+      expected_revision: queue.revision,
+      skip_failure: pin
+    });
+    const restored = createQueueStore().snapshot(WS);
+
+    expect(result.ok).toBe(false);
+    expect(restored.cleanup_failed[BEAD].deploy_operation_id).toBeTruthy();
+    expect(
+      restored.repo_operations[pin.operation_id].pr_skips?.[BEAD]?.stage
+    ).toBe('post_merge');
+    expect(
+      Object.values(restored.repo_operations)
+        .map((op) => op.kind)
+        .sort()
+    ).toEqual(['deploy', 'verify']);
+  });
+
+  async function queuedFailedCandidate() {
+    const world = processWorld();
+    const store = seedStore();
+    const config = VERIFY_ONLY;
+    const rig = cleanupRig({ store, config, world, repo: tmp_state });
+    const pr = prOf({ head_sha: PR_HEAD });
+    world.marker.current = { exit_code: 1, signal: null };
+    const env = makeActions({
+      ...ON_BASE,
+      store,
+      repo: tmp_state,
+      repoOperations: rig.coordinator,
+      details: [pr]
+    });
+    const failed = await env.actions.merge(BEAD);
+    expect(failed.action).toBe('verify_blocked');
+    const queue = store.snapshot(WS);
+    const operation_id = Object.keys(queue.repo_operations)[0];
+    const runs = world.start.mock.calls.length;
+    const skip_failure = {
+      stage: /** @type {const} */ ('pre_merge'),
+      bead_id: BEAD,
+      pr_url: pr.url,
+      operation_id,
+      target_base: 'main',
+      target_sha: PR_HEAD,
+      merge_sha: null,
+      base_sha: 'a'.repeat(40),
+      head_sha: PR_HEAD
+    };
+    store.enqueueMergeManual(WS, {
+      expected_revision: queue.revision,
+      entries: [
+        { bead_id: BEAD, head_sha: PR_HEAD, target_base: 'main', skip_failure }
+      ]
+    });
+    const restored = createQueueStore();
+    const restarted = cleanupRig({
+      store: restored,
+      config,
+      world,
+      repo: tmp_state
+    });
+    return {
+      restored,
+      world,
+      runs,
+      operation_id,
+      pr,
+      options: {
+        ...ON_BASE,
+        store: restored,
+        repo: tmp_state,
+        repoOperations: restarted.coordinator,
+        details: [pr]
+      }
+    };
+  }
+
+  test.each(['rate_limit', 'network'])(
+    'restores a skipped verification after %s without replaying an unknown merge',
+    async (failure_class) => {
+      const { options, pr, world, runs } = await queuedFailedCandidate();
+      const first = makeActions(options);
+      first.gh.mergeSquash.mockResolvedValueOnce(
+        /** @type {any} */ ({
+          state: 'error',
+          reason: 'gh_exit_1',
+          failure_class
+        })
+      );
+      const failed = await first.actions.merge(BEAD);
+      expect(failed.wait_point).toBe('merge_command');
+      const store = createQueueStore();
+      const restarted = cleanupRig({
+        store,
+        config: VERIFY_ONLY,
+        world,
+        repo: tmp_state
+      });
+      const next = makeActions({
+        ...options,
+        store,
+        repoOperations: restarted.coordinator,
+        afterMerge: {
+          state: 'ok',
+          data: prOf({ ...pr, state: 'MERGED', merged_sha: MERGED })
+        }
+      });
+
+      const result = await next.actions.merge(BEAD);
+
+      expect(result.action).toBe(
+        failure_class === 'rate_limit' ? 'merged' : 'refused'
+      );
+      expect(next.gh.mergeSquash).toHaveBeenCalledTimes(
+        failure_class === 'rate_limit' ? 1 : 0
+      );
+      expect(world.start).toHaveBeenCalledTimes(runs);
+    }
+  );
+
+  test('refuses to apply the skip to a different head observed after the merge request', async () => {
+    const { options, restored, pr } = await queuedFailedCandidate();
+    const current = makeActions({
+      ...options,
+      afterMerge: {
+        state: 'ok',
+        data: prOf({
+          ...pr,
+          state: 'MERGED',
+          merged_sha: MERGED,
+          head_sha: PREVIOUS
+        })
+      }
+    });
+
+    const result = await current.actions.merge(BEAD);
+
+    expect(result.action).toBe('merge_unconfirmed');
+    expect(restored.snapshot(WS).pr_wait[0].cleanup_cursor).toBeNull();
+  });
+
+  test.each(['moved_head', 'moved_pr', 'conflict', 'review', 'unconfirmed'])(
+    'keeps the other merge gates closed for %s after the skip click',
+    async (reason) => {
+      const { options, pr, world, runs } = await queuedFailedCandidate();
+      const detail =
+        reason === 'moved_head'
+          ? { head_sha: PREVIOUS }
+          : reason === 'moved_pr'
+            ? { url: 'https://github.com/o/r/pull/305' }
+            : reason === 'conflict'
+              ? { mergeable: 'CONFLICTING' }
+              : {};
+      const current = makeActions({
+        ...options,
+        details: [prOf({ ...pr, ...detail })],
+        ...(reason === 'review'
+          ? { bdMetadata: { route: 'spec_backed' } }
+          : {}),
+        ...(reason === 'unconfirmed'
+          ? { afterMerge: { state: 'ok', data: pr } }
+          : {})
+      });
+
+      await current.actions.merge(BEAD);
+      if (reason === 'unconfirmed') {
+        await current.actions.merge(BEAD);
+      }
+
+      expect(current.gh.mergeSquash).toHaveBeenCalledTimes(
+        reason === 'unconfirmed' ? 1 : 0
+      );
+      expect(world.start).toHaveBeenCalledTimes(runs);
+    }
+  );
+
+  test('merges the pinned failed candidate once through a restored manual queue without verifying again', async () => {
+    const { options, restored, world, runs, operation_id, pr } =
+      await queuedFailedCandidate();
+    const current = makeActions({
+      ...options,
+      afterMerge: {
+        state: 'ok',
+        data: prOf({ ...pr, state: 'MERGED', merged_sha: MERGED })
+      }
+    });
+
+    const result = await current.actions.merge(BEAD);
+
+    expect(result.action).toBe('merged');
+    expect(current.gh.mergeSquash).toHaveBeenCalledTimes(1);
+    expect(
+      restored.snapshot(WS).repo_operations[operation_id].pr_skips?.[BEAD]
+        ?.stage
+    ).toBe('pre_merge');
+    expect(world.start).toHaveBeenCalledTimes(runs);
+  });
+
+  test.each([
+    { stage: 'post_merge' },
+    { operation_id: 'other' },
+    { target_sha: PREVIOUS },
+    { bead_id: 'UI-other' },
+    { merge_sha: PREVIOUS },
+    { pr_url: 'https://github.com/o/r/pull/305' }
+  ])(
+    'rejects a stale cleanup skip %j without another execution',
+    async (patch) => {
+      const world = processWorld();
+      const store = seedStore();
+      const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
+      world.marker.current = { exit_code: 1, signal: null };
+      await rig.env.actions.merge(BEAD);
+      const q = store.snapshot(WS);
+      const pin = cleanupSkip(q, BEAD, REPO);
+      if (!pin) {
+        throw new Error('missing failed deploy');
+      }
+      const runs = world.start.mock.calls.length;
+
+      const result = await rig.env.actions.retryCleanup(BEAD, {
+        expected_revision: q.revision,
+        skip_failure: Object.assign(pin, patch)
+      });
+
+      expect(result.reason).toBe('skip_failure_stale');
+      expect(world.start).toHaveBeenCalledTimes(runs);
+      expect(store.snapshot(WS).cleanup_failed).toEqual(q.cleanup_failed);
+    }
+  );
+
+  test('keeps a shared failed deployment available to the other PR only', async () => {
+    const world = processWorld();
+    const store = seedStore();
+    const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    world.marker.current = { exit_code: 1, signal: null };
+    await rig.env.actions.merge(BEAD);
+    const q = structuredClone(store.snapshot(WS));
+    const pin = cleanupSkip(q, BEAD, REPO);
+    if (!pin) {
+      throw new Error('missing failed deploy');
+    }
+    const op = q.repo_operations[pin.operation_id];
+    const other = 'UI-2';
+    op.subjects.push({ bead_id: other, merged_sha: PREVIOUS });
+    q.pr_wait.push({
+      ...q.pr_wait[0],
+      bead_id: other,
+      merge_sha: PREVIOUS,
+      pr_url: 'https://github.com/o/r/pull/305'
+    });
+    q.cleanup_failed[other] = { ...q.cleanup_failed[BEAD] };
+    op.pr_skips = { [BEAD]: { ...pin, at: 1 } };
+
+    const next = cleanupSkip(q, other, REPO);
+
+    expect(next).toMatchObject({
+      bead_id: other,
+      merge_sha: PREVIOUS,
+      operation_id: pin.operation_id
+    });
+    expect(cleanupSkip(q, BEAD, REPO)).toBeNull();
+  });
+
+  test.each([
+    'running',
+    'uncertain',
+    'later_retry',
+    'new_target',
+    'conflicting_stop'
+  ])('withholds a skip for %s evidence', async (reason) => {
+    const world = processWorld();
+    const store = seedStore();
+    const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    world.marker.current = { exit_code: 1, signal: null };
+    await rig.env.actions.merge(BEAD);
+    const q = structuredClone(store.snapshot(WS));
+    const id = q.cleanup_failed[BEAD].deploy_operation_id;
+    if (!id) {
+      throw new Error('missing failed deploy');
+    }
+    const op = q.repo_operations[id];
+    if (reason === 'running') {
+      op.state = 'running';
+    }
+    if (reason === 'uncertain') {
+      op.execution_hold = 'deployment_unconfirmed';
+    }
+    if (reason === 'later_retry') {
+      q.repo_operations.next = { ...op, retry_of: id };
+    }
+    if (reason === 'new_target') {
+      q.pr_wait[0].cleanup_target_sha = PREVIOUS;
+    }
+    if (reason === 'conflicting_stop') {
+      q.cleanup_failed[BEAD].verify_operation_id = 'another';
+    }
+
+    const pin = cleanupSkip(q, BEAD, REPO);
+
+    expect(pin).toBeNull();
   });
 
   async function waitingDeployment() {
