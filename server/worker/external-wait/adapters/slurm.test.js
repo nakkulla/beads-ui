@@ -941,7 +941,11 @@ test('fails the completion read that reaches its line limit', async () => {
       `JobId=${10000 + index} UserId=alice(1001) EndTime=2026-09-21T09:30:00`
   );
 
-  const spawned = await runProgram({ completion });
+  // Prepare tac's newest-first input order outside the timed shell pipeline.
+  const spawned = await runProgram({
+    completion: completion.reverse(),
+    tools: { tac: 'cat "$2"' }
+  });
 
   expect(spawned).toEqual({ status: 'failed' });
 }, 60000);

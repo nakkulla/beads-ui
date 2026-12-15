@@ -3,12 +3,20 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { Script } from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { afterEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../test/remove-temp-dir.js';
+import { buildPreview } from './app-preview.js';
 import { createApp } from './app.js';
 
 const { JSDOM } = createRequire(import.meta.url)('jsdom');
+const assets = buildPreview(path.resolve('app'), false).then(
+  ({ html, script }) => ({
+    html,
+    script: new Script(script.toString())
+  })
+);
 /** @type {Array<() => void | Promise<void>>} */
 const teardown = [];
 afterEach(async () => {
@@ -195,21 +203,20 @@ const row = {
  * Each tab executes the real bundle and receives the same server events.
  *
  * @param {string} html
- * @param {string} script
+ * @param {Script} script
  * @param {string} [layout]
  * @param {string[]} [roots]
  */
 async function openTab(html, script, layout, roots = [row.root_dir]) {
-  const win = /** @type {Window & typeof globalThis} */ (
-    new JSDOM(html, {
-      runScripts: 'outside-only',
-      url:
-        'https://board.test/' +
-        (layout ? 'next/?layout=' + layout : '') +
-        '#/monitor',
-      pretendToBeVisual: true
-    }).window
-  );
+  const dom = new JSDOM(html, {
+    runScripts: 'outside-only',
+    url:
+      'https://board.test/' +
+      (layout ? 'next/?layout=' + layout : '') +
+      '#/monitor',
+    pretendToBeVisual: true
+  });
+  const win = /** @type {Window & typeof globalThis} */ (dom.window);
   teardown.push(() => win.close());
   win.Date.now = () => NOW;
   win.document.documentElement.style.setProperty('--preview-ready', '1');
@@ -307,7 +314,7 @@ async function openTab(html, script, layout, roots = [row.root_dir]) {
     close() {}
   }
   Object.assign(win, { WebSocket: Socket, fetch: http });
-  win.eval(script);
+  script.runInContext(dom.getInternalVMContext());
   const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
   await settle();
   const doc = win.document;
@@ -354,11 +361,10 @@ async function openTab(html, script, layout, roots = [row.root_dir]) {
 }
 
 test('requires a workspace before reading a pasted issue hash but remembers the owner of a card', async () => {
-  const { buildPreview } = await import('./app-preview.js');
-  const { html, script } = await buildPreview(path.resolve('app'), false);
+  const { html, script } = await assets;
   const { win, doc, click, requests, settle } = await openTab(
     html,
-    script.toString(),
+    script,
     'compact',
     [row.root_dir, '/work/b']
   );
@@ -375,6 +381,15 @@ test('requires a workspace before reading a pasted issue hash but remembers the 
           payload?.params?.id === id
       )
       .map(({ type }) => type);
+  // jsdom traverses history across several tasks, even for a hash-only change.
+  async function goBack() {
+    const changed = new Promise((resolve) => {
+      win.addEventListener('hashchange', resolve, { once: true });
+    });
+    win.history.back();
+    await changed;
+    await settle();
+  }
 
   win.location.hash = '#/worker?issue=UI-13';
   await settle();
@@ -387,22 +402,19 @@ test('requires a workspace before reading a pasted issue hash but remembers the 
   expect(detailReads('UI-13')).toContain('get-comments');
   expect(pending.hidden).toBe(true);
 
-  win.history.back();
-  await settle();
+  await goBack();
   click('#worker-pane-queue .worker-mini__title');
   await settle();
   expect(detailReads('A-2')).toContain('get-comments');
   expect(pending.hidden).toBe(true);
   win.location.hash = '#/monitor';
   await settle();
-  win.history.back();
-  await settle();
+  await goBack();
   expect(win.location.hash).toBe('#/worker?issue=A-2');
   expect(pending.hidden).toBe(true);
 });
 
 test('replays one pipeline per tab and keeps the live session through layout and lane changes', async () => {
-  const { buildPreview } = await import('./app-preview.js');
   const { build } = await import('esbuild');
   const original = await build({
     entryPoints: [path.resolve('app/main.js')],
@@ -414,12 +426,12 @@ test('replays one pipeline per tab and keeps the live session through layout and
   });
   const baseline = await openTab(
     '<main id="app"></main>',
-    original.outputFiles[0].text
+    new Script(original.outputFiles[0].text)
   );
   const expected = baseline.cards();
-  const { html, script } = await buildPreview(path.resolve('app'), false);
-  const first = await openTab(html, script.toString(), 'other');
-  const second = await openTab(html, script.toString(), 'detail');
+  const { html, script } = await assets;
+  const first = await openTab(html, script, 'other');
+  const second = await openTab(html, script, 'detail');
 
   expect(expected.map((card) => card.id).sort()).toEqual([
     'A-1',

@@ -87,6 +87,7 @@ test.each([true, false])(
 
 test('previews both targets from a native member without placing them', async () => {
   const { f, client } = nativeFixture();
+  const group = await readSharedGroup(client, f.options);
 
   const preview = await sharedPlacement(
     f.client,
@@ -105,7 +106,7 @@ test('previews both targets from a native member without placing them', async ()
       admit: async (root, id) => ({
         ok: true,
         issue: f.rows[id],
-        shared: await resolveSharedSpec(root, f.rows[id], true, f.options)
+        shared: await group.check(root, f.rows[id], true)
       })
     }
   );

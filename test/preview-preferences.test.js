@@ -1,10 +1,16 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { Script } from 'node:vm';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { buildPreview } from '../server/app-preview.js';
 
 const { JSDOM } = createRequire(import.meta.url)('jsdom');
-const assets = buildPreview(path.resolve('app'), false);
+const assets = buildPreview(path.resolve('app'), false).then(
+  ({ html, script }) => ({
+    html,
+    script: new Script(script.toString())
+  })
+);
 const roots = ['/work/one', '/work/two'];
 const rows = roots.map((root_dir, index) => ({
   root_dir,
@@ -26,13 +32,12 @@ const rows = roots.map((root_dir, index) => ({
 /** @param {string} hash */
 async function openPreview(hash) {
   const { html, script } = await assets;
-  const win = /** @type {Window & typeof globalThis} */ (
-    new JSDOM(html, {
-      runScripts: 'outside-only',
-      pretendToBeVisual: true,
-      url: 'https://board.test/next/?layout=detail#/' + hash
-    }).window
-  );
+  const dom = new JSDOM(html, {
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+    url: 'https://board.test/next/?layout=detail#/' + hash
+  });
+  const win = /** @type {Window & typeof globalThis} */ (dom.window);
   onTestFinished(() => win.close());
   const doc = win.document;
   doc.documentElement.style.setProperty('--preview-ready', '1');
@@ -230,7 +235,7 @@ async function openPreview(hash) {
       );
     }
   });
-  win.eval(script.toString());
+  script.runInContext(dom.getInternalVMContext());
   /** @param {string} selector */
   const find = (selector) => {
     const node = doc.querySelector(selector);
