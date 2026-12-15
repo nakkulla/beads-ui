@@ -181,13 +181,13 @@ export function createSettingsTransport(options) {
       return read(type, request.root_dir ?? options.connectedRoot());
     }
     const root_dir = request.root_dir ?? options.connectedRoot();
-    if (
-      type === 'worker-repo-operation-deploy-run' &&
-      (!root_dir || !hasRevision(options.queueFor(root_dir)))
-    ) {
+    const manual_run =
+      type === 'worker-repo-operation-deploy-run' ||
+      type === 'worker-repo-operation-verify-run';
+    if (manual_run && (!root_dir || !hasRevision(options.queueFor(root_dir)))) {
       return { ok: false, reason: missing };
     }
-    if (isReadRequest(type) || type === 'worker-repo-operation-deploy-run') {
+    if (isReadRequest(type) || manual_run) {
       return options.send(type, request);
     }
     const layer =

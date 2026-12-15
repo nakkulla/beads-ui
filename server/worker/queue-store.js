@@ -1155,7 +1155,7 @@
  * PR head squashed in (UI-ty6k §3 결정 2). Absent on every other record.
  * @property {RepoOperationRecovery} [recovery]
  * @property {'automatic'|'manual'} source - Who asked for this operation. Every
- * record the Worker creates by itself is `automatic`; `manual` is the 배포 실행
+ * record the Worker creates by itself is `automatic`; `manual` is the 검증 실행 or 배포 실행
  * click (UI-s582 §3). Legacy records normalize to `automatic`.
  * @property {number|null} manual_run_id - The per-workspace sequence value this
  * MANUAL run was issued, and part of its operation id. Null on every automatic
@@ -1168,7 +1168,7 @@
  * this failed row (UI-q0uy §4.6-2). NOT a state transition: the row stays
  * `failed` and auditable, and only the 해결 필요 tally leaves it out.
  * @property {{ target_at: number, consumed_at: number|null }} [failure_notice] -
- * The once-per-failure conversation mark of a MANUAL deploy (UI-jbl1 §3.1):
+ * The once-per-failure conversation mark of a manual operation (UI-jbl1 §3.1):
  * `target_at` is written in the same write that makes the record `failed`,
  * `consumed_at` before the one notification and automatic conversation. A
  * failed record without it — every record written before this field — reads
@@ -6834,7 +6834,7 @@ function normalizeRepoOperation(value) {
       ? { wait_notice_at: value.wait_notice_at }
       : {}),
     // Provenance of the request, not a state: only an exact `manual` marks the
-    // 배포 실행 click, so an unreadable value reads as the Worker's own work.
+    // manual click, so an unreadable value reads as the Worker's own work.
     source: value.source === 'manual' ? 'manual' : 'automatic',
     manual_run_id:
       value.source === 'manual' && Number.isInteger(value.manual_run_id)
@@ -12474,7 +12474,6 @@ export function createQueueStore(options = {}) {
             input.kind !== 'deploy' ||
             input.source !== 'manual' ||
             existing ||
-            next.repo_ops_opt_out.deploy ||
             input.manual_run_id !== nextExplicitManualRun(next)
           ) {
             return false;
@@ -13418,7 +13417,6 @@ export function createQueueStore(options = {}) {
     admitManualDeploy(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         if (
-          next.repo_ops_opt_out.deploy ||
           next.manual_deploy_requests.some(
             (row) =>
               row.repo_id === input.repo_id &&

@@ -3549,9 +3549,10 @@ summary.repo-ops-log-viewer__attempt-head {
   font-size: var(--fs-caption);
 }
 
-/* 흐려지는 것은 값과 설명뿐이다 — lane 이름과 체크박스는 또렷하게 남아야
-   사용자가 어느 행을 다시 켤 수 있는지 읽을 수 있다. */
-.worker-repo-ops__lane--skipped .worker-repo-ops__lane-v,
+/* Opt-out leaves manual actions available. */
+.worker-repo-ops__lane--skipped
+  .worker-repo-ops__lane-v
+  > :not(.op-btn, .ui-select),
 .worker-repo-ops__lane--skipped .worker-repo-ops__lane-d {
   opacity: 0.55;
 }

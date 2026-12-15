@@ -180,8 +180,8 @@ import {
   handleWorkerQueueStartNow,
   handleWorkerQueueToggle,
   handleWorkerRepoOperationConfirmDeployment,
-  handleWorkerRepoOperationDeployRun,
   handleWorkerRepoOperationDismiss,
+  handleWorkerRepoOperationRun,
   handleWorkerRepoOpsOptOutToggle,
   handleWorkerResolveInSession,
   handleWorkerReviseApprove,
@@ -775,8 +775,9 @@ export async function handleMessage(ws, data) {
     case 'external_wait_takeover':
       await handleWorkerExternalWaitTakeover(ws, req);
       return;
+    case 'worker-repo-operation-verify-run':
     case 'worker-repo-operation-deploy-run':
-      await handleWorkerRepoOperationDeployRun(ws, req);
+      await handleWorkerRepoOperationRun(ws, req);
       return;
     case 'worker-queue-set-slots':
       handleWorkerQueueSetSlots(ws, req);

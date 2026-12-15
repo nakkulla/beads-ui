@@ -11,6 +11,11 @@
  */
 import { html } from 'lit-html';
 import { showToast } from '../../utils/toast.js';
+import {
+  conversationPayload,
+  repoOperationResolveFields,
+  resolveConnection
+} from './tile-resolve.js';
 
 /**
  * What each refusal of 배포 실행 means, in the vocabulary the server sends
@@ -19,7 +24,9 @@ import { showToast } from '../../utils/toast.js';
  *
  * @type {Record<string, string>}
  */
-const DEPLOY_RUN_REFUSALS = {
+const RUN_REFUSALS = {
+  verify_not_declared: '검증 선언 없음',
+  invalid_verify_request: '검증 요청 번호가 잘못됨',
   deploy_not_declared: '선언 없음',
   deploy_opted_out: '이 workspace에서 배포 실행이 꺼져 있음',
   deploy_in_flight: '배포 진행 중',
@@ -33,9 +40,9 @@ const DEPLOY_RUN_REFUSALS = {
   remote_history_not_monotonic: '배포 워크트리와 원격 이력이 갈라짐'
 };
 
-/** @typedef {{repo_id:string,request_id:string,placement:'front'|'normal'}} DeployClick */
+/** @typedef {{repo_id:string,request_id:string,placement?:'front'|'normal'}} ManualClick */
 /** @type {Record<string,string>} */
-const DEPLOY_STATES = {
+const RUN_STATES = {
   queued: '접수 · 대기 중',
   running: '실행 중',
   failed: '실패',
@@ -174,10 +181,10 @@ export function createRepoOpsSettings(options) {
 
   /** @type {{repo_id:string,placement:'front'|'normal'}|null} */
   let confirmation = null;
-  /** @type {DeployClick|null} */
-  let sending = null;
-  /** @type {DeployClick|null} */
-  let unknown = null;
+  /** @type {Partial<Record<'verify'|'deploy',ManualClick>>} */
+  const sending = {};
+  /** @type {Partial<Record<'verify'|'deploy',ManualClick>>} */
+  const unknown = {};
   /** @type {{repo_id:string,operation_id:string}|null} */
   let accepted = null;
 
@@ -189,13 +196,14 @@ export function createRepoOpsSettings(options) {
     );
   }
 
-  /** @param {string} repo_id */
-  function unconfirmed(repo_id) {
-    let pending = unknown?.repo_id === repo_id ? unknown : null;
+  /** @param {string} repo_id
+   * @param {'verify'|'deploy'} kind */
+  function unconfirmed(repo_id, kind) {
+    let pending = unknown[kind];
     if (!pending) {
       try {
         pending = JSON.parse(
-          sessionStorage.getItem('deploy-click:' + repo_id) || 'null'
+          sessionStorage.getItem(kind + '-click:' + repo_id) || 'null'
         );
       } catch {
         return null;
@@ -205,8 +213,12 @@ export function createRepoOpsSettings(options) {
       !pending ||
       pending.repo_id !== repo_id ||
       !pending.request_id ||
-      !['normal', 'front'].includes(pending.placement) ||
-      receipts(repo_id).some((row) => row.request_id === pending?.request_id)
+      (kind === 'deploy' &&
+        (!pending.placement ||
+          !['normal', 'front'].includes(pending.placement) ||
+          receipts(repo_id).some(
+            (row) => row.request_id === pending?.request_id
+          )))
     ) {
       return null;
     }
@@ -224,6 +236,36 @@ export function createRepoOpsSettings(options) {
       lane?.querySelector('[data-seam="repo-ops-deploy-' + seam + '"]')
     );
     focus?.focus();
+  }
+
+  function verifyRunButton() {
+    const repo_id = currentRepoId();
+    const pending = repo_id && unconfirmed(repo_id, 'verify');
+    const busy = sending.verify?.repo_id === repo_id;
+    return html`<button
+      type="button"
+      class="op-btn op-btn--primary"
+      data-seam="repo-ops-verify-run"
+      ?disabled=${!repo_id || busy}
+      title="원격 기준 브랜치의 최신 커밋을 한 번 검증합니다. PR 머지 판정에는 쓰지 않습니다."
+      @click=${() => {
+        if (repo_id) {
+          void runManual(
+            'verify',
+            pending || {
+              repo_id,
+              request_id: crypto.getRandomValues(new Uint32Array(4)).join('-')
+            }
+          );
+        }
+      }}
+    >
+      ${busy
+        ? '검증 접수 중'
+        : pending
+          ? '검증 접수 미확인 · 같은 요청 다시 보내기'
+          : '검증 실행'}
+    </button>`;
   }
 
   function deployRunButton() {
@@ -257,7 +299,7 @@ export function createRepoOpsSettings(options) {
               return;
             }
             confirmation = null;
-            void runDeploy({
+            void runManual('deploy', {
               ...draft,
               request_id: crypto.getRandomValues(new Uint32Array(4)).join('-')
             });
@@ -286,7 +328,7 @@ export function createRepoOpsSettings(options) {
       type="button"
       class="op-btn worker-repo-ops__deploy-run"
       data-seam="repo-ops-deploy-run"
-      ?disabled=${!repo_id || sending?.repo_id === repo_id}
+      ?disabled=${!repo_id || sending.deploy?.repo_id === repo_id}
       title=${repo_id
         ? '배포 대기 순서를 선택합니다'
         : '저장소를 확인할 수 없음'}
@@ -294,7 +336,7 @@ export function createRepoOpsSettings(options) {
         if (
           repo_id &&
           currentRepoId() === repo_id &&
-          sending?.repo_id !== repo_id
+          sending.deploy?.repo_id !== repo_id
         ) {
           confirmation = { repo_id, placement: 'front' };
           renderAndFocus(event, 'placement');
@@ -305,25 +347,154 @@ export function createRepoOpsSettings(options) {
     </button>`;
   }
 
+  /** @type {Set<string>} */
+  const resolving = new Set();
+
+  /** @param {string} repo_id */
+  function manualOperations(repo_id) {
+    const operations = currentQueue().repo_operations;
+    return /** @type {any[]} */ (
+      Array.isArray(operations) ? operations : []
+    ).filter((op) => op.repo_id === repo_id && op.source === 'manual');
+  }
+
+  /** @param {any} operation */
+  async function resolveFailure(operation) {
+    const { operation_id, repo_id } = operation;
+    if (
+      !transport ||
+      repo_id !== currentRepoId() ||
+      resolving.has(operation_id)
+    ) {
+      return;
+    }
+    resolving.add(operation_id);
+    doRender();
+    try {
+      const res = await transport(
+        'worker-resolve-in-session',
+        conversationPayload(currentQueue(), 'repo-op:' + operation_id, {
+          operation_id,
+          expected_revision: currentRevision()
+        })
+      );
+      if (repo_id !== currentRepoId()) {
+        return;
+      }
+      if (res?.queue && res.queue.revision >= currentRevision()) {
+        adopt(res);
+      }
+      if (res?.launched || res?.session === 'already_running') {
+        showToast(
+          res.launched
+            ? '해결 세션을 열었습니다'
+            : '열려 있는 세션으로 이동했습니다',
+          'success'
+        );
+      } else {
+        showToast(
+          res?.conflict
+            ? '작업 상태가 바뀌었습니다. 확인 후 다시 눌러 주세요.'
+            : '세션을 열지 못했습니다 · ' + (res?.reason || '응답 없음'),
+          'error'
+        );
+      }
+    } catch {
+      showToast('세션 요청 결과를 확인하지 못했습니다', 'error');
+    } finally {
+      resolving.delete(operation_id);
+      doRender();
+    }
+  }
+
+  /** @param {any} operation */
+  function resolveButton(operation) {
+    if (!operation) {
+      return '';
+    }
+    const fields = repoOperationResolveFields(
+      operation,
+      resolving.has(operation.operation_id)
+    );
+    if (fields.resolve_action) {
+      return html`<button
+        type="button"
+        class="op-btn"
+        data-seam="repo-ops-resolve"
+        ?disabled=${!fields.resolve_enabled}
+        title=${fields.resolve_title || ''}
+        @click=${() => void resolveFailure(operation)}
+      >
+        ${fields.conversation ? '열린 세션으로 이동' : '세션에서 해결'}
+      </button>`;
+    }
+    const link = fields.conversation && resolveConnection(fields.conversation);
+    return link?.ready
+      ? html`<a
+          class="op-btn"
+          href=${link.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          >Discord에서 이어가기</a
+        >`
+      : '';
+  }
+
+  function verifyStatus() {
+    const repo_id = currentRepoId();
+    const rows = repo_id
+      ? manualOperations(repo_id).filter((op) => op.kind === 'verify')
+      : [];
+    /** @param {any} op */
+    function receipt(op) {
+      return html`<div
+        class=${op.execution_hold ||
+        op.state === 'failed' ||
+        !RUN_STATES[op.state]
+          ? 'ui-notice--warn'
+          : ''}
+        data-operation-id=${op.operation_id}
+      >
+        수동 검증 · ${op.target_sha?.slice(0, 8)} ·
+        ${op.execution_hold
+          ? '결과 미확인'
+          : RUN_STATES[op.state] || '결과 미확인'}
+        ${resolveButton(op)}
+      </div>`;
+    }
+    return rows.length
+      ? html`<div class="ui-notice" role="status" data-verify-status>
+          ${rows.slice(0, 3).map(receipt)}
+          ${rows.length > 3
+            ? html`<details>
+                <summary>이전 검증 ${rows.length - 3}건</summary>
+                ${rows.slice(3).map(receipt)}
+              </details>`
+            : ''}
+        </div>`
+      : '';
+  }
+
   function deployStatus() {
     const repo_id = currentRepoId();
     if (!repo_id) {
       return '';
     }
-    const pending = unconfirmed(repo_id);
+    const pending = unconfirmed(repo_id, 'deploy');
     const rows = receipts(repo_id).sort((a, b) => b.order - a.order);
+    const executions = new Map(
+      manualOperations(repo_id).map((op) => [op.operation_id, op])
+    );
     const ack = accepted?.repo_id === repo_id ? accepted.operation_id : null;
-    const busy = sending?.repo_id === repo_id;
+    const busy = sending.deploy?.repo_id === repo_id;
     if (!busy && !pending && !rows.length && !ack) {
       return '';
     }
     /** @param {any} row */
     function receipt(row) {
-      const reason = row.reason
-        ? DEPLOY_RUN_REFUSALS[row.reason] || row.reason
-        : '';
+      const reason = row.reason ? RUN_REFUSALS[row.reason] || row.reason : '';
       return html`<div
-        class=${row.state === 'failed' || !DEPLOY_STATES[row.state]
+        class=${row.state === 'failed' || !RUN_STATES[row.state]
           ? 'ui-notice--warn'
           : ''}
         data-operation-id=${row.operation_id}
@@ -335,7 +506,8 @@ export function createRepoOpsSettings(options) {
           : row.state === 'queued'
             ? '대상 확정 전'
             : '대상 미확정'}
-        · ${DEPLOY_STATES[row.state] || '결과 미확인'} ${reason}
+        · ${RUN_STATES[row.state] || '결과 미확인'} ${reason}
+        ${resolveButton(executions.get(row.execution_id))}
       </div>`;
     }
     return html`<div class="ui-notice" role="status" data-deploy-status>
@@ -347,7 +519,7 @@ export function createRepoOpsSettings(options) {
                 class="op-btn"
                 type="button"
                 data-seam="repo-ops-deploy-retry"
-                @click=${() => void runDeploy(pending)}
+                @click=${() => void runManual('deploy', pending)}
               >
                 같은 요청 다시 보내기
               </button>`
@@ -379,7 +551,7 @@ export function createRepoOpsSettings(options) {
   }
 
   /**
-   * The per-lane 「이 workspace에서 실행」 checkbox (UI-lsti §4). Drawn only on a
+   * The per-lane 「이 workspace에서 자동 실행」 checkbox (UI-lsti §4). Drawn only on a
    * DECLARED lane: there is nothing to skip where nothing is declared.
    *
    * @param {'verify'|'deploy'} lane
@@ -397,7 +569,7 @@ export function createRepoOpsSettings(options) {
             !(/** @type {HTMLInputElement} */ (ev.target).checked)
           )}
       />
-      이 workspace에서 실행
+      이 workspace에서 자동 실행
     </label>`;
   }
 
@@ -436,7 +608,8 @@ export function createRepoOpsSettings(options) {
               ${laneTimeoutBadge(repo_ops.verify)}
               ${verify_skipped
                 ? badge('skipped', '이 workspace에서 건너뜀')
-                : ''}`
+                : ''}
+              ${verifyRunButton()}`
             : html`선언 없음${badge('absent', 'verify 없이 판정')}`}</span
         >
         <span class="worker-repo-ops__lane-d"
@@ -461,7 +634,8 @@ export function createRepoOpsSettings(options) {
               ${laneTimeoutBadge(repo_ops.deploy)}
               ${deploy_skipped
                 ? badge('skipped', '이 workspace에서 건너뜀')
-                : deployRunButton()}`
+                : ''}
+              ${deployRunButton()}`
             : html`선언 없음${badge('absent', '배포 없음')}`}</span
         >
         <span class="worker-repo-ops__lane-d"
@@ -554,19 +728,22 @@ export function createRepoOpsSettings(options) {
     doRender();
   }
 
-  /** @param {DeployClick} click */
-  async function runDeploy(click) {
-    const { repo_id, request_id, placement } = click;
+  /** @param {'verify'|'deploy'} kind
+   * @param {ManualClick} click */
+  async function runManual(kind, click) {
+    const { repo_id, request_id } = click;
+    const key = kind + '-click:' + repo_id;
+    const label = kind === 'deploy' ? '배포' : '검증';
     if (
       !transport ||
       currentRepoId() !== repo_id ||
-      sending?.repo_id === repo_id
+      sending[kind]?.repo_id === repo_id
     ) {
       return;
     }
-    sending = click;
+    sending[kind] = click;
     try {
-      sessionStorage.setItem('deploy-click:' + repo_id, JSON.stringify(click));
+      sessionStorage.setItem(key, JSON.stringify(click));
     } catch {
       // Retry remains possible in this view without browser storage.
     }
@@ -574,30 +751,36 @@ export function createRepoOpsSettings(options) {
     /** @type {any} */
     let res;
     try {
-      res = await transport('worker-repo-operation-deploy-run', {
-        repo_id,
-        request_id,
-        placement
-      });
+      res =
+        kind === 'verify'
+          ? await transport('worker-repo-operation-verify-run', {
+              repo_id,
+              request_id
+            })
+          : await transport('worker-repo-operation-deploy-run', {
+              repo_id,
+              request_id,
+              placement: click.placement
+            });
     } catch {
       res = null;
     }
-    if (sending === click) {
-      sending = null;
+    if (sending[kind] === click) {
+      delete sending[kind];
     }
     const confirmed =
       res?.ok === true &&
       typeof res.operation_id === 'string' &&
       res.operation_id;
     const lost = !confirmed && res?.ok !== false;
-    unknown = lost ? click : null;
+    unknown[kind] = lost ? click : undefined;
     try {
       if (
         !lost &&
-        JSON.parse(sessionStorage.getItem('deploy-click:' + repo_id) || 'null')
-          ?.request_id === request_id
+        JSON.parse(sessionStorage.getItem(key) || 'null')?.request_id ===
+          request_id
       ) {
-        sessionStorage.removeItem('deploy-click:' + repo_id);
+        sessionStorage.removeItem(key);
       }
     } catch {
       // The in-memory key is enough to retry when session storage is disabled.
@@ -606,14 +789,16 @@ export function createRepoOpsSettings(options) {
       return;
     }
     if (confirmed) {
-      accepted = { repo_id, operation_id: res.operation_id };
-      showToast('배포 요청을 접수했습니다', 'success');
+      if (kind === 'deploy') {
+        accepted = { repo_id, operation_id: res.operation_id };
+      }
+      showToast(label + ' 요청을 접수했습니다', 'success');
     } else if (!lost) {
       const reason = typeof res.reason === 'string' ? res.reason : '';
-      const sentence = Object.hasOwn(DEPLOY_RUN_REFUSALS, reason)
-        ? DEPLOY_RUN_REFUSALS[reason]
-        : reason || '배포를 접수하지 못했습니다';
-      showToast(`배포 실행 거부 — ${sentence}`, 'error');
+      const sentence = Object.hasOwn(RUN_REFUSALS, reason)
+        ? RUN_REFUSALS[reason]
+        : reason || label + ' 요청을 접수하지 못했습니다';
+      showToast(`${label} 실행 거부 — ${sentence}`, 'error');
     }
     if (res?.queue && res.queue.revision >= currentRevision()) {
       adopt(res);
@@ -725,7 +910,6 @@ export function createRepoOpsSettings(options) {
       if (
         confirmation &&
         (confirmation.repo_id !== currentRepoId() ||
-          currentOptOut().deploy ||
           !currentWorkspaceInfo().repo_ops?.deploy)
       ) {
         confirmation = null;
@@ -735,8 +919,16 @@ export function createRepoOpsSettings(options) {
         <summary class="worker-repo-ops-settings__summary">
           저장소 작업 · 검증/배포 선언
         </summary>
-        ${verifyDeploySection(currentWorkspaceInfo())} ${deployStatus()}
-        ${policySection()}
+        ${verifyDeploySection(currentWorkspaceInfo())}
+        ${currentWorkspaceInfo().repo_ops?.verify ||
+        currentWorkspaceInfo().repo_ops?.deploy
+          ? html`<p class="ui-notice">
+              수동 실행은 자동 설정을 바꾸지 않습니다. 실패 시 사용할 도구와
+              모델은 설정 → 세션 → ‘Worker가 막혔을 때 여는 대화’에서
+              선택합니다.
+            </p>`
+          : ''}
+        ${verifyStatus()} ${deployStatus()} ${policySection()}
       </details>`;
     }
   };

@@ -280,7 +280,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualDeployAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -902,6 +902,9 @@ export function createRepoOperationCoordinator(deps) {
    * @param {any} succeeded
    */
   async function verifyCovers(failed, succeeded) {
+    if (failed.source === 'manual' || succeeded.source === 'manual') {
+      return false;
+    }
     const failed_heads = verifyHeadsOf(failed);
     const succeeded_heads = verifyHeadsOf(succeeded);
     for (const failed_head of failed_heads) {
@@ -1341,7 +1344,7 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * Whether a record is a `[배포 실행]` click's own run — the one origin whose
+   * Whether a record is a manual verify or deploy — the one origin whose
    * terminal failure this coordinator announces. An automatic deploy's wall
    * is announced by `completion-intent.js terminalize()`, which owns that
    * class; announcing it here as well would send it twice under two names.
@@ -1352,12 +1355,13 @@ export function createRepoOperationCoordinator(deps) {
   function isManualRun(operation) {
     return (
       operation?.source === 'manual' &&
-      Number.isInteger(operation?.manual_run_id)
+      (Number.isInteger(operation.manual_run_id) ||
+        (operation.kind === 'verify' && operation.target === 'base_only'))
     );
   }
 
   /**
-   * Announce a manual deploy's NEW terminal failure once (UI-jw27 §2,
+   * Announce a manual operation's NEW terminal failure once (UI-jw27 §2,
    * UI-jbl1 §3.1), from the common terminal entry {@link recoverAfterLadder}.
    * The conversation mark is written by the same store write that made the
    * record `failed` — {@link settleFailure} and {@link settleConsumedRetry}
@@ -1372,7 +1376,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {string} operation_id
    */
-  function announceManualDeployFailure(workspace, operation_id) {
+  function announceManualFailure(workspace, operation_id) {
     const operation =
       deps.store.snapshot(workspace).repo_operations[operation_id];
     if (
@@ -1403,18 +1407,22 @@ export function createRepoOperationCoordinator(deps) {
       await notify?.needsHuman({
         bead_id: 'manual',
         title: null,
-        failure_class: '수동 배포 실패',
+        failure_class:
+          operation.kind === 'verify' ? '수동 검증 실패' : '수동 배포 실패',
         reason: failure.code,
         reason_detail: failure.summary ?? failure.detail ?? null,
         // The body keeps its `다음:` line (UI-jbl1 §3.2); the drawer row's
         // `[세션에서 이어가기]` is named by the conversation line below.
-        next_action: '[배포 실행] 재클릭',
+        next_action:
+          operation.kind === 'verify'
+            ? '[검증 실행] 재클릭'
+            : '[배포 실행] 재클릭',
         conversation,
         repo: deps.repo
       });
     };
     run().catch((err) => {
-      log('manual deploy failure announce failed: %o', err);
+      log('manual operation failure announce failed: %o', err);
     });
   }
 
@@ -1628,7 +1636,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} operation_id
    */
   async function recoverAfterLadder(workspace, operation_id) {
-    announceManualDeployFailure(workspace, operation_id);
+    announceManualFailure(workspace, operation_id);
     let operation =
       deps.store.snapshot(workspace).repo_operations[operation_id];
     // A foreign target's verify failure is that PR's pre-merge hold (UI-k467
@@ -2407,9 +2415,67 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * @param {any} candidate
+   * Bind a click to one isolated base checkout. Replays keep the first
+   * binding even if the remote tip has since moved.
+   *
+   * @param {string} request_id
+   * @returns {Promise<{ok:boolean,operation_id?:string,reason?:string}>}
    */
-  async function ensureVerifyLocked(candidate) {
+  async function requestManualVerify(request_id) {
+    if (
+      typeof request_id !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(request_id)
+    ) {
+      return { ok: false, reason: 'invalid_verify_request' };
+    }
+    const operation_id = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(['manual_verify', deps.repo, request_id]))
+      .digest('hex')
+      .slice(0, 24);
+    const release = await deps.locks.repoOperationLock(deps.repo);
+    try {
+      const existing = () =>
+        deps.store.snapshot(deps.workspace).repo_operations[operation_id];
+      if (existing()) {
+        return { ok: true, operation_id };
+      }
+      const resolved = await deps.resolveBase?.({ force: true });
+      if (
+        !resolved?.ok ||
+        !resolved.base ||
+        !/^[0-9a-f]{40}$/i.test(resolved.base_oid) ||
+        deps.manualOperationAllowed?.() === false
+      ) {
+        return { ok: false, reason: 'target_unresolved' };
+      }
+      const sha = resolved.base_oid.toLowerCase();
+      const result = await ensureVerifyLocked(
+        {
+          repo: deps.repo,
+          origin: resolved.remote,
+          target_base: resolved.base,
+          base_sha: sha,
+          head_sha: sha,
+          final_sha: sha,
+          base_only: true,
+          bead_id: 'manual'
+        },
+        operation_id
+      );
+      return existing()
+        ? { ok: true, operation_id }
+        : { ok: false, reason: result.code || 'verify_not_declared' };
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * @param {any} candidate
+   * @param {string} [manual_id] - Only a server-resolved settings request supplies this.
+   */
+  async function ensureVerifyLocked(candidate, manual_id) {
     const foreign = candidate.foreign || null;
     // The repository the candidate, its policy and its script blob come from:
     // the pinned target for a foreign PR, this workspace's repo otherwise.
@@ -2427,7 +2493,7 @@ export function createRepoOperationCoordinator(deps) {
     }
     // The workspace opt-out speaks for this workspace's own `[verify]`; a
     // foreign target's declaration is the target's (UI-k467 §3.5).
-    if (!foreign && optOutOf().verify) {
+    if (!manual_id && !foreign && optOutOf().verify) {
       return { ok: true, inert: true, opted_out: true };
     }
     const declaration = policy.policy.verify;
@@ -2437,7 +2503,7 @@ export function createRepoOperationCoordinator(deps) {
     if (
       declaration.identity_invalid ||
       declaration.object_type !== 'blob' ||
-      candidate.script_path !== declaration.script ||
+      (!manual_id && candidate.script_path !== declaration.script) ||
       policy.policy.base !== candidate.target_base
     ) {
       return { ok: false, code: 'verify_candidate_mismatch' };
@@ -2481,12 +2547,18 @@ export function createRepoOperationCoordinator(deps) {
     // materialize는 await다 — 그 사이 사용자가 opt-out을 켰다면 작업을 사전기록
     // 하기 전에 멈춘다. opt-out은 "새 작업을 만들지 않는다"는 뜻이므로 판정은
     // 진입 시점이 아니라 생성 직전 값이 소유한다. 이미 만든 checkout은 되돌린다.
-    if (!foreign && optOutOf().verify) {
+    if (
+      manual_id
+        ? deps.manualOperationAllowed?.() === false
+        : !foreign && optOutOf().verify
+    ) {
       await verify_checkout.cleanup({
         repo: deps.repo,
         path: materialized.path
       });
-      return { ok: true, inert: true, opted_out: true };
+      return manual_id
+        ? { ok: false, code: 'target_unresolved' }
+        : { ok: true, inert: true, opted_out: true };
     }
     const verify_identity = {
       effective_base_sha: candidate.base_sha,
@@ -2499,7 +2571,7 @@ export function createRepoOperationCoordinator(deps) {
       foreign_head_sha: foreign ? candidate.head_sha : null,
       base_only: candidate.base_only === true
     };
-    let operation_id = verifyOperationId(verify_identity);
+    let operation_id = manual_id ?? verifyOperationId(verify_identity);
     // A verify identity is pinned by base, tree and script, so a failed record
     // would be adopted forever. Its current state is the end of the retry
     // chain, and only a person's authority records a successor for a failed
@@ -2508,7 +2580,7 @@ export function createRepoOperationCoordinator(deps) {
     // read adopts the tip. A foreign target keeps adopting exactly as before.
     /** @type {string|null} */
     let retry_of = null;
-    if (!foreign) {
+    if (!foreign && !manual_id) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
       const original = operations[operation_id];
@@ -2580,6 +2652,7 @@ export function createRepoOperationCoordinator(deps) {
     if (
       inherited &&
       inherited.kind === 'verify' &&
+      inherited.source !== 'manual' &&
       inherited.state === 'succeeded' &&
       inherited.effective_base_sha === candidate.base_sha.toLowerCase() &&
       inherited.verify_head_shas.includes(candidate.head_sha.toLowerCase()) &&
@@ -2611,6 +2684,7 @@ export function createRepoOperationCoordinator(deps) {
       // re-reads the target's policy (UI-k467 §3.5).
       repo_id: op_repo,
       kind: 'verify',
+      ...(manual_id ? { source: /** @type {const} */ ('manual') } : {}),
       subjects: [
         {
           bead_id: candidate.bead_id,
@@ -3160,11 +3234,9 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (
         operation.manual_request &&
-        (optOutOf().deploy || deps.manualDeployAllowed?.() === false)
+        deps.manualOperationAllowed?.() === false
       ) {
-        const code = optOutOf().deploy
-          ? 'deploy_opted_out'
-          : 'target_unresolved';
+        const code = 'target_unresolved';
         if (plan.retry) {
           await settleConsumedRetry(workspace, {
             operation_id,
@@ -4180,15 +4252,13 @@ export function createRepoOperationCoordinator(deps) {
     if (concurrent) {
       return concurrent;
     }
-    if (!target || deps.manualDeployAllowed?.() === false) {
+    if (!target || deps.manualOperationAllowed?.() === false) {
       return { ok: false, reason: 'target_unresolved' };
     }
     if (!target.declaration) {
       return { ok: false, reason: 'deploy_not_declared' };
     }
-    if (optOutOf().deploy) {
-      return { ok: false, reason: 'deploy_opted_out' };
-    }
+    // An explicit settings request is independent of automatic deployment.
     const operation_id = 'manual-' + crypto.randomUUID();
     try {
       if (
@@ -4237,7 +4307,7 @@ export function createRepoOperationCoordinator(deps) {
         return;
       }
       const target = await manualTarget(true);
-      if (!target || deps.manualDeployAllowed?.() === false) {
+      if (!target || deps.manualOperationAllowed?.() === false) {
         return fail('target_unresolved');
       }
       const { target_sha, target_base, declaration } = target;
@@ -4246,9 +4316,6 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (!declaration.mode || !declaration.blob_sha) {
         return fail('target_unresolved');
-      }
-      if (optOutOf().deploy) {
-        return fail('deploy_opted_out');
       }
       const ancestry = await manualAncestryVerdict(target_sha);
       if (ancestry !== 'allowed') {
@@ -4269,10 +4336,8 @@ export function createRepoOperationCoordinator(deps) {
       if (operationBlocked(queue, id)) {
         return;
       }
-      if (optOutOf().deploy || deps.manualDeployAllowed?.() === false) {
-        return fail(
-          optOutOf().deploy ? 'deploy_opted_out' : 'target_unresolved'
-        );
+      if (deps.manualOperationAllowed?.() === false) {
+        return fail('target_unresolved');
       }
       if (
         lock.child &&
@@ -4961,6 +5026,7 @@ export function createRepoOperationCoordinator(deps) {
     if (
       !operation ||
       operation.kind !== 'verify' ||
+      operation.source === 'manual' ||
       bound_head_sha === null ||
       !operation.verify_head_shas.includes(bound_head_sha)
     ) {
@@ -6385,6 +6451,7 @@ export function createRepoOperationCoordinator(deps) {
     ensureDeploy,
     wakeDeploy,
     requestManualDeploy,
+    requestManualVerify,
     runManualDeploy,
     ensureVerify,
     canCancel,

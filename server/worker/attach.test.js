@@ -15,7 +15,7 @@ import * as claudeUsage from '../routes/claude-usage.js';
 import { setConnWorkspace } from '../ws/context.js';
 import {
   attemptsWithUsage,
-  handleWorkerRepoOperationDeployRun
+  handleWorkerRepoOperationRun
 } from '../ws/worker-handlers.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
@@ -30,7 +30,7 @@ import {
   reevaluateWorkerProviderSwitches,
   resumeWorkerAttempt,
   retryWorkerCleanup,
-  startWorkerRepoOperationDeployRun,
+  startWorkerRepoOperationRun,
   stopWorkerAttempt,
   tickWorkerQueue,
   workerSessionOwnerRefusal
@@ -2284,6 +2284,32 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
   });
 
+  test('routes verification to the registered repository without deploying', async () => {
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({
+        repo: WS,
+        repoOperationCoordinator: {
+          deployCards: () => ({}),
+          requestManualVerify: async () => ({ ok: true, operation_id: 'check' })
+        }
+      })
+    );
+    const ws = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(ws, { root_dir: WS, db_path: path.join(WS, 'db') });
+
+    await handleWorkerRepoOperationRun(ws, {
+      id: 'check',
+      type: 'worker-repo-operation-verify-run',
+      payload: { repo_id: WS, request_id: 'check-1' }
+    });
+
+    expect(JSON.parse(ws.send.mock.calls[0][0]).payload).toMatchObject({
+      ok: true,
+      operation_id: 'check'
+    });
+  });
+
   test('T2 forwards the explicit deploy placement and key over the worker socket', async () => {
     const requestManualDeploy = vi.fn(async () => ({
       ok: true,
@@ -2305,7 +2331,7 @@ describe('worker/attach construction + live loop (F1)', () => {
     setConnWorkspace(ws, { root_dir: WS, db_path: path.join(WS, 'db') });
     const payload = { repo_id: WS, request_id: 'click-1', placement: 'front' };
 
-    await handleWorkerRepoOperationDeployRun(ws, {
+    await handleWorkerRepoOperationRun(ws, {
       id: 'run',
       type: 'worker-repo-operation-deploy-run',
       payload
@@ -2320,7 +2346,7 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
   });
 
-  test('startWorkerRepoOperationDeployRun refuses a repo the workspace does not own', async () => {
+  test('startWorkerRepoOperationRun refuses a repo the workspace does not own', async () => {
     const runManualDeploy = vi.fn(async () => ({ ok: true }));
     __registerWorkerAttachmentForTest(
       WS,
@@ -2331,12 +2357,12 @@ describe('worker/attach construction + live loop (F1)', () => {
     );
 
     expect(
-      await startWorkerRepoOperationDeployRun(WS, { repo_id: '/other-repo' })
+      await startWorkerRepoOperationRun(WS, { repo_id: '/other-repo' })
     ).toEqual({ ok: false, reason: 'target_unresolved' });
     expect(runManualDeploy).not.toHaveBeenCalled();
   });
 
-  test('startWorkerRepoOperationDeployRun refuses a click that names no repo', async () => {
+  test('startWorkerRepoOperationRun refuses a click that names no repo', async () => {
     const runManualDeploy = vi.fn(async () => ({ ok: true }));
     __registerWorkerAttachmentForTest(
       WS,
@@ -2348,9 +2374,9 @@ describe('worker/attach construction + live loop (F1)', () => {
 
     expect(
       await Promise.all([
-        startWorkerRepoOperationDeployRun(WS, {}),
-        startWorkerRepoOperationDeployRun(WS, { repo_id: '' }),
-        startWorkerRepoOperationDeployRun(WS, { repo_id: null })
+        startWorkerRepoOperationRun(WS, {}),
+        startWorkerRepoOperationRun(WS, { repo_id: '' }),
+        startWorkerRepoOperationRun(WS, { repo_id: null })
       ])
     ).toEqual([
       { ok: false, reason: 'target_unresolved' },
@@ -2360,8 +2386,8 @@ describe('worker/attach construction + live loop (F1)', () => {
     expect(runManualDeploy).not.toHaveBeenCalled();
   });
 
-  test('startWorkerRepoOperationDeployRun is inert without an attachment', async () => {
-    expect(await startWorkerRepoOperationDeployRun(WS, {})).toEqual({
+  test('startWorkerRepoOperationRun is inert without an attachment', async () => {
+    expect(await startWorkerRepoOperationRun(WS, {})).toEqual({
       ok: false,
       reason: 'target_unresolved'
     });

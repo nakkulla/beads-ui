@@ -2550,7 +2550,7 @@ describe('repo-ops settings use parts (§3.4 check 3)', () => {
 
     expect(
       mount.querySelectorAll('.worker-repo-ops-settings button').length
-    ).toBe(3);
+    ).toBe(4);
     expect(controlsWithoutPart(mount)).toEqual([]);
   });
 });

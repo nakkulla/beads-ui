@@ -933,7 +933,9 @@ export function repoOperationResolveFields(operation, resolve_pending = false) {
       ? '세션 기동 요청 중 — 서버 응답을 기다립니다'
       : live
         ? FOCUS_TITLE
-        : REPO_OPERATION_SESSION_TITLE,
+        : operation.kind === 'verify'
+          ? '저장소에서 검증 실패 원인과 로그를 확인할 대화 세션을 엽니다'
+          : REPO_OPERATION_SESSION_TITLE,
     ...conversation_fields
   };
 }

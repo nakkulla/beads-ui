@@ -1329,7 +1329,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       }
       return resolveBase(request);
     },
-    manualDeployAllowed: () =>
+    manualOperationAllowed: () =>
       ATTACHMENTS.get(keyFor(workspace_root))?.repo === repo,
     readDeployIssue: (bead_id) => bd.readIssue(bead_id),
     repairHandoff: createOperationRepairHandoff(bd),
@@ -4334,16 +4334,13 @@ export async function dismissWorkerRepoOperation(workspace_root, input) {
 }
 
 /**
- * Only a settings confirmation enters the durable, initially unbound queue.
+ * Route a manual action only to the registered repository.
  *
  * @param {string} workspace_root
- * @param {{repo_id?:string|null,placement?:'front'|'normal',request_id?:string}} [input]
+ * @param {{kind?:'verify'|'deploy',repo_id?:string|null,placement?:'front'|'normal',request_id?:string}} [input]
  * @returns {Promise<{ok:boolean,operation_id?:string,reason?:string}>}
  */
-export async function startWorkerRepoOperationDeployRun(
-  workspace_root,
-  input = {}
-) {
+export async function startWorkerRepoOperationRun(workspace_root, input = {}) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att || !att.repoOperationCoordinator) {
     return { ok: false, reason: 'target_unresolved' };
@@ -4354,6 +4351,11 @@ export async function startWorkerRepoOperationDeployRun(
     input.repo_id !== att.repo
   ) {
     return { ok: false, reason: 'target_unresolved' };
+  }
+  if (input.kind === 'verify') {
+    return att.repoOperationCoordinator.requestManualVerify(
+      input.request_id ?? ''
+    );
   }
   const result = await att.repoOperationCoordinator.requestManualDeploy({
     placement: input.placement,

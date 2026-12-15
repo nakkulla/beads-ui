@@ -1326,12 +1326,16 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
     expect(runButton(mount)).toBeNull();
   });
 
-  test('draws no run button where this workspace opted out', () => {
+  test('opens manual deployment confirmation with automatic deployment off', () => {
     const { mount } = mountDeployLane({
       repo_ops_opt_out: { verify: false, deploy: true }
     });
 
-    expect(runButton(mount)).toBeNull();
+    runButton(mount)?.click();
+
+    expect(
+      mount.querySelector('[data-seam="repo-ops-deploy-confirm"]')
+    ).not.toBeNull();
   });
 
   test('disables the button when the snapshot cannot name the repository', () => {

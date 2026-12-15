@@ -111,7 +111,7 @@ import {
   retryWorkerCleanup,
   reviseApproveWorkerBead,
   reviseFixWorkerBead,
-  startWorkerRepoOperationDeployRun,
+  startWorkerRepoOperationRun,
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
   withdrawWorkerAttempt,
@@ -222,7 +222,7 @@ import {
 } from '../worker/resolution-ladder.js';
 import {
   deploymentDiagnosisContext,
-  failedManualDeploy,
+  failedManualOperation,
   landingDeployFailure,
   repoOperationFailureContext,
   repoOperationRowKey,
@@ -4031,7 +4031,7 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
         ? { condition_wait: true, next_retry_at: schedule.next_at }
         : {}),
       ...(raw.target === 'base_only' ? { target: raw.target } : {}),
-      // Who asked for this operation (UI-s582 §3.7): `manual` is the 배포 실행
+      // Who asked for this operation: `manual` is the verify or deploy
       // click, everything else is the Worker's own work.
       source: raw.source === 'manual' ? 'manual' : 'automatic',
       // A `자동 진행` rerun (UI-19sj §3.5) is no person's click, whatever its
@@ -4150,7 +4150,7 @@ function repoOperationResolveMaterial(operation_id, raw, interactive_sessions) {
   const row_key = repoOperationRowKey(operation_id);
   return {
     terminal_failure:
-      failedManualDeploy(
+      failedManualOperation(
         { repo_operations: { [operation_id]: raw } },
         operation_id
       ) !== null,
@@ -7882,7 +7882,7 @@ function replyProviderProbe(ws, req, key, result) {
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
-export async function handleWorkerRepoOperationDeployRun(ws, req) {
+export async function handleWorkerRepoOperationRun(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
   if (typeof p.repo_id !== 'string' || p.repo_id.length === 0) {
     ws.send(
@@ -7899,13 +7899,15 @@ export async function handleWorkerRepoOperationDeployRun(ws, req) {
   /** @type {{ ok: boolean, operation_id?: string, reason?: string }} */
   let result;
   try {
-    result = await startWorkerRepoOperationDeployRun(key, {
+    result = await startWorkerRepoOperationRun(key, {
+      kind:
+        req.type === 'worker-repo-operation-verify-run' ? 'verify' : 'deploy',
       repo_id: p.repo_id,
       placement: p.placement,
       request_id: p.request_id
     });
   } catch (err) {
-    log('repo-operation deploy run failed for %s: %o', key, err);
+    log('repo-operation run failed for %s: %o', key, err);
     result = { ok: false, reason: 'target_unresolved' };
   }
   ws.send(
@@ -10915,7 +10917,11 @@ async function resolveRepoOperationInSession(ws, req, p) {
           bead_id: null,
           operation_id,
           row: 'failure',
-          failure_class: diagnosis?.failure_class ?? '수동 배포 실패',
+          failure_class:
+            diagnosis?.failure_class ??
+            (operation?.kind === 'verify'
+              ? '수동 검증 실패'
+              : '수동 배포 실패'),
           ...body,
           queue: decorateQueue(key, queue)
         })

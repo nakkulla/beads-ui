@@ -48,12 +48,12 @@ export const CONVERSATION_ROWS = [
   {
     key: 'auto_launch',
     label: '대화 자동 기동',
-    note: '끄면 카드 버튼을 눌렀을 때만 대화가 열립니다. 멈춤과 실패에 함께 쓰는 스위치입니다. 켜 두면 사람 판단 멈춤과 종단 실패(배포·post-merge 잡 실패, 정리 중단, 머지 게이트 보류, 머지 전 검증 실패, 폐기 실패, 수동 배포 실패)에서 대화 세션을 분리 창에 한 번 띄우고, 답을 기다리던 해소 세션이 종료되면 그 세션을 한 번 다시 엽니다(해소 세션 재개). 실패 대화는 답을 받기 전에는 읽기 전용 진단만 합니다. 저장값이 없으면 config.toml [worker.direction_inquiry] enabled를 따릅니다.'
+    note: '끄면 카드 버튼을 눌렀을 때만 대화가 열립니다. 멈춤과 실패에 함께 쓰는 스위치입니다. 켜 두면 사람 판단 멈춤과 종단 실패(배포·post-merge 잡 실패, 정리 중단, 머지 게이트 보류, 머지 전 검증 실패, 폐기 실패, 수동 검증·배포 실패)에서 대화 세션을 분리 창에 한 번 띄우고, 답을 기다리던 해소 세션이 종료되면 그 세션을 한 번 다시 엽니다(해소 세션 재개). 실패 대화는 답을 받기 전에는 읽기 전용 진단만 합니다. 저장값이 없으면 config.toml [worker.direction_inquiry] enabled를 따릅니다.'
   },
   {
     key: 'fresh_runtime',
     label: '새 세션 런타임',
-    note: '새 세션으로 여는 대화에만 씁니다. 원래 세션을 이어 쓰거나 fork하는 대화는 원래 세션의 런타임으로 엽니다.'
+    note: '수동 검증·배포 실패 등 새 대화에 사용합니다. 원래 세션을 이어 쓰거나 fork하는 대화는 원래 세션의 런타임으로 엽니다.'
   },
   { key: 'claude_model', label: 'Claude 모델' },
   { key: 'claude_effort', label: 'Claude effort' },

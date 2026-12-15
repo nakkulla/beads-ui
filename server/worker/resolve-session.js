@@ -382,8 +382,8 @@ export function repoOperationIdOf(row_key) {
 }
 
 /**
- * The failed MANUAL deploy a repo-operation row stands for, or null when the
- * record is gone, not a manual deploy, not failed, or already answered by a
+ * The failed manual operation a row stands for, or null when the
+ * record is gone, automatic, not failed, or already answered by a
  * successor (`superseded_by`) or a person (`dismissed`) — the same rule the
  * drawer's row actions draw by.
  *
@@ -391,17 +391,30 @@ export function repoOperationIdOf(row_key) {
  * @param {string} operation_id
  * @returns {any|null}
  */
-export function failedManualDeploy(queue, operation_id) {
+export function failedManualOperation(queue, operation_id) {
   const operation = queue?.repo_operations?.[operation_id];
   return operation &&
     typeof operation === 'object' &&
-    operation.kind === 'deploy' &&
+    (operation.kind === 'deploy' ||
+      (operation.kind === 'verify' && operation.target === 'base_only')) &&
+    !operation.execution_hold &&
     operation.source === 'manual' &&
     operation.state === 'failed' &&
     !operation.superseded_by &&
     !operation.dismissed
     ? operation
     : null;
+}
+
+/**
+ * Only a deploy can be handed back for a deployment retry.
+ *
+ * @param {any} queue
+ * @param {string} operation_id
+ */
+export function failedManualDeploy(queue, operation_id) {
+  const operation = failedManualOperation(queue, operation_id);
+  return operation?.kind === 'deploy' ? operation : null;
 }
 
 /**
@@ -445,7 +458,7 @@ export function deploymentDiagnosisContext(queue, operation_id) {
  * @returns {ResolveFailureContext|null}
  */
 export function repoOperationFailureContext(queue, operation_id) {
-  const operation = failedManualDeploy(queue, operation_id);
+  const operation = failedManualOperation(queue, operation_id);
   if (!operation) {
     return null;
   }
@@ -460,14 +473,20 @@ export function repoOperationFailureContext(queue, operation_id) {
     queue,
     repoOperationRowKey(operation_id),
     {
-      failure_class: MANUAL_DEPLOY_FAILURE_CLASS,
+      failure_class:
+        operation.kind === 'verify'
+          ? '수동 검증 실패'
+          : MANUAL_DEPLOY_FAILURE_CLASS,
       reason: textOrNull(failure.code) ?? '원인 미상',
-      stage: 'deploy',
+      stage: operation.kind,
       detail: textOrNull(failure.summary) ?? textOrNull(failure.detail),
       log_path: textOrNull(operation.log_path),
       operation_id,
       target_sha: textOrNull(operation.target_sha),
-      deploy_worktree: textOrNull(operation.deploy_worktree)
+      deploy_worktree:
+        operation.kind === 'deploy'
+          ? textOrNull(operation.deploy_worktree)
+          : null
     },
     textOrNull(operation.repo_id)
   );

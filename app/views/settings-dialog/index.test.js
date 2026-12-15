@@ -1301,6 +1301,81 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     expect(callsOf(transport, 'worker-repo-operation-deploy-run')).toEqual([]);
   });
 
+  test('runs verification for the selected repository with automation off', async () => {
+    const { root, transport } = await openRepoTab({
+      monitorPipeline: [
+        { ...ENTRY, repo_ops_opt_out: { verify: true, deploy: true } }
+      ]
+    });
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="repo-ops-verify-run"]')
+    ).click();
+    await settle();
+
+    expect(callsOf(transport, 'worker-repo-operation-verify-run')).toEqual([
+      [
+        'worker-repo-operation-verify-run',
+        { repo_id: REPO_B, root_dir: REPO_B, request_id: expect.any(String) }
+      ]
+    ]);
+    expect(callsOf(transport, 'worker-repo-ops-opt-out-toggle')).toEqual([]);
+  });
+
+  test.each(['verify', 'deploy'])(
+    'opens the failed %s execution in a session from settings',
+    async (kind) => {
+      const { root, transport } = await openRepoTab({
+        monitorPipeline: [
+          {
+            ...ENTRY,
+            repo_ops_opt_out: { verify: true, deploy: true },
+            repo_operations: [
+              {
+                kind,
+                source: 'manual',
+                state: 'failed',
+                repo_id: REPO_B,
+                operation_id: 'execution',
+                target_sha: 'a'.repeat(40),
+                resolve: { terminal_failure: true, interactive_sessions: [] }
+              }
+            ],
+            manual_deploy_requests:
+              kind === 'deploy'
+                ? [
+                    {
+                      repo_id: REPO_B,
+                      operation_id: 'receipt',
+                      execution_id: 'execution',
+                      state: 'failed',
+                      order: 2,
+                      placement: 'normal'
+                    }
+                  ]
+                : []
+          }
+        ]
+      });
+
+      /** @type {HTMLButtonElement} */ (
+        root.querySelector('[data-seam="repo-ops-resolve"]')
+      ).click();
+      await settle();
+
+      expect(callsOf(transport, 'worker-resolve-in-session')).toEqual([
+        [
+          'worker-resolve-in-session',
+          {
+            operation_id: 'execution',
+            root_dir: REPO_B,
+            expected_revision: ENTRY.revision
+          }
+        ]
+      ]);
+    }
+  );
+
   test('T1 sends the selected ordinary placement with its repository', async () => {
     const { root, transport } = await openRepoTab();
 

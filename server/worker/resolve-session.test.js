@@ -2192,6 +2192,28 @@ const MANUAL_OPERATION = {
 };
 
 describe('repo-operation failure conversation (UI-jbl1 §3.3)', () => {
+  test('opens manual verification evidence without authorizing a deployment handoff', () => {
+    const operation = {
+      ...MANUAL_OPERATION,
+      kind: 'verify',
+      target: 'base_only',
+      manual_run_id: null
+    };
+    const queue = { repo_operations: { check: operation } };
+
+    const failure = repoOperationFailureContext(queue, 'check');
+
+    expect(failure).toMatchObject({
+      failure_class: '수동 검증 실패',
+      stage: 'verify',
+      operation_id: 'check',
+      target_sha: operation.target_sha,
+      log_path: operation.log_path,
+      deploy_worktree: null
+    });
+    expect(failureHandoffTarget(queue, 'repo-op:check')).toBeNull();
+  });
+
   test('reads a failed manual deploy as the manual deploy failure class', () => {
     const queue = { repo_operations: { 'op-1': MANUAL_OPERATION } };
 

@@ -1252,6 +1252,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `deployment_unconfirmed` can move to `failed`. The operation retains its
   evidence and retry history. No deployment is launched by the confirmation. A
   refusal returns `{ ok: false, reason, queue }`.
+- `worker-repo-operation-verify-run` accepts
+  `{ repo_id, request_id, root_dir? }` with the same repository and write checks
+  as deployment. A request key is required. Replaying it returns the same
+  operation ID. A new key verifies the freshly resolved base tip in an isolated
+  checkout. Its manual record in `repo_operations` cannot supply a PR receipt or
+  cover an automatic failure. Both manual actions leave the workspace's
+  automatic opt-out unchanged. Terminal manual failures use
+  `worker-resolve-in-session` with the execution `operation_id` and
+  `expected_revision`. A deployment receipt identifies that execution by
+  `execution_id`. Verification never authorizes deployment handoff.
 - `worker-repo-operation-deploy-run` accepts
   `{ repo_id, placement?, request_id?, root_dir? }`. The caller must have write
   access and name the registered repository from
@@ -1270,7 +1280,7 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
     the run in `repo_operations`, its target, state and any failure or hold
     reason. Reconnects and snapshots use the same IDs.
   - `{ ok: false, reason, queue }` rejects invalid input, an unavailable target,
-    a missing or disabled declaration, conflicting reuse or a failed write
+    a missing declaration, conflicting reuse or a failed write
     (`deploy_request_save_failed`). Without a reply admission is unknown.
   - Front insertions run newest first after the active operation ends. Unstarted
     automatic work, retries and ordinary clicks wait behind them. Both choices

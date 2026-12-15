@@ -39,7 +39,7 @@ vi.mock('../worker/attach.js', () => ({
   retryWorkerCleanup: () => Promise.resolve({ ok: true }),
   reviseApproveWorkerBead: () => Promise.resolve({ ok: true }),
   reviseFixWorkerBead: () => Promise.resolve({ ok: true }),
-  startWorkerRepoOperationDeployRun: () => Promise.resolve({ ok: true }),
+  startWorkerRepoOperationRun: () => Promise.resolve({ ok: true }),
   workerRepoId: () => null,
   // No session owns these beads (UI-68r5 §3.4).
   workerSessionOwnerRefusal: () => Promise.resolve(null),

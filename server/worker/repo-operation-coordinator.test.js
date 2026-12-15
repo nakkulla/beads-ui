@@ -5399,7 +5399,7 @@ describe('manual deploy run', () => {
     expect(store.snapshot(root).manual_deploy_requests).toEqual([]);
   });
 
-  test('T2 refuses a failed admission write and an opted-out lane', async () => {
+  test('T2 refuses a failed admission write', async () => {
     const { coordinator, store, starts } = manualQueue();
     store.snapshot(root);
     fs.mkdirSync(path.join(root, 'queue.json'));
@@ -5408,19 +5408,31 @@ describe('manual deploy run', () => {
       request_id: 'unsaved'
     });
     fs.rmdirSync(path.join(root, 'queue.json'));
-    store.setRepoOpsOptOut(root, {
-      expected_revision: store.snapshot(root).revision,
-      kind: 'deploy',
-      opted_out: true
-    });
-    const opted_out = await coordinator.requestManualDeploy();
 
     expect(refused).toMatchObject({
       ok: false,
       reason: 'deploy_request_save_failed'
     });
-    expect(opted_out).toMatchObject({ ok: false, reason: 'deploy_opted_out' });
     expect(starts).toEqual([]);
+  });
+
+  test('runs an explicit deployment once while automatic deployment stays off', async () => {
+    const { coordinator, store, starts } = manualQueue();
+    store.setRepoOpsOptOut(root, {
+      expected_revision: store.snapshot(root).revision,
+      kind: 'deploy',
+      opted_out: true
+    });
+
+    const request = { request_id: 'explicit' };
+    const receipt = await coordinator.requestManualDeploy(request);
+    await coordinator.reconcile(root);
+    await coordinator.requestManualDeploy(request);
+    await coordinator.reconcile(root);
+
+    expect(receipt.ok).toBe(true);
+    expect(starts).toHaveLength(1);
+    expect(store.snapshot(root).repo_ops_opt_out.deploy).toBe(true);
   });
 
   test.each(['front', 'normal'])(
@@ -5631,6 +5643,11 @@ describe('manual deploy run', () => {
     expect(reserved).toBeTruthy();
     expect(starts).toEqual([]);
 
+    pending.store.setRepoOpsOptOut(root, {
+      expected_revision: pending.store.snapshot(root).revision,
+      kind: 'deploy',
+      opted_out: true
+    });
     await restart().coordinator.reconcile(root);
     expect(starts[0].operation_id).toBe(reserved);
     const next = restart();
@@ -10571,6 +10588,12 @@ describe('base-only verify candidate (UI-ty6k §3 결정 2)', () => {
     };
     const { store, coordinator } = coordinatorFor({
       gitRun: gitForVerify({ verify: true }),
+      resolveBase: async () => ({
+        ok: true,
+        base: 'main',
+        base_oid: BASE,
+        remote: 'origin'
+      }),
       verifyCheckout
     });
     return { store, coordinator, verifyCheckout };
@@ -10585,6 +10608,62 @@ describe('base-only verify candidate (UI-ty6k §3 결정 2)', () => {
       ...overrides
     });
   }
+
+  test('offers the terminal manual verification failure to conversation settings once', async () => {
+    const launchForRepoOperation = vi.fn(async () => ({ launched: false }));
+    const { coordinator } = coordinatorFor({
+      gitRun: gitForVerify({ verify: true }),
+      resolveBase: async () => ({
+        ok: true,
+        base: 'main',
+        base_oid: BASE,
+        remote: 'origin'
+      }),
+      verifyCheckout: {
+        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+        cleanup: async () => {}
+      },
+      transition: {
+        materialize: async () => ({ ok: false }),
+        reclaim: () => {}
+      },
+      failureConversation: { launchForRepoOperation }
+    });
+
+    const result = await coordinator.requestManualVerify('fail');
+    await coordinator.reconcile(root);
+
+    expect(launchForRepoOperation.mock.calls).toEqual([
+      [{ workspace: root, repo: root, operation_id: result.operation_id }]
+    ]);
+  });
+
+  test('deduplicates a manual base check independently of automatic verification', async () => {
+    const { store, coordinator, verifyCheckout } = baseOnlyHarness();
+    store.setRepoOpsOptOut(root, {
+      expected_revision: store.snapshot(root).revision,
+      kind: 'verify',
+      opted_out: true
+    });
+
+    const result = await coordinator.requestManualVerify('request');
+    const repeated = await coordinator.requestManualVerify('request');
+    const automatic = await coordinator.ensureVerify(baseOnlyCandidate());
+
+    expect(result.ok).toBe(true);
+    expect(repeated.operation_id).toBe(result.operation_id);
+    expect(automatic).toMatchObject({ opted_out: true });
+    expect(verifyCheckout.materialize).toHaveBeenCalledTimes(1);
+    expect(
+      store.snapshot(root).repo_operations[String(result.operation_id)]
+    ).toMatchObject({
+      kind: 'verify',
+      source: 'manual',
+      target: 'base_only',
+      target_sha: BASE,
+      state: 'running'
+    });
+  });
 
   test('checks out the base alone without squashing a PR head', async () => {
     const { coordinator, verifyCheckout } = baseOnlyHarness();
