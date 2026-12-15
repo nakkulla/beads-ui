@@ -2387,8 +2387,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${resourceProgress(tile.resource)}
-    ${exclusionProgress(
+    ${resourceProgress(tile.resource)}${exclusionProgress(
       tile.deploy_card,
       tile.deploy_wait?.detail,
       tile.deploy_actions
@@ -2456,8 +2455,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                       : mergeCardStepTemplate(landing)}
                   </div>`
                 : ''}
-              ${monitor_relations} ${tile_meta}
-              ${resourceUsage(tile.resource, tile.bead_id)}
+              ${monitor_relations}
+              ${tile_meta}${resourceUsage(tile.resource, tile.bead_id)}
               ${discardReceiptTemplate(tile)}${pair_foot} ${times_el}
               <!-- 살아있음만 말하는 비의미적 액센트 (UI-58y2 데스크톱 §실행 타일).
          quick_fix landing의 실제 진행은 위의 별도 진행 줄이 소유한다.

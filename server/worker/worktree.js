@@ -143,10 +143,6 @@ export async function readRebaseBranch(wt_path, gitRun) {
  */
 export const WORKTREE_INSTALL_TIMEOUT_MS = 300000;
 
-const VERIFICATION_ENTRY = fileURLToPath(
-  new URL('../../scripts/run-verification.js', import.meta.url)
-);
-
 /**
  * The checkout can opt in to this repository's installer but must never
  * supply the executable or an extra npm command to the Worker.
@@ -171,9 +167,12 @@ async function installPackages(args, options) {
       // npm retains its own diagnosis of an unreadable package.
     }
     if (declared) {
+      const verification_entry = fileURLToPath(
+        new URL('../../scripts/run-verification.js', import.meta.url)
+      );
       return runShell(
         process.execPath,
-        [VERIFICATION_ENTRY, 'install', 'npm', ...args],
+        [verification_entry, 'install', 'npm', ...args],
         {
           ...options,
           env: {
