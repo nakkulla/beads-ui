@@ -5532,6 +5532,40 @@ describe('manual deploy run', () => {
     ).toBe('a'.repeat(40));
   });
 
+  test.each(['queued', 'retry_pending'])(
+    'T4 starts a %s automatic deploy in the same pass when the front request loses its target',
+    async (state) => {
+      const { coordinator, store, starts, finish } = manualQueue({
+        resolveBase: async (/** @type {{force?:boolean}} */ options) =>
+          options.force ? { ok: false } : RESOLVED_BASE
+      });
+      const retry = state === 'retry_pending';
+      const run = await coordinator.ensureDeploy({
+        ...FIRST_DEPLOY,
+        enqueue_only: !retry
+      });
+      const id = String(run.operation_id);
+      if (retry) {
+        finish(id, 1);
+        await coordinator.reconcile(root);
+      }
+      expect(store.snapshot(root).repo_operations[id].state).toBe(state);
+      await coordinator.requestManualDeploy({
+        request_id: 'missing-tip',
+        placement: 'front'
+      });
+
+      await coordinator.reconcile(root);
+
+      expect(store.snapshot(root).manual_deploy_requests[0].failure).toBe(
+        'target_unresolved'
+      );
+      expect(starts.map((entry) => entry.operation_id)).toEqual(
+        retry ? [id, id] : [id]
+      );
+    }
+  );
+
   test('T4 stops a divergent request and continues with the next eligible click', async () => {
     const { coordinator, state, starts, store } = manualQueue({
       ancestry: { [`${TARGET}->${HEAD}`]: false, [`${HEAD}->${TARGET}`]: false }

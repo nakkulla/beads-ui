@@ -6072,10 +6072,11 @@ export function createRepoOperationCoordinator(deps) {
     }
     // A completed predecessor may have been observed later in the pass.
     // Never spin on contention or spend a retry twice in the same pass.
+    let manual_preparation_failed = false;
     while (true) {
       const current = deps.store.snapshot(workspace);
       const requests = pendingRequests(current);
-      if (!requests.length) {
+      if (!requests.length && !manual_preparation_failed) {
         break;
       }
       const id = nextDeploy(current);
@@ -6086,7 +6087,15 @@ export function createRepoOperationCoordinator(deps) {
       const request = requests.find((row) => row.operation_id === id);
       if (request) {
         await launchManualRequest(request);
+        // Only a recorded refusal frees this turn. A partial launch must
+        // wait for marker recovery, even if the request is no longer pending.
+        manual_preparation_failed = deps.store
+          .snapshot(workspace)
+          .manual_deploy_requests.some(
+            (row) => row.operation_id === id && row.failure
+          );
       } else {
+        manual_preparation_failed = false;
         const operation = current.repo_operations[id];
         if (
           operation.state === 'retry_pending' &&
