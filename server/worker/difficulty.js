@@ -125,6 +125,7 @@ function validText(value, limit) {
 }
 
 /** Check consistency against the installed rubric without assigning a new grade.
+ *
  * @param {any} record
  * @param {boolean} [manual]
  * @returns {boolean}
@@ -460,10 +461,13 @@ export function resolveAssignment(
         ...auto,
         orchestration_model: candidate.orchestration_model
       }).ok ||
-      !validateImplPresetSettings(
-        { ...workspace, ...auto },
-        { applies_to: profile }
-      ).ok)
+      // compatiblePreset validates the profile itself. The merged execution
+      // can also inherit general auto values that a quick_fix preset cannot store.
+      (!effort_only &&
+        !validateImplPresetSettings(
+          { ...workspace, ...auto },
+          { applies_to: 'general' }
+        ).ok))
   ) {
     reason = 'incompatible';
   }

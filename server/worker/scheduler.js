@@ -8237,6 +8237,16 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {BeadSnapshot} bead
+   */
+  async function readAssignmentDefaults(workspace, bead) {
+    const defaults = await readSessionDefaultsLayer(workspace);
+    bead.session_defaults =
+      defaults === null ? null : normalizeSessionDefaults(defaults).values;
+  }
+
+  /**
    * Capture selector inputs without coupling dispatch to optional kv storage.
    *
    * @param {string} workspace
@@ -24446,11 +24456,7 @@ export function createScheduler(deps) {
         return;
       }
       if (snap.difficulty_input && !options.retry_source?.difficulty) {
-        const session_defaults = await readSessionDefaultsLayer(workspace);
-        snap.session_defaults =
-          session_defaults === null
-            ? null
-            : normalizeSessionDefaults(session_defaults).values;
+        await readAssignmentDefaults(workspace, snap);
       }
       const resolved_exec =
         options.retry_source &&
@@ -32369,20 +32375,24 @@ export function createScheduler(deps) {
       options.continuation !== 'fresh_current' &&
       !options.exec_override &&
       !options.disposition;
-    const base_resolved =
+    const reuse_execution =
       frozen_assignment ||
       provider_auto_resume ||
       ladder_retry ||
       prior_attempt_choice ||
       recovery_wait ||
       options.conversation_return === true ||
-      options.hub_account_handoff === true
-        ? recordedDispatchSettings(prior)
-        : resolveDispatchSettings(
-            workspace,
-            bead_snapshot,
-            await readWorkspaceAccountsLayer(workspace)
-          );
+      options.hub_account_handoff === true;
+    if (!reuse_execution && bead_snapshot.difficulty_input) {
+      await readAssignmentDefaults(workspace, bead_snapshot);
+    }
+    const base_resolved = reuse_execution
+      ? recordedDispatchSettings(prior)
+      : resolveDispatchSettings(
+          workspace,
+          bead_snapshot,
+          await readWorkspaceAccountsLayer(workspace)
+        );
     if (!base_resolved.ok) {
       return { ok: false, reason: base_resolved.reason };
     }
@@ -32581,6 +32591,9 @@ export function createScheduler(deps) {
         effort: resolved.exec.orchestration_effort ?? null,
         speed: resolved.exec.orchestration_speed ?? 'default',
         exec_values: current_exec_values,
+        ...(resolved.exec.difficulty
+          ? { difficulty: resolved.exec.difficulty }
+          : {}),
         accounts: resolved.accounts
       })
     };
@@ -32948,9 +32961,14 @@ export function createScheduler(deps) {
         ? (prior.exec_preset ?? null)
         : current_exec_preset,
       exec_profile:
-        use_prior || frozen_assignment
+        use_prior || (reuse_execution && prior.difficulty)
           ? (prior.exec_profile ?? null)
-          : await dispatchProfile(workspace, bead_snapshot),
+          : resolved.exec.difficulty
+            ? resolveExecProfile(
+                { ...bead_snapshot, ...resolved.exec.difficulty.values },
+                bead_snapshot.session_defaults || {}
+              )
+            : await dispatchProfile(workspace, bead_snapshot),
       preset_id: use_prior
         ? (prior.exec_default_preset_id ?? null)
         : resolved.preset_id,

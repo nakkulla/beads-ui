@@ -2148,6 +2148,7 @@ function makeFakeBd(config) {
       return {
         ready: c.notReadyAt === nth ? false : ready,
         blocked: c.blocked ?? false,
+        ...(c.difficulty_input ? { difficulty_input: c.difficulty_input } : {}),
         repo: c.repo ?? '/repo',
         target_base: c.target_base ?? 'main',
         model: c.model === null ? undefined : (c.model ?? 'opus'),
@@ -26101,6 +26102,76 @@ describe('scheduler resume (spec §1)', () => {
     // The resume argv carries the prior session id.
     expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-abc');
     expect(env.runner.settingsFor('B1').speed).toBe('default');
+  });
+
+  test('captures current defaults and the automatic review model on a fresh continuation', async () => {
+    const store = makeQueueStore();
+    const coordinator = createExecPresetCoordinator({
+      queueStore: store,
+      presetStore: createExecPresetStore()
+    });
+    const created = coordinator.create({
+      expected_revision: 0,
+      name: 'review',
+      settings: { impl_review_model: 'codex' }
+    });
+    store.setDifficultyPolicy(WS, store.snapshot(WS).revision, {
+      mode: 'preset',
+      general_complex_preset: created.presets[0].id
+    });
+    const env = setup({
+      store,
+      execPresetCoordinator: coordinator,
+      slots: 1,
+      config: {
+        B1: {
+          model: 'sol',
+          effort: 'xhigh',
+          difficulty_input: {
+            mode: 'inherit',
+            status: 'rated',
+            grade: 'complex'
+          }
+        }
+      },
+      kvGet: async (
+        /** @type {string} */ _workspace,
+        /** @type {string} */ key
+      ) => ({
+        ok: true,
+        value:
+          key === 'workflow_session_defaults'
+            ? {
+                schema: 1,
+                impl_runtime: 'claude',
+                impl_model: 'opus',
+                impl_review_model: 'astra',
+                impl_review_effort: 'high'
+              }
+            : null
+      })
+    });
+    seedAttempt(store, 'fresh-assignment', resumablePrior());
+    const mismatch = await env.scheduler.resume(WS, 'fresh-assignment');
+
+    const result = await env.scheduler.resume(WS, 'fresh-assignment', {
+      continuation: 'fresh_current',
+      decision_token: mismatch.continuation_mismatch.decision_token
+    });
+    const attempt = store.snapshot(WS).attempts[String(result.attempt_id)];
+
+    expect(result.ok).toBe(true);
+    const expected = {
+      impl_runtime: 'claude',
+      impl_model: 'opus',
+      impl_review_model: 'codex',
+      impl_review_effort: 'high'
+    };
+    expect(attempt).toMatchObject({
+      continuation_mode: 'fresh',
+      difficulty: { values: expected },
+      exec_profile: expected
+    });
   });
 
   test('requires an explicit cross-runner decision before any state change', async () => {

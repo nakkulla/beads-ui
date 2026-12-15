@@ -134,6 +134,88 @@ test('keeps unsupported history separate from corrupt records and unverified sha
   expect(malformed.difficulty_input.grade).toBeUndefined();
 });
 
+for (const mode of ['effort', 'preset']) {
+  test(`applies quick fix ${mode} with inherited general auto settings`, (context) => {
+    const { coordinator, queueStore, presetStore } = fixture(context);
+    presetStore.delete({ expected_revision: 1, id: PRESET.id });
+    const created = presetStore.create({
+      expected_revision: 2,
+      name: 'quick',
+      applies_to: 'quick_fix',
+      settings: { orchestration_effort: 'high', impl_review_model: 'codex' }
+    });
+    queueStore.setDifficultyPolicy('one', 0, {
+      mode,
+      quick_fix_complex_effort: 'high',
+      quick_fix_complex_preset: created.presets[0].id
+    });
+    const bead = {
+      ...difficultyBead(ISSUE),
+      route: 'quick_fix',
+      session_defaults: {
+        impl_runtime: 'auto',
+        impl_model: 'auto',
+        impl_review_model: 'astra'
+      }
+    };
+
+    const result = coordinator.resolveForDispatch('one', bead);
+
+    expect(result).toMatchObject({
+      exec: {
+        orchestration_model: 'opus',
+        orchestration_effort: 'high',
+        difficulty: {
+          source: 'auto',
+          reason: null,
+          values: {
+            impl_runtime: 'auto',
+            impl_model: 'auto',
+            impl_review_model: mode === 'preset' ? 'codex' : 'astra'
+          }
+        }
+      }
+    });
+  });
+}
+
+test('skips the whole quick fix bundle when its model conflicts with a pinned implementation runtime', (context) => {
+  const { coordinator, queueStore, presetStore } = fixture(context);
+  presetStore.delete({ expected_revision: 1, id: PRESET.id });
+  const created = presetStore.create({
+    expected_revision: 2,
+    name: 'quick',
+    applies_to: 'quick_fix',
+    settings: {
+      orchestration_effort: 'high',
+      impl_runtime: 'codex',
+      impl_model: 'sol'
+    }
+  });
+  queueStore.setDifficultyPolicy('one', 0, {
+    mode: 'preset',
+    quick_fix_complex_preset: created.presets[0].id
+  });
+
+  const result = coordinator.resolveForDispatch('one', {
+    ...difficultyBead(ISSUE),
+    route: 'quick_fix',
+    impl_runtime: 'claude'
+  });
+
+  expect(result).toMatchObject({
+    exec: {
+      orchestration_effort: undefined,
+      difficulty: {
+        source: 'manual',
+        reason: 'incompatible',
+        settings: {},
+        values: { impl_runtime: 'claude' }
+      }
+    }
+  });
+});
+
 test('reuses recorded workspace implementation and review defaults only on resume', (context) => {
   const { coordinator } = fixture(context);
   const bead = difficultyBead({
