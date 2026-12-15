@@ -43,9 +43,9 @@ scope:
       "name":"hermes","workspace":"hermes-ops","prefix":"hermes-ops","base":"main","repo":"git@github.com:nakkulla/hermes-ops.git",
       "title":"Hermes 검증 묶음에 공통 실행 한도와 변경 파일 검사를 적용한다",
       "split":"Hermes 전용 시험 환경과 검증 명령을 해당 저장소에서 배포하고 독립적으로 되돌린다.",
-      "scope":["repo-ops/script/verify","repo-ops/script/deploy","tests/","scripts/","AGENTS.md","docs/","pyproject.toml","ruff.toml"],
+      "scope":["repo-ops/script/verify","tests/","scripts/","AGENTS.md","docs/","pyproject.toml","ruff.toml"],
       "needs":["host","worker"],"adr":[],"done":"기존 세 묶음과 셸 검사를 모두 실행하고 Worker에서 검증 대기를 확인한다.",
-      "verify":"H1과 repo-ops/script/verify","common":"C2에서 세 저장소의 실제 실행기와 격리된 부하 비교로 자동 조절 전환 여부를 결정한다."
+      "verify":"H1과 repo-ops/script/verify. 사용자 정정(2026-12-15)이 §3.3·§5 C2·착지 뒤 확인 3의 Hermes 배포기 배정보다 우선한다. Hermes는 검증 연결과 자체 검사만 맡는다. C2 실측·정책 적용·재조회·복귀는 독립 작업 dotfiles-bpuw2가 담당하고 Hermes 배포에서는 호출하지 않는다. 이 작업의 완료에 C2를 요구하지 않는다."
     }
   ]
 }
