@@ -1,3 +1,4 @@
+import process from 'node:process';
 import { defineConfig } from 'vitest/config';
 
 const grant = Number(process.env.VERIFICATION_GRANTED);
