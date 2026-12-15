@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
+import { publishComparison } from '../../test/shared-comparison.js';
 import { publish, sharedFixture } from '../../test/shared-group.js';
-import { publishComparison } from './__fixtures__/shared-comparison.js';
 import { completionReviewWaitReason } from './completion-wait-reason.js';
 import { evaluateMergeGate, reviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';

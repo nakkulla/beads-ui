@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test, vi } from 'vitest';
-import { publish, sharedFixture } from '../../test/shared-group.js';
-import * as snapshots from '../workspace-snapshot-runtime.js';
 import {
   completeProvider,
   publishComparison
-} from './__fixtures__/shared-comparison.js';
+} from '../../test/shared-comparison.js';
+import { publish, sharedFixture } from '../../test/shared-group.js';
+import * as snapshots from '../workspace-snapshot-runtime.js';
 import { validateAdmission } from './admission.js';
 import * as visibility from './foreign-blocker-status.js';
 import { reviewReceiptState } from './merge-gate.js';

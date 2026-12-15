@@ -1,10 +1,10 @@
 import { expect, test } from 'vitest';
 import { buildPlanGroupIndex } from '../../app/utils/plan-group.js';
-import { sharedFixture } from '../../test/shared-group.js';
 import {
   completeProvider,
   publishComparison
-} from './__fixtures__/shared-comparison.js';
+} from '../../test/shared-comparison.js';
+import { sharedFixture } from '../../test/shared-group.js';
 import { createQueueStore } from './queue-store.js';
 import { matchesSharedRequest } from './shared-design.js';
 import { finishSharedSpec, sharedLandingEvidence } from './shared-finish.js';

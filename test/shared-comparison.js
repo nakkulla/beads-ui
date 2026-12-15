@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { publish } from '../../../test/shared-group.js';
+import { publish } from './shared-group.js';
 
 /** @param {string} text */
 function hash(text) {
@@ -18,7 +18,7 @@ function arrayHash(values) {
 /** Publish two separate edits, optionally advancing the approval too.
  * The offsets refer to the literal lines in sharedFixture.
  *
- * @param {ReturnType<typeof import('../../../test/shared-group.js').sharedFixture>} f
+ * @param {ReturnType<typeof import('./shared-group.js').sharedFixture>} f
  * @param {{approve?:boolean, parent?:string, title?:string}} [options] */
 export function publishComparison(f, options = {}) {
   const title = options.title || 'CPU 집계';
@@ -127,7 +127,7 @@ export function publishComparison(f, options = {}) {
   return { spec, tip, ledger, record };
 }
 
-/** @param {ReturnType<typeof import('../../../test/shared-group.js').sharedFixture>} f */
+/** @param {ReturnType<typeof import('./shared-group.js').sharedFixture>} f */
 export function completeProvider(f) {
   const row = f.rows[f.ids[0]];
   row.status = 'closed';
