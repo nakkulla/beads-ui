@@ -272,6 +272,99 @@ test('keeps focus available when a stopped bridge has a readable thread', () => 
 });
 
 test.each([
+  ['starting', null, '해소 세션 기동 중'],
+  ['live', 'idle', '해소 세션 열림 · Claude · 대기 중'],
+  ['live', 'question', '해소 세션 열림 · Claude · 사용자 답변 대기'],
+  ['live', 'limit', '해소 세션 열림 · Claude · 사용 한도 대기'],
+  ['exiting', null, '해소 세션 종료 중'],
+  ['live', 'fix_wait', '수정 대기']
+])(
+  'reports only confirmed PR resolution activity (%s, %s)',
+  (state, turn, expected) => {
+    const session = {
+      kind: 'resolve',
+      provider: 'claude',
+      state,
+      closing: state === 'exiting',
+      settled_at: null,
+      turn_state: turn === 'fix_wait' ? 'idle' : turn,
+      conversation: {
+        early_diagnosis: true,
+        result: turn === 'fix_wait' ? { kind: 'fix_wait' } : null
+      }
+    };
+    const operation = {
+      ...retry,
+      operation_id: 'retry',
+      execution_hold: 'deployment_unconfirmed',
+      exit_code: 0,
+      resolve: { interactive_sessions: [session] }
+    };
+
+    const { host } = card({
+      ...queue,
+      cleanup_failed: {},
+      repo_operations: [operation]
+    });
+
+    expect(host.textContent).toContain(expected);
+    expect(host.textContent).not.toMatch(/자동 해소|원인 확인 중/);
+    if (state !== 'live') {
+      expect(host.textContent).not.toContain('세션 열림');
+    }
+  }
+);
+
+test('stops PR deployment progress on exit while keeping cleanup locked', () => {
+  const operation = {
+    ...retry,
+    operation_id: 'retry',
+    exit_code: 0,
+    deployment: { subjects: base.subjects, retry: true }
+  };
+
+  const { host, row } = card({
+    ...queue,
+    cleanup_failed: {},
+    repo_operations: [operation]
+  });
+
+  expect(host.textContent).toContain('배포 결과 확인 필요');
+  expect(host.textContent).toContain('배포 실행은 끝났지만');
+  expect(
+    host.querySelector('.act-dot,[role=progressbar],.worker-mini--merging')
+  ).toBeNull();
+  expect(row.merge_action).toBe(false);
+});
+
+test('keeps an old exclusion off a new PR deployment for the same commit', () => {
+  const operation = {
+    ...retry,
+    operation_id: 'retry',
+    deployment: { subjects: base.subjects, retry: true }
+  };
+  const previous = {
+    action: 'cancel',
+    target: {
+      root_dir: 'repo',
+      operation_id: 'old',
+      bead_id: 'A',
+      merged_sha: sha
+    }
+  };
+
+  const { host } = card({
+    ...queue,
+    cleanup_failed: {},
+    repo_operations: [operation],
+    deploy_cards: { old: previous }
+  });
+
+  expect(host.textContent).toContain('재배포 중');
+  expect(host.querySelector('[data-deploy-action]')).toBeNull();
+});
+
+test.each([
   ['queued', '재배포 대기'],
   ['running', '재배포 중'],
   ['succeeded', '배포 완료'],

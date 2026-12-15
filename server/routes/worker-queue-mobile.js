@@ -105,6 +105,8 @@ app.get('/fixture', (req, res) => {
     [key + ':resolve']: {
       bead_id: key,
       kind: 'resolve',
+      provider: 'codex',
+      turn_state: 'idle',
       state: 'live',
       settled_at: null,
       launched_at: Date.now() - 60000,
@@ -139,7 +141,7 @@ app.get('/fixture', (req, res) => {
     ),
     interactive_sessions: sessions,
     bead_titles: {
-      'Demo-a': '첫 번째 배포 · 진단 중',
+      'Demo-a': '첫 번째 배포',
       'Demo-b': '두 번째 배포',
       'Demo-c': '세 번째 배포'
     },

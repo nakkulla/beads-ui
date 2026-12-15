@@ -4163,6 +4163,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : {}),
         ...(deployment &&
         !deployment.execution_hold &&
+        !deployment.execution_ended &&
         !['queued', 'retry_pending'].includes(deployment.state)
           ? { deployment }
           : {}),
@@ -5584,12 +5585,33 @@ export function buildLanes(workspaces, workspaces_state, options) {
         attempt?.quickfix_deploy?.id ??
         attempt?.quickfix_landing?.deploy_wait?.operation_id ??
         attempt?.quickfix_landing?.deploy_operation_id;
+      const pr =
+        item.lane === 'pr_wait'
+          ? workspace?.pr_wait?.find(
+              (/** @type {any} */ entry) => entry?.bead_id === item.id
+            )
+          : null;
+      const progress =
+        pr &&
+        prWaitProgress({
+          bead_id: item.id,
+          merge_sha: pr.merge_sha,
+          cleanup_cursor: pr.cleanup_cursor,
+          merge_progress: workspace?.pr_activity?.[item.id]?.merge_progress,
+          cleanup_failed: workspace?.cleanup_failed?.[item.id],
+          repo_operations: workspace?.repo_operations
+        });
+      const current =
+        progress?.held_deploy?.operation_id ?? progress?.operation?.id;
       const card = id
         ? cards?.[id]
         : item.lane === 'pr_wait'
           ? Object.values(cards ?? {}).find(
               (entry) =>
                 !entry.target.quickfix_attempt_id &&
+                (current
+                  ? current === entry.target.operation_id
+                  : !progress || !!entry.receipt) &&
                 entry.target.bead_id === item.id &&
                 entry.target.merged_sha === item.merge_sha
             )

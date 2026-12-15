@@ -61,7 +61,10 @@ import {
 } from './human-wait.js';
 import { queueGraceMs, routeChipValue } from './lane-model.js';
 import { logPathTemplate } from './log-path.js';
-import { mergeLiveProgressTemplate } from './merge-live-progress.js';
+import {
+  deploymentBadge,
+  mergeLiveProgressTemplate
+} from './merge-live-progress.js';
 import {
   cleanupStepperTemplate,
   mergeCardStepTemplate
@@ -2319,7 +2322,7 @@ export function deployActionsTemplate(actions) {
       data-target-sha=${operation.target_sha}
       ?disabled=${disabled}
     >
-      ${focus ? '진단 세션 열기' : '세션에서 해결'}</button
+      ${focus ? '해소 세션 열기' : '세션에서 해결'}</button
     >${focus ? '' : confirmDeployButton(operation)}`;
 }
 
@@ -2582,7 +2585,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {boolean} [revise_enabled] - Whether the two disposition buttons
  * may be clicked; false while a disposition click of this row is in flight.
  * @property {string} [revise_title] - Tooltip carrying the findings summary.
- * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean, operation?: import('./pr-wait-progress.js').MergeOperation }|null} [merge_step] -
+ * @property {{ step?: string, label: string, index: number, total: number, percent: number, active?: boolean, failed?: boolean, condition_wait?:boolean, held_deploy?:Record<string,any>, deploy_detail?:string, operation?: import('./pr-wait-progress.js').MergeOperation }|null} [merge_step] -
  * The merge's current step, when one is running (UI-raqh §4).
  * @property {import('./pr-wait-progress.js').PrWaitProgress} [verify_step] -
  * The pre-merge candidate verify of an unmerged PR row, drawn in the same live
@@ -4660,26 +4663,39 @@ export function miniRow(item, options = {}) {
         >↗ ${item.foreign_repo}</span
       >`
     : '';
-  const badge_els = badges.map((b) =>
-    b === item.live_badge
-      ? // Live server activity (UI-raqh §3): neutral, never the warn colour —
-        // nothing here asks the reader to act, it only says work is running.
-        // The breathing dot carries the aliveness a colour would overstate.
-        html`<span
-          class="worker-mini__badge worker-mini__badge--activity"
-          title="서버가 이 PR을 처리하는 중입니다"
-          ><span class="act-dot" aria-hidden="true"></span>${b}</span
-        >`
-      : html`<span
-          class="worker-mini__badge${item.alert
-            ? ' worker-mini__badge--alert'
-            : ''}"
-          title=${b === item.completion_badge
-            ? item.completion_title || ''
-            : ''}
-          >${b}</span
-        >`
-  );
+  const merge_rail =
+    merging &&
+    (merging.step !== 'deploy' ||
+      (merging.active &&
+        !merging.operation &&
+        !merging.held_deploy &&
+        !merging.condition_wait));
+  const badge_els = badges.map((b) => {
+    const badge =
+      b === item.live_badge && !merging?.held_deploy
+        ? // Live server activity (UI-raqh §3): neutral, never the warn colour —
+          // nothing here asks the reader to act, it only says work is running.
+          // The breathing dot carries the aliveness a colour would overstate.
+          html`<span
+            class="worker-mini__badge worker-mini__badge--activity"
+            title="서버가 이 PR을 처리하는 중입니다"
+            ><span class="act-dot" aria-hidden="true"></span>${b}</span
+          >`
+        : html`<span
+            class="worker-mini__badge${item.alert
+              ? ' worker-mini__badge--alert'
+              : ''}"
+            title=${b === item.completion_badge
+              ? item.completion_title || ''
+              : ''}
+            >${b}</span
+          >`;
+    return b === item.live_badge &&
+      merging?.step === 'deploy' &&
+      merging.operation?.state === 'running'
+      ? deploymentBadge(merging, item.root_dir, badge)
+      : badge;
+  });
   if (item.rereview_required === true) {
     badge_els.push(
       html`<span
@@ -4956,7 +4972,7 @@ export function miniRow(item, options = {}) {
       ? ''
       : ' worker-mini--static'}${item.done && !item.cleanup_stopped
       ? ' worker-mini--done'
-      : ''}${item.ghost ? ' worker-mini--ghost' : ''}${merging
+      : ''}${item.ghost ? ' worker-mini--ghost' : ''}${merge_rail
       ? ' worker-mini--merging'
       : ''}${merging?.failed ? ' worker-mini--merge-failed' : ''}${item.external
       ? ' worker-mini--external'
@@ -5011,7 +5027,11 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${exclusionProgress(item.deploy_card)}${item.cleanup_stopped
+          ${exclusionProgress(
+            item.deploy_card,
+            merging?.deploy_detail,
+            item.deploy_actions
+          )}${item.cleanup_stopped
             ? html`<div class="worker-mini__reason-line">
                 <div>${item.cleanup_stopped.label}</div>
                 ${cleanupStepperTemplate(item.cleanup_stopped.step)}

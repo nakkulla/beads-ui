@@ -55,7 +55,7 @@ function outputTailOf(content) {
 }
 
 describe('operation card output tail (UI-i8cy §5.2)', () => {
-  test('shows a live diagnosis on the held PR deployment projected by the server', () => {
+  test('separates an idle inquiry from the held PR deployment status', () => {
     const merge_sha = 'a'.repeat(40);
     const bead_id = 'UI-1';
     const queue = decorateQueue(tmp, {
@@ -69,6 +69,7 @@ describe('operation card output tail (UI-i8cy §5.2)', () => {
           bead_id: 'repo-op:op',
           kind: 'resolve',
           state: 'live',
+          turn_state: 'idle',
           settled_at: null,
           conversation: { early_diagnosis: true }
         }
@@ -94,7 +95,10 @@ describe('operation card output tail (UI-i8cy §5.2)', () => {
       repo_operations: queue.repo_operations
     });
 
-    expect(progress?.label).toBe('배포 시간 초과 · 자동 진단 중');
+    expect(progress?.label).toBe('배포 시간 초과 · 서비스 확인 필요');
+    expect(
+      progress?.held_deploy?.resolve.interactive_sessions[0].turn_state
+    ).toBe('idle');
     expect(progress?.operation).toBeUndefined();
   });
 

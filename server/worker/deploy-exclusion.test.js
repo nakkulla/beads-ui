@@ -13,6 +13,20 @@ beforeEach(() => {
 });
 afterEach(() => removeTempDir(root));
 
+test('locks a launched deployment without presenting the lock as live progress', async () => {
+  const env = await deploymentFixture(root);
+  const queue = structuredClone(env.snapshot());
+  Object.assign(queue.repo_operations[env.ids.a], {
+    state: 'running',
+    execution_hold: 'deployment_unconfirmed',
+    exit_code: 0
+  });
+
+  const card = env.coordinator.deployCards(queue)[env.ids.a];
+
+  expect(card).toMatchObject({ action: null, reason: '' });
+});
+
 test('cancels an ordinary wait without releasing cleanup or touching a sibling', async () => {
   const env = await deploymentFixture(root);
   const before = env.snapshot();

@@ -43,25 +43,38 @@ export function isLiveDeploymentDiagnosis(session) {
   );
 }
 
-/**
- * @param {{execution_hold?:string,hold_reason?:string,diagnosing?:boolean,resolve?:{interactive_sessions:any[]}}} deployment
- */
+/** @param {Record<string,any>} operation */
+export function deploymentExited(operation) {
+  // A consumed script retry retains the previous exit until its own settlement.
+  return (
+    operation.state === 'running' &&
+    (operation.execution_ended === true ||
+      Number.isFinite(operation.finished_at) ||
+      (((!operation.retry?.consumed_key &&
+        operation.retry?.status !== 'consumed') ||
+        operation.execution_hold === 'deployment_unconfirmed') &&
+        (Number.isInteger(operation.exit_code) || !!operation.signal)))
+  );
+}
+
+export const DEPLOY_EXIT_LABEL = '배포 결과 확인 필요';
+export const DEPLOY_EXIT_DETAIL =
+  '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.';
+
+/** @param {Record<string,any>} deployment */
 export function deployHoldLabel(deployment) {
   if (deployment.execution_hold === 'cleanup_unconfirmed') {
     return '배포 중단 · 프로세스 종료 확인 대기';
   }
   if (deployment.execution_hold !== 'deployment_unconfirmed') {
-    return null;
+    return deploymentExited(deployment) ? DEPLOY_EXIT_LABEL : null;
   }
-  const reason = deployment.hold_reason?.startsWith('timeout:')
-    ? '배포 시간 초과'
-    : deployment.hold_reason?.startsWith('interrupted:')
-      ? '배포 중단'
-      : '배포 결과 미확인';
-  const diagnosing =
-    deployment.diagnosing ||
-    deployment.resolve?.interactive_sessions?.some(isLiveDeploymentDiagnosis);
-  return reason + (diagnosing ? ' · 자동 진단 중' : ' · 서비스 확인 필요');
+  if (deployment.hold_reason?.startsWith('timeout:')) {
+    return '배포 시간 초과 · 서비스 확인 필요';
+  }
+  return deployment.hold_reason?.startsWith('interrupted:')
+    ? '배포 중단 · 서비스 확인 필요'
+    : DEPLOY_EXIT_LABEL;
 }
 
 /**
@@ -77,9 +90,18 @@ export function quickfixDeployProgress(attempt, { card = false } = {}) {
   const current = deployment ?? wait;
   const held = deployment && deployHoldLabel(deployment);
   if (held) {
-    return { label: held, started_at: null };
+    return {
+      label: held,
+      started_at: null,
+      ...(deployment && deploymentExited(deployment)
+        ? { detail: DEPLOY_EXIT_DETAIL }
+        : {})
+    };
   }
   if (current?.state === 'running') {
+    if (card && !deployment) {
+      return { label: '배포 상태 확인 필요', started_at: null };
+    }
     return {
       label: '배포 중',
       started_at: Number.isFinite(current.started_at)

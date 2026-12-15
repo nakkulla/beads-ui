@@ -1061,6 +1061,63 @@ const SHARED_BEADS = [
 ];
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test.each(['ended-attempt', 'older-attempt'])(
+    'binds early PR log completion to the displayed attempt (%s)',
+    async (id) => {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      const merge_sha = 'b'.repeat(40);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        Response.json({
+          ok: true,
+          status: 'ended',
+          attempt: { id, started_at: NOW - HOUR, offset: 0 }
+        })
+      );
+
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        pr_wait: rawQueue().pr_wait.map(
+          (/** @type {Record<string,any>} */ row) =>
+            row.bead_id === 'W-1'
+              ? { ...row, merge_sha, cleanup_cursor: 'repo_operations' }
+              : row
+        ),
+        repo_operations: {
+          ['deploy-ended-' + id]: {
+            schema: 1,
+            kind: 'deploy',
+            state: 'running',
+            attempt_id: 'ended-attempt',
+            target_sha: merge_sha,
+            subjects: [{ bead_id: 'W-1', merged_sha: merge_sha }],
+            started_at: NOW - HOUR,
+            log_path: path.join(tmp_root, 'ended.log')
+          }
+        }
+      });
+
+      for (const view of [worker, monitor]) {
+        const card = cardsByBead(view).get('W-1');
+        if (id === 'older-attempt') {
+          await vi.waitFor(() =>
+            expect(card?.textContent).toContain('조회 지연')
+          );
+          expect(
+            card?.querySelector('.merge-live__indeterminate')
+          ).not.toBeNull();
+          continue;
+        }
+        await vi.waitFor(() =>
+          expect(card?.querySelector('[role=progressbar]')).toBeNull()
+        );
+        expect(
+          card?.querySelector('.worker-mini__badge')?.textContent
+        ).toContain('배포 결과 확인 필요');
+        expect(card?.textContent).toContain('배포 실행은 끝났지만');
+        expect(card?.querySelector('.act-dot,.merge-live__stage')).toBeNull();
+      }
+    }
+  );
+
   test('shows identical live progress and opens the same operation log on both tabs', async () => {
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
     const merge_sha = 'a'.repeat(40);
@@ -1128,9 +1185,12 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(cards[1]?.querySelector('.merge-live')?.textContent).toBe(
       cards[0]?.querySelector('.merge-live')?.textContent
     );
-    expect(
-      cards[0]?.querySelector('.merge-live__estimate')?.textContent
-    ).toContain('평소 4분 중 3분 · 약 75%');
+    for (const card of cards) {
+      expect(card?.querySelectorAll('[role=progressbar]')).toHaveLength(1);
+      expect(
+        card?.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')
+      ).toBe('40');
+    }
     expect(
       fetch_log.mock.calls
         .map(([input]) => new URL(String(input), 'http://localhost'))
@@ -2822,6 +2882,8 @@ async function drawDirectDeploy(
             'repo-op:deploy-wait:resolve': {
               bead_id: 'repo-op:deploy-wait',
               kind: 'resolve',
+              provider: 'codex',
+              turn_state: 'running',
               state: 'live',
               settled_at: null,
               launched_at: NOW - HOUR,
@@ -2841,11 +2903,23 @@ async function drawDirectDeploy(
               target_base: 'main',
               target_sha: head_sha,
               subjects: [{ bead_id, merged_sha: head_sha }],
-              state: operation_state === 'held' ? 'running' : operation_state,
+              state: ['held', 'exited', 'readback'].includes(operation_state)
+                ? 'running'
+                : operation_state,
+              ...(operation_state === 'exited' || operation_state === 'readback'
+                ? { exit_code: 0 }
+                : {}),
+              ...(operation_state === 'readback'
+                ? {
+                    execution_hold: 'deployment_unconfirmed',
+                    hold_reason: 'deployment_readback_failed'
+                  }
+                : {}),
               ...(operation_state === 'held'
                 ? {
                     execution_hold: 'deployment_unconfirmed',
                     hold_reason: 'timeout:aligned',
+                    early_diagnosis_at: NOW - 2 * HOUR,
                     exit_code: 124
                   }
                 : {}),
@@ -3070,7 +3144,7 @@ test('confirms a single deployment from either tab', async () => {
 
   for (const mount of [worker, monitor]) {
     const cards = cardsByBead(mount);
-    expect(cards.get('Demo-a')?.textContent).toContain('진단 세션 열기');
+    expect(cards.get('Demo-a')?.textContent).toContain('해소 세션 열기');
     for (const [id, action] of [
       ['Demo-a', 'skip-deploy'],
       ['Demo-b', 'cancel']
@@ -3145,6 +3219,31 @@ test('releases only the confirmed deployment from the matching workspace in both
   }
 });
 
+test.each(['exited', 'readback'])(
+  'distinguishes a direct deployment exit from service success (%s)',
+  async (state) => {
+    const { worker, monitor, bead_id } = await drawDirectDeploy(
+      'running',
+      NOW - HOUR,
+      state
+    );
+
+    for (const view of [worker, monitor]) {
+      const card = cardsByBead(view).get(bead_id);
+      expect(card?.textContent).toContain('배포 결과 확인 필요');
+      expect(card?.textContent).toContain(
+        '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.'
+      );
+      expect(
+        card?.querySelector('[role=progressbar],.rtile__elapsed')
+      ).toBeNull();
+      expect(!!card?.querySelector('.worker-repo-op__confirm-deployment')).toBe(
+        state === 'readback'
+      );
+    }
+  }
+);
+
 test('focuses the existing diagnosis without opening a second session from either card', async () => {
   const { worker, monitor, bead_id } = await drawDirectDeploy(
     'running',
@@ -3158,7 +3257,13 @@ test('focuses the existing diagnosis without opening a second session from eithe
     const button = /** @type {HTMLButtonElement} */ (
       card?.querySelector('button.worker-repo-op__resolve')
     );
-    expect(button.textContent?.trim()).toBe('진단 세션 열기');
+    expect(card?.textContent).toContain(
+      '자동 해소 세션 열림 · Codex · 원인 확인 중'
+    );
+    expect(
+      card?.querySelector('.worker-mini__badge')?.textContent
+    ).not.toContain('진단');
+    expect(button.textContent?.trim()).toBe('해소 세션 열기');
     expect(
       card?.querySelector('.worker-repo-op__confirm-deployment')
     ).toBeNull();
@@ -3213,8 +3318,8 @@ test('opens the exact held deployment for diagnosis from either card', async () 
 test.each([
   ['queued', '배포 대기', null, null],
   ['retry_pending', '배포 재시도 대기', null, null],
-  ['running', '배포 중', NOW - HOUR, null],
-  ['running', '배포 중', null, null],
+  ['running', '배포 상태 확인 필요', NOW - HOUR, null],
+  ['running', '배포 상태 확인 필요', null, null],
   ['running', '배포 재시도 대기', null, 'retry_pending'],
   ['running', '배포 실패', null, 'failed'],
   ['running', '배포 성공 · 정리 대기', null, 'succeeded'],
@@ -3257,7 +3362,7 @@ test.each([
       ).toBeNull();
       expect(
         card?.querySelector('.rtile__elapsed')?.getAttribute('data-ts') ?? null
-      ).toBe(started_at === null ? null : String(started_at));
+      ).toBeNull();
     }
   }
 );
@@ -3436,7 +3541,7 @@ async function checkCurrentDeployment(mobile) {
     );
     expect(card?.textContent).toMatch(/번들 생성\s*2\/5.*12초째/s);
     const bar = card?.querySelector('[role=progressbar]');
-    expect(bar?.getAttribute('aria-valuenow')).toBe(mobile ? null : '50');
+    expect(bar?.getAttribute('aria-valuenow')).toBe('40');
     expect(card?.querySelector('.rtile__elapsed')).toBeNull();
     const button = card?.querySelector('button.merge-live__open');
     expect(button?.getAttribute('data-log-path')).toBe(log_path);

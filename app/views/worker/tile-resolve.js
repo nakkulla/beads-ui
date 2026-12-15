@@ -2,7 +2,49 @@ import { isDiscordThread, isResolveWindow } from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
-/** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean}} DeployActions */
+/** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean,session:string}} DeployActions */
+
+/**
+ * @param {any} operation
+ * @param {any} live
+ */
+function deploymentSession(operation, live) {
+  const wait = operation.resolve?.fix_wait;
+  if (!live) {
+    const closed = operation.resolve?.interactive_sessions?.find(
+      (/** @type {any} */ view) => view.kind === 'resolve' && view.closing
+    );
+    return (
+      wait ||
+      (closed
+        ? closed.settled_at != null
+          ? '해소 세션 종료'
+          : '해소 세션 종료 중'
+        : '')
+    );
+  }
+  const auto =
+    live.conversation?.early_diagnosis === true &&
+    Number.isFinite(operation.early_diagnosis_at) &&
+    live.launched_at >= operation.early_diagnosis_at;
+  const provider = /** @type {Record<string,string>} */ ({
+    codex: 'Codex',
+    claude: 'Claude',
+    agy: 'agy'
+  })[live.provider];
+  const opening = live.state === 'starting' || !!live.startup_wait;
+  const title = `${auto ? '자동 ' : ''}해소 세션 ${opening ? '기동 중' : '열림'}`;
+  const activity = /** @type {Record<string,string>} */ ({
+    running: '원인 확인 중',
+    question: '사용자 답변 대기',
+    idle: '대기 중',
+    limit: '사용 한도 대기'
+  })[live.turn_state];
+  const status =
+    wait ||
+    (live.conversation?.result?.kind === 'fix_wait' ? '수정 대기' : activity);
+  return [title, provider, opening ? '' : status].filter(Boolean).join(' · ');
+}
 
 /** @param {any} item */
 export function resolveRowKey(item) {
@@ -729,6 +771,7 @@ export function tileResolveFields(
     return {
       deploy_actions: {
         operation: held_deploy,
+        session: deploymentSession(held_deploy, live),
         focus: !!live,
         disabled:
           resolve_pending ||

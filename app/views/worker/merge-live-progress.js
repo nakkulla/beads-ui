@@ -2,7 +2,11 @@ import { html, nothing } from 'lit-html';
 import { AsyncDirective, directive } from 'lit-html/async-directive.js';
 import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
 import { reportedFailureSummary } from '../../utils/failure-sentences.js';
-import { deployResultLabel } from '../../utils/quickfix-resume-kind.js';
+import {
+  DEPLOY_EXIT_DETAIL,
+  DEPLOY_EXIT_LABEL,
+  deployResultLabel
+} from '../../utils/quickfix-resume-kind.js';
 import { createMergeLogPoller } from './merge-log-poller.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
 
@@ -17,7 +21,7 @@ const ESTIMATE_LABEL = '최근 성공 실행의 중앙값으로 어림한 진행
 const EMPTY_STATE = { summary: null, delayed: false };
 /** @typedef {{ id: string, state: string, invocation: string, attempt_id: string, first_failed_at: number|null, started_at: number|null, retried: boolean, path: string|null, requested_at?: number|null }} DirectDeployment */
 /** @typedef {{ manual_repo: string, operation: MergeOperation, detail?: never, last_line?: string|null, elapsed_ms?: number|null }} ManualProgress */
-/** @typedef {{ label: string, index: number, total: number, percent: number, failed?: boolean, detail?: string, operation?: MergeOperation } | { operation: DirectDeployment, detail?: never } | ManualProgress} LiveProgress */
+/** @typedef {{ step?: string, deploy_badge?:boolean, label: string, index: number, total: number, percent: number, failed?: boolean, detail?: string, operation?: MergeOperation } | { operation: DirectDeployment, detail?: never } | ManualProgress} LiveProgress */
 // A tab can remount between a terminal summary and the next queue snapshot.
 /** @type {Set<string>} */
 const ended = new Set();
@@ -134,6 +138,16 @@ function progressBar(percent, description, label) {
   </div>`;
 }
 
+/** @param {LiveProgress} progress */
+function exitNotice(progress) {
+  return html`${!('deploy_badge' in progress) || !progress.deploy_badge
+      ? html`<span>${DEPLOY_EXIT_LABEL}</span>`
+      : nothing}
+    <div class="worker-mini__reason-line" role="status">
+      ${DEPLOY_EXIT_DETAIL}
+    </div>`;
+}
+
 /**
  * @param {LiveProgress} progress
  * @param {string} workspace
@@ -159,11 +173,23 @@ export function mergeLiveProgressContent(
     summary?.status !== 'ended';
   const manual = 'manual_repo' in progress;
   const direct = !manual && !('label' in progress);
+  const deploy = direct || ('step' in progress && progress.step === 'deploy');
+  if (deploy && operation.state === 'running' && !running) {
+    return exitNotice(progress);
+  }
   if (direct && !running) {
     return html`<span>${deployResultLabel(operation.state)}</span>`;
   }
   const can_open = workspace && operation.id && operation.path;
-  const step = running ? summary?.step : null;
+  const reported = running ? summary?.step : null;
+  const step =
+    reported &&
+    Number.isInteger(reported.index) &&
+    Number.isInteger(reported.total) &&
+    reported.index > 0 &&
+    reported.index <= reported.total
+      ? reported
+      : null;
   const name = cardText(step?.name);
   const line = cardText(
     running ? summary?.line : manual ? progress.last_line : null
@@ -253,12 +279,15 @@ export function mergeLiveProgressContent(
             : nothing}
         </div>`
       : nothing}${running
-      ? manual && step && step.index > 0 && step.index <= step.total
+      ? (manual || deploy) && step
         ? progressBar(
             Math.round((100 * step.index) / step.total),
             `현재 단계 ${step.index}/${step.total}`
           )
-        : elapsed !== null && typeof typical === 'number' && typical > 0
+        : !deploy &&
+            elapsed !== null &&
+            typeof typical === 'number' &&
+            typical > 0
           ? estimate(elapsed, typical)
           : html`<div class="merge-live__estimate">
               <span
@@ -284,16 +313,24 @@ class MergeLiveProgress extends AsyncDirective {
 
   /**
    * @param {ChildPart} part
-   * @param {[LiveProgress, string]} args
+   * @param {[LiveProgress, string, import('lit-html').TemplateResult?]} args
    */
-  update(part, [progress, workspace]) {
+  update(part, [progress, workspace, badge]) {
     this.progress = progress;
+    this.badge = badge;
     this.workspace = workspace;
     const operation = progress.operation;
     const invocation =
       operation && 'invocation' in operation
         ? JSON.stringify([workspace, operation.id, operation.invocation])
-        : '';
+        : 'step' in progress && progress.step === 'deploy' && operation?.id
+          ? JSON.stringify([
+              workspace,
+              operation.id,
+              operation.started_at,
+              operation.retried
+            ])
+          : '';
     if (
       invocation &&
       !('label' in progress) &&
@@ -328,26 +365,29 @@ class MergeLiveProgress extends AsyncDirective {
         this.reconnected();
       }
     }
-    return this.render(progress, workspace);
+    return this.render(progress, workspace, badge);
   }
 
   /**
    * @param {LiveProgress} progress
    * @param {string} workspace
+   * @param {import('lit-html').TemplateResult} [badge]
    */
-  render(progress, workspace) {
-    const ended_early = ended.has(this.invocation);
-    if (ended_early && !('manual_repo' in progress)) {
-      return html`<span
-        >${deployResultLabel(progress.operation?.state ?? 'running')}</span
-      >`;
+  render(progress, workspace, badge) {
+    const state = this.subscription?.getState() ?? EMPTY_STATE;
+    const finished =
+      ended.has(this.invocation) || state.summary?.status === 'ended';
+    if (badge) {
+      return finished
+        ? html`<span class="worker-mini__badge">${DEPLOY_EXIT_LABEL}</span>`
+        : badge;
     }
     return mergeLiveProgressContent(
       progress,
       workspace,
-      this.subscription?.getState() ?? EMPTY_STATE,
+      state,
       Date.now(),
-      ended_early
+      finished
     );
   }
 
@@ -401,7 +441,7 @@ class MergeLiveProgress extends AsyncDirective {
         if (!element.isConnected) {
           this.disconnected();
         } else if (this.progress) {
-          this.setValue(this.render(this.progress, workspace));
+          this.setValue(this.render(this.progress, workspace, this.badge));
         }
       },
       'invocation' in operation ? operation : undefined
@@ -441,6 +481,15 @@ class MergeLiveProgress extends AsyncDirective {
 
 const liveProgress = directive(MergeLiveProgress);
 
+/** @param {LiveProgress} progress
+ * @param {string|undefined} workspace
+ * @param {import('lit-html').TemplateResult} badge */
+export function deploymentBadge(progress, workspace, badge) {
+  return html`<span class="merge-live-badge"
+    >${liveProgress(progress, workspace || '', badge)}</span
+  >`;
+}
+
 /**
  * @param {LiveProgress} progress
  * @param {string} [workspace]
@@ -462,7 +511,9 @@ export function setMergeLiveViewActive(mount, active) {
   const changed = mount.hasAttribute('data-merge-live-paused') === active;
   if (changed) {
     mount.toggleAttribute('data-merge-live-paused', !active);
-    for (const element of Array.from(mount.querySelectorAll('.merge-live'))) {
+    for (const element of Array.from(
+      mount.querySelectorAll('.merge-live,.merge-live-badge')
+    )) {
       in_view.get(element)?.refresh();
     }
   }

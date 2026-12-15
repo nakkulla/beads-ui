@@ -147,7 +147,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {boolean} [waiting] - 선행 미충족으로 착수를 거부하고 정상 종료한
  * attempt (선행 대기 계층 §5.2). 실패도 파킹도 아니므로 `재시도`가 없다 — 선행이
  * 닫히면 보통 후보로 저절로 돌아온다.
- * @property {{ label: string, started_at: number|null }} [deploy_wait] - Landing badge and verified execution clock.
+ * @property {{ label: string, started_at: number|null, detail?: string }} [deploy_wait] - Landing badge and verified execution clock.
  * @property {import('./merge-live-progress.js').DirectDeployment} [deployment]
  * @property {import('./tile-resolve.js').DeployActions} [deploy_actions]
  * @property {import('../../../server/worker/deploy-exclusion.js').DeployCard} [deploy_card]
@@ -2366,7 +2366,11 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${exclusionProgress(tile.deploy_card)}${tile.deploy_unknown
+    ${exclusionProgress(
+      tile.deploy_card,
+      tile.deploy_wait?.detail,
+      tile.deploy_actions
+    )}${tile.deploy_unknown
       ? '배포 대상을 확인할 수 없습니다. 목록을 다시 확인하세요.'
       : ''}${deployment
       ? mergeLiveProgressTemplate({ operation: deployment }, tile.root_dir)

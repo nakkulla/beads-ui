@@ -54,6 +54,7 @@ import {
   waitingLayout
 } from '../../app/utils/placement/compute.js';
 import {
+  deploymentExited,
   isLiveDeploymentDiagnosis,
   isQuickfixDeployWait
 } from '../../app/utils/quickfix-resume-kind.js';
@@ -3890,6 +3891,13 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
   }
   const repo_operations = projectRepoOperations(selected, sessions);
   for (const card of repo_operations) {
+    const wait = queue.fix_waits?.[repoOperationRowKey(card.operation_id)];
+    if (
+      card.execution_hold === 'deployment_unconfirmed' &&
+      wait?.state === 'waiting'
+    ) {
+      card.resolve.fix_wait = `수정 대기 · ${wait.bead_id}`;
+    }
     const display = displays.get(card.operation_id);
     if (display) {
       card.deployment = display;
@@ -3954,8 +3962,13 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       ...(raw.timeout_mode
         ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
         : {}),
-      ...(raw.execution_hold === 'deployment_unconfirmed'
+      ...((raw.kind === 'deploy' && raw.state === 'running') ||
+      raw.execution_hold === 'deployment_unconfirmed'
         ? { attempt_id: raw.attempt_id }
+        : {}),
+      ...(raw.execution_hold === 'deployment_unconfirmed' &&
+      Number.isFinite(raw.early_diagnosis_at)
+        ? { early_diagnosis_at: raw.early_diagnosis_at }
         : {}),
       ...(raw.execution_hold
         ? { execution_hold: raw.execution_hold, hold_reason: raw.hold_reason }
@@ -4174,6 +4187,7 @@ function repoOperationResolveMaterial(operation_id, raw, interactive_sessions) {
         discord_state: record.discord_state,
         discord_pending: record.discord_pending === true,
         turn_state: record.turn_state ?? null,
+        startup_wait: record.startup_wait,
         turn_state_since: record.turn_state_since ?? null,
         last_message: record.last_message ?? null,
         conversation: record.conversation ?? null,
@@ -4692,9 +4706,13 @@ export function decorateQueue(
           );
         public_queue.attempts[id] = {
           ...attempt,
-          quickfix_deploy: diagnosing
-            ? { ...display, diagnosing: true }
-            : display
+          quickfix_deploy: {
+            ...display,
+            ...(deploymentExited(public_queue.repo_operations[display.id])
+              ? { execution_ended: true }
+              : {}),
+            ...(diagnosing ? { diagnosing: true } : {})
+          }
         };
       }
     }

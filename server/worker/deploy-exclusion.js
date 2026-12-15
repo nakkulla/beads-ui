@@ -278,7 +278,8 @@ export function createDeployExclusion(deps, helpers) {
       operation.deploy_launch_requested_at !== undefined ||
       operation.process_identity
     ) {
-      return refuse('배포가 시작됐습니다. 실행 종료를 기다리세요.');
+      // Launch evidence locks cancellation even after the child exits.
+      return refuse('');
     }
     if (
       operation.deploy_evidence_invalid ||

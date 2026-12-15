@@ -28,13 +28,16 @@ export function exclusionButton(card) {
   </button>`;
 }
 
-/** @param {DeployCard|undefined} card */
-export function exclusionProgress(card) {
-  return card?.reason
-    ? html`<div class="worker-mini__reason-line" role="status">
-        ${card.reason}
-      </div>`
-    : '';
+/** @param {DeployCard|undefined} card
+ * @param {string} [detail]
+ * @param {import('./tile-resolve.js').DeployActions} [actions] */
+export function exclusionProgress(card, detail, actions) {
+  return [detail || card?.reason, actions?.session]
+    .filter(Boolean)
+    .map(
+      (text) =>
+        html`<div class="worker-mini__reason-line" role="status">${text}</div>`
+    );
 }
 
 /** @param {string} key

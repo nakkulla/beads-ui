@@ -1,10 +1,14 @@
-import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
+import {
+  DEPLOY_EXIT_DETAIL,
+  deployHoldLabel,
+  deploymentExited
+} from '../../utils/quickfix-resume-kind.js';
 import { providerClock } from './gate-labels.js';
 import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
- * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, held_deploy?:Record<string,any>, operation?: MergeOperation }} PrWaitProgress
+ * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, held_deploy?:Record<string,any>, deploy_detail?:string, operation?: MergeOperation }} PrWaitProgress
  */
 
 const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
@@ -152,7 +156,15 @@ function operationProgress(operation, force_failure = false) {
   if (held) {
     const view = mergeCardStepView(step, held);
     return view
-      ? { ...view, active: true, failed: false, held_deploy: operation }
+      ? {
+          ...view,
+          active: true,
+          failed: false,
+          held_deploy: operation,
+          ...(deploymentExited(operation)
+            ? { deploy_detail: DEPLOY_EXIT_DETAIL }
+            : {})
+        }
       : null;
   }
   const suffix = OPERATION_STATE_LABELS[state];
@@ -198,6 +210,7 @@ function operationProgress(operation, force_failure = false) {
  * @returns {MergeOperation}
  */
 function liveOperation(operation, state) {
+  const retried = operation.retry?.status === 'consumed';
   return {
     state,
     id:
@@ -211,8 +224,15 @@ function liveOperation(operation, state) {
       ? operation.requested_at
       : null,
     path: typeof operation.log_path === 'string' ? operation.log_path : null,
-    retried: operation.retry?.status === 'consumed',
-    ...operation.deployment?.invocation
+    retried,
+    ...(operation.deployment?.invocation ??
+      (operation.kind === 'deploy' && operation.attempt_id
+        ? {
+            invocation: JSON.stringify([operation.attempt_id, retried]),
+            attempt_id: operation.attempt_id,
+            first_failed_at: null
+          }
+        : {}))
   };
 }
 
@@ -560,7 +580,7 @@ export function prWaitProgress(input) {
 export function prWaitProgressDetail(progress, badge) {
   if (progress && progress.label === badge) {
     if (progress.step === 'deploy') {
-      return { ...progress, label: '배포 단계' };
+      return { ...progress, label: '배포 단계', deploy_badge: true };
     }
     if (progress.step === 'verify') {
       return { ...progress, label: '머지 후 검증 단계' };

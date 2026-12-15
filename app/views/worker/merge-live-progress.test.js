@@ -258,9 +258,7 @@ describe('live summary updates', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(mount.textContent).toContain('아직 출력 없음');
-    expect(
-      mount.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')
-    ).toBe('75');
+    expect(mount.querySelector('.merge-live__indeterminate')).not.toBeNull();
     await vi.advanceTimersByTimeAsync(3000);
     expect(mount.textContent).toContain('로그 확인 불가');
     expect(mount.textContent).toContain('3분 3초째');
@@ -272,7 +270,8 @@ describe('live summary updates', () => {
     render(nothing, mount);
     render(mergeLiveProgressTemplate(progress, '/repo'), mount);
     await vi.advanceTimersByTimeAsync(6000);
-    expect(mount.textContent.trim()).toBe('배포 결과 확인 중');
+    expect(mount.textContent).toContain('배포 결과 확인 필요');
+    expect(mount.textContent).toContain('배포 실행은 끝났지만');
     expect(mount.querySelector('[role=progressbar]')).toBeNull();
     expect(get).toHaveBeenCalledTimes(5);
     const next = {
@@ -291,7 +290,7 @@ describe('live summary updates', () => {
     expect(mount.textContent).toContain('2초째');
     expect(
       mount.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')
-    ).toBe('0');
+    ).toBe('40');
     render(
       mergeLiveProgressTemplate(
         { ...next, operation: { ...next.operation, state: 'succeeded' } },
@@ -301,7 +300,7 @@ describe('live summary updates', () => {
     );
     render(mergeLiveProgressTemplate(next, '/repo'), mount);
     await vi.advanceTimersByTimeAsync(3000);
-    expect(mount.textContent.trim()).toBe('배포 결과 확인 중');
+    expect(mount.textContent).toContain('배포 결과 확인 필요');
     expect(get).toHaveBeenCalledTimes(6);
   });
 
