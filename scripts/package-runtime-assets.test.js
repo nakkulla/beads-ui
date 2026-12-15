@@ -4,6 +4,7 @@
  * resolve its own runtime imports. This walks the real `npm pack` file set and
  * proves the runtime graph closes inside it.
  */
+import { init, parse } from 'es-module-lexer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -87,23 +88,29 @@ function publishedPaths() {
 }
 
 const PUBLISHED = publishedPaths();
+await init;
 
 /**
  * Relative module specifiers a module needs at runtime.
  *
- * Uses the TypeScript AST so JSDoc `@import` type comments are not counted as
- * runtime edges, and skips `node:` builtins and bare package specifiers.
+ * Scan module syntax without parsing unrelated statements or JSDoc.
+ * Fall back to TypeScript for dynamic expressions the lexer cannot decode,
+ * including template literals without substitutions.
  *
  * @param {string} rel_path
  * @returns {string[]}
  */
 function runtimeRelativeSpecifiers(rel_path) {
   const text = readFileSync(path.join(REPO_ROOT, rel_path), 'utf8');
+  const [imports] = parse(text, rel_path);
+  if (!imports.some((entry) => entry.d >= 0 && entry.n === undefined)) {
+    return imports.flatMap(({ n }) => (n?.startsWith('.') ? [n] : []));
+  }
   const source = ts.createSourceFile(
     rel_path,
     text,
     ts.ScriptTarget.ESNext,
-    true,
+    false,
     ts.ScriptKind.JS
   );
 
