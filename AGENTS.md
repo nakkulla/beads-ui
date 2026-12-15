@@ -61,11 +61,15 @@
 
 - 새 워크트리 첫 검증 전 `node --version`이 `package.json#engines`를 만족하는지
   확인한다. Worker 워크트리는 Worker의 설치 결과 줄(`node_modules=ok`)이 의존성
-  증거이고, 직접 만든 워크트리는 `npm ci`한다(다른 체크아웃의 `node_modules`
-  차용·심링크 금지 — 소스맵이 경로 독립적이어야 한다).
+  증거이고, 직접 만든 워크트리는 `npm run ci:verified`로 `npm ci`한다(다른
+  체크아웃의 `node_modules` 차용·심링크 금지 — 소스맵이 경로 독립적이어야 한다).
 - `npm run tsc`, `npm run lint`, `npx prettier --write <변경 파일>`,
-  `npx vitest run --reporter=dot`(timeout 300초; fork-pool이 드물게 교착하면
-  죽이고 재실행; `| tail`로 진행을 가리지 않는다).
+  `npm test -- --reporter=dot`(timeout 300초; fork-pool이 드물게 교착하면 죽이고
+  재실행; `| tail`로 진행을 가리지 않는다).
+- 직접·야간·Worker의 설치·타입 검사·빌드·Vitest는 위 npm 스크립트와
+  `npm run build`, `npm run test:watch`로 실행한다. 단일 파일과 `--maxWorkers`도
+  `npm test --` 뒤에 넘긴다. 기기 공통 실행기가 없으면 사유를 남기고 같은 명령을
+  한 번만 실행한다. 배정 대기·결과 미확인은 성공이나 재실행 허가로 세지 않는다.
 - 번들은 tracked가 아니다(`.gitignore`); 로컬 정적 모드 확인이 필요하면
   `npm run build`.
 

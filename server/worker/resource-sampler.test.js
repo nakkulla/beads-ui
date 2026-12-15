@@ -1,0 +1,259 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { hubAttemptDirectory } from './hub-attempt.js';
+import { createResourceSampler } from './resource-sampler.js';
+import { repoOperationLaunchMarkerPath } from './state-paths.js';
+
+const START = Date.parse('Fri Dec 4 19:45:03 2026');
+const SHA = 'a'.repeat(40);
+/** @type {string[]} */
+const roots = [];
+afterEach(() => {
+  vi.unstubAllEnvs();
+  roots.splice(0).forEach((root) => removeTempDir(root));
+});
+
+/**
+ * @param {number} pid
+ * @param {number} [pgid]
+ */
+function identity(pid, pgid = pid) {
+  return { pid, pgid, started_at: START };
+}
+
+/**
+ * @param {number} pid
+ * @param {number} ppid
+ * @param {number} seconds
+ * @param {string} [name]
+ * @param {number} [pgid]
+ */
+function ps(pid, ppid, seconds, name = 'private', pgid = pid) {
+  return `${pid} ${ppid} ${pgid} Ss Fri Dec 4 19:45:03 2026 0:${seconds}.00 100 ${name}`;
+}
+
+function fixture() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-resources-'));
+  roots.push(home);
+  vi.stubEnv('XDG_STATE_HOME', home);
+  const root = path.join(home, 'beads-ui');
+  const dir = path.join(
+    home,
+    '.local',
+    'state',
+    'verification-resources',
+    'v1'
+  );
+  fs.mkdirSync(path.join(dir, 'runs'), { recursive: true, mode: 0o700 });
+  /** @type {Record<string,any>} */
+  const attempts = {
+    first: {
+      attempt_id: 'first',
+      bead_id: 'UI-a',
+      status: 'running',
+      process_identity: identity(101)
+    }
+  };
+  /** @type {Record<string,any>} */
+  const repo_operations = {};
+  let now = START;
+  /** @type {string[]} */
+  let rows = [];
+  const readProcesses = vi.fn(async () => rows.join('\n'));
+  const sampler = createResourceSampler({
+    home,
+    now: () => now,
+    sources: () => new Map([[root, { attempts, repo_operations }]]),
+    readProcesses,
+    cores: 8,
+    bytes: 2 ** 35,
+    memoryPressure: async () => null
+  });
+  /** @param {string[]} next */
+  async function tick(next) {
+    rows = next;
+    now += 5000;
+    await sampler.tick();
+    return sampler.get(root);
+  }
+  return { root, dir, attempts, repo_operations, sampler, tick, readProcesses };
+}
+
+test('counts each descendant under its nearest verified owner across groups, keeping Dolt separate', async () => {
+  const { root, attempts, tick } = fixture();
+  attempts.second = {
+    attempt_id: 'second',
+    bead_id: 'UI-b',
+    status: 'running',
+    transport: 'hub',
+    interactive: { pane_id: 'pane' }
+  };
+  const dir = hubAttemptDirectory(root, 'second');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'owner.json'),
+    JSON.stringify({
+      attempt_id: 'second',
+      bead_id: 'UI-b',
+      mux: 'herdr',
+      pane_id: 'pane',
+      bootstrap_pid: 104,
+      pane_group: 103,
+      bootstrap_started_at: START
+    })
+  );
+  attempts.extra = {
+    attempt_id: 'extra',
+    bead_id: 'UI-a',
+    status: 'running',
+    process_identity: identity(106)
+  };
+  /** @param {number} elapsed */
+  const sample = (elapsed) => [
+    ps(101, 1, elapsed),
+    ps(102, 101, elapsed),
+    ps(103, 102, elapsed, 'dolt'),
+    ps(104, 102, elapsed, 'private', 103),
+    ps(105, 104, elapsed),
+    ps(106, 1, elapsed)
+  ];
+
+  const first = await tick(sample(1));
+  const next = await tick(sample(6));
+
+  expect(first?.rows['UI-a'].cpu).toBeNull();
+  expect(next).toMatchObject({
+    cores: 8,
+    bytes: 2 ** 35,
+    issues: { cpu: 5 },
+    shared: { cpu: 1 },
+    rows: { 'UI-a': { cpu: 3, rss: 307200 }, 'UI-b': { cpu: 2, rss: 204800 } }
+  });
+  expect(JSON.stringify(next)).not.toMatch(
+    /private|pane|\bpid\b|beads-ui|attempt_id/
+  );
+});
+
+test('rejects a reused pid and conflicting roots, truncates history, and clears ended attempts', async () => {
+  const { tick, attempts } = fixture();
+  const sample = [ps(101, 1, 1)];
+  for (let i = 0; i < 15; i++) {
+    await tick(sample);
+  }
+
+  const recent = await tick(sample);
+  const reused = await tick([sample[0].replace('19:45:03', '19:45:04')]);
+  attempts.conflict = {
+    ...attempts.first,
+    bead_id: 'UI-b',
+    attempt_id: 'conflict'
+  };
+  const conflicting = await tick(sample);
+  attempts.first.status = attempts.conflict.status = 'done';
+  const ended = await tick([]);
+
+  expect(recent?.rows['UI-a'].history).toHaveLength(13);
+  expect(reused?.rows['UI-a']).toMatchObject({ cpu: null, rss: null });
+  expect(conflicting?.rows['UI-a'].rss).toBeNull();
+  expect(ended?.rows['UI-a']).toBeUndefined();
+});
+
+test('keeps queue reads independent of overlapping or failed samples and skips idle polling', async () => {
+  const { attempts, tick, readProcesses, sampler } = fixture();
+  const sample = [ps(101, 1, 0)];
+  await tick(sample);
+  readProcesses.mockRejectedValueOnce(new Error('ps unavailable'));
+
+  const delayed = tick(sample);
+  await sampler.tick();
+  await delayed;
+  const stale = sampler.get('elsewhere');
+  const recovered = await tick(sample);
+  attempts.first.status = 'done';
+  await tick([]);
+
+  expect(stale?.at_ms).toBe(START + 5000);
+  expect(stale?.rows).toEqual({});
+  expect(recovered?.rows['UI-a'].cpu).toBeNull();
+  expect(readProcesses).toHaveBeenCalledTimes(3);
+});
+
+test('binds a private waiting record to a live matching launch and writes numeric pressure only', async () => {
+  const { dir, root, repo_operations, tick } = fixture();
+  repo_operations.verify = {
+    kind: 'verify',
+    state: 'running',
+    attempt_id: 'op-1',
+    subjects: [{ bead_id: 'UI-q' }],
+    target_sha: SHA,
+    process_identity: identity(107)
+  };
+  const marker = repoOperationLaunchMarkerPath(root, 'verify', 'op-1');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(
+    marker,
+    JSON.stringify({
+      ...identity(107),
+      target_sha: SHA,
+      script_identity: identity(108)
+    })
+  );
+  const run = {
+    version: 1,
+    at_ms: START + 5000,
+    kind: 'test',
+    workspace: 'beads-ui',
+    run_id: 'op-1/test',
+    bead_id: 'UI-q',
+    attempt_id: 'op-1',
+    target_sha: SHA,
+    requested: 6,
+    granted: 0,
+    state: 'waiting',
+    reason: 'capacity',
+    since_ms: START + 1000,
+    next_check_ms: START + 6000,
+    extra: 'secret'
+  };
+  const filename = path.join(
+    dir,
+    'runs',
+    createHash('sha256').update('beads-ui\nop-1/test').digest('hex') + '.json'
+  );
+  fs.writeFileSync(filename, JSON.stringify(run), { mode: 0o600 });
+  const sample = [ps(107, 1, 0), ps(108, 107, 0)];
+
+  const observed = await tick(sample);
+  const pressure = JSON.parse(
+    fs.readFileSync(path.join(dir, 'pressure.json'), 'utf8')
+  );
+  fs.writeFileSync(
+    filename,
+    JSON.stringify({ ...run, target_sha: 'b'.repeat(40) })
+  );
+  const mismatched = await tick(sample);
+  fs.chmodSync(filename, 0o644);
+  fs.writeFileSync(filename, JSON.stringify(run));
+  const public_file = await tick(sample);
+
+  expect(observed?.rows['UI-q'].verification).toMatchObject({
+    state: 'waiting',
+    reason: 'capacity',
+    requested: 6,
+    granted: 0
+  });
+  expect(JSON.stringify(observed)).not.toContain('secret');
+  expect(pressure).toMatchObject({
+    version: 1,
+    cores: 8,
+    seq: 1,
+    at_ms: START + 5000,
+    memory_pressure: null
+  });
+  expect(mismatched?.rows['UI-q']?.verification).toBeUndefined();
+  expect(public_file?.rows['UI-q']?.verification).toBeUndefined();
+});

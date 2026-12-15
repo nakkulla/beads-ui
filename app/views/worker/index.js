@@ -156,6 +156,7 @@ import {
   createRepoOpsDrawer,
   deploymentIdentity
 } from './repo-ops-timeline.js';
+import { createResourceView, refreshResourceTime } from './resource-usage.js';
 import {
   drawsRunningTile,
   runningGridTemplate,
@@ -861,6 +862,7 @@ export function createWorkerView(mount_element, options = {}) {
   // drawer's lit-html root and an open drawer never pushes the lanes down.
   const console_el = document.createElement('div');
   console_el.className = 'worker-console';
+  const resources = createResourceView(console_el);
   const top_el = document.createElement('div');
   top_el.className = 'worker-top';
   const drawer_overlay_el = document.createElement('div');
@@ -3179,6 +3181,7 @@ export function createWorkerView(mount_element, options = {}) {
       tick_timer = window.setInterval(() => {
         const now = Date.now();
         refreshTimeText(mount_element, now);
+        refreshResourceTime(console_el, now, !!queueStore?.retained?.());
         refreshHumanWaitChecks(mount_element, now);
       }, TICK_MS);
     }
@@ -3266,8 +3269,13 @@ export function createWorkerView(mount_element, options = {}) {
     syncGraceTimer(m);
     syncFinishTimer(m);
     refreshOverlapFacts(m);
-    render(topTemplate(m), top_el);
+    render(
+      html`${topTemplate(m)}${resources.header(last_workspaces[0]?.resources)}`,
+      top_el
+    );
     render(lanesTemplate(m), lanes_el);
+    resources.apply();
+    refreshResourceTime(console_el, Date.now(), !!queueStore?.retained?.());
     syncExternalChecks();
     showProviderResumeDialog(lanes_el);
   }

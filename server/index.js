@@ -80,6 +80,7 @@ import { recoverHumanWaits } from './worker/human-wait-live.js';
 import { activeAccountOf } from './worker/instructions-restart.js';
 import { createNotifier } from './worker/notify.js';
 import { emitQueueChanged } from './worker/queue-events.js';
+import { createResourceSampler } from './worker/resource-sampler.js';
 import { resolveCatalog } from './worker/runner-catalog.js';
 import { dispatchCatalog } from './worker/runner/index.js';
 import {
@@ -107,10 +108,13 @@ import {
 import {
   notifyMonitorCatalogChanged,
   notifyMonitorRegistryChanged,
-  pollDemandFor
+  pollDemandFor,
+  pushMonitorResources
 } from './ws/monitor-handlers.js';
+import { bindResourceSampler } from './ws/push-patch.js';
 import {
   fanout as fanoutWorkerQueue,
+  pushWorkerResources,
   workerQueueSubscribedWorkspaces
 } from './ws/worker-handlers.js';
 
@@ -619,6 +623,23 @@ server.listen(config.port, config.host, async () => {
     void getWorkerRuntime().directionInquiry.probeTmux();
   } catch (err) {
     log('worker runtime init failed: %o', err);
+  }
+  try {
+    const sampler = createResourceSampler({
+      sources: getWorkerRuntime().queueStore.resourceSources,
+      // Local development servers may observe but must not replace the
+      // shared service's pressure measurements.
+      write_pressure:
+        runtime_identity.source_repo === process.env.BDUI_REPO_DIR,
+      publish() {
+        pushWorkerResources();
+        pushMonitorResources();
+      }
+    });
+    bindResourceSampler(sampler);
+    server.once('close', sampler.start());
+  } catch (err) {
+    log('resource sampling unavailable: %o', err);
   }
   // The one-shot automation schedule (UI-c4ic3) runs only once the worker
   // runtime is attached: a turn-off already due executes right here, and it

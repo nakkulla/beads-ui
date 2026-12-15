@@ -2345,6 +2345,7 @@ export function prWaitRowsOf(input) {
             }
           : {}),
         ...prWaitLaneOriginFields(e, last_impl_by_bead),
+        ...(item?.resource ? { resource: item.resource } : {}),
         // 우선순위·타입·라벨 필터의 흐림 판정은 레인 모델이 소유한다 (UI-p7s2
         // §6). PR 대기 행은 행 투영이 새로 만드는 객체라 그 키를 여기서 옮겨
         // 실어야 한다.

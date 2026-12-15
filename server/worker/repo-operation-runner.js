@@ -28,7 +28,7 @@ export function createRepoOperationRunner(deps = {}) {
   const markerPath = deps.markerPath || repoOperationMarkerPath;
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
    */
   async function start(input) {
     const log_path = path.join(
@@ -56,7 +56,22 @@ export function createRepoOperationRunner(deps = {}) {
     } catch {
       // Same for the launch handshake.
     }
+    // Only a consumed, explicitly authorized script retry starts another lease.
+    const run_id = input.attempt_id + (input.retry ? '/retry' : '');
+    const verification_env = {
+      VERIFICATION_RUN_ID: run_id,
+      VERIFICATION_REQUEST_ID:
+        input.operation_id + (input.retry ? '/retry' : ''),
+      VERIFICATION_ATTEMPT_ID: input.attempt_id,
+      ...(input.bead_id ? { VERIFICATION_BEAD_ID: input.bead_id } : {}),
+      ...(input.timeout_mode === 'progress'
+        ? { VERIFICATION_IDLE_MS: String(input.timeout_ms) }
+        : { VERIFICATION_DEADLINE_MS: String(Date.now() + input.timeout_ms) })
+    };
     const protocol_env = {
+      ...(input.kind === 'verify' || input.kind === 'deploy'
+        ? verification_env
+        : {}),
       REPO_OPS_TARGET_SHA: input.target_sha,
       REPO_OPS_TARGET_BASE: input.target_base,
       REPO_OPS_REPO_ROOT: input.cwd,

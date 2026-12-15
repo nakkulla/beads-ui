@@ -61,7 +61,7 @@ import {
   sessionExcludedBeadIds,
   sessionOwnershipOf
 } from './lane-membership.js';
-import { pushQueueFrames } from './push-patch.js';
+import { pushQueueFrames, pushResources } from './push-patch.js';
 import { settingsRevision } from './settings-revision.js';
 import {
   decorateQueue,
@@ -93,6 +93,10 @@ const PUSH_DEBOUNCE_MS = 1000;
  * @type {Set<KeyedSubscriber>}
  */
 const SUBSCRIBERS = new Set();
+
+export function pushMonitorResources() {
+  pushResources(SUBSCRIBERS, 'monitor-pipeline');
+}
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let push_timer = null;

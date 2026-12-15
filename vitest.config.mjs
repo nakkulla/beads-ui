@@ -1,7 +1,15 @@
+import process from 'node:process';
 import { defineConfig } from 'vitest/config';
+
+const grant = Number(process.env.VERIFICATION_GRANTED);
 
 export default defineConfig({
   test: {
+    ...(Number.isSafeInteger(grant) &&
+    grant > 0 &&
+    (process.env.VERIFICATION_MODE !== 'observe' || grant === 1)
+      ? { maxWorkers: grant }
+      : {}),
     projects: [
       {
         test: {

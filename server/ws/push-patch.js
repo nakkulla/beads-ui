@@ -14,6 +14,50 @@ import {
 import { log } from './context.js';
 import { summarizeQueue } from './queue-summary.js';
 
+/** @type {ReturnType<typeof import('../worker/resource-sampler.js').createResourceSampler> | undefined} */
+let sampler;
+
+/** @param {ReturnType<typeof import('../worker/resource-sampler.js').createResourceSampler>|undefined} source */
+export function bindResourceSampler(source) {
+  sampler = source;
+}
+
+/**
+ * Advance only the sampled keys on the last successfully sent subscription.
+ * The monitor's own ordered roots determine visibility even on reconnect.
+ *
+ * @param {Iterable<KeyedSubscriber>} subscribers
+ * @param {'worker-queue'|'monitor-pipeline'} channel
+ */
+export function pushResources(subscribers, channel) {
+  const worker = channel === 'worker-queue';
+  for (const sub of subscribers) {
+    if (!sub.last) {
+      continue;
+    }
+    const root_dir = worker
+      ? JSON.parse(sub.last.get('root_dir') || 'null')
+      : null;
+    const roots = worker
+      ? [root_dir]
+      : JSON.parse(sub.last.get('ws-order') || '[]');
+    const canonical = new Map(sub.last);
+    /** @type {KeyedMap} */
+    const values = new Map();
+    for (const root of roots) {
+      const key = worker ? 'queue/resources' : `ws/${root}/resources`;
+      const resources = sampler?.get(root);
+      if (resources) {
+        canonical.set(key, canonicalJson(resources));
+        values.set(key, resources);
+      } else {
+        canonical.delete(key);
+      }
+    }
+    pushKeyed(sub, channel, { root_dir }, { values, canonical });
+  }
+}
+
 /**
  * Callers share both maps across subscribers and never mutate them afterward.
  * Advance the baseline only after send returns successfully.
@@ -80,6 +124,25 @@ export function pushKeyed(sub, channel, body, keyed) {
  * @param {Record<string, any>} body
  */
 export function pushQueueFrames(subscribers, channel, body) {
+  if (sampler) {
+    /**
+     * @param {Record<string,any>} queue
+     * @param {string} root
+     */
+    const sampled = (queue, root) => {
+      const resources = sampler?.get(root);
+      return resources ? { ...queue, resources } : queue;
+    };
+    body =
+      channel === 'worker-queue'
+        ? { ...body, queue: sampled(body.queue, body.root_dir) }
+        : {
+            ...body,
+            workspaces: body.workspaces.map((/** @type {any} */ entry) =>
+              sampled(entry, entry.root_dir)
+            )
+          };
+  }
   /** @type {Map<boolean, { body: Record<string, any>, keyed: PreparedKeyed }>} */
   const frames = new Map();
   for (const sub of subscribers) {

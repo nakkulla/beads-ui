@@ -68,6 +68,7 @@ import {
 import { mergeCardStepTemplate } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
+import { resourceProgress, resourceUsage } from './resource-usage.js';
 import { reasonText, repositoryLabel, sharedPopover } from './shared-spec.js';
 import { resolveConnection, waitResolutionLine } from './tile-resolve.js';
 import {
@@ -2447,6 +2448,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {string} [spec_authoring_state]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
@@ -5043,7 +5045,7 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${exclusionProgress(
+          ${resourceProgress(item.resource)}${exclusionProgress(
             item.deploy_card,
             merging?.deploy_detail,
             item.deploy_actions
@@ -5062,7 +5064,10 @@ export function miniRow(item, options = {}) {
               </div>`
             : ''}${specAuthoringProgressTemplate(
             item
-          )}${deps_el}${coords_el}${run_el}${has_foot
+          )}${deps_el}${coords_el}${run_el}${resourceUsage(
+            item.resource,
+            item.id
+          )}${has_foot
             ? html`<div class="worker-mini__foot">
                 ${merge_step_el}${spec_authoring_launches}
                 <span class="worker-mini__actions"
@@ -6007,7 +6012,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
         : ''}
     </div>
     <div class="worker-card__title">${item.title}</div>
-    ${humanWaitProgress(item.human_wait)}${workflow
+    ${resourceProgress(item.resource)}${humanWaitProgress(
+      item.human_wait
+    )}${workflow
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })
@@ -6030,7 +6037,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
           ${execChipsTemplate(item.exec_chips)}
         </div>`
       : ''}
-    ${is_deferred
+    ${resourceUsage(item.resource, item.id)}${is_deferred
       ? // 보류 변형에도 외부 대기 조작은 foot이다 (UI-l48z §4.3): 보류가 관찰을
         // 멈추지 않으므로 확인·중단·재개 출구가 카드에서 사라지면 안 된다.
         // `↺ 되살리기`는 그 뒤 슬롯 6이다 (UI-0d9i §3.5).

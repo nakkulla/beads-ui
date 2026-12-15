@@ -106,6 +106,7 @@ import {
   releasedChip,
   resolvedBlockerChip
 } from './queue-blockers.js';
+import { applyResource } from './resource-usage.js';
 import {
   sessionFinishFields,
   specAuthoringFields,
@@ -6148,6 +6149,19 @@ export function buildLanes(workspaces, workspaces_state, options) {
   // 않으면 키를 아예 달지 않으므로 필터를 만지지 않은 화면의 렌더는 그대로다.
   if (field_filters_active) {
     tagFilterMatches(model, fieldFiltersPass);
+  }
+
+  const devices = new Map(
+    list
+      .filter((entry) => entry?.resources)
+      .map((entry) => [entry.root_dir, entry.resources])
+  );
+  if (devices.size) {
+    for (const bucket of laneItemBuckets(model).buckets) {
+      for (const item of bucket) {
+        applyResource(item, devices.get(item.root_dir));
+      }
+    }
   }
 
   return model;

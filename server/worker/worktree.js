@@ -16,6 +16,7 @@
 import { createHash } from 'node:crypto';
 import nodeFs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runShell } from '../bd.js';
 import {
   createRecoveryArchive,
@@ -141,6 +142,51 @@ export async function readRebaseBranch(wt_path, gitRun) {
  * ceiling exists so a hung registry cannot hold a slot open forever.
  */
 export const WORKTREE_INSTALL_TIMEOUT_MS = 300000;
+
+/**
+ * The checkout can opt in to this repository's installer but must never
+ * supply the executable or an extra npm command to the Worker.
+ *
+ * @type {GitRunner}
+ */
+async function installPackages(args, options) {
+  const cwd = options.cwd;
+  if (cwd && path.basename(path.dirname(path.dirname(cwd))) === 'beads-ui') {
+    const manifest = path.join(cwd, 'package.json');
+    let declared = false;
+    try {
+      if ((await nodeFs.promises.lstat(manifest)).isFile()) {
+        const pkg = JSON.parse(
+          await nodeFs.promises.readFile(manifest, 'utf8')
+        );
+        declared =
+          pkg.name === 'beads-ui' &&
+          typeof pkg.scripts?.['ci:verified'] === 'string';
+      }
+    } catch {
+      // npm retains its own diagnosis of an unreadable package.
+    }
+    if (declared) {
+      const verification_entry = fileURLToPath(
+        new URL('../../scripts/run-verification.js', import.meta.url)
+      );
+      return runShell(
+        process.execPath,
+        [verification_entry, 'install', 'npm', ...args],
+        {
+          ...options,
+          env: {
+            ...process.env,
+            VERIFICATION_DEADLINE_MS: String(
+              Date.now() + WORKTREE_INSTALL_TIMEOUT_MS
+            )
+          }
+        }
+      );
+    }
+  }
+  return runShell('npm', args, options);
+}
 
 /** Longest install-failure tail carried on an attempt record (spec D3). */
 export const WORKTREE_INSTALL_TAIL_MAX_CHARS = 400;
@@ -724,8 +770,7 @@ export function createWorktreeManager(deps) {
   /** @type {GitRunner} */
   const run = deps.run || ((args, options) => runShell('git', args, options));
   /** @type {GitRunner} */
-  const npmRun =
-    deps.npm_runner || ((args, options) => runShell('npm', args, options));
+  const npmRun = deps.npm_runner || installPackages;
   const fs = deps.fs || nodeFs;
   const createBranchArchive = deps.createBranchArchive;
   const createWorktreeArchive = deps.createWorktreeArchive;
