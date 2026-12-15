@@ -2294,7 +2294,11 @@ describe('worker/attach construction + live loop (F1)', () => {
       /** @type {any} */ ({
         repo: WS,
         scheduler: { observeQuickfixDeployWaits: vi.fn() },
-        repoOperationCoordinator: { requestManualDeploy, reconcile: vi.fn() }
+        repoOperationCoordinator: {
+          requestManualDeploy,
+          reconcile: vi.fn(),
+          deployCards: () => ({})
+        }
       })
     );
     const ws = /** @type {any} */ ({ send: vi.fn() });
