@@ -1375,9 +1375,33 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     log
   });
 
+  /** @type {Map<number,NodeJS.Timeout>} */
+  const pressure_timers = new Map();
   const repoOperationCoordinator = createRepoOperationCoordinator({
     workspace: workspace_root,
     repo,
+    schedulePressure(at) {
+      if (pressure_timers.has(at)) {
+        return;
+      }
+      queueMicrotask(() => emitQueueChanged(keyFor(workspace_root)));
+      const timer = setTimeout(
+        () => {
+          pressure_timers.delete(at);
+          if (
+            ATTACHMENTS.get(keyFor(workspace_root))
+              ?.repoOperationCoordinator === repoOperationCoordinator
+          ) {
+            void reconcileWorkerRepoOperations(workspace_root)
+              .then(() => emitQueueChanged(keyFor(workspace_root)))
+              .catch(() => log('deployment pressure wake failed'));
+          }
+        },
+        Math.max(0, at - Date.now())
+      );
+      timer.unref();
+      pressure_timers.set(at, timer);
+    },
     store: runtime.queueStore,
     locks: runtime.locks,
     timeline,

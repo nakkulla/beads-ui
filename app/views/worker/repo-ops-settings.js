@@ -22,6 +22,7 @@ import {
   mergeLiveProgressTemplate,
   setMergeLiveViewActive
 } from './merge-live-progress.js';
+import { pressureText } from './resource-usage.js';
 import {
   conversationPayload,
   repoOperationResolveFields,
@@ -714,6 +715,10 @@ export function createRepoOpsSettings(options) {
   /** @param {ReturnType<typeof laneRows>[number]} row */
   function operationRow(row) {
     const { op, request, state, position, reason, held } = row;
+    const pressure =
+      reason === 'resource_wait' && ['queued', 'retry_pending'].includes(state)
+        ? (op?.wait ?? request?.wait)
+        : null;
     const manual = !!request || op?.source === 'manual';
     const target = op?.target_sha ?? request?.target_sha;
     const subject = manual
@@ -728,9 +733,11 @@ export function createRepoOpsSettings(options) {
     const detail =
       op?.execution_hold === 'deployment_unconfirmed'
         ? deployHoldLabel(op)
-        : reason
-          ? WAIT_REASONS[reason] || RUN_REFUSALS[reason] || reason
-          : '';
+        : pressure
+          ? pressureText(pressure)
+          : reason
+            ? WAIT_REASONS[reason] || RUN_REFUSALS[reason] || reason
+            : '';
     return html`<div
       data-operation-id=${row.operation_id}
       class=${held || state === 'failed' ? 'ui-notice--warn' : ''}
@@ -766,7 +773,7 @@ export function createRepoOpsSettings(options) {
       ${detail
         ? html`<div class="worker-repo-ops__reason">${detail}</div>`
         : ''}
-      ${operationProgress(row, op)}
+      ${pressure ? '' : operationProgress(row, op)}
     </div>`;
   }
 

@@ -39,6 +39,7 @@ import { logPathTemplate } from './log-path.js';
 import { cardText, deploymentFailure } from './merge-live-progress.js';
 import { cleanupStepLabel, cleanupStepperTemplate } from './merge-steps.js';
 import { DEPLOYED_CLEANUP_WAIT } from './pr-wait-progress.js';
+import { pressureText } from './resource-usage.js';
 import {
   canCheckDeployment,
   repoOperationResolveFields,
@@ -675,9 +676,14 @@ function operationEventTemplate(event, repo_ops, repo = '') {
           operation.resolve?.interactive_sessions
         )}
         <span class="worker-ev__meta"
-          >${operation.target_base}@${shortSha(
-            operation.target_sha
-          )}${typeof operation.elapsed_ms === 'number'
+          >${!operation.target_sha &&
+          operation.source === 'manual' &&
+          operation.wait?.reason === 'resource_wait'
+            ? '대상 확정 전'
+            : operation.target_base +
+              '@' +
+              shortSha(operation.target_sha)}${typeof operation.elapsed_ms ===
+          'number'
             ? ` · ${formatElapsed(operation.elapsed_ms)}`
             : ''}</span
         >
@@ -708,13 +714,18 @@ function operationEventTemplate(event, repo_ops, repo = '') {
             )}
           </ul>`
         : ''}
-      ${waitsForDeploy(operation)
-        ? deployWaitExplanation(operation)
-        : failed
-          ? explainTemplate(
-              cardText(operationFailureText(operation.failure_kind, code))
-            )
-          : ''}
+      ${operation.wait?.reason === 'resource_wait' &&
+      ['queued', 'retry_pending'].includes(operation.state)
+        ? html`<div class="worker-ev__why">
+            ${pressureText(operation.wait)}
+          </div>`
+        : waitsForDeploy(operation)
+          ? deployWaitExplanation(operation)
+          : failed
+            ? explainTemplate(
+                cardText(operationFailureText(operation.failure_kind, code))
+              )
+            : ''}
       ${operation.deployment && !operation.execution_hold
         ? ''
         : operationWhyTemplate(
