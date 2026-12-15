@@ -17,6 +17,7 @@ import {
   attemptsWithUsage,
   handleWorkerRepoOperationRun
 } from '../ws/worker-handlers.js';
+import { createAccountCatalog } from './account-catalog.js';
 import {
   RECONCILE_INTERVAL_SECONDS,
   RECORD_RETENTION_INTERVAL_SECONDS,
@@ -1576,6 +1577,21 @@ describe('worker/attach construction + live loop (F1)', () => {
         const att = createWorkerAttachment(WS, {
           runtime,
           bd: fakeBd({ 'UI-next': { status: 'open' } }),
+          // The pending runner holds its account's launch lock until exit.
+          accountCatalog: createAccountCatalog({
+            listClaude: async () => ({
+              ok: true,
+              active_key: 'recovery@example.test',
+              accounts: [
+                { key: 'recovery@example.test', email: 'recovery@example.test' }
+              ]
+            }),
+            listCodex: async () => ({
+              ok: true,
+              active_key: null,
+              accounts: []
+            })
+          }),
           worktree: fakeWorktree,
           verify: okVerify,
           admission: { validate: async () => ({ ok: true }) },
@@ -2533,7 +2549,6 @@ describe('worker/attach construction + live loop (F1)', () => {
   });
 
   test('archives repo operations every day even when transcript retention fails', async () => {
-    vi.useFakeTimers();
     const record_retention = {
       policy: () => ({ archive_days: 30, delete_days: 180 }),
       migrate: () => ({
@@ -2559,6 +2574,8 @@ describe('worker/attach construction + live loop (F1)', () => {
       getSubscriberCount: () => 0
     });
     __registerWorkerAttachmentForTest(WS, att);
+    // Keep the runtime's background observers off the two-day clock.
+    vi.useFakeTimers();
     try {
       att.recordRetentionPoller.start();
 
