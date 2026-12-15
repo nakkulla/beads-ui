@@ -32,6 +32,7 @@ import {
   QUICK_FIX_ORCHESTRATION_KEYS
 } from '../settings-dialog/session-model.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
+import { openDifficulty } from '../worker/difficulty.js';
 import { runExternalWaitAction } from '../worker/external-wait-action.js';
 import {
   externalJobNotesTemplate,
@@ -3660,6 +3661,19 @@ export function createDetailPanel(mount_element, options) {
               void chip_preset_toggle.toggle(id, chip_key);
             }
           })}
+          ${queueStore?.get()?.difficulty_supported
+            ? html`<button
+                type="button"
+                class="op-btn"
+                @click=${() =>
+                  openDifficulty(transport, {
+                    id,
+                    root_dir: options.getWorkspacePath?.() || null
+                  })}
+              >
+                난이도와 자동 배정 · JEV 재판정
+              </button>`
+            : ''}
           ${effectiveSettingsCardTemplate(
             {
               metadata: effective.metadata,

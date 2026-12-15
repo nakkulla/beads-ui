@@ -300,6 +300,7 @@ import {
   runBdInWorkspace,
   runBdJsonProjectedInWorkspace
 } from './context.js';
+import { difficultyProjection } from './difficulty-handlers.js';
 import { overlayExternalPrWait } from './external-pr-overlay.js';
 import {
   laneBeadIds,
@@ -4790,6 +4791,18 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  try {
+    Object.assign(
+      public_queue,
+      difficultyProjection(
+        workspace_key,
+        overlaid,
+        peekWorkspaceSnapshot(workspace_key)?.all || []
+      )
+    );
+  } catch (err) {
+    log('difficulty projection unavailable for %s: %o', workspace_key, err);
+  }
   delete public_queue.followup_requests;
   delete public_queue.followup_invalid_through;
   const followup_status = followupPlacementStatus(workspace_key, overlaid);

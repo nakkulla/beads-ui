@@ -1,18 +1,26 @@
 import { html } from 'lit-html';
 
-/** @typedef {'worker'|'quick_fix'|'session_review'} ExecutionSubtab */
+/** @typedef {'worker'|'quick_fix'|'session_review'|'difficulty'} ExecutionSubtab */
 
 /**
  * @param {ExecutionSubtab} selected
  * @param {(tab: ExecutionSubtab) => void} onSelect
+ * @param {boolean} [difficulty_supported]
  */
-export function executionSubtabs(selected, onSelect) {
+export function executionSubtabs(
+  selected,
+  onSelect,
+  difficulty_supported = true
+) {
   /** @type {Array<[ExecutionSubtab, string]>} */
   const tabs = [
     ['worker', '워커'],
     ['quick_fix', 'quick fix'],
     ['session_review', '세션 리뷰']
   ];
+  if (difficulty_supported) {
+    tabs.push(['difficulty', '자동 배정']);
+  }
   return html`<div
     class="settings-dialog__seg"
     role="group"

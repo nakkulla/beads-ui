@@ -7,6 +7,7 @@ import { MESSAGE_TYPES } from '../protocol.js';
 const READS = new Set([
   'list-workspaces',
   'get-session-defaults',
+  'difficulty-preview',
   'get-workspace-accounts',
   'get-worker-system-prompt',
   'conversation-settings-get',

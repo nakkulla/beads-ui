@@ -27,6 +27,23 @@ client, governed by network isolation). See the README's "Access model" section.
 
 `ping` → `{ ok, payload: { ts } }` is available as a liveness check.
 
+## Issue difficulty
+
+The optional queue fields `difficulty_supported` and `difficulty_assignments`
+cover the installed version 1 contract. An attempt stores its frozen
+`difficulty`. An absent attempt field carries no evidence about past settings.
+
+- `difficulty-preview` reads one `root_dir` (connection by default), or all
+  registered roots including hidden ones with `all: true`. Optional `id` selects
+  one issue. `policy: true` requests only policy settings and choices. Each
+  group returns either its rows or a read error. No provider call is made.
+- `difficulty-action` accepts `policy` with a version and changed keys, or
+  `manual`, `submit`, `lookup`, `stop`, `apply` with the original `request_id`,
+  `root_dir`, `id` and `version`. Only `submit` with explicit confirmation can
+  contact JEV. Manual replacements require explicit selection twice. An unknown
+  outcome permits lookup only. The server reconstructs all fields and proposals
+  and rechecks permissions before each effect.
+
 ## Manual session review selection
 
 For a bead click, `worker-spec-authoring-session` and

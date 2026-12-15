@@ -46,6 +46,7 @@ import {
   handleConversationSettingsGet,
   handleConversationSettingsSet
 } from './conversation-settings-handlers.js';
+import { handleDifficulty } from './difficulty-handlers.js';
 import {
   detachDisplayPolicy,
   handleDisplayPolicySet,
@@ -710,6 +711,10 @@ export async function handleMessage(ws, data) {
       return;
     case 'impl-preset-delete':
       handleImplPresetDelete(ws, req);
+      return;
+    case 'difficulty-preview':
+    case 'difficulty-action':
+      await handleDifficulty(ws, req);
       return;
     case 'impl-preset-bind':
       handleImplPresetBind(ws, req);

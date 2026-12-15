@@ -52,6 +52,7 @@ import {
 } from './active-login-status.js';
 import { appliedPresetFieldFor } from './bulk-observation.js';
 import { createCodexCreditControls } from './codex-credit-controls.js';
+import { createPolicyEditor } from './difficulty.js';
 import {
   SESSION_REVIEW_NOTICE,
   executionSubtabs
@@ -196,6 +197,8 @@ function isRecord(value) {
  * @property {() => void} [onOpenActiveAccount] - Switch the dialog to the
  * `활성 계정` tab; without it the status line has no link.
  * @property {(tab: string) => void} [openQuickDetail]
+ * @property {()=>void} [openPresets]
+ * @property {()=>boolean} [difficultySupported]
  * @property {()=>boolean} [working]
  */
 
@@ -345,6 +348,7 @@ export function createExecutionPane(mount_element, binding) {
   let active_section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = binding.executionSubtab || 'worker';
+  const policy_editor = createPolicyEditor(send, doRender, binding.openPresets);
   let review_runtime = 'claude';
 
   let destroyed = false;
@@ -2393,54 +2397,60 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {TemplateResult}
    */
   function executionSection() {
-    const subtabs = executionSubtabs(execution_subtab, (tab) => {
-      execution_subtab = tab;
-      binding.onExecutionSubtabChange?.(tab);
-      doRender();
-    });
+    const subtabs = executionSubtabs(
+      execution_subtab,
+      (tab) => {
+        execution_subtab = tab;
+        binding.onExecutionSubtabChange?.(tab);
+        doRender();
+      },
+      binding.difficultySupported?.()
+    );
     if (session_loading) {
       return html`<div class="settings-dialog__empty">불러오는 중…</div>`;
     }
     const visibility = speedVisibility();
     return html`
       ${subtabs} ${sessionWarningBanner()} ${projectionBanner()}
-      ${execution_subtab === 'worker'
-        ? html`
-            <section class="settings-dialog__block" data-exec-block="worker">
-              <div class="settings-dialog__block-title">
-                워커
-                <span class="settings-dialog__hint"
-                  >Worker와 대화형 세션이 함께 쓰는 실행 프로파일</span
-                >
-              </div>
-              ${presetStripTemplate('general')}
-              ${orchestrationGroup(visibility)} ${implGroup(visibility)}
-              ${reviewGatesGroup(visibility)} ${systemPromptSection()}
-            </section>
-          `
-        : execution_subtab === 'quick_fix'
-          ? html`<section
-              class="settings-dialog__block"
-              data-exec-block="quick_fix"
-              title=${quickFixDisabledTitle() || ''}
-            >
-              <div class="settings-dialog__block-title">quick fix</div>
-              ${supportsQuickFixLane()
-                ? ''
-                : html`<p class="settings-dialog__hint">
-                    ${QUICK_FIX_UNSUPPORTED}
-                  </p>`}
-              ${presetStripTemplate('quick_fix')}
-              ${quickFixOrchestrationGroup(visibility)}
-              ${quickFixImplGroup(visibility)} ${reviewGatesGroup(visibility)}
-            </section>`
-          : html`<section
-              class="settings-dialog__block"
-              data-exec-block="session_review"
-            >
-              <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
-              ${reviewGatesGroup(visibility)}
-            </section>`}
+      ${execution_subtab === 'difficulty'
+        ? policy_editor.template([root_dir])
+        : execution_subtab === 'worker'
+          ? html`
+              <section class="settings-dialog__block" data-exec-block="worker">
+                <div class="settings-dialog__block-title">
+                  워커
+                  <span class="settings-dialog__hint"
+                    >Worker와 대화형 세션이 함께 쓰는 실행 프로파일</span
+                  >
+                </div>
+                ${presetStripTemplate('general')}
+                ${orchestrationGroup(visibility)} ${implGroup(visibility)}
+                ${reviewGatesGroup(visibility)} ${systemPromptSection()}
+              </section>
+            `
+          : execution_subtab === 'quick_fix'
+            ? html`<section
+                class="settings-dialog__block"
+                data-exec-block="quick_fix"
+                title=${quickFixDisabledTitle() || ''}
+              >
+                <div class="settings-dialog__block-title">quick fix</div>
+                ${supportsQuickFixLane()
+                  ? ''
+                  : html`<p class="settings-dialog__hint">
+                      ${QUICK_FIX_UNSUPPORTED}
+                    </p>`}
+                ${presetStripTemplate('quick_fix')}
+                ${quickFixOrchestrationGroup(visibility)}
+                ${quickFixImplGroup(visibility)} ${reviewGatesGroup(visibility)}
+              </section>`
+            : html`<section
+                class="settings-dialog__block"
+                data-exec-block="session_review"
+              >
+                <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
+                ${reviewGatesGroup(visibility)}
+              </section>`}
     `;
   }
 
@@ -2634,6 +2644,7 @@ export function createExecutionPane(mount_element, binding) {
 
   return {
     hasDraft: () =>
+      policy_editor.hasDraft() ||
       Object.keys(buildSessionDefaultsPatch(session_baseline, session_draft))
         .length > 0 ||
       Object.keys(accountPatch()).length > 0 ||

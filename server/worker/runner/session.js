@@ -565,7 +565,7 @@ export function inheritedEnv() {
   /** @type {Record<string, string|undefined>} */
   const out = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (!WORKFLOW_ENV_RE.test(key)) {
+    if (!WORKFLOW_ENV_RE.test(key) && key !== 'BDUI_EXECUTION_RECOMMENDATION') {
       out[key] = value;
     }
   }

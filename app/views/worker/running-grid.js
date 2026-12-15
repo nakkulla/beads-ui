@@ -43,6 +43,7 @@ import { execReceiptActor, formatExecReceipt } from '../exec-format.js';
 import { timeSpan } from '../time-text.js';
 import { activityLabel } from './activity-label.js';
 import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
+import { assignmentChip } from './difficulty.js';
 import {
   failureCategory,
   failureCauseLine,
@@ -234,6 +235,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * 이슈에서 거부되는지의 재료다 (UI-wg68 §5.2).
  * @property {Record<string, any>} [chip_metadata] - 칩 바인딩 상태 판정의 재료
  * (UI-wg68 §5.1).
+ * @property {Record<string,any>} [difficulty]
  * @property {string} [complex_reason] -
  * 복잡 판정 (UI-7nhi §3), 레인 행·후보 카드와 같은 칩·같은 툴팁. 라벨 `complex`와
  * `complex_reason`이 함께 성립할 때의 신호 문자열이고 표시 전용이다.
@@ -1988,6 +1990,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     session_ref_chip ||
     session_receipt_chip ||
     session_lane_chip ||
+    tile.difficulty?.source ||
     exec_chips ||
     provider_badges.length > 0 ||
     usage_label
@@ -1999,11 +2002,14 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
             : ''}${session_ref_chip ||
           session_receipt_chip ||
           session_lane_chip ||
+          tile.difficulty?.source ||
           exec_chips ||
           provider_badges.length > 0 ||
           usage_label
             ? html`<div class="worker-chips worker-chips--run">
-                ${session_ref_chip}${session_receipt_chip}${session_lane_chip}${session
+                ${assignmentChip(
+                  tile
+                )}${session_ref_chip}${session_receipt_chip}${session_lane_chip}${session
                   ? ''
                   : execChipsTemplate(exec_chips)}
                 ${provider_badges.length > 0

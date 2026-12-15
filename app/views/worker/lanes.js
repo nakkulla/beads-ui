@@ -45,6 +45,7 @@ import { chipPopoverTemplate } from '../chip-popover.js';
 import { stepperTemplate } from '../stepper.js';
 import { timeSpan } from '../time-text.js';
 import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
+import { assignmentChip, difficultyChip } from './difficulty.js';
 import {
   autoResumeRefusalBadge,
   autoResumeText,
@@ -1530,11 +1531,18 @@ export function attributeChipsTemplate(item, ctx = null) {
     item.workflow,
     chipOpen(item, 'qfr')
   );
-  if (lane_el === '' && complex_el === '' && area_el === '' && qfr_el === '') {
+  const difficulty_el = difficultyChip(item);
+  if (
+    !difficulty_el &&
+    lane_el === '' &&
+    complex_el === '' &&
+    area_el === '' &&
+    qfr_el === ''
+  ) {
     return '';
   }
   return html`<span class="worker-attrs"
-    >${lane_el}${complex_el}${area_el}${qfr_el}</span
+    >${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}</span
   >`;
 }
 
@@ -2448,6 +2456,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {Record<string,any>} [difficulty]
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {string} [spec_authoring_state]
@@ -2726,10 +2735,11 @@ function doneThreeLineRow(item, chip_ctx = null) {
   // 없으므로 ID 바로 뒤다.
   const attrs_el = attributeChipsTemplate(item, chip_ctx);
   const attr_open = attributePopoverOpen(item);
-  const exec_el = html`${sessionLaneChipTemplate(item)}${execChipsTemplate(
-    item.exec_chips
-  )}`;
+  const exec_el = html`${assignmentChip(item)}${sessionLaneChipTemplate(
+    item
+  )}${execChipsTemplate(item.exec_chips)}`;
   const has_exec_el =
+    item.difficulty?.source ||
     item.exec === 'session' ||
     !!(item.exec_chips?.orchestration || item.exec_chips?.worker);
   // plan 묶음 칩은 슬롯 5a 좌표다 (UI-ruwu §2): route 앞, 팝업은 그 줄 아래.
@@ -4880,11 +4890,12 @@ export function miniRow(item, options = {}) {
     item.exec_chips &&
     (item.exec_chips.orchestration || item.exec_chips.worker)
   );
-  const exec_chips_el = has_exec_chips
-    ? execChipsTemplate(item.exec_chips, {
-        pin: item.exec_chips_pinned === true
-      })
-    : '';
+  const exec_chips_el =
+    has_exec_chips || item.difficulty?.source
+      ? html`${assignmentChip(item)}${execChipsTemplate(item.exec_chips, {
+          pin: item.exec_chips_pinned === true
+        })}`
+      : '';
   // The `세션` exec chip leads slot 5b on waiting, PR-wait and done rows
   // alike (UI-lbm5 §4.6). Slot 5a coordinates and 5b execution facts each fail
   // quiet (UI-us7l); `복잡`·`frontend`·`backend` left 5b for slot 1 (UI-refs).
@@ -4920,7 +4931,7 @@ export function miniRow(item, options = {}) {
       : '';
   const run_el =
     session_chip_el ||
-    has_exec_chips ||
+    exec_chips_el ||
     receipt_badge_el ||
     usage_el ||
     log_path_el
@@ -6032,9 +6043,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
             : ''}
         </div>`
       : ''}
-    ${has_exec_chips
+    ${has_exec_chips || item.difficulty?.source
       ? html`<div class="worker-chips worker-chips--run">
-          ${execChipsTemplate(item.exec_chips)}
+          ${assignmentChip(item)}${execChipsTemplate(item.exec_chips)}
         </div>`
       : ''}
     ${resourceUsage(item.resource, item.id)}${is_deferred

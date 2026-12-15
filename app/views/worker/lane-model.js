@@ -89,6 +89,7 @@ import {
   normalizeCandidateSort
 } from './candidate-sort.js';
 import { cleanupRetryView } from './cleanup-retry.js';
+import { matchesDifficulty } from './difficulty.js';
 import { EARLY_PROVIDER_WAIT, recoveryWaitSentence } from './failure-labels.js';
 import {
   autoSwitchText,
@@ -3380,7 +3381,7 @@ function chipPinsOf(entry) {
  *
  * @param {Array<Record<string, any>>|null|undefined} workspaces
  * @param {Array<Record<string, any>>|null|undefined} [workspaces_state]
- * @param {{ done_since?: number, running_sort?: 'started'|'repo', candidate_filter?: CandidateFilter, candidate_sort?: 'repo_spec'|'repo_updated'|'updated_flat'|'as_given', candidate_chain?: import('./candidate-sort.js').CandidateSortState, group_by_repo?: boolean, groups?: 'nonempty'|'all', hygiene_shelf?: boolean }} [options]
+ * @param {{ done_since?: number, running_sort?: 'started'|'repo', candidate_filter?: CandidateFilter, difficulty_filter?:Record<string,any>, candidate_sort?: 'repo_spec'|'repo_updated'|'updated_flat'|'as_given', candidate_chain?: import('./candidate-sort.js').CandidateSortState, group_by_repo?: boolean, groups?: 'nonempty'|'all', hygiene_shelf?: boolean }} [options]
  * @returns {LaneModel}
  */
 export function buildLanes(workspaces, workspaces_state, options) {
@@ -5569,6 +5570,12 @@ export function buildLanes(workspaces, workspaces_state, options) {
     owner_of: {}
   };
 
+  const last_attempts = new Map(
+    list.map((row) => [
+      row.root_dir,
+      latestImplementationAttempts(row.attempts)
+    ])
+  );
   for (const item of [
     ...model.runnable,
     ...model.deferred,
@@ -5580,6 +5587,35 @@ export function buildLanes(workspaces, workspaces_state, options) {
     item.interactive_sessions =
       interactive_by_bead.get(`${item.root_dir}\u0000${item.id}`) || [];
     const workspace = list.find((entry) => entry.root_dir === item.root_dir);
+    const planned = workspace?.difficulty_assignments?.[item.id];
+    const started = ['running', 'done', 'pr_wait'].includes(item.lane);
+    const run = item.attempt_id
+      ? workspace?.attempts?.[item.attempt_id]
+      : last_attempts.get(item.root_dir)?.get(item.id);
+    if (started) {
+      if (run?.difficulty) {
+        item.difficulty = {
+          ...run.difficulty,
+          observed_effort: run.observed_effort
+        };
+      } else if (planned) {
+        item.difficulty = {
+          grade: planned.grade,
+          status: planned.status,
+          rating_source: planned.rating_source
+        };
+      }
+    } else if (planned) {
+      item.difficulty = planned;
+      if (planned.source === 'auto' || planned.source === 'mixed') {
+        item.exec_chips =
+          execChipsFor(
+            objectOf(state_by_root.get(item.root_dir)),
+            planned.values,
+            planned.route
+          ) || undefined;
+      }
+    }
     const cards =
       /** @type {Record<string,import('../../../server/worker/deploy-exclusion.js').DeployCard>|undefined} */ (
         workspace?.deploy_cards
@@ -5899,7 +5935,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
     model.runnable = model.runnable.filter((item) => !item.hygiene_kind);
   }
   model.runnable_all = model.runnable.slice();
-  let visible = model.runnable;
+  let visible = options?.difficulty_filter
+    ? model.runnable.filter((item) =>
+        matchesDifficulty(item, options.difficulty_filter)
+      )
+    : model.runnable;
   /** @param {LaneItem} item */
   const blockedPass = (item) =>
     candidate_filter.show_blocked || item.blocked !== true;

@@ -80,6 +80,7 @@ import {
   createCompletionIntentCoordinator
 } from './completion-intent.js';
 import { exclusionHistory } from './deploy-exclusion.js';
+import { difficultyBead } from './difficulty.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
@@ -769,6 +770,7 @@ export function createLiveBd(config) {
       return {
         bead_id,
         ready,
+        difficulty_input: difficultyBead(issue).difficulty_input,
         ...(include_issue || sharedMarked(md)
           ? { placement_issue: issue }
           : {}),
@@ -1200,6 +1202,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             tip,
             root
           } = checked;
+          snap.difficulty_input = difficultyBead(
+            snap.placement_issue,
+            revision
+          ).difficulty_input;
           shared = {
             group,
             index,

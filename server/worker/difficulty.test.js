@@ -1,0 +1,568 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { createExecPresetStore } from '../exec-preset-store.js';
+import {
+  createDifficultyRequests,
+  eligibleIssues
+} from './difficulty-requests.js';
+import {
+  difficultyBead,
+  installation,
+  mergePolicy,
+  recommendationEnv,
+  validRecord
+} from './difficulty.js';
+import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
+import { createQueueStore } from './queue-store.js';
+
+const SHA = 'a'.repeat(40);
+const RECORD = {
+  id: 'f'.repeat(32),
+  source: 'design_ai',
+  at: '2026-12-15T00:00:00Z',
+  revision: SHA,
+  rubric_version: 1,
+  status: 'rated',
+  scores: {
+    requirements: 1,
+    diagnosis: 1,
+    impact: 1,
+    state: 1,
+    verification: 1,
+    failure: 1
+  },
+  floors: [],
+  total: 6,
+  reason: 'integration',
+  grade: 'complex'
+};
+const ISSUE = {
+  id: 'A-1',
+  title: 'add list',
+  status: 'open',
+  spec_id: 'docs/spec.md',
+  metadata: {
+    route: 'spec_backed',
+    spec_review: 'codex@' + SHA,
+    issue_difficulty: { schema_version: 1, current: RECORD, history: [] }
+  }
+};
+const PRESET = {
+  id: 'p',
+  name: 'fast',
+  applies_to: 'general',
+  settings: {
+    orchestration_model: 'sol',
+    orchestration_effort: 'xhigh',
+    impl_runtime: 'codex',
+    impl_review_model: 'codex'
+  }
+};
+
+/** @param {import('vitest').TestContext} context */
+function fixture(context) {
+  const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
+  context.onTestFinished(() => removeTempDir(dir));
+  const queueStore = createQueueStore({
+    filePathFor: (workspace) => join(dir, workspace + '.json')
+  });
+  const presetStore = createExecPresetStore({
+    filePath: join(dir, 'presets.json'),
+    randomUUID: () => PRESET.id
+  });
+  presetStore.create({
+    ...PRESET,
+    expected_revision: 0,
+    applies_to: 'general'
+  });
+  const coordinator = createExecPresetCoordinator({ queueStore, presetStore });
+  return { dir, queueStore, presetStore, coordinator };
+}
+
+test('rejects inconsistent totals, thresholds, floors and malformed external values without throwing', () => {
+  const pending = {
+    ...RECORD,
+    status: 'pending',
+    total: null,
+    grade: null,
+    scores: { ...RECORD.scores, diagnosis: null }
+  };
+
+  const malformed = [
+    { ...RECORD, grade: 'moderate' },
+    { ...RECORD, floors: ['irreversible_loss'] },
+    { ...RECORD, grade: { toString: null } },
+    { ...RECORD, floors: [{ toString: null }] },
+    { ...RECORD, id: { toString: null } },
+    { ...RECORD, at: { toString: null } },
+    { ...RECORD, revision: 42 },
+    { ...pending, total: 0 }
+  ];
+
+  expect(malformed.map((record) => validRecord(record))).toEqual(
+    malformed.map(() => false)
+  );
+  expect(
+    validRecord({
+      ...RECORD,
+      floors: ['concurrency', 'irreversible_loss'],
+      grade: 'expert'
+    })
+  ).toBe(true);
+  expect(validRecord(pending)).toBe(true);
+});
+
+test('keeps unsupported history separate from corrupt records and unverified shared revisions', () => {
+  const old = {
+    ...ISSUE.metadata.issue_difficulty,
+    history: [{ ...RECORD, rubric_version: 999 }]
+  };
+  const historical = difficultyBead({
+    ...ISSUE,
+    metadata: { ...ISSUE.metadata, issue_difficulty: old }
+  });
+  const malformed = difficultyBead({
+    ...ISSUE,
+    metadata: { ...ISSUE.metadata, spec_review: { toString: null } }
+  });
+
+  expect(historical.difficulty_input.status).toBe('unsupported');
+  expect(malformed.difficulty_input.grade).toBeUndefined();
+});
+
+test('reuses recorded workspace implementation and review defaults only on resume', (context) => {
+  const { coordinator } = fixture(context);
+  const bead = difficultyBead({
+    ...ISSUE,
+    metadata: { ...ISSUE.metadata, impl_review_effort: 'high' }
+  });
+  const first = coordinator.resolveForDispatch('one', {
+    ...bead,
+    session_defaults: {
+      impl_review_effort: 'medium',
+      impl_review_model: 'codex',
+      impl_model: 'opus',
+      impl_runtime: 'claude',
+      impl_speed: 'default'
+    }
+  });
+  const next = coordinator.resolveForDispatch('one', {
+    ...bead,
+    session_defaults: { impl_review_model: 'fable' }
+  });
+  const unavailable = coordinator.resolveForDispatch('one', {
+    ...bead,
+    session_defaults: null
+  });
+  if (!first.ok || !next.ok || !unavailable.ok) {
+    throw Error('dispatch');
+  }
+
+  const assignment = first.exec.difficulty;
+  const resumed = recommendationEnv(
+    { ...assignment, reused: true },
+    ISSUE.id,
+    'retry'
+  );
+
+  expect(recommendationEnv(assignment, ISSUE.id, 'new')).toEqual({});
+  expect(JSON.parse(resumed.BDUI_EXECUTION_RECOMMENDATION).settings).toEqual({
+    impl_review_model: 'codex',
+    impl_model: 'opus',
+    impl_runtime: 'claude',
+    impl_speed: 'default'
+  });
+  expect(next.exec.difficulty.values.impl_review_model).toBe('fable');
+  expect(unavailable.exec.difficulty.session_read_failed).toBe(true);
+});
+
+test('reconciles a lost manual set and clear by reading back each exact patch after restart', async (context) => {
+  const { dir } = fixture(context);
+  const issue = {
+    ...ISSUE,
+    metadata: /** @type {Record<string,any>} */ ({ ...ISSUE.metadata })
+  };
+  let offline = false;
+  let writes = 0;
+  const options = {
+    directory: dir,
+    authorize: () => true,
+    tool: async () => {
+      throw Error('unexpected provider');
+    },
+    read: async () => {
+      if (offline) {
+        throw Error('lost');
+      }
+      return { issue, version: 'one', revision: SHA };
+    },
+    update: async (
+      /** @type {any} */ input,
+      /** @type {Record<string,any>} */ patch
+    ) => {
+      writes++;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) {
+          delete issue.metadata[key];
+        } else {
+          issue.metadata[key] = value;
+        }
+      }
+      offline = true;
+      throw Error('lost');
+    }
+  };
+
+  for (const [request_id, grade, mode] of [
+    ['set', 'simple', 'fixed'],
+    ['clear', '', 'inherit']
+  ]) {
+    const target = {
+      request_id,
+      root_dir: 'one',
+      id: issue.id,
+      version: 'one',
+      grade,
+      mode
+    };
+    const result = await createDifficultyRequests(options).apply(target, true);
+    offline = false;
+    const back = await createDifficultyRequests(options).lookup(target);
+
+    expect(result.status).toBe('unknown');
+    expect(back.status).toBe('applied');
+  }
+  expect(writes).toBe(2);
+});
+
+test('keeps workspace defaults until an eligible issue opts into effort or preset', (context) => {
+  const { queueStore, coordinator } = fixture(context);
+  const policy = {
+    mode: 'fixed',
+    general_complex_preset: 'p',
+    general_complex_effort: 'high'
+  };
+  queueStore.setDifficultyPolicy('one', 0, policy);
+  /** @param {any} patch */
+  const resolve = (patch) =>
+    coordinator.resolveForDispatch(
+      'one',
+      difficultyBead({ ...ISSUE, metadata: { ...ISSUE.metadata, ...patch } })
+    );
+
+  const fixed = resolve({});
+  const effort = resolve({
+    difficulty_mode: { schema_version: 1, mode: 'effort' }
+  });
+  const locked = resolve({
+    difficulty_mode: { schema_version: 1, mode: 'preset' },
+    orchestration_effort: 'high'
+  });
+  const bad = resolve({
+    difficulty_mode: { schema_version: 1, mode: 'preset' },
+    orchestration_model: 'invalid'
+  });
+
+  expect(fixed).toMatchObject({
+    exec: {
+      orchestration_model: 'opus',
+      difficulty: { source: 'workspace', mismatch: true }
+    }
+  });
+  expect(effort).toMatchObject({
+    exec: { orchestration_model: 'opus', orchestration_effort: 'high' }
+  });
+  expect(locked).toMatchObject({
+    exec: {
+      orchestration_model: 'sol',
+      orchestration_effort: 'high',
+      difficulty: { source: 'mixed' }
+    }
+  });
+  expect(bad).toMatchObject({ exec: { invalid_reason: expect.any(String) } });
+});
+
+test('freezes implementation and review values per attempt across preset deletion and two isolated repositories', (context) => {
+  const { queueStore, coordinator, presetStore, dir } = fixture(context);
+  if (!installation) {
+    throw Error('missing difficulty projection');
+  }
+  const { tool } = installation;
+  const current = JSON.parse(
+    execFileSync(
+      'python3',
+      [
+        '-B',
+        '-c',
+        `
+import json,runpy,sys
+tool=runpy.run_path(sys.argv[1])
+record=json.load(sys.stdin)
+answers={key:record[key] for key in ('scores','floors','reason')}
+print(json.dumps(tool['make_record'](answers,'design_ai',record['revision'])))
+`,
+        tool
+      ],
+      { cwd: dir, encoding: 'utf8', input: JSON.stringify(RECORD) }
+    )
+  );
+  for (const root of ['one', 'two']) {
+    queueStore.setDifficultyPolicy(root, 0, {
+      mode: 'preset',
+      general_complex_preset: 'p'
+    });
+  }
+  const issue = difficultyBead({
+    ...ISSUE,
+    metadata: {
+      ...ISSUE.metadata,
+      issue_difficulty: { schema_version: 1, current, history: [] }
+    }
+  });
+  const first = coordinator.resolveForDispatch('one', issue);
+  const second = coordinator.resolveForDispatch('two', issue);
+  const card = coordinator.resolveForDispatch('one', issue, {
+    queue: queueStore.snapshot('one'),
+    presets: coordinator.snapshot()
+  });
+  if (!first.ok || !second.ok || !card.ok) {
+    throw Error('dispatch');
+  }
+
+  presetStore.delete({ expected_revision: 1, id: 'p' });
+  const env = recommendationEnv(first.exec.difficulty, 'A-1', 'retry-2');
+  const selected = JSON.parse(
+    execFileSync(
+      'python3',
+      [
+        '-B',
+        '-c',
+        `
+import json,runpy,sys
+from pathlib import Path
+tool=Path(sys.argv[1])
+selector=runpy.run_path(str(tool.with_name('impl-selector.py')))
+defaults=selector['load_defaults'](tool.parents[6]/'generated/contracts/execution-defaults.json')
+print(json.dumps(selector['execution_recommendation'](json.load(sys.stdin),'spec_backed',defaults,[])))
+`,
+        tool
+      ],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        input: JSON.stringify(ISSUE),
+        env: {
+          ...process.env,
+          ...env,
+          BDUI_ATTEMPT_ID: 'retry-2',
+          WORKFLOW_BEAD_ID: 'A-1'
+        }
+      }
+    )
+  );
+  const next = coordinator.resolveForDispatch('one', issue);
+
+  expect(first.exec.orchestration_model).toBe('sol');
+  expect(card.exec.difficulty).toEqual(first.exec.difficulty);
+  expect(selected).toEqual({
+    impl_runtime: 'codex',
+    impl_review_model: 'codex'
+  });
+  expect(first.exec.difficulty).toEqual(second.exec.difficulty);
+  expect(JSON.parse(env.BDUI_EXECUTION_RECOMMENDATION)).toEqual({
+    schema_version: 1,
+    route: 'spec_backed',
+    issue_id: 'A-1',
+    attempt_id: 'retry-2',
+    settings: { impl_runtime: 'codex', impl_review_model: 'codex' }
+  });
+  expect(next).toMatchObject({
+    exec: {
+      orchestration_model: 'opus',
+      difficulty: { reason: 'preset_unavailable' }
+    }
+  });
+});
+
+test('clears a manual grade without releasing pinned settings or accepting a stale design', async (context) => {
+  const { dir } = fixture(context);
+  const issue = {
+    ...ISSUE,
+    metadata: /** @type {Record<string,any>} */ ({
+      ...ISSUE.metadata,
+      orchestration_model: 'opus'
+    })
+  };
+  const input = {
+    request_id: 'manual',
+    root_dir: 'one',
+    id: issue.id,
+    version: 'one',
+    grade: 'expert'
+  };
+  const service = createDifficultyRequests({
+    directory: dir,
+    authorize: () => true,
+    read: async () => ({ issue, revision: SHA, version: 'one' }),
+    tool: async () => {
+      throw Error('unexpected send');
+    },
+    update: async (_, patch) => {
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) {
+          delete issue.metadata[key];
+        } else {
+          issue.metadata[key] = value;
+        }
+      }
+    }
+  });
+
+  await service.apply(input, true);
+  const manual = difficultyBead(issue);
+  await service.apply({ ...input, request_id: 'clear', grade: '' }, true);
+  const restored = difficultyBead(issue);
+  issue.metadata.spec_review = 'codex@' + 'b'.repeat(40);
+
+  expect(manual.difficulty_input).toMatchObject({
+    grade: 'expert',
+    rating_source: 'manual'
+  });
+  expect(restored.difficulty_input).toMatchObject({
+    grade: 'complex',
+    rating_source: 'design_ai'
+  });
+  expect(restored.model).toBe('opus');
+  expect(difficultyBead(issue).difficulty_input.status).toBe('stale');
+});
+
+test('rejects wrong preset profiles and unsupported effort while merging only edited policy keys', () => {
+  const presets = { revision: 1, presets: [PRESET] };
+  const current = { mode: 'effort', fallback: 'simple' };
+  const next = mergePolicy(current, { fallback: 'complex' }, presets, {});
+
+  expect(next).toEqual({ mode: 'effort', fallback: 'complex' });
+  expect(
+    mergePolicy(current, { quick_fix_complex_preset: 'p' }, presets, {})
+  ).toBeNull();
+  expect(
+    mergePolicy(current, { general_complex_effort: 'invalid' }, presets, {})
+  ).toBeNull();
+});
+
+test('excludes deferred and closed issues and deduplicates open and active rows', () => {
+  const rows = [
+    ISSUE,
+    ISSUE,
+    { ...ISSUE, id: 'A-2', status: 'in_progress' },
+    { ...ISSUE, id: 'A-3', status: 'deferred' },
+    { ...ISSUE, id: 'A-4', status: 'closed' }
+  ];
+
+  const eligible = eligibleIssues(rows);
+
+  expect(eligible.map((row) => row.id)).toEqual(['A-1', 'A-2']);
+});
+
+test('recovers a lost reply with lookup, stops unsent rows and rejects stale or unauthorized application', async (context) => {
+  const { dir } = fixture(context);
+  let calls = 0;
+  let version = 'v1';
+  let allowed = true;
+  const record = { ...RECORD, id: 'e'.repeat(32), source: 'jev' };
+  const input = {
+    request_id: 'request1',
+    root_dir: 'one',
+    id: 'A-1',
+    version,
+    confirmed: true
+  };
+  const options = {
+    directory: dir,
+    read: async () => ({
+      issue: ISSUE,
+      version,
+      revision: SHA,
+      fields: { summary: 'list', risks: 'none', verification: 'test' }
+    }),
+    authorize: () => allowed,
+    tool: async (/** @type {string} */ action) => {
+      if (action === 'jev') {
+        calls++;
+        throw Error('lost');
+      }
+      return { status: 'rated', record };
+    },
+    update: async () => {
+      throw Error('unexpected write');
+    }
+  };
+  const service = createDifficultyRequests(options);
+  expect(calls).toBe(0);
+
+  await Promise.all([service.submit(input), service.submit(input)]);
+  const recovered = createDifficultyRequests(options);
+  const result = await recovered.lookup(input);
+  await recovered.stop(input);
+  const cancelled = await recovered.submit({ ...input, id: 'A-2' });
+  allowed = false;
+  const denied = await recovered.apply(input);
+  allowed = true;
+  version = 'v2';
+  const changed = await recovered.apply(input);
+
+  expect(calls).toBe(1);
+  expect(result.status).toBe('rated');
+  expect(cancelled.status).toBe('stopped');
+  expect(denied.status).toBe('denied');
+  expect(changed.status).toBe('changed');
+});
+
+test('appends a same-grade judgement exactly once and confirms uncertain writes by readback', async (context) => {
+  const { dir } = fixture(context);
+  let writes = 0;
+  let reads = 0;
+  const issue = structuredClone(ISSUE);
+  const record = { ...RECORD, id: 'e'.repeat(32), source: 'jev' };
+  const input = {
+    request_id: 'request2',
+    root_dir: 'one',
+    id: 'A-1',
+    version: 'v1',
+    confirmed: true
+  };
+  const service = createDifficultyRequests({
+    directory: dir,
+    authorize: () => true,
+    read: async () => {
+      reads++;
+      return {
+        issue,
+        version: 'v1',
+        revision: SHA,
+        fields: { summary: 'list', risks: 'none', verification: 'test' }
+      };
+    },
+    tool: async () => ({ status: 'rated', record }),
+    update: async (/** @type {any} */ target, /** @type {any} */ patch) => {
+      writes++;
+      Object.assign(issue.metadata, patch);
+      throw Error('timeout');
+    }
+  });
+
+  await service.submit(input);
+  await Promise.all([service.apply(input), service.apply(input)]);
+
+  expect(writes).toBe(1);
+  expect(reads).toBeGreaterThanOrEqual(3);
+  expect(issue.metadata.issue_difficulty).toEqual({
+    schema_version: 1,
+    current: record,
+    history: [RECORD]
+  });
+});
