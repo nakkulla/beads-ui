@@ -957,6 +957,7 @@
  * actually in.
  * @property {Record<string, RepoOperation>} repo_operations - Worker-owned
  * one-shot repository operation journal.
+ * @property {ManualDeployRequest[]} manual_deploy_requests - Explicit admissions, including receipts retained for duplicate delivery.
  * @property {Record<string, PostMergeJobRecord>} post_merge_jobs - The
  * post-merge job application ledger (UI-i60a §3), keyed
  * `<filename>@<blob sha>`. Content-addressed on purpose: a job file runs ONCE
@@ -1090,7 +1091,13 @@
  * @property {{ key: string, operation_id: string }|null} repair
  */
 /**
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, failure?:string}} ManualDeployRequest
+ */
+/**
  * @typedef {Object} RepoOperation
+ * @property {number} [deploy_order] - Queue revision at prerecord, before which legacy records sort.
+ * @property {string} [manual_request] - Receipt of a direct settings confirmation.
+ * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
  * @property {FixWait} [fix_wait]
  * @property {number} [early_diagnosis_at]
  * @property {Record<string, number>} [coverage_resumed] - Per subject Bead,
@@ -3401,6 +3408,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'repo_operations',
   'post_merge_jobs',
   'manual_deploy_seq',
+  'manual_deploy_requests',
   'repo_operation_migration'
 ]);
 
@@ -3475,6 +3483,7 @@ function emptyQueue() {
     repo_operations: {},
     post_merge_jobs: {},
     manual_deploy_seq: 0,
+    manual_deploy_requests: [],
     repo_operation_migration: null
   };
 }
@@ -6404,6 +6413,25 @@ function normalizeRepoOperationRecovery(value) {
 }
 
 /**
+ * A repair may reserve the next run before entering the operation lock.
+ * A settings click cannot take that number, even during restart recovery.
+ *
+ * @param {Queue} queue
+ */
+export function nextExplicitManualRun(queue) {
+  const reserved = new Set(
+    Object.values(queue.fix_waits)
+      .filter((wait) => wait.state === 'rerunning')
+      .map((wait) => wait.rerun_manual_run_id)
+  );
+  let number = queue.manual_deploy_seq + 1;
+  while (reserved.has(number)) {
+    number += 1;
+  }
+  return number;
+}
+
+/**
  * A retry owns cleanup only for its own subjects. For a different PR the
  * recorded stop and merge must still identify the original deploy, and the
  * retry must prove delivery of that exact target. Ordinary descendant
@@ -6417,7 +6445,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
   const operation = queue.repo_operations[operation_id];
   if (
     operation?.kind !== 'deploy' ||
-    operation.state !== 'failed' ||
+    (operation.state !== 'failed' && !operation.covered_by) ||
     operation.dismissed ||
     operation.execution_hold ||
     !operation.superseded_by
@@ -6425,6 +6453,20 @@ export function deployCoversRow(queue, operation_id, bead_id) {
     return false;
   }
   const successor = queue.repo_operations[operation.superseded_by];
+  if (
+    operation.covered_by &&
+    (operation.covered_by !== operation.superseded_by ||
+      operation.source === 'manual' ||
+      !operation.subjects.some((entry) => entry.bead_id === bead_id) ||
+      !successor?.target_sha ||
+      successor.exit_code !== 0 ||
+      successor.signal ||
+      successor.started_at === null ||
+      !successor.log_path ||
+      successor.covered_by)
+  ) {
+    return false;
+  }
   if (successor?.retry_of !== operation_id) {
     return (
       successor?.kind === 'deploy' &&
@@ -6631,6 +6673,15 @@ function normalizeRepoOperation(value) {
     repo_id: value.repo_id,
     kind: value.kind,
     subjects,
+    ...(Number.isSafeInteger(value.deploy_order)
+      ? { deploy_order: Number(value.deploy_order) }
+      : {}),
+    ...(typeof value.manual_request === 'string'
+      ? { manual_request: value.manual_request }
+      : {}),
+    ...(typeof value.covered_by === 'string'
+      ? { covered_by: value.covered_by }
+      : {}),
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     ...(value.kind === 'verify' &&
     (value.verify_stage === 'pre_merge' || value.verify_stage === 'post_merge')
@@ -7975,6 +8026,32 @@ function normalizeQueue(raw) {
     Number.isInteger(raw.manual_deploy_seq) && Number(raw.manual_deploy_seq) > 0
       ? Number(raw.manual_deploy_seq)
       : 0;
+  if (Array.isArray(raw.manual_deploy_requests)) {
+    for (const row of raw.manual_deploy_requests) {
+      if (
+        isRecord(row) &&
+        typeof row.repo_id === 'string' &&
+        typeof row.request_id === 'string' &&
+        typeof row.operation_id === 'string' &&
+        (row.placement === 'front' || row.placement === 'normal') &&
+        Number.isSafeInteger(row.order) &&
+        typeof row.requested_at === 'number' &&
+        (row.execution_id === null || typeof row.execution_id === 'string') &&
+        (row.failure === undefined || typeof row.failure === 'string')
+      ) {
+        q.manual_deploy_requests.push({
+          repo_id: row.repo_id,
+          request_id: row.request_id,
+          operation_id: row.operation_id,
+          placement: row.placement,
+          order: Number(row.order),
+          requested_at: row.requested_at,
+          execution_id: row.execution_id,
+          ...(row.failure ? { failure: row.failure } : {})
+        });
+      }
+    }
+  }
   q.post_merge_jobs = normalizePostMergeJobs(
     raw.post_merge_jobs,
     q.repo_operations
@@ -12301,7 +12378,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -12320,6 +12397,26 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const existing = next.repo_operations[input.operation_id];
+        if (input.manual_request) {
+          const request = next.manual_deploy_requests.find(
+            (row) => row.operation_id === input.manual_request
+          );
+          if (
+            !request ||
+            request.repo_id !== input.repo_id ||
+            request.execution_id ||
+            request.failure ||
+            input.kind !== 'deploy' ||
+            input.source !== 'manual' ||
+            existing ||
+            next.repo_ops_opt_out.deploy ||
+            input.manual_run_id !== nextExplicitManualRun(next)
+          ) {
+            return false;
+          }
+          request.execution_id = input.operation_id;
+          next.manual_deploy_seq = input.manual_run_id;
+        }
         const display = input.pr_verification;
         if (existing) {
           if (
@@ -12411,6 +12508,12 @@ export function createQueueStore(options = {}) {
           repo_id: input.repo_id,
           kind: input.kind,
           subjects,
+          ...(input.kind === 'deploy'
+            ? { deploy_order: next.revision + 1 }
+            : {}),
+          ...(input.manual_request
+            ? { manual_request: input.manual_request }
+            : {}),
           ...(display
             ? { pr_verifications: { [display.bead_id]: display.binding } }
             : {}),
@@ -13211,6 +13314,102 @@ export function createQueueStore(options = {}) {
           at: now(),
           by: typeof input.by === 'string' && input.by ? input.by : 'user'
         };
+        return true;
+      });
+    },
+
+    /**
+     * Admission has no asynchronous gap and never takes either execution lock.
+     *
+     * @param {string} workspace
+     * @param {Pick<ManualDeployRequest,'repo_id'|'request_id'|'operation_id'|'placement'>} input
+     */
+    admitManualDeploy(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        if (
+          next.repo_ops_opt_out.deploy ||
+          next.manual_deploy_requests.some(
+            (row) =>
+              row.repo_id === input.repo_id &&
+              row.request_id === input.request_id
+          )
+        ) {
+          return false;
+        }
+        const request = {
+          ...input,
+          order: next.revision + 1,
+          requested_at: now(),
+          execution_id: null
+        };
+        if (input.placement === 'front') {
+          next.manual_deploy_requests.unshift(request);
+        } else {
+          next.manual_deploy_requests.push(request);
+        }
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} operation_id
+     * @param {string} failure
+     */
+    failManualDeployRequest(workspace, operation_id, failure) {
+      return applyUnconditional(workspace, (next) => {
+        const row = next.manual_deploy_requests.find(
+          (entry) => entry.operation_id === operation_id
+        );
+        if (!row || row.execution_id || row.failure) {
+          return false;
+        }
+        row.failure = failure;
+        return true;
+      });
+    },
+
+    /**
+     * Close an outstanding delivery without inventing an exit for its script.
+     * Preserve the actual exit, retry ledger and subjects of the original row.
+     *
+     * @param {string} workspace
+     * @param {string} operation_id
+     * @param {string} successor_id
+     */
+    coverPendingDeploy(workspace, operation_id, successor_id) {
+      return applyUnconditional(workspace, (next) => {
+        const row = next.repo_operations[operation_id];
+        const success = next.repo_operations[successor_id];
+        if (
+          !row ||
+          row.kind !== 'deploy' ||
+          row.source === 'manual' ||
+          row.superseded_by ||
+          !['queued', 'retry_pending', 'running'].includes(row.state) ||
+          (row.state === 'running' &&
+            row.execution_hold !== 'deployment_unconfirmed') ||
+          row.deploy_launch_requested_at !== undefined ||
+          success?.kind !== 'deploy' ||
+          success.repo_id !== row.repo_id ||
+          success.target_base !== row.target_base ||
+          success.state !== 'succeeded' ||
+          success.covered_by ||
+          success.exit_code !== 0 ||
+          success.signal ||
+          !success.target_sha ||
+          success.started_at === null ||
+          !success.log_path
+        ) {
+          return false;
+        }
+        row.superseded_by = successor_id;
+        row.covered_by = successor_id;
+        row.state = 'succeeded';
+        row.process_identity = null;
+        row.finished_at = success.finished_at;
+        delete row.execution_hold;
+        delete row.hold_reason;
         return true;
       });
     },

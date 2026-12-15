@@ -1278,7 +1278,30 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     expect(callsOf(transport, 'worker-repo-ops-opt-out-toggle').length).toBe(1);
   });
 
-  test('sends 배포 실행 with its repository', async () => {
+  test('T1 discards the deployment confirmation when the repository changes', async () => {
+    const { root, transport } = await openRepoTab({ monitorRows: TWO_ROWS });
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="repo-ops-deploy-run"]')
+    ).click();
+    await settle();
+    const picker = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-target-repo]')
+    );
+    expect(
+      root.querySelector('[data-seam="repo-ops-deploy-confirm"]')
+    ).not.toBeNull();
+
+    picker.value = REPO_A;
+    picker.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(
+      root.querySelector('[data-seam="repo-ops-deploy-confirm"]')
+    ).toBeNull();
+    expect(callsOf(transport, 'worker-repo-operation-deploy-run')).toEqual([]);
+  });
+
+  test('T1 sends the selected ordinary placement with its repository', async () => {
     const { root, transport } = await openRepoTab();
 
     /** @type {HTMLButtonElement} */ (
@@ -1286,10 +1309,25 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     ).click();
     await settle();
 
+    const placement = /** @type {HTMLSelectElement} */ (
+      root.querySelector('[data-seam="repo-ops-deploy-placement"]')
+    );
+    placement.value = 'normal';
+    placement.dispatchEvent(new Event('change'));
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="repo-ops-deploy-confirm"]')
+    ).click();
+    await settle();
+
     expect(callsOf(transport, 'worker-repo-operation-deploy-run')).toEqual([
       [
         'worker-repo-operation-deploy-run',
-        { repo_id: REPO_B, root_dir: REPO_B }
+        {
+          repo_id: REPO_B,
+          root_dir: REPO_B,
+          placement: 'normal',
+          request_id: expect.any(String)
+        }
       ]
     ]);
   });
