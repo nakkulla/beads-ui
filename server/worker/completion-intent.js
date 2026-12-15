@@ -908,7 +908,7 @@ export function decideCompletionAction(input) {
  *   store: { snapshot: (workspace: string) => any },
  *   subscribeQueueChanged?: (fn: (workspace: string) => void) => (() => void),
  *   observe?: (root_bead_id: string, intent: any, queue: any) => Promise<CompletionFact>|CompletionFact,
- *   onAction?: (root_bead_id: string, action: CompletionAction, intent: any) => Promise<void>|void,
+ *   onAction?: (root_bead_id: string, action: CompletionAction, intent: any) => Promise<void|'cleanup_busy'>|void,
  *   adoptLegacy?: (root_bead_id: string, intent: any, queue: any) => Promise<boolean>|boolean,
  *   recoverConflict?: (root: string) => Promise<string>,
  *   onAttemptSettled?: (input: any) => Promise<void>|void,
@@ -1183,8 +1183,11 @@ export function createCompletionIntentCoordinator(deps) {
         fact,
         now: now()
       });
-      if (action) {
-        await onAction(root_bead_id, action, intent);
+      if (
+        action &&
+        (await onAction(root_bead_id, action, intent)) === 'cleanup_busy'
+      ) {
+        continue;
       }
       // Read the new phase: this action can park a gating root on review
       // metadata, or clear an existing wait after the receipt changed.
@@ -1780,7 +1783,7 @@ function interruptedConflict(intent) {
  *   workspace: string,
  *   store: any,
  *   ownerRefusal?: (bead_id:string)=>Promise<string|null>,
- *   prActions: { observeConflict?: (bead_id:string,url:string,head:string)=>Promise<any>, completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
+ *   prActions: { isInFlight?: (bead_id: string) => boolean, observeConflict?: (bead_id:string,url:string,head:string)=>Promise<any>, completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
  *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null> },
  *   timeline?: { append: (input: any) => unknown },
  *   notifyChanged?: (workspace: string) => void,
@@ -2386,6 +2389,10 @@ export function createCompletionActionDriver(deps) {
    * @param {any} fact
    */
   async function startCleanupReplay(root_bead_id, fact) {
+    // Preparing and clearing a refused replay would wake this same pass forever.
+    if (deps.prActions.isInFlight?.(root_bead_id)) {
+      return /** @type {const} */ ('cleanup_busy');
+    }
     if (typeof deps.prActions.resumeCompletionCleanup !== 'function') {
       settleFailure(
         root_bead_id,
@@ -3401,6 +3408,12 @@ export function createCompletionActionDriver(deps) {
         resolution.op.failure_key
       );
       return;
+    }
+    if (
+      policy.effect === 'retry_cleanup' &&
+      deps.prActions.isInFlight?.(root_bead_id)
+    ) {
+      return /** @type {const} */ ('cleanup_busy');
     }
     const attempts = resolution.attempts + 1;
     const bumped = deps.store.updateCompletionAutoResolution(deps.workspace, {
@@ -4664,11 +4677,10 @@ export function createCompletionActionDriver(deps) {
         return;
       }
       if (op.kind === 'retry_cleanup') {
-        await startCleanupReplay(root_bead_id, {
+        return startCleanupReplay(root_bead_id, {
           failure_key: op.failure_key,
           evidence: fact.evidence
         });
-        return;
       }
       settleFailure(
         root_bead_id,
@@ -4835,16 +4847,14 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'retry_cleanup') {
-      await startCleanupReplay(root_bead_id, fact);
-      return;
+      return startCleanupReplay(root_bead_id, fact);
     }
     if (action.kind === 'resume_metadata_check') {
       await runMetadataCheck(root_bead_id, 'pass');
       return;
     }
     if (action.kind === 'retry_failed_op') {
-      await runRetry(root_bead_id);
-      return;
+      return runRetry(root_bead_id);
     }
     if (action.kind === 'pause') {
       const paused = deps.store.pauseCompletionIntent(deps.workspace, {

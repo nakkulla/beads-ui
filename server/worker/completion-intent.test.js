@@ -38,6 +38,7 @@ import {
 import { createMergeQueue } from './merge-queue.js';
 import { createNotifier } from './notify.js';
 import { createPrPoller } from './pr-poller.js';
+import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import { EXEC_RECEIPT_MERGE_GATE } from './receipt-check.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
@@ -2278,6 +2279,115 @@ describe('worker/completion-intent action driver', () => {
       terminal: true
     });
   });
+
+  test.each([false, true])(
+    'leaves owned cleanup untouched until release while another root advances (prepared=%s)',
+    async (prepared) => {
+      const store = seededCompletionStore();
+      let busy = true;
+      let notifications = 0;
+      const isInFlight = (/** @type {string} */ id) => busy && id === 'UI-root';
+      const resumeCompletionCleanup = vi.fn(
+        async (/** @type {string} */ id) => {
+          if (isInFlight(id)) {
+            return { ok: false, reason: 'action_in_flight' };
+          }
+          store.moveToDone(DRIVER_WS, { bead_id: id });
+          return { ok: true };
+        }
+      );
+      const driver = actionDriver(store, {
+        prActions: { isInFlight, resumeCompletionCleanup },
+        notifyChanged: () => {
+          // Bound the feedback loop even when each replay wakes the next.
+          if (++notifications <= 8) {
+            emitQueueChanged(DRIVER_WS);
+          }
+        }
+      });
+      const coordinator = createCompletionIntentCoordinator({
+        workspace: DRIVER_WS,
+        store,
+        retryWakeMs: 0,
+        subscribeQueueChanged: onQueueChanged,
+        observe: driver.observe,
+        onAction: driver.onAction
+      });
+      const subject = { ...intent().subject, merged_sha: 'c'.repeat(40) };
+      store.setCompletionSubject(DRIVER_WS, {
+        root_bead_id: 'UI-root',
+        phase: 'cleaning',
+        subject
+      });
+      if (prepared) {
+        store.prepareCompletionOp(DRIVER_WS, {
+          root_bead_id: 'UI-root',
+          phase: 'cleaning',
+          op: { ...mergeOperation('owned-cleanup'), kind: 'retry_cleanup' }
+        });
+      }
+      const before = store.snapshot(DRIVER_WS);
+      try {
+        coordinator.start();
+        await coordinator.idle();
+
+        expect(store.snapshot(DRIVER_WS).revision).toBe(before.revision);
+        expect(notifications).toBe(0);
+        expect(resumeCompletionCleanup).not.toHaveBeenCalled();
+
+        const bead_id = 'UI-later';
+        const attempt_id = 'att-later';
+        store.appendAttempt(DRIVER_WS, {
+          expected_revision: store.snapshot(DRIVER_WS).revision,
+          attempt: {
+            attempt_id,
+            bead_id,
+            repo: DRIVER_WS,
+            target_base: 'main',
+            base_oid: 'b'.repeat(40),
+            runner: 'claude'
+          }
+        });
+        store.moveToPrWait(DRIVER_WS, {
+          bead_id,
+          attempt_id,
+          patch: { status: 'done', finished_at: 1 }
+        });
+        store.enqueueCompletionIntent(DRIVER_WS, {
+          root_bead_id: bead_id,
+          source_attempt_id: attempt_id,
+          target_base: 'main',
+          subject: { ...intent().subject, bead_id }
+        });
+        store.setCompletionSubject(DRIVER_WS, {
+          root_bead_id: 'UI-later',
+          phase: 'cleaning',
+          subject: { ...subject, bead_id: 'UI-later' }
+        });
+        emitQueueChanged(DRIVER_WS);
+        await coordinator.idle();
+
+        expect(resumeCompletionCleanup.mock.calls).toEqual([['UI-later']]);
+        expect(store.snapshot(DRIVER_WS).completion_intents['UI-root']).toEqual(
+          before.completion_intents['UI-root']
+        );
+
+        busy = false;
+        emitQueueChanged(DRIVER_WS);
+        await coordinator.idle();
+
+        expect(resumeCompletionCleanup.mock.calls).toEqual([
+          ['UI-later'],
+          ['UI-root']
+        ]);
+        expect(
+          store.snapshot(DRIVER_WS).completion_intents['UI-root'].phase
+        ).toBe('completed');
+      } finally {
+        coordinator.stop();
+      }
+    }
+  );
 
   test('replays a prepared cleanup operation after restart', async () => {
     const store = seededCompletionStore();
