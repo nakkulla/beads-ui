@@ -19,15 +19,8 @@
  * `⏰ 02:00 켜짐 · 08:00 꺼짐 ✕`로 보이고 ✕가 취소한다. 사람이 `전체 자동화`를
  * 누르면 남은 예약을 먼저 취소한다 — 레포 타일 스위치는 예약을 건드리지 않는다.
  *
- * 타일은 두 줄이다: 첫 줄이 정체(이름 · 부하 `n/m`+슬롯 레일 · Worker 이동),
- * 둘째 줄이 제어(자동화·머지·⚙ 스위치 · 0이 아닌 건수 · 실행 칩)다. 스위치의
- * 라벨은 버렸다 — 아이콘 셋이 고정이라 위치가 곧 뜻이고, 말은 `title`과
- * `aria-label`이 계속 싣는다. 둘째 줄은 타일 폭 안에서 줄바꿈한다 — 타일이
- * 옆으로 넓어지는 대신 아래로 한 줄 더 쓰는 쪽이, 모든 타일이 같은 독해 폭을
- * 지키는 유일한 방법이다. 전 레포 합계는 타일 옆이 아니라 데크 위 오른쪽
- * 끝 한 줄이다: 합계는 조작이 아니라 배경 사실이므로 타일 strip의 가로 폭을
- * 가져가면 안 된다. Strip 자체는 가로로 흐르지 않고 줄바꿈한다 — 화면 밖으로
- * 나간 타일은 데크가 말하지 못하는 레포다.
+ * 카드는 가로 한 줄이고 전체를 함께 접는다. 접힌 상태에서도 목록과 설정은
+ * 모든 저장소를 대상으로 하며 검색과 즐겨찾기는 레인의 범위를 바꾸지 않는다.
  *
  * 새 투영 필드가 없는 구버전 서버에서는 그 줄만 생략한다(스펙 §12): 모델 칩은
  * `execution_defaults`·`runner_catalog`·`session_defaults`가 **모두** 있을 때만
@@ -35,6 +28,7 @@
  * 있는 것처럼 말하는 것보다 침묵이 낫다.
  */
 import { html, render } from 'lit-html';
+import { repeat } from 'lit-html/directives/repeat.js';
 import { errorText } from '../../utils/error-text.js';
 import {
   formatImplReviewChip,
@@ -307,8 +301,91 @@ export function deckExecChips(row) {
     : { orchestration, worker, review, quick_fix };
 }
 
+/** @typedef {{label:string, text:string, title:string}} ModelChip */
+
+/** @param {Record<string,any>} row */
+function modelChips(row) {
+  const chips = deckExecChips(row);
+  if (!chips) {
+    return [];
+  }
+  const labels = {
+    orchestration: '오케',
+    worker: '워커',
+    review: '구현 리뷰',
+    quick_fix: 'qf'
+  };
+  return Object.entries(chips).flatMap(([key, chip]) =>
+    chip
+      ? [{ label: labels[/** @type {keyof typeof labels} */ (key)], ...chip }]
+      : []
+  );
+}
+
+/**
+ * Only a strict majority is common. Include the source in the comparison
+ * so a shared tooltip never attributes one repository's pin to another.
+ *
+ * @param {Array<{chips: ModelChip[]}>} list
+ */
+function sharedModels(list) {
+  /** @type {Map<string, {chip: ModelChip, count:number}>} */
+  const groups = new Map();
+  for (const { chips } of list) {
+    for (const chip of chips) {
+      const key = JSON.stringify(chip);
+      const group = groups.get(key) ?? { chip, count: 0 };
+      group.count++;
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()]
+    .filter((group) => group.count > list.length / 2)
+    .map((group) => group.chip);
+}
+
+const PREF_PREFIX = 'beads-ui.monitor.cards.';
+
+/**
+ * @template T
+ * @param {string} key
+ * @param {T} fallback
+ * @returns {T}
+ */
+function readPreference(key, fallback) {
+  try {
+    const value = JSON.parse(
+      window.localStorage.getItem(PREF_PREFIX + key) ?? 'null'
+    );
+    if (
+      Array.isArray(fallback)
+        ? Array.isArray(value)
+        : typeof value === 'boolean'
+    ) {
+      return value;
+    }
+  } catch {
+    // Storage can be unavailable in private windows.
+  }
+  return fallback;
+}
+
+/**
+ * @param {string} key
+ * @param {boolean|string[]} value
+ */
+function savePreference(key, value) {
+  try {
+    window.localStorage.setItem(PREF_PREFIX + key, JSON.stringify(value));
+  } catch {
+    // Keep the in-memory choice.
+  }
+}
+
 /**
  * @typedef {Object} RepoDeckOptions
+ * @property {() => boolean} [isMobile]
+ * @property {() => void} [openGlobalSettings]
  * @property {() => Array<Record<string, any>>} workspacesState
  * @property {() => Array<Record<string, any>>} [workspaces] - Server wait judgments for visible repositories.
  * @property {(root_dir: string, bead_id: string) => void} [revealWaitSubject]
@@ -363,6 +440,44 @@ export function createRepoDeck(mount_element, options) {
 
   /** @type {string|null} */
   let focus_root = null;
+  /** @typedef {'attention'|'browse'|'usage'|'settings'|null} Panel */
+  /** @type {Panel} */
+  let panel = null;
+  let query = '';
+  let view = '활동 중심';
+  const favorites = new Set(
+    readPreference('favorites', /** @type {string[]} */ ([]))
+  );
+
+  /** @param {Panel} next */
+  function togglePanel(next) {
+    panel = panel === next ? null : next;
+    query = '';
+    view = '활동 중심';
+    doRender();
+    if (panel === 'browse') {
+      const input = deck_el.querySelector('.mon2-deck__search');
+      if (input instanceof HTMLInputElement) {
+        input.focus({ preventScroll: true });
+      }
+    }
+  }
+  const expanded = {
+    desktop: readPreference('desktop', true),
+    mobile: readPreference('mobile', false)
+  };
+
+  function viewport() {
+    return options.isMobile?.() ? 'mobile' : 'desktop';
+  }
+
+  function toggleCards() {
+    panel = null;
+    const device = viewport();
+    expanded[device] = !expanded[device];
+    savePreference(device, expanded[device]);
+    doRender();
+  }
   /** mutation 응답이 실어 온 권위 있는 queue (레포별). */
   /** @type {Map<string, any>} */
   const adopted = new Map();
@@ -634,6 +749,18 @@ export function createRepoDeck(mount_element, options) {
    * @param {KeyboardEvent} ev
    */
   function onDocumentKeydown(ev) {
+    if (
+      ev.key === 'Escape' &&
+      panel &&
+      deck_el.contains(document.activeElement)
+    ) {
+      const trigger = deck_el.querySelector(`[data-act="${panel}"]`);
+      togglePanel(null);
+      if (trigger instanceof HTMLElement) {
+        trigger.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (ev.key === 'Escape' && focus_root !== null) {
       setFocus(null);
     }
@@ -671,7 +798,7 @@ export function createRepoDeck(mount_element, options) {
   function switchesTemplate(row) {
     const queue = queueFor(row.root_dir, row);
     const auto = queue.auto_advance === true;
-    const merge = row.auto_merge === true;
+    const merge = queue.auto_merge === true;
     return html`<button
         type="button"
         class=${`op-btn op-btn--icon mon2-deck__op mon2-deck__auto${auto ? ' is-on' : ''}`}
@@ -698,13 +825,20 @@ export function createRepoDeck(mount_element, options) {
       </button>
       <button
         type="button"
-        class=${`op-btn op-btn--icon mon2-deck__op mon2-deck__gear${openRoot() === row.root_dir ? ' is-on' : ''}`}
+        class=${`op-btn mon2-deck__op mon2-deck__gear${openRoot() === row.root_dir ? ' is-on' : ''}`}
         data-act="gear"
         aria-haspopup="dialog"
         aria-label=${`${row.name} 실행 설정`}
-        title="이 레포의 실행 설정"
+        title=${row.chips
+          .map((/** @type {ModelChip} */ chip) => `${chip.label} ${chip.text}`)
+          .join('\n') || '이 레포의 실행 설정'}
       >
         ${iconGear()}
+        ${row.chips.length
+          ? row.differences.length
+            ? `개별 ${row.differences.length}`
+            : '공통'
+          : ''}
       </button>
       ${!auto && queue.auto_advance_pause_reason === 'restart'
         ? html`<span class="worker-restart-paused" role="status"
@@ -714,40 +848,22 @@ export function createRepoDeck(mount_element, options) {
   }
 
   /**
-   * @param {any} row
+   * @param {string} name
+   * @param {ModelChip[]} chips
    * @returns {import('lit-html').TemplateResult|''}
    */
-  function chipsTemplate(row) {
-    const chips = deckExecChips(row);
-    if (!chips) {
-      return '';
-    }
-    return html`<div class="mon2-deck__chips">
-      ${chips.orchestration
-        ? html`<span
-            class="ui-chip mon2-deck__chip"
-            title=${chips.orchestration.title}
-            >오케 ${chips.orchestration.text}</span
-          >`
-        : ''}
-      ${chips.worker
-        ? html`<span class="ui-chip mon2-deck__chip" title=${chips.worker.title}
-            >워커 ${chips.worker.text}</span
-          >`
-        : ''}
-      ${chips.review
-        ? html`<span class="ui-chip mon2-deck__chip" title=${chips.review.title}
-            >구현 리뷰 ${chips.review.text}</span
-          >`
-        : ''}
-      ${chips.quick_fix
-        ? html`<span
-            class="ui-chip mon2-deck__chip"
-            title=${chips.quick_fix.title}
-            >qf ${chips.quick_fix.text}</span
-          >`
-        : ''}
-    </div>`;
+  function chipsTemplate(name, chips) {
+    return chips.length
+      ? html`<div class="mon2-deck__chips">
+          ${name}
+          ${chips.map(
+            (chip) =>
+              html`<span class="ui-chip mon2-deck__chip" title=${chip.title}
+                >${chip.label} ${chip.text}</span
+              >`
+          )}
+        </div>`
+      : '';
   }
 
   /**
@@ -783,29 +899,34 @@ export function createRepoDeck(mount_element, options) {
    * 않는다. 누르면 그 저장소의 타임라인 서랍이 열린다.
    *
    * @param {any} row
-   * @returns {import('lit-html').TemplateResult|''}
+   * @returns {number}
    */
-  function repoOpsBadge(row) {
+  function unresolvedCount(row) {
     const material = options.repoOps ? options.repoOps(row.root_dir) : null;
     if (!material) {
-      return '';
+      return 0;
     }
     const model = repoOpsStripModel(
       material.operations,
       material.cleanup_failures,
       material.session_inquiries
     );
-    if (!model || model.unresolved <= 0) {
+    return model?.unresolved ?? 0;
+  }
+
+  /** @param {any} row */
+  function repoOpsBadge(row) {
+    if (!row.unresolved) {
       return '';
     }
     return html`<button
       type="button"
       class="op-btn op-btn--warn mon2-deck__repo-ops"
       data-act="repo-ops"
-      aria-label=${`${row.name} 해결 필요 저장소 작업 ${model.unresolved}건`}
+      aria-label=${`${row.name} 해결 필요 저장소 작업 ${row.unresolved}건`}
       title="해결 필요 저장소 작업 — 눌러서 이 저장소의 작업 기록을 엽니다"
     >
-      ⚠ ${model.unresolved}
+      ⚠ ${row.unresolved}
     </button>`;
   }
 
@@ -815,7 +936,7 @@ export function createRepoDeck(mount_element, options) {
    */
   function tileTemplate(row) {
     const running = countOf(row, 'running');
-    const slots = typeof row.slots === 'number' ? row.slots : 1;
+    const slots = row.slots;
     return html`<div
       class=${`mon2-deck__tile${focus_root === row.root_dir ? ' is-focus' : ''}`}
       role="button"
@@ -825,14 +946,26 @@ export function createRepoDeck(mount_element, options) {
       title="클릭하면 이 레포만 선명하게 봅니다 (Esc로 해제)"
     >
       <div class="mon2-deck__tile-hd">
-        <span class="mon2-deck__name" title=${row.root_dir}>${row.name}</span>
-        <span
-          class="mon2-deck__load"
-          title=${`슬롯 ${slots}개 중 ${running}개 실행 중`}
+        <button
+          type="button"
+          class="op-btn op-btn--icon mon2-deck__favorite"
+          data-act="favorite"
+          aria-pressed=${String(favorites.has(row.root_dir))}
+          aria-label=${`${row.name} 즐겨찾기`}
+          title="즐겨찾기"
         >
-          <span class="mon2-deck__load-n">${running}/${slots}</span>
-          ${slotRail(running, slots)}
-        </span>
+          ${favorites.has(row.root_dir) ? '★' : '☆'}
+        </button>
+        <span class="mon2-deck__name" title=${row.root_dir}>${row.name}</span>
+        ${Number.isFinite(slots) && Number.isFinite(row.counts?.running)
+          ? html`<span
+              class="mon2-deck__load"
+              title=${`슬롯 ${slots}개 중 ${running}개 실행 중`}
+            >
+              <span class="mon2-deck__load-n">${running}/${slots}</span>
+              ${slotRail(running, slots)}
+            </span>`
+          : ''}
         <button
           type="button"
           class="op-btn op-btn--icon mon2-deck__worker"
@@ -846,7 +979,10 @@ export function createRepoDeck(mount_element, options) {
       <div class="mon2-deck__tile-ft">
         <div class="mon2-deck__ops">${switchesTemplate(row)}</div>
         <span class="mon2-deck__counts">${tileCounts(row)}</span>
-        ${repoOpsBadge(row)} ${chipsTemplate(row)}
+        ${row.auto_advance === false
+          ? html`<span class="mon2-deck__off">자동화 꺼짐</span>`
+          : ''}
+        ${repoOpsBadge(row)}
       </div>
     </div>`;
   }
@@ -861,7 +997,10 @@ export function createRepoDeck(mount_element, options) {
    */
   function allTemplate(list) {
     const total = list.length;
-    return html`<div class="mon2-deck__all">
+    return html`<div
+      class="mon2-deck__all"
+      ?hidden=${viewport() === 'mobile' && panel !== 'settings'}
+    >
       ${
         /** @type {Array<'all-auto'|'all-merge'>} */ ([
           'all-auto',
@@ -955,13 +1094,11 @@ export function createRepoDeck(mount_element, options) {
   /**
    * The totals bar (§4.1): 일괄 토글, 전 레포 합계와 provider별 토큰.
    *
-   * 데크 위 오른쪽 끝에 한 줄로 선다 — 합계는 조작이 아니라 배경 사실이라
-   * 타일 strip의 가로 폭을 가져가면 안 된다.
-   *
    * @param {Array<Record<string, any>>} list
+   * @param {number} attention
    * @returns {import('lit-html').TemplateResult}
    */
-  function totalTemplate(list) {
+  function totalTemplate(list, attention) {
     const done_items = options.doneItems ? options.doneItems() : [];
     const range_label = options.rangeLabel ? options.rangeLabel() : '';
     const total = crossRepoTokenTotal(
@@ -971,6 +1108,56 @@ export function createRepoDeck(mount_element, options) {
       list.reduce((acc, row) => acc + countOf(row, key), 0);
     const range_short = options.rangeShort ? options.rangeShort() : range_label;
     return html`<div class="mon2-deck__bar">
+      <button
+        type="button"
+        class="op-btn"
+        data-act="fold"
+        aria-controls="monitor-repos"
+        aria-expanded=${String(expanded[viewport()])}
+        @click=${toggleCards}
+      >
+        저장소 ${list.length} ${expanded[viewport()] ? '접기 ▴' : '펼치기 ▾'}
+      </button>
+      ${focus_root
+        ? html`<button
+            type="button"
+            class="op-btn op-btn--truncate"
+            data-act="clear-focus"
+            aria-label="저장소 강조 해제"
+            @click=${() => setFocus(null)}
+          >
+            <span>${rowOf(focus_root).name} ×</span>
+          </button>`
+        : ''}
+      ${attention || panel === 'attention'
+        ? html`<button
+            type="button"
+            class="op-btn op-btn--warn"
+            data-act="attention"
+            aria-expanded=${String(panel === 'attention')}
+            @click=${() => togglePanel('attention')}
+          >
+            확인 필요 ${attention}
+          </button>`
+        : ''}
+      <button
+        type="button"
+        class="op-btn"
+        data-act="browse"
+        aria-expanded=${String(panel === 'browse')}
+        @click=${() => togglePanel('browse')}
+      >
+        저장소 검색
+      </button>
+      <button
+        type="button"
+        class="op-btn"
+        data-act="settings"
+        aria-expanded=${String(panel === 'settings')}
+        @click=${() => togglePanel('settings')}
+      >
+        전체 설정
+      </button>
       ${allTemplate(list)}
       <div
         class="mon2-deck__total-counts"
@@ -999,40 +1186,198 @@ export function createRepoDeck(mount_element, options) {
           session: sum('session_active')
         })}
       </div>
-      ${total === null
+      ${total === null || total.length === 0
         ? ''
-        : html`<span class="mon2-deck__total-tokens">
-            ${typeof total === 'string'
-              ? html`<span
-                  class="mon2-deck__tok"
-                  title=${tokenTotalTooltip(range_label)}
-                  >${tokenChipTemplate(total)}</span
-                >`
-              : total.map(
-                  (badge) =>
-                    html`<span
-                      class="mon2-deck__tok"
-                      data-provider=${badge.provider}
-                      title=${badge.tooltip}
-                      >${tokenChipTemplate(badge.label)}</span
-                    >`
-                )}
-          </span>`}
+        : html`<button
+              type="button"
+              class="op-btn"
+              data-act="usage"
+              aria-expanded=${String(panel === 'usage')}
+              @click=${() => togglePanel('usage')}
+            >
+              사용량
+            </button>
+            <span class="mon2-deck__total-tokens" ?hidden=${panel !== 'usage'}>
+              ${range_label} 완료
+              ${typeof total === 'string'
+                ? html`<span
+                    class="mon2-deck__tok"
+                    title=${tokenTotalTooltip(range_label)}
+                    >${tokenChipTemplate(total)}</span
+                  >`
+                : total.map(
+                    (badge) =>
+                      html`<span
+                        class="mon2-deck__tok"
+                        data-provider=${badge.provider}
+                        title=${badge.tooltip}
+                        >${tokenChipTemplate(badge.label)}</span
+                      >`
+                  )}
+            </span>`}
       ${options.searchElement ? options.searchElement : ''}
     </div>`;
   }
 
-  /**
-   * @returns {import('lit-html').TemplateResult|''}
-   */
+  /** @param {Event} event */
+  function searchRepos(event) {
+    query = /** @type {HTMLInputElement} */ (event.target).value;
+    doRender();
+  }
+
+  /** @param {Array<Record<string,any>>} list */
+  function catalogTemplate(list) {
+    const term = query.trim().toLowerCase();
+    const matches = list.filter((row) => {
+      if (view === '즐겨찾기' && !favorites.has(row.root_dir)) {
+        return false;
+      }
+      if (term) {
+        return row.name.toLowerCase().includes(term);
+      }
+      return (
+        view !== '활동 중심' ||
+        row.unresolved > 0 ||
+        row.auto_advance === false ||
+        ['running', 'queue', 'pr_wait', 'pr_shelved', 'session_active'].some(
+          (key) => countOf(row, key) > 0
+        )
+      );
+    });
+    return html`${panel === 'browse'
+        ? html`<div class="mon2-deck__filters">
+            <input
+              class="ui-input mon2-deck__search"
+              type="search"
+              placeholder="저장소 이름"
+              aria-label="저장소 이름"
+              @input=${searchRepos}
+            />
+            ${['활동 중심', '전체', '즐겨찾기'].map(
+              (label) =>
+                html`<button
+                  type="button"
+                  data-view=${label}
+                  class="op-btn ${view === label ? 'is-active' : ''}"
+                  aria-pressed=${String(view === label)}
+                  @click=${() => {
+                    view = label;
+                    doRender();
+                  }}
+                >
+                  ${label}
+                </button>`
+            )}
+          </div>`
+        : ''}
+      <div class="mon2-deck__catalog">
+        ${matches.length
+          ? repeat(
+              matches,
+              (row) => row.root_dir,
+              (row) => tileTemplate(row)
+            )
+          : '해당하는 저장소가 없습니다.'}
+      </div>`;
+  }
+
+  /** @param {number} direction */
+  function pageCards(direction) {
+    const strip = deck_el.querySelector('.mon2-deck__strip');
+    if (!(strip instanceof HTMLElement)) {
+      return;
+    }
+    const first = strip.firstElementChild;
+    const second = first?.nextElementSibling;
+    const step =
+      first instanceof HTMLElement && second instanceof HTMLElement
+        ? second.offsetLeft - first.offsetLeft
+        : 0;
+    const page = step
+      ? step * Math.max(1, Math.floor(strip.clientWidth / step))
+      : strip.clientWidth;
+    strip.scrollLeft += direction * page;
+  }
+
   function deckTemplate() {
-    const list = rows();
-    if (list.length === 0) {
+    const repos = rows().map((row) => ({
+      ...row,
+      root_dir: row.root_dir,
+      name: row.name,
+      chips: modelChips(row),
+      unresolved: unresolvedCount(row),
+      auto_advance: queueFor(row.root_dir, row).auto_advance
+    }));
+    if (repos.length === 0) {
       return '';
     }
-    return html`${totalTemplate(list)}
-      <div class="mon2-deck__strip">
-        ${list.map((row) => tileTemplate(row))}
+    const common = sharedModels(repos);
+    const list = repos.map((row) => ({
+      ...row,
+      differences: row.chips.filter(
+        (chip) =>
+          !common.some(
+            (shared) =>
+              shared.label === chip.label &&
+              shared.title === chip.title &&
+              shared.text === chip.text
+          )
+      )
+    }));
+    const attention = list.filter(
+      (row) => row.unresolved > 0 || row.auto_advance === false
+    );
+    return html`${totalTemplate(list, attention.length)}
+      <div class="mon2-deck__models" ?hidden=${panel !== 'settings'}>
+        ${options.openGlobalSettings
+          ? html`<button
+              class="op-btn"
+              type="button"
+              data-act="open-settings"
+              aria-haspopup="dialog"
+              @click=${options.openGlobalSettings}
+            >
+              설정 창 열기
+            </button>`
+          : ''}
+        ${chipsTemplate('공통', common)}
+        ${list.map((row) => chipsTemplate(row.name, row.differences))}
+      </div>
+      ${panel === 'attention'
+        ? catalogTemplate(attention)
+        : panel === 'browse'
+          ? catalogTemplate(list)
+          : ''}
+      <div class="mon2-deck__carousel" ?hidden=${!expanded[viewport()]}>
+        <button
+          type="button"
+          class="op-btn op-btn--icon"
+          data-act="previous"
+          aria-label="이전 저장소"
+          @click=${() => pageCards(-1)}
+        >
+          ‹
+        </button>
+        <div
+          class="mon2-deck__strip"
+          id="monitor-repos"
+          ?hidden=${!expanded[viewport()]}
+        >
+          ${repeat(
+            list,
+            (row) => row.root_dir,
+            (row) => tileTemplate(row)
+          )}
+        </div>
+        <button
+          type="button"
+          class="op-btn op-btn--icon"
+          data-act="next"
+          aria-label="다음 저장소"
+          @click=${() => pageCards(1)}
+        >
+          ›
+        </button>
       </div>`;
   }
 
@@ -1098,6 +1443,14 @@ export function createRepoDeck(mount_element, options) {
     }
     const root_dir = host.getAttribute('data-root-dir') || '';
     const action = target.closest('[data-act]')?.getAttribute('data-act');
+    if (action === 'favorite') {
+      if (!favorites.delete(root_dir)) {
+        favorites.add(root_dir);
+      }
+      savePreference('favorites', [...favorites]);
+      doRender();
+      return;
+    }
     if (action === 'worker') {
       options.gotoWorkerTab?.(root_dir);
       return;

@@ -311,6 +311,11 @@ export function createLaneCollapse(storage_key, defaults = { lanes: { done: true
   `.mon2-lanes > .worker-pane--lane-* { order }` 규칙은 삭제한다.
 - 실행 중·PR 대기 pane은 모바일에서 그리지 않는다(`지금`이 가져간다). 모바일 접기는
   대기·후보·완료 세 pane, 기본 접힘 완료, 저장은 데스크톱과 같은 키.
+- 모니터에서는 저장소 카드 아래의 바로가기가 스크롤 중에도 남는다(UI-u61m).
+  지금·대기·후보·완료 순서와 건수는 각 패널과 같다. 누르면 해당 패널로
+  스크롤하고 키보드 초점을 옮긴다. 패널의 접힘 상태는 유지한다. 지금 패널을
+  그리지 않을 때는 지금 버튼을 비활성화한다. 저장소 카드의 접힘은
+  [모니터 설계 §4](2026-08-23-monitor-redesign-design.md#4-레포-데크-signature)를 따른다.
 - 내부 스크롤 없음: `.worker-rungrid { max-height: 40vh }`(≤640px) 삭제. 문서 스크롤
   하나만 남긴다. pane `min-width: 0`.
 - 가독성 기준: 390px 에뮬레이션에서 문서 `scrollWidth === innerWidth`; 카드 1번 줄

@@ -310,7 +310,6 @@ html[data-layout='compact']:not([data-reveal])
     .worker-deps--secondary,
     .exec-chip:not(.exec-chip--session),
     .rtile__delegation-group:has(.rtile__leg--done),
-    .mon2-deck__chips,
     .worker-mini__meta
   ) {
   display: none;
@@ -349,10 +348,6 @@ html[data-layout='detail']
 
 html[data-layout='detail'] #preview-app .mon2-deck__tile {
   flex-basis: calc(var(--sp-20) * 16);
-}
-
-html[data-layout='detail'] #preview-app .mon2-deck__chips {
-  flex-wrap: wrap;
 }
 
 @media (max-width: 1100px) {

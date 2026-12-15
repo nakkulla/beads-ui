@@ -7130,17 +7130,16 @@ summary.repo-ops-log-viewer__attempt-head {
    줄 — 파이프라인 유무로 레포를 두 갈래로 나누지 않는다 (UI-thwe). 합계는
    조작이 아니라 배경 사실이므로 데크 위 오른쪽 끝에 한 줄로만 서고, 타일은
    236px 고정폭 strip으로 가로 스크롤한다 — 레포 수가 늘어도 타일 하나의 독해
-   폭은 변하지 않아야 한다. 타일은 정체 줄(이름·부하·이동)과 제어 줄(스위치·
-   건수·실행 칩)이며, 제어 줄은 넘치면 타일 폭 안에서 줄바꿈한다. */
+   폭은 변하지 않아야 한다. 공통 모델과 저장소별 차이는 전체 설정에서 본다. */
 .mon2-deck:empty {
   display: none;
 }
 
-.mon2-deck {
+.mon2-deck__main {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
-  margin-bottom: var(--sp-8);
+  min-width: 0;
 }
 
 /* 합계 줄: 테두리도 배경도 없다 — 여기서 상자를 그리면 타일과 같은 무게로
@@ -7148,8 +7147,8 @@ summary.repo-ops-log-viewer__attempt-head {
 .mon2-deck__bar {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: flex-start;
   gap: var(--sp-4) var(--sp-8);
   min-width: 0;
   color: var(--text-muted);
@@ -7166,7 +7165,64 @@ summary.repo-ops-log-viewer__attempt-head {
 
 .mon2-deck__total-tokens {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--sp-6);
+}
+
+.mon2-deck__carousel,
+.mon2-deck__filters {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+.mon2-deck__filters {
+  flex-wrap: wrap;
+}
+
+.mon2-deck__search {
+  flex: 1;
+  min-width: 0;
+}
+
+.mon2-deck__catalog,
+.mon2-deck__models {
+  display: grid;
+  gap: var(--sp-6);
+  max-height: calc(var(--h-viewport) / 3);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+}
+
+.mon2-deck__catalog {
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, calc(var(--sp-20) * 12)), 1fr)
+  );
+}
+
+.mon2-deck__filters [aria-pressed='true'],
+.mon2-deck__bar [aria-expanded='true'],
+.mon2-deck__favorite[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.mon2-deck__carousel > button {
+  flex-shrink: 0;
+  justify-content: center;
+}
+
+.mon2-deck__models > button {
+  justify-self: start;
+}
+
+.mon2-deck__off {
+  color: var(--accent-warn);
+  font-size: var(--fs-caption);
 }
 
 /* 일괄 토글 (UI-h67m3): 합계 줄의 왼쪽 끝에 선다 — 합계(배경 사실)는 오른쪽
@@ -7215,11 +7271,16 @@ summary.repo-ops-log-viewer__attempt-head {
   gap: var(--sp-6);
   min-width: 0;
   overflow-x: auto;
+  scroll-snap-type: x proximity;
   padding-bottom: var(--sp-2);
 }
 
 .mon2-deck__tile {
   flex: 0 0 236px;
+  scroll-snap-align: start;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
@@ -7232,7 +7293,7 @@ summary.repo-ops-log-viewer__attempt-head {
 
 .mon2-deck__tile:focus-visible {
   outline: 1px solid var(--layer-global);
-  outline-offset: 1px;
+  outline-offset: calc(-1 * var(--sp-2));
 }
 
 .mon2-deck__tile.is-focus {
@@ -7298,7 +7359,8 @@ summary.repo-ops-log-viewer__attempt-head {
    "지금 출발할 자리가 있다"가 형태로 읽힌다. */
 .mon2-deck__rail {
   display: inline-flex;
-  flex: 0 0 auto;
+  flex-wrap: wrap;
+  max-width: calc(var(--sp-20) * 3);
   gap: var(--sp-2);
 }
 
@@ -7315,10 +7377,10 @@ summary.repo-ops-log-viewer__attempt-head {
 }
 
 .mon2-deck__counts {
-  flex: 0 0 auto;
+  max-width: 100%;
   color: var(--text-muted);
   font-size: var(--fs-caption);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .mon2-deck__counts:empty {
@@ -7343,11 +7405,21 @@ summary.repo-ops-log-viewer__attempt-head {
 .mon2-deck__ops {
   display: flex;
   flex: 0 0 auto;
+  width: 100%;
   flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
   align-items: center;
   gap: var(--sp-3);
+}
+
+.mon2-deck__gear {
+  margin-left: auto;
+}
+
+.mon2-deck__chips .mon2-deck__chip {
+  white-space: normal;
+  max-width: 100%;
 }
 
 .mon2-deck__ops .worker-restart-paused {
@@ -8066,13 +8138,36 @@ summary.repo-ops-log-viewer__attempt-head {
     padding: var(--sp-8);
   }
 
-  /* 데크는 이미 세로로 쌓여 있다(합계 줄 → 타일). 좁은 화면에서는 합계 줄을
-     접어 넘기고, 타일 strip만 가로로 스와이프한다. 설정 패널은 한 열로
-     내려온다. */
   .mon2-deck__bar {
-    flex-direction: column;
-    align-items: flex-end;
-    gap: var(--sp-2);
+    gap: var(--sp-4);
+  }
+
+  .mon2-deck__bar .issue-search {
+    flex-grow: 1;
+  }
+
+  .mon2-deck__strip .mon2-deck__tile {
+    flex-basis: 100%;
+  }
+
+  .mon2-jumps {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    background: var(--bg-app);
+    display: flex;
+    gap: var(--sp-4);
+    padding: var(--sp-4) 0;
+  }
+
+  .mon2-jumps button {
+    justify-content: center;
+    flex: 1;
+    white-space: normal;
+  }
+
+  .mon :is(.worker-now, .worker-pane) {
+    scroll-margin-top: calc(var(--h-control-coarse) + var(--sp-12));
   }
 
   .mon2-deck__strip {

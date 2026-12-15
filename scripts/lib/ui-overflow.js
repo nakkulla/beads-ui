@@ -231,12 +231,15 @@ const TAB_TARGETS = {
     toolbar_label: 'toolbar controls'
   },
   monitor: {
-    // A deck tile is drawn per repository once the pipeline snapshot landed.
-    ready: '.mon2-deck .mon2-deck__tile',
+    // On mobile the cards start folded even after the snapshot arrives.
+    ready: '.mon2-deck [data-act="fold"]',
     containers: [
       '.mon2-deck',
       '.mon2-deck__tile',
       '.mon2-deck__bar',
+      '.mon2-deck__filters',
+      '.mon2-deck__models',
+      '.mon2-jumps',
       '.worker-pane',
       '.worker-filter',
       '.worker-now',

@@ -2492,34 +2492,74 @@ export function createMonitorView(mount_element, options) {
       const mobile_metas = MOBILE_LANE_ORDER.map((lane) =>
         MONITOR_LANES.find((meta) => meta.lane === lane)
       ).filter((meta) => meta !== undefined);
-      return html`<div class="mon2-deck"></div>
-        <div class="worker-lanes-host">
-          <div class="worker-lanes worker-lanes--mobile mon2-lanes">
-            ${nowPanel({
-              live: running.length > 0,
-              running_body: running.length > 0 ? runningBody(now, running) : '',
-              pr_wait_rows: pr_wait_open.map((row) => miniRow(row)),
-              pr_wait_shelf: pr_wait_shelved,
-              count: running.length + pr_wait_open.length
-            })}
-            ${mobile_metas.map((meta) => lanePane(meta))}
-          </div>
-        </div>
-        ${providerResumeDialogTemplate(
-          provider_resume?.draft || null,
-          provider_resume ? queueOf(provider_resume.root_dir) : {},
-          disabledModelsOf(options.modelVisibilityStore)
-        )}`;
+      const now_count = running.length + pr_wait_open.length;
+      const now_panel = nowPanel({
+        live: running.length > 0,
+        running_body: running.length > 0 ? runningBody(now, running) : '',
+        pr_wait_rows: pr_wait_open.map((row) => miniRow(row)),
+        pr_wait_shelf: pr_wait_shelved,
+        count: now_count
+      });
+      const jumps = [
+        {
+          id: 'worker-now',
+          title: '지금',
+          count: now_count,
+          disabled: !now_panel
+        },
+        ...mobile_metas.map((meta) => ({
+          id: `monitor-${meta.lane}`,
+          title: meta.title,
+          count: by_lane[meta.lane].length,
+          disabled: false
+        }))
+      ];
+      return layout(
+        html`<div class="worker-lanes worker-lanes--mobile mon2-lanes">
+          ${now_panel} ${mobile_metas.map((meta) => lanePane(meta))}
+        </div>`,
+        html`<nav class="mon2-jumps" aria-label="레인 바로가기">
+          ${jumps.map(
+            ({ id, title, count, disabled }) =>
+              html`<button
+                type="button"
+                class="op-btn"
+                aria-controls=${id}
+                ?disabled=${disabled}
+                @click=${() => jumpToLane(id)}
+              >
+                ${title} ${count}
+              </button>`
+          )}
+        </nav>`
+      );
     }
-    // 레인 host는 Worker 탭과 같다 (§4.1): 다섯 레인의 최소 폭 합이 창을 넘으면
-    // 여기서 가로로 스크롤한다 — 라우트 셸은 `overflow: hidden`이라 host가 없으면
-    // 넘친 레인이 잘린다.
+    return layout(
+      html`<div class="worker-lanes mon2-lanes">
+        ${MONITOR_LANES.map((meta) => lanePane(meta))}
+      </div>`
+    );
+  }
+
+  /** @param {string} id */
+  function jumpToLane(id) {
+    const panel = console_el.querySelector(`#${id}`);
+    if (panel instanceof HTMLElement) {
+      panel.tabIndex = -1;
+      panel.focus({ preventScroll: true });
+      panel.scrollIntoView?.({ block: 'start' });
+    }
+  }
+
+  /** Keep the deck host mounted across viewport changes.
+   *
+   * @param {import('lit-html').TemplateResult} panels
+   * @param {import('lit-html').TemplateResult} [jumps]
+   */
+  function layout(panels, jumps) {
     return html`<div class="mon2-deck"></div>
-      <div class="worker-lanes-host">
-        <div class="worker-lanes mon2-lanes">
-          ${MONITOR_LANES.map((meta) => lanePane(meta))}
-        </div>
-      </div>
+      ${jumps}
+      <div class="worker-lanes-host">${panels}</div>
       ${providerResumeDialogTemplate(
         provider_resume?.draft || null,
         provider_resume ? queueOf(provider_resume.root_dir) : {},
@@ -3014,6 +3054,9 @@ export function createMonitorView(mount_element, options) {
       return null;
     }
     deck = createRepoDeck(host, {
+      isMobile: () => is_mobile,
+      openGlobalSettings: () =>
+        document.getElementById('display-settings-btn')?.click(),
       workspaces: () => pipelineStore?.get() || [],
       automationSchedule: options.automationScheduleStore,
       revealWaitSubject: (root_dir, bead_id) => {

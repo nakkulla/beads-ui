@@ -157,12 +157,12 @@ describe('monitor tab styles (UI-eey2)', () => {
     expect(block).not.toMatch(/\.mon2-deck__strip\s*{[^}]*flex-wrap/);
   });
 
-  test('stacks the totals bar and keeps the tile strip swipeable on mobile', () => {
+  test('keeps mobile lane shortcuts in view above the swipeable strip targets', () => {
     const block = monitorBlock();
     const mq = block.slice(block.indexOf('@media (max-width: 640px)'));
 
     expect(mq).toContain('.mon2-deck__bar');
-    expect(mq).toContain('flex-direction: column');
+    expect(mq).toMatch(/\.mon2-jumps\s*{[^}]*position:\s*sticky/);
     expect(mq).toMatch(/\.mon2-deck__strip\s*{[^}]*overflow-x:\s*auto/);
   });
 

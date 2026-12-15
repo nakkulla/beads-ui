@@ -5290,6 +5290,68 @@ describe('모니터 모바일 관제 우선 배치 (UI-5ksp §4.7)', () => {
     }
   );
 
+  test('remembers card visibility independently across mobile and desktop transitions', () => {
+    const input = { workspaces: [workspace()], workspaces_state: [state()] };
+    const { mount, view } = setup(input);
+    view.load();
+    const strip = el(mount, '.mon2-deck__strip');
+    const resize = (/** @type {boolean} */ matches) =>
+      listeners.forEach((fn) => fn({ matches }));
+
+    expect(strip.hidden).toBe(true);
+    click(mount, '[data-act="fold"]');
+    resize(false);
+    expect(el(mount, '.mon2-deck__strip').hidden).toBe(false);
+    click(mount, '[data-act="fold"]');
+    resize(true);
+
+    expect(el(mount, '.mon2-deck__strip').hidden).toBe(false);
+    expect(el(mount, '[data-act="fold"]').getAttribute('aria-expanded')).toBe(
+      'true'
+    );
+    resize(false);
+    expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+  });
+
+  test('opens the existing settings dialog from the folded mobile controls', () => {
+    const { mount, view } = setup({
+      workspaces: [workspace()],
+      workspaces_state: [state()]
+    });
+    const header = document.createElement('button');
+    header.id = 'display-settings-btn';
+    const open = vi.fn();
+    header.addEventListener('click', open);
+    mount.before(header);
+    view.load();
+
+    click(mount, '[data-act="settings"]');
+    click(mount, '[data-act="open-settings"]');
+
+    expect(open).toHaveBeenCalledOnce();
+    expect(el(mount, '.mon2-deck__all').hidden).toBe(false);
+    expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+  });
+
+  test('moves keyboard focus to each mobile lane without toggling it', () => {
+    const { mount, view } = setup({
+      workspaces: [workspace({ attempts: RUNNING })],
+      workspaces_state: [state()]
+    });
+    view.load();
+
+    for (const id of [
+      'worker-now',
+      'monitor-queue',
+      'monitor-runnable',
+      'monitor-done'
+    ]) {
+      click(mount, `.mon2-jumps [aria-controls="${id}"]`);
+
+      expect(document.activeElement?.id).toBe(id);
+    }
+  });
+
   test('stacks 지금 · 대기 · 후보 · 완료 in DOM order', () => {
     const { mount, view } = setup({
       workspaces: [

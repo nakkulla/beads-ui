@@ -249,6 +249,143 @@ afterEach(() => {
   }
 });
 
+test('finds idle repositories and opens their settings while folded', () => {
+  const { mount, deck, openSettings } = setup({
+    rows: [
+      state(),
+      state({ root_dir: WS_B, name: 'repo-b', auto_advance: true })
+    ]
+  });
+  deck.render();
+  click(mount, '[data-act="fold"]');
+  click(mount, '[data-act="browse"]');
+  expect(
+    mount.querySelectorAll('.mon2-deck__catalog .mon2-deck__name')
+  ).toHaveLength(1);
+
+  const input = /** @type {HTMLInputElement} */ (
+    el(mount, '.mon2-deck__search')
+  );
+  input.value = ' B ';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  deck.render();
+  click(mount, '.mon2-deck__catalog [data-act="gear"]');
+
+  expect(openSettings).toHaveBeenCalledWith(WS_B);
+  expect(input.value).toBe(' B ');
+  expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+});
+
+test('restores favorites by repository path after a folded deck remounts', () => {
+  const rows = [
+    state(),
+    state({ root_dir: WS_B, name: 'repo-b', auto_advance: true })
+  ];
+  const first = setup({ rows });
+  first.deck.render();
+  click(first.mount, '[data-act="fold"]');
+  click(first.mount, '[data-act="browse"]');
+  click(first.mount, '[data-view="전체"]');
+  click(
+    first.mount,
+    `.mon2-deck__catalog [data-root-dir="${WS_B}"] [data-act="favorite"]`
+  );
+
+  const { mount, deck } = setup({
+    rows: [rows[0], { ...rows[1], name: 'renamed' }]
+  });
+  deck.render();
+  click(mount, '[data-act="browse"]');
+  click(mount, '[data-view="즐겨찾기"]');
+
+  expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+  expect(
+    Array.from(
+      mount.querySelectorAll('.mon2-deck__catalog .mon2-deck__name'),
+      (node) => node.textContent
+    )
+  ).toEqual(['renamed']);
+  expect(deck.focusRoot()).toBeNull();
+});
+
+test('opens period usage on demand while the repository strip stays folded', () => {
+  const { mount, deck } = setup({ done: [{ usage: { input_tokens: 1000 } }] });
+  deck.render();
+  click(mount, '[data-act="fold"]');
+  expect(el(mount, '.mon2-deck__total-tokens').hidden).toBe(true);
+
+  click(mount, '[data-act="usage"]');
+  deck.render();
+
+  expect(el(mount, '.mon2-deck__total-tokens').hidden).toBe(false);
+  expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+});
+
+test('shows shared execution values once and names exceptions in settings', () => {
+  const { mount, deck } = setup({
+    rows: [
+      state(),
+      state({ root_dir: WS_B, name: 'repo-b' }),
+      state({
+        root_dir: '/c',
+        name: 'repo-c',
+        session_defaults: { impl_review_model: 'self' }
+      })
+    ]
+  });
+  deck.render();
+
+  click(mount, '[data-act="settings"]');
+
+  expect(el(mount, '.mon2-deck__models').hidden).toBe(false);
+  expect(
+    mount.querySelectorAll(
+      '.mon2-deck__models .mon2-deck__chip[title*="gpt-5.6-sol"]'
+    )
+  ).not.toHaveLength(0);
+  expect(el(mount, '.mon2-deck__models').textContent).toContain('repo-c');
+  expect(el(mount, '.mon2-deck__models').textContent).toContain(
+    '구현 리뷰 자체 검토'
+  );
+  expect(el(mount, '.mon2-deck__strip').textContent).not.toContain(
+    '구현 리뷰 자체 검토'
+  );
+  expect(el(mount, '.mon2-deck__gear').textContent).toContain('공통');
+});
+
+test('pages through cards without losing position or highlight on a push and fold', () => {
+  const { mount, deck, setRows } = setup({
+    rows: [state(), state({ root_dir: WS_B, name: 'repo-b' })]
+  });
+  deck.render();
+  const strip = el(mount, '.mon2-deck__strip');
+  Object.defineProperties(strip, {
+    clientWidth: { value: 240 },
+    scrollWidth: { value: 480 }
+  });
+  click(mount, '.mon2-deck__tile');
+  click(mount, '[data-act="next"]');
+  expect(strip.scrollLeft).toBe(240);
+
+  click(mount, '[data-act="fold"]');
+  setRows([state({ revision: 2 }), state({ root_dir: WS_B, name: 'repo-b' })]);
+  deck.render();
+  click(mount, '[data-act="fold"]');
+
+  expect(el(mount, '.mon2-deck__strip').scrollLeft).toBe(240);
+  expect(deck.focusRoot()).toBe(WS_A);
+  click(mount, '[data-act="previous"]');
+  expect(strip.scrollLeft).toBe(0);
+});
+
+test('omits the load when the snapshot lacks the slot capacity', () => {
+  const { mount, deck } = setup({ rows: [state({ slots: undefined })] });
+
+  deck.render();
+
+  expect(mount.querySelector('.mon2-deck__load')).toBeNull();
+});
+
 describe('createRepoDeck classification (UI-thwe)', () => {
   test('draws a tile for a repo whose only pipeline is runnable candidates', () => {
     const { mount, deck } = setup({
@@ -999,6 +1136,31 @@ describe('createRepoDeck 저장소 작업 배지 (UI-f2sy §7)', () => {
       `.mon2-deck__tile[data-root-dir="${root_dir}"] [data-act="repo-ops"]`
     );
   }
+
+  test('lists each repository needing attention once while the strip stays folded', () => {
+    const { mount, deck, setRows, openRepoOps } = twoRepos({
+      [WS_A]: { operations: [FAILED_CARD], cleanup_failures: [] }
+    });
+    deck.render();
+    click(mount, '[data-act="fold"]');
+
+    click(mount, '[data-act="attention"]');
+    expect(el(mount, '[data-act="attention"]').textContent).toContain(
+      '확인 필요 2'
+    );
+    setRows([
+      state({ auto_advance: true }),
+      state({ root_dir: WS_B, name: 'repo-b', auto_advance: true })
+    ]);
+    deck.render();
+    click(mount, '.mon2-deck__catalog [data-act="repo-ops"]');
+
+    expect(el(mount, '[data-act="attention"]').textContent).toContain(
+      '확인 필요 1'
+    );
+    expect(openRepoOps).toHaveBeenCalledWith(WS_A);
+    expect(el(mount, '.mon2-deck__strip').hidden).toBe(true);
+  });
 
   test('draws the unresolved count of failed operations and stopped cleanups', () => {
     const { mount, deck } = twoRepos({
