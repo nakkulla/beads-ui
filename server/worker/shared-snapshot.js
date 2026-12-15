@@ -15,7 +15,12 @@ import {
   sharedMarked
 } from './shared-design.js';
 import { repositories } from './shared-repository.js';
-import { readSharedGroup, sharedFailure } from './shared-spec.js';
+import {
+  cancelled,
+  completedResult,
+  readSharedGroup,
+  sharedFailure
+} from './shared-spec.js';
 
 /** @typedef {import('../workspace-snapshot-coordinator.js').WorkspaceSnapshot} Snapshot */
 
@@ -138,12 +143,19 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
     }
     return row;
   }
+  /** @param {string} root
+   * @param {any} issue */
+  async function readEdges(root, issue) {
+    const ids = (await peer(root))?.blocks_out.get(issue.id) || [];
+    return ids.map((id) => ({ id, type: 'blocks' }));
+  }
   for (const row of rows) {
     try {
       const ref = reference(row);
       const key = JSON.stringify([ref.owner, ref.origin]);
       const pending =
-        groups.get(key) || readSharedGroup(row, { locations, read });
+        groups.get(key) ||
+        readSharedGroup(row, { locations, read, edges: readEdges });
       groups.set(key, pending);
       const group = await pending;
       const { design, ledger, source, pin, revision, spec_id, plan_path } =
@@ -192,36 +204,35 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
             group.validateRow(name, root, issue);
             const meta = issue.metadata;
             const blockers = view?.blocks_out.get(issue.id) || [];
-            const reason =
-              issue.status !== 'closed' &&
-              (record.impact !== group.approved.get(name) ||
-                record.impact !== group.published.get(name))
-                ? 'shared_spec_changed'
-                : edges.some(
-                      (/** @type {string} */ id) => !blockers.includes(id)
-                    )
-                  ? 'shared_spec_edge'
-                  : Object.hasOwn(meta, 'awaiting_user')
-                    ? 'awaiting_user'
-                    : Object.hasOwn(meta, 'external_wait')
-                      ? 'external_wait'
-                      : '';
+            let reason = '';
+            if (group.changed(name)) {
+              try {
+                await group.check(root, issue, true);
+              } catch (error) {
+                reason = sharedFailure(error);
+              }
+            }
+            reason ||= edges.some(
+              (/** @type {string} */ id) => !blockers.includes(id)
+            )
+              ? 'shared_spec_edge'
+              : Object.hasOwn(meta, 'awaiting_user')
+                ? 'awaiting_user'
+                : Object.hasOwn(meta, 'external_wait')
+                  ? 'external_wait'
+                  : '';
             return {
               ...base,
               status: issue.status,
               accepted:
-                issue.status === 'closed' &&
+                !reason &&
+                completedResult(issue, record, entry) &&
                 accepted?.[name]?.id === record.id &&
-                meta.shared_result?.revision === record.revision &&
-                meta.shared_result.verified === true &&
-                meta.shared_result.deployed === true &&
                 isDeepStrictEqual(accepted[name].result, meta.shared_result),
               reason,
               root_dir: registered_root,
               pr_url: meta.pr_url || '',
-              cancelled: /cancel|취소|duplicate|refuted|no-delta/iu.test(
-                issue.close_reason || ''
-              )
+              cancelled: cancelled(issue)
             };
           } catch (error) {
             return { ...base, status: 'unknown', reason: sharedFailure(error) };

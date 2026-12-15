@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,7 +65,21 @@ export async function blob(repo, revision, filename) {
       entry.endsWith('\t' + filename + '\0'),
     'shared_spec_unavailable'
   );
-  return readGit(repo.root, ['cat-file', 'blob', revision + ':' + filename]);
+  const content = await readGit(repo.root, [
+    'cat-file',
+    'blob',
+    revision + ':' + filename
+  ]);
+  // A truncated or invalid UTF-8 read must never become comparison evidence.
+  const oid = createHash('sha1')
+    .update('blob ' + Buffer.byteLength(content) + '\0')
+    .update(content)
+    .digest('hex');
+  requireShared(
+    entry.split('\t')[0].endsWith(' ' + oid),
+    'shared_spec_unavailable'
+  );
+  return content;
 }
 
 /** One immutable source per group resolution. Never cache a failed proof.
