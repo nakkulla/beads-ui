@@ -3732,11 +3732,12 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
       if (record.superseded_by && record.superseded_by !== next[0]) {
         const success = operations[record.superseded_by];
         if (
-          record.state !== 'failed' ||
+          (record.state !== 'failed' &&
+            record.covered_by !== record.superseded_by) ||
           next.length ||
           !valid(success) ||
           success.state !== 'succeeded' ||
-          success.superseded_by ||
+          (success.superseded_by && !record.covered_by) ||
           seen.has(record.superseded_by)
         ) {
           break;
@@ -4759,6 +4760,48 @@ export function decorateQueue(
       public_queue.interactive_sessions
     )
   );
+  // Receipts survive card retention and bind an unconfirmed click to its run.
+  const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
+    overlaid
+  );
+  const blocked_by = Object.values(journal.repo_operations || {}).find(
+    (row) =>
+      row.repo_id === repo_id && row.execution_hold === 'cleanup_unconfirmed'
+  );
+  public_queue.manual_deploy_requests = (journal.manual_deploy_requests || [])
+    .filter((row) => row.repo_id === repo_id)
+    .map((row) => {
+      const run = row.execution_id
+        ? journal.repo_operations[row.execution_id]
+        : null;
+      const linked =
+        run &&
+        run.manual_request === row.operation_id &&
+        run.repo_id === row.repo_id
+          ? run
+          : null;
+      return {
+        operation_id: row.operation_id,
+        request_id: row.request_id,
+        repo_id: row.repo_id,
+        placement: row.placement,
+        order: row.order,
+        requested_at: row.requested_at,
+        execution_id: row.execution_id,
+        state: row.failure
+          ? 'failed'
+          : linked?.execution_hold
+            ? 'unknown'
+            : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
+        target_sha: linked?.target_sha ?? null,
+        reason:
+          row.failure ??
+          linked?.hold_reason ??
+          linked?.failure?.code ??
+          (!row.execution_id ? blocked_by?.hold_reason : null) ??
+          null
+      };
+    });
   public_queue.repo_operation_policy = projectRepoOperationPolicy();
   public_queue.landing_deploy_failures = landingDeployFailuresOf(overlaid);
   // Session-owned human-needed rows (UI-gske §3.1): an unattached workspace
@@ -7824,15 +7867,8 @@ function replyProviderProbe(ws, req, key, result) {
 }
 
 /**
- * Handle `worker-repo-operation-deploy-run`. Payload: `{ repo_id }`.
- *
- * The 배포 실행 click (UI-s582 §3). The target is NOT an input: the workspace's
- * base resolver pins remote, base and the fetched tip, and the declared script
- * is read from THAT tip. `repo_id` is REQUIRED and is the client naming the
- * repository it drew the button for — it rides the snapshot as
- * `workspace_info.repo_ops.repo_id`. The authority is the registered
- * attachment, so an absent, empty or non-matching value is refused rather than
- * redirected onto a repository the person was not looking at.
+ * Admit a settings confirmation. Never accept a client-supplied execution
+ * target. The attachment checks the repository against its registered path.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -7855,7 +7891,9 @@ export async function handleWorkerRepoOperationDeployRun(ws, req) {
   let result;
   try {
     result = await startWorkerRepoOperationDeployRun(key, {
-      repo_id: p.repo_id
+      repo_id: p.repo_id,
+      placement: p.placement,
+      request_id: p.request_id
     });
   } catch (err) {
     log('repo-operation deploy run failed for %s: %o', key, err);

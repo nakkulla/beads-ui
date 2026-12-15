@@ -5242,6 +5242,542 @@ describe('manual deploy run', () => {
     });
   }
 
+  /** @param {Record<string, any>} [options] */
+  function manualQueue(options = {}) {
+    const starts = /** @type {any[]} */ ([]);
+    const launches = new Map();
+    const markers = new Map();
+    const state = {
+      busy: false,
+      tip: TARGET,
+      alive: true,
+      head: /** @type {string|null} */ (null)
+    };
+    const runner = {
+      start(/** @type {any} */ input) {
+        starts.push(input);
+        const identity = {
+          pid: 100 + starts.length,
+          pgid: 100 + starts.length,
+          started_at: Date.now()
+        };
+        const log_path = path.join(root, 'deploy.log');
+        launches.set(input.operation_id, {
+          ...identity,
+          log_path,
+          target_sha: input.target_sha,
+          script_identity: identity
+        });
+        return { ok: true, process_identity: identity, log_path };
+      },
+      readLaunchMarker: (/** @type {string} */ _ws, /** @type {string} */ id) =>
+        launches.get(id) ?? null,
+      readMarker: (/** @type {string} */ _ws, /** @type {string} */ id) =>
+        markers.get(id) ?? null,
+      processController: {
+        probe: () => ({ state: state.alive ? 'owned' : 'gone' })
+      }
+    };
+    const git = gitWithAncestry(options.ancestry || {}, {
+      config: CONFIG + '\ntimeout_mode = "progress"'
+    });
+    const restart = () =>
+      manualCoordinatorFor({
+        runner,
+        resolveBase: async () => ({ ...RESOLVED_BASE, base_oid: state.tip }),
+        gitRun: async (/** @type {string[]} */ args) => {
+          if (
+            ['ls-tree', 'show'].includes(args[0]) &&
+            args[1].startsWith(ADVANCED_HEAD)
+          ) {
+            const response = await git([
+              args[0],
+              args[1].replace(ADVANCED_HEAD, TARGET),
+              ...args.slice(2)
+            ]);
+            return {
+              ...response,
+              stdout: response.stdout.replace('d'.repeat(40), 'a'.repeat(40))
+            };
+          }
+          return git(args);
+        },
+        deployLock: async () =>
+          state.busy
+            ? { ok: false, code: 'deploy_lock_busy' }
+            : { ok: true, release: async () => {} },
+        deployWorktree: {
+          bindTarget: async () => ({ ok: true, target_sha: state.tip }),
+          readState: async () => ({ ok: true, clean: true, head: state.head }),
+          ensureAligned: async () => ({ ok: true, path: root }),
+          verifyAligned: async () => ({ ok: true })
+        },
+        ...options
+      });
+    /**
+     * @param {string} id
+     * @param {number} [exit_code]
+     */
+    function finish(id, exit_code = 0) {
+      const launch = launches.get(id);
+      markers.set(id, {
+        exit_code,
+        signal: null,
+        started_at: launch.started_at,
+        finished_at: launch.started_at + 1,
+        target_sha: launch.target_sha
+      });
+    }
+    return { ...restart(), restart, starts, state, launches, markers, finish };
+  }
+
+  /** @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} operation_id
+   * @param {Record<string, any>} [patch] */
+  function queueAutomatic(store, operation_id, patch = {}) {
+    const result = store.ensureRepoOperation(root, {
+      operation_id,
+      repo_id: root,
+      kind: 'deploy',
+      subjects: [{ bead_id: 'UI-' + operation_id, merged_sha: HEAD }],
+      effective_base_sha: TARGET,
+      target_base: 'main',
+      target_sha: TARGET,
+      script_mode: '100755',
+      script_blob_sha: 'd'.repeat(40),
+      timeout_mode: 'progress',
+      timeout_ms: 600000,
+      ...patch
+    });
+    return result.queue.repo_operations[operation_id].attempt_id;
+  }
+
+  test('T2 coalesces concurrent keys and keeps legacy clicks independent', async () => {
+    const { coordinator, store } = manualQueue();
+    const request = {
+      request_id: 'same',
+      placement: /** @type {const} */ ('front')
+    };
+
+    const [one, two] = await Promise.all([
+      coordinator.requestManualDeploy(request),
+      coordinator.requestManualDeploy(request)
+    ]);
+    const conflict = await coordinator.requestManualDeploy({
+      ...request,
+      placement: 'normal'
+    });
+    const legacy = await Promise.all([
+      coordinator.requestManualDeploy(),
+      coordinator.requestManualDeploy()
+    ]);
+
+    expect(one).toMatchObject({ ok: true, operation_id: expect.any(String) });
+    expect(two).toEqual(one);
+    expect(conflict.ok).toBe(false);
+    expect(legacy[0]).not.toEqual(legacy[1]);
+    expect(
+      store.snapshot(root).manual_deploy_requests.map((row) => row.placement)
+    ).toEqual(['front', 'normal', 'normal']);
+    expect(store.snapshot(root).manual_deploy_seq).toBe(0);
+  });
+
+  test.each([
+    { placement: 'other' },
+    { placement: 'front' },
+    { request_id: '' },
+    { request_id: 'bad key' },
+    { request_id: null }
+  ])('T2 refuses malformed requests %j before admission', async (input) => {
+    const { coordinator, store } = manualQueue();
+
+    const result = await coordinator.requestManualDeploy(
+      /** @type {any} */ (input)
+    );
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(root).manual_deploy_requests).toEqual([]);
+  });
+
+  test('T2 refuses a failed admission write and an opted-out lane', async () => {
+    const { coordinator, store, starts } = manualQueue();
+    store.snapshot(root);
+    fs.mkdirSync(path.join(root, 'queue.json'));
+
+    const refused = await coordinator.requestManualDeploy({
+      request_id: 'unsaved'
+    });
+    fs.rmdirSync(path.join(root, 'queue.json'));
+    store.setRepoOpsOptOut(root, {
+      expected_revision: store.snapshot(root).revision,
+      kind: 'deploy',
+      opted_out: true
+    });
+    const opted_out = await coordinator.requestManualDeploy();
+
+    expect(refused).toMatchObject({
+      ok: false,
+      reason: 'deploy_request_save_failed'
+    });
+    expect(opted_out).toMatchObject({ ok: false, reason: 'deploy_opted_out' });
+    expect(starts).toEqual([]);
+  });
+
+  test.each(['front', 'normal'])(
+    'T3 serializes %s admission against active, queued and retrying deployments',
+    async (placement) => {
+      const { coordinator, store, starts, finish } = manualQueue();
+      const active = await coordinator.ensureDeploy(FIRST_DEPLOY);
+      queueAutomatic(store, 'B');
+      const attempt_id = queueAutomatic(store, 'C');
+      store.startRepoOperation(root, {
+        operation_id: 'C',
+        attempt_id,
+        process_identity: { pid: 44, pgid: 44, started_at: 2 },
+        log_path: path.join(root, 'C.log')
+      });
+      store.deferRepoOperationRetry(root, {
+        operation_id: 'C',
+        attempt_id,
+        exit_code: 1,
+        signal: null,
+        failure: {
+          code: 'script_failed',
+          fingerprint: 'first',
+          detail: '',
+          interrupted: false
+        }
+      });
+
+      const receipt = await coordinator.requestManualDeploy({
+        request_id: 'clicked',
+        placement: /** @type {'front'|'normal'} */ (placement)
+      });
+      await coordinator.reconcile(root);
+      expect(receipt.ok).toBe(true);
+      expect(store.snapshot(root).manual_deploy_requests[0]).toMatchObject({
+        placement,
+        execution_id: null
+      });
+      expect(starts.map((row) => row.operation_id)).toEqual([
+        active.operation_id
+      ]);
+      finish(starts[0].operation_id);
+      await Promise.all([
+        coordinator.wakeDeploy('B'),
+        coordinator.reconcile(root),
+        coordinator.reconcile(root)
+      ]);
+      if (placement === 'normal') {
+        expect(starts[1].operation_id).toBe('C');
+        finish('C');
+        await coordinator.reconcile(root);
+        expect(starts[2].operation_id).toBe('B');
+        finish('B');
+        await coordinator.reconcile(root);
+      }
+
+      const request = store.snapshot(root).manual_deploy_requests[0];
+      expect(starts.at(-1).operation_id).toBe(request.execution_id);
+      expect(starts).toHaveLength(placement === 'front' ? 2 : 4);
+    }
+  );
+
+  test('T3 puts the latest insertion first and keeps later automatic admissions behind normal requests', async () => {
+    const { store, coordinator, finish, starts } = manualQueue();
+    await coordinator.requestManualDeploy({ request_id: 'ordinary' });
+    await coordinator.requestManualDeploy({
+      request_id: 'first',
+      placement: 'front'
+    });
+    await coordinator.requestManualDeploy({
+      request_id: 'last',
+      placement: 'front'
+    });
+
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    for (const request_id of ['last', 'first', 'ordinary']) {
+      await coordinator.reconcile(root);
+      expect(
+        store
+          .snapshot(root)
+          .manual_deploy_requests.find((row) => row.request_id === request_id)
+          ?.execution_id
+      ).toEqual(starts.at(-1).operation_id);
+      finish(starts.at(-1).operation_id);
+    }
+
+    expect(starts).toHaveLength(3);
+  });
+
+  test('T4 resolves a new tip and its script after lock contention, keeping an internal rerun out', async () => {
+    const { state, starts, store, coordinator } = manualQueue();
+    state.busy = true;
+    await coordinator.requestManualDeploy({ request_id: 'waiting' });
+    await coordinator.reconcile(root);
+    const internal = await coordinator.runManualDeploy({
+      expected_target_sha: TARGET
+    });
+    expect(starts).toEqual([]);
+
+    state.tip = ADVANCED_HEAD;
+    state.busy = false;
+    await coordinator.reconcile(root);
+
+    expect(internal).toEqual({ ok: false, reason: 'deploy_in_flight' });
+    expect(starts[0].target_sha).toBe(ADVANCED_HEAD);
+    expect(
+      store.snapshot(root).repo_operations[starts[0].operation_id]
+        .script_blob_sha
+    ).toBe('a'.repeat(40));
+  });
+
+  test.each(['queued', 'retry_pending'])(
+    'T4 starts a %s automatic deploy in the same pass when the front request loses its target',
+    async (state) => {
+      const { coordinator, store, starts, finish } = manualQueue({
+        resolveBase: async (/** @type {{force?:boolean}} */ options) =>
+          options.force ? { ok: false } : RESOLVED_BASE
+      });
+      const retry = state === 'retry_pending';
+      const run = await coordinator.ensureDeploy({
+        ...FIRST_DEPLOY,
+        enqueue_only: !retry
+      });
+      const id = String(run.operation_id);
+      if (retry) {
+        finish(id, 1);
+        await coordinator.reconcile(root);
+      }
+      expect(store.snapshot(root).repo_operations[id].state).toBe(state);
+      await coordinator.requestManualDeploy({
+        request_id: 'missing-tip',
+        placement: 'front'
+      });
+
+      await coordinator.reconcile(root);
+
+      expect(store.snapshot(root).manual_deploy_requests[0].failure).toBe(
+        'target_unresolved'
+      );
+      expect(starts.map((entry) => entry.operation_id)).toEqual(
+        retry ? [id, id] : [id]
+      );
+    }
+  );
+
+  test('T4 stops a divergent request and continues with the next eligible click', async () => {
+    const { coordinator, state, starts, store } = manualQueue({
+      ancestry: { [`${TARGET}->${HEAD}`]: false, [`${HEAD}->${TARGET}`]: false }
+    });
+    state.head = HEAD;
+    await coordinator.requestManualDeploy();
+
+    await coordinator.reconcile(root);
+    state.head = TARGET;
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+
+    expect(store.snapshot(root).manual_deploy_requests[0].failure).toBe(
+      'remote_history_not_monotonic'
+    );
+    expect(starts).toHaveLength(1);
+  });
+
+  test('T5 waits for both processes to exit after losing the terminal marker', async () => {
+    const { coordinator, starts, state } = manualQueue();
+    await coordinator.ensureDeploy(FIRST_DEPLOY);
+    await coordinator.requestManualDeploy({
+      placement: 'front',
+      request_id: 'after-exit'
+    });
+    await coordinator.reconcile(root);
+    expect(starts).toHaveLength(1);
+
+    state.alive = false;
+    await coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(2);
+  });
+
+  test('T6 restores pending, reserved and started clicks and replays the receipt after success', async () => {
+    const { coordinator, restart, starts, finish } = manualQueue();
+    const input = { request_id: 'persist' };
+    const admission = await coordinator.requestManualDeploy(input);
+    const pending = restart();
+    const rename = fs.renameSync;
+    const interrupt = vi
+      .spyOn(fs, 'renameSync')
+      .mockImplementation((source, destination) => {
+        if (destination === path.join(root, 'queue.json')) {
+          const saved = JSON.parse(fs.readFileSync(source, 'utf8'));
+          const row = saved.manual_deploy_requests[0];
+          if (
+            saved.repo_operations[row.execution_id]
+              ?.deploy_launch_requested_at !== undefined
+          ) {
+            throw new Error('interrupted before the launch claim');
+          }
+        }
+        rename(source, destination);
+      });
+    try {
+      await pending.coordinator.reconcile(root);
+    } finally {
+      interrupt.mockRestore();
+    }
+    const reserved =
+      pending.store.snapshot(root).manual_deploy_requests[0].execution_id;
+    expect(reserved).toBeTruthy();
+    expect(starts).toEqual([]);
+
+    await restart().coordinator.reconcile(root);
+    expect(starts[0].operation_id).toBe(reserved);
+    const next = restart();
+    await next.coordinator.reconcile(root);
+    finish(starts[0].operation_id);
+    await next.coordinator.reconcile(root);
+    const recovered = restart();
+    expect(await recovered.coordinator.requestManualDeploy(input)).toEqual(
+      admission
+    );
+    await recovered.coordinator.requestManualDeploy({ request_id: 'explicit' });
+    await recovered.coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(2);
+    expect(starts[0].operation_id).not.toBe(starts[1].operation_id);
+  });
+
+  test('T6 never repeats a claimed start without a handshake after restart', async () => {
+    const { coordinator, restart, starts, launches } = manualQueue();
+    await coordinator.requestManualDeploy({ request_id: 'unknown' });
+    await coordinator.reconcile(root);
+    const file = path.join(root, 'queue.json');
+    const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const row = queue.repo_operations[starts[0].operation_id];
+    Object.assign(row, {
+      state: 'queued',
+      started_at: null,
+      deploy_launch_requested_at: Date.now() - 10000,
+      process_identity: null,
+      log_path: null
+    });
+    launches.clear();
+    fs.writeFileSync(file, JSON.stringify(queue));
+
+    const recovered = restart();
+    await recovered.coordinator.reconcile(root);
+    await recovered.coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(1);
+    expect(
+      recovered.store.snapshot(root).repo_operations[starts[0].operation_id]
+        .execution_hold
+    ).toBe('cleanup_unconfirmed');
+  });
+
+  test('T7 restores only fully covered held subjects from a saved successful run', async () => {
+    const { coordinator, store, restart, state, starts } = manualQueue({
+      ancestry: { [`${APPROVED}->${TARGET}`]: false }
+    });
+    state.head = TARGET;
+    for (const [id, patch] of Object.entries({
+      A: {},
+      partial: {
+        subjects: [
+          { bead_id: 'UI-partial', merged_sha: HEAD },
+          { bead_id: 'UI-missing', merged_sha: APPROVED }
+        ]
+      },
+      other: { repo_id: path.join(root, 'other') },
+      branch: { target_base: 'release' }
+    })) {
+      const attempt_id = queueAutomatic(store, id, patch);
+      store.holdRepoOperation(root, {
+        operation_id: id,
+        attempt_id,
+        hold: 'deployment_unconfirmed',
+        reason: 'deployment_exit_missing'
+      });
+    }
+    await coordinator.requestManualDeploy({
+      request_id: 'cover',
+      placement: 'front'
+    });
+    await coordinator.reconcile(root);
+    const operation_id = starts[0].operation_id;
+    const attempt_id =
+      store.snapshot(root).repo_operations[operation_id].attempt_id;
+    store.settleRepoOperation(root, {
+      operation_id,
+      attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+
+    const next = restart();
+    await next.coordinator.reconcile(root);
+    const evidence = await next.coordinator.deploymentEvidence('A', {
+      target_base: 'main',
+      merged_sha: HEAD,
+      bead_id: 'UI-A'
+    });
+    const rows = next.store.snapshot(root).repo_operations;
+
+    expect(evidence).toMatchObject({
+      state: 'succeeded',
+      operation_id,
+      covered_operation_id: 'A'
+    });
+    expect(next.store.claimCoverageResume(root, 'A', 'UI-A').ok).toBe(true);
+    expect(next.store.claimCoverageResume(root, 'A', 'UI-A').ok).toBe(false);
+    expect(rows.A.superseded_by).toBe(operation_id);
+    for (const id of ['partial', 'other', 'branch']) {
+      expect(rows[id]).toMatchObject({
+        superseded_by: null,
+        execution_hold: 'deployment_unconfirmed'
+      });
+    }
+    expect(starts).toHaveLength(1);
+  });
+
+  test('T7 preserves the prior hold and the retry budget across repeated manual failures', async () => {
+    const { coordinator, store, finish, starts, restart } = manualQueue();
+    const attempt_id = queueAutomatic(store, 'held');
+    store.holdRepoOperation(root, {
+      operation_id: 'held',
+      attempt_id,
+      hold: 'deployment_unconfirmed',
+      reason: 'deployment_exit_missing'
+    });
+    const input = { request_id: 'fails' };
+    await coordinator.requestManualDeploy(input);
+    await coordinator.reconcile(root);
+    const id = starts[0].operation_id;
+    finish(id, 1);
+    await coordinator.reconcile(root);
+
+    const recovered = restart();
+    await recovered.coordinator.requestManualDeploy(input);
+    await recovered.coordinator.reconcile(root);
+    finish(id, 1);
+    await recovered.coordinator.reconcile(root);
+    await recovered.coordinator.reconcile(root);
+    const checked = await recovered.coordinator.confirmDeployment({
+      repo_id: root,
+      operation_id: 'held',
+      attempt_id,
+      target_sha: TARGET,
+      confirmed: true
+    });
+
+    expect(checked.ok).toBe(true);
+    expect(
+      recovered.store.snapshot(root).repo_operations[id].retry?.consumed_key
+    ).toBeTruthy();
+    expect(starts).toHaveLength(2);
+  });
+
   test('refuses when the fetched tip declares no deploy', async () => {
     const { coordinator } = manualCoordinatorFor({
       gitRun: gitForTargetPolicy({ config: 'base = "main"' })

@@ -23,17 +23,26 @@ const DEPLOY_RUN_REFUSALS = {
   deploy_not_declared: '선언 없음',
   deploy_opted_out: '이 workspace에서 배포 실행이 꺼져 있음',
   deploy_in_flight: '배포 진행 중',
+  deploy_request_save_failed: '배포 요청을 저장하지 못함',
+  deploy_request_conflict: '이미 접수된 요청과 순서가 다름',
+  invalid_deploy_request: '배포 요청 번호나 순서가 잘못됨',
+  deployment_exit_missing: '이전 배포의 종료 기록 없음',
+  deploy_launch_missing: '실행 시작 여부 미확인',
+  supervisor_lost: '배포 프로세스 종료 미확인',
   target_unresolved: '대상 tip을 확정하지 못함',
   remote_history_not_monotonic: '배포 워크트리와 원격 이력이 갈라짐'
 };
 
-/**
- * Operation states that still hold the deploy lane. A record in any of them
- * means the next click has nothing to start.
- *
- * @type {Set<string>}
- */
-const DEPLOY_IN_FLIGHT_STATES = new Set(['queued', 'running', 'retry_pending']);
+/** @typedef {{repo_id:string,request_id:string,placement:'front'|'normal'}} DeployClick */
+/** @type {Record<string,string>} */
+const DEPLOY_STATES = {
+  queued: '접수 · 대기 중',
+  running: '실행 중',
+  failed: '실패',
+  succeeded: '성공',
+  retry_pending: '재시도 대기',
+  cancelled: '취소'
+};
 
 /**
  * Build the Worker screen's repo-operation settings section.
@@ -148,14 +157,6 @@ export function createRepoOpsSettings(options) {
   }
 
   /**
-   * @returns {any[]} The snapshot's projected operation cards.
-   */
-  function currentOperations() {
-    const cards = currentQueue().repo_operations;
-    return Array.isArray(cards) ? cards : [];
-  }
-
-  /**
    * The canonical repository this workspace's declaration was resolved against,
    * as the SERVER names it (`workspace_info.repo_ops.repo_id`). Every 배포 실행
    * click carries it so the server can refuse a click that came from a screen
@@ -171,46 +172,192 @@ export function createRepoOpsSettings(options) {
     return typeof repo_id === 'string' && repo_id ? repo_id : null;
   }
 
-  /**
-   * Whether a deploy for this repository is still in flight. Derived from the
-   * projected cards, which is the only place the client learns about lane
-   * occupancy — the button must not offer a click the server would refuse.
-   *
-   * @returns {boolean}
-   */
-  function deployInFlight() {
-    return currentOperations().some(
-      (card) =>
-        card &&
-        card.kind === 'deploy' &&
-        DEPLOY_IN_FLIGHT_STATES.has(card.state)
+  /** @type {{repo_id:string,placement:'front'|'normal'}|null} */
+  let confirmation = null;
+  /** @type {DeployClick|null} */
+  let sending = null;
+  /** @type {DeployClick|null} */
+  let unknown = null;
+  /** @type {{repo_id:string,operation_id:string}|null} */
+  let accepted = null;
+
+  /** @param {string} repo_id */
+  function receipts(repo_id) {
+    const rows = currentQueue().manual_deploy_requests;
+    return /** @type {any[]} */ (Array.isArray(rows) ? rows : []).filter(
+      (row) => row.repo_id === repo_id
     );
   }
 
-  /**
-   * The 배포 실행 button (UI-s582 §3). Drawn only where there is something to
-   * run: a DECLARED deploy lane this workspace has not opted out of. It carries
-   * no target input — the server pins the fetched remote tip itself.
-   *
-   * @returns {import('lit-html').TemplateResult}
-   */
+  /** @param {string} repo_id */
+  function unconfirmed(repo_id) {
+    let pending = unknown?.repo_id === repo_id ? unknown : null;
+    if (!pending) {
+      try {
+        pending = JSON.parse(
+          sessionStorage.getItem('deploy-click:' + repo_id) || 'null'
+        );
+      } catch {
+        return null;
+      }
+    }
+    if (
+      !pending ||
+      pending.repo_id !== repo_id ||
+      !pending.request_id ||
+      !['normal', 'front'].includes(pending.placement) ||
+      receipts(repo_id).some((row) => row.request_id === pending?.request_id)
+    ) {
+      return null;
+    }
+    return pending;
+  }
+
+  /** @param {MouseEvent} event
+   * @param {string} seam */
+  function renderAndFocus(event, seam) {
+    const lane = /** @type {HTMLElement} */ (event.currentTarget).closest(
+      '[data-lane="deploy"]'
+    );
+    doRender();
+    const focus = /** @type {HTMLElement|null} */ (
+      lane?.querySelector('[data-seam="repo-ops-deploy-' + seam + '"]')
+    );
+    focus?.focus();
+  }
+
   function deployRunButton() {
-    const blocked = deployInFlight();
-    const unnamed = currentRepoId() === null;
+    const repo_id = currentRepoId();
+    const draft = confirmation;
+    if (draft && draft.repo_id === repo_id) {
+      return html` <select
+          class="ui-select"
+          aria-label="배포 순서"
+          data-seam="repo-ops-deploy-placement"
+          @change=${(/** @type {Event} */ event) => {
+            draft.placement =
+              /** @type {HTMLSelectElement} */ (event.target).value === 'normal'
+                ? 'normal'
+                : 'front';
+          }}
+        >
+          <option value="front" ?selected=${draft.placement === 'front'}>
+            맨 앞 삽입
+          </option>
+          <option value="normal" ?selected=${draft.placement === 'normal'}>
+            일반 대기
+          </option>
+        </select>
+        <button
+          type="button"
+          class="op-btn op-btn--primary"
+          data-seam="repo-ops-deploy-confirm"
+          @click=${() => {
+            if (draft !== confirmation) {
+              return;
+            }
+            confirmation = null;
+            void runDeploy({
+              ...draft,
+              request_id: crypto.getRandomValues(new Uint32Array(4)).join('-')
+            });
+          }}
+        >
+          실행
+        </button>
+        <button
+          type="button"
+          class="op-btn"
+          data-seam="repo-ops-deploy-cancel"
+          @click=${(/** @type {MouseEvent} */ event) => {
+            confirmation = null;
+            renderAndFocus(event, 'run');
+          }}
+        >
+          취소
+        </button>
+        <span
+          >맨 앞 삽입은 즉시 맨 앞에 접수해 진행 중인 작업이 끝나는 대로
+          실행합니다. 일반 대기는 기존 순서를 지킵니다. 두 경우 모두 실행할 때
+          원격 기준 브랜치의 최신 버전을 사용합니다.</span
+        >`;
+    }
     return html`<button
       type="button"
       class="op-btn worker-repo-ops__deploy-run"
       data-seam="repo-ops-deploy-run"
-      ?disabled=${blocked || unnamed}
-      title=${blocked
-        ? '배포 진행 중'
-        : unnamed
-          ? '저장소를 확인할 수 없음'
-          : '원격 base tip에서 배포 스크립트를 1회 실행합니다'}
-      @click=${() => void runDeploy()}
+      ?disabled=${!repo_id || sending?.repo_id === repo_id}
+      title=${repo_id
+        ? '배포 대기 순서를 선택합니다'
+        : '저장소를 확인할 수 없음'}
+      @click=${(/** @type {MouseEvent} */ event) => {
+        if (
+          repo_id &&
+          currentRepoId() === repo_id &&
+          sending?.repo_id !== repo_id
+        ) {
+          confirmation = { repo_id, placement: 'front' };
+          renderAndFocus(event, 'placement');
+        }
+      }}
     >
       배포 실행
     </button>`;
+  }
+
+  function deployStatus() {
+    const repo_id = currentRepoId();
+    if (!repo_id) {
+      return '';
+    }
+    const pending = unconfirmed(repo_id);
+    const rows = receipts(repo_id).sort((a, b) => b.order - a.order);
+    const ack = accepted?.repo_id === repo_id ? accepted.operation_id : null;
+    const busy = sending?.repo_id === repo_id;
+    if (!busy && !pending && !rows.length && !ack) {
+      return '';
+    }
+    /** @param {any} row */
+    function receipt(row) {
+      const reason = row.reason
+        ? DEPLOY_RUN_REFUSALS[row.reason] || row.reason
+        : '';
+      return html`<div data-operation-id=${row.operation_id}>
+        수동 배포 #${row.order} ·
+        ${row.placement === 'front' ? '맨 앞 삽입' : '일반 대기'} ·
+        ${row.target_sha
+          ? row.target_sha.slice(0, 8)
+          : row.state === 'queued'
+            ? '대상 확정 전'
+            : '대상 미확정'}
+        · ${DEPLOY_STATES[row.state] || '결과 미확인'} ${reason}
+      </div>`;
+    }
+    return html`<div role="status" data-deploy-status>
+      ${busy
+        ? '배포 접수 중'
+        : pending
+          ? html`배포 접수 미확인
+              <button
+                class="op-btn"
+                type="button"
+                data-seam="repo-ops-deploy-retry"
+                @click=${() => void runDeploy(pending)}
+              >
+                같은 요청 다시 보내기
+              </button>`
+          : ''}
+      ${ack && !rows.some((row) => row.operation_id === ack)
+        ? '배포 요청을 접수했습니다'
+        : ''}
+      ${rows.slice(0, 3).map(receipt)}
+      ${rows.length > 3
+        ? html`<details>
+            <summary>이전 요청 ${rows.length - 3}건</summary>
+            ${rows.slice(3).map(receipt)}
+          </details>`
+        : ''}
+    </div>`;
   }
 
   /**
@@ -402,31 +549,69 @@ export function createRepoOpsSettings(options) {
     doRender();
   }
 
-  /**
-   * Ask the server to run the declared deploy script once (UI-s582 §3). No
-   * revision guard: this is not an edit of the queue, and no target either —
-   * the server resolves the tip. A refusal is SHOWN, never swallowed: the whole
-   * point of the vocabulary is that the person learns which precondition
-   * stopped the run.
-   */
-  async function runDeploy() {
-    const repo_id = currentRepoId();
-    if (!transport || repo_id === null) {
+  /** @param {DeployClick} click */
+  async function runDeploy(click) {
+    const { repo_id, request_id, placement } = click;
+    if (
+      !transport ||
+      currentRepoId() !== repo_id ||
+      sending?.repo_id === repo_id
+    ) {
       return;
     }
-    const res = await transport(
-      /** @type {any} */ ('worker-repo-operation-deploy-run'),
-      { repo_id }
-    );
-    adopt(res);
-    if (!res || res.ok !== true) {
-      const reason = res && typeof res.reason === 'string' ? res.reason : '';
+    sending = click;
+    try {
+      sessionStorage.setItem('deploy-click:' + repo_id, JSON.stringify(click));
+    } catch {
+      // Retry remains possible in this view without browser storage.
+    }
+    doRender();
+    /** @type {any} */
+    let res;
+    try {
+      res = await transport('worker-repo-operation-deploy-run', {
+        repo_id,
+        request_id,
+        placement
+      });
+    } catch {
+      res = null;
+    }
+    if (sending === click) {
+      sending = null;
+    }
+    const confirmed =
+      res?.ok === true &&
+      typeof res.operation_id === 'string' &&
+      res.operation_id;
+    const lost = !confirmed && res?.ok !== false;
+    unknown = lost ? click : null;
+    try {
+      if (
+        !lost &&
+        JSON.parse(sessionStorage.getItem('deploy-click:' + repo_id) || 'null')
+          ?.request_id === request_id
+      ) {
+        sessionStorage.removeItem('deploy-click:' + repo_id);
+      }
+    } catch {
+      // The in-memory key is enough to retry when session storage is disabled.
+    }
+    if (currentRepoId() !== repo_id) {
+      return;
+    }
+    if (confirmed) {
+      accepted = { repo_id, operation_id: res.operation_id };
+      showToast('배포 요청을 접수했습니다', 'success');
+    } else if (!lost) {
+      const reason = typeof res.reason === 'string' ? res.reason : '';
       const sentence = Object.hasOwn(DEPLOY_RUN_REFUSALS, reason)
         ? DEPLOY_RUN_REFUSALS[reason]
-        : reason || '배포 실행을 시작하지 못했습니다';
+        : reason || '배포를 접수하지 못했습니다';
       showToast(`배포 실행 거부 — ${sentence}`, 'error');
-    } else {
-      showToast('배포 실행을 시작했습니다', 'success');
+    }
+    if (res?.queue && res.queue.revision >= currentRevision()) {
+      adopt(res);
     }
     doRender();
   }
@@ -532,12 +717,21 @@ export function createRepoOpsSettings(options) {
   return {
     /** @returns {import('lit-html').TemplateResult} */
     template() {
+      if (
+        confirmation &&
+        (confirmation.repo_id !== currentRepoId() ||
+          currentOptOut().deploy ||
+          !currentWorkspaceInfo().repo_ops?.deploy)
+      ) {
+        confirmation = null;
+      }
       // Operational reference, not a daily control — collapsed until needed.
       return html`<details class="worker-repo-ops-settings">
         <summary class="worker-repo-ops-settings__summary">
           저장소 작업 · 검증/배포 선언
         </summary>
-        ${verifyDeploySection(currentWorkspaceInfo())} ${policySection()}
+        ${verifyDeploySection(currentWorkspaceInfo())} ${deployStatus()}
+        ${policySection()}
       </details>`;
     }
   };

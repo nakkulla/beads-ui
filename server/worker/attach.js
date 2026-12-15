@@ -1321,7 +1321,15 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // The manual 배포 실행 path pins its target through the SAME base resolver
     // every other dispatch uses (UI-s582 §3.1) — remote, base and fetched tip
     // in one resolution, so nothing there assumes `origin`.
-    resolveBase,
+    resolveBase: async (request) => {
+      // A fetch started before a deployment won its turn can be stale.
+      if (request?.force && base_inflight) {
+        await base_inflight;
+      }
+      return resolveBase(request);
+    },
+    manualDeployAllowed: () =>
+      ATTACHMENTS.get(keyFor(workspace_root))?.repo === repo,
     repairHandoff: createOperationRepairHandoff(bd),
     gitRun,
     notify,
@@ -4313,19 +4321,11 @@ export async function dismissWorkerRepoOperation(workspace_root, input) {
 }
 
 /**
- * Run the declared deploy script once, right now, at the fetched remote tip
- * (UI-s582 §3) — the 배포 실행 click. Inert without a registered attachment:
- * there is no resolver to pin a target with, which is the same refusal as an
- * unresolvable one.
- *
- * `repo_id` is the repository the CLIENT drew the button for, and it is
- * REQUIRED: a click that cannot name its repository is a click from a screen
- * whose state we cannot trust, so an absent, empty or mismatched value is
- * refused rather than redirected onto whatever this workspace happens to own.
+ * Only a settings confirmation enters the durable, initially unbound queue.
  *
  * @param {string} workspace_root
- * @param {{ repo_id?: string|null }} [input]
- * @returns {Promise<{ ok: boolean, operation_id?: string, reason?: string }>}
+ * @param {{repo_id?:string|null,placement?:'front'|'normal',request_id?:string}} [input]
+ * @returns {Promise<{ok:boolean,operation_id?:string,reason?:string}>}
  */
 export async function startWorkerRepoOperationDeployRun(
   workspace_root,
@@ -4342,7 +4342,16 @@ export async function startWorkerRepoOperationDeployRun(
   ) {
     return { ok: false, reason: 'target_unresolved' };
   }
-  return att.repoOperationCoordinator.runManualDeploy();
+  const result = await att.repoOperationCoordinator.requestManualDeploy({
+    placement: input.placement,
+    request_id: input.request_id
+  });
+  if (result.ok) {
+    void reconcileWorkerRepoOperations(workspace_root).catch((err) => {
+      log('manual deployment wake failed for %s: %o', workspace_root, err);
+    });
+  }
+  return result;
 }
 
 /**

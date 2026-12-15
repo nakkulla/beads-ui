@@ -5,6 +5,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { buildMonitorPipeline } from '../ws/monitor-handlers.js';
 import { decorateQueue } from '../ws/worker-handlers.js';
+import {
+  __registerWorkerAttachmentForTest,
+  __resetWorkerAttachmentsForTest
+} from './attach.js';
 import { createLockManager } from './locks.js';
 import { createMergeQueue } from './merge-queue.js';
 import { makeAttempt } from './queue-store.js';
@@ -40,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetWorkerAttachmentsForTest();
   __resetWorkerRuntimeForTest();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -240,6 +245,18 @@ function seedCollections() {
         created_at: 1
       }
     },
+    manual_deploy_requests: [
+      {
+        repo_id: WS,
+        request_id: 'click-1',
+        operation_id: 'manual-1',
+        placement: 'front',
+        order: 2,
+        requested_at: 1,
+        execution_id: null,
+        failure: 'target_unresolved'
+      }
+    ],
     repo_operations: {
       deploy: {
         schema: 1,
@@ -265,12 +282,27 @@ function seedCollections() {
 }
 
 test('decorates a frozen queue with every collection populated', () => {
+  __registerWorkerAttachmentForTest(
+    WS,
+    /** @type {any} */ ({ repo: WS, runtime: getWorkerRuntime() })
+  );
   const before = JSON.stringify(snapshot);
 
   const decorated = decorateQueue(WS, snapshot);
 
   expect(decorated.revision).toBe(snapshot.revision);
   expect(decorated.queue).toHaveLength(1);
+  expect(decorated.manual_deploy_requests).toMatchObject([
+    {
+      request_id: 'click-1',
+      operation_id: 'manual-1',
+      placement: 'front',
+      state: 'failed',
+      reason: 'target_unresolved',
+      target_sha: null,
+      execution_id: null
+    }
+  ]);
   expect(JSON.stringify(snapshot)).toBe(before);
 });
 

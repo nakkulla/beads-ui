@@ -34,6 +34,7 @@ import {
   repairHandoffDescription
 } from './operation-recovery.js';
 import { describePrVerification } from './pr-verification-display.js';
+import { nextExplicitManualRun } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { lastAttemptOutput } from './repo-operation-log.js';
 import {
@@ -46,7 +47,8 @@ import { createRepoOperationTransitionLauncher } from './repo-operation-transiti
 import {
   beginRepoOpsDisplayResolution,
   recordRepoOpsResolution,
-  refreshRepoOpsDisplay
+  refreshRepoOpsDisplay,
+  repoOpsDisplayFor
 } from './repo-ops-display.js';
 import {
   DEFAULT_REPO_OPS_TIMEOUT_MS,
@@ -277,7 +279,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualDeployAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -593,6 +595,94 @@ export function createRepoOperationCoordinator(deps) {
     );
   }
 
+  /** @param {import('./queue-store.js').Queue} queue */
+  function pendingRequests(queue) {
+    return queue.manual_deploy_requests.filter(
+      (row) => row.repo_id === deps.repo && !row.execution_id && !row.failure
+    );
+  }
+
+  /**
+   * Front insertions are a stack. A retry keeps its priority within the
+   * ordinary lane, whose remaining entries share the queue's insertion clock.
+   * An automatic deployment blocked by a previous hold cannot own a turn.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   */
+  function nextDeploy(queue) {
+    const requests = pendingRequests(queue);
+    const operations = Object.entries(queue.repo_operations).filter(
+      ([, row]) => row.kind === 'deploy' && row.repo_id === deps.repo
+    );
+    const held = operations.some(([, row]) => row.execution_hold);
+    /** @type {{id:string,priority:number,order:number}[]} */
+    const ready = [];
+    for (const request of requests) {
+      const front = request.placement === 'front';
+      ready.push({
+        id: request.operation_id,
+        priority: front ? 0 : 2,
+        order: front ? -request.order : request.order
+      });
+    }
+    for (const [id, row] of operations) {
+      if (
+        (row.state !== 'queued' && row.state !== 'retry_pending') ||
+        row.execution_hold ||
+        row.superseded_by ||
+        row.deploy_launch_requested_at !== undefined ||
+        row.retry?.consumed_key ||
+        (row.state === 'queued' &&
+          runner.readLaunchMarker(deps.workspace, id, row.attempt_id)) ||
+        (held && !row.manual_request)
+      ) {
+        continue;
+      }
+      const reservation =
+        row.manual_request && row.state === 'queued'
+          ? queue.manual_deploy_requests.find(
+              (request) => request.operation_id === row.manual_request
+            )
+          : null;
+      const front = reservation?.placement === 'front';
+      const order = reservation?.order ?? row.deploy_order ?? 0;
+      ready.push({
+        id,
+        priority: front ? 0 : row.state === 'retry_pending' ? 1 : 2,
+        order: front ? -order : order
+      });
+    }
+    return (
+      ready.sort((a, b) => a.priority - b.priority || a.order - b.order)[0]
+        ?.id ?? null
+    );
+  }
+
+  /**
+   * Missing or malformed process evidence must not let a new click through.
+   *
+   * @param {string} id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  function endedHold(id, operation) {
+    if (
+      operation.kind !== 'deploy' ||
+      operation.execution_hold !== 'deployment_unconfirmed' ||
+      operation.deploy_launch_requested_at !== undefined
+    ) {
+      return false;
+    }
+    try {
+      return deploymentEnded(
+        operation,
+        runner.readLaunchMarker(deps.workspace, id, operation.attempt_id, true),
+        runner.readMarker(deps.workspace, id, operation.attempt_id, true)
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * @param {import('./queue-store.js').Queue} queue
    * @param {string|null} except_operation_id
@@ -603,6 +693,17 @@ export function createRepoOperationCoordinator(deps) {
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
     const repo = new_verify_repo ?? candidate?.repo_id ?? deps.repo;
+    const explicit =
+      Boolean(candidate?.manual_request) ||
+      (!candidate &&
+        except_operation_id !== null &&
+        pendingRequests(queue).some(
+          (request) => request.operation_id === except_operation_id
+        ));
+    const deploy = explicit || candidate?.kind === 'deploy';
+    if (deploy && nextDeploy(queue) !== except_operation_id) {
+      return true;
+    }
     if (candidate && shelvedVerify(queue, candidate)) {
       return true;
     }
@@ -612,7 +713,9 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (
         operation.execution_hold === 'deployment_unconfirmed' &&
-        (new_verify_repo || candidate?.kind === 'verify')
+        (new_verify_repo ||
+          candidate?.kind === 'verify' ||
+          (explicit && endedHold(operation_id, operation)))
       ) {
         continue;
       }
@@ -622,6 +725,7 @@ export function createRepoOperationCoordinator(deps) {
       if (
         operation.state === 'running' ||
         operation.deploy_launch_requested_at !== undefined ||
+        (operation.state === 'queued' && operation.retry?.consumed_key) ||
         (operation.state === 'queued' &&
           runner.readLaunchMarker(
             deps.workspace,
@@ -650,7 +754,10 @@ export function createRepoOperationCoordinator(deps) {
         }
         continue;
       }
-      if (operation.state !== 'retry_pending') {
+      if (
+        operation.state !== 'retry_pending' ||
+        (deploy && operation.kind === 'deploy')
+      ) {
         continue;
       }
       // A waiting verify reserves priority over new work, but yields to
@@ -929,12 +1036,14 @@ export function createRepoOperationCoordinator(deps) {
         if (typeof settled.target_sha !== 'string') {
           return;
         }
+        await coverOutstanding(workspace, operation_id, settled);
         for (const [failed_id, failed] of Object.entries(
           queue.repo_operations
         )) {
           if (
             failed.kind !== 'deploy' ||
             failed.repo_id !== settled.repo_id ||
+            failed.target_base !== settled.target_base ||
             failed.state !== 'failed' ||
             failed.superseded_by
           ) {
@@ -956,7 +1065,7 @@ export function createRepoOperationCoordinator(deps) {
         }
         return;
       }
-      if (settled.superseded_by) {
+      if (settled.superseded_by || settled.manual_request) {
         return;
       }
       const refs = coverageRefsOf(settled);
@@ -969,6 +1078,8 @@ export function createRepoOperationCoordinator(deps) {
         if (
           succeeded.kind !== 'deploy' ||
           succeeded.repo_id !== settled.repo_id ||
+          succeeded.target_base !== settled.target_base ||
+          succeeded.covered_by ||
           succeeded.state !== 'succeeded' ||
           typeof succeeded.target_sha !== 'string' ||
           !(await coversEvery(refs, succeeded.target_sha))
@@ -2087,7 +2198,7 @@ export function createRepoOperationCoordinator(deps) {
       }
     }
     if (
-      progress_deploy &&
+      (progress_deploy || operation.manual_request) &&
       (marker.timed_out ||
         marker.exit_code === 124 ||
         marker.exit_code === null ||
@@ -2116,7 +2227,7 @@ export function createRepoOperationCoordinator(deps) {
             : // A job's readback is EXACT, never covered: the run is only
               // evidence for the tree it was aligned to, so a worktree that
               // moved on during the script invalidates it (UI-i60a §2).
-              progress_deploy
+              progress_deploy || operation.manual_request
               ? await progressTargetAligned(operation.target_sha)
               : operation.kind === 'job'
                 ? await deploy_worktree.verifyAligned({
@@ -2133,7 +2244,7 @@ export function createRepoOperationCoordinator(deps) {
                       target_sha: operation.target_sha
                     });
       if (!aligned.ok) {
-        if (progress_deploy) {
+        if (progress_deploy || operation.manual_request) {
           holdExecution(
             operation_id,
             operation,
@@ -2692,6 +2803,22 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * The script acquires the same lock. Release after the durable claim, before
+   * spawn, or from the caller's finally when preparation stops earlier.
+   *
+   * @param {{release:()=>Promise<void>}} lock
+   */
+  function deployRelease(lock) {
+    let released = false;
+    return async () => {
+      if (!released) {
+        released = true;
+        await lock.release();
+      }
+    };
+  }
+
+  /**
    * Consume retry eligibility immediately before the runner spawn, then bind
    * the new process to the same operation attempt. A spawn refusal settles the
    * preserved first failure because the durable key is already consumed.
@@ -2699,7 +2826,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {string} operation_id
    * @param {any} operation
-   * @param {{ script_path: string, cwd: string, target_sha: string, timeout_ms: number, target_tree?: string, deploy_worktree?: string, retry?: boolean }} input
+   * @param {{ script_path: string, cwd: string, target_sha: string, timeout_ms: number, target_tree?: string, deploy_worktree?: string, retry?: boolean, releaseDeploy?:()=>Promise<void> }} input
    */
   async function spawnRecorded(workspace, operation_id, operation, input) {
     const readback_retry =
@@ -2736,6 +2863,9 @@ export function createRepoOperationCoordinator(deps) {
       if (!consumed.ok) {
         return { ok: false, code: 'repo_operation_retry_consume_failed' };
       }
+    }
+    if (input.releaseDeploy) {
+      await input.releaseDeploy();
     }
     /** @type {any} */
     let started;
@@ -2811,20 +2941,24 @@ export function createRepoOperationCoordinator(deps) {
    *
    * @param {string} workspace
    * @param {string} operation_id
-   * @param {any} operation
    * @param {{ declaration: any, target_sha: string, retry?: boolean, manual?: boolean, retry_successor?: boolean }} plan
    */
-  async function alignRecordedDeploy(workspace, operation_id, operation, plan) {
+  async function launchRecorded(workspace, operation_id, plan) {
+    const operation =
+      deps.store.snapshot(workspace).repo_operations[operation_id];
+    if (
+      !operation ||
+      (operation.state !== 'queued' && operation.state !== 'retry_pending')
+    ) {
+      return { ok: true, operation_id, adopted: true };
+    }
     const acquired = await deployLock({
       repo: deps.repo,
       timeout_ms: plan.declaration.timeout_ms,
-      ...(operation.timeout_mode === 'progress' ? { nonblocking: true } : {})
+      nonblocking: true
     });
     if (!acquired.ok) {
-      if (
-        operation.timeout_mode === 'progress' &&
-        acquired.code === 'deploy_lock_busy'
-      ) {
+      if (acquired.code === 'deploy_lock_busy') {
         return { ok: true, queued: true, operation_id };
       }
       await settleFailure(workspace, operation, operation_id, {
@@ -2832,7 +2966,11 @@ export function createRepoOperationCoordinator(deps) {
       });
       return { ok: false, code: acquired.code, operation_id };
     }
+    const releaseDeploy = deployRelease(acquired);
     try {
+      if (operationBlocked(deps.store.snapshot(workspace), operation_id)) {
+        return { ok: true, queued: true, operation_id };
+      }
       // A retry re-binds for real: the contract lets a target that moved while
       // the first attempt failed supersede this record (§3.2), and that verdict
       // needs the remote. A FIRST attempt is different — its caller pinned the
@@ -2940,6 +3078,7 @@ export function createRepoOperationCoordinator(deps) {
                 prior.target_base === operation.target_base &&
                 prior.target_sha === state.head &&
                 prior.state === 'succeeded' &&
+                !prior.covered_by &&
                 prior.exit_code === 0 &&
                 !prior.signal &&
                 prior.started_at !== null &&
@@ -3015,51 +3154,55 @@ export function createRepoOperationCoordinator(deps) {
         }
         return { ok: false, code, operation_id };
       }
-      return { ok: true, path: aligned.path, operation_id };
+      if (operationBlocked(deps.store.snapshot(workspace), operation_id)) {
+        return { ok: true, queued: true, operation_id };
+      }
+      if (
+        operation.manual_request &&
+        (optOutOf().deploy || deps.manualDeployAllowed?.() === false)
+      ) {
+        const code = optOutOf().deploy
+          ? 'deploy_opted_out'
+          : 'target_unresolved';
+        if (plan.retry) {
+          await settleConsumedRetry(workspace, {
+            operation_id,
+            blocked_reason: code
+          });
+        } else {
+          await settleFailure(workspace, operation, operation_id, { code });
+        }
+        return { ok: false, code, operation_id };
+      }
+      return await startAlignedDeploy(
+        workspace,
+        operation_id,
+        operation,
+        aligned.path,
+        plan,
+        releaseDeploy
+      );
     } finally {
-      await acquired.release();
+      await releaseDeploy();
     }
   }
 
   /**
-   * Align, spawn, and record one already-prerecorded queued deploy operation.
-   * The script runs from the worktree aligned to the target, because deploy
-   * policy IS the target's declaration. Every pre-spawn failure settles durably
-   * instead of leaving a silent queued record. Caller holds the repo-operation
-   * lock.
-   *
    * @param {string} workspace
    * @param {string} operation_id
-   * @param {{ declaration: any, target_sha: string, retry?: boolean, manual?: boolean, retry_successor?: boolean }} plan
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {string} directory
+   * @param {{declaration:any,target_sha:string,retry?:boolean}} plan
+   * @param {()=>Promise<void>} releaseDeploy
    */
-  async function launchRecorded(workspace, operation_id, plan) {
-    const operation =
-      deps.store.snapshot(workspace).repo_operations[operation_id];
-    if (
-      !operation ||
-      (operation.state !== 'queued' && operation.state !== 'retry_pending')
-    ) {
-      return { ok: true, operation_id, adopted: true };
-    }
-    const aligned = await alignRecordedDeploy(
-      workspace,
-      operation_id,
-      operation,
-      plan
-    );
-    if (!aligned.ok || aligned.terminal === true || aligned.queued === true) {
-      return aligned;
-    }
-    if (typeof aligned.path !== 'string') {
-      await settleFailure(workspace, operation, operation_id, {
-        code: 'repo_ops_worktree_align_failed'
-      });
-      return {
-        ok: false,
-        code: 'repo_ops_worktree_align_failed',
-        operation_id
-      };
-    }
+  async function startAlignedDeploy(
+    workspace,
+    operation_id,
+    operation,
+    directory,
+    plan,
+    releaseDeploy
+  ) {
     if (
       !plan.retry &&
       !deps.store.claimRepoOperationLaunch(workspace, {
@@ -3074,11 +3217,12 @@ export function createRepoOperationCoordinator(deps) {
       };
     }
     return spawnRecorded(workspace, operation_id, operation, {
-      script_path: path.join(aligned.path, plan.declaration.script),
-      cwd: aligned.path,
+      script_path: path.join(directory, plan.declaration.script),
+      cwd: directory,
       target_sha: plan.target_sha,
       timeout_ms: plan.declaration.timeout_ms,
-      deploy_worktree: aligned.path,
+      deploy_worktree: directory,
+      releaseDeploy,
       retry: plan.retry === true
     });
   }
@@ -3342,6 +3486,9 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         return { ok: false, code: 'deploy_retry_stale' };
       }
+    }
+    if (manual && pendingRequests(deps.store.snapshot(workspace)).length) {
+      return { ok: false, code: 'deploy_in_flight' };
     }
     const prerecord = deps.store.ensureRepoOperation(workspace, {
       operation_id,
@@ -3954,12 +4101,242 @@ export function createRepoOperationCoordinator(deps) {
    */
 
   /**
+   * Read a declaration for admission without pinning a target. The mandatory
+   * fresh resolution happens under the deploy lock only on the selected turn.
+   *
+   * @param {boolean} force
+   */
+  async function manualTarget(force) {
+    try {
+      const resolved = await deps.resolveBase?.({ force });
+      if (
+        resolved?.ok &&
+        resolved.base &&
+        /^[0-9a-f]{40}$/i.test(resolved.base_oid)
+      ) {
+        const target_sha = resolved.base_oid.toLowerCase();
+        const policy = await resolveRepoOps({
+          repo: deps.repo,
+          sha: target_sha,
+          gitRun: deps.gitRun
+        });
+        if (policy.ok !== false) {
+          return {
+            target_sha,
+            target_base: resolved.base,
+            declaration: policy.deploy
+          };
+        }
+      }
+    } catch {
+      // A read failure is inconclusive even when an earlier declaration exists.
+    }
+    return null;
+  }
+
+  /**
+   * Explicit settings confirmations only. The queue store is a synchronous
+   * writer, so the final duplicate check and the durable insert need no lock.
+   *
+   * @param {{placement?:'front'|'normal',request_id?:string}} [input]
+   * @returns {Promise<{ok:boolean, operation_id?:string, reason?:string}>}
+   */
+  async function requestManualDeploy(input = {}) {
+    const { placement = 'normal', request_id = crypto.randomUUID() } = input;
+    if (
+      (input.placement !== undefined && input.request_id === undefined) ||
+      (placement !== 'front' && placement !== 'normal') ||
+      typeof request_id !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(request_id)
+    ) {
+      return { ok: false, reason: 'invalid_deploy_request' };
+    }
+    const { workspace, repo } = deps;
+    const prior = () => {
+      const request = deps.store
+        .snapshot(workspace)
+        .manual_deploy_requests.find(
+          (row) => row.repo_id === repo && row.request_id === request_id
+        );
+      if (!request) {
+        return null;
+      }
+      return request.placement === placement
+        ? { ok: true, operation_id: request.operation_id }
+        : { ok: false, reason: 'deploy_request_conflict' };
+    };
+    const existing = prior();
+    if (existing) {
+      return existing;
+    }
+    const display = repoOpsDisplayFor(workspace);
+    const target =
+      display.status === 'resolved' || display.status === 'absent'
+        ? { declaration: display.deploy }
+        : await manualTarget(false);
+    const concurrent = prior();
+    if (concurrent) {
+      return concurrent;
+    }
+    if (!target || deps.manualDeployAllowed?.() === false) {
+      return { ok: false, reason: 'target_unresolved' };
+    }
+    if (!target.declaration) {
+      return { ok: false, reason: 'deploy_not_declared' };
+    }
+    if (optOutOf().deploy) {
+      return { ok: false, reason: 'deploy_opted_out' };
+    }
+    const operation_id = 'manual-' + crypto.randomUUID();
+    try {
+      if (
+        deps.store.admitManualDeploy(workspace, {
+          repo_id: repo,
+          operation_id,
+          request_id,
+          placement
+        }).ok
+      ) {
+        return { ok: true, operation_id };
+      }
+    } catch (err) {
+      log('manual deploy admission failed for %s: %o', workspace, err);
+    }
+    return { ok: false, reason: 'deploy_request_save_failed' };
+  }
+
+  /**
+   * Called with the repository lock held. Do not pin a SHA while waiting
+   * for another process. The last selection, reservation and launch claim
+   * run synchronously, so an arriving front request cannot split them.
+   *
+   * @param {import('./queue-store.js').ManualDeployRequest} request
+   */
+  async function launchManualRequest(request) {
+    const { workspace, repo, store } = deps;
+    const id = request.operation_id;
+    const fail = (/** @type {string} */ reason) => {
+      store.failManualDeployRequest(workspace, id, reason);
+    };
+    const lock = await deployLock({
+      repo,
+      timeout_ms: DEFAULT_REPO_OPS_TIMEOUT_MS,
+      nonblocking: true
+    });
+    if (!lock.ok) {
+      if (lock.code !== 'deploy_lock_busy') {
+        fail(lock.code);
+      }
+      return;
+    }
+    const releaseDeploy = deployRelease(lock);
+    try {
+      if (operationBlocked(store.snapshot(workspace), id)) {
+        return;
+      }
+      const target = await manualTarget(true);
+      if (!target || deps.manualDeployAllowed?.() === false) {
+        return fail('target_unresolved');
+      }
+      const { target_sha, target_base, declaration } = target;
+      if (!declaration) {
+        return fail('deploy_not_declared');
+      }
+      if (!declaration.mode || !declaration.blob_sha) {
+        return fail('target_unresolved');
+      }
+      if (optOutOf().deploy) {
+        return fail('deploy_opted_out');
+      }
+      const ancestry = await manualAncestryVerdict(target_sha);
+      if (ancestry !== 'allowed') {
+        return fail(ancestry);
+      }
+      if (operationBlocked(store.snapshot(workspace), id)) {
+        return;
+      }
+      const aligned = await deploy_worktree.ensureAligned({
+        repo,
+        workspace,
+        target_sha
+      });
+      if (!aligned.ok || !aligned.path) {
+        return fail(aligned.code || 'repo_ops_worktree_align_failed');
+      }
+      const queue = store.snapshot(workspace);
+      if (operationBlocked(queue, id)) {
+        return;
+      }
+      if (optOutOf().deploy || deps.manualDeployAllowed?.() === false) {
+        return fail(
+          optOutOf().deploy ? 'deploy_opted_out' : 'target_unresolved'
+        );
+      }
+      if (
+        lock.child &&
+        (lock.child.exitCode !== null || lock.child.signalCode !== null)
+      ) {
+        return fail('deploy_lock_unavailable');
+      }
+      const identity = {
+        target_sha,
+        target_base,
+        effective_base_sha: target_sha,
+        script_blob_sha: declaration.blob_sha,
+        script_mode: declaration.mode,
+        manual_run_id: nextExplicitManualRun(queue)
+      };
+      const operation_id = operationId(identity);
+      const previous = previousDeployFor(queue.repo_operations, identity);
+      const saved = store.ensureRepoOperation(workspace, {
+        ...identity,
+        operation_id,
+        repo_id: repo,
+        kind: 'deploy',
+        source: 'manual',
+        manual_request: id,
+        script_path: declaration.script,
+        timeout_mode: declaration.timeout_mode,
+        timeout_ms: declaration.timeout_ms,
+        subjects: [{ bead_id: 'manual', merged_sha: target_sha }]
+      });
+      if (!saved.ok) {
+        return fail('repo_operation_prerecord_failed');
+      }
+      const operation = saved.queue.repo_operations[operation_id];
+      if (previous) {
+        store.supersedeRepoOperation(workspace, {
+          operation_id: previous,
+          successor_id: operation_id
+        });
+      }
+      await startAlignedDeploy(
+        workspace,
+        operation_id,
+        operation,
+        aligned.path,
+        { declaration, target_sha },
+        releaseDeploy
+      );
+    } catch (err) {
+      // A reservation already linked to a runner is recovered by its markers.
+      log('manual deployment preparation failed for %s: %o', workspace, err);
+      fail('target_unresolved');
+    } finally {
+      await releaseDeploy();
+    }
+  }
+
+  /**
    * Whether any deploy operation for this repo is still in flight.
    *
    * @param {Record<string, any>} operations
    * @returns {boolean}
    */
   function deployInFlight(operations) {
+    if (pendingRequests(deps.store.snapshot(deps.workspace)).length > 0) {
+      return true;
+    }
     for (const operation of Object.values(operations || {})) {
       if (
         operation &&
@@ -3996,6 +4373,9 @@ export function createRepoOperationCoordinator(deps) {
         operation.kind !== 'deploy' ||
         operation.target_base !== target.target_base ||
         operation.target_sha !== target.target_sha ||
+        operation.execution_hold ||
+        operation.failure?.code === 'condition_wait' ||
+        !['succeeded', 'failed'].includes(operation.state) ||
         operation.superseded_by
       ) {
         continue;
@@ -4105,6 +4485,9 @@ export function createRepoOperationCoordinator(deps) {
     if (ancestry !== 'allowed') {
       return { ok: false, reason: ancestry };
     }
+    if (pendingRequests(deps.store.snapshot(deps.workspace)).length) {
+      return { ok: false, reason: 'deploy_in_flight' };
+    }
     const issued = deps.store.issueManualDeployRun(deps.workspace);
     const manual_run_id = issued.ok
       ? deps.store.snapshot(deps.workspace).manual_deploy_seq
@@ -4147,6 +4530,7 @@ export function createRepoOperationCoordinator(deps) {
     }
     if (
       ensured.code === 'target_moved' ||
+      ensured.code === 'deploy_in_flight' ||
       ensured.code === 'repo_operation_busy'
     ) {
       return { ok: false, reason: ensured.code };
@@ -4221,18 +4605,14 @@ export function createRepoOperationCoordinator(deps) {
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
       const queue = deps.store.snapshot(workspace);
-      // Preserve the traversal order of reconcileLocked without advancing
-      // any other deployment on behalf of this landing.
-      const first = Object.entries(queue.repo_operations).find(
-        ([, row]) =>
-          row.repo_id === deps.repo &&
-          row.kind === 'deploy' &&
-          row.state === 'queued'
-      );
-      if (!first || first[0] !== operation_id) {
+      const operation = queue.repo_operations[operation_id];
+      if (
+        !operation ||
+        operation.state !== 'queued' ||
+        nextDeploy(queue) !== operation_id
+      ) {
         return;
       }
-      const operation = first[1];
       if (
         operation.source === 'manual' ||
         !operation.target_sha ||
@@ -4983,6 +5363,9 @@ export function createRepoOperationCoordinator(deps) {
     if (operation.state === 'cancelled') {
       return cancelled;
     }
+    if (operation.manual_request) {
+      return { state: 'failed', code: 'repo_operation_subject_not_contained' };
+    }
     if (subject.bead_id !== undefined) {
       for (const record of new Set([request, operation])) {
         if (
@@ -5027,6 +5410,25 @@ export function createRepoOperationCoordinator(deps) {
         }
       }
     }
+    if (operation.covered_by) {
+      const success = operations[operation.covered_by];
+      if (
+        success &&
+        operation.superseded_by === operation.covered_by &&
+        operation.target_base === subject.target_base &&
+        request.subjects.some(
+          (entry) => entry.merged_sha === subject.merged_sha.toLowerCase()
+        ) &&
+        (await deliveredBy(operation, success))
+      ) {
+        return {
+          state: 'succeeded',
+          operation_id: operation.covered_by,
+          covered_operation_id: operation_id
+        };
+      }
+      return { state: 'unknown', code: 'deployment_unconfirmed', operation_id };
+    }
     if (operation.execution_hold) {
       return {
         state: 'unknown',
@@ -5053,6 +5455,15 @@ export function createRepoOperationCoordinator(deps) {
         candidate.kind !== 'deploy' ||
         candidate.repo_id !== deps.repo ||
         candidate.target_base !== subject.target_base ||
+        candidate.covered_by ||
+        (candidate.manual_request &&
+          (operation.state !== 'failed' ||
+            request?.source === 'manual' ||
+            request?.repo_id !== deps.repo ||
+            request.target_base !== subject.target_base ||
+            !request.subjects.some(
+              (entry) => entry.merged_sha === subject.merged_sha.toLowerCase()
+            ))) ||
         candidate.state !== 'succeeded' ||
         typeof candidate.target_sha !== 'string'
       ) {
@@ -5242,17 +5653,120 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * An outstanding delivery needs its own target AND every attached commit.
+   * Neither an aligned checkout nor a partial match is an execution receipt.
+   *
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {import('./queue-store.js').RepoOperation} success
+   */
+  async function deliveredBy(operation, success) {
+    if (
+      operation.kind !== 'deploy' ||
+      operation.source === 'manual' ||
+      !operation.target_sha ||
+      operation.repo_id !== deps.repo ||
+      operation.repo_id !== success.repo_id ||
+      operation.target_base !== success.target_base ||
+      !operation.subjects.length ||
+      success.kind !== 'deploy' ||
+      success.state !== 'succeeded' ||
+      success.covered_by ||
+      success.execution_hold ||
+      !success.target_sha ||
+      success.exit_code !== 0 ||
+      success.signal ||
+      !success.log_path ||
+      success.started_at === null ||
+      success.finished_at === null ||
+      !success.manual_request ||
+      !success.deploy_order ||
+      (operation.deploy_order ?? 0) >= success.deploy_order
+    ) {
+      return false;
+    }
+    const refs = new Set([
+      operation.target_sha,
+      ...operation.subjects.map((entry) => entry.merged_sha)
+    ]);
+    for (const ref of refs) {
+      if (
+        !/^[a-f0-9]{40}$/.test(ref) ||
+        (ref !== success.target_sha &&
+          !(await isCoveredByDescendant(ref, success.target_sha)))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Resume a sweep interrupted after the successful exit was saved. Re-read
+   * each candidate under the repository lock before retiring its delivery.
+   *
+   * @param {string} workspace
+   * @param {string} id
+   * @param {import('./queue-store.js').RepoOperation} success
+   */
+  async function coverOutstanding(workspace, id, success) {
+    if (!success.manual_request || success.state !== 'succeeded') {
+      return;
+    }
+    const operations = deps.store.snapshot(workspace).repo_operations;
+    for (const [prior_id, prior] of Object.entries(operations)) {
+      if (
+        prior.kind !== 'deploy' ||
+        prior.source === 'manual' ||
+        prior.superseded_by ||
+        prior.deploy_launch_requested_at !== undefined ||
+        !['queued', 'retry_pending', 'running'].includes(prior.state) ||
+        (prior.execution_hold
+          ? !endedHold(prior_id, prior)
+          : prior.state === 'running' ||
+            prior.retry?.consumed_key ||
+            prior.process_identity ||
+            (prior.state === 'queued' &&
+              runner.readLaunchMarker(
+                workspace,
+                prior_id,
+                prior.attempt_id
+              ))) ||
+        !(await deliveredBy(prior, success))
+      ) {
+        continue;
+      }
+      deps.store.coverPendingDeploy(workspace, prior_id, id);
+    }
+  }
+
+  /**
    * @param {string} workspace
    */
   async function reconcileLocked(workspace) {
     if (!verify_coverage_swept.has(workspace)) {
       verify_coverage_swept.add(workspace);
       await sweepStoredVerifyCoverage(workspace);
+      const before = deps.store.snapshot(workspace);
+      for (const row of before.manual_deploy_requests) {
+        if (row.repo_id === deps.repo && row.execution_id) {
+          const run = before.repo_operations[row.execution_id];
+          if (
+            run?.state === 'succeeded' &&
+            run.manual_request === row.operation_id
+          ) {
+            await sweepDescendantCoverage(workspace, row.execution_id);
+          }
+        }
+      }
     }
     const queue = deps.store.snapshot(workspace);
-    for (const [operation_id, operation] of Object.entries(
-      queue.repo_operations
-    )) {
+    /** @type {Set<string>} */
+    const dispatched = new Set();
+    for (const operation_id of Object.keys(queue.repo_operations)) {
+      const operation = observe(operation_id);
+      if (!operation || operation.covered_by) {
+        continue;
+      }
       if (operation.state === 'failed') {
         await recoverAfterLadder(workspace, operation_id);
         continue;
@@ -5291,20 +5805,53 @@ export function createRepoOperationCoordinator(deps) {
               retry: true
             });
           } else {
+            dispatched.add(operation_id);
             await launchQueued(workspace, operation_id, operation);
           }
         }
         continue;
       }
       if (
-        operation.timeout_mode === 'progress' &&
+        (operation.timeout_mode === 'progress' || operation.manual_request) &&
         (operation.state === 'queued' || operation.state === 'running')
       ) {
-        const launch = runner.readLaunchMarker(
-          workspace,
-          operation_id,
-          operation.attempt_id
-        );
+        /** @type {ReturnType<typeof runner.readLaunchMarker>} */
+        let launch;
+        try {
+          launch = runner.readLaunchMarker(
+            workspace,
+            operation_id,
+            operation.attempt_id,
+            Boolean(operation.manual_request)
+          );
+          if (
+            operation.manual_request &&
+            !launch &&
+            operation.state === 'queued' &&
+            runner.readMarker(
+              workspace,
+              operation_id,
+              operation.attempt_id,
+              true
+            )
+          ) {
+            holdExecution(
+              operation_id,
+              operation,
+              'cleanup_unconfirmed',
+              'launch_identity_missing'
+            );
+            continue;
+          }
+        } catch {
+          holdExecution(
+            operation_id,
+            operation,
+            'cleanup_unconfirmed',
+            'launch_identity_missing'
+          );
+          continue;
+        }
         if (
           operation.state === 'running' ||
           launch ||
@@ -5459,6 +6006,19 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (operation.deploy_launch_requested_at !== undefined) {
         if (
+          operation.manual_request ||
+          operation.execution_hold ||
+          pendingRequests(deps.store.snapshot(workspace)).length > 0
+        ) {
+          holdExecution(
+            operation_id,
+            operation,
+            'cleanup_unconfirmed',
+            'deploy_launch_missing'
+          );
+          continue;
+        }
+        if (
           now() - operation.deploy_launch_requested_at >=
           RECONCILE_GRACE_MS
         ) {
@@ -5506,7 +6066,44 @@ export function createRepoOperationCoordinator(deps) {
         continue;
       }
       if (!operationBlocked(deps.store.snapshot(workspace), operation_id)) {
+        dispatched.add(operation_id);
         await launchQueued(workspace, operation_id, operation);
+      }
+    }
+    // A completed predecessor may have been observed later in the pass.
+    // Never spin on contention or spend a retry twice in the same pass.
+    let manual_preparation_failed = false;
+    while (true) {
+      const current = deps.store.snapshot(workspace);
+      const requests = pendingRequests(current);
+      if (!requests.length && !manual_preparation_failed) {
+        break;
+      }
+      const id = nextDeploy(current);
+      if (!id || dispatched.has(id) || operationBlocked(current, id)) {
+        break;
+      }
+      dispatched.add(id);
+      const request = requests.find((row) => row.operation_id === id);
+      if (request) {
+        await launchManualRequest(request);
+        // Only a recorded refusal frees this turn. A partial launch must
+        // wait for marker recovery, even if the request is no longer pending.
+        manual_preparation_failed = deps.store
+          .snapshot(workspace)
+          .manual_deploy_requests.some(
+            (row) => row.operation_id === id && row.failure
+          );
+      } else {
+        manual_preparation_failed = false;
+        const operation = current.repo_operations[id];
+        if (
+          operation.state === 'retry_pending' &&
+          queue.repo_operations[id]?.state !== 'retry_pending'
+        ) {
+          break;
+        }
+        await launchQueued(workspace, id, operation);
       }
     }
   }
@@ -5651,7 +6248,7 @@ export function createRepoOperationCoordinator(deps) {
         operation.attempt_id !== attempt_id ||
         operation.target_sha !== target_sha ||
         operation.superseded_by ||
-        operation.timeout_mode !== 'progress' ||
+        (operation.timeout_mode !== 'progress' && !operation.manual_request) ||
         operation.execution_hold !== 'deployment_unconfirmed' ||
         !operation.hold_reason
       ) {
@@ -5775,6 +6372,7 @@ export function createRepoOperationCoordinator(deps) {
   return {
     ensureDeploy,
     wakeDeploy,
+    requestManualDeploy,
     runManualDeploy,
     ensureVerify,
     canCancel,

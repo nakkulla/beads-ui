@@ -16243,6 +16243,7 @@ export function createScheduler(deps) {
       ([, operation]) =>
         operation.kind === 'deploy' &&
         operation.source === 'manual' &&
+        !operation.manual_request &&
         operation.repo_id === origin?.repo_id &&
         typeof wait.rerun_manual_run_id === 'number' &&
         operation.manual_run_id === wait.rerun_manual_run_id
@@ -16358,12 +16359,24 @@ export function createScheduler(deps) {
         );
         if (exhausted === null) {
           const current = deps.store.snapshot(workspace);
+          const manual_id = repoOperationIdOf(bead_id);
+          const requests =
+            /** @type {import('./queue-store.js').ManualDeployRequest[]} */ (
+              current.manual_deploy_requests || []
+            );
           if (
             current.fix_waits[bead_id]?.state !== 'waiting' ||
             current.fix_waits[bead_id]?.entered_at !== wait.entered_at ||
             selfRepairFailureIdentity(current, bead_id, workspace) !==
               identity ||
             deployInFlightFor(current.repo_operations, bead_id) ||
+            (manual_id !== null &&
+              requests.some(
+                (row) =>
+                  row.repo_id === current.repo_operations[manual_id]?.repo_id &&
+                  !row.execution_id &&
+                  !row.failure
+              )) ||
             Object.values(current.attempts).some(
               (row) => row.bead_id === bead_id && row.status === 'running'
             )
@@ -16722,7 +16735,7 @@ export function createScheduler(deps) {
         : null;
     return !!tip &&
       tip.kind === 'deploy' &&
-      tip.state === 'failed' &&
+      (tip.state === 'failed' || !!tip.covered_by) &&
       !tip.dismissed &&
       typeof tip.coverage_resumed?.[bead_id] !== 'number' &&
       successor?.state === 'succeeded' &&
