@@ -38,6 +38,7 @@ import {
 import { createMergeQueue } from './merge-queue.js';
 import { createNotifier } from './notify.js';
 import { createPrPoller } from './pr-poller.js';
+import { resolverHistory } from './pr-resolution.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import { EXEC_RECEIPT_MERGE_GATE } from './receipt-check.js';
@@ -745,10 +746,16 @@ function terminalizeResolutionTimeout(store) {
 
 describe('a conflict that stopped on retry_wait', () => {
   /**
+   * `history` adds the account-preempt lineage that stalled UI-qrte: two
+   * paused implementation attempts a later attempt took over, a finished
+   * implementation, and a paused verify repair the conflict retry resumed.
+   * `orphan_pause` leaves one more paused implementation nobody resumed.
+   *
    * @param {boolean} [manual]
    * @param {boolean} [corrected]
+   * @param {{ history?: boolean, orphan_pause?: boolean }} [options]
    */
-  function interrupted(manual = false, corrected = false) {
+  function interrupted(manual = false, corrected = false, options = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-'));
     tmp_dirs.push(dir);
     const file = path.join(dir, 'queue.json');
@@ -764,6 +771,49 @@ describe('a conflict that stopped on retry_wait', () => {
       next_at: 180
     };
     const head_sha = 'a'.repeat(40);
+    const hold = {
+      cause: 'verify_failure',
+      head_sha,
+      base_sha: 'e'.repeat(40),
+      reason: 'script_failed',
+      at: 50
+    };
+    /**
+     * @param {string} attempt_id
+     * @param {string|null} resumed_from
+     * @param {Record<string, unknown>} [patch]
+     */
+    const preempted = (attempt_id, resumed_from, patch = {}) => ({
+      attempt_id,
+      bead_id: 'UI-root',
+      repo: DRIVER_WS,
+      target_base: 'main',
+      resumed_from,
+      status: 'paused',
+      cause: 'account_preempt:5h',
+      finished_at: 20,
+      control: { kind: 'pause', phase: 'done', requested_at: 19 },
+      head_oid: head_sha,
+      base_oid: hold.base_sha,
+      ...patch
+    });
+    const history = options.history
+      ? {
+          impl1: preempted('impl1', null),
+          impl2: preempted('impl2', 'impl1'),
+          impl3: preempted('impl3', 'impl2', {
+            status: 'done',
+            cause: null,
+            control: null
+          }),
+          vr: preempted('vr', 'impl3', {
+            conflict_resolution: true,
+            verify_repair: true,
+            finished_at: 40
+          }),
+          ...(options.orphan_pause && { stray: preempted('stray', null) })
+        }
+      : {};
     const seat = {
       bead_id: 'UI-root',
       resolution_rounds: 1,
@@ -798,13 +848,7 @@ describe('a conflict that stopped on retry_wait', () => {
             session_pr: true,
             phase: manual ? 'merging' : 'needs_human',
             active_op,
-            hold: {
-              cause: 'verify_failure',
-              head_sha,
-              base_sha: 'e'.repeat(40),
-              reason: 'script_failed',
-              at: 50
-            },
+            hold,
             terminal_reason: manual
               ? null
               : {
@@ -817,11 +861,32 @@ describe('a conflict that stopped on retry_wait', () => {
                 }
           })
         },
+        ...(options.history && {
+          verify_repairs: {
+            [intent().subject.pr_url]: {
+              bead_id: 'UI-root',
+              count: 1,
+              reservation: null,
+              last_request: {
+                attempt_id: 'vr',
+                origin_attempt_id: 'vr',
+                repo: DRIVER_WS,
+                target_base: 'main',
+                head_sha,
+                head_ref: 'UI-root',
+                hold,
+                launched: true
+              }
+            }
+          }
+        }),
         attempts: {
+          ...history,
           res: {
             attempt_id: 'res',
             bead_id: 'UI-root',
             repo: DRIVER_WS,
+            ...(options.history && { resumed_from: 'vr' }),
             conflict_resolution: true,
             external_conflict: true,
             target_base: 'main',
@@ -1075,6 +1140,62 @@ describe('a conflict that stopped on retry_wait', () => {
 
     expect(result).toBe('wait');
     expect(store.snapshot(DRIVER_WS)).toEqual(before);
+  });
+
+  test('traces the resolver history past implementation pauses another attempt took over', () => {
+    const { store } = interrupted(true, false, { history: true });
+    const queue = store.snapshot(DRIVER_WS);
+
+    const trace = resolverHistory(queue, queue.attempts.res);
+
+    expect(trace).toMatchObject({ first: { attempt_id: 'vr' }, history: 1 });
+  });
+
+  test('retries a conflict whose earlier implementation pauses were taken over', async () => {
+    const { store } = interrupted(true, false, { history: true });
+    const driver = actionDriver(store, {
+      prActions: {
+        observeConflict: async () => ({
+          ...successor,
+          mergeable: 'CONFLICTING'
+        })
+      }
+    });
+
+    const result = await driver.recoverConflict('UI-root');
+
+    expect(result).toBe('retry');
+  });
+
+  test('drops the resolver history while an earlier implementation pause was never taken over', () => {
+    const { store } = interrupted(true, false, {
+      history: true,
+      orphan_pause: true
+    });
+    const queue = store.snapshot(DRIVER_WS);
+
+    const trace = resolverHistory(queue, queue.attempts.res);
+
+    expect(trace).toBeNull();
+  });
+
+  test('keeps waiting while an earlier implementation pause was never taken over', async () => {
+    const { store } = interrupted(true, false, {
+      history: true,
+      orphan_pause: true
+    });
+    const driver = actionDriver(store, {
+      prActions: {
+        observeConflict: async () => ({
+          ...successor,
+          mergeable: 'CONFLICTING'
+        })
+      }
+    });
+
+    const result = await driver.recoverConflict('UI-root');
+
+    expect(result).toBe('wait');
   });
 
   test('honors a loss of authority while the PR is being read', async () => {

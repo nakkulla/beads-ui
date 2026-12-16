@@ -89,6 +89,17 @@ export function resolverHistory(queue, leaf) {
     }
     first = parent;
   }
+  // A pause another attempt already resumed is not a live attempt; adding it
+  // to `seen` lets callers that skip `seen` pauses agree with this check.
+  for (const a of attempts) {
+    if (
+      a.bead_id === leaf.bead_id &&
+      a.status === 'paused' &&
+      attempts.some((b) => b.resumed_from === a.attempt_id)
+    ) {
+      seen.add(a.attempt_id);
+    }
+  }
   if (
     attempts.some(
       (a) =>
