@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,30 +84,31 @@ function fakeClock(on_tick = null) {
  * Seed a workspace with `pr_wait` beads and a merge queue over them.
  *
  * @param {string[]} bead_ids
+ * @param {string} [workspace]
  */
-function seed(bead_ids) {
+function seed(bead_ids, workspace = WS) {
   const store = createQueueStore();
   for (const bead_id of bead_ids) {
-    const rev = store.snapshot(WS).revision;
-    store.appendAttempt(WS, {
+    const rev = store.snapshot(workspace).revision;
+    store.appendAttempt(workspace, {
       expected_revision: rev,
       attempt: {
         attempt_id: `att-${bead_id}`,
         bead_id,
-        repo: WS,
+        repo: workspace,
         target_base: 'main',
         base_oid: 'b'.repeat(40),
         runner: 'claude'
       }
     });
-    store.moveToPrWait(WS, {
+    store.moveToPrWait(workspace, {
       bead_id,
       attempt_id: `att-${bead_id}`,
       patch: { status: 'done', finished_at: 1 }
     });
   }
-  store.enqueueMerge(WS, {
-    expected_revision: store.snapshot(WS).revision,
+  store.enqueueMerge(workspace, {
+    expected_revision: store.snapshot(workspace).revision,
     entries: bead_ids.map((bead_id) => ({ bead_id }))
   });
   return store;
@@ -1143,6 +1145,94 @@ describe('worker/merge-queue — conflict resolution rounds', () => {
         resolution: { attempt_id: 'res-slow', state: 'yielded' }
       }
     ]);
+  });
+
+  test('merges in an isolated repository while its namesake in another waits for a resolver', async () => {
+    const blocked = path.join(tmp_state, 'repo-a');
+    const ready = path.join(tmp_state, 'repo-b');
+    for (const repo of [blocked, ready]) {
+      execFileSync('git', ['init', '--quiet', '--initial-branch=main', repo], {
+        env: {
+          PATH: process.env.PATH,
+          HOME: tmp_state,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_SYSTEM: '/dev/null'
+        }
+      });
+      const store = seed(['UI-1'], repo);
+      store.toggleAutoMerge(repo, {
+        expected_revision: store.snapshot(repo).revision,
+        on: true
+      });
+    }
+    const store = createQueueStore();
+    const cause = 'session_failed:no_result';
+    store.appendAttempt(blocked, {
+      expected_revision: store.snapshot(blocked).revision,
+      attempt: {
+        attempt_id: 'resolver',
+        bead_id: 'UI-1',
+        repo: blocked,
+        target_base: 'main',
+        status: 'running',
+        conflict_resolution: true,
+        started_at: 1
+      }
+    });
+    store.bindResolutionWait(blocked, {
+      bead_id: 'UI-1',
+      subject_bead_id: 'UI-1',
+      attempt_id: 'resolver',
+      dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+      head_ref: 'UI-1',
+      base_ref: 'main',
+      wait_ms: 999
+    });
+    store.updateAttempt(blocked, {
+      attempt_id: 'resolver',
+      patch: {
+        status: 'retry_wait',
+        cause,
+        finished_at: 5,
+        retry: {
+          origin_attempt_id: 'resolver',
+          cause,
+          attempts: 1,
+          max: 3,
+          next_at: 500
+        }
+      }
+    });
+    store.restoreRetryLineage(blocked, { attempt_id: 'resolver', at: 5 });
+    const resumed = createQueueStore();
+    const blockedMerge = vi.fn();
+    const readyMerge = vi.fn(async (/** @type {string} */ bead_id) => {
+      resumed.moveToDone(ready, { bead_id, attempt_id: 'att-UI-1' });
+      return { ok: true, action: 'merged', reason: null };
+    });
+    const waiting = driver(resumed, {
+      workspace: blocked,
+      merge: blockedMerge
+    });
+    const next = driver(resumed, { workspace: ready, merge: readyMerge });
+
+    await waiting.kick();
+    await next.kick();
+    await waiting.kick();
+
+    expect(blockedMerge).not.toHaveBeenCalled();
+    expect(readyMerge).toHaveBeenCalledOnce();
+    const after = createQueueStore();
+    expect(after.snapshot(ready).merge_queue).toEqual([]);
+    expect(after.snapshot(ready).done).toMatchObject([{ bead_id: 'UI-1' }]);
+    expect(after.snapshot(blocked)).toMatchObject({
+      lineages: [{ origin_attempt_id: 'resolver', attempts: 1, next_at: 500 }],
+      merge_queue: [
+        { resolution: { state: 'yielded', attempt_id: 'resolver' } }
+      ]
+    });
+    waiting.stop();
+    next.stop();
   });
 
   test('the round count is durable, so a restart cannot hand out fresh rounds', () => {

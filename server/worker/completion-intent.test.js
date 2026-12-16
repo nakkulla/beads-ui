@@ -8039,6 +8039,210 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         return { operations, poller };
       }
 
+      test.each([true, false])(
+        'recovers one repair through three pauses and merges once after restart (already verified %s)',
+        async (verified) => {
+          const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-repair-'));
+          tmp_dirs.push(repo);
+          const seed = seededCompletionStore().snapshot(DRIVER_WS);
+          const cause = 'session_failed:no_result';
+          const retry = {
+            bead_id: 'UI-root',
+            cause,
+            attempts: 1,
+            origin_attempt_id: 'last',
+            next_at: 500
+          };
+          const shared = {
+            bead_id: 'UI-root',
+            repo,
+            target_base: 'main',
+            base_oid: RED_BASE,
+            conflict_resolution: true,
+            status: 'paused',
+            head_oid: NEW_HEAD
+          };
+          const file = queueFile({
+            ...seed,
+            attempts: {
+              ...seed.attempts,
+              repair: {
+                ...shared,
+                attempt_id: 'repair',
+                verify_repair: true,
+                finished_at: 5
+              },
+              second: {
+                ...shared,
+                attempt_id: 'second',
+                resumed_from: 'repair',
+                finished_at: 7
+              },
+              third: {
+                ...shared,
+                attempt_id: 'third',
+                resumed_from: 'second',
+                finished_at: 9
+              },
+              last: {
+                ...shared,
+                attempt_id: 'last',
+                resumed_from: 'third',
+                status: 'retry_wait',
+                cause,
+                head_oid: RED_HEAD,
+                finished_at: 11,
+                retry: { ...retry, max: 3 }
+              }
+            },
+            lineages: [retry],
+            completion_intents: {
+              'UI-root': intent({
+                phase: 'merging',
+                active_op: mergeOperation()
+              })
+            },
+            merge_queue: [
+              {
+                bead_id: 'UI-root',
+                resolution_rounds: 1,
+                rebase_rounds: 1,
+                resolution: {
+                  state: 'yielded',
+                  yielded_at: 12,
+                  deadline_at: 10,
+                  settled_at: null,
+                  attempt_id: 'last',
+                  subject_bead_id: 'UI-root',
+                  dispatch_head_sha: RED_HEAD,
+                  head_ref: 'UI-root',
+                  base_ref: 'main'
+                }
+              }
+            ],
+            verify_repairs: {
+              [PR_URL]: { bead_id: 'UI-root', count: 1, reservation: null }
+            },
+            repo_operations: {
+              failed: failedVerifyOperation({
+                repo_id: repo,
+                subjects: [{ bead_id: 'UI-root', merged_sha: NEW_HEAD }],
+                verify_head_sha: NEW_HEAD,
+                verify_head_shas: [NEW_HEAD],
+                target_sha: NEW_HEAD
+              })
+            }
+          });
+          const open = () => createQueueStore({ filePathFor: () => file });
+          const world = { starts: /** @type {string[]} */ ([]) };
+          /** @param {ReturnType<typeof open>} store */
+          async function verify(store) {
+            const { operations } = verifyPath(store, repo, world);
+            const op = await operations.ensureVerify({
+              repo,
+              origin: 'origin',
+              target_base: 'main',
+              base_sha: MOVED_BASE,
+              head_sha: RED_HEAD,
+              bead_id: 'UI-root',
+              pr_number: 1,
+              script_path: 'repo-ops/script/verify'
+            });
+            if (!op.ok || !op.operation_id) {
+              throw new Error('verify reservation failed');
+            }
+            return operations.waitForTerminal(op.operation_id, {
+              head_sha: RED_HEAD,
+              timeout_ms: op.timeout_ms
+            });
+          }
+          if (verified) {
+            await verify(open());
+            world.starts.length = 0;
+          }
+          const store = open();
+          const observeConflict = vi.fn(async () => ({
+            ...PR_DETAIL,
+            ancestry: 'ancestor',
+            base_sha: MOVED_BASE
+          }));
+          const driver = actionDriver(store, {
+            repo,
+            prActions: { observeConflict }
+          });
+
+          const results = await Promise.all([
+            driver.recoverConflict('UI-root'),
+            driver.recoverConflict('UI-root')
+          ]);
+
+          expect(
+            results.filter((r) => r === 'recovered'),
+            JSON.stringify(results)
+          ).toHaveLength(1);
+          expect(observeConflict).toHaveBeenCalledWith(
+            'UI-root',
+            PR_URL,
+            NEW_HEAD
+          );
+          const resumed = open();
+          expect(resumed.snapshot(DRIVER_WS)).toMatchObject({
+            merge_queue: [
+              {
+                bead_id: 'UI-root',
+                resolution: null,
+                resolution_rounds: 1,
+                rebase_rounds: 1
+              }
+            ],
+            attempts: {
+              repair: { status: 'paused' },
+              last: { status: 'superseded' }
+            },
+            lineages: []
+          });
+          const current = actionDriver(resumed, {
+            repo,
+            prActions: {
+              completionGate: async () => {
+                const receipt = await verify(resumed);
+                return redGate({
+                  base_sha: MOVED_BASE,
+                  subject: { ...intent().subject, base_sha: MOVED_BASE },
+                  verdict: {
+                    enabled: receipt?.state === 'succeeded',
+                    tier: 'ready'
+                  }
+                });
+              }
+            }
+          });
+          await driveOnce(resumed, current);
+          const merge = vi.fn(async () => {
+            resumed.moveToDone(DRIVER_WS, { bead_id: 'UI-root' });
+            return {
+              ok: true,
+              action: /** @type {const} */ ('merged'),
+              reason: null
+            };
+          });
+          const queue = createMergeQueue({
+            workspace: DRIVER_WS,
+            store: resumed,
+            merge,
+            observePr: async () => ({ state: 'MERGED' }),
+            onCompletionResult: current.onMergeResult
+          });
+          await queue.kick();
+          await queue.kick();
+          expect(world.starts).toHaveLength(verified ? 0 : 1);
+          expect(merge).toHaveBeenCalledOnce();
+          expect(
+            open().snapshot(DRIVER_WS).completion_intents['UI-root'].phase
+          ).toBe('completed');
+        }
+      );
+
       /**
        * The UI-lxxf end state: the poller verified the held head on the
        * moved base and the follow-up closed after the hold, all while the

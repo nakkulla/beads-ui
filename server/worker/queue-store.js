@@ -51,7 +51,7 @@
  * @property {true} [agy_review_launch_requested] - A child launch may already have reached its runtime.
  * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number, runner?: 'agy'} }|null} leaf_limit_question
  * @property {boolean} leaf_limit_question_ready
- * @property {true} [verify_repair] - A windowless attempt judged by its PR head.
+ * @property {true} [verify_repair] - A finite repair judged by its PR and Worker verification.
  * @property {string} attempt_id - Stable id for this launch attempt.
  * @property {true} [attempt_failure_resume_pending] - Snapshot projection of a live failure resume reservation.
  * @property {string|null} [dispatch_route] - Bead route when this implementation was dispatched.
@@ -3541,9 +3541,34 @@ function normalizeMergeSkips(raw) {
 }
 
 /**
- * @typedef {{ attempt_id: string, head_sha: string, head_ref: string, hold: CompletionHold, launched: boolean }} VerifyRepairReservation
- * @typedef {{ bead_id: string, count: number, reservation: VerifyRepairReservation|null }} VerifyRepair
+ * @typedef {{ attempt_id: string, origin_attempt_id: string, repo: string|null, target_base: string|null, head_sha: string, head_ref: string, hold: CompletionHold, launched: boolean }} VerifyRepairReservation
+ * @typedef {{ bead_id: string, count: number, reservation: VerifyRepairReservation|null, last_request?: VerifyRepairReservation }} VerifyRepair
  */
+
+/** @param {unknown} saved */
+function repairReservation(saved) {
+  const hold = isRecord(saved) ? normalizeCompletionHold(saved.hold) : null;
+  if (
+    !isRecord(saved) ||
+    !hold ||
+    !isSha(saved.head_sha) ||
+    typeof saved.attempt_id !== 'string' ||
+    typeof saved.head_ref !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    attempt_id: saved.attempt_id,
+    origin_attempt_id:
+      stringOrNullValue(saved.origin_attempt_id) || saved.attempt_id,
+    repo: stringOrNullValue(saved.repo),
+    target_base: stringOrNullValue(saved.target_base),
+    head_sha: saved.head_sha,
+    head_ref: saved.head_ref,
+    hold,
+    launched: saved.launched === true
+  };
+}
 
 /** @param {unknown} raw */
 function normalizeVerifyRepairs(raw) {
@@ -3560,8 +3585,7 @@ function normalizeVerifyRepairs(raw) {
     ) {
       continue;
     }
-    const saved = record.reservation;
-    const hold = isRecord(saved) ? normalizeCompletionHold(saved.hold) : null;
+    const last_request = repairReservation(record.last_request);
     repairs[pr_url] = {
       bead_id: record.bead_id,
       count:
@@ -3570,20 +3594,8 @@ function normalizeVerifyRepairs(raw) {
         record.count >= 0
           ? record.count
           : 0,
-      reservation:
-        isRecord(saved) &&
-        hold &&
-        isSha(saved.head_sha) &&
-        typeof saved.attempt_id === 'string' &&
-        typeof saved.head_ref === 'string'
-          ? {
-              attempt_id: saved.attempt_id,
-              head_sha: saved.head_sha,
-              head_ref: saved.head_ref,
-              hold,
-              launched: saved.launched === true
-            }
-          : null
+      reservation: repairReservation(record.reservation),
+      ...(last_request ? { last_request } : {})
     };
   }
   return repairs;
@@ -14128,7 +14140,7 @@ export function createQueueStore(options = {}) {
      * Persist an attempt record (spec §5.2). CAS-guarded. Keyed by attempt_id.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string }, failure_resume_source?: string }} input
+     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string }, failure_resume_source?: string, queued_repair?: VerifyRepairReservation }} input
      * @returns {QueueOpResult}
      */
     appendAttempt(workspace, input) {
@@ -14182,6 +14194,71 @@ export function createQueueStore(options = {}) {
             prior.status = 'superseded';
           }
         }
+        // A provider switch transfers the existing launch. Never mint a
+        // second repair or let an old exit release its successor's seat.
+        const parent =
+          attempt.resumed_from && next.attempts[attempt.resumed_from];
+        if (input.queued_repair && attempt.pr_url && parent) {
+          const repair = next.verify_repairs[attempt.pr_url];
+          if (
+            !repair ||
+            repair.reservation ||
+            !attempt.verify_repair ||
+            repair.bead_id !== attempt.bead_id ||
+            !attempt.retry ||
+            parent.status !== 'superseded' ||
+            parent.bead_id !== attempt.bead_id ||
+            !next.merge_queue.some(
+              (entry) =>
+                entry.resolution?.state !== 'invalid' &&
+                entry.resolution?.subject_bead_id === attempt.bead_id &&
+                !entry.hold &&
+                (next.auto_merge || entry.authority?.source === 'manual')
+            )
+          ) {
+            return false;
+          }
+          repair.last_request = {
+            ...input.queued_repair,
+            attempt_id: attempt.attempt_id
+          };
+        } else if (
+          parent &&
+          parent.verify_repair &&
+          attempt.status === 'running'
+        ) {
+          const repair = attempt.pr_url && next.verify_repairs[attempt.pr_url];
+          const binding = repair && (repair.reservation || repair.last_request);
+          const seat = next.merge_queue.find(
+            (entry) =>
+              entry.resolution?.state !== 'invalid' &&
+              entry.resolution?.subject_bead_id === attempt.bead_id
+          );
+          if (
+            !repair ||
+            repair.bead_id !== attempt.bead_id ||
+            !attempt.verify_repair ||
+            parent.bead_id !== attempt.bead_id ||
+            (!next.auto_merge && seat?.authority?.source !== 'manual') ||
+            (!repair.reservation && (!seat || seat.hold)) ||
+            isMergeShelved(next, attempt.bead_id) ||
+            next.auto_merge_skips[attempt.bead_id] ||
+            hasActiveDiscardOperation(next, attempt.bead_id) ||
+            !binding ||
+            !binding.launched ||
+            binding.attempt_id !== parent.attempt_id ||
+            parent.status !== 'paused' ||
+            !parent.finished_at ||
+            parent.withdrawn ||
+            hubWindowPending(parent) ||
+            Object.values(next.attempts).some(
+              (a) => a.resumed_from === parent.attempt_id
+            )
+          ) {
+            return false;
+          }
+          binding.attempt_id = attempt.attempt_id;
+        }
         const placement = next.serial_lanes
           .flatMap((lane) => lane.entries)
           .find((row) => row.bead_id === attempt.bead_id)?.shared_placement_id;
@@ -14215,6 +14292,16 @@ export function createQueueStore(options = {}) {
           hasFailureResumeLaunchEvidence(next, attempt_id)
         ) {
           return false;
+        }
+        if (attempt.verify_repair && attempt.pr_url && attempt.resumed_from) {
+          const repair = next.verify_repairs[attempt.pr_url];
+          const binding = repair?.reservation || repair?.last_request;
+          if (
+            binding?.attempt_id === attempt_id &&
+            next.attempts[attempt.resumed_from]?.status === 'paused'
+          ) {
+            binding.attempt_id = attempt.resumed_from;
+          }
         }
         delete next.attempts[attempt_id];
         return true;
@@ -14485,6 +14572,20 @@ export function createQueueStore(options = {}) {
               repair.count += 1;
             }
           }
+        }
+        if (
+          cur.verify_repair &&
+          cur.retry &&
+          cur.pr_url &&
+          (patch.status === 'done' || patch.status === 'stopped') &&
+          next.verify_repairs[cur.pr_url]?.last_request?.attempt_id ===
+            attempt_id
+        ) {
+          next.lineages = next.lineages.filter(
+            (row) =>
+              row.bead_id !== cur.bead_id ||
+              row.origin_attempt_id !== cur.retry?.origin_attempt_id
+          );
         }
         return true;
       });
@@ -19424,6 +19525,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         if (repair?.reservation) {
+          repair.last_request = repair.reservation;
           repair.reservation = null;
         }
         intent.auto_resolution = null;
@@ -19518,7 +19620,7 @@ export function createQueueStore(options = {}) {
 
     /**
      * @param {string} workspace
-     * @param {{ pr_url: string, bead_id: string, attempt_id: string, head_sha: string, head_ref: string, hold: CompletionHold, cap: number }} input
+     * @param {{ pr_url: string, bead_id: string, attempt_id: string, head_sha: string, head_ref: string, hold: CompletionHold, cap: number, repo?: string }} input
      */
     reserveVerifyRepair(workspace, input) {
       return applyUnconditional(workspace, (next) => {
@@ -19539,6 +19641,10 @@ export function createQueueStore(options = {}) {
           intent.subject.pr_url !== pr_url ||
           intent.subject.head_sha !== head_sha ||
           intent.hold?.head_sha === head_sha ||
+          hold.head_sha !== head_sha ||
+          repair.bead_id !== bead_id ||
+          next.auto_merge_skips[bead_id] ||
+          hasActiveDiscardOperation(next, bead_id) ||
           repair.reservation ||
           repair.count >= cap ||
           isMergeShelved(next, bead_id)
@@ -19548,7 +19654,16 @@ export function createQueueStore(options = {}) {
         next.verify_repairs[pr_url] = {
           bead_id,
           count: repair.count,
-          reservation: { attempt_id, head_sha, head_ref, hold, launched: false }
+          reservation: {
+            attempt_id,
+            origin_attempt_id: attempt_id,
+            head_sha,
+            head_ref,
+            hold,
+            target_base: intent.target_base,
+            repo: input.repo ?? null,
+            launched: false
+          }
         };
         delete intent.followup_wait;
         intent.auto_resolution = null;
@@ -19572,27 +19687,81 @@ export function createQueueStore(options = {}) {
           !reserved ||
           reserved.launched ||
           reserved.attempt_id !== attempt.attempt_id ||
+          next.verify_repairs[pr_url].bead_id !== attempt.bead_id ||
+          (reserved.repo && attempt.repo && reserved.repo !== attempt.repo) ||
+          (reserved.target_base &&
+            attempt.target_base &&
+            reserved.target_base !== attempt.target_base) ||
+          next.auto_merge_skips[attempt.bead_id] ||
+          hasActiveDiscardOperation(next, attempt.bead_id) ||
+          conflictConversationOwns(
+            workspace,
+            next,
+            attempt.bead_id,
+            attempt.bead_id,
+            reserved.head_sha,
+            pr_url
+          ) ||
           isMergeShelved(next, attempt.bead_id)
         ) {
           return false;
         }
-        next.attempts[attempt.attempt_id] = makeAttempt(attempt);
+        reserved.repo ??= attempt.repo ?? null;
+        reserved.target_base ??= attempt.target_base ?? null;
+        next.attempts[attempt.attempt_id] = makeAttempt({
+          ...attempt,
+          pr_url,
+          head_oid: reserved.head_sha,
+          base_oid: reserved.hold.base_sha
+        });
         return true;
       });
     },
 
     /**
      * @param {string} workspace
-     * @param {{ pr_url: string, attempt_id: string, head_sha: string, base_ref: string, closed?: boolean }} input
+     * @param {{ pr_url: string, attempt_id: string, head_sha: string, base_ref: string, base_sha?: string, expected_revision?: number, closed?: boolean }} input
      */
     finishVerifyRepair(
       workspace,
-      { pr_url, attempt_id, head_sha, base_ref, closed }
+      {
+        pr_url,
+        attempt_id,
+        head_sha,
+        base_ref,
+        base_sha,
+        expected_revision,
+        closed
+      }
     ) {
       return applyUnconditional(workspace, (next) => {
         const repair = next.verify_repairs[pr_url];
         const reserved = repair?.reservation;
-        if (!reserved || reserved.attempt_id !== attempt_id) {
+        if (
+          !reserved ||
+          reserved.attempt_id !== attempt_id ||
+          (expected_revision !== undefined &&
+            next.revision !== expected_revision) ||
+          !next.auto_merge ||
+          next.auto_merge_skips[repair.bead_id] ||
+          isMergeShelved(next, repair.bead_id) ||
+          hasActiveDiscardOperation(next, repair.bead_id) ||
+          conflictConversationOwns(
+            workspace,
+            next,
+            repair.bead_id,
+            repair.bead_id,
+            reserved.head_sha,
+            pr_url
+          ) ||
+          Object.values(next.attempts).some(
+            (a) =>
+              a.bead_id === repair.bead_id &&
+              (a.status === 'running' ||
+                hubWindowPending(a) ||
+                (a.attempt_id === attempt_id && a.status === 'paused'))
+          )
+        ) {
           return false;
         }
         if (closed) {
@@ -19600,10 +19769,21 @@ export function createQueueStore(options = {}) {
           return true;
         }
         const intent = next.completion_intents[repair.bead_id];
-        if (!intent || intent.subject.pr_url !== pr_url || !isSha(head_sha)) {
+        if (
+          !intent ||
+          intent.subject.pr_url !== pr_url ||
+          !isSha(head_sha) ||
+          intent.target_base !== base_ref ||
+          intent.phase !== 'gating' ||
+          intent.active_op ||
+          intent.subject.head_sha !== reserved.head_sha
+        ) {
           return false;
         }
+        repair.last_request = reserved;
         repair.reservation = null;
+        intent.subject.head_sha = head_sha;
+        intent.subject.base_sha = base_sha ?? null;
         if (
           next.auto_merge &&
           !isMergeShelved(next, repair.bead_id) &&
@@ -20003,7 +20183,7 @@ export function createQueueStore(options = {}) {
      * queue ownership in one revision. No gate may run before this lands.
      *
      * @param {string} workspace
-     * @param {{expected_revision:number,root:string,attempt_id:string,subject:CompletionSubject,legacy_rounds:number,legacy_rebases:number,manual_op:CompletionOperation|null}} input
+     * @param {{expected_revision:number,root:string,attempt_id:string,request?: VerifyRepairReservation,subject:CompletionSubject,legacy_rounds:number,legacy_rebases:number,manual_op:CompletionOperation|null}} input
      * @returns {QueueOpResult}
      */
     resumeResolvedConflict(workspace, input) {
@@ -20048,12 +20228,23 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const at = now();
+        if (input.request && subject.pr_url) {
+          const repair = next.verify_repairs[subject.pr_url];
+          if (
+            !repair ||
+            repair.reservation ||
+            repair.bead_id !== attempt.bead_id
+          ) {
+            return false;
+          }
+          repair.last_request = input.request;
+        }
         const evidence = {
           origin_attempt_id: origin,
           head_sha: subject.head_sha,
           base_sha: subject.base_sha,
           at,
-          hold: intent?.hold ?? null,
+          hold: intent?.hold ?? input.request?.hold ?? null,
           op: intent?.active_op ?? null
         };
         if (intent) {

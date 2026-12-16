@@ -80,6 +80,34 @@ function statusOf(queue) {
 }
 
 describe('completion_status phase projection (UI-hk74 §4)', () => {
+  test('reports the last stopped resolver instead of a live session after a handoff', () => {
+    const attempt = {
+      bead_id: ROOT,
+      status: 'paused',
+      conflict_resolution: true
+    };
+    const input = bareQueue({
+      pr_wait: [{ bead_id: ROOT, added_at: 1 }],
+      attempts: {
+        parent: { ...attempt, attempt_id: 'parent', finished_at: 2 },
+        current: {
+          ...attempt,
+          attempt_id: 'current',
+          resumed_from: 'parent',
+          finished_at: 4
+        }
+      }
+    });
+
+    const snapshot = /** @type {any} */ (decorateQueue(WS, input));
+
+    expect(snapshot.pr_observations[ROOT]?.resolution_status).toMatchObject({
+      state: 'paused',
+      live: false,
+      allowed: false,
+      history: 1
+    });
+  });
   test('projects every durable phase as itself', () => {
     const phases = durableCompletionPhases();
 

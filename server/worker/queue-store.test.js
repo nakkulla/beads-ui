@@ -20648,6 +20648,181 @@ describe('worker/queue-store verify repair budget retirement', () => {
     return createQueueStore({ filePathFor: () => file });
   }
 
+  test('rolls back an unstarted account handoff to the same paused repair without refunding it', () => {
+    const store = budgetStore(true);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.prepareVerifyRepairAttempt(WS, {
+      pr_url: PR_URL,
+      attempt: {
+        attempt_id: 'reserved',
+        bead_id: BEAD,
+        repo: WS,
+        target_base: 'main',
+        status: 'running',
+        verify_repair: true,
+        conflict_resolution: true
+      }
+    });
+    store.updateAttempt(WS, {
+      attempt_id: 'reserved',
+      patch: {
+        pid: 123,
+        status: 'paused',
+        finished_at: 30,
+        cause: 'account_preempt:5h'
+      }
+    });
+    const prior = store.snapshot(WS);
+    const child = {
+      attempt_id: 'new',
+      bead_id: BEAD,
+      resumed_from: 'reserved',
+      pr_url: PR_URL,
+      repo: WS,
+      target_base: 'main',
+      conflict_resolution: true,
+      verify_repair: /** @type {const} */ (true),
+      status: /** @type {const} */ ('running')
+    };
+
+    const transferred = store.appendAttempt(WS, {
+      expected_revision: prior.revision,
+      attempt: child
+    });
+    const duplicate = store.appendAttempt(WS, {
+      expected_revision: transferred.queue.revision,
+      attempt: { ...child, attempt_id: 'duplicate' }
+    });
+    const rolled_back = store.rollbackUnstartedAttempt(WS, child.attempt_id);
+
+    expect(transferred.queue.verify_repairs[PR_URL]).toMatchObject({
+      count: 2,
+      reservation: {
+        attempt_id: 'new',
+        origin_attempt_id: 'reserved',
+        launched: true
+      }
+    });
+    expect(duplicate.ok).toBe(false);
+    expect(rolled_back.ok).toBe(true);
+    const restored = createQueueStore({
+      filePathFor: () => path.join(tmp_state, 'verify-repair-budget.json')
+    }).snapshot(WS);
+    expect(restored.verify_repairs[PR_URL]).toEqual(
+      prior.verify_repairs[PR_URL]
+    );
+    expect(Object.keys(restored.attempts)).toEqual(['reserved']);
+    expect(restored.attempts.reserved.status).toBe('paused');
+  });
+
+  test('transfers a queued repair to only one successor of the spent retry', () => {
+    const store = budgetStore(false);
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        { bead_id: BEAD, head_sha: HEAD, target_base: 'main', external: true }
+      ]
+    });
+    const retry = {
+      cause: 'session_failed:no_result',
+      origin_attempt_id: 'pending',
+      attempts: 2,
+      max: 3,
+      next_at: 100
+    };
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'pending',
+        bead_id: BEAD,
+        status: 'retry_wait',
+        repo: WS,
+        target_base: 'main',
+        conflict_resolution: true,
+        pr_url: PR_URL,
+        started_at: 1,
+        finished_at: 2,
+        cause: retry.cause,
+        retry
+      }
+    });
+    store.bindResolutionWait(WS, {
+      bead_id: BEAD,
+      subject_bead_id: BEAD,
+      attempt_id: 'pending',
+      dispatch_head_sha: HEAD,
+      base_ref: 'main',
+      head_ref: BEAD,
+      wait_ms: 1000
+    });
+    store.restoreRetryLineage(WS, { attempt_id: 'pending', at: 100 });
+    const before = store.snapshot(WS);
+    /** @type {Parameters<typeof store.appendAttempt>[1]} */
+    const request = {
+      expected_revision: before.revision,
+      queued_repair: {
+        attempt_id: 'original',
+        origin_attempt_id: 'original',
+        launched: true,
+        head_sha: HEAD,
+        head_ref: BEAD,
+        target_base: 'main',
+        repo: WS,
+        hold: {
+          class: 'pre_merge_hold',
+          cause: 'verify_failure',
+          reason: 'script_failed',
+          operation_id: 'failed-verify',
+          head_sha: HEAD,
+          base_sha: 'b'.repeat(40),
+          at: 1,
+          log_path: null,
+          comment_at: null,
+          summary: null
+        }
+      },
+      attempt: {
+        attempt_id: 'child',
+        bead_id: BEAD,
+        pr_url: PR_URL,
+        resumed_from: 'pending',
+        repo: WS,
+        target_base: 'main',
+        verify_repair: true,
+        conflict_resolution: true,
+        status: 'running',
+        retry: { ...retry, next_at: null }
+      }
+    };
+
+    const accepted = store.appendAttempt(WS, request);
+    const repeated = store.appendAttempt(WS, request);
+
+    expect(accepted.ok).toBe(true);
+    expect(repeated.conflict).toBe(true);
+    const after = repeated.queue;
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 2,
+      reservation: null,
+      last_request: {
+        attempt_id: 'child',
+        origin_attempt_id: 'original',
+        head_sha: HEAD
+      }
+    });
+    expect(after.attempts.pending.status).toBe('superseded');
+    expect(after.attempts.child.retry).toMatchObject({
+      attempts: 2,
+      max: 3,
+      origin_attempt_id: 'pending'
+    });
+    expect(after.lineages).toEqual(before.lineages);
+    expect(after.merge_queue).toEqual(before.merge_queue);
+  });
+
   test('removes an idle session PR budget when its Bead is closed', () => {
     const store = budgetStore(false);
 

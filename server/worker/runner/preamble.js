@@ -378,7 +378,7 @@ function recoveryDirective(directive, ready, session_lane) {
  * (`disposition` in `runMergeGuard`). Telling such a session that a base push
  * is refused would be false.
  *
- * @param {{ disposition?: boolean, quickfix_lane?: boolean }} [options]
+ * @param {{ disposition?: boolean, quickfix_lane?: boolean, verify_repair?: boolean }} [options]
  * @returns {string}
  */
 export function guardContractDirective(options = {}) {
@@ -394,11 +394,13 @@ export function guardContractDirective(options = {}) {
     '### 즉시 종료 — 세션이 kill된다',
     '',
     '- `gh pr merge` — argv만으로 판정되어 즉시 종료된다.',
-    disposition
-      ? '  - 대안: 이 세션의 종점은 스펙 수정 커밋과 영수증 기록이다. 머지는 물론 PR도 이 세션의 일이 아니다.'
-      : quickfix_lane
-        ? '  - 대안: 이 세션의 종점은 리뷰드 base push와 bead `resolved` 기록이다. 머지 클릭도 PR도 이 세션의 일이 아니다.'
-        : '  - 대안: 이 세션의 종점은 PR 제출과 bead `resolved` 기록이다. 머지는 큐가 소유한다.'
+    options.verify_repair
+      ? '  - 같은 PR 브랜치의 수리만 맡는다. 머지·배포·정리는 Worker가 진행한다.'
+      : disposition
+        ? '  - 대안: 이 세션의 종점은 스펙 수정 커밋과 영수증 기록이다. 머지는 물론 PR도 이 세션의 일이 아니다.'
+        : quickfix_lane
+          ? '  - 대안: 이 세션의 종점은 리뷰드 base push와 bead `resolved` 기록이다. 머지 클릭도 PR도 이 세션의 일이 아니다.'
+          : '  - 대안: 이 세션의 종점은 PR 제출과 bead `resolved` 기록이다. 머지는 큐가 소유한다.'
   ];
   if (disposition) {
     lines.push(
@@ -425,7 +427,9 @@ export function guardContractDirective(options = {}) {
   } else {
     lines.push(
       '- base 브랜치 직접 랜딩 금지 — 이 attempt 가 맡은 저장소의 base 로 향하는 `git push` 는 attempt 전용 pre-push hook 이 거부한다. 세션은 종료되지 않고 push 만 실패한다. 다른 저장소의 base 로 향하는 push 는 hook 의 판정 대상이 아니다(통과).',
-      '  - 대안: feature branch 로 push 하고 `gh pr create --base <target_base>` 로 PR 을 연다.',
+      options.verify_repair
+        ? '  - 수정이 필요할 때 현재 PR의 브랜치에만 정상 push한다.'
+        : '  - 대안: feature branch 로 push 하고 `gh pr create --base <target_base>` 로 PR 을 연다.',
       '- 사후 판정 — 이 attempt 가 자기 base 로 push 한 기록이 있고 그 커밋이 원격 base 에서 도달 가능하면 attempt 가 `base_landing_detected` 로 실패 처리된다.'
     );
   }
@@ -534,7 +538,7 @@ export function defaultTaskPrompt(bead_id) {
  * block keeps its place.
  *
  * @param {string} base_prompt - The task prompt for the session.
- * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean, hub?: boolean }} [options]
+ * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, verify_repair?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean, hub?: boolean }} [options]
  * @returns {{ system_prompt: string, task_prompt: string }}
  */
 export function applyPreamble(base_prompt, options = {}) {
@@ -555,6 +559,17 @@ export function applyPreamble(base_prompt, options = {}) {
       system_prompt: [UNATTENDED_PREAMBLE, lifetime, REVIEW_PREAMBLE].join(
         '\n\n'
       ),
+      task_prompt: String(base_prompt ?? '')
+    };
+  }
+  if (options.verify_repair === true) {
+    return {
+      system_prompt: [
+        '## 무인 검증 수리',
+        '사람이 응답할 수 없다. 기존 PR과 승인된 범위를 지킨다. 사용자 승인·선택 키와 route, 스펙, 계획은 변경하지 않는다. 판단이 필요한 사안은 근거와 함께 Bead 댓글에 남기고 끝낸다.',
+        guardContractDirective({ verify_repair: true }),
+        lifetime
+      ].join('\n\n'),
       task_prompt: String(base_prompt ?? '')
     };
   }
