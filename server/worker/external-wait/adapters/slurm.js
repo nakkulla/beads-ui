@@ -119,7 +119,9 @@ END {
 }`;
 
 // Reads the job-completion file newest first and stops at the first line that
-// ended before the anchor; EndTime is monotonic in jobcomp/filetxt.
+// ended before the anchor; EndTime is monotonic in jobcomp/filetxt. The shell
+// starts the tac failure marker on a fresh line so a read cut mid-line still
+// fails instead of gluing the marker onto the partial row.
 const COMPLETION_AWK = `
 function val(key,    line, p, s) {
   line = " " $0
@@ -419,7 +421,7 @@ function spawnedScript(job, context) {
     'if [ "$__ewm_cfg_rc" -ne 0 ]; then __ewm_comp=failed',
     `elif [ "$__ewm_ctype" != 'jobcomp/filetxt' ] || [ -z "$__ewm_cloc" ] || [ ! -e "$__ewm_cloc" ]; then __ewm_comp=unsupported`,
     'elif [ ! -r "$__ewm_cloc" ]; then __ewm_comp=failed',
-    `else __ewm_cl=$({ __ewm_to ${SPAWNED_TIMEOUT_SECONDS.completion} tac -- "$__ewm_cloc" || printf '__EWM_TAC_FAIL__\\n'; } 2>/dev/null | awk -v user="$__ewm_su" -v start="$__ewm_ss" -v limit=${SPAWNED_MATERIAL_LINE_LIMIT} ${shellQuote(COMPLETION_AWK)}); case "$__ewm_cl" in *__EWM_COMP_FAIL__*) __ewm_comp=failed;; *) __ewm_comp=filetxt;; esac`,
+    `else __ewm_cl=$({ __ewm_to ${SPAWNED_TIMEOUT_SECONDS.completion} tac -- "$__ewm_cloc" || printf '\\n__EWM_TAC_FAIL__\\n'; } 2>/dev/null | awk -v user="$__ewm_su" -v start="$__ewm_ss" -v limit=${SPAWNED_MATERIAL_LINE_LIMIT} ${shellQuote(COMPLETION_AWK)}); case "$__ewm_cl" in *__EWM_COMP_FAIL__*) __ewm_comp=failed;; *) __ewm_comp=filetxt;; esac`,
     'fi',
     `printf '__EWM_SPAWN_UQ_RC__=%s\\n__EWM_SPAWN_COMP__=%s\\n' "$__ewm_uq_rc" "$__ewm_comp"`,
     'if [ "$__ewm_uq_rc" -eq 0 ] && [ "$__ewm_comp" != failed ]; then',

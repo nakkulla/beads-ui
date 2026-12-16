@@ -870,6 +870,19 @@ test('fails the sub-job material when the completion read times out', async () =
   expect(spawned).toEqual({ status: 'failed' });
 }, 15000);
 
+test('fails the sub-job material when the completion read times out mid-line', async () => {
+  const spawned = await runProgram({
+    queue: [queueLine({ id: '201' })],
+    completion: [completionLine({ id: '301', end: '2026-09-21T09:30:00' })],
+    tools: {
+      timeout:
+        'shift 3; case "$1" in tac) printf JobId=123; exit 124;; esac; exec "$@"'
+    }
+  });
+
+  expect(spawned).toEqual({ status: 'failed' });
+}, 15000);
+
 test('ends the window at a started sibling the queue shows before its anchor is stored', async () => {
   const spawned = okMaterial(
     await runProgram({
