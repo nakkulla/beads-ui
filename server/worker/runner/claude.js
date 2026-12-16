@@ -982,6 +982,7 @@ export function claudeSpec(options = {}) {
         review: s.mode === 'review',
         fast_track: !!s.fast_track,
         pr_submit: !s.disposition && !s.quickfix_lane,
+        verify_repair: s.verify_repair === true,
         disposition: !!s.disposition,
         quickfix_lane: !!s.quickfix_lane,
         // The base the session must open its PR against

@@ -844,22 +844,40 @@ export function createPrActions(deps) {
    * @param {string} dispatch_head
    */
   async function observeConflict(bead_id, pr_url, dispatch_head) {
-    const { pr } = await readVerifyRepairPr(bead_id, pr_url, true);
+    return (await readRepairTarget(bead_id, pr_url, dispatch_head)).pr;
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @param {string} dispatch_head
+   */
+  async function readRepairTarget(bead_id, pr_url, dispatch_head) {
+    const { pr, reason } = await readVerifyRepairPr(bead_id, pr_url, true);
+    if (!pr || pr.state === 'CLOSED') {
+      return { pr, reason };
+    }
     if (
-      !pr ||
       pr.is_cross_repository !== false ||
-      pr.state !== 'OPEN' ||
       !pr.base_ref ||
       !normalizeSha(pr.head_sha)
     ) {
-      return null;
+      return {
+        pr: null,
+        reason: pr.is_cross_repository
+          ? 'pr_repo_foreign_or_changed'
+          : 'pr_observation_unavailable'
+      };
     }
     const base_sha = await observedOriginBase(deps.gitRun, repo, pr.base_ref);
     if (!base_sha) {
-      return null;
+      return { pr: null, reason: 'pr_observation_unavailable' };
     }
-    const ancestry = await probeAncestry(dispatch_head, pr.head_sha);
-    return { ...pr, base_sha, ancestry };
+    const ancestry =
+      dispatch_head === pr.head_sha
+        ? 'equal'
+        : await probeAncestry(dispatch_head, pr.head_sha);
+    return { pr: { ...pr, base_sha, ancestry }, reason: null };
   }
 
   /**
@@ -6509,6 +6527,7 @@ export function createPrActions(deps) {
     legacySessionSeed,
     sameRepositoryPr,
     observeConflict,
+    readRepairTarget,
     readVerifyRepairPr,
     enqueueAutoReverify,
     startCompletionBaseVerify,

@@ -2601,7 +2601,10 @@ describe('scheduler verify repair reservations', () => {
       state: 'OPEN',
       head_sha: HEAD,
       head_ref: BEAD,
-      base_ref: 'main'
+      base_ref: 'main',
+      base_sha: BASE,
+      mergeable: 'MERGEABLE',
+      ancestry: 'ancestor'
     };
     const readPr = vi.fn(
       /** @returns {Promise<{ pr: typeof pr|null, reason: string|null }>} */
@@ -2709,6 +2712,123 @@ describe('scheduler verify repair reservations', () => {
       }
     });
   }
+
+  test('delivers the same resolution steps for further conflicts and incompatible changes to both runners', async () => {
+    const h = repairHarness();
+    const repair = h.newScheduler(h.store);
+    const conflict = h.newScheduler(makeQueueStore());
+    conflict.store.appendAttempt(WS, {
+      expected_revision: conflict.store.snapshot(WS).revision,
+      attempt: h.store.snapshot(WS).attempts.source
+    });
+
+    await repair.scheduler.tick(WS);
+    await conflict.scheduler.resolveConflict(WS, BEAD);
+
+    const lines = String(repair.runner.spawnedBead(BEAD).prompt).split('\n');
+    const merge = lines.findIndex((line) =>
+      line.includes('`git merge origin/main`')
+    );
+    expect(merge).toBeGreaterThan(0);
+    // The shared instructions run from the ownership check through the
+    // stop conditions. Compare the delivered blocks without pinning the prose.
+    const steps = lines.slice(merge - 1, merge + 4);
+    expect(steps).toHaveLength(5);
+    expect(conflict.runner.spawnedBead(BEAD).prompt).toContain(
+      steps.join('\n')
+    );
+    expect(repair.runner.settingsFor(BEAD).verify_repair).toBe(true);
+    expect(conflict.runner.settingsFor(BEAD).verify_repair).not.toBe(true);
+  });
+
+  test('keeps the repair request across an account pause, restart and a late parent exit', async () => {
+    const h = repairHarness();
+    const first = h.newScheduler(h.store);
+    await first.scheduler.tick(WS);
+    const task = first.runner.spawnedBead(BEAD).prompt;
+    first.store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: {
+        status: 'paused',
+        finished_at: 1200,
+        cause: 'account_preempt:5h',
+        session_id: 'sid-live'
+      }
+    });
+    const env = h.newScheduler(h.openStore());
+    await env.scheduler.tick(WS);
+
+    const resumed = await env.scheduler.resume(WS, ATTEMPT, {
+      provider_auto_resume: true,
+      auto_resume_kind: 'account_switch'
+    });
+
+    expect(resumed, resumed.reason).toMatchObject({ ok: true });
+    expect(h.hold).not.toHaveBeenCalled();
+    expect(env.runner.spawnedBead(BEAD).prompt).toBe(task);
+    expect(env.runner.settingsFor(BEAD)).toMatchObject({ verify_repair: true });
+    const child = String(resumed.attempt_id);
+    const saved = h.openStore().snapshot(WS);
+    expect(saved.attempts[child]).toMatchObject({
+      verify_repair: true,
+      resumed_from: ATTEMPT,
+      pr_url: PR_URL
+    });
+    expect(saved.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: {
+        attempt_id: child,
+        origin_attempt_id: ATTEMPT,
+        head_sha: HEAD
+      }
+    });
+    expect(
+      env.store.finishVerifyRepair(WS, {
+        pr_url: PR_URL,
+        attempt_id: ATTEMPT,
+        head_sha: 'd'.repeat(40),
+        base_ref: 'main'
+      }).ok
+    ).toBe(false);
+    h.pr.head_sha = 'c'.repeat(40);
+    env.runner.finish(BEAD, { success: false, reason: 'no_result', exit: 0 });
+    await vi.waitFor(() =>
+      expect(env.store.snapshot(WS).attempts[child].status).toBe('done')
+    );
+    expect(env.store.snapshot(WS).merge_queue).toHaveLength(1);
+    expect(env.store.snapshot(WS).lineages).toEqual([]);
+  });
+
+  test.each(['non_ancestor', 'probe_error'])(
+    'keeps a repair out of the merge queue on %s',
+    async (ancestry) => {
+      const h = repairHarness();
+      const env = h.newScheduler(h.store);
+      await env.scheduler.tick(WS);
+      h.pr.head_sha = 'd'.repeat(40);
+      h.pr.ancestry = ancestry;
+
+      env.runner.finish(BEAD, {});
+      await vi.waitFor(() =>
+        expect(h.readPr.mock.calls.length).toBeGreaterThan(1)
+      );
+
+      expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    }
+  );
+
+  test('reports unchanged diagnostics separately from a Worker verify receipt', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold.mock.calls[0][2]).toContain('검증');
+    expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+  });
 
   test('consumes one hub repair reservation and observes its moved head after release', async () => {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');

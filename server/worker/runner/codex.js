@@ -525,6 +525,7 @@ export function codexSpec(catalog_entry, options = {}) {
         review: s.mode === 'review',
         fast_track: !!s.fast_track,
         pr_submit: !s.disposition && !s.quickfix_lane,
+        verify_repair: s.verify_repair === true,
         disposition: !!s.disposition,
         quickfix_lane: !!s.quickfix_lane,
         target_base: typeof s.target_base === 'string' ? s.target_base : null,
