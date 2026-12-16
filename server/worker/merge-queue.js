@@ -1018,7 +1018,7 @@ export function createMergeQueue(deps) {
    * Find one unbound live resolution leaf left by a pre-journal process.
    *
    * @param {string} subject_bead_id
-   * @returns {{ attempt_id: string|null, reason: string|null }}
+   * @returns {{ attempt_id: string|null, reason: string|null, identity?: { dispatch_head_sha: string, base_ref: string, head_ref: string } }}
    */
   function restorableResolutionAttempt(subject_bead_id) {
     const q = snapshot();
@@ -1046,8 +1046,22 @@ export function createMergeQueue(deps) {
         reason: 'resolution_lineage_ambiguous'
       };
     }
+    const attempt_id = live[0].retry?.origin_attempt_id || live[0].attempt_id;
+    const request = Object.values(q.verify_repairs || {}).find(
+      (/** @type {any} */ repair) => repair.bead_id === subject_bead_id
+    );
+    const saved = /** @type {any} */ (request)?.last_request;
     return {
-      attempt_id: live[0].retry?.origin_attempt_id || live[0].attempt_id,
+      attempt_id,
+      ...(saved?.origin_attempt_id === attempt_id && saved.target_base
+        ? {
+            identity: {
+              dispatch_head_sha: saved.head_sha,
+              base_ref: saved.target_base,
+              head_ref: saved.head_ref
+            }
+          }
+        : {}),
       reason: null
     };
   }
@@ -2077,7 +2091,7 @@ export function createMergeQueue(deps) {
             // resolver a click started on a queued row), so the identity has
             // to be observed rather than remembered. Without it the record
             // could not answer §4.2's question at all.
-            await observedIdentity(subject_bead_id)
+            restored.identity ?? (await observedIdentity(subject_bead_id))
           )
         ) {
           return { kind: 'paused' };

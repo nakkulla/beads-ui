@@ -86,6 +86,7 @@ import {
   normalizeProviderLimitPolicyEntry
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
+import { isSwitchInFlight } from '../routes/account-switch.js';
 import {
   agyAccountIsolation,
   listAgyAccounts,
@@ -133,7 +134,7 @@ import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
-import { readAutomaticHubTurn } from './automatic-hub-turn.js';
+import { readAutomaticHubTurn, readCodexLimit } from './automatic-hub-turn.js';
 import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
 import {
   balanceRunnerPending,
@@ -169,6 +170,7 @@ import {
   prepareCodexGuardHome
 } from './codex-account-home.js';
 import { observeCodexEffort as defaultObserveCodexEffort } from './codex-effort-observer.js';
+import { resumeCodexLimit } from './codex-limit-resume.js';
 import {
   WINDOW_LIMIT_PCT,
   selectCodexSwitchCandidate,
@@ -257,6 +259,12 @@ import {
 } from './interactive-progress.js';
 import { resolutionLineage } from './merge-queue.js';
 import { resolvePrRef } from './pr-poller.js';
+import {
+  hasCurrentVerification,
+  originalRepair,
+  resolutionStatus,
+  resolverHistory
+} from './pr-resolution.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
 import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
@@ -1130,6 +1138,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(key: string) => string} [codexAccountHomeDir]
  * @property {string} [codexRoot]
  * @property {import('./codex-switch-candidate.js').CreditLedger} [codexCredit]
+ * @property {typeof import('./codex-limit-resume.js').codexLimitIO} [codexLimitIO]
  * @property {(runner:'claude'|'codex') => import('./balance-runtime.js').BalanceObservation} [peekBalanceAccounts]
  * The server-global Codex credit settings and today's consumption (UI-9y1k
  * §4.3). Absent wiring reads as every account's credits off, so a Codex
@@ -1279,7 +1288,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * refusals, session done/fail) so ws subscribers get a fresh snapshot without
  * waiting for their next own mutation (worker-autorun-policy §6).
  * @property {(input: { workspace: string, root_bead_id: string, op_id: string, failure_key: any, attempt: any, verdict: RunnerVerdict|null }) => Promise<void>|void} [onCompletionAttemptSettled]
- * @property {{ readPr: (bead_id: string, pr_url: string) => Promise<{ pr: import('./gh.js').PrDetail|null, reason: string|null }>, hold: (pr_url: string, repair: import('./queue-store.js').VerifyRepair, reason: string|null) => void }} [verifyRepair]
+ * @property {{ readPr: (bead_id: string, pr_url: string, head: string) => Promise<{ pr: (import('./gh.js').PrDetail & {base_sha?:string, ancestry?:string})|null, reason: string|null }>, hold: (pr_url: string, repair: import('./queue-store.js').VerifyRepair, reason: string|null) => void }} [verifyRepair]
  * Completion coordinator settlement hook. Invoked only after the ordinary
  * attempt termination path has durably updated the record.
  * @property {{
@@ -1989,7 +1998,7 @@ export function interactiveTurnState(running, attention) {
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   pause: (workspace: string, attempt_id: string, options?: { require_durable?: boolean }) => Promise<{ ok: boolean, reason?: string }>,
  *   withdraw: (workspace: string, attempt_id: string) => Promise<{ ok: boolean, reason?: string, already_settled?: boolean }>,
- *   retryNow: (workspace: string, bead_id: string) => Promise<{ ok: boolean, reason?: string }>,
+ *   retryNow: (workspace: string, bead_id: string, expected_revision?: number) => Promise<{ ok: boolean, reason?: string }>,
  *   sweepStalledContinuations: (workspace: string) => { rearmed: string[], restored: string[] },
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
@@ -2029,6 +2038,7 @@ export function interactiveTurnState(running, attention) {
  */
 export function createScheduler(deps) {
   const now = deps.now || (() => Date.now());
+  const codex_limit_since = now();
   const conditionWait =
     deps.conditionWaitPolicy || (() => conditionWaitPolicy());
   const fs = deps.fs || nodeFs;
@@ -7222,12 +7232,14 @@ export function createScheduler(deps) {
    * @param {any} attempt
    * @param {number} [expected_revision]
    * @param {string} [failure_resume_source]
+   * @param {import('./queue-store.js').VerifyRepairReservation|null} [queued_repair]
    */
   function prerecordAttempt(
     workspace,
     attempt,
     expected_revision,
-    failure_resume_source
+    failure_resume_source,
+    queued_repair
   ) {
     try {
       return (
@@ -7235,6 +7247,7 @@ export function createScheduler(deps) {
           expected_revision:
             expected_revision ?? deps.store.snapshot(workspace).revision,
           attempt,
+          ...(queued_repair ? { queued_repair } : {}),
           failure_resume_source
         }).ok === true
       );
@@ -10454,8 +10467,17 @@ export function createScheduler(deps) {
     settling.add(attempt_id);
     try {
       running.delete(attempt_id);
-      claimed.delete(bead_id);
       const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+      if (
+        attempt?.verify_repair &&
+        (attempt.status !== 'running' ||
+          pausing.has(attempt_id) ||
+          stopped.has(attempt_id))
+      ) {
+        stopped.delete(attempt_id);
+        return;
+      }
+      claimed.delete(bead_id);
       if (attempt && Array.isArray(verdict.raw)) {
         const model_observations = normalizeModelObservations([
           ...(attempt.model_observations || []),
@@ -10471,7 +10493,49 @@ export function createScheduler(deps) {
         }
       }
 
-      if (deps.store.snapshot(workspace).attempts[attempt_id]?.verify_repair) {
+      if (attempt?.verify_repair) {
+        if (!verdict.success && !verdict.blocked) {
+          const outage = await providerOutageFor(
+            workspace,
+            attempt_id,
+            verdict.raw,
+            false
+          );
+          if (
+            outage &&
+            deps.store.snapshot(workspace).attempts[attempt_id]?.status ===
+              'running'
+          ) {
+            await holdAttempt(workspace, attempt_id, bead_id, prior, outage);
+            await tick(workspace);
+            return;
+          }
+          if (
+            attempt.continuation_mode === 'session' &&
+            attempt.continuation_choice !== 'prior_attempt' &&
+            !lineageHasResumeFallback(workspace, attempt) &&
+            resumeTranscriptMissing(workspace, attempt_id, attempt, verdict) &&
+            deps.store.snapshot(workspace).attempts[attempt_id]?.status ===
+              'running'
+          ) {
+            const paused = deps.store.updateAttempt(workspace, {
+              attempt_id,
+              patch: {
+                status: 'paused',
+                cause: 'resume_failed:transcript_missing',
+                finished_at: now(),
+                exit: verdict.exit,
+                ...usagePatch(workspace, attempt_id)
+              }
+            });
+            if (paused.ok) {
+              removeGuardHook(workspace, attempt_id);
+              notifyChanged(workspace);
+              await tick(workspace);
+              return;
+            }
+          }
+        }
         settleVerifyRepairAttempt(workspace, attempt_id, verdict);
         await tick(workspace);
         return;
@@ -11327,7 +11391,12 @@ export function createScheduler(deps) {
             ))
             ? 'done'
             : 'stopped',
-        ...(verdict ? { exit: verdict.exit } : {}),
+        ...(verdict
+          ? {
+              exit: verdict.exit,
+              ...(verdict.blocked ? { cause: 'loud_fail_blocker' } : {})
+            }
+          : {}),
         finished_at: now()
       }
     });
@@ -22450,6 +22519,149 @@ export function createScheduler(deps) {
       });
     }
     /**
+     * @param {string} key
+     * @param {import('./queue-store.js').InteractiveSession} record
+     * @param {import('./queue-store.js').Attempt} attempt
+     * @param {string} session_id
+     */
+    async function observeCodexLimit(key, record, attempt, session_id) {
+      const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
+      const location = resolver(
+        { provider: 'codex', session_id, host: os.hostname(), index: 0 },
+        {
+          home_dir: deps.homeDir,
+          hostname: os.hostname(),
+          sessions_root: sessionLaneSessionsRoot(attempt) || undefined
+        }
+      );
+      if (location.locality !== 'local' || !location.file) {
+        return false;
+      }
+      const turn = readCodexLimit(location.file, session_id);
+      /** @param {string} reason */
+      function display(reason) {
+        if (
+          (record.codex_limit_reason ?? '') !== reason &&
+          awaitingStart(key, record)
+        ) {
+          update(key, record, { codex_limit_reason: reason });
+        }
+      }
+      if (!turn) {
+        display('');
+        return false;
+      }
+      const snapshot = () => deps.store.snapshot(workspace);
+      const previous = snapshot().codex_limit_requests[turn.digest];
+      const pending = previous === 'lookup_pending';
+      if (previous !== undefined && !pending) {
+        display(
+          turn.root === turn.id
+            ? previous
+            : '이미 한 번 재개한 요청이 다시 한도에 도달함'
+        );
+        return true;
+      }
+      if (
+        !Number.isFinite(turn.start) ||
+        !Number.isFinite(turn.end) ||
+        turn.start > turn.end ||
+        turn.end > now()
+      ) {
+        display('실패 시각 확인 불가');
+        return true;
+      }
+      if (
+        (!pending && turn.end <= codex_limit_since) ||
+        turn.start < record.launched_at ||
+        turn.root !== turn.id
+      ) {
+        return true;
+      }
+      const current = async () => {
+        const listed = await launcher?.listPanesExtended(
+          SESSION_LANE_PANE_MARKER,
+          true
+        );
+        const row = listed?.ok
+          ? sessionLaneWindowRow(listed.rows, attempt)
+          : null;
+        if (
+          !row ||
+          row.pane !== record.pane_id ||
+          row.running_known === false ||
+          row.agent_running === '1' ||
+          (row.session_id && row.session_id !== session_id) ||
+          !['', 'done', 'limit'].includes(row.agent_attention)
+        ) {
+          return false;
+        }
+        const queue = snapshot();
+        const live = queue.attempts[attempt.attempt_id];
+        return (
+          awaitingStart(key, record) &&
+          queue.interactive_sessions[key].session_id === session_id &&
+          live?.status === 'running' &&
+          live.hub_phase === 'live' &&
+          !live.control &&
+          !live.hub_close_intent &&
+          live.exec === 'session' &&
+          live.transport === 'hub' &&
+          live.runner === 'codex' &&
+          live.interactive?.pane_id === record.pane_id &&
+          (!live.session_id || live.session_id === session_id) &&
+          !live.codex_account &&
+          !settling.has(attempt.attempt_id)
+        );
+      };
+      const reserved = '재개 결과 불명';
+      if (
+        !attempt.codex_account &&
+        record.turn_state !== 'question' &&
+        providerLimitPolicyOf(workspace, 'codex').mode === 'switch' &&
+        isSwitchInFlight('codex')
+      ) {
+        display('다른 계정 전환 진행 중');
+        return true;
+      }
+      if (
+        !deps.store.recordCodexLimit(workspace, turn.digest, previous, reserved)
+          .ok
+      ) {
+        return true;
+      }
+      const result = attempt.codex_account
+        ? '계정 고정'
+        : record.turn_state === 'question'
+          ? '질문 또는 권한 대기 중'
+          : await resumeCodexLimit({
+              io: deps.codexLimitIO,
+              session_id,
+              pane: record.pane_id,
+              bead: attempt.bead_id,
+              file: location.file,
+              turn,
+              current,
+              policy: () => providerLimitPolicyOf(workspace, 'codex'),
+              holds: () => snapshot().provider_hold,
+              credit: deps.codexCredit
+            });
+      // A read-only failure gets one more observation. No switch or send
+      // outcome, including timeout, can replenish this budget.
+      const reason = typeof result === 'string' ? result : result.pending;
+      const disposition =
+        typeof result !== 'string' && !pending ? 'lookup_pending' : reason;
+      deps.store.recordCodexLimit(
+        workspace,
+        turn.digest,
+        reserved,
+        disposition
+      );
+      display(reason);
+      return true;
+    }
+
+    /**
      * Mirror the newest assistant turn onto its attempt. A human session
      * retains its window and slot for an answer (UI-lbm5, UI-mcth). An
      * automatic interactive runner needs a stop request when its turn ends.
@@ -22478,6 +22690,23 @@ export function createScheduler(deps) {
         return;
       }
       mirrorSessionLaneTurn(workspace, attempt_id, record);
+      if (
+        attempt.exec === 'session' &&
+        attempt.transport === 'hub' &&
+        attempt.runner === 'codex' &&
+        record.provider === 'codex' &&
+        record.session_id
+      ) {
+        try {
+          if (
+            await observeCodexLimit(key, record, attempt, record.session_id)
+          ) {
+            return;
+          }
+        } catch {
+          log('Codex limit observation unavailable for %s', attempt_id);
+        }
+      }
       const automatic =
         attempt.transport === 'hub' && attempt.exec !== 'session';
       // Review and repair run finite commands. Their runner exit and receipts
@@ -25866,6 +26095,29 @@ export function createScheduler(deps) {
       return 'session_owner_unobservable';
     }
     const attempts = q.attempts || {};
+    const conflict = Object.values(attempts).find(
+      (/** @type {any} */ a) =>
+        a.bead_id === bead_id &&
+        a.conflict_resolution &&
+        a.status === 'retry_wait'
+    );
+    if (conflict) {
+      const trace = resolverHistory(q, /** @type {Attempt} */ (conflict));
+      if (
+        !trace ||
+        [...trace.seen].some((id) => {
+          const record = attempts[id];
+          return (
+            running.has(id) ||
+            pausing.has(id) ||
+            paused_done.has(id) ||
+            (record.pid && deps.probePid && !isDeadAttempt(record))
+          );
+        })
+      ) {
+        return 'session_owner_unobservable';
+      }
+    }
     const attempt = sessionGuardedAttempt(attempts, bead_id);
     if (!attempt) {
       return null;
@@ -27088,6 +27340,9 @@ export function createScheduler(deps) {
     /** @type {any} */
     const settings = {
       model: model ?? undefined,
+      ...(deps.store.snapshot(workspace).attempts[attempt_id]?.verify_repair
+        ? { verify_repair: true }
+        : {}),
       ...(input.requested_model_id !== undefined
         ? { requested_model_id: input.requested_model_id }
         : {}),
@@ -29932,7 +30187,33 @@ export function createScheduler(deps) {
     const conversation_block = conversation_return
       ? conversationReturnBlock(conversation_return.line)
       : null;
-    const ancestor_facts = await resumeAncestorFacts(workspace, prior, bead_id);
+    const repair_url = prior.verify_repair
+      ? Object.keys(q.verify_repairs).find(
+          (url) =>
+            (
+              q.verify_repairs[url].reservation ||
+              q.verify_repairs[url].last_request
+            )?.attempt_id === attempt_id
+        )
+      : null;
+    const repair =
+      repair_url &&
+      (q.verify_repairs[repair_url].reservation ||
+        q.verify_repairs[repair_url].last_request);
+    if (
+      prior.verify_repair &&
+      (!repair ||
+        !repairLaunchOwned(q, repair_url, attempt_id) ||
+        (repair.repo && repair.repo !== repo) ||
+        (repair.target_base && repair.target_base !== prior.target_base) ||
+        (prior.pr_url && prior.pr_url !== repair_url) ||
+        execLaneOfSnapshot(snap) === 'session')
+    ) {
+      return { ok: false, reason: 'repair_subject_changed' };
+    }
+    const ancestor_facts = repair
+      ? null
+      : await resumeAncestorFacts(workspace, prior, bead_id);
     const prerequisite_return = isPrerequisiteWaitAttempt(prior);
     const prerequisite_block = prerequisite_return
       ? await prerequisiteReturnBlock(workspace, prior)
@@ -29944,6 +30225,18 @@ export function createScheduler(deps) {
      * @param {any} resolved
      */
     const prompt = (_attempt_id, resolved) => {
+      if (repair && repair_url) {
+        return verifyRepairPrompt(repair_url, repair);
+      }
+      if (prior.conflict_resolution) {
+        return [
+          conflictPrompt(bead_id, prior.target_base, _attempt_id),
+          prior.pr_url,
+          continuation.instructions
+        ]
+          .filter(Boolean)
+          .join('\n');
+      }
       const question = prior.leaf_limit_question;
       const resume_line =
         question?.ready && continuation.provider_receipt_resume
@@ -30033,6 +30326,7 @@ export function createScheduler(deps) {
           }
         : {}),
       conflict_resolution: prior.conflict_resolution === true,
+      ...(repair_url ? { repair_url } : {}),
       completion_resume: true,
       continuation: continuation.continuation,
       decision_token: continuation.decision_token,
@@ -30537,6 +30831,17 @@ export function createScheduler(deps) {
     for (const pending of snapshot.auto_resume_pending || []) {
       const current = deps.store.snapshot(workspace);
       const prior = current.attempts[pending.attempt_id];
+      if (
+        prior?.verify_repair &&
+        !current.auto_merge &&
+        !current.merge_queue.some(
+          (/** @type {any} */ row) =>
+            row.resolution?.subject_bead_id === prior.bead_id &&
+            row.authority?.source === 'manual'
+        )
+      ) {
+        continue;
+      }
       if (credential_only && prior?.cause !== 'provider_outage:credential') {
         continue;
       }
@@ -30933,31 +31238,18 @@ export function createScheduler(deps) {
     };
   }
 
+  /** @param {string} base */
+  function resolutionSteps(base) {
+    return [
+      '작업 전과 검증 직후에 원격 PR 주소·열림 상태·양쪽 브랜치·최신 커밋과 작업트리 소유자를 다시 대조한다. 다른 작성자, 불명확한 실행·push 결과가 있으면 먼저 관측한다.',
+      `양쪽 의도를 보존할 수 있는 충돌만 같은 워크트리에서 origin을 fetch한 뒤 \`git merge origin/${base}\`로 해소한다. 검증 중 추가 충돌도 기존 해소·대상 이동 한도 안에서만 이 절차를 반복한다.`,
+      '실패 로그의 입력·검사 위치·기대값·종료 상태를 남긴다. 시간 초과는 실행과 산출물부터 대조하고, 다른 실패나 한 번의 통과만으로 간헐 실패를 단정하지 않는다.',
+      '승인된 범위에서 실패 검사를 같은 입력으로 재현한다. 원인이 확인되면 고치고 관련 검증·필수 묶음·필요한 리뷰를 마친 뒤 같은 브랜치에 정상 push하고 원격 반영을 확인한다.',
+      '변경 없이 통과하면 입력과 근거를 기록한다. 재현 불가·의도 충돌·범위 확대·권한 부족·파괴적 변경·이력 교체·한도 소진·소유권 미확정은 사유와 필요한 결정을 댓글로 남기고 중단한다. 빈 커밋과 큐 파일 편집은 금지한다.'
+    ].join('\n');
+  }
+
   /**
-   * The conflict-resolution task prompt (worker-phase2 §6). The session is the
-   * bead's ORIGINAL one, revived in its own worktree, so it already knows the
-   * change — what it needs is the new fact (its PR conflicts) and the exact
-   * shape of the resolution.
-   *
-   * Three constraints are stated because each one is load-bearing:
-   * merge-into-branch and NOT rebase (a rebase needs a force-push, which the
-   * push-safety rules forbid — and the squash merge discards the merge commit
-   * anyway); resolve preserving BOTH sides' intent; and do NOT merge the PR
-   * (the merge stays a human click — resolving automatically and then merging
-   * automatically would resurrect unattended merging at the single most
-   * dangerous moment). After push the session records HOW it resolved each
-   * conflict as a `bd comment` — the merge commit shows the outcome but not
-   * the intent judgment, and that narrative is what the human merge click
-   * reviews.
-   *
-   * The session does NOT review anything (UI-d7fy §3.6). The queue's one
-   * review judgment is the merge gate's `impl_review` ancestry rule, and a
-   * resolution commit is judged by it exactly like any other commit: the
-   * original receipt is an ancestor of the resolved head, `[verify]` runs the
-   * repo's own checks on the merge candidate, and the retired `resolver-self:`
-   * receipt demanded a second, narrower proof that stranded PRs no rule
-   * actually needed.
-   *
    * @param {string} bead_id
    * @param {string} target_base
    * @param {string} attempt_id - The resolution attempt the receipt names.
@@ -30967,11 +31259,10 @@ export function createScheduler(deps) {
     const base = target_base || 'main';
     return [
       `네 PR이 base(${base})와 충돌한다(bead ${bead_id}, 이 해소 attempt id: ${attempt_id}).`,
-      `같은 워크트리에서 origin을 fetch한 뒤 \`git merge origin/${base}\`로 base를 이 브랜치에 머지해 충돌을 해소하라.`,
+      resolutionSteps(base),
       'rebase와 force-push는 금지다 — merge-into-branch만 사용한다.',
-      '충돌은 양쪽 변경의 의도가 모두 보존되도록 해소하고, 레포의 테스트/검증을 돌려 통과시킨 뒤 브랜치에 push하라.',
       `push 후 \`bd comment ${bead_id}\`로 해소 내역을 기록하라 — 충돌 난 파일과 각각을 어떤 방식으로(어느 쪽을 살렸는지, 어떻게 양쪽 의도를 합쳤는지) 해소했는지 간결히.`,
-      'PR 머지는 절대 수행하지 마라 — 머지는 사람이 버튼으로 한다.'
+      'PR 머지는 절대 수행하지 마라. Worker가 머지·배포·정리를 맡는다.'
     ].join(' ');
   }
 
@@ -31590,7 +31881,21 @@ export function createScheduler(deps) {
       resolution_wait?.queue_bead_id ||
       worker_pr?.source?.conflict_queue_bead_id ||
       bead_id;
-    const url = pr_ref?.url || worker_pr?.source?.pr_url;
+    const url =
+      pr_ref?.url ||
+      worker_pr?.source?.pr_url ||
+      initial_queue.completion_intents[root]?.subject.pr_url;
+    const trace =
+      ladder && worker_pr
+        ? resolverHistory(initial_queue, worker_pr.source)
+        : null;
+    const queued_repair =
+      trace?.first.verify_repair && url && branch
+        ? originalRepair(initial_queue, trace.first, url, branch)
+        : null;
+    if (trace?.first.verify_repair && !queued_repair) {
+      return { ok: false, reason: 'resolution_owner_busy' };
+    }
     const dispatch_head =
       resolution_wait?.dispatch_head_sha || worker_pr?.source?.head_oid;
     const conversationOwns = () =>
@@ -31968,6 +32273,9 @@ export function createScheduler(deps) {
         exec_restore_values,
         serial_lane_id: final_lane_id,
         conflict_resolution: true,
+        ...(queued_repair
+          ? { verify_repair: true, base_oid: queued_repair.hold.base_sha }
+          : {}),
         ...(url ? { pr_url: url } : {}),
         ...(ladder || worker_pr?.retry
           ? {
@@ -31992,7 +32300,13 @@ export function createScheduler(deps) {
       };
       const prerecorded = resolution_wait
         ? prerecordResolutionAttempt(workspace, attempt, resolution_wait)
-        : prerecordAttempt(workspace, attempt);
+        : prerecordAttempt(
+            workspace,
+            attempt,
+            undefined,
+            undefined,
+            queued_repair
+          );
       if (!prerecorded) {
         serial_lease.release();
         removeGuardHook(workspace, attempt_id);
@@ -32089,7 +32403,10 @@ export function createScheduler(deps) {
       attempt_facts: conflict_facts,
       hygiene: snap.hygiene === true,
       launch_kind: 'conflict',
-      before_spawn: async () => null,
+      before_spawn: async () =>
+        queued_repair && url
+          ? checkRepairResume(workspace, url, attempt_id)
+          : null,
       before_spawn_sync: () => {
         if (conversationOwns()) {
           return 'resolution_owner_busy';
@@ -32122,14 +32439,17 @@ export function createScheduler(deps) {
       resume_session_id,
       spawnBead: {
         id: bead_id,
-        prompt: [
-          conflictPrompt(bead_id, base, attempt_id),
-          pr_ref?.url,
-          branch && `PR 브랜치: ${branch}`,
-          conflict_wt_path && `작업 위치: ${conflict_wt_path}`
-        ]
-          .filter(Boolean)
-          .join('\n')
+        prompt:
+          queued_repair && url
+            ? verifyRepairPrompt(url, queued_repair)
+            : [
+                conflictPrompt(bead_id, base, attempt_id),
+                pr_ref?.url,
+                branch && `PR 브랜치: ${branch}`,
+                conflict_wt_path && `작업 위치: ${conflict_wt_path}`
+              ]
+                .filter(Boolean)
+                .join('\n')
       }
     });
     if (!launched.ok) {
@@ -33533,6 +33853,12 @@ export function createScheduler(deps) {
       // choice the launch did.
       continuation_choice: continuation_choice ?? null,
       conflict_resolution: options.conflict_resolution,
+      ...(options.repair_url
+        ? { verify_repair: true, pr_url: options.repair_url }
+        : {}),
+      ...(prior.conflict_resolution && prior.conflict_queue_bead_id
+        ? { conflict_queue_bead_id: prior.conflict_queue_bead_id }
+        : {}),
       external_conflict:
         options.external_conflict === true || prior.external_conflict === true,
       disposition: options.disposition ?? null,
@@ -33917,6 +34243,12 @@ export function createScheduler(deps) {
       verify_worktree: true,
       defer_prior_window: options.defer_prior_window,
       agy_review_launch,
+      ...(options.repair_url
+        ? {
+            before_spawn: () =>
+              checkRepairResume(workspace, options.repair_url, new_attempt_id)
+          }
+        : {}),
       ...(failure_resume
         ? {
             failure_resume,
@@ -34135,6 +34467,79 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string} url
+   * @param {string} attempt_id
+   */
+  function repairLaunchOwned(queue, url, attempt_id) {
+    const repair = queue.verify_repairs[url];
+    if (!repair) {
+      return false;
+    }
+    if (repair.reservation) {
+      return queue.auto_merge && repair.reservation.attempt_id === attempt_id;
+    }
+    return (
+      repair.last_request?.attempt_id === attempt_id &&
+      queue.merge_queue.some(
+        (row) =>
+          row.resolution?.state !== 'invalid' &&
+          row.resolution?.subject_bead_id === repair.bead_id &&
+          !row.hold &&
+          (queue.auto_merge || row.authority?.source === 'manual') &&
+          resolutionLineage(queue, row).leaf?.attempt_id === attempt_id
+      )
+    );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} url
+   * @param {string} attempt_id
+   */
+  async function checkRepairResume(workspace, url, attempt_id) {
+    const queue = deps.store.snapshot(workspace);
+    const repair = queue.verify_repairs[url];
+    const request = repair?.reservation || repair?.last_request;
+    if (!request || request.attempt_id !== attempt_id || !deps.verifyRepair) {
+      return 'repair_subject_changed';
+    }
+    const { pr, reason } = await deps.verifyRepair.readPr(
+      repair.bead_id,
+      url,
+      request.head_sha
+    );
+    const latest = deps.store.snapshot(workspace);
+    if (
+      !pr ||
+      pr.state !== 'OPEN' ||
+      pr.url !== url ||
+      pr.head_ref !== request.head_ref ||
+      pr.base_ref !==
+        (request.target_base || queue.attempts[attempt_id]?.target_base) ||
+      (pr.head_sha !== request.head_sha &&
+        (pr.ancestry !== 'ancestor' ||
+          (pr.mergeable !== 'CONFLICTING' &&
+            pr.merge_state_status !== 'DIRTY'))) ||
+      !repairLaunchOwned(latest, url, attempt_id) ||
+      latest.merge_shelved[repair.bead_id] ||
+      latest.auto_merge_skips[repair.bead_id] ||
+      discardActive(latest, { bead_id: repair.bead_id }) ||
+      conflictConversationOwns(
+        workspace,
+        latest,
+        repair.bead_id,
+        repair.bead_id,
+        request.head_sha,
+        url
+      )
+    ) {
+      return reason || 'repair_subject_changed';
+    }
+    return null;
+  }
+
+  /**
    * @param {string} workspace
    * @param {string} pr_url
    * @param {import('./queue-store.js').VerifyRepair} repair
@@ -34237,6 +34642,10 @@ export function createScheduler(deps) {
           status: 'running',
           conflict_resolution: true,
           verify_repair: true,
+          session_id: source?.session_id ?? fork?.session_id ?? null,
+          exec_values: execValuesFor(exec),
+          continuation_mode:
+            source?.session_id || fork?.session_id ? 'session' : 'fresh',
           resumed_from: source?.attempt_id ?? null,
           forked_from_session_id: fork?.session_id ?? null
         }
@@ -34319,7 +34728,28 @@ export function createScheduler(deps) {
       const attempt = q.attempts[reservation.attempt_id];
       if (
         reservation.launched &&
+        attempt?.status === 'paused' &&
+        attempt.cause === 'resume_failed:transcript_missing' &&
+        !hubWindowPending(attempt) &&
+        !lineageHasResumeFallback(workspace, attempt)
+      ) {
+        await resume(workspace, attempt.attempt_id, {
+          continuation: 'fresh_current',
+          decision_token: {},
+          provider_auto_resume: true,
+          resume_fallback: {
+            reason: 'transcript_missing',
+            session_id: attempt.session_id || ''
+          }
+        });
+        continue;
+      }
+      if (
+        reservation.launched &&
         (attempt?.status === 'running' ||
+          attempt?.status === 'paused' ||
+          attempt?.status === 'retry_wait' ||
+          !attempt ||
           pausing.has(reservation.attempt_id) ||
           paused_done.has(reservation.attempt_id))
       ) {
@@ -34339,8 +34769,26 @@ export function createScheduler(deps) {
       }
       claimed.add(bead_id);
       try {
-        const { pr, reason } = await deps.verifyRepair.readPr(bead_id, pr_url);
-        if (!deps.store.snapshot(workspace).auto_merge) {
+        const { pr, reason } = await deps.verifyRepair.readPr(
+          bead_id,
+          pr_url,
+          reservation.head_sha
+        );
+        if (
+          deps.store.snapshot(workspace).revision !== q.revision ||
+          !q.auto_merge ||
+          q.merge_shelved[bead_id] ||
+          q.auto_merge_skips[bead_id] ||
+          discardActive(q, { bead_id }) ||
+          conflictConversationOwns(
+            workspace,
+            q,
+            bead_id,
+            bead_id,
+            reservation.head_sha,
+            pr_url
+          )
+        ) {
           continue;
         }
         if (!pr) {
@@ -34353,7 +34801,43 @@ export function createScheduler(deps) {
           }
           continue;
         }
-        if (pr.state !== 'OPEN' || pr.head_sha !== reservation.head_sha) {
+        const intent = q.completion_intents[bead_id];
+        const moved = pr.head_sha !== reservation.head_sha;
+        if (
+          pr.url !== pr_url ||
+          pr.head_ref !== reservation.head_ref ||
+          pr.base_ref !== (reservation.target_base || intent?.target_base) ||
+          (moved && pr.ancestry === 'non_ancestor') ||
+          attempt?.cause === 'loud_fail_blocker'
+        ) {
+          deps.verifyRepair.hold(
+            pr_url,
+            repair,
+            attempt?.cause || 'PR 대상 또는 이력 변경'
+          );
+          continue;
+        }
+        if (
+          pr.state !== 'CLOSED' &&
+          ((moved && pr.ancestry !== 'ancestor') ||
+            !pr.base_sha ||
+            (pr.state === 'MERGED' && !pr.merge_sha))
+        ) {
+          continue;
+        }
+        const verified =
+          reservation.launched &&
+          !moved &&
+          hasCurrentVerification(q, reservation, bead_id, pr);
+        if (pr.state !== 'OPEN' || moved || verified) {
+          if (
+            pr.state === 'OPEN' &&
+            pr.mergeable !== 'MERGEABLE' &&
+            pr.mergeable !== 'CONFLICTING' &&
+            pr.merge_state_status !== 'DIRTY'
+          ) {
+            continue;
+          }
           settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
           if (
             deps.store.finishVerifyRepair(workspace, {
@@ -34361,6 +34845,8 @@ export function createScheduler(deps) {
               attempt_id: reservation.attempt_id,
               head_sha: pr.head_sha,
               base_ref: pr.base_ref,
+              base_sha: pr.base_sha,
+              expected_revision: deps.store.snapshot(workspace).revision,
               closed: pr.state === 'CLOSED'
             }).ok
           ) {
@@ -34369,7 +34855,13 @@ export function createScheduler(deps) {
           continue;
         }
         if (reservation.launched) {
-          deps.verifyRepair.hold(pr_url, repair, null);
+          deps.verifyRepair.hold(
+            pr_url,
+            repair,
+            attempt.exit === 0
+              ? '변경 없음 · 진단 결과와 별도로 Worker 검증 대기 · [검증 후 머지]로 재검증'
+              : null
+          );
           continue;
         }
         const result = await launchVerifyRepair(workspace, pr_url, repair);
@@ -34383,13 +34875,6 @@ export function createScheduler(deps) {
         }
       } catch (err) {
         log('verify repair pass failed for %s: %o', bead_id, err);
-        if (
-          !reservation.launched &&
-          deps.store.snapshot(workspace).auto_merge
-        ) {
-          settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
-          deps.verifyRepair.hold(pr_url, repair, 'repair_dispatch_failed');
-        }
       } finally {
         if (!running.has(reservation.attempt_id)) {
           claimed.delete(bead_id);
@@ -34406,16 +34891,16 @@ export function createScheduler(deps) {
     return [
       '머지 전 검증 무인 수리',
       `PR: ${pr_url}`,
+      `검증 작업: ${reservation.hold.operation_id} · 기준: ${reservation.target_base} ${reservation.hold.base_sha}`,
       `실패한 head: ${reservation.head_sha} (${reservation.head_ref})`,
       `실패 요약: ${reservation.hold.summary || reservation.hold.reason}`,
       `실패 로그: ${reservation.hold.log_path || '(없음)'}`,
       '실패 로그를 읽고 이 PR이 바꾼 코드에 원인이 있을 때만 원래 Bead의 승인된 스펙과 본문 범위 안에서 고친다.',
-      '워크트리에서 실패한 검증을 다시 돌려 통과시킨 뒤, 이력을 바꾸지 않고 같은 브랜치에 수정 커밋을 얹어 push한다.',
+      resolutionSteps(reservation.target_base || 'main'),
       'push 뒤 원인과 수정 내용을 Bead 댓글에 기록한다.',
       '원인이 PR 밖(base, 다른 저장소, 호스트 환경)에 있거나 검증을 끄거나 낮추거나 건너뛰어야 하는 경우, 가드·권한·계약 의미가 바뀌는 경우, 열린 설계 선택이 필요한 경우는 관측한 원인을 댓글에 남기고 변경 없이 끝낸다.',
       'PR을 머지하거나 base 쪽 수리 Bead를 만들지 않는다. rebase와 force push는 금지한다.',
-      '결과 줄을 쓰지 않는다. Worker가 PR head의 이동으로 결과를 판정한다.',
-      '수정 커밋은 조상 관계로 기존 영수증을 이어받으며 구현 리뷰를 다시 돌리지 않는다.'
+      '결과 줄을 쓰지 않는다. Worker가 원격 PR과 검증 기록을 확인한다. 진단 통과만으로 정식 검증을 대신할 수 없다.'
     ].join('\n');
   }
 
@@ -36069,6 +36554,7 @@ export function createScheduler(deps) {
       lineage.state === 'retry' &&
       lineage.leaf.attempt_id === source.attempt_id &&
       conflictRetryValid(queue, source) &&
+      resolverHistory(queue, source) !== null &&
       !Object.values(queue.attempts).some(
         (other) =>
           other.bead_id === id &&
@@ -36233,7 +36719,9 @@ export function createScheduler(deps) {
       const retry = {
         cause: lineage.cause,
         attempts: lineage.attempts,
-        max: RETRY_MAX,
+        max: latest_attempt?.conflict_resolution
+          ? Math.min(RETRY_MAX, latest_attempt.retry.max)
+          : RETRY_MAX,
         next_at: null,
         origin_attempt_id: lineage.origin_attempt_id,
         ...(lineage.base_moved_count
@@ -36334,7 +36822,12 @@ export function createScheduler(deps) {
         log('retry dispatch failed for %s: %o', bead_id, err);
       }
       const after_queue = deps.store.snapshot(workspace);
-      const after_attempt = latestImplementationAttempt(after_queue, bead_id);
+      const after_attempt = latest_attempt?.conflict_resolution
+        ? Object.values(after_queue.attempts).find(
+            (/** @type {any} */ item) =>
+              item.verify_repair && item.resumed_from === before_attempt_id
+          ) || latestImplementationAttempt(after_queue, bead_id)
+        : latestImplementationAttempt(after_queue, bead_id);
       const after_attempt_id = after_attempt?.attempt_id ?? null;
       if (after_attempt_id !== null && after_attempt_id !== before_attempt_id) {
         // A synchronous launch failure may already have scheduled the next rung.
@@ -38275,10 +38768,27 @@ export function createScheduler(deps) {
    * first, the same repair the reconcile sweep makes.
    *
    * @param {string} workspace
-   * @param {string} bead_id
+   * @param {string} root - The clicked queue row, or the retry tile itself.
+   * @param {number} [expected_revision]
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
-  async function retryNow(workspace, bead_id) {
+  async function retryNow(workspace, root, expected_revision) {
+    let bead_id = root;
+    if (expected_revision !== undefined) {
+      /** @type {import('./queue-store.js').Queue} */
+      const snapshot = deps.store.snapshot(workspace);
+      const wait = snapshot.merge_queue.find(
+        (row) => row.bead_id === root
+      )?.resolution;
+      if (
+        snapshot.revision !== expected_revision ||
+        !wait ||
+        wait.state === 'invalid'
+      ) {
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
+      bead_id = wait.subject_bead_id;
+    }
     // `[지금 재시도]` redispatches the same rung, so a session that took the
     // bead over refuses it here before the ladder moves (UI-68r5 §3.4).
     const owner_refusal = await sessionOwnerRefusal(workspace, bead_id);
@@ -38287,6 +38797,13 @@ export function createScheduler(deps) {
     }
     const at = now();
     const current = deps.store.snapshot(workspace);
+    if (
+      expected_revision !== undefined &&
+      (current.revision !== expected_revision ||
+        resolutionStatus(workspace, current, root)?.allowed !== true)
+    ) {
+      return { ok: false, reason: 'continuation_source_stale' };
+    }
     const source = latestImplementationAttempt(current, bead_id);
     if (
       source?.conflict_resolution &&
@@ -38296,7 +38813,9 @@ export function createScheduler(deps) {
           workspace,
           current,
           bead_id,
-          source.conflict_queue_bead_id,
+          expected_revision === undefined
+            ? source.conflict_queue_bead_id
+            : root,
           source.head_oid,
           source.pr_url
         ))

@@ -97,6 +97,26 @@ const BEAD = { id: 'UI-1' };
 const WS = '/tmp/ws';
 
 describe('runner/codex argv (measured against codex 0.147.0)', () => {
+  test.each([undefined, 'original'])(
+    'omits the implementation result grammar for a repair (%s)',
+    (resume_session_id) => {
+      const settings = {
+        verify_repair: true,
+        launch_kind: 'conflict',
+        target_base: 'main',
+        fast_track: true,
+        resume_session_id,
+        env: workRecoveryReadinessEnv()
+      };
+
+      const built = codexSpec().buildArgv(BEAD, WS, settings);
+
+      expect(built.system_prompt).not.toMatch(
+        /대기 · recovery:|성공 ·|gh pr create/
+      );
+    }
+  );
+
   test('does not suppress PR delivery for retired cleanup diagnosis settings', () => {
     const spec = codexSpec();
 

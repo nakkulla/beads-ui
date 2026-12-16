@@ -821,6 +821,26 @@ describe('runner/preamble attempt facts card (spec D1)', () => {
     }
   );
 
+  test('tells the session to skip stage reads whose verdict survived compaction', () => {
+    const card = facts();
+
+    const { system_prompt } = applyPreamble('작업', { attempt_facts: card });
+
+    expect(system_prompt).toContain(
+      '자동 압축 뒤 요약에 그 단계의 판정(예: selector 결과)이 남아 있으면 단계별 읽기 명령을 다시 실행하지 않는다.'
+    );
+  });
+
+  test('tells the session to read large saved outputs by range even without stage reads', () => {
+    const card = facts({ stage_reads: [] });
+
+    const { system_prompt } = applyPreamble('작업', { attempt_facts: card });
+
+    expect(system_prompt).toContain(
+      '잘려서 파일로 저장된 큰 출력(`tool-results/*.txt` 등)과 큰 diff는 통째로 다시 읽지 않고 `grep`이나 줄 범위로 필요한 부분만 읽는다.'
+    );
+  });
+
   test('omits stage guidance together with empty readings', () => {
     const card = facts({ stage_reads: [] });
 

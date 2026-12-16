@@ -28,6 +28,10 @@ import {
   limitPolicySettingsStore
 } from '../limit-policy-settings.js';
 import {
+  acquireSwitchLock,
+  releaseSwitchLock
+} from '../routes/account-switch.js';
+import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
@@ -2449,6 +2453,7 @@ function setup(opts) {
     listAgyReviewSlots: /** @type {any} */ (opts).listAgyReviewSlots,
     agyReviewOuterRoot: /** @type {any} */ (opts).agyReviewOuterRoot,
     runAgyAuth: /** @type {any} */ (opts).runAgyAuth,
+    codexLimitIO: /** @type {any} */ (opts).codexLimitIO,
     verifyAgyReviewAccount: /** @type {any} */ (opts).verifyAgyReviewAccount,
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
@@ -2597,7 +2602,11 @@ describe('scheduler verify repair reservations', () => {
       state: 'OPEN',
       head_sha: HEAD,
       head_ref: BEAD,
-      base_ref: 'main'
+      base_ref: 'main',
+      base_sha: BASE,
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      ancestry: 'ancestor'
     };
     const readPr = vi.fn(
       /** @returns {Promise<{ pr: typeof pr|null, reason: string|null }>} */
@@ -2705,6 +2714,218 @@ describe('scheduler verify repair reservations', () => {
       }
     });
   }
+
+  test('delivers the same resolution steps for further conflicts and incompatible changes to both runners', async () => {
+    const h = repairHarness();
+    const repair = h.newScheduler(h.store);
+    const conflict = h.newScheduler(makeQueueStore());
+    conflict.store.appendAttempt(WS, {
+      expected_revision: conflict.store.snapshot(WS).revision,
+      attempt: h.store.snapshot(WS).attempts.source
+    });
+
+    await repair.scheduler.tick(WS);
+    await conflict.scheduler.resolveConflict(WS, BEAD);
+
+    const lines = String(repair.runner.spawnedBead(BEAD).prompt).split('\n');
+    const merge = lines.findIndex((line) =>
+      line.includes('`git merge origin/main`')
+    );
+    expect(merge).toBeGreaterThan(0);
+    // The shared instructions run from the ownership check through the
+    // stop conditions. Compare the delivered blocks without pinning the prose.
+    const steps = lines.slice(merge - 1, merge + 4);
+    expect(steps).toHaveLength(5);
+    expect(conflict.runner.spawnedBead(BEAD).prompt).toContain(
+      steps.join('\n')
+    );
+    expect(repair.runner.settingsFor(BEAD).verify_repair).toBe(true);
+    expect(conflict.runner.settingsFor(BEAD).verify_repair).not.toBe(true);
+  });
+
+  test('keeps the repair request across an account pause, restart and a late parent exit', async () => {
+    const h = repairHarness();
+    const first = h.newScheduler(h.store);
+    await first.scheduler.tick(WS);
+    const task = first.runner.spawnedBead(BEAD).prompt;
+    first.store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: {
+        status: 'paused',
+        finished_at: 1200,
+        cause: 'account_preempt:5h',
+        session_id: 'sid-live'
+      }
+    });
+    const env = h.newScheduler(h.openStore());
+    await env.scheduler.tick(WS);
+
+    const resumed = await env.scheduler.resume(WS, ATTEMPT, {
+      provider_auto_resume: true,
+      auto_resume_kind: 'account_switch'
+    });
+
+    expect(resumed, resumed.reason).toMatchObject({ ok: true });
+    expect(h.hold).not.toHaveBeenCalled();
+    expect(env.runner.spawnedBead(BEAD).prompt).toBe(task);
+    expect(env.runner.settingsFor(BEAD)).toMatchObject({ verify_repair: true });
+    const child = String(resumed.attempt_id);
+    const saved = h.openStore().snapshot(WS);
+    expect(saved.attempts[child]).toMatchObject({
+      verify_repair: true,
+      resumed_from: ATTEMPT,
+      pr_url: PR_URL
+    });
+    expect(saved.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: {
+        attempt_id: child,
+        origin_attempt_id: ATTEMPT,
+        head_sha: HEAD
+      }
+    });
+    expect(
+      env.store.finishVerifyRepair(WS, {
+        pr_url: PR_URL,
+        attempt_id: ATTEMPT,
+        head_sha: 'd'.repeat(40),
+        base_ref: 'main'
+      }).ok
+    ).toBe(false);
+    h.pr.head_sha = 'c'.repeat(40);
+    env.runner.finish(BEAD, { success: false, reason: 'no_result', exit: 0 });
+    await vi.waitFor(() =>
+      expect(env.store.snapshot(WS).attempts[child].status).toBe('done')
+    );
+    expect(env.store.snapshot(WS).merge_queue).toHaveLength(1);
+    expect(env.store.snapshot(WS).lineages).toEqual([]);
+  });
+
+  test.each(['non_ancestor', 'probe_error'])(
+    'keeps a repair out of the merge queue on %s',
+    async (ancestry) => {
+      const h = repairHarness();
+      const env = h.newScheduler(h.store);
+      await env.scheduler.tick(WS);
+      h.pr.head_sha = 'd'.repeat(40);
+      h.pr.ancestry = ancestry;
+
+      env.runner.finish(BEAD, {});
+      await vi.waitFor(() =>
+        expect(h.readPr.mock.calls.length).toBeGreaterThan(1)
+      );
+
+      expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    }
+  );
+
+  test('holds a blocked repair even when a descendant reaches the remote', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.pr.head_sha = 'c'.repeat(40);
+
+    env.runner.finish(BEAD, { success: false, blocked: true, exit: 1 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold).toHaveBeenCalledExactlyOnceWith(
+      PR_URL,
+      expect.objectContaining({ count: 1 }),
+      'loud_fail_blocker'
+    );
+    expect(h.openStore().snapshot(WS).merge_queue).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('returns an unchanged repair to the merge gate with a matching Worker success', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.store.ensureRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      kind: 'verify',
+      repo_id: '/repo',
+      target_base: 'main',
+      effective_base_sha: BASE,
+      subjects: [{ bead_id: BEAD, merged_sha: HEAD }],
+      verify_stage: 'pre_merge',
+      verify_head_sha: HEAD,
+      target_sha: HEAD,
+      target_tree: 'e'.repeat(40),
+      script_path: 'repo-ops/script/verify',
+      script_mode: '100755',
+      script_blob_sha: 'f'.repeat(40)
+    });
+    h.store.settleRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      exit_code: 0,
+      signal: null
+    });
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null
+    });
+    expect(after.merge_queue[0].authority?.requested_head_sha).toBe(HEAD);
+    expect(Object.keys(after.repo_operations)).toEqual(['passed']);
+    expect(after.repo_operations.passed.state).toBe('succeeded');
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('returns a newly conflicting repair descendant to the queue without another repair launch', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    Object.assign(h.pr, {
+      head_sha: 'd'.repeat(40),
+      base_sha: 'e'.repeat(40),
+      mergeable: 'UNKNOWN',
+      merge_state_status: 'DIRTY'
+    });
+
+    env.runner.finish(BEAD, { success: true });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+    await env.scheduler.tick(WS);
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.completion_intents[BEAD].subject).toMatchObject({
+      head_sha: h.pr.head_sha,
+      base_sha: h.pr.base_sha
+    });
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null,
+      last_request: { head_sha: HEAD }
+    });
+    expect(after.merge_queue).toMatchObject([
+      { bead_id: BEAD, authority: { requested_head_sha: h.pr.head_sha } }
+    ]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('reports unchanged diagnostics separately from a Worker verify receipt', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold.mock.calls[0][2]).toContain('검증');
+    expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+  });
 
   test('consumes one hub repair reservation and observes its moved head after release', async () => {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
@@ -28562,6 +28783,134 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     }
   );
 
+  test('retries a nested conflict subject once through concurrent root merge requests', async () => {
+    const { getWorkerRuntime, __resetWorkerRuntimeForTest } =
+      await import('./runtime.js');
+    const {
+      __registerWorkerAttachmentForTest,
+      __resetWorkerAttachmentsForTest
+    } = await import('./attach.js');
+    const { setConnWorkspace } = await import('../ws/context.js');
+    const {
+      handleWorkerMergeQueueAdd,
+      __setWorkspaceAccountsReaderForTest,
+      __resetWorkerQueueForTest
+    } = await import('../ws/worker-handlers.js');
+    __resetWorkerRuntimeForTest();
+    __setWorkspaceAccountsReaderForTest(async () => ({
+      ok: true,
+      value: null
+    }));
+    onTestFinished(() => {
+      __resetWorkerAttachmentsForTest();
+      __resetWorkerQueueForTest();
+      __resetWorkerRuntimeForTest();
+    });
+    const runtime = getWorkerRuntime();
+    const store = runtime.queueStore;
+    const root = 'UI-root';
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      repo: '/repo',
+      store,
+      prActions: {
+        completionGate: vi.fn(),
+        observeConflict: async () => ({
+          state: 'OPEN',
+          url: EXT_ROW.pr_url,
+          head_ref: 'X1',
+          base_ref: 'main',
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          base_sha: 'f'.repeat(40),
+          ancestry: 'equal',
+          mergeable: 'CONFLICTING'
+        })
+      }
+    });
+    const env = extEnv({ store, recoverConflict: driver.recoverConflict });
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({
+        runtime,
+        scheduler: env.scheduler,
+        prActions: driver
+      })
+    );
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: root,
+          external: true,
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          target_base: 'main'
+        }
+      ]
+    });
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main',
+      {
+        queue_bead_id: root,
+        wait_ms: 100,
+        manual_authority: true,
+        dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+        base_ref: 'main',
+        head_ref: 'X1'
+      }
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+    const before = store.snapshot(WS);
+    /** @param {number} expected_revision */
+    async function click(expected_revision) {
+      const socket = /** @type {any} */ ({ send: vi.fn() });
+      setConnWorkspace(socket, { root_dir: WS, db_path: '' });
+      await handleWorkerMergeQueueAdd(socket, {
+        id: 'merge-root',
+        type: 'worker-merge-queue-add',
+        payload: { bead_id: root, expected_revision }
+      });
+      return JSON.parse(socket.send.mock.calls[0][0]).payload;
+    }
+
+    const results = await Promise.all([
+      click(before.revision),
+      click(before.revision)
+    ]);
+    const stale = await click(before.revision);
+    const busy = await click(store.snapshot(WS).revision);
+
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ applied: true, conflict: false, queued: 0 }),
+        expect.objectContaining({ applied: false, conflict: true, queued: 0 })
+      ])
+    );
+    expect(stale).toMatchObject({ applied: false, conflict: true, queued: 0 });
+    expect(busy).toMatchObject({
+      applied: false,
+      conflict: false,
+      queued: 0,
+      reason: 'resolution_owner_busy'
+    });
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    const after = store.snapshot(WS);
+    expect(after.merge_queue).toEqual(before.merge_queue);
+    expect(after.lineages).toMatchObject([
+      { bead_id: 'X1', attempts: 1, next_at: null }
+    ]);
+    expect(Object.values(after.attempts).at(-1)).toMatchObject({
+      status: 'running',
+      bead_id: 'X1',
+      resumed_from: original.attempt_id,
+      conflict_queue_bead_id: root,
+      retry: { origin_attempt_id: original.attempt_id, attempts: 1, max: 3 }
+    });
+  });
+
   test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
     const env = extEnv();
     const original = await env.scheduler.dispatchExternalConflict(
@@ -50596,6 +50945,388 @@ describe('session lane (UI-lbm5)', () => {
     };
   }
 
+  describe('Codex 대화 크레딧 소진', () => {
+    function failure() {
+      const file = path.join(tmp_state, 'failure.jsonl');
+      const session_id = 'sid';
+      const turn_id = 'request';
+      const pane = 'w1:p7';
+      const attempt_id = 'live-id';
+      const accounts = ['a::one', 'b::one', 'c::two', 'd::three'].map(
+        (key, i) => ({
+          key,
+          number: i + 1,
+          status: 'ok',
+          windows: [{ key: '5h', pct: 10, resetsAt: null }]
+        })
+      );
+      /** @param {string} key */
+      const hash = (key) =>
+        createHash('sha256')
+          .update(JSON.stringify(key.split('::')).replace('","', '", "'))
+          .digest('hex');
+      const login = {
+        active_key: 'd::three',
+        failed: hash('a::one'),
+        outcome: 'delivered',
+        changed: false
+      };
+      const io = {
+        list: async () => ({
+          ok: true,
+          accounts,
+          active_key: login.active_key
+        }),
+        switchAccount: vi.fn(async (/** @type {number} */ number) => {
+          login.active_key = accounts[number - 1].key;
+          return { ok: true };
+        }),
+        report: vi.fn(async () => ({
+          session_id,
+          application: 'applied',
+          account_id: hash(login.active_key),
+          turn_account_id: login.failed
+        })),
+        hub: vi.fn(async (/** @type {string[]} */ args) => {
+          if (args.includes('--inspect')) {
+            return {
+              ok: !login.changed,
+              session_id,
+              pane,
+              turn_id,
+              owner_pid: 42,
+              cursor: fs.statSync(file).size,
+              binding: 'a'.repeat(64)
+            };
+          }
+          if (login.outcome === 'timeout') {
+            throw new Error('timeout');
+          }
+          return {
+            ok: login.outcome === 'delivered',
+            outcome: login.outcome,
+            delivered: login.outcome === 'delivered',
+            code: 'modal_blocked'
+          };
+        })
+      };
+      const extra = {
+        codexLimitIO: io,
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file,
+          last_event_at: 3000
+        })
+      };
+      const env = laneEnv({ extra });
+      env.clock.at = 4000;
+      env.store.setProviderLimitPolicy(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        runner: 'codex',
+        patch: { mode: 'switch', accounts: accounts.map((a) => a.key) }
+      });
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id: 'S1',
+          status: 'running',
+          exec: 'session',
+          runner: 'codex',
+          transport: 'hub',
+          hub_phase: 'live',
+          started_at: 1000,
+          session_id,
+          interactive: {
+            pane_id: pane,
+            mux: 'herdr',
+            tmux_session: 'hub',
+            tmux_window: 'S1'
+          }
+        }
+      });
+      env.store.recordInteractiveSession(WS, {
+        bead_id: 'S1',
+        attempt_id,
+        kind: 'session_lane',
+        provider: 'codex',
+        session_id,
+        pane_id: pane,
+        mux: 'herdr',
+        tmux_session: 'hub',
+        tmux_window: 'S1',
+        cwd: '/wt/S1',
+        launched_at: 1000,
+        state: 'live',
+        source: 'attempt'
+      });
+      env.panes.rows = [
+        {
+          key: 'S1',
+          attempt_id,
+          pane,
+          mux: 'herdr',
+          dead: '0',
+          session: 'hub',
+          window: 'S1',
+          cwd: '/wt/S1',
+          agent_running: '',
+          agent_attention: 'limit',
+          session_id
+        }
+      ];
+      /** @param {string} id */
+      function append(id) {
+        const records = [
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: id } },
+          {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: '실패 입력' }]
+            }
+          },
+          {
+            type: 'event_msg',
+            payload: {
+              type: 'task_complete',
+              turn_id: id,
+              error: 'Your workspace is out of credits.'
+            }
+          }
+        ];
+        fs.appendFileSync(
+          file,
+          records
+            .map(
+              (r, i) =>
+                JSON.stringify({
+                  ...r,
+                  timestamp: new Date(2000 + i * 500).toISOString()
+                }) + '\n'
+            )
+            .join('')
+        );
+      }
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ type: 'session_meta', payload: { id: session_id } }) +
+          '\n'
+      );
+      append(turn_id);
+      const observe = () => env.scheduler.reconcileInteractiveSessions(WS);
+      const sends = () =>
+        io.hub.mock.calls.filter(([args]) => args.includes('--resume'));
+      return {
+        env,
+        extra,
+        io,
+        login,
+        accounts,
+        file,
+        observe,
+        sends,
+        append,
+        hash
+      };
+    }
+
+    test('이미 바뀐 활성 계정으로 같은 창의 실패 요청을 한 번만 재개한다', async () => {
+      const { io, observe, sends, hash } = failure();
+
+      await observe();
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+      expect(sends()[0][0]).toEqual(
+        expect.arrayContaining([
+          'sid',
+          'w1:p7',
+          'request',
+          'a'.repeat(64),
+          hash('d::three')
+        ])
+      );
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(io.report).toHaveBeenCalledWith(42, 'sid', 2, 3);
+    });
+
+    test('다른 전환이 끝난 다음 관측에서 새 로그인을 한 번만 사용한다', async () => {
+      const { io, observe, sends, login } = failure();
+      login.active_key = 'a::one';
+      expect(acquireSwitchLock('codex')).toBe(true);
+      try {
+        await observe();
+        await observe();
+        login.active_key = 'd::three';
+      } finally {
+        releaseSwitchLock('codex');
+      }
+
+      await observe();
+      await observe();
+
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(1);
+    });
+
+    test('계정 목록 조회가 복구된 뒤 한 번만 제출한다', async () => {
+      const { io, observe, sends } = failure();
+      const list = io.list;
+      io.list = async () => ({ ...(await list()), ok: false });
+      await observe();
+      io.list = list;
+
+      await observe();
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+    });
+
+    test('계정 목록 조회가 계속 실패하면 재시작 뒤에도 추가 조회를 멈춘다', async () => {
+      const { env, extra, io, observe, sends } = failure();
+      const list = io.list;
+      const unavailable = vi.fn(async () => ({ ...(await list()), ok: false }));
+      io.list = unavailable;
+      await observe();
+      const restarted = laneEnv({
+        extra: { ...extra, store: createQueueStore() }
+      });
+      restarted.clock.at = 5000;
+      restarted.panes.rows = env.panes.rows;
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(unavailable).toHaveBeenCalledTimes(2);
+      expect(sends()).toHaveLength(0);
+    });
+
+    test('활성 계정 가용성이 불명확하면 다른 계정으로 돌리지 않는다', async () => {
+      const { accounts, io, observe, sends } = failure();
+      accounts[3].status = 'unavailable';
+
+      await observe();
+
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(0);
+    });
+
+    test('활성 계정도 소진되면 공유 잔액과 귀속 불명 후보를 건너뛴다', async () => {
+      const { accounts, io, observe, sends } = failure();
+      accounts[3].windows[0].pct = 100;
+
+      await observe();
+
+      expect(io.switchAccount).toHaveBeenCalledExactlyOnceWith(3);
+      expect(sends()).toHaveLength(1);
+    });
+
+    test.each(['고정', '대기', '실패 계정', '가용 계정', '권한'])(
+      '%s 사유로 재개를 막는다',
+      async (reason) => {
+        const { env, io, login, accounts, observe, sends } = failure();
+        if (reason === '고정') {
+          env.store.updateAttempt(WS, {
+            attempt_id: 'live-id',
+            patch: { codex_account: 'a::one' }
+          });
+        } else if (reason === '대기') {
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: env.store.snapshot(WS).revision,
+            runner: 'codex',
+            patch: { mode: 'wait' }
+          });
+        } else if (reason === '실패 계정') {
+          login.failed = '';
+        } else if (reason === '권한') {
+          env.panes.rows[0].agent_attention = 'question';
+          accounts[3].windows[0].pct = 100;
+        } else {
+          accounts[2].key = 'unknown';
+          accounts[3].windows[0].pct = 100;
+        }
+
+        await observe();
+
+        expect(io.switchAccount).not.toHaveBeenCalled();
+        expect(sends()).toHaveLength(0);
+        expect(env.laneRecord('S1').codex_limit_reason).toContain(reason);
+      }
+    );
+
+    test.each(['timeout', 'refused', 'delivered'])(
+      '재시작과 새 시도에서도 %s 결과를 보존한다',
+      async (outcome) => {
+        const { env, extra, login, observe, sends, append } = failure();
+        login.outcome = outcome;
+        await observe();
+        const restarted = laneEnv({
+          extra: { ...extra, store: createQueueStore() }
+        });
+        restarted.clock.at = 5000;
+        const attempt_id = 'replacement';
+        restarted.store.appendAttempt(WS, {
+          expected_revision: restarted.store.snapshot(WS).revision,
+          attempt: { ...env.laneAttempt('S1'), attempt_id }
+        });
+        restarted.store.updateInteractiveSession(WS, 'S1:session_lane', {
+          attempt_id
+        });
+        restarted.panes.rows = [{ ...env.panes.rows[0], attempt_id }];
+
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        if (outcome === 'delivered') {
+          append('retry');
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+        }
+
+        expect(sends()).toHaveLength(1);
+        expect(restarted.laneRecord('S1').codex_limit_reason).toContain(
+          outcome === 'delivered'
+            ? '다시'
+            : outcome === 'timeout'
+              ? '불명'
+              : '증액'
+        );
+      }
+    );
+
+    test('가용 계정 조회 중 수동 입력이 들어오면 전환과 재개를 취소한다', async () => {
+      const { login, io, observe, sends } = failure();
+      login.active_key = 'a::one';
+      const list = io.list;
+      io.list = async () => {
+        login.changed = true;
+        return list();
+      };
+
+      await observe();
+
+      expect(sends()).toHaveLength(0);
+      expect(io.switchAccount).not.toHaveBeenCalled();
+    });
+
+    test('사용자가 인용한 과거 오류로 전환하지 않는다', async () => {
+      const { io, file, observe } = failure();
+      fs.appendFileSync(
+        file,
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'user_message',
+            message: 'Your workspace is out of credits.'
+          }
+        }) + '\n'
+      );
+
+      await observe();
+
+      expect(io.hub).not.toHaveBeenCalled();
+    });
+  });
+
   test.each([
     { scenario: 'normal', expected: 'current-id' },
     { scenario: 'queue reload', expected: 'current-id' },
@@ -53811,6 +54542,20 @@ describe('session lane (UI-lbm5)', () => {
           attempt_ids: [env.attempt_id]
         }
       ]);
+    });
+
+    test('자동 창의 task_complete.error 단독 거절을 정산한다', async () => {
+      const env = await resultWindow('codex');
+      env.event('task_complete', {
+        error: 'Your workspace is out of credits.'
+      });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
     });
 
     test('살아 있는 Codex 창의 거절을 보류로 보낸다', async () => {

@@ -5404,6 +5404,17 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
     return /** @type {HTMLElement} */ (mount.querySelector('.rtile'));
   }
 
+  test('shows the Codex recovery stop reason even while the pane reports running', () => {
+    const reason = '증액·권한 창 또는 입력 대기 상태 확인 필요';
+
+    const tile = renderLaneTile(
+      { provider: 'codex', turn_state: 'running', codex_limit_reason: reason },
+      { runner: 'codex' }
+    );
+
+    expect(tile.textContent).toContain(reason);
+  });
+
   test('puts the session drawer button in slot 1 without continuation or pause', () => {
     const tile = renderLaneTile();
 

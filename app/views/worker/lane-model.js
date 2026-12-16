@@ -485,6 +485,7 @@ const DONE_KIND_LABELS = {
  * @property {'running'|'question'|'limit'|'idle'|null} turn_state
  * @property {number|null} turn_state_since
  * @property {{ text: string, at: number|null }|null} last_message
+ * @property {string} [codex_limit_reason]
  * @property {{ processed_message_at: number|null, result: { kind: string }|null }|null} [conversation]
  * - The server's same-session conversation state (UI-nuwy §3.3), read only
  * by the badge tail.
@@ -3574,6 +3575,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
         turn_state: record.turn_state ?? null,
         turn_state_since: record.turn_state_since ?? null,
         last_message: record.last_message ?? null,
+        ...(record.codex_limit_reason
+          ? { codex_limit_reason: record.codex_limit_reason }
+          : {}),
         conversation: record.conversation ?? null,
         startup_wait: normalizeStartupWait(record.startup_wait),
         closing: record.state === 'exiting' || record.settled_at != null

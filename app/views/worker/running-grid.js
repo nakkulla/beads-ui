@@ -1867,6 +1867,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   const session_lane_running =
     !session && tile.exec === 'session' && !failed && !held && !paused;
   const session_lane_chip = session ? '' : sessionLaneChipTemplate(tile);
+  const limit_reason = sessionLaneView(tile)?.codex_limit_reason;
   const lineage = formatContinuationLineage(tile);
   const usage_options = {
     scope: { has_native_usage, has_included_native_usage },
@@ -2452,7 +2453,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         : failed
           ? ''
           : html`${monitor_body}${session_lane_running
-                ? sessionLaneProgressTemplate(tile.interactive_sessions, now)
+                ? limit_reason
+                  ? html`<div
+                      class="rtile__activity rtile__activity--session rtile__activity--session-lane"
+                    >
+                      ▤ Codex 한도 · ${limit_reason}
+                    </div>`
+                  : sessionLaneProgressTemplate(tile.interactive_sessions, now)
                 : ''}
               ${landing
                 ? html`<div class="rtile__landing">

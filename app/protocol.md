@@ -1438,6 +1438,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   attempt exists, so a concurrent conversation launch is refused
   `inquiry_in_flight`. Only the conversation handoff's own settlement resume
   passes through.
+- `pr_observations[bead_id].resolution_status` is optional. It carries
+  `{ state, live, history, next_at, allowed, reason }` for a PR repair or
+  conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or
+  `unknown`. Only `live` marks a running process. `history` counts previous
+  pauses with confirmed handoffs. `next_at` is epoch milliseconds or null when
+  the server reports a release condition in `reason`. Only a `retry_wait` with
+  `allowed: true` offers to resume the existing request. The repair reservation
+  and its original failure log remain on the server. A missing status grants no
+  retry authority.
 - `worker-merge-queue-add` payload:
   `{ bead_id, expected_revision, continuation?, decision_token?, skip_failure? }`
   — the `[머지]` click (UI-5v7d §3). It QUEUES rather than merges: the durable
@@ -1447,10 +1456,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   against the observed head SHA, BEHIND update-branch, DIRTY resolution dispatch
   — so the snapshot badges remain ADVISORY. Reply:
   `{ bead_id, applied, conflict, queued, queue, reason? }`; queuing a bead that
-  is already queued is a no-op (`applied:false`). The optional `reason` explains
-  a refusal the client surfaces as a toast: `lane_occupied` (the row still sits
-  in an execution lane), `pr_identity_unreadable`, `no_attachment`, `shelved`
-  (the row is shelved, see `worker-merge-shelve`). A durable cross-runner
+  is already queued is a no-op (`applied:false`) except for an allowed conflict
+  retry. In that case the same click rechecks the current owner, queue revision
+  and PR, then advances the existing retry or returns the repaired PR to
+  verification. It retains the current seat, authority and budget (`queued: 0`).
+  A live owner or an uncertain handoff refuses the request with
+  `resolution_owner_busy`. The optional `reason` explains a refusal the client
+  surfaces as a toast: `lane_occupied` (the row still sits in an execution
+  lane), `pr_identity_unreadable`, `no_attachment`, `shelved` (the row is
+  shelved, see `worker-merge-shelve`). A durable cross-runner
   `continuation_action` reuses this message to bind `prior_session` or
   `fresh_current` to the server-issued token before the driver resumes.
 - `worker-merge-queue-add-all` payload: `{ expected_revision }` — the lane

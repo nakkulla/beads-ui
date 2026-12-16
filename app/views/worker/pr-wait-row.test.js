@@ -927,6 +927,46 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
     expect(row.badges).toEqual(['머지 대기 #1']);
   });
 
+  test('uses the server retry decision for an existing conflict seat', () => {
+    for (const allowed of [true, false]) {
+      const input = {
+        ...queued,
+        pr_observations: {
+          'A-1': {
+            ...GREEN_GATE,
+            gate: {
+              enabled: false,
+              base_badge: '충돌',
+              reason: 'merge_conflicting'
+            },
+            resolution_status: {
+              state: 'retry_wait',
+              live: false,
+              history: 3,
+              next_at: 1797384731000,
+              allowed,
+              reason: allowed ? '재시도 대기' : '세션 사용 중'
+            }
+          }
+        }
+      };
+
+      const [row] = rowsOf(input);
+
+      expect(row.merge_action).toBe(true);
+      expect(row.merge_label).toBe('충돌 해소 후 머지');
+      expect(row.merge_enabled).toBe(allowed);
+      expect(row.live_badge).toBeNull();
+      expect(row.merge_title).toContain(
+        allowed ? '재시도 대기' : '세션 사용 중'
+      );
+      expect(badgeText(row)).toMatch(/\d\d:\d\d/);
+      expect(rowsOf(input, { isPending: () => true })[0].merge_enabled).toBe(
+        false
+      );
+    }
+  });
+
   test('keeps the queue position through repeated checks and shows a confirmed conflict immediately', () => {
     const conflict = {
       ...GREEN_GATE,

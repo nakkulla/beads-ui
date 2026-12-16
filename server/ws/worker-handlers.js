@@ -186,6 +186,7 @@ import {
   isFailureSkip,
   mergeSkip
 } from '../worker/pr-failure-skip.js';
+import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
   outageBackoffMs,
@@ -5158,6 +5159,18 @@ export function decorateQueue(
   const pr_wait = queue.pr_wait.map((/** @type {any} */ entry) => {
     const id = entry.bead_id;
     const observed = /** @type {any} */ (pr_observations[id]);
+    try {
+      const status = resolutionStatus(
+        workspace_key,
+        /** @type {any} */ (raw_queue),
+        id
+      );
+      if (status && observed) {
+        observed.resolution_status = status;
+      }
+    } catch (error) {
+      log('PR resolution projection unavailable for %s: %o', id, error);
+    }
     if (
       !repo_id ||
       !ledger.repo_operations ||
