@@ -56196,6 +56196,238 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
+    /**
+     * A Claude quick_fix window whose first turn a person interrupted and then
+     * carried to an answer in the same window.
+     *
+     * @param {boolean} delivered - Whether a base push is observable.
+     * @param {boolean} [answered] - Whether the resumed turn wrote its final answer.
+     */
+    async function interruptedQuickfixWindow(delivered, answered = true) {
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'interrupted-quickfix.jsonl');
+      const session_id = 'claude-thread';
+      let event_at = 1300;
+      const quickfixLanding = {
+        observeDelivery: vi.fn(async () => (delivered ? 'a'.repeat(40) : null)),
+        settle: vi.fn(async (/** @type {any} */ input) => {
+          env.store.moveToDone(WS, {
+            ...input,
+            patch: { status: 'done', finished_at: 3000 }
+          });
+          return { ok: true };
+        })
+      };
+      const env = await automaticWindow({
+        config: { S1: { model: 'opus' } },
+        extra: {
+          readLastAssistantMessage,
+          resolveSessionFile: () => ({
+            locality: 'local',
+            file,
+            last_event_at: event_at
+          }),
+          quickfixLanding
+        }
+      });
+      env.pane.session_id = session_id;
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { session_id, quickfix_lane: true }
+      });
+      const task_prompt = env.launchInput().runner_settings.task_prompt;
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt,
+        offset: 0,
+        launched_at: 1000
+      });
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        fs.appendFileSync(
+          file,
+          JSON.stringify({
+            timestamp: new Date(event_at++).toISOString(),
+            sessionId: session_id,
+            ...record
+          }) + '\n'
+        );
+      }
+      append({ type: 'user', message: { content: task_prompt } });
+      append({
+        type: 'assistant',
+        message: {
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', name: 'Bash', id: 'watch' }]
+        }
+      });
+      append({
+        type: 'user',
+        toolUseResult: 'User rejected tool use',
+        message: {
+          content: [
+            { type: 'tool_result', tool_use_id: 'watch', is_error: true }
+          ]
+        }
+      });
+      append({
+        type: 'user',
+        message: {
+          content: [
+            { type: 'text', text: '[Request interrupted by user for tool use]' }
+          ]
+        }
+      });
+      append({
+        type: 'user',
+        origin: { kind: 'human' },
+        message: { content: '최신 요청을 반영해 주세요' }
+      });
+      append({
+        type: 'assistant',
+        message: {
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', name: 'Bash', id: 'land' }]
+        }
+      });
+      append({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'land' }] }
+      });
+      if (answered) {
+        append({
+          type: 'assistant',
+          message: { content: '성공 · push aaaaaaa', stop_reason: 'end_turn' }
+        });
+      }
+      await env.bd.setStatus('S1', 'resolved');
+      return { ...env, quickfixLanding };
+    }
+
+    test('settles an interrupted quick_fix window a person carried to a base push through one stop request', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const requested = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+
+      closedWithoutResult(env.attempt_id);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(requested).toMatchObject({
+        recovered_pr: true,
+        evidence: { kind: 'push', identity: 'a'.repeat(40) }
+      });
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('keeps an interrupted quick_fix window a person resumed open without a base push', async () => {
+      const env = await interruptedQuickfixWindow(false);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('running');
+    });
+
+    test('keeps a resumed quick_fix window open after its base push until the final answer', async () => {
+      const env = await interruptedQuickfixWindow(true, false);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('running');
+    });
+
+    /** @param {string} attempt_id */
+    function closedWithoutResult(attempt_id) {
+      const dir = hubAttemptDirectory(WS, attempt_id);
+      writeHubRecord(dir, 'exit.json', {
+        ...readHubRecord(dir, 'owner.json', attempt_id),
+        code: 0,
+        verdict: {
+          success: false,
+          reason: 'no_result',
+          summary: null,
+          terminal_result: null,
+          exit: 0,
+          blocked: false,
+          blocked_detail: null,
+          events: [],
+          raw: []
+        }
+      });
+    }
+
+    test('settles a Claude quick_fix window closed without a stop request by its base push', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      closedWithoutResult(env.attempt_id);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('settles a resumed quick_fix window a person closed without an exit record by its base push', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      const inspect = vi
+        .spyOn(processController, 'inspectProcess')
+        .mockReturnValue({ ok: true, alive: false });
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        inspect.mockRestore();
+        group.mockRestore();
+      });
+      env.panes.rows = [];
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        readHubRecord(env.dir, 'gone.json', env.attempt_id)
+      ).not.toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('rechecks a closed Claude quick_fix window after its delivery lookup fails', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      closedWithoutResult(env.attempt_id);
+      env.quickfixLanding.observeDelivery.mockRejectedValueOnce(
+        new Error('lookup failed')
+      );
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const pending = env.laneAttempt('S1');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(pending.status).toBe('running');
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('fails a Claude quick_fix window closed without a stop request or base push as session_exited', async () => {
+      const env = await interruptedQuickfixWindow(false);
+      closedWithoutResult(env.attempt_id);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1')).toMatchObject({
+        cause: 'session_failed:session_exited'
+      });
+      expect(env.quickfixLanding.settle).not.toHaveBeenCalled();
+    });
+
     test('keeps a same-session window open when the branch changes during observation', async () => {
       const env = await humanPrWindow(undefined, 'empty');
       const live = env.restart(env.store);

@@ -11,6 +11,7 @@ import {
 import { terminalResultOf } from './runner/session.js';
 
 export const CORRECTION_PROMPT = '작업 상태에 맞는 결과 줄로 마무리해 주세요';
+const INTERRUPTION = /^\[Request interrupted by user(?: for tool use)?\]$/;
 
 /**
  * In print mode the current launch owns the stream after the matching init.
@@ -515,6 +516,20 @@ export function readClaudeTurn(file, binding) {
             state.grace_offset = end;
           }
           return;
+        } else if (
+          state.active &&
+          state.resumed_at_offset === null &&
+          !notice &&
+          !results.length &&
+          !record.isCompactSummary &&
+          INTERRUPTION.test(text.trim())
+        ) {
+          // An interruption ends the first turn without a final answer; the
+          // next human input resumes the window with its background work.
+          state.initial_turn_ended = true;
+          state.active = false;
+          tools.clear();
+          state.launches.clear();
         } else if (
           state.anchored &&
           state.initial_turn_ended &&

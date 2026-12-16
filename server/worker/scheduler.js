@@ -17653,6 +17653,7 @@ export function createScheduler(deps) {
         owner.pane_id === attempt.interactive?.pane_id &&
         (hub_stop ||
           turn?.answer ||
+          turn?.resumed?.answer ||
           turn?.account_refusal ||
           continuation ||
           (requested?.recovered_pr && matchesHubBootstrap(requested, owner)) ||
@@ -17906,26 +17907,43 @@ export function createScheduler(deps) {
           ['turn_failed', 'is_error', 'subtype', 'exit_nonzero'].includes(
             exit.verdict?.reason
           ));
+      const claude_turn = ownsClaudeTurn(attempt);
       if (
         automatic &&
-        attempt.runner === 'codex' &&
+        ((attempt.runner === 'codex' &&
+          !attempt.quickfix_lane &&
+          exit.code === 0 &&
+          !exit.signal) ||
+          claude_turn) &&
         !requested &&
-        !attempt.quickfix_lane &&
         !attempt.control &&
         !attempt.withdrawn &&
         !native_failure &&
         !provider_error &&
-        exit.code === 0 &&
         !exit.error &&
-        !exit.signal &&
         matchesHubBootstrap(exit, owner)
       ) {
-        const recovered = await observeAutomaticResult(
-          workspace,
-          attempt,
-          row,
-          exit
-        );
+        // A person can close a Claude window after the delivery without a stop
+        // request; the verified delivery still settles the attempt.
+        const lookup = { failed: false };
+        const recovered = claude_turn
+          ? await readHubEvidence(workspace, attempt, false, true).catch(
+              (err) => {
+                log(
+                  'hub exit result lookup failed for %s: %o',
+                  attempt_id,
+                  err
+                );
+                lookup.failed = true;
+                return null;
+              }
+            )
+          : await observeAutomaticResult(workspace, attempt, row, exit);
+        if (lookup.failed) {
+          // A failed lookup does not prove the delivery is absent; the next
+          // observation reads the same attempt again.
+          return;
+        }
         const queue = deps.store.snapshot(workspace);
         attempt = queue.attempts[attempt_id];
         if (
@@ -18348,7 +18366,11 @@ export function createScheduler(deps) {
     /** @type {{key:string|null}} */
     const idle = { key: null };
     readSessionLaneMessage(attempt, session_id, workspace, (turn) => {
-      idle.key = turn?.pr_idle_key ?? null;
+      // A base push has no resolved PR record to mark the end of the turn, so
+      // a quick_fix waits for the resumed turn's final answer.
+      idle.key = attempt.quickfix_lane
+        ? (turn?.resumed?.idle_key ?? null)
+        : (turn?.pr_idle_key ?? null);
     });
     return idle.key;
   }
@@ -18455,6 +18477,20 @@ export function createScheduler(deps) {
    */
   async function recheckResumedPr(workspace, attempt_id, observed_row) {
     const dir = hubAttemptDirectory(workspace, attempt_id);
+    /** @param {Attempt} attempt */
+    function deliveryKind(attempt) {
+      return attempt.quickfix_lane ? 'push' : 'pr';
+    }
+    /**
+     * A quick_fix base push is never recorded on the Bead as a PR.
+     *
+     * @param {Attempt} attempt
+     */
+    function readDelivery(attempt) {
+      return attempt.quickfix_lane
+        ? readHubEvidence(workspace, attempt, false, true)
+        : readHubEvidence(workspace, attempt, true);
+    }
     /** @returns {{ attempt: Attempt }|PrRecheckResult} */
     function current() {
       const queue = deps.store.snapshot(workspace);
@@ -18464,7 +18500,7 @@ export function createScheduler(deps) {
       if (!attempt) {
         return { status: 'out_of_scope', reason: 'attempt_not_found' };
       }
-      if (!ownsClaudeTurn(attempt) || attempt.quickfix_lane) {
+      if (!ownsClaudeTurn(attempt)) {
         return { status: 'out_of_scope', reason: 'not_recoverable' };
       }
       if (attempt.withdrawn) {
@@ -18473,7 +18509,8 @@ export function createScheduler(deps) {
       const owner = readHubRecord(dir, 'owner.json', attempt_id);
       const request = readHubRecord(dir, 'stop.json', attempt_id);
       const same_request =
-        request?.evidence?.kind === 'pr' && matchesHubBootstrap(request, owner);
+        request?.evidence?.kind === deliveryKind(attempt) &&
+        matchesHubBootstrap(request, owner);
       if (attempt.status === 'done' && same_request) {
         return { status: 'already_handled', reason: 'settled' };
       }
@@ -18554,17 +18591,17 @@ export function createScheduler(deps) {
       if (!idle_key || !Number.isFinite(original_owner?.bootstrap_started_at)) {
         return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
       }
-      const evidence = await readHubEvidence(workspace, observed.attempt, true);
-      if (!evidence) {
+      const evidence = await readDelivery(observed.attempt);
+      if (evidence?.kind !== deliveryKind(observed.attempt)) {
         return { status: 'unconfirmed', reason: 'pr_unconfirmed' };
       }
       const live = current();
       if (!('attempt' in live)) {
         return live;
       }
-      const verified = await readHubEvidence(workspace, live.attempt, true);
+      const verified = await readDelivery(live.attempt);
       if (
-        verified?.kind !== 'pr' ||
+        verified?.kind !== evidence.kind ||
         verified.identity !== evidence.identity ||
         verified.resumed_publication !== evidence.resumed_publication ||
         !sameDeliveryTarget(verified.target, evidence.target)
@@ -19380,7 +19417,7 @@ export function createScheduler(deps) {
       idleActivityAt(workspace, a, row) == null
     ) {
       endIdle(a);
-      if (row && ownsClaudeTurn(a) && !a.quickfix_lane) {
+      if (row && ownsClaudeTurn(a)) {
         await recheckResumedPr(workspace, attempt_id, row);
       }
       return;
