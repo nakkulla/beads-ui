@@ -45,6 +45,17 @@ const PROVIDERS = {
  * @type {Set<SwitchProvider>}
  */
 const in_flight_providers = new Set();
+/** @type {Map<string,()=>void>} */
+const codex_waiters = new Map();
+
+/**
+ * Schedule one ownership recheck per failed turn when the current writer exits.
+ * @param {string} digest
+ * @param {()=>void} wake
+ */
+export function afterCodexSwitch(digest, wake) {
+  codex_waiters.set(digest, wake);
+}
 
 /**
  * The last Claude switch that actually moved the active login (UI-btp3
@@ -377,6 +388,12 @@ export function acquireSwitchLock(provider) {
  */
 export function releaseSwitchLock(provider) {
   in_flight_providers.delete(provider);
+  if (provider === 'codex') {
+    for (const wake of codex_waiters.values()) {
+      queueMicrotask(wake);
+    }
+    codex_waiters.clear();
+  }
 }
 
 /**
@@ -523,6 +540,7 @@ export const codexAccountSwitchHandler = createAccountSwitchHandler({
 
 /** Reset the per-provider in-flight guard between tests. */
 export function __resetSwitchStateForTest() {
+  codex_waiters.clear();
   in_flight_providers.clear();
   recent_claude_switch = null;
 }

@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import { scanLines } from './claude-hub-turn.js';
 import { codexResultText } from './result-record.js';
 import { verdict as agyVerdict } from './runner/agy.js';
-import { classifyProviderOutage } from './runner/codex-outage.js';
+import {
+  classifyProviderOutage,
+  isWorkspaceCreditLimit
+} from './runner/codex-outage.js';
 import { terminalResultLineOf } from './runner/session.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
-/** @typedef {{id:string,root:string,start:number,end:number,digest:string,size:number}} CodexLimitTurn */
+/** @typedef {{id:string,root:string,start:number,end:number,digest:string,size:number,limit_kind:'workspace_credits'|'usage_limit_reached',resets_at:number|null}} CodexLimitTurn */
 
 /**
  * Group consecutive rejections of the same input with the original request.
@@ -88,7 +91,18 @@ export function readCodexLimit(file, session_id) {
       const digest = createHash('sha256')
         .update(JSON.stringify([session_id, root]))
         .digest('hex');
-      failure = { id, root, start, end, digest, size };
+      failure = {
+        id,
+        root,
+        start,
+        end,
+        digest,
+        size,
+        limit_kind: isWorkspaceCreditLimit(outage.message)
+          ? 'workspace_credits'
+          : 'usage_limit_reached',
+        resets_at: outage.resets_at
+      };
     }
   });
   return /** @type {CodexLimitTurn|null} */ (failure);

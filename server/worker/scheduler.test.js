@@ -19,6 +19,7 @@ import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDepartureStore } from '../active-login-return-store.js';
 import * as bdModule from '../bd.js';
+import { createCodexActiveReturn } from '../codex-active-return.js';
 import * as conversationSettings from '../conversation-settings.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -29,6 +30,7 @@ import {
 } from '../limit-policy-settings.js';
 import {
   acquireSwitchLock,
+  isSwitchInFlight,
   releaseSwitchLock
 } from '../routes/account-switch.js';
 import {
@@ -65,6 +67,7 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { activeAccountOf } from './instructions-restart.js';
 import { readLastAssistantMessage } from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
@@ -116,6 +119,7 @@ import {
 } from './scheduler.js';
 import * as sessionLane from './session-lane.js';
 import { createSessionLog, stderrPathOf } from './session-log.js';
+import { createWorkerSessionObservationStore } from './session-observation.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
 import * as specAuthoring from './spec-authoring.js';
@@ -2453,6 +2457,7 @@ function setup(opts) {
     agyReviewOuterRoot: /** @type {any} */ (opts).agyReviewOuterRoot,
     runAgyAuth: /** @type {any} */ (opts).runAgyAuth,
     codexLimitIO: /** @type {any} */ (opts).codexLimitIO,
+    recoverCodexLimit: /** @type {any} */ (opts).recoverCodexLimit,
     verifyAgyReviewAccount: /** @type {any} */ (opts).verifyAgyReviewAccount,
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
@@ -15785,6 +15790,58 @@ describe('scheduler provider hold and recovery', () => {
       (attempt) => attempt.resumed_from === 'B1-1000-1'
     );
     expect(child?.claude_account).toBe('allowed@example.com');
+  });
+
+  test('별도 실행의 공유 소진을 받으면 최신 목록의 다른 작업공간에서 같은 세션을 이어간다', async () => {
+    const rows = [
+      codexWindowRow('a::one', 1, 10, 10),
+      codexWindowRow('b::one', 2, 10, 10),
+      codexWindowRow('c::two', 3, 10, 10)
+    ];
+    const accountCatalog = {
+      ...accountDeps().accountCatalog,
+      listCodex: async ({ fresh = false } = {}) => ({
+        ok: true,
+        active_key: 'a::one',
+        accounts: fresh ? rows : rows.slice(0, 2)
+      })
+    };
+    const env = setup({
+      config: {
+        X1: { model: 'sol', effort: 'xhigh', codex_account: 'a::one' }
+      },
+      slots: 1,
+      ...accountDeps({ accountCatalog })
+    });
+    allowSwitchAccounts(
+      env.store,
+      'codex',
+      rows.map((row) => row.key)
+    );
+    seedQueue(env.store, ['X1']);
+    await env.scheduler.tick(WS);
+    env.runner.eventsFor('X1').emit('session_id', 'sid-owned');
+
+    env.runner.finish('X1', {
+      success: false,
+      reason: 'turn_failed',
+      raw: [
+        {
+          type: 'turn.failed',
+          error: { message: 'Your workspace is out of credits.' }
+        }
+      ]
+    });
+    await flush();
+
+    expect(liveSwitchChild(env)).toMatchObject({
+      codex_account: 'c::two',
+      account_switched_from: 'a::one',
+      resumed_from: 'X1-1000-1'
+    });
+    expect(env.runner.settingsFor('X1')).toMatchObject({
+      resume_session_id: 'sid-owned'
+    });
   });
 
   // RED 11 (spec §5)
@@ -50531,7 +50588,8 @@ describe('session lane (UI-lbm5)', () => {
   }
 
   describe('Codex 대화 크레딧 소진', () => {
-    function failure() {
+    /** @param {boolean} [personal] */
+    function failure(personal = false) {
       const file = path.join(tmp_state, 'failure.jsonl');
       const session_id = 'sid';
       const turn_id = 'request';
@@ -50552,6 +50610,7 @@ describe('session lane (UI-lbm5)', () => {
           .digest('hex');
       const login = {
         active_key: 'd::three',
+        enabled: true,
         failed: hash('a::one'),
         outcome: 'delivered',
         changed: false
@@ -50595,8 +50654,45 @@ describe('session lane (UI-lbm5)', () => {
           };
         })
       };
+      const observations = createWorkerSessionObservationStore();
+      onTestFinished(() => observations.clear());
+      const service = createCodexActiveReturn({
+        listAccounts: async () => ({ ok: false }),
+        listAccountsFresh: async () => {
+          const listed = await io.list();
+          return listed.ok
+            ? {
+                ok: true,
+                active_key: listed.active_key,
+                accounts: listed.accounts.map((row) => ({
+                  ...row,
+                  active: row.key === listed.active_key
+                }))
+              }
+            : { ok: false };
+        },
+        settingsOf: () => ({
+          auto_switch: login.enabled,
+          default_account: null,
+          accounts: accounts.map((a) => a.key),
+          candidate_order: 'listed',
+          preempt_5h_pct: null,
+          preempt_weekly_pct: null
+        }),
+        listWorkspaces: () => [{ key: WS, name: 'test' }],
+        queueSnapshot: () => env.store.snapshot(WS),
+        activeAccountOf,
+        acquireLock: acquireSwitchLock,
+        releaseLock: releaseSwitchLock,
+        isLocked: isSwitchInFlight,
+        switchAccount: io.switchAccount,
+        selectCandidate: selectCodexSwitchCandidate,
+        notify: () => {}
+      });
       const extra = {
+        workerSessionObservations: observations,
         codexLimitIO: io,
+        recoverCodexLimit: service.recoverLimit,
         resolveSessionFile: () => ({
           locality: 'local',
           file,
@@ -50677,7 +50773,9 @@ describe('session lane (UI-lbm5)', () => {
             payload: {
               type: 'task_complete',
               turn_id: id,
-              error: 'Your workspace is out of credits.'
+              error: personal
+                ? "You've hit your usage limit."
+                : 'Your workspace is out of credits.'
             }
           }
         ];
@@ -50798,14 +50896,51 @@ describe('session lane (UI-lbm5)', () => {
       expect(sends()).toHaveLength(0);
     });
 
-    test('활성 계정도 소진되면 공유 잔액과 귀속 불명 후보를 건너뛴다', async () => {
+    test('이미 바뀐 활성 계정도 소진되면 다시 돌리지 않는다', async () => {
       const { accounts, io, observe, sends } = failure();
       accounts[3].windows[0].pct = 100;
 
       await observe();
 
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(0);
+    });
+
+    test('공유 소진은 다른 작업공간으로 전환해 한 번 재개한다', async () => {
+      const { login, io, observe, sends } = failure();
+      login.active_key = 'a::one';
+
+      await observe();
+
       expect(io.switchAccount).toHaveBeenCalledExactlyOnceWith(3);
       expect(sends()).toHaveLength(1);
+    });
+
+    test('개인 소진은 다음 정기 조회 전에 같은 작업공간의 다른 계정으로 전환해 한 번 재개한다', async () => {
+      const { login, io, observe, sends, file, append, hash } = failure(true);
+      login.active_key = 'a::one';
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }) + '\n'
+      );
+      await observe();
+
+      append('request');
+      await vi.waitFor(() => expect(sends()).toHaveLength(1));
+
+      expect(io.switchAccount).toHaveBeenCalledExactlyOnceWith(2);
+      expect(sends()[0][0]).toContain(hash('b::one'));
+    });
+
+    test('공용 자동 전환이 꺼진 대화는 저장소의 전환 설정만으로 바꾸지 않는다', async () => {
+      const { login, io, observe, sends } = failure(true);
+      login.active_key = 'a::one';
+      login.enabled = false;
+
+      await observe();
+
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(0);
     });
 
     test.each(['고정', '대기', '실패 계정', '가용 계정', '권한'])(
