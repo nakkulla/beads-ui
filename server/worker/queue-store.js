@@ -9404,8 +9404,10 @@ export function createQueueStore(options = {}) {
   /**
    * Per-workspace timelines registered by that workspace's attachment.
    *
-   * @type {Map<string, ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>>}
+   * @typedef {{bead_id:string, attempt_id?:string, settled?:boolean}} DoneTransition
+   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void}} WorkspaceTimeline
    */
+  /** @type {Map<string, WorkspaceTimeline>} */
   const timelines = new Map();
   /** @type {Map<string, (attempt: Attempt) => Promise<void>>} */
   const attempt_settlement_observers = new Map();
@@ -10426,15 +10428,16 @@ export function createQueueStore(options = {}) {
    *
    * @param {string} workspace
    * @param {(next: Queue) => boolean} mutate
+   * @param {DoneTransition} [done]
    * @returns {QueueOpResult}
    */
-  function applyUnconditional(workspace, mutate) {
+  function applyUnconditional(workspace, mutate, done) {
     const cur = ensureLoaded(workspace);
     const next = clone(cur);
     if (!mutate(next)) {
       return { ok: false, conflict: false, queue: exportQueue(workspace, cur) };
     }
-    return persistMutation(workspace, cur, next);
+    return persistMutation(workspace, cur, next, done);
   }
 
   /**
@@ -10444,11 +10447,13 @@ export function createQueueStore(options = {}) {
    * @param {string} workspace
    * @param {Queue} cur
    * @param {Queue} next
+   * @param {DoneTransition} [done]
    * @returns {QueueOpResult}
    */
-  function persistMutation(workspace, cur, next) {
+  function persistMutation(workspace, cur, next, done) {
     const observe = attempt_settlement_observers.get(keyFor(workspace));
-    const settled = Object.values(next.attempts).filter(
+    const attempts = Object.values(next.attempts);
+    const settled = attempts.filter(
       (attempt) =>
         isImplementationAttempt(attempt) &&
         typeof attempt.finished_at === 'number' &&
@@ -10475,6 +10480,14 @@ export function createQueueStore(options = {}) {
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    // The transfer can remove the ending attempt. Publish only after persist.
+    try {
+      timelines
+        .get(keyFor(workspace))
+        ?.onQueueChange?.(cur, next, attempts, done);
+    } catch {
+      log('worker history unavailable');
+    }
     if (options.recordDeployment) {
       void options
         .recordDeployment(workspace, cur, next)
@@ -11712,7 +11725,7 @@ export function createQueueStore(options = {}) {
      * attempt records in `queue.json`.
      *
      * @param {string} workspace
-     * @param {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>} timeline
+     * @param {WorkspaceTimeline} timeline
      */
     useTimeline(workspace, timeline) {
       timelines.set(keyFor(workspace), timeline);
@@ -17254,7 +17267,8 @@ export function createQueueStore(options = {}) {
         typeof attempt_id === 'string' && attempt_id.length > 0
           ? terminalReceiptPatch(workspace, attempt_id, patch || {})
           : { patch: patch || {}, files: [], drain: undefined };
-      const result = applyUnconditional(workspace, (next) => {
+      /** @param {Queue} next */
+      const move = (next) => {
         if (typeof bead_id !== 'string' || bead_id.length === 0) {
           return false;
         }
@@ -17313,6 +17327,10 @@ export function createQueueStore(options = {}) {
         next.done.push(done_entry);
         completeIntentForDone(next, bead_id);
         return true;
+      };
+      const result = applyUnconditional(workspace, move, {
+        bead_id,
+        attempt_id
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
       return result;
@@ -17335,7 +17353,8 @@ export function createQueueStore(options = {}) {
       const { bead_id, merge_sha } = input;
       /** @type {string|null} */
       let reason = null;
-      const result = applyUnconditional(workspace, (next) => {
+      /** @param {Queue} next */
+      const move = (next) => {
         reason = settleMergedRefusal(next, bead_id, merge_sha);
         const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
         if (reason !== null || !row) {
@@ -17366,6 +17385,10 @@ export function createQueueStore(options = {}) {
         }
         next.done.push(done_entry);
         return true;
+      };
+      const result = applyUnconditional(workspace, move, {
+        bead_id,
+        settled: true
       });
       return reason === null ? result : { ...result, reason };
     },
