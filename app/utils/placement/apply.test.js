@@ -576,6 +576,35 @@ describe('sendPlacementBatch', () => {
     expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
   });
 
+  test('sends an automatic apply whose shown place already moves a partner', async () => {
+    const lone = placed('C-1', { before: null, index: 0 });
+    const with_move = placed('C-1', {
+      bundle_steps: [
+        { ...lone.bundle_steps[0], kind: 'move', id: 'P-1' },
+        lone.bundle_steps[0]
+      ]
+    });
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: true, conflict: false, queue: {} });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [with_move],
+      queue: { revision: 3, places: { 'C-1': with_move } },
+      recompute: planFromQueue,
+      policy: 'automatic',
+      adopt: () => {},
+      snapshot: () => ({})
+    });
+
+    expect(transport.mock.calls.map((call) => call[0])).toEqual([
+      'worker-queue-place-bundle'
+    ]);
+    expect(result.stopped).toBeNull();
+  });
+
   test('reports only the bundle member whose own place changed', async () => {
     const a_row = placed('A', { before: 'S-1', index: 1 });
     const b_row = placed('B', { before: 'X-1', index: 4, bundle: 1 });

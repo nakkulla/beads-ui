@@ -372,9 +372,13 @@ export async function sendPlacementBatch(input) {
   /** @type {RelocatedPlacement[]} */
   const relocated = [];
   let queue = input.queue;
-  // The automatic single recommendation never moves another issue.
+  // A single recommendation shown as a lone place never turns into a bundle
+  // that moves another issue; one shown with its moves goes out as shown.
   const lone_only =
-    input.single_id !== undefined || input.policy === 'automatic';
+    input.single_id !== undefined ||
+    (input.policy === 'automatic' &&
+      shown.length === 1 &&
+      isSinglePlacement(shown, shown[0].id));
   if (
     input.single_id !== undefined &&
     !isSinglePlacement(shown, input.single_id)
