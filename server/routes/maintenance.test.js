@@ -1,4 +1,4 @@
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import * as workspaces from '../worker/foreign-blocker-status.js';
 import { createMaintenanceRoutes } from './maintenance.js';
 
@@ -214,6 +214,202 @@ test('drops a decision once a subsequent report omits its item', async () => {
   const after = await request('/report?refresh=1');
 
   expect(after.data.decisions).toEqual({});
+});
+
+describe('amend_controls', () => {
+  const { item, revision } = row;
+  const amendment = { kind: 'amendment', item, revision };
+  const supported = { ...report, amendment_version: 1 };
+  const opened = { status: 'opened', item, revision, session_ref: 'session-1' };
+  const evidence = 'a'.repeat(64);
+  const stale = { item, revision, decision: 'stale', evidence };
+  const recorded = {
+    status: 'stale',
+    item,
+    revision,
+    evidence_digest: evidence
+  };
+
+  test.each(['opened', 'existing'])(
+    'shares one fixed amendment command for %s',
+    async (status) => {
+      const { request, run } = setup();
+      run
+        .mockResolvedValueOnce(answer(supported))
+        .mockResolvedValueOnce(answer({ ...opened, status }));
+      await request('/report');
+
+      const results = await Promise.all([
+        request('/open', amendment),
+        request('/open', amendment)
+      ]);
+
+      expect(results).toEqual(
+        Array(2).fill({ code: 200, data: { ok: true, ...opened, status } })
+      );
+      expect(run.mock.calls.slice(1)).toEqual([
+        [
+          [
+            '--open',
+            'amendment',
+            '--item',
+            item,
+            '--revision',
+            revision,
+            '--json'
+          ]
+        ],
+        [['--report', '--json']]
+      ]);
+    }
+  );
+
+  test.each([
+    { item: '/path#1' },
+    { revision: 'fffffffffff' },
+    { body: 'text' },
+    { item: [item] }
+  ])('rejects malformed amendment %j', async (change) => {
+    const { request, run } = setup();
+
+    const result = await request('/open', { ...amendment, ...change });
+
+    expect(result.code).toBe(400);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test('requires advertised amendment support', async () => {
+    const { request, run } = setup();
+    await request('/report');
+
+    const result = await request('/open', amendment);
+
+    expect(result).toEqual({
+      code: 501,
+      data: { ok: false, unsupported: true }
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test('refreshes on an amendment conflict', async () => {
+    const { request, run } = setup();
+    const reason = '다른 항목 보완 중';
+    run
+      .mockResolvedValueOnce(answer(supported))
+      .mockResolvedValueOnce(answer({ status: 'conflict', item, reason }, 1));
+    await request('/report');
+
+    const result = await request('/open', amendment);
+
+    expect(result).toEqual({
+      code: 409,
+      data: { ok: false, conflict: true, reason }
+    });
+    expect(run).toHaveBeenLastCalledWith(['--report', '--json']);
+  });
+
+  test.each([
+    { item: 'other#2' },
+    { revision: 'bbbbbbbbbbbb' },
+    { session_ref: ' ' },
+    { status: 'error' }
+  ])('refuses an invalid session response %j', async (change) => {
+    const { request, run } = setup();
+    run
+      .mockResolvedValueOnce(answer(supported))
+      .mockResolvedValueOnce(answer({ ...opened, ...change }));
+    await request('/report');
+
+    const result = await request('/open', amendment);
+
+    expect(result).toEqual({ code: 502, data: { ok: false, unknown: true } });
+  });
+
+  test('records stale only for the reviewed evidence without a fix', async () => {
+    const { request, run } = setup();
+    run
+      .mockResolvedValueOnce(answer(supported))
+      .mockResolvedValueOnce(answer(recorded));
+    await request('/report');
+
+    const result = await request('/decide', stale);
+    const next = await request('/report');
+
+    expect(run.mock.calls[1]).toEqual([
+      [
+        '--decide',
+        'stale',
+        '--item',
+        item,
+        '--revision',
+        revision,
+        '--evidence',
+        evidence,
+        '--json'
+      ]
+    ]);
+    expect(result).toMatchObject({
+      code: 200,
+      data: { ok: true, status: 'stale', revision, item, bead_roots: {} }
+    });
+    expect(next.data.report.pending_approvals[0].decision_result).toMatchObject(
+      { status: 'stale', revision, at: expect.any(String), bead_roots: {} }
+    );
+  });
+
+  test.each([
+    { ...row, decision: 'stale' },
+    { ...stale, evidence: 'b'.repeat(63) },
+    { ...stale, evidence: [evidence] },
+    { ...stale, path: 'x' },
+    { ...row, evidence },
+    { ...row, decision: 'decline', evidence },
+    { ...row, extra: true }
+  ])('rejects invalid decision fields %j', async (body) => {
+    const { request, run } = setup();
+
+    const result = await request('/decide', body);
+
+    expect(result.code).toBe(400);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { revision: 'aaaaaaaaaaaa' },
+    { evidence_digest: 'b'.repeat(64) }
+  ])('leaves a mismatched stale result unconfirmed %j', async (change) => {
+    const { request, run } = setup();
+    run
+      .mockResolvedValueOnce(answer(supported))
+      .mockResolvedValueOnce(answer({ ...recorded, ...change }));
+    await request('/report');
+
+    const result = await request('/decide', stale);
+
+    expect(result).toEqual({ code: 502, data: { ok: false, unknown: true } });
+    expect((await request('/report')).data.decisions).toEqual({});
+  });
+
+  test('leaves the new revision visible when a decision races the report', async () => {
+    const { request, run } = setup();
+    const delayed = delayedAnswer();
+    const updated = { ...row, revision: 'bbbbbbbbbbbb' };
+    const latest = answer({ ...supported, pending_approvals: [updated] });
+    run
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce(
+        answer({ item, status: 'approved', bead_id: 'dotfiles-x' })
+      )
+      .mockResolvedValue(latest);
+    const reading = request('/report');
+
+    await request('/decide', row);
+    delayed.resolve(latest);
+    const result = await reading;
+
+    expect(result.data.report.pending_approvals).toEqual([updated]);
+    expect((await request('/report')).data.decisions).toEqual({});
+  });
 });
 
 test('warms missing prefixes without registering a requesting workspace', async () => {

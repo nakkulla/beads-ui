@@ -3,6 +3,12 @@ import {
   formatTimestampLocal,
   formatTimestampTitle
 } from '../../utils/relative-time.js';
+import {
+  amendmentDetails,
+  amendmentResult,
+  evidenceDetails,
+  staleEvidence
+} from './amendment.js';
 import { createCorrections, turnCheck } from './corrections.js';
 import { createSchedule } from './schedule.js';
 
@@ -56,15 +62,16 @@ function button(label, action, disabled = false) {
 export function createMaintenanceView(root, navigation) {
   /** @type {any} */
   let snapshot = {};
-  /** @type {Map<string,{status:string,bead_id?:string,bead_roots:Record<string,string>,row?:any}>} */
+  /** @type {Map<string,{status:string,revision:string,bead_id?:string,bead_roots:Record<string,string>,row?:any}>} */
   const decisions = new Map();
   /** @type {Set<string>} */
   const pending = new Set();
   /** @type {Map<string,string>} */
   const messages = new Map();
-  /** @type {Map<string,{busy?:boolean,error?:string,bead_id?:string,bead_roots?:Record<string,string>}>} */
+  /** @type {Map<string,{busy?:boolean,revision?:string,error?:string,bead_id?:string,bead_roots?:Record<string,string>}>} */
   const sessions = new Map();
-  /** @type {{item:string,revision:string,decision:string}|null} */
+  /** @typedef {{item:string,revision:string,decision:string,evidence?:string}} Confirmation */
+  /** @type {Confirmation|null} */
   let confirmation = null;
   let active = false;
   let loading = false;
@@ -144,6 +151,59 @@ export function createMaintenanceView(root, navigation) {
       >${id}</a
     >`;
   }
+  /** @param {string} item */
+  function currentRow(item) {
+    return snapshot.report?.pending_approvals?.find(
+      (/** @type {any} */ row) => row.item === item
+    );
+  }
+  /** @param {any} row */
+  function decisionResult(row) {
+    const done = decisions.get(row.item);
+    return !row.revision || done?.revision === row.revision ? done : undefined;
+  }
+  /** @param {any} row */
+  function decisionLock(row) {
+    return (
+      row.lock_reason ||
+      (!row.plain || !row.kind ? '원문 확인 실패' : '') ||
+      (snapshot.report.decision_version !== 1 ? '결정 기능 미지원' : '') ||
+      (!row.revision ? '판본 확인 실패' : '')
+    );
+  }
+  /** Clear choices and temporary results tied to a superseded revision. */
+  function reconcileApprovals() {
+    for (const [item, record] of decisions) {
+      const row = currentRow(item);
+      if (row?.revision && row.revision !== record.revision) {
+        decisions.delete(item);
+      }
+    }
+    for (const [item, session] of sessions) {
+      if (
+        session.revision &&
+        !session.busy &&
+        currentRow(item)?.revision !== session.revision
+      ) {
+        sessions.delete(item);
+      }
+    }
+    if (confirmation) {
+      const row = currentRow(confirmation.item);
+      if (
+        !row ||
+        row.revision !== confirmation.revision ||
+        decisionLock(row) ||
+        decisionResult(row) ||
+        (confirmation.decision === 'approve' && row.approve_block_reason) ||
+        (confirmation.decision === 'stale' &&
+          (snapshot.report.amendment_version !== 1 ||
+            staleEvidence(row)?.digest !== confirmation.evidence))
+      ) {
+        confirmation = null;
+      }
+    }
+  }
   /**
    * Display the latest requested report while preserving the last successful read.
    *
@@ -165,14 +225,29 @@ export function createMaintenanceView(root, navigation) {
         return;
       }
       if (data.report) {
+        for (const item of messages.keys()) {
+          const next = data.report.pending_approvals?.find(
+            (/** @type {any} */ row) => row.item === item
+          );
+          if (!next || next.revision !== currentRow(item)?.revision) {
+            messages.delete(item);
+          }
+        }
         snapshot = data;
       }
       for (const [item, record] of Object.entries(data.decisions ?? {})) {
-        decisions.set(item, {
-          ...decisions.get(item),
-          .../** @type {any} */ (record)
-        });
+        const done = /** @type {any} */ (record);
+        const previous = decisions.get(item);
+        const revision = currentRow(item)?.revision;
+        if (revision && revision !== done.revision) {
+          continue;
+        }
+        decisions.set(
+          item,
+          previous?.revision === done.revision ? { ...previous, ...done } : done
+        );
       }
+      reconcileApprovals();
       error = '';
       report_ready = data.state === 'ok' && Boolean(data.report);
       if (data.state === 'busy') {
@@ -212,19 +287,34 @@ export function createMaintenanceView(root, navigation) {
     return !response.ok && data?.ok ? { ok: false } : data;
   }
   /**
-   * Open one session per kind and retain its result for display.
+   * Open one session per manual kind or amendment item.
    *
-   * @param {string} kind */
-  async function open(kind) {
-    if (schedule.busy || sessions.get(kind)?.busy) {
+   * @param {string} kind
+   * @param {{item:string,revision:string}} [row]
+   */
+  async function open(kind, row) {
+    const key = row?.item ?? kind;
+    if (schedule.busy || sessions.get(key)?.busy) {
       return;
     }
-    sessions.set(kind, { busy: true });
+    sessions.set(key, { busy: true, revision: row?.revision });
     draw();
     try {
-      sessions.set(kind, await post('open', { kind }));
+      const result = await post(
+        'open',
+        row ? { kind, item: row.item, revision: row.revision } : { kind }
+      );
+      sessions.set(key, row ? { ...result, revision: row.revision } : result);
     } catch (err) {
-      sessions.set(kind, { error: String(err) });
+      sessions.set(
+        key,
+        row
+          ? { revision: row.revision, error: '결과 확인 못 함 · 다시 시도' }
+          : { error: String(err) }
+      );
+    }
+    if (row && currentRow(key)?.revision !== row.revision) {
+      sessions.delete(key);
     }
     draw();
   }
@@ -232,11 +322,16 @@ export function createMaintenanceView(root, navigation) {
    * Submit the confirmed revision and keep its result across refreshes.
    *
    * @param {any} row
-   * @param {string} decision
+   * @param {Confirmation} choice
    */
-  async function decide(row, decision) {
-    const { item, revision } = row;
-    if (schedule.busy || pending.has(item) || decisions.has(item)) {
+  async function decide(row, choice) {
+    const { item, revision } = choice;
+    if (
+      choice !== confirmation ||
+      schedule.busy ||
+      pending.has(item) ||
+      decisionResult(row)
+    ) {
       return;
     }
     confirmation = null;
@@ -244,9 +339,13 @@ export function createMaintenanceView(root, navigation) {
     messages.delete(item);
     draw();
     try {
-      const data = await post('decide', { item, revision, decision });
+      const data = await post('decide', choice);
+      const current = currentRow(item);
+      if (current?.revision && current.revision !== revision) {
+        return;
+      }
       if (data.ok) {
-        decisions.set(item, { ...data, row });
+        decisions.set(item, { ...data, revision, row });
         void read();
       } else if (data.conflict) {
         messages.set(item, '충돌: ' + data.reason);
@@ -255,7 +354,9 @@ export function createMaintenanceView(root, navigation) {
         messages.set(item, data.error ?? '결과 확인 못 함 · 다시 시도');
       }
     } catch {
-      messages.set(item, '결과 확인 못 함 · 다시 시도');
+      if (currentRow(item)?.revision === revision) {
+        messages.set(item, '결과 확인 못 함 · 다시 시도');
+      }
     } finally {
       pending.delete(item);
       draw();
@@ -267,17 +368,14 @@ export function createMaintenanceView(root, navigation) {
    * @param {any} row */
   function approval(row) {
     const { item, revision, kind, plain } = row;
-    const done = decisions.get(item);
-    const lock =
-      row.lock_reason ||
-      (!plain || !kind ? '원문 확인 실패' : '') ||
-      (snapshot.report.decision_version !== 1 ? '결정 기능 미지원' : '') ||
-      (!revision ? '판본 확인 실패' : '');
+    const done = decisionResult(row);
+    const lock = decisionLock(row);
+    const supported = snapshot.report.amendment_version === 1 && !lock && !done;
+    const proof = supported ? staleEvidence(row) : null;
+    const session = sessions.get(item);
     const selected =
-      confirmation &&
-      confirmation.item === item &&
-      confirmation.revision === revision
-        ? confirmation.decision
+      confirmation?.item === item && confirmation?.revision === revision
+        ? confirmation
         : null;
     /**
      * Keep the displayed revision until the user confirms.
@@ -285,40 +383,74 @@ export function createMaintenanceView(root, navigation) {
      * @param {string} choice */
     function select(choice) {
       confirmation = { item, revision, decision: choice };
+      if (choice === 'stale') {
+        confirmation.evidence = proof.digest;
+      }
       draw();
+    }
+    function actions() {
+      if (done) {
+        const label =
+          done.status === 'stale'
+            ? '대상 사라짐 정리됨'
+            : done.status === 'approved'
+              ? '승인됨'
+              : '거절됨';
+        return html`${label}
+        ${done.bead_id ? bead(done.bead_id, done.bead_roots) : nothing}`;
+      }
+      if (lock || pending.has(item)) {
+        return lock || '처리 중';
+      }
+      if (selected) {
+        const prompt =
+          selected.decision === 'stale'
+            ? '대상 사라짐으로 정리 (고침 생성 없음)'
+            : selected.decision === 'decline'
+              ? '대기 종료'
+              : kind === '예산 정리'
+                ? '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
+                : '고침 생성·배치';
+        return html`${prompt}
+        ${button('확정', () => decide(row, selected), schedule.busy)}
+        ${button('취소', () => {
+          confirmation = null;
+          draw();
+        })}`;
+      }
+      return html`
+        ${supported &&
+        Array.isArray(row.missing_fields) &&
+        row.missing_fields.length
+          ? nothing
+          : row.approve_block_reason}
+        ${button(
+          '승인',
+          () => select('approve'),
+          Boolean(row.approve_block_reason)
+        )}
+        ${button('거절', () => select('decline'))}
+        ${supported && row.amendment_eligible === true
+          ? button(
+              '보완 세션 열기',
+              () => open('amendment', row),
+              schedule.busy || session?.busy
+            )
+          : nothing}
+        ${proof ? button('대상 사라짐 정리', () => select('stale')) : nothing}
+      `;
     }
     return html`<li class="maintenance-report__approval">
       <strong>${kind ?? '원문 확인 실패'}</strong> · ${item} ·
       ${row.days ?? '—'}일
       <div>${plain ?? '원문 확인 실패'}</div>
+      ${supported ? amendmentDetails(row) : nothing}
+      ${proof ? evidenceDetails(proof) : nothing}
+      ${supported && session?.revision === revision
+        ? amendmentResult(session)
+        : nothing}
       ${messages.get(item)}
-      <div class="maintenance-report__actions">
-        ${done
-          ? html`${done.status === 'approved' ? '승인됨' : '거절됨'}
-            ${done.bead_id ? bead(done.bead_id, done.bead_roots) : nothing}`
-          : lock ||
-            (pending.has(item)
-              ? '처리 중'
-              : selected &&
-                  !(selected === 'approve' && row.approve_block_reason)
-                ? html` ${selected === 'decline'
-                    ? '대기 종료'
-                    : kind === '예산 정리'
-                      ? '고침 생성 (상향은 배치, 설계 필요는 설계가 필요한 Bead 등록)'
-                      : '고침 생성·배치'}
-                  ${button('확정', () => decide(row, selected), schedule.busy)}
-                  ${button('취소', () => {
-                    confirmation = null;
-                    draw();
-                  })}`
-                : html`${row.approve_block_reason}
-                  ${button(
-                    '승인',
-                    () => select('approve'),
-                    Boolean(row.approve_block_reason)
-                  )}
-                  ${button('거절', () => select('decline'))}`)}
-      </div>
+      <div class="maintenance-report__actions">${actions()}</div>
     </li>`;
   }
   /**
@@ -360,10 +492,21 @@ export function createMaintenanceView(root, navigation) {
   function draw() {
     const r = snapshot.report;
     const approvals = r?.pending_approvals;
+    const stale =
+      r?.amendment_version === 1 && Array.isArray(r.stale_decisions)
+        ? r.stale_decisions
+        : null;
     const extra = [...decisions]
       .filter(
         ([item, record]) =>
           record.row &&
+          !(
+            record.status === 'stale' &&
+            stale?.some(
+              (/** @type {any} */ row) =>
+                row.item === item && row.revision === record.revision
+            )
+          ) &&
           !approvals?.some((/** @type {any} */ row) => row.item === item)
       )
       .map(([item, record]) => record.row ?? { item });
@@ -399,6 +542,21 @@ export function createMaintenanceView(root, navigation) {
                   extra.length ? [...(approvals ?? []), ...extra] : approvals,
                   approval
                 )}
+                ${stale
+                  ? html`
+                      <h3>대상 사라짐 정리 ${stale.length}건</h3>
+                      ${list(
+                        stale,
+                        (row) =>
+                          html`<li>
+                            ${row.item} · 판본 ${row.revision}
+                            ${decisionResult(row)?.status === 'stale'
+                              ? ' · 대상 사라짐 정리됨'
+                              : nothing}
+                          </li>`
+                      )}
+                    `
+                  : nothing}
               </section>
               <section class="maintenance-report__section">
                 <h3>고침 효과</h3>

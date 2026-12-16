@@ -14,6 +14,19 @@ const COMMAND_TIMEOUT_MS = 300_000;
 const TIDY_COUNTS = ['before', 'after', 'merged', 'moved', 'rule_candidates'];
 const SAVE_SCHEDULE = '--set-schedule-settings';
 
+/**
+ * @param {unknown} item
+ * @param {unknown} revision
+ */
+function validItem(item, revision) {
+  return (
+    typeof item === 'string' &&
+    /^[A-Za-z0-9._-]+#\d+$/.test(item) &&
+    typeof revision === 'string' &&
+    /^[0-9a-f]{12}$/.test(revision)
+  );
+}
+
 /** @param {any} value */
 function validTidySource(value) {
   return (
@@ -132,7 +145,7 @@ export function createMaintenanceRoutes(
   let epoch = 0;
   /** @type {Map<string,{status:string,bead_id?:string,revision:string,at:string,bead_roots:Record<string,string>}>} */
   const decisions = new Map();
-  /** @type {Map<string, ReturnType<typeof open>>} */
+  /** @type {Map<string, Promise<{code:number,data:object}>>} */
   const opening = new Map();
   /** @type {Set<string>} */
   const deciding = new Set();
@@ -167,13 +180,19 @@ export function createMaintenanceRoutes(
         bead_roots: owners(ids)
       };
       if (Array.isArray(report.pending_approvals)) {
-        const pending_items = new Set(
+        const pending_items = new Map(
           report.pending_approvals.map(
-            (/** @type {{item:string}} */ row) => row.item
+            (/** @type {{item:string,revision?:string}} */ row) => [
+              row.item,
+              row.revision
+            ]
           )
         );
         for (const [item, record] of before_read) {
-          if (!pending_items.has(item) && decisions.get(item) === record) {
+          if (
+            pending_items.get(item) !== record.revision &&
+            decisions.get(item) === record
+          ) {
             decisions.delete(item);
           }
         }
@@ -252,7 +271,7 @@ export function createMaintenanceRoutes(
         pending_approvals: report.pending_approvals.map(
           (/** @type {any} */ row) => {
             const record = overlay[row.item];
-            return record
+            return record && record.revision === row.revision
               ? { ...row, revision: undefined, decision_result: record }
               : row;
           }
@@ -450,34 +469,94 @@ export function createMaintenanceRoutes(
     if (!bead_id || !result) {
       throw new Error('세션 결과 확인 실패');
     }
-    return { ok: true, bead_id, result, bead_roots: owners([bead_id]) };
+    return {
+      code: 200,
+      data: { ok: true, bead_id, result, bead_roots: owners([bead_id]) }
+    };
+  }
+  /**
+   * @param {string} item
+   * @param {string} revision
+   */
+  async function openAmendment(item, revision) {
+    try {
+      const { code, stdout } = await run([
+        '--open',
+        'amendment',
+        '--item',
+        item,
+        '--revision',
+        revision,
+        '--json'
+      ]);
+      const data = JSON.parse(stdout);
+      const { status, session_ref, reason } = data;
+      if (code === 1 && status === 'conflict') {
+        invalidate();
+        return { code: 409, data: { ok: false, conflict: true, reason } };
+      }
+      if (
+        code === 0 &&
+        (status === 'opened' || status === 'existing') &&
+        data.item === item &&
+        data.revision === revision &&
+        typeof session_ref === 'string' &&
+        session_ref.trim()
+      ) {
+        invalidate();
+        return {
+          code: 200,
+          data: { ok: true, status, session_ref, item, revision }
+        };
+      }
+      if (typeof reason === 'string' && reason) {
+        return { code: 502, data: { ok: false, error: reason } };
+      }
+    } catch {
+      // The provider may have opened a session before losing its response.
+    }
+    return { code: 502, data: { ok: false, unknown: true } };
   }
   router.post('/open', async (req, res) => {
-    const kind = req.body?.kind;
-    if (!['calibration', 'budget-cleanup'].includes(kind)) {
+    const { kind, item, revision } = req.body ?? {};
+    const amendment = kind === 'amendment';
+    if (amendment) {
+      if (!validItem(item, revision) || Object.keys(req.body).length !== 3) {
+        res.sendStatus(400);
+        return;
+      }
+      if (cached.report?.amendment_version !== 1) {
+        res.status(501).json({ ok: false, unsupported: true });
+        return;
+      }
+    } else if (!['calibration', 'budget-cleanup'].includes(kind)) {
       res.sendStatus(400);
       return;
     }
-    if (!opening.has(kind)) {
-      opening.set(
-        kind,
-        open(kind).finally(() => opening.delete(kind))
-      );
+    const key = amendment ? `amendment:${item}@${revision}` : kind;
+    let operation = opening.get(key);
+    if (!operation) {
+      operation = (
+        amendment ? openAmendment(item, revision) : open(kind)
+      ).finally(() => opening.delete(key));
+      opening.set(key, operation);
     }
     try {
-      res.json(await opening.get(kind));
+      const { code, data } = await operation;
+      res.status(code).json(data);
     } catch (err) {
       res.status(502).json({ ok: false, error: String(err) });
     }
   });
   router.post('/decide', async (req, res) => {
-    const { item, revision, decision } = req.body ?? {};
+    const { item, revision, decision, evidence } = req.body ?? {};
+    const stale = decision === 'stale';
     if (
-      typeof item !== 'string' ||
-      !/^[A-Za-z0-9._-]+#\d+$/.test(item) ||
-      typeof revision !== 'string' ||
-      !/^[0-9a-f]{12}$/.test(revision) ||
-      !['approve', 'decline'].includes(decision)
+      !validItem(item, revision) ||
+      !['approve', 'decline', 'stale'].includes(decision) ||
+      Object.keys(req.body).length !== (stale ? 4 : 3) ||
+      (stale &&
+        (typeof evidence !== 'string' || !/^[0-9a-f]{64}$/.test(evidence)))
     ) {
       res.sendStatus(400);
       return;
@@ -495,6 +574,7 @@ export function createMaintenanceRoutes(
         item,
         '--revision',
         revision,
+        ...(stale ? ['--evidence', evidence] : []),
         '--json'
       ]);
       if (code !== 0 && !stdout.trim() && code !== 124 && stderr.trim()) {
@@ -512,16 +592,20 @@ export function createMaintenanceRoutes(
       if (
         code !== 0 ||
         data.item !== item ||
-        data.status !== (decision === 'approve' ? 'approved' : 'declined')
+        (stale
+          ? data.status !== 'stale' ||
+            data.revision !== revision ||
+            data.evidence_digest !== evidence
+          : data.status !== (decision === 'approve' ? 'approved' : 'declined'))
       ) {
         throw new Error();
       }
       const record = {
         status: data.status,
-        bead_id: data.bead_id,
+        bead_id: stale ? undefined : data.bead_id,
         revision,
         at: new Date().toISOString(),
-        bead_roots: data.bead_id ? owners([data.bead_id]) : {}
+        bead_roots: !stale && data.bead_id ? owners([data.bead_id]) : {}
       };
       decisions.set(item, record);
       invalidate();
