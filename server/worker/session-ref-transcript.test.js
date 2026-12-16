@@ -496,6 +496,21 @@ describe('codex rollout projection', () => {
     ]);
   });
 
+  test('projects task_complete.error as a failed turn', () => {
+    const adapter = createSessionRefTranscript('codex');
+    const message = 'Your workspace is out of credits.';
+
+    const result = adapter.project(
+      rollout('event_msg', {
+        type: 'task_complete',
+        turn_id: 't1',
+        error: message
+      })
+    );
+
+    expect(result).toEqual([{ type: 'turn.failed', error: { message } }]);
+  });
+
   test('projects task_complete onto turn.completed', () => {
     const adapter = createSessionRefTranscript('codex');
 

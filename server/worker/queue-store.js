@@ -652,6 +652,7 @@
  * @property {number|null} turn_state_since
  * @property {InteractiveLastMessage|null} last_message
  * @property {number|null} last_message_read_at
+ * @property {string} [codex_limit_reason]
  * @property {import('./startup-wait.js').StartupWait|null} [startup_wait] - A
  * window held on a startup screen before its first turn (UI-ahzh §3.3, every
  * kind and runner since UI-e5cq §3.4). Absent reads as no wait.
@@ -945,6 +946,7 @@
  * to an empty map; execution lives in `completion-intent.js`.
  * @property {Record<string, VerifyRepair>} verify_repairs - Pre-merge repair budget and reservation by PR URL.
  * @property {Record<string, AttemptFailureResume>} attempt_failure_resumes - Failure resume budget and reservation by Bead.
+ * @property {Record<string, string>} codex_limit_requests - Session and original turn digest to final or uncertain disposition.
  * @property {Record<string, DiscardOperation>} discard_operations - Durable
  * discard sagas keyed by operation id. A missing legacy field normalizes to an
  * empty map; every non-done operation fences its bead from other drivers.
@@ -3393,6 +3395,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'auto_merge_skips',
   'verify_repairs',
   'attempt_failure_resumes',
+  'codex_limit_requests',
   'merge_shelved',
   'completion_intents',
   'discard_operations',
@@ -3478,6 +3481,7 @@ function emptyQueue() {
     auto_merge_skips: {},
     verify_repairs: {},
     attempt_failure_resumes: {},
+    codex_limit_requests: {},
     merge_shelved: {},
     completion_intents: {},
     discard_operations: {},
@@ -5381,6 +5385,10 @@ function normalizeInteractiveSessions(raw) {
       turn_state_since: numberOrNull('turn_state_since'),
       last_message: normalizeLastMessage(value.last_message),
       last_message_read_at: numberOrNull('last_message_read_at'),
+      ...(typeof value.codex_limit_reason === 'string' &&
+      value.codex_limit_reason
+        ? { codex_limit_reason: value.codex_limit_reason }
+        : {}),
       conversation: normalizeConversation(value.conversation),
       ...(typeof value.opening_id === 'string' && authoringId(value.opening_id)
         ? { opening_id: value.opening_id }
@@ -7996,6 +8004,14 @@ function normalizeQueue(raw) {
   q.auto_merge = raw.auto_merge === true;
   q.auto_merge_skips = normalizeMergeSkips(raw.auto_merge_skips);
   q.verify_repairs = normalizeVerifyRepairs(raw.verify_repairs);
+  if (isRecord(raw.codex_limit_requests)) {
+    for (const [key, value] of Object.entries(raw.codex_limit_requests)) {
+      if (/^[a-f0-9]{64}$/.test(key)) {
+        q.codex_limit_requests[key] =
+          typeof value === 'string' ? value : '재개 결과 불명';
+      }
+    }
+  }
   q.attempt_failure_resumes = normalizeAttemptFailureResumes(
     raw.attempt_failure_resumes
   );
@@ -9857,6 +9873,7 @@ export function createQueueStore(options = {}) {
     Object.defineProperty(out, 'attempt_failure_resumes', {
       enumerable: false
     });
+    Object.defineProperty(out, 'codex_limit_requests', { enumerable: false });
     for (const { reservation } of Object.values(q.attempt_failure_resumes)) {
       const failed = reservation && q.attempts[reservation.failed_attempt_id];
       if (failed && failed.status === 'failed') {
@@ -11256,6 +11273,24 @@ export function createQueueStore(options = {}) {
       return applyUnconditional(workspace, (next) => {
         const row = next.session_inquiries?.[id];
         return row ? mutate(row) : false;
+      });
+    },
+
+    /**
+     * Compare and set before switching or submitting. A crash leaves a spent request.
+     *
+     * @param {string} workspace
+     * @param {string} digest
+     * @param {string|undefined} expected
+     * @param {string} result
+     */
+    recordCodexLimit(workspace, digest, expected, result) {
+      return applyUnconditional(workspace, (next) => {
+        if (next.codex_limit_requests[digest] !== expected) {
+          return false;
+        }
+        next.codex_limit_requests[digest] = result;
+        return true;
       });
     },
 

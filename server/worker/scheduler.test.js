@@ -28,6 +28,10 @@ import {
   limitPolicySettingsStore
 } from '../limit-policy-settings.js';
 import {
+  acquireSwitchLock,
+  releaseSwitchLock
+} from '../routes/account-switch.js';
+import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
@@ -2448,6 +2452,7 @@ function setup(opts) {
     listAgyReviewSlots: /** @type {any} */ (opts).listAgyReviewSlots,
     agyReviewOuterRoot: /** @type {any} */ (opts).agyReviewOuterRoot,
     runAgyAuth: /** @type {any} */ (opts).runAgyAuth,
+    codexLimitIO: /** @type {any} */ (opts).codexLimitIO,
     verifyAgyReviewAccount: /** @type {any} */ (opts).verifyAgyReviewAccount,
     // Absent by default: an unwired kv channel leaves the repo account layer
     // ABSENT, which is what every test that never stores a default expects.
@@ -50525,6 +50530,388 @@ describe('session lane (UI-lbm5)', () => {
     };
   }
 
+  describe('Codex 대화 크레딧 소진', () => {
+    function failure() {
+      const file = path.join(tmp_state, 'failure.jsonl');
+      const session_id = 'sid';
+      const turn_id = 'request';
+      const pane = 'w1:p7';
+      const attempt_id = 'live-id';
+      const accounts = ['a::one', 'b::one', 'c::two', 'd::three'].map(
+        (key, i) => ({
+          key,
+          number: i + 1,
+          status: 'ok',
+          windows: [{ key: '5h', pct: 10, resetsAt: null }]
+        })
+      );
+      /** @param {string} key */
+      const hash = (key) =>
+        createHash('sha256')
+          .update(JSON.stringify(key.split('::')).replace('","', '", "'))
+          .digest('hex');
+      const login = {
+        active_key: 'd::three',
+        failed: hash('a::one'),
+        outcome: 'delivered',
+        changed: false
+      };
+      const io = {
+        list: async () => ({
+          ok: true,
+          accounts,
+          active_key: login.active_key
+        }),
+        switchAccount: vi.fn(async (/** @type {number} */ number) => {
+          login.active_key = accounts[number - 1].key;
+          return { ok: true };
+        }),
+        report: vi.fn(async () => ({
+          session_id,
+          application: 'applied',
+          account_id: hash(login.active_key),
+          turn_account_id: login.failed
+        })),
+        hub: vi.fn(async (/** @type {string[]} */ args) => {
+          if (args.includes('--inspect')) {
+            return {
+              ok: !login.changed,
+              session_id,
+              pane,
+              turn_id,
+              owner_pid: 42,
+              cursor: fs.statSync(file).size,
+              binding: 'a'.repeat(64)
+            };
+          }
+          if (login.outcome === 'timeout') {
+            throw new Error('timeout');
+          }
+          return {
+            ok: login.outcome === 'delivered',
+            outcome: login.outcome,
+            delivered: login.outcome === 'delivered',
+            code: 'modal_blocked'
+          };
+        })
+      };
+      const extra = {
+        codexLimitIO: io,
+        resolveSessionFile: () => ({
+          locality: 'local',
+          file,
+          last_event_at: 3000
+        })
+      };
+      const env = laneEnv({ extra });
+      env.clock.at = 4000;
+      env.store.setProviderLimitPolicy(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        runner: 'codex',
+        patch: { mode: 'switch', accounts: accounts.map((a) => a.key) }
+      });
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id: 'S1',
+          status: 'running',
+          exec: 'session',
+          runner: 'codex',
+          transport: 'hub',
+          hub_phase: 'live',
+          started_at: 1000,
+          session_id,
+          interactive: {
+            pane_id: pane,
+            mux: 'herdr',
+            tmux_session: 'hub',
+            tmux_window: 'S1'
+          }
+        }
+      });
+      env.store.recordInteractiveSession(WS, {
+        bead_id: 'S1',
+        attempt_id,
+        kind: 'session_lane',
+        provider: 'codex',
+        session_id,
+        pane_id: pane,
+        mux: 'herdr',
+        tmux_session: 'hub',
+        tmux_window: 'S1',
+        cwd: '/wt/S1',
+        launched_at: 1000,
+        state: 'live',
+        source: 'attempt'
+      });
+      env.panes.rows = [
+        {
+          key: 'S1',
+          attempt_id,
+          pane,
+          mux: 'herdr',
+          dead: '0',
+          session: 'hub',
+          window: 'S1',
+          cwd: '/wt/S1',
+          agent_running: '',
+          agent_attention: 'limit',
+          session_id
+        }
+      ];
+      /** @param {string} id */
+      function append(id) {
+        const records = [
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: id } },
+          {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: '실패 입력' }]
+            }
+          },
+          {
+            type: 'event_msg',
+            payload: {
+              type: 'task_complete',
+              turn_id: id,
+              error: 'Your workspace is out of credits.'
+            }
+          }
+        ];
+        fs.appendFileSync(
+          file,
+          records
+            .map(
+              (r, i) =>
+                JSON.stringify({
+                  ...r,
+                  timestamp: new Date(2000 + i * 500).toISOString()
+                }) + '\n'
+            )
+            .join('')
+        );
+      }
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ type: 'session_meta', payload: { id: session_id } }) +
+          '\n'
+      );
+      append(turn_id);
+      const observe = () => env.scheduler.reconcileInteractiveSessions(WS);
+      const sends = () =>
+        io.hub.mock.calls.filter(([args]) => args.includes('--resume'));
+      return {
+        env,
+        extra,
+        io,
+        login,
+        accounts,
+        file,
+        observe,
+        sends,
+        append,
+        hash
+      };
+    }
+
+    test('이미 바뀐 활성 계정으로 같은 창의 실패 요청을 한 번만 재개한다', async () => {
+      const { io, observe, sends, hash } = failure();
+
+      await observe();
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+      expect(sends()[0][0]).toEqual(
+        expect.arrayContaining([
+          'sid',
+          'w1:p7',
+          'request',
+          'a'.repeat(64),
+          hash('d::three')
+        ])
+      );
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(io.report).toHaveBeenCalledWith(42, 'sid', 2, 3);
+    });
+
+    test('다른 전환이 끝난 다음 관측에서 새 로그인을 한 번만 사용한다', async () => {
+      const { io, observe, sends, login } = failure();
+      login.active_key = 'a::one';
+      expect(acquireSwitchLock('codex')).toBe(true);
+      try {
+        await observe();
+        await observe();
+        login.active_key = 'd::three';
+      } finally {
+        releaseSwitchLock('codex');
+      }
+
+      await observe();
+      await observe();
+
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(1);
+    });
+
+    test('계정 목록 조회가 복구된 뒤 한 번만 제출한다', async () => {
+      const { io, observe, sends } = failure();
+      const list = io.list;
+      io.list = async () => ({ ...(await list()), ok: false });
+      await observe();
+      io.list = list;
+
+      await observe();
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+    });
+
+    test('계정 목록 조회가 계속 실패하면 재시작 뒤에도 추가 조회를 멈춘다', async () => {
+      const { env, extra, io, observe, sends } = failure();
+      const list = io.list;
+      const unavailable = vi.fn(async () => ({ ...(await list()), ok: false }));
+      io.list = unavailable;
+      await observe();
+      const restarted = laneEnv({
+        extra: { ...extra, store: createQueueStore() }
+      });
+      restarted.clock.at = 5000;
+      restarted.panes.rows = env.panes.rows;
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(unavailable).toHaveBeenCalledTimes(2);
+      expect(sends()).toHaveLength(0);
+    });
+
+    test('활성 계정 가용성이 불명확하면 다른 계정으로 돌리지 않는다', async () => {
+      const { accounts, io, observe, sends } = failure();
+      accounts[3].status = 'unavailable';
+
+      await observe();
+
+      expect(io.switchAccount).not.toHaveBeenCalled();
+      expect(sends()).toHaveLength(0);
+    });
+
+    test('활성 계정도 소진되면 공유 잔액과 귀속 불명 후보를 건너뛴다', async () => {
+      const { accounts, io, observe, sends } = failure();
+      accounts[3].windows[0].pct = 100;
+
+      await observe();
+
+      expect(io.switchAccount).toHaveBeenCalledExactlyOnceWith(3);
+      expect(sends()).toHaveLength(1);
+    });
+
+    test.each(['고정', '대기', '실패 계정', '가용 계정', '권한'])(
+      '%s 사유로 재개를 막는다',
+      async (reason) => {
+        const { env, io, login, accounts, observe, sends } = failure();
+        if (reason === '고정') {
+          env.store.updateAttempt(WS, {
+            attempt_id: 'live-id',
+            patch: { codex_account: 'a::one' }
+          });
+        } else if (reason === '대기') {
+          env.store.setProviderLimitPolicy(WS, {
+            expected_revision: env.store.snapshot(WS).revision,
+            runner: 'codex',
+            patch: { mode: 'wait' }
+          });
+        } else if (reason === '실패 계정') {
+          login.failed = '';
+        } else if (reason === '권한') {
+          env.panes.rows[0].agent_attention = 'question';
+          accounts[3].windows[0].pct = 100;
+        } else {
+          accounts[2].key = 'unknown';
+          accounts[3].windows[0].pct = 100;
+        }
+
+        await observe();
+
+        expect(io.switchAccount).not.toHaveBeenCalled();
+        expect(sends()).toHaveLength(0);
+        expect(env.laneRecord('S1').codex_limit_reason).toContain(reason);
+      }
+    );
+
+    test.each(['timeout', 'refused', 'delivered'])(
+      '재시작과 새 시도에서도 %s 결과를 보존한다',
+      async (outcome) => {
+        const { env, extra, login, observe, sends, append } = failure();
+        login.outcome = outcome;
+        await observe();
+        const restarted = laneEnv({
+          extra: { ...extra, store: createQueueStore() }
+        });
+        restarted.clock.at = 5000;
+        const attempt_id = 'replacement';
+        restarted.store.appendAttempt(WS, {
+          expected_revision: restarted.store.snapshot(WS).revision,
+          attempt: { ...env.laneAttempt('S1'), attempt_id }
+        });
+        restarted.store.updateInteractiveSession(WS, 'S1:session_lane', {
+          attempt_id
+        });
+        restarted.panes.rows = [{ ...env.panes.rows[0], attempt_id }];
+
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        if (outcome === 'delivered') {
+          append('retry');
+          await restarted.scheduler.reconcileInteractiveSessions(WS);
+        }
+
+        expect(sends()).toHaveLength(1);
+        expect(restarted.laneRecord('S1').codex_limit_reason).toContain(
+          outcome === 'delivered'
+            ? '다시'
+            : outcome === 'timeout'
+              ? '불명'
+              : '증액'
+        );
+      }
+    );
+
+    test('가용 계정 조회 중 수동 입력이 들어오면 전환과 재개를 취소한다', async () => {
+      const { login, io, observe, sends } = failure();
+      login.active_key = 'a::one';
+      const list = io.list;
+      io.list = async () => {
+        login.changed = true;
+        return list();
+      };
+
+      await observe();
+
+      expect(sends()).toHaveLength(0);
+      expect(io.switchAccount).not.toHaveBeenCalled();
+    });
+
+    test('사용자가 인용한 과거 오류로 전환하지 않는다', async () => {
+      const { io, file, observe } = failure();
+      fs.appendFileSync(
+        file,
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'user_message',
+            message: 'Your workspace is out of credits.'
+          }
+        }) + '\n'
+      );
+
+      await observe();
+
+      expect(io.hub).not.toHaveBeenCalled();
+    });
+  });
+
   test.each([
     { scenario: 'normal', expected: 'current-id' },
     { scenario: 'queue reload', expected: 'current-id' },
@@ -53740,6 +54127,20 @@ describe('session lane (UI-lbm5)', () => {
           attempt_ids: [env.attempt_id]
         }
       ]);
+    });
+
+    test('자동 창의 task_complete.error 단독 거절을 정산한다', async () => {
+      const env = await resultWindow('codex');
+      env.event('task_complete', {
+        error: 'Your workspace is out of credits.'
+      });
+      env.pane.agent_attention = 'limit';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        readHubRecord(env.dir, 'stop.json', env.attempt_id)?.evidence.kind
+      ).toBe('provider_rejection');
     });
 
     test('살아 있는 Codex 창의 거절을 보류로 보낸다', async () => {

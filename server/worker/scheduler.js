@@ -86,6 +86,7 @@ import {
   normalizeProviderLimitPolicyEntry
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
+import { isSwitchInFlight } from '../routes/account-switch.js';
 import {
   agyAccountIsolation,
   listAgyAccounts,
@@ -132,7 +133,7 @@ import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
-import { readAutomaticHubTurn } from './automatic-hub-turn.js';
+import { readAutomaticHubTurn, readCodexLimit } from './automatic-hub-turn.js';
 import { balanceEnabled, chooseBalanceAccounts } from './balance-account.js';
 import {
   balanceRunnerPending,
@@ -168,6 +169,7 @@ import {
   prepareCodexGuardHome
 } from './codex-account-home.js';
 import { observeCodexEffort as defaultObserveCodexEffort } from './codex-effort-observer.js';
+import { resumeCodexLimit } from './codex-limit-resume.js';
 import {
   WINDOW_LIMIT_PCT,
   selectCodexSwitchCandidate,
@@ -1126,6 +1128,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(key: string) => string} [codexAccountHomeDir]
  * @property {string} [codexRoot]
  * @property {import('./codex-switch-candidate.js').CreditLedger} [codexCredit]
+ * @property {typeof import('./codex-limit-resume.js').codexLimitIO} [codexLimitIO]
  * @property {(runner:'claude'|'codex') => import('./balance-runtime.js').BalanceObservation} [peekBalanceAccounts]
  * The server-global Codex credit settings and today's consumption (UI-9y1k
  * §4.3). Absent wiring reads as every account's credits off, so a Codex
@@ -2025,6 +2028,7 @@ export function interactiveTurnState(running, attention) {
  */
 export function createScheduler(deps) {
   const now = deps.now || (() => Date.now());
+  const codex_limit_since = now();
   const conditionWait =
     deps.conditionWaitPolicy || (() => conditionWaitPolicy());
   const fs = deps.fs || nodeFs;
@@ -22436,6 +22440,149 @@ export function createScheduler(deps) {
       });
     }
     /**
+     * @param {string} key
+     * @param {import('./queue-store.js').InteractiveSession} record
+     * @param {import('./queue-store.js').Attempt} attempt
+     * @param {string} session_id
+     */
+    async function observeCodexLimit(key, record, attempt, session_id) {
+      const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
+      const location = resolver(
+        { provider: 'codex', session_id, host: os.hostname(), index: 0 },
+        {
+          home_dir: deps.homeDir,
+          hostname: os.hostname(),
+          sessions_root: sessionLaneSessionsRoot(attempt) || undefined
+        }
+      );
+      if (location.locality !== 'local' || !location.file) {
+        return false;
+      }
+      const turn = readCodexLimit(location.file, session_id);
+      /** @param {string} reason */
+      function display(reason) {
+        if (
+          (record.codex_limit_reason ?? '') !== reason &&
+          awaitingStart(key, record)
+        ) {
+          update(key, record, { codex_limit_reason: reason });
+        }
+      }
+      if (!turn) {
+        display('');
+        return false;
+      }
+      const snapshot = () => deps.store.snapshot(workspace);
+      const previous = snapshot().codex_limit_requests[turn.digest];
+      const pending = previous === 'lookup_pending';
+      if (previous !== undefined && !pending) {
+        display(
+          turn.root === turn.id
+            ? previous
+            : '이미 한 번 재개한 요청이 다시 한도에 도달함'
+        );
+        return true;
+      }
+      if (
+        !Number.isFinite(turn.start) ||
+        !Number.isFinite(turn.end) ||
+        turn.start > turn.end ||
+        turn.end > now()
+      ) {
+        display('실패 시각 확인 불가');
+        return true;
+      }
+      if (
+        (!pending && turn.end <= codex_limit_since) ||
+        turn.start < record.launched_at ||
+        turn.root !== turn.id
+      ) {
+        return true;
+      }
+      const current = async () => {
+        const listed = await launcher?.listPanesExtended(
+          SESSION_LANE_PANE_MARKER,
+          true
+        );
+        const row = listed?.ok
+          ? sessionLaneWindowRow(listed.rows, attempt)
+          : null;
+        if (
+          !row ||
+          row.pane !== record.pane_id ||
+          row.running_known === false ||
+          row.agent_running === '1' ||
+          (row.session_id && row.session_id !== session_id) ||
+          !['', 'done', 'limit'].includes(row.agent_attention)
+        ) {
+          return false;
+        }
+        const queue = snapshot();
+        const live = queue.attempts[attempt.attempt_id];
+        return (
+          awaitingStart(key, record) &&
+          queue.interactive_sessions[key].session_id === session_id &&
+          live?.status === 'running' &&
+          live.hub_phase === 'live' &&
+          !live.control &&
+          !live.hub_close_intent &&
+          live.exec === 'session' &&
+          live.transport === 'hub' &&
+          live.runner === 'codex' &&
+          live.interactive?.pane_id === record.pane_id &&
+          (!live.session_id || live.session_id === session_id) &&
+          !live.codex_account &&
+          !settling.has(attempt.attempt_id)
+        );
+      };
+      const reserved = '재개 결과 불명';
+      if (
+        !attempt.codex_account &&
+        record.turn_state !== 'question' &&
+        providerLimitPolicyOf(workspace, 'codex').mode === 'switch' &&
+        isSwitchInFlight('codex')
+      ) {
+        display('다른 계정 전환 진행 중');
+        return true;
+      }
+      if (
+        !deps.store.recordCodexLimit(workspace, turn.digest, previous, reserved)
+          .ok
+      ) {
+        return true;
+      }
+      const result = attempt.codex_account
+        ? '계정 고정'
+        : record.turn_state === 'question'
+          ? '질문 또는 권한 대기 중'
+          : await resumeCodexLimit({
+              io: deps.codexLimitIO,
+              session_id,
+              pane: record.pane_id,
+              bead: attempt.bead_id,
+              file: location.file,
+              turn,
+              current,
+              policy: () => providerLimitPolicyOf(workspace, 'codex'),
+              holds: () => snapshot().provider_hold,
+              credit: deps.codexCredit
+            });
+      // A read-only failure gets one more observation. No switch or send
+      // outcome, including timeout, can replenish this budget.
+      const reason = typeof result === 'string' ? result : result.pending;
+      const disposition =
+        typeof result !== 'string' && !pending ? 'lookup_pending' : reason;
+      deps.store.recordCodexLimit(
+        workspace,
+        turn.digest,
+        reserved,
+        disposition
+      );
+      display(reason);
+      return true;
+    }
+
+    /**
      * Mirror the newest assistant turn onto its attempt. A human session
      * retains its window and slot for an answer (UI-lbm5, UI-mcth). An
      * automatic interactive runner needs a stop request when its turn ends.
@@ -22464,6 +22611,23 @@ export function createScheduler(deps) {
         return;
       }
       mirrorSessionLaneTurn(workspace, attempt_id, record);
+      if (
+        attempt.exec === 'session' &&
+        attempt.transport === 'hub' &&
+        attempt.runner === 'codex' &&
+        record.provider === 'codex' &&
+        record.session_id
+      ) {
+        try {
+          if (
+            await observeCodexLimit(key, record, attempt, record.session_id)
+          ) {
+            return;
+          }
+        } catch {
+          log('Codex limit observation unavailable for %s', attempt_id);
+        }
+      }
       const automatic =
         attempt.transport === 'hub' && attempt.exec !== 'session';
       // Review and repair run finite commands. Their runner exit and receipts

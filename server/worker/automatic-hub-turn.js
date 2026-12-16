@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { scanLines } from './claude-hub-turn.js';
 import { codexResultText } from './result-record.js';
@@ -5,6 +6,93 @@ import { verdict as agyVerdict } from './runner/agy.js';
 import { classifyProviderOutage } from './runner/codex-outage.js';
 import { terminalResultLineOf } from './runner/session.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
+
+/** @typedef {{id:string,root:string,start:number,end:number,digest:string,size:number}} CodexLimitTurn */
+
+/**
+ * Group consecutive rejections of the same input with the original request.
+ * The hub independently verifies the exact input and owner under its pane lock.
+ *
+ * @param {string} file
+ * @param {string} session_id
+ */
+export function readCodexLimit(file, session_id) {
+  const size = fs.statSync(file).size;
+  // Ordinary progress polls need only the last record. Read the history for
+  // request identity only on a possible failure or an oversized final line.
+  const tail = Buffer.alloc(Math.min(size, 8192));
+  const fd = fs.openSync(file, 'r');
+  try {
+    if (
+      fs.readSync(fd, tail, 0, tail.length, size - tail.length) !==
+        tail.length ||
+      tail.at(-1) !== 10
+    ) {
+      return null;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const boundary = tail.lastIndexOf(10, -2);
+  if (boundary >= 0 || size === tail.length) {
+    const last = JSON.parse(tail.toString('utf8', boundary + 1));
+    if (
+      last.type !== 'event_msg' ||
+      last.payload?.type !== 'task_complete' ||
+      !last.payload.error
+    ) {
+      return null;
+    }
+  }
+  let start = NaN;
+  let id = '';
+  let input = '';
+  let root = '';
+  let previous = '';
+  /** @type {CodexLimitTurn|null} */
+  let failure = null;
+  scanLines(file, 0, size, (row) => {
+    const event = row.payload;
+    failure = null;
+    if (row.type === 'response_item' && event?.role === 'user') {
+      input = event.content?.[0]?.text;
+    }
+    if (row.type !== 'event_msg') {
+      return;
+    }
+    if (event.type === 'task_started') {
+      start = Date.parse(row.timestamp);
+      id = event.turn_id;
+      input = '';
+    } else if (event.type === 'turn_aborted') {
+      previous = '';
+    } else if (event.type === 'task_complete') {
+      const end = Date.parse(row.timestamp);
+      const outage = classifyProviderOutage({
+        raw: [{ type: 'error', message: event.error }],
+        finished_at: end
+      });
+      if (
+        !id ||
+        event.turn_id !== id ||
+        outage?.detail !== 'usage_limit' ||
+        outage.scope !== 'account'
+      ) {
+        previous = '';
+        return;
+      }
+      if (!input || input !== previous) {
+        root = id;
+      }
+      previous = input;
+      const digest = createHash('sha256')
+        .update(JSON.stringify([session_id, root]))
+        .digest('hex');
+      failure = { id, root, start, end, digest, size };
+    }
+  });
+  return /** @type {CodexLimitTurn|null} */ (failure);
+}
 
 /**
  * @param {any[]} records
@@ -105,6 +193,17 @@ function codexTurn(records, task_prompt) {
       case 'task_complete':
         complete = !!turn_id && event.turn_id === turn_id;
         completed_at = Date.parse(record.timestamp);
+        if (complete && typeof event.error === 'string' && event.error.trim()) {
+          complete = false;
+          answer = null;
+          refusal = pending.size
+            ? null
+            : classifyProviderOutage({
+                raw: projection.project(JSON.stringify(record)),
+                finished_at: completed_at
+              });
+          break;
+        }
         answer = event.last_agent_message ?? answer;
         refusal = null;
         break;

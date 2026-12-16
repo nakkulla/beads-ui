@@ -156,6 +156,9 @@ function projectCodexEvent(payload) {
           ]
         : [];
     case 'task_complete':
+      if (typeof payload.error === 'string' && payload.error.trim()) {
+        return [{ type: 'turn.failed', error: { message: payload.error } }];
+      }
       return [{ type: 'turn.completed' }];
     case 'error':
       return [{ type: 'error', message: String(payload.message ?? '') }];
