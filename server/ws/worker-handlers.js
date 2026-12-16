@@ -6917,6 +6917,7 @@ function replyMutation(ws, req, workspace_key, result, notify = true) {
     JSON.stringify(
       makeOk(req, {
         applied: result.ok,
+        ...result.batch,
         conflict: result.conflict,
         queue: decorateQueue(workspace_key, /** @type {any} */ (result.queue))
       })
@@ -11798,17 +11799,27 @@ async function runChipSessionToggle(ws, req, id, workspace_key) {
 }
 
 /**
- * Handle `worker-queue-remove`. Payload: `{ bead_id, expected_revision }`.
+ * Handle `worker-queue-remove` for a single placement or confirmed waiting IDs.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
 export function handleWorkerQueueRemove(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
-  if (typeof p.bead_id !== 'string') {
+  const batch = p.bead_ids !== undefined;
+  if (
+    batch
+      ? p.bead_id !== undefined ||
+        !Array.isArray(p.bead_ids) ||
+        !p.bead_ids.length ||
+        p.bead_ids.some(
+          (/** @type {unknown} */ id) => typeof id !== 'string' || !id.trim()
+        )
+      : typeof p.bead_id !== 'string'
+  ) {
     ws.send(
       JSON.stringify(
-        makeError(req, 'bad_request', 'payload requires { bead_id: string }')
+        makeError(req, 'bad_request', 'provide bead_id or nonempty bead_ids')
       )
     );
     return;
@@ -11819,7 +11830,7 @@ export function handleWorkerQueueRemove(ws, req) {
   }
   const result = removeBeadFromQueue(key, {
     expected_revision: revisionOf(p),
-    bead_id: p.bead_id
+    ...(batch ? { bead_ids: p.bead_ids } : { bead_id: p.bead_id })
   });
   replyMutation(ws, req, key, result, false);
 }

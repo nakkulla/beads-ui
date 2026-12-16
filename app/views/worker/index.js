@@ -152,6 +152,7 @@ import {
   showProviderResumeDialog
 } from './provider-resume-dialog.js';
 import { deriveWorkerBlockers } from './queue-blockers.js';
+import { queueClearButton } from './queue-clear.js';
 import { deriveWorkerOverlaps } from './queue-overlaps.js';
 import { createRepoOpsLogViewer } from './repo-ops-log-viewer.js';
 import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
@@ -1224,7 +1225,7 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * Send one merge-queue mutation under the shared CAS discipline: retry ONCE
+   * Send one queue mutation under the shared CAS discipline: retry ONCE
    * against the fresh revision on a conflict, adopting the authoritative queue
    * from each reply so the row's place in line renders without waiting for the
    * fanout push.
@@ -1234,7 +1235,7 @@ export function createWorkerView(mount_element, options = {}) {
    * @param {boolean} [retry_conflict]
    * @returns {Promise<any>}
    */
-  async function sendMergeQueue(type, payload, retry_conflict = true) {
+  async function sendQueueCas(type, payload, retry_conflict = true) {
     if (!transport) {
       return null;
     }
@@ -1280,7 +1281,7 @@ export function createWorkerView(mount_element, options = {}) {
     /** @type {any} */
     let res;
     try {
-      res = await sendMergeQueue('worker-merge-queue-add', { bead_id });
+      res = await sendQueueCas('worker-merge-queue-add', { bead_id });
     } catch {
       // A transport rejection (ws dropped mid-restart) previously escaped as an
       // unhandled rejection: the click died with NO feedback and no server-side
@@ -1529,7 +1530,7 @@ export function createWorkerView(mount_element, options = {}) {
     const result = await resolveContinuationMismatch(
       { continuation_mismatch: mismatch },
       (continuation, decision_token) =>
-        sendMergeQueue(
+        sendQueueCas(
           'worker-merge-queue-add',
           {
             bead_id,
@@ -1568,7 +1569,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport) {
       return;
     }
-    const res = await sendMergeQueue('worker-merge-auto-toggle', { on });
+    const res = await sendQueueCas('worker-merge-auto-toggle', { on });
     if (!res || res.conflict) {
       return;
     }
@@ -1591,7 +1592,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !bead_id) {
       return;
     }
-    const res = await sendMergeQueue('worker-merge-queue-remove', { bead_id });
+    const res = await sendQueueCas('worker-merge-queue-remove', { bead_id });
     if (res && !res.conflict && !res.applied && res.reason === 'merge_active') {
       showToast('머지 진행 중 — 취소할 수 없습니다', 'error', 2400);
     }
@@ -1611,7 +1612,7 @@ export function createWorkerView(mount_element, options = {}) {
     /** @type {any} */
     let res;
     try {
-      res = await sendMergeQueue('worker-merge-shelve', { bead_id, on });
+      res = await sendQueueCas('worker-merge-shelve', { bead_id, on });
     } catch {
       showToast(
         '보관 클릭이 서버에 전달되지 않았습니다(연결 문제) — 연결 복구 후 다시 눌러주세요',
@@ -1659,7 +1660,7 @@ export function createWorkerView(mount_element, options = {}) {
     // ONE request, not one per row: between per-row requests the active item can
     // finish and promote the next waiter to active, whose own removal the server
     // then refuses — leaving an item queued after a click that said "stop".
-    await sendMergeQueue('worker-merge-queue-remove', { all: true });
+    await sendQueueCas('worker-merge-queue-remove', { all: true });
   }
 
   /**
@@ -3254,7 +3255,10 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   function queueTools() {
-    return html`${placement_preview.headerControls()}${last_workspaces[0]
+    return html`${queueClearButton(
+      current_lanes.queue_groups,
+      (type, payload) => sendQueueCas(type, payload)
+    )}${placement_preview.headerControls()}${last_workspaces[0]
       ?.difficulty_supported
       ? difficultyButton(
           transport,

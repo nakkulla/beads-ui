@@ -137,6 +137,7 @@ import {
   providerResumeOverride,
   showProviderResumeDialog
 } from '../worker/provider-resume-dialog.js';
+import { queueClearButton } from '../worker/queue-clear.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
 import {
@@ -2296,6 +2297,7 @@ export function createMonitorView(mount_element, options) {
         </button>
         <span class="mon2-sec__name" title=${root_dir}>${group.name}</span>
         <span class="mon2-sec__count">${waiting}</span>
+        ${queueClearButton([group], sendCas, confirmFn)}
         ${collapsed && is_empty
           ? html`<span class="mon2-sec__empty">비어 있음</span>`
           : ''}
@@ -2737,7 +2739,12 @@ export function createMonitorView(mount_element, options) {
       </select>`;
     }
     if (lane === 'queue') {
-      return html`${placement_panel.headerControls()}${difficultySupported()
+      return html`${queueClearButton(
+        waitGroups(),
+        sendCas,
+        confirmFn,
+        true
+      )}${placement_panel.headerControls()}${difficultySupported()
         ? difficultyButton(
             transport,
             { all: true },

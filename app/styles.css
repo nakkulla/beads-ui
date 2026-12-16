@@ -5641,6 +5641,11 @@ summary.repo-ops-log-viewer__attempt-head {
   border-color: var(--accent-success);
 }
 
+.worker-pane__hd:has(.queue-clear, .queue-clear-all),
+.mon2-sec__hd:has(.queue-clear) {
+  flex-wrap: wrap;
+}
+
 .worker-pane__hd {
   display: flex;
   align-items: center;

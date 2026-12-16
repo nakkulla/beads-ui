@@ -1549,6 +1549,7 @@
  */
 /**
  * @typedef {Object} QueueOpResult
+ * @property {{removed:string[], skipped:string[], remaining:number}} [batch]
  * @property {boolean} ok - True when the mutation was applied.
  * @property {boolean} conflict - True when rejected by a revision mismatch.
  * @property {Queue} queue - Current snapshot (new on success, unchanged else).
@@ -8494,6 +8495,20 @@ function removeFromLanes(q, bead_id, preserve_authoring = false) {
 }
 
 /**
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {'held'|'cancelled'} [state]
+ */
+function removePlacement(next, bead_id, state = 'cancelled') {
+  removeFromLanes(next, bead_id);
+  settleFollowup(next, bead_id, state);
+  clearFailureResume(next, bead_id, true);
+  rebindLineageLane(next, bead_id, null);
+  delete next.admission[bead_id];
+  delete next.cleanup_failed[bead_id];
+}
+
+/**
  * @param {Queue} q
  * @param {string} bead_id
  * @param {Exclude<FollowupState,'pending'>} state
@@ -14095,6 +14110,67 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {{expected_revision:number, bead_ids:string[]}} input
+     * @returns {QueueOpResult}
+     */
+    removeWaiting(workspace, input) {
+      /** @type {string[]} */
+      const removed = [];
+      /** @type {string[]} */
+      const skipped = [];
+      const result = applyMutation(
+        workspace,
+        input.expected_revision,
+        (next) => {
+          const facts = laneHoldFacts(next);
+          const active = activeBeadIds(next, facts);
+          // These attempts ended, but their latest undismissed wait still owns the seat.
+          for (const attempt of facts.latest_implementation.values()) {
+            // A prerequisite check without a new commit stays an ordinary waiting row.
+            const pre_start =
+              attempt.status === 'waiting' &&
+              attempt.cause === 'prerequisite_unmet' &&
+              (!attempt.head_oid || attempt.head_oid === attempt.base_oid);
+            if (
+              !pre_start &&
+              ['retry_wait', 'waiting', 'parked'].includes(attempt.status) &&
+              typeof attempt.dismissed_at !== 'number' &&
+              !isWithdrawnAttempt(attempt)
+            ) {
+              active.add(attempt.bead_id);
+            }
+          }
+          const waiting = new Set(
+            [
+              ...next.queue,
+              ...next.serial_lanes.flatMap((lane) => lane.entries)
+            ].map((entry) => entry.bead_id)
+          );
+          for (const id of new Set(input.bead_ids)) {
+            if (!waiting.has(id) || active.has(id)) {
+              skipped.push(id);
+              continue;
+            }
+            removePlacement(next, id);
+            removed.push(id);
+          }
+          return removed.length > 0;
+        }
+      );
+      if (result.conflict) {
+        return result;
+      }
+      const remaining =
+        result.queue.queue.length +
+        result.queue.serial_lanes.reduce(
+          (n, lane) => n + lane.entries.length,
+          0
+        );
+      return { ...result, batch: { removed, skipped, remaining } };
+    },
+
+    /**
      * Remove a bead from all placement lanes. CAS-guarded.
      *
      * @param {string} workspace
@@ -14132,14 +14208,7 @@ export function createQueueStore(options = {}) {
           not_found = true;
           return false;
         }
-        removeFromLanes(next, bead_id);
-        settleFollowup(next, bead_id, input.followup_state || 'cancelled');
-        clearFailureResume(next, bead_id, true);
-        rebindLineageLane(next, bead_id, null);
-        delete next.admission[bead_id];
-        // A bead the user pulled out of every lane carries no pending cleanup
-        // banner either — the record describes a lane member (§6).
-        delete next.cleanup_failed[bead_id];
+        removePlacement(next, bead_id, input.followup_state);
         return true;
       });
       return not_found ? { ...result, reason: 'not_found' } : result;

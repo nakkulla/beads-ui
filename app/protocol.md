@@ -1355,7 +1355,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   stands in no lane array, still carries its blockers. Also `lane_states` — per
   serial lane `{ occupied_by, order, corrections, cycle }` derived fresh on
   every snapshot from durable occupancy and blocks edges.
-- `worker-queue-remove` payload: `{ bead_id, expected_revision }`
+- `worker-queue-remove` payload: `{ bead_id, expected_revision }` or
+  `{ bead_ids, expected_revision }` (WebSocket only). Send exactly one form. The
+  batch takes a nonempty list of nonblank strings. It removes only confirmed
+  parallel and serial waiting entries in one revision. Active attempts, pending
+  retries, held attempts, PR waits and ongoing discards stay in place. A
+  non-conflict batch reply adds `removed` and `skipped` (unique ID arrays) and
+  `remaining` (parallel plus serial entry count). All skipped means
+  `applied: false` without a write. On conflict retry once with the fresh
+  revision and the same IDs. Invalid lists return `bad_request`.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. Reply
   `{ attempt_id, paused, phase, reason }` exposes the durable control phase

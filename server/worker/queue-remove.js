@@ -17,11 +17,14 @@ function queueStore() {
 
 /**
  * @param {string} workspace_key
- * @param {{ bead_id: string, expected_revision: number, followup_state?:'held' }} input
+ * @param {{ bead_id: string, expected_revision: number, followup_state?:'held' }|{bead_ids:string[],expected_revision:number}} input
  * @returns {import('./queue-store.js').QueueOpResult}
  */
 export function removeBeadFromQueue(workspace_key, input) {
-  const result = queueStore().remove(workspace_key, input);
+  const result =
+    'bead_ids' in input
+      ? queueStore().removeWaiting(workspace_key, input)
+      : queueStore().remove(workspace_key, input);
   if (result.ok) {
     fanout(workspace_key, result.queue);
     Promise.resolve(tickWorkerQueue(workspace_key)).catch((err) => {
