@@ -21,7 +21,7 @@ supersedes: ['UI-cgtk']
 
 Worker와 모니터의 배치 적용에서만 저장소 전략을 바꾼다. 대화는 `server/worker/placement-recommend.js`가 같은 기준으로 만든 추천과 위험 목록을 읽는다. [UI-db973](UI-db973-placement-conflict-selection.md)의 고정·경고·슬롯 선택과 자동 추천의 권한 차이를 유지한다.
 
-UI-cgtk가 승계한 UI-lsr4의 파일·폴더 겹침 기준과 UI-unf5의 같은 파일에 대한 선호 전용 해석을 대체한다. [직접 반영 뒤 배포 대기와 나머지 승계 조항](UI-c45p-2-quickfix-deploy-wait.md)은 보존한다.
+UI-cgtk가 승계한 UI-lsr4의 파일·폴더 겹침 기준과 UI-unf5의 같은 파일에 대한 선호 전용 해석을 대체한다. [직접 반영 뒤 배포 대기와 나머지 승계 조항](UI-teg1-2-quickfix-deploy-wait.md)은 보존한다.
 
 ## Consequences
 

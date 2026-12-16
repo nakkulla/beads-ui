@@ -1003,7 +1003,7 @@ describe('[적용]', () => {
     ]);
   });
 
-  test('sends nothing more and says 자리가 바뀌었습니다 when the place moved', async () => {
+  test('places at the recomputed seat and says so when the place moved', async () => {
     const moved = queueOf({
       revision: 8,
       serial_lanes: [
@@ -1020,20 +1020,23 @@ describe('[적용]', () => {
     });
     const transport = vi
       .fn()
-      .mockResolvedValue({ applied: false, conflict: true, queue: moved });
+      .mockResolvedValueOnce({ applied: false, conflict: true, queue: moved })
+      .mockResolvedValueOnce({ applied: true, conflict: false, queue: moved });
     const { mount } = mountView(transport);
     click(recommendButton(mount, 'RD-1'));
 
     click(mount.querySelector('.worker-recommend__apply'));
     await flush();
 
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(
-      mount.querySelector('.worker-recommend__notice')?.textContent?.trim()
-    ).toBe('자리가 바뀌었습니다');
-    expect(
-      mount.querySelector('.worker-recommend__pos')?.textContent?.trim()
-    ).toBe('직렬 2 · #4 — S2-3 뒤');
+    expect(transport.mock.calls[1][1]).toMatchObject({
+      bead_id: 'RD-1',
+      lane: 's2',
+      index: 3,
+      expected_revision: 8
+    });
+    expect(document.querySelector('.toast')?.textContent).toContain(
+      '자리 바뀌어 넣음: RD-1 → 직렬 2'
+    );
   });
 
   test('distinguishes exhausted conflicts from a changed place', async () => {
@@ -1218,13 +1221,13 @@ describe('전체 배치안', () => {
     await vi.waitFor(() => {
       expect(
         mount.querySelector('.worker-plan__notice')?.textContent?.trim()
-      ).toBe('묶음 1개 넣음 — RD-3에서 멈춤: 큐가 계속 바뀌어 멈췄습니다');
+      ).toBe('1건 넣음 — RD-3에서 멈춤: 큐가 계속 바뀌어 멈췄습니다');
     });
 
     expect(transport).toHaveBeenCalledTimes(7);
   });
 
-  test('stops and says how many went in when a place differs', async () => {
+  test('places the rest at recomputed seats and says which seats changed', async () => {
     const after_first = queueOf({
       revision: 6,
       queue: [
@@ -1244,10 +1247,10 @@ describe('전체 배치안', () => {
     click(mount.querySelector('.worker-plan__apply'));
     await flush();
 
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(
-      mount.querySelector('.worker-plan__notice')?.textContent?.trim()
-    ).toBe('묶음 1개 넣음 — RD-3에서 멈춤: 자리가 바뀌었습니다');
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('.toast')?.textContent).toContain(
+      '2건을 넣었습니다 · 자리 바뀌어 넣음: RD-3 → 병렬'
+    );
   });
 });
 

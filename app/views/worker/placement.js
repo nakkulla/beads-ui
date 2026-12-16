@@ -748,19 +748,22 @@ export function placementStopReason(stopped) {
 }
 
 /**
- * How many bundles of the shown rows went in — what a stopped `[전체 적용]`
- * reports (UI-blx2 §3.7). A bundle goes in whole or not at all, so its rows'
- * `bundle` numbers count it once.
+ * The relocated clause of an apply result (UI-teg1): the candidates that went
+ * in at a place other than the one shown, with their lane; empty when every
+ * candidate went in as shown. The Worker tab and the monitor use the same
+ * words.
  *
- * @param {PlannedPlacement[]} shown
- * @param {string[]} placed
- * @returns {number}
+ * @param {Pick<PlacementBatchResult, 'relocated'>} result
+ * @returns {string}
  */
-export function placedBundleCount(shown, placed) {
-  const ids = new Set(placed);
-  return new Set(
-    shown.filter((row) => ids.has(row.id)).map((row) => row.bundle)
-  ).size;
+export function placementRelocatedNotice(result) {
+  const moved = result.relocated || [];
+  if (moved.length === 0) {
+    return '';
+  }
+  return `자리 바뀌어 넣음: ${moved
+    .map((item) => `${item.id} → ${placeLaneLabel(item.lane)}`)
+    .join(', ')}`;
 }
 
 /**
@@ -1853,6 +1856,10 @@ export function createPlacementPreview(options) {
     const stopped = result.stopped;
     if (stopped === null) {
       open_id = null;
+      const relocated = placementRelocatedNotice(result);
+      if (relocated) {
+        options.showToast(relocated, 'success');
+      }
     } else if (stopped.cause === 'moved') {
       box_notice = { id, text: '자리가 바뀌었습니다' };
     } else if (stopped.cause === 'contended') {
@@ -1911,19 +1918,21 @@ export function createPlacementPreview(options) {
       return;
     }
     strategy.reset(root_dir);
+    const relocated = placementRelocatedNotice(result);
+    const relocated_tail = relocated ? ` · ${relocated}` : '';
     if (result.stopped === null) {
       full_open = false;
       checks.clear();
       options.showToast(
         plan.mode === 'replan'
           ? '미리 본 대기열 순서를 적용했습니다'
-          : `${result.placed.length}건을 넣었습니다`,
+          : `${result.placed.length}건을 넣었습니다${relocated_tail}`,
         'success'
       );
     } else if (plan.mode === 'replan') {
       plan_notice = `${placementStopReason(result.stopped)} · 최신 배치안을 확인하고 다시 적용하세요`;
     } else {
-      plan_notice = `묶음 ${placedBundleCount(shown, result.placed)}개 넣음 — ${result.stopped.id}에서 멈춤: ${placementStopReason(result.stopped)}`;
+      plan_notice = `${result.placed.length}건 넣음 — ${result.stopped.id}에서 멈춤: ${placementStopReason(result.stopped)}${relocated_tail}`;
     }
     requestRender();
   }

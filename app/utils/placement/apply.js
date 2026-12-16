@@ -2,17 +2,15 @@
  * The `[적용]` and `[전체 적용]` sends of the placement preview (UI-izba §4.7).
  *
  * The drag controller's `sendCas` resends once on ANY conflict. A recommended
- * place may not do that: the place was computed on one snapshot, and after a
- * conflict it is only still the recommendation if the recomputed final place —
- * the lane and the entry right before it — is unchanged. So these sends own
- * their CAS rule, and take everything else (transport, the snapshot source,
- * the recompute and the adopt step) from the caller.
+ * place is computed on one snapshot, so after a conflict or a newer snapshot
+ * these sends recompute it and send the recomputed place instead (UI-teg1).
+ * They own that CAS rule and take everything else (transport, the snapshot
+ * source, the recompute and the adopt step) from the caller.
  *
  * The unit of a send is the bundle (UI-blx2 §3.3): a lone candidate goes as
  * `worker-queue-place`, any bundle with a bind, a move or a second candidate
  * as ONE `worker-queue-place-bundle`, so no partner or candidate can start
- * between its steps. "Unchanged" means the same bundle — lane and every step's
- * kind, id and entry right before (`sameBundle`).
+ * between its steps.
  *
  * @import { PlacementPlan, PlannedPlacement } from './compute.js'
  * @import {PlacementStrategy} from '../../../server/placement/wire.js'
@@ -21,12 +19,7 @@ import {
   isPlacementStrategy,
   placementStrategy
 } from '../../../server/placement/wire.js';
-import {
-  isLonePlace,
-  sameBundle,
-  serialLaneNumber,
-  waitingLayout
-} from './compute.js';
+import { isLonePlace, serialLaneNumber, waitingLayout } from './compute.js';
 
 const MAX_CONFLICT_RETRIES = 5;
 
@@ -37,12 +30,12 @@ const MAX_CONFLICT_RETRIES = 5;
 /**
  * The outcome of one recommended send.
  *
- * - `applied`: the store took it.
- * - `moved`: the recomputed place differs;
+ * - `applied`: the store took it; `placement` is the place that went in.
+ * - `moved`: the candidate has no sendable place on the newest snapshot;
  *   nothing more was sent. `placement` is the newest computed place (null when
  *   the candidate is no longer placeable on the new snapshot).
- * - `contended`: the place stayed unchanged but the conflict retry limit was
- *   exhausted; the queue is the last conflict snapshot.
+ * - `contended`: the conflict retry limit was exhausted; the queue is the last
+ *   conflict snapshot.
  * - `refused`: the store or admission refused it; `reason` is the admission
  *   reason when there is one.
  * - `grow_refused`: the place needs more serial lanes and the store refused
@@ -51,7 +44,7 @@ const MAX_CONFLICT_RETRIES = 5;
  *   (`unknown_type`, UI-blx2 §3.9); nothing was placed.
  * - `error`: the transport threw.
  *
- * @typedef {{ status: 'applied', queue: any }|{ status: 'moved', placement: PlannedPlacement|null, queue: any }|{ status: 'contended', queue: any }|{ status: 'refused', reason: string|null }|{ status: 'grow_refused' }|{ status: 'unsupported' }|{ status: 'error', message: string }} PlacementSendResult
+ * @typedef {{ status: 'applied', queue: any, placement?: PlannedPlacement }|{ status: 'moved', placement: PlannedPlacement|null, queue: any }|{ status: 'contended', queue: any }|{ status: 'refused', reason: string|null }|{ status: 'grow_refused' }|{ status: 'unsupported' }|{ status: 'error', message: string }} PlacementSendResult
  */
 
 /**
@@ -173,145 +166,104 @@ export function placementSendNotice(result) {
 }
 
 /**
- * Grow the serial lane count to the plan's `lane_count` before a bundle beyond
- * the configured lanes (UI-lsr4 §3.3). A conflict recomputes on the reply's
- * snapshot and retries up to five times only when the same count is still
- * needed and the shown bundle is unchanged. After the store grew, the bundle
- * is recomputed on the reply's snapshot and goes on only when it is still the
- * shown bundle.
+ * Whether a recomputed place may still go out: it exists, and a lone-only send
+ * (the automatic single recommendation) still places just that candidate.
  *
- * @param {Object} input
- * @param {PlacementTransport} input.transport
- * @param {string} input.root_dir
- * @param {PlannedPlacement} input.placement - The place shown.
- * @param {number} input.revision
- * @param {number} input.lane_count
- * @param {boolean} [input.strict_preview]
- * @param {(queue: any) => PlacementPlan} input.recompute
- * @param {(queue: any) => void} input.adopt
- * @returns {Promise<{ status: 'grown', placement: PlannedPlacement, revision: number }|PlacementSendResult>}
+ * @param {PlannedPlacement} placement - The place sent before.
+ * @param {PlannedPlacement|null} next
+ * @param {boolean} lone_only
+ * @returns {next is PlannedPlacement}
  */
-async function growSerialLanes(input) {
-  const { transport, root_dir, placement, recompute, adopt, lane_count } =
-    input;
-  let revision = input.revision;
-  for (let retries = 0; retries <= MAX_CONFLICT_RETRIES; retries += 1) {
-    /** @type {any} */
-    let response;
-    try {
-      response = await transport('worker-queue-set-serial-lane-count', {
-        count: lane_count,
-        ...(root_dir ? { root_dir } : {}),
-        expected_revision: revision
-      });
-    } catch (error) {
-      return { status: 'error', message: errorMessage(error) };
-    }
-    if (response && response.queue) {
-      adopt(response.queue);
-    }
-    const next_queue = response && response.queue ? response.queue : null;
-    const next_plan = next_queue ? recompute(next_queue) : null;
-    const next = next_plan ? next_plan.by_id[placement.id] || null : null;
-    if (response && response.applied === true && !response.conflict) {
-      if (!next || !sameBundle(placement, next)) {
-        return { status: 'moved', placement: next, queue: next_queue };
-      }
-      return {
-        status: 'grown',
-        placement: next,
-        revision:
-          typeof next_queue.revision === 'number'
-            ? next_queue.revision
-            : revision
-      };
-    }
-    if (!response || response.conflict !== true) {
-      return { status: 'grow_refused' };
-    }
-    if (
-      input.strict_preview ||
-      !next_plan ||
-      !next ||
-      !sameBundle(placement, next) ||
-      next_plan.lane_count !== lane_count
-    ) {
-      return { status: 'moved', placement: next, queue: next_queue };
-    }
-    if (retries === MAX_CONFLICT_RETRIES) {
-      return { status: 'contended', queue: next_queue };
-    }
-    revision =
-      typeof next_queue.revision === 'number' ? next_queue.revision : revision;
-  }
-  return { status: 'contended', queue: null };
+function sendable(placement, next, lone_only) {
+  return (
+    !!next &&
+    (!lone_only ||
+      (isLonePlace(next) && next.bundle_steps[0].id === placement.id))
+  );
 }
 
 /**
- * Send the bundle of one computed place with the §4.7 CAS rule: on a
- * conflict, recompute on the reply's snapshot and retry up to five times with
- * its revision only when the bundle is unchanged; otherwise, or at the retry
- * limit, stop. A lone candidate goes as `worker-queue-place`, any other bundle
- * as one `worker-queue-place-bundle` (UI-blx2 §3.3). A bundle beyond
- * `configured_lane_count` first grows the serial lanes to `lane_count`
- * (UI-lsr4 §3.3); without the two counts no growth is checked.
+ * @typedef {{chosen: string[], display_order: string[],placement_strategy?:PlacementStrategy,policy?:'automatic'}} AppendPreview
+ */
+
+/**
+ * Send the bundle of one computed place with the CAS rule (UI-teg1): on a
+ * conflict, recompute on the reply's snapshot and resend the recomputed
+ * bundle with its revision; stop when nothing sendable is left on that
+ * snapshot, when `stale` says its premise changed, or when a sixth conflict
+ * arrives — the lane growth and the place share that one conflict budget. A
+ * lone-only send (the automatic single recommendation) also stops when the
+ * recomputed bundle would move another issue. A lone candidate goes as
+ * `worker-queue-place`, any other bundle as one `worker-queue-place-bundle`
+ * (UI-blx2 §3.3). A bundle beyond `configured_lane_count` first grows the
+ * serial lanes to `lane_count` (UI-lsr4 §3.3); without the two counts no
+ * growth is checked.
  *
  * @param {Object} input
  * @param {PlacementTransport} input.transport
  * @param {string} input.root_dir
- * @param {PlannedPlacement} input.placement - The place shown; its bundle is
- * what goes out.
+ * @param {PlannedPlacement} input.placement - The place to send; its bundle
+ * is what goes out.
  * @param {number} input.revision - The revision it was computed on.
  * @param {number} [input.configured_lane_count] - The plan's
  * `configured_lane_count`.
  * @param {number} [input.lane_count] - The plan's `lane_count`.
+ * @param {boolean} [input.lone_only]
+ * @param {(queue: any) => boolean} [input.stale] - Whether a reply's snapshot
+ * no longer holds the premise the send was decided on; such a reply stops it.
+ * @param {(plan: PlacementPlan, previous: PlannedPlacement) => PlannedPlacement|null} [input.pick] - The
+ * place to send next on a recomputed plan; the same candidate's by default.
+ * @param {(plan: PlacementPlan) => AppendPreview|undefined} [input.preview] - The
+ * `append_preview` for a recomputed plan; `append_preview` by default.
  * @param {(queue: any) => PlacementPlan} input.recompute
  * @param {(queue: any) => void} input.adopt
- * @param {{chosen: string[], display_order: string[],placement_strategy?:PlacementStrategy,policy?:'automatic'}} [input.append_preview]
+ * @param {AppendPreview} [input.append_preview]
  * @returns {Promise<PlacementSendResult>}
  */
 export async function sendPlacement(input) {
   const { transport, root_dir, recompute, adopt } = input;
+  const lone_only = !!input.lone_only;
+  const stale = input.stale || (() => false);
+  const pick =
+    input.pick ||
+    ((/** @type {PlacementPlan} */ plan, /** @type {PlannedPlacement} */ was) =>
+      plan.by_id[was.id] || null);
+  const preview = input.preview || (() => input.append_preview);
   let placement = input.placement;
   let revision = input.revision;
-  if (
-    typeof input.configured_lane_count === 'number' &&
-    typeof input.lane_count === 'number' &&
-    serialLaneNumber(placement.lane) > input.configured_lane_count
-  ) {
-    const grown = await growSerialLanes({
-      transport,
-      root_dir,
-      placement,
-      revision,
-      lane_count: input.lane_count,
-      strict_preview: !!input.append_preview?.placement_strategy,
-      recompute,
-      adopt
-    });
-    if (grown.status !== 'grown') {
-      return grown;
-    }
-    placement = grown.placement;
-    revision = grown.revision;
-  }
-  for (let retries = 0; retries <= MAX_CONFLICT_RETRIES; retries += 1) {
+  let configured_lane_count = input.configured_lane_count;
+  let lane_count = input.lane_count;
+  let append_preview = input.append_preview;
+  let conflicts = 0;
+  for (;;) {
+    const grow =
+      typeof configured_lane_count === 'number' &&
+      typeof lane_count === 'number' &&
+      serialLaneNumber(placement.lane) > configured_lane_count;
     const lone = isLonePlace(placement);
-    const payload = lone
-      ? placePayload(placement, revision, root_dir)
-      : bundlePayload(placement, revision, root_dir);
-    if (input.append_preview) {
-      payload.append_preview = input.append_preview;
-    }
     /** @type {any} */
     let response;
     try {
-      response = await transport(
-        lone ? 'worker-queue-place' : 'worker-queue-place-bundle',
-        payload
-      );
+      if (grow) {
+        response = await transport('worker-queue-set-serial-lane-count', {
+          count: lane_count,
+          ...(root_dir ? { root_dir } : {}),
+          expected_revision: revision
+        });
+      } else {
+        const payload = lone
+          ? placePayload(placement, revision, root_dir)
+          : bundlePayload(placement, revision, root_dir);
+        if (append_preview) {
+          payload.append_preview = append_preview;
+        }
+        response = await transport(
+          lone ? 'worker-queue-place' : 'worker-queue-place-bundle',
+          payload
+        );
+      }
     } catch (error) {
-      if (!lone && isUnknownType(error)) {
+      if (!grow && !lone && isUnknownType(error)) {
         return { status: 'unsupported' };
       }
       return { status: 'error', message: errorMessage(error) };
@@ -319,42 +271,55 @@ export async function sendPlacement(input) {
     if (response && response.queue) {
       adopt(response.queue);
     }
-    if (response && response.applied === true && !response.conflict) {
-      return { status: 'applied', queue: response.queue };
+    const applied =
+      !!response && response.applied === true && !response.conflict;
+    if (applied && !grow) {
+      return { status: 'applied', queue: response.queue, placement };
     }
-    if (!response || response.conflict !== true) {
-      return { status: 'refused', reason: refusalReason(response) };
+    if (!applied && (!response || response.conflict !== true)) {
+      return grow
+        ? { status: 'grow_refused' }
+        : { status: 'refused', reason: refusalReason(response) };
     }
-    const next_queue = response.queue;
+    const next_queue = response.queue || null;
     const next_plan = next_queue ? recompute(next_queue) : null;
     const next =
-      next_plan && !next_plan.blocked
-        ? next_plan.by_id[placement.id] || null
-        : null;
-    // A strategy-aware server has already accepted revisions with identical
-    // premises. Its preview conflict requires a new operator decision.
+      next_plan && !next_plan.blocked ? pick(next_plan, placement) : null;
     if (
-      input.append_preview?.placement_strategy ||
-      !next ||
-      !sameBundle(placement, next)
+      !next_plan ||
+      stale(next_queue) ||
+      !sendable(placement, next, lone_only)
     ) {
       return { status: 'moved', placement: next, queue: next_queue };
     }
-    if (retries === MAX_CONFLICT_RETRIES) {
-      return { status: 'contended', queue: next_queue };
+    if (applied) {
+      // The lanes grew; a plan that still needs more of them is a refusal.
+      if (serialLaneNumber(next.lane) > next_plan.configured_lane_count) {
+        return { status: 'grow_refused' };
+      }
+    } else {
+      if (conflicts === MAX_CONFLICT_RETRIES) {
+        return { status: 'contended', queue: next_queue };
+      }
+      conflicts += 1;
     }
     placement = next;
     revision =
       typeof next_queue.revision === 'number' ? next_queue.revision : revision;
+    configured_lane_count = next_plan.configured_lane_count;
+    lane_count = next_plan.lane_count;
+    append_preview = preview(next_plan);
   }
-  return { status: 'contended', queue: null };
 }
 
 /**
  * The outcome of `[적용]` and `[전체 적용 (n)]`: the candidates whose bundles
  * went in, and where it stopped — `id` is the first candidate of that bundle.
+ * `relocated`, present only when non-empty, names the candidates that went in
+ * at a place other than the one shown, with the lane they went to (UI-teg1).
  *
- * @typedef {{ placed: string[], stopped: null|{ id: string, cause: 'moved'|'contended'|'refused'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
+ * @typedef {{ id: string, lane: PlannedPlacement['lane'] }} RelocatedPlacement
+ * @typedef {{ placed: string[], relocated?: RelocatedPlacement[], stopped: null|{ id: string, cause: 'moved'|'contended'|'refused'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
  */
 
 /**
@@ -374,11 +339,15 @@ export function isSinglePlacement(rows, id) {
  * Send the checked bundles one at a time in apply order (§4.7, UI-blx2 §3.7);
  * `[적용]` is the same call with one candidate. Before each send the remaining
  * candidates are recomputed on the latest snapshot — the previous reply's —
- * and the bundle goes out only when it equals the one shown (lane, and every
- * step's kind, id and entry right before), with that snapshot's revision. A
- * bundle beyond the configured serial lanes first grows them to the
- * recomputed plan's `lane_count`. A different bundle, a refusal, the conflict
- * retry limit or an error stops the batch; bundles already in stay.
+ * and the first remaining candidate's recomputed bundle goes out with that
+ * snapshot's revision, even when it differs from the one shown (UI-teg1); the
+ * candidates it places leave the remaining set and those whose bundle differs
+ * from the shown one are reported in `relocated`. A bundle beyond the
+ * configured serial lanes first grows them to the recomputed plan's
+ * `lane_count`. A blocked plan, a candidate without a place, a single
+ * recommendation that would move another issue, a saved strategy another
+ * screen changed, a refusal, the conflict retry limit or an error stops the
+ * batch; bundles already in stay.
  *
  * @param {Object} input
  * @param {PlacementTransport} input.transport
@@ -400,8 +369,12 @@ export async function sendPlacementBatch(input) {
   const { transport, root_dir, shown, recompute, adopt } = input;
   /** @type {string[]} */
   const placed = [];
+  /** @type {RelocatedPlacement[]} */
+  const relocated = [];
   let queue = input.queue;
-  // sameBundle preserves this exact step across recomputation, growth and retries.
+  // The automatic single recommendation never moves another issue.
+  const lone_only =
+    input.single_id !== undefined || input.policy === 'automatic';
   if (
     input.single_id !== undefined &&
     !isSinglePlacement(shown, input.single_id)
@@ -422,77 +395,123 @@ export async function sendPlacementBatch(input) {
       shown_plan.placement_strategy !== shown_plan.saved_strategy)
       ? shown_plan.placement_strategy
       : undefined;
-  let at = 0;
-  while (at < shown.length) {
-    const row = shown[at];
-    let end = at + 1;
-    while (end < shown.length && shown[end].bundle === row.bundle) {
-      end += 1;
-    }
-    const remaining = shown.slice(at).map((item) => item.id);
-    const now_plan = recompute(queue, remaining);
-    const now = now_plan.by_id[row.id] || null;
-    if (
-      now_plan.blocked ||
-      !now ||
-      !sameBundle(row, now) ||
-      (strategy &&
-        placementStrategy(queue.placement_strategy) !==
-          (at === 0 ? shown_plan?.saved_strategy : strategy))
-    ) {
-      return {
-        placed,
-        stopped: {
-          id: row.id,
-          cause: 'moved',
-          result: { status: 'moved', placement: now, queue }
+  /** @type {Map<string, PlannedPlacement>} */
+  const shown_by_id = new Map(shown.map((item) => [item.id, item]));
+  /**
+   * @param {PlacementBatchResult['stopped']} stopped
+   * @returns {PlacementBatchResult}
+   */
+  const outcome = (stopped) => ({
+    placed,
+    ...(relocated.length > 0 ? { relocated } : {}),
+    stopped
+  });
+  /**
+   * Whether another screen changed the saved strategy since the preview: the
+   * first bundle expects the saved one, later ones the one this apply saved.
+   *
+   * @param {any} snapshot
+   * @returns {boolean}
+   */
+  const strategyChanged = (snapshot) =>
+    !!strategy &&
+    placementStrategy(snapshot?.placement_strategy) !==
+      (placed.length === 0 ? shown_plan?.saved_strategy : strategy);
+  /**
+   * The `append_preview` the server rechecks for a plan: the candidates the
+   * plan actually chose, so one that stopped being recommendable does not
+   * fail the others' check.
+   *
+   * @param {PlacementPlan} plan
+   * @param {string[]} chosen
+   * @returns {AppendPreview|undefined}
+   */
+  const previewOf = (plan, chosen) =>
+    input.validate_preview || strategy
+      ? {
+          chosen: plan.selected || chosen,
+          display_order: plan.display_order || [],
+          ...(strategy
+            ? { placement_strategy: strategy, policy: input.policy }
+            : {})
         }
-      };
+      : undefined;
+  /**
+   * The bundle to send first on a plan: its apply order's head, since every
+   * later index assumes the earlier bundles went in (UI-teg1). A single
+   * recommendation sends only its own candidate.
+   *
+   * @param {PlacementPlan} plan
+   * @param {string[]} chosen - The candidates still to place.
+   * @returns {PlannedPlacement|null}
+   */
+  const head = (plan, chosen) =>
+    plan.blocked
+      ? null
+      : lone_only
+        ? plan.by_id[shown[0].id] || null
+        : plan.order.find((row) => chosen.includes(row.id)) || null;
+  /** @type {string[]} */
+  let remaining = shown.map((item) => item.id);
+  while (remaining.length > 0) {
+    const chosen = remaining;
+    const now_plan = recompute(queue, chosen);
+    const now = head(now_plan, chosen);
+    if (
+      !now ||
+      (lone_only && !isSinglePlacement([now], now.id)) ||
+      strategyChanged(queue)
+    ) {
+      return outcome({
+        id: now ? now.id : remaining[0],
+        cause: 'moved',
+        result: { status: 'moved', placement: now, queue }
+      });
     }
+    const append_preview = previewOf(now_plan, chosen);
     const result = await sendPlacement({
       transport,
       root_dir,
       placement: now,
-      revision:
-        at === 0 && shown_plan && strategy
-          ? shown_plan.revision
-          : typeof queue?.revision === 'number'
-            ? queue.revision
-            : 0,
+      revision: typeof queue?.revision === 'number' ? queue.revision : 0,
       configured_lane_count: now_plan.configured_lane_count,
       lane_count: now_plan.lane_count,
-      recompute: (next_queue) => recompute(next_queue, remaining),
-      ...(input.validate_preview || strategy
-        ? {
-            append_preview: {
-              chosen: remaining,
-              display_order: now_plan.display_order || [],
-              ...(strategy
-                ? { placement_strategy: strategy, policy: input.policy }
-                : {})
-            }
-          }
-        : {}),
+      lone_only,
+      stale: strategyChanged,
+      pick: (plan) => head(plan, chosen),
+      preview: (plan) => previewOf(plan, chosen),
+      recompute: (next_queue) => recompute(next_queue, chosen),
+      ...(append_preview ? { append_preview } : {}),
       adopt
     });
     if (result.status !== 'applied') {
       if (strategy && result.status === 'error') {
         await readPlacement(transport, root_dir, adopt);
       }
-      return {
-        placed,
-        stopped: {
-          id: row.id,
-          cause: result.status,
-          result
-        }
-      };
+      return outcome({ id: now.id, cause: result.status, result });
     }
-    placed.push(...shown.slice(at, end).map((item) => item.id));
+    const sent = result.placement || now;
+    /** @type {Map<string, string|null>} */
+    const steps = new Map(
+      sent.bundle_steps
+        .filter((step) => step.kind === 'place')
+        .map((step) => [step.id, step.before])
+    );
+    const members = chosen.filter(
+      (item) => item === sent.id || steps.has(item)
+    );
+    for (const member of members) {
+      const was = shown_by_id.get(member);
+      const before = steps.has(member) ? steps.get(member) : sent.before;
+      if (!was || was.lane !== sent.lane || was.before !== before) {
+        relocated.push({ id: member, lane: sent.lane });
+      }
+    }
+    placed.push(...members);
+    remaining = remaining.filter((item) => !members.includes(item));
     queue = result.queue || input.snapshot();
-    at = end;
   }
-  return { placed, stopped: null };
+  return outcome(null);
 }
 
 /**
