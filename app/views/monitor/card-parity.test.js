@@ -347,6 +347,82 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     );
   });
 
+  test.each([true, false])(
+    'shows the same conflict retry time and permission on both PR cards (auto merge %s)',
+    async (auto_merge) => {
+      const bead_id = 'W-3';
+      const head = '13'.repeat(20);
+      const retry = {
+        cause: 'session_failed:no_result',
+        origin_attempt_id: 'retry-pr',
+        attempts: 1,
+        max: 3,
+        next_at: NOW + HOUR
+      };
+      const attempt = makeAttempt({
+        attempt_id: 'retry-pr',
+        bead_id,
+        repo: WS,
+        target_base: 'main',
+        conflict_resolution: true,
+        status: 'retry_wait',
+        retry,
+        cause: retry.cause,
+        started_at: NOW - HOUR,
+        finished_at: NOW,
+        head_oid: head,
+        pr_url: 'https://github.com/example/repo/pull/13'
+      });
+
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        auto_merge,
+        attempts: { [attempt.attempt_id]: attempt },
+        lineages: [{ ...retry, bead_id }],
+        merge_queue: [
+          {
+            bead_id,
+            authority: {
+              source: 'automatic',
+              target_base: 'main',
+              requested_head_sha: head
+            },
+            resolution: {
+              state: 'yielded',
+              subject_bead_id: bead_id,
+              attempt_id: attempt.attempt_id,
+              head_ref: 'bead/13',
+              base_ref: 'main',
+              dispatch_head_sha: head,
+              deadline_at: NOW,
+              yielded_at: NOW,
+              settled_at: null
+            }
+          }
+        ]
+      });
+
+      const controls = [worker, monitor].map((mount) => {
+        const card = mount.querySelector('.worker-mini[data-bead-id="W-3"]');
+        const button = /** @type {HTMLButtonElement|null} */ (
+          card?.querySelector('.worker-mini__merge')
+        );
+        return {
+          label: button?.textContent?.trim(),
+          disabled: button?.disabled,
+          title: button?.title,
+          badge: card?.querySelector('.worker-mini__badge')?.textContent?.trim()
+        };
+      });
+      expect(controls[0]).toEqual(controls[1]);
+      expect(controls[0].label).toBe('충돌 해소 후 머지');
+      expect(controls[0].disabled).toBe(!auto_merge);
+      expect(controls[0].title).toContain(
+        auto_merge ? '충돌 해소 재시도 대기' : '자동 머지 꺼짐'
+      );
+      expect(controls[0].badge).toContain('15:00');
+    }
+  );
+
   test('labels the pinned foreign PR merge button with the target name on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs();
 

@@ -38677,11 +38677,27 @@ export function createScheduler(deps) {
    * first, the same repair the reconcile sweep makes.
    *
    * @param {string} workspace
-   * @param {string} bead_id
+   * @param {string} root - The clicked queue row, or the retry tile itself.
    * @param {number} [expected_revision]
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
-  async function retryNow(workspace, bead_id, expected_revision) {
+  async function retryNow(workspace, root, expected_revision) {
+    let bead_id = root;
+    if (expected_revision !== undefined) {
+      /** @type {import('./queue-store.js').Queue} */
+      const snapshot = deps.store.snapshot(workspace);
+      const wait = snapshot.merge_queue.find(
+        (row) => row.bead_id === root
+      )?.resolution;
+      if (
+        snapshot.revision !== expected_revision ||
+        !wait ||
+        wait.state === 'invalid'
+      ) {
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
+      bead_id = wait.subject_bead_id;
+    }
     // `[지금 재시도]` redispatches the same rung, so a session that took the
     // bead over refuses it here before the ladder moves (UI-68r5 §3.4).
     const owner_refusal = await sessionOwnerRefusal(workspace, bead_id);
@@ -38693,7 +38709,7 @@ export function createScheduler(deps) {
     if (
       expected_revision !== undefined &&
       (current.revision !== expected_revision ||
-        resolutionStatus(workspace, current, bead_id)?.allowed !== true)
+        resolutionStatus(workspace, current, root)?.allowed !== true)
     ) {
       return { ok: false, reason: 'continuation_source_stale' };
     }
@@ -38706,7 +38722,9 @@ export function createScheduler(deps) {
           workspace,
           current,
           bead_id,
-          source.conflict_queue_bead_id,
+          expected_revision === undefined
+            ? source.conflict_queue_bead_id
+            : root,
           source.head_oid,
           source.pr_url
         ))

@@ -2604,6 +2604,7 @@ describe('scheduler verify repair reservations', () => {
       base_ref: 'main',
       base_sha: BASE,
       mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
       ancestry: 'ancestor'
     };
     const readPr = vi.fn(
@@ -2817,6 +2818,101 @@ describe('scheduler verify repair reservations', () => {
       expect(env.runner.spawnOrder).toEqual([BEAD]);
     }
   );
+
+  test('holds a blocked repair even when a descendant reaches the remote', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.pr.head_sha = 'c'.repeat(40);
+
+    env.runner.finish(BEAD, { success: false, blocked: true, exit: 1 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold).toHaveBeenCalledExactlyOnceWith(
+      PR_URL,
+      expect.objectContaining({ count: 1 }),
+      'loud_fail_blocker'
+    );
+    expect(h.openStore().snapshot(WS).merge_queue).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('returns an unchanged repair to the merge gate with a matching Worker success', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.store.ensureRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      kind: 'verify',
+      repo_id: '/repo',
+      target_base: 'main',
+      effective_base_sha: BASE,
+      subjects: [{ bead_id: BEAD, merged_sha: HEAD }],
+      verify_stage: 'pre_merge',
+      verify_head_sha: HEAD,
+      target_sha: HEAD,
+      target_tree: 'e'.repeat(40),
+      script_path: 'repo-ops/script/verify',
+      script_mode: '100755',
+      script_blob_sha: 'f'.repeat(40)
+    });
+    h.store.settleRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      exit_code: 0,
+      signal: null
+    });
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null
+    });
+    expect(after.merge_queue[0].authority?.requested_head_sha).toBe(HEAD);
+    expect(Object.keys(after.repo_operations)).toEqual(['passed']);
+    expect(after.repo_operations.passed.state).toBe('succeeded');
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('returns a newly conflicting repair descendant to the queue without another repair launch', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    Object.assign(h.pr, {
+      head_sha: 'd'.repeat(40),
+      base_sha: 'e'.repeat(40),
+      mergeable: 'UNKNOWN',
+      merge_state_status: 'DIRTY'
+    });
+
+    env.runner.finish(BEAD, { success: true });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+    await env.scheduler.tick(WS);
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.completion_intents[BEAD].subject).toMatchObject({
+      head_sha: h.pr.head_sha,
+      base_sha: h.pr.base_sha
+    });
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null,
+      last_request: { head_sha: HEAD }
+    });
+    expect(after.merge_queue).toMatchObject([
+      { bead_id: BEAD, authority: { requested_head_sha: h.pr.head_sha } }
+    ]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(h.hold).not.toHaveBeenCalled();
+  });
 
   test('reports unchanged diagnostics separately from a Worker verify receipt', async () => {
     const h = repairHarness();
@@ -28615,6 +28711,134 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
       }
     }
   );
+
+  test('retries a nested conflict subject once through concurrent root merge requests', async () => {
+    const { getWorkerRuntime, __resetWorkerRuntimeForTest } =
+      await import('./runtime.js');
+    const {
+      __registerWorkerAttachmentForTest,
+      __resetWorkerAttachmentsForTest
+    } = await import('./attach.js');
+    const { setConnWorkspace } = await import('../ws/context.js');
+    const {
+      handleWorkerMergeQueueAdd,
+      __setWorkspaceAccountsReaderForTest,
+      __resetWorkerQueueForTest
+    } = await import('../ws/worker-handlers.js');
+    __resetWorkerRuntimeForTest();
+    __setWorkspaceAccountsReaderForTest(async () => ({
+      ok: true,
+      value: null
+    }));
+    onTestFinished(() => {
+      __resetWorkerAttachmentsForTest();
+      __resetWorkerQueueForTest();
+      __resetWorkerRuntimeForTest();
+    });
+    const runtime = getWorkerRuntime();
+    const store = runtime.queueStore;
+    const root = 'UI-root';
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      repo: '/repo',
+      store,
+      prActions: {
+        completionGate: vi.fn(),
+        observeConflict: async () => ({
+          state: 'OPEN',
+          url: EXT_ROW.pr_url,
+          head_ref: 'X1',
+          base_ref: 'main',
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          base_sha: 'f'.repeat(40),
+          ancestry: 'equal',
+          mergeable: 'CONFLICTING'
+        })
+      }
+    });
+    const env = extEnv({ store, recoverConflict: driver.recoverConflict });
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({
+        runtime,
+        scheduler: env.scheduler,
+        prActions: driver
+      })
+    );
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: root,
+          external: true,
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          target_base: 'main'
+        }
+      ]
+    });
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main',
+      {
+        queue_bead_id: root,
+        wait_ms: 100,
+        manual_authority: true,
+        dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+        base_ref: 'main',
+        head_ref: 'X1'
+      }
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+    const before = store.snapshot(WS);
+    /** @param {number} expected_revision */
+    async function click(expected_revision) {
+      const socket = /** @type {any} */ ({ send: vi.fn() });
+      setConnWorkspace(socket, { root_dir: WS, db_path: '' });
+      await handleWorkerMergeQueueAdd(socket, {
+        id: 'merge-root',
+        type: 'worker-merge-queue-add',
+        payload: { bead_id: root, expected_revision }
+      });
+      return JSON.parse(socket.send.mock.calls[0][0]).payload;
+    }
+
+    const results = await Promise.all([
+      click(before.revision),
+      click(before.revision)
+    ]);
+    const stale = await click(before.revision);
+    const busy = await click(store.snapshot(WS).revision);
+
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ applied: true, conflict: false, queued: 0 }),
+        expect.objectContaining({ applied: false, conflict: true, queued: 0 })
+      ])
+    );
+    expect(stale).toMatchObject({ applied: false, conflict: true, queued: 0 });
+    expect(busy).toMatchObject({
+      applied: false,
+      conflict: false,
+      queued: 0,
+      reason: 'resolution_owner_busy'
+    });
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    const after = store.snapshot(WS);
+    expect(after.merge_queue).toEqual(before.merge_queue);
+    expect(after.lineages).toMatchObject([
+      { bead_id: 'X1', attempts: 1, next_at: null }
+    ]);
+    expect(Object.values(after.attempts).at(-1)).toMatchObject({
+      status: 'running',
+      bead_id: 'X1',
+      resumed_from: original.attempt_id,
+      conflict_queue_bead_id: root,
+      retry: { origin_attempt_id: original.attempt_id, attempts: 1, max: 3 }
+    });
+  });
 
   test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
     const env = extEnv();
