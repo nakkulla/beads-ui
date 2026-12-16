@@ -50,6 +50,7 @@ import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { createCompletionActionDriver } from './completion-intent.js';
 import { cpuStart } from './cpu-start.js';
 import { normalizeDelegationSessions } from './delegation-monitor.js';
+import { difficultyBead } from './difficulty.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
@@ -1474,6 +1475,85 @@ describe('scheduler execution profile recording', () => {
     expect(profile).toBeNull();
   });
 
+  test('공유 스펙 Bead가 난이도 지원 설치에서 출발한다', async () => {
+    // The live snapshot cannot name a shared-spec bead's difficulty revision;
+    // admission fills it in from the shared spec.
+    const store = makeQueueStore();
+    const env = setup({
+      store,
+      execPresetCoordinator: createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore()
+      }),
+      config: {
+        S1: {
+          difficulty_input: {
+            status: 'unconfirmed',
+            revision: null,
+            mode: 'inherit'
+          },
+          placement_issue: {
+            id: 'S1',
+            metadata: { shared_spec: { task: 'host' } }
+          }
+        }
+      },
+      admission: {
+        validate: async (/** @type {any} */ snap) => {
+          snap.difficulty_input = difficultyBead(
+            snap.placement_issue,
+            'rev-1'
+          ).difficulty_input;
+          return { ok: true };
+        }
+      }
+    });
+    seedQueue(env.store, ['S1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnedBead('S1')).toBeDefined();
+  });
+
+  test('records exec_settings_changed when the difficulty changes before launch', async () => {
+    const store = makeQueueStore();
+    /** @type {Record<string, any>} */
+    const config = {
+      D1: {
+        difficulty_input: {
+          status: 'rated',
+          revision: 'rev-1',
+          mode: 'inherit',
+          grade: 'complex'
+        },
+        onSnapshot: (/** @type {number} */ nth) => {
+          if (nth === 3) {
+            config.D1.difficulty_input = {
+              status: 'unrated',
+              revision: 'rev-2',
+              mode: 'inherit'
+            };
+          }
+        }
+      }
+    };
+    const env = setup({
+      store,
+      execPresetCoordinator: createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore()
+      }),
+      config
+    });
+    seedQueue(env.store, ['D1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.D1?.reason).toBe(
+      'exec_settings_changed'
+    );
+  });
+
   test('records Bead pins when the session defaults key is absent', async () => {
     const env = setup({
       config: { A1: { impl_model: 'opus' } },
@@ -2153,7 +2233,10 @@ function makeFakeBd(config) {
       return {
         ready: c.notReadyAt === nth ? false : ready,
         blocked: c.blocked ?? false,
-        ...(c.difficulty_input ? { difficulty_input: c.difficulty_input } : {}),
+        ...(c.difficulty_input
+          ? { difficulty_input: { ...c.difficulty_input } }
+          : {}),
+        ...(c.placement_issue ? { placement_issue: c.placement_issue } : {}),
         repo: c.repo ?? '/repo',
         target_base: c.target_base ?? 'main',
         model: c.model === null ? undefined : (c.model ?? 'opus'),

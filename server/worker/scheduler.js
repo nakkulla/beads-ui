@@ -24804,6 +24804,13 @@ export function createScheduler(deps) {
         return;
       }
       if (snap.difficulty_input && !options.retry_source?.difficulty) {
+        // A shared-spec bead's difficulty revision comes from the shared spec,
+        // which only admission reads; bd alone reports it `unconfirmed`. Ask
+        // before the first resolution so it and the pre-launch recheck judge
+        // the same input. The pinned-base admission below stays the verdict.
+        if (sharedMarked(snap.placement_issue?.metadata)) {
+          await checkAdmission(snap);
+        }
         await readAssignmentDefaults(workspace, snap);
       }
       const resolved_exec =
@@ -25380,7 +25387,9 @@ export function createScheduler(deps) {
           checked.exec.invalid_reason ||
           !isDeepStrictEqual(checked.exec.difficulty, exec.difficulty)
         ) {
-          await abortPreparedLaunch(null);
+          // Recorded, never silent: nothing else wakes a quiet queue for a
+          // launch that was dropped without a reason.
+          await abortPreparedLaunch('exec_settings_changed');
           return;
         }
       }
