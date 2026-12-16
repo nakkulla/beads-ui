@@ -19,7 +19,7 @@ const CHILD_PATH = fileURLToPath(
 );
 
 /**
- * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
+ * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
  */
 export function createRepoOperationRunner(deps = {}) {
   const fs = deps.fs || nodeFs;
@@ -27,6 +27,7 @@ export function createRepoOperationRunner(deps = {}) {
   const controller = deps.processController || createProcessController();
   const logDir = deps.logDir || repoOperationLogDir;
   const markerPath = deps.markerPath || repoOperationMarkerPath;
+  const kill = deps.kill || ((pid, signal) => process.kill(pid, signal));
 
   /**
    * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
@@ -226,7 +227,11 @@ export function createRepoOperationRunner(deps = {}) {
           typeof marker.target_sha === 'string' &&
           /^[0-9a-f]{40}$/.test(marker.target_sha)
             ? marker.target_sha
-            : null
+            : null,
+        // A supervisor written before running cancel existed would die on
+        // the cancel signal without a marker, so only an advertised
+        // capability authorizes sending it.
+        cancel: marker.cancel === 1
       };
     } catch (error) {
       if (
@@ -265,6 +270,7 @@ export function createRepoOperationRunner(deps = {}) {
           : null,
         timed_out: marker.timed_out === true,
         cleanup_unconfirmed: marker.cleanup_unconfirmed === true,
+        cancelled: marker.cancelled === true,
         target_sha:
           typeof marker.target_sha === 'string' ? marker.target_sha : null,
         signal: typeof marker.signal === 'string' ? marker.signal : null,
@@ -282,5 +288,32 @@ export function createRepoOperationRunner(deps = {}) {
     }
   }
 
-  return { start, readMarker, readLaunchMarker, processController: controller };
+  /**
+   * Ask an owned supervisor to end its script. The signal goes to the
+   * supervisor process alone, never its group, so helper processes the
+   * supervisor runs at that moment are not hit.
+   *
+   * @param {{pid: number, pgid: number, started_at: number}} identity
+   * @returns {{ ok: boolean, state: 'owned'|'gone'|'recycled'|'unknown' }}
+   */
+  function cancel(identity) {
+    const observed = controller.probe(identity);
+    if (observed.state !== 'owned') {
+      return { ok: false, state: observed.state };
+    }
+    try {
+      kill(identity.pid, 'SIGUSR2');
+      return { ok: true, state: 'owned' };
+    } catch {
+      return { ok: false, state: 'unknown' };
+    }
+  }
+
+  return {
+    start,
+    readMarker,
+    readLaunchMarker,
+    cancel,
+    processController: controller
+  };
 }

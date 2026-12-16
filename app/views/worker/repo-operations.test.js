@@ -1891,3 +1891,255 @@ describe('배포 실행 버튼 (UI-s582 §3)', () => {
     ).toContain('타임아웃 420초 초과');
   });
 });
+
+describe('실행 중 작업 취소 (UI-v474)', () => {
+  /**
+   * @param {Record<string, any>} [patch]
+   */
+  function runningCard(patch = {}) {
+    return operationCard({
+      state: 'running',
+      failure: null,
+      failure_kind: null,
+      finished_at: null,
+      exit_code: null,
+      attempt_id: 'op-1:1',
+      run_started_at: 1700,
+      run_pid: 42,
+      ...patch
+    });
+  }
+
+  /**
+   * @param {Record<string, any>} [card_patch]
+   * @param {any} [transport]
+   */
+  function mountRunning(card_patch = {}, transport = vi.fn()) {
+    return mountWorker(
+      {
+        workspace_info: {
+          verify_cmd: null,
+          repo_ops: repoOps({
+            verify: { script: 'repo-ops/script/verify', timeout_ms: 600_000 }
+          })
+        },
+        repo_operations: [runningCard(card_patch)]
+      },
+      transport
+    );
+  }
+
+  /**
+   * @param {HTMLElement} mount
+   * @param {string} [suffix]
+   */
+  function cancelSeam(mount, suffix = '') {
+    return /** @type {HTMLButtonElement|null} */ (
+      mount.querySelector(
+        `[data-seam="repo-ops-cancel-running${suffix ? '-' + suffix : ''}"]`
+      )
+    );
+  }
+
+  async function flush() {
+    for (let index = 0; index < 4; index += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  test('offers a cancel button on a running deploy row', () => {
+    const { mount } = mountRunning();
+
+    const button = cancelSeam(mount);
+
+    expect([button?.textContent?.trim(), button?.className]).toEqual([
+      '취소',
+      'op-btn op-btn--danger'
+    ]);
+  });
+
+  test('offers a cancel button on a running verify row', () => {
+    const { mount } = mountRunning({ kind: 'verify' });
+
+    expect(
+      mount.querySelector(
+        '[data-verify-status] [data-seam="repo-ops-cancel-running"]'
+      )
+    ).not.toBeNull();
+  });
+
+  test('draws no cancel button on a running card that does not name its invocation', () => {
+    const { mount } = mountRunning({ run_started_at: undefined });
+
+    expect(cancelSeam(mount)).toBeNull();
+  });
+
+  test('asks once with the target before sending anything', () => {
+    const { mount, transport } = mountRunning({ kind: 'verify' });
+
+    cancelSeam(mount)?.click();
+
+    expect(cancelSeam(mount, 'confirmation')?.textContent).toContain(
+      'cccccccc 실행을 멈춥니다'
+    );
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  test('warns that already applied deploy changes may remain', () => {
+    const { mount } = mountRunning();
+
+    cancelSeam(mount)?.click();
+
+    expect(cancelSeam(mount, 'confirmation')?.textContent).toContain(
+      '이미 반영된 변경은 남을 수 있어'
+    );
+  });
+
+  test('leaves the deploy warning out of a verify confirmation', () => {
+    const { mount } = mountRunning({ kind: 'verify' });
+
+    cancelSeam(mount)?.click();
+
+    expect(cancelSeam(mount, 'confirmation')?.textContent).not.toContain(
+      '이미 반영된 변경'
+    );
+  });
+
+  test('withdraws the confirmation without sending', () => {
+    const { mount, transport } = mountRunning();
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'withdraw')?.click();
+
+    expect([
+      cancelSeam(mount, 'confirmation'),
+      cancelSeam(mount)?.textContent?.trim()
+    ]).toEqual([null, '취소']);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  test('sends the confirmed invocation identity once', () => {
+    const transport = vi.fn(() => new Promise(() => {}));
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+    cancelSeam(mount)?.click();
+
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'worker-repo-operation-cancel-running',
+      {
+        repo_id: '/repo',
+        operation_id: 'op-1',
+        attempt_id: 'op-1:1',
+        started_at: 1700,
+        pid: 42,
+        confirmed: true
+      }
+    );
+  });
+
+  test('draws no cancel button on a running card that does not name its process', () => {
+    const { mount } = mountRunning({ run_pid: undefined });
+
+    expect(cancelSeam(mount)).toBeNull();
+  });
+
+  test('shows the request in progress while the reply is pending', () => {
+    const transport = vi.fn(() => new Promise(() => {}));
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+
+    const button = cancelSeam(mount);
+    expect([button?.textContent?.trim(), button?.disabled]).toEqual([
+      '취소 요청 중',
+      true
+    ]);
+  });
+
+  test('shows a requested cancel as waiting for the run to end', () => {
+    const { mount } = mountRunning({ cancel_requested_at: 1800 });
+
+    expect([
+      cancelSeam(mount),
+      cancelSeam(mount, 'progress')?.textContent?.trim()
+    ]).toEqual([null, '취소 중 · 종료 확인 대기']);
+  });
+
+  test('reports an accepted request as waiting for confirmation of the end', async () => {
+    const transport = vi.fn(async () => ({ ok: true, operation_id: 'op-1' }));
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+    await flush();
+
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '취소를 요청했습니다 · 종료가 확인되면 취소로 기록합니다'
+    );
+  });
+
+  test('says a refusal reason in the operator vocabulary', async () => {
+    const transport = vi.fn(async () => ({
+      ok: false,
+      reason: 'repo_operation_cancel_stale'
+    }));
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+    await flush();
+
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '취소하지 못했습니다 — 다른 실행으로 바뀜 · 최신 상태를 확인해 주세요'
+    );
+  });
+
+  test('says an unknown outcome when the reply is lost', async () => {
+    const transport = vi.fn(async () => {
+      throw new Error('ws disconnected');
+    });
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+    await flush();
+
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '취소 요청 결과를 확인하지 못했습니다 · 작업 상태를 확인해 주세요'
+    );
+  });
+
+  test('adopts the queue the reply carries', async () => {
+    const transport = vi.fn(async () => ({
+      ok: true,
+      operation_id: 'op-1',
+      queue: queueOf({
+        revision: 4,
+        workspace_info: { verify_cmd: null, repo_ops: repoOps() },
+        repo_operations: [runningCard({ cancel_requested_at: 1800 })]
+      })
+    }));
+    const { mount } = mountRunning({}, transport);
+    cancelSeam(mount)?.click();
+
+    cancelSeam(mount, 'confirm')?.click();
+    await flush();
+
+    expect(cancelSeam(mount, 'progress')).not.toBeNull();
+  });
+
+  test('names a deploy held after cancel as needing a deployment check', () => {
+    const { mount } = mountRunning({
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'cancelled:aligned'
+    });
+
+    expect(
+      mount.querySelector('[data-deploy-status] .worker-repo-ops__reason')
+        ?.textContent
+    ).toContain('취소로 멈춤 · 배포 결과 확인 필요');
+  });
+});

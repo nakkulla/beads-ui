@@ -1141,6 +1141,7 @@
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
  * @property {'user_request'|'deploy_skipped'} [cancellation_reason]
+ * @property {{at: number, pid: number, started_at: number}} [cancel_request] - A person asked to stop this running invocation (pid, started_at bind it). It forbids the automatic script retry and survives settlement as evidence.
  * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
  * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
  * @property {number} [deploy_cleanup_finished_at] - Survives transfer of the completed attempt to its history.
@@ -6847,6 +6848,18 @@ function normalizeRepoOperation(value) {
           ),
           hold_reason:
             typeof value.hold_reason === 'string' ? value.hold_reason : ''
+        }
+      : {}),
+    ...(isRecord(value.cancel_request) &&
+    Number.isFinite(value.cancel_request.at) &&
+    Number.isSafeInteger(value.cancel_request.pid) &&
+    Number.isFinite(value.cancel_request.started_at)
+      ? {
+          cancel_request: {
+            at: Number(value.cancel_request.at),
+            pid: Number(value.cancel_request.pid),
+            started_at: Number(value.cancel_request.started_at)
+          }
         }
       : {}),
     ...(value.kind === 'verify' &&
@@ -12976,6 +12989,96 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Record that a person asked to stop the running invocation `pid` /
+     * `started_at`. Only the coordinator holding the launch lock calls this,
+     * after checking the supervisor can receive the cancel signal. A repeat
+     * for the same invocation keeps the first request time.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string, repo_id: string, pid: number, started_at: number}} input
+     * @returns {QueueOpResult}
+     */
+    requestRepoOperationCancel(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          !operation ||
+          operation.repo_id !== input.repo_id ||
+          (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
+          operation.state !== 'running' ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.execution_hold ||
+          operation.superseded_by ||
+          operation.process_identity?.pid !== input.pid ||
+          operation.process_identity?.started_at !== input.started_at ||
+          operation.cancel_request
+        ) {
+          return false;
+        }
+        operation.cancel_request = {
+          at: now(),
+          pid: input.pid,
+          started_at: input.started_at
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Settle a requested running cancel once its end is confirmed: a verify
+     * whose script group is gone, or a deploy a person checked after its
+     * `cancelled:` hold. Never grants a retry; the retry record is kept.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, hold_reason?: string, log_digest?: string|null, finished_at?: number}} input
+     * @returns {QueueOpResult}
+     */
+    settleRepoOperationCancelled(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        const held_deploy =
+          operation?.kind === 'deploy' &&
+          operation.execution_hold === 'deployment_unconfirmed' &&
+          typeof input.hold_reason === 'string' &&
+          input.hold_reason.startsWith('cancelled:') &&
+          operation.hold_reason === input.hold_reason;
+        // A verify whose group end was unconfirmed waits in the cleanup hold;
+        // the later pass that sees the group gone settles it here.
+        const running_verify =
+          operation?.kind === 'verify' &&
+          (!operation.execution_hold ||
+            (operation.execution_hold === 'cleanup_unconfirmed' &&
+              operation.hold_reason === 'group_exit_unconfirmed'));
+        if (
+          !operation ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.state !== 'running' ||
+          !operation.cancel_request ||
+          operation.superseded_by ||
+          !(held_deploy || running_verify)
+        ) {
+          return false;
+        }
+        operation.state = 'cancelled';
+        operation.cancellation_reason = 'user_request';
+        operation.exit_code = Number.isInteger(input.exit_code)
+          ? input.exit_code
+          : null;
+        operation.signal =
+          typeof input.signal === 'string' ? input.signal : null;
+        operation.log_digest = input.log_digest ?? operation.log_digest;
+        operation.finished_at = Number.isFinite(input.finished_at)
+          ? Number(input.finished_at)
+          : now();
+        operation.process_identity = null;
+        delete operation.execution_hold;
+        delete operation.hold_reason;
+        delete operation.deploy_launch_requested_at;
+        return true;
+      });
+    },
+
+    /**
      * A checked deployment is a terminal failure. Do not enter the automatic
      * retry ladder or replace evidence left by the previous invocation.
      *
@@ -13218,6 +13321,8 @@ export function createQueueStore(options = {}) {
           operation.attempt_id !== input.attempt_id ||
           operation.state !== 'running' ||
           operation.retry !== null ||
+          // A person asked this run to stop; a cancel never earns a rerun.
+          operation.cancel_request ||
           !input.failure ||
           typeof input.failure.code !== 'string'
         ) {

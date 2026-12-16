@@ -182,6 +182,7 @@ import {
   handleWorkerQueueSetSlots,
   handleWorkerQueueStartNow,
   handleWorkerQueueToggle,
+  handleWorkerRepoOperationCancelRunning,
   handleWorkerRepoOperationConfirmDeployment,
   handleWorkerRepoOperationDismiss,
   handleWorkerRepoOperationRun,
@@ -776,6 +777,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-repo-operation-confirm-deployment':
       await handleWorkerRepoOperationConfirmDeployment(ws, req);
+      return;
+    case 'worker-repo-operation-cancel-running':
+      await handleWorkerRepoOperationCancelRunning(ws, req);
       return;
     case 'worker-repo-operation-dismiss':
       await handleWorkerRepoOperationDismiss(ws, req);

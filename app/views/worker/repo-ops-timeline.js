@@ -538,7 +538,10 @@ export async function confirmDeploymentHold(button, send, confirmCheck) {
     return;
   }
   const { repo_id, target_sha } = identity;
-  const message = `${repo_id}\n${target_sha}\n\n이 커밋의 배포 기록과 실제 서비스 상태를 확인했나요?\n이 실행을 실패로 기록하고 보류를 해제합니다. 이 실행은 재시도하지 않으며, 대기 중인 다음 배포가 시작될 수 있습니다.`;
+  const record = (button.dataset.holdReason || '').startsWith('cancelled:')
+    ? '취소로'
+    : '실패로';
+  const message = `${repo_id}\n${target_sha}\n\n이 커밋의 배포 기록과 실제 서비스 상태를 확인했나요?\n이 실행을 ${record} 기록하고 보류를 해제합니다. 이 실행은 재시도하지 않으며, 대기 중인 다음 배포가 시작될 수 있습니다.`;
   const checked = confirmCheck
     ? confirmCheck(message)
     : typeof globalThis.confirm === 'function' && globalThis.confirm(message);

@@ -7,8 +7,8 @@ import {
   processGroupAlive
 } from './process-controller.js';
 
-const TERM_GRACE_MS = 25_000;
-const KILL_GRACE_MS = 5_000;
+export const TERM_GRACE_MS = 25_000;
+export const KILL_GRACE_MS = 5_000;
 
 /**
  * A surviving member observed before TERM can still prove ownership after
@@ -67,6 +67,7 @@ export function watchProgress(input) {
   let lock_seen = false;
   let paused = false;
   let timed_out = false;
+  let cancelled = false;
   let settled = false;
   /** @type {ReturnType<typeof setTimeout>|undefined} */
   let timer;
@@ -164,11 +165,7 @@ export function watchProgress(input) {
     );
   }
 
-  function expire() {
-    if (timed_out || settled) {
-      return;
-    }
-    timed_out = true;
+  function terminate() {
     clearTimeout(timer);
     releaseObserver();
     const until =
@@ -181,9 +178,32 @@ export function watchProgress(input) {
     awaitCleanup(until, false);
   }
 
+  function expire() {
+    if (timed_out || cancelled || settled) {
+      return;
+    }
+    timed_out = true;
+    terminate();
+  }
+
+  /**
+   * A user cancel ends the same group a timeout would, but only while the
+   * script is still running: an exit already observed wins the race.
+   *
+   * @returns {boolean} true when this call started the termination.
+   */
+  function cancel() {
+    if (timed_out || cancelled || settled || result) {
+      return false;
+    }
+    cancelled = true;
+    terminate();
+    return true;
+  }
+
   function arm() {
     clearTimeout(timer);
-    if (settled || paused || timed_out) {
+    if (settled || paused || timed_out || cancelled) {
       return;
     }
     const remaining = deadline - performance.now();
@@ -196,7 +216,7 @@ export function watchProgress(input) {
 
   /** @param {string} value */
   function accept(value) {
-    if (settled || timed_out || result) {
+    if (settled || timed_out || cancelled || result) {
       return;
     }
     const now = performance.now();
@@ -260,12 +280,12 @@ export function watchProgress(input) {
     result = { code, signal };
     // The timer can run after an exit callback for an already expired budget.
     // Only expiration requires the entire group to disappear.
-    if (!timed_out && !paused && performance.now() >= deadline) {
+    if (!timed_out && !cancelled && !paused && performance.now() >= deadline) {
       expire();
-    } else if (!timed_out || gone()) {
+    } else if ((!timed_out && !cancelled) || gone()) {
       finish(false);
     }
   }
   arm();
-  return { script_identity: identity, exited };
+  return { script_identity: identity, exited, cancel };
 }

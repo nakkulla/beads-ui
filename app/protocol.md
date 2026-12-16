@@ -1284,7 +1284,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `{ repo_id, operation_id, attempt_id, target_sha, confirmed: true }` for a
   deployment the operator has checked. The server verifies that the held attempt
   ended and takes the shared deploy lock without waiting. Only
-  `deployment_unconfirmed` can move to `failed`. The operation retains its
+  `deployment_unconfirmed` can move to `failed`; a hold whose `hold_reason`
+  starts with `cancelled:` (a person cancelled the running deploy) moves to
+  `cancelled` instead, and the prompt says so. The operation retains its
   evidence and retry history. No deployment is launched by the confirmation. A
   refusal returns `{ ok: false, reason, queue }`.
 - `worker-repo-operation-verify-run` accepts
@@ -1769,6 +1771,56 @@ Content-Type: application/json
   않는다.
 - 미등록 경로, 공백이 든 ID, 0 이상의 안전한 정수가 아닌 버전 등은 HTTP 400
   `{"ok":false,"error":"bad_request"}`를 돌려준다.
+
+#### 실행 중인 검증·배포 취소
+
+Worker 화면과 모니터 저장소 설정 창의 검증·배포 행은 실행 중인 자동·수동 작업에
+`취소`를 단다. 행 카드가 `attempt_id`, 실행 시작 시각 `run_started_at`, 감독
+프로세스 번호 `run_pid`를 함께 실어야 버튼이 그려진다. 사람이 대상과 영향을 한
+번 확인하면 아래 WebSocket 요청을 보낸다. 배포 확인문은 이미 반영된 변경이 남을
+수 있다고 알린다.
+
+```json
+{
+  "type": "worker-repo-operation-cancel-running",
+  "payload": {
+    "repo_id": "/repos/demo",
+    "operation_id": "8b2c4e0d9a1f5b7c3d6e2a90",
+    "attempt_id": "8b2c4e0d9a1f5b7c3d6e2a90:1",
+    "started_at": 1797441063921,
+    "pid": 4242,
+    "confirmed": true
+  }
+}
+```
+
+- 서버는 저장소·작업·attempt·실행 시작 시각·프로세스 번호와 프로세스 소유를 다시
+  확인한 뒤 그 실행의 감독 프로세스 하나에만 취소 신호를 보낸다. 다른 프로세스와
+  외부 실행은 건드리지 않는다. 요청은 `cancel_request`로 저장되고, 행 카드는
+  `cancel_requested_at`을 실어 `취소 중 · 종료 확인 대기`로 보인다.
+- 응답 `{ ok: true }`는 요청 접수일 뿐이다. 스크립트 프로세스 그룹이 끝난 것이
+  확인된 뒤에만 기록이 바뀐다. 검증은
+  `cancelled`(`cancellation_reason: "user_request"`)가 된다. 배포는 반영 여부가
+  불명확하므로 `deployment_unconfirmed` 보류(`hold_reason` `cancelled:aligned`
+  또는 `cancelled:alignment_unconfirmed`)로 남고, 기존
+  `worker-repo-operation-confirm-deployment` 확인 뒤 `cancelled`로 기록된다. 이
+  보류는 자동 진단·알림을 열지 않는다. 종료를 확인하지 못하면
+  `cleanup_unconfirmed` 보류로 남고 기록·로그·재시도 한도를 보존한다.
+- 같은 실행에 대한 반복 요청은 신호만 다시 보내고 `already_requested: true`를
+  돌려준다. 신호보다 먼저 스크립트가 끝났으면 그 결과(성공 포함)대로 기록한다.
+  취소 요청 뒤 실패로 끝난 실행은 자동 재시도하지
+  않는다(`retry.blocked_reason: "user_cancel"`). 서버 재시작 뒤에도 저장된
+  요청으로 신호를 다시 보낸다. 취소는 머지·정리·종료 승인이 아니며 새 실행은
+  사람의 별도 요청으로만 시작한다.
+- 거절은 `{ ok: false, reason, queue }`다. `reason`은
+  `repo_operation_cancel_unconfirmed`, `repo_operation_missing`,
+  `repo_operation_cancel_stale`(다른 attempt·시작 시각·프로세스 번호·요청),
+  `repo_operation_not_running`(대기 중 — 위 대기 취소를 쓴다),
+  `repo_operation_finished`, `repo_operation_finishing`(종료 처리 중),
+  `repo_operation_held`, `repo_operation_cancel_unsupported`(취소 신호를 모르는
+  이전 감독 프로세스), `repo_operation_cancel_failed`(서버 내부 오류),
+  `no_attachment` 중 하나다. 확인 플래그나 실행 식별이 빠진 요청은 `bad_request`
+  오류다.
 
 ### 카드의 단일 배포 취소와 생략
 

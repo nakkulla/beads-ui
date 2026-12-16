@@ -1403,6 +1403,145 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     }
   );
 
+  /**
+   * The repository tab with one running automatic deploy row.
+   *
+   * @param {Record<string, any>} [card_patch]
+   * @param {any} [transport]
+   */
+  function openRunningDeploy(card_patch = {}, transport = undefined) {
+    return openRepoTab({
+      ...(transport ? { transport } : {}),
+      monitorPipeline: [
+        {
+          ...ENTRY,
+          repo_operations: [
+            {
+              kind: 'deploy',
+              source: 'automatic',
+              state: 'running',
+              repo_id: REPO_B,
+              operation_id: 'execution',
+              attempt_id: 'execution:1',
+              run_started_at: 1700,
+              run_pid: 42,
+              target_sha: 'a'.repeat(40),
+              subjects: [],
+              ...card_patch
+            }
+          ]
+        }
+      ]
+    });
+  }
+
+  /**
+   * @param {HTMLElement} root
+   * @param {string} [suffix]
+   */
+  function cancelButton(root, suffix = '') {
+    return /** @type {HTMLButtonElement|null} */ (
+      root.querySelector(
+        `[data-seam="repo-ops-cancel-running${suffix ? '-' + suffix : ''}"]`
+      )
+    );
+  }
+
+  /** @param {Record<string, any>} reply */
+  function cancelReplying(reply) {
+    return vi.fn(async (/** @type {string} */ type) =>
+      type === 'worker-repo-operation-cancel-running'
+        ? reply
+        : { values: {}, warnings: [] }
+    );
+  }
+
+  test('withdraws a monitor cancel confirmation without sending', async () => {
+    const { root, transport } = await openRunningDeploy();
+    cancelButton(root)?.click();
+    await settle();
+
+    cancelButton(root, 'withdraw')?.click();
+    await settle();
+
+    expect([
+      cancelButton(root, 'confirmation'),
+      cancelButton(root)?.textContent?.trim()
+    ]).toEqual([null, '취소']);
+    expect(callsOf(transport, 'worker-repo-operation-cancel-running')).toEqual(
+      []
+    );
+  });
+
+  test('shows a requested monitor cancel as waiting for the run to end', async () => {
+    const { root } = await openRunningDeploy({ cancel_requested_at: 1800 });
+
+    expect([
+      cancelButton(root),
+      cancelButton(root, 'progress')?.textContent?.trim()
+    ]).toEqual([null, '취소 중 · 종료 확인 대기']);
+  });
+
+  test('reports an accepted monitor cancel as waiting for confirmation of the end', async () => {
+    const { root } = await openRunningDeploy(
+      {},
+      cancelReplying({ ok: true, operation_id: 'execution' })
+    );
+    cancelButton(root)?.click();
+    await settle();
+
+    cancelButton(root, 'confirm')?.click();
+    await settle();
+
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '취소를 요청했습니다 · 종료가 확인되면 취소로 기록합니다'
+    );
+  });
+
+  test('says a monitor cancel refusal in the operator vocabulary', async () => {
+    const { root } = await openRunningDeploy(
+      {},
+      cancelReplying({ ok: false, reason: 'repo_operation_cancel_stale' })
+    );
+    cancelButton(root)?.click();
+    await settle();
+
+    cancelButton(root, 'confirm')?.click();
+    await settle();
+
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '취소하지 못했습니다 — 다른 실행으로 바뀜 · 최신 상태를 확인해 주세요'
+    );
+  });
+
+  test('cancels a running deploy for the selected repository after its confirmation', async () => {
+    const { root, transport } = await openRunningDeploy();
+
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="repo-ops-cancel-running"]')
+    ).click();
+    await settle();
+    /** @type {HTMLButtonElement} */ (
+      root.querySelector('[data-seam="repo-ops-cancel-running-confirm"]')
+    ).click();
+    await settle();
+
+    expect(callsOf(transport, 'worker-repo-operation-cancel-running')).toEqual([
+      [
+        'worker-repo-operation-cancel-running',
+        {
+          repo_id: REPO_B,
+          operation_id: 'execution',
+          attempt_id: 'execution:1',
+          started_at: 1700,
+          pid: 42,
+          confirmed: true,
+          root_dir: REPO_B
+        }
+      ]
+    ]);
+  });
+
   test('T1 sends the selected ordinary placement with its repository', async () => {
     const { root, transport } = await openRepoTab();
 

@@ -4167,9 +4167,28 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       ...(raw.timeout_mode
         ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
         : {}),
-      ...((raw.kind === 'deploy' && raw.state === 'running') ||
+      ...(raw.state === 'running' ||
       raw.execution_hold === 'deployment_unconfirmed'
         ? { attempt_id: raw.attempt_id }
+        : {}),
+      // The running invocation's identity and any pending cancel request
+      // (UI-v474): the 취소 click echoes `run_started_at` and `run_pid` so the
+      // server can refuse a request aimed at another invocation, even one that
+      // started in the same second.
+      ...(raw.state === 'running' &&
+      Number.isFinite(raw.process_identity?.started_at)
+        ? {
+            run_started_at: raw.process_identity.started_at,
+            ...(Number.isInteger(raw.process_identity?.pid)
+              ? { run_pid: raw.process_identity.pid }
+              : {})
+          }
+        : {}),
+      ...(Number.isFinite(raw.cancel_request?.at)
+        ? { cancel_requested_at: raw.cancel_request.at }
+        : {}),
+      ...(typeof raw.cancellation_reason === 'string'
+        ? { cancellation_reason: raw.cancellation_reason }
         : {}),
       ...(raw.execution_hold === 'deployment_unconfirmed' &&
       Number.isFinite(raw.early_diagnosis_at)
@@ -7873,6 +7892,77 @@ export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
       makeOk(req, {
         ok: result.ok,
         reason: result.code,
+        queue: decorateQueue(key, queue)
+      })
+    )
+  );
+  fanout(key, queue);
+}
+
+/**
+ * Handle `worker-repo-operation-cancel-running` (UI-v474). Payload:
+ * `{ repo_id, operation_id, attempt_id, started_at, pid, confirmed: true }`.
+ *
+ * The 취소 click on a running verify or deploy row, after the person confirmed
+ * the target and its impact. The coordinator rechecks repo, operation,
+ * invocation and ownership and signals only that run; the row stays `running`
+ * until the run's end is confirmed, so `ok` means "requested", not "cancelled".
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerRepoOperationCancelRunning(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (
+    p.confirmed !== true ||
+    ![p.repo_id, p.operation_id, p.attempt_id].every(
+      (value) => typeof value === 'string' && value.length > 0
+    ) ||
+    !Number.isFinite(p.started_at) ||
+    !Number.isInteger(p.pid)
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload requires { repo_id, operation_id, attempt_id, started_at, pid, confirmed: true }'
+        )
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  /** @type {{ ok: boolean, code?: string, already_requested?: boolean }} */
+  let result;
+  const coordinator = workerRepoOperationCoordinator(key);
+  if (!coordinator) {
+    result = { ok: false, code: 'no_attachment' };
+  } else {
+    try {
+      result = await coordinator.cancelRunning({
+        repo_id: p.repo_id,
+        operation_id: p.operation_id,
+        attempt_id: p.attempt_id,
+        started_at: p.started_at,
+        pid: p.pid,
+        confirmed: true
+      });
+    } catch (err) {
+      log('running repo operation cancel failed for %s: %o', key, err);
+      result = { ok: false, code: 'repo_operation_cancel_failed' };
+    }
+  }
+  const queue = queueStore().snapshot(key);
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        ok: result.ok,
+        reason: result.code,
+        ...(result.already_requested ? { already_requested: true } : {}),
         queue: decorateQueue(key, queue)
       })
     )

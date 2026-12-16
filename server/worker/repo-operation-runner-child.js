@@ -16,12 +16,17 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { processGroupAlive } from './process-controller.js';
 import {
   createLiveLogLines,
   formatBoundaryLine,
   liveLogTimesPath
 } from './repo-operation-log.js';
-import { watchProgress } from './repo-operation-runner-watchdog.js';
+import {
+  KILL_GRACE_MS,
+  TERM_GRACE_MS,
+  watchProgress
+} from './repo-operation-runner-watchdog.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -219,12 +224,25 @@ if (typeof encoded !== 'string') {
     timeout_mode: kind ? 'progress' : 'total',
     timeout_ms: input.timeout_ms
   };
+  // A user cancel arrives as SIGUSR2 on this supervisor only; the script
+  // runs in its own group. The handler is installed before the handshake
+  // advertises `cancel`, because an unhandled SIGUSR2 would kill this
+  // supervisor without a marker.
+  let cancelled = false;
+  /** @type {() => boolean} */
+  let requestCancel = () => false;
+  process.on('SIGUSR2', () => {
+    if (!cancelled && requestCancel()) {
+      cancelled = true;
+    }
+  });
   const launch = {
     pid: process.pid,
     pgid: process.pid,
     started_at,
     log_path: input.log_path,
     target_sha: input.env.REPO_OPS_TARGET_SHA || null,
+    cancel: 1,
     ...budget
   };
   if (typeof input.launch_marker_path === 'string') {
@@ -304,6 +322,7 @@ if (typeof encoded !== 'string') {
       signal: signal || null,
       timed_out,
       cleanup_unconfirmed,
+      cancelled,
       ...budget
     };
     const finished_at = Date.now();
@@ -332,6 +351,7 @@ if (typeof encoded !== 'string') {
       settle
     });
     exited = watchdog.exited;
+    requestCancel = watchdog.cancel;
     if (input.launch_marker_path) {
       writeMarker(input.launch_marker_path, {
         ...launch,
@@ -350,6 +370,67 @@ if (typeof encoded !== 'string') {
       }
     }, input.timeout_ms);
     timer.unref();
+    /** @type {{code: number|null, signal: NodeJS.Signals|null}|null} */
+    let script_exit = null;
+    /** @param {NodeJS.Signals} signal */
+    const signalScript = (signal) => {
+      try {
+        if (typeof child.pid === 'number') {
+          process.kill(-child.pid, signal);
+        }
+      } catch {
+        // Group disappearance is decided by the next probe.
+      }
+    };
+    exited = (exit_code, signal) => {
+      script_exit = { code: exit_code, signal };
+      if (!cancelled) {
+        settle(exit_code, signal);
+      }
+    };
+    requestCancel = () => {
+      if (settled || fixed_timed_out || script_exit || !child.pid) {
+        return false;
+      }
+      clearTimeout(timer);
+      const pgid = child.pid;
+      const kill_at =
+        Date.now() +
+        Math.min(TERM_GRACE_MS, input.term_grace_ms ?? TERM_GRACE_MS);
+      let give_up_at = 0;
+      signalScript('SIGTERM');
+      // Cancellation is settled only once the whole script group is gone,
+      // or recorded as unconfirmed after the KILL grace.
+      const poll = () => {
+        if (settled) {
+          return;
+        }
+        const now = Date.now();
+        if (script_exit && processGroupAlive(pgid) === false) {
+          settle(script_exit.code, script_exit.signal);
+        } else if (!give_up_at && now >= kill_at) {
+          // Before the reap the unreaped leader pins the pgid. After it only a
+          // live member does, so an unknown group gets no signal and ends as
+          // unconfirmed after the grace.
+          if (!script_exit || processGroupAlive(pgid) === true) {
+            signalScript('SIGKILL');
+          }
+          give_up_at = now + KILL_GRACE_MS;
+          setTimeout(poll, 100);
+        } else if (give_up_at && now >= give_up_at) {
+          settle(
+            script_exit?.code ?? null,
+            script_exit?.signal ?? null,
+            false,
+            true
+          );
+        } else {
+          setTimeout(poll, 100);
+        }
+      };
+      setTimeout(poll, 0);
+      return true;
+    };
   }
   child.once('error', () => {
     appendFileSync(input.log_path, 'repo operation spawn failed\n');

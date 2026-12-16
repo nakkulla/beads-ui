@@ -2310,6 +2310,10 @@ export function sessionLaneChipTemplate(item) {
 
 /** @param {Record<string,any>} operation */
 export function confirmDeployButton(operation) {
+  const hold_reason =
+    typeof operation.hold_reason === 'string' ? operation.hold_reason : '';
+  // A deploy a person cancelled is recorded as cancelled, not failed (UI-v474).
+  const record = hold_reason.startsWith('cancelled:') ? '취소로' : '실패로';
   return html`<button
     type="button"
     class="op-btn op-btn--warn worker-ev__btn worker-repo-op__confirm-deployment"
@@ -2317,7 +2321,8 @@ export function confirmDeployButton(operation) {
     data-repo-id=${operation.repo_id}
     data-attempt-id=${operation.attempt_id}
     data-target-sha=${operation.target_sha}
-    title="배포 기록과 서비스 상태를 확인한 뒤 실패로 기록하고 보류를 해제합니다"
+    data-hold-reason=${hold_reason}
+    title="배포 기록과 서비스 상태를 확인한 뒤 ${record} 기록하고 보류를 해제합니다"
   >
     배포 확인 후 보류 해제
   </button>`;
