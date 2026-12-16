@@ -50,6 +50,7 @@ const codex_waiters = new Map();
 
 /**
  * Schedule one ownership recheck per failed turn when the current writer exits.
+ *
  * @param {string} digest
  * @param {()=>void} wake
  */

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { guardInvokedMarkerPath } from './guard-hook.js';
+import { hubAttemptDirectory, writeHubRecord } from './hub-attempt.js';
 import { createQueueStore } from './queue-store.js';
 import { createSessionLog } from './session-log.js';
 import {
@@ -109,7 +110,7 @@ function startAtBoundary(env, attempt) {
 }
 
 /**
- * @param {{ probe?: { alive: boolean, started_at: number|null }, usage?: boolean, processController?: any, observeCodexChildren?: any }} [options]
+ * @param {{ fs?: typeof fs, probe?: { alive: boolean, started_at: number|null }, usage?: boolean, processController?: any, observeCodexChildren?: any }} [options]
  */
 function setup(options = {}) {
   const store = createQueueStore();
@@ -117,8 +118,10 @@ function setup(options = {}) {
   const usage = options.usage === false ? undefined : createUsageStore();
   const kill_impl = vi.fn();
   const notifyChanged = vi.fn();
+  const onCodexLimit = vi.fn();
   const probe = options.probe || { alive: true, started_at: 1000 };
   const monitors = createSessionMonitors({
+    fs: options.fs,
     store,
     sessionLog: session_log,
     usage,
@@ -126,13 +129,22 @@ function setup(options = {}) {
     kill_impl,
     processController: options.processController,
     notifyChanged,
+    onCodexLimit,
     ...(options.observeCodexChildren
       ? { observeCodexChildren: options.observeCodexChildren }
       : {}),
     now: () => 5000,
     poll_ms: 5
   });
-  return { store, session_log, usage, kill_impl, notifyChanged, monitors };
+  return {
+    store,
+    session_log,
+    usage,
+    kill_impl,
+    notifyChanged,
+    onCodexLimit,
+    monitors
+  };
 }
 
 describe('worker/session-monitor (UI-o2yt §3.3)', () => {
@@ -293,6 +305,59 @@ describe('worker/session-monitor (UI-o2yt §3.3)', () => {
 
     expect(env.store.snapshot(WS).attempts['att-1'].guard_kill).toBeTruthy();
     expect(env.kill_impl).toHaveBeenCalledWith(-4242, 'SIGTERM');
+  });
+
+  test('signals a Codex usage limit on refusal and again on hub exit', async () => {
+    /** @type {Set<import('node:fs').WatchListener<string>>} */
+    const listeners = new Set();
+    /**
+     * @param {string} directory
+     * @param {unknown} _options
+     * @param {import('node:fs').WatchListener<string>} listener
+     */
+    function fakeWatch(directory, _options, listener) {
+      if (directory === dir) {
+        listeners.add(listener);
+      }
+      return { on: vi.fn(), close: () => listeners.delete(listener) };
+    }
+    const env = setup({
+      fs: {
+        ...fs,
+        watch: /** @type {typeof fs.watch} */ (
+          /** @type {unknown} */ (fakeWatch)
+        )
+      }
+    });
+    const attempt = seedRunningAttempt(env.store, {
+      runner: 'codex',
+      transport: 'hub'
+    });
+    const { attempt_id } = attempt;
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    fs.mkdirSync(dir, { recursive: true });
+    const failure = {
+      type: 'turn.failed',
+      error: { message: "You've hit your usage limit." }
+    };
+    const args = [WS, attempt_id];
+    env.monitors.start(WS, attempt);
+    try {
+      sessionWrites(env.session_log, JSON.stringify(failure) + '\n');
+
+      await vi.waitFor(() =>
+        expect(env.onCodexLimit.mock.calls).toEqual([args])
+      );
+
+      writeHubRecord(dir, 'exit.json', { attempt_id, code: 1 });
+      for (const listener of listeners) {
+        listener('rename', 'exit.json');
+      }
+
+      expect(env.onCodexLimit.mock.calls).toEqual([args, args]);
+    } finally {
+      env.monitors.stop(WS, attempt_id);
+    }
   });
 
   test.each([true, false])(

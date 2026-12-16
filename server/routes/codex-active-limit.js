@@ -78,13 +78,17 @@ export function registerCodexActiveLimit(app, recover) {
     },
     express.json({ limit: 1024 }),
     /**
-     * @param {unknown} _err
+     * @param {unknown} err
      * @param {Request} _req
      * @param {Response} res
-     * @param {NextFunction} _next
+     * @param {NextFunction} next
      */
-    (_err, _req, res, _next) => {
-      res.status(400).json(invalid);
+    (err, _req, res, next) => {
+      if (err) {
+        res.status(400).json(invalid);
+        return;
+      }
+      next();
     },
     /**
      * @param {Request} req

@@ -76,7 +76,8 @@ test('accepts a local JSON rejection and returns only the decision and target fi
   expect(recoverCodexLimit).toHaveBeenCalledWith(BODY);
 });
 
-test.each([
+/** @type {Array<{headers?: Record<string, string>, body?: string, code: number}>} */
+const invalid_requests = [
   { headers: { origin: 'http://localhost' }, code: 403 },
   { headers: { 'sec-fetch-mode': 'cors' }, code: 403 },
   { headers: { 'x-forwarded-for': '192.0.2.2' }, code: 403 },
@@ -86,15 +87,14 @@ test.each([
   { body: JSON.stringify({ ...BODY, limit_kind: 'rate_limit' }), code: 400 },
   { body: JSON.stringify({ ...BODY, request_id: 'invalid' }), code: 400 },
   { body: JSON.stringify({ ...BODY, resets_at: -4 }), code: 400 }
-])(
+];
+
+test.each(invalid_requests)(
   'refuses invalid or browser-originated input %# without echoing it',
   async ({ body, headers, code }) => {
     const { post, recoverCodexLimit } = await localServer();
 
-    const result = await post(
-      body ?? JSON.stringify(BODY),
-      /** @type {Record<string,string>} */ (headers)
-    );
+    const result = await post(body ?? JSON.stringify(BODY), headers);
 
     expect(result.code).toBe(code);
     expect(result.body).not.toContain('sensitive');

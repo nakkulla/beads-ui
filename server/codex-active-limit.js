@@ -31,6 +31,7 @@ export function accountHash(key) {
 }
 
 /** Reserve before invoking the account tool, including across uncertain exits.
+ *
  * @param {string} request_id
  */
 export function reserveLimitSwitch(request_id) {
